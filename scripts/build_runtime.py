@@ -846,6 +846,7 @@ def build_runtime(
 
     entry_point = project_root / "box_agent" / "acp" / "runtime_entry.py"
 
+    # Skills and config are external resources beside bin/.
     hidden_imports = pyinstaller_hidden_imports(
         external_python_sandbox=external_python_sandbox
     )

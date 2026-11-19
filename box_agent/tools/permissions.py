@@ -520,7 +520,7 @@ class PermissionEngine:
                 if error := versions.check_write(resolved):
                     return PermissionDecision(allowed=False, reason=error)
 
-        if operation == "write" and self._builtin_skills_dir:
+        if operation == "write":
             if error := builtin_skill_write_error(resolved, self._builtin_skills_dir):
                 return PermissionDecision(allowed=False, reason=error)
 
@@ -661,13 +661,9 @@ class PermissionEngine:
         if any(self._is_inside(resolved, root) for root in self._product_dirs):
             return True
 
-        # Packaged built-in skills are executable product resources rather
-        # than user data. Bash may read them, but never write them.
-        if (
-            operation == "read"
-            and self._builtin_skills_dir is not None
-            and self._is_inside(resolved, self._builtin_skills_dir)
-        ):
+        # Packaged Skills are readable product data, never task output.
+        # Downloaded expert caches already belong to BOX_AGENT_HOME above.
+        if operation == "read" and self._builtin_skills_dir is not None and self._is_inside(resolved, self._builtin_skills_dir):
             return True
 
         # Only direct children of OS temp roots are legacy scratch files.
