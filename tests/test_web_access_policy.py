@@ -1,5 +1,6 @@
 """The same routing contract reaches parent/child requests through every host."""
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,7 +11,7 @@ from box_agent.agent_session import AgentSession
 from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
 from box_agent.env_context import EnvContext
 from box_agent.plugins.builtins import SessionResources
-from box_agent.plugins.cua.ready_tool import EnsureCuaReadyTool
+from box_agent.plugins.repl.tools import ReplTool
 from box_agent.prompt_capabilities import render_web_access_policy
 from box_agent.mcp_servers.web_extract import WebExtractTool
 from box_agent.schema import StreamEvent
@@ -129,13 +130,13 @@ def test_routing_contract_prioritizes_explicit_targets_and_preserves_recovery_bo
 
 
 @pytest.mark.parametrize("profile", ["acp", "cli", "python"])
-@pytest.mark.parametrize("desktop_tool_exposed", [False, True])
+@pytest.mark.parametrize("desktop_tool_available", [False, True])
 @pytest.mark.parametrize("requests", [
     ("总结 https://example.com/article 的正文", "继续核对刚才的文章"),
     ("检查生成的本地 HTML 页面的布局和交互", "继续检查页面在手机宽度下的显示"),
 ], ids=["article", "html-layout"])
 async def test_routing_contract_reaches_model_requests_on_initial_and_follow_up_turns(
-    tmp_path, profile, desktop_tool_exposed, requests,
+    tmp_path, profile, desktop_tool_available, requests,
 ):
     captured = []
 
@@ -160,8 +161,8 @@ async def test_routing_contract_reaches_model_requests_on_initial_and_follow_up_
         ),
     )
     tools = [WebExtractTool(None)]
-    if desktop_tool_exposed:
-        tools.append(EnsureCuaReadyTool(None))
+    if desktop_tool_available:
+        tools.append(ReplTool(SimpleNamespace(cua_service=None), "cua"))
     session = await AgentSession.open(
         config=config,
         options=SessionOptions(profile=profile, workspace_dir=tmp_path, sandbox_mode=False),
@@ -172,8 +173,12 @@ async def test_routing_contract_reaches_model_requests_on_initial_and_follow_up_
             session.agent.add_user_message(request)
             await session.agent.run()
         assert len(captured) == 2
+        lookup = await session.agent.tools["tool_search"].execute(tool_names=["cua_repl_js"])
+        matches = json.loads(lookup.content)["activated"]
+        assert any(entry["name"] == "cua_repl_js" and entry.get("tool_ref") for entry in matches) is desktop_tool_available
         for prompt, tool_names in captured:
-            assert ("ensure_cua_ready" in tool_names) is desktop_tool_exposed
+            assert {"tool_search", "call_tool"} <= tool_names
+            assert "ensure_cua_ready" not in tool_names
             assert prompt.count("## Web Access Routing") == 1
             assert "本地 HTML 页面的渲染、页面截图、布局和交互验收同样使用内置浏览器" in prompt
             assert "无需先准备或检查桌面控制" in prompt
@@ -252,7 +257,7 @@ async def test_default_session_keeps_policy_when_catalog_tools_arrive(tmp_path, 
         for prompt, names in llm.requests:
             assert "tool_search" in names
             assert prompt.count("## Web Access Routing") == 1
-        assert ("managed_browser_navigate" in llm.requests[-1][1]) is (version == 1)
+        assert "managed_browser_navigate" not in llm.requests[-1][1]
         assert ("call_tool" in llm.requests[-1][1]) is (version == 2)
     finally:
         await session.aclose()

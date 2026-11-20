@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from subprocess import CompletedProcess
 import sys
@@ -86,7 +87,8 @@ def test_windows_packaging_rejects_npm_success_without_the_native_renderer(tmp_p
         build_runtime.install_ppt_design_dependencies(tmp_path, "win32", "x64")
 
 
-def test_linux_assembly_keeps_resources_beside_bin_and_mcp_inside_the_frozen_package(tmp_path, monkeypatch):
+@pytest.mark.parametrize("target", ["linux-x64", "darwin-arm64"])
+def test_runtime_assembly_keeps_config_and_skills_beside_bin(tmp_path, monkeypatch, target):
     project = source_tree(tmp_path / "source")
     captured = []
     renderer_installs = []
@@ -106,13 +108,25 @@ def test_linux_assembly_keeps_resources_beside_bin_and_mcp_inside_the_frozen_pac
     monkeypatch.setattr(build_runtime, "verify_entry_binary_arch", lambda *args, **kwargs: None)
     monkeypatch.setattr(build_runtime, "install_ppt_design_dependencies", lambda *args: renderer_installs.append(args))
     monkeypatch.setattr(build_runtime.subprocess, "run", fake_run)
-    archive = build_runtime.build_runtime("test-version", tmp_path / "output", target="linux-x64")
+    archive = build_runtime.build_runtime("test-version", tmp_path / "output", target=target)
 
-    assert "--add-data" not in captured
+    assets = [value for flag, value in zip(captured, captured[1:]) if flag == "--add-data"]
+    if target.startswith("darwin"):
+        vendor = Path("box_agent/_vendor/mac_cua")
+        expected = [
+            vendor / "manifest.json",
+            vendor / "cua_api.md",
+            vendor / "cua_images.py",
+            vendor / "cua_adapter/cua_evidence.py",
+            vendor / "cua_adapter/cua_repl.mjs",
+        ]
+        assert assets == [f"{project / path}{os.pathsep}{path.parent}" for path in expected]
+    else:
+        assert assets == []
     pairs = list(zip(captured, captured[1:]))
     assert ("--collect-data", "box_agent.mcp_servers") in pairs
     runtime = archive.parent / "box-agent-runtime"
-    assert renderer_installs == [(runtime, "linux", "x64")]
+    assert renderer_installs == [(runtime, *target.split("-", 1))]
     assert (runtime / "bin/box-agent-acp").read_bytes() == b"frozen program"
     assert verify_linux_runtime._verify_external_resources(runtime) == runtime / "config/config-example.yaml"
     with tarfile.open(archive) as handle:
