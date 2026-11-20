@@ -301,9 +301,8 @@ def test_host_required_local_tool_descriptions_follow_plan_and_goal_without_sche
 
 
 @pytest.mark.asyncio
-async def test_desktop_capabilities_are_searchable_without_changing_direct_web_and_cua_tools(tmp_path):
+async def test_desktop_capabilities_are_searchable_while_web_tools_remain_direct(tmp_path):
     from box_agent.desktop_memory.tools import create_desktop_memory_tools
-    from box_agent.plugins.cua.ready_tool import EnsureCuaReadyTool
     from box_agent.tools.image_generation_tool import GenerateImageTool
     from box_agent.tools.runtime_environment_tool import RuntimeEnvironmentTool
     from box_agent.tools.web_tools import FirstPartyWebTool
@@ -318,14 +317,14 @@ async def test_desktop_capabilities_are_searchable_without_changing_direct_web_a
     }
     tools = [
         GenerateImageTool(workspace_dir=str(tmp_path)), RuntimeEnvironmentTool(None),
-        *create_desktop_memory_tools(None), EnsureCuaReadyTool(None),
+        *create_desktop_memory_tools(None),
         FirstPartyWebTool("web_search"), FirstPartyWebTool("web_extract"),
     ]
     engine._tools.update({tool.name: tool for tool in tools})
     initial = engine.prepare_tools()
     names = {item.name for item in initial.definitions}
     assert names.isdisjoint(queries)
-    assert {"web_search", "web_extract", "ensure_cua_ready"} <= names
+    assert {"web_search", "web_extract"} <= names
     assert not manager.pending_bootstrap_descriptions()
 
     for name, phrases in queries.items():
