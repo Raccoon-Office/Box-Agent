@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from _thread import LockType
 from pathlib import Path
+from threading import Lock
 
 from .tools.permissions import GrantStore
 
@@ -22,8 +24,9 @@ class CLIPermissionNegotiator:
     Memory grants continue to use the capability-level grant table.
     """
 
-    def __init__(self, grant_store: GrantStore) -> None:
+    def __init__(self, grant_store: GrantStore, stdin_lock: LockType | None = None) -> None:
         self._store = grant_store
+        self._stdin_lock = stdin_lock if stdin_lock is not None else Lock()
 
     async def negotiate(self, permission_request: dict) -> bool:
         scope = permission_request.get("scope", "")
@@ -48,31 +51,29 @@ class CLIPermissionNegotiator:
         temporary_supported = permission_request.get("temporary_supported", True) is not False
         persistent_supported = permission_request.get("persistent_supported", True) is not False
 
-        print()
-        print("\033[1m\033[33m🔒 权限申请\033[0m")
+        menu = ["", "\033[1m\033[33m🔒 权限申请\033[0m"]
         if path:
-            print(f"   路径: \033[36m{path}\033[0m")
+            menu.append(f"   路径: \033[36m{path}\033[0m")
         if command:
-            print(f"   命令: \033[36m{command}\033[0m")
-        print(f"   原因: {reason}")
-        print()
+            menu.append(f"   命令: \033[36m{command}\033[0m")
+        menu.extend((f"   原因: {reason}", ""))
         choices: dict[str, str] = {}
         next_choice = 1
         if temporary_supported:
             key = str(next_choice)
             choices[key] = "prompt"
-            print(f"   \033[1m[{key}]\033[0m 仅本次允许")
+            menu.append(f"   \033[1m[{key}]\033[0m 仅本次允许")
             next_choice += 1
         if persistent_supported:
             key = str(next_choice)
             choices[key] = "session"
-            print(f"   \033[1m[{key}]\033[0m 始终允许（本次会话）")
+            menu.append(f"   \033[1m[{key}]\033[0m 始终允许（本次会话）")
             next_choice += 1
         reject_key = str(next_choice)
         choices[reject_key] = "reject"
-        print(f"   \033[1m[{reject_key}]\033[0m 拒绝")
+        menu.append(f"   \033[1m[{reject_key}]\033[0m 拒绝")
 
-        choice = await _prompt_choice()
+        choice = await _prompt_choice(self._stdin_lock, menu)
         selected = choices.get(choice, "reject")
 
         if selected in ("prompt", "session"):
@@ -121,30 +122,33 @@ def _read_with_echo() -> str:
 
     try:
         import termios
-
-        fd = sys.stdin.fileno()
-        old_attrs = termios.tcgetattr(fd)
-        try:
-            new_attrs = termios.tcgetattr(fd)
-            # Enable ECHO and ICANON (canonical / cooked mode)
-            new_attrs[3] |= termios.ECHO | termios.ICANON
-            termios.tcsetattr(fd, termios.TCSADRAIN, new_attrs)
-            return input(prompt_text).strip()
-        finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
-    except (ImportError, termios.error, OSError):
-        # Non-POSIX or no tty — fall back to plain input
+    except ImportError:
         return input(prompt_text).strip()
 
-
-async def _prompt_choice() -> str:
-    """Read the user's permission choice asynchronously.
-
-    Runs ``_read_with_echo`` in a thread-pool executor so the async
-    event loop is not blocked while waiting for user input.
-    """
-    loop = asyncio.get_event_loop()
     try:
-        return await loop.run_in_executor(None, _read_with_echo)
+        fd = sys.stdin.fileno()
+        old_attrs = termios.tcgetattr(fd)
+        new_attrs = old_attrs.copy()
+        new_attrs[3] |= termios.ECHO | termios.ICANON
+        termios.tcsetattr(fd, termios.TCSANOW, new_attrs)
+    except (termios.error, OSError):
+        # Redirected stdin uses plain input.
+        return input(prompt_text).strip()
+
+    try:
+        return input(prompt_text).strip()
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, old_attrs)
+
+
+async def _prompt_choice(stdin_lock: LockType, menu: list[str]) -> str:
+    """Own the terminal from menu display through line input and mode restoration."""
+    def read_choice() -> str:
+        with stdin_lock:
+            print("\n".join(menu), flush=True)
+            return _read_with_echo()
+
+    try:
+        return await asyncio.get_running_loop().run_in_executor(None, read_choice)
     except (EOFError, KeyboardInterrupt):
         return ""
