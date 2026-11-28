@@ -774,16 +774,27 @@ async def test_acp_chromium_install_continues_execution_in_the_same_prompt(tmp_p
     class ContinueLLM(DummyLLM):
         async def generate_stream(self, messages, tools, **_):
             self.calls += 1
-            if self.calls <= 2:
-                name, args = (("local_environment", {"capability": "chromium", "action": "ensure"})
-                              if self.calls == 1 else ("render_probe", {}))
-                yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[ToolCall(
-                    id=f"continuation-{self.calls}", type="function",
-                    function=FunctionCall(name=name, arguments=args),
-                )])
+            if self.calls == 1:
+                assert "local_environment" not in {tool.name for tool in tools}
+                name, args = "tool_search", {"tool_names": ["local_environment"]}
+            elif self.calls == 2:
+                search = next(m for m in messages if m.role == "tool" and m.tool_call_id == "continuation-1")
+                descriptor, = json.loads(search.content)["activated"]
+                assert descriptor["name"] == "local_environment"
+                name, args = "call_tool", {
+                    "tool_ref": descriptor["tool_ref"],
+                    "arguments_json": json.dumps({"capability": "chromium", "action": "ensure"}),
+                }
+            elif self.calls == 3:
+                name, args = "render_probe", {}
             else:
                 yield StreamEvent(type="text", delta="done")
                 yield StreamEvent(type="finish", finish_reason="stop")
+                return
+            yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[ToolCall(
+                id=f"continuation-{self.calls}", type="function",
+                function=FunctionCall(name=name, arguments=args),
+            )])
 
     llm = ContinueLLM()
     config = Config(llm=LLMConfig(api_key="test-key"),
@@ -799,14 +810,14 @@ async def test_acp_chromium_install_continues_execution_in_the_same_prompt(tmp_p
     try:
         await asyncio.wait_for(started.wait(), 5)
         assert not prompt.done()
-        assert llm.calls == 1
+        assert llm.calls == 2
         assert not executed
         installed.set()
         response = await asyncio.wait_for(prompt, 10)
         assert response.stopReason == "end_turn"
         assert response.field_meta["ok"] is True
         assert executed == [True]
-        assert llm.calls == 3
+        assert llm.calls == 4
     finally:
         if not prompt.done():
             prompt.cancel()
@@ -2002,6 +2013,33 @@ class DoneLLM:
 
     async def generate(self, messages, tools=None):
         return LLMResponse(content="done", finish_reason="stop")
+
+
+class ImageDiscoveryLLM(DoneLLM):
+    """Exercise the V2 image tool through the reference returned by search."""
+
+    async def generate_stream(self, messages, tools=None, **kwargs):
+        self.calls += 1
+        if self.calls == 1:
+            assert "generate_image" not in {tool.name for tool in tools}
+            call = ToolCall(id="find-image", type="function", function=FunctionCall(
+                name="tool_search", arguments={"tool_names": ["generate_image"]},
+            ))
+        elif self.calls == 2:
+            search = next(m for m in messages if m.role == "tool" and m.tool_call_id == "find-image")
+            descriptor, = json.loads(search.content)["activated"]
+            assert descriptor["name"] == "generate_image"
+            call = ToolCall(id="image", type="function", function=FunctionCall(
+                name="call_tool", arguments={
+                    "tool_ref": descriptor["tool_ref"],
+                    "arguments_json": json.dumps({"prompt": "draw", "output_path": "image.png"}),
+                },
+            ))
+        else:
+            yield StreamEvent(type="text", delta="done")
+            yield StreamEvent(type="finish", finish_reason="stop")
+            return
+        yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[call])
 
 
 class MemoryPromptLLM(DoneLLM):

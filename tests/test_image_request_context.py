@@ -69,27 +69,19 @@ async def test_custom_image_endpoint_receives_conversation_headers(tmp_path):
 @pytest.mark.asyncio
 async def test_acp_image_headers_match_the_chat_call_business_context(tmp_path, monkeypatch):
     from tests.test_acp import (
-        BoxACPAgent, DummyConn, DoneLLM, Config, AgentConfig, ToolsConfig, LLMConfig,
-        ImageGenerationConfig, StreamEvent, ToolCall, FunctionCall, acp_params,
+        BoxACPAgent, DummyConn, ImageDiscoveryLLM, Config, AgentConfig, ToolsConfig, LLMConfig,
+        ImageGenerationConfig, acp_params,
     )
     text_headers = []
     image_headers = []
 
-    class ImageLLM(DoneLLM):
+    class ImageLLM(ImageDiscoveryLLM):
         async def generate_stream(self, messages, tools=None, **kwargs):
             text_headers.append(LLMClientBase._agent_headers(
                 kwargs.get('session_id', ''), kwargs.get('turn_id', ''), kwargs.get('title', ''),
             ))
-            self.calls += 1
-            if self.calls == 1:
-                yield StreamEvent(type='finish', finish_reason='tool', tool_calls=[ToolCall(
-                    id='image', type='function', function=FunctionCall(
-                        name='generate_image', arguments={'prompt': 'draw', 'output_path': 'image.png'},
-                    ),
-                )])
-            else:
-                yield StreamEvent(type='text', delta='done')
-                yield StreamEvent(type='finish', finish_reason='stop')
+            async for event in super().generate_stream(messages, tools, **kwargs):
+                yield event
 
     def handler(request):
         image_headers.append(request.headers)

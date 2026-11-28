@@ -21,8 +21,16 @@ DISCOVERABLE_LOCAL_NAMES = frozenset({
     "validate_table",
 })
 
+# Hints only apply to tools registered for the current session.
+V2_CAPABILITY_HINTS = {
+    "generate_image": "生图、改图、生成图片、图片生成、编辑图片",
+    "local_environment": "检查本地环境、环境检查、环境准备",
+    "memory_managed_read": "按引用读取记忆",
+    "memory_experience_search": "检索历史经验",
+}
+
 # V2 routes these tools through call_tool. V1 sessions retain their direct names.
-V2_DISCOVERABLE_LOCAL_NAMES = DISCOVERABLE_LOCAL_NAMES | {
+V2_DISCOVERABLE_LOCAL_NAMES = DISCOVERABLE_LOCAL_NAMES | frozenset(V2_CAPABILITY_HINTS) | {
     "sub_agent", "create_scheduled_task", "read_video", "inspect_images",
     "read_email", "extract_email_attachment",
 }

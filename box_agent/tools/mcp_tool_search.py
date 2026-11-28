@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 from ..tool_result_storage import DEFAULT_MAX_RESULT_SIZE_CHARS
 from .base import Tool, ToolInvocationContext, ToolResult, build_tool_name_index
+from .local_tool_exposure import V2_CAPABILITY_HINTS
 from .mcp_apps import mcp_tool_allows
 from .mcp_tool_catalog import MCPToolCatalog, MCPToolEntry, _normalize
 
@@ -483,7 +484,8 @@ class ToolSearchTool(Tool):
         local_entries = {
             name: MCPToolEntry(
                 tool_id=f"local:{name}", model_name=name, server_name="",
-                description=tool.description, tool=tool, generation=0, always_load=False,
+                description=f"{tool.description} {V2_CAPABILITY_HINTS.get(name, '')}".rstrip(),
+                tool=tool, generation=0, always_load=False,
             )
             for name, tool in scoped_locals.items()
         }
@@ -580,7 +582,7 @@ class ToolSearchTool(Tool):
             if local:
                 already_active = self._activated_local.get(entry.model_name) is entry.tool
                 item = {"name": entry.model_name, "source": "local",
-                        "description": entry.description, "already_active": already_active}
+                        "description": entry.tool.description, "already_active": already_active}
             else:
                 previous = self._activated.get(entry.tool_id)
                 already_active = previous is not None and previous.generation == entry.generation
