@@ -3986,17 +3986,29 @@ class SubAgentLLM:
         self.tool_sets.append([tool.name for tool in tools])
         if self.calls == 1:
             yield StreamEvent(
+                type="finish", finish_reason="tool_use",
+                tool_calls=[ToolCall(id="find-sub", type="function", function=FunctionCall(
+                    name="tool_search", arguments={"tool_names": ["sub_agent"]},
+                ))],
+            )
+        elif self.calls == 2:
+            search = next(m for m in messages if m.role == "tool" and m.tool_call_id == "find-sub")
+            descriptor, = json.loads(search.content)["activated"]
+            yield StreamEvent(
                 type="finish",
                 finish_reason="tool_use",
                 tool_calls=[
                     ToolCall(
                         id="sub1",
                         type="function",
-                        function=FunctionCall(name="sub_agent", arguments={"task": "Inspect one file", "title": "file probe"}),
+                        function=FunctionCall(name="call_tool", arguments={
+                            "tool_ref": descriptor["tool_ref"],
+                            "arguments_json": json.dumps({"task": "Inspect one file", "title": "file probe"}),
+                        }),
                     )
                 ],
             )
-        elif self.calls == 2:
+        elif self.calls == 3:
             yield StreamEvent(
                 type="finish",
                 finish_reason="tool_use",
@@ -4008,7 +4020,7 @@ class SubAgentLLM:
                     )
                 ],
             )
-        elif self.calls == 3:
+        elif self.calls == 4:
             yield StreamEvent(type="text", delta="child summary")
             yield StreamEvent(type="finish", finish_reason="stop")
         else:

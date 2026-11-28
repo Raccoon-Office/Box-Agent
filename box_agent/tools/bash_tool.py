@@ -1046,6 +1046,7 @@ class BashTool(Tool):
         self.non_interactive = non_interactive
         self._perm = permission_engine
         self.process_owner_id = process_owner_id
+        self._started_background_shell = False
         self.bypass_dangerous_command_approval = bypass_dangerous_command_approval
         self._approved_safety_commands: set[str] = set()
         self._subprocess_env = None
@@ -1494,93 +1495,30 @@ class BashTool(Tool):
         return "bash"
 
     @property
-    def description(self) -> str:
-        python_command = managed_python_shell_command(self.shell_name)
-        refreshed_shell = "If local_environment reports a new shell, use its syntax and managed Python command."
-        python_tip = (
-            f"If BOX_AGENT_PYTHON points to a working managed interpreter, run it as {python_command}. "
-            "Otherwise prepare the managed Python through local_environment when available."
+    def background_controls_ready(self) -> bool:
+        """Include retained handles when ACP rebinds an existing process owner."""
+        return self._started_background_shell or (
+            self.process_owner_id is not None
+            and bool(BackgroundShellManager.get_available_ids(self.process_owner_id))
         )
-        shell_examples = {
-            "Windows": f"""Execute PowerShell commands in foreground or background.
-{refreshed_shell}
 
-If the user forbids installation, do not install dependencies or provision environments, including automatic downloads by npx/uvx. Use existing compatible capabilities or report the blocker; do not switch tools to bypass the restriction. Read-only version/import/location probes remain allowed. Installation guidance below applies only when consistent with the user's constraints.
-
-Once the command and target are clear, including an explicit request to continue, call this tool directly. The runtime handles permission and dangerous-command confirmation; do not ask separately for authorization.
-
-Use only application-managed Python, Node and Git. If missing, use local_environment(action="ensure") for that capability when available; join any active installation. Do not use or install alternate runtimes or ask the user to switch environments. On failure, report the returned cause or retry the managed installer.
-
-Do NOT use Get-Content/type to read files; use read_file instead.
-For routine file discovery and content search, use glob/grep when available or search_files. Use bash rg only for specialized operations those tools do not express, such as exact match counts.
-For a one-level directory view, use a read-only non-recursive command such as Get-ChildItem -Name. Do not use PowerShell for recursive file discovery or content search.
-Reserve bash for that directory view, git, builds, tests, package managers, processes, scripts, and system commands.
-Git: read-only commands (status, diff, log, show) are fine. Do not commit, push, amend, rebase, stash, reset --hard, clean, checkout/restore over uncommitted changes, use --force/--no-verify, or change git config unless the user explicitly asks; the working tree may contain the user's own uncommitted work.
-
-Parameters:
-  - command (required): PowerShell command to execute
-  - timeout (optional): Timeout in seconds (default: {self.default_timeout_seconds}, max: {self.max_timeout_seconds}) for foreground commands
-  - run_in_background (optional): Set true for commands that must continue after the tool call
-  - lifetime (optional): background-process lifetime; see the parameter schema
-
-Tips:
-  - Quote file paths with spaces: cd "My Documents"
-  - Run dependent commands separately and check each exit status before continuing
-  - Use absolute paths instead of cd when possible
-  - {python_tip}
-  - For background commands, monitor with bash_output and terminate with bash_kill
-
-Examples:
-  - git status
-  - npm test
-  - {python_command} -u -m http.server 0 --bind 127.0.0.1 (with run_in_background=true, then read the dynamic port with bash_output)""",
-            "Unix": f"""Execute bash commands in foreground or background.
-{refreshed_shell}
-
-If the user forbids installation, do not install dependencies or provision environments, including automatic downloads by npx/uvx. Use existing compatible capabilities or report the blocker; do not switch tools to bypass the restriction. Read-only version/import/location probes remain allowed. Installation guidance below applies only when consistent with the user's constraints.
-
-Once the command and target are clear, including an explicit request to continue, call this tool directly. The runtime handles permission and dangerous-command confirmation; do not ask separately for authorization.
-
-Use only application-managed Python, Node and Git. If missing, use local_environment(action="ensure") for that capability when available; join any active installation. Do not use or install alternate runtimes or ask the user to switch environments. On failure, report the returned cause or retry the managed installer.
-
-Do NOT use cat/head/tail to read files; use read_file instead.
-For routine file discovery and content search, use glob/grep when available or search_files. Use bash rg only for specialized operations those tools do not express, such as exact match counts.
-For a one-level directory view, use a read-only non-recursive command such as find . -mindepth 1 -maxdepth 1 -print. Do not use Bash for recursive file discovery or content search.
-Reserve bash for that directory view, git, builds, tests, package managers, processes, scripts, and system commands.
-Git: read-only commands (status, diff, log, show) are fine. Do not commit, push, amend, rebase, stash, reset --hard, clean, checkout/restore over uncommitted changes, use --force/--no-verify, or change git config unless the user explicitly asks; the working tree may contain the user's own uncommitted work.
-
-Parameters:
-  - command (required): Bash command to execute
-  - timeout (optional): Timeout in seconds (default: {self.default_timeout_seconds}, max: {self.max_timeout_seconds}) for foreground commands
-  - run_in_background (optional): Set true for commands that must continue after the tool call
-  - lifetime (optional): background-process lifetime; see the parameter schema
-
-Tips:
-  - Quote file paths with spaces: cd "My Documents"
-  - Chain dependent commands with &&: npm run build && npm test
-  - Use absolute paths instead of cd when possible
-  - Put disposable patch/check scripts and other intermediate files under "$BOX_AGENT_SCRATCH_DIR"; the session cleans this reserved directory safely, so do not remove it with rm or publish/link temporary scripts as deliverables
-  - If cleanup returns CHAT_REFERENCE_PROTECTED, leave those files in place and continue the task. Do not retry via another command/tool or ask for automatic-cleanup approval
-  - Prefer the grep tool for searches (no matches is a normal empty result). Shell grep/rg exit 1 means no matches; diff exit 1 means differences. Use separate calls for queries: compound commands and pipelines retain native failure/short-circuit semantics. Do not mask errors with blanket `|| true`
-  - Keep retained QA reports, requested previews, and delivery dependencies in the task directory. Do not recursively delete QA/task directories as delivery housekeeping; leave undeclared files in place.
-  - Files referenced by chat and their local dependencies must remain available. Never delete or move them as cleanup. Normal edits and appends are allowed. Only a current explicit user deletion request may enter the dedicated confirmation flow.
-  - For temporary script outputs elsewhere, declare temporary_files before creation. Paths must be new and parent directories must exist. Clean unchanged, unpublished files with exact rm targets in a separate command, optionally `cd ... && rm ... && ls`.
-  - {python_tip} Do not write "$BOX_AGENT_PYTHON:-python3" (invalid variable syntax).
-  - For one-off data scripts, validate input types and never append to a collection while iterating it; collect additions separately or iterate over a copy
-  - A timeout, resource stop, or optional QA failure is advisory for artifact workflows: preserve usable output, record the warning, and continue to delivery when safe
-  - For background commands, monitor with bash_output and terminate with bash_kill
-
-Examples:
-  - git status
-  - npm test
-  - {python_command} -u -m http.server 0 --bind 127.0.0.1 (with run_in_background=true, then read the dynamic port with bash_output)""",
-        }
-        # When the bundled Git-for-Windows bash is active on Win, the shell is
-        # POSIX bash with coreutils — use the Unix description so the LLM
-        # picks bash syntax (`&&`, `$()`, `grep`, `sed`) instead of PowerShell.
-        if self.is_windows and self._bundled_win_bash is None:
-            return shell_examples["Windows"]
-        return shell_examples["Unix"]
+    @property
+    def description(self) -> str:
+        powershell = self.is_windows and self._bundled_win_bash is None
+        shell = "PowerShell" if powershell else "bash"
+        listing = "Get-ChildItem -Name" if powershell else "find . -mindepth 1 -maxdepth 1 -print"
+        python = managed_python_shell_command(self.shell_name)
+        description = f"""Execute {shell} commands for builds, tests, git, scripts and processes. Foreground timeout (default: {self.default_timeout_seconds}, max: {self.max_timeout_seconds}) in seconds. Background starts return a bash_id for bash_output and bash_kill.
+Call directly once the command and target are clear, including an explicit request to continue. The runtime handles permission and dangerous-command confirmation.
+Use only application-managed Python, Node and Git. Follow local_environment shell changes. If missing, prepare the managed Python through local_environment or request the needed capability with local_environment(action="ensure"); join an active installation. Do not use or install alternate runtimes. Example: {python} -u -m http.server 0 --bind 127.0.0.1.
+If the user forbids installation, avoid provisioning, including automatic downloads by npx/uvx. Read-only version/import/location probes remain allowed. Use existing capabilities or report the blocker.
+Read text with read_file; use glob/grep when available or search_files for routine searches. Use bash rg only for specialized operations such as exact counts. List one level with {listing}.
+Do not commit, push, amend, rebase, stash, reset, clean, overwrite uncommitted work, force, skip hooks or change git config without explicit request."""
+        if powershell:
+            return description
+        return description + """
+Put disposable scripts under "$BOX_AGENT_SCRATCH_DIR"; leave its cleanup to the session. Elsewhere declare temporary_files before creation and remove only unchanged, unpublished files by exact path. Preserve chat-linked files, dependencies and retained QA outputs; respect CHAT_REFERENCE_PROTECTED.
+Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means differences. Avoid blanket || true. Preserve usable artifacts after optional QA failures."""
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -2002,6 +1940,7 @@ Examples:
 
                 # Start monitoring task
                 await BackgroundShellManager.start_monitor(bash_id)
+                self._started_background_shell = True
 
                 # Return immediately with bash_id
                 message = f"Command started in background. Use bash_output to monitor (bash_id='{bash_id}')."

@@ -318,8 +318,8 @@ def test_initial_common_and_explicit_tools_remain_direct_when_policy_changes():
         engine._tools[tool.name] = tool
     first = engine.prepare_tools()
     names = {definition.name for definition in first.definitions}
-    assert {"read_file", "query_jsonl", "bash_output", "bash_kill", "memory_search"} <= names
-    assert "plan_write" not in names
+    assert {"read_file", "memory_search"} <= names
+    assert names.isdisjoint({"query_jsonl", "bash_output", "bash_kill", "plan_write"})
     engine._tools["plan_write"]._model_exposure_direct = True
     assert [definition.to_schema() for definition in engine.prepare_tools().definitions] == [definition.to_schema() for definition in first.definitions]
 

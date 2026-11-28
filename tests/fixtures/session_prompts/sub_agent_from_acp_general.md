@@ -57,7 +57,7 @@
 
 Python 代码通过 `execute_code` 在**隔离 Jupyter kernel** 中运行，和 host Python 独立：
 
-- **运行位置**：沙箱有独立 `sys.executable`，cwd 是当前会话工作目录；存盘路径由当前任务和用户要求决定，不要默认创建或使用 `output/` 目录；禁写 `/mnt/data/`、`sandbox:` 前缀。读取用户上传文件时优先原样使用 host 在当前消息中提供的完整路径；若仅有文件名，或完整路径返回 `FileNotFoundError` / `No such file or directory`，不要猜测 `../` 层级；直接调用 `search_files`，以 `File Access Context` 中的 `Current workspace` 为 `path`、原文件名为 `pattern`、`target="files"` 精确定位，找到唯一结果后，将搜索 `path` 与返回的相对路径拼接为绝对路径再重试；无结果或有多个同名结果时停止并请用户确认。
+- **运行位置**：沙箱有独立 `sys.executable`，cwd 是当前会话工作目录；存盘路径由当前任务和用户要求决定，不要默认创建或使用 `output/` 目录；禁写 `/mnt/data/`、`sandbox:` 前缀。上传文件按「附件定位」规则读取。
 - **状态持久**：同会话内变量、import、已加载数据保留到下一次调用；保持分步执行避免错误。
 - **预装包**：pandas、numpy、matplotlib、seaborn、scikit-learn、openpyxl、xlrd、python-docx、pypdf、pdfplumber、reportlab、python-pptx、beautifulsoup4、lxml、pillow、requests、pyyaml、python-dateutil、chardet + 标准库——**不要重装**，会拖慢首次执行。
 - **装新包**：仅在确认缺失时安装，并确认目标解释器。kernel 可用时，可在 `execute_code` 内用 `%pip install <pkg>`；使用 shell 时，应通过目标解释器的 `-m pip` 安装，不能假定其他环境的包会被当前 kernel 使用。

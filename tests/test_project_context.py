@@ -75,7 +75,7 @@ def test_acp_session_prompt_builder_preserves_overlay_order(monkeypatch, tmp_pat
         agent=SimpleNamespace(code_prompt_path=None, analysis_prompt_path=None),
     )
 
-    monkeypatch.setattr(session_assembly, "build_sandbox_info_prompt", lambda *_args: "sandbox")
+    monkeypatch.setattr(session_assembly, "build_sandbox_info_prompt", lambda *_args, **_kwargs: "sandbox")
     monkeypatch.setattr(session_assembly, "build_file_delivery_prompt", lambda *_: "delivery")
     monkeypatch.setattr(session_assembly, "render_web_access_policy", lambda _: "web-routing")
     monkeypatch.setattr(session_assembly, "render_image_generation_policy", lambda _: "image-routing")
@@ -245,7 +245,7 @@ def test_acp_session_prompt_renders_current_date_per_session(monkeypatch) -> Non
             return today["value"]
 
     monkeypatch.setattr(setup, "date", FakeDate)
-    monkeypatch.setattr(session_assembly, "build_sandbox_info_prompt", lambda *_args: "sandbox")
+    monkeypatch.setattr(session_assembly, "build_sandbox_info_prompt", lambda *_args, **_kwargs: "sandbox")
     monkeypatch.setattr(session_assembly, "build_file_delivery_prompt", lambda *_: "delivery")
     monkeypatch.setattr(session_assembly, "build_env_context_prompt", lambda _: "")
     monkeypatch.setattr(

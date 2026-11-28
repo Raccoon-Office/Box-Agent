@@ -21,6 +21,12 @@ DISCOVERABLE_LOCAL_NAMES = frozenset({
     "validate_table",
 })
 
+# V2 routes these tools through call_tool. V1 sessions retain their direct names.
+V2_DISCOVERABLE_LOCAL_NAMES = DISCOVERABLE_LOCAL_NAMES | {
+    "sub_agent", "create_scheduled_task", "read_video", "inspect_images",
+    "read_email", "extract_email_attachment",
+}
+
 # These audited method hints change schema visibility only. They never register
 # tools, enable configurations, or grant permission to resources or side effects.
 SKILL_TOOL_HINTS: Mapping[str, frozenset[str]] = {

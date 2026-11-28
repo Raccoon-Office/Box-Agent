@@ -991,7 +991,8 @@ class MCPToolExposureManager:
         if self._deferred_local_names_provider is not None:
             deferred = self._deferred_local_names_provider()
             for name, tool in self._stable_candidates.items():
-                if (name not in DISCOVERABLE_LOCAL_NAMES or name in deferred
+                # JSONL queries always use explicit search in v2, including inside Skills.
+                if (name == "query_jsonl" or name not in DISCOVERABLE_LOCAL_NAMES or name in deferred
                         or getattr(tool, "mcp_tool_id", None) is not None
                         or not self.is_discoverable(tool) or not self.is_current_target(name, tool)):
                     continue

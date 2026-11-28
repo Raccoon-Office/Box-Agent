@@ -616,6 +616,8 @@ class Agent:
         if self.mcp_tool_exposure is not None:
             discovery_instructions = (
                 "Search results contain complete input_schema and tool_ref descriptions. "
+                "Use tool_search for query_jsonl, sub_agent, create_scheduled_task, read_video, "
+                "inspect_images, read_email and extract_email_attachment when needed. "
                 "Call discovered tools through `call_tool` with that tool_ref and an "
                 "arguments_json string containing an object matching input_schema. "
                 "Do not call discovered names directly. Tool definitions remain fixed; "
@@ -854,8 +856,12 @@ class Agent:
     def update_skill_catalog(self, selector, user_input: str, *, refresh: bool = False) -> None:
         """Resolve selection now and stage metadata for the next legal request."""
         if self.stable_prefix:
+            from .tools.skill_tool import GetSkillTool
+
+            reader = self.tools.get("get_skill")
             self._pending_skill_catalog = self.skill_runtime.catalog_message(
                 selector, self.messages, user_input, refresh=refresh,
+                reader_description=reader.description if isinstance(reader, GetSkillTool) else "",
             )
         else:
             prompt = selector.update(user_input, refresh=refresh)

@@ -1,5 +1,6 @@
 """Direct and discoverable local tools read their original state owners."""
 
+import json
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -7,6 +8,7 @@ import pytest
 
 from box_agent.agent import Agent
 from box_agent.tools.bash_tool import BackgroundShell, BackgroundShellManager, BashTool, BashOutputTool, BashKillTool
+from box_agent.tools.engine.engine import DefaultToolEngine
 from box_agent.tools.plan_tool import PlanStore, PlanReadTool, PlanWriteTool
 from box_agent.tools.todo_tool import TodoStore, TodoReadTool, TodoWriteTool
 from tests.test_local_tool_search import LocalTool
@@ -99,6 +101,47 @@ def test_background_shell_tools_are_offered_from_first_request_in_stable_order(t
     assert agent.mcp_tool_exposure.prepare_tools(list(agent.tools.values())).tools == first.tools
     BackgroundShellManager._remove(shell.bash_id)
     assert agent.mcp_tool_exposure.prepare_tools(list(agent.tools.values())).tools == first.tools
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", [None, "my-session"])
+async def test_v2_delivers_background_controls_only_after_own_background_start(tmp_path, owner):
+    bash = BashTool(workspace_dir=str(tmp_path), process_owner_id=owner)
+    controls = ["bash_output", "bash_kill"]
+    agent = Agent(llm_client=object(), system_prompt="test", workspace_dir=str(tmp_path),
+                  tools=[bash, BashOutputTool(owner), BashKillTool(owner)], tool_interface_version=2)
+    manager = agent.mcp_tool_exposure
+    engine = DefaultToolEngine(tools=agent.tools, tool_exposure=manager)
+    peer = BashTool(workspace_dir=str(tmp_path), process_owner_id="another-session")
+    other = await peer.execute(command="echo peer", run_in_background=True)
+    try:
+        assert other.success
+        assert (await bash.execute(command="echo foreground")).success
+        first = engine.prepare_tools()
+        assert first.targets.keys().isdisjoint(controls)
+        assert manager.pending_bootstrap_descriptions() == ()
+        search = await agent.tools["tool_search"].invoke({"tool_names": controls})
+        assert not json.loads(search.content)["activated"]
+
+        started = await bash.execute(command="echo buffered", run_in_background=True)
+        assert started.success
+        try:
+            assert engine.prepare_tools().definitions == first.definitions
+            descriptions = manager.pending_bootstrap_descriptions()
+            assert {json.loads(text)["name"] for text in descriptions} == set(controls)
+            manager.ack_bootstrap_descriptions(descriptions)
+            assert manager.pending_bootstrap_descriptions() == ()
+            prepared = engine.prepare_tools()
+            assert set(prepared.routed_targets) == set(controls)
+            assert prepared.definitions == first.definitions
+            if owner is not None:
+                # ACP can bind a fresh tool instance to a retained runtime process.
+                rebound = BashTool(workspace_dir=str(tmp_path), process_owner_id=owner)
+                assert rebound.background_controls_ready
+        finally:
+            await BackgroundShellManager.terminate(started.bash_id, owner)
+    finally:
+        await peer.cleanup_background_processes()
 
 
 @pytest.mark.parametrize("heading", ["## Deferred MCP tools", "## Discoverable tools"])
