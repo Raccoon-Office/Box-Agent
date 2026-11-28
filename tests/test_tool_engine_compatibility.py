@@ -182,18 +182,6 @@ _EMAIL_SCHEMAS = json.loads(
 _VIDEO_SCHEMA = json.loads(
     (Path(__file__).parent / "fixtures/tool_engine/video_schema.json").read_text(encoding="utf-8")
 )
-_BASH_LIFETIME_DESCRIPTION_CHANGES = (
-    (
-        "  - lifetime (optional): `turn` (default) is reclaimed when the current turn ends; `runtime` survives "
-        "the turn and is reclaimed when explicitly killed or when Box-Agent exits\n",
-        "  - lifetime (optional): background-process lifetime; see the parameter schema\n",
-    ),
-    (
-        "  - Use lifetime=runtime only when the user explicitly needs a service or command to remain available "
-        "after the final response\n",
-        "",
-    ),
-)
 _BASH_LIFETIME_PARAMETER = (
     "Optional background-process lifetime. 'turn' (default) is for the agent's own checks, such as "
     "previewing a page it built: bash_kill it as soon as the check is done; anything left is reclaimed "
@@ -203,59 +191,9 @@ _BASH_LIFETIME_PARAMETER = (
     "until bash_kill, a Box-Agent restart or client exit. Fully consumed, completed shell history is "
     "limited to the most recent 128 records per runtime."
 )
-_MANAGED_RUNTIME_DESCRIPTION_CHANGES = {
-    "bash": (
-        (
-            "Execute bash commands in foreground or background.\n\n",
-            "Execute bash commands in foreground or background.\n"
-            "If local_environment reports a new shell, use its syntax and managed Python command.\n\n"
-            'Use only application-managed Python, Node and Git. If missing, use local_environment(action="ensure") '
-            "for that capability when available; join any active installation. Do not use or install alternate "
-            "runtimes or ask the user to switch environments. On failure, report the returned cause or retry "
-            "the managed installer.\n\n",
-        ),
-        (
-            '  - Run the injected Python runtime as "$BOX_AGENT_PYTHON"; do not write "$BOX_AGENT_PYTHON:-python3"\n',
-            '  - If BOX_AGENT_PYTHON points to a working managed interpreter, run it as "$BOX_AGENT_PYTHON". '
-            "Otherwise prepare the managed Python through local_environment when available. "
-            'Do not write "$BOX_AGENT_PYTHON:-python3" (invalid variable syntax).\n',
-        ),
-        (
-            "(with run_in_background=true; read the dynamic port with bash_output)",
-            "(with run_in_background=true, then read the dynamic port with bash_output)",
-        ),
-    ),
-    "execute_code": (
-        (
-            "This tool runs Python code in a **real Jupyter kernel** with its own isolated environment:\n",
-            "This tool runs Python code in a **real Jupyter kernel**:\n"
-            "- Use only application-managed Python, normally the default host-prepared sandbox.\n"
-            '  If it is not ready, use local_environment(action="ensure", capability="python") when available\n'
-            "  to install or wait for the managed environment. Do not duplicate an active installation.\n"
-            "  Do not use or install alternate runtimes or ask the user to switch environments.\n"
-            "- Omit python_path unless specifying a verified application-managed interpreter with working\n"
-            "  ipykernel. Its path is retained for the kernel session. A path change requires a new\n"
-            "  session_id; variables cannot migrate.\n",
-        ),
-        (
-            "- Pre-installed packages:",
-            "- The default managed environment prepares:",
-        ),
-        (
-            "- Do NOT %pip install any pre-installed package — it just wastes time and can hit the timeout\n"
-            "- Only %pip install when you hit an actual ModuleNotFoundError for a non-listed package\n",
-            "- Check actual imports before installing missing packages into the managed interpreter.\n"
-            "  For missing Python/ipykernel, use the managed installer via local_environment when available.\n"
-            "  If preparation fails, use returned diagnostics to retry or report the cause, not switch runtimes.\n",
-        ),
-        (
-            "- Never use the bash tool's `pip install` for sandbox packages — bash runs against the\n"
-            "  host Python and the sandbox kernel will not see those packages\n",
-            "- Install missing task packages only into the managed interpreter that executes the code.\n"
-            "  When using a shell, use that interpreter's `-m pip`; do not modify it while the managed installer is running.\n",
-        ),
-    ),
-}
+_COMPACT_EXECUTOR_DESCRIPTIONS = json.loads(
+    (Path(__file__).parent / "fixtures/tool_engine/compact_executor_descriptions.json").read_text(encoding="utf-8")
+)
 _C5_DISCOVERABLE = {
     "append_file", "query_jsonl", "sandbox_status",
     "mcp_config", "report_execution_result",
@@ -612,38 +550,6 @@ def _assert_schema_contract(tools, profile):
                 },
             })
         if tool.name == "bash":
-            anchor = (
-                '  - Put disposable intermediate files under "$BOX_AGENT_SCRATCH_DIR"; the session cleans this reserved directory safely, so do not remove it with rm\n'
-                '  - Keep retained QA reports, requested previews, and delivery dependencies in the task directory. Do not recursively delete QA/task directories as delivery housekeeping; leave undeclared files in place.\n'
-            )
-            entry["schema"]["description"] = entry["schema"]["description"].replace(
-                anchor,
-                anchor + '  - For temporary script outputs elsewhere, declare temporary_files before creation. Paths must be new and parent directories must exist. Clean unchanged, unpublished files with exact rm targets in a separate command, optionally `cd ... && rm ... && ls`.\n',
-            )
-            # Git safety: no unrequested-commit example, explicit read-only git guidance.
-            git_anchor = "Reserve bash for that directory view, git, builds, tests, package managers, processes, scripts, and system commands.\n"
-            description = entry["schema"]["description"]
-            assert description.count(git_anchor) == 1
-            entry["schema"]["description"] = description.replace(
-                git_anchor,
-                git_anchor + "Git: read-only commands (status, diff, log, show) are fine. Do not commit, push, amend, rebase, stash, reset --hard, clean, checkout/restore over uncommitted changes, use --force/--no-verify, or change git config unless the user explicitly asks; the working tree may contain the user's own uncommitted work.\n",
-            ).replace(
-                '  - Chain dependent commands with &&: git add . && git commit -m "msg"\n',
-                "  - Chain dependent commands with &&: npm install && npm test\n",
-            ).replace(
-                "  - For temporary script outputs elsewhere,",
-                "  - Files referenced by chat and their local dependencies must remain available. "
-                "Never delete or move them as cleanup. Normal edits and appends are allowed. Only a current explicit user deletion request may enter the dedicated confirmation flow.\n"
-                "  - For temporary script outputs elsewhere,",
-            )
-            scratch_anchor = '  - Put disposable intermediate files under "$BOX_AGENT_SCRATCH_DIR"; the session cleans this reserved directory safely, so do not remove it with rm\n'
-            assert entry["schema"]["description"].count(scratch_anchor) == 1
-            entry["schema"]["description"] = entry["schema"]["description"].replace(
-                scratch_anchor,
-                '  - Put disposable patch/check scripts and other intermediate files under "$BOX_AGENT_SCRATCH_DIR"; the session cleans this reserved directory safely, so do not remove it with rm or publish/link temporary scripts as deliverables\n'
-                '  - If cleanup returns CHAT_REFERENCE_PROTECTED, leave those files in place and continue the task. Do not retry via another command/tool or ask for automatic-cleanup approval\n'
-                '  - Prefer the grep tool for searches (no matches is a normal empty result). Shell grep/rg exit 1 means no matches; diff exit 1 means differences. Use separate calls for queries: compound commands and pipelines retain native failure/short-circuit semantics. Do not mask errors with blanket `|| true`\n',
-            )
             properties = entry["schema"]["input_schema"]["properties"]
             properties["temporary_files"] = {
                 "type": "array", "items": {"type": "string"}, "maxItems": 64,
@@ -658,17 +564,7 @@ def _assert_schema_contract(tools, profile):
                 "type": "boolean", "default": False,
                 "description": "On the final chunk, explicitly mark a new disposable file for later approval-free exact rm. Does not grant cleanup rights over existing files or published deliverables.",
             }
-        for before, after in _MANAGED_RUNTIME_DESCRIPTION_CHANGES.get(tool.name, ()):
-            description = entry["schema"]["description"]
-            assert description.count(before) == 1, (tool.name, before)
-            entry["schema"]["description"] = description.replace(before, after)
         if tool.name == "bash":
-            # Context-opt batch 1: lifetime semantics live once, in the
-            # parameter schema, instead of three places in the description.
-            for before, after in _BASH_LIFETIME_DESCRIPTION_CHANGES:
-                description = entry["schema"]["description"]
-                assert description.count(before) == 1, (tool.name, before)
-                entry["schema"]["description"] = description.replace(before, after)
             lifetime = entry["schema"]["input_schema"]["properties"]["lifetime"]
             assert lifetime["description"].startswith("Optional background-process lifetime. 'turn' (default) is automatically")
             lifetime["description"] = _BASH_LIFETIME_PARAMETER
@@ -684,29 +580,8 @@ def _assert_schema_contract(tools, profile):
                     "this kernel session; a path change requires a new session_id."
                 ),
             }
-        # Intentional static guidance changes; keep the historical schema fixture.
-        if tool.name in {"bash", "execute_code"}:
-            header, body = entry["schema"]["description"].split("\n\n", 1)
-            if tool.name == "bash":
-                guidance = (
-                    "If the user forbids installation, do not install dependencies or provision environments, "
-                    "including automatic downloads by npx/uvx. Use existing compatible capabilities or report "
-                    "the blocker; do not switch tools to bypass the restriction. Read-only version/import/location "
-                    "probes remain allowed. Installation guidance below applies only when consistent with the user's constraints."
-                )
-                body = body.replace("npm install && npm test", "npm run build && npm test")
-            else:
-                guidance = (
-                    "If the user forbids installation, do not install packages or trigger environment provisioning.\n"
-                    "Use existing compatible capabilities or report the blocker; do not switch tools to bypass the restriction.\n"
-                    "Installation guidance below applies only when consistent with the user's constraints.\n"
-                    "The default kernel may auto-install after ModuleNotFoundError: under a no-install constraint,\n"
-                    "use importlib.util.find_spec only for top-level module names (no dots); dotted lookups import parents.\n"
-                    "For availability checks and subsequent imports, catch ImportError and report the missing dependency\n"
-                    "without re-raising it. Finding a spec does not verify transitive dependencies."
-                )
-                body = body.replace("# only if truly missing", "# only if missing and installation is permitted")
-            entry["schema"]["description"] = f"{header}\n\n{guidance}\n\n{body}"
+        if tool.name in _COMPACT_EXECUTOR_DESCRIPTIONS:
+            entry["schema"]["description"] = _COMPACT_EXECUTOR_DESCRIPTIONS[tool.name]
         if tool.name == "request_user_decision":
             anchor = "yourself. Do not use it for missing facts; use request_user_input instead. "
             assert entry["schema"]["description"].count(anchor) == 1
@@ -730,15 +605,6 @@ def _assert_schema_contract(tools, profile):
                 anchor, anchor +
                 "When this service is selected and the image request is clear, including an explicit request to continue, "
                 "call this tool directly; the runtime handles billing confirmation. Do not ask separately for authorization. ",
-            )
-        if tool.name == "bash":
-            anchor = "\n\nUse only application-managed Python, Node and Git."
-            assert entry["schema"]["description"].count(anchor) == 1
-            entry["schema"]["description"] = entry["schema"]["description"].replace(
-                anchor,
-                "\n\nOnce the command and target are clear, including an explicit request to continue, "
-                "call this tool directly. The runtime handles permission and dangerous-command confirmation; "
-                "do not ask separately for authorization." + anchor,
             )
         assert list(tool.aliases) == entry["aliases"], tool.name
         assert _normalized_schema(tool.to_schema(), profile) == entry["schema"], tool.name

@@ -16,7 +16,9 @@ from .skill_restore import invalid_restore, recover_available_records, validate_
 from .tools.base import ToolResult
 from .skill_context import has_compacted_skill_reference, read_reference, render_reference
 
-from box_agent.tools.skill_loader import SkillLoader, SkillValidation, SKILL_VALIDATION_TIMEOUT_SECONDS
+from box_agent.tools.skill_loader import (
+    SKILL_USAGE_GUIDANCE, SKILL_VALIDATION_TIMEOUT_SECONDS, SkillLoader, SkillValidation,
+)
 from box_agent.tools.skill_preload import (
     AutoLoadedSkillsPrompt,
     build_auto_loaded_skills_prompt,
@@ -47,11 +49,16 @@ class SkillRuntime:
         self.validation_timeout_seconds = SKILL_VALIDATION_TIMEOUT_SECONDS
 
     def catalog_message(self, selector: Any, messages: list[Any], user_input: str,
-                        *, refresh: bool = True) -> Any | None:
+                        *, refresh: bool = True, reader_description: str = "") -> Any | None:
         """Return a changed trusted catalog snapshot for durable tail insertion."""
         from .schema import Message
 
         catalog = selector.render_catalog(user_input, refresh=refresh)
+        reader_supplies_guidance = SKILL_USAGE_GUIDANCE in reader_description
+        paragraph = "\n" + SKILL_USAGE_GUIDANCE + "\n"
+        if catalog and reader_supplies_guidance:
+            # The native reader already supplies the rule. Store exactly the catalog we send.
+            catalog = catalog.replace(paragraph, "\n", 1)
         content = ("[Host Skill catalog: current visible recommendations; this snapshot "
                    "supersedes earlier Skill catalog snapshots. Metadata is not permission. "
                    "Use list_skills for the full catalog.]\n" +
@@ -63,8 +70,12 @@ class SkillRuntime:
                          and isinstance(message.content, str) and message.content.startswith(marker)), None)
         # The bounded preview renders each recommendation as one JSON line.
         # Reordering the same preview does not require another snapshot.
-        if previous is not None and sorted(previous.splitlines()) == sorted(content.splitlines()):
-            return None
+        if previous is not None:
+            # Reuse an older full snapshot when its recommendations still match.
+            if reader_supplies_guidance:
+                previous = previous.replace(paragraph, "\n", 1)
+            if sorted(previous.splitlines()) == sorted(content.splitlines()):
+                return None
         return Message(role="user", source="runtime", runtime_kind="skill_catalog", content=content)
 
     def begin_turn(self) -> None:

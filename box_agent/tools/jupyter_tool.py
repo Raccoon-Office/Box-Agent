@@ -1825,59 +1825,9 @@ class JupyterSandboxTool(Tool):
 
     @property
     def description(self) -> str:
-        return f"""Execute Python code in a persistent Jupyter kernel sandbox.
-
-If the user forbids installation, do not install packages or trigger environment provisioning.
-Use existing compatible capabilities or report the blocker; do not switch tools to bypass the restriction.
-Installation guidance below applies only when consistent with the user's constraints.
-The default kernel may auto-install after ModuleNotFoundError: under a no-install constraint,
-use importlib.util.find_spec only for top-level module names (no dots); dotted lookups import parents.
-For availability checks and subsequent imports, catch ImportError and report the missing dependency
-without re-raising it. Finding a spec does not verify transitive dependencies.
-
-This tool runs Python code in a **real Jupyter kernel**:
-- Use only application-managed Python, normally the default host-prepared sandbox.
-  If it is not ready, use local_environment(action="ensure", capability="python") when available
-  to install or wait for the managed environment. Do not duplicate an active installation.
-  Do not use or install alternate runtimes or ask the user to switch environments.
-- Omit python_path unless specifying a verified application-managed interpreter with working
-  ipykernel. Its path is retained for the kernel session. A path change requires a new
-  session_id; variables cannot migrate.
-- Variables, functions, classes, imports all persist between calls
-- Reads may use allowed input paths, but durable writes are confined to the session cwd;
-  runtime-managed temporary/internal roots remain available
-- The default managed environment prepares: pandas, numpy, matplotlib, seaborn, scikit-learn, requests,
-  openpyxl, xlrd, python-docx, pypdf, pdfplumber, reportlab, python-pptx,
-  beautifulsoup4, lxml, pillow, pyyaml, python-dateutil, chardet
-- Check actual imports before installing missing packages into the managed interpreter.
-  For missing Python/ipykernel, use the managed installer via local_environment when available.
-  If preparation fails, use returned diagnostics to retry or report the cause, not switch runtimes.
-- Ideal for data analysis: load once, analyze many times
-
-Example workflow:
-  1. execute_code(code="import pandas as pd\\ndf = pd.read_csv('data.csv')")
-  2. execute_code(code="print(df.describe())")
-  3. execute_code(code="from bs4 import BeautifulSoup  # already installed")
-  4. execute_code(code="%pip install some_uncommon_pkg")  # only if missing and installation is permitted
-
-**Full Python state persists in the same session!**
-
-Best practices:
-- Break complex analysis into steps
-- Keep each code argument under {MAX_EXECUTE_CODE_CHARS_DISPLAY} characters
-- Do not inline large generated static artifact bodies (HTML/CSS/JS, shared
-  styles, JSON manifests, templates, base64, or file bodies) in execute_code.
-  Use ordered write_file chunks with chunk_index/final unless Python processing
-  is actually required.
-- Use print() to see intermediate results
-- Install missing task packages only into the managed interpreter that executes the code.
-  When using a shell, use that interpreter's `-m pip`; do not modify it while the managed installer is running.
-
-Output formats:
-- Text output (print statements, repr)
-- Images (matplotlib plots)
-- Errors (simplified tracebacks)
-"""
+        return """Execute Python in a persistent Jupyter kernel for analysis, calculations and plots. Variables and imports persist within a session. Use print() for visible results. Read allowed inputs; durable writes are confined to the session cwd. For large static content use ordered write_file chunks.
+Use only application-managed Python. If needed, call local_environment(action="ensure", capability="python") or wait for its installer. Do not use or install alternate runtimes. Check imports before installing packages; in a shell use that interpreter's `-m pip`.
+If the user forbids installation, do not install packages or trigger environment provisioning. Use existing compatible capabilities or report the blocker. An uncaught ModuleNotFoundError may trigger auto-install: use importlib.util.find_spec only for top-level module names (no dots), then catch ImportError without re-raising. Finding a spec does not verify transitive dependencies."""
 
     @property
     def parameters(self) -> dict[str, Any]:

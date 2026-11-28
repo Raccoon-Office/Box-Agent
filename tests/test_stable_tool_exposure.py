@@ -300,6 +300,50 @@ def test_host_required_local_tool_descriptions_follow_plan_and_goal_without_sche
     assert [definition.to_schema() for definition in engine.prepare_tools().definitions] == baseline
 
 
+@pytest.mark.asyncio
+async def test_desktop_capabilities_are_searchable_without_changing_direct_web_and_cua_tools(tmp_path):
+    from box_agent.desktop_memory.tools import create_desktop_memory_tools
+    from box_agent.plugins.cua.ready_tool import EnsureCuaReadyTool
+    from box_agent.tools.image_generation_tool import GenerateImageTool
+    from box_agent.tools.runtime_environment_tool import RuntimeEnvironmentTool
+    from box_agent.tools.web_tools import FirstPartyWebTool
+
+    _, manager, search, engine = make()
+    queries = {
+        "generate_image": ("生成图片", "图片生成", "改图"),
+        "local_environment": ("检查本地环境",),
+        "memory_managed_read": ("按引用读取记忆",),
+        "memory_experience_search": ("检索历史经验",),
+    }
+    tools = [
+        GenerateImageTool(workspace_dir=str(tmp_path)), RuntimeEnvironmentTool(None),
+        *create_desktop_memory_tools(None), EnsureCuaReadyTool(None),
+        FirstPartyWebTool("web_search"), FirstPartyWebTool("web_extract"),
+    ]
+    engine._tools.update({tool.name: tool for tool in tools})
+    initial = engine.prepare_tools()
+    names = {item.name for item in initial.definitions}
+    assert names.isdisjoint(queries)
+    assert {"web_search", "web_extract", "ensure_cua_ready"} <= names
+    assert not manager.pending_bootstrap_descriptions()
+
+    for name, phrases in queries.items():
+        for phrase in phrases:
+            result = await search.execute(query=phrase, top_k=1)
+            assert result.success
+            descriptor, = json.loads(result.content)["activated"]
+            assert descriptor["name"] == name
+            assert descriptor["description"] == engine._tools[name].description
+            assert descriptor["input_schema"] == engine._tools[name].parameters
+            manager.record_search_result("search", result.content)
+            manager.acknowledge_search_results([Message(
+                role="tool", name="tool_search", tool_call_id="search", content=result.content,
+            )])
+            prepared = engine.prepare_tools()
+            assert prepared.routed_targets[name] is engine._tools[name]
+            assert {item.name for item in prepared.definitions} == names
+
+
 def test_initial_common_and_explicit_tools_remain_direct_when_policy_changes():
     class Local(Tool):
         description = "Local capability"
@@ -318,8 +362,8 @@ def test_initial_common_and_explicit_tools_remain_direct_when_policy_changes():
         engine._tools[tool.name] = tool
     first = engine.prepare_tools()
     names = {definition.name for definition in first.definitions}
-    assert {"read_file", "query_jsonl", "bash_output", "bash_kill", "memory_search"} <= names
-    assert "plan_write" not in names
+    assert {"read_file", "memory_search"} <= names
+    assert names.isdisjoint({"query_jsonl", "bash_output", "bash_kill", "plan_write"})
     engine._tools["plan_write"]._model_exposure_direct = True
     assert [definition.to_schema() for definition in engine.prepare_tools().definitions] == [definition.to_schema() for definition in first.definitions]
 

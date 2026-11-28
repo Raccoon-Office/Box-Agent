@@ -147,20 +147,30 @@ def _image_capable_llm(llm: Any | None) -> Any | None:
     return None if current_support is False else llm
 
 
-def build_sandbox_info_prompt(tools: Collection[str] | None = None) -> str:
+def build_sandbox_info_prompt(
+    tools: Collection[str] | None = None, *, file_delivery_included: bool = False,
+) -> str:
     """Build the sandbox prompt block for the registered session tools."""
     if tools is not None and "execute_code" not in tools:
         return ""
     location_line = (
         "沙箱有独立 `sys.executable`，cwd 是当前会话工作目录；"
         "存盘路径由当前任务和用户要求决定，不要默认创建或使用 `output/` 目录；"
-        "禁写 `/mnt/data/`、`sandbox:` 前缀。读取用户上传文件时优先原样使用 host "
-        "在当前消息中提供的完整路径；若仅有文件名，或完整路径返回 `FileNotFoundError` / "
-        "`No such file or directory`，不要猜测 `../` 层级；直接调用 `search_files`，以 "
-        "`File Access Context` 中的 `Current workspace` 为 `path`、原文件名为 `pattern`、"
-        "`target=\"files\"` 精确定位，找到唯一结果后，将搜索 `path` 与返回的相对路径"
-        "拼接为绝对路径再重试；无结果或有多个同名结果时停止并请用户确认。"
+        "禁写 `/mnt/data/`、`sandbox:` 前缀。"
     )
+    if file_delivery_included:
+        location_line += "上传文件按「附件定位」规则读取。"
+    elif tools is not None and "search_files" not in tools:
+        location_line += "读取用户上传文件时优先使用 host 提供的完整路径，缺少路径时请求确认，不猜测目录层级。"
+    else:
+        location_line += (
+            "读取用户上传文件时优先原样使用 host "
+            "在当前消息中提供的完整路径；若仅有文件名，或完整路径返回 `FileNotFoundError` / "
+            "`No such file or directory`，不要猜测 `../` 层级；直接调用 `search_files`，以 "
+            "`File Access Context` 中的 `Current workspace` 为 `path`、原文件名为 `pattern`、"
+            "`target=\"files\"` 精确定位，找到唯一结果后，将搜索 `path` 与返回的相对路径"
+            "拼接为绝对路径再重试；无结果或有多个同名结果时停止并请用户确认。"
+        )
 
     prompt = f"""
 ## Python Sandbox (execute_code)
@@ -189,10 +199,6 @@ Excel/Word/PDF/PowerPoint 优先在沙箱内用 Python 包，避免外部 CLI：
 **Skill vs Sandbox**：数据抽取/格式转换/表格处理 → 沙箱；复杂版式/OOXML 精操作/模板化生成/公式重算 → 先加载 skill。
 """
     if tools is not None:
-        if "search_files" not in tools:
-            prompt = prompt.replace(location_line,
-                location_line.split("读取用户上传文件时", 1)[0]
-                + "读取用户上传文件时优先使用 host 提供的完整路径，缺少路径时请求确认，不猜测目录层级。")
         lines = prompt.splitlines(keepends=True)
         if not {"write_file", "read_file"} <= set(tools):
             lines = [line for line in lines if not line.startswith("- **大文件落盘**")]

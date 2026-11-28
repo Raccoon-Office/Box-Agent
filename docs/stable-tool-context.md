@@ -8,6 +8,8 @@ Version 2 keeps the system prompt and provider-facing tool definitions stable du
 
 Configured first-party `web_search` and `web_extract` have local, stable schemas and are included in the basic tool set before MCP connections are ready. An ordinary message can reach the model immediately. Only an actual web invocation waits for its backing server, then delegates to the current MCP tool with the existing argument validation, authentication and result handling. Each invocation resolves the current backend, so reconnecting it does not replace the model-facing tool definition.
 
+In version 2, use `tool_search` to discover `query_jsonl`, `sub_agent`, `create_scheduled_task`, `read_video`, `inspect_images`, `read_email`, and `extract_email_attachment` when the session provides them. The same discovery path applies to the configured image service, host runtime inspection, managed memory reads, and experience search. Their schemas arrive in search results. Enabled `bash` and `execute_code` remain directly callable from the first request. Once a background command starts, the next request carries session-scoped descriptions and callable references for `bash_output` and `bash_kill`. The direct tool array stays fixed.
+
 Execution events and durable tool call/result records include the backend `tool_id` and `server_name`. These identifiers use the same MCP namespace as the backing tools and remain stable across reconnections.
 
 Both preloaded and searched descriptions identify `callable_function: "call_tool"`

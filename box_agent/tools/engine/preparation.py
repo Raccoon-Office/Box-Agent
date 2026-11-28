@@ -24,9 +24,15 @@ def prepare_tools(
 
     offered = list(candidates)
     if tool_exposure is not None and getattr(tool_exposure, "stable_prefix", False):
-        from ..local_tool_exposure import DISCOVERABLE_LOCAL_NAMES
+        from ..local_tool_exposure import V2_DISCOVERABLE_LOCAL_NAMES
         from ..browser_intent import _BROWSER_CONTEXT_TOOLS
-        tool_exposure._stable_candidates = {tool.name: tool for tool in offered}
+        candidates_by_name = {tool.name: tool for tool in offered}
+        # A fresh session cannot discover background controls before it owns a handle.
+        bash = candidates_by_name.get("bash")
+        if tool_exposure._scope_parent is None and not getattr(bash, "background_controls_ready", False):
+            candidates_by_name.pop("bash_output", None)
+            candidates_by_name.pop("bash_kill", None)
+        tool_exposure._stable_candidates = candidates_by_name
         if not tool_exposure._deferred_mcp and tool_exposure._scope_parent is None:
             groups = {}
             for tool in offered:
@@ -53,15 +59,10 @@ def prepare_tools(
 
         tool_exposure._stable_visibility = visible_name if is_tool_visible is not None else None
         if tool_exposure._stable_direct is None:
-            direct_local = {"bash_output", "bash_kill"}
-            if "read_file" in tool_exposure._stable_candidates:
-                direct_local.add("query_jsonl")
-            direct_local.update(tool.name for tool in offered
-                                if getattr(tool, "_model_exposure_direct", False))
             tool_exposure._stable_direct = {
-                tool.name: (tool, ToolDefinitionView.from_tool(tool)) for tool in offered
+                tool.name: (tool, ToolDefinitionView.from_tool(tool)) for tool in candidates_by_name.values()
                 if getattr(tool, "mcp_tool_id", None) is None
-                and (tool.name not in DISCOVERABLE_LOCAL_NAMES or tool.name in direct_local)
+                and (tool.name not in V2_DISCOVERABLE_LOCAL_NAMES or getattr(tool, "_model_exposure_direct", False))
                 and tool.name not in _BROWSER_CONTEXT_TOOLS
             }
         direct = tool_exposure._stable_direct

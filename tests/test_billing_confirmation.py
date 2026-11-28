@@ -114,27 +114,9 @@ async def test_post_generation_permission_failure_does_not_offer_automatic_regen
 @pytest.mark.parametrize("decision", ["approve", "reject", "cancel_without_host_reply"])
 async def test_acp_image_permission_waits_and_finishes_in_same_turn_with_full_access(tmp_path, monkeypatch, decision):
     from tests.test_acp import (
-        BoxACPAgent, DummyConn, DoneLLM, Config, AgentConfig, ToolsConfig,
-        LLMConfig, ImageGenerationConfig, StreamEvent, ToolCall, FunctionCall, acp_params,
+        BoxACPAgent, DummyConn, ImageDiscoveryLLM, Config, AgentConfig, ToolsConfig,
+        LLMConfig, ImageGenerationConfig, acp_params,
     )
-
-    class ImageLLM(DoneLLM):
-        async def generate_stream(self, messages, tools=None, **kwargs):
-            self.calls += 1
-            if self.calls == 1:
-                yield StreamEvent(
-                    type='finish', finish_reason='tool',
-                    tool_calls=[ToolCall(
-                        id='image-1', type='function',
-                        function=FunctionCall(
-                            name='generate_image',
-                            arguments={'prompt': 'draw', 'output_path': 'image.png'},
-                        ),
-                    )],
-                )
-            else:
-                yield StreamEvent(type='text', delta='done')
-                yield StreamEvent(type='finish', finish_reason='stop')
 
     waiting = asyncio.Event()
     reply = asyncio.Event()
@@ -162,7 +144,7 @@ async def test_acp_image_permission_waits_and_finishes_in_same_turn_with_full_ac
             endpoint='https://xiaohuanxiong.com/api/web/llm/v2/images/gen',
         ),
     )
-    agent = BoxACPAgent(conn, config, ImageLLM(), [], 'system')
+    agent = BoxACPAgent(conn, config, ImageDiscoveryLLM(), [], 'system')
     session = await agent.new_session(**acp_params(SimpleNamespace(
         cwd=str(tmp_path), field_meta={'permission_mode': 'full_access'},
     )))

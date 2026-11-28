@@ -54,7 +54,7 @@ from .schema import Message
 from .session_log import SessionLog, SessionLogReplayError, run_session_write
 from .session_projection import SessionProjection
 from .tools.base import Tool, ToolResult, build_tool_name_index
-from .tools.local_tool_exposure import LocalToolExposurePolicy
+from .tools.local_tool_exposure import V2_CAPABILITY_HINTS, LocalToolExposurePolicy
 from .tools.mcp_tool_catalog import MCPToolCatalog, get_mcp_tool_catalog
 from .tools.mcp_tool_search import (
     ActivatedMCPTool,
@@ -616,6 +616,8 @@ class Agent:
         if self.mcp_tool_exposure is not None:
             discovery_instructions = (
                 "Search results contain complete input_schema and tool_ref descriptions. "
+                "Use tool_search for query_jsonl, sub_agent, create_scheduled_task, read_video, "
+                "inspect_images, read_email and extract_email_attachment when needed. "
                 "Call discovered tools through `call_tool` with that tool_ref and an "
                 "arguments_json string containing an object matching input_schema. "
                 "Do not call discovered names directly. Tool definitions remain fixed; "
@@ -630,6 +632,10 @@ class Agent:
                 "deferred tools remain hidden. Tools explicitly configured as alwaysLoad "
                 "are already visible without search. "
             )
+            if self.stable_prefix:
+                hints = [f"{label} → {name}" for name, label in V2_CAPABILITY_HINTS.items() if name in self.tools]
+                if hints:
+                    discovery_instructions += "首次使用时用 tool_search 的 tool_names 精确查找：" + "；".join(hints) + "。 "
             from .tools.connector_discovery import PROMPT as connector_discovery_prompt
             connector_instructions = (
                 connector_discovery_prompt if self.connector_discovery is not None else
@@ -854,8 +860,12 @@ class Agent:
     def update_skill_catalog(self, selector, user_input: str, *, refresh: bool = False) -> None:
         """Resolve selection now and stage metadata for the next legal request."""
         if self.stable_prefix:
+            from .tools.skill_tool import GetSkillTool
+
+            reader = self.tools.get("get_skill")
             self._pending_skill_catalog = self.skill_runtime.catalog_message(
                 selector, self.messages, user_input, refresh=refresh,
+                reader_description=reader.description if isinstance(reader, GetSkillTool) else "",
             )
         else:
             prompt = selector.update(user_input, refresh=refresh)

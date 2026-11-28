@@ -3,42 +3,24 @@
  "unit": "utf8_bytes_compact_json",
  "scenarios": {
   "acp_general_chat": {
-   "system_bytes": 32489,
-   "system_sha256": "417410e3867a5a2d",
-   "tools_bytes": 45537,
-   "tool_count": 21,
+   "system_bytes": 32152,
+   "system_sha256": "30e332f8f983171d",
+   "tools_bytes": 22477,
+   "tool_count": 12,
    "messages_bytes": 218,
-   "request_bytes": 78546,
+   "request_bytes": 55147,
    "tools": {
     "bash": {
-     "bytes": 6533,
-     "description_bytes": 4653,
+     "bytes": 3602,
+     "description_bytes": 1760,
      "parameters_bytes": 1752,
-     "sha256": "001da52997e378cf"
-    },
-    "bash_kill": {
-     "bytes": 953,
-     "description_bytes": 639,
-     "parameters_bytes": 220,
-     "sha256": "4eaaa7d65d815439"
-    },
-    "bash_output": {
-     "bytes": 1758,
-     "description_bytes": 1181,
-     "parameters_bytes": 462,
-     "sha256": "5353515cedee828e"
+     "sha256": "cdfaff276874efca"
     },
     "call_tool": {
      "bytes": 438,
      "description_bytes": 69,
      "parameters_bytes": 287,
      "sha256": "3a5f9ba1a19add52"
-    },
-    "create_scheduled_task": {
-     "bytes": 2234,
-     "description_bytes": 1334,
-     "parameters_bytes": 793,
-     "sha256": "186574afe7690704"
     },
     "edit_file": {
      "bytes": 703,
@@ -47,22 +29,10 @@
      "sha256": "852f2b180756a01d"
     },
     "execute_code": {
-     "bytes": 4650,
-     "description_bytes": 3256,
+     "bytes": 2272,
+     "description_bytes": 937,
      "parameters_bytes": 1244,
-     "sha256": "97c530032b003a41"
-    },
-    "extract_email_attachment": {
-     "bytes": 1068,
-     "description_bytes": 462,
-     "parameters_bytes": 509,
-     "sha256": "e23a182c7ab23909"
-    },
-    "inspect_images": {
-     "bytes": 1159,
-     "description_bytes": 329,
-     "parameters_bytes": 743,
-     "sha256": "4a079d3cc58cdf9e"
+     "sha256": "2750f991cea773ed"
     },
     "publish_artifact": {
      "bytes": 1208,
@@ -70,29 +40,11 @@
      "parameters_bytes": 372,
      "sha256": "83c6cc071a0aaaf4"
     },
-    "query_jsonl": {
-     "bytes": 2426,
-     "description_bytes": 1080,
-     "parameters_bytes": 1248,
-     "sha256": "8a50e59586eb8e8f"
-    },
-    "read_email": {
-     "bytes": 1076,
-     "description_bytes": 552,
-     "parameters_bytes": 441,
-     "sha256": "2eda7aafd9462603"
-    },
     "read_file": {
      "bytes": 2322,
      "description_bytes": 1476,
      "parameters_bytes": 764,
      "sha256": "42747f942de5fcad"
-    },
-    "read_video": {
-     "bytes": 1458,
-     "description_bytes": 605,
-     "parameters_bytes": 770,
-     "sha256": "ad39b42f8909e4a9"
     },
     "report_execution_result": {
      "bytes": 2808,
@@ -117,12 +69,6 @@
      "description_bytes": 325,
      "parameters_bytes": 808,
      "sha256": "e5e181e3aefa0800"
-    },
-    "sub_agent": {
-     "bytes": 5610,
-     "description_bytes": 2329,
-     "parameters_bytes": 3193,
-     "sha256": "4d174ded25f3f9d3"
     },
     "tool_search": {
      "bytes": 1941,
@@ -139,42 +85,24 @@
    }
   },
   "acp_code_agent_chat": {
-   "system_bytes": 34848,
-   "system_sha256": "0ee238853ee668b7",
-   "tools_bytes": 47462,
-   "tool_count": 23,
+   "system_bytes": 34511,
+   "system_sha256": "f6c7535140dab6be",
+   "tools_bytes": 24402,
+   "tool_count": 14,
    "messages_bytes": 218,
-   "request_bytes": 82857,
+   "request_bytes": 59458,
    "tools": {
     "bash": {
-     "bytes": 6533,
-     "description_bytes": 4653,
+     "bytes": 3602,
+     "description_bytes": 1760,
      "parameters_bytes": 1752,
-     "sha256": "001da52997e378cf"
-    },
-    "bash_kill": {
-     "bytes": 953,
-     "description_bytes": 639,
-     "parameters_bytes": 220,
-     "sha256": "4eaaa7d65d815439"
-    },
-    "bash_output": {
-     "bytes": 1758,
-     "description_bytes": 1181,
-     "parameters_bytes": 462,
-     "sha256": "5353515cedee828e"
+     "sha256": "cdfaff276874efca"
     },
     "call_tool": {
      "bytes": 438,
      "description_bytes": 69,
      "parameters_bytes": 287,
      "sha256": "3a5f9ba1a19add52"
-    },
-    "create_scheduled_task": {
-     "bytes": 2234,
-     "description_bytes": 1334,
-     "parameters_bytes": 793,
-     "sha256": "186574afe7690704"
     },
     "edit_file": {
      "bytes": 703,
@@ -183,16 +111,10 @@
      "sha256": "852f2b180756a01d"
     },
     "execute_code": {
-     "bytes": 4650,
-     "description_bytes": 3256,
+     "bytes": 2272,
+     "description_bytes": 937,
      "parameters_bytes": 1244,
-     "sha256": "97c530032b003a41"
-    },
-    "extract_email_attachment": {
-     "bytes": 1068,
-     "description_bytes": 462,
-     "parameters_bytes": 509,
-     "sha256": "e23a182c7ab23909"
+     "sha256": "2750f991cea773ed"
     },
     "glob": {
      "bytes": 983,
@@ -206,41 +128,17 @@
      "parameters_bytes": 493,
      "sha256": "51c8fe2fbca9b57a"
     },
-    "inspect_images": {
-     "bytes": 1159,
-     "description_bytes": 329,
-     "parameters_bytes": 743,
-     "sha256": "4a079d3cc58cdf9e"
-    },
     "publish_artifact": {
      "bytes": 1208,
      "description_bytes": 747,
      "parameters_bytes": 372,
      "sha256": "83c6cc071a0aaaf4"
     },
-    "query_jsonl": {
-     "bytes": 2426,
-     "description_bytes": 1080,
-     "parameters_bytes": 1248,
-     "sha256": "8a50e59586eb8e8f"
-    },
-    "read_email": {
-     "bytes": 1076,
-     "description_bytes": 552,
-     "parameters_bytes": 441,
-     "sha256": "2eda7aafd9462603"
-    },
     "read_file": {
      "bytes": 2322,
      "description_bytes": 1476,
      "parameters_bytes": 764,
      "sha256": "42747f942de5fcad"
-    },
-    "read_video": {
-     "bytes": 1458,
-     "description_bytes": 605,
-     "parameters_bytes": 770,
-     "sha256": "ad39b42f8909e4a9"
     },
     "report_execution_result": {
      "bytes": 2808,
@@ -265,12 +163,6 @@
      "description_bytes": 325,
      "parameters_bytes": 808,
      "sha256": "e5e181e3aefa0800"
-    },
-    "sub_agent": {
-     "bytes": 5610,
-     "description_bytes": 2329,
-     "parameters_bytes": 3193,
-     "sha256": "4d174ded25f3f9d3"
     },
     "tool_search": {
      "bytes": 1941,
@@ -287,42 +179,24 @@
    }
   },
   "acp_data_analysis_chat": {
-   "system_bytes": 38999,
-   "system_sha256": "dc3cb5b4e061b12e",
-   "tools_bytes": 45537,
-   "tool_count": 21,
+   "system_bytes": 38662,
+   "system_sha256": "682f7a7845c91424",
+   "tools_bytes": 22477,
+   "tool_count": 12,
    "messages_bytes": 218,
-   "request_bytes": 85600,
+   "request_bytes": 62201,
    "tools": {
     "bash": {
-     "bytes": 6533,
-     "description_bytes": 4653,
+     "bytes": 3602,
+     "description_bytes": 1760,
      "parameters_bytes": 1752,
-     "sha256": "001da52997e378cf"
-    },
-    "bash_kill": {
-     "bytes": 953,
-     "description_bytes": 639,
-     "parameters_bytes": 220,
-     "sha256": "4eaaa7d65d815439"
-    },
-    "bash_output": {
-     "bytes": 1758,
-     "description_bytes": 1181,
-     "parameters_bytes": 462,
-     "sha256": "5353515cedee828e"
+     "sha256": "cdfaff276874efca"
     },
     "call_tool": {
      "bytes": 438,
      "description_bytes": 69,
      "parameters_bytes": 287,
      "sha256": "3a5f9ba1a19add52"
-    },
-    "create_scheduled_task": {
-     "bytes": 2234,
-     "description_bytes": 1334,
-     "parameters_bytes": 793,
-     "sha256": "186574afe7690704"
     },
     "edit_file": {
      "bytes": 703,
@@ -331,22 +205,10 @@
      "sha256": "852f2b180756a01d"
     },
     "execute_code": {
-     "bytes": 4650,
-     "description_bytes": 3256,
+     "bytes": 2272,
+     "description_bytes": 937,
      "parameters_bytes": 1244,
-     "sha256": "97c530032b003a41"
-    },
-    "extract_email_attachment": {
-     "bytes": 1068,
-     "description_bytes": 462,
-     "parameters_bytes": 509,
-     "sha256": "e23a182c7ab23909"
-    },
-    "inspect_images": {
-     "bytes": 1159,
-     "description_bytes": 329,
-     "parameters_bytes": 743,
-     "sha256": "4a079d3cc58cdf9e"
+     "sha256": "2750f991cea773ed"
     },
     "publish_artifact": {
      "bytes": 1208,
@@ -354,29 +216,11 @@
      "parameters_bytes": 372,
      "sha256": "83c6cc071a0aaaf4"
     },
-    "query_jsonl": {
-     "bytes": 2426,
-     "description_bytes": 1080,
-     "parameters_bytes": 1248,
-     "sha256": "8a50e59586eb8e8f"
-    },
-    "read_email": {
-     "bytes": 1076,
-     "description_bytes": 552,
-     "parameters_bytes": 441,
-     "sha256": "2eda7aafd9462603"
-    },
     "read_file": {
      "bytes": 2322,
      "description_bytes": 1476,
      "parameters_bytes": 764,
      "sha256": "42747f942de5fcad"
-    },
-    "read_video": {
-     "bytes": 1458,
-     "description_bytes": 605,
-     "parameters_bytes": 770,
-     "sha256": "ad39b42f8909e4a9"
     },
     "report_execution_result": {
      "bytes": 2808,
@@ -401,12 +245,6 @@
      "description_bytes": 325,
      "parameters_bytes": 808,
      "sha256": "e5e181e3aefa0800"
-    },
-    "sub_agent": {
-     "bytes": 5610,
-     "description_bytes": 2329,
-     "parameters_bytes": 3193,
-     "sha256": "4d174ded25f3f9d3"
     },
     "tool_search": {
      "bytes": 1941,
@@ -423,42 +261,24 @@
    }
   },
   "acp_general_csv": {
-   "system_bytes": 32489,
-   "system_sha256": "417410e3867a5a2d",
-   "tools_bytes": 45537,
-   "tool_count": 21,
+   "system_bytes": 32152,
+   "system_sha256": "30e332f8f983171d",
+   "tools_bytes": 22477,
+   "tool_count": 12,
    "messages_bytes": 7348,
-   "request_bytes": 85676,
+   "request_bytes": 62277,
    "tools": {
     "bash": {
-     "bytes": 6533,
-     "description_bytes": 4653,
+     "bytes": 3602,
+     "description_bytes": 1760,
      "parameters_bytes": 1752,
-     "sha256": "001da52997e378cf"
-    },
-    "bash_kill": {
-     "bytes": 953,
-     "description_bytes": 639,
-     "parameters_bytes": 220,
-     "sha256": "4eaaa7d65d815439"
-    },
-    "bash_output": {
-     "bytes": 1758,
-     "description_bytes": 1181,
-     "parameters_bytes": 462,
-     "sha256": "5353515cedee828e"
+     "sha256": "cdfaff276874efca"
     },
     "call_tool": {
      "bytes": 438,
      "description_bytes": 69,
      "parameters_bytes": 287,
      "sha256": "3a5f9ba1a19add52"
-    },
-    "create_scheduled_task": {
-     "bytes": 2234,
-     "description_bytes": 1334,
-     "parameters_bytes": 793,
-     "sha256": "186574afe7690704"
     },
     "edit_file": {
      "bytes": 703,
@@ -467,22 +287,10 @@
      "sha256": "852f2b180756a01d"
     },
     "execute_code": {
-     "bytes": 4650,
-     "description_bytes": 3256,
+     "bytes": 2272,
+     "description_bytes": 937,
      "parameters_bytes": 1244,
-     "sha256": "97c530032b003a41"
-    },
-    "extract_email_attachment": {
-     "bytes": 1068,
-     "description_bytes": 462,
-     "parameters_bytes": 509,
-     "sha256": "e23a182c7ab23909"
-    },
-    "inspect_images": {
-     "bytes": 1159,
-     "description_bytes": 329,
-     "parameters_bytes": 743,
-     "sha256": "4a079d3cc58cdf9e"
+     "sha256": "2750f991cea773ed"
     },
     "publish_artifact": {
      "bytes": 1208,
@@ -490,29 +298,11 @@
      "parameters_bytes": 372,
      "sha256": "83c6cc071a0aaaf4"
     },
-    "query_jsonl": {
-     "bytes": 2426,
-     "description_bytes": 1080,
-     "parameters_bytes": 1248,
-     "sha256": "8a50e59586eb8e8f"
-    },
-    "read_email": {
-     "bytes": 1076,
-     "description_bytes": 552,
-     "parameters_bytes": 441,
-     "sha256": "2eda7aafd9462603"
-    },
     "read_file": {
      "bytes": 2322,
      "description_bytes": 1476,
      "parameters_bytes": 764,
      "sha256": "42747f942de5fcad"
-    },
-    "read_video": {
-     "bytes": 1458,
-     "description_bytes": 605,
-     "parameters_bytes": 770,
-     "sha256": "ad39b42f8909e4a9"
     },
     "report_execution_result": {
      "bytes": 2808,
@@ -537,12 +327,6 @@
      "description_bytes": 325,
      "parameters_bytes": 808,
      "sha256": "e5e181e3aefa0800"
-    },
-    "sub_agent": {
-     "bytes": 5610,
-     "description_bytes": 2329,
-     "parameters_bytes": 3193,
-     "sha256": "4d174ded25f3f9d3"
     },
     "tool_search": {
      "bytes": 1941,

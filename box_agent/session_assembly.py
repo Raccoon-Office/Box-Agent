@@ -740,29 +740,22 @@ def _compose_session_prompt(
         template = template.replace("{SKILLS_METADATA}", SKILL_SLOT_SENTINEL)
     else:
         template = template.replace("{SKILLS_METADATA}", "")
-    base_prompt = compose_prompt_segments(
-        resolve_capability_placeholders(render_system_prompt_template(template), available_tools,
-                                       skill_sourcing_provided=skill_sourcing_provided),
-        replacements={
-            "{SANDBOX_INFO}": build_sandbox_info_prompt(available_tools) if sandbox_mode else "",
-            "{FILE_DELIVERY_INFO}": build_file_delivery_prompt(available_tools),
-        },
-        segments=(
-            PROJECT_WORKSPACE_MODE_PROMPT
-            if session_mode == "code_agent"
-            else None,
-        ),
-    )
-    if child_prompt_segments is not None:
-        child_prompt_segments.append(compose_prompt_segments(
-            resolve_capability_placeholders(render_system_prompt_template(child_template), available_tools,
+    def render_base(text: str) -> str:
+        return compose_prompt_segments(
+            resolve_capability_placeholders(render_system_prompt_template(text), available_tools,
                                            skill_sourcing_provided=skill_sourcing_provided),
             replacements={
-                "{SANDBOX_INFO}": build_sandbox_info_prompt(available_tools) if sandbox_mode else "",
+                "{SANDBOX_INFO}": build_sandbox_info_prompt(
+                    available_tools, file_delivery_included="{FILE_DELIVERY_INFO}" in text,
+                ) if sandbox_mode else "",
                 "{FILE_DELIVERY_INFO}": build_file_delivery_prompt(available_tools),
             },
             segments=(PROJECT_WORKSPACE_MODE_PROMPT if session_mode == "code_agent" else None,),
-        ))
+        )
+
+    base_prompt = render_base(template)
+    if child_prompt_segments is not None:
+        child_prompt_segments.append(render_base(child_template))
 
     def append(segment: str | None, *, inherit: bool = True, skip_empty: bool = True) -> str:
         if child_prompt_segments is not None and inherit and (segment or not skip_empty):
