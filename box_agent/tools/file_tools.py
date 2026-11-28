@@ -25,7 +25,7 @@ from .file_change_receipts import (
     acapture_before_bytes,
     file_change_result,
 )
-from .base import EventEmittingTool, Tool, ToolInvocationContext, ToolResult
+from .base import EventEmittingTool, Tool, ToolInvocationContext, ToolInvocationRejected, ToolResult
 from .completion_checks import CompletionContext, CompletionIssue
 from .argument_limits import MAX_GENERATED_BODY_CHARS
 from .file.path_candidates import home_relative_path_candidates
@@ -1159,7 +1159,11 @@ class WriteTool(FileChangeReceiptMixin, Tool):
                 reason="pptx_self_check_bypass",
             )
         digest = self._sha256_file(state.temporary)
-        before = await abefore_write(state.target)
+        try:
+            before = await abefore_write(state.target)
+        except ToolInvocationRejected:
+            self._discard(state)
+            raise
         backup_path = backup_file(state.target)
         created = False
         try:
@@ -1511,8 +1515,8 @@ class AppendTool(FileChangeReceiptMixin, Tool):
             if existed and not content:
                 return ToolResult(success=True, content=f"Successfully appended to {file_path}")
 
-            backup_file(file_path)
             await acapture_before_bytes(file_path, original if existed else None)
+            backup_file(file_path)
             file_path.parent.mkdir(parents=True, exist_ok=True)
             with file_path.open("a", encoding="utf-8") as f:
                 f.write(content)
@@ -1525,6 +1529,8 @@ class AppendTool(FileChangeReceiptMixin, Tool):
             return file_change_result(result, self.workspace_dir.resolve(), file_path,
                                       hashlib.sha256(original).hexdigest() if existed else None,
                                       hashlib.sha256(expected).hexdigest(), verify_current=True)
+        except ToolInvocationRejected:
+            raise
         except Exception as e:
             return ToolResult(success=False, content="", error=str(e))
 
@@ -1665,9 +1671,9 @@ class EditTool(FileChangeReceiptMixin, Tool):
             if new_content == content:
                 return ToolResult(success=True, content=f"Successfully edited {file_path}")
 
+            await acapture_before_bytes(file_path, original)
             # Backup before editing
             backup_file(file_path)
-            await acapture_before_bytes(file_path, original)
 
             file_path.write_text(new_content, encoding="utf-8")
 
@@ -1681,5 +1687,7 @@ class EditTool(FileChangeReceiptMixin, Tool):
                 hashlib.sha256(new_content.replace("\n", os.linesep).encode("utf-8")).hexdigest(),
                 verify_current=True,
             )
+        except ToolInvocationRejected:
+            raise
         except Exception as e:
             return ToolResult(success=False, content="", error=str(e))

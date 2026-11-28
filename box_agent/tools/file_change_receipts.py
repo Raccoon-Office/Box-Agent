@@ -34,14 +34,53 @@ def _is_case_insensitive_dir(directory: Path) -> bool:
         return True
     if sys.platform != 'darwin':
         return False
-    name = directory.name
-    swapped = name.swapcase()
-    if swapped == name:
-        return True
     try:
-        return os.path.samefile(directory, directory.with_name(swapped))
+        target_dev = directory.stat().st_dev
     except OSError:
         return False
+    # Probe the first path component on the same mounted volume that contains
+    # case-swappable characters (handles numeric/punctuation-only leaf names).
+    current = directory
+    while True:
+        name = current.name
+        swapped = name.swapcase()
+        if swapped != name:
+            try:
+                return os.path.samefile(current, current.with_name(swapped))
+            except OSError:
+                return False
+        parent = current.parent
+        if parent == current:
+            break
+        try:
+            if parent.stat().st_dev != target_dev:
+                break
+        except OSError:
+            break
+        current = parent
+    # If no ancestor on this volume had case-swappable characters, probe any
+    # existing direct child on the same volume before falling back.
+    try:
+        for entry in directory.iterdir():
+            swapped = entry.name.swapcase()
+            if swapped != entry.name:
+                try:
+                    if entry.lstat().st_dev != target_dev:
+                        continue
+                    return os.path.samefile(entry, entry.with_name(swapped))
+                except OSError:
+                    return False
+    except OSError:
+        pass
+    pc_case_sensitive = getattr(os, 'pathconf_names', {}).get('PC_CASE_SENSITIVE')
+    if pc_case_sensitive is not None:
+        try:
+            value = os.pathconf(directory, pc_case_sensitive)
+            if value >= 0:
+                return value == 0
+        except OSError:
+            pass
+    return True
 
 
 @dataclass
@@ -240,12 +279,18 @@ def capture_before_bytes(target: Path, original: bytes | None) -> None:
     _capture_before_bytes_sync(checkpoint, target, original)
 
 
-async def acapture_before_bytes(target: Path, original: bytes | None) -> None:
+async def acapture_before_bytes(
+    target: Path,
+    original: bytes | None,
+    *,
+    check_cancellation: bool = True,
+) -> None:
     """Async wrapper keeping checkpoint file I/O off the shared event loop."""
     checkpoint = _ACTIVE_CHECKPOINT.get()
-    if checkpoint is None:
-        return
-    await asyncio.to_thread(_capture_before_bytes_sync, checkpoint, target, original)
+    if checkpoint is not None:
+        await asyncio.to_thread(_capture_before_bytes_sync, checkpoint, target, original)
+    if check_cancellation:
+        check_tool_cancellation()
 
 
 def _hash_and_capture_before(checkpoint: ChangeCheckpointTarget, target: Path) -> str | None:
@@ -363,7 +408,9 @@ def before_write(target: Path) -> str | None | object:
 
 async def abefore_write(target: Path) -> str | None | object:
     """Async version of before_write that keeps hashing and checkpoint I/O off the event loop."""
-    return await asyncio.to_thread(_before_write_sync, target, _ACTIVE_CHECKPOINT.get())
+    before = await asyncio.to_thread(_before_write_sync, target, _ACTIVE_CHECKPOINT.get())
+    check_tool_cancellation()
+    return before
 
 
 def file_change_result(result: ToolResult, workspace_dir: str | Path, target: Path,

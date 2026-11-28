@@ -192,7 +192,7 @@ class ExtractEmailAttachmentTool(_EmailFileTool):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with target.open("xb") as stream:
                     stream.write(item.data)
-                await acapture_before_bytes(target, None)
+                await acapture_before_bytes(target, None, check_cancellation=False)
                 result = {"source_sha256": digest, "extracted_path": str(target),
                           "attachment": _attachment_metadata(attachment_index, item)}
                 return file_change_result(

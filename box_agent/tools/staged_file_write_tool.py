@@ -386,10 +386,10 @@ class StagedFileWriteTool(Tool):
             )
         if error := self._permission_error(state.target, "filesystem.write"):
             return error
+        before = await abefore_write(state.target)
         state.target.parent.mkdir(parents=True, exist_ok=True)
         if state.target.exists():
             backup_file(state.target)
-        before = await abefore_write(state.target)
         os.replace(state.temporary, state.target)
         self._writes.pop(resolved_write_id, None)
         result = ToolResult(

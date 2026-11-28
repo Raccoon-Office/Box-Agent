@@ -1124,3 +1124,173 @@ async def test_acp_resume_and_load_advertise_change_checkpoint_and_warn_on_inval
     assert loaded.field_meta['capabilities']['change_checkpoint_versions'] == [1]
     adapter3._sessions[created.sessionId].agent.session_log.close()
 
+
+@pytest.mark.asyncio
+async def test_cancellation_during_async_checkpoint_aborts_before_backup_or_commit(tmp_path, monkeypatch):
+    import threading
+    from box_agent.tools import file_change_receipts as receipts
+    from box_agent.tools import image_generation_tool as img_mod
+    from box_agent.tools.base import bind_tool_cancellation
+
+    workspace = tmp_path / 'workspace'
+    checkpoint = tmp_path / 'checkpoint'
+    workspace.mkdir()
+    checkpoint.mkdir()
+
+    def make_blocker(real_fn):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def wrapped(*args, **kwargs):
+            entered.set()
+            assert release.wait(timeout=5)
+            return real_fn(*args, **kwargs)
+
+        return entered, release, wrapped
+
+    async def run_cancelled_during_checkpoint(coro_factory, entered: threading.Event, release: threading.Event):
+        cancelled = {'flag': False}
+        with bind_tool_cancellation(lambda: cancelled['flag']):
+            task = asyncio.create_task(coro_factory())
+            await asyncio.to_thread(entered.wait, 5)
+            assert entered.is_set()
+            cancelled['flag'] = True
+            release.set()
+            return await task
+
+    real_before_write_sync = receipts._before_write_sync
+    real_capture_sync = receipts._capture_before_bytes_sync
+
+    token = receipts.set_change_checkpoint(
+        receipts.ChangeCheckpointTarget(
+            checkpoint_dir=checkpoint.resolve(),
+            workspace_dir=workspace.resolve(),
+        )
+    )
+    try:
+        # 1) WriteTool._commit
+        write_target = workspace / 'write.txt'
+        write_target.write_text('v0', encoding='utf-8')
+        entered, release, blocked_before = make_blocker(real_before_write_sync)
+        monkeypatch.setattr(receipts, '_before_write_sync', blocked_before)
+        writer = WriteTool(workspace_dir=str(workspace))
+        res = await run_cancelled_during_checkpoint(
+            lambda: writer.invoke({'path': 'write.txt', 'content': 'v1'}),
+            entered,
+            release,
+        )
+        assert not res.success
+        assert (res.raw_output or {}).get('code') == 'TOOL_EXECUTION_CANCELLED'
+        assert write_target.read_text(encoding='utf-8') == 'v0'
+        assert not list(workspace.glob('*write.txt*bak*'))
+        assert not list(workspace.glob('*.tmp*'))
+
+        # 2) StagedFileWriteTool._commit
+        staged_target = workspace / 'staged.txt'
+        staged_target.write_text('staged-v0', encoding='utf-8')
+        staged = StagedFileWriteTool(workspace_dir=str(workspace))
+        begin = await staged.invoke({'action': 'begin', 'path': 'staged.txt', 'expected_chunks': 1})
+        write_id = begin.raw_output['write_id']
+        assert (await staged.invoke({'action': 'append_text', 'write_id': write_id, 'chunk_index': 0, 'content': 'staged-v1'})).success
+        entered, release, blocked_before = make_blocker(real_before_write_sync)
+        monkeypatch.setattr(receipts, '_before_write_sync', blocked_before)
+        res = await run_cancelled_during_checkpoint(
+            lambda: staged.invoke({'action': 'commit', 'write_id': write_id}),
+            entered,
+            release,
+        )
+        assert not res.success
+        assert (res.raw_output or {}).get('code') == 'TOOL_EXECUTION_CANCELLED'
+        assert staged_target.read_text(encoding='utf-8') == 'staged-v0'
+        assert not list(workspace.glob('*staged.txt*bak*'))
+
+        # 3) PublishArtifactTool._execute
+        pub_target = workspace / 'deliverable.txt'
+        pub_target.write_text('doc-v0', encoding='utf-8')
+        pub = PublishArtifactTool(workspace)
+        pub_begin = await pub.invoke({'action': 'begin', 'path': 'deliverable.txt'})
+        Path(pub_begin.raw_output['staging_path']).write_text('doc-v1', encoding='utf-8')
+        entered, release, blocked_before = make_blocker(real_before_write_sync)
+        monkeypatch.setattr(receipts, '_before_write_sync', blocked_before)
+        res = await run_cancelled_during_checkpoint(
+            lambda: pub.invoke({'action': 'commit', 'write_id': pub_begin.raw_output['write_id']}),
+            entered,
+            release,
+        )
+        assert not res.success
+        assert (res.raw_output or {}).get('code') == 'TOOL_EXECUTION_CANCELLED'
+        assert pub_target.read_text(encoding='utf-8') == 'doc-v0'
+        assert not list(workspace.glob('.*.commit-*'))
+
+        # 4) GenerateImageTool.execute
+        img_target = workspace / 'pic.png'
+        img_target.write_bytes(b'orig-img')
+        img_tool = img_mod.GenerateImageTool(
+            workspace_dir=str(workspace),
+            endpoint='https://example.invalid/images',
+        )
+        monkeypatch.setattr(img_tool, '_requires_billing', lambda endpoint: False)
+        monkeypatch.setattr(img_tool, '_request_image', AsyncMock(return_value=(b'new-img', 'image/png')))
+        monkeypatch.setattr(img_mod, 'apply_text_watermark', lambda data, mime, text, visible=False: (data, {'applied': False, 'metadata_applied': False}))
+        entered, release, blocked_before = make_blocker(real_before_write_sync)
+        monkeypatch.setattr(receipts, '_before_write_sync', blocked_before)
+        res = await run_cancelled_during_checkpoint(
+            lambda: img_tool.invoke({'prompt': 'draw', 'output_path': 'pic.png', 'publish_artifact': False}),
+            entered,
+            release,
+        )
+        assert not res.success
+        assert (res.raw_output or {}).get('code') == 'TOOL_EXECUTION_CANCELLED'
+        assert img_target.read_bytes() == b'orig-img'
+
+        # 5) AppendTool.execute
+        append_target = workspace / 'append.txt'
+        append_target.write_text('a0', encoding='utf-8')
+        entered, release, blocked_capture = make_blocker(real_capture_sync)
+        monkeypatch.setattr(receipts, '_capture_before_bytes_sync', blocked_capture)
+        appender = AppendTool(workspace_dir=str(workspace))
+        res = await run_cancelled_during_checkpoint(
+            lambda: appender.invoke({'path': 'append.txt', 'content': '-a1'}),
+            entered,
+            release,
+        )
+        assert not res.success
+        assert (res.raw_output or {}).get('code') == 'TOOL_EXECUTION_CANCELLED'
+        assert append_target.read_text(encoding='utf-8') == 'a0'
+        assert not list(workspace.glob('*append.txt*bak*'))
+
+        # 6) EditTool.execute
+        edit_target = workspace / 'edit.txt'
+        edit_target.write_text('e0', encoding='utf-8')
+        entered, release, blocked_capture = make_blocker(real_capture_sync)
+        monkeypatch.setattr(receipts, '_capture_before_bytes_sync', blocked_capture)
+        editor = EditTool(workspace_dir=str(workspace))
+        res = await run_cancelled_during_checkpoint(
+            lambda: editor.invoke({'path': 'edit.txt', 'old_str': 'e0', 'new_str': 'e1'}),
+            entered,
+            release,
+        )
+        assert not res.success
+        assert (res.raw_output or {}).get('code') == 'TOOL_EXECUTION_CANCELLED'
+        assert edit_target.read_text(encoding='utf-8') == 'e0'
+        assert not list(workspace.glob('*edit.txt*bak*'))
+    finally:
+        receipts.reset_change_checkpoint(token)
+
+
+def test_is_case_insensitive_dir_probes_same_volume_ancestors_for_numeric_leaf(tmp_path, monkeypatch):
+    from box_agent.tools import file_change_receipts as receipts
+
+    numeric_leaf = tmp_path / 'workspace' / '12345'
+    numeric_leaf.mkdir(parents=True)
+
+    monkeypatch.setattr(receipts.os.path, 'normcase', lambda value: value)
+    monkeypatch.setattr(receipts.sys, 'platform', 'darwin')
+    monkeypatch.setattr(receipts.os.path, 'samefile', lambda a, b: False)
+
+    assert receipts._is_case_insensitive_dir(numeric_leaf) is False
+
+    monkeypatch.setattr(receipts.os.path, 'samefile', lambda a, b: True)
+    assert receipts._is_case_insensitive_dir(numeric_leaf) is True
+
+
