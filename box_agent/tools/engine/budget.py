@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-import logging
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+import logging
+from pathlib import Path
+import time
 from typing import Any
 
 from ...loop_guards import (
@@ -18,17 +20,21 @@ from .convergence import (
     BLOCKED_DOMAIN_CONSECUTIVE_LIMIT,
     DELIVERABLE_REPAIR_ROUND_LIMIT,
     blocked_external_domain_guidance,
+    classify_post_deliverable_qa_call,
     deliverable_display_name,
     deliverable_repair_convergence_guidance,
     deliverable_target_path,
     extract_blocked_external_domain,
     extract_qa_target_hints,
+    extract_tool_generated_paths,
+    extract_user_referenced_image_paths,
+    file_signature,
     is_hard_capped_visual_qa_tool,
     is_local_url,
-    is_post_deliverable_qa_call,
     is_visual_deliverable_path,
     match_verified_deliverables,
     post_deliverable_qa_limits,
+    snapshot_preexisting_workspace_images,
     visual_qa_budget_message,
 )
 
@@ -74,10 +80,79 @@ class ToolBudgetState:
     browser_on_local_url: bool = False
     last_local_browser_url: str | None = None
     post_deliverable_qa_calls: int = 0
+    post_deliverable_browser_qa_calls: int = 0
     visual_qa_guidance_injected: bool = False
+    browser_qa_guidance_injected: bool = False
+    run_started_ns: int = field(default_factory=time.time_ns)
+    _baseline_workspace: str | None = None
+    preexisting_images: dict[str, tuple[int, int]] = field(default_factory=dict)
+    known_input_paths: set[str] = field(default_factory=set)
+    input_file_signatures: dict[str, tuple[int, int]] = field(default_factory=dict)
+    generated_paths: set[str] = field(default_factory=set)
+    _seen_user_message_ids: set[int] = field(default_factory=set)
     blocked_domain_counts: dict[str, int] = field(default_factory=dict)
     blocked_domain_notified: set[str] = field(default_factory=set)
     pending_blocked_domain_guidance: list[str] = field(default_factory=list)
+
+    def _ensure_workspace_baseline(self, workspace_dir: str | None) -> None:
+        if not workspace_dir or self._baseline_workspace is not None:
+            return
+        self._baseline_workspace = workspace_dir
+        for path_str, sig in snapshot_preexisting_workspace_images(workspace_dir).items():
+            if path_str not in self.generated_paths:
+                self.preexisting_images[path_str] = sig
+
+    def _record_input_path(self, norm_path: str) -> None:
+        if norm_path in self.generated_paths:
+            return
+        self.known_input_paths.add(norm_path)
+        sig = file_signature(Path(norm_path))
+        if sig is not None:
+            self.input_file_signatures[norm_path] = sig
+
+    def record_generated_path(self, norm_path: str) -> None:
+        """Mark ``norm_path`` as created/overwritten during this run."""
+        self.generated_paths.add(norm_path)
+        self.known_input_paths.discard(norm_path)
+        self.input_file_signatures.pop(norm_path, None)
+        self.preexisting_images.pop(norm_path, None)
+
+    def record_chat_reference_paths(self, paths: Iterable[Path]) -> None:
+        """Seed untouched image files from session chat references as input assets."""
+        for ref_path in paths:
+            if ref_path.suffix.casefold() in {
+                ".png",
+                ".jpg",
+                ".jpeg",
+                ".webp",
+                ".gif",
+                ".bmp",
+                ".tiff",
+                ".tif",
+                ".svg",
+            }:
+                self._record_input_path(str(ref_path.resolve(strict=False)))
+
+    def sync_user_messages(
+        self,
+        messages: Iterable[Any],
+        *,
+        workspace_dir: str | None = None,
+    ) -> None:
+        """Record image paths referenced by new user messages as input assets."""
+        self._ensure_workspace_baseline(workspace_dir)
+        unseen = []
+        for msg in messages:
+            msg_id = id(msg)
+            if msg_id not in self._seen_user_message_ids:
+                self._seen_user_message_ids.add(msg_id)
+                unseen.append(msg)
+        if not unseen:
+            return
+        for norm_path in extract_user_referenced_image_paths(
+            unseen, workspace_dir=workspace_dir
+        ):
+            self._record_input_path(norm_path)
 
     def visual_deliverable_count(self) -> int:
         return sum(
@@ -94,12 +169,18 @@ class ToolBudgetState:
         workspace_dir: str | None = None,
     ) -> tuple[bool, str | None]:
         """Reserve one direct tool call without changing counters on rejection."""
+        self._ensure_workspace_baseline(workspace_dir)
         visual_count = self.visual_deliverable_count()
         if visual_count > 0 and is_hard_capped_visual_qa_tool(
             tool_name,
             arguments,
             browser_on_local_url=self.browser_on_local_url,
             workspace_dir=workspace_dir,
+            known_input_paths=self.known_input_paths,
+            input_file_signatures=self.input_file_signatures,
+            preexisting_images=self.preexisting_images,
+            generated_paths=self.generated_paths,
+            run_started_ns=self.run_started_ns,
         ):
             _, hard_qa_limit = post_deliverable_qa_limits(visual_count)
             if self.post_deliverable_qa_calls >= hard_qa_limit:
@@ -217,6 +298,7 @@ class ToolBudgetState:
         workspace_dir: str | None = None,
     ) -> None:
         """Update post-deliverable QA/repair and external blocked-domain state."""
+        self._ensure_workspace_baseline(workspace_dir)
         domain, outcome = extract_blocked_external_domain(
             tool_name, arguments, result
         )
@@ -235,6 +317,11 @@ class ToolBudgetState:
             elif outcome == "clean":
                 self.blocked_domain_counts[domain] = 0
 
+        for gen_path in extract_tool_generated_paths(
+            tool_name, arguments, result, workspace_dir=workspace_dir
+        ):
+            self.record_generated_path(gen_path)
+
         if tool_name == "managed_browser_navigate" and bool(
             getattr(result, "success", False)
         ):
@@ -248,6 +335,7 @@ class ToolBudgetState:
             tool_name, arguments, result, workspace_dir=workspace_dir
         )
         if target is not None:
+            self.record_generated_path(target)
             self.last_touched_deliverable = target
             if target not in self.deliverable_verified_since_write:
                 self.deliverable_verified_since_write[target] = False
@@ -270,19 +358,44 @@ class ToolBudgetState:
                     )
             return
 
-        if not self.deliverable_verified_since_write or not bool(
-            getattr(result, "success", False)
-        ):
+        if not bool(getattr(result, "success", False)):
             return
 
-        if is_post_deliverable_qa_call(
+        if self.visual_deliverable_count() == 0 and tool_name == "inspect_images":
+            raw_paths = arguments.get("image_paths") or arguments.get("paths")
+            if isinstance(raw_paths, list):
+                resolved_ws = (
+                    Path(workspace_dir).expanduser().resolve(strict=False)
+                    if workspace_dir
+                    else None
+                )
+                for item in raw_paths:
+                    if isinstance(item, str) and item.strip():
+                        cand = Path(item.strip()).expanduser()
+                        if not cand.is_absolute() and resolved_ws is not None:
+                            cand = resolved_ws / cand
+                        self._record_input_path(str(cand.resolve(strict=False)))
+
+        if not self.deliverable_verified_since_write:
+            return
+
+        qa_kind = classify_post_deliverable_qa_call(
             tool_name,
             arguments,
             browser_on_local_url=self.browser_on_local_url,
             workspace_dir=workspace_dir,
-        ):
+            known_input_paths=self.known_input_paths,
+            input_file_signatures=self.input_file_signatures,
+            preexisting_images=self.preexisting_images,
+            generated_paths=self.generated_paths,
+            run_started_ns=self.run_started_ns,
+        )
+        if qa_kind != "none":
             if self.visual_deliverable_count() > 0:
-                self.post_deliverable_qa_calls += 1
+                if qa_kind == "visual":
+                    self.post_deliverable_qa_calls += 1
+                else:
+                    self.post_deliverable_browser_qa_calls += 1
             self._mark_deliverables_verified(
                 tool_name, arguments, workspace_dir=workspace_dir
             )

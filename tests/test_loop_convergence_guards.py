@@ -401,6 +401,112 @@ async def test_run_agent_loop_caps_runaway_visual_qa_while_keeping_publish_and_i
     assert results_by_id["pub-final"].success is True
 
 
+def test_visual_qa_budget_exempts_root_and_user_referenced_inputs_and_separates_browser_dom_budget(
+    tmp_path,
+):
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    outside = tmp_path / "outside_refs"
+    outside.mkdir()
+
+    # Pre-existing user images in workspace root (NOT under inputs/) and outside workspace:
+    root_photo = ws / "photo.png"
+    root_photo.write_bytes(_png_bytes(64, 64, "blue"))
+    overwritten_target = ws / "overwritten.png"
+    overwritten_target.write_bytes(_png_bytes(64, 64, "gray"))
+    external_ref = outside / "external_ref.png"
+    external_ref.write_bytes(_png_bytes(64, 64, "orange"))
+
+    budget = ToolBudgetState(
+        tool_call_limits={},
+        max_tool_calls=300,
+        max_delegated_tool_calls=None,
+        search_files_empty_result_limit=3,
+    )
+    ok = SimpleNamespace(success=True, content="ok", error="", raw_output={})
+    committed = SimpleNamespace(
+        success=True, raw_output={"transaction_state": "committed"}
+    )
+
+    # First tool reservation snapshots workspace baseline before deliverable writes.
+    assert budget.reserve("write_file", {"path": "index.html"}, workspace_dir=str(ws)) == (
+        True,
+        None,
+    )
+    budget.observe_completed_call(
+        "write_file", {"path": "index.html"}, committed, workspace_dir=str(ws)
+    )
+    index_key = str((ws / "index.html").resolve(strict=False))
+    _, hard_limit = post_deliverable_qa_limits(1)
+    assert hard_limit == 36
+
+    # Inspecting pre-existing root photo.png or external_ref.png does NOT consume visual QA
+    # budget and does NOT falsely mark index.html as verified!
+    for img_arg in ("photo.png", str(external_ref)):
+        assert budget.reserve(
+            "inspect_images", {"image_paths": [img_arg]}, workspace_dir=str(ws)
+        ) == (True, None)
+        budget.observe_completed_call(
+            "inspect_images", {"image_paths": [img_arg]}, ok, workspace_dir=str(ws)
+        )
+    assert budget.post_deliverable_qa_calls == 0
+    assert budget.deliverable_verified_since_write[index_key] is False
+
+    # 40 local browser navigate/snapshot/evaluate calls go to post_deliverable_browser_qa_calls
+    # without exhausting the visual screenshot / inspect_images budget!
+    budget.observe_completed_call(
+        "managed_browser_navigate",
+        {"url": "http://127.0.0.1:8000/index.html"},
+        ok,
+        workspace_dir=str(ws),
+    )
+    for _ in range(19):
+        budget.observe_completed_call(
+            "managed_browser_snapshot", {}, ok, workspace_dir=str(ws)
+        )
+        budget.observe_completed_call(
+            "managed_browser_evaluate", {"function": "() => 1"}, ok, workspace_dir=str(ws)
+        )
+    assert budget.post_deliverable_browser_qa_calls == 39
+    assert budget.post_deliverable_qa_calls == 0
+    assert budget.deliverable_verified_since_write[index_key] is True
+
+    # Visual screenshot / rendered-artifact inspections still have full 36-call budget, then cap.
+    for _ in range(hard_limit):
+        assert budget.reserve(
+            "managed_browser_take_screenshot", {}, workspace_dir=str(ws)
+        ) == (True, None)
+        budget.observe_completed_call(
+            "managed_browser_take_screenshot", {}, ok, workspace_dir=str(ws)
+        )
+    assert budget.post_deliverable_qa_calls == hard_limit
+    allowed_render, err_render = budget.reserve(
+        "inspect_images", {"image_paths": ["new_render.png"]}, workspace_dir=str(ws)
+    )
+    assert allowed_render is False and "visual QA budget reached" in (err_render or "")
+
+    # Even after visual QA hits 36, untouched root photo.png, external_ref.png, and newly
+    # user-referenced supplement_chart.png remain allowed!
+    supplement_img = ws / "supplement_chart.png"
+    supplement_img.write_bytes(_png_bytes(80, 60, "green"))
+    budget.sync_user_messages(
+        [Message(role="user", content="请对照 supplement_chart.png 检查配色")],
+        workspace_dir=str(ws),
+    )
+    for allowed_input in ("photo.png", str(external_ref), "supplement_chart.png"):
+        assert budget.reserve(
+            "inspect_images", {"image_paths": [allowed_input]}, workspace_dir=str(ws)
+        ) == (True, None)
+
+    # Conversely, if a pre-existing image was overwritten on disk during the run (e.g. render output),
+    # its changed file signature disqualifies input exemption and hits the cap!
+    overwritten_target.write_bytes(_png_bytes(120, 90, "black"))
+    allowed_overwritten, _ = budget.reserve(
+        "inspect_images", {"image_paths": ["overwritten.png"]}, workspace_dir=str(ws)
+    )
+    assert allowed_overwritten is False
+
+
 # ── 2. External anti-bot / 403 circuit breaker & closeout tool reserve ───────
 
 

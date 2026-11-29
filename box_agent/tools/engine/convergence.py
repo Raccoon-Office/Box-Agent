@@ -7,10 +7,13 @@ so the stable kernel loop remains free of tool- or format-specific heuristics.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections import deque
+from collections.abc import Iterable, Mapping, Set
 import ipaddress
+import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 from typing import Any, Final, Literal
 from urllib.parse import urlparse
@@ -34,6 +37,7 @@ POST_DELIVERABLE_QA_PER_FILE: Final[int] = 4
 BLOCKED_DOMAIN_CONSECUTIVE_LIMIT: Final[int] = 3
 
 BlockedDomainOutcome = Literal["blocked", "clean", "ignore"]
+PostDeliverableQAKind = Literal["none", "visual", "browser"]
 
 _SCRATCH_PATH_PARTS: Final[frozenset[str]] = frozenset(
     {
@@ -106,6 +110,28 @@ _DELIVERABLE_SUFFIXES: Final[frozenset[str]] = (
 )
 _HARD_CAPPED_VISUAL_QA_TOOLS: Final[frozenset[str]] = frozenset(
     {"inspect_images", "managed_browser_take_screenshot"}
+)
+_IMAGE_FILE_SUFFIXES: Final[frozenset[str]] = frozenset(
+    {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".svg"}
+)
+_BASELINE_SKIP_DIRS: Final[frozenset[str]] = _SCRATCH_PATH_PARTS | frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        "venv",
+        "dist",
+        "build",
+        "target",
+        "vendor",
+        "renders",
+        "screenshots",
+    }
+)
+_USER_IMAGE_TOKEN_RE: Final = re.compile(
+    r"""(?P<path>(?:[A-Za-z]:[\\/]|[~./\\])?[^\s'"`<>|*?()[\]{}:;，。！？、]+\.(?:png|jpe?g|webp|gif|bmp|tiff?|svg))(?![A-Za-z0-9_])""",
+    re.IGNORECASE,
 )
 _URL_IN_COMMAND_RE: Final = re.compile(r"https?://[^\s'\"<>\\]+", re.IGNORECASE)
 
@@ -262,9 +288,269 @@ def is_local_url(url: str) -> bool:
     return _host_is_non_external(parsed.hostname or "")
 
 
+def _resolve_candidate_path(raw_path: str, resolved_ws: Path | None) -> Path | None:
+    stripped = raw_path.strip()
+    if not stripped or stripped.startswith(("http://", "https://", "data:")):
+        return None
+    if stripped.startswith("file://"):
+        parsed = urlparse(stripped)
+        stripped = parsed.path or ""
+        if not stripped:
+            return None
+    cand = Path(stripped).expanduser()
+    if not cand.is_absolute() and resolved_ws is not None:
+        cand = resolved_ws / cand
+    return cand.resolve(strict=False)
+
+
+def file_signature(path: Path) -> tuple[int, int] | None:
+    """Return ``(st_size, st_mtime_ns)`` for a regular file, or ``None``."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (st.st_size, st.st_mtime_ns)
+
+
+def snapshot_preexisting_workspace_images(
+    workspace_dir: str | None,
+    *,
+    max_entries: int = 512,
+    max_depth: int = 2,
+) -> dict[str, tuple[int, int]]:
+    """Bounded breadth-first snapshot of workspace images present before a run."""
+    if not workspace_dir:
+        return {}
+    try:
+        root = Path(workspace_dir).expanduser().resolve(strict=False)
+        if not root.is_dir():
+            return {}
+    except OSError:
+        return {}
+
+    found: dict[str, tuple[int, int]] = {}
+    queue: deque[tuple[Path, int]] = deque([(root, 0)])
+    scanned = 0
+    while queue and scanned < max_entries:
+        current_dir, depth = queue.popleft()
+        try:
+            with os.scandir(current_dir) as it:
+                for entry in it:
+                    scanned += 1
+                    if scanned > max_entries:
+                        break
+                    name_low = entry.name.casefold()
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if (
+                                depth < max_depth
+                                and not name_low.startswith(".")
+                                and name_low not in _BASELINE_SKIP_DIRS
+                            ):
+                                queue.append((Path(entry.path), depth + 1))
+                            continue
+                        if Path(name_low).suffix in _IMAGE_FILE_SUFFIXES and not name_low.startswith(
+                            _HELPER_PREFIXES
+                        ):
+                            st = entry.stat(follow_symlinks=False)
+                            if stat.S_ISREG(st.st_mode):
+                                norm = str(Path(entry.path).resolve(strict=False))
+                                found[norm] = (st.st_size, st.st_mtime_ns)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return found
+
+
+def extract_user_referenced_image_paths(
+    messages: Iterable[Any],
+    workspace_dir: str | None = None,
+) -> set[str]:
+    """Extract normalized image paths mentioned in genuine user messages."""
+    resolved_ws = (
+        Path(workspace_dir).expanduser().resolve(strict=False)
+        if workspace_dir
+        else None
+    )
+    paths: set[str] = set()
+    for msg in messages:
+        if getattr(msg, "role", None) != "user":
+            continue
+        if getattr(msg, "source", "user") != "user":
+            continue
+        content = getattr(msg, "content", None)
+        texts: list[str] = []
+        if isinstance(content, str):
+            texts.append(content)
+        elif isinstance(content, list):
+            for block in content:
+                if not isinstance(block, Mapping):
+                    continue
+                if block.get("type") == "text" and isinstance(block.get("text"), str):
+                    texts.append(block["text"])
+                for key in ("image_url", "file_url", "resource", "source"):
+                    val = block.get(key)
+                    if isinstance(val, Mapping):
+                        val = val.get("url") or val.get("uri") or val.get("path")
+                    if isinstance(val, str):
+                        cand = _resolve_candidate_path(val, resolved_ws)
+                        if cand is not None and cand.suffix.casefold() in _IMAGE_FILE_SUFFIXES:
+                            paths.add(str(cand))
+        for text in texts:
+            for matched in _USER_IMAGE_TOKEN_RE.finditer(text):
+                cand = _resolve_candidate_path(matched.group("path"), resolved_ws)
+                if cand is not None:
+                    paths.add(str(cand))
+    return paths
+
+
+def extract_tool_generated_paths(
+    tool_name: str,
+    arguments: Mapping[str, Any],
+    result: Any,
+    workspace_dir: str | None = None,
+) -> tuple[str, ...]:
+    """Return canonical paths created or overwritten by a successful tool call."""
+    if not bool(getattr(result, "success", False)):
+        return ()
+    raw_output = getattr(result, "raw_output", None)
+    raw_dict = raw_output if isinstance(raw_output, Mapping) else {}
+
+    if tool_name == "write_file":
+        state = raw_dict.get("transaction_state")
+        if state is not None and state != "committed":
+            return ()
+        if arguments.get("cancel") is True:
+            return ()
+        if arguments.get("chunk_index") is not None and arguments.get("final") is not True:
+            return ()
+    elif tool_name == "staged_file_write":
+        action = str(arguments.get("action") or raw_dict.get("action") or "").casefold()
+        if action != "commit":
+            return ()
+    elif tool_name == "publish_artifact":
+        action = str(arguments.get("action") or "publish").casefold()
+        if action not in {"publish", "commit"}:
+            return ()
+    elif tool_name not in {
+        "edit_file",
+        "append_file",
+        "generate_image",
+        "edit_image",
+        "managed_browser_take_screenshot",
+    } and raw_dict.get("type") not in {"artifact", "intermediate_asset"}:
+        return ()
+
+    resolved_ws = (
+        Path(workspace_dir).expanduser().resolve(strict=False)
+        if workspace_dir
+        else None
+    )
+    candidates: list[str] = []
+    for raw_val in (
+        raw_dict.get("abs_path"),
+        raw_dict.get("absolute_path"),
+        raw_dict.get("output_path"),
+        raw_dict.get("saved_path"),
+        raw_dict.get("path"),
+        arguments.get("path"),
+        arguments.get("file_path"),
+        arguments.get("output_path"),
+        arguments.get("filename") if tool_name == "managed_browser_take_screenshot" else None,
+    ):
+        if isinstance(raw_val, str) and raw_val.strip():
+            cand = _resolve_candidate_path(raw_val, resolved_ws)
+            if cand is not None:
+                norm_str = str(cand)
+                if norm_str not in candidates:
+                    candidates.append(norm_str)
+    return tuple(candidates)
+
+
+def _is_single_input_image_target(
+    raw_path: str,
+    *,
+    resolved_ws: Path | None,
+    known_input_paths: Set[str] = frozenset(),
+    input_file_signatures: Mapping[str, tuple[int, int]] | None = None,
+    preexisting_images: Mapping[str, tuple[int, int]] | None = None,
+    generated_paths: Set[str] = frozenset(),
+    run_started_ns: int | None = None,
+) -> bool:
+    norm = _resolve_candidate_path(raw_path, resolved_ws)
+    if norm is None:
+        return False
+    norm_str = str(norm)
+    if norm_str in generated_paths:
+        return False
+
+    in_workspace = resolved_ws is not None and norm.is_relative_to(resolved_ws)
+    rel_parts = norm.relative_to(resolved_ws).parts if in_workspace else norm.parts
+    parent_parts_low = {p.casefold() for p in rel_parts[:-1]}
+
+    if parent_parts_low & _INPUT_ONLY_DIR_PARTS:
+        return True
+
+    if norm_str in known_input_paths:
+        if input_file_signatures and norm_str in input_file_signatures:
+            sig = file_signature(norm)
+            return sig is not None and sig == input_file_signatures[norm_str]
+        return True
+
+    if preexisting_images is not None and norm_str in preexisting_images:
+        sig = file_signature(norm)
+        return sig is not None and sig == preexisting_images[norm_str]
+
+    if resolved_ws is not None and not in_workspace:
+        if parent_parts_low & _BASELINE_SKIP_DIRS or norm.name.casefold().startswith(
+            _HELPER_PREFIXES
+        ):
+            return False
+        if not _is_system_temp_path(norm):
+            return True
+        sys_tmp_roots = {
+            Path("/tmp").resolve(strict=False),
+            Path(tempfile.gettempdir()).resolve(strict=False),
+        }
+        if (
+            _is_system_temp_path(resolved_ws)
+            and resolved_ws.parent not in sys_tmp_roots
+            and norm.is_relative_to(resolved_ws.parent)
+            and norm.parent != resolved_ws.parent
+        ):
+            return True
+        if run_started_ns is not None:
+            sig = file_signature(norm)
+            if sig is not None and sig[1] + 50_000_000 < run_started_ns:
+                return True
+        return False
+
+    if (
+        run_started_ns is not None
+        and not (parent_parts_low & _SCRATCH_PATH_PARTS)
+        and not norm.name.casefold().startswith(_HELPER_PREFIXES)
+    ):
+        sig = file_signature(norm)
+        if sig is not None and sig[1] + 50_000_000 < run_started_ns:
+            return True
+
+    return False
+
+
 def _inspect_targets_only_input_assets(
     arguments: Mapping[str, Any],
     workspace_dir: str | None = None,
+    *,
+    known_input_paths: Set[str] = frozenset(),
+    input_file_signatures: Mapping[str, tuple[int, int]] | None = None,
+    preexisting_images: Mapping[str, tuple[int, int]] | None = None,
+    generated_paths: Set[str] = frozenset(),
+    run_started_ns: int | None = None,
 ) -> bool:
     raw_paths = arguments.get("image_paths") or arguments.get("paths")
     if not isinstance(raw_paths, list) or not raw_paths:
@@ -279,18 +565,52 @@ def _inspect_targets_only_input_assets(
         if not isinstance(item, str) or not item.strip():
             continue
         checked += 1
-        cand = Path(item.strip()).expanduser()
-        if not cand.is_absolute() and resolved_ws is not None:
-            cand = resolved_ws / cand
-        norm = cand.resolve(strict=False)
-        parts = (
-            norm.relative_to(resolved_ws).parts
-            if resolved_ws is not None and norm.is_relative_to(resolved_ws)
-            else norm.parts
-        )
-        if not ({p.casefold() for p in parts[:-1]} & _INPUT_ONLY_DIR_PARTS):
+        if not _is_single_input_image_target(
+            item,
+            resolved_ws=resolved_ws,
+            known_input_paths=known_input_paths,
+            input_file_signatures=input_file_signatures,
+            preexisting_images=preexisting_images,
+            generated_paths=generated_paths,
+            run_started_ns=run_started_ns,
+        ):
             return False
     return checked > 0
+
+
+def classify_post_deliverable_qa_call(
+    tool_name: str,
+    arguments: Mapping[str, Any],
+    *,
+    browser_on_local_url: bool = False,
+    workspace_dir: str | None = None,
+    known_input_paths: Set[str] = frozenset(),
+    input_file_signatures: Mapping[str, tuple[int, int]] | None = None,
+    preexisting_images: Mapping[str, tuple[int, int]] | None = None,
+    generated_paths: Set[str] = frozenset(),
+    run_started_ns: int | None = None,
+) -> PostDeliverableQAKind:
+    """Classify a tool call into ``'visual'``, ``'browser'``, or ``'none'``."""
+    if tool_name == "inspect_images":
+        if _inspect_targets_only_input_assets(
+            arguments,
+            workspace_dir=workspace_dir,
+            known_input_paths=known_input_paths,
+            input_file_signatures=input_file_signatures,
+            preexisting_images=preexisting_images,
+            generated_paths=generated_paths,
+            run_started_ns=run_started_ns,
+        ):
+            return "none"
+        return "visual"
+    if tool_name == "managed_browser_take_screenshot":
+        return "visual" if browser_on_local_url else "none"
+    if tool_name in {"managed_browser_snapshot", "managed_browser_evaluate"}:
+        return "browser" if browser_on_local_url else "none"
+    if tool_name == "managed_browser_navigate":
+        url = arguments.get("url")
+        return "browser" if isinstance(url, str) and is_local_url(url) else "none"
+    return "none"
 
 
 def is_post_deliverable_qa_call(
@@ -299,22 +619,27 @@ def is_post_deliverable_qa_call(
     *,
     browser_on_local_url: bool = False,
     workspace_dir: str | None = None,
+    known_input_paths: Set[str] = frozenset(),
+    input_file_signatures: Mapping[str, tuple[int, int]] | None = None,
+    preexisting_images: Mapping[str, tuple[int, int]] | None = None,
+    generated_paths: Set[str] = frozenset(),
+    run_started_ns: int | None = None,
 ) -> bool:
     """Return whether a tool call inspects/verifies a locally built artifact."""
-    if tool_name == "inspect_images":
-        return not _inspect_targets_only_input_assets(
-            arguments, workspace_dir=workspace_dir
+    return (
+        classify_post_deliverable_qa_call(
+            tool_name,
+            arguments,
+            browser_on_local_url=browser_on_local_url,
+            workspace_dir=workspace_dir,
+            known_input_paths=known_input_paths,
+            input_file_signatures=input_file_signatures,
+            preexisting_images=preexisting_images,
+            generated_paths=generated_paths,
+            run_started_ns=run_started_ns,
         )
-    if tool_name in {
-        "managed_browser_take_screenshot",
-        "managed_browser_snapshot",
-        "managed_browser_evaluate",
-    }:
-        return browser_on_local_url
-    if tool_name == "managed_browser_navigate":
-        url = arguments.get("url")
-        return isinstance(url, str) and is_local_url(url)
-    return False
+        != "none"
+    )
 
 
 def is_hard_capped_visual_qa_tool(
@@ -323,6 +648,11 @@ def is_hard_capped_visual_qa_tool(
     *,
     browser_on_local_url: bool = True,
     workspace_dir: str | None = None,
+    known_input_paths: Set[str] = frozenset(),
+    input_file_signatures: Mapping[str, tuple[int, int]] | None = None,
+    preexisting_images: Mapping[str, tuple[int, int]] | None = None,
+    generated_paths: Set[str] = frozenset(),
+    run_started_ns: int | None = None,
 ) -> bool:
     """Only screenshot/vision inspection of built artifacts hits the hard QA cap."""
     if tool_name not in _HARD_CAPPED_VISUAL_QA_TOOLS:
@@ -330,7 +660,13 @@ def is_hard_capped_visual_qa_tool(
     if tool_name == "managed_browser_take_screenshot":
         return browser_on_local_url
     if arguments is not None and _inspect_targets_only_input_assets(
-        arguments, workspace_dir=workspace_dir
+        arguments,
+        workspace_dir=workspace_dir,
+        known_input_paths=known_input_paths,
+        input_file_signatures=input_file_signatures,
+        preexisting_images=preexisting_images,
+        generated_paths=generated_paths,
+        run_started_ns=run_started_ns,
     ):
         return False
     return True

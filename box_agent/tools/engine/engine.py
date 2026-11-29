@@ -142,6 +142,11 @@ class DefaultToolEngine:
             logger=_log,
             has_publish_artifact="publish_artifact" in self._tools,
         )
+        self._budget.sync_user_messages(
+            context.messages, workspace_dir=context.workspace_dir
+        )
+        if self._references is not None:
+            self._budget.record_chat_reference_paths(self._references.paths)
         self._step_blocked_all_tools = False
         self._search = WebSearchPolicy(options.web_search_batch_size, options.tool_call_limits.get("web_search", 0))
         self._recovery: _ModelHistoryPlaceholderRecovery | None = None
@@ -239,14 +244,30 @@ class DefaultToolEngine:
             guidance.extend(budget.pending_deliverable_guidance)
             budget.pending_deliverable_guidance.clear()
         visual_count = budget.visual_deliverable_count()
-        if visual_count > 0 and not budget.visual_qa_guidance_injected:
-            soft_qa_limit, _ = post_deliverable_qa_limits(visual_count)
-            if budget.post_deliverable_qa_calls >= soft_qa_limit:
+        if visual_count > 0:
+            soft_qa_limit, hard_qa_limit = post_deliverable_qa_limits(visual_count)
+            if (
+                not budget.visual_qa_guidance_injected
+                and budget.post_deliverable_qa_calls >= soft_qa_limit
+            ):
                 budget.visual_qa_guidance_injected = True
                 guidance.append(
                     visual_qa_budget_guidance(
                         budget.post_deliverable_qa_calls,
                         soft_qa_limit,
+                        has_publish_artifact=has_publish,
+                    )
+                )
+            elif (
+                not budget.visual_qa_guidance_injected
+                and not budget.browser_qa_guidance_injected
+                and budget.post_deliverable_browser_qa_calls >= hard_qa_limit
+            ):
+                budget.browser_qa_guidance_injected = True
+                guidance.append(
+                    visual_qa_budget_guidance(
+                        budget.post_deliverable_browser_qa_calls,
+                        hard_qa_limit,
                         has_publish_artifact=has_publish,
                     )
                 )
@@ -505,6 +526,10 @@ class DefaultToolEngine:
         )
         self._budget.record_delegated_tool_budget(call.name, result.raw_output, call.call_id)
         if call.executed:
+            if call.screenshot_target is not None and result.success:
+                self._budget.record_generated_path(
+                    str(call.screenshot_target.resolve(strict=False))
+                )
             self._budget.observe_completed_call(
                 call.name,
                 call.arguments,
@@ -649,6 +674,9 @@ class DefaultToolEngine:
     async def _execute_calls(self, prepared: PreparedTools, calls: list[ToolCall],
                              control: ToolStepControl) -> AsyncIterator[AgentEvent | ToolStepSummary]:
         context = self._context
+        self._budget.sync_user_messages(
+            context.messages, workspace_dir=context.workspace_dir
+        )
         self._step_blocked_all_tools = (
             control.allowed_names is not None and len(control.allowed_names) == 0
         )
