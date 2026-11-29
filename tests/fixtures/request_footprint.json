@@ -3,12 +3,12 @@
  "unit": "utf8_bytes_compact_json",
  "scenarios": {
   "acp_general_chat": {
-   "system_bytes": 32152,
-   "system_sha256": "30e332f8f983171d",
+   "system_bytes": 32427,
+   "system_sha256": "eb40a400815a208f",
    "tools_bytes": 22477,
    "tool_count": 12,
    "messages_bytes": 218,
-   "request_bytes": 55147,
+   "request_bytes": 55422,
    "tools": {
     "bash": {
      "bytes": 3602,
@@ -85,12 +85,12 @@
    }
   },
   "acp_code_agent_chat": {
-   "system_bytes": 34511,
-   "system_sha256": "f6c7535140dab6be",
+   "system_bytes": 34786,
+   "system_sha256": "863798a265e697b7",
    "tools_bytes": 24402,
    "tool_count": 14,
    "messages_bytes": 218,
-   "request_bytes": 59458,
+   "request_bytes": 59733,
    "tools": {
     "bash": {
      "bytes": 3602,
@@ -179,12 +179,12 @@
    }
   },
   "acp_data_analysis_chat": {
-   "system_bytes": 38662,
-   "system_sha256": "682f7a7845c91424",
+   "system_bytes": 38937,
+   "system_sha256": "0c449bc5e9c29880",
    "tools_bytes": 22477,
    "tool_count": 12,
    "messages_bytes": 218,
-   "request_bytes": 62201,
+   "request_bytes": 62476,
    "tools": {
     "bash": {
      "bytes": 3602,
@@ -261,12 +261,12 @@
    }
   },
   "acp_general_csv": {
-   "system_bytes": 32152,
-   "system_sha256": "30e332f8f983171d",
+   "system_bytes": 32427,
+   "system_sha256": "eb40a400815a208f",
    "tools_bytes": 22477,
    "tool_count": 12,
    "messages_bytes": 7348,
-   "request_bytes": 62277,
+   "request_bytes": 62552,
    "tools": {
     "bash": {
      "bytes": 3602,
