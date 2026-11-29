@@ -338,6 +338,8 @@ uv run python -m box_agent.trace_viewer.server --port 8766
 
 ## ACP 与编辑器集成
 
+主聊天请求收到小浣熊网关返回的 HTTP 429 时，`200103`、`200108`、`200109`、`200110` 四个业务码使用服务端提供的展示文案。ACP 轮次结果的 `_meta.error` 携带同一文案。收到 `200109` 时，当前轮次立即结束，`_meta.errorDetails.retryable` 为 `false`。
+
 Box Agent 支持 [Agent Communication Protocol](https://github.com/nichochar/agent-client-protocol)，可嵌入编辑器和应用。
 
 **Zed Editor** — 在 `settings.json` 中添加：

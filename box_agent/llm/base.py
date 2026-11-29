@@ -117,7 +117,7 @@ class LLMClientBase(ABC):
             and self.api_key.strip() in HOSTED_AUTH_API_KEY_PLACEHOLDERS
         )
 
-    async def _call_with_hosted_auth_retry(self, operation):
+    async def _call_with_hosted_auth_retry(self, operation, *, main_chat: bool = False):
         """Recover a rejected file token once, before any stream is consumed."""
         from .error_messages import is_hosted_provider_auth_rejection
 
@@ -152,7 +152,7 @@ class LLMClientBase(ABC):
         try:
             return await call_once()
         except Exception as first:
-            if not uses_file or not is_hosted_provider_auth_rejection(first):
+            if not uses_file or not is_hosted_provider_auth_rejection(first, main_chat=main_chat):
                 raise
             # Prefer the credential actually sent, including pre-request refresh.
             request = getattr(first, "request", None)
@@ -167,7 +167,7 @@ class LLMClientBase(ABC):
             try:
                 return await call_once()
             except Exception as second:
-                if is_hosted_provider_auth_rejection(second):
+                if is_hosted_provider_auth_rejection(second, main_chat=main_chat):
                     raise HostedAuthRequiredError("登录态已过期，请重新登录") from second
                 raise
 

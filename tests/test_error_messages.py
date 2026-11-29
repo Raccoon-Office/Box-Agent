@@ -2,12 +2,16 @@
 
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from box_agent.llm.error_messages import (
     classify_llm_error,
+    client_error_details,
     extract_llm_error_code,
     humanize_llm_error,
+    is_gateway_chat_url,
+    is_retryable_llm_error,
     structured_llm_error,
 )
 from box_agent.retry import RetryExhaustedError, StreamInterrupted
@@ -62,6 +66,77 @@ def test_auth_error():
 def test_rate_limit_error():
     exc = _FakeAPIError("Rate limit reached for requests", status_code=429)
     assert classify_llm_error(exc).category == "rate_limit"
+
+
+_CHAT_URL = "https://xiaohuanxiong.com/api/web/llm/v2/chat/completions"
+
+
+def _chat_error(body, *, url=_CHAT_URL, status=429):
+    exc = _FakeAPIError("provider error", status_code=status, body=body)
+    exc.response = httpx.Response(status, request=httpx.Request("POST", url), headers={"x-request-id": "req-1"})
+    return exc
+
+
+@pytest.mark.parametrize("code,shape", [
+    (200103, "gateway"), (200108, "openai"), (200109, "openai"), (200110, "sdk"),
+])
+def test_main_chat_reports_gateway_display_text_verbatim(code, shape):
+    # Include a classifier token and whitespace to prove that the message is
+    # displayed as data and that the structured code controls classification.
+    message = f"  服务端原文：content_filter [{code}] "
+    body = {"code": str(code), "message": message}
+    if shape == "gateway":
+        body.update(message="limiter_request_error", details=message)
+    elif shape == "openai":
+        body = {"error": body}
+    else:
+        body["type"] = "rate_limit_error"
+    exc = RetryExhaustedError(_chat_error(body), attempts=1)
+    details = client_error_details(exc, SimpleNamespace(provider="openai", model="model"), chat=True)
+    assert details["message"] == message
+    assert details["category"] == details["reason"] == "rate_limit"
+    assert details["code"] == code
+    assert details["retryable"] is (code != 200109)
+    assert details["requestId"] == "req-1"
+    assert is_retryable_llm_error(exc, main_chat=True) is (code != 200109)
+
+
+@pytest.mark.parametrize("body", [
+    {"code": 200109, "message": "limiter_request_error"},
+    {"code": 200109, "details": [], "message": "internal identifier"},
+    {"code": 200109, "biz_code": "ban", "message": "internal identifier"},
+    {"details": "unrelated outer detail", "error": {"code": 200109, "message": " "}},
+])
+def test_main_chat_ban_without_display_text_keeps_friendly_429_and_stops_retry(body):
+    exc = _chat_error(body)
+    details = client_error_details(exc, object(), chat=True)
+    assert details["message"] == humanize_llm_error(_chat_error({}))
+    assert details["code"] == 200109
+    assert details["retryable"] is False
+    assert not is_retryable_llm_error(exc, main_chat=True)
+
+
+@pytest.mark.parametrize("chat,url,status,code", [
+    (False, _CHAT_URL, 429, 200109),
+    (True, _CHAT_URL, 503, 200109),
+    (True, _CHAT_URL, 429, 200111),
+    (True, _CHAT_URL.replace("xiaohuanxiong.com", "example.com"), 429, 200109),
+    (True, _CHAT_URL.replace("chat/completions", "images/gen"), 429, 200109),
+])
+def test_unrelated_calls_keep_existing_provider_error_behavior(chat, url, status, code):
+    exc = _chat_error({"error": {"code": code, "message": "来自服务端的文案"}}, url=url, status=status)
+    details = client_error_details(exc, object(), chat=chat)
+    assert details == structured_llm_error(exc)
+    assert details["message"] != "来自服务端的文案"
+    assert is_retryable_llm_error(exc, main_chat=chat)
+
+
+def test_private_gateway_scopes_rate_limits_to_configured_service_path(monkeypatch):
+    monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "true")
+    monkeypatch.setenv("RACCOON_PRIVATE_OFFICE_URL", "https://tenant.example/office")
+    assert is_gateway_chat_url("https://tenant.example/office/api/web/llm/v2/chat/completions")
+    assert not is_gateway_chat_url("https://tenant.example/other/api/web/llm/v2/chat/completions")
+    assert not is_gateway_chat_url(_CHAT_URL)
 
 
 def test_bad_request_with_status_digits_in_request_id_is_not_rate_limited():
