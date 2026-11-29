@@ -214,8 +214,11 @@ class ImageContext:
         if not stat.S_ISREG(st.st_mode) or st.st_size > 20 * 1024 * 1024:
             return True
         try:
+            digest = hashlib.sha256()
             with path.open("rb") as handle:
-                actual_sha = hashlib.file_digest(handle, "sha256").hexdigest()
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            actual_sha = digest.hexdigest()
             return actual_sha != expected_sha
         except OSError:
             return False
