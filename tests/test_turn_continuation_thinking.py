@@ -6,7 +6,12 @@ import httpx
 from openai import AsyncOpenAI
 import pytest
 
-from box_agent.core import run_agent_loop
+from functools import partial
+
+from box_agent.core import run_agent_loop as _run_agent_loop
+
+# These tests exercise the opt-in model judge; the loop default is off.
+run_agent_loop = partial(_run_agent_loop, turn_continuation_judge_enabled=True)
 from box_agent.events import DoneEvent, StopReason
 from box_agent.llm.llm_wrapper import LLMClient
 from box_agent.schema import LLMProvider, Message

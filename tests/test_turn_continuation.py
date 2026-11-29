@@ -8,7 +8,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from box_agent.core import run_agent_loop
+from functools import partial
+
+from box_agent.core import run_agent_loop as _run_agent_loop
+
+# These tests exercise the opt-in model judge; the loop default is off.
+run_agent_loop = partial(_run_agent_loop, turn_continuation_judge_enabled=True)
 from box_agent.events import DoneEvent, ErrorEvent, InjectedMessageEvent, StepEnd, StepStart, StopReason, ToolCallResult
 from box_agent.schema import FunctionCall, LLMResponse, Message, StreamEvent, ToolCall
 from box_agent.tools.base import Tool, ToolResult
@@ -460,6 +465,23 @@ class SearchTool(Tool):
 
 async def _collect_events(generator):
     return [event async for event in generator]
+
+
+@pytest.mark.asyncio
+async def test_text_only_reply_ends_turn_without_judge_by_default() -> None:
+    """Claude Code / Codex parity: no tool calls ends the turn, no extra request."""
+    promise = "我会继续创建文件。"
+    llm = MockLLM([LLMResponse(content=promise, finish_reason="stop")])
+    tool = SearchTool()
+    events = await _collect_events(_run_agent_loop(
+        llm=llm, messages=[Message(role="user", content="创建文件。")],
+        tools={tool.name: tool}, max_steps=5,
+    ))
+
+    assert llm.calls == 1
+    assert llm.judge_messages == []
+    assert not any(isinstance(event, InjectedMessageEvent) for event in events)
+    assert events[-1] == DoneEvent(stop_reason=StopReason.END_TURN, final_content=promise)
 
 
 @pytest.mark.asyncio

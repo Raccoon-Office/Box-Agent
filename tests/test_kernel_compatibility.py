@@ -188,6 +188,7 @@ LOOP_SIGNATURE = (
     ("kernel_services", inspect.Parameter.KEYWORD_ONLY, None),
     ("run_control", inspect.Parameter.KEYWORD_ONLY, None),
     ("completion_checks_enabled", inspect.Parameter.KEYWORD_ONLY, True),
+    ("turn_continuation_judge_enabled", inspect.Parameter.KEYWORD_ONLY, False),
 )
 
 INVOKE_TOOL_SIGNATURE = (
@@ -333,6 +334,7 @@ def test_kernel_exports_agent_loop_implementation_entrypoints() -> None:
             "kernel_services",
             "run_control",
             "completion_checks_enabled",
+            "turn_continuation_judge_enabled",
         )
     kernel_services = inspect.signature(kernel.run_agent_loop).parameters["_services"]
     assert kernel_services.kind is inspect.Parameter.KEYWORD_ONLY

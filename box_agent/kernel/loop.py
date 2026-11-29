@@ -700,6 +700,7 @@ async def _run_agent_loop_impl(
     run_control: Any | None = None,
     initial_context_transition: InitialContextTransition | None = None,
     completion_checks_enabled: bool = True,
+    turn_continuation_judge_enabled: bool = False,
     tool_run_context_sink: Callable[[ToolRunContext], None] | None = None,
 ) -> AsyncIterator[AgentEvent]:
     """Execute the agent loop, yielding structured events.
@@ -744,6 +745,10 @@ async def _run_agent_loop_impl(
             parent turn can continue.
         artifact_detection_enabled: If False, skip cwd-rooted artifact
             snapshotting and detection.
+        turn_continuation_judge_enabled: If True, ask the model after each
+            text-only final reply whether it stopped before finishing and
+            re-prompt it (bounded). Off by default: a reply without tool calls
+            ends the turn, matching Claude Code / Codex.
         truncation_continuation_enabled: If True (default), re-prompt the
             model once when a reply ends mid-sentence while the provider
             reported a normal finish, so the answer completes in the same
@@ -2988,63 +2993,68 @@ async def _run_agent_loop_impl(
             # assistant_msg was appended above; pass the live transcript so the
             # judge can fork it without reconstructing or duplicating candidate
             # text.  The judge request itself is kept out of this list.
-            try:
-                continuation = await turn_continuation.evaluate(
-                    llm=llm,
-                    messages=messages,
-                    facts=ContinuationJudgeFacts(
-                        user_request=continuation_user_request,
-                        decision_tool_available=(
-                            "request_user_decision" in offered_tools_by_name
+            # Like Claude Code / Codex, a text-only reply ends the turn by
+            # default; the model judge is an explicit opt-in because it costs a
+            # full-context request (no prompt-cache reuse) on every final answer.
+            continuation = None
+            if turn_continuation_judge_enabled:
+                try:
+                    continuation = await turn_continuation.evaluate(
+                        llm=llm,
+                        messages=messages,
+                        facts=ContinuationJudgeFacts(
+                            user_request=continuation_user_request,
+                            decision_tool_available=(
+                                "request_user_decision" in offered_tools_by_name
+                            ),
                         ),
-                    ),
-                    finish_reason=response.finish_reason,
-                    tools_available=bool(tool_list) and not step_budget_exhausted,
-                    thinking_enabled=thinking_enabled,
-                    step=step,
-                    max_steps=max_steps,
-                    cancelled=cancelled(),
-                    session_id=session_id,
-                    turn_id=turn_id,
-                    title=title,
-                    timeout_seconds=effective_provider_stale_seconds,
-                    should_interrupt=lambda: cancelled() or (
-                        inject_queue is not None and not inject_queue.empty()
-                    ),
-                )
-            except (ContinuationJudgeTimeout, ContinuationLimitReached) as exc:
-                if cancelled() or (inject_queue is not None and not inject_queue.empty()):
-                    continuation = None
-                else:
-                    if isinstance(exc, ContinuationJudgeTimeout):
-                        msg = "任务结束检查超时，暂时无法确认任务完成。已有输出已保留，请重试。"
-                        code, category = "TURN_COMPLETION_CHECK_TIMEOUT", "timeout"
-                        details = {"source": "turn_continuation", "timeoutSeconds": effective_provider_stale_seconds}
+                        finish_reason=response.finish_reason,
+                        tools_available=bool(tool_list) and not step_budget_exhausted,
+                        thinking_enabled=thinking_enabled,
+                        step=step,
+                        max_steps=max_steps,
+                        cancelled=cancelled(),
+                        session_id=session_id,
+                        turn_id=turn_id,
+                        title=title,
+                        timeout_seconds=effective_provider_stale_seconds,
+                        should_interrupt=lambda: cancelled() or (
+                            inject_queue is not None and not inject_queue.empty()
+                        ),
+                    )
+                except (ContinuationJudgeTimeout, ContinuationLimitReached) as exc:
+                    if cancelled() or (inject_queue is not None and not inject_queue.empty()):
+                        continuation = None
                     else:
-                        msg = "自动续执行预算已用尽，任务仍未完成。已有输出已保留，请继续任务。"
-                        code, category = "TURN_COMPLETION_INCOMPLETE", "incomplete"
-                        details = {"source": "turn_continuation", "reason": "continuation_limit"}
-                    elapsed = perf_counter() - step_start
-                    total = perf_counter() - run_start
-                    if hook_mgr.hooks:
-                        await hook_mgr.fire_step_end(
+                        if isinstance(exc, ContinuationJudgeTimeout):
+                            msg = "任务结束检查超时，暂时无法确认任务完成。已有输出已保留，请重试。"
+                            code, category = "TURN_COMPLETION_CHECK_TIMEOUT", "timeout"
+                            details = {"source": "turn_continuation", "timeoutSeconds": effective_provider_stale_seconds}
+                        else:
+                            msg = "自动续执行预算已用尽，任务仍未完成。已有输出已保留，请继续任务。"
+                            code, category = "TURN_COMPLETION_INCOMPLETE", "incomplete"
+                            details = {"source": "turn_continuation", "reason": "continuation_limit"}
+                        elapsed = perf_counter() - step_start
+                        total = perf_counter() - run_start
+                        if hook_mgr.hooks:
+                            await hook_mgr.fire_step_end(
+                                step=step + 1,
+                                elapsed_seconds=elapsed,
+                                total_elapsed_seconds=total,
+                            )
+                            await hook_mgr.fire_error(message=msg, is_fatal=True, exception=exc)
+                            await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=msg)
+                        yield StepEnd(
                             step=step + 1,
                             elapsed_seconds=elapsed,
                             total_elapsed_seconds=total,
                         )
-                        await hook_mgr.fire_error(message=msg, is_fatal=True, exception=exc)
-                        await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=msg)
-                    yield StepEnd(
-                        step=step + 1,
-                        elapsed_seconds=elapsed,
-                        total_elapsed_seconds=total,
-                    )
-                    yield ErrorEvent(
-                        message=msg, is_fatal=True, exception=exc,
-                        error_code=code, error_category=category, error_details=details,
-                    )
-                    yield DoneEvent(stop_reason=StopReason.ERROR, final_content=msg)
-                    return
+                        yield ErrorEvent(
+                            message=msg, is_fatal=True, exception=exc,
+                            error_code=code, error_category=category, error_details=details,
+                        )
+                        yield DoneEvent(stop_reason=StopReason.ERROR, final_content=msg)
+                        return
             # Re-enter the existing cancellation/queue handlers before accepting
             # a verdict made while the user was cancelling or changing the task.
             if cancelled() or (inject_queue is not None and not inject_queue.empty()):
@@ -3472,6 +3482,7 @@ async def run_agent_loop(
     context_resource_dedup_enabled: bool = True,
     session_turn: int | None = None,
     completion_checks_enabled: bool = True,
+    turn_continuation_judge_enabled: bool = False,
 ) -> AsyncIterator[AgentEvent]:
     """Run with capabilities resolved by the outer composition layer."""
     run_arguments = dict(locals())
