@@ -507,12 +507,10 @@ def _is_single_input_image_target(
         return sig is not None and sig == preexisting_images[norm_str]
 
     if resolved_ws is not None and not in_workspace:
-        if parent_parts_low & _BASELINE_SKIP_DIRS or norm.name.casefold().startswith(
-            _HELPER_PREFIXES
-        ):
+        if norm.name.casefold().startswith(_HELPER_PREFIXES):
             return False
         if not _is_system_temp_path(norm):
-            return True
+            return not bool(parent_parts_low & _BASELINE_SKIP_DIRS)
         sys_tmp_roots = {
             Path("/tmp").resolve(strict=False),
             Path(tempfile.gettempdir()).resolve(strict=False),
@@ -523,11 +521,20 @@ def _is_single_input_image_target(
             and norm.is_relative_to(resolved_ws.parent)
             and norm.parent != resolved_ws.parent
         ):
-            return True
+            sibling_parts_low = {
+                p.casefold() for p in norm.relative_to(resolved_ws.parent).parts[:-1]
+            }
+            return not bool(sibling_parts_low & _BASELINE_SKIP_DIRS)
         if run_started_ns is not None:
-            sig = file_signature(norm)
-            if sig is not None and sig[1] + 50_000_000 < run_started_ns:
-                return True
+            ext_parts = norm.parts
+            for tmp_root in sys_tmp_roots:
+                if norm.is_relative_to(tmp_root):
+                    ext_parts = norm.relative_to(tmp_root).parts
+                    break
+            if not ({p.casefold() for p in ext_parts[:-1]} & _BASELINE_SKIP_DIRS):
+                sig = file_signature(norm)
+                if sig is not None and sig[1] + 50_000_000 < run_started_ns:
+                    return True
         return False
 
     if (

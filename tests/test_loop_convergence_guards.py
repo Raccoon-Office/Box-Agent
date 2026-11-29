@@ -506,6 +506,22 @@ def test_visual_qa_budget_exempts_root_and_user_referenced_inputs_and_separates_
     )
     assert allowed_overwritten is False
 
+    # Linux /tmp/pytest-of-runner/... path structure: leading /tmp mount component must not
+    # be mistaken for a workspace "tmp/" scratch directory on sibling reference folders.
+    assert budget.reserve(
+        "inspect_images",
+        {"image_paths": ["/tmp/pytest-of-runner/pytest-0/case0/outside_refs/ref.png"]},
+        workspace_dir="/tmp/pytest-of-runner/pytest-0/case0/workspace",
+    ) == (True, None)
+    assert (
+        budget.reserve(
+            "inspect_images",
+            {"image_paths": ["/tmp/qa_shot.png"]},
+            workspace_dir="/tmp/pytest-of-runner/pytest-0/case0/workspace",
+        )[0]
+        is False
+    )
+
 
 # ── 2. External anti-bot / 403 circuit breaker & closeout tool reserve ───────
 
