@@ -235,7 +235,7 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
         if not _identifier(session) or not _identifier(turn) or not isinstance(query, str):
             raise MemoryProxyError("INVALID_ARGUMENT")
         data = await self.transport.request("context", {"session_id": session, "turn_id": turn, "query": query,
-                                                        "recall": {"recent_days": 3, "experience_limit": 3},
+                                                        "recall": {"recent_days": 3, "experience_limit": 0 if for_system_prompt else 3},
                                                         "require_existing": getattr(self, "context_requires_existing", False)})
         if serial != self._serial or self._closed:
             raise MemoryProxyError("TURN_REVOKED")
