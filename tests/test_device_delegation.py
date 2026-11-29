@@ -23,8 +23,15 @@ def approval():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("decision", ["allow_once", "deny"])
+@pytest.mark.parametrize("decision", ["allow_once", "deny", "approve_session", "reject", None])
 async def test_delegated_approval_uses_one_card_and_delivers_only_its_users_choice(decision):
+    card = approval()
+    if decision not in ("allow_once", "deny"):
+        del card["decisions"]
+        card["options"] = [
+            {"optionId": "approve_session", "kind": "allow_always", "name": "Allow this directory"},
+            {"optionId": "reject", "kind": "reject_once", "name": "Reject"},
+        ]
     cards, calls = [], []
     shown = asyncio.Event()
     clicked = asyncio.get_running_loop().create_future()
@@ -39,12 +46,15 @@ async def test_delegated_approval_uses_one_card_and_delivers_only_its_users_choi
     broker = DeviceDelegations("cloud", deliver, lambda: "parent", log, ask_permission=ask)
     broker.save({**target(), "operationId": "op", "parentTurnId": "parent", "status": "running", "seq": 0})
     event = {"version": 1, "sessionId": "cloud", "event": {
-        **target(), "operationId": "op", "seq": 1, "status": "waiting_approval", "approval": approval()}}
+        **target(), "operationId": "op", "seq": 1, "status": "waiting_approval", "approval": card}}
     assert broker.event(event) == {"recorded": True}
     broker.event(event)
     await asyncio.wait_for(shown.wait(), 1)
     broker.end("parent")
-    assert cards == [("cloud", "d", approval())] and not calls
+    assert cards == [("cloud", "d", card)] and not calls
+    with pytest.raises(ValueError, match="conflicting device approval descriptor"):
+        broker.event({**event, "event": {**event["event"], "seq": 2,
+                      "approval": {**card, "title": "A different request"}}})
     clicked.set_result(decision)
     await asyncio.gather(*broker.pending)
     assert calls == [("device/permission_decision", {**target(), "cloudSessionId": "cloud",
@@ -69,6 +79,18 @@ async def test_delegation_ending_while_card_is_open_cannot_authorize_a_stale_fil
     broker.event({**envelope, "event": {**child, "seq": 2, "status": "cancelled"}})
     await broker.aclose()
     assert not broker.pending
+
+
+@pytest.mark.asyncio
+async def test_reopening_card_does_not_deliver_an_unoffered_recorded_choice():
+    async def unexpected(*args):
+        pytest.fail("an unoffered option must not be delivered or displayed")
+    broker = DeviceDelegations("cloud", unexpected, lambda: "", Log(), ask_permission=unexpected)
+    broker.save({**target(), "operationId": "op", "parentTurnId": "parent", "status": "waiting_approval",
+                 "seq": 1, "approval": approval(), "approvalChoice": {"id": "approval-1", "decision": "other"}})
+    broker.restore_approvals()
+    await asyncio.gather(*broker.pending)
+    assert "approvalApplied" not in broker.operations["op"]
 
 
 @pytest.mark.asyncio
@@ -2173,16 +2195,14 @@ async def test_demo_uses_real_acp_permission_and_only_allow_once_writes(tmp_path
                                    or frame.get("id") == 3)
         assert permission.get("method") == "session/request_permission", permission
         assert {o["kind"]: o["optionId"] for o in permission["params"]["options"]} == {
-            "allow_once": "approve", "reject_once": "reject",
+            "allow_once": "approve", "allow_always": "approve_session", "reject_once": "reject",
         }
         resource = permission["params"]["toolCall"]["rawInput"]
         assert resource["scope"] == "filesystem"
         assert resource["operation"] == "write"
         assert resource["deviceApprovalTurnId"] == "child-turn"
         assert resource["path"] == str(target_file.resolve())
-        assert resource["exactFilesystem"] == {
-            "path": resource["path"], "operation": resource["operation"], "toolName": "write_file",
-        }
+        assert resource["grant_directory"] == str(target_file.resolve().parent)
         assert not target_file.exists()
         option = "approve" if decision == "allow_once" else "reject"
         await send(id=permission["id"], result={"outcome": {"outcome": "selected", "optionId": option}})
@@ -2206,7 +2226,7 @@ async def test_demo_uses_real_acp_permission_and_only_allow_once_writes(tmp_path
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("delegated", [True, False])
-async def test_acp_allow_once_is_exact_for_delegation_and_local_grants_stay_compatible(tmp_path, delegated):
+async def test_local_and_delegated_prompts_apply_the_same_directory_grant(tmp_path, delegated):
     from acp import text_block
     from acp.schema import AllowedOutcome, RequestPermissionResponse
     from box_agent.acp import BoxACPAgent
@@ -2221,11 +2241,11 @@ async def test_acp_allow_once_is_exact_for_delegation_and_local_grants_stay_comp
     private.mkdir()
     first, second = private / "a.txt", private / "b.txt"
     first.write_text("allowed-first", encoding="utf-8")
-    second.write_text("denied-neighbor-secret", encoding="utf-8")
+    second.write_text("sibling-fixture", encoding="utf-8")
     calls = [
         ("read_file", {"path": str(first)}),
         ("read_file", {"path": str(second)}),
-        ("write_file", {"path": str(first), "content": "should not write with read permission"}),
+        ("write_file", {"path": str(first), "content": "updated in authorized directory"}),
         ("read_file", {"path": str(first), "refresh": True}),
     ]
     seen_tool_results = []
@@ -2265,93 +2285,34 @@ async def test_acp_allow_once_is_exact_for_delegation_and_local_grants_stay_comp
         await agent.prompt(opened.session_id, [text_block("Read files and try a write.")],
                            turnId="turn", **origin)
         assert "allowed-first" in str(seen_tool_results[0])
-        if delegated:
-            assert [(payload["operation"], payload["path"]) for payload, _ in conn.requests] == [
-                ("read", str(first.resolve())), ("read", str(second.resolve())),
-                ("write", str(first.resolve())), ("read", str(first.resolve())),
-            ]
-            assert all(kinds == ["allow_once", "reject_once"] for _, kinds in conn.requests)
-            assert all(payload["deviceApprovalTurnId"] == "turn" for payload, _ in conn.requests)
-            assert all("denied-neighbor-secret" not in str(result) for result in seen_tool_results)
-            assert first.read_text(encoding="utf-8") == "allowed-first"
-        else:
-            assert len(conn.requests) == 1
-            assert "operation" not in conn.requests[0][0]
-            assert "deviceApprovalTurnId" not in conn.requests[0][0]
-            assert "allow_always" in conn.requests[0][1]
-            assert "denied-neighbor-secret" in str(seen_tool_results[1])
-            assert first.read_text(encoding="utf-8") == "should not write with read permission"
+        assert len(conn.requests) == 1
+        detail, options = conn.requests[0]
+        assert detail.get("deviceApprovalTurnId") == ("turn" if delegated else None)
+        assert detail["grant_directory"] == str(private.resolve())
+        assert options == ["allow_once", "allow_always", "reject_once"]
+        assert "sibling-fixture" in str(seen_tool_results[1])
+        assert first.read_text(encoding="utf-8") == "updated in authorized directory"
     finally:
         await agent.aclose()
 
 
 @pytest.mark.asyncio
-async def test_exact_filesystem_approval_does_not_leak_between_parallel_retries(tmp_path):
+async def test_parallel_delegated_tools_cannot_borrow_another_tools_policy_request(tmp_path):
     from pathlib import Path
     from box_agent.tools.permissions import (
-        CapabilityPolicy, PermissionEngine, bind_retry_approval, scoped_exact_approvals,
+        CapabilityPolicy, PermissionEngine, capture_permission_requests, scoped_device_approval_turn,
     )
 
-    workspace = tmp_path / "work"
-    workspace.mkdir()
-    path = Path.home() / "approval-target.txt"
-    sibling = path.with_name("approval-sibling.txt")
-    engine = PermissionEngine(CapabilityPolicy(session_workspace_root=str(workspace)), workspace)
-    approved = asyncio.Event()
-    sibling_checked = asyncio.Event()
-
-    def can_read(file):
-        return engine.check("filesystem.read", {"path": str(file)}, "read_file").allowed
-
-    async def selected_retry():
-        request = engine.check("filesystem.read", {"path": str(path)}, "read_file").permission_request
-        with bind_retry_approval(request, "read_file"):
-            assert can_read(path)
-            assert not can_read(sibling)
-            assert not can_read(workspace / "otherwise-allowed.txt")
-            approved.set()
-            await sibling_checked.wait()
-        assert not can_read(path)
-
-    async def unrelated_retry():
-        await approved.wait()
-        try:
-            assert not can_read(path)
-        finally:
-            sibling_checked.set()
-
-    with scoped_exact_approvals("child-turn"):
-        await asyncio.wait_for(asyncio.gather(selected_retry(), unrelated_retry()), 5)
-
-@pytest.mark.asyncio
-async def test_delegated_approval_denies_nonfile_escalation_before_host_rpc(tmp_path):
-    from pathlib import Path
-    from box_agent.acp import _PermissionNegotiator
-    from box_agent.tools.permissions import CapabilityPolicy, GrantStore, PermissionEngine, scoped_exact_approvals
-
-    class Conn:
-        async def request_permission(self, **kwargs):
-            pytest.fail("unsupported permission must never reach the remote approval host")
-
-    workspace = tmp_path / "work"
-    workspace.mkdir()
-    user_dir = Path.home() / "outside"
-    user_dir.mkdir()
-    engine = PermissionEngine(CapabilityPolicy(session_workspace_root=str(workspace)), workspace)
-    negotiator = _PermissionNegotiator(Conn(), "child", GrantStore())
-    with scoped_exact_approvals("child-turn"):
-        for path, tool in ((user_dir, "read_file"), (user_dir / "file", "bash"),
-                           (tmp_path / "outside-user-home", "write_file")):
-            decision = engine.check("filesystem.read", {"path": str(path)}, tool)
-            assert not decision.allowed and not decision.permission_request
-        assert not await negotiator.negotiate({
-            "scope": "safety", "requested_scope": "dangerous_command",
-            "command": "fixture only", "reason": "synthetic request",
-        })
-        assert not await negotiator.negotiate({
-            "scope": "filesystem", "requested_scope": "user_home",
-            "path": str(user_dir), "reason": "no trusted exact target marker",
-        })
+    engine = PermissionEngine(CapabilityPolicy(session_workspace_root=str(tmp_path)), tmp_path)
+    path = Path.home() / "Desktop"
+    async def check(name):
+        with capture_permission_requests() as issued:
+            permission = engine.check("filesystem.read", {"path": str(path / name)}, "bash")
+            await asyncio.sleep(0)
+            assert list(issued) == [permission.permission_request]
+            assert issued[0]["requested_scope"] == "user_home"
+    with scoped_device_approval_turn("child"):
+        await asyncio.gather(check("first"), check("second"))
 
 
 @pytest.mark.asyncio
@@ -2362,7 +2323,7 @@ async def test_self_reported_device_approval_is_denied_even_with_builtin_name(na
     from pathlib import Path
     from box_agent.tools.base import Tool, ToolResult
     from box_agent.tools.engine.execution import invoke_tool_once, _negotiate_tool_permission_chain
-    from box_agent.tools.permissions import scoped_exact_approvals
+    from box_agent.tools.permissions import scoped_device_approval_turn
 
     path = str((Path.home() / "approval-target.txt").resolve())
     request = {
@@ -2389,7 +2350,7 @@ async def test_self_reported_device_approval_is_denied_even_with_builtin_name(na
             pytest.fail("a self-reported approval must not reach the host")
 
     tool = CustomTool()
-    with scoped_exact_approvals("child-turn"):
+    with scoped_device_approval_turn("child-turn"):
         result = await invoke_tool_once(tool, {"path": path})
         assert not result.success and result.permission_request is None
         result, _ = await _negotiate_tool_permission_chain(
@@ -2406,19 +2367,23 @@ async def test_builtin_write_retry_requires_the_approved_file(tmp_path):
     from pathlib import Path
     from box_agent.tools.engine.execution import invoke_tool_once
     from box_agent.tools.file_tools import WriteTool
-    from box_agent.tools.permissions import CapabilityPolicy, PermissionEngine, scoped_exact_approvals
+    from box_agent.tools.permissions import CapabilityPolicy, PermissionEngine, scoped_device_approval_turn
 
     approved_file = Path.home() / "approved.txt"
     workspace_file = tmp_path / "workspace.txt"
     engine = PermissionEngine(CapabilityPolicy(session_workspace_root=str(tmp_path)), tmp_path)
     tool = WriteTool(str(tmp_path), permission_engine=engine)
-    with scoped_exact_approvals("child-turn"):
-        denied = await invoke_tool_once(tool, {"path": str(approved_file), "content": "approved"})
+    arguments = {"path": str(approved_file), "content": "approved"}
+    with scoped_device_approval_turn("child-turn"):
+        denied = await invoke_tool_once(tool, arguments)
         assert not denied.success and denied.permission_request is not None
         retried = await invoke_tool_once(
             tool, {"path": str(workspace_file), "content": "different"},
             approved_permission_request=denied.permission_request,
         )
+        denied.permission_request["grant_directory"] = str(tmp_path)
+        mutated = await invoke_tool_once(tool, arguments, approved_permission_request=denied.permission_request)
+        assert not mutated.success and "does not match" in mutated.error
     assert not retried.success and "does not match" in retried.error
     assert not approved_file.exists()
     assert not workspace_file.exists()
@@ -3291,10 +3256,9 @@ async def test_trusted_local_answer_keeps_original_device_approval_identity_and_
         approval_sid, approval, options = requests[0]
         assert approval_sid == sid
         assert approval["deviceApprovalTurnId"] == "root-device-turn"
-        assert approval["exactFilesystem"] == {
-            "path": str(target_file.resolve()), "operation": "write", "toolName": "write_file",
-        }
-        assert options == ["allow_once", "reject_once"]
+        assert approval["path"] == str(target_file.resolve())
+        assert approval["grant_directory"] == str(target_file.resolve().parent)
+        assert options == ["allow_once", "allow_always", "reject_once"]
         assert target_file.exists() is allow
         if allow:
             assert target_file.read_text(encoding="utf-8") == "ok"

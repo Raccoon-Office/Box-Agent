@@ -25,10 +25,11 @@ import logging
 import os
 import re
 import sys
+from collections import deque
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -50,24 +51,10 @@ MEMORY_OPENCLAW_IMPORT = "memory.openclaw_import"
 
 
 _approval_turn: ContextVar[str | None] = ContextVar("device_approval_turn", default=None)
-_EXACT_FILESYSTEM_OPERATIONS = {"read_file": "read", "write_file": "write"}
-
-
-@dataclass
-class _FilesystemApproval:
-    path: Path
-    operation: str
-    tool_name: str
-    active: bool = True
-
-
-_filesystem_approval: ContextVar[_FilesystemApproval | None] = ContextVar(
-    "filesystem_approval", default=None,
-)
 
 
 @contextmanager
-def scoped_exact_approvals(turn_id: str | None):
+def scoped_device_approval_turn(turn_id: str | None):
     token = _approval_turn.set(turn_id)
     try:
         yield
@@ -75,41 +62,30 @@ def scoped_exact_approvals(turn_id: str | None):
         _approval_turn.reset(token)
 
 
-def exact_approvals_enabled() -> bool:
-    return approval_turn_id() is not None
-
-
 def approval_turn_id() -> str | None:
     return _approval_turn.get()
 
 
-def exact_filesystem_target(request: dict) -> _FilesystemApproval | None:
-    approved = request.get("exactFilesystem")
-    if not isinstance(approved, dict):
-        return None
-    path, operation, tool_name = (approved.get(k) for k in ("path", "operation", "toolName"))
-    if (request.get("scope") != "filesystem" or request.get("requested_scope") != "user_home"
-            or not isinstance(path, str) or not Path(path).is_absolute()
-            or not isinstance(tool_name, str) or tool_name not in _EXACT_FILESYSTEM_OPERATIONS
-            or _EXACT_FILESYSTEM_OPERATIONS[tool_name] != operation
-            or request.get("path") != path or request.get("operation") != operation):
-        return None
-    return _FilesystemApproval(Path(path), operation, tool_name)
+# Network tool results cannot attest to a host permission decision. Capture requests
+# issued by local policy during this invocation, including checks run via to_thread.
+_issued_permissions: ContextVar[deque[dict] | None] = ContextVar("issued_permissions", default=None)
 
 
 @contextmanager
-def bind_retry_approval(request: dict | None, tool_name: str):
-    """Expose a trusted approval only inside the matching tool invocation."""
-    grant = exact_filesystem_target(request) if request and exact_approvals_enabled() else None
-    if grant is not None and grant.tool_name != tool_name:
-        grant = None
-    token = _filesystem_approval.set(grant)
+def capture_permission_requests():
+    issued = deque(maxlen=16) if approval_turn_id() else None
+    token = _issued_permissions.set(issued)
     try:
-        yield
+        yield issued
     finally:
-        if grant is not None:
-            grant.active = False
-        _filesystem_approval.reset(token)
+        _issued_permissions.reset(token)
+
+
+def local_permission_request(request: dict) -> dict:
+    issued = _issued_permissions.get()
+    if issued is not None and request not in issued:
+        issued.append(deepcopy(request))
+    return request
 
 
 class CapabilityPolicy(BaseModel):
@@ -372,13 +348,6 @@ class PermissionEngine:
         if tool_name == "bash" and self._is_bash_product_path(path):
             return PermissionDecision(allowed=True)
 
-        grant = _filesystem_approval.get()
-        if grant is not None and grant.active:
-            if (grant.path == resolved and grant.operation == operation and grant.tool_name == tool_name
-                    and self._is_under_home(resolved) and not resolved.is_dir()):
-                return PermissionDecision(allowed=True)
-            return PermissionDecision(allowed=False, reason="Device approval does not match the filesystem access.")
-
         # Directory-level grants take precedence over scope checks. These are
         # recorded by the negotiator after the user approves a permission
         # request; subsequent reads under the granted directory must succeed
@@ -397,13 +366,6 @@ class PermissionEngine:
             return PermissionDecision(allowed=True)
 
         escalation = self._compute_escalation(resolved, scope, requested_path=path)
-        exact = exact_approvals_enabled()
-        if exact and (
-            _EXACT_FILESYSTEM_OPERATIONS.get(tool_name) != operation or not self._is_under_home(resolved)
-            or resolved.is_dir()
-        ):
-            escalation = None
-
         if escalation is None:
             log.warning(
                 "permission/denied path=%s resolved=%s scope=%s op=%s reason=no-escalation",
@@ -424,24 +386,18 @@ class PermissionEngine:
         return PermissionDecision(
             allowed=False,
             reason=f"Access denied: {operation} to {path} is outside {scope}.",
-            permission_request={
+            permission_request=local_permission_request({
                 "type": "permission_request",
                 "scope": "filesystem",
                 "requested_scope": escalation,
                 "path": str(path),
+                "grant_directory": str(resolved if resolved.is_dir() else resolved.parent),
+                "operation": operation,
                 "reason": f"Path is outside {scope}",
                 "temporary_supported": True,
                 "persistent_supported": True,
                 "persistent_label": "始终允许此目录",
-                **({
-                    "persistent_supported": False,
-                    "operation": operation,
-                    "path": str(resolved),
-                    "exactFilesystem": {
-                        "path": str(resolved), "operation": operation, "toolName": tool_name,
-                    },
-                } if exact else {}),
-            },
+            }),
         )
 
     def _compute_escalation(
@@ -548,14 +504,14 @@ class PermissionEngine:
         return PermissionDecision(
             allowed=False,
             reason="OpenClaw memory import is disabled by officev3 policy.",
-            permission_request={
+            permission_request=local_permission_request({
                 "type": "permission_request",
                 "scope": "memory",
                 "requested_scope": "openclaw_import",
                 "reason": "OpenClaw memory import is disabled",
                 "temporary_supported": True,
                 "persistent_supported": True,
-            },
+            }),
         )
 
 class GrantStore:
@@ -660,6 +616,8 @@ class GrantStore:
             try:
                 resolved = Path(path).expanduser().resolve()
                 directory = resolved if resolved.is_dir() else resolved.parent
+                if "grant_directory" in request and str(directory) != request["grant_directory"]:
+                    return False
                 self.add_filesystem_dir_grant(directory, grant_scope)
             except (OSError, RuntimeError, ValueError):
                 return False

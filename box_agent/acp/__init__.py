@@ -285,7 +285,7 @@ from box_agent.retry import StreamInterrupted
 from box_agent.schema import LLMProvider, Message
 from box_agent.tools.permissions import (
     CapabilityPolicy, GrantStore, PermissionEngine, approval_turn_id,
-    exact_approvals_enabled, exact_filesystem_target, scoped_exact_approvals,
+    scoped_device_approval_turn,
 )
 from box_agent.skill_paths import managed_builtin_skills_dir
 from box_agent.tools.mcp_loader import get_mcp_connector_server_names, get_mcp_status
@@ -4026,7 +4026,7 @@ class BoxACPAgent:
             if not state.device_auto_wake_enabled:
                 self._enable_device_approvals(state)
             state.device_auto_wake_enabled = True
-            with scoped_exact_approvals(delegated_turn), private_payload_scope(config.agent.memory_backend_type == "desktop"):
+            with scoped_device_approval_turn(delegated_turn), private_payload_scope(config.agent.memory_backend_type == "desktop"):
                 if control.cancelled:
                     return response_with_cleanup(PromptResponse(stop_reason="cancelled"))
 
@@ -4123,22 +4123,24 @@ class BoxACPAgent:
             broker.ask_permission = self._ask_device_permission
             broker.restore_approvals()
 
-    async def _ask_device_permission(self, session_id: str, device: str, approval: dict) -> str:
+    async def _ask_device_permission(self, session_id: str, device: str, approval: dict) -> str | None:
         from acp.schema import AllowedOutcome, PermissionOption, ToolCallUpdate
 
+        from box_agent.device_delegation import approval_options
+
+        options = [PermissionOption.model_validate(item) for item in approval_options(approval)]
         reply = await self._conn.request_permission(
             session_id=session_id,
             tool_call=ToolCallUpdate(tool_call_id=f"device-approval-{approval['approvalRequestId']}",
                                      title=f"{device} · {approval['title']}"),
-            options=[PermissionOption(option_id="allow_once", kind="allow_once", name="仅本次允许"),
-                     PermissionOption(option_id="deny", kind="reject_once", name="拒绝")],
+            options=options,
             deviceApproval={key: approval[key] for key in ("approvalRequestId", "expiresAt")},
         )
         if isinstance(reply.outcome, AllowedOutcome):
-            if reply.outcome.option_id not in {"allow_once", "deny"}:
+            if reply.outcome.option_id not in {option.option_id for option in options}:
                 raise ValueError("unrecognized delegated permission option")
             return reply.outcome.option_id
-        return "deny"
+        return None if "options" in approval else "deny"
 
     def _schedule_device_wake(self, session_id: str, state: SessionState) -> None:
         broker = state.device_delegations
@@ -7720,7 +7722,7 @@ class _PermissionNegotiator:
 
     async def negotiate(self, permission_request: dict) -> bool:
         """Coalesce identical requests and serialize host approval prompts."""
-        if exact_approvals_enabled() or permission_request.get("scope") == "safety":
+        if approval_turn_id() or permission_request.get("scope") == "safety":
             async with self._prompt_lock:
                 return await self._negotiate_once(permission_request.copy())
 
@@ -7784,19 +7786,11 @@ class _PermissionNegotiator:
         requested_scope = permission_request.get("requested_scope", "")
         path_hint = permission_request.get("path", "")
         is_safety_request = scope == "safety"
-        exact = exact_approvals_enabled()
-        if exact and not (
-            scope == "filesystem" and requested_scope == "user_home"
-            and exact_filesystem_target(permission_request) is not None
-        ):
-            # Other capabilities and full commands require their existing local flow.
-            return False
-
         # Dedup: filesystem requests check the directory grant table; other
         # capabilities (memory) use the legacy (scope, requested_scope) key.
         # Safety requests are intentionally never cached: every dangerous
         # command needs an explicit one-shot decision.
-        if not exact and scope == "filesystem" and path_hint:
+        if scope == "filesystem" and path_hint:
             try:
                 target = Path(path_hint).expanduser().resolve()
             except (OSError, RuntimeError):
@@ -7809,7 +7803,7 @@ class _PermissionNegotiator:
                     message="Filesystem dir grant hit — skipping RPC",
                 )
                 return True
-        elif not exact and not is_safety_request and self._store.has_grant(scope, requested_scope):
+        elif not is_safety_request and self._store.has_grant(scope, requested_scope):
             log.info(
                 "permission/grant_hit",
                 scope=scope,
@@ -7828,11 +7822,12 @@ class _PermissionNegotiator:
         reason = permission_request.get("reason", "")
         description = reason + (f": {path_hint}" if path_hint else "")
         temporary_supported = permission_request.get("temporary_supported", True) is not False
-        persistent_supported = not exact and permission_request.get("persistent_supported", True) is not False
+        persistent_supported = permission_request.get("persistent_supported", True) is not False
         tool_call = ToolCallUpdate(
             tool_call_id=f"perm-{scope}-{requested_scope}",
+            title=(f"授权目录 {permission_request['grant_directory']}" if "grant_directory" in permission_request else None),
             raw_input={**permission_request, "deviceApprovalTurnId": approval_turn_id()}
-            if exact else permission_request,
+            if approval_turn_id() else permission_request,
         )
         options = []
         if temporary_supported:
@@ -7890,13 +7885,12 @@ class _PermissionNegotiator:
             grant_scope = self._OPTION_TO_SCOPE.get(response.outcome.option_id)
             if grant_scope is None:
                 return False
-            granted = (response.outcome.option_id == "approve" and temporary_supported
-                       if exact else self._store.apply_permission_grant(permission_request, grant_scope))
+            granted = self._store.apply_permission_grant(permission_request, grant_scope)
             log.info(
                 "permission/granted" if granted else "permission/denied",
                 scope=scope,
                 requested_scope=requested_scope,
-                grant_scope="one_shot" if exact or is_safety_request else grant_scope,
+                grant_scope="one_shot" if is_safety_request else grant_scope,
             )
             return granted
 
