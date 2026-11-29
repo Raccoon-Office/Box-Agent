@@ -5,7 +5,8 @@
     "skills/sn-ppt-dsl/scripts/dsl.py",
     "skills/sn-ppt-dsl/scripts/render_scratch.py",
     "skills/sn-ppt-dsl/scripts/repair.py",
-    "skills/sn-ppt-dsl/scripts/review_image.py"
+    "skills/sn-ppt-dsl/scripts/review_image.py",
+    "skills/sn-ppt-dsl/scripts/verify.py"
   ],
   "skill_names": {
     "ppt068-entry": "sn-ppt-design-entry",

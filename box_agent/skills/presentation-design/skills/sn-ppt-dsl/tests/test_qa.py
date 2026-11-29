@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from fixtures import create_deck
 from chart_verification import source_charts
 from dsl import DeckError, check_source, load_source, to_node
+from render_scratch import office_scratch
 from review import current_review_status
 from repair import begin_repair, record_build, record_issue, unresolved_status, validate_build, validate_pass
 from review import file_hash
@@ -57,6 +58,29 @@ def rewrite_archive(path, changes):
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as output:
         for name, content in contents.items():
             output.writestr(name, content)
+
+
+def test_render_cleanup_leaves_the_project_free_to_move(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    popen = subprocess.Popen
+    helpers = []
+
+    def launch(command, **kwargs):
+        scratch = Path(command[2])
+        assert Path(kwargs.get("cwd", Path.cwd())).resolve() == scratch.parent.resolve()
+        process = popen(command, **kwargs)
+        helpers.append(process)
+        return process
+
+    with monkeypatch.context() as patch:
+        patch.chdir(project)
+        patch.setattr(subprocess, "Popen", launch)
+        with office_scratch() as scratch:
+            (scratch / "test-output").write_bytes(b"rendered")
+    project.rename(tmp_path / "moved")
+    assert helpers[0].wait(timeout=15) == 0
+    assert not scratch.exists()
 
 
 def test_absolute_image_paths_still_require_a_local_project_asset(tmp_path, monkeypatch):

@@ -131,8 +131,10 @@ def verify(runtime: Path, expected_version: str, skill_python: Path, evidence_di
             for artifact in (output, pdf, assets / "picture.png"):
                 shutil.copy2(artifact, evidence_dir / artifact.name)
             shutil.copytree(preview["directory"], evidence_dir / "preview", dirs_exist_ok=True)
+        # A Windows user can move the project as soon as preview returns.
+        deck.rename(deck.with_name("completed project"))
     print(f"Verified {version}: installed Skill archived both XMLs, exported the indexed PDF figure "
-          "with its caption using absolute and relative paths, and rendered both PPTX pages as JPEG.")
+          "with its caption, rendered both PPTX pages as JPEG and released the project directory.")
 
 
 if __name__ == "__main__":

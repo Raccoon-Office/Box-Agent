@@ -43,8 +43,9 @@ def office_scratch():
         # The helper inherits host file protections. A denied delete leaves OS
         # scratch for the host to reclaim and cannot mark the render as failed.
         with suppress(OSError):
+            # Windows locks a process's working directory until it exits.
             subprocess.Popen([sys.executable, __file__, str(folder), token],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             cwd=folder.parent, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, close_fds=True,
                              start_new_session=os.name == "posix")
 

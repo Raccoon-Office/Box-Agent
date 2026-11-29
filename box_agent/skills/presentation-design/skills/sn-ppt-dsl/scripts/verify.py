@@ -21,13 +21,14 @@ NS = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main", "p": "http:/
 def executable(name: str) -> str | None:
     supplied = os.environ.get("BOX_AGENT_" + name.upper())
     if supplied and Path(supplied).is_file():
-        return supplied
+        return str(Path(supplied).absolute())
     if name == "pdftotext" and os.environ.get("BOX_AGENT_PDFTOPPM"):
         raster = Path(os.environ["BOX_AGENT_PDFTOPPM"])
         sibling = raster.with_name("pdftotext" + raster.suffix)
         if sibling.is_file():
             return str(sibling)
-    return shutil.which(name)
+    found = shutil.which(name)
+    return str(Path(found).absolute()) if found else None
 
 
 def verify_pptx(path: Path, expected_pages: int | None = None, expected_texts: list[list[str]] | None = None,
@@ -108,6 +109,7 @@ def install_new_preview(staged: Path, output: Path) -> None:
 
 
 def preview_pptx(path: Path, output: Path, batch_size: int = 4) -> dict:
+    path = path.resolve()
     output = output.resolve()
     if path.resolve().is_relative_to(output):
         raise ValueError("预览须使用独立目录，不能包含输入 PPTX")
@@ -154,7 +156,7 @@ def preview_pptx(path: Path, output: Path, batch_size: int = 4) -> dict:
         profile = (folder / "profile").as_uri()
         env = os.environ.copy()
         env["FONTCONFIG_FILE"] = str(Path(__file__).resolve().parents[1] / "assets" / "fonts" / "fonts.conf")
-        result = subprocess.run([office, f"-env:UserInstallation={profile}", "--headless", "--convert-to", "pdf", "--outdir", str(folder), str(path)], text=True, capture_output=True, timeout=120, env=env)
+        result = subprocess.run([office, f"-env:UserInstallation={profile}", "--headless", "--convert-to", "pdf", "--outdir", str(folder), str(path)], cwd=folder, text=True, capture_output=True, timeout=120, env=env)
         pdf = folder / (path.stem + ".pdf")
         if result.returncode or not pdf.is_file():
             raise ValueError(f"最终 PPTX 渲染失败：{result.stderr or result.stdout}")
@@ -167,7 +169,7 @@ def preview_pptx(path: Path, output: Path, batch_size: int = 4) -> dict:
         if not text_report["ok"]:
             bad_pages = [page["page"] for page in text_report["pages"] if not page["ok"]]
             raise ValueError(f"第 {bad_pages} 页实际渲染缺字或数值变化，详情：{report_path}")
-        subprocess.run([raster, "-png", "-r", "100", str(pdf), str(folder / "slide")], check=True, capture_output=True, timeout=120)
+        subprocess.run([raster, "-png", "-r", "100", str(pdf), str(folder / "slide")], cwd=folder, check=True, capture_output=True, timeout=120)
         images = sorted(folder.glob("slide-*.png"), key=lambda item: int(item.stem.split("-")[-1]))
         if len(images) != structure["slides"]:
             raise ValueError("渲染页数与 PPTX 不一致")
