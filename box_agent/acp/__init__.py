@@ -926,6 +926,11 @@ def _deprecated_artifact_fields(meta: Any) -> list[str]:
     return fields
 
 
+def _session_workspace_path(cwd: str) -> Path:
+    workspace = Path(cwd).expanduser()
+    return workspace if workspace.is_absolute() else workspace.resolve()
+
+
 def _normalize_workspace_layout(layout):
     if not isinstance(layout, dict):
         return None
@@ -2176,9 +2181,7 @@ class BoxACPAgent:
             f"acp-{uuid5(self._process_owner_namespace, upstream_session_id).hex}"
             if upstream_session_id else session_id
         )
-        workspace = Path(params.cwd or self._config.agent.workspace_dir).expanduser()
-        if not workspace.is_absolute():
-            workspace = workspace.resolve()
+        workspace = _session_workspace_path(params.cwd or self._config.agent.workspace_dir)
         if not load_existing:
             try:
                 workspace.mkdir(parents=True, exist_ok=True)
@@ -2842,11 +2845,11 @@ class BoxACPAgent:
                 and type(device_meta.get("version")) is int
                 and device_meta["version"] == 1
             ):
-                from box_agent.device_delegation import DeviceDelegations, DeviceTool, OPERATIONS
+                from box_agent.device_delegation import DeviceDelegations, DeviceTool, TOOL_NAMES
                 state.device_delegations = DeviceDelegations(
                     session_id, self._conn.ext_method,
                     lambda: state.current_turn_id if state.turn_active and not state.cancelled else "",
-                    agent.session_log, artifact_upload=device_meta.get("artifactUpload") is True,
+                    agent.session_log, cwd=params.cwd,
                 )
                 if agent.session_log is not None:
                     for event in reversed(agent.session_log._active_events()):
@@ -2860,8 +2863,7 @@ class BoxACPAgent:
                 state.inject_queue.request_injections = state.device_delegations.request_injections
                 state.inject_queue.model_response_receipts = state.device_delegations.response_receipts
                 state.inject_queue.on_model_commit = state.device_delegations.confirm_receipts
-                actions = (*OPERATIONS, "artifact.upload") if state.device_delegations.artifact_upload else OPERATIONS
-                for action in actions:
+                for action in TOOL_NAMES:
                     tool = DeviceTool(state.device_delegations, action)
                     agent.tools[tool.name] = tool
             tools = list(agent.tools.values())
