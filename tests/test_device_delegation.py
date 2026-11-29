@@ -407,28 +407,41 @@ async def test_invalid_tool_arguments_and_wrong_event_identity_are_rejected():
         broker.event({"version": 1, "sessionId": "p", "event": {"operationId": result["operationId"], "deviceId": "other"}})
 
 @pytest.mark.asyncio
-async def test_acp_device_tools_are_session_opt_in_and_events_use_request_receipts(tmp_path):
+@pytest.mark.parametrize("cloud", [False, True])
+async def test_acp_device_collaboration_exposes_all_tools_before_discovery(tmp_path, monkeypatch, cloud):
     from box_agent.acp import BoxACPAgent
     from box_agent.config import Config, ToolsConfig, LLMConfig, AgentConfig
     from examples.device_parent_demo import DeterministicLLM
 
     class Conn:
         async def ext_method(self, method, params):
-            return {"deviceId": params["deviceId"], "sessionId": "local", "turnId": "child", "status": "accepted"}
+            pytest.fail("registering the tools must not require a connected device")
         async def session_update(self, *args, **kwargs):
             pass
     adapter = BoxACPAgent(Conn(), Config(tools=ToolsConfig(), llm=LLMConfig(api_key="test"), agent=AgentConfig(workspace_dir=str(tmp_path))), DeterministicLLM(), [], "test")
     try:
-        plain = await adapter.new_session(str(tmp_path), [])
-        enabled = await adapter.new_session(str(tmp_path), [], device={"version": 1})
-        assert "session_start" not in adapter._sessions[plain.session_id].agent.tools
+        cwd = "/mnt/user/workspaces/季度报告/inputs" if cloud else str(tmp_path)
+        if cloud:
+            monkeypatch.setattr("box_agent.acp._session_workspace_path", lambda path: tmp_path / path.split("/")[-1])
+        plain = await adapter.new_session(cwd, [])
+        enabled = await adapter.new_session(cwd, [], device={"version": 1})
         state = adapter._sessions[enabled.session_id]
-        assert "session_start" in state.agent.tools
-        assert "session_cancel" in state.agent.tools
+        assert state.device_delegations.workspace_id == ("季度报告" if cloud else None)
         expected = {"device_list", "session_list", "session_read", "session_start",
-                    "session_send", "session_get_turn", "session_wait", "session_cancel"}
-        assert expected <= state.agent.tools.keys()
+                    "session_send", "session_get_turn", "session_wait", "session_cancel", "device_artifact_upload"}
+        assert expected == {name for name, tool in state.agent.tools.items() if isinstance(tool, DeviceTool)}
+        for name in ("session_start", "session_send"):
+            schema = state.agent.tools[name].parameters
+            assert schema["properties"]["artifactDelivery"]["enum"] == ["cloud"]
+            assert "artifactDelivery" not in schema["required"]
         assert not expected.intersection(adapter._sessions[plain.session_id].agent.tools)
+        if cloud:
+            with pytest.raises(RequestError, match="SESSION_WORKSPACE_MISMATCH"):
+                await adapter.resume_session("/mnt/user/workspaces/季度报告/other", enabled.session_id, [])
+        await adapter.resume_session(cwd, enabled.session_id, [], device={"version": 1, "workspaceId": "other"})
+        restored = adapter._sessions[enabled.session_id]
+        assert restored.device_delegations.workspace_id == ("季度报告" if cloud else None)
+        assert expected == {name for name, tool in restored.agent.tools.items() if isinstance(tool, DeviceTool)}
     finally:
         await adapter.aclose()
 
@@ -2132,7 +2145,6 @@ async def test_box_cannot_submit_permission_decision_from_tool_or_extension(tmp_
     try:
         session = await agent.new_session(str(tmp_path), [], device={"version": 1})
         tools = agent._sessions[session.session_id].agent.tools
-        assert len([tool for tool in tools.values() if isinstance(tool, DeviceTool)]) == 8
         assert "device_permission_decision" not in tools
         response = await agent.ext_method("device/permission_decision", {
             **target(), "cloudSessionId": session.session_id,
@@ -2483,7 +2495,7 @@ async def test_device_send_schema_uses_receipt_session_without_a_turn_id():
     tool = DeviceTool(DeviceDelegations("p", request, lambda: "parent"), "session.send")
     schema = tool.parameters
     assert set(schema["required"]) == {"deviceId", "sessionId", "instruction"}
-    assert set(schema["properties"]) == {"deviceId", "sessionId", "instruction"}
+    assert set(schema["properties"]) == {"deviceId", "sessionId", "instruction", "artifactDelivery"}
     assert "previous accepted start/send receipt" in schema["properties"]["deviceId"]["description"]
     assert "previous accepted start/send receipt" in schema["properties"]["sessionId"]["description"]
     assert "report it directly" in tool.description
