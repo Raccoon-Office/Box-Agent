@@ -3065,9 +3065,14 @@ class MemoryHistory:
                 and self.name not in self._daily_attempts)
 
     def finish_system_refresh(self, block: str | None) -> None:
-        """同日仅加载一次；确认空结果也持久化，读取失败不覆盖已确认的记录。"""
+        """保存确认的快照，包括空正文。桌面云端允许同日更新，其余来源按日固定。"""
         scope = self.name
-        if scope is None or not self.needs_system_refresh():
+        if scope is None:
+            return
+        if self.backend == "desktop" and self.prompt_type == "memsense":
+            if block is None or self._daily_blocks.get(scope) == block:
+                return
+        elif not self.needs_system_refresh():
             return
         self._daily_attempts.add(scope)
         if block is None:
@@ -3976,7 +3981,7 @@ class MemoryRuntime:
                 except Exception as exc:
                     history.set_scope(None)
                     self.backend.log_failure("recall", type(exc).__name__)
-            # 桌面仍需每轮获取宿主授权，只有首次成功获得当前范围时才保存正文。
+            # 桌面每轮核对宿主授权并读取已确认的当前快照。
             if not desktop and not history.needs_system_refresh():
                 session.memory_block = history.system_block or None
                 return

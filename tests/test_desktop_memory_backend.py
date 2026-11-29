@@ -712,7 +712,7 @@ async def test_desktop_revocation_removes_memory_from_an_already_prepared_system
         await manager.aclose()
 
 
-async def test_desktop_pins_system_memory_by_day_and_revalidates_access_every_turn(tmp_path, host, monkeypatch):
+async def test_desktop_refreshes_changed_cloud_snapshot_and_revalidates_access_every_turn(tmp_path, host, monkeypatch):
     from box_agent.agent_service import AgentService
     from box_agent.api import RunRequest
 
@@ -757,7 +757,9 @@ async def test_desktop_pins_system_memory_by_day_and_revalidates_access_every_tu
         assert await turn(2) == first
         host.sections["profile"]["content"] = "更新后的桌面画像"
         host.sections["user_items"]["content"] = "更新后的用户维护条目"
-        assert await turn(3) == first
+        changed = await turn(3)
+        assert "更新后的桌面画像" in changed and "profile-unique-data" not in changed
+        assert all(payload["recall"]["experience_limit"] == 0 for op, payload in host.calls if op == "context")
         assert sum(operation == "context" for operation, _ in host.calls) == 3
         set_memory_date(monkeypatch, today + timedelta(days=1))
         updated = await turn(4)
@@ -769,7 +771,8 @@ async def test_desktop_pins_system_memory_by_day_and_revalidates_access_every_tu
         host.sections["profile"]["status"] = "error"
         assert "--- MEMORY START ---" not in await turn(6)
         host.sections = {}
-        assert await turn(7) == updated
+        cleared = await turn(7)
+        assert "更新后的桌面画像" not in cleared and "更新后的用户维护条目" not in cleared
         host.generation += 1
         host.sections = {"profile": {"content": "不同授权的画像"}}
         new_scope = await turn(8)
@@ -784,10 +787,11 @@ async def test_desktop_pins_system_memory_by_day_and_revalidates_access_every_tu
         assert await turn(10) == empty
         old_snapshot, *snapshots = [event["data"] for event in log.events_of_type("memory/system-snapshot")]
         assert old_snapshot["scope"] != snapshots[0]["scope"]
-        assert len(snapshots) == 3
-        assert [row["day"] for row in snapshots] == ["2026-11-26", "2026-11-27", "2026-11-27"]
-        assert snapshots[0]["scope"] == snapshots[1]["scope"] != snapshots[2]["scope"]
-        assert all(row["block"] in prompt for row, prompt in zip(snapshots, [first, updated, new_scope]))
+        assert [row["day"] for row in snapshots] == ["2026-11-26"] * 2 + ["2026-11-27"] * 3
+        assert len({row["scope"] for row in snapshots[:4]}) == 1
+        assert snapshots[4]["scope"] != snapshots[0]["scope"]
+        assert snapshots[3]["block"] == ""
+        assert all(row["block"] in prompt for row, prompt in zip(snapshots, [first, changed, updated, cleared, new_scope]))
         assert not any(is_memory_history_message(message) for message in log.replay().messages)
     finally:
         await session.aclose()
@@ -831,7 +835,8 @@ async def test_desktop_compaction_reuses_system_memory_without_sending_it_to_sum
     try:
         first = await turn(1)
         host.sections["profile"]["content"] = "最新的桌面画像"
-        assert await turn(2) == first
+        latest = await turn(2)
+        assert "最新的桌面画像" in latest.content and "profile-unique-data" not in latest.content
         assert first.role == "system" and "profile-unique-data" in first.content
         # 压缩保留最新一轮，大段输出放在更早的一轮里，才会被摘要替换。
         session.agent.messages.extend([
@@ -841,11 +846,12 @@ async def test_desktop_compaction_reuses_system_memory_without_sending_it_to_sum
             Message(role="assistant", content="已确认",
                     usage=TokenUsage(prompt_tokens=104_400, completion_tokens=100, total_tokens=104_500)),
         ])
-        assert await turn(3) == first
+        assert await turn(3) == latest
         assert model.summary is not None and not any(is_memory_history_message(message) for message in model.summary)
-        assert all("profile-unique-data" not in str(message.content) for message in model.summary)
+        assert all("profile-unique-data" not in str(message.content) and "最新的桌面画像" not in str(message.content)
+                   for message in model.summary)
         assert "--- MEMORY START ---" not in session.agent.messages[0].content
-        assert await turn(4) == first
+        assert await turn(4) == latest
     finally:
         await session.aclose()
         await manager.aclose()
