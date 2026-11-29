@@ -41,9 +41,9 @@ sequenceDiagram
     C-->>B: recorded（已写父 Session Log）
 ```
 
-**启用条件**　2c 已能处理设备反向请求，并且该云会话允许委派时，在云 `session/new` 的 `params._meta` 放入 `{"device":{"version":1}}`；需要恢复此能力的 `session/load` 或 `session/resume` 也携带它。普通 ACP 链路继续按原参数建会话。`version` 为整数。桌面在连接建立后注册，和用户打开哪一个云会话无关。
+**启用条件**　云客户端在 `session/new` 和 `session/resume` 中传 `_meta.device = {"version":1}`。2c 透传 ACP 请求。Box 从已有的 `params.cwd` 读取工作区名，例如 `/mnt/user/workspaces/my-project/inputs` 对应 `my-project`。恢复时沿用创建时的完整 `cwd`。桌面设备在连接建立后单独注册。
 
-支持文件取件的父会话在同一位置传 `{"device":{"version":1,"artifactUpload":true}}`，恢复时沿用已授权的能力配置。云 Box 因此加载第九个工具 `device_artifact_upload`，并允许 start/send 携带 `artifactDelivery`。路由到具体设备时仍要检查该设备最近一次注册是否声明 `artifact.upload`，以及当前账号的执行授权。仅支持基础委派的父会话继续使用八个工具。
+启用设备协作的父会话加载全部九个工具。设备可以在建会话后上线。收到 `artifact.upload` 或带 `artifactDelivery:"cloud"` 的 start/send 时，2c 按目标设备最近一次注册的能力和当前执行授权校验，再转给源桌面。
 
 ## 2. 按方法分派
 
@@ -54,7 +54,7 @@ sequenceDiagram
 | 方向 | method | 谁处理，返回什么 |
 | --- | --- | --- |
 | 桌面 → 2c | `_device/register` | 校验登录账号和设备凭据，登记该条 WS 的主机名与能力，返回 `{"registered":true}` |
-| 云 Box → 2c → 执行方 | `_device/request` | 下表八项基础操作和可选取件操作共用入口。读请求也带 `operationId` |
+| 云 Box → 2c → 执行方 | `_device/request` | 下表九项操作共用入口。读请求也带 `operationId` |
 | 桌面 → 2c → 云 Box | `_device/event` | 两跳都有请求 ID 和回执。2c 记录事件及待投递状态；云 Box 写 Session Log 后确认 |
 | 云 Harness → 2c → 父会话客户端 B → 2c → 云 Harness | `session/request_permission` 及同 ID 应答 | 沿父会话的 ACP 通道传递卡片，只接受有控制权的客户端应答 |
 | 云 Harness → 2c → 执行桌面 A | `_device/permission_decision` | 校验云身份、父会话、设备和待审批项归属，按设备路由。透传 A 给出的有序 ACP 选项及选中的原 `optionId`（取消传 `null`）。A 核对有效期和可选值并回填原请求，返回 `{"applied":true}` |
@@ -97,7 +97,7 @@ sequenceDiagram
 | `session_get_turn` / `session.get_turn` | `subagent.get` | 目标桌面 | `sessionId,turnId` | 返回本机快照；设备不可达时返回投递错误 |
 | `session_wait` / `session.wait` | `subagent.wait` | Box 分组，各目标桌面分别响应 | `targets[],timeoutMs?` | 模型一次传 1–32 个不同目标，默认 30000 ms，范围 0–60000；每笔 ACP 只含一台设备的目标 |
 | `session_cancel` / `session.cancel` | `subagent.cancel` | 桌面 | `sessionId,turnId` | `accepted` 表示是否接收取消请求；通过子轮终态确认实际结果 |
-| `device_artifact_upload` / `artifact.upload`（可选） | 同目标值 | 2c 校验归属并转源桌面 | `sessionId,turnId,artifactId` | 桌面返回 `deviceId,sessionId,turnId,artifactId,name,cloudFileRef`。持有云引用的调用方可直接使用文件服务 |
+| `device_artifact_upload` / `artifact.upload` | 同目标值 | 2c 校验归属并转源桌面 | 模型填 `artifactId,destinationDir`；Harness 补来源设备、子会话和子轮 | 桌面回显目标目录，并返回该目录下文件的 `cloudFileRef` |
 
 `instruction` 为非空字符串，最长 4096 字符。分页游标按字符串原样回传。收到未知操作或当前设备缺少所需能力组的操作时返回明确错误，上游可据此改选设备。若后端还不能路由这组方法，保持云会话的设备能力关闭；旧客户端可继续使用常规 prompt、权限请求、取消和恢复。
 
@@ -227,7 +227,7 @@ Box 侧字段和恢复规则见[设备委派协议说明](DEVICE_DELEGATION_LOCA
 
 ## 文件服务对接
 
-1. **派发时绑定云工作区。** 给支持 `artifact.upload` 的桌面转发 start/send 时，从父云会话记录取得工作区 ID，写入转发请求的 `params.workspaceId`。即使本次只要摘要，也要保留这个绑定，以便之后取件。它与桌面本地默认目录 `RaccoonWork` 各有用途。桌面把工作区与原请求一起保存；重投同一操作时沿用原值。
+1. **沿用设备请求转发。** 云 Harness 从会话 `cwd` 得到工作区名，在 `artifact.upload` 请求带上 `params.workspaceId` 和 `args.destinationDir`。2c 沿用账号鉴权和目标设备路由，原样转发。普通 start/send 只派发任务。指定 `artifactDelivery:"cloud"` 时，Harness 在派发请求带上工作区，桌面使用默认交付目录。
 2. **按身份和具体版本取件。** 从登录账号、云父会话、设备、本地子会话和子轮定位清单，再按 `artifactId` 取件。源设备和查看会话的设备可以不同。调用方已收到 `cloudFileRef` 时可直接访问云文件；新发出的取件 RPC 均转源设备，写入前确认离线则回 `DEVICE_OFFLINE`。桌面保留取件 ID 和原始修订的关联。面向用户的取件入口也校验其对父会话的访问权限。
 3. **区分子轮完成与文件交付完成。** 只需摘要时，终态可带仅有 `deviceId,artifactId,name` 的引用。指定 `artifactDelivery:"cloud"` 后，上传中的快照为 `running`、`deliveryStatus:"pending"`、`complete:false`。全部文件都有文件服务确认的 `cloudFileRef` 后才返回成功。没有可交付文件时，桌面按客户端协议上报 `failed` 和具体错误；Box 收到矛盾的 `succeeded` 且 `artifactRefs:[]` 或省略 `artifactRefs` 时，将其投影为 `failed`、`deliveryStatus:"failed"` 和 `NO_DELIVERABLE_ARTIFACTS`，不无限等待或误报成功。桌面上报的其他交付失败保留其 `error`。独立 mock 向桌面转发取件的超时为 120 秒，Box 为该 RPC 预留 130 秒。
 4. **合并终态后的补报。** 桌面以同一子轮、原 start/send 的 `operationId` 和更高的 `seq` 上报累计清单。2c 可靠转交累计清单。桌面和父 Harness 按原 `artifactId` 合并新增引用，校验设备和文件名，保留原结论、摘要及先前引用。未知条目或冲突的云引用须拒绝；重复事件可幂等确认。这样同一子轮后续的 get/wait 能读到云引用，已消费的完成结果不会再次唤醒父轮。

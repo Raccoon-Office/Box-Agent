@@ -163,7 +163,7 @@ B 在 ACP `initialize` 的 `params._meta.deviceApprovalRelay` 传 `true`。云 H
 
 ## 设备产物按需交付
 
-父会话由 2c 在 `session/new` 的 `_meta.device` 设置 `{"version":1,"artifactUpload":true}`。设备注册时通过 `capabilities` 上报 `artifact.upload`。两个条件就绪后才能要求云端取文件。仅设置 `version:1` 的父会话沿用原有八个工具和参数。
+父会话创建或恢复时传 `_meta.device = {"version":1}` 即加载全部九个工具。云客户端沿用 ACP 的 `params.cwd` 指定工作目录。例如在 `/mnt/user/workspaces/cloud-work-42/inputs` 创建并恢复会话时，Box 给取件请求填写 `workspaceId:"cloud-work-42"`。恢复时必须使用创建时的完整目录。普通本地目录下的会话仍可委派并接收摘要。接入上传服务的桌面通过 `_device/register.params.capabilities` 声明 `artifact.upload`，可在父会话创建后上线。取件要求源桌面在线、具备上传能力，且当前账号对它有执行授权。
 
 | 时点 | 请求或回执 | 接收方的动作 |
 | --- | --- | --- |
@@ -172,25 +172,25 @@ B 在 ACP `initialize` 的 `params._meta.deviceApprovalRelay` 传 `true`。云 H
 | 事后需要一个文件 | 父 Agent 的 `device_artifact_upload` 或经身份验证的客户端取件请求，使用下方同一条 `_device/request` | 2c 校验账号、父会话和子轮归属。新取件 RPC 转源桌面；写入前已离线则回 `DEVICE_OFFLINE`。调用方已收到云端引用时可以直接访问文件 |
 | 云端确认收件 | 文件服务完成导入后提供 `file_uri` | 桌面把它作为 `cloudFileRef` 随取件回执和 `_device/event` 上报。2c 可靠转交事件，云 Box-Agent 更新 Session Log。get、wait 可看到新增引用。已经消费过的完成结果不会再唤醒父轮 |
 
-例如，需要桌面生成的报告直接进入云工作区时，2c 发给桌面以下报文。`workspaceId` 由 2c 写在外层，`artifactDelivery` 位于 `args` 中。
+例如，需要桌面生成的报告直接进入云工作区时，云 Harness 发出以下报文。2c 将请求转给目标桌面。
 
 ```json
 {"jsonrpc":"2.0","id":16,"method":"_device/request","params":{"version":1,"sessionId":"cloud-parent","parentTurnId":"c1","deviceId":"OfficePC","operation":"session.start","operationId":"start-report","workspaceId":"cloud-work-42","args":{"instruction":"生成并发布 report.csv","artifactDelivery":"cloud"}}}
 ```
 
-事后取件时，外层 `sessionId` 为云父会话，`args.sessionId` 和 `args.turnId` 为本地委派子轮。下例假定该子轮已经上报这个取件 ID。调用方从原清单原样取值，桌面沿用派发时绑定的云工作区。
+事后取件时，模型传已发布的 `artifactId` 和云工作区相对目录 `destinationDir`。Harness 根据父会话的产物记录补齐来源，并从会话上下文填入 `params.workspaceId`。例中的 `reports/2026` 为目标目录，`.` 表示工作区根目录。
 
 ```json
-{"jsonrpc":"2.0","id":17,"method":"_device/request","params":{"version":1,"operation":"artifact.upload","operationId":"fetch-17","sessionId":"cloud-parent","deviceId":"OfficePC","args":{"sessionId":"local-child","turnId":"child-turn","artifactId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}}
+{"jsonrpc":"2.0","id":17,"method":"_device/request","params":{"version":1,"operation":"artifact.upload","operationId":"fetch-17","sessionId":"cloud-parent","deviceId":"OfficePC","workspaceId":"cloud-work-42","args":{"sessionId":"local-child","turnId":"child-turn","artifactId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","destinationDir":"reports/2026"}}}
 ```
 
 成功回执的 `result` 示例（地址仅示意，真实引用原样取自文件服务）。
 
 ```json
-{"deviceId":"OfficePC","sessionId":"local-child","turnId":"child-turn","artifactId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","name":"report.csv","cloudFileRef":"file:///sandbox/device-artifacts/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/report.csv"}
+{"deviceId":"OfficePC","sessionId":"local-child","turnId":"child-turn","artifactId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","name":"report.csv","destinationDir":"reports/2026","cloudFileRef":"file:///sandbox/cloud-work-42/reports/2026/report.csv"}
 ```
 
-2c 在派发到支持取件的桌面时，将父会话已绑定的云工作区 ID 写入请求外层 `workspaceId`，供日后取件沿用。此值由 2c 解析，独立 mock 使用 `RaccoonCloudWork`。桌面根据当前账号和子轮记录找到文件，校验目录、文件身份与发布时的 SHA-256，通过已有云文件服务申请上传、发送字节并确认导入。目标相对路径为 `device-artifacts/<artifactId>/<name>`。网关认证和短期 PUT 地址留在桌面文件服务内部。
+桌面根据当前账号和子轮记录定位文件，校验源文件身份、发布时的 SHA-256 和目标路径，通过已有云文件服务写入 `<destinationDir>/<name>`。自动交付使用 `device-artifacts/<artifactId>/<name>`。重复取到同一目的地复用回执，另选目录会返回新副本的 URI。子轮清单保留首份成功交付的引用。网关认证和短期 PUT 地址留在桌面文件服务内部。
 
 桌面在子轮 journal 内保存 `artifactId`（对外取件 ID）、发布时的 SHA-256。Box 提供修订信息时，同时保存 `sourceArtifactId`、`sourceArtifactRevisionId` 及可选的 `sourceTaskId`。有修订信息时，即使路径和内容相同，新修订也有独立取件 ID。旧记录继续使用已发出的取件 ID。本地绝对路径、哈希和原始修订关联留在桌面，对外提供的字段以 `artifactRef()` 为准。一次成功子轮最多发布 64 项；超限返回 `DEVICE_ARTIFACT_LIMIT`。
 

@@ -12,21 +12,23 @@ The endpoint uses standard NDJSON ACP stdio. Initialize with protocolVersion 1. 
 
 The table defines the target model tool names and the exact values of `_device/request.params.operation`. Switch Box-Agent, desktop and router/mock together. The [migration table](DEVICE_DELEGATION_BACKEND_HANDOFF_CN.md#本轮-acp-报文差异) lists the previous development wire names for comparison.
 
-The eight base tools and the optional artifact tool use id-bearing `_device/request` with `version: 1`, the parent ACP `sessionId`, a logical `operationId`, an `operation` and `args`. Every request except discovery carries a destination `deviceId`. A retry of an unresolved start/send retains its `operationId` and uses a new transport request ID.
+All nine tools use id-bearing `_device/request` with `version: 1`, the parent ACP `sessionId`, a logical `operationId`, an `operation` and `args`. Every request except discovery carries a destination `deviceId`. A retry of an unresolved start/send retains its `operationId` and uses a new transport request ID.
 
 | Model tool | Wire operation | Required model arguments | Optional arguments |
 | --- | --- | --- | --- |
 | `device_list` | `list` | none | `cursor`, `limit` |
 | `session_list` | `session.list` | `deviceId` | `cursor`, `limit` |
 | `session_read` | `session.read` | `deviceId`, `sessionId` | `cursor`, `limit` |
-| `session_start` | `session.start` | `deviceId`, `instruction` | `artifactDelivery` when negotiated |
-| `session_send` | `session.send` | `deviceId`, `sessionId`, `instruction` | `artifactDelivery` when negotiated |
+| `session_start` | `session.start` | `deviceId`, `instruction` | `artifactDelivery: "cloud"` on devices supporting `artifact.upload` |
+| `session_send` | `session.send` | `deviceId`, `sessionId`, `instruction` | `artifactDelivery: "cloud"` on devices supporting `artifact.upload` |
 | `session_get_turn` | `session.get_turn` | `deviceId`, `sessionId`, `turnId` | none |
 | `session_wait` | `session.wait` | `targets: [{deviceId, sessionId, turnId}]` | `timeoutMs` |
 | `session_cancel` | `session.cancel` | `deviceId`, `sessionId`, `turnId` | none |
-| `device_artifact_upload` | `artifact.upload` | `deviceId`, `sessionId`, `turnId`, `artifactId` | enabled by `_meta.device.artifactUpload: true` |
+| `device_artifact_upload` | `artifact.upload` | `artifactId`, `destinationDir` (workspace-relative, `.` for root) | none |
 
-Registration and device discovery use the same `capabilities` array. `session.history` covers both history operations. `session.execute` covers start, send, get, wait, cancel and turn reporting. The desktop handles wait using its journal. Cross-device wait aggregation belongs to the calling Box Harness. `artifact.upload` is independent. Ignore unknown groups and reject unknown operations. See the [desktop handoff](DEVICE_DELEGATION_CLIENT_HANDOFF_CN.md#同机会话协作) for the same-device route.
+Enable device tools with `_meta.device = {"version":1}` on `session/new` and `session/resume`. For file delivery, Box reads the workspace name from the session’s ACP `cwd`. For example, a session created in `/mnt/user/workspaces/my-project/inputs` resumes with that same `cwd`, and its workspace is `my-project`. The parent Harness adds that name to the outgoing upload request as `params.workspaceId`. The desktop interprets `destinationDir` relative to the workspace root, preserves the published filename and returns the cloud file URI. Sessions outside the cloud mount can still delegate and receive summaries.
+
+Registration and device discovery use the same `capabilities` array. `session.history` covers both history operations. `session.execute` covers start, send, get, wait, cancel and turn reporting. The desktop handles wait using its journal. Cross-device wait aggregation belongs to the calling Box Harness. Artifact transfer requires an online source device advertising `artifact.upload` with current execution authorization. A device may register after the parent session starts. Ignore unknown groups and reject unknown operations. See the [desktop handoff](DEVICE_DELEGATION_CLIENT_HANDOFF_CN.md#同机会话协作) for the same-device route.
 
 Pagination limits are 1–100. Wait accepts 1–32 targets and timeoutMs 0–60000 (default 30000). Unknown properties and invalid argument types fail before RPC.
 

@@ -1,5 +1,20 @@
 """Public references to versioned outputs of a delegated device turn."""
+import re
 from typing import Any
+
+
+def cloud_workspace_id(cwd: str | None) -> str | None:
+    """Return the workspace name from the cloud client's absolute POSIX cwd."""
+    prefix = "/mnt/user/workspaces/"
+    if not cwd or not cwd.startswith(prefix):
+        return None
+    if re.search(r"[\\:\x00-\x1f\x7f\ud800-\udfff]|%(?:2e|2f|5c|00)", cwd, re.IGNORECASE):
+        return None
+    parts = cwd[len(prefix):].split("/")
+    if any(not part or part != part.strip() or part.startswith(".") or part == "box-agent-home"
+           or len(part.encode("utf-8")) > 256 for part in parts):
+        return None
+    return parts[0]
 
 
 def artifact_refs(result: Any, device: str) -> list[dict[str, str]]:
