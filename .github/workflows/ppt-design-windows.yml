@@ -42,11 +42,33 @@ jobs:
           python -c "from pathlib import Path; import sys; from scripts.build_runtime import _install_portable_python_win; _install_portable_python_win(Path(sys.argv[1]))" "$env:RUNNER_TEMP/ppt-host"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "BOX_AGENT_PYTHON=$env:RUNNER_TEMP/ppt-host/runtime/python/python.exe" >> $env:GITHUB_ENV
-      - name: Export the indexed PDF figure and caption from the clean install
-        run: python scripts/verify_ppt_design_runtime.py "$env:RUNNER_TEMP/ppt-installed" ci-clean
+      - name: Set up the Windows client's upstream preview tool versions
+        shell: pwsh
+        run: |
+          choco install libreoffice-fresh --version=26.8.1 -y --no-progress
+          if ($LASTEXITCODE -notin @(0, 3010)) { exit $LASTEXITCODE }
+          choco install poppler --version=26.9.0 -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $office = Get-Item "$env:ProgramFiles/LibreOffice/program/soffice.com"
+          $raster = Get-Command pdftoppm.exe -CommandType Application -ErrorAction Stop
+          "BOX_AGENT_SOFFICE=$($office.FullName)" >> $env:GITHUB_ENV
+          "BOX_AGENT_PDFTOPPM=$($raster.Source)" >> $env:GITHUB_ENV
+      - name: Build the image project and render its final pages from the clean install
+        run: >-
+          python scripts/verify_ppt_design_runtime.py "$env:RUNNER_TEMP/ppt-installed" ci-clean
+          --evidence-dir "$env:RUNNER_TEMP/ppt-evidence/clean"
       - name: Update the same installation
         run: >-
           python scripts/build_win_runtime.py --version ci-update --exe-only --no-tar
           --output "$env:RUNNER_TEMP/ppt-build" --install-to "$env:RUNNER_TEMP/ppt-installed"
-      - name: Export the indexed PDF figure and caption from the updated install
-        run: python scripts/verify_ppt_design_runtime.py "$env:RUNNER_TEMP/ppt-installed" ci-update
+      - name: Build the image project and render its final pages from the updated install
+        run: >-
+          python scripts/verify_ppt_design_runtime.py "$env:RUNNER_TEMP/ppt-installed" ci-update
+          --evidence-dir "$env:RUNNER_TEMP/ppt-evidence/updated"
+      - name: Keep the verified PowerPoints and page previews
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-ppt-design-previews
+          path: ${{ runner.temp }}/ppt-evidence/
+          if-no-files-found: error
+          retention-days: 14
