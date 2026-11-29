@@ -37,6 +37,7 @@ class ImageRef(TypedDict, total=False):
     toolName: str
     imageIndex: int
     sourceLabel: str
+    sourceFileSha256: str
     eligible: bool
     active: bool
     evicted: bool
