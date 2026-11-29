@@ -6,8 +6,8 @@ import json
 from hashlib import sha256
 from pathlib import Path
 import re
-from tempfile import NamedTemporaryFile
 
+from render_scratch import pending_file
 from review import file_hash, save_json, _now
 
 MAX_ATTEMPTS = 2
@@ -22,14 +22,9 @@ def archive_sources(pptx, base, digest, captured):
         key = sha256(data).hexdigest()
         dest = objects / (key + ".xml")
         if not dest.is_file() or file_hash(dest) != key:
-            with NamedTemporaryFile(dir=objects, delete=False) as f:
-                tmp = Path(f.name)
-                try:
-                    f.write(data)
-                    f.flush()
-                    tmp.replace(dest)
-                finally:
-                    tmp.unlink(missing_ok=True)
+            with pending_file(objects, ".xml") as tmp:
+                tmp.write_bytes(data)
+                tmp.replace(dest)
         files[path.relative_to(base).as_posix()] = key
     save_json(directory / (digest + ".json"), {"pptx_sha256": digest, "sources": files})
     return {k:v for k,v in files.items() if k.startswith("slides/")}, files.get("theme.xml")
@@ -64,6 +59,10 @@ def exhausted_message(pptx, page):
 
 def _path(pptx: Path) -> Path:
     return pptx.parent / "qa" / "repair_ledger.json"
+
+
+def attempts_exhausted(issue):
+    return bool(issue and issue["status"] != "repairing" and len(issue["attempts"]) >= MAX_ATTEMPTS)
 
 
 def load_ledger(pptx: Path) -> dict:
@@ -210,7 +209,7 @@ def validate_build(pptx: Path) -> dict:
                      "detected_pptx_sha256": file_hash(pptx)}
             ledger["issues"][key] = issue
         if issue["status"] != "repairing":
-            if len(issue["attempts"]) >= MAX_ATTEMPTS:
+            if attempts_exhausted(issue):
                 raise ValueError(exhausted_message(pptx, page))
             issue["attempts"].append({"number": len(issue["attempts"]) + 1, "status": "started",
                    "origin": "observed_source_change", "started_at": _now(),

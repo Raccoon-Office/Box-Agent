@@ -4,9 +4,10 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 from PIL import Image, ImageOps, UnidentifiedImageError
+
+from render_scratch import pending_file
 
 
 def jpeg_bytes(image):
@@ -22,14 +23,9 @@ def jpeg_bytes(image):
 def write_copy(image, target):
     data = jpeg_bytes(image)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=target.parent, delete=False) as f:
-        tmp = Path(f.name)
-        try:
-            f.write(data)
-            f.flush()
-            tmp.replace(target)
-        finally:
-            tmp.unlink(missing_ok=True)
+    with pending_file(target.parent, ".jpg") as tmp:
+        tmp.write_bytes(data)
+        tmp.replace(target)
     return sha256(data).hexdigest()
 
 

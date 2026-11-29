@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 import re
+from tempfile import NamedTemporaryFile
 
 
 def file_hash(path: Path) -> str:
@@ -14,9 +15,14 @@ def file_hash(path: Path) -> str:
 
 def save_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    with NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as stream:
+        temporary = Path(stream.name)
+        stream.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    try:
+        temporary.replace(path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
 
 
 def _now():
@@ -86,7 +92,8 @@ def make_review_images(pptx: Path, output: Path, text_report: dict, charts: list
     with Image.open(contact) as image:
         contact_hash = write_copy(image, contact.with_suffix(".jpg"))
     manifest = {"schema_version": "ppt_preview_v1", "source_file": str(pptx), "source_sha256": file_hash(pptx),
-                "created_at": _now(), "slide_count": len(pages), "pages": pages, "batches": batches,
+                "created_at": _now(), "pdf_sha256": file_hash(output / "presentation.pdf"),
+                "slide_count": len(pages), "pages": pages, "batches": batches,
                 "contact_sheet": {"file": contact.name, "sha256": file_hash(contact),
                                   "view_file": "contact-sheet.jpg", "view_sha256": contact_hash},
                 "risk_pages": [page["page"] for page in pages if page["risks"]], "text_verification": text_report}
@@ -104,12 +111,25 @@ def invalidate_review(pptx: Path) -> None:
 
 
 def _manifest(pptx: Path, preview: Path):
+    return manifest_for_digest(preview, file_hash(pptx))
+
+
+def manifest_for_digest(preview: Path, source_sha256: str):
     path = preview / "manifest.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     if not {"pages", "batches", "contact_sheet", "slide_count", "text_verification"}.issubset(data):
         raise ValueError("预览清单版本不完整，请重新 preview")
-    if data.get("source_sha256") != file_hash(pptx):
+    if data.get("source_sha256") != source_sha256:
         raise ValueError("预览对应旧 PPTX，请先重新 preview")
+    count = data["slide_count"]
+    if not isinstance(count, int) or count < 1 or [p["page"] for p in data["pages"]] != list(range(1, count + 1)):
+        raise ValueError("预览页数或顺序不完整，请重新 preview")
+    pdf = preview / "presentation.pdf"
+    with pdf.open("rb") as stream:
+        if stream.read(5) != b"%PDF-":
+            raise ValueError("成品预览 PDF 不完整，请重新 preview")
+    if "pdf_sha256" in data and file_hash(pdf) != data["pdf_sha256"]:
+        raise ValueError("PDF 和预览清单不一致，请重新 preview")
     if not data.get("text_verification", {}).get("ok"):
         raise ValueError("当前预览未通过逐页文字保真检查")
     for page in data["pages"]:
@@ -161,6 +181,29 @@ def _valid_page_evidence(item: dict, manifest: dict) -> bool:
     return evidence == expected
 
 
+def valid_prior_view(item, current, pptx, origin, cache):
+    """Validate the original viewing image and compare the same page in the same format."""
+    if not origin:
+        return False
+    try:
+        key = (origin["preview_directory"], origin["manifest_sha256"], origin["source_sha256"])
+        if key not in cache:
+            directory = preview_path(pptx, key[0])
+            cache[key] = None
+            if directory.is_relative_to(pptx.parent.resolve()) and file_hash(directory / "manifest.json") == key[1]:
+                cache[key] = manifest_for_digest(directory, key[2])
+        older = cache[key]
+        if not older or not _valid_page_evidence(item, older):
+            return False
+        index = item["page"] - 1
+        before, after = older["pages"][index], current["pages"][index]
+        return (before["page"] == after["page"] == item["page"]
+                and before["sha256"] == after["sha256"] == item["image_sha256"]
+                and before.get("risks") == after.get("risks"))
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return False
+
+
 def _write_review(pptx: Path, preview: Path, manifest: dict, results: dict) -> dict:
     from repair import unresolved_status
     passed = sorted(page for page, record in results.items() if record["status"] == "pass")
@@ -195,11 +238,20 @@ def reconcile_review(pptx: Path, preview: Path) -> dict:
     hashes = {page["page"]: page["sha256"] for page in manifest["pages"]}
     # 仅复用相同页码且像素未变的审阅；旧版无哈希的“通过”记录不能复用。
     from repair import unresolved_issues
-    waiting = {row['page'] for row in unresolved_issues(pptx) if row['status'] == 'awaiting_review'}
-    results = {item["page"]: item for item in old.get("page_results", [])
-               if item.get("status") in {"pass", "fix"} and item.get("image_sha256") == hashes.get(item.get("page"))
-               and item['page'] not in waiting
-               and _valid_page_evidence(item, manifest)}
+    issues = {row["page"]: row["status"] for row in unresolved_issues(pptx)}
+    previous = {key: old.get(key) for key in ("preview_directory", "manifest_sha256", "source_sha256")}
+    results, cache = {}, {}
+    for item in old.get("page_results", []):
+        page, status = item.get("page"), item.get("status")
+        if status not in {"pass", "fix"} or item.get("image_sha256") != hashes.get(page):
+            continue
+        if page in issues and (status == "pass" or issues[page] == "awaiting_review"):
+            continue
+        origin = item.get("review_origin")
+        if origin is None and _valid_page_evidence(item, manifest):
+            results[page] = item
+        elif status == "pass" and valid_prior_view(item, manifest, pptx, origin or previous, cache):
+            results[page] = {**item, "review_origin": origin or previous}
     return _write_review(pptx, preview, manifest, results)
 
 
@@ -222,7 +274,7 @@ def record_review(pptx: Path, preview: Path, pages: list[int], status: str, find
         known = {item.get(key) for item in members for key in ("file", "view_file")}
         current = preview / image.name
         if image.name in known and current.is_file():
-            return ValueError(f"{image} 属于其他目录。请看当前成品的 {current}，看过后用 {image.name} 登记。")
+            return ValueError(f"{image} 属于其他目录。请直接看 {current}，把同一个完整路径传给 --evidence-image。")
         return ValueError(f"{image} 不在本份 PPTX 当前预览目录内；当前目录：{preview}")
     for value in evidence_images or []:
         image = Path(value)
@@ -235,6 +287,16 @@ def record_review(pptx: Path, preview: Path, pages: list[int], status: str, find
             if not any(path.parent == preview and path.is_file() for path in candidates):
                 raise wrong_preview(image)
             value = image.name
+        elif image.name == value and (preview / image).is_file():
+            # A bare name cannot identify the picture that the author opened if
+            # previous exports have different images with exactly that name.
+            current = preview / image
+            current_hash = file_hash(current)
+            folders = [pptx.parent / "preview", *(pptx.parent / "qa" / "previews").glob("pptx-*")]
+            for folder in folders:
+                other = folder / image
+                if folder.resolve() != preview and other.is_file() and file_hash(other) != current_hash:
+                    raise ValueError(f"{value} 在前后两稿中对应不同画面。请直接看 {current}，把这个完整路径传给 --evidence-image。")
         names.append(value)
     evidence_by_page = {page: _page_evidence(manifest, page, names) for page in set(pages)}
     for page in pages:
@@ -271,7 +333,9 @@ def current_review_status(pptx: Path) -> str:
         results = report.get("page_results", [])
         if any(item.get("image_sha256") != hashes.get(item.get("page")) for item in results):
             return "stale"
-        if any(not _valid_page_evidence(item, manifest) for item in results):
+        cache = {}
+        if any(not (valid_prior_view(item, manifest, pptx, item["review_origin"], cache)
+                    if "review_origin" in item else _valid_page_evidence(item, manifest)) for item in results):
             return "partial"
         if report.get("status") == "passed" and {item["page"] for item in results if item.get("status") == "pass"} != set(hashes):
             return "partial"

@@ -11,11 +11,11 @@
 1. 用 `contact-sheet.png` 看整体风格、节奏与素材重复情况；它不能替代小字阅读。
 2. 按 `manifest.json.batches` 看清晰的 2～4 页审阅图，完成全页覆盖。关注图片是否完成页面任务、正文可读、实际换行、遮挡、裁切和图表标签。只有一页时审阅图包含该页。
 3. 对疑似问题及 `risk_pages` 看原尺寸 `slide_NN.jpg`，必要时用宿主图像能力查看局部。风险页登记结论时必须包含对应的单页图证据。`chart_rendering` 表示图表标签需目视检查，`text_flow` 表示抽取文本不连续；它们不是已确认的缺陷。
-4. 实际看过后记录具体页码、所看的预览图文件名和具体观察。`contact-sheet.png` 仅供全局扫视，不能作为逐页通过证据；非风险页用至多四页的 `review_batch_NN.jpg` 或原尺寸 `slide_NN.jpg`，风险页必须用原尺寸单页图。每次 `review` 最多记录四页，`--evidence-image` 可重复传入，但每个页码须由对应图片覆盖；按批次分别写具体观察。不要因为程序通过、图片生成成功或哈希匹配就声称已做视觉检查。
+4. 使用 preview 回执中的完整 inspect 路径打开图片。登记时原样传入打开的路径，记录页码和具体观察。不同稿可能各有一张同名的 review_batch_02.jpg。`contact-sheet.png` 仅供全局扫视，不能作为逐页通过证据；非风险页用至多四页的 `review_batch_NN.jpg` 或原尺寸 `slide_NN.jpg`，风险页必须用原尺寸单页图。每次 `review` 最多记录四页，`--evidence-image` 可重复传入，但每个页码须由对应图片覆盖；按批次分别写具体观察。不要因为程序通过、图片生成成功或哈希匹配就声称已做视觉检查。
 
 ```bash
-python "<SKILL_ROOT>/scripts/dsl.py" review "<DECK_DIR>/presentation.pptx" --pages 1 2 --status pass --finding "标题正文清楚，无遮挡或裁切" --evidence-image review_batch_01.jpg
-python "<SKILL_ROOT>/scripts/dsl.py" review "<DECK_DIR>/presentation.pptx" --pages 5 --status fix --finding "图表标签被折线穿过，需调整标签位置" --evidence-image slide_05.jpg --source-file slides/slide_05.xml
+python "<SKILL_ROOT>/scripts/dsl.py" review "<DECK_DIR>/presentation.pptx" --pages 1 2 --status pass --finding "标题正文清楚，无遮挡或裁切" --evidence-image "<实际打开的批图完整路径>"
+python "<SKILL_ROOT>/scripts/dsl.py" review "<DECK_DIR>/presentation.pptx" --pages 5 --status fix --finding "图表标签被折线穿过，需调整标签位置" --evidence-image "<实际打开的第 5 页图完整路径>" --source-file slides/slide_05.xml
 ```
 
 `review` 命令只记录当前 Agent 的视觉结论，不调用视觉模型。审阅图或单页已经看清且未变化时不重复加载；画面无法辨认或发现实际问题时才放大、复查，不用固定调用次数代替质量判断。
@@ -62,10 +62,10 @@ review 的 finding 对所登记的每页写明具体标题/正文位置、主次
 # 修改页源后，构建成功再生成本次预览
 python "<SKILL_ROOT>/scripts/dsl.py" build "<DECK_DIR>" && python "<SKILL_ROOT>/scripts/dsl.py" preview "<DECK_DIR>/presentation.pptx"
 # 实际查看本次预览返回的图片，再记录所见
-python "<SKILL_ROOT>/scripts/dsl.py" review "<DECK_DIR>/presentation.pptx" --pages 5 --status pass --finding "图表标签已避开折线" --evidence-image slide_05.jpg
+python "<SKILL_ROOT>/scripts/dsl.py" review "<DECK_DIR>/presentation.pptx" --pages 5 --status pass --finding "图表标签已避开折线" --evidence-image "<实际打开的第 5 页图完整路径>"
 ```
 
-重建后只复查受影响页。新渲染仅在页码、单页 PNG 和所用审阅图的哈希都相同时复用旧结论；若同批审阅图改变，同批其他页也列入 `pending_pages`。没有完成源文件修改、重建、当前预览复查三步时，待修页不能记为 `pass`。
+重建后只复查受影响页。脚本核对原看图证据、页码、本页新旧 PNG 和风险项。已有通过记录且符合复用条件的页列入 `reviewed_pages`。批图中其他页改动时，原证据仍指向当时看过的批图。`pages_to_inspect` 给出本次待看、待修页及其图片地址。没有完成源文件修改、重建、当前预览复查三步时，待修页不能记为 `pass`。
 
 分批图、单页图、PPTX 哈希、页码覆盖和每页所看的证据图保存在 `preview/manifest.json` 和 `qa/visual_review.json`。预览重建会删除脚本管理的旧页图和旧分批图，保留目录内用户另放的文件；渲染失败保留上一次预览。
 

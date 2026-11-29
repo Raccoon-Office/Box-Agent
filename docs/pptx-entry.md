@@ -5,11 +5,11 @@
 | 用户模式 | 内部 Skill | 默认交付 |
 |---|---|---|
 | 快速模式 | `ppt-fast` | 沿用原主题、版式和编辑流程；请求 PPTX 时导出文件 |
-| 设计模式：新建 PPTX | `sn-ppt-design-entry` → `sn-ppt-design-story` → `sn-ppt-dsl` | 0.6.6 原生 PPTX，由写稿模型逐页看图 |
+| 设计模式：新建 PPTX | `sn-ppt-design-entry` → `sn-ppt-design-story` → `sn-ppt-dsl` | 0.6.8 原生 PPTX，由写稿模型审阅最终页面 |
 | 设计模式：明确需要静态 HTML 或继续旧网页任务 | `sn-ppt-entry` → `sn-ppt-story` → `sn-ppt-standard` | 静态 HTML 和 PPTX |
 | 设计模式：动态 | `sn-ppt-entry` → `sn-ppt-story` → `sn-ppt-dazzle` | 带动效的 HTML，不是原生 PowerPoint 动画 |
 
-新建 PowerPoint 采用 0.6.6。作者在大纲中确定各页的短标题、主图用途与来源。PDF 附件中的图片和文字按页编号，可以直接提取原图，也可以连同图注裁出选区。最终 PPTX 回渲后，由写稿模型用 `inspect_images` 的 `native` 模式审阅各页。冻结来源记录在 `presentation-design/source.json`。
+新建 PowerPoint 采用 0.6.8。作者在大纲中确定短标题、主图用途与来源。PDF 附件可以按编号取图，也可以连同图注裁切。项目目录中的逐页 XML 生成 PPTX 后，作者用 `inspect_images` 的 `native` 模式查看实际页面。局部修改后复查受影响的页，交付链接指向当次审过的文件。重发沿用同一链接。冻结来源和客户端适配记录在 `presentation-design/source.json`。
 
 以下 HTML 交付规则适用于明确要求网页或继续既有网页项目的任务。Standard 自带静态页面与 PPTX exporter，
 保留源代码模块结构及字体许可。

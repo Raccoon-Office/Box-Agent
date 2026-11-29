@@ -13,8 +13,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import suppress
 from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
+
+from render_scratch import pending_file
 
 ROOT = Path(__file__).resolve().parents[1]
 VENDOR = ROOT / "vendor" / "doubao"
@@ -112,15 +115,13 @@ def to_node(element: ET.Element, origins: dict[int, Path], address: str = "") ->
         return node
     if tag == "img":
         source = element.get("src", "")
-        if not source or re.match(r"^[a-zA-Z][\w+.-]*:", source):
-            raise DeckError(f"{address}：img.src 必须是本地路径，不使用 URL 或飞书 file_token")
         asset = Path(source).expanduser()
+        # A drive-qualified local path also starts with a letter and a colon.
+        if not source or (re.match(r"^[a-zA-Z][\w+.-]*:", source)
+                          and (not asset.is_absolute() or "://" in source)):
+            raise DeckError(f"{address}：img.src 必须是本地路径，不使用 URL 或飞书 file_token")
         asset = asset if asset.is_absolute() else origins[id(element)] / asset
-        asset = asset.resolve()
-        if not asset.is_file():
-            raise DeckError(f"{address}：图片不存在：{asset}")
-        node["asset"] = str(asset)
-        node["asset_sha256"] = hashlib.sha256(asset.read_bytes()).hexdigest()
+        node["asset"] = str(asset.resolve())
     children = []
     counts: dict[str, int] = {}
     for child in element:
@@ -183,6 +184,9 @@ def check_image_sources(source: Path, payload: dict) -> None:
             name = image_path.relative_to(assets).as_posix()
         except ValueError as exc:
             raise DeckError(f"{image['path']}：图片必须位于当前任务的 assets/ 目录") from exc
+        if not image_path.is_file():
+            raise DeckError(f"{image['path']}：图片不存在：{image_path}")
+        image["asset_sha256"] = hashlib.sha256(image_path.read_bytes()).hexdigest()
         record = by_file.get(name)
         if record is None:
             raise DeckError(f"{image['path']}：assets/sources.json 缺少 {name} 的来源记录")
@@ -221,9 +225,8 @@ def check_source(path: Path, report_path: Path, captured=None, selected_page=Non
 
 
 def run_renderer(payload: dict, output: Path | None) -> dict:
-    with tempfile.TemporaryDirectory(prefix="sn-ppt-dsl-") as temp:
-        source = Path(temp) / "source.json"
-        save_json(source, payload)
+    with pending_file(None, ".json") as source:
+        source.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         command = [find_node(), str(ROOT / "scripts" / "render.mjs"), str(source)]
         command += [str(output)] if output else ["--check"]
         env = os.environ.copy()
@@ -234,7 +237,7 @@ def run_renderer(payload: dict, output: Path | None) -> dict:
         return json.loads(result.stdout)
 
 
-def check_pages(deck: Path, numbers: list[int]) -> dict:
+def check_pages(deck: Path, numbers: list[int], candidate: Path | None = None) -> dict:
     if not deck.is_dir() or any(n < 1 for n in numbers):
         raise DeckError("按页检查需要任务目录和正整数页码")
     by_number = {}
@@ -248,7 +251,7 @@ def check_pages(deck: Path, numbers: list[int]) -> dict:
         report_path = deck / "qa" / f"slide_{number:02d}.json"
         before = report_path.stat().st_mtime_ns if report_path.is_file() else None
         try:
-            paths = by_number.get(number, [])
+            paths = [candidate] if candidate is not None else by_number.get(number, [])
             if len(paths) != 1:
                 raise DeckError("页面文件缺失" if not paths else "有多个文件使用同一页码")
             payload, report = check_source(deck, report_path, selected_page=paths[0])
@@ -258,6 +261,15 @@ def check_pages(deck: Path, numbers: list[int]) -> dict:
             record["error"] = str(exc)
             if report_path.is_file() and report_path.stat().st_mtime_ns != before:
                 details = json.loads(report_path.read_text(encoding="utf-8"))
+                groups = [details.get("document", {}), *details.get("slides", [])]
+                findings = []
+                for group in groups:
+                    for issue in group.get("errors", []):
+                        if len(findings) < 6:
+                            findings.append({key: value for key, value in issue.items()
+                                             if key in {"message", "code", "hint", "path", "object", "related_objects", "measurement"}})
+                if findings:
+                    record["diagnostics"] = findings
             else:
                 details = {"page": number}
             details["check_error"] = str(exc)
@@ -265,6 +277,63 @@ def check_pages(deck: Path, numbers: list[int]) -> dict:
         record["report"] = str(report_path)
         results.append(record)
     return {"ok": all(r["ok"] for r in results), "pages": results}
+
+
+def submit_page(deck, number, data, patch):
+    if number < 1 or not deck.is_dir():
+        raise DeckError("submit 需要任务目录和一个正整数页码")
+    slides = deck / "slides"
+    slides.mkdir(exist_ok=True)
+    matches = [p for p in slides.glob("slide_*.xml") if re.fullmatch(r"slide_0*" + str(number) + r"\.xml", p.name)]
+    if len(matches) > 1:
+        raise DeckError("有多个文件使用同一页码")
+    target = matches[0] if matches else slides / f"slide_{number:02d}.xml"
+    if target.is_symlink() or slides.resolve().parent != deck.resolve():
+        raise DeckError("页面源需要位于本任务的 slides 目录内")
+    before = target.read_bytes() if target.is_file() else None
+    if patch:
+        if before is None:
+            raise DeckError("局部修改要求该页已有 XML")
+        edits = json.loads(data)
+        if not isinstance(edits, list) or not edits:
+            raise DeckError("--patch 需要非空的 before/after 数组")
+        text = before.decode("utf-8")
+        changes = []
+        for edit in edits:
+            if not isinstance(edit, dict) or not all(isinstance(edit.get(k), str) for k in ("before", "after")):
+                raise DeckError("每个替换需要字符串 before 和 after")
+            match = edit["before"]
+            if not match or text.count(match) != 1:
+                raise DeckError("原文在目标页需要唯一匹配，请带上相邻文字或 XML 标签")
+            start = text.index(match)
+            changes.append((start, start + len(match), edit["after"]))
+        end = len(text)
+        for start, stop, after in sorted(changes, reverse=True):
+            if stop > end:
+                raise DeckError("替换范围重叠，请合并为一次替换")
+            text = text[:start] + after + text[stop:]
+            end = start
+        data = text.encode("utf-8")
+    pptx = deck / "presentation.pptx"
+    if before != data and pptx.is_file():
+        from repair import attempts_exhausted, built_sources, exhausted_message, load_ledger
+        issue = load_ledger(pptx)["issues"].get(str(number))
+        if attempts_exhausted(issue):
+            exported = built_sources(pptx, [number])["pages"].get(number)
+            if exported and Path(exported).read_bytes() != data:
+                return {"ok": False, "saved": False, "page": number, "source": str(target),
+                        "code": "repair_limit", "error": exhausted_message(pptx, number),
+                        "exported_source": exported, "deliverable": str(pptx)}
+    with pending_file(slides, ".xml") as temporary:
+        temporary.write_bytes(data)
+        result = check_pages(deck, [number], temporary)
+        if result["ok"]:
+            if (target.read_bytes() if target.exists() else None) != before:
+                raise DeckError("检查期间本页已被其他写入更新，请对当前页重新应用修改")
+            temporary.replace(target)
+        result["source"] = str(target)
+        result["saved"] = result["ok"]
+        return result
 
 
 def active_preview(pptx: Path) -> Path:
@@ -281,26 +350,34 @@ def active_preview(pptx: Path) -> Path:
         except (OSError, ValueError, KeyError, TypeError):
             pass
     initial = pptx.parent / "preview"
+    prefix = file_hash(pptx)[:12]
+    candidates = sorted((pptx.parent / "qa" / "previews").glob(f"pptx-{prefix}*"))
+    for candidate in [initial, *candidates]:
+        if candidate.is_dir():
+            try:
+                _manifest(pptx, candidate)
+                return candidate
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
     if not initial.exists():
         return initial
-    prefix = file_hash(pptx)[:12]
-    for number in range(1, 100):
-        suffix = "" if number == 1 else f"-{number:02}"
-        candidate = pptx.parent / "qa" / "previews" / f"pptx-{prefix}{suffix}"
-        if not candidate.exists():
-            return candidate
-    raise DeckError("预览版本目录已满，请人工清理当前任务的旧预览")
+    previews = pptx.parent / "qa" / "previews"
+    candidate = previews / f"pptx-{prefix}"
+    if not candidate.exists():
+        return candidate
+    return Path(tempfile.mkdtemp(prefix=f"pptx-{prefix}-", dir=previews))
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["check", "build", "verify", "preview", "review", "repair-start", "page-source"])
+    parser.add_argument("command", choices=["check", "submit", "build", "verify", "preview", "review", "repair-start", "page-source"])
     parser.add_argument("input", type=Path, help="任务目录、XML 或最终 PPTX 的路径")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--expected-pages", type=int)
     parser.add_argument("--batch-size", type=int, choices=[2, 3, 4], default=4)
     parser.add_argument("--pages", nargs="+", type=int)
+    parser.add_argument("--patch", action="store_true", help="从 stdin 读取只应用于指定页的 before/after JSON")
     parser.add_argument("--status", choices=["pass", "fix"])
     parser.add_argument("--finding", default="")
     parser.add_argument("--evidence-image", action="append", default=[])
@@ -308,6 +385,12 @@ def main() -> int:
     args = parser.parse_args()
     source = args.input.expanduser().resolve()
     try:
+        if args.command == "submit":
+            if not args.pages or len(args.pages) != 1:
+                raise DeckError("submit 用 --pages 指定一个页码；可在同一模型回复中批量提交")
+            result = submit_page(source, args.pages[0], sys.stdin.buffer.read(), args.patch)
+            print(json.dumps(result, ensure_ascii=False), file=sys.stdout if result["ok"] else sys.stderr)
+            return 0 if result["ok"] else 1
         if args.command == "check" and args.pages:
             result = check_pages(source, args.pages)
             if args.report:
@@ -355,6 +438,12 @@ def main() -> int:
             result["visual_review"] = current_review_status(source)
             from repair import unresolved_issues
             result["repair_issues"] = unresolved_issues(source)
+            if args.command in {"verify", "review"} and result["visual_review"] == "passed" and not result["repair_issues"]:
+                from delivery import keep_reviewed
+                report = json.loads((source.parent / "qa" / "visual_review.json").read_text(encoding="utf-8"))
+                if report["source_sha256"] != result["sha256"]:
+                    raise DeckError("工作稿在审阅与交付之间已变化，请使用本轮看过的版本")
+                result["delivery_path"] = str(keep_reviewed(source, report["source_sha256"]))
             if args.command != "review":
                 if result["visual_review"] in {"passed", "partial", "needs_fix"}:
                     review = json.loads((source.parent / "qa" / "visual_review.json").read_text(encoding="utf-8"))
@@ -383,8 +472,7 @@ def main() -> int:
             from repair import validate_build, record_build
             repair_plan = validate_build(output)
             # 临时成品先验收，失败时保留用户上一份可用文件。
-            with tempfile.TemporaryDirectory(prefix=".dsl-build-", dir=output.parent) as temp:
-                pending = Path(temp) / output.name
+            with pending_file(output.parent, ".pptx") as pending:
                 result = run_renderer(payload, pending)
                 from verify import verify_pptx
                 from chart_verification import source_charts
@@ -433,7 +521,18 @@ def main() -> int:
         print(json.dumps(result, ensure_ascii=False))
         return 0
     except (DeckError, ValueError, OSError, subprocess.SubprocessError) as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        error = {"ok": False, "error": str(exc)}
+        if args.command == "build":
+            prior = (args.output or (source if source.is_dir() else source.parent) / "presentation.pptx").resolve()
+            if prior.is_file():
+                from review import current_review_status, file_hash
+                from repair import unresolved_issues, source_changes
+                with suppress(OSError, ValueError, TypeError, KeyError):
+                    error["last_export"] = {"file": str(prior), "sha256": file_hash(prior),
+                                            "visual_review": current_review_status(prior),
+                                            "unbuilt_pages": sorted(source_changes(prior)),
+                                            "issues": unresolved_issues(prior)}
+        print(json.dumps(error, ensure_ascii=False), file=sys.stderr)
         return 1
 
 

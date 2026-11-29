@@ -8,12 +8,12 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from chart_verification import verify_charts
 from text_verification import compare_rendered_pages, extract_pdf_pages, pptx_text_pages
 from review import _manifest, file_hash, make_review_images, managed_preview_name, reconcile_review, save_json
+from render_scratch import office_scratch, staging_directory
 
 NS = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main", "p": "http://schemas.openxmlformats.org/presentationml/2006/main"}
 
@@ -82,6 +82,31 @@ def review_targets(output, manifest):
             "risk_images": [target(item) for item in manifest["pages"] if item["page"] in manifest["risk_pages"]]}
 
 
+def preview_result(path: Path, output: Path, manifest: dict, *, reused: bool) -> dict:
+    review = reconcile_review(path, output)
+    pending = set(review["pending_pages"]) | set(review["fix_pages"])
+    todo = [page for page in manifest["pages"] if page["page"] in pending]
+    return {"directory": str(output), "slides": manifest["slide_count"], **review_targets(output, manifest),
+            "manifest": str(output / "manifest.json"), "risk_pages": manifest["risk_pages"],
+            "source_sha256": manifest["source_sha256"], "visual_review": review["status"],
+            "pending_pages": review["pending_pages"], "reviewed_pages": review["reviewed_final_pages"],
+            "pages_to_inspect": [{"page": p["page"], "inspect": str(output / p.get("view_file", p["file"]))}
+                                 for p in todo], "reused": reused}
+
+
+def install_new_preview(staged: Path, output: Path) -> None:
+    try:
+        staged.replace(output)
+    except PermissionError:
+        # A host can protect the staging directory against moves. Preserve it
+        # and publish new files; the manifest is the last visible file.
+        output.mkdir(exist_ok=False)
+        for item in staged.iterdir():
+            if managed_preview_name(item.name) and item.name != "manifest.json" and not item.is_symlink():
+                shutil.copy2(item, output / item.name)
+        shutil.copy2(staged / "manifest.json", output / "manifest.json")
+
+
 def preview_pptx(path: Path, output: Path, batch_size: int = 4) -> dict:
     output = output.resolve()
     if path.resolve().is_relative_to(output):
@@ -92,12 +117,28 @@ def preview_pptx(path: Path, output: Path, batch_size: int = 4) -> dict:
         except (OSError, ValueError, KeyError, TypeError):
             pass
         else:
-            review = reconcile_review(path, output)
-            return {"directory": str(output), "slides": existing["slide_count"],
-                    **review_targets(output, existing), "manifest": str(output / "manifest.json"),
-                    "risk_pages": existing["risk_pages"], "source_sha256": file_hash(path),
-                    "visual_review": review["status"], "pending_pages": review["pending_pages"],
-                    "reused": True}
+            return preview_result(path, output, existing, reused=True)
+    elif not output.exists():
+        # Older versions sometimes finished every file but left it in staging.
+        # Copy only verified renderer outputs; the historical directory stays intact.
+        for parent in dict.fromkeys([output.parent, path.parent, path.parent / "qa" / "previews"]):
+            for older in parent.glob(".sn-ppt-preview-*/output"):
+                if not older.resolve().is_relative_to(path.parent.resolve()):
+                    continue
+                try:
+                    _manifest(path, older)
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+                output.parent.mkdir(parents=True, exist_ok=True)
+                with staging_directory(output.parent) as work:
+                    staged = work / "output"
+                    staged.mkdir()
+                    for item in older.iterdir():
+                        if managed_preview_name(item.name) and item.is_file() and not item.is_symlink():
+                            shutil.copy2(item, staged / item.name)
+                    recovered = _manifest(path, staged)
+                    install_new_preview(staged, output)
+                    return preview_result(path, output, recovered, reused=True)
     office = executable("soffice")
     if not office:
         app = Path("/Applications/LibreOffice.app/Contents/MacOS/soffice")
@@ -107,9 +148,8 @@ def preview_pptx(path: Path, output: Path, batch_size: int = 4) -> dict:
         raise ValueError("本地预览需要 LibreOffice（soffice）和 Poppler（pdftoppm），PPTX 本身无需它们即可生成")
     output.parent.mkdir(parents=True, exist_ok=True)
     structure = verify_pptx(path)
-    with tempfile.TemporaryDirectory(prefix=".sn-ppt-preview-", dir=output.parent) as temp:
-        folder = Path(temp)
-        staged = folder / "output"
+    with staging_directory(output.parent) as staging, office_scratch() as folder:
+        staged = staging / "output"
         staged.mkdir()
         profile = (folder / "profile").as_uri()
         env = os.environ.copy()
@@ -149,6 +189,8 @@ def preview_pptx(path: Path, output: Path, batch_size: int = 4) -> dict:
             draw.text((x, y + 276), str(index + 1), fill="black")
         sheet.save(staged / "contact-sheet.png")
         manifest = make_review_images(path, staged, text_report, structure["chart_verification"], batch_size)
+        if manifest["source_sha256"] != structure["sha256"]:
+            raise ValueError("PPTX 在生成预览时发生变化，请使用当前成品重新预览")
         # 保留用户额外放入预览目录的文件，只替换本脚本管理的产物。
         if output.exists():
             for item in output.iterdir():
@@ -158,7 +200,7 @@ def preview_pptx(path: Path, output: Path, batch_size: int = 4) -> dict:
                         shutil.copytree(item, destination, symlinks=True)
                     else:
                         shutil.copy2(item, destination, follow_symlinks=False)
-            previous = folder / "previous"
+            previous = staging / "previous"
             output.replace(previous)
             try:
                 staged.replace(output)
@@ -166,9 +208,5 @@ def preview_pptx(path: Path, output: Path, batch_size: int = 4) -> dict:
                 previous.replace(output)
                 raise
         else:
-            staged.replace(output)
-    review = reconcile_review(path, output)
-    return {"directory": str(output), "slides": len(images), **review_targets(output, manifest),
-            "manifest": str(output / "manifest.json"),
-            "risk_pages": manifest["risk_pages"], "source_sha256": file_hash(path),
-            "visual_review": review["status"], "pending_pages": review["pending_pages"]}
+            install_new_preview(staged, output)
+        return preview_result(path, output, manifest, reused=False)
