@@ -15,7 +15,7 @@ from uuid import uuid4
 from acp import RequestError
 
 from box_agent.auth import current_request_org
-from box_agent.device_artifacts import artifact_refs, delivered_update, project_artifacts
+from box_agent.device_artifacts import artifact_refs, cloud_workspace_id, delivered_update, project_artifacts
 from box_agent.injections import InjectionKind, MessageInjection
 from box_agent.schema import Message
 from box_agent.session_history import effective_events
@@ -37,7 +37,6 @@ TOOL_NAMES = {
     "session.cancel": "session_cancel",
     "artifact.upload": "device_artifact_upload",
 }
-OPERATIONS = tuple(operation for operation in TOOL_NAMES if operation != "artifact.upload")
 CAPABILITY_GROUPS = {"session.history", "session.execute", "artifact.upload"}
 
 TERMINAL = {"succeeded", "failed", "cancelled", "interrupted"}
@@ -333,11 +332,12 @@ class DeviceDelegations:
     def __init__(
         self, session_id: str,
         request: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]],
-        turn_id: Callable[[], str], session_log: SessionLog | None = None, *, artifact_upload: bool = False,
+        turn_id: Callable[[], str], session_log: SessionLog | None = None, *,
+        cwd: str | None = None,
         ask_permission: Callable[[str, str, dict], Awaitable[str | None]] | None = None,
     ) -> None:
         self.session_id = session_id
-        self.artifact_upload = artifact_upload
+        self.workspace_id = cloud_workspace_id(cwd)
         self.request = request
         self.ask_permission = ask_permission
         self._approval_tasks: dict[str, tuple[str, asyncio.Task]] = {}
@@ -686,7 +686,7 @@ class DeviceDelegations:
 
     async def start(self, device_id: str, instruction: str, *,
                     session_id: str | None = None, artifact_delivery: str | None = None) -> dict[str, Any]:
-        if artifact_delivery is not None and (not self.artifact_upload or artifact_delivery != "cloud"):
+        if artifact_delivery not in (None, "cloud"):
             raise ValueError("unsupported artifact delivery")
         if self.closed:
             raise RuntimeError("device delegations are closed")
@@ -774,6 +774,7 @@ class DeviceDelegations:
     ) -> tuple[dict[str, Any], bool]:
         if self.closed or not turn or turn != self.turn_id() or turn in self.stopped_turns:
             raise ValueError("parent turn is not active")
+        destination = self._upload_workspace_id() if artifact_delivery else None
         args = {"instruction": instruction}
         if artifact_delivery:
             args["artifactDelivery"] = artifact_delivery
@@ -794,6 +795,7 @@ class DeviceDelegations:
                       "requestedSessionId": session_id, "seq": 0}
         if artifact_delivery:
             record["artifactDelivery"] = artifact_delivery
+            record.setdefault("workspaceId", destination)
         op = record["operationId"]
         record["status"] = "requesting"
         self.save(record)
@@ -801,6 +803,7 @@ class DeviceDelegations:
             "version": 1, "sessionId": self.session_id, "deviceId": device_id,
             "parentTurnId": turn, "operation": "session.send" if session_id is not None else "session.start",
             "operationId": op, "args": args,
+            **({"workspaceId": record["workspaceId"]} if artifact_delivery else {}),
         }, is_retry
 
     async def _start(self, device_id: str, instruction: str, turn: str,
@@ -908,36 +911,84 @@ class DeviceDelegations:
             raise ValueError("device cancel receipt identity mismatch")
         return result
 
+    async def _remember_artifacts(self, snapshots: Sequence[dict[str, Any]]) -> None:
+        # A get/wait receipt can reach the parent before the corresponding terminal event.
+        for item in snapshots:
+            refs = artifact_refs(item.get("result"), item.get("deviceId"))
+            if not refs:
+                continue
+            async with session_write_lock(self.log):
+                record = self.operations.get(self._operation_for(item))
+                if record is None:
+                    continue
+                published = {ref["artifactId"]: ref["name"] for ref in artifact_refs(record.get("result"), item["deviceId"])}
+                observed = dict(record.get("observedArtifacts", {}))
+                for ref in refs:
+                    aid, name = ref["artifactId"], ref["name"]
+                    if aid not in published and aid not in observed:
+                        observed[aid] = name
+                    elif published.get(aid, observed.get(aid)) != name:
+                        raise ValueError("conflicting device artifact name")
+                if observed != record.get("observedArtifacts", {}):
+                    self.save({**record, "observedArtifacts": observed})
+
+    def _upload_workspace_id(self) -> str:
+        if self.workspace_id is None:
+            raise ValueError("cloud workspace unavailable for artifact delivery")
+        return self.workspace_id
+
+    async def _fetch_artifact(self, artifact_id: str, directory: str) -> dict[str, Any]:
+        if directory != "." and (
+            not directory or len(directory.encode("utf-8")) > 4096 or any(c in directory for c in ("\\", ":", "\x00"))
+            or any(part in ("", ".", "..", ".gateway", "box-agent-home") for part in directory.split("/"))
+        ):
+            raise ValueError("destinationDir must be a directory relative to the cloud workspace")
+        matches = []
+        for op, record in self.operations.items():
+            if op in self.discarded_operations:
+                continue
+            refs = artifact_refs(record.get("result"), record.get("deviceId"))
+            name = next((ref["name"] for ref in refs if ref["artifactId"] == artifact_id),
+                        record.get("observedArtifacts", {}).get(artifact_id))
+            if name is not None:
+                matches.append((record, name))
+        if len(matches) != 1:
+            raise ValueError("unknown or ambiguous artifactId in this parent session")
+        record, name = matches[0]
+        device_id = record["deviceId"]
+        result = await self._request({
+            "version": 1, "sessionId": self.session_id, "deviceId": device_id,
+            "operation": "artifact.upload", "operationId": uuid4().hex, "workspaceId": self._upload_workspace_id(),
+            "args": {"sessionId": record["sessionId"], "turnId": record["turnId"],
+                     "artifactId": artifact_id, "destinationDir": directory},
+        }, extra_timeout=120)
+        if isinstance(result, dict) and "error" in result:
+            return {"error": result["error"]}
+        ref, = artifact_refs({"artifactRefs": [result]}, device_id)
+        if (turn_identity(result) != turn_identity(record) or ref["artifactId"] != artifact_id or
+                ref["name"] != name or "cloudFileRef" not in ref or result.get("destinationDir") != directory):
+            raise ValueError("invalid artifact upload receipt")
+        return {**ref, "destinationDir": directory}
+
     async def query(self, operation: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if operation == "artifact.upload":
+            return await self._fetch_artifact(arguments["artifactId"], arguments["destinationDir"])
         if operation == "session.wait":
-            return await self._wait(arguments["targets"], arguments.get("timeoutMs", 30000))
+            result = await self._wait(arguments["targets"], arguments.get("timeoutMs", 30000))
+            if "error" not in result:
+                await self._remember_artifacts(result.get("results", []) + result.get("states", []))
+            return result
         args = deepcopy(arguments)
         device_id = args.pop("deviceId", None)
         payload = {"version": 1, "sessionId": self.session_id,
                    "operation": operation, "operationId": uuid4().hex, "args": args}
         if device_id is not None:
             payload["deviceId"] = device_id
-        extra_timeout = 0
-        if operation == "artifact.upload":
-            op = self._operation_for(arguments)
-            record = self.operations.get(op, {})
-            if not record:
-                raise ValueError("child turn is not owned by this parent session")
-            extra_timeout = 120
-        result = await self._request(payload, extra_timeout=extra_timeout)
+        result = await self._request(payload)
         if not isinstance(result, dict):
             raise ValueError("invalid device response")
         if "error" in result and not result.get("status"):
             return {"error": result["error"]}
-        if operation == "artifact.upload":
-            refs = artifact_refs({"artifactRefs": [result]}, device_id)
-            ref = refs[0]
-            original = next((item for item in artifact_refs(record.get("result"), device_id)
-                             if item["artifactId"] == args["artifactId"]), None)
-            if (turn_identity(result) != turn_identity(arguments) or ref["artifactId"] != args["artifactId"]
-                    or "cloudFileRef" not in ref or (original and original["name"] != ref["name"])):
-                raise ValueError("invalid artifact upload receipt")
-            return {**arguments, **ref}
         collection = {"list": "devices", "session.list": "sessions",
                       "session.read": "messages"}.get(operation)
         if collection and not isinstance(result.get(collection), list):
@@ -949,7 +1000,9 @@ class DeviceDelegations:
                 raise ValueError("device result identity mismatch")
             if result.get("source") != "device":
                 raise ValueError("device turn snapshot must come from the device")
-            return self._snapshot(result, include_result=True)
+            snapshot = self._snapshot(result, include_result=True)
+            await self._remember_artifacts([snapshot])
+            return snapshot
         if operation == "list":
             devices = []
             for device in result["devices"]:
@@ -1269,7 +1322,7 @@ class DeviceTool(Tool):
     def __init__(self, delegations: DeviceDelegations, action: str) -> None:
         self.delegations = delegations
         self.operation = action
-        if self.operation not in OPERATIONS and not (delegations.artifact_upload and self.operation == "artifact.upload"):
+        if self.operation not in TOOL_NAMES:
             raise ValueError("unsupported device operation")
 
     @property
@@ -1316,7 +1369,10 @@ class DeviceTool(Tool):
                 "Waiting does not cancel tasks or decide user approval. "
                 + approval_guidance
             ),
-            "artifact.upload": "Upload one published child artifact when the cloud needs its bytes. Use its exact turn and artifactId. Returns the cloud file URI.",
+            "artifact.upload": (
+                "Fetch a published child artifact into a directory in this cloud workspace. "
+                "Copy the artifactId from the child result. Returns the cloud file URI."
+            ),
             "session.cancel": "Request cancellation by deviceId, sessionId and turnId. Acceptance does not confirm cancellation.",
         }[self.operation]
 
@@ -1344,7 +1400,10 @@ class DeviceTool(Tool):
                 )},
                 "instruction": {**instruction, "description": "New work to append to this existing session."},
             },
-            "artifact.upload": {**identity, "artifactId": text},
+            "artifact.upload": {"artifactId": text, "destinationDir": {
+                **text, "description": "Directory relative to this cloud workspace, e.g. reports/2026. "
+                "Use . for its root. The published filename is preserved.",
+            }},
             "session.get_turn": identity,
             "session.cancel": identity,
             "session.wait": {
@@ -1354,12 +1413,12 @@ class DeviceTool(Tool):
                 "timeoutMs": {"type": "integer", "minimum": 0, "maximum": 60000,
                               "description": "Maximum wait in milliseconds. Use 0 to check immediately."}},
         }[self.operation]
-        if self.delegations.artifact_upload and self.operation in {"session.start", "session.send"}:
+        if self.operation in {"session.start", "session.send"}:
             fields["artifactDelivery"] = {"type": "string", "enum": ["cloud"], "description": (
                 "Require cloud copies of the produced files before reporting success. "
                 "Use only on devices advertising artifact.upload. Omit when a summary or local output suffices.")}
         required = {
-            "artifact.upload": [*IDENTITY_FIELDS, "artifactId"],
+            "artifact.upload": ["artifactId", "destinationDir"],
             "list": [], "session.list": ["deviceId"],
             "session.read": ["deviceId", "sessionId"],
             "session.start": ["deviceId", "instruction"],
