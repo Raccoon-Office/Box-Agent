@@ -884,7 +884,7 @@ async def test_app_tool_execution_uses_request_org_and_defaults_to_personal(tmp_
     from box_agent.auth import current_request_org
 
     async with environment(tmp_path, monkeypatch) as (host, _, _, _, session_id, record):
-        snapshot = await host.ext_method('mcp/apps/snapshot', request(session_id))
+        await host.ext_method('mcp/apps/snapshot', request(session_id))
         seen = []
         original = mcp_loader.call_mcp_app_tool
 
@@ -894,7 +894,7 @@ async def test_app_tool_execution_uses_request_org_and_defaults_to_personal(tmp_
 
         monkeypatch.setattr(mcp_loader, 'call_mcp_app_tool', invoke)
         await host.ext_method('mcp/apps/call', request(session_id,
-            bindingId=snapshot['bindingId'], interactionId='org-test', name='refresh_flights',
+            interactionId='org-test', name='refresh_flights',
             arguments={'previous': 1}, _meta=meta))
         assert seen == [meta.get('org') or '']
         assert len(calls(record)) == 2
