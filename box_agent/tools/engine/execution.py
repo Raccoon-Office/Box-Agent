@@ -6,13 +6,14 @@ import json
 import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 from ...session_log import SessionLogDurabilityError, run_session_write
 from ..base import EventEmittingTool, Tool, ToolInvocationContext, ToolResult
+from ..permissions import approval_turn_id, capture_permission_requests
 from ..delegated_budget import current_budgets
-from ..permissions import bind_retry_approval, exact_approvals_enabled, exact_filesystem_target
 from ..schema_validation import validate_tool_arguments, ToolSchemaValidationError
 from ..chat_references import bind_chat_references
 
@@ -27,24 +28,23 @@ _log = logging.getLogger("box_agent.core")
 MAX_TOOL_PERMISSION_RETRIES: Final[int] = 4
 
 
-def _matches_exact_approval(tool: Tool | None, arguments: dict[str, Any], request: dict) -> bool:
-    from ..file.read_tool import ReadTool
-    from ..file_tools import WriteTool
+class _BoundPermission(dict):
+    """In-process proof that the executing tool encountered this local policy gate."""
 
-    target = exact_filesystem_target(request)
-    path = arguments.get("path")
-    if target is None or tool is None or tool.name != target.tool_name or not isinstance(path, str):
-        return False
-    try:
-        if type(tool) is ReadTool and target.operation == "read":
-            actual_path = tool._resolve_file_path(path).resolve(strict=False)
-        elif type(tool) is WriteTool and target.operation == "write":
-            actual_path = tool._target(path)
-        else:
-            return False
-        return actual_path == target.path and not actual_path.is_dir()
-    except (OSError, RuntimeError, ValueError):
-        return False
+    def __init__(self, request: dict, tool: Tool, arguments: dict[str, Any]) -> None:
+        super().__init__(request)
+        self._request = deepcopy(request)
+        self._tool = tool
+        self._arguments = deepcopy(arguments)
+        self._turn = approval_turn_id()
+
+    def matches(self, tool: Tool, arguments: dict[str, Any]) -> bool:
+        return (self._tool is tool and self._arguments == arguments
+                and self._turn == approval_turn_id() and self == self._request)
+
+
+def _matches_bound_permission(request: dict, tool: Tool | None, arguments: dict[str, Any]) -> bool:
+    return isinstance(request, _BoundPermission) and request.matches(tool, arguments)
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,13 +66,10 @@ async def invoke_tool_once(
 ) -> ToolResult:
     """Invoke the validated tool interface once, preserving legacy overrides."""
     context = context or ToolInvocationContext()
-    exact = exact_approvals_enabled()
-    if exact and approved_permission_request is not None and not _matches_exact_approval(
-        tool, arguments, approved_permission_request,
-    ):
+    if (approval_turn_id() and approved_permission_request is not None
+            and not _matches_bound_permission(approved_permission_request, tool, arguments)):
         context.budget_charge.release_unexecuted()
         return ToolResult(success=False, error="Device approval does not match the tool invocation.")
-
     for gate in context.capability_gates:
         check = getattr(gate, "check_invocation", None)
         if check is None:
@@ -99,6 +96,8 @@ async def invoke_tool_once(
             return tool._invalid_arguments_result(issues)
         denied, allowed_deletions = await guard.acheck(tool.name, arguments, approved_permission_request)
         if denied is not None:
+            if approval_turn_id() and denied.permission_request:
+                denied.permission_request = _BoundPermission(denied.permission_request, tool, arguments)
             denied._invocation_rejected = True
             context.budget_charge.release_unexecuted()
             return denied
@@ -125,25 +124,25 @@ async def invoke_tool_once(
             context.budget_charge.release_unexecuted()
             return ToolResult(success=False, error=error)
     try:
-        if approved_permission_request is not None and not exact:
+        if approved_permission_request is not None:
             _approve_tool_permission(tool, approved_permission_request)
         if on_invoke is not None:
             on_invoke()
     except BaseException:
         context.budget_charge.release_unexecuted()
         raise
-    with (bind_chat_references(guard, allowed_deletions),
-          bind_retry_approval(approved_permission_request, tool.name)):
+    with bind_chat_references(guard, allowed_deletions), capture_permission_requests() as issued:
         if isinstance(tool, EventEmittingTool) or getattr(tool, "uses_invocation_context", False):
             result = await tool.invoke(arguments, context=context)
         else:
             result = await tool.invoke(arguments)
+    if issued is not None and result.permission_request:
+        result.permission_request = (_BoundPermission(result.permission_request, tool, arguments)
+                                     if result.permission_request in issued else None)
     if guard is not None and allowed_deletions:
         await run_session_write(getattr(guard, "log", None), guard.deleted, allowed_deletions)
     if result.permission_request or result._invocation_rejected:
         context.budget_charge.release_unexecuted()
-    if exact and result.permission_request and not _matches_exact_approval(tool, arguments, result.permission_request):
-        result = result.model_copy(update={"permission_request": None})
     return result
 
 
@@ -278,7 +277,7 @@ async def stream_tool_permission_chain(
         and result.permission_request
     ):
         permission_request = result.permission_request
-        if exact_approvals_enabled() and not _matches_exact_approval(tool, arguments, permission_request):
+        if approval_turn_id() and not _matches_bound_permission(permission_request, tool, arguments):
             result = result.model_copy(update={"permission_request": None})
             break
         request_key = json.dumps(

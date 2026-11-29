@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+from .permissions import local_permission_request
 from .base import Tool, ToolResult
 
 from box_agent.user_paths import state_path
@@ -31,7 +32,7 @@ def obsidian_config_path() -> Path:
 
 
 def _launch_permission_request(reason: str) -> dict[str, Any]:
-    return {
+    return local_permission_request({
         "type": "permission_request",
         "scope": OBSIDIAN_PERMISSION_SCOPE,
         "requested_scope": OBSIDIAN_LAUNCH_SCOPE,
@@ -40,7 +41,7 @@ def _launch_permission_request(reason: str) -> dict[str, Any]:
         "temporary_supported": True,
         "persistent_supported": False,
         "persistent_label": "",
-    }
+    })
 
 
 def _clean_optional_str(value: Any) -> str | None:
