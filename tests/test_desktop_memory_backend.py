@@ -712,7 +712,7 @@ async def test_desktop_revocation_removes_memory_from_an_already_prepared_system
         await manager.aclose()
 
 
-async def test_desktop_pins_system_memory_by_day_and_revalidates_access_every_turn(tmp_path, host, monkeypatch):
+async def test_desktop_pins_cloud_snapshot_per_session_and_revalidates_access_every_turn(tmp_path, host, monkeypatch):
     from box_agent.agent_service import AgentService
     from box_agent.api import RunRequest
 
@@ -723,23 +723,24 @@ async def test_desktop_pins_system_memory_by_day_and_revalidates_access_every_tu
     manager = backend(host)
     model = RecordingLLM()
     log = SessionLog.create(tmp_path / "logs", session_id="session-1", cwd=tmp_path)
-    # 模拟升级前同一天已经保存的三分区快照。
+    # 上一版只记录条目引用，无法验证原有正文是否还可见。
     old_scope = ("account-1", "personal", host.bootstrap["identity_epoch"], "subject-1", "cloud",
-                 host.generation, 0, True, "memsense-prompt-v1")
+                 host.generation, 0, True, "memsense-prompt-v3")
     old_digest = hashlib.sha256(json.dumps(old_scope, sort_keys=True).encode()).hexdigest()
     log.append("memory/system-snapshot", {
-        "day": today.isoformat(), "scope": "memsense_memory:desktop:" + old_digest, "block": "旧版三分区快照",
+        "day": today.isoformat(), "scope": "memsense_memory:desktop:" + old_digest, "block": "升级前的桌面快照",
+        "snapshot_sources": ["user_items", "entry:old-ref"],
     }, ignorable=True)
     log.flush()
     session = await AgentSession.open(config=config, host=HostBindings(
         llm_client=model, memory_manager=manager, tools=[], system_prompt="BASE\n{MEMORY_BLOCK}", session_log=log,
     ), options=SessionOptions(workspace_dir=tmp_path, profile="acp"))
 
-    async def turn(number):
+    async def turn(number, active=session, recorded=model, session_id="session-1"):
         run_id = f"run-{number}"
-        handle = await AgentService().start(RunRequest(run_id, "session-1", f"问题 {number}"), session=session)
+        handle = await AgentService().start(RunRequest(run_id, session_id, f"问题 {number}"), session=active)
         assert (await handle.result()).status.value == "completed"
-        messages = model.requests[-1]["messages"]
+        messages = recorded.requests[-1]["messages"]
         assert messages[0].role == "system"
         assert messages[0].content.count("## Memory Rules") == 1
         assert "## Memory Content" in messages[0].content
@@ -750,26 +751,64 @@ async def test_desktop_pins_system_memory_by_day_and_revalidates_access_every_tu
         if operation == "context":
             raise httpx.ReadTimeout("fixture: context timed out")
 
+    host.sections["user_items"]["continuation"] = {
+        "operation": "managed/read", "refs": [{"entry_ref": "old-ref", "version": "v1"}],
+    }
+    host.sections["user_items"]["content"] = "[old-ref @ v1]\nuser_items-unique-data"
     try:
+        ready, host.sections = host.sections, {}
+        assert "profile-unique-data" not in await turn("cold")
+        host.sections = ready
         first = await turn(1)
         assert "profile-unique-data" in first
-        assert "user_items-unique-data" in first and "旧版三分区快照" not in first
+        assert "user_items-unique-data" in first and "升级前的桌面快照" not in first
         assert await turn(2) == first
         host.sections["profile"]["content"] = "更新后的桌面画像"
-        host.sections["user_items"]["content"] = "更新后的用户维护条目"
+        host.sections["user_items"]["content"] = "[old-ref @ v2]\nuser_items-unique-data\n\n[new-ref @ v2]\n更新后的用户维护条目"
+        refs = host.sections["user_items"]["continuation"]["refs"]
+        refs[0]["version"] = "v2"
+        refs.append({"entry_ref": "new-ref", "version": "v2"})
         assert await turn(3) == first
-        assert sum(operation == "context" for operation, _ in host.calls) == 3
+        assert all(payload["recall"]["experience_limit"] == 0 for op, payload in host.calls if op == "context")
+        assert sum(operation == "context" for operation, _ in host.calls) == 4
         set_memory_date(monkeypatch, today + timedelta(days=1))
-        updated = await turn(4)
-        assert "更新后的桌面画像" in updated and "profile-unique-data" not in updated
-        assert "更新后的用户维护条目" in updated and "user_items-unique-data" not in updated
+        assert await turn(4) == first
+        # 另一个会话从宿主当前快照起步；重新打开原日志仍沿用原会话的快照。
+        other_manager, other_model = backend(host), RecordingLLM()
+        other_log = SessionLog.create(tmp_path / "logs", session_id="session-2", cwd=tmp_path)
+        other = await AgentSession.open(config=config, host=HostBindings(
+            llm_client=other_model, memory_manager=other_manager, tools=[], system_prompt="BASE\n{MEMORY_BLOCK}", session_log=other_log,
+        ), options=SessionOptions(workspace_dir=tmp_path, profile="acp"))
+        try:
+            fresh = await turn(1, other, other_model, "session-2")
+            assert "更新后的桌面画像" in fresh and "更新后的用户维护条目" in fresh
+            assert "profile-unique-data" not in fresh
+            candidate = await other_manager.load_context(
+                query="恢复", session_id="session-1", turn_id="restore", for_system_prompt=True,
+            )
+            restored = other_manager.memory_history
+            restored.begin_system_day(log)
+            restored.finish_system_refresh(candidate)
+            assert restored.system_block in first and "profile-unique-data" in restored.system_block
+        finally:
+            await other.aclose()
+            await other_manager.aclose()
+            other_log.close()
+        refs.pop(0)
+        host.sections["user_items"]["content"] = "[new-ref @ v2]\n更新后的用户维护条目"
+        after_delete = await turn("delete")
+        assert "old-ref" not in after_delete and "user_items-unique-data" not in after_delete
+        assert "new-ref" in after_delete
         host.before = timeout
-        assert "--- MEMORY START ---" not in await turn(5)
+        assert "更新后的桌面画像" not in await turn(5)
         host.before = None
         host.sections["profile"]["status"] = "error"
-        assert "--- MEMORY START ---" not in await turn(6)
-        host.sections = {}
-        assert await turn(7) == updated
+        assert "更新后的桌面画像" not in await turn(6)
+        host.sections = {"profile": {"status": "missing", "content": ""}}
+        cleared = await turn(7)
+        assert "更新后的桌面画像" not in cleared and "更新后的用户维护条目" not in cleared
+        host.sections = {"profile": {"content": "后来新增的画像"}}
+        assert await turn("still-empty") == cleared
         host.generation += 1
         host.sections = {"profile": {"content": "不同授权的画像"}}
         new_scope = await turn(8)
@@ -784,14 +823,54 @@ async def test_desktop_pins_system_memory_by_day_and_revalidates_access_every_tu
         assert await turn(10) == empty
         old_snapshot, *snapshots = [event["data"] for event in log.events_of_type("memory/system-snapshot")]
         assert old_snapshot["scope"] != snapshots[0]["scope"]
-        assert len(snapshots) == 3
-        assert [row["day"] for row in snapshots] == ["2026-11-26", "2026-11-27", "2026-11-27"]
-        assert snapshots[0]["scope"] == snapshots[1]["scope"] != snapshots[2]["scope"]
-        assert all(row["block"] in prompt for row, prompt in zip(snapshots, [first, updated, new_scope]))
+        assert [row["day"] for row in snapshots] == ["2026-11-26"] + ["2026-11-27"] * 3
+        assert len({row["scope"] for row in snapshots[:3]}) == 1
+        assert snapshots[3]["scope"] != snapshots[0]["scope"]
+        assert snapshots[2]["block"] == ""
+        assert all(row["block"] in prompt for row, prompt in zip(snapshots, [first, after_delete, cleared, new_scope], strict=True))
         assert not any(is_memory_history_message(message) for message in log.replay().messages)
     finally:
         await session.aclose()
         await manager.aclose()
+        log.close()
+
+
+@pytest.mark.parametrize("shape", ["absent", "incomplete", "opaque", "edited"])
+async def test_managed_memory_deletion_drops_unverified_content_after_reopen(tmp_path, host, shape):
+    log = SessionLog.create(tmp_path / "logs", session_id="session-1", cwd=tmp_path)
+    managed = host.sections["user_items"]
+    managed["content"] = "[first @ v1]\nprivate-old\n\n[second @ v1]\nkeep"
+    if shape != "absent":
+        managed["continuation"] = {"operation": "managed/read", "refs": [{"entry_ref": "second", "version": "v1"}]}
+    if shape == "opaque":
+        managed["content"] = "keep\nprivate-old"
+    if shape == "edited":
+        managed["continuation"]["refs"].append({"entry_ref": "first", "version": "v1"})
+
+    async def prompt(manager, turn):
+        history = manager.memory_history
+        history.begin_system_day(log)
+        block = await manager.load_context(query="question", session_id="session-1", turn_id=turn, for_system_prompt=True)
+        history.finish_system_refresh(block)
+        engine = DefaultContextEngine()
+        engine.bind_memory(manager)
+        messages = [Message(role="system", content="BASE\n{MEMORY_BLOCK}"), Message(role="user", content="question")]
+        request = engine.prepare_request(messages, prepared_tools=prepare_tools([]), token_limit=40_000)
+        return request.messages[0].content
+
+    first, reopened = backend(host), backend(host)
+    try:
+        assert "private-old" in await prompt(first, "one")
+        if shape == "edited":
+            managed["content"] = managed["content"].replace("private-old", "replacement")
+        else:
+            managed["content"] = "keep" if shape == "opaque" else "[second @ v1]\nkeep"
+        for manager, turn in ((reopened, "restored"), (first, "continued")):
+            content = await prompt(manager, turn)
+            assert "keep" in content and "private-old" not in content
+    finally:
+        await first.aclose()
+        await reopened.aclose()
         log.close()
 
 
@@ -843,7 +922,8 @@ async def test_desktop_compaction_reuses_system_memory_without_sending_it_to_sum
         ])
         assert await turn(3) == first
         assert model.summary is not None and not any(is_memory_history_message(message) for message in model.summary)
-        assert all("profile-unique-data" not in str(message.content) for message in model.summary)
+        assert all("profile-unique-data" not in str(message.content) and "最新的桌面画像" not in str(message.content)
+                   for message in model.summary)
         assert "--- MEMORY START ---" not in session.agent.messages[0].content
         assert await turn(4) == first
     finally:

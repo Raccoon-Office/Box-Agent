@@ -76,8 +76,34 @@ _MEMSENSE_SLOTS = {"profile": "{USER_PROFILE}", "automatic": "{LONG_TERM_MEMORY}
                    "dates": "{DATE_MEMORY_BLOCK}", "user_items": "{USER_ITEMS}"}
 
 
+def _managed_snapshot_sources(view: dict) -> set[str]:
+    """Fingerprint the visible body so a stable or incomplete ref list cannot hide a deletion."""
+    refs = view.get("continuation", {}).get("refs", [])
+    if not isinstance(refs, list) or any(
+        not isinstance(row, dict) or not _identifier(row.get("entry_ref")) for row in refs
+    ):
+        raise MemoryProxyError("MEMORY_PROXY_INVALID_RESPONSE")
+    sources = {"entry:" + row["entry_ref"] for row in refs}
+    content = view["content"].strip()
+    # The paired Host formats each excerpt as "[ref @ version]\nbody". Only split an
+    # unambiguous list. Opaque or partially indexed bodies use a single digest.
+    headers = {f"[{row['entry_ref']} @ {row['version']}]": row["entry_ref"]
+               for row in refs if _identifier(row.get("version"))}
+    records = [part.partition("\n") for part in content.split("\n\n")]
+    if (len(records) == len(refs) == len(headers)
+            and {header for header, _, _ in records} == headers.keys()
+            and all(separator for _, separator, _ in records)):
+        for header, _, body in records:
+            digest = hashlib.sha256(body.encode()).hexdigest()
+            sources.add(f"entry-body:{headers[header]}:{digest}")
+    else:
+        sources.add("managed-body:" + hashlib.sha256(content.encode()).hexdigest())
+    return sources
+
+
 def _format_sections(sections: Any, scope: TurnScope, *, max_chars: int = 15400,
-                     trim_priority: bool = False, memsense_prompt: bool = False) -> str:
+                     trim_priority: bool = False, memsense_prompt: bool = False,
+                     snapshot_sources: set[str] | None = None) -> str:
     if not isinstance(sections, dict) or sections.keys() - {item[0] for item in _SECTIONS}:
         raise MemoryProxyError("MEMORY_PROXY_INVALID_RESPONSE")
     if not scope.binding["automaticAtStart"] or scope.binding["source"] == "unavailable":
@@ -143,6 +169,10 @@ def _format_sections(sections: Any, scope: TurnScope, *, max_chars: int = 15400,
         if len(text) > size:
             text = text[:size - len(suffix)] + suffix if size >= len(suffix) else text[:size]
         result[key] = header + text
+        if snapshot_sources is not None:
+            snapshot_sources.add(key)
+            if key == "user_items":
+                snapshot_sources.update(_managed_snapshot_sources(sections[key]))
     if memsense_prompt:
         return render_memsense_content({_MEMSENSE_SLOTS[key]: text for key, text in result.items()}, limit=max_chars)
     return "\n\n".join(result.values())
@@ -235,17 +265,22 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
         if not _identifier(session) or not _identifier(turn) or not isinstance(query, str):
             raise MemoryProxyError("INVALID_ARGUMENT")
         data = await self.transport.request("context", {"session_id": session, "turn_id": turn, "query": query,
-                                                        "recall": {"recent_days": 3, "experience_limit": 3},
+                                                        "recall": {"recent_days": 3, "experience_limit": 0 if for_system_prompt else 3},
                                                         "require_existing": getattr(self, "context_requires_existing", False)})
         if serial != self._serial or self._closed:
             raise MemoryProxyError("TURN_REVOKED")
         scope = _scope(data, self.desktop_config.identity_epoch, session, turn)
         memsense_prompt = for_system_prompt and scope.binding["source"] == "cloud"
-        content = _format_sections(data.get("sections"), scope, memsense_prompt=memsense_prompt)
+        snapshot_sources = set() if memsense_prompt else None
+        content = _format_sections(data.get("sections"), scope, memsense_prompt=memsense_prompt,
+                                   snapshot_sources=snapshot_sources)
         self.current_scope = scope
         self._sections = data["sections"]
         binding = scope.binding
         # 云端的用户维护条目可独立省略，该字段的错误不使其余分区的快照失效。
+        if memsense_prompt and not self._sections:
+            # 冷启动尚未取得任何分区；下一轮可重新尝试首次固定。
+            return content
         if binding["automaticAtStart"] and binding["source"] != "unavailable" and not any(
             isinstance(view, dict) and view.get("status") == "error"
             for key, view in self._sections.items()
@@ -255,7 +290,7 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
             self.memory_history.set_scope(tuple(binding.get(key) for key in (
                 "accountKey", "officeIdentity", "identityEpoch", "subject", "source",
                 "memoryGeneration", "automaticRevision", "onlineAtStart",
-            )), prompt_type="memsense" if memsense_prompt else "default")
+            )), prompt_type="memsense" if memsense_prompt else "default", snapshot_sources=snapshot_sources)
         return content
 
     def _preload(self, limit: int) -> str:
