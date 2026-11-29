@@ -1782,9 +1782,8 @@ async def test_desktop_acp_trace_correlates_recall_tools_model_rounds_and_qa(tmp
         by_call = {row["llm_call_id"]: row for row in records if row["event"] == "llm.response"}
         responses = [by_call[row["llm_call_id"]] for row in requests]
         assert len(requests) == len(responses) == len(provider.requests) == 2
-        judge = next(row for row in records if row["event"] == "llm.request"
-                     and row["data"]["call_kind"] == "turn_continuation_judge")
-        assert by_call[judge["llm_call_id"]]["data"]["content"] == '{"continue":false}'
+        assert all(row["data"].get("call_kind") != "turn_continuation_judge"
+                   for row in records if row["event"] == "llm.request")
         experience, = [row for row in records if row["event"] == "llm.request"
                        and row["data"]["call_kind"] == "memory_experience"]
         experience_reply = by_call[experience["llm_call_id"]]

@@ -253,7 +253,7 @@ async def test_tool_empty_final_retry_excludes_the_discarded_empty_response(wire
         workspace_dir=str(tmp_path), artifact_detection_enabled=False,
     )]
 
-    assert len(requests) == 4  # Tool call, empty final, retry, continuation judge.
+    assert len(requests) == 3  # Tool call, empty final, retry (judge is opt-in).
     # An empty attempt is not an accepted inference round. Keep the tool
     # protocol group, but do not commit a synthetic empty assistant reply.
     assert requests[2]["messages"][3]["role"] == "user"

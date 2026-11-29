@@ -250,6 +250,7 @@ async def test_wire_premature_stop_recovers_to_discovered_browser_call(empty_aft
         events = [event async for event in run_agent_loop(
             llm=llm, messages=messages, tools=tools, tool_exposure_manager=engine._tool_exposure,
             hooks=[DsmlToolCallRecoveryHook(llm=llm)], max_steps=8, artifact_detection_enabled=False,
+            turn_continuation_judge_enabled=True,
         )]
     finally:
         await llm._client.client.close()

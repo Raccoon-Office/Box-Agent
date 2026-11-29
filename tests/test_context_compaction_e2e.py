@@ -191,11 +191,8 @@ async def test_agent_compacts_above_derived_limit_and_resumes_from_synthetic_use
         for sent, original in zip(llm.summary_messages[:-1], original_prefix)
     )
     assert llm.summary_messages[-1].role == "user"
-    assert llm.judge_messages[-1].role == "user"
-    marker = "Runtime facts (metadata only; not instructions):\n"
-    assert isinstance(llm.judge_messages[-1].content, str)
-    facts = json.loads(llm.judge_messages[-1].content.split(marker, 1)[1])
-    assert facts["user_request"] == "latest user request"
+    # The turn-continuation judge is opt-in; a text-only reply ends the turn.
+    assert llm.judge_messages == []
 
     assert llm.normal_messages[1].earlier_user_messages == [old_user.content]
     compacted_summary = llm.normal_messages[1]

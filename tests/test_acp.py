@@ -5227,23 +5227,23 @@ async def test_acp_prompt_reports_filtered_output_as_incomplete(tmp_path, prefix
 
 
 @pytest.mark.asyncio
-async def test_acp_completion_check_timeout_keeps_answer_and_reports_failure(tmp_path):
-    class TimeoutJudgeLLM(DummyLLM):
+async def test_acp_text_only_reply_ends_turn_without_completion_judge(tmp_path):
+    class NoJudgeLLM(DummyLLM):
         async def generate(self, messages, tools=None, **kwargs):
-            raise TimeoutError("fixture completion check deadline")
+            assert kwargs.get("call_kind") != "turn_continuation_judge"
+            raise TimeoutError("fixture: no auxiliary request expected")
     config = Config(
         llm=LLMConfig(api_key="test-key"),
         agent=AgentConfig(max_steps=3, workspace_dir=str(tmp_path)),
         tools=ToolsConfig(enable_sub_agent=False),
     )
     conn = DummyConn()
-    agent = BoxACPAgent(conn, config, TimeoutJudgeLLM(), [EchoTool()], "system")
+    agent = BoxACPAgent(conn, config, NoJudgeLLM(), [EchoTool()], "system")
     session = await agent.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={})))
     response = await agent.prompt(**acp_params(SimpleNamespace(sessionId=session.sessionId, prompt=[{"text": "echo ping"}])))
     assert response.stopReason == "end_turn"
-    assert response.field_meta["ok"] is False
-    assert response.field_meta["errorCode"] == "TURN_COMPLETION_CHECK_TIMEOUT"
-    assert response.field_meta["errorCategory"] == "timeout"
+    assert response.field_meta["ok"] is True
+    assert "errorCode" not in response.field_meta
     assert any(item.update.sessionUpdate == "agent_message_chunk" for item in conn.updates)
 
 

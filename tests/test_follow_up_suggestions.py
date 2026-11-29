@@ -723,7 +723,7 @@ async def test_acp_strips_model_metadata_across_activity_and_emits_suggestions(
 
     assert response.stopReason == "end_turn"
     if judge_enabled:
-        assert llm.generate_calls == ["turn_continuation_judge"]
+        assert llm.generate_calls == []  # The completion judge is opt-in.
         assert agent._sessions[session.sessionId].follow_up_suggestions_task is None
     visible_text = "".join(
         update.update.content.text
