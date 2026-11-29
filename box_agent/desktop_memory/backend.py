@@ -17,6 +17,7 @@ from ..memory import (
 )
 from ..tools.base import check_tool_cancellation
 from .evidence import _redact
+from .preload import date_path, format_sections
 from .transport import MemoryHostTransport, MemoryProxyError
 from .visibility import CoreRead, DesktopInputGuard
 
@@ -69,13 +70,6 @@ def _scope(data: dict[str, Any], epoch: str, session: str, turn: str) -> TurnSco
     return TurnScope(MappingProxyType(dict(binding)), event)
 
 
-_SECTIONS = (("user_items", "用户维护记忆", 6000), ("profile", "用户画像", 2000),
-             ("automatic", "自动长期记忆", 3000), ("dates", "近期日期内容（UTC）", 2000),
-             ("experience", "本轮相关经验", 3000))
-_MEMSENSE_SLOTS = {"profile": "{USER_PROFILE}", "automatic": "{LONG_TERM_MEMORY}",
-                   "dates": "{DATE_MEMORY_BLOCK}", "user_items": "{USER_ITEMS}"}
-
-
 def _managed_snapshot_sources(view: dict) -> set[str]:
     """Fingerprint the visible body so a stable or incomplete ref list cannot hide a deletion."""
     refs = view.get("continuation", {}).get("refs", [])
@@ -101,83 +95,6 @@ def _managed_snapshot_sources(view: dict) -> set[str]:
     return sources
 
 
-def _format_sections(sections: Any, scope: TurnScope, *, max_chars: int = 15400,
-                     trim_priority: bool = False, memsense_prompt: bool = False,
-                     snapshot_sources: set[str] | None = None) -> str:
-    if not isinstance(sections, dict) or sections.keys() - {item[0] for item in _SECTIONS}:
-        raise MemoryProxyError("MEMORY_PROXY_INVALID_RESPONSE")
-    if not scope.binding["automaticAtStart"] or scope.binding["source"] == "unavailable":
-        return ""
-    pieces = []
-    section_keys = []
-    for key, label, weight in _SECTIONS:
-        view = sections.get(key)
-        if view is None or key == "experience" and (scope.binding["source"] != "cloud" or not scope.binding["onlineAtStart"]):
-            continue
-        if (not isinstance(view, dict) or not isinstance(view.get("content"), str)
-                or not isinstance(view.get("status", "ok"), str) or view.get("status", "ok") not in {"ok", "stale", "missing", "error"}
-                or "revision" in view and (not isinstance(view["revision"], str) or len(view["revision"]) > 256)
-                or "truncated" in view and type(view["truncated"]) is not bool
-                or "original_length" in view and (type(view["original_length"]) is not int
-                                                  or view["original_length"] < len(view["content"]))
-                or "continuation" in view and not isinstance(view["continuation"], dict)):
-            raise MemoryProxyError("MEMORY_PROXY_INVALID_RESPONSE")
-        text = view["content"].strip() if memsense_prompt else view["content"]
-        status = view.get("status", "ok")
-        if not text or status in {"missing", "error"}:
-            continue
-        # 用户维护条目读取失败时宿主可能返回旧片段，生成快照时省略这一节。
-        if memsense_prompt and (key not in _MEMSENSE_SLOTS or key == "user_items" and status == "stale"):
-            continue
-        revision = view.get("revision", "")
-        header = "" if memsense_prompt else "## " + label
-        if status == "stale":
-            header += " [stale]"
-        if revision:
-            header += " [" + revision.replace("\n", " ").replace("\r", " ") + "]"
-        if view.get("truncated"):
-            header += " [片段，需工具续读]"
-        if view.get("continuation"):
-            header += "\n续读参数（仅定位，不授予权限）: " + model_json(view["continuation"])
-        pieces.append((header.strip() + "\n" if header else "", text, weight))
-        section_keys.append(key)
-    if not pieces:
-        return ""
-    overhead = (memsense_content_overhead({_MEMSENSE_SLOTS[key] for key in section_keys})
-                if memsense_prompt else 2 * (len(pieces) - 1))
-    available = max(0, max_chars - sum(len(header) for header, _, _ in pieces) - overhead)
-    allocations = [min(len(text), available * weight // 16000) for _, text, weight in pieces]
-    if trim_priority:
-        allocations = [min(len(text), weight) for _, text, weight in pieces]
-        excess = max(0, sum(allocations) - available)
-        for key in ("experience", "dates", "automatic", "profile", "user_items"):
-            if key in section_keys:
-                index = section_keys.index(key)
-                removed = min(excess, allocations[index])
-                allocations[index] -= removed
-                excess -= removed
-    remaining = available - sum(allocations)
-    for index, (_, text, _) in enumerate(pieces):
-        extra = min(remaining, len(text) - allocations[index])
-        allocations[index] += extra
-        remaining -= extra
-    result = {}
-    suffix = "…[片段，需工具续读]"
-    for key, (header, text, _), size in zip(section_keys, pieces, allocations):
-        if size == 0:
-            continue
-        if len(text) > size:
-            text = text[:size - len(suffix)] + suffix if size >= len(suffix) else text[:size]
-        result[key] = header + text
-        if snapshot_sources is not None:
-            snapshot_sources.add(key)
-            if key == "user_items":
-                snapshot_sources.update(_managed_snapshot_sources(sections[key]))
-    if memsense_prompt:
-        return render_memsense_content({_MEMSENSE_SLOTS[key]: text for key, text in result.items()}, limit=max_chars)
-    return "\n\n".join(result.values())
-
-
 class DesktopMemoryBackend(MemsenseMemoryBackend):
     """Reuse core-format helpers, never generic HTTP or a writable local manager."""
 
@@ -198,6 +115,7 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
         )
         self.current_scope: TurnScope | None = None
         self._sections: dict[str, Any] = {}
+        self._page_versions: dict[str, str] = {}
         self._serial = 0
         self._core_file_locks = {path: asyncio.Lock() for path in self.core_tool_paths}
         self._records: dict[str, tuple[CoreRead, TurnScope, dict[str, Any]]] = {}
@@ -256,6 +174,7 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
         self._records.clear()
         self.current_scope = None
         self._sections = {}
+        self._page_versions.clear()
         self.memory_history.set_scope(None)
         if not getattr(self, "context_attempt_durable", True):
             raise MemoryProxyError("MEMORY_ATTEMPT_NOT_DURABLE")
@@ -265,15 +184,20 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
         if not _identifier(session) or not _identifier(turn) or not isinstance(query, str):
             raise MemoryProxyError("INVALID_ARGUMENT")
         data = await self.transport.request("context", {"session_id": session, "turn_id": turn, "query": query,
-                                                        "recall": {"recent_days": 3, "experience_limit": 0 if for_system_prompt else 3},
+                                                        "recall": {"recent_days": self.config.date_memory_load_days, "experience_limit": 0 if for_system_prompt else 3},
                                                         "require_existing": getattr(self, "context_requires_existing", False)})
         if serial != self._serial or self._closed:
             raise MemoryProxyError("TURN_REVOKED")
         scope = _scope(data, self.desktop_config.identity_epoch, session, turn)
         memsense_prompt = for_system_prompt and scope.binding["source"] == "cloud"
-        snapshot_sources = set() if memsense_prompt else None
-        content = _format_sections(data.get("sections"), scope, memsense_prompt=memsense_prompt,
-                                   snapshot_sources=snapshot_sources)
+        content = format_sections(data.get("sections"), scope, memsense_prompt=memsense_prompt)
+        snapshot_sources = None
+        if memsense_prompt:
+            snapshot_sources = {key for key, view in data["sections"].items()
+                                if key in ("profile", "user_items", "dates", "automatic")
+                                and view.get("status", "ok") == "ok" and view.get("content")}
+            if "user_items" in snapshot_sources:
+                snapshot_sources.update(_managed_snapshot_sources(data["sections"]["user_items"]))
         self.current_scope = scope
         self._sections = data["sections"]
         binding = scope.binding
@@ -284,7 +208,7 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
         if binding["automaticAtStart"] and binding["source"] != "unavailable" and not any(
             isinstance(view, dict) and view.get("status") == "error"
             for key, view in self._sections.items()
-            if not memsense_prompt or (key in _MEMSENSE_SLOTS and key != "user_items")
+            if not memsense_prompt or key in ("profile", "automatic", "dates")
         ):
             # 轮次和请求标识每次都变。仅按宿主确认的身份、来源与授权版本隔离快照。
             self.memory_history.set_scope(tuple(binding.get(key) for key in (
@@ -298,7 +222,7 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
         scope, sections = self.current_scope, self._sections
         if scope is None or limit < 1:
             return ""
-        return _format_sections(sections, scope, max_chars=limit, trim_priority=True)
+        return format_sections(sections, scope, max_chars=limit, trim_priority=True)
 
     def _visibility(self, read: CoreRead, active: bool, request_id: str) -> asyncio.Task | None:
         prior = self._records.get(read.read_id)
@@ -342,6 +266,58 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
         if data.get("revision") != revision or not exists and content:
             raise MemoryProxyError("MEMORY_PROXY_INVALID_RESPONSE")
         return {"content": content, "exists": exists, "revision": revision}
+
+    async def read_memory(self, path: str, offset: int | None = None, limit: int | None = None) -> dict[str, Any]:
+        """Bare core paths preserve the full-read/edit protocol. URI reads are read-only pages."""
+        if not isinstance(path, str):
+            raise MemoryProxyError("INVALID_ARGUMENT")
+        if path in self.core_tool_paths and offset is None and limit is None:
+            return await self.read_core_memory(path)
+        name = path.removeprefix("memory://")
+        if name not in self.core_tool_paths:
+            day = name.removeprefix("date-memory/").removesuffix(".md")
+            if date_path(day) != name:
+                raise MemoryProxyError("INVALID_ARGUMENT")
+        offset = 0 if offset is None else offset
+        limit = 2000 if limit is None else limit
+        if type(offset) is not int or not 0 <= offset <= 32 * 1024 * 1024 or type(limit) is not int or not 1 <= limit <= 4000:
+            raise MemoryProxyError("INVALID_ARGUMENT")
+        scope = self._binding()
+        uri = "memory://" + name
+        if scope.binding["source"] == "legacy_read_only":
+            refs = self._sections.get("user_items", {}).get("continuation", {}).get("refs", [])
+            if name != "memory.md" or not isinstance(refs, list) or len(refs) != 1 or not isinstance(refs[0], dict):
+                raise MemoryProxyError("MEMORY_READ_ONLY")
+            data = await self.managed_read(refs[0].get("entry_ref"), refs[0].get("version"), offset, limit)
+            content = data.get("content")
+            if not isinstance(content, str) or len(content) > limit or type(data.get("has_more")) is not bool:
+                raise MemoryProxyError("MEMORY_PROXY_INVALID_RESPONSE")
+            return {"path": uri, "content": content, "offset": offset,
+                    "next_offset": offset + len(content), "eof": not data["has_more"]}
+        self._binding(cloud=True)
+        version = self._page_versions.get(uri)
+        if version is None:
+            if name in self.core_tool_paths:
+                key = "profile" if name == "user.md" else "user_items"
+                version = self._sections.get(key, {}).get("revision")
+            else:
+                version = next((day.get("revision") for day in self._sections.get("dates", {}).get("days", [])
+                                if date_path(day["date"]) == name), None)
+        payload = {"binding": dict(scope.binding), "path": uri, "offset": offset, "limit": limit}
+        if version:
+            payload["version"] = version
+        data = await self.transport.request("managed/read", payload)
+        if self.current_scope is not scope:
+            raise MemoryProxyError("TURN_REVOKED")
+        content, end = data.get("content"), data.get("next_offset")
+        if (data.get("path") != uri or not _identifier(data.get("version")) or not isinstance(content, str)
+                or type(data.get("offset")) is not int or data["offset"] != offset or type(end) is not int
+                or end != offset + len(content) or len(content) > limit or type(data.get("exists")) is not bool
+                or type(data.get("eof")) is not bool or not data["eof"] and not content):
+            raise MemoryProxyError("MEMORY_PROXY_INVALID_RESPONSE")
+        if self._page_versions.setdefault(uri, data["version"]) != data["version"]:
+            raise MemoryProxyError("MEMORY_REVISION_CONFLICT")
+        return {key: data[key] for key in ("path", "content", "exists", "offset", "next_offset", "eof")}
 
     async def read_core_memory(self, path: str) -> dict[str, Any]:
         self._validate_core_tool_path(path)
@@ -464,6 +440,7 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
         self._records.clear()
         self.current_scope = None
         self._sections = {}
+        self._page_versions.clear()
         self.memory_history.set_scope(None)
         self._serial += 1
 

@@ -26,7 +26,7 @@ class DesktopMemoryTool(Tool):
     @property
     def description(self) -> str:
         return {
-            "read": "完整读取 user.md 或 memory.md，保留保护属性及修改规则。只有全文真正进入模型请求后才可修改；预载不代替读取。",
+            "read": "按 memory:// 路径分页读取正文（含日期）；编辑前用裸路径 user.md 或 memory.md 完整读取。只有全文真正进入模型请求后才可修改；预载不代替读取。",
             "write": "完整写入 user.md 或 memory.md；须先完整 memory_read 并取得资格，保护条目不得重写。每次写后必须重新读取。",
             "edit": ("追加、替换或删除 user.md 或 memory.md 的完整条目。修改前须先完整 memory_read 同一路径，"
                      "每次修改成功后须重新读取。保护项不得改删。"),
@@ -39,7 +39,10 @@ class DesktopMemoryTool(Tool):
     def parameters(self) -> dict[str, Any]:
         path = {"type": "string", "enum": ["user.md", "memory.md"]}
         if self.operation == "read":
-            properties, required = {"path": path}, ["path"]
+            properties = {"path": {"type": "string", "description": "user.md、memory.md 或提示中的 memory:// 路径"},
+                          "offset": {"type": "integer", "minimum": 0},
+                          "limit": {"type": "integer", "minimum": 1, "maximum": 4000}}
+            required = ["path"]
         elif self.operation == "write":
             properties = {"path": path, "content": {"type": "string", "description": "全部 <mem>...</mem> 条目，不带属性"}}
             required = list(properties)
@@ -69,7 +72,7 @@ class DesktopMemoryTool(Tool):
 
     async def execute(self, **arguments: Any) -> ToolResult:
         try:
-            method = {"read": self._backend.read_core_memory, "write": self._backend.write_core_memory,
+            method = {"read": self._backend.read_memory, "write": self._backend.write_core_memory,
                       "edit": self._backend.edit_core_memory, "search": self._backend.search_memory,
                       "managed_read": self._backend.managed_read, "experience_search": self._backend.experience_search}[self.operation]
             data = await method(**arguments)

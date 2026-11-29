@@ -236,7 +236,7 @@ async def test_memsense_refreshes_system_memory_only_on_the_first_turn_of_each_d
         assert "### User Profile" in prompt and "--- MEMORY START ---" not in prompt
     assert same[:len(first)] == first and changed[:len(same)] == same
     assert not any(history_snapshots(messages) for messages in (first, same, changed, next_day))
-    assert len([call for call in memory_http.calls if call[0].endswith("/files/read")]) == 10
+    assert len([call for call in memory_http.calls if call[0].endswith("/files/read")]) == 8
     saves = [body for path, body in memory_http.calls if path.endswith("/save")]
     assert [body["content"]["user"] for body in saves] == ["问题一", "问题二", "问题三", "问题四"]
     assert all(body["content"]["assistant"] == "最终回答" for body in saves)
@@ -521,15 +521,15 @@ async def test_memsense_dates_use_utc_window_and_refresh_across_midnight(tmp_pat
             await session.memory_runtime.refresh(session, turn)
             prompt = session.memory_block
             assert prompt.count("### 最近几天的记忆摘要") == 1
-            days = [5, 6, 7] if offset == 0 else [6, 7, 8]
+            days = [6, 7] if offset == 0 else [7, 8]
             positions = [prompt.index(f"### 2026-10-{day:02d}") for day in days]
             assert positions == sorted(positions)
             assert "source_sessions" not in prompt and "私有会话标识" not in prompt
-            assert "### 2026-10-08" not in prompt if offset == 0 else "### 2026-10-05" not in prompt
+            assert f"### 2026-10-{days[0] - 1:02d}" not in prompt
         paths = [body["path"] for endpoint, body in memory_http.calls if endpoint.endswith("/files/read")]
-        assert len(paths) == 10
-        assert paths[:5] == ["memory://user.md", "memory://memory.md", *[
-            f"memory://date-memory/2026-10-{day:02d}.md" for day in [5, 6, 7]]]
+        assert len(paths) == 8
+        assert paths[:4] == ["memory://user.md", "memory://memory.md", *[
+            f"memory://date-memory/2026-10-{day:02d}.md" for day in [6, 7]]]
         assert "source_sessions" in await session.memory_manager.read_memory("memory://date-memory/2026-10-07.md")
     finally:
         await session.aclose()
@@ -731,7 +731,7 @@ async def test_outer_user_turn_saves_only_final_continuation_answer(tmp_path, me
             await run(session, "自动续跑的内部指令", "inner-2")
     finally:
         await session.aclose()
-    assert len([call for call in memory_http.calls if call[0].endswith("/files/read")]) == 5
+    assert len([call for call in memory_http.calls if call[0].endswith("/files/read")]) == 4
     saves = [body for path, body in memory_http.calls if path.endswith("/save")]
     assert len(saves) == 1
     assert saves[0]["session_id"] == outer_session_id
@@ -1012,7 +1012,7 @@ async def test_acp_autopilot_saves_latest_user_request_with_session_identity(tmp
         assert (await host.ext_method("memory_proposal_apply", {"sessionId": info.sessionId}))["error"] == "memory_unavailable"
     finally:
         await host.aclose()
-    assert len([call for call in memory_http.calls if call[0].endswith("/files/read")]) == 5
+    assert len([call for call in memory_http.calls if call[0].endswith("/files/read")]) == 4
     saves = [body for path, body in memory_http.calls if path.endswith("/save")]
     assert len(saves) == 1
     assert saves[0]["tenant_id"] == "tenant-acp" and saves[0]["user_id"] == "user-acp"
@@ -1052,7 +1052,7 @@ def test_cli_autopilot_refreshes_once_and_saves_only_final_qa(tmp_path, memory_h
                                        sandbox_mode=False, verify_api=False))
     assert result == 0 and len(calls) == 2
     assert all("用户偏好中文" not in prompt for prompt in calls)
-    assert len([call for call in memory_http.calls if call[0].endswith("/files/read")]) == 5
+    assert len([call for call in memory_http.calls if call[0].endswith("/files/read")]) == 4
     saves = [body for path, body in memory_http.calls if path.endswith("/save")]
     assert len(saves) == 1
     assert saves[0]["content"] == {"user": "用户任务", "assistant": "回复2"}

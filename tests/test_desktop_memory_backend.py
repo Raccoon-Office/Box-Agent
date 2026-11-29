@@ -100,8 +100,13 @@ def host(tmp_path, monkeypatch):
             data = {"job": None}
         elif operation == "search":
             data = {"results": [{"excerpt": "hit", "entry_ref": "ref-1", "version": "file-v1"}]}
+        elif operation == "managed/read" and "path" in payload:
+            page = "甲🙂乙"[payload["offset"]:payload["offset"] + payload["limit"]]
+            end = payload["offset"] + len(page)
+            data = {"path": payload["path"], "content": page, "version": payload.get("version", "day-v1"),
+                    "exists": True, "offset": payload["offset"], "next_offset": end, "eof": end == 3}
         elif operation == "managed/read":
-            data = {"content": "page", "version": payload["version"], "next_offset": 4}
+            data = {"content": "page", "version": payload["version"], "next_offset": 4, "has_more": False}
         elif operation == "experience/search":
             data = {"observations": [{"observation_id": "obs-1", "content": "verified-experience"}]}
         else:
@@ -645,6 +650,33 @@ async def test_desktop_cloud_preloads_only_nonempty_system_sections(host):
         assert "### User Profile" not in content
         assert "### User-maintained Memory" in content and "user_items-unique-data" in content
         assert "experience-unique-data" not in content
+    finally:
+        await manager.aclose()
+
+
+async def test_desktop_system_memory_keeps_read_hints_without_exposing_references(host):
+    manager = backend(host)
+    try:
+        host.sections = {
+            "user_items": {
+                "content": "用户偏好",
+                "entry_ends": [4],
+                "revision": "core-v1:" + "f" * 64,
+                "truncated": True,
+                "partial": False,
+            },
+            "dates": {
+                "content": "[2026-11-27]\n日期摘要",
+                "days": [{"date": "2026-11-27", "content": "日期摘要", "truncated": True}],
+            },
+        }
+        content = await manager.load_context(
+            query="question", session_id="session-1", turn_id="turn-1", for_system_prompt=True,
+        )
+        assert "用户偏好" in content and "日期摘要" in content
+        assert "memory://memory.md" in content
+        assert "memory://date-memory/2026-11-27.md" in content
+        assert "core-v1:" not in content and "续读参数" not in content
     finally:
         await manager.aclose()
 

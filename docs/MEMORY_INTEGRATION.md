@@ -57,7 +57,7 @@ memory_external:
   timeout_seconds: 30
   max_retries: 1
   context_max_chars: 16000
-  date_memory_load_days: 3 # 仅 MemSense；0 关闭日期预载
+  date_memory_load_days: 2 # 仅 MemSense；0 关闭日期预载
   save_queue_limit: 128
   shutdown_timeout_seconds: 45
   # headers: {} # 按部署要求配置认证头，凭证只保存在本地配置中
@@ -171,7 +171,7 @@ Desktop cloud 对应宿主的 `automatic`、`profile`、`user_items` 和 `dates`
 `user_items` 为空、读取失败或只返回过期片段，会省略整节。召回经验可按需检索。
 直连 MemSense 的日期按旧到新排列，
 自动注入只保留日期标题和摘要正文；模型工具不开放日期文件的显式读取或修改。
-`date_memory_load_days` 仅用于 MemSense，默认 3，范围 0～31。新会话首轮或按
+`date_memory_load_days` 仅用于 MemSense，默认 2（UTC 今天和昨天），范围 0～31。新会话首轮或按
 Box-Agent 本地日期跨天后的首轮，随记忆快照加载 `memory://date-memory/YYYY-MM-DD.md`。
 文件范围按加载时的 UTC 日期计算，包含 UTC 当天和此前若干天。同一会话当天复用已有快照。
 服务端确认不存在或为空的文件不生成分区。

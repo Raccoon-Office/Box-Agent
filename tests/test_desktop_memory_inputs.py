@@ -260,11 +260,10 @@ async def test_host_clipped_preload_stays_an_explicit_fragment_with_an_agent_rec
     try:
         text = await manager.load_context(query="question", session_id="s", turn_id="t")
         assert "😀完整可见片段" in text
-        assert "片段，需工具续读" in text
-        assert '"operation": "core/read"' in text and '"path": "user.md"' in text
-        assert "不授予权限" in text
+        assert "截断" in text and "memory://user.md" in text and "memory-guide" in text
+        assert "profile-v2" not in text and "续读参数" not in text
         request = next(body for operation, body in host.calls if operation == "context")
-        assert request["recall"] == {"recent_days": 3, "experience_limit": 3}
+        assert request["recall"] == {"recent_days": 2, "experience_limit": 3}
         assert len(manager._preload(50)) <= 50
     finally:
         await manager.aclose()
@@ -323,7 +322,7 @@ def test_file_facts_are_bounded_and_never_contain_local_paths_or_file_bodies():
         "files": [{"name": "file.txt", "size": 0}], "omitted_files": 0}
 
 
-async def test_legacy_fragment_exposes_versioned_continuation_within_model_budget(host):
+async def test_legacy_fragment_resolves_virtual_path_inside_the_turn(host):
     host.source = "legacy_read_only"
     host.sections = {"user_items": {"content": "legacy excerpt" * 500, "truncated": True,
                                     "original_length": 20_000, "continuation": {
@@ -331,11 +330,13 @@ async def test_legacy_fragment_exposes_versioned_continuation_within_model_budge
     manager = backend(host)
     try:
         text = await manager.load_context(query="question", session_id="s", turn_id="t")
-        assert '"entry_ref": "legacy-entry"' in text
-        assert '"version": "legacy-v1"' in text
-        assert "片段，需工具续读" in text and len(text) <= 15400
+        assert "legacy-entry" not in text and "legacy-v1" not in text
+        assert "memory://memory.md" in text and len(text) <= 15400
+        result = await manager.read_memory("memory://memory.md")
+        assert result["content"] == "page" and "version" not in result
+        assert host.calls[-1][1]["entry_ref"] == "legacy-entry"
         limited = manager._preload(300)
-        assert len(limited) <= 300 and "legacy-entry" in limited
+        assert len(limited) <= 300 and "memory://memory.md" in limited
         assert not host.active
     finally:
         await manager.aclose()
@@ -366,5 +367,66 @@ async def test_malformed_host_fragment_metadata_cannot_be_injected_as_complete_c
         with pytest.raises(MemoryProxyError, match="MEMORY_PROXY_INVALID_RESPONSE"):
             await manager.load_context(query="question", session_id="s", turn_id="t")
         assert manager.current_scope is None
+    finally:
+        await manager.aclose()
+
+
+async def test_preload_retains_complete_bodies_and_only_marks_real_omissions(host):
+    recent = "默认中文；给海外客户用英文。<订单号>"
+    older = "旧偏好" * 160
+    host.sections = {"user_items": {"content": recent + "\n\n" + older,
+        "entry_ends": [len(recent), len(recent) + 2 + len(older)], "revision": "core-v1:hidden"}}
+    manager = backend(host)
+    try:
+        text = await manager.load_context(query="q", session_id="s", turn_id="t")
+        assert text == "## 用户维护记忆\n" + recent + "\n\n" + older
+        limited = manager._preload(100)
+        assert recent in limited and "旧偏好" not in limited and "另有内容未展示" in limited
+        assert "memory://memory.md" in limited and "memory-guide" in limited
+        host.sections["user_items"] = {"content": older, "entry_ends": [len(older)]}
+        await manager.load_context(query="q", session_id="s", turn_id="t2")
+        limited = manager._preload(100)
+        assert "旧偏好" in limited and "本条内容已截断" in limited and len(limited) <= 100
+    finally:
+        await manager.aclose()
+
+
+async def test_date_notice_reads_versioned_unicode_pages_without_write_qualification(host):
+    from box_agent.desktop_memory.tools import DesktopMemoryTool
+
+    uri = "memory://date-memory/2026-11-27.md"
+    host.sections = {"dates": {"content": "[2026-11-27]\n甲", "days": [
+        {"date": "2026-11-27", "content": "甲", "truncated": True, "revision": "day-v1"}]}}
+    manager = backend(host)
+    try:
+        text = await manager.load_context(query="q", session_id="s", turn_id="t")
+        assert uri in text and "day-v1" not in text
+        tool = DesktopMemoryTool(manager, "read")
+        first = await tool.execute(path=uri, limit=2)
+        assert first.success and json.loads(first.content)["content"] == "甲🙂"
+        assert host.calls[-1][1]["version"] == "day-v1"
+        second = await tool.execute(path=uri, offset=json.loads(first.content)["next_offset"])
+        assert second.success and json.loads(second.content)["eof"]
+        assert "version" not in json.loads(second.content) and not host.reads
+        assert not (await tool.execute(path="memory://date-memory/2026-02-30.md")).success
+        assert not (await DesktopMemoryTool(manager, "write").execute(path=uri, content="x")).success
+    finally:
+        await manager.aclose()
+
+
+async def test_shared_file_notice_is_shown_once_and_seven_complete_items_need_none(host):
+    manager = backend(host)
+    try:
+        rows = [f"偏好 {n}" for n in range(7)]
+        host.sections = {"user_items": {"content": "\n\n".join(rows),
+            "entry_ends": [len("\n\n".join(rows[:i])) for i in range(1, 8)],
+            "revision": "core-v1:" + "f" * 64}}
+        prompt = await manager.load_context(query="q", session_id="s", turn_id="complete")
+        assert prompt == "## 用户维护记忆\n" + "\n\n".join(rows)
+        host.sections["user_items"].update(truncated=True, partial=False)
+        host.sections["automatic"] = {"content": "部分正文", "truncated": True, "partial": True}
+        prompt = await manager.load_context(query="q", session_id="s", turn_id="partial")
+        assert prompt.count("memory://memory.md") == 1 and prompt.count("memory-guide") == 1
+        assert "另有内容未展示" in prompt and "本条内容已截断" in prompt
     finally:
         await manager.aclose()
