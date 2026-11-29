@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import Field, model_validator
 
+from .permissions import local_permission_request
 from ..config import ToolsConfig
 from ..payload_privacy import redact_diagnostic_text
 from .chat_references import bash_chat_mutation_error
@@ -521,7 +522,7 @@ def _safety_approval_key(command: str, risk: str) -> str:
 
 
 def _dangerous_command_permission_request(command: str, risk: str) -> dict[str, Any]:
-    return {
+    return local_permission_request({
         "type": "permission_request",
         "scope": _SAFETY_SCOPE,
         "requested_scope": _DANGEROUS_COMMAND_SCOPE,
@@ -532,7 +533,7 @@ def _dangerous_command_permission_request(command: str, risk: str) -> dict[str, 
         "persistent_label": "",
         "command": command,
         "risk": risk,
-    }
+    })
 
 
 class BashOutputResult(ToolResult):
