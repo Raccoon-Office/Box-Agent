@@ -564,6 +564,13 @@ def _assert_schema_contract(tools, profile):
                 "type": "boolean", "default": False,
                 "description": "On the final chunk, explicitly mark a new disposable file for later approval-free exact rm. Does not grant cleanup rights over existing files or published deliverables.",
             }
+            entry["schema"]["input_schema"]["properties"]["cancel"] = {
+                "type": "boolean", "default": False,
+                "description": (
+                    "Discard an uncommitted transaction for path when that target "
+                    "was intentionally abandoned; pass content=''."
+                ),
+            }
         if tool.name == "bash":
             lifetime = entry["schema"]["input_schema"]["properties"]["lifetime"]
             assert lifetime["description"].startswith("Optional background-process lifetime. 'turn' (default) is automatically")
