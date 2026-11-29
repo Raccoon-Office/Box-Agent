@@ -65,7 +65,7 @@ class Part:
         # prefix only if the complete warning and its read path also fit.
         suffix = self.notice(True)
         room = limit - len(suffix)
-        return self.text[:room] + suffix if room > 0 else ""
+        return self.text[:room] + suffix if room >= 0 else ""
 
 
 def _part(view, key, label, weight, path):
@@ -99,7 +99,7 @@ def _part(view, key, label, weight, path):
     if (not isinstance(ends, list) or any(type(n) is not int or n <= 0 for n in ends)
             or any(a >= b for a, b in zip(ends, ends[1:])) or (ends[-1] if ends else 0) != len(content)):
         raise MemoryProxyError("MEMORY_PROXY_INVALID_RESPONSE")
-    if not content or view.get("status") in ("missing", "error"):
+    if (not content and not view.get("truncated")) or view.get("status") in ("missing", "error"):
         return None
     header = "## " + label + (" [stale]" if view.get("status") == "stale" else "") + "\n"
     return Part(key, header, weight, content, ends, view.get("truncated", False),
@@ -143,6 +143,28 @@ def format_sections(sections, scope, *, max_chars=15400, trim_priority=False, me
     for part in parts:
         part.offline = scope.binding["source"] == "cloud" and not scope.binding["onlineAtStart"]
     lengths = [len(p.text) + (len(p.notice(p.partial)) if p.truncated else 0) for p in parts]
+    def render(budget):
+        return _render_parts(parts, lengths, budget, trim_priority, memsense_prompt)
+
+    result = render(available)
+    if len(result) <= max_chars:
+        return result
+    # The final Markdown fences depend on the visible body. Fit the fully
+    # rendered sections, including notices, without silently dropping a slot.
+    low, high = 0, available - 1
+    best = ""
+    while low <= high:
+        mid = (low + high) // 2
+        candidate = render(mid)
+        if len(candidate) <= max_chars:
+            best = candidate
+            low = mid + 1
+        else:
+            high = mid - 1
+    return best
+
+
+def _render_parts(parts, lengths, available, trim_priority, memsense_prompt):
     sizes = [min(length, p.weight if trim_priority else available * p.weight // 16000)
              for p, length in zip(parts, lengths)]
     excess = max(0, sum(sizes) - available)
@@ -178,5 +200,5 @@ def format_sections(sections, scope, *, max_chars=15400, trim_priority=False, me
             slot = _MEMSENSE_SLOTS[part.key]
             text = (part.header if part.key == "dates" else "") + body
             values[slot] = values.get(slot, "") + ("\n\n" if slot in values else "") + text
-        return render_memsense_content(values, limit=max_chars)
+        return render_memsense_content(values, limit=None)
     return "\n\n".join(part.header + body for part, body in reversed(result))

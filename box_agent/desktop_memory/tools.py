@@ -41,6 +41,7 @@ class DesktopMemoryTool(Tool):
         if self.operation == "read":
             properties = {"path": {"type": "string", "description": "user.md、memory.md 或提示中的 memory:// 路径"},
                           "offset": {"type": "integer", "minimum": 0},
+                          "page_token": {"type": "string", "description": "上一页返回时，随 next_offset 一起传回；从头读取时省略。"},
                           "limit": {"type": "integer", "minimum": 1, "maximum": 4000}}
             required = ["path"]
         elif self.operation == "write":

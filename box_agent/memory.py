@@ -3253,7 +3253,7 @@ def memsense_content_overhead(slots: set[str]) -> int:
     return sum(len(sections[slot]) - len(slot) + 2 for slot in slots)
 
 
-def render_memsense_content(values: dict[str, str], *, limit: int) -> str:
+def render_memsense_content(values: dict[str, str], *, limit: int | None) -> str:
     """将有内容的分区放进各自的 Markdown 围栏，避免正文提前结束围栏。"""
     _, sections = _memsense_prompt_parts()
     rendered = []
@@ -3266,9 +3266,10 @@ def render_memsense_content(values: dict[str, str], *, limit: int) -> str:
         fence = "`" * (longest + 1)
         section = template.replace("```", fence).replace(slot, text, 1)
         cost = len(section) + (2 if rendered else 0)
-        if cost <= remaining:
+        if remaining is None or cost <= remaining:
             rendered.append(section)
-            remaining -= cost
+            if remaining is not None:
+                remaining -= cost
     return "\n\n".join(rendered)
 
 

@@ -282,6 +282,8 @@ class MemoryHostTransport:
                 return envelope["data"]
             error = envelope.get("error")
             code = error.get("code") if isinstance(error, dict) else None
+            if spec is _OPERATIONS["managed/read"] and code == "VERSION_CONFLICT":
+                code = "MEMORY_REVISION_CONFLICT"
             # A trusted, well-formed rejection proves no mutation only for
             # explicit 4xx errors. 5xx/redirect/malformed bodies stay unknown.
             if not envelope["ok"] and 400 <= status < 500 and code in _ERROR_CODES:

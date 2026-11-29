@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
+import secrets
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
@@ -93,6 +94,17 @@ def _managed_snapshot_sources(view: dict) -> set[str]:
     else:
         sources.add("managed-body:" + hashlib.sha256(content.encode()).hexdigest())
     return sources
+@dataclass
+class _PageCursor:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    version: str | None = None
+    # Only a restarted stream needs a token: an offset alone could belong
+    # to a delayed caller that still holds a page from before the conflict.
+    page_token: str | None = None
+
+    def invalidate(self) -> None:
+        self.version = None
+        self.page_token = secrets.token_urlsafe(12)
 
 
 class DesktopMemoryBackend(MemsenseMemoryBackend):
@@ -115,7 +127,7 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
         )
         self.current_scope: TurnScope | None = None
         self._sections: dict[str, Any] = {}
-        self._page_versions: dict[str, str] = {}
+        self._page_cursors: dict[str, _PageCursor] = {}
         self._serial = 0
         self._core_file_locks = {path: asyncio.Lock() for path in self.core_tool_paths}
         self._records: dict[str, tuple[CoreRead, TurnScope, dict[str, Any]]] = {}
@@ -174,7 +186,7 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
         self._records.clear()
         self.current_scope = None
         self._sections = {}
-        self._page_versions.clear()
+        self._page_cursors.clear()
         self.memory_history.set_scope(None)
         if not getattr(self, "context_attempt_durable", True):
             raise MemoryProxyError("MEMORY_ATTEMPT_NOT_DURABLE")
@@ -267,11 +279,14 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
             raise MemoryProxyError("MEMORY_PROXY_INVALID_RESPONSE")
         return {"content": content, "exists": exists, "revision": revision}
 
-    async def read_memory(self, path: str, offset: int | None = None, limit: int | None = None) -> dict[str, Any]:
+    async def read_memory(
+        self, path: str, offset: int | None = None, limit: int | None = None,
+        page_token: str | None = None,
+    ) -> dict[str, Any]:
         """Bare core paths preserve the full-read/edit protocol. URI reads are read-only pages."""
-        if not isinstance(path, str):
+        if not isinstance(path, str) or (page_token is not None and not _identifier(page_token)):
             raise MemoryProxyError("INVALID_ARGUMENT")
-        if path in self.core_tool_paths and offset is None and limit is None:
+        if path in self.core_tool_paths and offset is None and limit is None and page_token is None:
             return await self.read_core_memory(path)
         name = path.removeprefix("memory://")
         if name not in self.core_tool_paths:
@@ -282,9 +297,13 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
         limit = 2000 if limit is None else limit
         if type(offset) is not int or not 0 <= offset <= 32 * 1024 * 1024 or type(limit) is not int or not 1 <= limit <= 4000:
             raise MemoryProxyError("INVALID_ARGUMENT")
+        if page_token is not None and not offset:
+            raise MemoryProxyError("INVALID_ARGUMENT")
         scope = self._binding()
         uri = "memory://" + name
         if scope.binding["source"] == "legacy_read_only":
+            if page_token is not None:
+                raise MemoryProxyError("INVALID_ARGUMENT")
             refs = self._sections.get("user_items", {}).get("continuation", {}).get("refs", [])
             if name != "memory.md" or not isinstance(refs, list) or len(refs) != 1 or not isinstance(refs[0], dict):
                 raise MemoryProxyError("MEMORY_READ_ONLY")
@@ -295,18 +314,36 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
             return {"path": uri, "content": content, "offset": offset,
                     "next_offset": offset + len(content), "eof": not data["has_more"]}
         self._binding(cloud=True)
-        version = self._page_versions.get(uri)
-        if version is None:
+        cursor = self._page_cursors.setdefault(uri, _PageCursor())
+        async with cursor.lock:
+            if self.current_scope is not scope:
+                raise MemoryProxyError("TURN_REVOKED")
+            if offset and page_token != cursor.page_token:
+                raise MemoryProxyError("MEMORY_REVISION_CONFLICT")
+            return await self._read_cloud_page(scope, name, uri, offset, limit, cursor)
+
+    async def _read_cloud_page(
+        self, scope: TurnScope, name: str, uri: str, offset: int, limit: int, cursor: _PageCursor,
+    ) -> dict[str, Any]:
+        version = cursor.version
+        if version is None and cursor.page_token is None:
             if name in self.core_tool_paths:
                 key = "profile" if name == "user.md" else "user_items"
                 version = self._sections.get(key, {}).get("revision")
             else:
                 version = next((day.get("revision") for day in self._sections.get("dates", {}).get("days", [])
                                 if date_path(day["date"]) == name), None)
+        if offset and not version:
+            raise MemoryProxyError("MEMORY_REVISION_CONFLICT")
         payload = {"binding": dict(scope.binding), "path": uri, "offset": offset, "limit": limit}
         if version:
             payload["version"] = version
-        data = await self.transport.request("managed/read", payload)
+        try:
+            data = await self.transport.request("managed/read", payload)
+        except MemoryProxyError as error:
+            if self.current_scope is scope and error.code == "MEMORY_REVISION_CONFLICT":
+                cursor.invalidate()
+            raise
         if self.current_scope is not scope:
             raise MemoryProxyError("TURN_REVOKED")
         content, end = data.get("content"), data.get("next_offset")
@@ -315,9 +352,15 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
                 or end != offset + len(content) or len(content) > limit or type(data.get("exists")) is not bool
                 or type(data.get("eof")) is not bool or not data["eof"] and not content):
             raise MemoryProxyError("MEMORY_PROXY_INVALID_RESPONSE")
-        if self._page_versions.setdefault(uri, data["version"]) != data["version"]:
+        pinned = cursor.version
+        if pinned is not None and pinned != data["version"]:
+            cursor.invalidate()
             raise MemoryProxyError("MEMORY_REVISION_CONFLICT")
-        return {key: data[key] for key in ("path", "content", "exists", "offset", "next_offset", "eof")}
+        cursor.version = data["version"]
+        page = {key: data[key] for key in ("path", "content", "exists", "offset", "next_offset", "eof")}
+        if cursor.page_token is not None and not page["eof"]:
+            page["page_token"] = cursor.page_token
+        return page
 
     async def read_core_memory(self, path: str) -> dict[str, Any]:
         self._validate_core_tool_path(path)
@@ -440,7 +483,7 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
         self._records.clear()
         self.current_scope = None
         self._sections = {}
-        self._page_versions.clear()
+        self._page_cursors.clear()
         self.memory_history.set_scope(None)
         self._serial += 1
 

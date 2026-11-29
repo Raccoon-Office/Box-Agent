@@ -430,3 +430,81 @@ async def test_shared_file_notice_is_shown_once_and_seven_complete_items_need_no
         assert "另有内容未展示" in prompt and "本条内容已截断" in prompt
     finally:
         await manager.aclose()
+
+
+async def test_fence_growth_retains_complete_rows_or_partial_with_read_path(host):
+    from box_agent.desktop_memory.preload import format_sections
+    manager = backend(host)
+    try:
+        await manager.load_context(query="q", session_id="s", turn_id="t")
+        uri = "memory://date-memory/2026-11-29.md"
+        for first in ("先保留 " + chr(96) * 4, chr(96) * 16000):
+            text = first + "\n\n" + "乙" * 16000
+            sections = {"dates": {"days": [{"date": "2026-11-29", "content": text,
+                        "entry_ends": [len(first), len(text)], "partial": False, "truncated": False}]}}
+            result = format_sections(sections, manager.current_scope, memsense_prompt=True)
+            assert uri in result and "memory-guide" in result and len(result) <= 15400
+            assert "乙" not in result
+            assert ("本条内容已截断" if len(first) > 15400 else "另有内容未展示") in result
+            assert first[:4] in result
+        only_hint = {"dates": {"days": [{"date": "2026-11-29", "content": "", "entry_ends": [],
+                                      "partial": False, "truncated": True}]}}
+        hinted = format_sections(only_hint, manager.current_scope, memsense_prompt=True)
+        assert "另有内容未展示" in hinted and uri in hinted
+        sections = {"user_items": {"content": "甲" * 1000 + chr(96) * 4 + "乙" * 15000}}
+        result = format_sections(sections, manager.current_scope, memsense_prompt=True)
+        assert "本条内容已截断" in result and "memory://memory.md" in result
+        assert "乙" in result and 15000 < len(result) <= 15400
+    finally:
+        await manager.aclose()
+
+
+async def test_page_conflict_restarts_from_zero_and_pins_new_version(host):
+    import httpx
+    from box_agent.desktop_memory.transport import MemoryProxyError
+    uri = "memory://date-memory/2026-11-29.md"
+    host.sections = {"dates": {"days": [{"date": "2026-11-29", "content": "甲", "revision": "v1"}]}}
+    version = "v1"
+    sent = []
+    conflict_entered = asyncio.Event()
+    allow_conflict = asyncio.Event()
+
+    async def serve(operation, payload):
+        if operation != "managed/read":
+            return None
+        sent.append((payload["offset"], payload.get("version")))
+        response = {"protocol": 2, "identity_epoch": host.bootstrap["identity_epoch"]}
+        if payload.get("version", version) != version:
+            conflict_entered.set()
+            await allow_conflict.wait()
+            return httpx.Response(400, json={**response, "ok": False, "error": {"code": "VERSION_CONFLICT"}})
+        offset = payload["offset"]
+        body = ("甲乙" if version == "v1" else "新文")[offset:offset+1]
+        return httpx.Response(200, json={**response, "ok": True, "data": {"path": uri, "version": version,
+            "exists": True, "content": body, "offset": offset, "next_offset": offset+1, "eof": offset == 1}})
+
+    host.before = serve
+    manager = backend(host)
+    try:
+        await manager.load_context(query="q", session_id="s", turn_id="t")
+        assert (await manager.read_memory(uri))["content"] == "甲"
+        version = "v2"
+        conflict = asyncio.create_task(manager.read_memory(uri, offset=1))
+        await asyncio.wait_for(conflict_entered.wait(), timeout=2)
+        restart = asyncio.create_task(manager.read_memory(uri))
+        queued_old_page = asyncio.create_task(manager.read_memory(uri, offset=1))
+        await asyncio.sleep(0)
+        allow_conflict.set()
+        for request in (conflict, queued_old_page):
+            with pytest.raises(MemoryProxyError, match="MEMORY_REVISION_CONFLICT"):
+                await request
+        fresh = await restart
+        assert fresh["content"] == "新" and "version" not in fresh
+        # Also reject a delayed consumer's old offset sent *after* the rebind.
+        with pytest.raises(MemoryProxyError, match="MEMORY_REVISION_CONFLICT"):
+            await manager.read_memory(uri, offset=1)
+        last = await manager.read_memory(uri, offset=fresh["next_offset"], page_token=fresh["page_token"])
+        assert last["content"] == "文" and last["eof"]
+        assert sent == [(0, "v1"), (1, "v1"), (0, None), (1, "v2")]
+    finally:
+        await manager.aclose()
