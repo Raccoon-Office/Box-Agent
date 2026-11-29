@@ -1,12 +1,13 @@
 """Regression tests for post-deliverable loop convergence, anti-bot domain
 breakers, closeout tool reserves, ImageContext stale-snapshot eviction /
-deep-upload pinning, and abandoned write_file draft superseding.
+deep-upload pinning, and explicit write_file transaction cancellation.
 """
 
 from __future__ import annotations
 
 import base64
 from copy import deepcopy
+import hashlib
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -553,7 +554,12 @@ async def test_closeout_tool_reserve_guidance_respects_ancestor_budget_and_exhau
 
 
 @pytest.mark.asyncio
-async def test_image_context_evicts_modified_file_across_session_log_restore(tmp_path):
+async def test_image_context_evicts_modified_file_across_followup_and_session_log_restore_py310(
+    tmp_path, monkeypatch
+):
+    # Enforce Python 3.10 stdlib compatibility (hashlib.file_digest is Python 3.11+).
+    monkeypatch.delattr(hashlib, "file_digest", raising=False)
+
     ws = tmp_path / "ws"
     ws.mkdir()
     slide_path = ws / "slide.png"
@@ -585,6 +591,11 @@ async def test_image_context_evicts_modified_file_across_session_log_restore(tmp
         ctx1.mark_response(asst_msg)
         log1.append_unlogged_messages([user_msg, tool_msg, asst_msg], turn=1, step=1)
         log1.flush()
+
+        # Live follow-up request in the same session after delivery (without file_digest):
+        follow_proj = ctx1.prepare([user_msg, tool_msg, asst_msg], llm=llm)
+        assert follow_proj.manifest["evicted"] == []
+        assert len(_extract_image_blocks(follow_proj.messages)) == 1
     finally:
         log1.close()
 
@@ -734,7 +745,7 @@ async def test_deep_session_keeps_pinned_upload_across_user_supplement_and_unpin
     assert first_ref["evictionReason"] == "round_limit"
 
 
-# ── 4. write_file chunk threshold & safe abandoned draft superseding ─────────
+# ── 4. write_file chunk threshold, multi-file completion gate & explicit cancel ──
 
 
 def test_write_file_chunk_guidance_uses_24000_while_preserving_5500_for_staged_recovery():
@@ -747,80 +758,160 @@ def test_write_file_chunk_guidance_uses_24000_while_preserving_5500_for_staged_r
 
 
 @pytest.mark.asyncio
-async def test_write_completion_check_supersedes_only_matching_drafts_and_preserves_pause_resume(
+async def test_write_completion_check_blocks_uncommitted_multi_file_deliveries_and_pause_resume(
     tmp_path,
 ):
     tool = WriteTool(str(tmp_path))
 
-    # Case A: Brand-new draft superseded by matching deliverable; check() is pure
-    # (does not delete .part mid-run until cleanup_pending_writes).
+    # Case A: Different filenames in the same directory (index.html uncommitted + about.html committed)
+    # MUST NOT infer replacement from same .html suffix, and MUST survive suspend/resume!
     scope_a: list = []
     ctx_a = CompletionContext((), lambda: False, resume_scope=scope_a)
     checks_a = await CompletionChecks.create({tool.name: tool}, ctx_a)
     gate_a = checks_a.gates[tool.name]
     await tool.invoke(
-        {"path": "draft_v1.html", "content": "<div>partial", "chunk_index": 0, "final": False},
+        {"path": "index.html", "content": "<main>part 1", "chunk_index": 0, "final": False},
         context=ToolInvocationContext(completion_gate=gate_a),
     )
-    pending_temp = tool._pending[(tmp_path / "draft_v1.html").resolve()].temporary
+    pending_index = tool._pending[(tmp_path / "index.html").resolve()].temporary
     await tool.invoke(
-        {"path": "final_app.html", "content": "<div>complete</div>"},
+        {"path": "about.html", "content": "<main>about complete</main>"},
         context=ToolInvocationContext(completion_gate=gate_a),
     )
-    assert await checks_a.check() == []
-    assert pending_temp.exists()  # check() is read-only; cleanup_pending_writes owns deletion
-    # Suspend + restore after superseding commit still passes cleanly with no new writes!
+    issues_a = await checks_a.check()
+    assert len(issues_a) == 1 and issues_a[0].code == "WRITE_FILE_UNCOMMITTED"
+    assert "index.html: continue with chunk_index=1" in issues_a[0].message
+    assert pending_index.exists()
+
+    # Pause & resume: uncommitted index.html remains tracked and blocks completion until committed.
     checks_a.suspend()
     tool.cleanup_pending_writes()
-    assert not pending_temp.exists()
+    assert not pending_index.exists()
     resumed_a = await CompletionChecks.create({tool.name: tool}, ctx_a)
+    resumed_issues_a = await resumed_a.check()
+    assert len(resumed_issues_a) == 1 and resumed_issues_a[0].code == "WRITE_FILE_UNCOMMITTED"
+    assert "index.html: continue with chunk_index=0" in resumed_issues_a[0].message
+    await tool.invoke(
+        {"path": "index.html", "content": "<main>part 1 + part 2</main>"},
+        context=ToolInvocationContext(completion_gate=resumed_a.gates[tool.name]),
+    )
     assert await resumed_a.check() == []
     resumed_a.close()
 
-    # Case B: Draft before suspend -> superseding deliverable committed AFTER restore -> passes!
+    # Case B: Same filename in different directories (en/index.html uncommitted + zh/index.html committed)
+    # MUST block both live and across suspend/resume!
     scope_b: list = []
     ctx_b = CompletionContext((), lambda: False, resume_scope=scope_b)
     checks_b = await CompletionChecks.create({tool.name: tool}, ctx_b)
+    gate_b = checks_b.gates[tool.name]
     await tool.invoke(
-        {"path": "draft_before_pause.html", "content": "<p>half", "chunk_index": 0, "final": False},
-        context=ToolInvocationContext(completion_gate=checks_b.gates[tool.name]),
+        {"path": "en/index.html", "content": "<h1>EN", "chunk_index": 0, "final": False},
+        context=ToolInvocationContext(completion_gate=gate_b),
     )
-    checks_b.suspend()
-    tool.cleanup_pending_writes()
-    resumed_b = await CompletionChecks.create({tool.name: tool}, ctx_b)
-    assert (await resumed_b.check())[0].code == "WRITE_FILE_UNCOMMITTED"
-    await tool.invoke(
-        {"path": "final_after_pause.html", "content": "<p>complete</p>"},
-        context=ToolInvocationContext(completion_gate=resumed_b.gates[tool.name]),
-    )
-    assert await resumed_b.check() == []
-    resumed_b.close()
-
-    # Case C: Side files, temporary files, different-format deliverables, and numbered slide
-    # siblings must NEVER supersede an unfinished new deliverable!
-    ctx_c = CompletionContext((), lambda: False)
-    checks_c = await CompletionChecks.create({tool.name: tool}, ctx_c)
-    gate_c = checks_c.gates[tool.name]
-    await tool.invoke(
-        {"path": "slides/slide_01.html", "content": "<section>half", "chunk_index": 0, "final": False},
-        context=ToolInvocationContext(completion_gate=gate_c),
-    )
-    for side_args in (
+    for other_args in (
         {"path": "_probe.js", "content": "1", "temporary": True},
-        {"path": "build/calc.js", "content": "const x = 1;"},
-        {"path": "summary.md", "content": "# Summary"},
-        {"path": "slides/slide_02.html", "content": "<section>slide 2</section>"},
+        {"path": "zh/index.html", "content": "<h1>ZH</h1>"},
+        {"path": "slides/slide_02.html", "content": "<section>2</section>"},
     ):
-        await tool.invoke(side_args, context=ToolInvocationContext(completion_gate=gate_c))
+        await tool.invoke(other_args, context=ToolInvocationContext(completion_gate=gate_b))
 
-    issues_c = await checks_c.check()
-    assert len(issues_c) == 1 and issues_c[0].code == "WRITE_FILE_UNCOMMITTED"
-    assert "slide_01.html: continue with chunk_index=1" in issues_c[0].message
+    issues_b = await checks_b.check()
+    assert len(issues_b) == 1 and issues_b[0].code == "WRITE_FILE_UNCOMMITTED"
+    assert "en/index.html: continue with chunk_index=1" in issues_b[0].message
 
-    # And because check() did not destroy _pending, continuing chunk_index=1 succeeds!
-    res_finish = await tool.invoke(
-        {"path": "slides/slide_01.html", "content": "</section>", "chunk_index": 1, "final": True},
-        context=ToolInvocationContext(completion_gate=gate_c),
+    # Continuing chunk_index=1 live succeeds because check() did not discard _pending.
+    res_en = await tool.invoke(
+        {"path": "en/index.html", "content": "</h1>", "chunk_index": 1, "final": True},
+        context=ToolInvocationContext(completion_gate=gate_b),
     )
-    assert res_finish.success is True
-    assert await checks_c.check() == []
+    assert res_en.success is True
+    assert (tmp_path / "en/index.html").read_text(encoding="utf-8") == "<h1>EN</h1>"
+    assert await checks_b.check() == []
+    checks_b.close()
+
+
+@pytest.mark.asyncio
+async def test_write_file_explicit_cancel_discards_only_targeted_uncommitted_write_live_and_after_resume(
+    tmp_path,
+):
+    tool = WriteTool(str(tmp_path))
+    existing = tmp_path / "existing.html"
+    existing.write_text("<h1>kept</h1>", encoding="utf-8")
+
+    # 1. Live explicit cancel preserves existing file on disk and rejects invalid cancel options.
+    ctx_live = CompletionContext((), lambda: False)
+    checks_live = await CompletionChecks.create({tool.name: tool}, ctx_live)
+    gate_live = checks_live.gates[tool.name]
+
+    # Cancelling a path with no uncommitted write fails without marking that path uncommitted.
+    missing_cancel = await tool.invoke(
+        {"path": "never_started.html", "content": "", "cancel": True},
+        context=ToolInvocationContext(completion_gate=gate_live),
+    )
+    assert missing_cancel.success is False
+    assert "WRITE_FILE_TRANSACTION_NOT_FOUND" in (missing_cancel.error or "")
+    assert await checks_live.check() == []
+
+    await tool.invoke(
+        {"path": "existing.html", "content": "<h1>draft", "chunk_index": 0, "final": False},
+        context=ToolInvocationContext(completion_gate=gate_live),
+    )
+    temp_part = tool._pending[existing.resolve()].temporary
+    assert temp_part.exists()
+
+    bad_content = await tool.invoke(
+        {"path": "existing.html", "content": "non-empty", "cancel": True},
+        context=ToolInvocationContext(completion_gate=gate_live),
+    )
+    assert bad_content.success is False
+    assert "WRITE_FILE_CANCEL_WITH_CONTENT" in (bad_content.error or "")
+    assert temp_part.exists()
+
+    bad_temp = await tool.invoke(
+        {"path": "existing.html", "content": "", "temporary": True, "cancel": True},
+        context=ToolInvocationContext(completion_gate=gate_live),
+    )
+    assert bad_temp.success is False
+    assert "WRITE_FILE_CANCEL_INVALID_OPTIONS" in (bad_temp.error or "")
+    assert temp_part.exists()
+
+    ok_cancel = await tool.invoke(
+        {"path": "existing.html", "content": "", "cancel": True},
+        context=ToolInvocationContext(completion_gate=gate_live),
+    )
+    assert ok_cancel.success is True
+    assert ok_cancel.raw_output["transaction_state"] == "cancelled"
+    assert not temp_part.exists()
+    assert existing.read_text(encoding="utf-8") == "<h1>kept</h1>"
+    assert await checks_live.check() == []
+
+    # 2. Pause + resume explicit cancel clears restored uncommitted checkpoint cleanly.
+    scope_resume: list = []
+    ctx_resume = CompletionContext((), lambda: False, resume_scope=scope_resume)
+    checks_1 = await CompletionChecks.create({tool.name: tool}, ctx_resume)
+    await tool.invoke(
+        {"path": "draft_v1.html", "content": "<div>abandoned", "chunk_index": 0, "final": False},
+        context=ToolInvocationContext(completion_gate=checks_1.gates[tool.name]),
+    )
+    await tool.invoke(
+        {"path": "final_app.html", "content": "<div>delivered</div>"},
+        context=ToolInvocationContext(completion_gate=checks_1.gates[tool.name]),
+    )
+    # Committing final_app.html alone does NOT clear draft_v1.html!
+    assert (await checks_1.check())[0].code == "WRITE_FILE_UNCOMMITTED"
+
+    checks_1.suspend()
+    tool.cleanup_pending_writes()
+    resumed = await CompletionChecks.create({tool.name: tool}, ctx_resume)
+    assert (await resumed.check())[0].code == "WRITE_FILE_UNCOMMITTED"
+
+    resumed_cancel = await tool.invoke(
+        {"path": "./draft_v1.html", "content": "", "cancel": True},
+        context=ToolInvocationContext(completion_gate=resumed.gates[tool.name]),
+    )
+    assert resumed_cancel.success is True
+    assert await resumed.check() == []
+    resumed.suspend()
+    resumed_again = await CompletionChecks.create({tool.name: tool}, ctx_resume)
+    assert await resumed_again.check() == []
+    resumed_again.close()

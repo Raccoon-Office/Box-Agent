@@ -5,10 +5,10 @@
   "acp_general_chat": {
    "system_bytes": 32427,
    "system_sha256": "eb40a400815a208f",
-   "tools_bytes": 22477,
+   "tools_bytes": 22644,
    "tool_count": 12,
    "messages_bytes": 218,
-   "request_bytes": 55422,
+   "request_bytes": 55589,
    "tools": {
     "bash": {
      "bytes": 3602,
@@ -77,20 +77,20 @@
      "sha256": "58c763d840b958d9"
     },
     "write_file": {
-     "bytes": 1452,
+     "bytes": 1619,
      "description_bytes": 489,
-     "parameters_bytes": 880,
-     "sha256": "64cf569ba17bda99"
+     "parameters_bytes": 1047,
+     "sha256": "1a251c67b459d082"
     }
    }
   },
   "acp_code_agent_chat": {
    "system_bytes": 34786,
    "system_sha256": "863798a265e697b7",
-   "tools_bytes": 24402,
+   "tools_bytes": 24569,
    "tool_count": 14,
    "messages_bytes": 218,
-   "request_bytes": 59733,
+   "request_bytes": 59900,
    "tools": {
     "bash": {
      "bytes": 3602,
@@ -171,20 +171,20 @@
      "sha256": "58c763d840b958d9"
     },
     "write_file": {
-     "bytes": 1452,
+     "bytes": 1619,
      "description_bytes": 489,
-     "parameters_bytes": 880,
-     "sha256": "64cf569ba17bda99"
+     "parameters_bytes": 1047,
+     "sha256": "1a251c67b459d082"
     }
    }
   },
   "acp_data_analysis_chat": {
    "system_bytes": 38937,
    "system_sha256": "0c449bc5e9c29880",
-   "tools_bytes": 22477,
+   "tools_bytes": 22644,
    "tool_count": 12,
    "messages_bytes": 218,
-   "request_bytes": 62476,
+   "request_bytes": 62643,
    "tools": {
     "bash": {
      "bytes": 3602,
@@ -253,20 +253,20 @@
      "sha256": "58c763d840b958d9"
     },
     "write_file": {
-     "bytes": 1452,
+     "bytes": 1619,
      "description_bytes": 489,
-     "parameters_bytes": 880,
-     "sha256": "64cf569ba17bda99"
+     "parameters_bytes": 1047,
+     "sha256": "1a251c67b459d082"
     }
    }
   },
   "acp_general_csv": {
    "system_bytes": 32427,
    "system_sha256": "eb40a400815a208f",
-   "tools_bytes": 22477,
+   "tools_bytes": 22644,
    "tool_count": 12,
    "messages_bytes": 7348,
-   "request_bytes": 62552,
+   "request_bytes": 62719,
    "tools": {
     "bash": {
      "bytes": 3602,
@@ -335,10 +335,10 @@
      "sha256": "58c763d840b958d9"
     },
     "write_file": {
-     "bytes": 1452,
+     "bytes": 1619,
      "description_bytes": 489,
-     "parameters_bytes": 880,
-     "sha256": "64cf569ba17bda99"
+     "parameters_bytes": 1047,
+     "sha256": "1a251c67b459d082"
     }
    }
   }
