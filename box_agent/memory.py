@@ -3022,7 +3022,7 @@ def is_memsense_history_message(message: Message) -> bool:
 
 
 class MemoryHistory:
-    """管理会话的每日系统记忆，并兼容历史用户消息中的快照。"""
+    """管理会话系统记忆，并兼容历史用户消息中的快照。"""
 
     def __init__(self, backend: str, scope: tuple | None = None, *, prompt_type: str = "default") -> None:
         self.backend = backend
@@ -3033,15 +3033,18 @@ class MemoryHistory:
         self._system_log = None
         self._daily_blocks: dict[str, str] = {}
         self._daily_attempts: set[str] = set()
+        self._session_sources: dict[str, frozenset[str]] = {}
         self.set_scope(scope, prompt_type=prompt_type)
 
     def begin_system_day(self, log: Any) -> None:
-        """按运行时本地日期恢复会话当天的快照，旧日期和旧用户消息均不参与恢复。"""
+        """桌面云端快照跟随会话；其他快照只恢复当天的记录。"""
         day = date.today().isoformat()
         if self.system_day == day and self._system_log is log:
             return
+        if self._system_log is not log:
+            self._session_sources.clear()
+        self._daily_blocks = {scope: self._daily_blocks[scope] for scope in self._session_sources}
         self.system_day, self._system_log = day, log
-        self._daily_blocks.clear()
         self._daily_attempts.clear()
         events = getattr(log, "events_of_type", None)
         if not callable(events):
@@ -3050,9 +3053,16 @@ class MemoryHistory:
             for event in events(_SYSTEM_MEMORY_EVENT):
                 data = event["data"]
                 scope, block = data.get("scope"), data.get("block")
-                if data.get("day") == day and isinstance(scope, str) and isinstance(block, str):
-                    self._daily_blocks[scope] = block
+                if not isinstance(scope, str) or not isinstance(block, str):
+                    continue
+                sources = data.get("snapshot_sources")
+                if self.backend == "desktop" and isinstance(sources, list) and all(isinstance(key, str) for key in sources):
+                    self._session_sources[scope] = frozenset(sources)
+                elif data.get("day") != day:
+                    continue
+                self._daily_blocks[scope] = block
         except Exception as error:
+            self._session_sources.clear()
             self._daily_blocks.clear()
             logger.warning("memory backend=%s operation=restore reason=%s", self.backend, type(error).__name__)
 
@@ -3065,13 +3075,16 @@ class MemoryHistory:
                 and self.name not in self._daily_attempts)
 
     def finish_system_refresh(self, block: str | None) -> None:
-        """保存确认的快照，包括空正文。桌面云端允许同日更新，其余来源按日固定。"""
+        """同一会话固定桌面云端正文；原有分区或用户条目消失时重新取当前安全正文。"""
         scope = self.name
         if scope is None:
             return
-        if self.backend == "desktop" and self.prompt_type == "memsense":
-            if block is None or self._daily_blocks.get(scope) == block:
+        sources = self._current_sources
+        if sources is not None:
+            pinned = self._session_sources.get(scope)
+            if block is None or (pinned is not None and pinned <= sources):
                 return
+            self._session_sources[scope] = sources
         elif not self.needs_system_refresh():
             return
         self._daily_attempts.add(scope)
@@ -3081,18 +3094,23 @@ class MemoryHistory:
         log = self._system_log
         if callable(getattr(log, "events_of_type", None)):
             try:
-                log.append(_SYSTEM_MEMORY_EVENT, {"day": self.system_day, "scope": scope, "block": block}, ignorable=True)
+                data: dict[str, Any] = {"day": self.system_day, "scope": scope, "block": block}
+                if sources is not None:
+                    data["snapshot_sources"] = sorted(sources)
+                log.append(_SYSTEM_MEMORY_EVENT, data, ignorable=True)
                 log.flush()
             except Exception as error:
                 logger.warning("memory backend=%s operation=persist reason=%s", self.backend, type(error).__name__)
 
-    def set_scope(self, scope: tuple | None, *, prompt_type: str = "default") -> None:
+    def set_scope(self, scope: tuple | None, *, prompt_type: str = "default",
+                  snapshot_sources: set[str] | None = None) -> None:
         # 沿用已有快照命名空间，让认识此标记的旧版本也能过滤新后端快照。
         kind = "" if self.backend == "memsense" else f"{self.backend}:"
         self.prompt_type = prompt_type
+        self._current_sources = frozenset(snapshot_sources) if snapshot_sources is not None else None
         if scope is not None and prompt_type == "memsense":
-            # 升级后重新生成当天的分区快照，避免复用含旧分区的正文。
-            scope = (*scope, "memsense-prompt-v2" if self.backend == "desktop" else "memsense-prompt-v1")
+            # 旧桌面快照没有记录可见条目，升级时用宿主当前授权的快照建立基线。
+            scope = (*scope, "memsense-prompt-v3" if self.backend == "desktop" else "memsense-prompt-v1")
         digest = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest() if scope is not None else None
         self.name = _MEMORY_HISTORY_PREFIX + kind + digest if digest else None
         self.pending: Message | None = None
