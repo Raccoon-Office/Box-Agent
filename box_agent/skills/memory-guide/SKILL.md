@@ -31,8 +31,6 @@ memory_read(path="memory.md")
 
 遇到 `CORE_READ_REQUIRED` 时，先对同一虚拟路径调用 `memory_read`，查看结果后再重试。遇到格式错误时，将出错的参数改为完整的 `<mem>正文</mem>` 条目后再重试。
 
-当预载提示内容未展示或已截断，且任务需要这部分记忆时，用 memory_read 读取提示中的 memory:// 路径，例如 memory://date-memory/2026-11-27.md。如果工具支持 offset，使用返回的 next_offset 继续读取直到 eof。遇到版本冲突时，丢弃该文件已读的旧分页，从 offset=0 重新读取。重读结果带有 page_token 时，续页须同时传回该值和 next_offset。只读分页不用于授权编辑。
-
 ## 用户要求忘记某条记忆
 
 当用户明确要求忘记或删除某条已保存的记忆，且当前会话提供按路径编辑的记忆工具时，按以下步骤处理。

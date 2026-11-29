@@ -159,7 +159,7 @@ memory_user_id: default # 空值也使用 default
 #   timeout_seconds: 30
 #   max_retries: 1
 #   context_max_chars: 16000
-#   date_memory_load_days: 2 # 仅 MemSense，默认读 UTC 今天和昨天；0 关闭
+#   date_memory_load_days: 0 # MemSense 非系统上下文读取的日期数
 #   save_queue_limit: 128
 #   shutdown_timeout_seconds: 45
 # 通用协议映射和会话身份覆盖见 docs/MEMORY_INTEGRATION.md。

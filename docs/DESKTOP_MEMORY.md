@@ -32,7 +32,7 @@ ACP input-context projection follows the same rule: `input_context.userRequest` 
 
 For a prepared-file-only turn the original user text remains empty. The native control handoff additionally carries `input_facts: {files: [{name, size, mimeType?}], omitted_files}` derived only from accepted normalized file references. It contains at most 20 summaries from at most 520 accepted files and at most 64 KiB; local paths, URIs, titles and file bodies are not copied into these facts. A path-shaped display name is reduced to its basename. Sensitive metadata skips the whole new handoff. Empty-user QA requires captured canonical evidence with an exact empty user view and a completed nonempty answer. Operation experience still requires successful tool evidence; file contents and default analysis wording do not become a user preference. Inputs without prepared files, including Appshot-only turns with no user text, retain their previous learning behavior. The cloud QA content shape remains `{user, assistant}`; these extra facts are Host-owned local context for experience processing.
 
-The Agent requests date memories for today and yesterday (UTC) and no experiences for system-prompt loads. The Host returns plain memory bodies and Unicode entry boundaries. Core entries are ordered newest first within their section. During final request budgeting the Agent keeps whole entries when possible and marks a partial entry if even one exceeds the section allowance. Omitted content gets a file URI and a memory-guide hint. The Agent resolves read-only pages through `managed/read`, pins page versions within the current turn, and keeps legacy references internal. The dated URI identifies a single UTC day. Reading a bare core path still performs the full read required to edit that file. File-only input uses an empty recall query.
+Preload contains up to 5,000 Unicode characters of complete entries across user-maintained memory (2,400), profile (1,200) and automatic long-term memory (1,400). Each section starts with its newest entries. The Host returns a cached snapshot while refreshing it in the background. Explicit `memory_search` and `memory_experience_search` results follow the current user message as tool replies. An explicit full read of the same core path is required before editing it.
 
 For eligible online cloud sessions, `ExperienceRuntime` uses the control-only `experience/job` operation to claim work, obtain a host-frozen model input, submit a proposal and advance persistence. Model generation runs in the background without tools or changes to the main conversation history. It has a 30-second timeout and a capped output budget. The host validates evidence and proposals, owns durable leases and idempotency, and saves Fact and Observation records. Box-Agent never writes those records directly to an external database. An uncertain persistence result stops advancement for that activation; later activations resume the host-owned state rather than inventing a replacement plan. An empty supported proposal may finish with no candidate.
 
@@ -48,42 +48,19 @@ list before adding details. Existing shared files are skipped because another
 reader may already have them open. Desktop stderr carries event metadata so
 hosts can record it independently of the detailed files.
 
-Desktop preload fills the memory content in the model request's system message. The `cloud` source shares the direct MemSense template and fills its long-term memory, user profile, user-maintained memory, and recent date-summary sections from `automatic`, `profile`, `user_items`, and `dates`. Only sections with content are rendered. Empty, failed, or stale `user_items` are omitted without affecting the other sections. Recalled experiences remain available through on-demand search. Legacy read-only memory uses the default template.
+The first model request pins the available authorized memory text, including an empty result on a cache miss. The Agent stores it in an ignorable `memory/session-preload` event keyed by session ID and backend. Reopening the session, crossing midnight, compacting history and updating the Host cache all preserve this choice. A new session can use the refreshed cache. Sessions without a persistent log keep their snapshot in memory. Continuing a session that only has the old daily snapshot format uses an empty baseline. A new session can preload current long-term entries.
 
-A cloud conversation pins the first available Host snapshot for its authorized scope. Later turns reuse that snapshot across midnight, history compaction, and reopening the session. Start a new conversation to pick up a profile edit or newly listed entries. Older session logs capture a fresh baseline on first use after upgrade. Legacy read-only memory continues to load a snapshot each local calendar day.
+For a native desktop prompt, the Agent subscribes to the private Host control channel. A grant applies to one session, turn, identity and memory generation. The Host can withdraw it while the provider input is being assembled. The durable context binding remains necessary for tools and QA writes. Attempt and preload records join the next ordinary session checkpoint, and snapshot restoration runs in the background. An unknown restoration state withholds text and preserves the existing log record.
 
-If a previously visible section disappears, or a user-maintained entry is removed or its excerpt changes, the next turn rebuilds the snapshot from the currently visible content. An entry can also leave the Host's bounded list when other entries displace it. When the Host supplies plain text or references that cannot be matched to each excerpt, a change to the managed section's text triggers the same rebuild.
-
-The summary excludes automatic memory. Each real user turn still calls the Host context endpoint for authorization. When the current scope cannot be verified or authorization is rejected, the default template keeps the rules and renders empty memory content. If preload exceeds the available budget, the active template keeps its rules and omits the body for that request. Utility sessions keep memory tools, extraction and persistence disabled.
+When the first request has no room for memory, the session pins an empty block. Later turns obtain a current binding for tools, QA and authorization. An unavailable binding, a different identity or generation, disabled memory, or a request that cannot fit the snapshot omits the entire memory block. Restoring authorized access can only reveal the originally pinned text. The summarizer excludes automatic memory. Utility sessions keep memory tools, extraction and persistence disabled.
 
 Unknown model aliases retain the conservative UTF-8 byte bound; preload reduction and full-read rejection emit payload-free budget diagnostics. A late `TURN_REVOKED` affects only the matching binding, while identity/session revocation remains global. Failed visibility control requests are logged without raw errors. Full handoff queues skip QA explicitly and use a separate bounded close allowance; if that allowance is also full, a diagnostic records the unconfirmed close and host idle expiry remains the fallback. Background scans back off between pages/stages, continue remaining pages in bounded delayed batches, and stop on unknown states. YAML alone cannot enable desktop memory without native launch metadata.
 
 A Host `MEMORY_SESSION_RETIRED` rejection clears the session's preload and read qualifications. The Host also uses that code when an Experience job's source session is retired; since the response does not distinguish the two cases, this rejection conservatively clears memory for the current turn. After a full batch of three Experience claims, the producer schedules a bounded delayed scan even when every claim returned a job; unknown outcomes still stop advancement.
 
-## Core-read context recovery
+## Core-read admission
 
-Ordinary requests retain the shared model-token budget, including long first
-messages when online memory is enabled. The conservative UTF-8 bound applies to
-optional preload reduction and core-read admission, not to ordinary dispatch.
-Only an actual `CORE_CONTEXT_TOO_LARGE` admission failure requests one shared
-compaction attempt per turn. That recovery signal is consumed before reprojecting;
-the model can receive the failed tool result even if the conservative bound still
-does not fit. A subsequent explicit read is checked again before it can qualify
-a write. Further read failures do not repeatedly force compaction in the same turn.
-Turn reset clears recovery state; unavailable core reads do not request recovery.
-Compaction reserves room for projected request-only input and treats additional
-headroom as a summary target. Once the rebuilt history fits its budget, the loop
-rechecks the complete ordinary request at the original model input limit.
-Request-only input and capability guards still apply.
-Budget serialization excludes the persisted `host_connector_status` metadata;
-snapshots projected into message content remain counted, including after recovery.
-
-Image content uses the shared pixel-token charge instead of base64 byte length;
-the image transport-size preflight remains authoritative for wire size. Full
-read delivery, successful-response qualification, revocation, protected entries
-and revision checks are unchanged. An oversized new read still fails explicitly,
-with guidance that a combined context overflow does not establish an oversized
-memory file. No tool or write is automatically replayed.
+Ordinary requests use the shared model-token budget. The desktop guard also checks the conservative UTF-8 byte bound for optional preload and complete core reads, with image size estimated from pixels. A full read that exceeds the budget gives the model an empty tool result and grants no write access. A write requires a complete read delivered in a successful model request and a matching revision. Search failures return an empty list. Unconfirmed writes return `{"applied":null}`. Optional memory failures are recorded locally, and ACP continues the conversation.
 
 ## Verification boundary
 

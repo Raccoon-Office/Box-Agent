@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from ..context_input import DefaultContextEngine, ModelInputGuard, PreparedContext
 from ..kernel.context_engine import _budget_content_json, _budget_image_tokens, request_input_tokens
-from ..memory import MemoryHistory, external_memory_block, is_memory_history_message, project_memory_system
+from ..memory import MemoryHistory, SessionMemoryHistory, external_memory_block, is_memory_history_message, project_memory_system
 from ..schema import Message
 from .transport import MemoryProxyError
 
@@ -52,7 +52,13 @@ class CoreVisibilityGuard(ModelInputGuard):
         self._active.pop(path, None)
         read = self._reads.pop(path, None)
         if read is not None:
-            self._notify(read, False, "")
+            self._revoke(read, "")
+
+    def _revoke(self, read: CoreRead, request_id: str) -> None:
+        try:
+            self._notify(read, False, request_id)
+        except Exception as exc:
+            _log.warning("memory operation=visibility_revoke reason=%s", type(exc).__name__)
 
     def consume(self, path: str) -> CoreRead:
         """Consume locally before mutation; Host consumes its grant atomically."""
@@ -66,7 +72,7 @@ class CoreVisibilityGuard(ModelInputGuard):
         self.forget(read.path)
         context = self._context
         if context is None or context.prepared_tools is None:
-            self._notify(read, False, self._request)
+            self._revoke(read, self._request)
             raise MemoryProxyError("CORE_READ_REQUIRED")
         history = context._history
         calls = next((message.tool_calls for message in reversed(history)
@@ -84,7 +90,7 @@ class CoreVisibilityGuard(ModelInputGuard):
                                          reserve_tokens=context._transient_reserve_tokens)
         estimated = self._input_tokens(messages, context.prepared_tools.definitions)
         if estimated + context._transient_reserve_tokens + 1024 > context._token_limit:
-            self._notify(read, False, self._request)
+            self._revoke(read, self._request)
             _log.warning("memory operation=core_read reason=CORE_CONTEXT_TOO_LARGE estimated=%d limit=%d reserve=%d",
                          estimated, context._token_limit, context._transient_reserve_tokens + 1024)
             raise MemoryProxyError("CORE_CONTEXT_TOO_LARGE")
@@ -103,11 +109,10 @@ class CoreVisibilityGuard(ModelInputGuard):
         read = self._reads[path]
         pending = self._active[path]
         if pending is not None:
-            try:
-                await asyncio.shield(pending)
-            except Exception:
+            await asyncio.wait((pending,))
+            if pending.cancelled() or pending.exception() is not None:
                 self.forget(path)
-                raise MemoryProxyError("CORE_READ_REQUIRED") from None
+                raise MemoryProxyError("CORE_READ_REQUIRED")
         if path not in self._active or self._reads.get(path) is not read:
             raise MemoryProxyError("CORE_READ_REQUIRED")
         return read
@@ -120,7 +125,7 @@ class CoreVisibilityGuard(ModelInputGuard):
             self._active.pop(path, None)
             read = self._reads.get(path)
             if read is not None:
-                self._notify(read, False, request_id)
+                self._revoke(read, request_id)
         exact = {message.content for message in projection.messages
                  if message.role == "tool" and message.name == "memory_read" and isinstance(message.content, str)}
         for path, read in tuple(self._reads.items()):
@@ -144,34 +149,22 @@ class CoreVisibilityGuard(ModelInputGuard):
                 return
             for read in visible:
                 if self._reads.get(read.path) is read:
-                    self._active[read.path] = self._notify(read, True, request_id)
+                    try:
+                        self._active[read.path] = self._notify(read, True, request_id)
+                    except Exception as exc:
+                        _log.warning("memory operation=visibility reason=%s", type(exc).__name__)
 
         return replace(projection, on_committed=on_committed, on_response=on_response)
 
 
 class DesktopInputGuard(CoreVisibilityGuard):
-    """Bound memory input and request recovery only after a failed core read."""
+    """Bound optional memory input and preserve full-read write qualification."""
 
     def __init__(self, notify: VisibilityCallback, content_builder: Callable[[int], str], *,
-                 history: MemoryHistory | None = None, can_read: Callable[[], bool] = lambda: True) -> None:
+                 history: MemoryHistory | None = None) -> None:
         super().__init__(notify)
         self._content_builder = content_builder
         self._memory_history = history
-        self._can_read = can_read
-        self._read_recovery_pending = False
-        self._read_recovery_attempted = False
-
-    def reset(self) -> None:
-        super().reset()
-        self._read_recovery_pending = self._read_recovery_attempted = False
-
-    def admit(self, read: CoreRead) -> None:
-        try:
-            super().admit(read)
-        except MemoryProxyError as exc:
-            if exc.code == "CORE_CONTEXT_TOO_LARGE" and not self._read_recovery_attempted:
-                self._read_recovery_pending = True
-            raise
 
     def _input_tokens(self, messages, definitions) -> int:
         # Nova and other hosted aliases do not expose a verified tokenizer.
@@ -199,20 +192,9 @@ class DesktopInputGuard(CoreVisibilityGuard):
             projection = replace(projection, messages=list(filter(visible, projection.messages)),
                                  context_messages=list(filter(visible, projection.context_messages)),
                                  history_updates=tuple(filter(visible, projection.history_updates)))
-            if self._memory_history.system_day is not None and not self._memory_history.system_block:
+            if self._memory_history.uses_system_prompt and not self._memory_history.system_block:
                 projection = replace(projection, messages=self._empty_system_memory(projection.messages),
                                      context_messages=self._empty_system_memory(projection.context_messages))
-        if self._read_recovery_pending:
-            # Consume before the shared loop compacts/reprojects. A byte-bound
-            # failure must not become a permanent ban on model-valid input.
-            self._read_recovery_pending = False
-            self._read_recovery_attempted = True
-            if not projection.blocked_reason and self._can_read():
-                _log.info("memory operation=core_read reason=compaction_requested")
-                projection = replace(
-                    projection, budget_blocked=True, on_committed=None, on_response=None,
-                    blocked_reason="Core memory read exceeded its admission budget. Compact context before retrying memory_read.",
-                )
         return super().prepare_context(projection)
 
     def _empty_system_memory(self, messages: list[Message]) -> list[Message]:
@@ -228,11 +210,18 @@ class DesktopInputGuard(CoreVisibilityGuard):
         def fits(candidate):
             return self._input_tokens([*candidate, *tail], tools.definitions) + reserve_tokens + 1024 <= token_limit
 
-        if history.system_day is not None:
-            if history.system_block and not fits(messages):
+        if history.uses_system_prompt:
+            if not history.system_block:
+                return messages
+            try:
+                if fits(messages):
+                    return messages
                 _log.info("memory operation=preload reason=system_snapshot_over_budget")
-                return self._empty_system_memory(messages)
-            return messages
+            except Exception as exc:
+                _log.warning("memory operation=preload_budget reason=%s", type(exc).__name__)
+            if isinstance(history, SessionMemoryHistory):
+                history.omit_for_request()
+            return self._empty_system_memory(messages)
 
         latest = next((message for message in reversed(messages) if history.accepts(message)), None)
         if latest is None:

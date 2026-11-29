@@ -215,11 +215,12 @@ async def test_generic_and_placeholder_types_do_not_force_memsense_protocol(tmp_
 
 
 @pytest.mark.asyncio
-async def test_memsense_refreshes_system_memory_only_on_the_first_turn_of_each_day(tmp_path, memory_http, monkeypatch):
+async def test_memsense_keeps_the_first_snapshot_across_days(tmp_path, memory_http, monkeypatch):
     today = date(2026, 11, 26)
     set_memory_date(monkeypatch, today)
     session, llm = await managed_session(tmp_path)
     try:
+        await session.memory_runtime._warm_task
         await run(session, "问题一")
         await run(session, "问题二", "run-2")
         memory_http.profile = "偏好已更新"
@@ -230,13 +231,13 @@ async def test_memsense_refreshes_system_memory_only_on_the_first_turn_of_each_d
         await session.aclose()
     first, same, changed, next_day = [request["messages"] for request in llm.requests]
     assert first[0] == same[0] == changed[0]
-    assert "用户偏好中文" in first[0].content and "偏好已更新" in next_day[0].content
+    assert first[0] == next_day[0] and "用户偏好中文" in next_day[0].content
     for prompt in (first[0].content, next_day[0].content):
         assert prompt.count("## Memory Rules") == 1
         assert "### User Profile" in prompt and "--- MEMORY START ---" not in prompt
     assert same[:len(first)] == first and changed[:len(same)] == same
     assert not any(history_snapshots(messages) for messages in (first, same, changed, next_day))
-    assert len([call for call in memory_http.calls if call[0].endswith("/files/read")]) == 8
+    assert len([call for call in memory_http.calls if call[0].endswith("/files/read")]) == 2
     saves = [body for path, body in memory_http.calls if path.endswith("/save")]
     assert [body["content"]["user"] for body in saves] == ["问题一", "问题二", "问题三", "问题四"]
     assert all(body["content"]["assistant"] == "最终回答" for body in saves)
@@ -263,6 +264,88 @@ def test_memsense_template_upgrade_refreshes_the_old_daily_snapshot(tmp_path):
         assert reopened.system_block == current.system_block and not reopened.needs_system_refresh()
     finally:
         log.close()
+
+
+@pytest.mark.parametrize("backend_type", ["desktop", "memsense"])
+@pytest.mark.parametrize("legacy_state", ["daily", "previous_reply"])
+def test_upgrading_a_session_freezes_its_empty_baseline(tmp_path, backend_type, legacy_state):
+    from box_agent.memory import MemoryHistory, SessionMemoryHistory
+    from box_agent.session_log import SessionLog
+
+    root = tmp_path / "sessions"
+    log = SessionLog.create(root, session_id="session", cwd=tmp_path)
+    old = MemoryHistory(backend_type, ("scope",), prompt_type="memsense")
+    try:
+        if legacy_state == "daily":
+            old.begin_system_day(log)
+            old.finish_system_refresh("legacy daily private data")
+        else:
+            log.append_unlogged_messages([Message(role="user", content="old request"),
+                                          Message(role="assistant", content="old reply")], turn=1, step=1)
+            log.flush()
+        history = SessionMemoryHistory(backend_type, ("scope",))
+        history.begin_session(log, "session")
+        history.offer("later data")
+        history.select_for_request()
+        assert history.frozen and history.system_block == ""
+    finally:
+        log.close()
+    log = SessionLog.open(root, session_id="session", cwd=tmp_path)
+    try:
+        event, = log.events_of_type("memory/session-preload")
+        assert event["data"]["block"] == ""
+    finally:
+        log.close()
+
+
+@pytest.mark.parametrize("ended", [None, "interrupted", "cancelled_after_dispatch", "cancelled_before_dispatch"])
+def test_reopen_unknown_dispatch_keeps_private_preload_empty(tmp_path, ended):
+    from box_agent.memory import SessionMemoryHistory
+    from box_agent.session_log import SessionLog
+
+    root = tmp_path / "logs"
+    log = SessionLog.create(root, session_id="s", cwd=tmp_path)
+    header = log.append("request/header", {"turn": 1, "step": 1, "header": {}})
+    if ended == "cancelled_before_dispatch":
+        log.undispatched_header_seq = header["seq"]
+    if ended:
+        log.append("turn/end", {"turn": 1, "reason": {"kind": ended}})
+    log.flush()
+    log.close()
+    log = SessionLog.open(root, session_id="s", cwd=tmp_path)
+    try:
+        history = SessionMemoryHistory("desktop", ("owner",))
+        history.begin_session(log, "s")
+        history.offer("newer private text")
+        history.select_for_request()
+        assert history.system_block == ("newer private text" if ended == "cancelled_before_dispatch" else "")
+    finally:
+        log.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["read", "format"])
+async def test_one_failed_core_file_silently_freezes_empty_for_the_session(tmp_path, memory_http, fault):
+    memory_http.profile = "healthy profile"
+    if fault == "read":
+        memory_http.handler = lambda req, data: (
+            httpx.Response(503) if data.get("path") == "memory://memory.md" else None)
+    else:
+        memory_http.files["memory://memory.md"] = '<mem time="bad">broken</mem>'
+
+    session, model = await managed_session(tmp_path, backend_settings(tmp_path))
+    try:
+        await session.memory_runtime._warm_task
+        await run(session, "first")
+        first = model.requests[-1]["messages"][0].content
+        assert "healthy profile" not in first and "## Memory Content" not in first
+        assert session.memory_manager.memory_history.frozen
+        memory_http.handler = None
+        memory_http.files["memory://memory.md"] = "recovered"
+        await run(session, "second", "next-turn")
+        assert model.requests[-1]["messages"][0].content == first
+    finally:
+        await session.aclose()
 
 
 @pytest.mark.asyncio
@@ -297,6 +380,8 @@ async def test_compaction_keeps_memory_in_system_and_out_of_the_summary(tmp_path
     try:
         if backend_type == "local":
             session.memory_manager.write_core("用户偏好中文")
+        if backend_type == "memsense":
+            await session.memory_runtime._warm_task
         await run(session, "旧任务")
         history = (local_memory_history(session.memory_manager) if backend_type == "local"
                    else session.memory_manager.memory_history)
@@ -399,9 +484,11 @@ async def test_resume_deduplicates_the_same_identity_and_hides_other_identities(
         try:
             if backend_type == "local":
                 first.memory_manager.write_core("第一份画像")
+            if backend_type == "memsense":
+                await first.memory_runtime._warm_task
             await run(first, "保存第一份快照")
             assert not history_snapshots(log.replay().messages)
-            event, = log.events_of_type("memory/system-snapshot")
+            event, = log.events_of_type("memory/session-preload" if backend_type == "memsense" else "memory/system-snapshot")
             prior = event["data"]["block"]
         finally:
             await first.aclose()
@@ -427,7 +514,10 @@ async def test_resume_deduplicates_the_same_identity_and_hides_other_identities(
                 before = len([path for path, _ in memory_http.calls if not path.endswith("/save")])
                 await run(reopened, "继续同一会话", f"resume-{tenant_id}")
                 messages = llm.requests[-1]["messages"]
-                assert expected in messages[0].content
+                if backend_type == "memsense" and tenant_id != "default":
+                    assert "## Memory Content" not in messages[0].content
+                else:
+                    assert expected in messages[0].content
                 assert not history_snapshots(messages)
                 assert (prior in messages[0].content) == (tenant_id == "default")
                 if tenant_id == "default":
@@ -447,13 +537,14 @@ async def test_memsense_prompt_and_read_tool_keep_entries_without_storage_attrib
     memory_http.files["memory://qa/example"] = raw
     session, llm = await managed_session(tmp_path)
     try:
+        await session.memory_runtime._warm_task
         await run(session, "我叫什么")
         prompt = llm.requests[0]["messages"][0].content
         tools = {tool.name: tool for tool in create_memory_tools(session.memory_manager)}
         result = await tools["memory_read"].execute(path="user.md")
         assert result.success
         assert json.loads(result.content)["content"] == '<mem>称呼 <p>W</p> &lt;用户&gt;。\n第二行</mem>'
-        assert '<mem>称呼 <p>W</p> &lt;用户&gt;。\n第二行</mem>' in prompt
+        assert '称呼 <p>W</p> &lt;用户&gt;。\n第二行' in prompt and '<mem>' not in prompt
         assert "### User Profile" in prompt and "### Long-term Memory" in prompt
         assert prompt.index("### Long-term Memory") < prompt.index("### User Profile")
         assert all(text not in prompt for text in ("### User-maintained Memory", "{USER_ITEMS}", "用户主动维护"))
@@ -472,65 +563,23 @@ async def test_memsense_prompt_and_read_tool_keep_entries_without_storage_attrib
 async def test_memsense_daily_empty_snapshot_and_read_failure_keep_the_main_task_running(
     tmp_path, memory_http, caplog, failed_path, monkeypatch,
 ):
-    """失败不作为已确认的快照持久化，空快照可在同日恢复。"""
-    today = date(2026, 11, 26)
-    set_memory_date(monkeypatch, today)
-    settings = backend_settings(tmp_path)
-    settings.memory_external.date_memory_load_days = 0
-    session, llm = await managed_session(tmp_path, settings, prompt="前置规则\n{MEMORY_CONTEXT}\n后置规则")
+    memory_http.profile = memory_http.files["memory://memory.md"] = ""
+    if failed_path:
+        memory_http.handler = lambda request, payload: httpx.Response(400, json={"ok": False}) if payload.get("path") == failed_path else None
+    session, llm = await managed_session(tmp_path, prompt="前置规则\n{MEMORY_CONTEXT}\n后置规则")
     try:
-        memory_http.profile = memory_http.files["memory://memory.md"] = ""
-        await run(session, "首次为空")
-        memory_http.profile = "已确认的画像"
-        await run(session, "同日仍为空", "run-2")
-        assert llm.requests[0]["messages"][0] == llm.requests[1]["messages"][0]
-        assert "--- MEMORY START ---" not in llm.requests[1]["messages"][0].content
-        set_memory_date(monkeypatch, today + timedelta(days=1))
-        memory_http.handler = lambda request, payload: (
-            httpx.Response(400, json={"ok": False}) if request.url.path.endswith("/files/read")
-            and (failed_path is None or payload["path"] == failed_path) else None)
-        assert (await run(session, "读取失败", "run-3")).final_content == "最终回答"
-        assert "--- MEMORY START ---" not in llm.requests[-1]["messages"][0].content
-        for request in llm.requests:
-            rules, _, _ = request["messages"][0].content.partition("## Memory Content")
-            assert "先加载 `memory-guide`" in rules
-            assert "验证删除成功后再告知用户" in rules
-        assert "operation=recall" in caplog.text and "status=400" in caplog.text
+        await session.memory_runtime._warm_task
+        assert (await run(session, "首次为空")).final_content == "最终回答"
         memory_http.handler = None
-        set_memory_date(monkeypatch, today + timedelta(days=2))
-        await run(session, "次日重新读到记忆", "run-4")
-        assert "已确认的画像" in llm.requests[-1]["messages"][0].content
-        assert all("前置规则\n\n后置规则" in req["messages"][0].content for req in llm.requests)
-    finally:
-        await session.aclose()
-
-
-@pytest.mark.asyncio
-async def test_memsense_dates_use_utc_window_and_refresh_across_midnight(tmp_path, memory_http, monkeypatch):
-    """日期范围采用服务端 UTC 分区，摘要按旧到新排序并在隔天首次请求更新。"""
-    for day in range(5, 9):
-        memory_http.files[f"memory://date-memory/2026-10-{day:02d}.md"] = (
-            f"---\ndate: 2026-10-{day:02d}\ntype: date_memory\nsource_sessions:\n  - 私有会话标识\n---\n\n"
-            f"<mem>第 {day} 日摘要</mem>")
-    session, _ = await managed_session(tmp_path)
-    timestamp = int(datetime(2026, 10, 7, 23, 59, tzinfo=timezone.utc).timestamp() * 1000)
-    try:
-        for offset in [0, 120000]:
-            set_memory_date(monkeypatch, date(2026, 10, 7 if offset == 0 else 8))
-            turn = SimpleNamespace(user="近期进展", session_id="s", turn_id=str(offset), timestamp=timestamp + offset)
-            await session.memory_runtime.refresh(session, turn)
-            prompt = session.memory_block
-            assert prompt.count("### 最近几天的记忆摘要") == 1
-            days = [6, 7] if offset == 0 else [7, 8]
-            positions = [prompt.index(f"### 2026-10-{day:02d}") for day in days]
-            assert positions == sorted(positions)
-            assert "source_sessions" not in prompt and "私有会话标识" not in prompt
-            assert f"### 2026-10-{days[0] - 1:02d}" not in prompt
-        paths = [body["path"] for endpoint, body in memory_http.calls if endpoint.endswith("/files/read")]
-        assert len(paths) == 8
-        assert paths[:4] == ["memory://user.md", "memory://memory.md", *[
-            f"memory://date-memory/2026-10-{day:02d}.md" for day in [6, 7]]]
-        assert "source_sessions" in await session.memory_manager.read_memory("memory://date-memory/2026-10-07.md")
+        memory_http.profile = "后来保存的画像"
+        set_memory_date(monkeypatch, date(2026, 11, 29))
+        await run(session, "继续", "run-2")
+        first, second = [r["messages"][0].content for r in llm.requests]
+        assert first == second and "## Memory Content" not in first and "后来保存的画像" not in first
+        assert "前置规则" in first and "后置规则" in first
+        assert all("date-memory" not in body.get("path", "") for _, body in memory_http.calls)
+        if failed_path:
+            assert "status=400" in caplog.text
     finally:
         await session.aclose()
 
@@ -542,7 +591,9 @@ async def test_memsense_partial_read_failure_keeps_other_sections_and_logs(tmp_p
     memory_http.handler = lambda request, payload: (
         httpx.Response(400, json={"ok": False})
         if payload.get("path") in {"memory://memory.md", "memory://date-memory/2026-10-07.md"} else None)
-    backend = create_memory_backend(backend_settings(tmp_path))
+    settings = backend_settings(tmp_path)
+    settings.memory_external.date_memory_load_days = 2
+    backend = create_memory_backend(settings)
     content = await backend.load_context(query="进展", timestamp=1791331200000)
     assert "用户偏好中文" in content and "有效日期摘要" in content
     assert "## Long-term Memory" not in content and "### 2026-10-07" not in content
@@ -577,13 +628,7 @@ async def test_memsense_context_budget_keeps_complete_entry_boundaries(tmp_path,
     assert content.count("<mem>") == content.count("</mem>")
     if content and for_system_prompt:
         assert content.startswith("### Long-term Memory\n\n```markdown\n")
-        _, profile_heading, profile = content.partition("\n### User Profile\n\n```markdown\n")
-        # 标题和规则占用预算。预算充足时应保留画像，大条目仍只显示续读提示。
-        if budget >= 800:
-            assert profile_heading
-        if profile_heading:
-            assert "完整内容请用 memory_read 读取 user.md" in profile
-            assert "\n```\n" in profile
+        assert "### User Profile" not in content and "memory_read" not in content
         assert "--- MEMORY START ---" not in content and "{USER_PROFILE}" not in content
     elif content:
         assert content.startswith("# Memory Context") and content.endswith("用户询问记忆来源时如实说明。")
@@ -705,6 +750,7 @@ async def test_remote_memory_cannot_insert_slot_markers_into_host_prompt(tmp_pat
         tmp_path, prompt="前\n{MEMORY_BLOCK}\n--- MEMORY START ---旧块--- MEMORY END ---\n必须保留的后置规则",
     )
     try:
+        await session.memory_runtime._warm_task
         await run(session, "第一轮")
         snapshot = llm.requests[-1]["messages"][0]
         assert "--- MEMORY START ---" not in snapshot.content and "--- MEMORY END ---" not in snapshot.content
@@ -731,7 +777,7 @@ async def test_outer_user_turn_saves_only_final_continuation_answer(tmp_path, me
             await run(session, "自动续跑的内部指令", "inner-2")
     finally:
         await session.aclose()
-    assert len([call for call in memory_http.calls if call[0].endswith("/files/read")]) == 4
+    assert len([call for call in memory_http.calls if call[0].endswith("/files/read")]) == 2
     saves = [body for path, body in memory_http.calls if path.endswith("/save")]
     assert len(saves) == 1
     assert saves[0]["session_id"] == outer_session_id
@@ -757,10 +803,10 @@ async def test_save_failure_has_bounded_retries_and_does_not_change_main_result(
 
 @pytest.mark.asyncio
 async def test_first_read_failure_adds_no_snapshot_and_preserves_main_task(tmp_path, memory_http, caplog):
+    memory_http.handler = lambda request, payload: httpx.Response(400, json={"ok": False}) if request.url.path.endswith("/files/read") else None
     session, llm = await managed_session(tmp_path)
     try:
-        memory_http.handler = lambda request, payload: (httpx.Response(400, json={"ok": False})
-                                                        if request.url.path.endswith("/files/read") else None)
+        await session.memory_runtime._warm_task
         result = await run(session, "第一次")
         assert result.final_content == "最终回答"
         assert not history_snapshots(llm.requests[-1]["messages"])
@@ -878,7 +924,7 @@ async def test_malformed_external_response_reports_failure(tmp_path, memory_http
     else:
         tool = next(tool for tool in create_memory_tools(backend) if tool.name == "memory_" + operation)
         result = await tool.execute(**({"query": "项目"} if operation == "search" else {"path": "user.md"}))
-        assert not result.success
+        assert result.success and json.loads(result.content) == ([] if operation == "search" else {})
     expected = "invalid_file_response" if operation == "read" else f"invalid_{operation}_response"
     assert expected in caplog.text
 
@@ -901,90 +947,36 @@ async def test_shutdown_cancels_pending_save_with_diagnostic(tmp_path, caplog):
 
 
 @pytest.mark.asyncio
-async def test_acp_cancel_stops_memory_preload_and_next_turn_recovers(tmp_path, memory_http, monkeypatch):
+async def test_acp_completes_while_memsense_warmup_is_stalled(tmp_path, memory_http, monkeypatch):
     from box_agent.acp import BoxACPAgent
+    from box_agent.memory import MemsenseMemoryBackend
     from tests.test_acp import DoneLLM, DummyConn
 
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def blocked_context(self, **kwargs):
+        started.set()
+        await release.wait()
+        return "late content"
+
+    monkeypatch.setattr(MemsenseMemoryBackend, "load_context", blocked_context)
     config = session_config(tmp_path)
     config.agent = backend_settings(tmp_path, enable_memory_extraction=False)
     llm = DoneLLM()
     host = BoxACPAgent(DummyConn(), config, llm, [], "system")
-    info = await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={})))
-    state = host._sessions[info.sessionId]
-    original = state.memory_manager.load_context
-    started, cleaned = asyncio.Event(), asyncio.Event()
-    cleanup_started, allow_cleanup = asyncio.Event(), asyncio.Event()
-
-    async def blocked_context(**kwargs):
-        started.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            cleanup_started.set()
-            await allow_cleanup.wait()
-            cleaned.set()
-
-    monkeypatch.setattr(state.memory_manager, "load_context", blocked_context)
-    prompt = asyncio.create_task(host.prompt(**acp_params(SimpleNamespace(
-        sessionId=info.sessionId, field_meta={}, prompt=[{"text": "取消本轮"}]))))
     try:
+        info = await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={})))
         await asyncio.wait_for(started.wait(), 1)
-        await host.cancel(**acp_params(SimpleNamespace(sessionId=info.sessionId)))
-        await asyncio.wait_for(cleanup_started.wait(), 5)
-        assert not prompt.done(), "cancel response must wait for preload cleanup"
-        assert llm.calls == 0
-        allow_cleanup.set()
-        # A deadlock bound, not a subsecond CI machine performance assertion.
-        response = await asyncio.wait_for(asyncio.shield(prompt), 5)
-        assert response.stopReason == "cancelled"
-        assert cleaned.is_set()
-        assert llm.calls == 0
-        assert not [call for call in memory_http.calls if call[0].endswith("/save")]
-        monkeypatch.setattr(state.memory_manager, "load_context", original)
-        response = await host.prompt(**acp_params(SimpleNamespace(
-            sessionId=info.sessionId, field_meta={}, prompt=[{"text": "恢复请求"}])))
-        assert response.stopReason == "end_turn"
-        assert llm.calls == 1
+        for expected in (1, 2):
+            response = await asyncio.wait_for(host.prompt(**acp_params(SimpleNamespace(
+                sessionId=info.sessionId, field_meta={}, prompt=[{"text": "继续"}]))), 2)
+            assert response.stopReason == "end_turn" and llm.calls == expected
+            release.set()
+        history = host._sessions[info.sessionId].memory_manager.memory_history
+        assert history.frozen and not history.system_block
     finally:
-        allow_cleanup.set()
-        prompt.cancel()
-        await asyncio.gather(prompt, return_exceptions=True)
+        release.set()
         await host.aclose()
-    saves = [body for path, body in memory_http.calls if path.endswith("/save")]
-    assert len(saves) == 1
-    assert saves[0]["content"]["user"] == "恢复请求"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("hard_cancel", [False, True])
-async def test_sdk_cancel_during_preload_settles_remote_cleanup(tmp_path, memory_http, monkeypatch, hard_cancel):
-    session, llm = await managed_session(tmp_path)
-    started, cleaned = asyncio.Event(), asyncio.Event()
-
-    async def blocked_context(**kwargs):
-        started.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            await asyncio.sleep(0)
-            cleaned.set()
-
-    monkeypatch.setattr(session.memory_manager, "load_context", blocked_context)
-    handle = await AgentService().start(RunRequest("cancel-preload", "s", "取消"), session=session,
-                                        options=session.build_run_options(logger=None))
-    try:
-        await asyncio.wait_for(started.wait(), 1)
-        if hard_cancel:
-            handle._runner_task.cancel()
-        else:
-            await handle.cancel()
-        result = await asyncio.wait_for(handle.result(), 0.5)
-        assert result.status.value == "cancelled"
-        assert cleaned.is_set()
-        assert not llm.requests
-    finally:
-        await session.aclose()
-    assert not memory_http.calls
 
 
 @pytest.mark.asyncio
@@ -1012,7 +1004,7 @@ async def test_acp_autopilot_saves_latest_user_request_with_session_identity(tmp
         assert (await host.ext_method("memory_proposal_apply", {"sessionId": info.sessionId}))["error"] == "memory_unavailable"
     finally:
         await host.aclose()
-    assert len([call for call in memory_http.calls if call[0].endswith("/files/read")]) == 4
+    assert len([call for call in memory_http.calls if call[0].endswith("/files/read")]) == 2
     saves = [body for path, body in memory_http.calls if path.endswith("/save")]
     assert len(saves) == 1
     assert saves[0]["tenant_id"] == "tenant-acp" and saves[0]["user_id"] == "user-acp"
@@ -1052,7 +1044,7 @@ def test_cli_autopilot_refreshes_once_and_saves_only_final_qa(tmp_path, memory_h
                                        sandbox_mode=False, verify_api=False))
     assert result == 0 and len(calls) == 2
     assert all("用户偏好中文" not in prompt for prompt in calls)
-    assert len([call for call in memory_http.calls if call[0].endswith("/files/read")]) == 4
+    assert len([call for call in memory_http.calls if call[0].endswith("/files/read")]) == 2
     saves = [body for path, body in memory_http.calls if path.endswith("/save")]
     assert len(saves) == 1
     assert saves[0]["content"] == {"user": "用户任务", "assistant": "回复2"}
@@ -1091,7 +1083,7 @@ async def test_read_tool_reports_failure_and_missing_core_file_is_empty(tmp_path
     result = await tool.execute(path="user.md")
     assert result.success and json.loads(result.content)["exists"] is False
     memory_http.handler = lambda request, payload: httpx.Response(400, json={"ok": False})
-    assert not (await tool.execute(path="user.md")).success
+    assert (await tool.execute(path="user.md")).content == "{}"
 
 
 @pytest.mark.asyncio
@@ -1106,13 +1098,16 @@ async def test_memsense_core_tools_require_two_short_paths_and_block_other_resou
         assert "path" in tool.parameters["required"]
         assert tool.parameters["properties"]["path"]["enum"] == ["user.md", "memory.md"]
         assert "user.md" in tool.description and "memory.md" in tool.description
+        if tool.name == "memory_edit":
+            assert "memory-guide" in tool.description and "确认条目已删除" in tool.description
         if name != "memory_read":
             assert "memory_read" in tool.description
-        assert not (await tool.invoke(arguments)).success
+        expected = {} if name == "memory_read" else {"applied": None}
+        assert json.loads((await tool.invoke(arguments)).content) == expected
         for path in ("", "memory://user.md", "date-memory/2026-10-09.md", "../user.md", "user.md/", "qa/chunk"):
-            assert not (await tool.invoke({"path": path, **arguments})).success
+            assert json.loads((await tool.invoke({"path": path, **arguments})).content) == expected
             result = await tool.execute(path=path, **arguments)
-            assert not result.success and "只允许" in result.error
+            assert json.loads(result.content) == ({} if name == "memory_read" else {"applied": None})
     assert memory_http.calls == []
 
 
@@ -1143,9 +1138,9 @@ async def test_memsense_modifications_require_explicit_read_of_same_file(tmp_pat
     await backend.load_context(query="记住偏好")
     for name, arguments in (("memory_write", {"content": "<mem>新记忆</mem>"}),
                             ("memory_edit", {"old_text": "", "new_text": "<mem>新记忆</mem>"})):
-        assert "必须先" in (await tools[name].invoke({"path": "user.md", **arguments})).error
+        assert json.loads((await tools[name].invoke({"path": "user.md", **arguments})).content) == {"applied": None}
     await tools["memory_read"].invoke({"path": "memory.md"})
-    assert not (await tools["memory_write"].invoke({"path": "user.md", "content": "<mem>新记忆</mem>"})).success
+    assert json.loads((await tools["memory_write"].invoke({"path": "user.md", "content": "<mem>新记忆</mem>"})).content) == {"applied": None}
     assert not [call for call in memory_http.calls if call[0].endswith("/write")]
 
 
@@ -1157,7 +1152,7 @@ async def test_memsense_create_after_missing_read_then_append_replace_and_delete
     memory_http.files["memory://user.md"] = None
     read = json.loads((await tools["memory_read"].invoke({"path": "user.md"})).content)
     assert read["exists"] is False and read["memory_edit_write_rules"]
-    assert not (await tools["memory_edit"].invoke({"path": "user.md", "old_text": "", "new_text": "<mem>新增</mem>"})).success
+    assert json.loads((await tools["memory_edit"].invoke({"path": "user.md", "old_text": "", "new_text": "<mem>新增</mem>"})).content) == {"applied": None}
     assert (await tools["memory_write"].invoke({"path": "user.md", "content": "<mem>用户姓名为 W</mem>"})).success
     created = memory_http.files["memory://user.md"]
     first = [body for path, body in memory_http.calls if path.endswith("/write")][0]
@@ -1209,8 +1204,8 @@ async def test_memsense_edit_preserves_protected_entries_and_rejects_ambiguous_b
     for old_text, new_text in (("<mem>保护条目</mem>", ""), ("<mem>保护条目</mem>", "<mem>改保护</mem>"),
                               ("<mem>重复</mem>", "<mem>替换</mem>"), ("<mem>不存在</mem>", ""),
                               ("重复", "<mem>替换</mem>")):
-        assert not (await tools["memory_edit"].invoke({"path": "user.md", "old_text": old_text, "new_text": new_text})).success
-    assert not (await tools["memory_write"].invoke({"path": "user.md", "content": "<mem>保护条目</mem>"})).success
+        assert json.loads((await tools["memory_edit"].invoke({"path": "user.md", "old_text": old_text, "new_text": new_text})).content) == {"applied": None}
+    assert json.loads((await tools["memory_write"].invoke({"path": "user.md", "content": "<mem>保护条目</mem>"})).content) == {"applied": None}
     assert not [call for call in memory_http.calls if call[0].endswith("/write")]
     result = await tools["memory_edit"].invoke({"path": "user.md", "old_text": "<mem>重复</mem><mem>定位</mem>",
                                               "new_text": "<mem>替换</mem><mem>定位</mem>"})
@@ -1230,8 +1225,8 @@ async def test_memsense_write_rejects_malformed_entries_without_requests(tmp_pat
     memory_http.profile = '<mem time="2026-10-07 11:24:33" priority="1">旧记忆</mem>'
     tools = {tool.name: tool for tool in create_memory_tools(create_memory_backend(backend_settings(tmp_path)))}
     await tools["memory_read"].invoke({"path": "user.md"})
-    assert not (await tools["memory_write"].invoke({"path": "user.md", "content": content})).success
-    assert not (await tools["memory_edit"].invoke({"path": "user.md", "old_text": "", "new_text": content})).success
+    assert json.loads((await tools["memory_write"].invoke({"path": "user.md", "content": content})).content) == {"applied": None}
+    assert json.loads((await tools["memory_edit"].invoke({"path": "user.md", "old_text": "", "new_text": content})).content) == {"applied": None}
     assert not [call for call in memory_http.calls if call[0].endswith("/write")]
 
 
@@ -1257,9 +1252,9 @@ async def test_memsense_write_failure_never_retries_and_requires_new_read(tmp_pa
 
     memory_http.handler = fail
     failed = await tools["memory_write"].invoke({"path": "user.md", "content": "<mem>新记忆</mem>"})
-    assert not failed.success and "memory_read" in failed.error
+    assert json.loads(failed.content) == {"applied": None} and failed.error is None
     retry = await tools["memory_edit"].invoke({"path": "user.md", "old_text": "", "new_text": "<mem>新记忆</mem>"})
-    assert not retry.success and "必须先" in retry.error
+    assert json.loads(retry.content) == {"applied": None} and retry.error is None
     assert len([call for call in memory_http.calls if call[0].endswith("/write")]) == 1
     assert "敏感凭证" not in caplog.text and "新记忆" not in caplog.text
     memory_http.handler = None
@@ -1273,9 +1268,9 @@ async def test_memsense_failed_read_revokes_previous_read_record(tmp_path, memor
     tools = {tool.name: tool for tool in create_memory_tools(create_memory_backend(backend_settings(tmp_path)))}
     assert (await tools["memory_read"].invoke({"path": "user.md"})).success
     memory_http.handler = lambda request, payload: httpx.Response(400, json={"ok": False})
-    assert not (await tools["memory_read"].invoke({"path": "user.md"})).success
+    assert (await tools["memory_read"].invoke({"path": "user.md"})).content == "{}"
     result = await tools["memory_write"].invoke({"path": "user.md", "content": "<mem>新记忆</mem>"})
-    assert not result.success and "必须先" in result.error
+    assert json.loads(result.content) == {"applied": None} and result.error is None
     assert not [call for call in memory_http.calls if call[0].endswith("/write")]
 
 
@@ -1293,7 +1288,7 @@ async def test_memsense_core_read_records_are_isolated_even_for_same_identity(tm
     try:
         await first.agent.tools["memory_read"].invoke({"path": "user.md"})
         request = {"path": "user.md", "old_text": "", "new_text": "<mem>新记忆</mem>"}
-        assert not (await second.agent.tools["memory_edit"].invoke(request)).success
+        assert json.loads((await second.agent.tools["memory_edit"].invoke(request)).content) == {"applied": None}
         assert (await first.agent.tools["memory_edit"].invoke(request)).success
     finally:
         await first.aclose()
@@ -1368,7 +1363,7 @@ async def test_memsense_cancelled_modification_requires_new_read(tmp_path, memor
     with pytest.raises(asyncio.CancelledError):
         await tools["memory_edit"].invoke(request)
     result = await tools["memory_edit"].invoke(request)
-    assert not result.success and "必须先" in result.error
+    assert json.loads(result.content) == {"applied": None} and result.error is None
 
 
 @pytest.mark.asyncio
@@ -1381,10 +1376,10 @@ async def test_memsense_external_update_conflicts_until_file_is_read_again(tmp_p
     memory_http.files["memory://user.md"] = raw + '\n<mem time="2026-10-09 08:00:00" priority="1">后台新条目</mem>'
     request = {"path": "user.md", "old_text": "", "new_text": "<mem>工具新条目</mem>"}
     conflict = await tools["memory_edit"].invoke(request)
-    assert not conflict.success and "版本冲突" in conflict.error
+    assert json.loads(conflict.content) == {"applied": None} and conflict.error is None
     assert "后台新条目" in memory_http.files["memory://user.md"]
     assert "工具新条目" not in memory_http.files["memory://user.md"]
-    assert not (await tools["memory_edit"].invoke(request)).success
+    assert json.loads((await tools["memory_edit"].invoke(request)).content) == {"applied": None}
     await tools["memory_read"].invoke({"path": "user.md"})
     assert (await tools["memory_edit"].invoke(request)).success
     assert all(body in memory_http.files["memory://user.md"] for body in ("后台新条目", "工具新条目"))
@@ -1401,8 +1396,8 @@ async def test_memsense_unverifiable_read_never_unlocks_modification(tmp_path, m
 
     memory_http.handler = malformed
     tools = {tool.name: tool for tool in create_memory_tools(create_memory_backend(backend_settings(tmp_path)))}
-    assert not (await tools["memory_read"].invoke({"path": "user.md"})).success
-    assert not (await tools["memory_write"].invoke({"path": "user.md", "content": "<mem>新条目</mem>"})).success
+    assert (await tools["memory_read"].invoke({"path": "user.md"})).content == "{}"
+    assert json.loads((await tools["memory_write"].invoke({"path": "user.md", "content": "<mem>新条目</mem>"})).content) == {"applied": None}
     assert not [call for call in memory_http.calls if call[0].endswith("/write")]
 
 
@@ -1532,6 +1527,7 @@ async def test_external_memory_refresh_keeps_generated_child_prompt_private(tmp_
     config.agent = backend_settings(tmp_path, enable_memory_extraction=False)
     backend = create_memory_backend(config.agent)
     llm = RecordingLLM("最终回答")
+    memory_http.profile = "PRIVATE_PROFILE_ONE"
     session = await AgentSession.open(
         config=config,
         host=HostBindings(llm_client=llm, memory_manager=backend,
@@ -1539,12 +1535,14 @@ async def test_external_memory_refresh_keeps_generated_child_prompt_private(tmp_
         options=SessionOptions(workspace_dir=tmp_path, sandbox_mode=False),
     )
     try:
+        await session.memory_runtime._warm_task
         child = session.agent.tools["sub_agent"]
         for index, profile in enumerate(("PRIVATE_PROFILE_ONE", "PRIVATE_PROFILE_TWO")):
             set_memory_date(monkeypatch, date(2026, 11, 26 + index))
             memory_http.profile = profile
             await run(session, "普通问题", f"run-{index}")
-            assert profile in llm.requests[-1]["messages"][0].content
+            assert "PRIVATE_PROFILE_ONE" in llm.requests[-1]["messages"][0].content
+            assert "PRIVATE_PROFILE_TWO" not in llm.requests[-1]["messages"][0].content
             assert profile not in session.agent.system_prompt
             assert profile not in child._parent_system_prompt
             assert "--- MEMORY START ---" not in child._parent_system_prompt

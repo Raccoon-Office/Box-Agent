@@ -146,6 +146,8 @@ async def prepare_memory(resources: SessionResources) -> None:
     resources.state["memory_manager"] = resources.memory_manager
     if isinstance(resources.memory_manager, ExternalMemoryBackend):
         runtime = resources.memory_manager.create_runtime()
+        if resources.memory_manager.backend_type == "memsense" and not context.options.resume_session_log:
+            runtime.warm_preload()
         resources.state["memory_runtime"] = runtime
         resources.state["memory_extractor"] = None
         resources.cleanup.push_async_callback(runtime.aclose)

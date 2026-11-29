@@ -2,10 +2,10 @@
 
 The cached prefix is ``tools -> system`` with one breakpoint on the system
 block (``apply_cache_breakpoints``). Two features must keep that prefix
-stable within a day, otherwise every turn re-pays the whole prompt:
+stable across the supported snapshot lifetime:
 
-- Automatic memory is a per-day system snapshot (``MemoryHistory``). Edits to
-  the backend later that day, or reopening the session, must not change it.
+- MemSense fixes memory at first dispatch for the session. Local and generic
+  backends retain their daily snapshots. Reopening preserves each baseline.
 - Tool interface v2 freezes provider tool definitions. Tools discovered
   mid-session are delivered as runtime messages at the tail and invoked
   through ``call_tool``; they must not change the ``tools`` array.
@@ -55,7 +55,7 @@ def test_prefix_comparison_detects_a_one_character_system_change():
 
 
 @pytest.mark.parametrize("backend_type", ["local", "memsense", "generic"])
-async def test_memory_snapshot_keeps_cached_prefix_for_the_whole_day(
+async def test_memory_snapshot_preserves_the_provider_prefix_for_its_lifetime(
     tmp_path, memory_http, monkeypatch, backend_type,
 ):
     today = date(2026, 11, 28)
@@ -74,9 +74,14 @@ async def test_memory_snapshot_keeps_cached_prefix_for_the_whole_day(
 
     root = tmp_path / "logs"
     log = SessionLog.create(root, session_id="session-1", cwd=tmp_path)
+    initial = "姓名：缓存测试用户，偏好 A"
+    memory_http.profile = initial
     session, llm = await managed_session(tmp_path, settings, session_log=log)
     try:
-        change_memory(session, "姓名：缓存测试用户，偏好 A")
+        if backend_type == "memsense":
+            await session.memory_runtime._warm_task
+        else:
+            change_memory(session, initial)
         await run(session, "第一轮")
         await run(session, "第二轮", "run-2")
         change_memory(session, "姓名：缓存测试用户，偏好 B")
@@ -110,9 +115,11 @@ async def test_memory_snapshot_keeps_cached_prefix_for_the_whole_day(
     # The conversation after the prefix only grows; earlier turns are not rewritten.
     for before, after in zip(bodies[:4], bodies[1:5]):
         assert after["messages"][:len(before["messages"]) - 1] == before["messages"][:-1]
-    # The next day refreshes once, then stays stable again.
-    assert next_day[0] != same_day[0] and "偏好 B" in next_day[0]
-    assert len(set(next_day)) == 1
+    if backend_type == "memsense":
+        assert len(set(prefixes)) == 1
+    else:
+        assert next_day[0] != same_day[0] and "偏好 B" in next_day[0]
+        assert len(set(next_day)) == 1
 
 
 async def test_mid_session_mcp_discovery_keeps_cached_tools_prefix():

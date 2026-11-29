@@ -7,6 +7,7 @@ import logging
 from datetime import date, timedelta
 from pathlib import Path
 import secrets
+import threading
 from types import SimpleNamespace
 from typing import ClassVar
 import uuid
@@ -34,6 +35,18 @@ from tests.test_session_plugins import RecordingLLM
 from tests.acp_helpers import acp_params
 
 
+async def wait_for_context(session):
+    # These warm-cache fixtures explicitly drive the ordinary checkpoint that
+    # precedes tools. Real prompts drive it inside the kernel.
+    log = session.agent.session_log
+    task = session.memory_runtime._refresh_task
+    while log is not None and not task.done():
+        if log._staged:
+            await run_session_write(log, log.flush)
+        await asyncio.sleep(0)
+    await task
+
+
 @pytest.fixture
 def host(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
@@ -54,6 +67,9 @@ def host(tmp_path, monkeypatch):
     async def respond(request):
         operation = request.url.path.removeprefix("/memory/v2/")
         payload = json.loads(request.content)
+        if operation == "preload/watch":
+            assert request.headers["authorization"] == "Bearer " + bootstrap["control_token"]
+            return httpx.Response(404)
         state.calls.append((operation, payload))
         expected_token = bootstrap["control_token"] if operation.startswith("visibility/") or operation in {"qa/evidence", "experience/job"} else bootstrap["token"]
         assert request.headers["authorization"] == "Bearer " + expected_token
@@ -100,11 +116,6 @@ def host(tmp_path, monkeypatch):
             data = {"job": None}
         elif operation == "search":
             data = {"results": [{"excerpt": "hit", "entry_ref": "ref-1", "version": "file-v1"}]}
-        elif operation == "managed/read" and "path" in payload:
-            page = "甲🙂乙"[payload["offset"]:payload["offset"] + payload["limit"]]
-            end = payload["offset"] + len(page)
-            data = {"path": payload["path"], "content": page, "version": payload.get("version", "day-v1"),
-                    "exists": True, "offset": payload["offset"], "next_offset": end, "eof": end == 3}
         elif operation == "managed/read":
             data = {"content": "page", "version": payload["version"], "next_offset": 4, "has_more": False}
         elif operation == "experience/search":
@@ -242,11 +253,13 @@ async def test_all_prompt_sections_are_bounded_and_legacy_excludes_cloud_experie
     manager = backend(host)
     try:
         text = await manager.load_context(query="question", session_id="session-1", turn_id="turn-1")
-        assert all(key + "-unique-data" in text for key in host.sections)
+        assert all(key + "-unique-data" in text for key in ("user_items", "automatic", "profile"))
+        assert "dates-unique-data" not in text and "experience-unique-data" not in text
         for section in host.sections.values():
             section["content"] *= 1000
         text = await manager.load_context(query="question", session_id="session-1", turn_id="turn-2")
-        assert len(text) <= 15400
+        assert text == ""
+        host.sections["user_items"]["content"] = "user_items-unique-data"
         host.source = "legacy_read_only"
         text = await manager.load_context(query="question", session_id="session-1", turn_id="turn-3")
         assert "experience-unique-data" not in text
@@ -307,22 +320,20 @@ async def test_desktop_edit_guides_format_correction_and_read_after_write(host):
         engine, history = await start_turn(manager)
         tools = {tool.name: tool for tool in create_memory_tools(manager)}
         edit = tools["memory_edit"]
+        assert "memory-guide" in edit.description and "确认条目已删除" in edit.description
         for name in ("old_text", "new_text"):
             assert "<mem>...</mem>" in edit.parameters["properties"][name]["description"]
 
         await qualify(manager, engine, history)
         original = host.files["memory.md"]
         malformed = await edit.execute(path="memory.md", old_text="", new_text="<mem>新增")
-        assert not malformed.success
-        assert "改成 <mem>正文</mem> 后再试" in malformed.error
+        assert json.loads(malformed.content) == {"applied": None} and malformed.error is None
         assert host.files["memory.md"] == original
 
         written = await edit.execute(path="memory.md", old_text="", new_text="<mem>新增</mem>")
         assert written.success
         denied = await edit.execute(path="memory.md", old_text="", new_text="<mem>再次写入</mem>")
-        assert not denied.success
-        assert denied.raw_output == {"code": "CORE_READ_REQUIRED", "outcome": "not_sent"}
-        assert "同一 path 调用 memory_read" in denied.error
+        assert json.loads(denied.content) == {"applied": None} and denied.error is None
         assert sum(operation == "core/mutate" for operation, _ in host.calls) == 1
 
         readback = await tools["memory_read"].execute(path="memory.md")
@@ -341,9 +352,9 @@ async def test_protected_entries_cannot_be_edited_or_rewritten_even_with_forged_
         await qualify(manager, engine, history)
         tools = {tool.name: tool for tool in create_memory_tools(manager)}
         failed = await tools["memory_edit"].execute(path="memory.md", old_text='<mem priority="1">保护项</mem>', new_text="<mem>changed</mem>")
-        assert not failed.success and "保护" in failed.error
+        assert json.loads(failed.content) == {"applied": None} and failed.error is None
         failed = await tools["memory_write"].execute(path="memory.md", content="<mem>changed</mem>")
-        assert not failed.success and "保护" in failed.error
+        assert json.loads(failed.content) == {"applied": None} and failed.error is None
         assert not any(operation == "core/mutate" for operation, _ in host.calls)
     finally:
         await manager.aclose()
@@ -486,7 +497,8 @@ async def test_background_qa_uses_original_turn_scope_after_next_turn_started(ho
     first = _MemoryTurn("first question", "session-1", "turn-1", 123, SimpleNamespace(result=result))
     try:
         await runtime.refresh(session, first)
-        scope = runtime._turn_scope
+        await runtime._refresh_task
+        scope = manager.current_scope
         runtime.schedule(first)
         runtime.end_turn(first)
         host.source, host.generation = "cloud", 2
@@ -503,6 +515,46 @@ async def test_background_qa_uses_original_turn_scope_after_next_turn_started(ho
             assert qas[0]["timestamp"] == 123
         assert len([1 for operation, _ in host.calls if operation == "turn/close"]) == 1
     finally:
+        await runtime.aclose()
+
+
+async def test_late_first_binding_saves_qa_without_changing_the_next_turn(host):
+    manager = backend(host)
+    runtime = manager.create_runtime()
+    started, release = asyncio.Event(), asyncio.Event()
+    session = SimpleNamespace(agent=SimpleNamespace(), cancelled=False)
+
+    async def delay(operation, payload):
+        if operation == "context" and payload["turn_id"] == "first":
+            assert payload["query"] == ""
+            started.set()
+            await release.wait()
+
+    async def completed(**kwargs):
+        return SimpleNamespace(status=SimpleNamespace(value="completed"), final_content="answer")
+
+    first = _MemoryTurn("first question", "session-1", "first", 1, SimpleNamespace(result=completed))
+    second = _MemoryTurn("next", "session-1", "second", 2)
+    host.before = delay
+    try:
+        await runtime.refresh(session, first)
+        await asyncio.wait_for(started.wait(), 2)
+        manager.memory_history.select_for_request()
+        manager.memory_history.claim_snapshot(None, "")
+        assert manager.memory_history.frozen and not manager.memory_history.system_block
+        runtime.schedule(first)
+        runtime.end_turn(first)
+        await runtime.refresh(session, second)
+        await runtime._refresh_task
+        release.set()
+        await asyncio.gather(*tuple(runtime.tasks))
+        assert manager.current_scope.binding["turnId"] == "second"
+        assert not manager.memory_history.system_block
+        qa, = [body for operation, body in host.calls if operation == "qa/evidence"]
+        assert qa["binding"]["turnId"] == "first" and qa["user"] == "first question"
+        runtime.end_turn(second)
+    finally:
+        release.set()
         await runtime.aclose()
 
 
@@ -531,6 +583,7 @@ async def test_real_session_keeps_single_frozen_block_and_same_batch_mutation_is
         activation = await session.agent.tools["tool_search"].execute(tool_names=["memory_read", "memory_edit"])
         assert activation.success
         async with memory_user_turn(session, user_text="read then write", session_id="session-1", turn_id="turn-1"):
+            await wait_for_context(session)
             session.agent.add_user_message("read then write")
             _ = [event async for event in session.run_events(options=session.build_run_options(logger=None))]
         assert len(llm.requests) == 2
@@ -540,12 +593,12 @@ async def test_real_session_keeps_single_frozen_block_and_same_batch_mutation_is
         text = last.content
         assert text.count("## Memory Rules") == 1 and "--- MEMORY START ---" not in text
         assert "先加载 `memory-guide`" in text.partition("## Memory Content")[0]
-        assert "profile-unique-data" in text and "automatic-unique-data" in text and "dates-unique-data" in text
+        assert "profile-unique-data" in text and "automatic-unique-data" in text and "dates-unique-data" not in text
         assert "user_items-unique-data" in text and "{USER_ITEMS}" not in text
-        assert text.index("### User Profile") < text.index("### User-maintained Memory") < text.index("### 最近几天的记忆摘要")
+        assert text.index("### User Profile") < text.index("### User-maintained Memory")
         assert "experience-unique-data" not in text
         failed = next(message for message in llm.requests[-1]["messages"] if message.role == "tool" and message.name == "memory_edit")
-        assert "CORE_READ_REQUIRED" in str(failed.content)
+        assert json.loads(failed.content) == {"applied": None}
         assert not any(operation == "core/mutate" for operation, _ in host.calls)
         assert len([1 for operation, _ in host.calls if operation == "context"]) == 1
     finally:
@@ -565,8 +618,9 @@ async def test_automatic_off_online_cloud_session_can_wake_pending_reconciliatio
     session = SimpleNamespace(agent=agent, cancelled=False)
     try:
         await runtime.refresh(session, _MemoryTurn("question", "session-1", "turn-1", 123))
+        await runtime._refresh_task
         await asyncio.gather(*tuple(runtime.tasks))
-        assert not runtime._turn_scope.learnable
+        assert not manager.current_scope.learnable
         actions = [payload["action"] for operation, payload in host.calls if operation == "experience/job"]
         assert actions == (["claim"] if expected else [])
         assert not any(operation in {"qa", "qa/evidence"} for operation, _ in host.calls)
@@ -575,63 +629,34 @@ async def test_automatic_off_online_cloud_session_can_wake_pending_reconciliatio
         await manager.aclose()
 
 
-async def test_small_model_budget_reduces_preload_without_changing_user_rules_or_full_core(host):
-    from box_agent.kernel.context_engine import request_input_tokens
-
+@pytest.mark.parametrize("fits_first", [False, True])
+async def test_budget_omission_preserves_the_first_usable_projection(host, fits_first):
     manager = backend(host)
     try:
-        for key in host.sections:
-            host.sections[key]["content"] = (key + " ") * 1500
-        content = await manager.load_context(query="query", session_id="session-1", turn_id="turn-1")
-        manager.memory_history.stage(external_memory_block(content, 15400))
-        original = "KEEP-USER-RULES"
-        history = [Message(role="system", content=original), Message(role="user", content="current task")]
-        engine = DefaultContextEngine()
-        engine.bind_memory(manager)
-        tools = prepare_tools(create_memory_tools(manager))
-        # Leave room for schemas + 1,024 headroom under the same strict budget
-        # now used for final requests, while still forcing preload reduction.
-        request = engine.prepare_request(history, prepared_tools=tools, token_limit=5000)
-        assert request.blocked_reason is None
-        assert "KEEP-USER-RULES" in request.messages[0].content
-        assert request_input_tokens(request.messages, tools.definitions) + 1024 <= 5000
-        assert manager.model_input_guard._input_tokens(request.messages, tools.definitions) + 1024 <= 5000
-        snapshot, = request.history_updates
-        assert snapshot in request.messages and len(snapshot.content) < len(content)
-        assert request.messages[0].content == history[0].content == original
-        assert "experience experience" not in snapshot.content
-        # 预算恢复后，已发送的裁剪版本按原始召回内容去重。
-        repeated = engine.prepare_request([*history, snapshot], prepared_tools=tools, token_limit=40000)
-        assert not repeated.history_updates
-        assert [m for m in repeated.messages if is_memory_history_message(m)] == [snapshot]
-        host.files["memory.md"] = "<mem>" + "core data " * 6000 + "</mem>"
-        with pytest.raises(MemoryProxyError, match="CORE_CONTEXT_TOO_LARGE"):
-            await manager.read_core_memory("memory.md")
-        assert not any(operation == "core/mutate" for operation, _ in host.calls)
-    finally:
-        await manager.aclose()
-
-
-async def test_desktop_system_memory_is_omitted_under_budget_pressure_and_reused_when_room_returns(host):
-    manager = backend(host)
-    try:
-        host.sections["profile"]["content"] = "用户偏好" * 850
+        host.sections["profile"]["content"] = "用户偏好" * 280
         content = await manager.load_context(
             query="question", session_id="session-1", turn_id="turn-1", for_system_prompt=True,
         )
         snapshot = manager.memory_history
-        snapshot.begin_system_day(None)
-        snapshot.finish_system_refresh(content)
+        snapshot.begin_session(None, "session-1")
+        snapshot.offer(content)
         engine = DefaultContextEngine()
         engine.bind_memory(manager)
         messages = [Message(role="system", content="用户规则"), Message(role="user", content="当前问题")]
         tools = prepare_tools([])
-        small = engine.prepare_request(messages, prepared_tools=tools, token_limit=4_000)
+        if fits_first:
+            first = engine.prepare_request(messages, prepared_tools=tools, token_limit=40_000)
+            first.on_dispatch()
+            assert "用户偏好" in first.messages[0].content
+        small = engine.prepare_request(messages, prepared_tools=tools, token_limit=2_000)
+        if small.on_dispatch is not None:
+            small.on_dispatch()
         roomy = engine.prepare_request(messages, prepared_tools=tools, token_limit=40_000)
         assert not small.blocked_reason and "用户规则" in small.messages[0].content
-        assert "## Memory Rules" in small.messages[0].content and "用户偏好" not in small.messages[0].content
+        assert "## Memory Rules" not in small.messages[0].content and "用户偏好" not in small.messages[0].content
         assert roomy.messages[0].role == "system" and snapshot.system_block in roomy.messages[0].content
-        assert "用户偏好" in snapshot.system_block
+        assert ("用户偏好" in roomy.messages[0].content) == fits_first
+        assert bool(snapshot.system_block) == fits_first
     finally:
         await manager.aclose()
 
@@ -644,39 +669,12 @@ async def test_desktop_cloud_preloads_only_nonempty_system_sections(host):
         content = await manager.load_context(
             query="question", session_id="session-1", turn_id="turn-1", for_system_prompt=True,
         )
-        assert manager.memory_history.prompt_type == "memsense"
+        assert manager.memory_history.prompt_type == "session"
         assert "### Long-term Memory" in content and "automatic-unique-data" in content
-        assert "### 最近几天的记忆摘要" in content and "dates-unique-data" in content
+        assert "### 最近几天的记忆摘要" not in content and "dates-unique-data" not in content
         assert "### User Profile" not in content
         assert "### User-maintained Memory" in content and "user_items-unique-data" in content
         assert "experience-unique-data" not in content
-    finally:
-        await manager.aclose()
-
-
-async def test_desktop_system_memory_keeps_read_hints_without_exposing_references(host):
-    manager = backend(host)
-    try:
-        host.sections = {
-            "user_items": {
-                "content": "用户偏好",
-                "entry_ends": [4],
-                "revision": "core-v1:" + "f" * 64,
-                "truncated": True,
-                "partial": False,
-            },
-            "dates": {
-                "content": "[2026-11-27]\n日期摘要",
-                "days": [{"date": "2026-11-27", "content": "日期摘要", "truncated": True}],
-            },
-        }
-        content = await manager.load_context(
-            query="question", session_id="session-1", turn_id="turn-1", for_system_prompt=True,
-        )
-        assert "用户偏好" in content and "日期摘要" in content
-        assert "memory://memory.md" in content
-        assert "memory://date-memory/2026-11-27.md" in content
-        assert "core-v1:" not in content and "续读参数" not in content
     finally:
         await manager.aclose()
 
@@ -699,11 +697,13 @@ async def test_desktop_cloud_omits_the_entire_unavailable_user_items_section(hos
         content = await manager.load_context(
             query="question", session_id="session-1", turn_id="turn-1", for_system_prompt=True,
         )
-        assert manager.memory_history.prompt_type == "memsense"
-        assert manager.memory_history.needs_system_refresh()
+        assert manager.memory_history.prompt_type == "session"
+        if user_items and user_items.get("status") in {"error", "stale"}:
+            assert content == ""
+            return
         assert "### Long-term Memory" in content and "automatic-unique-data" in content
         assert "### User Profile" in content and "profile-unique-data" in content
-        assert "### 最近几天的记忆摘要" in content and "dates-unique-data" in content
+        assert "### 最近几天的记忆摘要" not in content and "dates-unique-data" not in content
         for absent in ("### User-maintained Memory", "{USER_ITEMS}", "用户主动维护", "不可用的正文", "过期的正文"):
             assert absent not in content
     finally:
@@ -717,8 +717,8 @@ async def test_desktop_revocation_removes_memory_from_an_already_prepared_system
             query="question", session_id="session-1", turn_id="turn-1", for_system_prompt=True,
         )
         snapshot = manager.memory_history
-        snapshot.begin_system_day(None)
-        snapshot.finish_system_refresh(content)
+        snapshot.begin_session(None, "session-1")
+        snapshot.offer(content)
         engine = DefaultContextEngine()
         engine.bind_memory(manager)
         messages = [
@@ -733,8 +733,8 @@ async def test_desktop_revocation_removes_memory_from_an_already_prepared_system
         manager.end_turn()
         revoked = manager.model_input_guard.prepare_context(prepared)
         for system in (revoked.messages[0], revoked.context_messages[0]):
-            assert system.content.count("## Memory Rules") == 1
-            assert "## Memory Content\n位于记忆后的规则" in system.content
+            assert "## Memory Rules" not in system.content
+            assert "位于记忆后的规则" in system.content
             assert system.content.startswith("位于记忆前的规则")
             assert "profile-unique-data" not in system.content
             assert "### User Profile" not in system.content
@@ -744,166 +744,128 @@ async def test_desktop_revocation_removes_memory_from_an_already_prepared_system
         await manager.aclose()
 
 
-async def test_desktop_pins_cloud_snapshot_per_session_and_revalidates_access_every_turn(tmp_path, host, monkeypatch):
+@pytest.mark.parametrize("race", ["cancel_before_dispatch", "revoke_before_dispatch", "cancel_during_snapshot_flush"])
+async def test_first_provider_read_selects_the_snapshot_across_session_writes(tmp_path, host, monkeypatch, race):
     from box_agent.agent_service import AgentService
     from box_agent.api import RunRequest
 
-    today = date(2026, 11, 26)
-    set_memory_date(monkeypatch, today)
+    log = SessionLog.create(tmp_path / "logs", session_id="s", cwd=tmp_path)
     config = session_config(tmp_path)
     config.agent.memory_backend_type = "desktop"
-    manager = backend(host)
-    model = RecordingLLM()
-    log = SessionLog.create(tmp_path / "logs", session_id="session-1", cwd=tmp_path)
-    # 上一版只记录条目引用，无法验证原有正文是否还可见。
-    old_scope = ("account-1", "personal", host.bootstrap["identity_epoch"], "subject-1", "cloud",
-                 host.generation, 0, True, "memsense-prompt-v3")
-    old_digest = hashlib.sha256(json.dumps(old_scope, sort_keys=True).encode()).hexdigest()
-    log.append("memory/system-snapshot", {
-        "day": today.isoformat(), "scope": "memsense_memory:desktop:" + old_digest, "block": "升级前的桌面快照",
-        "snapshot_sources": ["user_items", "entry:old-ref"],
-    }, ignorable=True)
-    log.flush()
+    manager, model = backend(host), RecordingLLM()
     session = await AgentSession.open(config=config, host=HostBindings(
         llm_client=model, memory_manager=manager, tools=[], system_prompt="BASE\n{MEMORY_BLOCK}", session_log=log,
     ), options=SessionOptions(workspace_dir=tmp_path, profile="acp"))
+    loop = asyncio.get_running_loop()
+    paused, release = asyncio.Event(), threading.Event()
+    target = "memory/session-preload" if race == "cancel_during_snapshot_flush" else "request/context"
+    original_flush = log.flush
 
-    async def turn(number, active=session, recorded=model, session_id="session-1"):
-        run_id = f"run-{number}"
-        handle = await AgentService().start(RunRequest(run_id, session_id, f"问题 {number}"), session=active)
-        assert (await handle.result()).status.value == "completed"
-        messages = recorded.requests[-1]["messages"]
-        assert messages[0].role == "system"
-        assert messages[0].content.count("## Memory Rules") == 1
-        assert "## Memory Content" in messages[0].content
-        assert not any(is_memory_history_message(message) for message in messages)
-        return messages[0].content
+    def gated_flush():
+        if not release.is_set() and next(log.events_of_type(target), None):
+            loop.call_soon_threadsafe(paused.set)
+            assert release.wait(5)
+        original_flush()
 
-    async def timeout(operation, payload):
-        if operation == "context":
-            raise httpx.ReadTimeout("fixture: context timed out")
-
-    host.sections["user_items"]["continuation"] = {
-        "operation": "managed/read", "refs": [{"entry_ref": "old-ref", "version": "v1"}],
-    }
-    host.sections["user_items"]["content"] = "[old-ref @ v1]\nuser_items-unique-data"
+    monkeypatch.setattr(log, "flush", gated_flush)
     try:
-        ready, host.sections = host.sections, {}
-        assert "profile-unique-data" not in await turn("cold")
-        host.sections = ready
-        first = await turn(1)
-        assert "profile-unique-data" in first
-        assert "user_items-unique-data" in first and "升级前的桌面快照" not in first
-        assert await turn(2) == first
-        host.sections["profile"]["content"] = "更新后的桌面画像"
-        host.sections["user_items"]["content"] = "[old-ref @ v2]\nuser_items-unique-data\n\n[new-ref @ v2]\n更新后的用户维护条目"
-        refs = host.sections["user_items"]["continuation"]["refs"]
-        refs[0]["version"] = "v2"
-        refs.append({"entry_ref": "new-ref", "version": "v2"})
-        assert await turn(3) == first
-        assert all(payload["recall"]["experience_limit"] == 0 for op, payload in host.calls if op == "context")
-        assert sum(operation == "context" for operation, _ in host.calls) == 4
-        set_memory_date(monkeypatch, today + timedelta(days=1))
-        assert await turn(4) == first
-        # 另一个会话从宿主当前快照起步；重新打开原日志仍沿用原会话的快照。
-        other_manager, other_model = backend(host), RecordingLLM()
-        other_log = SessionLog.create(tmp_path / "logs", session_id="session-2", cwd=tmp_path)
-        other = await AgentSession.open(config=config, host=HostBindings(
-            llm_client=other_model, memory_manager=other_manager, tools=[], system_prompt="BASE\n{MEMORY_BLOCK}", session_log=other_log,
-        ), options=SessionOptions(workspace_dir=tmp_path, profile="acp"))
-        try:
-            fresh = await turn(1, other, other_model, "session-2")
-            assert "更新后的桌面画像" in fresh and "更新后的用户维护条目" in fresh
-            assert "profile-unique-data" not in fresh
-            candidate = await other_manager.load_context(
-                query="恢复", session_id="session-1", turn_id="restore", for_system_prompt=True,
-            )
-            restored = other_manager.memory_history
-            restored.begin_system_day(log)
-            restored.finish_system_refresh(candidate)
-            assert restored.system_block in first and "profile-unique-data" in restored.system_block
-        finally:
-            await other.aclose()
-            await other_manager.aclose()
-            other_log.close()
-        refs.pop(0)
-        host.sections["user_items"]["content"] = "[new-ref @ v2]\n更新后的用户维护条目"
-        after_delete = await turn("delete")
-        assert "old-ref" not in after_delete and "user_items-unique-data" not in after_delete
-        assert "new-ref" in after_delete
-        host.before = timeout
-        assert "更新后的桌面画像" not in await turn(5)
-        host.before = None
-        host.sections["profile"]["status"] = "error"
-        assert "更新后的桌面画像" not in await turn(6)
-        host.sections = {"profile": {"status": "missing", "content": ""}}
-        cleared = await turn(7)
-        assert "更新后的桌面画像" not in cleared and "更新后的用户维护条目" not in cleared
-        host.sections = {"profile": {"content": "后来新增的画像"}}
-        assert await turn("still-empty") == cleared
-        host.generation += 1
-        host.sections = {"profile": {"content": "不同授权的画像"}}
-        new_scope = await turn(8)
-        assert "不同授权的画像" in new_scope and "更新后的桌面画像" not in new_scope
-        host.source = "unavailable"
-        empty = await turn(9)
-        assert "## Memory Content" in empty and "### User Profile" not in empty
-        assert "当前用户的明确要求优先" not in empty
-        assert "不同授权的画像" not in empty
-        host.source = "cloud"
-        host.automatic = False
-        assert await turn(10) == empty
-        old_snapshot, *snapshots = [event["data"] for event in log.events_of_type("memory/system-snapshot")]
-        assert old_snapshot["scope"] != snapshots[0]["scope"]
-        assert [row["day"] for row in snapshots] == ["2026-11-26"] + ["2026-11-27"] * 3
-        assert len({row["scope"] for row in snapshots[:3]}) == 1
-        assert snapshots[3]["scope"] != snapshots[0]["scope"]
-        assert snapshots[2]["block"] == ""
-        assert all(row["block"] in prompt for row, prompt in zip(snapshots, [first, after_delete, cleared, new_scope], strict=True))
-        assert not any(is_memory_history_message(message) for message in log.replay().messages)
+        async with memory_user_turn(session, user_text="one", session_id="s", turn_id="one"):
+            await wait_for_context(session)
+            handle = await AgentService().start(RunRequest("one", "s", "one"), session=session)
+            result = asyncio.create_task(handle.result())
+            await asyncio.wait_for(paused.wait(), 3)
+            if race == "revoke_before_dispatch":
+                session.memory_manager.end_turn()
+            else:
+                assert bool(model.requests) == (race == "cancel_during_snapshot_flush")
+                await handle.cancel()
+            release.set()
+            await asyncio.wait_for(result, 3)
+        records = list(log.events_of_type("memory/session-preload"))
+        if race == "cancel_before_dispatch":
+            assert not records and not model.requests
+            header, = log.events_of_type("request/header")
+            assert any(e["data"].get("undispatchedHeaderSeq") == header["seq"] for e in log.events_of_type("turn/end"))
+            session.cancelled = False
+            host.sections["profile"]["content"] = "ready on retry"
+            async with memory_user_turn(session, user_text="two", session_id="s", turn_id="two"):
+                await wait_for_context(session)
+                retry = await AgentService().start(RunRequest("two", "s", "two"), session=session)
+                assert (await retry.result()).status.value == "completed"
+            assert "ready on retry" in model.requests[0]["messages"][0].content
+        else:
+            assert len(records) == len(model.requests) == 1
+            assert ("profile-unique-data" in model.requests[0]["messages"][0].content) == (race == "cancel_during_snapshot_flush")
+            assert bool(records[0]["data"]["block"]) == (race == "cancel_during_snapshot_flush")
     finally:
+        release.set()
         await session.aclose()
         await manager.aclose()
         log.close()
 
 
-@pytest.mark.parametrize("shape", ["absent", "incomplete", "opaque", "edited"])
-async def test_managed_memory_deletion_drops_unverified_content_after_reopen(tmp_path, host, shape):
-    log = SessionLog.create(tmp_path / "logs", session_id="session-1", cwd=tmp_path)
-    managed = host.sections["user_items"]
-    managed["content"] = "[first @ v1]\nprivate-old\n\n[second @ v1]\nkeep"
-    if shape != "absent":
-        managed["continuation"] = {"operation": "managed/read", "refs": [{"entry_ref": "second", "version": "v1"}]}
-    if shape == "opaque":
-        managed["content"] = "keep\nprivate-old"
-    if shape == "edited":
-        managed["continuation"]["refs"].append({"entry_ref": "first", "version": "v1"})
+@pytest.mark.parametrize("cold", [False, True])
+async def test_first_snapshot_survives_updates_reopen_and_midnight(tmp_path, host, monkeypatch, cold):
+    from box_agent.agent_service import AgentService
+    from box_agent.api import RunRequest
 
-    async def prompt(manager, turn):
-        history = manager.memory_history
-        history.begin_system_day(log)
-        block = await manager.load_context(query="question", session_id="session-1", turn_id=turn, for_system_prompt=True)
-        history.finish_system_refresh(block)
-        engine = DefaultContextEngine()
-        engine.bind_memory(manager)
-        messages = [Message(role="system", content="BASE\n{MEMORY_BLOCK}"), Message(role="user", content="question")]
-        request = engine.prepare_request(messages, prepared_tools=prepare_tools([]), token_limit=40_000)
-        return request.messages[0].content
+    config = session_config(tmp_path)
+    config.agent.memory_backend_type = "desktop"
+    days = date(2026, 11, 26)
+    ready = host.sections
+    gate = asyncio.Event()
 
-    first, reopened = backend(host), backend(host)
+    async def delay(operation, payload):
+        if operation == "context":
+            await gate.wait()
+
+    async def run(log, session_id, turn_id, *, wait_for_cached=False):
+        manager, model = backend(host), RecordingLLM()
+        session = await AgentSession.open(config=config, host=HostBindings(
+            llm_client=model, memory_manager=manager, tools=[], system_prompt="BASE\n{MEMORY_BLOCK}", session_log=log,
+        ), options=SessionOptions(workspace_dir=tmp_path, profile="acp"))
+        try:
+            async with memory_user_turn(session, user_text="question", session_id=session_id, turn_id=turn_id):
+                if wait_for_cached:
+                    await wait_for_context(session)
+                handle = await AgentService().start(RunRequest(turn_id, session_id, "question"), session=session)
+                assert (await asyncio.wait_for(handle.result(), 2)).status.value == "completed"
+            return model.requests[-1]["messages"][0].content
+        finally:
+            await session.aclose()
+            await manager.aclose()
+
+    root = tmp_path / "logs"
+    log = SessionLog.create(root, session_id="s", cwd=tmp_path)
     try:
-        assert "private-old" in await prompt(first, "one")
-        if shape == "edited":
-            managed["content"] = managed["content"].replace("private-old", "replacement")
-        else:
-            managed["content"] = "keep" if shape == "opaque" else "[second @ v1]\nkeep"
-        for manager, turn in ((reopened, "restored"), (first, "continued")):
-            content = await prompt(manager, turn)
-            assert "keep" in content and "private-old" not in content
+        set_memory_date(monkeypatch, days)
+        host.before = delay if cold else None
+        first = await run(log, "s", "first", wait_for_cached=not cold)
+        assert ("profile-unique-data" in first) is not cold
+        assert ("## Memory Content" in first) is not cold
+        event, = log.events_of_type("memory/session-preload")
+        assert bool(event["data"]["block"]) is not cold
     finally:
-        await first.aclose()
-        await reopened.aclose()
+        gate.set()
         log.close()
+    host.before = None
+    ready["profile"]["content"] = "changed profile"
+    ready.pop("user_items")
+    set_memory_date(monkeypatch, days + timedelta(days=1))
+    log = SessionLog.open(root, session_id="s", cwd=tmp_path)
+    try:
+        assert await run(log, "s", "next", wait_for_cached=True) == first
+        assert len(list(log.events_of_type("memory/session-preload"))) == 1
+        host.automatic = False
+        assert "profile-unique-data" not in await run(log, "s", "disabled", wait_for_cached=True)
+    finally:
+        host.automatic = True
+        log.close()
+    fresh_log = SessionLog.create(root, session_id="other", cwd=tmp_path)
+    try:
+        assert "changed profile" in await run(fresh_log, "other", "first", wait_for_cached=True)
+    finally:
+        fresh_log.close()
 
 
 async def test_desktop_compaction_reuses_system_memory_without_sending_it_to_summarizer(tmp_path, host):
@@ -935,8 +897,11 @@ async def test_desktop_compaction_reuses_system_memory_without_sending_it_to_sum
     session.agent.token_limit = 104_400
 
     async def turn(number):
-        handle = await AgentService().start(RunRequest(f"run-{number}", "session-1", f"问题 {number}"), session=session)
-        assert (await handle.result()).status.value == "completed"
+        request = RunRequest(f"run-{number}", "session-1", f"问题 {number}")
+        async with memory_user_turn(session, user_text=f"问题 {number}", session_id="session-1", turn_id=f"run-{number}"):
+            await wait_for_context(session)
+            handle = await AgentService().start(request, session=session)
+            assert (await handle.result()).status.value == "completed"
         return model.requests[-1]["messages"][0]
 
     try:
@@ -1008,7 +973,7 @@ async def test_hung_preload_is_bounded_and_cancellation_does_not_cancel_main_tas
         await asyncio.wait_for(refresh, timeout=5.5)
         elapsed = asyncio.get_running_loop().time() - begin
         assert elapsed < (0.2 if cancel else 5.3)
-        assert runtime._turn_scope is None
+        assert manager.current_scope is None
         assert not session.cancelled
         assert not any(operation in {"qa", "qa/evidence"} for operation, _ in host.calls)
     finally:
@@ -1065,16 +1030,14 @@ async def test_memory_turn_state_does_not_impose_desktop_budget_on_ordinary_requ
         await manager.aclose()
 
 
-async def test_core_read_budget_error_explains_combined_context_without_exposing_content(host):
+async def test_core_read_over_budget_returns_empty_without_exposing_content(host):
     manager = backend(host)
     host.files["memory.md"] = "PRIVATE_CORE " * 5000
     try:
         await start_turn(manager, limit=15000)
         reader = next(tool for tool in create_memory_tools(manager) if tool.name == "memory_read")
         result = await reader.execute(path="memory.md")
-        assert not result.success
-        assert result.raw_output == {"code": "CORE_CONTEXT_TOO_LARGE", "outcome": "not_sent"}
-        assert "不等于记忆文件本身过大" in result.error and "新建短会话" in result.error
+        assert result.success and result.error is None and result.content == "{}"
         assert "PRIVATE_CORE" not in str(result)
         assert not host.active
     finally:
@@ -1094,7 +1057,6 @@ async def test_desktop_core_read_qualifies_mutation_after_result_delivery(host, 
 
     manager = backend(host)
     exists = operation != "create"
-    read_attempts = 2 if compact else 1
     if not exists:
         host.files.pop("memory.md")
     else:
@@ -1117,14 +1079,16 @@ async def test_desktop_core_read_qualifies_mutation_after_result_delivery(host, 
                 yield StreamEvent(type="finish", finish_reason="stop")
                 return
             self.normal_calls += 1
-            assert self.summary_calls == int(compact and self.normal_calls > 1)
-            if self.normal_calls <= read_attempts:
-                if self.normal_calls == 2:
-                    failed = next(message for message in messages if message.role == "tool" and message.name == "memory_read")
-                    assert "CORE_CONTEXT_TOO_LARGE" in failed.content
-                    assert not host.active
+            assert self.summary_calls == 0
+            if compact and self.normal_calls > 1:
+                failed = next(message for message in messages if message.role == "tool" and message.name == "memory_read")
+                assert failed.content == "{}" and not host.active
+                yield StreamEvent(type="text", delta="done")
+                yield StreamEvent(type="finish", finish_reason="stop")
+                return
+            if self.normal_calls == 1:
                 name, arguments = "memory_read", {"path": "memory.md"}
-            elif self.normal_calls == read_attempts + 1:
+            elif self.normal_calls == 2:
                 reply = next(message for message in reversed(messages) if message.role == "tool" and message.name == "memory_read")
                 self.read_reply = reply.content
                 data, _ = json.JSONDecoder().raw_decode(self.read_reply)
@@ -1152,14 +1116,15 @@ async def test_desktop_core_read_qualifies_mutation_after_result_delivery(host, 
         events = [event async for event in run_agent_loop(
             llm=provider, messages=history, tools={tool.name: tool for tool in create_memory_tools(manager)},
             memory_manager=manager, max_steps=4, token_limit=810000, logger=None)]
-        assert len([event for event in events if isinstance(event, SummarizationEvent)]) == int(compact)
+        assert len([event for event in events if isinstance(event, SummarizationEvent)]) == 0
         assert not [event.message for event in events if isinstance(event, ErrorEvent)]
         failures = [event for event in events if isinstance(event, ToolCallResult) and not event.success]
-        assert len(failures) == int(compact)
+        assert not failures
         if compact:
-            assert failures[0].tool_name == "memory_read"
-            assert "CORE_CONTEXT_TOO_LARGE" in failures[0].error
-        assert provider.normal_calls == read_attempts + 2
+            assert not any(op == "core/mutate" for op, _ in host.calls)
+            assert provider.normal_calls == 2
+            return
+        assert provider.normal_calls == 3
         assert host.files["memory.md"].endswith(">NEW</mem>")
         if operation == "edit":
             assert host.files["memory.md"].startswith(original_content + "\n")
@@ -1174,7 +1139,7 @@ async def test_desktop_core_read_qualifies_mutation_after_result_delivery(host, 
             assert provider.read_reply == model_json(json.loads(saved))
 
         operations = [operation for operation, _ in host.calls]
-        assert operations.count("core/read") == read_attempts and operations.count("core/mutate") == 1
+        assert operations.count("core/read") == 1 and operations.count("core/mutate") == 1
         assert operations.index("visibility/commit") < operations.index("core/mutate")
     finally:
         await manager.aclose()
@@ -1312,6 +1277,7 @@ async def test_full_handoff_queue_still_closes_skipped_turn_without_blocking(hos
     runtime.tasks.add(stalled)
     try:
         await runtime.refresh(SimpleNamespace(agent=agent), turn)
+        await runtime._refresh_task
         runtime.schedule(turn)
         runtime.end_turn(turn)
         await asyncio.gather(*tuple(runtime._close_tasks))
@@ -1867,8 +1833,8 @@ async def test_desktop_acp_trace_correlates_recall_tools_model_rounds_and_qa(tmp
         await process.aclose()
 
 
-@pytest.mark.parametrize("code", ["AUTH_REQUIRED", "IDENTITY_CHANGED", "MEMORY_DISABLED", "MEMORY_SESSION_RETIRED"])
-async def test_revocation_removes_preload_from_next_model_request(tmp_path, host, code):
+@pytest.mark.parametrize("code", ["AUTH_REQUIRED", "IDENTITY_CHANGED", "MEMORY_DISABLED", "MEMORY_SESSION_RETIRED", None])
+async def test_search_appends_qa_to_current_turn_and_removes_preload_on_revocation(tmp_path, host, code):
     from copy import deepcopy
 
     class SearchThenAnswer(RecordingLLM):
@@ -1883,6 +1849,10 @@ async def test_revocation_removes_preload_from_next_model_request(tmp_path, host
 
     async def denied(operation, payload):
         if operation == 'search':
+            if code is None:
+                return httpx.Response(200, json={'protocol': 2, 'identity_epoch': host.bootstrap['identity_epoch'],
+                                                'ok': True, 'data': {'results': [{
+                                                    'resource_type': 'qa_chunk', 'snippet': 'device busy E173'}]}})
             return httpx.Response(403, json={'protocol': 2, 'identity_epoch': host.bootstrap['identity_epoch'],
                                             'ok': False, 'error': {'code': code}})
     host.before = denied
@@ -1898,14 +1868,148 @@ async def test_revocation_removes_preload_from_next_model_request(tmp_path, host
     try:
         assert (await session.agent.tools['tool_search'].execute(tool_names=['memory_search'])).success
         async with memory_user_turn(session, user_text='question', session_id='session-1', turn_id='turn-1'):
+            await wait_for_context(session)
             session.agent.add_user_message('question')
             _ = [event async for event in session.run_events(options=session.build_run_options(logger=None))]
-            assert session.memory_manager.current_scope is None
+            assert (session.memory_manager.current_scope is None) == (code is not None)
         assert len(model.requests) == 2
         assert 'profile-unique-data' in str(model.requests[0]['messages'])
         failure = next(m for m in model.requests[1]['messages'] if m.role == 'tool' and m.name == 'memory_search')
-        assert code in str(failure.content)
+        if code is None:
+            sent = model.requests[1]['messages']
+            assert sent[0].content == model.requests[0]['messages'][0].content
+            assert sent.index(failure) > max(i for i, message in enumerate(sent) if message.role == 'user')
+            assert 'device busy E173' in failure.content
+            assert 'device busy E173' not in str(sent[:sent.index(failure)])
+            return
+        assert failure.content == "[]"
         assert 'profile-unique-data' not in str(model.requests[1]['messages'])
     finally:
         await session.aclose()
         await process.aclose()
+
+
+@pytest.mark.parametrize("gate_kind", ["attempt", "snapshot", "host"])
+async def test_provider_receives_request_while_optional_memory_is_gated(tmp_path, host, monkeypatch, gate_kind):
+    from concurrent.futures import Future
+    from box_agent.agent_service import AgentService
+    from box_agent.api import RunRequest
+    from box_agent.desktop_memory.transport import MemoryHostTransport
+
+    class Provider(RecordingLLM):
+        tight = False
+
+        def estimate_text_tokens(self, text):
+            if self.tight and "profile-unique-data" in text:
+                return 10**7
+            return len(text.encode("utf-8")) // 3
+
+        async def generate_stream(self, **kwargs):
+            received.set()
+            async for event in super().generate_stream(**kwargs):
+                yield event
+
+    received = asyncio.Event()
+    log = SessionLog.create(tmp_path / "logs", session_id="s", cwd=tmp_path)
+    config = session_config(tmp_path)
+    config.agent.memory_backend_type = "desktop"
+    manager, model = backend(host), Provider()
+    session = await AgentSession.open(config=config, host=HostBindings(
+        llm_client=model, memory_manager=manager, tools=[], system_prompt="BASE", session_log=log,
+    ), options=SessionOptions(workspace_dir=tmp_path, profile="acp"))
+    release, entered = asyncio.Event(), asyncio.Event()
+    disk_release = threading.Event()
+    loop = asyncio.get_running_loop()
+    write = Future()
+    frames = asyncio.Queue()
+
+    async def watch(_, session_id, receive):
+        while True:
+            value, accepted = await frames.get()
+            receive(value)
+            accepted.set()
+
+    async def publish(turn, generation=1):
+        accepted = asyncio.Event()
+        binding = {"accountKey": "account-1", "officeIdentity": "personal", "identityEpoch": host.bootstrap["identity_epoch"],
+                   "subject": "subject-1", "sessionId": "s", "turnId": turn, "source": "cloud",
+                   "memoryGeneration": generation, "automaticAtStart": True, "onlineAtStart": True, "automaticRevision": 0}
+        frames.put_nowait(({"binding": binding, "sections": host.sections}, accepted))
+        await asyncio.wait_for(accepted.wait(), 3)
+
+    monkeypatch.setattr(MemoryHostTransport, "watch_preload", watch)
+    active = session.memory_manager
+    active.start_prompt_watch("s")
+    history = active.memory_history
+    if gate_kind == "attempt":
+        ordinary_stage = log.stage_ignorable
+        def stage(kind, data):
+            if kind != "memory/desktop-attempt":
+                return ordinary_stage(kind, data)
+            entered.set()
+            return write
+        monkeypatch.setattr(log, "stage_ignorable", stage)
+    elif gate_kind == "snapshot":
+        from box_agent.memory import SessionMemoryHistory
+        owner = SessionMemoryHistory("desktop", ("account-1", "personal", "subject-1", "cloud", 1)).name
+        read_snapshot = history._read_snapshot
+        log.append("memory/session-preload", {"backend": "desktop", "session_id": "s", "scope": owner, "block": "saved"}, ignorable=True)
+        log.flush()
+        def delayed(*args):
+            loop.call_soon_threadsafe(entered.set)
+            assert disk_release.wait(5)
+            raise OSError("transient read")
+        monkeypatch.setattr(history, "_read_snapshot", delayed)
+    else:
+        async def hold_context(operation, payload):
+            if operation == "context":
+                entered.set()
+                await release.wait()
+        host.before = hold_context
+
+    async def run(turn):
+        received.clear()
+        async with memory_user_turn(session, user_text="hello", session_id="s", turn_id=turn):
+            handle = await AgentService().start(RunRequest(turn, "s", "hello"), session=session)
+            await asyncio.wait_for(received.wait(), 3)
+            assert (await handle.result()).status.value == "completed"
+        return model.requests[-1]["messages"][0].content
+
+    try:
+        if gate_kind == "host":
+            await publish("one")
+            first = await run("one")
+            assert "profile-unique-data" in first
+            host.sections["profile"]["content"] = "edited"
+            await publish("two")
+            assert await run("two") == first
+            await publish("three", generation=2)
+            assert "## Memory Content" not in await run("three")
+            await publish("four")
+            assert await run("four") == first
+            model.tight = True
+            await publish("tight")
+            assert "## Memory Content" not in await run("tight")
+            model.tight = False
+            await publish("roomy")
+            assert await run("roomy") == first
+        else:
+            assert "## Memory Content" not in await run("one")
+            if gate_kind == "snapshot":
+                assert [e["data"]["block"] for e in log.events_of_type("memory/session-preload")] == ["saved"]
+                disk_release.set()
+                await session.memory_runtime._restore_task
+                monkeypatch.setattr(history, "_read_snapshot", read_snapshot)
+                await publish("restored")
+                session.memory_runtime.prepare_session(log, "s")
+                await session.memory_runtime._restore_task
+                assert "saved" in await run("restored")
+                assert len(list(log.events_of_type("memory/session-preload"))) == 1
+        await asyncio.wait_for(entered.wait(), 3)
+    finally:
+        release.set()
+        disk_release.set()
+        write.set_result(None)
+        await session.aclose()
+        await manager.aclose()
+        log.close()

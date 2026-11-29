@@ -2673,6 +2673,12 @@ class BoxACPAgent:
             if isinstance(error, OSError) and error.filename and Path(error.filename) == workspace:
                 raise _session_storage_error(error, "workspace") from error
             raise
+        prepare_memory = getattr(state.memory_runtime, "prepare_session", None)
+        if callable(prepare_memory) and not utility:
+            try:
+                prepare_memory(state.agent.session_log, upstream_session_id or session_id)
+            except Exception:
+                log.warn("memory", message="Native preload unavailable")
         self._sessions[session_id] = state
         return response
 

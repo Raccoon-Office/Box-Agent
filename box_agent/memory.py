@@ -22,10 +22,10 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from functools import lru_cache, wraps
+from functools import lru_cache, partial, wraps
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING, Any, AsyncIterator, Iterator
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Iterator
 
 from .llm.model_routing import resolve_model_client
 from .llm.task_budgets import (
@@ -3022,7 +3022,7 @@ def is_memsense_history_message(message: Message) -> bool:
 
 
 class MemoryHistory:
-    """管理会话系统记忆，并兼容历史用户消息中的快照。"""
+    """管理会话的每日系统记忆，并兼容历史用户消息中的快照。"""
 
     def __init__(self, backend: str, scope: tuple | None = None, *, prompt_type: str = "default") -> None:
         self.backend = backend
@@ -3033,18 +3033,19 @@ class MemoryHistory:
         self._system_log = None
         self._daily_blocks: dict[str, str] = {}
         self._daily_attempts: set[str] = set()
-        self._session_sources: dict[str, frozenset[str]] = {}
         self.set_scope(scope, prompt_type=prompt_type)
 
+    @property
+    def uses_system_prompt(self) -> bool:
+        return self.system_day is not None
+
     def begin_system_day(self, log: Any) -> None:
-        """桌面云端快照跟随会话；其他快照只恢复当天的记录。"""
+        """按运行时本地日期恢复会话当天的快照，旧日期和旧用户消息均不参与恢复。"""
         day = date.today().isoformat()
         if self.system_day == day and self._system_log is log:
             return
-        if self._system_log is not log:
-            self._session_sources.clear()
-        self._daily_blocks = {scope: self._daily_blocks[scope] for scope in self._session_sources}
         self.system_day, self._system_log = day, log
+        self._daily_blocks.clear()
         self._daily_attempts.clear()
         events = getattr(log, "events_of_type", None)
         if not callable(events):
@@ -3053,16 +3054,9 @@ class MemoryHistory:
             for event in events(_SYSTEM_MEMORY_EVENT):
                 data = event["data"]
                 scope, block = data.get("scope"), data.get("block")
-                if not isinstance(scope, str) or not isinstance(block, str):
-                    continue
-                sources = data.get("snapshot_sources")
-                if self.backend == "desktop" and isinstance(sources, list) and all(isinstance(key, str) for key in sources):
-                    self._session_sources[scope] = frozenset(sources)
-                elif data.get("day") != day:
-                    continue
-                self._daily_blocks[scope] = block
+                if data.get("day") == day and isinstance(scope, str) and isinstance(block, str):
+                    self._daily_blocks[scope] = block
         except Exception as error:
-            self._session_sources.clear()
             self._daily_blocks.clear()
             logger.warning("memory backend=%s operation=restore reason=%s", self.backend, type(error).__name__)
 
@@ -3075,17 +3069,9 @@ class MemoryHistory:
                 and self.name not in self._daily_attempts)
 
     def finish_system_refresh(self, block: str | None) -> None:
-        """同一会话固定桌面云端正文；原有分区或用户条目消失时重新取当前安全正文。"""
+        """同日仅加载一次；确认空结果也持久化，读取失败不覆盖已确认的记录。"""
         scope = self.name
-        if scope is None:
-            return
-        sources = self._current_sources
-        if sources is not None:
-            pinned = self._session_sources.get(scope)
-            if block is None or (pinned is not None and pinned <= sources):
-                return
-            self._session_sources[scope] = sources
-        elif not self.needs_system_refresh():
+        if scope is None or not self.needs_system_refresh():
             return
         self._daily_attempts.add(scope)
         if block is None:
@@ -3094,23 +3080,18 @@ class MemoryHistory:
         log = self._system_log
         if callable(getattr(log, "events_of_type", None)):
             try:
-                data: dict[str, Any] = {"day": self.system_day, "scope": scope, "block": block}
-                if sources is not None:
-                    data["snapshot_sources"] = sorted(sources)
-                log.append(_SYSTEM_MEMORY_EVENT, data, ignorable=True)
+                log.append(_SYSTEM_MEMORY_EVENT, {"day": self.system_day, "scope": scope, "block": block}, ignorable=True)
                 log.flush()
             except Exception as error:
                 logger.warning("memory backend=%s operation=persist reason=%s", self.backend, type(error).__name__)
 
-    def set_scope(self, scope: tuple | None, *, prompt_type: str = "default",
-                  snapshot_sources: set[str] | None = None) -> None:
+    def set_scope(self, scope: tuple | None, *, prompt_type: str = "default") -> None:
         # 沿用已有快照命名空间，让认识此标记的旧版本也能过滤新后端快照。
         kind = "" if self.backend == "memsense" else f"{self.backend}:"
         self.prompt_type = prompt_type
-        self._current_sources = frozenset(snapshot_sources) if snapshot_sources is not None else None
         if scope is not None and prompt_type == "memsense":
-            # 旧桌面快照没有用户维护正文的指纹，升级时重新验证可见内容。
-            scope = (*scope, "memsense-prompt-v4" if self.backend == "desktop" else "memsense-prompt-v1")
+            # 升级后重新生成当天的分区快照，避免复用含旧分区的正文。
+            scope = (*scope, "memsense-prompt-v2" if self.backend == "desktop" else "memsense-prompt-v1")
         digest = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest() if scope is not None else None
         self.name = _MEMORY_HISTORY_PREFIX + kind + digest if digest else None
         self.pending: Message | None = None
@@ -3165,6 +3146,160 @@ class MemoryHistory:
         if current is not None:
             return [*compacted, current]
         return compacted
+
+
+class SessionMemoryHistory(MemoryHistory):
+    """Pin the first model request's snapshot, including a cache miss, in its session log."""
+
+    def __init__(self, backend: str, scope: tuple | None = None) -> None:
+        super().__init__(backend, scope, prompt_type="session")
+        self.session_id: str | None = None
+        self._pinned: tuple[str | None, str] | None = None
+        self._candidate = ""
+        self._request_block = ""
+        self._visible_scope: str | None = None
+
+        self._restore_pending = False
+        self._sent_during_restore = False
+
+    def bind_session(self, log: Any, session_id: str) -> None:
+        self._candidate = ""
+        self._request_block = ""
+        self._visible_scope = None
+        if self._system_log is log and self.session_id == session_id:
+            return
+        self._system_log, self.session_id = log, session_id
+        self._pinned = None
+        self._sent_during_restore = False
+        self._restore_pending = callable(getattr(log, "events_of_type", None)) and (
+            not hasattr(log, "has_event_type") or any(log.has_event_type(kind) for kind in (
+                "memory/session-preload", "assistant/message", "request/header", _SYSTEM_MEMORY_EVENT)))
+
+    def _read_snapshot(self, log: Any, session_id: str, end: int | None) -> tuple[tuple[str | None, str] | None, bool]:
+        for event in log.events_of_type("memory/session-preload"):
+            data = event["data"]
+            if data.get("backend") == self.backend and data.get("session_id") == session_id:
+                scope, block = data.get("scope"), data.get("block")
+                return ((scope, block) if isinstance(scope, str) and isinstance(block, str) else (None, "")), False
+        kind = "desktop:" if self.backend == "desktop" else ""
+        legacy_scope = re.compile(re.escape(_MEMORY_HISTORY_PREFIX + kind) + r"[0-9a-f]{64}")
+        if (any(end is None or e.get("seq", 0) < end for e in log.events_of_type("assistant/message"))
+                or any(legacy_scope.fullmatch(str(e["data"].get("scope", "")))
+                       for e in log.events_of_type(_SYSTEM_MEMORY_EVENT))):
+            return (None, ""), True
+        # A crash after dispatch and before the next ordinary checkpoint leaves
+        # the request header but no confirmed preload. Never select newer text
+        # for that session. A clean pre-dispatch cancellation is retryable.
+        unsent = {(e["data"].get("turn"), e["data"]["undispatchedHeaderSeq"]) for e in log.events_of_type("turn/end")
+                  if type(e["data"].get("undispatchedHeaderSeq")) is int}
+        if any((end is None or e.get("seq", 0) < end) and (e["data"].get("turn"), e.get("seq")) not in unsent
+               for e in log.events_of_type("request/header")):
+            return (None, ""), True
+        return None, False
+
+    def begin_session(self, log: Any, session_id: str) -> None:
+        self.bind_session(log, session_id)
+        if self._restore_pending:
+            try:
+                self._pinned, legacy = self._read_snapshot(log, session_id, None)
+                if legacy:
+                    self._persist_snapshot(log, session_id, self._pinned)
+                self._restore_pending = False
+            except Exception as exc:
+                logger.warning("memory operation=restore reason=%s", type(exc).__name__)
+
+    async def restore_session(self, log: Any, session_id: str, end: int | None) -> None:
+        if not self._restore_pending:
+            return
+        from .session_log import run_session_io
+
+        try:
+            snapshot, legacy = await run_session_io(self._read_snapshot, log, session_id, end)
+            if self._system_log is not log or self.session_id != session_id or not self._restore_pending:
+                return
+            self._pinned = None if legacy else snapshot
+            self._restore_pending = False
+            if legacy or (snapshot is None and self._sent_during_restore):
+                _, persist = self.claim_snapshot(None, "")
+                if persist is not None:
+                    from .session_log import run_session_write
+                    await run_session_write(log, persist)
+        except Exception as exc:
+            logger.warning("memory operation=restore reason=%s", type(exc).__name__)
+
+    @property
+    def uses_system_prompt(self) -> bool:
+        return self.session_id is not None
+
+    @property
+    def frozen(self) -> bool:
+        return self._pinned is not None
+
+    @property
+    def has_pinned_content(self) -> bool:
+        return bool(self._pinned and self._pinned[1])
+
+    def offer(self, content: str) -> None:
+        self._candidate = content
+
+    def select_for_request(self) -> None:
+        self._visible_scope = self.name
+        if self._restore_pending:
+            self._request_block = ""
+        elif self._pinned is None:
+            self._request_block = self._candidate
+        else:
+            scope, block = self._pinned
+            self._request_block = block if scope == self.name else ""
+
+    @property
+    def selected_snapshot(self) -> tuple[str | None, str]:
+        return self._visible_scope, self._request_block
+
+    def omit_for_request(self) -> None:
+        self._request_block = ""
+
+    def claim_snapshot(self, scope: str | None, block: str) -> tuple[bool, Callable[[], None] | None]:
+        """Select on the session loop at provider dispatch. Disk work follows independently."""
+        if self._restore_pending:
+            self._sent_during_restore = True
+            return not block, None
+        persist = None
+        if self._pinned is None and self.session_id is not None:
+            saved = (scope, block) if scope == self.name else (None, "")
+            self._pinned = saved
+            log, session_id = self._system_log, self.session_id
+            if callable(getattr(log, "stage_ignorable", None)):
+                data = {"backend": self.backend, "session_id": session_id, "scope": saved[0], "block": saved[1]}
+                try:
+                    def confirmed(result):
+                        if result.exception() is not None:
+                            logger.warning("memory operation=persist reason=%s", type(result.exception()).__name__)
+                    log.stage_ignorable("memory/session-preload", data).add_done_callback(confirmed)
+                except Exception as exc:
+                    logger.warning("memory operation=persist reason=%s", type(exc).__name__)
+            elif callable(getattr(log, "events_of_type", None)):
+                persist = partial(self._persist_snapshot, log, session_id, saved)
+        permitted = not block or (self._pinned == (scope, block) and self.name == scope)
+        if not permitted:
+            self.omit_for_request()
+        return permitted, persist
+
+    def _persist_snapshot(self, log: Any, session_id: str, snapshot: tuple[str | None, str]) -> None:
+        try:
+            scope, block = snapshot
+            log.append("memory/session-preload", {"backend": self.backend, "session_id": session_id,
+                       "scope": scope, "block": block}, ignorable=True)
+            log.flush()
+        except Exception as exc:
+            # The request is already in flight. Retain its exact in-process prefix.
+            logger.warning("memory operation=persist reason=%s", type(exc).__name__)
+
+    @property
+    def system_block(self) -> str:
+        if self.name and self._visible_scope == self.name:
+            return self._request_block
+        return ""
 
 
 _local_history: ContextVar[tuple[MemoryManager, MemoryHistory] | None] = ContextVar("local_memory_history", default=None)
@@ -3234,23 +3369,25 @@ def _memory_block_template(prompt_type: str) -> str:
     """读取随运行时发布的记忆模板。"""
     from .config import Config
 
-    return (Config.get_bundled_config_dir() / f"memory_block_{prompt_type}.md").read_text(encoding="utf-8")
+    try:
+        return (Config.get_bundled_config_dir() / f"memory_block_{prompt_type}.md").read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        logger.warning("memory operation=template reason=%s", type(exc).__name__)
+        return ""
 
 
 @lru_cache(maxsize=1)
 def _memsense_prompt_parts() -> tuple[str, dict[str, str]]:
     """解析内置模板的小节，按占位符填充并保留模板顺序。"""
     head, *sections = re.split(r"(?m)(?=^### )", _memory_block_template("memsense"))
-    return head.rstrip(), {
-        re.search(r"\{[A-Z_]+\}", section).group(): section.strip()
-        for section in sections
-    }
-
-
-def memsense_content_overhead(slots: set[str]) -> int:
-    """预留非空分区的标题、规则、围栏和分隔空行。"""
-    _, sections = _memsense_prompt_parts()
-    return sum(len(sections[slot]) - len(slot) + 2 for slot in slots)
+    parts = {}
+    for section in sections:
+        slot = re.search(r"\{[A-Z_]+\}", section)
+        if slot is None:
+            logger.warning("memory operation=template reason=invalid_section")
+            return "", {}
+        parts[slot.group()] = section.strip()
+    return (head.rstrip(), parts) if parts else ("", {})
 
 
 def render_memsense_content(values: dict[str, str], *, limit: int | None) -> str:
@@ -3273,17 +3410,39 @@ def render_memsense_content(values: dict[str, str], *, limit: int | None) -> str
     return "\n\n".join(rendered)
 
 
+LONG_TERM_SECTIONS = (
+    ("user_items", "{USER_ITEMS}", 2400),
+    ("profile", "{USER_PROFILE}", 1200),
+    ("automatic", "{LONG_TERM_MEMORY}", 1400),
+)
+
+
+def format_long_term(entries: dict[str, list[str]], limit: int = 6000) -> str:
+    values = {}
+    for key, slot, budget in LONG_TERM_SECTIONS:
+        bodies = []
+        for body in entries.get(key, ()):
+            cost = len(body) + (2 if bodies else 0)
+            if body and cost <= budget:
+                bodies.append(body)
+                budget -= cost
+        values[slot] = "\n\n".join(bodies)
+    return render_memsense_content(values, limit=limit)
+
+
 def place_memory_block(prompt: str, block: str, *, reserve: bool = False, prompt_type: str = "default") -> str:
     """在指定位置渲染记忆块，兼容旧模板的正文槽位和追加方式。"""
     template = _memory_block_template("default")
-    if prompt_type == "memsense":
+    if prompt_type == "session" and not block:
+        rendered = ""
+    elif prompt_type in {"memsense", "session"}:
         head, _ = _memsense_prompt_parts()
-        rendered = f"{head}\n\n{block}" if block else head
+        rendered = f"{head}\n\n{block}" if head and block else head
     else:
         rendered = template.replace(_MEMORY_CONTENT_SLOT, block, 1).rstrip()
     # 基础提示保存已渲染的空模板。只替换该位置紧跟的正文，移除正文时保留规则。
     empty = template.replace(_MEMORY_CONTENT_SLOT, "", 1).rstrip()
-    if empty in prompt:
+    if empty and empty in prompt:
         before, _, after = prompt.partition(empty)
         existing = _MEMORY_BLOCK_RE.match(after, len(after) - len(after.lstrip("\n")))
         if existing is not None:
@@ -3295,13 +3454,13 @@ def place_memory_block(prompt: str, block: str, *, reserve: bool = False, prompt
         if slot:
             return before + rendered + after.replace(MEMORY_BLOCK_SLOT, "")
 
-    if prompt_type == "memsense":
+    if prompt_type in {"memsense", "session"}:
         # 旧内置模板曾直接写入这一条规则，原位升级以免生成两组规则。
         old_rules = template.split("\n\n## Memory Content", 1)[0].replace("## Memory Rules\n", "## Memory Rules\n\n", 1)
-        if old_rules in prompt:
+        if old_rules and old_rules in prompt:
             return _MEMORY_BLOCK_RE.sub("", prompt).replace(old_rules, rendered, 1)
 
-    replacement = (rendered if prompt_type == "memsense" else
+    replacement = (rendered if prompt_type in {"memsense", "session"} else
                    block or (f"{_MEMORY_START}\n{_MEMORY_END}" if reserve else ""))
     if MEMORY_CONTEXT_SLOT in prompt:
         # 显式占位优先，清除旧块和重复占位，避免记忆不断累积。
@@ -3619,8 +3778,8 @@ class MemsenseMemoryBackend(ExternalMemoryBackend):
         super().__init__(*args, **kwargs)
         self.capabilities = frozenset({"recall", "read", "search", "save", "write", "edit"})
         if self.backend_type == "memsense":
-            self.memory_history = MemoryHistory(
-                "memsense", (self.config.base_url.rstrip("/"), self.tenant_id, self.user_id), prompt_type="memsense",
+            self.memory_history = SessionMemoryHistory(
+                "memsense", (self.config.base_url.rstrip("/"), self.tenant_id, self.user_id),
             )
         # 会话装配会复制后端；记录仅用于显式先读校验，不成为新的持久化状态源。
         self._core_read_records: dict[str, dict[str, Any]] = {}
@@ -3816,14 +3975,14 @@ class MemsenseMemoryBackend(ExternalMemoryBackend):
             )
             return str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
 
-    async def _read_file(self, path: str, **context: Any) -> str:
+    async def _read_file(self, path: str, *, storage: bool = False, **context: Any) -> str:
         data = await self._post("read", "/v1/memory/files/read",
                                 {**self._identity_payload(), "path": path}, **context)
         if not isinstance(data, dict) or not isinstance(data.get("content"), str):
             self.log_failure("read", "invalid_file_response", **context)
             raise MemoryBackendError("memsense read 返回的文件内容格式无效")
         content = data["content"]
-        if path in self._CORE_PATHS:
+        if path in self._CORE_PATHS and not storage:
             return self._ENTRY_OPEN_RE.sub("<mem>", content)
         return content
 
@@ -3850,8 +4009,7 @@ class MemsenseMemoryBackend(ExternalMemoryBackend):
                 break
         return content[:cutoff].rstrip() + suffix
 
-    def _format_context(self, files: list[tuple[str, str]], *, require_complete: bool = False,
-                        for_system_prompt: bool = False) -> str:
+    def _format_context(self, files: list[tuple[str, str]], *, require_complete: bool = False) -> str:
         """后端拥有分区语义；模板和通用后端不感知 MemSense 文件布局。"""
         sections: list[tuple[str, str, str]] = []
         for path, content in files:
@@ -3866,24 +4024,6 @@ class MemsenseMemoryBackend(ExternalMemoryBackend):
                 sections.append((title, path, content.strip()))
         if not sections:
             return ""
-        if for_system_prompt:
-            slots = dict(zip(self._CORE_PATHS, ("{USER_PROFILE}", "{LONG_TERM_MEMORY}"), strict=True))
-            date_slot = "{DATE_MEMORY_BLOCK}"
-            overhead = memsense_content_overhead({slots.get(path, date_slot) for _, path, _ in sections})
-            overhead += sum(len(title) + 3 for title, path, _ in sections if path not in slots)
-            budget = max(0, (self.config.context_max_chars - overhead) // len(sections))
-            values: dict[str, list[str]] = {}
-            for title, path, content in sections:
-                clipped = self._clip_context_file(content, path, budget)
-                if clipped:
-                    slot = slots.get(path, date_slot)
-                    values.setdefault(slot, []).append(f"{title}\n{clipped}" if slot == date_slot else clipped)
-            rendered = render_memsense_content(
-                {slot: "\n\n".join(items) for slot, items in values.items()}, limit=self.config.context_max_chars,
-            )
-            if not rendered and require_complete:
-                raise MemoryBackendError("MemSense 预载预算不足，无法提供有效快照。")
-            return rendered
         prefix = "# Memory Context\n\n以下是历史记忆，仅作为背景信息使用。"
         date_heading = "## Recent Date Memory"
         has_dates = any(path not in self._CORE_PATHS for _, path, _ in sections)
@@ -3910,6 +4050,28 @@ class MemsenseMemoryBackend(ExternalMemoryBackend):
 
     async def load_context(self, *, query: str, require_complete: bool = False,
                            for_system_prompt: bool = False, **context: Any) -> str:
+        if for_system_prompt:
+            profile, memory = await asyncio.gather(*(self._read_file(path, storage=True, **context)
+                                                     for path in self._CORE_PATHS), return_exceptions=True)
+            sections: dict[str, list[str]] = {"profile": [], "user_items": [], "automatic": []}
+            for key, raw in (("profile", profile), ("automatic", memory)):
+                if not isinstance(raw, str):
+                    self.log_failure("preload", "core_read_unavailable")
+                    return ""
+                if not raw.strip():
+                    continue
+                if not re.search(r"</?mem(?: |>)", raw):
+                    sections[key].append(raw)
+                    continue
+                try:
+                    entries = self._parse_core_entries(raw, storage=True)
+                except MemoryEditError:
+                    self.log_failure("preload", "invalid_core_format")
+                    return ""
+                for entry in sorted(entries, key=lambda entry: entry.time, reverse=True):
+                    target = "user_items" if key == "automatic" and int(entry.priority) < 1 else key
+                    sections[target].append(entry.body)
+            return format_long_term(sections, min(6000, self.config.context_max_chars))
         paths = [*self._CORE_PATHS, *self._date_paths(context.get("timestamp"))]
         # 持久快照会取代整份旧内容，不能把读取失败的文件误判成已删除。
         values = await asyncio.gather(*(self._read_file(path, **context) for path in paths), return_exceptions=True)
@@ -3917,7 +4079,7 @@ class MemsenseMemoryBackend(ExternalMemoryBackend):
             raise MemoryBackendError("MemSense 部分或全部预载文件读取失败。")
         return self._format_context(
             [(path, value) for path, value in zip(paths, values) if isinstance(value, str)],
-            require_complete=require_complete, for_system_prompt=for_system_prompt,
+            require_complete=require_complete,
         )
 
     async def read_memory(self, path: str = "") -> str:
@@ -3975,6 +4137,30 @@ class MemoryRuntime:
         self._refresh_task: asyncio.Task | None = None
         self._refresh_cancel: asyncio.Event | None = None
 
+        self._warm_task: asyncio.Task[str] | None = None
+        self._restore_task: asyncio.Task | None = None
+
+    def prepare_session(self, log: Any, session_id: str) -> None:
+        history = getattr(self.backend, "memory_history", None)
+        if not isinstance(history, SessionMemoryHistory):
+            return
+        history.bind_session(log, session_id)
+        if history._restore_pending and (self._restore_task is None or self._restore_task.done()):
+            self._restore_task = asyncio.create_task(
+                history.restore_session(log, session_id, getattr(log, "event_count", None)),
+                name="memory-snapshot-restore",
+            )
+
+    def warm_preload(self) -> None:
+        if self._warm_task is None:
+            async def warm():
+                try:
+                    return await self.backend.load_context(query="", for_system_prompt=True)
+                except Exception as exc:
+                    self.backend.log_failure("preload", type(exc).__name__)
+                    return ""
+            self._warm_task = asyncio.create_task(warm(), name="memory-preload")
+
     def request_cancel(self) -> None:
         """Wake a remote preload without cancelling the host's prompt task."""
         if self._refresh_cancel is not None:
@@ -3989,9 +4175,19 @@ class MemoryRuntime:
 
         history = getattr(self.backend, "memory_history", None)
         mapped_backend = self.backend.backend_type in _MAPPED_MEMORY_BACKENDS
-        desktop = self.backend.backend_type == "desktop"
         log = getattr(session.agent, "session_log", None)
         self.backend.log_context = {"session_id": turn.session_id, "turn_id": turn.turn_id}
+        if isinstance(history, SessionMemoryHistory):
+            self.prepare_session(log, turn.session_id)
+            session.memory_block = None
+            if not history.frozen and not history._restore_pending and not getattr(session, "cancelled", False):
+                self.warm_preload()
+                if self._warm_task.done():
+                    history.offer(self._warm_task.result())
+                else:
+                    self._warm_task.add_done_callback(
+                        lambda task: history.offer(task.result()) if not task.cancelled() else None)
+            return
         if history is not None:
             await run_session_write(log, history.begin_system_day, log)
             if mapped_backend:
@@ -4000,19 +4196,14 @@ class MemoryRuntime:
                 except Exception as exc:
                     history.set_scope(None)
                     self.backend.log_failure("recall", type(exc).__name__)
-            # 桌面每轮核对宿主授权并读取已确认的当前快照。
-            if not desktop and not history.needs_system_refresh():
+            if not history.needs_system_refresh():
                 session.memory_block = history.system_block or None
                 return
         if getattr(session, "cancelled", False):
             return
         self._refresh_cancel = asyncio.Event()
-        prompt_options = ({"for_system_prompt": True} if history is not None
-                          and self.backend.backend_type in {"desktop", "memsense"} else {})
-        if history is not None and self.backend.backend_type == "memsense":
-            prompt_options["require_complete"] = True
         self._refresh_task = asyncio.create_task(self.backend.load_context(
-            query=turn.user, timestamp=turn.timestamp, **self.backend.log_context, **prompt_options,
+            query=turn.user, timestamp=turn.timestamp, **self.backend.log_context,
         ), name="memory-refresh")
         cancelled = asyncio.create_task(self._refresh_cancel.wait())
         try:
@@ -4028,9 +4219,7 @@ class MemoryRuntime:
             await asyncio.gather(self._refresh_task, cancelled, return_exceptions=True)
             self._refresh_task = None
             self._refresh_cancel = None
-        # 三分区正文已经完成预算裁剪和围栏渲染，直接写入快照。
-        block = ((content or "") if history is not None and history.prompt_type == "memsense"
-                 else external_memory_block(content or "", self.backend.config.context_max_chars))
+        block = external_memory_block(content or "", self.backend.config.context_max_chars)
         if history is not None:
             await run_session_write(log, history.finish_system_refresh, block if content is not None else None)
             session.memory_block = history.system_block or None
@@ -4056,6 +4245,9 @@ class MemoryRuntime:
     def end_turn(self, turn: _MemoryTurn) -> None:
         """清除本轮候选，已交付的运行时消息仍由会话历史持有。"""
         history = getattr(self.backend, "memory_history", None)
+        if isinstance(history, SessionMemoryHistory) and self._refresh_task is not None:
+            self._refresh_task.cancel()
+            self._refresh_task = None
         if history is not None:
             history.stage(None)
 
@@ -4080,6 +4272,14 @@ class MemoryRuntime:
         """关闭时有限等待已接收的任务，保证失败和放弃都有日志。"""
         self._closed = True
         self.request_cancel()
+        if self._restore_task is not None:
+            self._restore_task.cancel()
+            await asyncio.gather(self._restore_task, return_exceptions=True)
+        if self._warm_task is not None:
+            self._warm_task.cancel()
+            await asyncio.gather(self._warm_task, return_exceptions=True)
+        if isinstance(getattr(self.backend, "memory_history", None), SessionMemoryHistory) and self._refresh_task is not None:
+            self._refresh_task.cancel()
         if self._refresh_task is not None:
             await asyncio.gather(self._refresh_task, return_exceptions=True)
         pending = tuple(self.tasks)
@@ -4124,14 +4324,21 @@ async def memory_user_turn(session: Any, *, user_text: str, session_id: str,
     runtime.active = turn
     with runtime.user_turn_scope(turn):
         try:
-            await runtime.refresh(session, turn)
+            try:
+                await runtime.refresh(session, turn)
+            except Exception as exc:
+                logger.warning("memory operation=refresh reason=%s", type(exc).__name__)
+                session.memory_block = None
             yield turn
-        except BaseException:
-            raise
-        else:
-            runtime.schedule(turn)
+            try:
+                runtime.schedule(turn)
+            except Exception as exc:
+                logger.warning("memory operation=save reason=%s", type(exc).__name__)
         finally:
-            runtime.end_turn(turn)
+            try:
+                runtime.end_turn(turn)
+            except Exception as exc:
+                logger.warning("memory operation=cleanup reason=%s", type(exc).__name__)
             runtime.active = None
 
 

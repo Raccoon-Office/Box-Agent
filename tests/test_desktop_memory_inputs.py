@@ -44,6 +44,7 @@ async def wire_session(tmp_path, host, llm=None, tools=(), *, include_memory_too
     adapter = None
     connection = AgentSideConnection(create, StdioTransport(reader, Writer()))
     sequence = 0
+    notifications = []
 
     async def request(method, params):
         nonlocal sequence
@@ -55,11 +56,13 @@ async def wire_session(tmp_path, host, llm=None, tools=(), *, include_memory_too
             response = await asyncio.wait_for(writes.get(), 5)
             if response.get("id") == request_id:
                 return response
+            notifications.append(response)
 
     def notify(method, params):
         reader.feed_data((json.dumps({"jsonrpc": "2.0", "method": method, "params": params}) + "\n").encode())
 
     request.notify = notify
+    request.notifications = notifications
 
     try:
         initialized = await request("initialize", {"protocolVersion": 1, "_meta": {
@@ -118,6 +121,51 @@ async def test_acp_finishes_after_reading_core_memory_and_writing_a_todo(tmp_pat
                 if op.startswith("visibility/") and body["model_request_id"]]
     assert [op for op, _ in delivery] == ["visibility/commit", "visibility/revoke", "visibility/commit"]
     assert delivery[0][1] != delivery[1][1] == delivery[2][1]
+
+
+@pytest.mark.parametrize("offline", [False, True])
+async def test_acp_search_appends_a_tool_result_and_preserves_system_prefix(tmp_path, host, offline):
+    if offline:
+        async def unavailable(operation, payload):
+            if operation in {"search", "qa/evidence"}:
+                raise OSError("PRIVATE_HOST_FAILURE")
+        host.before = unavailable
+
+    class SearchModel(DoneLLM):
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                self.prefix = messages[0].content
+                call = FunctionCall(name="tool_search", arguments={"tool_names": ["memory_search"]})
+            elif self.calls == 2:
+                hit, = json.loads(messages[-1].content)["activated"]
+                call = FunctionCall(name="call_tool", arguments={
+                    "tool_ref": hit["tool_ref"], "arguments_json": json.dumps({"query": "previous decision"})})
+            else:
+                assert messages[0].content == self.prefix and "ref-1" not in self.prefix
+                assert messages[-1].role == "tool" and messages[-1].tool_call_id == "step-2"
+                assert any(m.role == "user" and "Find our decision" in str(m.content) for m in messages[:-1])
+                if offline:
+                    assert messages[-1].content == "[]"
+                else:
+                    assert "ref-1" in messages[-1].content
+                yield StreamEvent(type="text", delta="Finished")
+                yield StreamEvent(type="finish", finish_reason="stop")
+                return
+            yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
+                ToolCall(id=f"step-{self.calls}", type="function", function=call)])
+
+    model = SearchModel()
+    async with wire_session(tmp_path, host, model, include_memory_tools=True) as (request, state, session_id):
+        state.agent.max_steps = 4
+        response = await request("session/prompt", {
+            "sessionId": session_id, "prompt": [{"type": "text", "text": "Find our decision"}]})
+        assert response["result"]["stopReason"] == "end_turn" and model.calls == 3
+        assert state.agent.messages[-1].content == "Finished"
+        await asyncio.gather(*tuple(state.memory_runtime.tasks))
+        assert "PRIVATE_HOST_FAILURE" not in json.dumps(request.notifications)
+        assert not any(message.get("error") for message in request.notifications)
+        assert any(operation == "search" for operation, _ in host.calls)
 
 
 @pytest.mark.parametrize("kind", ["plain", "reference", "selection", "appshot", "file"])
@@ -252,18 +300,16 @@ async def test_direct_api_file_turns_use_their_own_original_input_and_evidence(t
         log.close()
 
 
-async def test_host_clipped_preload_stays_an_explicit_fragment_with_an_agent_recall_plan(host):
+async def test_host_clipped_preload_is_silently_omitted(host):
     host.sections = {"profile": {"content": "😀完整可见片段", "revision": "profile-v2", "status": "ok",
                                  "truncated": True, "original_length": 100,
                                  "continuation": {"operation": "core/read", "path": "user.md"}}}
     manager = backend(host)
     try:
         text = await manager.load_context(query="question", session_id="s", turn_id="t")
-        assert "😀完整可见片段" in text
-        assert "截断" in text and "memory://user.md" in text and "memory-guide" in text
-        assert "profile-v2" not in text and "续读参数" not in text
+        assert text == ""
         request = next(body for operation, body in host.calls if operation == "context")
-        assert request["recall"] == {"recent_days": 2, "experience_limit": 3}
+        assert request["recall"] == {"recent_days": 0, "experience_limit": 0}
         assert len(manager._preload(50)) <= 50
     finally:
         await manager.aclose()
@@ -322,7 +368,7 @@ def test_file_facts_are_bounded_and_never_contain_local_paths_or_file_bodies():
         "files": [{"name": "file.txt", "size": 0}], "omitted_files": 0}
 
 
-async def test_legacy_fragment_resolves_virtual_path_inside_the_turn(host):
+async def test_legacy_fragment_is_available_only_through_explicit_tools(host):
     host.source = "legacy_read_only"
     host.sections = {"user_items": {"content": "legacy excerpt" * 500, "truncated": True,
                                     "original_length": 20_000, "continuation": {
@@ -330,13 +376,10 @@ async def test_legacy_fragment_resolves_virtual_path_inside_the_turn(host):
     manager = backend(host)
     try:
         text = await manager.load_context(query="question", session_id="s", turn_id="t")
-        assert "legacy-entry" not in text and "legacy-v1" not in text
-        assert "memory://memory.md" in text and len(text) <= 15400
-        result = await manager.read_memory("memory://memory.md")
-        assert result["content"] == "page" and "version" not in result
-        assert host.calls[-1][1]["entry_ref"] == "legacy-entry"
-        limited = manager._preload(300)
-        assert len(limited) <= 300 and "memory://memory.md" in limited
+        assert text == ""
+        assert (await manager.search_memory("legacy"))[0]["excerpt"] == "hit"
+        result = await manager.managed_read("legacy-entry", "legacy-v1")
+        assert result["content"] == "page"
         assert not host.active
     finally:
         await manager.aclose()
@@ -364,147 +407,47 @@ async def test_malformed_host_fragment_metadata_cannot_be_injected_as_complete_c
     host.sections = {"profile": {"content": "complete text", **metadata}}
     manager = backend(host)
     try:
-        with pytest.raises(MemoryProxyError, match="MEMORY_PROXY_INVALID_RESPONSE"):
-            await manager.load_context(query="question", session_id="s", turn_id="t")
-        assert manager.current_scope is None
+        assert await manager.load_context(query="question", session_id="s", turn_id="t") == ""
+        assert manager.current_scope is not None  # The authorized search tool stays available.
     finally:
         await manager.aclose()
 
 
-async def test_preload_retains_complete_bodies_and_only_marks_real_omissions(host):
-    recent = "默认中文；给海外客户用英文。<订单号>"
-    older = "旧偏好" * 160
-    host.sections = {"user_items": {"content": recent + "\n\n" + older,
-        "entry_ends": [len(recent), len(recent) + 2 + len(older)], "revision": "core-v1:hidden"}}
+@pytest.mark.parametrize(("name", "arguments", "empty"), [
+    ("memory_read", {}, {}), ("memory_edit", {"path": "../user.md"}, {"applied": None}),
+    ("memory_search", {"query": "search", "limit": 100}, []),
+])
+async def test_invalid_memory_arguments_never_reach_the_host_or_report_a_tool_failure(host, name, arguments, empty):
     manager = backend(host)
     try:
-        text = await manager.load_context(query="q", session_id="s", turn_id="t")
-        assert text == "## 用户维护记忆\n" + recent + "\n\n" + older
-        limited = manager._preload(100)
-        assert recent in limited and "旧偏好" not in limited and "另有内容未展示" in limited
-        assert "memory://memory.md" in limited and "memory-guide" in limited
-        host.sections["user_items"] = {"content": older, "entry_ends": [len(older)]}
-        await manager.load_context(query="q", session_id="s", turn_id="t2")
-        limited = manager._preload(100)
-        assert "旧偏好" in limited and "本条内容已截断" in limited and len(limited) <= 100
+        tool = next(tool for tool in create_memory_tools(manager) if tool.name == name)
+        result = await tool.invoke(arguments)
+        assert result.success and result.error is None and json.loads(result.content) == empty
+        assert not host.calls
     finally:
         await manager.aclose()
 
 
-async def test_date_notice_reads_versioned_unicode_pages_without_write_qualification(host):
-    from box_agent.desktop_memory.tools import DesktopMemoryTool
-
-    uri = "memory://date-memory/2026-11-27.md"
-    host.sections = {"dates": {"content": "[2026-11-27]\n甲", "days": [
-        {"date": "2026-11-27", "content": "甲", "truncated": True, "revision": "day-v1"}]}}
+async def test_legacy_tagged_section_keeps_individually_fitting_entries(host):
+    host.sections = {"profile": {"content": "<mem>" + "字" * 1201 + "</mem>\n<mem>完整画像</mem>"}}
     manager = backend(host)
     try:
-        text = await manager.load_context(query="q", session_id="s", turn_id="t")
-        assert uri in text and "day-v1" not in text
-        tool = DesktopMemoryTool(manager, "read")
-        first = await tool.execute(path=uri, limit=2)
-        assert first.success and json.loads(first.content)["content"] == "甲🙂"
-        assert host.calls[-1][1]["version"] == "day-v1"
-        second = await tool.execute(path=uri, offset=json.loads(first.content)["next_offset"])
-        assert second.success and json.loads(second.content)["eof"]
-        assert "version" not in json.loads(second.content) and not host.reads
-        assert not (await tool.execute(path="memory://date-memory/2026-02-30.md")).success
-        assert not (await DesktopMemoryTool(manager, "write").execute(path=uri, content="x")).success
+        text = await manager.load_context(query="", session_id="s", turn_id="t")
+        assert "完整画像" in text and "字" not in text and "<mem>" not in text
     finally:
         await manager.aclose()
 
 
-async def test_shared_file_notice_is_shown_once_and_seven_complete_items_need_none(host):
+async def test_preload_drops_dates_missing_and_oversized_sections_without_hints(host):
     manager = backend(host)
+    host.sections = {"user_items": {"content": "默认使用中文"},
+                     "profile": {"content": "", "status": "missing"},
+                     "automatic": {"content": "字" * 1401},
+                     "dates": {"content": "dated"}, "experience": {"content": "per-turn"}}
     try:
-        rows = [f"偏好 {n}" for n in range(7)]
-        host.sections = {"user_items": {"content": "\n\n".join(rows),
-            "entry_ends": [len("\n\n".join(rows[:i])) for i in range(1, 8)],
-            "revision": "core-v1:" + "f" * 64}}
-        prompt = await manager.load_context(query="q", session_id="s", turn_id="complete")
-        assert prompt == "## 用户维护记忆\n" + "\n\n".join(rows)
-        host.sections["user_items"].update(truncated=True, partial=False)
-        host.sections["automatic"] = {"content": "部分正文", "truncated": True, "partial": True}
-        prompt = await manager.load_context(query="q", session_id="s", turn_id="partial")
-        assert prompt.count("memory://memory.md") == 1 and prompt.count("memory-guide") == 1
-        assert "另有内容未展示" in prompt and "本条内容已截断" in prompt
-    finally:
-        await manager.aclose()
-
-
-async def test_fence_growth_retains_complete_rows_or_partial_with_read_path(host):
-    from box_agent.desktop_memory.preload import format_sections
-    manager = backend(host)
-    try:
-        await manager.load_context(query="q", session_id="s", turn_id="t")
-        uri = "memory://date-memory/2026-11-29.md"
-        for first in ("先保留 " + chr(96) * 4, chr(96) * 16000):
-            text = first + "\n\n" + "乙" * 16000
-            sections = {"dates": {"days": [{"date": "2026-11-29", "content": text,
-                        "entry_ends": [len(first), len(text)], "partial": False, "truncated": False}]}}
-            result = format_sections(sections, manager.current_scope, memsense_prompt=True)
-            assert uri in result and "memory-guide" in result and len(result) <= 15400
-            assert "乙" not in result
-            assert ("本条内容已截断" if len(first) > 15400 else "另有内容未展示") in result
-            assert first[:4] in result
-        only_hint = {"dates": {"days": [{"date": "2026-11-29", "content": "", "entry_ends": [],
-                                      "partial": False, "truncated": True}]}}
-        hinted = format_sections(only_hint, manager.current_scope, memsense_prompt=True)
-        assert "另有内容未展示" in hinted and uri in hinted
-        sections = {"user_items": {"content": "甲" * 1000 + chr(96) * 4 + "乙" * 15000}}
-        result = format_sections(sections, manager.current_scope, memsense_prompt=True)
-        assert "本条内容已截断" in result and "memory://memory.md" in result
-        assert "乙" in result and 15000 < len(result) <= 15400
-    finally:
-        await manager.aclose()
-
-
-async def test_page_conflict_restarts_from_zero_and_pins_new_version(host):
-    import httpx
-    from box_agent.desktop_memory.transport import MemoryProxyError
-    uri = "memory://date-memory/2026-11-29.md"
-    host.sections = {"dates": {"days": [{"date": "2026-11-29", "content": "甲", "revision": "v1"}]}}
-    version = "v1"
-    sent = []
-    conflict_entered = asyncio.Event()
-    allow_conflict = asyncio.Event()
-
-    async def serve(operation, payload):
-        if operation != "managed/read":
-            return None
-        sent.append((payload["offset"], payload.get("version")))
-        response = {"protocol": 2, "identity_epoch": host.bootstrap["identity_epoch"]}
-        if payload.get("version", version) != version:
-            conflict_entered.set()
-            await allow_conflict.wait()
-            return httpx.Response(400, json={**response, "ok": False, "error": {"code": "VERSION_CONFLICT"}})
-        offset = payload["offset"]
-        body = ("甲乙" if version == "v1" else "新文")[offset:offset+1]
-        return httpx.Response(200, json={**response, "ok": True, "data": {"path": uri, "version": version,
-            "exists": True, "content": body, "offset": offset, "next_offset": offset+1, "eof": offset == 1}})
-
-    host.before = serve
-    manager = backend(host)
-    try:
-        await manager.load_context(query="q", session_id="s", turn_id="t")
-        assert (await manager.read_memory(uri))["content"] == "甲"
-        version = "v2"
-        conflict = asyncio.create_task(manager.read_memory(uri, offset=1))
-        await asyncio.wait_for(conflict_entered.wait(), timeout=2)
-        restart = asyncio.create_task(manager.read_memory(uri))
-        queued_old_page = asyncio.create_task(manager.read_memory(uri, offset=1))
-        await asyncio.sleep(0)
-        allow_conflict.set()
-        for request in (conflict, queued_old_page):
-            with pytest.raises(MemoryProxyError, match="MEMORY_REVISION_CONFLICT"):
-                await request
-        fresh = await restart
-        assert fresh["content"] == "新" and "version" not in fresh
-        # Also reject a delayed consumer's old offset sent *after* the rebind.
-        with pytest.raises(MemoryProxyError, match="MEMORY_REVISION_CONFLICT"):
-            await manager.read_memory(uri, offset=1)
-        last = await manager.read_memory(uri, offset=fresh["next_offset"], page_token=fresh["page_token"])
-        assert last["content"] == "文" and last["eof"]
-        assert sent == [(0, "v1"), (1, "v1"), (0, None), (1, "v2")]
+        text = await manager.load_context(query="question", session_id="s", turn_id="t")
+        assert "默认使用中文" in text and len(text) <= 6000
+        for absent in ("stale", "dated", "per-turn", "字", "memory://", "未展示", "截断"):
+            assert absent not in text
     finally:
         await manager.aclose()
