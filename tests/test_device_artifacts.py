@@ -34,7 +34,7 @@ async def test_cloud_delivery_without_artifacts_fails_child_and_wakes_parent(res
             return {"timedOut": False, "results": [snapshot]}
         return snapshot
 
-    broker = DeviceDelegations("parent", request, lambda: "turn", log, artifact_upload=True)
+    broker = DeviceDelegations("parent", request, lambda: "turn", log)
     broker.save({**target, "operationId": "op", "parentTurnId": "turn",
                  "status": "accepted", "seq": 0, "artifactDelivery": "cloud"})
     event = {**target, "operationId": "op", "seq": 1, "status": "succeeded", "complete": True}
@@ -69,11 +69,11 @@ async def test_cloud_delivery_survives_restart_and_wakes_parent_once(required):
             return state
         if params["operation"] == "session.wait":
             return {"timedOut": False, "results": [state]}
-        return {**target, **ref, "cloudFileRef": uri}
+        return {**target, **ref, "cloudFileRef": uri, "destinationDir": params["args"]["destinationDir"]}
 
     log = Log()
     def reopen():
-        return DeviceDelegations("parent", request, lambda: "turn", log, artifact_upload=True)
+        return DeviceDelegations("parent", request, lambda: "turn", log, cwd="/mnt/user/workspaces/cloud-reports")
 
     broker = reopen()
     args = {"deviceId": target["deviceId"], "instruction": "prepare report"}
@@ -82,6 +82,7 @@ async def test_cloud_delivery_survives_restart_and_wakes_parent_once(required):
     assert (await DeviceTool(broker, "session.start").invoke(args)).success
     first = calls[0]
     assert first["args"] == {key: value for key, value in args.items() if key != "deviceId"}
+    assert first.get("workspaceId") == ("cloud-reports" if required else None)
     op = first["operationId"]
 
     def update(seq, artifact):
@@ -114,9 +115,15 @@ async def test_cloud_delivery_survives_restart_and_wakes_parent_once(required):
         (await restored.query("session.wait", {"targets": [target]}))["results"][0],
     ]:
         assert result["result"]["artifactRefs"][0]["cloudFileRef"] == uri
-    assert (await DeviceTool(restored, "artifact.upload").invoke({**target, "artifactId": ref["artifactId"]})).success
-    with pytest.raises(ValueError, match="not owned"):
-        await restored.query("artifact.upload", {**target, "turnId": "other", "artifactId": "revision"})
+    fetch = DeviceTool(restored, "artifact.upload")
+    assert set(fetch.parameters["properties"]) == {"artifactId", "destinationDir"}
+    assert (await fetch.invoke({"artifactId": ref["artifactId"], "destinationDir": "reports/2026"})).success
+    assert calls[-1]["deviceId"] == target["deviceId"]
+    assert calls[-1]["workspaceId"] == "cloud-reports"
+    assert calls[-1]["args"] == {"sessionId": "child", "turnId": "child-turn",
+                                "artifactId": ref["artifactId"], "destinationDir": "reports/2026"}
+    with pytest.raises(ValueError, match="unknown or ambiguous"):
+        await restored.query("artifact.upload", {"artifactId": "other", "destinationDir": "."})
     with pytest.raises(ValueError, match="conflicting"):
         restored.event(update(3, {**ref, "cloudFileRef": uri + "-other"}))
     with pytest.raises(ValueError, match="unknown terminal"):
@@ -124,14 +131,10 @@ async def test_cloud_delivery_survives_restart_and_wakes_parent_once(required):
 
 
 @pytest.mark.asyncio
-async def test_transfer_failure_is_ready_and_older_sessions_keep_the_existing_tool_schema():
+async def test_transfer_failure_wakes_parent_with_source_error():
     async def request(_, params):
         return {**target, "status": "accepted"}
-    old = DeviceDelegations("p", request, lambda: "t")
-    assert "artifactDelivery" not in DeviceTool(old, "session.start").parameters["properties"]
-    with pytest.raises(ValueError, match="unsupported"):
-        DeviceTool(old, "artifact.upload")
-    run = DeviceDelegations("p", request, lambda: "t", Log(), artifact_upload=True)
+    run = DeviceDelegations("p", request, lambda: "t", Log(), cwd="/mnt/user/workspaces/cloud-reports")
     ack = await run.start("workstation", "prepare", artifact_delivery="cloud")
     event = {**target, "operationId": ack["operationId"], "seq": 1, "status": "failed",
              "deliveryStatus": "failed", "error": "SOURCE_CHANGED", "result": {"artifactRefs": [ref]}}
@@ -139,3 +142,60 @@ async def test_transfer_failure_is_ready_and_older_sessions_keep_the_existing_to
     run.end("t")
     assert run.next_wake()
     assert "SOURCE_CHANGED" in run.request_injections([])[0].content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["session.get_turn", "session.wait"])
+async def test_fetch_resolves_observed_artifact_before_terminal_event_after_restart(operation):
+    calls = []
+    snapshot = {**target, "status": "succeeded", "source": "device", "complete": True,
+                "seq": 2, "result": {"artifactRefs": [ref]}}
+    async def request(_, params):
+        calls.append(params["operation"])
+        if params["operation"] == "session.wait":
+            return {"timedOut": False, "results": [snapshot]}
+        if params["operation"] == "session.get_turn":
+            return snapshot
+        return {**target, **ref, "cloudFileRef": uri, "destinationDir": "."}
+
+    log = Log()
+    broker = DeviceDelegations("parent", request, lambda: "turn", log)
+    broker.save({**target, "operationId": "op", "parentTurnId": "turn", "status": "accepted", "seq": 0})
+    await broker.query(operation, {"targets": [target]} if operation == "session.wait" else target)
+    restored = DeviceDelegations("parent", request, lambda: "turn", log, cwd="/mnt/user/workspaces/cloud-reports/subdir")
+    args = {"artifactId": ref["artifactId"], "destinationDir": "."}
+    assert (await restored.query("artifact.upload", args))["cloudFileRef"] == uri
+    with pytest.raises(ValueError, match="destinationDir"):
+        await restored.query("artifact.upload", {**args, "destinationDir": "../outside"})
+    restored.save({**target, "deviceId": "other", "turnId": "other-turn", "operationId": "op2",
+                   "parentTurnId": "turn", "seq": 1, "status": "succeeded",
+                   "result": {"artifactRefs": [{**ref, "deviceId": "other"}]}})
+    with pytest.raises(ValueError, match="ambiguous"):
+        await restored.query("artifact.upload", args)
+    assert calls == [operation, "artifact.upload"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cwd", [
+    None, "../other", r"D:\RaccoonWork", "/tmp/my-project", "/mnt/user/workspaces",
+    "/mnt/user/workspaces-other/project", "/mnt/user/workspaces/", "/mnt/user/workspaces//p",
+    "/mnt/user/workspaces/p/../other", "/mnt/user/workspaces/p/reports%2fother",
+    "/mnt/user/workspaces/p/box-agent-home", "/mnt/user/workspaces/p/\ud800",
+])
+async def test_missing_cloud_workspace_only_affects_file_delivery(cwd):
+    calls = []
+    async def request(_, params):
+        calls.append(params)
+        return {**target, "status": "accepted"}
+    run = DeviceDelegations("parent", request, lambda: "t", cwd=cwd)
+    ack = await run.start(target["deviceId"], "summary only")
+    assert "workspaceId" not in calls[0]
+    run.event({"version": 1, "sessionId": "parent", "event": {
+        **target, "operationId": ack["operationId"], "seq": 1, "status": "succeeded",
+        "result": {"artifactRefs": [ref]},
+    }})
+    with pytest.raises(ValueError, match="workspace unavailable"):
+        await run.query("artifact.upload", {"artifactId": ref["artifactId"], "destinationDir": "."})
+    with pytest.raises(ValueError, match="workspace unavailable"):
+        await run.start(target["deviceId"], "deliver files", artifact_delivery="cloud")
+    assert len(calls) == 1
