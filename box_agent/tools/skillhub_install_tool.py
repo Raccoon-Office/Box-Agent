@@ -7,6 +7,7 @@ import json
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
+from .permissions import local_permission_request
 from .base import Tool, ToolResult
 from .skill_loader import Skill, SkillLoader
 
@@ -166,7 +167,7 @@ class SkillHubInstallTool(Tool):
             return ToolResult(
                 success=False,
                 error="USER_CONFIRMATION_REQUIRED: Skill marketplace installation needs approval.",
-                permission_request={
+                permission_request=local_permission_request({
                     "type": "permission_request",
                     "scope": "skillhub",
                     "requested_scope": f"install:{normalized_id}",
@@ -180,7 +181,7 @@ class SkillHubInstallTool(Tool):
                     "slug": normalized_candidate["slug"],
                     "name": normalized_candidate["name"],
                     "version": normalized_candidate["currentVersion"],
-                },
+                }),
                 raw_output={
                     "type": SKILLHUB_INSTALLATION_TYPE,
                     "status": "confirmation_required",

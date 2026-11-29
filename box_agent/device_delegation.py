@@ -53,11 +53,23 @@ RESULT_FIELDS = (*SNAPSHOT_FIELDS, "complete", "result", "error", "summary", "pe
 SNAPSHOT_STATUSES = READY | {"accepted", "running", "unknown", "requesting", "unknown_delivery", "rejected"}
 
 
+def approval_options(approval: dict) -> list[dict[str, str]]:
+    """Read ACP options, including snapshots written by the two-option relay."""
+    if "options" in approval:
+        return approval["options"]
+    if approval.get("decisions") == ["allow_once", "deny"]:
+        return [
+            {"optionId": "allow_once", "kind": "allow_once", "name": "仅本次允许"},
+            {"optionId": "deny", "kind": "reject_once", "name": "拒绝"},
+        ]
+    return []
+
+
 def approval_snapshot(value: Any) -> dict[str, Any]:
     fields = ("approvalRequestId", "title", "expiresAt")
     if (not isinstance(value, dict)
             or any(not isinstance(value.get(key), str) or not value[key].strip() for key in fields)
-            or value.get("decisions") != ["allow_once", "deny"]):
+            or len(value["title"]) > 4096):
         raise ValueError("invalid device approval descriptor")
     try:
         expires = datetime.fromisoformat(value["expiresAt"].replace("Z", "+00:00"))
@@ -65,7 +77,24 @@ def approval_snapshot(value: Any) -> dict[str, Any]:
             raise ValueError("missing timezone")
     except ValueError as exc:
         raise ValueError("invalid device approval expiry") from exc
-    return {**{key: value[key] for key in fields}, "decisions": ["allow_once", "deny"]}
+    options = approval_options(value)
+    if not isinstance(options, list) or not 1 <= len(options) <= 16:
+        raise ValueError("invalid device approval options")
+    seen: set[str] = set()
+    clean = []
+    for item in options:
+        if not isinstance(item, dict):
+            raise ValueError("invalid device approval option")
+        option_id, kind, name = (item.get(key) for key in ("optionId", "kind", "name"))
+        if (not isinstance(option_id, str) or not 1 <= len(option_id) <= 256
+                or any(ord(char) <= 32 or ord(char) == 127 for char in option_id)
+                or option_id in seen or not isinstance(name, str) or not name.strip()
+                or len(name) > 2048 or kind not in ("allow_once", "allow_always", "reject_once", "reject_always")):
+            raise ValueError("invalid device approval option")
+        seen.add(option_id)
+        clean.append({"optionId": option_id, "kind": kind, "name": name})
+    descriptor = {"options": clean} if "options" in value else {"decisions": ["allow_once", "deny"]}
+    return {**{key: value[key] for key in fields}, **descriptor}
 
 
 def permission_issue_snapshot(value: Any) -> dict[str, str]:
@@ -305,7 +334,7 @@ class DeviceDelegations:
         self, session_id: str,
         request: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]],
         turn_id: Callable[[], str], session_log: SessionLog | None = None, *, artifact_upload: bool = False,
-        ask_permission: Callable[[str, str, dict], Awaitable[str]] | None = None,
+        ask_permission: Callable[[str, str, dict], Awaitable[str | None]] | None = None,
     ) -> None:
         self.session_id = session_id
         self.artifact_upload = artifact_upload
@@ -599,11 +628,16 @@ class DeviceDelegations:
                 return
             record = self.operations[op]
             choice = record.get("approvalChoice", {})
+            offered_ids = {item["optionId"] for item in approval_options(approval)}
+            if choice.get("id") == approval_id and (
+                "decision" not in choice or (choice["decision"] is not None and choice["decision"] not in offered_ids)
+            ):
+                return
             if choice.get("id") != approval_id:
                 decision = await asyncio.wait_for(
                     self.ask_permission(self.session_id, record["deviceId"], approval), deadline - clock(),
                 )
-                if decision not in {"allow_once", "deny"}:
+                if decision is not None and decision not in offered_ids:
                     return
                 choice = {"id": approval_id, "decision": decision}
                 async with session_write_lock(self.log):
@@ -1207,6 +1241,10 @@ class DeviceDelegations:
                 continue
             current = project_artifacts({**current, "deviceId": record["deviceId"]},
                                         record.get("artifactDelivery") == "cloud")
+            old_card, new_card = record.get("approval"), current.get("approval")
+            if (old_card and new_card and old_card["approvalRequestId"] == new_card["approvalRequestId"]
+                    and old_card != new_card):
+                raise ValueError("conflicting device approval descriptor")
             # Payload fields belong to the current state, not to prior approval.
             record = {key: value for key, value in record.items()
                       if key not in {"result", "error", "summary", "observedAt", "complete", "approval",

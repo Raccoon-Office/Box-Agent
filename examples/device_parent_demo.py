@@ -73,6 +73,15 @@ class DeterministicLLM:
             if event.type == "text":
                 yield StreamEvent(type="finish", finish_reason="stop")
             return
+        if self._original_text(facts).strip() == "list desktop fixture":
+            if not tool_messages:
+                yield self._tool_call("search_files", {
+                    "path": str(Path.home() / "Desktop"), "target": "files", "pattern": "*.xlsx",
+                })
+            else:
+                yield StreamEvent(type="text", delta=str(tool_messages[-1].get("content", "")))
+                yield StreamEvent(type="finish", finish_reason="stop")
+            return
         if tool_messages:
             if (self._original_text(facts).strip() == "publish fixture report"
                     and tool_messages[-1].get("name") == "write_file"):

@@ -92,17 +92,25 @@
 }
 ```
 
-**等待文件审批**　当本地 ACP 发起 `session/request_permission` 时，核对本地 ACP 会话、在途请求，以及 `toolCall.rawInput.deviceApprovalTurnId` 等于根子轮 `t1`。当前可远端审批的是符合本地策略的用户主目录内单个具体文件的读或写。发 `waiting_approval` 时携带 `approval.{approvalRequestId,title,expiresAt,decisions}`，其中 `expiresAt` 带时区、`decisions` 为 `["allow_once","deny"]`。在父会话端展示具体文件和操作，仅在用户明确选择后提交决定。普通命令、目录授权及其他本机策略沿现有权限路径。
+**会话权限**　执行设备 A 用普通新会话的同一个权限设置创建子会话。标准（`default`）、扩展（`unrestricted_filesystem`）、完全访问（`full_access`）均遵循 A 的本地策略。用户切换后，下一个委派子会话读取新值。云端创建参数无需传档位。目录授权按 A 的子会话 ID 隔离。
+
+**等待工具审批**　A 收到本地 Box 的 `session/request_permission` 后，核对 ACP 会话、在途请求和 `toolCall.rawInput.deviceApprovalTurnId`。本地策略要求确认时，上报 `waiting_approval`。描述包含展示标题、带时区的有效期，以及 A 原始 ACP 选项的 ID、类型、名称和顺序。例如标准权限申请访问桌面目录，可以产生以下描述。
 
 ```json
-{"jsonrpc":"2.0","id":42,"method":"_device/permission_decision","params":{"deviceId":"PC-A","cloudSessionId":"cloud-1","sessionId":"remote-device-01","turnId":"t1","approvalRequestId":"approval-7","decision":"allow_once"}}
+{"approvalRequestId":"approval-7","title":"read · C:\\Users\\Alice\\Desktop · 授权目录 C:\\Users\\Alice\\Desktop","expiresAt":"2030-01-01T00:02:00Z","options":[{"optionId":"approve","kind":"allow_once","name":"仅本次允许"},{"optionId":"approve_session","kind":"allow_always","name":"始终允许此目录"},{"optionId":"reject","kind":"reject_once","name":"拒绝"}]}
 ```
 
-B 在 ACP `initialize` 的 `params._meta.deviceApprovalRelay` 传 `true` 开启审批中继。收到 `waiting_approval` 后云 Harness 在父会话发起标准 `session/request_permission`，携带 `params._meta.deviceApproval.{approvalRequestId,expiresAt}`、含设备和文件操作的标题，以及一次允许和拒绝选项。B 用原 RPC ID 向云 Harness 回答，审批卡持续到用户选择或到期，可跨父轮自然结束。云 Harness 关联原子轮后发出上例请求，2c 校验身份与归属后路由至 A。桌面再次校验目标、时效和允许选项，向原权限请求返回结果并应答 `{"applied":true}`。拒绝、过期、已取消或目标错配时文件操作不能被放行。答复用户问题本身不会获得文件权限。可按 `waiting_input → running → waiting_approval → running → succeeded` 验证同一逻辑子轮。
+B 在 ACP `initialize` 的 `params._meta.deviceApprovalRelay` 传 `true`。云 Harness 向 B 发起标准 `session/request_permission`，携带 `params._meta.deviceApproval.{approvalRequestId,expiresAt}`、设备及授权范围和原选项。B 用原 JSON-RPC ID 回答。用户选择某项时，云 Harness 将原 `optionId` 作为 `decision`，取消时传 JSON `null`。
+
+```json
+{"jsonrpc":"2.0","id":42,"method":"_device/permission_decision","params":{"deviceId":"PC-A","cloudSessionId":"cloud-1","sessionId":"remote-device-01","turnId":"t1","approvalRequestId":"approval-7","decision":"approve_session"}}
+```
+
+2c 校验身份与归属并路由至 A。A 核对当前子会话、子轮、审批 ID、有效期和可选值，回填原 ACP 请求并返回 `{"applied":true}`。本机 Box 按原策略应用决定。标准模式下，允许访问目录可在本轮或当前子会话内生效，取决于所选项。原策略直接允许或禁止的操作均维持其结果。计费有独立确认流程。父轮自然结束后仍可应答待办审批。
 
 同一会话重新 `session/resume` 时，B 移除上一次绑定的审批卡。恢复成功后，同一 `approvalRequestId` 可以对应新的 JSON-RPC ID，B 仅向当前请求应答。已记录选择且仍待交付时，Harness 沿用原选择。使用稳定 ID 的 `session/new` 重开时也恢复待办；只读 `session/load` 期间仅记录审批事件，直到会话进入执行状态。
 
-独立 mock 的 `--approval-running`、`--approval` 和 `--approval-resume` 分别覆盖父轮运行中、父轮自然结束、旧卡未点即恢复的路径。
+独立 mock 用 `--desktop-running`、`--desktop-ended` 对照标准档下普通会话和委派会话访问桌面的行为，用 `--desktop-extended` 和 `--desktop-full` 验证另两档。用 `--approval-resume` 验证旧卡未点即恢复。
 
 ### 补答后的本地历史
 
