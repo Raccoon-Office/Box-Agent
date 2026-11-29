@@ -723,12 +723,13 @@ async def test_desktop_pins_cloud_snapshot_per_session_and_revalidates_access_ev
     manager = backend(host)
     model = RecordingLLM()
     log = SessionLog.create(tmp_path / "logs", session_id="session-1", cwd=tmp_path)
-    # 上一版同一天写入的快照没有记录可见条目。
+    # 上一版只记录条目引用，无法验证原有正文是否还可见。
     old_scope = ("account-1", "personal", host.bootstrap["identity_epoch"], "subject-1", "cloud",
-                 host.generation, 0, True, "memsense-prompt-v2")
+                 host.generation, 0, True, "memsense-prompt-v3")
     old_digest = hashlib.sha256(json.dumps(old_scope, sort_keys=True).encode()).hexdigest()
     log.append("memory/system-snapshot", {
         "day": today.isoformat(), "scope": "memsense_memory:desktop:" + old_digest, "block": "升级前的桌面快照",
+        "snapshot_sources": ["user_items", "entry:old-ref"],
     }, ignorable=True)
     log.flush()
     session = await AgentSession.open(config=config, host=HostBindings(
@@ -753,6 +754,7 @@ async def test_desktop_pins_cloud_snapshot_per_session_and_revalidates_access_ev
     host.sections["user_items"]["continuation"] = {
         "operation": "managed/read", "refs": [{"entry_ref": "old-ref", "version": "v1"}],
     }
+    host.sections["user_items"]["content"] = "[old-ref @ v1]\nuser_items-unique-data"
     try:
         ready, host.sections = host.sections, {}
         assert "profile-unique-data" not in await turn("cold")
@@ -762,7 +764,7 @@ async def test_desktop_pins_cloud_snapshot_per_session_and_revalidates_access_ev
         assert "user_items-unique-data" in first and "升级前的桌面快照" not in first
         assert await turn(2) == first
         host.sections["profile"]["content"] = "更新后的桌面画像"
-        host.sections["user_items"]["content"] = "更新后的用户维护条目"
+        host.sections["user_items"]["content"] = "[old-ref @ v2]\nuser_items-unique-data\n\n[new-ref @ v2]\n更新后的用户维护条目"
         refs = host.sections["user_items"]["continuation"]["refs"]
         refs[0]["version"] = "v2"
         refs.append({"entry_ref": "new-ref", "version": "v2"})
@@ -793,6 +795,7 @@ async def test_desktop_pins_cloud_snapshot_per_session_and_revalidates_access_ev
             await other_manager.aclose()
             other_log.close()
         refs.pop(0)
+        host.sections["user_items"]["content"] = "[new-ref @ v2]\n更新后的用户维护条目"
         after_delete = await turn("delete")
         assert "old-ref" not in after_delete and "user_items-unique-data" not in after_delete
         assert "new-ref" in after_delete
@@ -829,6 +832,45 @@ async def test_desktop_pins_cloud_snapshot_per_session_and_revalidates_access_ev
     finally:
         await session.aclose()
         await manager.aclose()
+        log.close()
+
+
+@pytest.mark.parametrize("shape", ["absent", "incomplete", "opaque", "edited"])
+async def test_managed_memory_deletion_drops_unverified_content_after_reopen(tmp_path, host, shape):
+    log = SessionLog.create(tmp_path / "logs", session_id="session-1", cwd=tmp_path)
+    managed = host.sections["user_items"]
+    managed["content"] = "[first @ v1]\nprivate-old\n\n[second @ v1]\nkeep"
+    if shape != "absent":
+        managed["continuation"] = {"operation": "managed/read", "refs": [{"entry_ref": "second", "version": "v1"}]}
+    if shape == "opaque":
+        managed["content"] = "keep\nprivate-old"
+    if shape == "edited":
+        managed["continuation"]["refs"].append({"entry_ref": "first", "version": "v1"})
+
+    async def prompt(manager, turn):
+        history = manager.memory_history
+        history.begin_system_day(log)
+        block = await manager.load_context(query="question", session_id="session-1", turn_id=turn, for_system_prompt=True)
+        history.finish_system_refresh(block)
+        engine = DefaultContextEngine()
+        engine.bind_memory(manager)
+        messages = [Message(role="system", content="BASE\n{MEMORY_BLOCK}"), Message(role="user", content="question")]
+        request = engine.prepare_request(messages, prepared_tools=prepare_tools([]), token_limit=40_000)
+        return request.messages[0].content
+
+    first, reopened = backend(host), backend(host)
+    try:
+        assert "private-old" in await prompt(first, "one")
+        if shape == "edited":
+            managed["content"] = managed["content"].replace("private-old", "replacement")
+        else:
+            managed["content"] = "keep" if shape == "opaque" else "[second @ v1]\nkeep"
+        for manager, turn in ((reopened, "restored"), (first, "continued")):
+            content = await prompt(manager, turn)
+            assert "keep" in content and "private-old" not in content
+    finally:
+        await first.aclose()
+        await reopened.aclose()
         log.close()
 
 

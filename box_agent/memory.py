@@ -3109,8 +3109,8 @@ class MemoryHistory:
         self.prompt_type = prompt_type
         self._current_sources = frozenset(snapshot_sources) if snapshot_sources is not None else None
         if scope is not None and prompt_type == "memsense":
-            # 旧桌面快照没有记录可见条目，升级时用宿主当前授权的快照建立基线。
-            scope = (*scope, "memsense-prompt-v3" if self.backend == "desktop" else "memsense-prompt-v1")
+            # 旧桌面快照没有用户维护正文的指纹，升级时重新验证可见内容。
+            scope = (*scope, "memsense-prompt-v4" if self.backend == "desktop" else "memsense-prompt-v1")
         digest = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest() if scope is not None else None
         self.name = _MEMORY_HISTORY_PREFIX + kind + digest if digest else None
         self.pending: Message | None = None

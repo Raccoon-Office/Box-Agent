@@ -76,6 +76,31 @@ _MEMSENSE_SLOTS = {"profile": "{USER_PROFILE}", "automatic": "{LONG_TERM_MEMORY}
                    "dates": "{DATE_MEMORY_BLOCK}", "user_items": "{USER_ITEMS}"}
 
 
+def _managed_snapshot_sources(view: dict) -> set[str]:
+    """Fingerprint the visible body so a stable or incomplete ref list cannot hide a deletion."""
+    refs = view.get("continuation", {}).get("refs", [])
+    if not isinstance(refs, list) or any(
+        not isinstance(row, dict) or not _identifier(row.get("entry_ref")) for row in refs
+    ):
+        raise MemoryProxyError("MEMORY_PROXY_INVALID_RESPONSE")
+    sources = {"entry:" + row["entry_ref"] for row in refs}
+    content = view["content"].strip()
+    # The paired Host formats each excerpt as "[ref @ version]\nbody". Only split an
+    # unambiguous list. Opaque or partially indexed bodies use a single digest.
+    headers = {f"[{row['entry_ref']} @ {row['version']}]": row["entry_ref"]
+               for row in refs if _identifier(row.get("version"))}
+    records = [part.partition("\n") for part in content.split("\n\n")]
+    if (len(records) == len(refs) == len(headers)
+            and {header for header, _, _ in records} == headers.keys()
+            and all(separator for _, separator, _ in records)):
+        for header, _, body in records:
+            digest = hashlib.sha256(body.encode()).hexdigest()
+            sources.add(f"entry-body:{headers[header]}:{digest}")
+    else:
+        sources.add("managed-body:" + hashlib.sha256(content.encode()).hexdigest())
+    return sources
+
+
 def _format_sections(sections: Any, scope: TurnScope, *, max_chars: int = 15400,
                      trim_priority: bool = False, memsense_prompt: bool = False,
                      snapshot_sources: set[str] | None = None) -> str:
@@ -147,12 +172,7 @@ def _format_sections(sections: Any, scope: TurnScope, *, max_chars: int = 15400,
         if snapshot_sources is not None:
             snapshot_sources.add(key)
             if key == "user_items":
-                refs = sections[key].get("continuation", {}).get("refs", [])
-                if not isinstance(refs, list) or any(
-                    not isinstance(row, dict) or not _identifier(row.get("entry_ref")) for row in refs
-                ):
-                    raise MemoryProxyError("MEMORY_PROXY_INVALID_RESPONSE")
-                snapshot_sources.update("entry:" + row["entry_ref"] for row in refs)
+                snapshot_sources.update(_managed_snapshot_sources(sections[key]))
     if memsense_prompt:
         return render_memsense_content({_MEMSENSE_SLOTS[key]: text for key, text in result.items()}, limit=max_chars)
     return "\n\n".join(result.values())
