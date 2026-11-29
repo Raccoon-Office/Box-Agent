@@ -28,6 +28,7 @@ from .file_change_receipts import (
 from .base import EventEmittingTool, Tool, ToolInvocationContext, ToolInvocationRejected, ToolResult
 from .completion_checks import CompletionContext, CompletionIssue
 from .argument_limits import MAX_GENERATED_BODY_CHARS
+from .engine.convergence import deliverable_target_path
 from .file.path_candidates import home_relative_path_candidates
 from .pptx_safety import detect_pptx_self_check_bypass
 from .safety import backup_file, builtin_skill_write_error, validate_path_in_workspace
@@ -705,33 +706,100 @@ class _CommittedTextWrite:
     result: ToolResult
 
 
+_TRAILING_INDEX_RE = re.compile(r"^(.*?)(?:[-_.]?)(\d+)$")
+_VERSION_PREFIX_RE = re.compile(
+    r"(?:^|[-_.])(?:v|ver|version|rev|draft|tmp|temp|try|attempt)$",
+    re.IGNORECASE,
+)
+
+
+def _deliverable_suffix_family(path: Path) -> str:
+    suf = path.suffix.casefold()
+    if suf in {".html", ".htm"}:
+        return ".html"
+    if suf in {".js", ".mjs"}:
+        return ".js"
+    return suf
+
+
+def _is_sequence_item_stem(stem: str) -> bool:
+    matched = _TRAILING_INDEX_RE.match(stem)
+    if not matched:
+        return False
+    prefix = matched.group(1)
+    return not bool(_VERSION_PREFIX_RE.search(prefix))
+
+
+def _can_supersede_uncommitted_draft(draft: Path, committed: Path) -> bool:
+    if draft == committed:
+        return True
+    if _deliverable_suffix_family(draft) != _deliverable_suffix_family(committed):
+        return False
+    if _is_sequence_item_stem(draft.stem) and _is_sequence_item_stem(committed.stem):
+        return False
+    if _is_sequence_item_stem(draft.stem) and draft.parent != committed.parent:
+        return False
+    return True
+
+
 class _WriteCompletionCheck:
     """Require writes attempted in this run to reach an atomic commit."""
 
     def __init__(self, tool: WriteTool):
         self.tool = tool
         self.uncommitted: set[str] = set()
+        self.superseded: set[str] = set()
+
+    def _active_uncommitted(self) -> list[str]:
+        active: list[str] = []
+        for path in sorted(self.uncommitted):
+            if path in self.superseded:
+                target = self.tool._target(path)
+                if not (target.exists() or target.is_symlink()):
+                    continue
+            active.append(path)
+        return active
 
     def snapshot(self) -> dict:
-        return {"version": 1, "uncommitted": sorted(self.uncommitted)}
+        return {"version": 1, "uncommitted": self._active_uncommitted()}
 
     def observe(self, result: ToolResult) -> None:
         output = result.raw_output or {}
-        path = output.get("path")
-        if not isinstance(path, str):
+        raw_path = output.get("path")
+        if not isinstance(raw_path, str):
             return
+        norm_path = str(self.tool._target(raw_path))
         state = output.get("transaction_state")
         if state == "committed" and result.success:
-            self.uncommitted.discard(path)
+            self.uncommitted.discard(norm_path)
+            self.superseded.discard(norm_path)
+            committed_deliverable = deliverable_target_path(
+                "write_file",
+                {},
+                result,
+                workspace_dir=str(self.tool.workspace_dir),
+            )
+            if committed_deliverable is not None:
+                committed_target = Path(committed_deliverable)
+                for cand in list(self.uncommitted):
+                    cand_target = self.tool._target(cand)
+                    if not (
+                        cand_target.exists() or cand_target.is_symlink()
+                    ) and _can_supersede_uncommitted_draft(
+                        cand_target, committed_target
+                    ):
+                        self.superseded.add(cand)
         elif state in {"active", "discarded", "none"}:
-            self.uncommitted.add(path)
+            self.uncommitted.add(norm_path)
+            self.superseded.discard(norm_path)
 
     async def check(self) -> CompletionIssue | None:
-        if not self.uncommitted:
+        blocking = self._active_uncommitted()
+        if not blocking:
             return None
         instructions = []
-        for path in sorted(self.uncommitted):
-            state = self.tool._pending.get(Path(path))
+        for path in blocking:
+            state = self.tool._pending.get(self.tool._target(path))
             index = state.next_index if state is not None else 0
             instructions.append(f"{path}: continue with chunk_index={index}")
         return CompletionIssue(
@@ -756,7 +824,7 @@ class WriteTool(FileChangeReceiptMixin, Tool):
         if not all(isinstance(path, str) for path in state["uncommitted"]):
             raise ValueError("Invalid write_file completion paths")
         gate = _WriteCompletionCheck(self)
-        gate.uncommitted.update(state["uncommitted"])
+        gate.uncommitted.update(str(self._target(path)) for path in state["uncommitted"])
         return gate
 
     async def _invoke_validated(self, arguments: dict, *, context: ToolInvocationContext | None):
