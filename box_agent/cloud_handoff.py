@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+MAX_HANDOFF_FILES = 20
+
 
 def cloud_handoff_instruction(
     user_text: str, workspace: Path, *, ui_language: str = "",
@@ -17,6 +19,7 @@ def cloud_handoff_instruction(
             "云端任务使用不同的会话，无法看到当前对话或本地文件。"
             "请总结任务，不要继续执行任务或调用工具。"
             "只列出对话中已知、必要且现存的依赖文件，不扫描工作区，不猜测未知路径。"
+            f"同一文件只列一次，最多 {MAX_HANDOFF_FILES} 个不同文件。"
             "使用本地文件的绝对路径，不使用 URL 或目录；没有已知依赖时返回 []。"
             "未知依赖由用户后续补充。不要上传文件或创建云端会话。"
             "本轮是总结请求，不代表批准任何待审批计划。"
@@ -33,6 +36,7 @@ def cloud_handoff_instruction(
         "and cannot see this conversation or local files. Summarize the work; do not "
         "continue executing it or call tools. List only known, necessary existing dependency files "
         "from the conversation. Do not scan the workspace or guess unknown paths. "
+        f"List each file once, with at most {MAX_HANDOFF_FILES} distinct files. "
         "Use absolute local file paths (not URLs or directories); use [] if none are known. "
         "Unknown dependencies can be supplied by the user later. Do not upload files "
         "or create a cloud session. Treat this as a summary request, not approval of "
@@ -63,13 +67,20 @@ def validate_cloud_handoff(content: str) -> None:
     paths = value["dependency_paths"]
     if not isinstance(paths, list):
         raise ValueError("Cloud handoff dependency_paths must be a list")
+    if len(paths) > 1_000:
+        raise ValueError("Too many cloud handoff path entries")
+    canonical_files: set[Path] = set()
     for path in paths:
         if not isinstance(path, str) or not path.strip() or "\x00" in path:
             raise ValueError("Cloud handoff dependency paths must be nonempty strings")
         try:
             candidate = Path(path)
             valid = candidate.is_absolute() and candidate.is_file()
-        except (OSError, ValueError):
+            if valid:
+                canonical_files.add(candidate.resolve(strict=True))
+        except (OSError, RuntimeError, ValueError):
             valid = False
         if not valid:
             raise ValueError("Cloud handoff dependencies must be existing absolute file paths")
+        if len(canonical_files) > MAX_HANDOFF_FILES:
+            raise ValueError(f"Cloud handoff supports at most {MAX_HANDOFF_FILES} distinct files")
