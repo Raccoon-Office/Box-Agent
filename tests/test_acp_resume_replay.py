@@ -2,6 +2,7 @@
 
 import asyncio
 from threading import Event
+from uuid import UUID
 
 import pytest
 
@@ -212,4 +213,31 @@ async def test_cancel_load_by_request_id_releases_writer_before_resume(tmp_path,
     finally:
         release.set()
         await asyncio.gather(replay, return_exceptions=True)
+        await host.aclose()
+
+@pytest.mark.asyncio
+async def test_every_live_update_can_be_grouped_and_replayed_without_state_notifications(tmp_path):
+    host = adapter(tmp_path, CaptureLLM())
+    updates = []
+
+    async def collect(session_id, update, **kwargs):
+        updates.append(update.model_dump(by_alias=True, exclude_none=True))
+
+    host._conn.session_update = collect
+    try:
+        sid = (await host.new_session(str(tmp_path), session_id="history-test")).session_id
+        for meta in ({"turn_id": "host-turn"}, {}):
+            updates.clear()
+            response = await host.prompt(sid, [{"type": "text", "text": "hello"}], **meta)
+            turn = response.field_meta["usage"]["turnId"]
+            if meta:
+                assert turn == "host-turn"
+            else:
+                assert UUID(turn).version == 7
+            assert any(u["sessionUpdate"] == "agent_message_chunk" for u in updates)
+            assert all(u["_meta"]["turnId"] == turn and "turn_id" not in u["_meta"] for u in updates)
+            updates.clear()
+            await host.resume_session(str(tmp_path), sid, replayFromTurnId=turn)
+            assert updates and all(u["_meta"]["replay"] and u["_meta"]["turnId"] == turn for u in updates)
+    finally:
         await host.aclose()

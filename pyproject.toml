@@ -36,6 +36,7 @@ dependencies = [
     "ipykernel>=6.29.0",
     "pillow>=10.0.0",
     "websockets>=15.0.1,<16",
+    "uuid6>=2025.0.1 ; python_full_version < '3.14'",
 ]
 
 [project.scripts]

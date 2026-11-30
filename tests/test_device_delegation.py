@@ -1,5 +1,6 @@
 import asyncio
 from copy import deepcopy
+from uuid import UUID
 
 import pytest
 from acp import RequestError
@@ -1184,7 +1185,7 @@ async def test_terminal_gap_survives_restart_and_wake_intent_reuses_id(tmp_path)
         assert broker.event(event(2, "running"))["throughSeq"] == 3
         assert broker.operations["op"]["status"] == "interrupted"
         turn = broker.next_wake()
-        assert turn.startswith("device-wake-")
+        assert UUID(turn).version == 7
         assert broker.next_wake() == turn
     finally:
         log.close()
@@ -1252,7 +1253,7 @@ async def test_real_parent_wakes_once_and_stale_stop_cannot_cancel_next_turn(tmp
             "status": "succeeded", "result": {"text": "from actual device"}}}
         assert await adapter.ext_method("device/event", payload) == {"recorded": True}
         await asyncio.wait_for(wake_started.wait(), 10)
-        assert state.current_turn_id.startswith("device-wake-")
+        assert UUID(state.current_turn_id).version == 7
         assert await adapter.ext_method("device/cancel_turn", {"sessionId": sid, "turnId": "C1"}) == {"accepted": False}
         assert not state.cancelled
         release_wake.set()
@@ -1350,7 +1351,7 @@ async def test_reopened_parent_reports_outcome_of_durable_uncommitted_wake(tmp_p
         session = await adapter.new_session(str(tmp_path), [], device={"version": 1}, session_id="restart-parent")
         await asyncio.wait_for(conn.finished.wait(), 10)
         started, finished = conn.notifications
-        identity = {"sessionId": session.session_id, "_meta": {"turn_id": turn}}
+        identity = {"sessionId": session.session_id, "_meta": {"turnId": turn}}
         assert started == {**identity, "update": {"sessionUpdate": "state_update", "state": "running"}}
         update = finished["update"]
         assert finished == {**identity, "update": update}
@@ -1358,7 +1359,7 @@ async def test_reopened_parent_reports_outcome_of_durable_uncommitted_wake(tmp_p
         if outcome == "completed":
             assert update["stopReason"] == "end_turn"
             assert "_meta" in update
-            assert conn.chunks and all(chunk.field_meta["turn_id"] == turn for chunk in conn.chunks)
+            assert conn.chunks and all(chunk.field_meta["turnId"] == turn for chunk in conn.chunks)
             assert any("messageDisplay" in chunk.field_meta for chunk in conn.chunks)
             broker = adapter._sessions[session.session_id].device_delegations
             assert broker.log.has_committed_device_wake(turn)
@@ -1616,7 +1617,7 @@ async def test_restart_after_wake_admission_before_model_response_reconciles_onc
         broker = adapter._sessions[session.session_id].device_delegations
         wakes = [event["data"]["turnId"] for event in broker.log.events_of_type("device/wake_started")]
         assert wakes[0] == first
-        assert len(wakes) == 2 and wakes[1].startswith("device-wake-recovery-")
+        assert len(wakes) == 2 and UUID(wakes[1]).version == 7 and wakes[1] != first
         assert all(not broker.log.has_committed_input(wake) for wake in wakes)
         assert not any(m.name == "device_wake" for _, m, _ in broker.log.history_messages())
         assert len(original_requests) == 1
@@ -2530,7 +2531,7 @@ async def test_demo_uses_real_acp_permission_and_only_allow_once_writes(tmp_path
         assert resource["operation"] == "write"
         assert resource["deviceApprovalTurnId"] == "child-turn"
         assert resource["path"] == str(target_file.resolve())
-        assert resource["grant_directory"] == str(target_file.resolve().parent)
+        assert resource["grantDirectory"] == str(target_file.resolve().parent)
         assert not target_file.exists()
         option = "approve" if decision == "allow_once" else "reject"
         await send(id=permission["id"], result={"outcome": {"outcome": "selected", "optionId": option}})
@@ -2616,7 +2617,7 @@ async def test_local_and_delegated_prompts_apply_the_same_directory_grant(tmp_pa
         assert len(conn.requests) == 1
         detail, options = conn.requests[0]
         assert detail.get("deviceApprovalTurnId") == ("turn" if delegated else None)
-        assert detail["grant_directory"] == str(private.resolve())
+        assert detail["grantDirectory"] == str(private.resolve())
         assert options == ["allow_once", "allow_always", "reject_once"]
         assert "sibling-fixture" in str(seen_tool_results[1])
         assert first.read_text(encoding="utf-8") == "updated in authorized directory"
@@ -3342,7 +3343,7 @@ async def test_history_edit_hides_removed_device_turn_and_keeps_late_event_recei
 
         reply = await first.prompt(sid, [text_block("replacement request")], turnId="replacement",
                                   history_edit={"target_turn_id": "old-turn", "expected_revision_id": "initial"})
-        assert reply.field_meta["history_revision_id"] == "replacement"
+        assert reply.field_meta["historyRevisionId"] == "replacement"
         if not queued_before_edit:
             assert await first.ext_method("device/event", terminal) == {"recorded": True}
         if state.device_wake_task:
@@ -3585,7 +3586,7 @@ async def test_trusted_local_answer_keeps_original_device_approval_identity_and_
         assert approval_sid == sid
         assert approval["deviceApprovalTurnId"] == "root-device-turn"
         assert approval["path"] == str(target_file.resolve())
-        assert approval["grant_directory"] == str(target_file.resolve().parent)
+        assert approval["grantDirectory"] == str(target_file.resolve().parent)
         assert options == ["allow_once", "allow_always", "reject_once"]
         assert target_file.exists() is allow
         if allow:

@@ -300,7 +300,7 @@ async def test_import_restart_resume_and_failed_import_isolation():
         first = probe()
         await first.start()
         try:
-            assert (await first.initialize())["_meta"]["history_import"]["protocol_version"] == 1
+            assert (await first.initialize())["_meta"]["historyImport"]["protocolVersion"] == 1
             imported = await first.ext_request("history/import", {"token": token})
             assert await first.ext_request("history/import", {"token": token}) == imported
         finally:

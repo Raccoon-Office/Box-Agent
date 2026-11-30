@@ -77,7 +77,7 @@ def new_params(tmp_path, kind="expert", **meta):
 @pytest.mark.asyncio
 async def test_initialize_advertises_download_support_instead_of_runtime_catalog(host):
     response = await host.initialize(protocol_version=1)
-    assert response.field_meta["expert_package_download"] == 1
+    assert response.field_meta["expertPackageDownload"] == 1
     assert "builtin_experts" not in response.field_meta
 
 
@@ -88,8 +88,8 @@ async def test_download_assembles_identity_rules_and_reads_skill_reference(host,
     original = copy.deepcopy(params)
     response = await host.new_session(**params)
     state = host._sessions[response.sessionId]
-    key = "expert" if kind == "expert" else "expert_team"
-    assert response.field_meta["expert_context"][key]["id"] == f"client-{kind}-id"
+    key = "expert" if kind == "expert" else "expertTeam"
+    assert response.field_meta["expertContext"][key]["id"] == f"client-{kind}-id"
     assert f"Follow {kind} expert rules." in state.agent.system_prompt
     result = await state.agent.tools["get_skill"].execute(f"method-{kind}")
     assert result.success and f"{kind} method body" in result.content
@@ -257,7 +257,7 @@ async def test_conflicting_optional_identity_keeps_required_skill_and_reports_om
         assert required.default_skills == ["market-method"]
         assert optional.optional_skills == []
         assert "optional skills: market-method" not in optional.render_prompt()
-        unavailable = response.field_meta["expert_context"]["unavailable_optional_skills"]
+        unavailable = response.field_meta["expertContext"]["unavailableOptionalSkills"]
         assert len(unavailable) == 1
         assert unavailable[0]["expertId"] == "optional-expert"
         assert unavailable[0]["name"] == "market-method"
@@ -276,7 +276,7 @@ async def test_matching_optional_identity_keeps_its_contract_alongside_required_
     response = await host.new_session(cwd=str(tmp_path / "workspace"), **_mixed_market_team(optional_identity="market-id"))
     state = host._sessions[response.sessionId]
     assert state.expert_context.team.members[0].optional_skills == ["market-method"]
-    assert "unavailable_optional_skills" not in response.field_meta["expert_context"]
+    assert "unavailableOptionalSkills" not in response.field_meta["expertContext"]
     assert (await _read_session_skill(state, "market-method")).success
 
 
@@ -291,7 +291,7 @@ async def test_omitted_optional_binding_is_reconsidered_when_required_expert_is_
     response = await host.load_session(session_id=first.sessionId, cwd=cwd, **meta)
     state = host._sessions[first.sessionId]
     assert state.expert_context.team.members[0].optional_skills == ["market-method"]
-    assert "unavailable_optional_skills" not in response.field_meta["expert_context"]
+    assert "unavailableOptionalSkills" not in response.field_meta["expertContext"]
     assert (await _read_session_skill(state, "market-method")).success
 
 
@@ -714,9 +714,9 @@ async def test_resume_and_load_reassemble_full_selection_through_the_same_prepar
     resumed = await host.resume_session(cwd=params["cwd"], session_id=first.sessionId, expert=params["expert"])
     current = host._sessions[first.sessionId]
     assert current is not original
-    assert resumed.field_meta["expert_context"]["expert"]["id"] == "client-expert-id"
+    assert resumed.field_meta["expertContext"]["expert"]["id"] == "client-expert-id"
     loaded = await host.load_session(cwd=params["cwd"], session_id=first.sessionId)
-    assert "expert_context" not in loaded.field_meta
+    assert "expertContext" not in loaded.field_meta
     assert host._sessions[first.sessionId].expert_context is None
 
 

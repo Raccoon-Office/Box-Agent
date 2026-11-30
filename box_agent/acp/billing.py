@@ -48,9 +48,9 @@ class BillingConfirmation:
                         tool_call_id=invocation_id,
                         raw_input={
                             "scope": "billing",
-                            "requested_scope": capability,
-                            "turn_id": self.turn_id,
-                            "invocation_id": invocation_id,
+                            "requestedScope": capability,
+                            "turnId": self.turn_id,
+                            "invocationId": invocation_id,
                             **({"org": org or None} if org is not None else {}),
                         },
                     ),

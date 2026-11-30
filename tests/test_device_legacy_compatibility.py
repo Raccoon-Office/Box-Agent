@@ -183,7 +183,7 @@ async def _exercise_legacy_host(root):
     try:
         assert await probe.initialize() == initialized
         params = {"sessionId": retained_id, "cwd": str(cwd), "mcpServers": []}
-        assert (await probe.request("session/resume", params))["_meta"]["history_revision_id"]
+        assert (await probe.request("session/resume", params))["_meta"]["historyRevisionId"]
         assert collect_session_updates(_ordinary_frames(probe)) == []
         full = await probe.request("session/load", {**params, "_meta": {"device": {"version": 2}}})
         assert full["_meta"]["replayed"] is True
