@@ -89,7 +89,7 @@ Python 代码通过 `execute_code` 在**隔离 Jupyter kernel** 中运行，和 
 Excel/Word/PDF/PowerPoint 优先在沙箱内用 Python 包，避免外部 CLI：
 
 - **Excel**：`pandas`+`openpyxl` 读写，`xlrd` 读 `.xls`；仅公式重算才考虑 LibreOffice。
-- **Word**：`python-docx` 读写；写入后用 `python-docx` 按文档实际结构读回核对一次（正文段落之外，含表格等写入的内容），不要转成图片或截图检查，除非用户要求版式；含修订（插入/删除标记）的文档 `python-docx` 读不全，改用 `pandoc --track-changes=all` 读回核对；跨格式转换也用 `pandoc`。
+- **Word**：`python-docx` 读写；写入后用 `python-docx` 按文档实际结构读回核对一次（正文段落之外，含表格等写入的内容），不要转成图片或截图检查，除非用户要求版式；含修订（插入/删除标记）的文档 `python-docx` 读不全，改用 `pandoc --track-changes=all` 读回核对，pandoc 不可用时直接读 `word/document.xml` 中的 `w:ins`/`w:del`，都无法确认就在交付中注明修订未核对；跨格式转换也用 `pandoc`。
 - **PDF**：`pypdf`（合并/拆分）、`pdfplumber`（文本/表格抽取）、`reportlab`（生成）。
 - **PowerPoint**：`python-pptx` 可用于读取、抽取、检查和编辑；复杂创作任务优先遵循已激活的格式 Skill。
 
