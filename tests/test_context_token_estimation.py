@@ -97,7 +97,7 @@ def test_total_only_usage_still_includes_assistant_tokens_after_replay(tmp_path)
         log.close()
 
 
-@pytest.mark.parametrize(("actual", "ratio"), [(10, 0.5), (150, 1.5), (260, 2.0)])
+@pytest.mark.parametrize(("actual", "ratio"), [(10, 0.1), (150, 1.5), (260, 2.6)])
 def test_calibration_scales_local_estimates_without_rescaling_measured_usage(actual, ratio):
     route = _llm("primary")
     other = _llm("secondary")
@@ -147,7 +147,7 @@ async def test_main_request_records_usage_against_what_was_sent():
     _ = [event async for event in run_agent_loop(llm=llm, messages=messages, tools={}, max_steps=1,
                                                  context_engine=context, token_limit=10_000)]
     assert messages[-1].usage._request_snapshot is not None
-    assert calibration.ratio(llm) == 2.0
+    assert calibration.ratio(llm) == 3.0
 
 
 @pytest.mark.asyncio

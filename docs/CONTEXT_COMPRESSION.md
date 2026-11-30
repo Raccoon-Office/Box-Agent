@@ -477,7 +477,7 @@ different weights. Custom clients can supply a synchronous
 text and regular text share the same counter.
 
 After each main response with reported input usage, the session divides actual
-input by the local estimate of that request and clamps the ratio to `[0.5, 2.0]`.
+input by the local estimate of that request and uses the resulting ratio directly.
 Each local estimate used for a window, threshold, output allowance or rebuilt history is
 `ceil(local_tokens × route_ratio)`. Measured usage is already in provider tokens.
 The summary route supplies its own ratio. The 15,000-token recent window, the

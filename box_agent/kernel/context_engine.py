@@ -263,7 +263,7 @@ def _summary_output_tokens(llm: Any) -> int:
 async def _create_summary(
     llm,
     messages: list[Message],
-    _round_num: int,
+    attempt: int,
     session_id: str = "",
     turn_id: str = "",
     title: str = "",
@@ -314,9 +314,15 @@ async def _create_summary(
 
         if window is None and input_token_limit is None:
             break
-        input_tokens = _calibrated_context_estimate(
-            summary_messages, budget_tools, llm=summary_llm, calibration=calibration,
-        )
+        if attempt == 1:
+            input_tokens, _ = _estimate_context_from_latest_response(
+                summary_messages, budget_tools, llm=summary_llm, calibration=calibration,
+                require_snapshot=True,
+            )
+        else:
+            input_tokens = _calibrated_context_estimate(
+                summary_messages, budget_tools, llm=summary_llm, calibration=calibration,
+            )
         if window is None:
             if input_tokens > input_token_limit:
                 raise _SummaryInputBudgetExceeded("Summary request exceeds the safe input budget")
@@ -632,7 +638,7 @@ class ContextTokenCalibration:
 
     def record(self, llm: Any, actual_input_tokens: int, local_input_tokens: int) -> None:
         if actual_input_tokens > 0 and local_input_tokens > 0:
-            self._ratios[_usage_route(llm)] = min(2.0, max(0.5, actual_input_tokens / local_input_tokens))
+            self._ratios[_usage_route(llm)] = actual_input_tokens / local_input_tokens
 
     def ratio(self, llm: Any) -> float:
         return self._ratios.get(_usage_route(llm), 1.0)
@@ -685,6 +691,7 @@ def _estimate_context_from_latest_response(
     api_prompt_tokens: int | None = None,
     llm: Any | None = None,
     calibration: ContextTokenCalibration | None = None,
+    require_snapshot: bool = False,
 ) -> tuple[int, str]:
     """Prefer matched provider usage and estimate only new request material."""
 
@@ -703,10 +710,7 @@ def _estimate_context_from_latest_response(
         if messages[index].role != "assistant" or usage is None or usage.context_tokens <= 0:
             continue
         snapshot = usage._request_snapshot
-        if snapshot is not None:
-            if snapshot.route != route or len(snapshot.history) > index:
-                unmatched_snapshot = True
-                continue
+        if snapshot is not None and snapshot.route == route and len(snapshot.history) <= index:
             # Retain the measured cost of earlier input. Charge changed
             # messages and tools in full without guessing how much to subtract.
             changed_messages = [
@@ -736,7 +740,10 @@ def _estimate_context_from_latest_response(
             delta = (_calibrated_context_estimate(unmeasured_messages, changed_tools, llm=llm, calibration=calibration)
                      if unmeasured_messages or changed_tools else 0)
             return usage.context_tokens + delta, "usage"
-        if usage._request_route_unverified:
+        if require_snapshot:
+            # The first summary can inherit only a verified measurement on its own route.
+            break
+        if snapshot is not None or usage._request_route_unverified:
             unmatched_snapshot = True
             continue
         if unmatched_snapshot:
@@ -763,7 +770,7 @@ def _estimate_context_from_latest_response(
         if api_prompt_tokens is not None and api_prompt_tokens > 0
         else api_total_tokens
     )
-    if provided_usage > 0 and not unmatched_snapshot and not usage_floor:
+    if provided_usage > 0 and not require_snapshot and not unmatched_snapshot and not usage_floor:
         return provided_usage, "usage"
     return _calibrated_context_estimate(messages, tools, llm=llm, calibration=calibration), "fallback"
 
@@ -1307,7 +1314,7 @@ async def _maybe_summarize(
         try:
             summary_calls += 1
             summary = await _create_summary(
-                summary_client, attempt_source, summary_calls,
+                summary_client, attempt_source, summary_retries + 1,
                 session_id=session_id, turn_id=turn_id, title=title,
                 summary_projector=summary_projector, session_log=session_log,
                 input_token_limit=summary_input_token_limit, strict_format=strict, truncated_at=truncated_at,
