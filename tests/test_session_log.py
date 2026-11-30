@@ -546,6 +546,28 @@ def test_session_log_replays_a_durable_user_message(tmp_path):
     restored.close()
 
 
+def test_legacy_assistant_chunks_are_preserved_without_entering_replay_history(tmp_path):
+    session_id = "legacy-chunks"
+    log = SessionLog.create(tmp_path, session_id=session_id, cwd=tmp_path)
+    for kind, content in [("thinking", "older reasoning"), ("text", "older partial text")]:
+        log.append("assistant/chunk", {"turn": 1, "step": 1, "kind": kind, "content": content})
+    response = Message(role="assistant", content="committed response")
+    log.append_unlogged_messages([response], turn=1, step=1)
+    log.close()
+    original = log.path.read_bytes()
+
+    restored = SessionLog.open(tmp_path, session_id=session_id, cwd=tmp_path)
+    try:
+        assert [event["type"] for event in restored.events] == [
+            "assistant/chunk", "assistant/chunk", "assistant/message",
+        ]
+        assert restored.replay().messages == [response]
+        assert [message for _, message, _ in restored.history_messages()] == [response]
+    finally:
+        restored.close()
+    assert log.path.read_bytes() == original
+
+
 def test_session_log_rejects_workspace_change_without_mutating_log(tmp_path):
     root = tmp_path / "sessions"
     workspace = tmp_path / "workspace"

@@ -245,6 +245,11 @@ preparation validate current Skill sources before repairing interrupted calls.
 `SessionOptions.resume_session_log` enables this ordering. CLI restores strictly;
 ACP retains its existing partial restoration policy for optional Skill state.
 
+The main Agent and sub-agents persist committed responses as `assistant/message`
+and deliver text and thinking updates through the live event stream. New runs
+omit `assistant/chunk` records. Existing version 1 records of this type remain
+readable as raw events and are skipped when reconstructing message history.
+
 Session logs are parsed one JSONL record at a time; damaged-log backups are
 copied in bounded blocks. Parsed events still remain in memory. ACP runs log
 opening, validation and interrupted-turn repair outside its event loop, and
