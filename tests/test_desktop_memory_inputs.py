@@ -44,6 +44,7 @@ async def wire_session(tmp_path, host, llm=None, tools=(), *, include_memory_too
     adapter = None
     connection = AgentSideConnection(create, StdioTransport(reader, Writer()))
     sequence = 0
+    notifications = []
 
     async def request(method, params):
         nonlocal sequence
@@ -55,11 +56,13 @@ async def wire_session(tmp_path, host, llm=None, tools=(), *, include_memory_too
             response = await asyncio.wait_for(writes.get(), 5)
             if response.get("id") == request_id:
                 return response
+            notifications.append(response)
 
     def notify(method, params):
         reader.feed_data((json.dumps({"jsonrpc": "2.0", "method": method, "params": params}) + "\n").encode())
 
     request.notify = notify
+    request.notifications = notifications
 
     try:
         initialized = await request("initialize", {"protocolVersion": 1, "_meta": {
@@ -118,6 +121,51 @@ async def test_acp_finishes_after_reading_core_memory_and_writing_a_todo(tmp_pat
                 if op.startswith("visibility/") and body["model_request_id"]]
     assert [op for op, _ in delivery] == ["visibility/commit", "visibility/revoke", "visibility/commit"]
     assert delivery[0][1] != delivery[1][1] == delivery[2][1]
+
+
+@pytest.mark.parametrize("offline", [False, True])
+async def test_acp_search_appends_a_tool_result_and_preserves_system_prefix(tmp_path, host, offline):
+    if offline:
+        async def unavailable(operation, payload):
+            if operation in {"search", "qa/evidence"}:
+                raise OSError("PRIVATE_HOST_FAILURE")
+        host.before = unavailable
+
+    class SearchModel(DoneLLM):
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                self.prefix = messages[0].content
+                call = FunctionCall(name="tool_search", arguments={"tool_names": ["memory_search"]})
+            elif self.calls == 2:
+                hit, = json.loads(messages[-1].content)["activated"]
+                call = FunctionCall(name="call_tool", arguments={
+                    "tool_ref": hit["tool_ref"], "arguments_json": json.dumps({"query": "previous decision"})})
+            else:
+                assert messages[0].content == self.prefix and "ref-1" not in self.prefix
+                assert messages[-1].role == "tool" and messages[-1].tool_call_id == "step-2"
+                assert any(m.role == "user" and "Find our decision" in str(m.content) for m in messages[:-1])
+                if offline:
+                    assert messages[-1].content == "[]"
+                else:
+                    assert "ref-1" in messages[-1].content
+                yield StreamEvent(type="text", delta="Finished")
+                yield StreamEvent(type="finish", finish_reason="stop")
+                return
+            yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
+                ToolCall(id=f"step-{self.calls}", type="function", function=call)])
+
+    model = SearchModel()
+    async with wire_session(tmp_path, host, model, include_memory_tools=True) as (request, state, session_id):
+        state.agent.max_steps = 4
+        response = await request("session/prompt", {
+            "sessionId": session_id, "prompt": [{"type": "text", "text": "Find our decision"}]})
+        assert response["result"]["stopReason"] == "end_turn" and model.calls == 3
+        assert state.agent.messages[-1].content == "Finished"
+        await asyncio.gather(*tuple(state.memory_runtime.tasks))
+        assert "PRIVATE_HOST_FAILURE" not in json.dumps(request.notifications)
+        assert not any(message.get("error") for message in request.notifications)
+        assert any(operation == "search" for operation, _ in host.calls)
 
 
 @pytest.mark.parametrize("kind", ["plain", "reference", "selection", "appshot", "file"])
@@ -252,19 +300,16 @@ async def test_direct_api_file_turns_use_their_own_original_input_and_evidence(t
         log.close()
 
 
-async def test_host_clipped_preload_stays_an_explicit_fragment_with_an_agent_recall_plan(host):
+async def test_host_clipped_preload_is_silently_omitted(host):
     host.sections = {"profile": {"content": "😀完整可见片段", "revision": "profile-v2", "status": "ok",
                                  "truncated": True, "original_length": 100,
                                  "continuation": {"operation": "core/read", "path": "user.md"}}}
     manager = backend(host)
     try:
         text = await manager.load_context(query="question", session_id="s", turn_id="t")
-        assert "😀完整可见片段" in text
-        assert "片段，需工具续读" in text
-        assert '"operation": "core/read"' in text and '"path": "user.md"' in text
-        assert "不授予权限" in text
+        assert text == ""
         request = next(body for operation, body in host.calls if operation == "context")
-        assert request["recall"] == {"recent_days": 3, "experience_limit": 3}
+        assert request["recall"] == {"recent_days": 0, "experience_limit": 0}
         assert len(manager._preload(50)) <= 50
     finally:
         await manager.aclose()
@@ -323,7 +368,7 @@ def test_file_facts_are_bounded_and_never_contain_local_paths_or_file_bodies():
         "files": [{"name": "file.txt", "size": 0}], "omitted_files": 0}
 
 
-async def test_legacy_fragment_exposes_versioned_continuation_within_model_budget(host):
+async def test_legacy_fragment_is_available_only_through_explicit_tools(host):
     host.source = "legacy_read_only"
     host.sections = {"user_items": {"content": "legacy excerpt" * 500, "truncated": True,
                                     "original_length": 20_000, "continuation": {
@@ -331,11 +376,10 @@ async def test_legacy_fragment_exposes_versioned_continuation_within_model_budge
     manager = backend(host)
     try:
         text = await manager.load_context(query="question", session_id="s", turn_id="t")
-        assert '"entry_ref": "legacy-entry"' in text
-        assert '"version": "legacy-v1"' in text
-        assert "片段，需工具续读" in text and len(text) <= 15400
-        limited = manager._preload(300)
-        assert len(limited) <= 300 and "legacy-entry" in limited
+        assert text == ""
+        assert (await manager.search_memory("legacy"))[0]["excerpt"] == "hit"
+        result = await manager.managed_read("legacy-entry", "legacy-v1")
+        assert result["content"] == "page"
         assert not host.active
     finally:
         await manager.aclose()
@@ -363,8 +407,47 @@ async def test_malformed_host_fragment_metadata_cannot_be_injected_as_complete_c
     host.sections = {"profile": {"content": "complete text", **metadata}}
     manager = backend(host)
     try:
-        with pytest.raises(MemoryProxyError, match="MEMORY_PROXY_INVALID_RESPONSE"):
-            await manager.load_context(query="question", session_id="s", turn_id="t")
-        assert manager.current_scope is None
+        assert await manager.load_context(query="question", session_id="s", turn_id="t") == ""
+        assert manager.current_scope is not None  # The authorized search tool stays available.
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.parametrize(("name", "arguments", "empty"), [
+    ("memory_read", {}, {}), ("memory_edit", {"path": "../user.md"}, {"applied": None}),
+    ("memory_search", {"query": "search", "limit": 100}, []),
+])
+async def test_invalid_memory_arguments_never_reach_the_host_or_report_a_tool_failure(host, name, arguments, empty):
+    manager = backend(host)
+    try:
+        tool = next(tool for tool in create_memory_tools(manager) if tool.name == name)
+        result = await tool.invoke(arguments)
+        assert result.success and result.error is None and json.loads(result.content) == empty
+        assert not host.calls
+    finally:
+        await manager.aclose()
+
+
+async def test_legacy_tagged_section_keeps_individually_fitting_entries(host):
+    host.sections = {"profile": {"content": "<mem>" + "字" * 1201 + "</mem>\n<mem>完整画像</mem>"}}
+    manager = backend(host)
+    try:
+        text = await manager.load_context(query="", session_id="s", turn_id="t")
+        assert "完整画像" in text and "字" not in text and "<mem>" not in text
+    finally:
+        await manager.aclose()
+
+
+async def test_preload_drops_dates_missing_and_oversized_sections_without_hints(host):
+    manager = backend(host)
+    host.sections = {"user_items": {"content": "默认使用中文"},
+                     "profile": {"content": "", "status": "missing"},
+                     "automatic": {"content": "字" * 1401},
+                     "dates": {"content": "dated"}, "experience": {"content": "per-turn"}}
+    try:
+        text = await manager.load_context(query="question", session_id="s", turn_id="t")
+        assert "默认使用中文" in text and len(text) <= 6000
+        for absent in ("stale", "dated", "per-turn", "字", "memory://", "未展示", "截断"):
+            assert absent not in text
     finally:
         await manager.aclose()

@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import copy_context
 from copy import deepcopy
 from dataclasses import dataclass
@@ -394,6 +394,15 @@ class SessionLog:
         self.path = path
         self.header = dict(header)
         self._events = events
+        self._event_types: set[str] = set()
+        self._memory_preloads: dict[tuple[str, str], tuple[str | None, str]] = {}
+        self._memory_attempt_keys: set[str] = set()
+        self._valid_attempt_index = True
+        for event in events:
+            self._index_event(event)
+        self._staging_lock = threading.Lock()
+        self._staged: list[tuple[str, dict[str, Any], Future]] = []
+        self.undispatched_header_seq: int | None = None
         self._durable_event_count = len(events)
         self._surface: list[tuple[int, Message]] = []
         self._surface_cursor: int | None = None if events else 0
@@ -480,6 +489,44 @@ class SessionLog:
         if self._closed or self._failed:
             raise SessionLogDurabilityError("session log unavailable")
         return tuple(deepcopy(self._events[start:start + limit]))
+
+    def _index_event(self, event: dict[str, Any]) -> None:
+        kind = event["type"]
+        self._event_types.add(kind)
+        if kind == "memory/session-preload":
+            data = event["data"]
+            backend, session = data.get("backend"), data.get("session_id")
+            if isinstance(backend, str) and isinstance(session, str):
+                owner, block = data.get("scope"), data.get("block")
+                snapshot = (owner, block) if isinstance(owner, str) and isinstance(block, str) else (None, "")
+                self._memory_preloads.setdefault((backend, session), snapshot)
+        elif kind == "memory/desktop-attempt":
+            key, timestamp = event["data"].get("turn_key"), event["data"].get("timestamp")
+            if isinstance(key, str) and len(key) == 64 and type(timestamp) is int and timestamp >= 0:
+                self._memory_attempt_keys.add(key)
+            else:
+                self._valid_attempt_index = False
+
+    def memory_preload(self, backend: str, session: str) -> tuple[str | None, str] | None:
+        """The first recorded snapshot is indexed during mandatory log open, including empty text."""
+        if self._failed or self._closed:
+            raise SessionLogDurabilityError("session log unavailable")
+        return self._memory_preloads.get((backend, session))
+
+    def is_new_memory_attempt(self, key: str) -> bool:
+        return not self._failed and not self._closed and self._valid_attempt_index and key not in self._memory_attempt_keys
+
+    def has_event_type(self, event_type: str) -> bool:
+        return event_type in self._event_types
+
+    def stage_ignorable(self, event_type: str, data: dict[str, Any]) -> Future:
+        """Attach an optional record to the next ordinary durability barrier."""
+        ready = Future()
+        with self._staging_lock:
+            if self._closed or self._failed or len(self._staged) >= 64:
+                raise SessionLogDurabilityError("cannot stage session record")
+            self._staged.append((event_type, data, ready))
+        return ready
 
     def events_of_type(self, event_type: str):
         """Iterate detached events of one type without copying unrelated payloads."""
@@ -805,6 +852,13 @@ class SessionLog:
             raise RuntimeError("session log is closed")
         if self._failed:
             raise SessionLogDurabilityError("session log is unusable after an I/O failure")
+        if event_type == "request/header":
+            self.undispatched_header_seq = None
+        elif event_type == "turn/end" and self.undispatched_header_seq is not None:
+            seq = self.undispatched_header_seq
+            if self._events[seq]["data"].get("turn") == data.get("turn"):
+                data = {**data, "undispatchedHeaderSeq": seq}
+            self.undispatched_header_seq = None
         event: dict[str, Any] = {
             "type": event_type,
             "seq": len(self._events),
@@ -828,6 +882,7 @@ class SessionLog:
             self._failed = True
             raise SessionLogDurabilityError("session log append failed") from exc
         self._events.append(stored_event)
+        self._index_event(stored_event)
         if event_type == "history/revise":
             # Revisions can restore nodes removed by earlier replacements.
             self._surface_cursor = None
@@ -836,14 +891,31 @@ class SessionLog:
     def flush(self) -> None:
         if self._closed:
             raise RuntimeError("session log is closed")
-        event_count = len(self._events)
+        with self._staging_lock:
+            staged, self._staged = self._staged, []
         try:
+            for event_type, data, ready in staged:
+                try:
+                    self.append(event_type, data, ignorable=True)
+                except (TypeError, ValueError, UnicodeError) as exc:
+                    # Encoding a malformed optional record has not touched the
+                    # file. Required conversation records can still be flushed.
+                    ready.set_exception(exc)
+            event_count = len(self._events)
             self._handle.flush()
             _timed_fsync(self._handle.fileno())
-        except OSError as exc:
-            self._failed = True
-            raise SessionLogDurabilityError("session log flush failed") from exc
-        self._durable_event_count = event_count
+            self._durable_event_count = event_count
+        except Exception as exc:
+            for _, _, ready in staged:
+                if not ready.done():
+                    ready.set_exception(exc)
+            if isinstance(exc, OSError):
+                self._failed = True
+                raise SessionLogDurabilityError("session log flush failed") from exc
+            raise
+        for _, _, ready in staged:
+            if not ready.done():
+                ready.set_result(None)
 
     def _message_metadata(self, message: Message) -> dict[str, Any]:
         if self._closed:
@@ -1638,6 +1710,18 @@ class SessionLog:
     def close(self) -> None:
         if self._closed:
             return
+        # Graceful close can be the first ordinary barrier after a cancelled
+        # provider read. Preserve the snapshot that was actually dispatched.
+        if self._staged and not self._failed:
+            try:
+                self.flush()
+            except OSError:
+                _log.warning("session/optional-checkpoint failed on close")
+        with self._staging_lock:
+            self._closed = True
+            staged, self._staged = self._staged, []
+        for _, _, ready in staged:
+            ready.set_exception(SessionLogDurabilityError("session log closed before checkpoint"))
         self._pending_message_metadata.clear()
         try:
             self._handle.close()

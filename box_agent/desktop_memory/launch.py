@@ -10,7 +10,8 @@ from uuid import UUID
 from ..config import AgentConfig, DesktopMemoryConfig
 
 _native_environment: dict[str, str] | None = None
-_NATIVE_KEYS = ("BOX_AGENT_MEMORY_MODE", "BOX_AGENT_MEMORY_BOOTSTRAP_FILE", "BOX_AGENT_MEMORY_IDENTITY_EPOCH")
+_NATIVE_KEYS = ("BOX_AGENT_MEMORY_MODE", "BOX_AGENT_MEMORY_BOOTSTRAP_FILE", "BOX_AGENT_MEMORY_IDENTITY_EPOCH",
+                "BOX_AGENT_MEMORY_PRELOAD_VERIFY_KEY")
 
 
 def _consume_native_environment() -> Mapping[str, str]:
@@ -37,6 +38,7 @@ def desktop_launch_agent(
         return agent
     file = env.get("BOX_AGENT_MEMORY_BOOTSTRAP_FILE", "")
     epoch = env.get("BOX_AGENT_MEMORY_IDENTITY_EPOCH", "")
+    verify_key = env.get("BOX_AGENT_MEMORY_PRELOAD_VERIFY_KEY", "")
     valid = (
         env.get("BOX_AGENT_MEMORY_MODE") == "desktop"
         and 0 < len(file) <= 4096 and "\0" not in file and Path(file).is_absolute()
@@ -53,5 +55,6 @@ def desktop_launch_agent(
         "memory_desktop": DesktopMemoryConfig(
             bootstrap_file=file if valid else "",
             identity_epoch=epoch if valid else "",
+            preload_verify_key=verify_key if valid and len(verify_key) == 43 else "",
         ),
     })

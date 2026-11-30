@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from contextlib import nullcontext
 from datetime import date
 import inspect
@@ -71,6 +71,7 @@ class PreparedContext:
     # Complete request cost used by the guard; None preserves older contexts.
     total_input_tokens: int | None = None
     history_updates: tuple[Message, ...] = ()
+    on_dispatch: Callable[[], Callable[[], None] | None] | None = None
 
 
 class ModelInputGuard(ABC):
@@ -227,7 +228,7 @@ class DefaultContextEngine:
 
         # 关闭记忆或切换账号后，保留日志原样，但不把旧身份的快照发给模型。
         memory = self._memory_history
-        system_memory = memory is not None and memory.system_day is not None
+        system_memory = memory is not None and memory.uses_system_prompt
         return [message for message in messages
                 if not is_memory_history_message(message)
                 or (memory is not None and not system_memory and memory.accepts(message))]
@@ -240,7 +241,7 @@ class DefaultContextEngine:
         from .memory import project_memory_system
 
         memory = self._memory_history
-        system_memory = memory is not None and memory.system_day is not None
+        system_memory = memory is not None and memory.uses_system_prompt
         suffix = verified_system_suffixes(self.references.runtime) if self.references is not None else ()
         projected = restore_connector_status(
             project_legacy_system([project_user_message(message) for message in visible], suffix, self._system_prompt_projector),
@@ -290,7 +291,7 @@ class DefaultContextEngine:
         if latest_date is not None and (retained_date is None or retained_date.content != latest_date.content):
             compacted = [*compacted, latest_date.model_copy(update={"compaction_node": "appended"})]
         if self._memory_history is not None:
-            if self._memory_history.system_day is not None:
+            if self._memory_history.uses_system_prompt:
                 compacted = self.without_system_memory(compacted)
             else:
                 compacted = self._memory_history.restore(original, compacted)
@@ -325,7 +326,7 @@ class DefaultContextEngine:
 
         # 记忆由原后端重新供给，不能混进无法撤回的对话摘要。
         messages = [message for message in messages if not is_memory_history_message(message)]
-        if self._memory_history is not None and self._memory_history.system_day is not None:
+        if self._memory_history is not None and self._memory_history.uses_system_prompt:
             messages = self.without_system_memory(messages)
         return self.references.compaction_source(messages) if self.references is not None else messages
 
@@ -415,6 +416,12 @@ class DefaultContextEngine:
     ) -> PreparedContext:
         if self._local_memory_refresh is not None:
             self._refresh_local_memory()
+        from .memory import SessionMemoryHistory
+
+        history = self._memory_history
+        session_preload = isinstance(history, SessionMemoryHistory)
+        if session_preload:
+            history.select_for_request()
         arguments = dict(prepared_tools=prepared_tools, token_limit=token_limit, output_tokens=output_tokens,
                          extra_messages=extra_messages, transient_message=transient_message,
                          transient_tokens=transient_tokens, defer_image_changes=defer_image_changes)
@@ -424,7 +431,34 @@ class DefaultContextEngine:
         if validation is None and callable(validate):
             validation = validate(self._source_names(messages, arguments))
         with runtime.reference_scope(validation) if validation is not None else nullcontext():
-            return self._prepare_request(messages, **arguments)
+            projection = self._prepare_request(messages, **arguments)
+            if not session_preload:
+                return projection
+            if projection.budget_blocked and history.system_block and not history.frozen:
+                history.omit_for_request()
+                projection = self._prepare_request(messages, **arguments)
+            if projection.blocked_reason or not history.uses_system_prompt:
+                return projection
+            scope, block = history.selected_snapshot
+            if not (projection.messages and projection.messages[0].role == "system"
+                    and isinstance(projection.messages[0].content, str) and block in projection.messages[0].content):
+                block = ""
+            if history.frozen and not block:
+                return projection
+            empty_system = self._system_without_memory
+
+            def dispatch_preload() -> Callable[[], None] | None:
+                deliver, persist = history.claim_snapshot(scope, block)
+                if not deliver and empty_system is not None:
+                    from .memory import project_memory_system
+
+                    plain, = project_memory_system([empty_system], "", prompt_type="session")
+                    for prepared in (projection.messages, projection.context_messages):
+                        if prepared and prepared[0].role == "system":
+                            prepared[0] = plain
+                return persist
+
+            return replace(projection, on_dispatch=dispatch_preload)
 
     def _refresh_local_memory(self) -> None:
         from .memory import refresh_local_memory

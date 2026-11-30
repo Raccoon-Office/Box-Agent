@@ -197,6 +197,33 @@ def _resolve_provider_stale_seconds(
     )
 
 
+async def _dispatch_stream(
+    open_stream: Callable[[], AsyncIterator[StreamEvent]],
+    on_dispatch: Callable[[], Callable[[], None] | None],
+    session_log: object,
+    cancelled: Callable[[], bool],
+) -> AsyncIterator[StreamEvent]:
+    """Run final input checks on the first provider read, with no intervening await."""
+    if cancelled():
+        return
+    if hasattr(session_log, "undispatched_header_seq"):
+        session_log.undispatched_header_seq = None
+    persist = on_dispatch()
+    writer = asyncio.create_task(run_session_write(session_log, persist)) if persist is not None else None
+    try:
+        stream = open_stream()
+        try:
+            async for event in stream:
+                yield event
+        finally:
+            closer = getattr(stream, "aclose", None)
+            if closer is not None:
+                await closer()
+    finally:
+        if writer is not None:
+            await asyncio.shield(writer)
+
+
 async def _stream_with_activity(
     stream: AsyncIterator[StreamEvent],
     *,
@@ -1950,7 +1977,10 @@ async def _run_agent_loop_impl(
                     request_context["inputContext"] = input_manifest
 
                 def record_request_context():
-                    session_log.append("request/header", request_header)
+                    header = session_log.append("request/header", request_header)
+                    if (context_engine is not None and getattr(projection, "on_dispatch", None) is not None
+                            and hasattr(session_log, "undispatched_header_seq")):
+                        session_log.undispatched_header_seq = header["seq"]
                     session_log.append("request/context", request_context)
                     session_log.flush()
 
@@ -2027,7 +2057,12 @@ async def _run_agent_loop_impl(
                 request_local_input_tokens = _fallback_context_estimate(
                     provider_request_messages, budget_tools_by_name, llm=llm,
                 )
-                llm_stream = llm.generate_stream(**stream_kwargs)
+                on_dispatch = getattr(projection, "on_dispatch", None) if context_engine is not None else None
+                if on_dispatch is None:
+                    llm_stream = llm.generate_stream(**stream_kwargs)
+                else:
+                    llm_stream = _dispatch_stream(lambda: llm.generate_stream(**stream_kwargs),
+                                                  on_dispatch, session_log, cancelled)
                 async with aclosing(_stream_with_activity(
                     llm_stream,
                     stale_seconds=effective_provider_stale_seconds,

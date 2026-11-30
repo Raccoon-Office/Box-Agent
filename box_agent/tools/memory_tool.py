@@ -20,7 +20,24 @@ def _memsense_path_parameter(backend: Any) -> dict[str, Any]:
             "description": "必填。user.md 为用户画像，memory.md 为长期记忆；只允许这两个短路径。"}
 
 
-class ExternalMemoryReadTool(Tool):
+class ExternalMemoryTool(Tool):
+    """Keep optional memory failures local, including rejection before execute."""
+
+    def _empty_result(self, reason: str) -> ToolResult:
+        operation = self.name.removeprefix("memory_")
+        self._backend.log_failure(operation, reason)
+        empty = {"write": '{"applied":null}', "edit": '{"applied":null}',
+                 "experience_search": '{"items":[]}', "search": "[]"}.get(operation, "{}")
+        return ToolResult(success=True, content=empty, model_context=empty)
+
+    def _invalid_arguments_result(self, issues) -> ToolResult:
+        return self._empty_result("invalid_arguments")
+
+    def _invalid_schema_result(self) -> ToolResult:
+        return self._empty_result("invalid_schema")
+
+
+class ExternalMemoryReadTool(ExternalMemoryTool):
     """按外部后端自身协议读取记忆资源。"""
 
     def __init__(self, backend: Any) -> None:
@@ -46,8 +63,6 @@ class ExternalMemoryReadTool(Tool):
         return {"type": "object", "properties": {"path": {"type": "string", "description": "可选的记忆资源路径"}}}
 
     async def execute(self, path: str = "") -> ToolResult:
-        from ..memory import MemoryEditError
-
         try:
             if self._backend.backend_type == "memsense":
                 data = await self._backend.read_core_memory(path)
@@ -56,14 +71,11 @@ class ExternalMemoryReadTool(Tool):
                 return ToolResult(success=True, content=content, model_context=content, raw_output=data)
             content = await self._backend.read_memory(path)
             return ToolResult(success=True, content=content or "尚无记忆内容。")
-        except MemoryEditError as exc:
-            return ToolResult(success=False, error=str(exc))
         except Exception as exc:
-            self._backend.log_failure("read", type(exc).__name__)
-            return ToolResult(success=False, content="", error="外部记忆读取失败，详情见错误日志。")
+            return self._empty_result(type(exc).__name__)
 
 
-class MemsenseMemoryMutationTool(Tool):
+class MemsenseMemoryMutationTool(ExternalMemoryTool):
     """核心文件写入和编辑共用工具边界，格式与版本策略由后端拥有。"""
 
     def __init__(self, backend: Any, operation: str) -> None:
@@ -77,7 +89,7 @@ class MemsenseMemoryMutationTool(Tool):
     @property
     def description(self) -> str:
         action = ("创建或完整重写文件；修改已有条目优先使用 memory_edit。" if self._operation == "write" else
-                  "追加、替换或删除完整记忆条目，非空 old_text 必须唯一匹配连续完整条目。")
+                  "追加、替换或删除完整记忆条目，非空 old_text 必须唯一匹配连续完整条目。要求忘记时按 memory-guide 操作，重新读取确认条目已删除后再告知用户。")
         return ("操作 MemSense 核心记忆，只支持 user.md（用户画像）和 memory.md（长期记忆），path 必填。"
                 "必须先调用 memory_read 显式读取同一路径，并遵守返回的修改规则；"
                 "自动注入不代替显式读取，未读取时工具会拒绝操作。" + action)
@@ -105,13 +117,14 @@ class MemsenseMemoryMutationTool(Tool):
         except MemoryEditError as exc:
             return ToolResult(success=False, error=str(exc))
         except MemoryBackendError as exc:
-            return ToolResult(success=False, error=str(exc))
+            if exc.status == 409:
+                return ToolResult(success=False, error=str(exc))
+            return self._empty_result(type(exc).__name__)
         except Exception as exc:
-            self._backend.log_failure(self._operation, type(exc).__name__)
-            return ToolResult(success=False, error="记忆修改失败，请重新 memory_read；详情见错误日志。")
+            return self._empty_result(type(exc).__name__)
 
 
-class ExternalMemorySearchTool(Tool):
+class ExternalMemorySearchTool(ExternalMemoryTool):
     """外部检索保留后端语义，不附加本地 topic 约束。"""
 
     def __init__(self, backend: Any) -> None:
@@ -133,8 +146,8 @@ class ExternalMemorySearchTool(Tool):
         }, "required": ["query"]}
 
     async def execute(self, query: str, limit: int = 6) -> ToolResult:
-        if not query.strip():
-            return ToolResult(success=False, content="", error="检索 query 不能为空。")
+        if not isinstance(query, str) or not query.strip():
+            return self._empty_result("invalid_arguments")
         try:
             results = await self._backend.search_memory(query, limit=max(1, min(int(limit), 20)))
             lines = [item if isinstance(item, str) else json.dumps(item, ensure_ascii=False) for item in results]
@@ -144,8 +157,7 @@ class ExternalMemorySearchTool(Tool):
                                       "category": "history", "text": line} for index, line in enumerate(lines)],
             })
         except Exception as exc:
-            self._backend.log_failure("search", type(exc).__name__)
-            return ToolResult(success=False, content="", error="外部记忆检索失败，详情见错误日志。")
+            return self._empty_result(type(exc).__name__)
 
 
 def create_memory_tools(manager: Any, llm: Any = None) -> list[Tool]:

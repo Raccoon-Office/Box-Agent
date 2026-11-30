@@ -2673,6 +2673,12 @@ class BoxACPAgent:
             if isinstance(error, OSError) and error.filename and Path(error.filename) == workspace:
                 raise _session_storage_error(error, "workspace") from error
             raise
+        prepare_memory = getattr(state.memory_runtime, "prepare_session", None)
+        if callable(prepare_memory) and not utility:
+            try:
+                prepare_memory(state.agent.session_log, upstream_session_id or session_id)
+            except Exception:
+                log.warn("memory", message="Native preload unavailable")
         self._sessions[session_id] = state
         return response
 
@@ -3188,7 +3194,8 @@ class BoxACPAgent:
             for block in params.prompt
             if (block.get("type") if isinstance(block, dict) else getattr(block, "type", None)) == "text"
         )
-        prompt_meta = getattr(params, "field_meta", None) or {}
+        prompt_meta = dict(getattr(params, "field_meta", None) or {})
+        preload_receipt = prompt_meta.pop("memory_preload_receipt", None)
         request_text = original_request(user_text, context)
         # Judge the language on the user's own words, before host prefixes are added.
         hints = turn_hints(request_text)
@@ -3783,6 +3790,7 @@ class BoxACPAgent:
             async with memory_user_turn(
                 state, user_text=plan_detection_text,
                 logged_user_text=user_text,
+                preload_receipt=preload_receipt,
                 input_context=context,
                 user_message=next((message for message in reversed(state.agent.messages)
                                    if message.role == "user" and message.source == "user"), None),

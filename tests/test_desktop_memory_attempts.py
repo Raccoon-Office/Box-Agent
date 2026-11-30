@@ -47,7 +47,9 @@ async def test_failed_first_context_records_attempt_before_request_and_restores_
     host.before = fail
     try:
         await runtime.refresh(session(log), _MemoryTurn("synthetic question", "session-1", "original", 123))
-        assert runtime._turn_scope is None
+        if runtime._refresh_task is not None:
+            await runtime._refresh_task
+        assert runtime.backend.current_scope is None
         assert "synthetic question" not in log.path.read_text()
     finally:
         await runtime.aclose()
@@ -58,9 +60,10 @@ async def test_failed_first_context_records_attempt_before_request_and_restores_
     try:
         turn = _MemoryTurn("synthetic question", "session-1", "original", 999)
         await restored.refresh(session(restored_log), turn)
+        if restored._refresh_task is not None:
+            await restored._refresh_task
         assert turn.timestamp == 123
-        assert host.calls[-1][0] == "context"
-        assert host.calls[-1][1]["require_existing"] is True
+        assert [payload for op, payload in host.calls if op == "context"][-1]["require_existing"] is True
         assert sum(event["type"] == "memory/desktop-attempt" for event in restored_log.events) == 1
     finally:
         await restored.aclose()
@@ -75,8 +78,10 @@ async def test_log_flush_failure_never_sends_an_unprotected_context(host, tmp_pa
         monkeypatch.setattr(log, "flush", lambda: (_ for _ in ()).throw(OSError("synthetic")))
         target = session(log)
         await runtime.refresh(target, _MemoryTurn("question", "session", "turn", 123))
+        if runtime._refresh_task is not None:
+            await runtime._refresh_task
         assert not host.calls
-        assert runtime._turn_scope is None
+        assert runtime.backend.current_scope is None
         assert target.memory_block is None
     finally:
         monkeypatch.undo()
@@ -92,8 +97,10 @@ async def test_attempt_lookup_failure_never_sends_an_unprotected_context(host, t
         monkeypatch.setattr(log, "events_of_type", lambda *_: (_ for _ in ()).throw(OSError("synthetic")))
         target = session(log)
         await runtime.refresh(target, _MemoryTurn("question", "session-1", "turn", 123))
+        if runtime._refresh_task is not None:
+            await runtime._refresh_task
         assert not host.calls
-        assert runtime._turn_scope is None
+        assert runtime.backend.current_scope is None
         assert target.memory_block is None
     finally:
         await runtime.aclose()
@@ -113,12 +120,16 @@ async def test_long_session_keeps_new_turns_and_replays_evicted_attempts_after_r
     try:
         fresh = _MemoryTurn("question", "session-1", "new", 6001)
         await runtime.refresh(session(log), fresh)
-        assert host.calls[-1][1]["require_existing"] is False
+        if runtime._refresh_task is not None:
+            await runtime._refresh_task
+        assert [payload for op, payload in host.calls if op == "context"][-1]["require_existing"] is False
         assert len(runtime._attempts) <= 5000
         replay = _MemoryTurn("question", "session-1", "turn-0", 9999)
         await runtime.refresh(session(log), replay)
+        if runtime._refresh_task is not None:
+            await runtime._refresh_task
         assert replay.timestamp == 0
-        assert host.calls[-1][1]["require_existing"] is True
+        assert [payload for op, payload in host.calls if op == "context"][-1]["require_existing"] is True
     finally:
         await runtime.aclose()
         log.close()
@@ -127,8 +138,10 @@ async def test_long_session_keeps_new_turns_and_replays_evicted_attempts_after_r
     try:
         replay = _MemoryTurn("question", "session-1", "new", 9999)
         await runtime.refresh(session(log), replay)
+        if runtime._refresh_task is not None:
+            await runtime._refresh_task
         assert replay.timestamp == 6001
-        assert host.calls[-1][1]["require_existing"] is True
+        assert [payload for op, payload in host.calls if op == "context"][-1]["require_existing"] is True
         assert len(runtime._attempts) <= 5000
     finally:
         await runtime.aclose()

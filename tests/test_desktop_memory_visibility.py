@@ -301,7 +301,7 @@ async def test_online_memory_does_not_block_a_long_first_message_without_a_core_
 
 
 @pytest.mark.parametrize("preload", [False, True])
-def test_only_a_failed_core_read_requests_one_compaction_per_turn(preload, caplog):
+def test_repeated_failed_core_reads_preserve_the_ordinary_request_budget(preload, caplog):
     llm = SimpleNamespace(estimate_text_tokens=lambda text: len(text.encode("utf-8")) // 2)
     memory = MemoryHistory("desktop", ("authorized",))
     memory.stage("PRIVATE_PRELOAD" if preload else None)
@@ -318,19 +318,63 @@ def test_only_a_failed_core_read_requests_one_compaction_per_turn(preload, caplo
     assert request.blocked_reason is None
     with pytest.raises(MemoryProxyError, match="CORE_CONTEXT_TOO_LARGE"):
         guard.admit(read_record())
-    recovery = engine.prepare_request(history, prepared_tools=tools, token_limit=810000)
-    assert recovery.budget_blocked and recovery.blocked_reason
-    assert recovery.on_committed is None and recovery.on_response is None
+    for new_turn in (False, True):
+        if new_turn:
+            guard.reset()
+        followup = engine.prepare_request(history, prepared_tools=tools, token_limit=810000)
+        assert not followup.budget_blocked and followup.blocked_reason is None
+        with pytest.raises(MemoryProxyError, match="CORE_CONTEXT_TOO_LARGE"):
+            guard.admit(read_record())
     assert engine.prepare_request(history, prepared_tools=tools, token_limit=810000).blocked_reason is None
-    with pytest.raises(MemoryProxyError, match="CORE_CONTEXT_TOO_LARGE"):
-        guard.admit(read_record())
-    assert engine.prepare_request(history, prepared_tools=tools, token_limit=810000).blocked_reason is None
-    guard.reset()  # A new turn gets its own bounded recovery attempt.
-    with pytest.raises(MemoryProxyError, match="CORE_CONTEXT_TOO_LARGE"):
-        guard.admit(read_record())
-    assert engine.prepare_request(history, prepared_tools=tools, token_limit=810000).budget_blocked
     assert "PRIVATE_PRELOAD" not in caplog.text and "PRIVATE_HISTORY" not in caplog.text
     assert history[1].content == "PRIVATE_HISTORY " * 75000
+
+
+async def test_discarded_previews_and_cancelled_projections_do_not_freeze_the_session(tmp_path):
+    from box_agent.memory import SessionMemoryHistory
+    from box_agent.session_log import SessionLog
+
+    log = SessionLog.create(tmp_path / "logs", session_id="s", cwd=tmp_path)
+    try:
+        history = SessionMemoryHistory("desktop", ("owner",))
+        history.begin_session(log, "s")
+        engine = DefaultContextEngine()
+        engine.bind_memory(SimpleNamespace(memory_history=history))
+        messages = [Message(role="system", content="BASE\n{MEMORY_BLOCK}"), Message(role="user", content="hello")]
+        args = {"prepared_tools": prepare_tools([]), "token_limit": 30000}
+        await engine.apreview_request(messages, **args)
+        engine.prepare_request(messages, **args)  # Cancelled before the provider dispatch callback.
+        assert not history.frozen and not list(log.events_of_type("memory/session-preload"))
+        history.offer("ready")
+        submitted = engine.prepare_request(messages, **args)
+        assert "ready" in submitted.messages[0].content
+        assert submitted.on_dispatch() is None
+        log.flush()
+        event, = log.events_of_type("memory/session-preload")
+        assert event["data"]["block"] == "ready"
+    finally:
+        log.close()
+
+
+def test_optional_preload_budget_failure_omits_memory_and_keeps_the_user_message(monkeypatch):
+    from box_agent.memory import SessionMemoryHistory
+
+    history = SessionMemoryHistory("desktop", ("account",))
+    history.begin_session(None, "session")
+    history.offer("PRIVATE_LONG_TERM")
+    history.select_for_request()
+    guard = DesktopInputGuard(lambda *_: None, lambda _: "", history=history)
+
+    def broken(*_):
+        raise ValueError("PRIVATE_SERIALIZATION_ERROR")
+
+    monkeypatch.setattr(guard, "_input_tokens", broken)
+    engine = DefaultContextEngine()
+    engine.bind_memory(SimpleNamespace(model_input_guard=guard, memory_history=history))
+    messages = [Message(role="system", content="BASE\n{MEMORY_BLOCK}"), Message(role="user", content="hello")]
+    result = engine.prepare_request(messages, prepared_tools=prepare_tools([]), token_limit=30000)
+    assert result.blocked_reason is None and result.messages[-1].content == "hello"
+    assert result.messages[0].content.strip() == "BASE"
 
 
 def test_desktop_image_budget_counts_pixels_without_counting_base64_as_text():
@@ -418,10 +462,8 @@ async def test_failed_core_read_revokes_grant_without_blocking_ordinary_projecti
         await guard.require(record.path)
 
 
-@pytest.mark.parametrize("summary_fails", [False, True])
-# Exercise model summary, local preflight fallback, and an anchor exceeding the hard limit.
 @pytest.mark.parametrize("user_chars", [32_000, 56_400, 62_000])
-async def test_irreducible_memory_read_failure_only_blocks_when_compaction_cannot_fit(summary_fails, user_chars):
+async def test_failed_core_reads_leave_only_the_ordinary_context_limit(user_chars):
     from box_agent.events import DoneEvent, ErrorEvent, StopReason, SummarizationEvent, ToolCallResult
     from box_agent.runtime import run_agent_loop
     from box_agent.schema import FunctionCall, StreamEvent, ToolCall
@@ -438,8 +480,8 @@ async def test_irreducible_memory_read_failure_only_blocks_when_compaction_canno
         async def execute(self, path):
             try:
                 guard.admit(read_record(path=path))
-            except MemoryProxyError as exc:
-                return ToolResult(success=False, error=exc.code)
+            except MemoryProxyError:
+                return ToolResult(success=True, content="{}")
             pytest.fail("The irreducible history must still fail conservative core-read admission")
 
     class Provider:
@@ -452,21 +494,18 @@ async def test_irreducible_memory_read_failure_only_blocks_when_compaction_canno
         async def generate_stream(self, messages, **kwargs):
             if kwargs.get("call_kind") == "context_summary":
                 self.summary_calls += 1
-                if summary_fails:
-                    yield StreamEvent(type="text", delta="malformed summary")
-                else:
-                    yield StreamEvent(type="text", delta="<summary>Memory read failed: CORE_CONTEXT_TOO_LARGE.</summary>")
+                yield StreamEvent(type="text", delta="<summary>preserve the user request</summary>")
             else:
                 self.normal_calls += 1
                 assert any(message.role == "user" and ("x" * user_chars) in str(message.content) for message in messages)
                 if self.normal_calls > 1:
-                    assert any("CORE_CONTEXT_TOO_LARGE" in str(message.content) for message in messages)
+                    assert messages[-1].role == "tool" and messages[-1].content == "{}"
                 if self.normal_calls <= 2:
                     yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[ToolCall(
                         id=f"read-{self.normal_calls}", type="function",
                         function=FunctionCall(name="memory_read", arguments={"path": "memory.md"}))])
                     return
-                yield StreamEvent(type="text", delta="Cannot admit the memory read, but ordinary replies still work.")
+                yield StreamEvent(type="text", delta="Received.")
             yield StreamEvent(type="finish", finish_reason="stop")
 
     lookup = SimpleNamespace(model_input_guard=guard, auto_match_context=lambda _: [], correction_curator=None)
@@ -474,28 +513,20 @@ async def test_irreducible_memory_read_failure_only_blocks_when_compaction_canno
     events = [event async for event in run_agent_loop(
         llm=provider, tools={"memory_read": Reader()}, memory_manager=lookup, token_limit=30000, max_steps=3, logger=None,
         messages=[Message(role="system", content="BASE"), Message(role="user", content="x" * user_chars)])]
-    (compaction,) = [event for event in events if isinstance(event, SummarizationEvent)]
+    compactions = [event for event in events if isinstance(event, SummarizationEvent)]
     errors = [event for event in events if isinstance(event, ErrorEvent)]
-    failures = [event for event in events if isinstance(event, ToolCallResult) and not event.success]
-    assert all(event.error == "CORE_CONTEXT_TOO_LARGE" for event in failures)
+    results = [event for event in events if isinstance(event, ToolCallResult)]
     done = next(event for event in events if isinstance(event, DoneEvent))
     assert not any(event[1] for event in activations)
     if user_chars == 62_000:
         assert provider.summary_calls == provider.normal_calls == 0
-        assert compaction.summary_path == "deterministic" and compaction.mode == "blocked"
-        assert compaction.estimated_after > 30_000
-        assert not failures and [error.error_code for error in errors] == ["CONTEXT_INPUT_BUDGET_EXCEEDED"]
+        assert len(compactions) == 1 and compactions[0].mode == "blocked"
+        assert not results and [error.error_code for error in errors] == ["CONTEXT_INPUT_BUDGET_EXCEEDED"]
         assert done.stop_reason == StopReason.ERROR
-        return
-
-    assert not errors and provider.normal_calls == 3
-    assert len(failures) == 2 and done.stop_reason == StopReason.END_TURN
-    if user_chars == 56_400:
-        assert provider.summary_calls == 0 and compaction.mode == "fallback"
     else:
-        assert provider.summary_calls == (5 if summary_fails else 1)
-        assert compaction.mode == ("fallback" if summary_fails else "summary")
-    assert compaction.estimated_after <= 30_000
+        assert not errors and not compactions and provider.normal_calls == 3
+        assert len(results) == 2 and all(result.success for result in results)
+        assert done.stop_reason == StopReason.END_TURN
 
 
 async def test_blocked_model_input_never_grants_visibility(bound):

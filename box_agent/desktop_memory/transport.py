@@ -199,6 +199,36 @@ class MemoryHostTransport:
         self._closed = True
         self._bootstrap = None
 
+    async def watch_preload(self, session: str, receive: Callable[[Any], None]) -> None:
+        """Consume live native prompt authorizations over the private control channel."""
+        credentials = await self._credentials()
+        from ..memory import _MEMORY_HTTP_REQUEST
+
+        for name in ("httpx", "httpcore.connection", "httpcore.http11", "httpcore.http2", "httpcore.proxy"):
+            logging.getLogger(name).addFilter(_HTTP_FILTER)
+        private = _MEMORY_HTTP_REQUEST.set(True)
+        try:
+            async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=None) as client:
+                async with client.stream("POST", credentials.base_url + "/preload/watch",
+                        json={"session_id": session, "ordered": True}, headers={
+                            "Authorization": "Bearer " + credentials.control_token,
+                            "Accept-Encoding": "identity", "X-Memory-Protocol": "2",
+                            "X-Memory-Identity-Epoch": self.identity_epoch}) as response:
+                    if (response.status_code != 200 or response.headers.get("content-type") != "application/x-ndjson"
+                            or response.headers.get("content-encoding", "identity") != "identity"):
+                        return
+                    pending = bytearray()
+                    async for chunk in response.aiter_bytes(chunk_size=None):
+                        for part in chunk.splitlines(keepends=True):
+                            pending.extend(part)
+                            if self._closed or len(pending) > 64 * 1024:
+                                raise ValueError("invalid preload frame")
+                            if pending.endswith(b"\n"):
+                                receive(_decode(pending))
+                                pending.clear()
+        finally:
+            _MEMORY_HTTP_REQUEST.reset(private)
+
     async def request(self, operation: str, payload: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
         spec = _OPERATIONS.get(operation) if isinstance(operation, str) else None
         if spec is None:
