@@ -338,3 +338,10 @@ def test_vote_evidence_must_point_at_an_existing_line():
     assert by_id["F2"].verdict == "REJECTED"
     assert by_id["F2"].evidence == ({"file": "a.py", "line": 3, "note": ""},)
     assert len(errors) == 2
+
+
+def test_quoted_git_paths_are_decoded():
+    quoted = '"b/\\345\\256\\241\\346\\237\\245 \\"x\\".py"'
+    patch = f"diff --git {quoted.replace('b/', 'a/')} {quoted}\n--- /dev/null\n+++ {quoted}\n@@ -0,0 +1,2 @@\n+a\n+b\n"
+    assert T.changed_lines(patch) == {'审查 "x".py': {1, 2}}
+    assert T.patch_line_map(patch)[6] == ('审查 "x".py', 2)

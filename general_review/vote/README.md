@@ -44,6 +44,8 @@ vendored 或生成的代码不进审查 diff：在 [`tiers.json`](tiers.json) �
 
 端点有 RPM 限制时用 `--rpm` 限制所有代理合计的请求速度。不加也能跑：遇到 429 时所有代理一起暂停，
 再重试这一次请求，不丢代理的进度（优先用 `Retry-After`，最多重试 6 次）。
+重试只在这一层做：Box-Agent 客户端和 provider SDK 自带的重试都已关闭，所以每个真实 HTTP 请求（包括重试）
+都先经过同一个限速闸。连接中断、超时、5xx 按 `config.yaml` 的 `retry` 配置退避重试，只让出错的代理等待。
 
 代理依赖 ripgrep 提供 `grep` / `glob`。PATH 上没有 `rg` 时可设置 `BOX_AGENT_RG`；
 都没有时仍能运行，但定位代码更慢、token 更多，报告的“残余风险”会提示。

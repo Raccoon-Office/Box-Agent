@@ -259,8 +259,7 @@ def patch_line_map(diff_text: str) -> dict[int, tuple[str, int]]:
             current, in_hunk = None, False
             continue
         if not in_hunk and line.startswith("+++ "):
-            target = line[4:].strip()
-            current = None if target == "/dev/null" else _normalize_path(target[2:] if target.startswith("b/") else target)
+            current = _new_side_path(line)
             continue
         match = _HUNK_RE.match(line)
         if match:
@@ -485,6 +484,39 @@ def tally_finding(
 
 
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def _unquote_git_path(text: str) -> str:
+    """Decode a path git C-quoted (core.quotePath: non-ASCII as octal, quotes, backslashes)."""
+
+    if len(text) < 2 or not (text.startswith('"') and text.endswith('"')):
+        return text
+    body, out, index = text[1:-1], bytearray(), 0
+    while index < len(body):
+        char = body[index]
+        if char != "\\" or index + 1 >= len(body):
+            out += char.encode("utf-8")
+            index += 1
+            continue
+        nxt = body[index + 1]
+        if nxt in "01234567":
+            digits = re.match(r"[0-7]{1,3}", body[index + 1:]).group(0)
+            out.append(int(digits, 8) & 0xFF)
+            index += 1 + len(digits)
+        else:
+            out.append(_C_ESCAPES.get(nxt, ord(nxt)))
+            index += 2
+    return out.decode("utf-8", errors="replace")
+
+
+def _new_side_path(header: str) -> str | None:
+    """The new-side path of a ``+++`` header, or None for a deletion."""
+
+    target = _unquote_git_path(header[4:].strip())
+    if target == "/dev/null":
+        return None
+    return _normalize_path(target[2:] if target.startswith("b/") else target)
 
 
 def changed_lines(unified_diff_u0: str) -> dict[str, set[int]]:
@@ -498,8 +530,7 @@ def changed_lines(unified_diff_u0: str) -> dict[str, set[int]]:
     current: str | None = None
     for line in unified_diff_u0.splitlines():
         if line.startswith("+++ "):
-            target = line[4:].strip()
-            current = None if target == "/dev/null" else _normalize_path(target[2:] if target.startswith("b/") else target)
+            current = _new_side_path(line)
             if current is not None:
                 result.setdefault(current, set())
             continue

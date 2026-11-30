@@ -259,7 +259,8 @@ def build_context(
         except subprocess.CalledProcessError as exc:
             raise ReviewError(f"--since {since} is not an ancestor of the review head") from exc
     exclude = [pattern for pattern in exclude if pattern.strip()]
-    all_files = [path for path in _git(repo, "diff", "--name-only", diff_base, head_sha).splitlines() if path.strip()]
+    # -z keeps non-ASCII and special-character paths literal instead of C-quoted.
+    all_files = _name_list(_git(repo, "diff", "--name-only", "-z", diff_base, head_sha))
     excluded_files = [path for path in all_files if T.matches_any(path, exclude)]
     files = [path for path in all_files if path not in set(excluded_files)]
     # Git's default pathspec wildcards also let "*" cross "/", matching fnmatchcase.
@@ -566,8 +567,14 @@ async def run_review(
             report["agent_failures"].append(_failure(agent_id, problem))
             report["coverage"]["lenses_failed"].append(name)
             continue
-        report["coverage"]["lenses_completed"].append(name)
         parsed, errors = T.parse_findings(payload, lens=name, id_prefix=f"{name}-")
+        if errors:
+            # Discarded items are lost findings: the lens did not finish usably, so it
+            # cannot count toward complete coverage or let the review approve.
+            report["agent_failures"].append(_failure(agent_id, f"{len(errors)} malformed finding(s) discarded"))
+            report["coverage"]["lenses_failed"].append(name)
+        else:
+            report["coverage"]["lenses_completed"].append(name)
         for finding in parsed:
             if merged_prefix and finding.file.startswith(merged_prefix):
                 finding.file = finding.file[len(merged_prefix):]
@@ -829,6 +836,11 @@ class RateGate:
         self.rate_limited += 1
         self._paused_until = max(self._paused_until, self._clock() + seconds)
 
+    async def backoff(self, seconds: float) -> None:
+        """Wait before retrying a transient failure; only the failing agent waits."""
+
+        await self._sleep(seconds)
+
 
 def _is_rate_limited(exc: BaseException) -> bool:
     cause = getattr(exc, "last_exception", None) or exc
@@ -844,28 +856,57 @@ def _rate_limit_delay(exc: BaseException, attempt: int) -> float:
         return min(RATE_LIMIT_DELAY * 2 ** attempt, RATE_LIMIT_MAX_DELAY)
 
 
-class PacedLLM:
-    """Retries 429s per request, so a rate limit costs a wait instead of the agent's progress."""
+def _is_transient(exc: BaseException) -> bool:
+    from box_agent.retry import is_retryable_stream_error
 
-    def __init__(self, client: Any, gate: RateGate) -> None:
+    cause = getattr(exc, "last_exception", None) or exc
+    status = getattr(cause, "status_code", None)
+    return (isinstance(status, int) and status >= 500) or is_retryable_stream_error(cause)
+
+
+class PacedLLM:
+    """The only retry layer: every attempt, first or retried, passes the shared gate.
+
+    ``_build_llm`` turns off the retries of Box-Agent's client and of the provider SDK
+    below this wrapper; otherwise a retried HTTP request would skip ``--rpm`` and a
+    429 handled down there would never pause the other agents. A 429 pauses every
+    agent; a transient error (connection, timeout, 5xx) backs off this agent only.
+    """
+
+    def __init__(self, client: Any, gate: RateGate, retry: Any | None = None) -> None:
         self._client = client
         self._gate = gate
+        self._retry = retry if retry is not None and getattr(retry, "enabled", False) else None
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._client, name)
 
+    async def _should_retry(self, exc: BaseException, attempts: dict[str, int]) -> bool:
+        if _is_rate_limited(exc):
+            if attempts["limited"] >= RATE_LIMIT_RETRIES:
+                return False
+            self._gate.pause(_rate_limit_delay(exc, attempts["limited"]))
+            attempts["limited"] += 1
+            return True
+        if self._retry is None or attempts["transient"] >= self._retry.max_retries or not _is_transient(exc):
+            return False
+        await self._gate.backoff(self._retry.calculate_delay(attempts["transient"]))
+        attempts["transient"] += 1
+        return True
+
     async def generate(self, *args: Any, **kwargs: Any) -> Any:
-        for attempt in range(RATE_LIMIT_RETRIES + 1):
+        attempts = {"limited": 0, "transient": 0}
+        while True:
             await self._gate.acquire()
             try:
                 return await self._client.generate(*args, **kwargs)
             except Exception as exc:
-                if attempt == RATE_LIMIT_RETRIES or not _is_rate_limited(exc):
+                if not await self._should_retry(exc, attempts):
                     raise
-                self._gate.pause(_rate_limit_delay(exc, attempt))
 
     async def generate_stream(self, *args: Any, **kwargs: Any) -> Any:
-        for attempt in range(RATE_LIMIT_RETRIES + 1):
+        attempts = {"limited": 0, "transient": 0}
+        while True:
             await self._gate.acquire()
             started = False
             try:
@@ -875,9 +916,22 @@ class PacedLLM:
                         yield event
                 return
             except Exception as exc:
-                if started or attempt == RATE_LIMIT_RETRIES or not _is_rate_limited(exc):
+                if started or not await self._should_retry(exc, attempts):
                     raise
-                self._gate.pause(_rate_limit_delay(exc, attempt))
+
+
+def _disable_sdk_retries(client: Any) -> None:
+    """Make the provider SDK send each request exactly once; PacedLLM owns retries."""
+
+    inner = getattr(client, "_client", None)
+    sdk = getattr(inner, "client", None)
+    with_options = getattr(sdk, "with_options", None)
+    if with_options is None:
+        raise ReviewError(
+            "cannot turn off the provider SDK's own retries (Box-Agent's LLM client layout changed); "
+            "retries would bypass --rpm and the shared 429 pause"
+        )
+    inner.client = with_options(max_retries=0)
 
 
 @dataclass
@@ -950,6 +1004,21 @@ def make_sdk_runner(
     return run
 
 
+def review_retry_config(config: Any) -> Any:
+    """The configured retry policy, applied by PacedLLM rather than by the client."""
+
+    from box_agent.retry import RetryConfig
+
+    retry = config.llm.retry
+    return RetryConfig(
+        enabled=retry.enabled,
+        max_retries=retry.max_retries,
+        initial_delay=retry.initial_delay,
+        max_delay=retry.max_delay,
+        exponential_base=retry.exponential_base,
+    )
+
+
 def _build_llm(config: Any, model: str | None) -> Any:
     from box_agent import LLMClient
     from box_agent.agent_runtime import build_llm_client
@@ -958,21 +1027,14 @@ def _build_llm(config: Any, model: str | None) -> Any:
 
     llm_config = config.llm
     provider = LLMProvider.ANTHROPIC if llm_config.provider.lower() == "anthropic" else LLMProvider.OPENAI
-    retry = RetryConfig(
-        enabled=llm_config.retry.enabled,
-        max_retries=llm_config.retry.max_retries,
-        initial_delay=llm_config.retry.initial_delay,
-        max_delay=llm_config.retry.max_delay,
-        exponential_base=llm_config.retry.exponential_base,
-        retryable_exceptions=(Exception,),
-    )
-    return build_llm_client(
+    client = build_llm_client(
         client_factory=LLMClient,
         api_key=llm_config.api_key,
         provider=provider,
         api_base=llm_config.api_base,
         model=model or llm_config.model,
-        retry_config=retry if llm_config.retry.enabled else None,
+        # Explicitly off: None would fall back to an enabled default RetryConfig.
+        retry_config=RetryConfig(enabled=False),
         max_output_tokens=llm_config.max_output_tokens,
         max_request_body_bytes=llm_config.max_request_body_bytes,
         auth_file=llm_config.auth_file,
@@ -980,6 +1042,8 @@ def _build_llm(config: Any, model: str | None) -> Any:
         reasoning_effort_when_disabled=llm_config.reasoning_effort_when_disabled,
         image_input=llm_config.image_input,
     )
+    _disable_sdk_retries(client)
+    return client
 
 
 def _previous_fingerprints(path: Path | None) -> list[str]:
@@ -1051,9 +1115,10 @@ async def _main(args: argparse.Namespace) -> int:
             config = Config.from_yaml(args.config) if args.config else Config.load()
         except (OSError, ValueError, yaml.YAMLError) as exc:
             raise ReviewError(f"Box-Agent config is not usable: {exc}") from exc
-        llms["hunter"] = PacedLLM(_build_llm(config, None), gate)
+        retry = review_retry_config(config)
+        llms["hunter"] = PacedLLM(_build_llm(config, None), gate, retry)
         llms["verifier"] = (
-            PacedLLM(_build_llm(config, args.verifier_model), gate) if args.verifier_model else llms["hunter"]
+            PacedLLM(_build_llm(config, args.verifier_model), gate, retry) if args.verifier_model else llms["hunter"]
         )
         runner = make_sdk_runner(
             config=config, llms=llms, repo=repo, max_steps=args.max_steps, timeout=args.agent_timeout, stats=stats,

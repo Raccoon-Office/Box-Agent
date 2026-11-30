@@ -588,3 +588,104 @@ async def test_excluded_vendor_paths_and_diff_patch_line_numbers(repo):
     assert len(report["remapped"]) == 1
     markdown = R.render_markdown(report)
     assert "排除路径" in markdown and "diff.patch 行号" in markdown
+
+
+async def test_malformed_hunter_findings_make_coverage_incomplete(repo, tmp_path):
+    tpr_file = tmp_path / "tpr.md"
+    tpr_file.write_text(TPR, encoding="utf-8")
+    ctx = R.build_context(repo, base="main", head="HEAD", since=None, tpr_file=tpr_file, out_dir=None)
+    bad = [{"file": "app.py", "line": 10, "severity": "HIGH", "title": "unusable severity"}]
+    report = await R.run_review(ctx, depth="deep", tier="high", runner=_scripted_runner(bad), preflight="success")
+    assert report["outcomes"] == []
+    assert report["coverage"]["complete"] is False
+    assert "correctness" in report["coverage"]["lenses_failed"]
+    assert report["tpr_details"]["Proof"] == "sufficient"  # the proof lens itself returned a clean list
+    assert report["verdict"] == "COMMENT"
+    assert "Coverage: incomplete" in R.render_markdown(report)
+
+
+async def test_non_ascii_paths_keep_their_changed_lines(repo):
+    (repo / "审查.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+    _git(repo, "add", "审查.py")
+    _git(repo, "commit", "-q", "-m", "add a file with a non-ASCII name")
+    ctx = R.build_context(repo, base="main", head="HEAD", since=None, tpr_file=None, out_dir=None)
+    assert "审查.py" in ctx.files
+    assert ctx.changes["审查.py"] == {1, 2}
+    assert ("审查.py", 2) in T.patch_line_map(ctx.diff).values()
+    finding = {"file": "审查.py", "line": 2, "category": "correctness", "severity": "P1",
+               "title": "t", "trigger": "t", "impact": "i"}
+    vote = {"id": "F1", "verdict": "CONFIRMED", "severity": "P1", "reachability": "normal",
+            "evidence": [{"file": "审查.py", "line": 2, "note": "read"}]}
+    report = await R.run_review(
+        ctx, depth="quick", tier="low", runner=_scripted_runner([finding], [vote]), preflight="success",
+    )
+    [outcome] = report["outcomes"]
+    assert outcome["pre_existing"] is False and outcome["blocking"] is True
+
+
+def _retry(max_retries=2):
+    from box_agent.retry import RetryConfig
+    return RetryConfig(max_retries=max_retries, initial_delay=1.0)
+
+
+class _CountingGate(R.RateGate):
+    def __init__(self):
+        now = {"t": 0.0}
+
+        async def sleep(seconds):
+            now["t"] += seconds
+
+        super().__init__(sleep=sleep, clock=lambda: now["t"])
+        self.acquired = 0
+
+    async def acquire(self):
+        self.acquired += 1
+        await super().acquire()
+
+
+async def test_transient_errors_retry_through_the_gate(repo):
+    gate = _CountingGate()
+    llm = _FlakyLLM(failures=2, error=ConnectionError("connection reset by peer"))
+    answer = await _sdk_runner(repo, R.PacedLLM(llm, gate, _retry()))("hunter", "system", "go", "hunter-x")
+    assert R.extract_json(answer) == {"findings": []}
+    assert llm.requests == 3
+    assert gate.acquired >= llm.requests  # every attempt, retried or not, waited for the gate
+    assert gate.rate_limited == 0  # only a 429 pauses the other agents
+
+
+async def test_transient_retries_stop_at_the_configured_budget(repo):
+    llm = _FlakyLLM(failures=99, error=ConnectionError("connection reset by peer"))
+    with pytest.raises(RuntimeError):
+        await _sdk_runner(repo, R.PacedLLM(llm, _fast_gate(), _retry(1)))("hunter", "system", "go", "hunter-x")
+    assert llm.requests == 2
+    disabled = _FlakyLLM(failures=99, error=ConnectionError("connection reset by peer"))
+    with pytest.raises(RuntimeError):
+        await _sdk_runner(repo, R.PacedLLM(disabled, _fast_gate(), None))("hunter", "system", "go", "hunter-x")
+    assert disabled.requests == 1
+
+
+async def test_built_client_sends_every_http_request_through_the_gate(repo):
+    import httpx
+    from box_agent.schema import Message
+
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(429, json={"error": {"message": "rpm exhausted"}}, headers={"retry-after": "1"})
+
+    config = _config(repo)
+    config.llm.provider = "openai"
+    config.llm.api_base = "https://llm.example.test/v1"
+    llm = R._build_llm(config, None)
+    assert llm.retry_config.enabled is False
+    sdk = llm._client.client
+    assert sdk.max_retries == 0
+    llm._client.client = sdk.with_options(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    gate = _CountingGate()
+    paced = R.PacedLLM(llm, gate, _retry())
+    with pytest.raises(Exception):
+        async for _ in paced.generate_stream(messages=[Message(role="user", content="hi")]):
+            pass
+    assert len(requests) == gate.acquired == R.RATE_LIMIT_RETRIES + 1
+    assert gate.rate_limited == R.RATE_LIMIT_RETRIES
