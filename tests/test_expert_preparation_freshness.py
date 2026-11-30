@@ -89,7 +89,7 @@ async def test_same_process_retries_uploaded_skill_for_each_session_entry(host, 
     current = host._sessions[first.sessionId]
     assert current is not original
     assert current.expert_context.expert.id == "user-editor"
-    assert response.field_meta["expert_context"]["expert"]["id"] == "user-editor"
+    assert response.field_meta["expertContext"]["expert"]["id"] == "user-editor"
     loaded = current.skill_loader.get_skill("review")
     assert loaded.skill_path == directory / "SKILL.md"
     result = await current.agent.tools["get_skill"].execute("review")
@@ -185,7 +185,7 @@ async def test_slow_scan_times_out_without_blocking_initialize_or_replacing_sess
     try:
         assert await asyncio.to_thread(entered.wait, 1)
         initialized = await asyncio.wait_for(host.initialize(protocol_version=1), timeout=0.25)
-        assert initialized.field_meta["expert_package_download"] == 1
+        assert initialized.field_meta["expertPackageDownload"] == 1
         with pytest.raises(RequestError) as error:
             await asyncio.wait_for(asyncio.shield(preparation), timeout=1)
         assert error.value.data["code"] == "SKILL_VALIDATION_TIMEOUT"

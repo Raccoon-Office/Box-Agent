@@ -308,7 +308,7 @@ async def test_queued_device_results_use_parent_turn_org(tmp_path):
                 await asyncio.sleep(0.001)
         await asyncio.wait_for(received_both_notifications(), 2)
         turn = next(iter(state.device_delegations.attempted_wakes))
-        assert [(note["_meta"]["turn_id"], note["update"]["state"]) for note in notifications] == [
+        assert [(note["_meta"]["turnId"], note["update"]["state"]) for note in notifications] == [
             (turn, "running"), (turn, "idle"),
         ]
         assert "stopReason" in notifications[1]["update"]

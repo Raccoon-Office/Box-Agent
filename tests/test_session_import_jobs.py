@@ -237,7 +237,7 @@ async def test_stalled_import_can_be_cancelled_without_stopping_another_acp_sess
         await probe.start()
         try:
             response = await probe.initialize()
-            assert response["_meta"]["history_import_control"]["protocol_version"] == 1
+            assert response["_meta"]["historyImportControl"]["protocolVersion"] == 1
             token, attempt = str(uuid4()), str(uuid4())
             await _send(probe._proc, probe._protocol, {"jsonrpc": "2.0", "id": 900,
                 "method": "_history/import", "params": {"token": token, "attemptId": attempt}})
@@ -409,7 +409,7 @@ async def test_frozen_runtime_import_restart_and_continuation(tmp_path):
     try:
         await first.start()
         initialized = await first.initialize()
-        assert initialized["_meta"]["history_import_control"]["protocol_version"] == 1
+        assert initialized["_meta"]["historyImportControl"]["protocolVersion"] == 1
         imported = await first.ext_request("history/import", {"token": token, "attemptId": str(uuid4())})
         await first.stop()
         await second.start()

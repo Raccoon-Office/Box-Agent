@@ -245,10 +245,10 @@ async def test_best_effort_send_absorbs_any_write_error(tmp_path, monkeypatch):
     try:
         update = acp_module.update_tool_call("p", raw_output={"type": "agent_progress"})
         # Display-only: never raises, reports non-delivery so the caller backs off.
-        assert await adapter._send(request.sessionId, update, best_effort=True) is False
+        assert await adapter._send(request.sessionId, "test-turn", update, best_effort=True) is False
         # Required updates still surface the failure.
         with pytest.raises(ConnectionError):
-            await adapter._send(request.sessionId, update)
+            await adapter._send(request.sessionId, "test-turn", update)
     finally:
         await adapter.aclose()
 

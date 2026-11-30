@@ -1,5 +1,15 @@
 # 云端委派到本机 · raccoon-lab 客户端交接
 
+本地 stdio 与云 WS 使用相同的 ACP 字段。新版客户端发送 `_meta.businessSessionId` 指定业务会话，`params.sessionId` 引用 ACP 句柄；提问、编辑及取消按各自协议使用 `turnId`。普通更新按 `params.update._meta.turnId` 分组，自主轮状态按 `params._meta.turnId` 分组，最终回执读取 `result._meta.turnId`。同一轮的多条通知都需要消费。
+
+| 客户端功能 | ACP 字段示例 |
+| --- | --- |
+| 新建 / 恢复会话 | `permissionMode`、`filesystemPolicy.sessionWorkspaceRoot`、`sessionMode`、`llmBinding`、`hostCapabilities`、`envContext`。桌面连接云会话时可用 `forceOccupy` 请求接管。 |
+| 输入与历史 | `inputContext`、`selectionContext`、`databaseContext`、`sessionContinuation`、`userDecision`、`historyEdit.targetTurnId`、`historyEdit.expectedRevisionId`。Box 返回 `historyRevisionId` 和 `capabilities.historyRevisionVersions`。 |
+| 展示与审批 | 工具更新读取 `update._meta.toolName`、`taskId` 和 `turnId`；Box 权限卡的 `toolCall.rawInput` 使用 `requestedScope`、`grantDirectory` 等字段。用户的决定仍按标准 ACP `outcome` 回传。 |
+| 工具和持久化数据 | 普通工具的 `rawInput`、`rawOutput` 按该工具的 schema 解析。旧本地日志由 Box 恢复，客户端接收带新版字段的回放。 |
+
+
 **交付目标**　用户在云会话中把任务交给一台已授权的在线桌面。桌面创建本地 Box-Agent 子会话，在本地历史标记「云端委派」，向云端返回接单、等待和最终结果。用户可以在原桌面补充信息，也可以在有权访问父会话的端上批准一次受限文件操作。
 
 **从哪里开始**　桌面实现见 raccoon-lab MR !1276（`feat/device-subagent-cloud` → `feat/cloud-computer`），Box-Agent 实现见 PR #291（`feat/device-subagent-main` → `main`）。本轮 session 操作需使用包含相同协议修订的两份源码和独立 mock。文中桌面路径相对 `raccoon-lab/apps/office-desktop/`。
@@ -45,7 +55,7 @@
 ```
 
 ```json
-{"jsonrpc":"2.0","id":31,"method":"session/prompt","params":{"sessionId":"acp-child-01","prompt":[{"type":"text","text":"生成 report.txt；缺少项目编号时先询问"}],"_meta":{"turn_id":"t1","deviceDelegation":{"parentSessionId":"cloud-1","operationId":"start-01","parentTurnId":"c1"}}}}
+{"jsonrpc":"2.0","id":31,"method":"session/prompt","params":{"sessionId":"acp-child-01","prompt":[{"type":"text","text":"生成 report.txt；缺少项目编号时先询问"}],"_meta":{"turnId":"t1","deviceDelegation":{"parentSessionId":"cloud-1","operationId":"start-01","parentTurnId":"c1"}}}}
 ```
 
 ### 客户端响应设备请求
@@ -67,10 +77,10 @@
 
 桌面路由使用当前登录账号及设备绑定核对目标；同机与跨端均沿用桌面对外的子会话 ID。ACP 反向请求外层 `params.sessionId` 属于 A，`params.args.sessionId` 指向 B，桌面负责映射 B 的实际 ACP 会话。查轮次、等待和取消使用接单回执中的真实设备、子会话和子轮 ID。查询能力与执行授权分别校验；同机也只开放当前授权范围。验收时断开 2c，验证同机接单、等待和事件回执仍可完成；指定其他设备时不得误投本机。
 
-**父轮自动续跑。** 接收 `_session/state_update`，按顶层云会话 ID 和 `_meta.turn_id` 区分轮次。`update.state` 从 `running` 转为 `idle`，由本轮的 `update.stopReason`、`update.error` 和 `update._meta` 发布终态。前一轮的归档只清理自身状态。普通 v1 prompt 继续由自己的 RPC 回执收尾。自主轮内的正文和工具使用普通 `session/update`，其 `params.update._meta.turn_id` 与开始、结束通知中的 `params._meta.turn_id` 相同。
+**父轮自动续跑。** 接收 `_session/state_update`，按顶层云会话 ID 和 `_meta.turnId` 区分轮次。`update.state` 从 `running` 转为 `idle`，由本轮的 `update.stopReason`、`update.error` 和 `update._meta` 发布终态。前一轮的归档只清理自身状态。普通 v1 prompt 继续由自己的 RPC 回执收尾。普通轮与自主轮的正文和工具均使用 `session/update`，其 `params.update._meta.turnId` 在自主轮中与开始、结束通知中的 `params._meta.turnId` 相同。
 
 ```json
-{"jsonrpc":"2.0","method":"_session/state_update","params":{"sessionId":"cloud-public-1","_meta":{"turn_id":"device-wake-01"},"update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","_meta":{"ok":true}}}}
+{"jsonrpc":"2.0","method":"_session/state_update","params":{"sessionId":"cloud-public-1","_meta":{"turnId":"019f72d0-ab10-7001-9234-1234567890ab"},"update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","_meta":{"ok":true}}}}
 ```
 
 ## 3. 子轮等答复，与子轮等授权
@@ -81,14 +91,14 @@
 {"jsonrpc":"2.0","id":23,"method":"_device/event","params":{"version":1,"sessionId":"cloud-1","event":{"deviceId":"installation-a","sessionId":"remote-device-01","turnId":"t1","operationId":"start-01","seq":2,"status":"waiting_input","inputRequest":{"question":"项目编号是什么？"}}}}
 ```
 
-补答使用新的 ACP `turn_id`、同一个本地 ACP `sessionId`，并由 `DecisionResolutionService` 生成原请求的决策元数据。`continuationOfTurnId` 指向**紧邻的上一段已等待的 ACP 轮次**。多次提问时该指针逐段前移，向 2c 上报的 `turnId` 始终是根逻辑子轮 `t1`。下例只展示 `session/prompt.params._meta`；正文通过现有决策服务构造。没有单独 request ID 的输入请求使用真实 toolCallId 作为 request ID。
+补答使用新的 ACP `turnId`、同一个本地 ACP `sessionId`，并由 `DecisionResolutionService` 生成原请求的决策元数据。`continuationOfTurnId` 指向**紧邻的上一段已等待的 ACP 轮次**。多次提问时该指针逐段前移，向 2c 上报的 `turnId` 始终是根逻辑子轮 `t1`。下例只展示 `session/prompt.params._meta`；正文通过现有决策服务构造。没有单独 request ID 的输入请求使用真实 toolCallId 作为 request ID。
 
 ```json
 {
-  "turn_id":"t2",
+  "turnId":"t2",
   "deviceDelegation":{"parentSessionId":"cloud-1","operationId":"start-01","parentTurnId":"c1","continuationOfTurnId":"t1"},
-  "userDecision":{"request_id":"call-4","tool_call_id":"call-4","decision_kind":"missing_input","request_type":"input","missing_fields":["project_code"],"custom_text":"RC12","trigger":"user"},
-  "user_decision":{"request_id":"call-4","tool_call_id":"call-4","decision_kind":"missing_input","request_type":"input","missing_fields":["project_code"],"custom_text":"RC12","trigger":"user"}
+  "userDecision":{"requestId":"call-4","toolCallId":"call-4","decisionKind":"missing_input","requestType":"input","missingFields":["project_code"],"customText":"RC12","trigger":"user"},
+  "userDecision":{"requestId":"call-4","toolCallId":"call-4","decisionKind":"missing_input","requestType":"input","missingFields":["project_code"],"customText":"RC12","trigger":"user"}
 }
 ```
 
