@@ -1,5 +1,9 @@
 {
   "_comment": "Risk tier path rules for the G2 vote review. Patterns use fnmatch on repo-relative POSIX paths; '*' also matches '/'. The highest tier across changed files wins; unmatched files use 'default'.",
+  "_exclude_comment": "Vendored or generated paths kept out of the review diff. Agents can still read them as context; findings inside them are dropped.",
+  "exclude": [
+    "box_agent/skills/presentation-design/skills/sn-ppt-dsl/*"
+  ],
   "default": "medium",
   "high": [
     "box_agent/core.py",

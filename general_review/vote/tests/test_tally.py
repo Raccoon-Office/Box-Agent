@@ -256,3 +256,85 @@ def test_target_interaction_is_not_pre_existing_only_when_the_target_moved():
     assert T.is_pre_existing(finding, {}, target_ahead=True) is False
     assert T.is_pre_existing(finding, {}, target_ahead=False) is True
     assert T.is_pre_existing(_finding(file="box_agent/agent.py", line=900), {}, target_ahead=True) is True
+
+
+PATCH = """diff --git a/new.py b/new.py
+new file mode 100644
+--- /dev/null
++++ b/new.py
+@@ -0,0 +1,3 @@
++a = 1
++b = 2
++c = 3
+diff --git a/old.py b/old.py
+--- a/old.py
++++ b/old.py
+@@ -10,2 +10,2 @@ def f():
+ keep = 1
+-gone = 2
++added = 2
+"""
+
+
+def _counts(mapping):
+    return lambda path: mapping.get(path)
+
+
+def test_patch_line_map_tracks_new_side_lines_per_file():
+    mapping = T.patch_line_map(PATCH)
+    assert mapping[6] == ("new.py", 1)
+    assert mapping[8] == ("new.py", 3)
+    assert mapping[13] == ("old.py", 10)
+    assert 14 not in mapping  # removed line has no new side
+    assert mapping[15] == ("old.py", 11)
+
+
+def test_locate_remaps_diff_patch_lines_and_drops_unlocatable_findings():
+    patch_map = {**T.patch_line_map(PATCH), 40: ("other.py", 2)}
+    findings = [
+        _finding(id="ok", file="new.py", line=2),
+        _finding(id="patch", file="new.py", line=8, instances=[{"file": "old.py", "line": 15}, {"file": "old.py", "line": 99}]),
+        _finding(id="far", file="new.py", line=40),
+        _finding(id="ghost", file="missing.py", line=1),
+    ]
+    kept, dropped, remapped = T.locate_findings(
+        findings, line_count=_counts({"new.py": 3, "old.py": 12, "other.py": 5}), patch_map=patch_map,
+    )
+    assert [(item.id, item.line) for item in kept] == [("ok", 2), ("patch", 3)]
+    assert kept[1].instances == [{"file": "old.py", "line": 11}]
+    assert [item["id"] for item in remapped] == ["patch"]
+    assert {item["id"] for item in dropped} == {"far", "ghost"}
+    assert all(item["reason"].startswith("unlocatable") for item in dropped)
+
+
+def test_remapped_new_file_finding_is_no_longer_pre_existing():
+    # The #307 case: a finding in a brand-new file cited a diff.patch line and was labelled Pre-existing.
+    changes = T.changed_lines("+++ b/new.py\n@@ -0,0 +1,3 @@\n")
+    finding = _finding(file="new.py", line=8)
+    assert T.is_pre_existing(finding, changes)
+    [kept], _, _ = T.locate_findings([finding], line_count=_counts({"new.py": 3}), patch_map=T.patch_line_map(PATCH))
+    assert not T.is_pre_existing(kept, changes)
+
+
+def test_excluded_paths_drop_findings_and_their_instances():
+    patterns = ["vendor/pkg/*"]
+    inside = _finding(id="in", file="vendor/pkg/deep/x.py")
+    outside = _finding(id="out", file="app.py", instances=[{"file": "vendor/pkg/y.py", "line": 1}, {"file": "b.py", "line": 2}])
+    kept, dropped = T.drop_excluded([inside, outside], patterns)
+    assert [item.id for item in kept] == ["out"]
+    assert kept[0].instances == [{"file": "b.py", "line": 2}]
+    assert dropped[0]["id"] == "in"
+    assert T.drop_excluded([inside], [])[0] == [inside]
+
+
+def test_vote_evidence_must_point_at_an_existing_line():
+    payload = {"votes": [
+        {"id": "F1", "verdict": "CONFIRMED", "severity": "P2", "evidence": [{"file": "a.py", "line": 2012}]},
+        {"id": "F2", "verdict": "REJECTED", "evidence": [{"file": "nope.py", "line": 1}, {"file": "a.py", "line": 3}]},
+    ]}
+    votes, errors = T.parse_votes(payload, voter="v1", finding_ids=["F1", "F2"], line_count=_counts({"a.py": 126}))
+    by_id = {vote.finding_id: vote for vote in votes}
+    assert by_id["F1"].verdict == "UNSURE"
+    assert by_id["F2"].verdict == "REJECTED"
+    assert by_id["F2"].evidence == ({"file": "a.py", "line": 3, "note": ""},)
+    assert len(errors) == 2

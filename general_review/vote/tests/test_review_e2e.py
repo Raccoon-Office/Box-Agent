@@ -547,3 +547,44 @@ def test_invalid_input_exits_2_with_a_message(repo, tmp_path, monkeypatch, capsy
     monkeypatch.chdir(tmp_path)
     assert R.main(["--repo", str(repo), "--preflight", "success", *arguments]) == 2
     assert message in capsys.readouterr().err
+
+
+async def test_excluded_vendor_paths_and_diff_patch_line_numbers(repo):
+    (repo / "vendor" / "pkg").mkdir(parents=True)
+    (repo / "vendor" / "pkg" / "lib.js").write_text("".join(f"v{i}\n" for i in range(500)), encoding="utf-8")
+    (repo / "tool.py").write_text("import json\nprint(json.dumps({}))\n", encoding="utf-8")
+    _git(repo, "add", "vendor", "tool.py")
+    _git(repo, "commit", "-q", "-m", "add vendored package and a tool")
+    ctx = R.build_context(
+        repo, base="main", head="HEAD", since=None, tpr_file=None, out_dir=None, exclude=["vendor/*"],
+    )
+    assert ctx.excluded_files == ["vendor/pkg/lib.js"]
+    assert "vendor/pkg/lib.js" not in ctx.files and "tool.py" in ctx.files
+    assert "vendor/pkg" not in ctx.diff and "vendor/pkg" not in "".join(ctx.changes)
+    assert "do not report findings inside them" in R._context_message(ctx)
+    assert R.resolve_depth("auto", ctx.files)[0] == "medium"
+
+    patch_line = next(
+        number for number, (path, line) in T.patch_line_map(ctx.diff).items() if path == "tool.py" and line == 2
+    )
+    assert patch_line > 2  # a diff.patch line, past the end of tool.py
+    base = {"category": "correctness", "severity": "P2", "trigger": "t", "impact": "i"}
+    findings = [
+        {**base, "file": "vendor/pkg/lib.js", "line": 3, "title": "vendored bug"},
+        {**base, "file": "tool.py", "line": patch_line, "title": "cited a diff line"},
+        {**base, "file": "tool.py", "line": 900, "title": "nowhere"},
+    ]
+    vote = {"id": "F1", "verdict": "CONFIRMED", "severity": "P2", "reachability": "normal",
+            "evidence": [{"file": "tool.py", "line": 2, "note": "read"}]}
+    report = await R.run_review(
+        ctx, depth="quick", tier="medium", runner=_scripted_runner(findings, [vote]), preflight="success",
+    )
+    [outcome] = report["outcomes"]
+    assert (outcome["finding"]["file"], outcome["finding"]["line"]) == ("tool.py", 2)
+    assert outcome["pre_existing"] is False and outcome["blocking"] is True
+    reasons = [item["reason"] for item in report["filtered"]]
+    assert any("excluded path" in reason for reason in reasons)
+    assert any(reason.startswith("unlocatable") for reason in reasons)
+    assert len(report["remapped"]) == 1
+    markdown = R.render_markdown(report)
+    assert "排除路径" in markdown and "diff.patch 行号" in markdown

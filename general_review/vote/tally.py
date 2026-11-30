@@ -6,7 +6,11 @@ hunter findings and verifier votes alone.
 
 Rules implemented here (see ``general_review/vote/README.md``):
 
-* Style-only categories are dropped before voting.
+* Style-only categories and findings in excluded (vendored) paths are dropped
+  before voting.
+* A finding whose line is past the end of its file is remapped when it is a
+  ``diff.patch`` line of the same file, else dropped as unlocatable. Verifier
+  evidence citing a location that does not exist is discarded.
 * Findings in the same file and category within ``LINE_WINDOW`` lines merge.
 * A finding is posted when CONFIRMED votes reach ``ceil(2K/3)`` of the K
   requested verifiers. Missing, malformed or evidence-free votes are UNSURE.
@@ -28,7 +32,7 @@ import hashlib
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 SEVERITIES: tuple[str, ...] = ("P0", "P1", "P2", "P3")
 BLOCKING_SEVERITIES = frozenset({"P0", "P1", "P2"})
@@ -235,6 +239,110 @@ def filter_findings(
     return kept, dropped
 
 
+LineCount = Callable[[str], "int | None"]
+"""Number of lines in a repo-relative file as the agents see it, or None when it does not exist."""
+
+
+def patch_line_map(diff_text: str) -> dict[int, tuple[str, int]]:
+    """Map 1-based lines of a unified diff to (new-side file, new-side line).
+
+    Hunters read the diff as ``diff.patch`` and sometimes cite its line numbers
+    instead of the source file's. Only added and context lines have a new-side line.
+    """
+
+    result: dict[int, tuple[str, int]] = {}
+    current: str | None = None
+    new_line = 0
+    in_hunk = False
+    for number, line in enumerate(diff_text.splitlines(), start=1):
+        if line.startswith("diff --git "):
+            current, in_hunk = None, False
+            continue
+        if not in_hunk and line.startswith("+++ "):
+            target = line[4:].strip()
+            current = None if target == "/dev/null" else _normalize_path(target[2:] if target.startswith("b/") else target)
+            continue
+        match = _HUNK_RE.match(line)
+        if match:
+            new_line, in_hunk = int(match.group(1)), True
+            continue
+        if not in_hunk or current is None:
+            continue
+        if line.startswith("+") or line.startswith(" "):
+            result[number] = (current, new_line)
+            new_line += 1
+        elif not line.startswith("-") and not line.startswith("\\"):
+            in_hunk = False
+    return result
+
+
+def _locate(path: str, line: int, line_count: LineCount, patch_map: Mapping[int, tuple[str, int]]) -> tuple[int | None, str]:
+    """Return a valid line for ``path`` (remapped from a diff.patch line when needed) and why."""
+
+    total = line_count(path)
+    if total is None:
+        return None, f"{path} does not exist in the reviewed tree"
+    if line <= max(total, 1):
+        return line, ""
+    mapped = patch_map.get(line)
+    if mapped is not None and mapped[0] == path and mapped[1] <= max(total, 1):
+        return mapped[1], f"remapped diff.patch line {line} to {path}:{mapped[1]}"
+    return None, f"{path}:{line} is past the end of the file ({total} lines)"
+
+
+def locate_findings(
+    findings: Iterable[Finding], *, line_count: LineCount, patch_map: Mapping[int, tuple[str, int]] | None = None,
+) -> tuple[list[Finding], list[dict[str, str]], list[dict[str, str]]]:
+    """Check every finding points at a real line before verifiers spend tokens on it.
+
+    Returns (kept, dropped, remapped). A line past the end of the file that is a
+    diff.patch line of the same file is remapped; any other bad location is dropped,
+    because the Pre-existing label and the verifiers both depend on it.
+    """
+
+    patch_map = patch_map or {}
+    kept: list[Finding] = []
+    dropped: list[dict[str, str]] = []
+    remapped: list[dict[str, str]] = []
+    for finding in findings:
+        line, note = _locate(finding.file, finding.line, line_count, patch_map)
+        if line is None:
+            dropped.append({"id": finding.id, "reason": f"unlocatable: {note}"})
+            continue
+        if line != finding.line:
+            remapped.append({"id": finding.id, "note": note})
+            finding.line = line
+        instances = []
+        for instance in finding.instances:
+            instance_line, _ = _locate(instance["file"], instance["line"], line_count, patch_map)
+            if instance_line is not None:
+                instances.append({"file": instance["file"], "line": instance_line})
+        finding.instances = instances
+        kept.append(finding)
+    return kept, dropped, remapped
+
+
+def matches_any(path: str, patterns: Iterable[str]) -> bool:
+    path = _normalize_path(path)
+    return any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)
+
+
+def drop_excluded(
+    findings: Iterable[Finding], patterns: Sequence[str],
+) -> tuple[list[Finding], list[dict[str, str]]]:
+    """Excluded paths (vendored code) are readable context, never review targets."""
+
+    kept: list[Finding] = []
+    dropped: list[dict[str, str]] = []
+    for finding in findings:
+        if patterns and matches_any(finding.file, patterns):
+            dropped.append({"id": finding.id, "reason": f"{finding.file} is in an excluded path"})
+        else:
+            finding.instances = [item for item in finding.instances if not matches_any(item["file"], patterns)]
+            kept.append(finding)
+    return kept, dropped
+
+
 def merge_findings(findings: Sequence[Finding], *, line_window: int = LINE_WINDOW) -> list[Finding]:
     """Merge near-duplicate findings from different lenses.
 
@@ -272,8 +380,21 @@ def merge_findings(findings: Sequence[Finding], *, line_window: int = LINE_WINDO
     return merged
 
 
-def parse_votes(raw: Any, *, voter: str, finding_ids: Iterable[str]) -> tuple[list[Vote], list[str]]:
-    """Validate one verifier's payload. Votes without evidence count as UNSURE."""
+def _evidence_exists(entry: Mapping[str, Any], line_count: LineCount | None) -> bool:
+    if line_count is None:
+        return True
+    total = line_count(entry["file"])
+    return total is not None and entry["line"] <= max(total, 1)
+
+
+def parse_votes(
+    raw: Any, *, voter: str, finding_ids: Iterable[str], line_count: LineCount | None = None,
+) -> tuple[list[Vote], list[str]]:
+    """Validate one verifier's payload. Votes without real evidence count as UNSURE.
+
+    With ``line_count``, evidence citing a missing file or a line past its end is
+    discarded, so a vote cannot rest on a location nobody could have read.
+    """
 
     expected = set(finding_ids)
     errors: list[str] = []
@@ -295,13 +416,16 @@ def parse_votes(raw: Any, *, voter: str, finding_ids: Iterable[str]) -> tuple[li
         verdict = str(item.get("verdict") or "").strip().upper()
         if verdict not in VERDICTS:
             verdict = "UNSURE"
-        evidence = tuple(
+        cited = [
             {"file": _normalize_path(entry.get("file")), "line": _positive_int(entry.get("line")),
              "note": str(entry.get("note") or "").strip()}
             for entry in (item.get("evidence") or [])
             if isinstance(entry, Mapping) and _normalize_path(entry.get("file"))
             and _positive_int(entry.get("line")) is not None
-        )
+        ]
+        evidence = tuple(entry for entry in cited if _evidence_exists(entry, line_count))
+        if len(evidence) < len(cited):
+            errors.append(f"{voter}[{index}]: {len(cited) - len(evidence)} evidence location(s) do not exist, ignored")
         if verdict != "UNSURE" and not evidence:
             verdict = "UNSURE"
         reachability = str(item.get("reachability") or "").strip().lower()
@@ -496,7 +620,11 @@ __all__ = [
     "changed_lines",
     "classify_tier",
     "decide_verdict",
+    "drop_excluded",
     "filter_findings",
+    "locate_findings",
+    "matches_any",
+    "patch_line_map",
     "is_pre_existing",
     "merge_findings",
     "parse_findings",

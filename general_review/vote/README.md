@@ -35,6 +35,10 @@ uv run python general_review/vote/review.py --base main --local
 uv run python general_review/vote/review.py --base origin/main --preflight success --since <上一轮 head> --previous <上一轮 votes.json> --round 2
 ```
 
+vendored 或生成的代码不进审查 diff：在 [`tiers.json`](tiers.json) 的 `exclude` 里写路径规则（fnmatch，`*` 可跨 `/`），
+或单次运行时加 `--exclude <pattern>`（可重复）。被排除的文件仍在检出里，代理可以读它们核对调用关系，
+但它们不参与分级、不进 diff，落在其中的 finding 在投票前丢弃。
+
 模型配置读取 Box-Agent 的 `config.yaml`（默认搜索路径，或 `--config`）。
 `--verifier-model` 可让验证者使用另一个模型，降低同一模型一起出错的风险。
 
@@ -73,10 +77,13 @@ uv run python general_review/vote/review.py --base origin/main --preflight succe
    | standard | + architecture、cross-platform、history | 3 | 2 |
    | deep | + proof | 5 | 4 |
 
-4. **过滤与归并**（`tally.py`）：丢弃 style / naming / formatting / cleanup 类；
+4. **过滤、定位与归并**（`tally.py`）：丢弃 style / naming / formatting / cleanup 类和落在排除路径里的；
+   校验每条 finding 的位置：行号超出文件末尾时，如果它是同一文件在 `diff.patch` 里的行号就换算成源文件行号，
+   否则在投票前丢弃（Pre-existing 判定和验证者都依赖正确的位置）；
    丢弃上一轮已发过的（指纹为文件 + 类别 + 标题）；同文件、同类别、相距 3 行以内的合并，保留最严重的一条。
 5. **投票**：每 8 条为一批，每批启动 K 个全新上下文的验证代理。验证者看不到视角、
-   原始严重级别、证据和建议，必须自己读源码并引用 `file:line`，否则该票记为 UNSURE。
+   原始严重级别、证据和建议，必须自己读源码并引用 `file:line`，否则该票记为 UNSURE；引用的文件不存在或行号超出文件末尾的证据会被丢弃。
+   验证者默认把 finding 当误报：先核对位置，再逐条核对标题、触发条件和影响里的事实，并在真实入口上查找缓解（宿主或工具给子进程设的环境、包装层、调用方、校验、打包运行时），任一实质性事实不成立即 REJECTED。
 6. **计票**（`tally.py`）：
    - 确认票 ≥ ⌈2K/3⌉ → 发出；严重级别取确认者给出级别的中位数，平局取更严重的一级；
    - 未达阈值但有确认票、且严重级别为 P0/P1 → “存疑·需人工复核”，不阻塞；
