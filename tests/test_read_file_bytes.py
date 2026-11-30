@@ -96,6 +96,45 @@ async def test_model_eof_metadata_keeps_repeated_read_coverage_and_receipts(tmp_
     assert "Sources: first" in outcomes[1].model_content
 
 
+async def test_multi_source_read_receipt_keeps_guidance_and_eof_newline(tmp_path):
+    path = tmp_path / "source.txt"
+    path.write_bytes(b"alpha\r\nbeta\r\ngamma\r\n")
+    tool = ReadTool(str(tmp_path))
+    ledger = ContextResourceLedger()
+    storage = ToolResultStorage(tmp_path / "results")
+    messages = []
+
+    async def read(call_id, offset, limit, *, refresh=False):
+        arguments = dict(path=str(path), offset=offset, limit=limit, refresh=refresh)
+        result = await tool.execute(**arguments)
+        assert result.success, result.error
+        return process_tool_result(ToolResultPipelineInput(
+            messages=messages, tool_call_id=call_id, tool_name="read_file",
+            arguments=arguments, result=result, visible_content=result.content,
+            visible_error=None, result_storage=storage, resource_ledger=ledger,
+        )).model_content
+
+    page_ids = [f"call_{digit * 36}" for digit in "0123"]
+    await read(page_ids[0], 1, 1)
+    await read(page_ids[1], 1, 1, refresh=True)  # Use the one full reload for this version.
+    await read(page_ids[2], 2, 1)
+    await read(page_ids[3], 3, 1)
+    for refresh, guidance in (
+        (False, "Use refresh=true once if exact content must be reloaded."),
+        (True, "File content version is unchanged. Reuse sources; reread after changes."),
+    ):
+        call_id = f"repeat-{refresh}"
+        receipt = await read(call_id, 1, 3, refresh=refresh)
+        assert call_id in ledger.receipt_ids
+        assert len(receipt) <= 300
+        assert guidance in receipt.splitlines()
+        assert "File EOF newline: '\\r\\n';" in receipt
+        sources = next(line.removeprefix("Sources: ") for line in receipt.splitlines()
+                       if line.startswith("Sources: ")).split(",")
+        assert 0 < len(sources) < 3
+        assert set(sources) <= set(page_ids)
+
+
 async def test_model_eof_metadata_does_not_register_hook_modified_read_coverage(tmp_path):
     path = tmp_path / "source.txt"
     path.write_bytes(b"alpha\n")

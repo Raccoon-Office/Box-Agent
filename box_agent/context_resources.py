@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from enum import Enum
+from itertools import islice
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -272,26 +273,28 @@ def build_resource_receipt(
     eof_newline: str | None = None,
 ) -> str:
     """Build a bounded receipt that never claims to be a coverage source."""
-    sources = ",".join(tuple(source_tool_call_ids)[:3])
     guidance = (
         "File content version is unchanged. Reuse sources; reread after changes."
         if refresh_unchanged
         else "Use refresh=true once if exact content must be reloaded."
     )
-    suffix = (
+    eof_note = (
         f"\n[File EOF newline: {eof_newline!r}; '' means none.]"
         if isinstance(eof_newline, str) and eof_newline in {"", "\n", "\r\n", "\r"}
         else ""
     )
     prefix = "[Resource already available in current model context]\nPath: "
-    details = (
-        f"\nVersion: {descriptor.content_version[:12]} Lines: "
-        f"{descriptor.start_line}-{descriptor.end_line}\n"
-        f"Sources: {sources}\n{guidance}"
-    )
-    label_limit = max(16, min(112, MAX_RESOURCE_RECEIPT_CHARS - len(prefix + details + suffix)))
-    text = prefix + _safe_resource_label(descriptor.resource_id, label_limit) + details
-    return text[:MAX_RESOURCE_RECEIPT_CHARS - len(suffix)] + suffix
+    version = f"\nVersion: {descriptor.content_version[:12]} Lines: {descriptor.start_line}-{descriptor.end_line}"
+    suffix = f"\n{guidance}{eof_note}"
+    available = MAX_RESOURCE_RECEIPT_CHARS - len(prefix + version + suffix)
+    min_label_chars = 16
+    sources = ""
+    for call_id in islice(source_tool_call_ids, 3):
+        entry = ("," if sources else "\nSources: ") + call_id
+        if len(sources) + len(entry) <= available - min_label_chars:
+            sources += entry
+    label = _safe_resource_label(descriptor.resource_id, min(112, available - len(sources)))
+    return prefix + label + version + sources + suffix
 
 
 def build_resource_shedding_placeholder(source: ContextResourceSource) -> str:
