@@ -327,13 +327,14 @@ async def test_desktop_edit_guides_format_correction_and_read_after_write(host):
         await qualify(manager, engine, history)
         original = host.files["memory.md"]
         malformed = await edit.execute(path="memory.md", old_text="", new_text="<mem>新增")
-        assert json.loads(malformed.content) == {"applied": None} and malformed.error is None
+        assert not malformed.success and malformed.error
         assert host.files["memory.md"] == original
 
         written = await edit.execute(path="memory.md", old_text="", new_text="<mem>新增</mem>")
         assert written.success
         denied = await edit.execute(path="memory.md", old_text="", new_text="<mem>再次写入</mem>")
-        assert json.loads(denied.content) == {"applied": None} and denied.error is None
+        assert not denied.success and "CORE_READ_REQUIRED" in str(denied.error)
+        assert denied.raw_output == {"code": "CORE_READ_REQUIRED", "outcome": "not_sent"}
         assert sum(operation == "core/mutate" for operation, _ in host.calls) == 1
 
         readback = await tools["memory_read"].execute(path="memory.md")
@@ -352,9 +353,9 @@ async def test_protected_entries_cannot_be_edited_or_rewritten_even_with_forged_
         await qualify(manager, engine, history)
         tools = {tool.name: tool for tool in create_memory_tools(manager)}
         failed = await tools["memory_edit"].execute(path="memory.md", old_text='<mem priority="1">保护项</mem>', new_text="<mem>changed</mem>")
-        assert json.loads(failed.content) == {"applied": None} and failed.error is None
+        assert not failed.success and failed.error
         failed = await tools["memory_write"].execute(path="memory.md", content="<mem>changed</mem>")
-        assert json.loads(failed.content) == {"applied": None} and failed.error is None
+        assert not failed.success and failed.error
         assert not any(operation == "core/mutate" for operation, _ in host.calls)
     finally:
         await manager.aclose()
@@ -598,7 +599,7 @@ async def test_real_session_keeps_single_frozen_block_and_same_batch_mutation_is
         assert text.index("### User Profile") < text.index("### User-maintained Memory")
         assert "experience-unique-data" not in text
         failed = next(message for message in llm.requests[-1]["messages"] if message.role == "tool" and message.name == "memory_edit")
-        assert json.loads(failed.content) == {"applied": None}
+        assert "CORE_READ_REQUIRED" in str(failed.content)
         assert not any(operation == "core/mutate" for operation, _ in host.calls)
         assert len([1 for operation, _ in host.calls if operation == "context"]) == 1
     finally:
@@ -1753,6 +1754,13 @@ async def test_desktop_acp_trace_correlates_recall_tools_model_rounds_and_qa(tmp
         opened = await adapter.new_session(**acp_params(SimpleNamespace(
             cwd=str(tmp_path), field_meta={"session_id": "trace-session"})))
         state = adapter._sessions[opened.sessionId]
+        original_refresh = state.memory_runtime.refresh
+
+        async def warm_refresh(session, turn):
+            await original_refresh(session, turn)
+            await wait_for_context(session)
+
+        state.memory_runtime.refresh = warm_refresh
         await state.agent.tools["tool_search"].execute(tool_names=["trace_fixture"])
         other = SessionTraceWriter(session_id="other-session", acp_session_id="other-acp",
                                    trace_dir=tmp_path / "diagnostics", enabled=True)

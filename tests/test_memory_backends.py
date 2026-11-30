@@ -1107,7 +1107,10 @@ async def test_memsense_core_tools_require_two_short_paths_and_block_other_resou
         for path in ("", "memory://user.md", "date-memory/2026-10-09.md", "../user.md", "user.md/", "qa/chunk"):
             assert json.loads((await tool.invoke({"path": path, **arguments})).content) == expected
             result = await tool.execute(path=path, **arguments)
-            assert json.loads(result.content) == ({} if name == "memory_read" else {"applied": None})
+            if name == "memory_read":
+                assert json.loads(result.content) == {}
+            else:
+                assert not result.success and result.error
     assert memory_http.calls == []
 
 
@@ -1138,9 +1141,11 @@ async def test_memsense_modifications_require_explicit_read_of_same_file(tmp_pat
     await backend.load_context(query="记住偏好")
     for name, arguments in (("memory_write", {"content": "<mem>新记忆</mem>"}),
                             ("memory_edit", {"old_text": "", "new_text": "<mem>新记忆</mem>"})):
-        assert json.loads((await tools[name].invoke({"path": "user.md", **arguments})).content) == {"applied": None}
+        result = await tools[name].invoke({"path": "user.md", **arguments})
+        assert not result.success and result.error
     await tools["memory_read"].invoke({"path": "memory.md"})
-    assert json.loads((await tools["memory_write"].invoke({"path": "user.md", "content": "<mem>新记忆</mem>"})).content) == {"applied": None}
+    result = await tools["memory_write"].invoke({"path": "user.md", "content": "<mem>新记忆</mem>"})
+    assert not result.success and result.error
     assert not [call for call in memory_http.calls if call[0].endswith("/write")]
 
 
@@ -1152,7 +1157,7 @@ async def test_memsense_create_after_missing_read_then_append_replace_and_delete
     memory_http.files["memory://user.md"] = None
     read = json.loads((await tools["memory_read"].invoke({"path": "user.md"})).content)
     assert read["exists"] is False and read["memory_edit_write_rules"]
-    assert json.loads((await tools["memory_edit"].invoke({"path": "user.md", "old_text": "", "new_text": "<mem>新增</mem>"})).content) == {"applied": None}
+    assert not (await tools["memory_edit"].invoke({"path": "user.md", "old_text": "", "new_text": "<mem>新增</mem>"})).success
     assert (await tools["memory_write"].invoke({"path": "user.md", "content": "<mem>用户姓名为 W</mem>"})).success
     created = memory_http.files["memory://user.md"]
     first = [body for path, body in memory_http.calls if path.endswith("/write")][0]
@@ -1204,8 +1209,8 @@ async def test_memsense_edit_preserves_protected_entries_and_rejects_ambiguous_b
     for old_text, new_text in (("<mem>保护条目</mem>", ""), ("<mem>保护条目</mem>", "<mem>改保护</mem>"),
                               ("<mem>重复</mem>", "<mem>替换</mem>"), ("<mem>不存在</mem>", ""),
                               ("重复", "<mem>替换</mem>")):
-        assert json.loads((await tools["memory_edit"].invoke({"path": "user.md", "old_text": old_text, "new_text": new_text})).content) == {"applied": None}
-    assert json.loads((await tools["memory_write"].invoke({"path": "user.md", "content": "<mem>保护条目</mem>"})).content) == {"applied": None}
+        assert not (await tools["memory_edit"].invoke({"path": "user.md", "old_text": old_text, "new_text": new_text})).success
+    assert not (await tools["memory_write"].invoke({"path": "user.md", "content": "<mem>保护条目</mem>"})).success
     assert not [call for call in memory_http.calls if call[0].endswith("/write")]
     result = await tools["memory_edit"].invoke({"path": "user.md", "old_text": "<mem>重复</mem><mem>定位</mem>",
                                               "new_text": "<mem>替换</mem><mem>定位</mem>"})
@@ -1225,8 +1230,8 @@ async def test_memsense_write_rejects_malformed_entries_without_requests(tmp_pat
     memory_http.profile = '<mem time="2026-10-07 11:24:33" priority="1">旧记忆</mem>'
     tools = {tool.name: tool for tool in create_memory_tools(create_memory_backend(backend_settings(tmp_path)))}
     await tools["memory_read"].invoke({"path": "user.md"})
-    assert json.loads((await tools["memory_write"].invoke({"path": "user.md", "content": content})).content) == {"applied": None}
-    assert json.loads((await tools["memory_edit"].invoke({"path": "user.md", "old_text": "", "new_text": content})).content) == {"applied": None}
+    assert not (await tools["memory_write"].invoke({"path": "user.md", "content": content})).success
+    assert not (await tools["memory_edit"].invoke({"path": "user.md", "old_text": "", "new_text": content})).success
     assert not [call for call in memory_http.calls if call[0].endswith("/write")]
 
 
@@ -1252,9 +1257,12 @@ async def test_memsense_write_failure_never_retries_and_requires_new_read(tmp_pa
 
     memory_http.handler = fail
     failed = await tools["memory_write"].invoke({"path": "user.md", "content": "<mem>新记忆</mem>"})
-    assert json.loads(failed.content) == {"applied": None} and failed.error is None
+    if failure == "conflict":
+        assert not failed.success and failed.error
+    else:
+        assert json.loads(failed.content) == {"applied": None} and failed.error is None
     retry = await tools["memory_edit"].invoke({"path": "user.md", "old_text": "", "new_text": "<mem>新记忆</mem>"})
-    assert json.loads(retry.content) == {"applied": None} and retry.error is None
+    assert not retry.success and retry.error
     assert len([call for call in memory_http.calls if call[0].endswith("/write")]) == 1
     assert "敏感凭证" not in caplog.text and "新记忆" not in caplog.text
     memory_http.handler = None
@@ -1270,7 +1278,7 @@ async def test_memsense_failed_read_revokes_previous_read_record(tmp_path, memor
     memory_http.handler = lambda request, payload: httpx.Response(400, json={"ok": False})
     assert (await tools["memory_read"].invoke({"path": "user.md"})).content == "{}"
     result = await tools["memory_write"].invoke({"path": "user.md", "content": "<mem>新记忆</mem>"})
-    assert json.loads(result.content) == {"applied": None} and result.error is None
+    assert not result.success and result.error
     assert not [call for call in memory_http.calls if call[0].endswith("/write")]
 
 
@@ -1288,7 +1296,7 @@ async def test_memsense_core_read_records_are_isolated_even_for_same_identity(tm
     try:
         await first.agent.tools["memory_read"].invoke({"path": "user.md"})
         request = {"path": "user.md", "old_text": "", "new_text": "<mem>新记忆</mem>"}
-        assert json.loads((await second.agent.tools["memory_edit"].invoke(request)).content) == {"applied": None}
+        assert not (await second.agent.tools["memory_edit"].invoke(request)).success
         assert (await first.agent.tools["memory_edit"].invoke(request)).success
     finally:
         await first.aclose()
@@ -1363,7 +1371,7 @@ async def test_memsense_cancelled_modification_requires_new_read(tmp_path, memor
     with pytest.raises(asyncio.CancelledError):
         await tools["memory_edit"].invoke(request)
     result = await tools["memory_edit"].invoke(request)
-    assert json.loads(result.content) == {"applied": None} and result.error is None
+    assert not result.success and result.error
 
 
 @pytest.mark.asyncio
@@ -1376,10 +1384,10 @@ async def test_memsense_external_update_conflicts_until_file_is_read_again(tmp_p
     memory_http.files["memory://user.md"] = raw + '\n<mem time="2026-10-09 08:00:00" priority="1">后台新条目</mem>'
     request = {"path": "user.md", "old_text": "", "new_text": "<mem>工具新条目</mem>"}
     conflict = await tools["memory_edit"].invoke(request)
-    assert json.loads(conflict.content) == {"applied": None} and conflict.error is None
+    assert not conflict.success and conflict.error
     assert "后台新条目" in memory_http.files["memory://user.md"]
     assert "工具新条目" not in memory_http.files["memory://user.md"]
-    assert json.loads((await tools["memory_edit"].invoke(request)).content) == {"applied": None}
+    assert not (await tools["memory_edit"].invoke(request)).success
     await tools["memory_read"].invoke({"path": "user.md"})
     assert (await tools["memory_edit"].invoke(request)).success
     assert all(body in memory_http.files["memory://user.md"] for body in ("后台新条目", "工具新条目"))
@@ -1397,7 +1405,7 @@ async def test_memsense_unverifiable_read_never_unlocks_modification(tmp_path, m
     memory_http.handler = malformed
     tools = {tool.name: tool for tool in create_memory_tools(create_memory_backend(backend_settings(tmp_path)))}
     assert (await tools["memory_read"].invoke({"path": "user.md"})).content == "{}"
-    assert json.loads((await tools["memory_write"].invoke({"path": "user.md", "content": "<mem>新条目</mem>"})).content) == {"applied": None}
+    assert not (await tools["memory_write"].invoke({"path": "user.md", "content": "<mem>新条目</mem>"})).success
     assert not [call for call in memory_http.calls if call[0].endswith("/write")]
 
 

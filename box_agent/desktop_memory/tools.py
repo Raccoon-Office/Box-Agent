@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from ..memory import MemoryEditError
 from ..tools.base import Tool, ToolResult
 from ..tools.memory_tool import ExternalMemoryTool
 from .backend import model_json
+from .transport import MemoryProxyError
 
 
 class DesktopMemoryTool(ExternalMemoryTool):
@@ -87,6 +89,23 @@ class DesktopMemoryTool(ExternalMemoryTool):
                 raw_output=data if isinstance(data, dict) else {"results": data},
                 raw_output_notice_in_model=self.operation != "read",
             )
+        except MemoryEditError as exc:
+            return ToolResult(success=False, error=str(exc))
+        except MemoryProxyError as exc:
+            if self.operation in {"write", "edit"} and exc.code == "CORE_READ_REQUIRED":
+                return ToolResult(
+                    success=False,
+                    error=("CORE_READ_REQUIRED: 请先对同一 path 调用 memory_read，"
+                           "完整读取并核对当前条目后再修改。每次写入成功后都需要重新读取。"),
+                    raw_output={"code": exc.code, "outcome": exc.outcome},
+                )
+            if self.operation in {"write", "edit"} and exc.code == "MEMORY_REVISION_CONFLICT":
+                return ToolResult(
+                    success=False,
+                    error="MEMORY_REVISION_CONFLICT: 文件版本已变化，请先重新调用 memory_read 读取最新全文后再修改。",
+                    raw_output={"code": exc.code, "outcome": exc.outcome},
+                )
+            return self._empty_result(exc.code)
         except Exception as exc:
             return self._empty_result(type(exc).__name__)
 

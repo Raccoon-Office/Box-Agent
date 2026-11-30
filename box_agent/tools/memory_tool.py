@@ -107,11 +107,19 @@ class MemsenseMemoryMutationTool(ExternalMemoryTool):
         return {"type": "object", "properties": properties, "required": list(properties)}
 
     async def execute(self, path: str, **arguments: Any) -> ToolResult:
+        from ..memory import MemoryBackendError, MemoryEditError
+
         try:
             method = (self._backend.write_core_memory if self._operation == "write" else
                       self._backend.edit_core_memory)
             data = await method(path, **arguments)
             return ToolResult(success=True, content=json.dumps(data, ensure_ascii=False), raw_output=data)
+        except MemoryEditError as exc:
+            return ToolResult(success=False, error=str(exc))
+        except MemoryBackendError as exc:
+            if exc.status == 409:
+                return ToolResult(success=False, error=str(exc))
+            return self._empty_result(type(exc).__name__)
         except Exception as exc:
             return self._empty_result(type(exc).__name__)
 
