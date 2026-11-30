@@ -2378,6 +2378,7 @@ class McpServerStatus:
     error: str | None = None
     auth_status: int | None = None
     description: str = ""
+    awaiting_credential: bool = False
 
 
 _mcp_status: dict[str, McpServerStatus] = {}
@@ -2485,6 +2486,7 @@ def _record_status(
     error: str | None = None,
     auth_status: int | None = None,
     definition: ResolvedMcpServer | None = None,
+    awaiting_credential: bool = False,
 ) -> None:
     if auth_status is None and error:
         if "HTTP 401" in error or "Authentication failed" in error:
@@ -2510,6 +2512,7 @@ def _record_status(
         tool_count=tool_count, tools=tools or [], error=error,
         auth_status=auth_status,
         description=description,
+        awaiting_credential=awaiting_credential,
     )
 
 
@@ -2589,6 +2592,7 @@ def get_user_mcp_runtime_statuses() -> list[dict]:
             "auth_status": s.auth_status,
             "tool_count": s.tool_count,
             "description": s.description,
+            "awaiting_credential": s.awaiting_credential,
         }
         for s in _mcp_status.values()
         if s.owner == "user"
@@ -3009,11 +3013,15 @@ async def load_mcp_tools_async(
                     _record_status(
                         server_name, "connecting",
                         error="Waiting for host credential", definition=definition,
+                        awaiting_credential=True,
                     )
                     continue
 
                 if _defer_user_mcp_startup(definition):
-                    _record_status(server_name, "connecting", definition=definition)
+                    _record_status(
+                        server_name, "connecting",
+                        definition=definition, awaiting_credential=True,
+                    )
                     continue
 
                 if _cua_service is not None and server_name == _cua_service.name:

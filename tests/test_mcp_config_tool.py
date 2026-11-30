@@ -376,6 +376,7 @@ async def test_list_includes_credential_free_runtime_status_for_user_servers(
             {
                 "mcpServers": {
                     "auth-mcp": {"url": "https://example.test/auth?token=secret-1"},
+                    "oauth-mcp": {"url": "https://example.test/oauth"},
                     "broken-mcp": {"url": "https://example.test/broken"},
                     "ok-mcp": {"command": "node", "args": ["ok.js"]},
                 }
@@ -391,6 +392,7 @@ async def test_list_includes_credential_free_runtime_status_for_user_servers(
         "box_agent.tools.mcp_loader.get_user_mcp_runtime_statuses",
         lambda: [
             {"name": "auth-mcp", "owner": "user", "state": "failed", "auth_status": 401, "tool_count": 0},
+            {"name": "oauth-mcp", "owner": "user", "state": "connecting", "auth_status": None, "tool_count": 0, "awaiting_credential": True},
             {"name": "broken-mcp", "owner": "user", "state": "failed", "auth_status": None, "tool_count": 0},
             {"name": "ok-mcp", "owner": "user", "state": "connected", "auth_status": None, "tool_count": 2},
         ],
@@ -401,6 +403,7 @@ async def test_list_includes_credential_free_runtime_status_for_user_servers(
     assert result.success is True
     assert "may lag behind recent config edits until reload" in result.content
     assert "auth-mcp [enabled] transport=url runtime=unauthorized" in result.content
+    assert "oauth-mcp [enabled] transport=url runtime=authorizing" in result.content
     assert "broken-mcp [enabled] transport=url runtime=error" in result.content
     assert "ok-mcp [enabled] transport=stdio runtime=connected(2 tools)" in result.content
     assert "secret-1" not in result.content

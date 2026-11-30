@@ -330,6 +330,8 @@ class McpConfigTool(Tool):
                     rtools = runtime.get("tool_count", 0)
                     if rstate == "connected":
                         runtime_suffix = f" runtime=connected({rtools} tools)"
+                    elif rstate == "connecting" and runtime.get("awaiting_credential"):
+                        runtime_suffix = " runtime=authorizing"
                     elif rstate == "failed" and rauth in {401, 403}:
                         runtime_suffix = " runtime=unauthorized"
                     elif rstate == "failed":

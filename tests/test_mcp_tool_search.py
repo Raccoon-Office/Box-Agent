@@ -1753,9 +1753,79 @@ async def test_tool_search_returns_custom_mcp_status_while_catalog_is_loading() 
     result = await search.execute(queries=["acme"])
     payload = json.loads(result.content)
     assert result.success is True
+    assert payload["state"] == "partial_catalog_loading"
     assert payload["mcp_state"] == "loading"
     assert payload["mcp_server_statuses"][0]["server_name"] == "acme-crm"
     assert payload["mcp_server_statuses"][0]["status"] == "unauthorized"
+    assert "Other MCP servers are still loading" in payload["notice"]
+    assert "retry tool_search" in payload["notice"]
+
+
+@pytest.mark.asyncio
+async def test_tool_search_distinguishes_host_oauth_awaiting_credential_from_connecting(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    config_path = tmp_path / "mcp.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "oauth-crm": {
+                        "url": "https://crm.example.test/mcp",
+                        "type": "streamable_http",
+                        "description": "OAuth CRM workspace",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(
+        "BOX_AGENT_USER_MCP_CREDENTIAL_TARGETS",
+        json.dumps(
+            {
+                "oauth-crm": {
+                    "url": "https://crm.example.test/mcp",
+                    "type": "streamable_http",
+                    "description": "OAuth CRM workspace",
+                }
+            }
+        ),
+    )
+    monkeypatch.setattr(mcp_loader, "_mcp_status", {})
+    monkeypatch.setattr(mcp_loader, "_mcp_server_definitions", {})
+    monkeypatch.setattr(mcp_loader, "_mcp_runtime_credentials", {})
+    monkeypatch.setattr(mcp_loader, "_mcp_credential_targets", {})
+
+    await mcp_loader.load_mcp_tools_async(config_path=str(config_path))
+    try:
+        # External mcp/status keeps connecting state while user runtime summary marks awaiting_credential.
+        raw_status = next(item for item in mcp_loader.get_mcp_status() if item["name"] == "oauth-crm")
+        assert raw_status["state"] == "connecting"
+
+        search = ToolSearchTool(
+            MCPToolCatalog(),
+            OrderedDict(),
+            user_mcp_status_provider=mcp_loader.get_user_mcp_runtime_statuses,
+        )
+        result = await search.execute(queries=["crm"])
+        payload = json.loads(result.content)
+        assert result.success is True
+        assert payload["mcp_server_statuses"] == [
+            {
+                "server_name": "oauth-crm",
+                "owner": "user",
+                "status": "authorizing",
+                "reason_code": "AUTH_REQUIRED",
+                "action": "reauthorize",
+                "description": "OAuth CRM workspace",
+            }
+        ]
+        assert "authorize" in payload["notice"]
+        assert "crm.example.test" not in result.content
+    finally:
+        await mcp_loader.cleanup_mcp_connections()
 
 
 @pytest.mark.asyncio
