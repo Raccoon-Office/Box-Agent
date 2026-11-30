@@ -308,6 +308,7 @@ class McpConfigTool(Tool):
             lines = [
                 f"MCP config: {target}",
                 "note=Configuration entries only; not proof of connection and not a tool inventory.",
+                "note=Runtime status reflects the latest live snapshot and may lag behind recent config edits until reload.",
                 "note=Use tool_search to discover connected MCP capabilities.",
                 "",
             ]

@@ -71,6 +71,21 @@ tools without a connector ID from that same server. Different user/system MCP
 servers remain separate, even when a server name equals a connector ID. This
 fallback does not assign a connector identity or change tool authorization.
 
+When `tool_search` (by `query`/`queries` or `server_name`, excluding `connector`
+and exact `tool_names` lookups) matches active user-configured custom MCP servers
+(`owner="user"`) that are not yet ready, it returns a bounded `mcp_server_statuses`
+list (up to 3 entries) without exposing URLs, headers, credentials, or raw error
+text. Statuses align with connector discovery recovery actions: `unauthorized`
+(`AUTH_REQUIRED` / `reauthorize`), `error` (`CONNECTION_FAILED` / `retry`),
+`disabled` (`enable`), `connected` with zero tools (`EXECUTION_UNAVAILABLE` /
+`retry`), and `connecting` (`wait`). While the MCP catalog is still loading,
+matches that are only `connecting` preserve the normal `catalog_loading` /
+`partial_catalog_loading` retry response while attaching `mcp_server_statuses`;
+removed servers whose definitions have been reconciled away are excluded.
+`mcp_config(action="list")` also appends a credential-free `runtime=...` tag
+when a live user-server status snapshot exists; this tag reflects the latest
+runtime state and may lag behind recent config edits until hot reload completes.
+
 Purposes are whitespace-normalized and limited to 160 characters. Catalogs share
 an 8,000-character JSON budget per search across connector and server groups,
 with existing connector groups taking priority, separate from the existing schema

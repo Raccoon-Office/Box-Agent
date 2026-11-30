@@ -28,7 +28,19 @@ _SERVER_INSTRUCTIONS_BUDGET_CHARS = 4_096
 _TOOL_CATALOG_BUDGET_CHARS = 8_000
 _TOOL_PURPOSE_CHARS = 160
 _USER_MCP_STATUS_LIMIT = 3
-_USER_MCP_GENERIC_TERMS = frozenset({"mcp", "custom", "自定义", "插件", "工具"})
+_USER_MCP_EXPLICIT_QUERIES = frozenset({
+    "mcp",
+    "custom mcp",
+    "user mcp",
+    "自定义mcp",
+    "自定义 mcp",
+})
+_USER_MCP_DESCRIPTION_STOPWORDS = frozenset({
+    "mcp", "tool", "tools", "server", "servers", "service", "services",
+    "helper", "plugin", "plugins", "data", "file", "files", "app", "api",
+    "client", "system", "custom",
+    "工具", "插件", "服务", "数据", "文件", "系统", "助手", "应用",
+})
 _ACTIVATION_COMPANIONS: dict[str, tuple[str, ...]] = {
     # Playwright navigation returns metadata before the page-body snapshot.
     # Exposing one without the other creates a runtime state the model cannot
@@ -254,13 +266,15 @@ class ToolSearchTool(Tool):
         if not queries:
             return []
         query_terms = set().union(*(_status_terms(query) for query in queries[:12]))
+        desc_query_terms = query_terms - _USER_MCP_DESCRIPTION_STOPWORDS
         normalized_queries = [_normalize(query) for query in queries[:12] if _normalize(query)]
         ranked: list[tuple[int, str, dict[str, Any]]] = []
         for item in entries:
             name_norm = _normalize(item["server_name"])
             score = 8 * len(query_terms & _status_terms(item["server_name"]))
-            if item.get("description"):
-                score += 2 * len(query_terms & _status_terms(item["description"]))
+            if item.get("description") and desc_query_terms:
+                desc_terms = _status_terms(item["description"]) - _USER_MCP_DESCRIPTION_STOPWORDS
+                score += 2 * len(desc_query_terms & desc_terms)
             if any(q in name_norm for q in normalized_queries if len(q) >= 2):
                 score += 6
             if score > 0:
@@ -268,8 +282,10 @@ class ToolSearchTool(Tool):
         if ranked:
             ranked.sort(key=lambda row: (-row[0], row[1]))
             return [item for _, _, item in ranked[:_USER_MCP_STATUS_LIMIT]]
-        if query_terms & _USER_MCP_GENERIC_TERMS or any(
-            term in q for q in normalized_queries for term in ("mcp", "自定义")
+        if any(
+            q in _USER_MCP_EXPLICIT_QUERIES
+            or ("mcp" in q and ("custom" in q or "自定义" in q))
+            for q in normalized_queries
         ):
             return sorted(entries, key=lambda item: item["server_name"])[:_USER_MCP_STATUS_LIMIT]
         return []
@@ -801,19 +817,24 @@ class ToolSearchTool(Tool):
             if normalized_connector is None and not normalized_tool_names
             else []
         )
+        has_actionable_user_mcp_statuses = any(
+            item.get("status") != "connecting" for item in user_mcp_statuses
+        )
         if user_mcp_statuses:
             payload["mcp_server_statuses"] = user_mcp_statuses
-            if not conflicts:
+            if not conflicts and (mcp_ready or has_actionable_user_mcp_statuses):
                 payload["success"] = True
             if not activated_results and not payload.get("connector_candidates"):
                 payload["notice"] = (
                     "Matching custom MCP server(s) are not ready (unauthorized, connection failed, "
-                    "connecting, or disabled), so their tools are unavailable. Report the status to "
-                    "the user and guide them to authorize, retry, or enable the server in MCP settings."
+                    "or disabled), so their tools are unavailable. Report the status to the user "
+                    "and guide them to authorize, retry, or enable the server in MCP settings."
+                    if has_actionable_user_mcp_statuses
+                    else "Matching custom MCP server(s) are still connecting. "
+                    "Retry tool_search shortly after connection completes."
                 )
         has_candidates = bool(payload.get("connector_candidates"))
-        has_user_mcp_statuses = bool(user_mcp_statuses)
-        if not mcp_ready and not has_candidates and not has_user_mcp_statuses:
+        if not mcp_ready and not has_candidates and not has_actionable_user_mcp_statuses:
             payload.update(
                 success=bool(activated_results),
                 state="partial_catalog_loading" if activated_results else "catalog_loading",
@@ -843,7 +864,7 @@ class ToolSearchTool(Tool):
                 for note in instructions.get(_SERVER_INSTRUCTIONS_FIELD, [])
             )
         conflict_error = None
-        if conflicts and not activated_results and not has_candidates and not has_user_mcp_statuses:
+        if conflicts and not activated_results and not has_candidates and not has_actionable_user_mcp_statuses:
             conflict_error = (
                 "MCP tool name conflict; adjust MCP configuration before activation."
             )

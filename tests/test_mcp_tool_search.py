@@ -1651,6 +1651,8 @@ async def test_tool_search_surfaces_unready_custom_mcp_statuses_without_leaking_
     connecting_payload = json.loads((await search.execute(server_name="slow-bi")).content)
     assert connecting_payload["mcp_server_statuses"][0]["status"] == "connecting"
     assert connecting_payload["mcp_server_statuses"][0]["action"] == "wait"
+    assert "still connecting" in connecting_payload["notice"]
+    assert "authorize" not in connecting_payload["notice"]
 
     disabled_payload = json.loads((await search.execute(server_name="muted-wiki")).content)
     assert disabled_payload["mcp_server_statuses"][0]["status"] == "disabled"
@@ -1665,9 +1667,68 @@ async def test_tool_search_surfaces_unready_custom_mcp_statuses_without_leaking_
     assert "mcp_server_statuses" not in json.loads((await search.execute(tool_names=["acme-crm"])).content)
     assert "mcp_server_statuses" not in json.loads((await search.execute(connector="pkulaw")).content)
 
-    # Generic MCP query surfaces bounded unready custom MCP statuses.
+    # Generic words or unrelated MCP queries must not trigger false-positive custom MCP fallbacks.
+    for unrelated in (["数据分析工具"], ["playwright mcp"], ["file helper"]):
+        unrelated_payload = json.loads((await search.execute(queries=unrelated)).content)
+        assert "mcp_server_statuses" not in unrelated_payload
+
+    # Explicit custom MCP query surfaces bounded unready custom MCP statuses.
     generic_payload = json.loads((await search.execute(queries=["自定义 mcp"])).content)
     assert len(generic_payload["mcp_server_statuses"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_tool_search_preserves_catalog_loading_when_only_connecting_custom_mcps_match() -> None:
+    catalog = MCPToolCatalog()
+    catalog.mark_loading()
+    search = ToolSearchTool(
+        catalog,
+        OrderedDict(),
+        local_tools_provider=lambda: (),
+        user_mcp_status_provider=lambda: [
+            {
+                "name": "my-browser",
+                "owner": "user",
+                "state": "connecting",
+                "auth_status": None,
+                "tool_count": 0,
+                "description": "browser automation",
+            },
+            {
+                "name": "sales-bi",
+                "owner": "user",
+                "state": "connecting",
+                "auth_status": None,
+                "tool_count": 0,
+                "description": "sales data",
+            },
+        ],
+    )
+
+    result = await search.execute(queries=["browser screenshot"])
+    payload = json.loads(result.content)
+    assert result.success is False
+    assert payload["state"] == "catalog_loading"
+    assert payload["mcp_state"] == "loading"
+    assert payload["mcp_server_statuses"] == [
+        {
+            "server_name": "my-browser",
+            "owner": "user",
+            "status": "connecting",
+            "action": "wait",
+            "description": "browser automation",
+        }
+    ]
+    assert "still loading" in payload["notice"]
+    assert "authorize" not in payload["notice"]
+
+    # Unrelated generic queries during loading stay clean catalog_loading without false positives.
+    for unrelated in (["数据分析工具"], ["playwright mcp"]):
+        unrelated_result = await search.execute(queries=unrelated)
+        unrelated_payload = json.loads(unrelated_result.content)
+        assert unrelated_result.success is False
+        assert unrelated_payload["state"] == "catalog_loading"
+        assert "mcp_server_statuses" not in unrelated_payload
 
 
 @pytest.mark.asyncio
@@ -1698,11 +1759,11 @@ async def test_tool_search_returns_custom_mcp_status_while_catalog_is_loading() 
 
 
 @pytest.mark.asyncio
-async def test_mcp_loader_user_runtime_statuses_feed_tool_search(monkeypatch) -> None:
+async def test_mcp_loader_user_runtime_statuses_feed_tool_search_and_exclude_removed_tombstones(
+    monkeypatch,
+) -> None:
     from box_agent.tools.mcp_sources import ResolvedMcpServer
 
-    monkeypatch.setattr(mcp_loader, "_mcp_status", {})
-    monkeypatch.setattr(mcp_loader, "_mcp_server_definitions", {})
     definition = ResolvedMcpServer(
         name="custom-jira",
         config={"url": "https://jira.internal/mcp", "description": "Jira issue tracker"},
@@ -1713,6 +1774,8 @@ async def test_mcp_loader_user_runtime_statuses_feed_tool_search(monkeypatch) ->
         source_path="/tmp/mcp.json",
         fingerprint="fp",
     )
+    monkeypatch.setattr(mcp_loader, "_mcp_status", {})
+    monkeypatch.setattr(mcp_loader, "_mcp_server_definitions", {"custom-jira": definition})
     mcp_loader._record_status(
         "custom-jira",
         "failed",
@@ -1741,3 +1804,10 @@ async def test_mcp_loader_user_runtime_statuses_feed_tool_search(monkeypatch) ->
         }
     ]
     assert "jira.internal" not in result.content
+
+    # Simulate reconciliation removing the server while leaving a disabled tombstone in _mcp_status.
+    mcp_loader._mcp_server_definitions.pop("custom-jira", None)
+    mcp_loader._record_status("custom-jira", "disabled")
+    assert mcp_loader.get_user_mcp_runtime_statuses() == []
+    removed_payload = json.loads((await search.execute(queries=["jira"])).content)
+    assert "mcp_server_statuses" not in removed_payload

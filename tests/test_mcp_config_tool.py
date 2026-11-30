@@ -399,6 +399,7 @@ async def test_list_includes_credential_free_runtime_status_for_user_servers(
     result = await McpConfigTool().execute(action="list")
 
     assert result.success is True
+    assert "may lag behind recent config edits until reload" in result.content
     assert "auth-mcp [enabled] transport=url runtime=unauthorized" in result.content
     assert "broken-mcp [enabled] transport=url runtime=error" in result.content
     assert "ok-mcp [enabled] transport=stdio runtime=connected(2 tools)" in result.content

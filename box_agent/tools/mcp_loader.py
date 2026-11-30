@@ -2580,7 +2580,7 @@ def get_mcp_status() -> list[dict]:
 
 
 def get_user_mcp_runtime_statuses() -> list[dict]:
-    """Return credential-free runtime status summaries for user-configured MCP servers."""
+    """Return credential-free runtime status summaries for active user-configured MCP servers."""
     return [
         {
             "name": s.name,
@@ -2592,6 +2592,8 @@ def get_user_mcp_runtime_statuses() -> list[dict]:
         }
         for s in _mcp_status.values()
         if s.owner == "user"
+        and (definition := _mcp_server_definitions.get(s.name)) is not None
+        and definition.owner == "user"
     ]
 
 
