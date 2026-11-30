@@ -60,8 +60,47 @@ sequenceDiagram
 | 桌面 → 2c → 云 Box | `_device/event` | 两跳都有请求 ID 和回执。2c 记录事件及待投递状态；云 Box 写 Session Log 后确认 |
 | 云 Harness → 2c → 父会话客户端 B → 2c → 云 Harness | `session/request_permission` 及同 ID 应答 | 沿父会话的 ACP 通道传递卡片，只接受有控制权的客户端应答 |
 | 云 Harness → 2c → 执行桌面 A | `_device/request`，`operation:"permission.apply_decision"` | 顶层 `sessionId` 随通用路由从云 ACP ID 转为云业务 ID，`deviceId` 定位 A。保留 `args.sessionId`（本地子会话）、`args.turnId`、`args.approvalRequestId` 和 ACP `outcome`。以审批 ID 作为本次操作的稳定 `operationId`。A 校验原请求和选项并返回 `{"applied":true}` |
-| 云 Box → 云会话接入方 | `_session/state_update` 通知 | v1 扩展承载 v2 形态。按顶层 `sessionId` 和 `_meta.turn_id` 归属自主轮；`update.sessionUpdate="state_update"`，开始为 `state:"running"`，结束为 `state:"idle"` 并带 `stopReason`。错误为 `stopReason:"error"` 和 JSON-RPC `error`。既有业务元信息保留在 `update._meta`。普通用户轮照常使用 v1 prompt 回执。自主轮内的正文和工具使用普通 `session/update`，其 `params.update._meta.turn_id` 与开始、结束通知中的 `params._meta.turn_id` 相同。 |
+| 云 Box → 云会话接入方 | `_session/state_update` 通知 | v1 扩展承载 v2 形态。按顶层 `sessionId` 和 `_meta.turnId` 归属自主轮；`update.sessionUpdate="state_update"`，开始为 `state:"running"`，结束为 `state:"idle"` 并带 `stopReason`。错误为 `stopReason:"error"` 和 JSON-RPC `error`。既有业务元信息保留在 `update._meta`。普通用户轮照常使用 v1 prompt 回执。自主轮内的正文和工具使用普通 `session/update`，其 `params.update._meta.turnId` 与开始、结束通知中的 `params._meta.turnId` 相同。 |
 | 云会话接入方 → 云 Box | `_device/cancel_turn` | 按用户点击时的云 `{sessionId,turnId}` 停止当前父轮，返回 `{"accepted":true}` 或 `false`；子轮取消由 Harness 发出 |
+
+### 按轮归档与字段命名
+
+Box-Agent 发出的每条 `session/update` 用 `params.sessionId` 标识正在输出的会话，用 **`params.update._meta.turnId`** 标识所属轮次。普通用户轮、设备委派子轮、云端自主轮、延迟发送的建议和历史回放共用这个位置。2c 可以从第一条更新建立轮次，后续按同一个键归档。按到达顺序处理正文片段，同一轮可有多个片段和多个工具，`turnId` 只做分组。`_meta.replay: true` 的更新按回放批次处理，参见[游标回放约定](ACP_RESUME_REPLAY_CN.md)。
+
+| 范围 | 写法与用途 |
+| --- | --- |
+| ACP 外壳、Box 管理的更新元数据 | 字段名用 lowerCamelCase，如 `sessionId`、`sessionUpdate`、`toolCallId`、`turnId`、`taskId`、`toolName`、`messageDisplay`、`messageId`、`outputId`、`eventId`。工具开始携带 `taskId`、`toolName` 时也放在 `update._meta`。 |
+| ACP 方法、保留键与枚举值 | 保留各自约定，如 `session/update`、`_session/state_update`、`_meta`、`agent_message_chunk` 和 `tool_call_update`。 |
+| 工具参数、业务输出与内部存储 | `rawInput` 使用工具自己的 schema，`rawOutput` 使用对应业务协议（例如产物的 `rel_path`、`tool_call_id`，用量中的历史别名 `turn_id`，以及模型快照的 `finish_reason`）。Session Log 与数据库沿用各自字段。归轮直接读取更新元数据。 |
+| 发布边界 | 新云电脑由升级后的客户端接入。Box-Agent、客户端和 2c 按同一套线上字段发布。已有本地 Session Log 由 Box-Agent 读取并投影为新版 ACP 更新。 |
+
+| 报文 / 消费点 | 线上 JSON 路径 | 2c 的动作 |
+| --- | --- | --- |
+| 创建或重绑业务会话 | `session/new.params._meta.businessSessionId` | 调用方指定业务 ID 时按此查找绑定。标准 `params.sessionId` 仍按当前跳标识 ACP 会话。 |
+| 普通轮派发和结束 | `session/prompt.params._meta.turnId`、回执 `result._meta.turnId` | 调用方已指定 ID 时沿用；2c 自行分配轮次时用同一 ID 派发、关联最终回执及入库。`desktopRequestId` 只标识客户端请求。 |
+| 增量输出和自主轮 | `session/update.params.update._meta.turnId`、`_session/state_update.params._meta.turnId` | 两种通知的字段位置不同。正文、工具都可直接归轮，回放帧按回放语义消费。 |
+| 编辑历史 | `params._meta.historyEdit.{targetTurnId,expectedRevisionId}`、成功 `result._meta.historyRevisionId`、冲突 `error.data.historyRevisionId` | 分别识别被编辑的旧轮、期望的历史版本及服务端确认的版本。新输入持有自己的 `turnId`。 |
+| 强制接管与恢复 | `session/resume.params._meta.forceOccupy`、`session/prompt.params._meta.autoRecovery` | 按原规则检查接管标记、识别自动恢复轮。 |
+| 会话偏好 | `sessionMode`、`llmBinding`、`expertTeam`、`permissionMode` | 透传 Box 参数；需要留存的会话偏好按新版字段读取。 |
+
+对照 2c 云分支提交 `d873ae82a6`，上线前需同步 `internal/pkg/acp/` 下的 `relay_frontend.go`、`relay_gateway.go`、`bindings.go`、`storage_prompt.go`、`relay_projection.go` 及 `boxagent.go` 中历史编辑的 JSON 标签。这些文件还会读取或写入旧键。数据库列名、既有历史的存储格式由 2c 自行维护。
+
+调用方已有的轮次 ID 原样返回。Box-Agent 为新轮分配标准 36 字符 UUID v7。自主轮第一次登记时将 ID 与触发事件写入 Session Log，重投复用同一轮；中断后另开恢复轮时用 `recoveryOf` 关联前轮。已有历史 ID 按字符串原样匹配。
+
+以下三个通知属于同一自主轮。JSON-RPC 通知均无 `id`，接收方无需回复。开始与结束可用于展示或更新状态，写入正文无需等待开始通知。
+
+```json
+{"jsonrpc":"2.0","method":"_session/state_update","params":{"sessionId":"cloud-session-01","_meta":{"turnId":"019f72d0-ab10-7001-9234-1234567890ab"},"update":{"sessionUpdate":"state_update","state":"running"}}}
+```
+
+```json
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cloud-session-01","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"设备 A 已完成文件检查。"},"_meta":{"turnId":"019f72d0-ab10-7001-9234-1234567890ab","messageDisplay":{"version":1,"messageId":"m1","outputId":"o1"}}}}}
+```
+
+```json
+{"jsonrpc":"2.0","method":"_session/state_update","params":{"sessionId":"cloud-session-01","_meta":{"turnId":"019f72d0-ab10-7001-9234-1234567890ab"},"update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","_meta":{"ok":true}}}}
+```
+
 
 部署时桌面、路由和 Box-Agent 须一起切换；注册报文沿用 `version: 1`，注册和设备目录沿用现有 `capabilities` 字段。目录原样返回组名，`authorization` 仍由服务端提供。
 

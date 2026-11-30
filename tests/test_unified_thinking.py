@@ -247,7 +247,7 @@ async def test_child_and_rebinding_derive_from_original_preference(
 async def test_initialize_advertises_unified_thinking_protocol(tmp_path):
     async with wire_client() as (base, _), protocol(tmp_path, base) as (request, _):
         reply = await request({}, method="initialize")
-        assert reply["result"]["_meta"]["raccoon_thinking"] == {"protocol_version": 1}
+        assert reply["result"]["_meta"]["raccoonThinking"] == {"protocolVersion": 1}
 
 
 @pytest.mark.parametrize("level", [None, "level_5"])

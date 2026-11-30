@@ -49,7 +49,7 @@ from pathlib import Path
 from threading import Event, current_thread, main_thread
 from time import perf_counter
 from typing import TYPE_CHECKING, Any
-from uuid import uuid4, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from acp import (
     PROTOCOL_VERSION,
@@ -219,7 +219,8 @@ from box_agent.windows_session_lock import ERROR_ACCESS_DENIED
 from box_agent.api.input import UserInput
 from box_agent.input_preparation import prepare_user_input, resource_image_paths
 from box_agent.input_images import MAX_INPUT_IMAGES
-from box_agent.task_context import TaskContext, normalize_task_id
+from box_agent.acp.wire_fields import permission_input, request_metadata, response_metadata
+from box_agent.task_context import TaskContext, new_turn_id, normalize_task_id
 from box_agent.session_continuation import import_continuation_images, parse_session_continuation
 from box_agent.session_history import device_wake_turn_id, prompt_fingerprint, revision_request, revise_agent_history
 from box_agent.input_context import normalize_input_context, original_request, project_input_context
@@ -300,7 +301,7 @@ from box_agent.tools.skill_preload import (
     strip_auto_loaded_skills,
     web_search_total_limit_for_active_skills,
 )
-from box_agent.workspace_registry import WorkspaceRegistry, WorkspaceRegistryError
+from box_agent.workspace_registry import WorkspaceProfile, WorkspaceRegistry, WorkspaceRegistryError
 
 from .debug_logger import acp_logger as log
 
@@ -957,6 +958,10 @@ def _workspace_layout_prompt(**kwargs):
     from box_agent.session_assembly import _workspace_layout_prompt as build
     kwargs["layout"] = _normalize_workspace_layout(kwargs.get("layout"))
     return build(**kwargs)
+
+
+def _workspace_payload(profile: WorkspaceProfile) -> dict[str, str]:
+    return {"path": profile.path, "taskType": profile.task_type, "updatedAt": profile.updated_at}
 
 
 def _goal_payload(agent: Agent) -> dict[str, Any] | None:
@@ -2050,6 +2055,7 @@ class BoxACPAgent:
         self, protocol_version: int, client_capabilities: Any = None,
         client_info: Implementation | None = None, **meta: Any,
     ) -> InitializeResponse:
+        meta = request_metadata(meta)
         log.info("initialize", message="ACP initialize request received")
         receiver = meta.get("deviceDelegationReceiver")
         self._device_approval_relay = meta.get("deviceApprovalRelay") is True
@@ -2092,7 +2098,7 @@ class BoxACPAgent:
                 "attempt_log_v1": True,
             }
         if response_meta:
-            kwargs["field_meta"] = response_meta
+            kwargs["field_meta"] = response_metadata(response_meta)
         resp = InitializeResponse(**kwargs)
         log.info("initialize", message=f"Initialized box-agent v{__version__}, skills={len(skills) if skills else 0}")
         return resp
@@ -2106,7 +2112,7 @@ class BoxACPAgent:
         params = NewSessionRequest(
             cwd=cwd or self._config.agent.workspace_dir or ".",
             mcp_servers=mcp_servers or [], additional_directories=additional_directories,
-            field_meta=meta or None,
+            field_meta=request_metadata(meta) or None,
         )
         task = asyncio.create_task(
             self._new_session_with_binding(params), name="acp-session-create",
@@ -3411,7 +3417,7 @@ class BoxACPAgent:
             if agent.goal is not None:
                 response_meta["goal"] = _goal_payload(agent)
             if response_meta:
-                kwargs["field_meta"] = response_meta
+                kwargs["field_meta"] = response_metadata(response_meta)
             response = NewSessionResponse(**kwargs)
         except BaseException as error:
             from box_agent.session_assembly import attach_cleanup_error
@@ -3477,6 +3483,7 @@ class BoxACPAgent:
         """Bind an existing log using the same validation for load and resume."""
         self._require_accepting_requests()
         upstream = self._upstream_from_handle(session_id)
+        meta = request_metadata(meta)
         supplied = meta.get("session_id")
         if supplied is not None and supplied != upstream:
             raise RequestError(-32602, "SESSION_ID_MISMATCH")
@@ -3578,7 +3585,7 @@ class BoxACPAgent:
             events = session_log._active_events(checkpoint=checkpoint)
             history = session_log.history_messages(events=events, checkpoint=checkpoint)
             replay_status = {}
-            wake_anchors = []
+            anchors = {}
             seen_wakes = set()
             bound_turn = None
             for event in events:
@@ -3586,7 +3593,7 @@ class BoxACPAgent:
                 kind, data = event["type"], event["data"]
                 if kind == "surface/reset":
                     bound_turn = None
-                    wake_anchors.clear()
+                    anchors.clear()
                     seen_wakes.clear()
                     replay_status.clear()
                 elif (wake_id := device_wake_turn_id(kind, data)) is not None:
@@ -3594,46 +3601,51 @@ class BoxACPAgent:
                     if wake_id not in seen_wakes:
                         bound_turn = wake_id
                         seen_wakes.add(wake_id)
-                        wake_anchors.append((event["seq"], wake_id))
+                        anchors[event["seq"]] = wake_id
                 elif kind == "turn/binding":
                     bound_turn = data.get("turn_id")
                 elif kind == "turn/end" and bound_turn:
                     replay_status[bound_turn] = {"completed": "complete", "aborted": "cancelled",
                                                  "error": "error"}.get(data.get("reason", {}).get("kind"), "interrupted")
+            # Derive cursors only from the effective display history. Older logs
+            # may have no input facts; a stable cursor keeps load and resume aligned.
+            hidden_inputs = set()
+            for seq, message, _ in history:
+                facts = message.input_facts or {}
+                delegated = facts.get("kind") in _DEVICE_INPUT_KINDS
+                if message.role == "user" and facts.get("kind") != "user_supplement" and (
+                    message.source == "user" or delegated
+                ):
+                    anchors[seq] = facts.get("id") or str(uuid5(NAMESPACE_URL, f"box-agent:{session_id}:{seq}"))
+                    if delegated and not replay_device_inputs and message.source != "user":
+                        # Replies retain their turn identity even if this host hides the runtime input.
+                        hidden_inputs.add(seq)
+            if history and (not anchors or history[0][0] < min(anchors)):
+                seq = history[0][0]
+                anchors[seq] = str(uuid5(NAMESPACE_URL, f"box-agent:{session_id}:{seq}"))
             if replay_from_turn_id is not None:
-                # Resolve against effective display history, not physical log records:
-                # revised/reset turns must never become valid replay anchors again.
-                starts = [seq for seq, message, _ in history
-                          if message.role == "user" and message.input_facts
-                          and (message.source == "user" or (
-                              replay_device_inputs
-                              and message.input_facts.get("kind") in _DEVICE_INPUT_KINDS
-                          ))
-                          and message.input_facts.get("kind") != "user_supplement"
-                          and message.input_facts.get("id") == replay_from_turn_id]
-                starts.extend(seq for seq, turn_id in wake_anchors if turn_id == replay_from_turn_id)
+                starts = [seq for seq, identifier in anchors.items()
+                          if identifier == replay_from_turn_id and seq not in hidden_inputs]
                 if len(starts) != 1:
                     raise RequestError(-32602, "REPLAY_CURSOR_NOT_FOUND", {
                         "code": "REPLAY_CURSOR_NOT_FOUND", "turnId": replay_from_turn_id,
                     })
                 history = [item for item in history if item[0] >= starts[0]]
-                wake_anchors = [item for item in wake_anchors if item[0] >= starts[0]]
-            return history, replay_status, wake_anchors
+            return history, replay_status, sorted(anchors.items())
 
         try:
-            history, replay_status, wake_anchors = await run_session_write(state.agent.session_log, prepare_history)
+            history, replay_status, turn_anchors = await run_session_write(state.agent.session_log, prepare_history)
             log.info("session/replay", session_id=session_id, request_id=request_id,
                      phase="history_ready", duration_ms=round((perf_counter() - started) * 1000))
             replay_turn_id = None
-            anchors = iter(wake_anchors)
-            wake_anchor = next(anchors, None)
+            anchors = iter(turn_anchors)
+            anchor = next(anchors, None)
             sent = 0
             for seq, message, saved_data in history:
-                while wake_anchor is not None and wake_anchor[0] <= seq:
-                    replay_turn_id = wake_anchor[1]
-                    wake_anchor = next(anchors, None)
-                if message.input_facts and message.input_facts.get("kind") != "user_supplement":
-                    replay_turn_id = message.input_facts["id"]
+                while anchor is not None and anchor[0] <= seq:
+                    replay_turn_id = anchor[1]
+                    anchor = next(anchors, None)
+                assert replay_turn_id is not None
                 updates = []
                 record = message.input_facts or {}
                 origin_kind = record.get("kind") if replay_device_inputs else None
@@ -3678,7 +3690,7 @@ class BoxACPAgent:
                                                     content=[tool_content(text_block(str(message.content)))]))
                 for index, update in enumerate(updates):
                     update.field_meta = {
-                        "replay": True, "eventId": f"{seq}:{index}", "turnId": replay_turn_id,
+                        "replay": True, "eventId": f"{seq}:{index}",
                         "turnStatus": replay_status.get(replay_turn_id, "interrupted"),
                     }
                     if request_id is not None:
@@ -3698,7 +3710,7 @@ class BoxACPAgent:
                         app_marker = self._mcp_apps.marker(state, call_id)
                         if app_marker is not None:
                             update.field_meta["mcpApp"] = app_marker
-                    await self._send(session_id, update)
+                    await self._send(session_id, replay_turn_id, update)
                     sent += 1
                     if sent == 1:
                         log.info("session/replay", session_id=session_id, request_id=request_id,
@@ -3760,7 +3772,7 @@ class BoxACPAgent:
                 trace.write("tool.request", turn_id=turn_id, step=0, tool_call_id=call_id,
                             data={"tool_name": name, "arguments": arguments, "allowed_to_execute": True,
                                   "user_visible": True, "source": "structured_attachment"})
-            await self._send(session_id, start_tool_call(call_id, f"🔧 {name}(本轮图片附件)",
+            await self._send(session_id, turn_id, start_tool_call(call_id, f"🔧 {name}(本轮图片附件)",
                                                        kind="execute", raw_input=arguments))
 
         async def finished(call_id, name, result, decision):
@@ -3776,7 +3788,7 @@ class BoxACPAgent:
                             data={"tool_name": name, "success": ok, "content": result.content if ok else "",
                                   "error": None if ok else text, "raw_output": raw,
                                   "source": "structured_attachment"})
-            await self._send(session_id, update_tool_call(call_id, status="completed" if ok else "failed",
+            await self._send(session_id, turn_id, update_tool_call(call_id, status="completed" if ok else "failed",
                 content=[tool_content(text_block(("[OK] " if ok else "[ERROR] ") + text))],
                 raw_output=raw or {"type": "structured_image_attachment_result", "success": ok,
                                    "imageCount": len(paths), "content": text}))
@@ -3814,6 +3826,7 @@ class BoxACPAgent:
         *, wake_turn: str | None = None,
     ) -> PromptResponse:
         self._require_accepting_requests()
+        meta = request_metadata(meta)
         provenance = None
         device_origin = None
         continuation_response = None
@@ -3824,7 +3837,7 @@ class BoxACPAgent:
             if not self._device_delegation_receiver:
                 raise RequestError(-32602, "DEVICE_DELEGATION_RECEIVER_REQUIRED")
             device_origin = validate_delegation_input(
-                meta["deviceDelegation"], _meta_string(meta, "turn_id", "turnId"),
+                meta["deviceDelegation"], _meta_string(meta, "turnId", "turn_id"),
             )
             kind = "device_delegation"
             if "continuationOfTurnId" in device_origin:
@@ -3924,17 +3937,15 @@ class BoxACPAgent:
                 "", state.agent.workspace_dir,
                 ui_language=_meta_string(meta, "ui_language", "uiLanguage").lower(),
             )), *params.prompt]
-        requested_turn_id = _meta_string(meta, "turn_id", "turnId")
+        requested_turn_id = _meta_string(meta, "turnId", "turn_id")
         broker = state.device_delegations
         if broker is not None and wake_turn is None:
             if requested_turn_id in broker.wakes:
                 raise ValueError("TURN_ALREADY_ACCEPTED")
             if broker.reserves_wake_turn_id(requested_turn_id):
                 raise RequestError(-32602, "RESERVED_DEVICE_WAKE_TURN_ID")
-        if state.device_delegations is not None and not requested_turn_id:
-            # The session log can contain Stop records from earlier ACP bindings.
-            requested_turn_id = f"{session_id}-turn-{uuid4().hex}"
-        input_value = UserInput(tuple(params.prompt), context, requested_turn_id or None)
+        requested_turn_id = requested_turn_id or new_turn_id()
+        input_value = UserInput(tuple(params.prompt), context, requested_turn_id)
         input_fingerprint = input_value.fingerprint()
         if provenance is not None:
             input_fingerprint = sha256(
@@ -3954,7 +3965,7 @@ class BoxACPAgent:
                     if error == "TURN_IDEMPOTENCY_CONFLICT":
                         error = "HISTORY_REVISION_IDEMPOTENCY_CONFLICT"
                     raise RequestError(-32011, error, {"code": error,
-                        "history_revision_id": state.agent.session_log.current_revision()})
+                        "historyRevisionId": state.agent.session_log.current_revision()})
                 raise ValueError(error)
         prepared_input, _ = prepare_user_input(input_value, state.agent.workspace_dir, state.permission_engine)
         if provenance is not None:
@@ -3967,7 +3978,7 @@ class BoxACPAgent:
                 history = state.agent.session_log
                 raise RequestError(-32011, str(exc), {
                     "code": str(exc),
-                    "history_revision_id": history.current_revision() if history else "initial",
+                    "historyRevisionId": history.current_revision() if history else "initial",
                 }) from exc
         elif state._history_restore_failed:
             raise ValueError("HISTORY_RESTORE_REQUIRED")
@@ -4036,7 +4047,6 @@ class BoxACPAgent:
                 await self._notify_session_state(session_id, turn_id, "running")
             # Routing, memory refresh and final QA handoff run outside the
             # main model iterator. Their tasks inherit this prompt's writer.
-            turn_id = turn_id or f"{session_id}-turn-{state.turn_counter + 1}"
             if state.trace_writer is not None:
                 trace_token = set_session_trace_writer(state.trace_writer, turn_id=turn_id)
             checkpoint_target, checkpoint_reject_reason = await asyncio.to_thread(
@@ -4123,7 +4133,7 @@ class BoxACPAgent:
                 history = state.agent.session_log
                 raise RequestError(-32011, str(exc), {
                     "code": str(exc),
-                    "history_revision_id": history.current_revision() if history else "initial",
+                    "historyRevisionId": history.current_revision() if history else "initial",
                 }) from exc
             raise
         finally:
@@ -4241,7 +4251,7 @@ class BoxACPAgent:
             details["stopReason"] = "error"
         try:
             await asyncio.wait_for(notify("session/state_update", {
-                "sessionId": session_id, "_meta": {"turn_id": turn},
+                "sessionId": session_id, "_meta": {"turnId": turn},
                 "update": {"sessionUpdate": "state_update", "state": state, **details},
             }), timeout=self._SESSION_UPDATE_TIMEOUT_SECONDS)
         except Exception as exc:
@@ -4255,7 +4265,7 @@ class BoxACPAgent:
         log_store = state.agent.session_log
         if log_store is None:
             raise ValueError("HISTORY_LOG_UNAVAILABLE")
-        turn_id = _meta_string(getattr(params, "field_meta", None) or {}, "turn_id", "turnId")
+        turn_id = _meta_string(getattr(params, "field_meta", None) or {}, "turnId", "turn_id")
         def checked_revision():
             return revision_request(
                 list(log_store.events), target_turn_id=edit["target_turn_id"], turn_id=turn_id,
@@ -4593,7 +4603,7 @@ class BoxACPAgent:
                     )
             state.continuation_applied = True
         state.turn_counter += 1
-        provided_turn_id = state.prompt_target_turn or _meta_string(prompt_meta, "turn_id", "turnId")
+        provided_turn_id = _meta_string(prompt_meta, "turnId", "turn_id")
         provided_task_id = normalize_task_id(
             prompt_meta.get("task_id") or prompt_meta.get("taskId")
         )
@@ -4895,7 +4905,7 @@ class BoxACPAgent:
         self._sync_cache_fingerprint_context(state)
 
         input_value = UserInput(tuple(params.prompt), context,
-                                _meta_string(prompt_meta, "turn_id", "turnId") or None)
+                                turn_id)
         if prepared_input is None:
             prepared_input, _ = prepare_user_input(input_value, state.agent.workspace_dir, state.permission_engine)
         prepared_input["policy"] = {"ui_language": ui_language,
@@ -5097,7 +5107,7 @@ class BoxACPAgent:
                 update = update_agent_message(text_block(""))
                 update.field_meta = {"inputStatus": {"injectionId": identifier, "status": status}}
                 try:
-                    await self._send(session_id, update)
+                    await self._send(session_id, turn_id, update)
                 except Exception:
                     log.warn("session/input_status_delivery_failed", session_id=session_id,
                              injection_id=identifier, status=status)
@@ -5278,6 +5288,7 @@ class BoxACPAgent:
         # ACP has no generic error stop reason. Keep stopReason protocol-valid
         # and expose the internal outcome in stable response metadata instead.
         response_meta: dict[str, Any] = {
+            "turnId": turn_id,
             "ok": not failed,
             "error": (
                 state.last_error
@@ -5311,11 +5322,8 @@ class BoxACPAgent:
             "usage": {
                 "totalTokens": turn_total_tokens,
                 "sessionId": billing_session_id,
-                "session_id": billing_session_id,
                 "taskId": task_id,
-                "task_id": task_id,
                 "turnId": turn_id,
-                "turn_id": turn_id,
             }
         }
         # 只在最外层用户请求结束时发布一次最终回答回执，不在每个内部 DoneEvent 时发布。
@@ -5374,7 +5382,7 @@ class BoxACPAgent:
                 state.device_delegations.end(turn_id)
         return PromptResponse(
             stop_reason=acp_stop_reason,
-            field_meta=response_meta,
+            field_meta=response_metadata(response_meta),
         )
 
     async def cancel(self, session_id: str, **meta: Any) -> None:
@@ -5554,6 +5562,8 @@ class BoxACPAgent:
             self._trim_idle_sessions()
 
     async def _dispatch_ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method in {"inject", "llm/prompt"} and isinstance(params.get("_meta"), dict):
+            params = {**params, "_meta": request_metadata(params["_meta"])}
         if method == "session/ping":
             nonce = params.get("nonce")
             if not isinstance(nonce, str) or not 1 <= len(nonce) <= 128:
@@ -5717,7 +5727,7 @@ class BoxACPAgent:
             if skills is None:
                 return {"skills": []}
             log.info("skills/list", count=len(skills))
-            return {"skills": skills}
+            return response_metadata({"skills": skills})
         if method == "goal":
             session_id = params.get("sessionId", "")
             state = self._sessions.get(session_id)
@@ -5742,7 +5752,7 @@ class BoxACPAgent:
             try:
                 registry = WorkspaceRegistry()
                 return {
-                    "workspaces": [profile.to_dict() for profile in registry.list()],
+                    "workspaces": [_workspace_payload(profile) for profile in registry.list()],
                     "configPath": str(registry.path),
                 }
             except WorkspaceRegistryError as exc:
@@ -5755,7 +5765,7 @@ class BoxACPAgent:
                 registry = WorkspaceRegistry()
                 profile = registry.get(workspace_path)
                 return {
-                    "workspace": profile.to_dict() if profile is not None else None,
+                    "workspace": _workspace_payload(profile) if profile is not None else None,
                     "configPath": str(registry.path),
                 }
             except WorkspaceRegistryError as exc:
@@ -5769,7 +5779,7 @@ class BoxACPAgent:
                 registry = WorkspaceRegistry()
                 profile = registry.set(workspace_path, task_type)
                 return {
-                    "workspace": profile.to_dict(),
+                    "workspace": _workspace_payload(profile),
                     "configPath": str(registry.path),
                 }
             except WorkspaceRegistryError as exc:
@@ -6083,7 +6093,7 @@ class BoxACPAgent:
             call_kind = "utility"
         raw_session_id = meta.get("session_id")
         session_id = raw_session_id.strip() if isinstance(raw_session_id, str) else ""
-        turn_id = _meta_string(meta, "turn_id", "turnId")
+        turn_id = _meta_string(meta, "turnId", "turn_id")
         title = (
             _meta_string(meta, "title", "session_title", "sessionTitle")
             or str(purpose).strip()
@@ -6100,7 +6110,7 @@ class BoxACPAgent:
         if not session_id:
             session_id = f"local-agent-utility-{uuid4()}"
         if not turn_id:
-            turn_id = f"{session_id}-turn-{uuid4().hex[:8]}"
+            turn_id = new_turn_id()
 
         timeout: float = 30.0
         if timeout_ms is not None:
@@ -6494,6 +6504,7 @@ class BoxACPAgent:
                 task_id=state.current_task_id or fallback_turn_id,
                 turn_id=fallback_turn_id,
             )
+        turn_id = task_context.turn_id
         agent = state.agent
         run_handle = state.run_handle
         state.last_error = None
@@ -6521,7 +6532,7 @@ class BoxACPAgent:
                 log.debug("expert_team/progress", session_id=session_id, progress=team_progress)
                 try:
                     await self._send(
-                        session_id,
+                        session_id, turn_id,
                         update_tool_call(progress_id, raw_output=team_progress),
                     )
                 except Exception as exc:
@@ -6784,7 +6795,7 @@ class BoxACPAgent:
                     return
                 progress_suspended_until = None
                 log.info("session/progress_resumed", session_id=session_id)
-            if not await self._send(session_id, update, best_effort=True):
+            if not await self._send(session_id, turn_id, update, best_effort=True):
                 progress_suspended_until = loop.time() + self._SESSION_PROGRESS_RETRY_SECONDS
 
         async def _send_turn_usage(current: dict[str, Any] | None = None) -> None:
@@ -6808,7 +6819,7 @@ class BoxACPAgent:
                 payload=payload,
             )
             await self._send(
-                session_id,
+                session_id, turn_id,
                 update_tool_call(tool_call_id, raw_output=payload),
             )
 
@@ -6906,7 +6917,7 @@ class BoxACPAgent:
                 ):
                     return
                 await self._send(
-                    session_id,
+                    session_id, turn_id,
                     update_tool_call(
                         f"follow-up-suggestions-{uuid4().hex[:8]}",
                         raw_output={
@@ -7060,11 +7071,11 @@ class BoxACPAgent:
                             # Stream thinking deltas in real-time
                             if not event._header and event.content:
                                 log.debug("thinking_stream", session_id=session_id, chars=len(event.content))
-                                await self._send(session_id, update_agent_thought(text_block(event.content)))
+                                await self._send(session_id, turn_id, update_agent_thought(text_block(event.content)))
 
                         case ThinkingEvent(content=text):
                             log.debug("thinking", session_id=session_id, content=text)
-                            await self._send(session_id, update_agent_thought(text_block(text)))
+                            await self._send(session_id, turn_id, update_agent_thought(text_block(text)))
 
                         case ContentEvent() if event._streaming:
                             # Stream content deltas in real-time
@@ -7074,14 +7085,14 @@ class BoxACPAgent:
                                 log.debug("content/stream", session_id=session_id, chars=len(event.content))
                                 update = update_agent_message(text_block(event.content))
                                 update.field_meta = {"messageDisplay": display_meta}
-                                await self._send(session_id, update)
+                                await self._send(session_id, turn_id, update)
 
                         case ContentEvent(content=text):
                             log.debug("content/final", session_id=session_id, chars=len(text), content=text)
                             log.debug("content", session_id=session_id, content=text)
                             update = update_agent_message(text_block(text))
                             update.field_meta = {"messageDisplay": display_meta}
-                            await self._send(session_id, update)
+                            await self._send(session_id, turn_id, update)
 
                         case SummarizationEvent():
                             # Emitted only after the compacted surface is committed.
@@ -7118,7 +7129,7 @@ class BoxACPAgent:
                                     "ja": "実行計画を作成中",
                                 }.get(ui_language, title)
                             await self._send(
-                                session_id,
+                                session_id, turn_id,
                                 start_tool_call(
                                     plan_call_id,
                                     title,
@@ -7127,7 +7138,7 @@ class BoxACPAgent:
                                 ),
                             )
                             await self._send(
-                                session_id,
+                                session_id, turn_id,
                                 update_tool_call(
                                     plan_call_id,
                                     status="completed",
@@ -7165,7 +7176,7 @@ class BoxACPAgent:
                                 payload=payload,
                             )
                             await self._send(
-                                session_id,
+                                session_id, turn_id,
                                 update_tool_call(f"llm-output-{s}", raw_output=payload),
                             )
                             if _record_token_usage(usage):
@@ -7178,7 +7189,7 @@ class BoxACPAgent:
                                 "step": s,
                             }
                             await self._send(
-                                session_id,
+                                session_id, turn_id,
                                 update_tool_call(
                                     f"agent-activity-{s}",
                                     raw_output=payload,
@@ -7229,11 +7240,10 @@ class BoxACPAgent:
                                 tid, label, kind="other" if name == "mcp_app_followup" else "execute", raw_input=args,
                             )
                             start_update.field_meta = {
-                                "tool_name": name,
-                                "task_id": task_context.task_id,
-                                "turn_id": task_context.turn_id,
+                                "toolName": name,
+                                "taskId": task_context.task_id,
                             }
-                            await self._send(session_id, start_update)
+                            await self._send(session_id, turn_id, start_update)
 
                         case ToolCallResultEvent(
                             tool_call_id=tid,
@@ -7305,7 +7315,7 @@ class BoxACPAgent:
                                 result_update.field_meta = {
                                     **(result_update.field_meta or {}), "mcpAppFollowup": raw_output,
                                 }
-                            await self._send(session_id, result_update)
+                            await self._send(session_id, turn_id, result_update)
                             if skill_usage_payload:
                                 await _send_skill_usage(tid, skill_usage_payload)
                                 await _send_turn_usage(
@@ -7347,7 +7357,7 @@ class BoxACPAgent:
                             log.debug("artifact/payload", session_id=session_id, tool_call_id=art.tool_call_id, payload=artifact_meta)
                             try:
                                 await self._send(
-                                    session_id,
+                                    session_id, turn_id,
                                     update_tool_call(art.tool_call_id, raw_output=artifact_meta),
                                 )
                             except Exception as exc:
@@ -7356,7 +7366,7 @@ class BoxACPAgent:
                         case WebSearchEvent(tool_call_id=tid, payload=payload):
                             web_search_payload = {**payload, "type": "web_search"}
                             log.debug("web_search/payload", session_id=session_id, tool_call_id=tid, payload=web_search_payload)
-                            await self._send(session_id, update_tool_call(tid, raw_output=web_search_payload))
+                            await self._send(session_id, turn_id, update_tool_call(tid, raw_output=web_search_payload))
 
                         case ErrorEvent(
                             message=msg,
@@ -7382,7 +7392,7 @@ class BoxACPAgent:
                             )
                             # The refusal is reported in the terminal metadata.
                             if error_category != "content_filter":
-                                await self._send(session_id, update_agent_message(text_block(f"Error: {msg}")))
+                                await self._send(session_id, turn_id, update_agent_message(text_block(f"Error: {msg}")))
                             # Don't return yet — let the loop consume the subsequent DoneEvent
                             # so the async generator is properly exhausted.
 
@@ -7390,7 +7400,7 @@ class BoxACPAgent:
                             if status != "injected":
                                 update = update_agent_message(text_block(""))
                                 update.field_meta = {"inputStatus": {"injectionId": injection_id, "status": status}}
-                                await self._send(session_id, update)
+                                await self._send(session_id, turn_id, update)
                                 continue
                             diagnostic_text = None
                             if event.kind == InjectionKind.TEXT_CONTINUATION.value:
@@ -7405,7 +7415,7 @@ class BoxACPAgent:
                             if not user_visible:
                                 continue
                             await self._send(
-                                session_id,
+                                session_id, turn_id,
                                 update_agent_message(text_block(_injected_marker(text, injection_id))),
                             )
 
@@ -7431,7 +7441,7 @@ class BoxACPAgent:
                             ):
                                 if suggestions:
                                     await self._send(
-                                        session_id,
+                                        session_id, turn_id,
                                         update_tool_call(
                                             f"follow-up-suggestions-{uuid4().hex[:8]}",
                                             raw_output={
@@ -7484,7 +7494,7 @@ class BoxACPAgent:
                             if isinstance(inner, WebSearchEvent):
                                 web_search_payload = {**inner.payload, "type": "web_search"}
                                 log.debug("sub_agent/web_search", session_id=session_id, tool_call_id=tid, payload=web_search_payload)
-                                await self._send(session_id, update_tool_call(tid, raw_output=web_search_payload))
+                                await self._send(session_id, turn_id, update_tool_call(tid, raw_output=web_search_payload))
                                 continue
 
                             # Send structured progress so officev3 can render sub-agent activity
@@ -7564,7 +7574,7 @@ class BoxACPAgent:
                             log.debug("sub_agent/progress", session_id=session_id, tool_call_id=tid, progress=progress)
                             try:
                                 await self._send(
-                                    session_id,
+                                    session_id, turn_id,
                                     update_tool_call(tid, raw_output=progress),
                                 )
                             except Exception as exc:
@@ -7607,19 +7617,19 @@ class BoxACPAgent:
             return StopReason.ERROR.value
         return result.stop_reason
 
-    async def _send(self, session_id: str, update: Any, *, best_effort: bool = False) -> bool:
+    async def _send(self, session_id: str, turn_id: str, update: Any, *, best_effort: bool = False) -> bool:
         owner = _prompt_owner.get()
         if owner is not None and owner[0] == session_id:
-            _, state, turn_id = owner
+            _, state, owner_turn_id = owner
             if (state._retired_after_cancel or self._sessions.get(session_id) is not state
-                    or state._last_prompt_turn_id != turn_id):
+                    or state._last_prompt_turn_id != owner_turn_id):
                 return False
             wake_turn = (state.device_delegations.current_wake_turn()
                          if state.device_delegations is not None else None)
-            update = update.model_copy(update={
-                "field_meta": {**(getattr(update, "field_meta", None) or {}),
-                               "turn_id": wake_turn or turn_id},
-            })
+            turn_id = wake_turn or owner_turn_id
+        update = update.model_copy(update={
+            "field_meta": {**(getattr(update, "field_meta", None) or {}), "turnId": turn_id},
+        })
         timeout = self._SESSION_UPDATE_TIMEOUT_SECONDS
         if best_effort:
             timeout = min(timeout, self._SESSION_PROGRESS_TIMEOUT_SECONDS)
@@ -7868,8 +7878,8 @@ class _PermissionNegotiator:
         tool_call = ToolCallUpdate(
             tool_call_id=f"perm-{scope}-{requested_scope}",
             title=(f"授权目录 {permission_request['grant_directory']}" if "grant_directory" in permission_request else None),
-            raw_input={**permission_request, "deviceApprovalTurnId": approval_turn_id()}
-            if approval_turn_id() else permission_request,
+            raw_input=permission_input({**permission_request, "deviceApprovalTurnId": approval_turn_id()}
+                                       if approval_turn_id() else permission_request),
         )
         options = []
         if temporary_supported:

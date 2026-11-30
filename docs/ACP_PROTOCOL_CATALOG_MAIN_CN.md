@@ -1,5 +1,7 @@
 # Box-Agent ACP 双向协议总表（PR #250 固定版本）
 
+设备协作分支的增量约定见[按轮归档与字段命名](DEVICE_DELEGATION_BACKEND_HANDOFF_CN.md#按轮归档与字段命名)。实时和回放更新统一携带 `params.update._meta.turnId`。
+
 核对日期：2026-11-06。基线由 main `a8a87c5c` 更新至 PR #250 **`9f0db4746fd9fba08adbe5580811bab946b6f069`**；客户端核对 MR !1170 `d8b36a01235574cfda750e9209a8ddada3354fe3`。此处不声明 PR 已合入 main。SDK 声明为 `agent-client-protocol==0.12.1`，ACP `protocolVersion` 为整数 `1`。
 
 本文覆盖当前 Box-Agent 实际注册/调用的协议入口、回包、通知、元数据及内置工具结构化输出。使用 Git 中的固定 PR 提交内容，不含当前工作区未提交的切云实现。参数表以代码消费为准；SDK 接受但业务没有消费的字段另行标注。
