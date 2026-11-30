@@ -48,6 +48,7 @@ _OPERATIONS = {
     "search": _Operation(),
     "managed/read": _Operation(),
     "core/read": _Operation(response_limit=_CORE_LIMIT),
+    "date/read": _Operation(),
     "core/mutate": _Operation(timeout=15, mutation=True, request_limit=_CORE_LIMIT),
     "qa": _Operation(timeout=15, mutation=True),
     "qa/evidence": _Operation(timeout=15, mutation=True, control=True),

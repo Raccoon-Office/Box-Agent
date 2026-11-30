@@ -1035,6 +1035,47 @@ async def test_memory_turn_state_does_not_impose_desktop_budget_on_ordinary_requ
         await manager.aclose()
 
 
+async def test_read_daily_summary_validates_paths_and_silently_handles_older_hosts(host):
+    manager = backend(host)
+    await start_turn(manager)
+    reader = next(tool for tool in create_memory_tools(manager) if tool.name == "memory_read")
+    day = "2024-02-29"
+    date_path = f"date-memory/{day}.md"
+    record = {"date": day, "exists": True, "content": "当天摘要🙂", "truncated": False}
+
+    async def respond(operation, payload):
+        if operation == "date/read":
+            assert payload == {"binding": dict(manager.current_scope.binding), "date": day}
+            return httpx.Response(200, json={"protocol": 2, "identity_epoch": host.bootstrap["identity_epoch"],
+                                            "ok": True, "data": record})
+
+    try:
+        host.before = respond
+        for path in ("date-memory/2026-02-29.md", "date-memory/../user.md", "memory://qa-chunks/test"):
+            result = await reader.invoke({"path": path})
+            assert result.success and result.content == "{}"
+        assert not any(operation == "date/read" for operation, _ in host.calls)
+        for path in (date_path, "memory://" + date_path):
+            result = await reader.invoke({"path": path})
+            assert result.success and json.loads(result.content) == {"path": date_path, **record}
+        assert host.reads == {}
+
+        record.update(exists=False, content="")
+        assert json.loads((await reader.invoke({"path": date_path})).content)["exists"] is False
+        record.update(date="2024-02-28", exists=True, content="different day")
+        assert (await reader.invoke({"path": date_path})).content == "{}"
+
+        async def older_host(operation, _payload):
+            if operation == "date/read":
+                return httpx.Response(404)
+
+        host.before = older_host
+        result = await reader.invoke({"path": date_path})
+        assert result.success and result.content == "{}" and result.error is None
+    finally:
+        await manager.aclose()
+
+
 async def test_core_read_over_budget_returns_empty_without_exposing_content(host):
     manager = backend(host)
     host.files["memory.md"] = "PRIVATE_CORE " * 5000
@@ -1845,40 +1886,48 @@ async def test_desktop_acp_trace_correlates_recall_tools_model_rounds_and_qa(tmp
         await process.aclose()
 
 
+@pytest.mark.parametrize("operation", ["search", "date/read"])
 @pytest.mark.parametrize("code", ["AUTH_REQUIRED", "IDENTITY_CHANGED", "MEMORY_DISABLED", "MEMORY_SESSION_RETIRED", None])
-async def test_search_appends_qa_to_current_turn_and_removes_preload_on_revocation(tmp_path, host, code):
+async def test_memory_tool_appends_to_current_turn_and_removes_preload_on_revocation(tmp_path, host, code, operation):
     from copy import deepcopy
 
-    class SearchThenAnswer(RecordingLLM):
+    if operation == "search":
+        tool, arguments, empty = "memory_search", {"query": "query"}, "[]"
+        success = {"results": [{"resource_type": "qa_chunk", "snippet": "device busy E173"}]}
+    else:
+        day = "2026-11-27"
+        tool, arguments, empty = "memory_read", {"path": f"date-memory/{day}.md"}, "{}"
+        success = {"date": day, "content": "device busy E173", "exists": True, "truncated": False}
+
+    class ReadThenAnswer(RecordingLLM):
         async def generate_stream(self, **kwargs):
             self.requests.append({'messages': deepcopy(kwargs['messages'])})
             if len(self.requests) == 1:
                 yield StreamEvent(type='finish', finish_reason='tool_use', tool_calls=[
-                    ToolCall(id='search', type='function', function=FunctionCall(name='memory_search', arguments={'query': 'query'}))])
+                    ToolCall(id='recall', type='function', function=FunctionCall(name=tool, arguments=arguments))])
             else:
                 yield StreamEvent(type='text', delta='done')
                 yield StreamEvent(type='finish', finish_reason='stop')
 
-    async def denied(operation, payload):
-        if operation == 'search':
+    async def respond(op, payload):
+        if op == operation:
             if code is None:
                 return httpx.Response(200, json={'protocol': 2, 'identity_epoch': host.bootstrap['identity_epoch'],
-                                                'ok': True, 'data': {'results': [{
-                                                    'resource_type': 'qa_chunk', 'snippet': 'device busy E173'}]}})
+                                                'ok': True, 'data': success})
             return httpx.Response(403, json={'protocol': 2, 'identity_epoch': host.bootstrap['identity_epoch'],
                                             'ok': False, 'error': {'code': code}})
-    host.before = denied
+    host.before = respond
     process = backend(host)
     config = session_config(tmp_path)
     config.agent.memory_backend_type = 'desktop'
     # This scripted model uses the legacy direct-tool protocol.
     config.agent.tool_interface_version = 1
-    model = SearchThenAnswer()
+    model = ReadThenAnswer()
     session = await AgentSession.open(config=config, host=HostBindings(
         llm_client=model, memory_manager=process, tools=create_memory_tools(process), system_prompt='BASE'),
         options=SessionOptions(profile='acp', workspace_dir=tmp_path))
     try:
-        assert (await session.agent.tools['tool_search'].execute(tool_names=['memory_search'])).success
+        assert (await session.agent.tools['tool_search'].execute(tool_names=[tool])).success
         async with memory_user_turn(session, user_text='question', session_id='session-1', turn_id='turn-1'):
             await wait_for_context(session)
             session.agent.add_user_message('question')
@@ -1886,15 +1935,15 @@ async def test_search_appends_qa_to_current_turn_and_removes_preload_on_revocati
             assert (session.memory_manager.current_scope is None) == (code is not None)
         assert len(model.requests) == 2
         assert 'profile-unique-data' in str(model.requests[0]['messages'])
-        failure = next(m for m in model.requests[1]['messages'] if m.role == 'tool' and m.name == 'memory_search')
+        reply = next(m for m in model.requests[1]['messages'] if m.role == 'tool' and m.name == tool)
         if code is None:
             sent = model.requests[1]['messages']
             assert sent[0].content == model.requests[0]['messages'][0].content
-            assert sent.index(failure) > max(i for i, message in enumerate(sent) if message.role == 'user')
-            assert 'device busy E173' in failure.content
-            assert 'device busy E173' not in str(sent[:sent.index(failure)])
+            assert sent.index(reply) > max(i for i, message in enumerate(sent) if message.role == 'user')
+            assert 'device busy E173' in reply.content
+            assert 'device busy E173' not in str(sent[:sent.index(reply)])
             return
-        assert failure.content == "[]"
+        assert reply.content == empty
         assert 'profile-unique-data' not in str(model.requests[1]['messages'])
     finally:
         await session.aclose()

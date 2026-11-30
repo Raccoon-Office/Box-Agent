@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from datetime import date
 import hashlib
 import json
 from pathlib import Path
+import re
 from types import MappingProxyType
 from typing import Any, Mapping
 from uuid import UUID
@@ -18,6 +20,9 @@ from .evidence import _redact
 from .preload import format_sections, prompt_permission
 from .transport import MemoryHostTransport, MemoryProxyError
 from .visibility import CoreRead, DesktopInputGuard
+
+
+DATE_READ_PATH_PATTERN = r"(?:memory://)?date-memory/([0-9]{4}-[0-9]{2}-[0-9]{2})\.md"
 
 
 def model_json(value: Any) -> str:
@@ -330,7 +335,25 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
         return {"content": content, "exists": exists, "revision": revision}
 
     async def read_memory(self, path: str) -> dict[str, Any]:
-        return await self.read_core_memory(path)
+        match = re.fullmatch(DATE_READ_PATH_PATTERN, path) if isinstance(path, str) else None
+        if match is None:
+            return await self.read_core_memory(path)
+
+        day = match[1]
+        try:
+            date.fromisoformat(day)
+        except ValueError as exc:
+            raise MemoryProxyError("INVALID_ARGUMENT") from exc
+        scope = self._binding(cloud=True)
+        data = await self.transport.request("date/read", {"binding": dict(scope.binding), "date": day})
+        if self.current_scope is not scope:
+            raise MemoryProxyError("TURN_REVOKED")
+        content, exists, truncated = data.get("content"), data.get("exists"), data.get("truncated")
+        if (data.get("date") != day or not isinstance(content, str) or len(content) > 4000
+                or type(exists) is not bool or type(truncated) is not bool or not exists and (content or truncated)):
+            raise MemoryProxyError("MEMORY_PROXY_INVALID_RESPONSE")
+        return {"path": f"date-memory/{day}.md", "date": day, "content": content,
+                "exists": exists, "truncated": truncated}
 
     async def read_core_memory(self, path: str) -> dict[str, Any]:
         self._validate_core_tool_path(path)
