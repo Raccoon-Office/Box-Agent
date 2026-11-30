@@ -50,6 +50,16 @@ SKILL_TOOL_HINTS: Mapping[str, frozenset[str]] = {
 }
 
 
+def v2_capability_hints(tools: Mapping[str, Tool]) -> dict[str, str]:
+    from ..desktop_memory.tools import DesktopMemoryTool
+
+    hints = {name: label for name, label in V2_CAPABILITY_HINTS.items() if name in tools}
+    # Other backends register the same memory_read name with a different path contract.
+    if isinstance(tools.get("memory_read"), DesktopMemoryTool):
+        hints["memory_read"] = "日期摘要、每日摘要、按日期读取摘要（先读 date-memory/YYYY-MM-DD.md，UTC）"
+    return hints
+
+
 class LocalToolExposurePolicy:
     """Read existing owners and stably append needed local tool definitions."""
 

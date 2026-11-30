@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..tool_result_storage import DEFAULT_MAX_RESULT_SIZE_CHARS
 from .base import Tool, ToolInvocationContext, ToolResult, build_tool_name_index
-from .local_tool_exposure import V2_CAPABILITY_HINTS
+from .local_tool_exposure import v2_capability_hints
 from .mcp_apps import mcp_tool_allows
 from .mcp_tool_catalog import MCPToolCatalog, MCPToolEntry, _normalize
 
@@ -612,10 +612,11 @@ class ToolSearchTool(Tool):
         scoped_locals = (
             local_tools if normalized_server_name is None and normalized_connector is None else {}
         )
+        hints = v2_capability_hints(scoped_locals)
         local_entries = {
             name: MCPToolEntry(
                 tool_id=f"local:{name}", model_name=name, server_name="",
-                description=f"{tool.description} {V2_CAPABILITY_HINTS.get(name, '')}".rstrip(),
+                description=f"{tool.description} {hints.get(name, '')}".rstrip(),
                 tool=tool, generation=0, always_load=False,
             )
             for name, tool in scoped_locals.items()
