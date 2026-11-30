@@ -36,7 +36,7 @@ _RETRY_LONG_EDGE_PX = 1024
 _IMAGE_TIMEOUT_RETRIES = 1
 _MAX_IMAGES = MAX_INPUT_IMAGES
 _JPEG_QUALITY = 85
-_IMAGE_INSPECTION_TIMEOUT = 120.0
+_IMAGE_INSPECTION_TIMEOUT = 60.0
 _MAX_MODEL_CONTEXT_CHARS = 24_000
 _UNSUPPORTED_IMAGE_INPUT_MARKERS = (
     "doesn't support the image content block",
@@ -654,6 +654,8 @@ class ImageInspectionTool(Tool):
         safe = {"category": category, "httpStatus": status,
                 "retryable": details["retryable"], "requestId": details["requestId"]}
         error = f"IMAGE_REQUEST_FAILED: {message} (category={category}, http_status={status}, retryable={safe['retryable']})"
+        if category == "timeout" and self._default_native_input_supported():
+            error += " The active main model supports native image input; retry with strategy='native' or omit strategy."
         return ToolResult(success=False, error=error,
                           raw_output={"code": "IMAGE_REQUEST_FAILED", "tool": self.name, "provider_error": safe})
 
