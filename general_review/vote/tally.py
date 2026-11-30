@@ -11,7 +11,9 @@ Rules implemented here (see ``general_review/vote/README.md``):
 * A finding whose line is past the end of its file is remapped when it is a
   ``diff.patch`` line of the same file, else dropped as unlocatable. Verifier
   evidence citing a location that does not exist is discarded.
-* Findings in the same file and category within ``LINE_WINDOW`` lines merge.
+* Findings merge only when different lenses report the same file and category
+  within ``LINE_WINDOW`` lines with similar titles; anything else is voted on
+  separately, and merged reports are kept whole in ``merged_from``.
 * A finding is posted when CONFIRMED votes reach ``ceil(2K/3)`` of the K
   requested verifiers. Missing, malformed or evidence-free votes are UNSURE.
 * A P0/P1 finding with at least one confirmation but below the threshold is
@@ -88,6 +90,10 @@ class Finding:
     suggestion: str
     lenses: list[str] = field(default_factory=list)
     instances: list[dict[str, Any]] = field(default_factory=list)
+    # Changed line that makes this defect reachable, when ``file:line`` is unchanged code.
+    change_location: dict[str, Any] | None = None
+    # Near-duplicates folded into this finding, kept whole for audit.
+    merged_from: list[dict[str, Any]] = field(default_factory=list)
 
     def fingerprint(self) -> str:
         """Best-effort identity across review rounds (line numbers drift)."""
@@ -110,6 +116,8 @@ class Finding:
             "suggestion": self.suggestion,
             "lenses": list(self.lenses),
             "instances": list(self.instances),
+            "change_location": dict(self.change_location) if self.change_location else None,
+            "merged_from": [dict(item) for item in self.merged_from],
             "fingerprint": self.fingerprint(),
         }
 
@@ -205,6 +213,13 @@ def parse_findings(raw: Any, *, lens: str, id_prefix: str) -> tuple[list[Finding
                 instance_line = _positive_int(instance.get("line"))
                 if instance_path and instance_line is not None:
                     instances.append({"file": instance_path, "line": instance_line})
+        change = item.get("change_location")
+        change_location = None
+        if isinstance(change, Mapping):
+            change_path = _normalize_path(change.get("file"))
+            change_line = _positive_int(change.get("line"))
+            if change_path and change_line is not None:
+                change_location = {"file": change_path, "line": change_line}
         findings.append(Finding(
             id=f"{id_prefix}{index + 1}",
             file=path,
@@ -218,6 +233,7 @@ def parse_findings(raw: Any, *, lens: str, id_prefix: str) -> tuple[list[Finding
             suggestion=str(item.get("suggestion") or "").strip(),
             lenses=[lens],
             instances=instances,
+            change_location=change_location,
         ))
     return findings, errors
 
@@ -318,6 +334,13 @@ def locate_findings(
             if instance_line is not None:
                 instances.append({"file": instance["file"], "line": instance_line})
         finding.instances = instances
+        if finding.change_location:
+            change_line, _ = _locate(
+                finding.change_location["file"], finding.change_location["line"], line_count, patch_map,
+            )
+            finding.change_location = (
+                {"file": finding.change_location["file"], "line": change_line} if change_line is not None else None
+            )
         kept.append(finding)
     return kept, dropped, remapped
 
@@ -343,11 +366,45 @@ def drop_excluded(
     return kept, dropped
 
 
-def merge_findings(findings: Sequence[Finding], *, line_window: int = LINE_WINDOW) -> list[Finding]:
-    """Merge near-duplicate findings from different lenses.
+TITLE_SIMILARITY = 0.5
 
-    The most severe report (then the earliest) stays primary; lenses and
-    instances from merged duplicates are kept on it.
+
+def _bigrams(text: str) -> set[str]:
+    compact = re.sub(r"\s+", "", text.lower())
+    return {compact[index:index + 2] for index in range(len(compact) - 1)} or {compact}
+
+
+def title_similarity(left: str, right: str) -> float:
+    """Dice coefficient of character bigrams; works for English and Chinese titles alike."""
+
+    a, b = _bigrams(left), _bigrams(right)
+    return 2 * len(a & b) / (len(a) + len(b)) if a and b else 0.0
+
+
+def _summary(finding: Finding) -> dict[str, Any]:
+    return {name: getattr(finding, name) for name in (
+        "id", "line", "severity", "title", "trigger", "impact", "evidence", "suggestion", "lenses",
+    )}
+
+
+def _is_duplicate(existing: Finding, finding: Finding, line_window: int) -> bool:
+    # One hunter reporting two items means two issues; only different lenses can duplicate,
+    # and even then the titles must describe the same defect, or both go to the vote.
+    return (
+        existing.file == finding.file
+        and existing.category == finding.category
+        and abs(existing.line - finding.line) <= line_window
+        and not set(existing.lenses) & set(finding.lenses)
+        and title_similarity(existing.title, finding.title) >= TITLE_SIMILARITY
+    )
+
+
+def merge_findings(findings: Sequence[Finding], *, line_window: int = LINE_WINDOW) -> list[Finding]:
+    """Merge near-duplicate findings that different lenses reported about the same defect.
+
+    The most severe report (then the earliest) stays primary; lenses and instances
+    from merged duplicates are kept on it, and every merged report is kept whole in
+    ``merged_from``. Anything less certain is voted on separately.
     """
 
     ordered = sorted(
@@ -355,22 +412,21 @@ def merge_findings(findings: Sequence[Finding], *, line_window: int = LINE_WINDO
     )
     merged: list[Finding] = []
     for finding in ordered:
-        target = next(
-            (
-                existing for existing in merged
-                if existing.file == finding.file
-                and existing.category == finding.category
-                and abs(existing.line - finding.line) <= line_window
-            ),
-            None,
-        )
+        target = next((existing for existing in merged if _is_duplicate(existing, finding, line_window)), None)
         if target is None:
             merged.append(Finding(**{**finding.__dict__, "lenses": list(finding.lenses),
-                                     "instances": list(finding.instances)}))
+                                     "instances": list(finding.instances),
+                                     "merged_from": list(finding.merged_from)}))
             continue
         if _severity_rank(finding.severity) < _severity_rank(target.severity):
-            for name in ("id", "line", "severity", "title", "trigger", "impact", "evidence", "suggestion"):
+            target.merged_from.append(_summary(target))  # the report losing primary is kept whole
+            for name in ("id", "line", "severity", "title", "trigger", "impact", "evidence", "suggestion",
+                         "change_location"):
                 setattr(target, name, getattr(finding, name))
+        else:
+            target.merged_from.append(_summary(finding))
+            if target.change_location is None:
+                target.change_location = finding.change_location
         for lens in finding.lenses:
             if lens not in target.lenses:
                 target.lenses.append(lens)
@@ -554,9 +610,18 @@ def changed_lines(unified_diff_u0: str) -> dict[str, set[int]]:
 def is_pre_existing(
     finding: Finding, changes: Mapping[str, set[int]], *, target_ahead: bool = False,
 ) -> bool:
+    """Pre-existing means the change neither touches the defect nor the line that reaches it.
+
+    A defect in unchanged code that a changed line makes reachable (``change_location``
+    on a changed line) is this change's regression, not a pre-existing one.
+    """
+
     if target_ahead and finding.category == TARGET_INTERACTION:
         return False
-    return finding.line not in changes.get(finding.file, set())
+    if finding.line in changes.get(finding.file, set()):
+        return False
+    change = finding.change_location
+    return not (change and change["line"] in changes.get(change["file"], set()))
 
 
 def classify_tier(paths: Iterable[str], rules: Mapping[str, Any]) -> str:
@@ -624,9 +689,14 @@ def assess_proof(proof: str, *, lens_completed: bool, blocked: bool) -> str:
 
 def decide_verdict(
     *, preflight: str, tpr: str, outcomes: Sequence[Outcome], agent_failures: int,
-    merge_conflicts: int = 0,
+    merge_conflicts: int = 0, proof: str = "sufficient",
 ) -> str:
-    """PR_REVIEW_STANDARD section 9, plus: failed agents or merge conflicts can never yield APPROVE."""
+    """PR_REVIEW_STANDARD section 9, plus conditions that can never yield APPROVE.
+
+    Failed agents, merge conflicts, an unverified Proof (``proof`` other than
+    "sufficient", e.g. no proof lens at quick/standard depth), and a confirmed P0-P2
+    labelled Pre-existing (a change may still have exposed it) all hold at COMMENT.
+    """
 
     if preflight != "success":
         return "REQUEST_CHANGES"
@@ -637,6 +707,11 @@ def decide_verdict(
     if tpr != "complete" or agent_failures or merge_conflicts:
         return "COMMENT"
     if any(outcome.status == DISPUTED for outcome in outcomes):
+        return "COMMENT"
+    if any(outcome.status == POSTED and outcome.pre_existing and outcome.severity in BLOCKING_SEVERITIES
+           for outcome in outcomes):
+        return "COMMENT"
+    if proof != "sufficient":
         return "COMMENT"
     return "APPROVE"
 
@@ -668,5 +743,6 @@ __all__ = [
     "parse_votes",
     "required_confirmations",
     "tally_finding",
+    "title_similarity",
     "tpr_status",
 ]

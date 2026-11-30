@@ -731,3 +731,48 @@ async def test_empty_votes_are_a_verifier_failure_not_a_clean_pass(repo, tmp_pat
     assert report["verdict"] == "COMMENT"
     markdown = R.render_markdown(report)
     assert "Coverage: incomplete" in markdown and "compute() is undefined" in markdown
+
+
+def test_hunter_prompt_template_formats_with_the_new_fields():
+    lenses = R.load_lenses()["lenses"]
+    text = R.hunter_prompt(lenses["correctness"])
+    assert '"change_location": {"file"' in text and "{lens_title}" not in text
+
+
+async def test_rejected_neighbour_does_not_hide_a_confirmed_finding(repo):
+    ctx = R.build_context(repo, base="main", head="HEAD", since=None, tpr_file=None, out_dir=None)
+    base = {"file": "app.py", "category": "security", "severity": "P1", "trigger": "t", "impact": "i"}
+    findings = [{**base, "line": 10, "title": "Path escape through symlinked workspace"},
+                {**base, "line": 10, "title": "Bearer token written to the debug log"}]
+    evidence = [{"file": "app.py", "line": 10, "note": "read"}]
+    votes = [{"id": "F1", "verdict": "REJECTED", "evidence": evidence},
+             {"id": "F2", "verdict": "CONFIRMED", "severity": "P1", "reachability": "normal", "evidence": evidence}]
+    report = await R.run_review(
+        ctx, depth="quick", tier="low", runner=_scripted_runner(findings, votes), preflight="success",
+    )
+    assert [item["status"] for item in report["outcomes"]] == ["dropped", "posted"]
+    assert report["verdict"] == "REQUEST_CHANGES"
+
+
+async def test_new_entry_point_exposing_old_code_blocks(repo):
+    # app.py line 10 is the change; line 3 is untouched code the change now reaches.
+    ctx = R.build_context(repo, base="main", head="HEAD", since=None, tpr_file=None, out_dir=None)
+    finding = {"file": "app.py", "line": 3, "category": "correctness", "severity": "P1",
+               "title": "old helper crashes on the new input", "trigger": "t", "impact": "i",
+               "change_location": {"file": "app.py", "line": 10}}
+    vote = {"id": "F1", "verdict": "CONFIRMED", "severity": "P1", "reachability": "normal",
+            "evidence": [{"file": "app.py", "line": 3, "note": "read"}]}
+    report = await R.run_review(
+        ctx, depth="quick", tier="low", runner=_scripted_runner([finding], [vote]), preflight="success",
+    )
+    [outcome] = report["outcomes"]
+    assert outcome["pre_existing"] is False and outcome["blocking"] is True
+    assert report["verdict"] == "REQUEST_CHANGES"
+    assert "变更侧触发位置：`app.py:10`" in R.render_markdown(report)
+    unlinked = {key: value for key, value in finding.items() if key != "change_location"}
+    report = await R.run_review(
+        ctx, depth="quick", tier="low", runner=_scripted_runner([unlinked], [vote]), preflight="success",
+    )
+    assert report["outcomes"][0]["pre_existing"] is True
+    assert report["verdict"] == "COMMENT"
+    assert "无法确定是否由本次改动暴露" in R.render_markdown(report)

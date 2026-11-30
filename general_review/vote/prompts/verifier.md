@@ -11,6 +11,7 @@ Other reviewers proposed the findings below. Your job is to try to refute each o
   2. Split the title, trigger and impact into factual claims and check each one. If any material claim is false (wrong code, wrong API behavior, wrong tool semantics), vote REJECTED and say which claim.
   3. Look for what would stop the trigger on real paths, not only in the cited file: environment the host or tool sets up for subprocesses, wrappers, callers, validation, configuration and the packaged runtime. Search for it; do not assume it is absent. If it stops the trigger on every real path, vote REJECTED and cite it. If it covers only some paths, the finding can stand only for the paths it does not cover; say which.
   4. A missing test is a defect only when you can name the concrete regression it would let through.
+  5. If a finding gives `change_location`, it claims that changed line makes the defect reachable. Open it; if it does not lead to the cited code, vote REJECTED and say so.
 - Vote on every finding independently.
   - CONFIRMED: you read code that shows the trigger leads to the stated impact.
   - REJECTED: you read code that shows the trigger cannot happen, is already handled, or the impact is not real.

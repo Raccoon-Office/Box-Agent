@@ -354,3 +354,57 @@ def test_finding_nobody_decided_is_kept_for_humans_only_when_it_could_block():
     assert T.tally_finding(_finding(severity="P3"), unsure, voters=3, pre_existing=False).status == T.DROPPED
     rejected = [_vote("REJECTED", voter="v1")] + unsure[:2]
     assert T.tally_finding(_finding(severity="P2"), rejected, voters=3, pre_existing=False).status == T.DROPPED
+
+
+def test_defect_reached_from_a_changed_line_is_not_pre_existing():
+    changes = {"box_agent/cli.py": {5}, "box_agent/core.py": set()}
+    exposed = _finding(file="box_agent/core.py", line=10, change_location={"file": "box_agent/cli.py", "line": 5})
+    unlinked = _finding(file="box_agent/core.py", line=10, change_location={"file": "box_agent/cli.py", "line": 6})
+    assert not T.is_pre_existing(exposed, changes)
+    assert T.is_pre_existing(unlinked, changes)
+    assert T.is_pre_existing(_finding(file="box_agent/core.py", line=10), changes)
+
+
+def test_unlocatable_change_location_is_cleared_not_trusted():
+    finding = _finding(file="a.py", line=2, change_location={"file": "a.py", "line": 999})
+    [kept], _, _ = T.locate_findings([finding], line_count=_counts({"a.py": 5}))
+    assert kept.change_location is None
+
+
+def test_confirmed_pre_existing_p1_holds_the_verdict_at_comment():
+    votes = [_vote("CONFIRMED", "P1", voter=f"v{i}") for i in range(3)]
+    outcome = T.tally_finding(_finding(), votes, voters=3, pre_existing=True)
+    assert outcome.status == T.POSTED and not outcome.blocking
+    assert T.decide_verdict(preflight="success", tpr="complete", outcomes=[outcome], agent_failures=0) == "COMMENT"
+    p3 = T.tally_finding(_finding(severity="P3"), [_vote("CONFIRMED", "P3", voter=f"v{i}") for i in range(3)],
+                         voters=3, pre_existing=True)
+    assert T.decide_verdict(preflight="success", tpr="complete", outcomes=[p3], agent_failures=0) == "APPROVE"
+
+
+def test_unverified_proof_never_approves():
+    assert T.decide_verdict(preflight="success", tpr="complete", outcomes=[], agent_failures=0,
+                            proof="unavailable") == "COMMENT"
+    assert T.decide_verdict(preflight="success", tpr="complete", outcomes=[], agent_failures=0,
+                            proof="sufficient") == "APPROVE"
+
+
+def test_adjacent_but_different_findings_are_voted_separately():
+    first = _finding(id="a", line=10, category="security", title="Path escape through symlinked workspace",
+                     lenses=["security"])
+    second = _finding(id="b", line=12, category="security", title="Bearer token written to the debug log",
+                      lenses=["security"])
+    other_lens = _finding(id="c", line=11, category="security", title="Token leaked into debug log output",
+                          lenses=["correctness"])
+    assert [item.id for item in T.merge_findings([first, second])] == ["a", "b"]  # same hunter: never merged
+    assert len(T.merge_findings([first, other_lens])) == 2  # different lenses, different defects
+
+
+def test_cross_lens_duplicate_merges_and_keeps_every_report():
+    a = _finding(id="a", line=10, severity="P2", title="compute() is undefined", lenses=["correctness"])
+    b = _finding(id="b", line=11, severity="P1", title="compute() missing", lenses=["security"],
+                 change_location={"file": "box_agent/cli.py", "line": 3})
+    [merged] = T.merge_findings([a, b])
+    assert merged.id == "b" and merged.severity == "P1" and set(merged.lenses) == {"correctness", "security"}
+    assert merged.change_location == {"file": "box_agent/cli.py", "line": 3}
+    assert [entry["id"] for entry in merged.merged_from] == ["a"]
+    assert merged.merged_from[0]["title"] == "compute() is undefined"

@@ -84,7 +84,8 @@ vendored 或生成的代码不进审查 diff：在 [`tiers.json`](tiers.json) �
 4. **过滤、定位与归并**（`tally.py`）：丢弃 style / naming / formatting / cleanup 类和落在排除路径里的；
    校验每条 finding 的位置：行号超出文件末尾时，如果它是同一文件在 `diff.patch` 里的行号就换算成源文件行号，
    否则在投票前丢弃（Pre-existing 判定和验证者都依赖正确的位置）；
-   丢弃上一轮已发过的（指纹为文件 + 类别 + 标题）；同文件、同类别、相距 3 行以内的合并，保留最严重的一条。
+   丢弃上一轮已发过的（指纹为文件 + 类别 + 标题）；只有不同视角对同一文件、同一类别、相距 3 行以内且标题相近（字符二元组 Dice ≥ 0.5）报告的才合并，
+   保留最严重的一条，被合并的报告完整记录在 `merged_from`；同一视角的多条、或标题不相近的都分别投票。
 5. **投票**：每 8 条为一批，每批启动 K 个全新上下文的验证代理。验证者看不到视角、
    原始严重级别、证据和建议，必须自己读源码并引用 `file:line`，否则该票记为 UNSURE；引用的文件不存在或行号超出文件末尾的证据会被丢弃。
    验证者默认把 finding 当误报：先核对位置，再逐条核对标题、触发条件和影响里的事实，并在真实入口上查找缓解（宿主或工具给子进程设的环境、包装层、调用方、校验、打包运行时），任一实质性事实不成立即 REJECTED。
@@ -97,10 +98,12 @@ vendored 或生成的代码不进审查 diff：在 [`tiers.json`](tiers.json) �
    - 缺失或格式错误的票按 UNSURE 计，阈值按请求的 K 计算；
    - 确认者同时给出触发条件的可达性（`normal` / `edge` / `contrived`）。超过半数判为 `contrived` 时，
      非 P0 的 finding 降为 P3，不阻塞。
-7. **标签与 Verdict**：不在 merge-base diff 改动行内的 finding 标为 Pre-existing，只有 P0 阻塞；
-   类别为 `target-interaction` 的 finding 不算 Pre-existing，因为它正是这个改动与目标分支合并造成的。
-   P0–P2 为 Important，P3 为 Nit。Verdict 按第 9 节规则计算，另加三条：
-   任一代理失败或输出无法解析时不会是 `APPROVE`；存在合并冲突时不会是 `APPROVE`；存在存疑项时为 `COMMENT`。
+7. **标签与 Verdict**：不在 merge-base diff 改动行内的 finding 标为 Pre-existing，只有 P0 阻塞。两种例外不算 Pre-existing：
+   类别为 `target-interaction` 的 finding（它正是这个改动与目标分支合并造成的）；以及缺陷在未改动代码里、
+   但 hunter 给出的 `change_location` 落在改动行上的 finding（本次改动让它变得可达，验证者要核对这条关联）。
+   P0–P2 为 Important，P3 为 Nit。Verdict 按第 9 节规则计算，另加几条，满足任一条时不会是 `APPROVE`：
+   任一代理失败或输出无法解析；存在合并冲突；存在存疑项（`COMMENT`）；有已确认的 P0–P2 被标为 Pre-existing
+   （无法确定是否由本次改动暴露，`COMMENT`）；Proof 未经 proof 视角核验，即 quick / standard 深度或 proof 视角未完成（`COMMENT`）。
 8. **完整性**：任一代理失败时，报告写 `Coverage: incomplete`，并注明不能作为 G2 结论。
    `Proof` 只有在 proof 视角跑完且没有阻塞问题时才是 `sufficient`；段落已填写但没有评估时是 `unavailable`。
 

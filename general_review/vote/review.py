@@ -436,6 +436,7 @@ def verifier_message(ctx: ReviewContext, batch: Sequence[T.Finding]) -> str:
             "title": finding.title,
             "trigger": finding.trigger,
             "impact": finding.impact,
+            **({"change_location": finding.change_location} if finding.change_location else {}),
         }
         for finding in batch
     ]
@@ -669,6 +670,7 @@ async def run_review(
     report["verdict"] = T.decide_verdict(
         preflight=preflight, tpr=tpr, outcomes=outcomes,
         agent_failures=len(report["agent_failures"]), merge_conflicts=len(target.conflicts),
+        proof=report["tpr_details"]["Proof"],
     )
     return report
 
@@ -686,6 +688,13 @@ def _finding_block(item: dict[str, Any]) -> list[str]:
     ]
     if item.get("reachability_capped"):
         lines.append("  - 级别：多数确认者认为触发条件难以出现，已降为 P3")
+    if finding.get("change_location"):
+        change = finding["change_location"]
+        lines.append(f"  - 变更侧触发位置：`{change['file']}:{change['line']}`")
+    if finding.get("merged_from"):
+        lines.append("  - 合并的重复报告：" + "；".join(
+            f"{entry['id']}（{', '.join(entry['lenses'])}）{entry['title']}" for entry in finding["merged_from"]
+        ))
     if finding["instances"]:
         where = ", ".join(f"`{entry['file']}:{entry['line']}`" for entry in finding["instances"])
         lines.append(f"  - 同类位置：{where}")
@@ -771,6 +780,18 @@ def render_markdown(report: dict[str, Any]) -> str:
     if report.get("total_tokens"):
         lines.append(f"- 代理用量：共 {report['total_tokens']} tokens，明细见 votes.json")
     residual = ["投票审查只读源码，不运行代码或测试；结论是合并决策输入，最终合并由人工维护者决定。"]
+    if not report["skipped_reason"] and report["tpr_details"]["Proof"] != "sufficient" and report["verdict"] == "COMMENT":
+        residual.append("Proof 没有经过 proof 视角核验（quick / standard 深度不运行它，或它没有完成），因此结论不会是 APPROVE。")
+    pre_existing_blockers = [
+        item for item in outcomes
+        if item["status"] == T.POSTED and item["pre_existing"] and item["severity"] in T.BLOCKING_SEVERITIES
+    ]
+    if pre_existing_blockers:
+        residual.append(
+            f"{len(pre_existing_blockers)} 条已确认的 P0–P2 发现落在未改动的代码上，被标为 Pre-existing；"
+            "无法确定是否由本次改动暴露，因此结论不会是 APPROVE，请人工判断："
+            + "、".join(item["finding"]["id"] for item in pre_existing_blockers)
+        )
     target = report["target"]
     if target["merge_check"] == "conflicts":
         residual.append("与目标分支有合并冲突，因此结论不会是 APPROVE：" + "、".join(target["conflicts"]))
