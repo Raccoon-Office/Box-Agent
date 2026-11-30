@@ -117,13 +117,30 @@ def test_parse_findings_rejects_incomplete_items_and_normalizes_paths():
     assert T.parse_findings({"oops": []}, lens="x", id_prefix="x-") == ([], ["x: payload has no 'findings' list"])
 
 
-def test_filter_drops_style_and_previously_posted():
+def test_filter_drops_style_only():
     style = _finding(id="a", category="style")
-    known = _finding(id="b", title="Already reported")
     fresh = _finding(id="c", title="New issue")
-    kept, dropped = T.filter_findings([style, known, fresh], previous_fingerprints=[known.fingerprint()])
+    kept, dropped = T.filter_findings([style, fresh])
     assert [item.id for item in kept] == ["c"]
-    assert [item["id"] for item in dropped] == ["a", "b"]
+    assert [item["id"] for item in dropped] == ["a"]
+
+
+def test_previous_findings_are_carried_and_new_copies_fold_into_them():
+    old = _finding(id="F1", title="Already reported", lenses=["correctness"])
+    again = _finding(id="sec-1", title="Already reported", lenses=["security"])
+    fresh = _finding(id="cor-2", title="New issue")
+    combined, folded = T.carry_previous([again, fresh], [T.finding_from_dict(old.to_dict())])
+    assert [item.id for item in combined] == ["cor-2", "prev-1"]
+    carried = combined[1]
+    assert carried.carried and set(carried.lenses) == {"correctness", "security"}
+    assert folded == [{"id": "sec-1", "reason": "same finding as one carried over from the previous round"}]
+
+
+def test_finding_from_dict_accepts_older_votes_json():
+    legacy = {"id": "F1", "file": "a.py", "line": 3, "category": "correctness", "severity": "P1",
+              "title": "t", "fingerprint": "abc"}
+    finding = T.finding_from_dict(legacy)
+    assert finding.change_location is None and finding.view == "head" and finding.trigger == ""
 
 
 def test_merge_keeps_most_severe_and_unions_lenses():
@@ -408,3 +425,20 @@ def test_cross_lens_duplicate_merges_and_keeps_every_report():
     assert merged.change_location == {"file": "box_agent/cli.py", "line": 3}
     assert [entry["id"] for entry in merged.merged_from] == ["a"]
     assert merged.merged_from[0]["title"] == "compute() is undefined"
+
+
+
+def test_non_list_instances_and_evidence_are_malformed_not_crashes():
+    findings, errors = T.parse_findings(
+        {"findings": [{"file": "a.py", "line": 1, "severity": "P1", "title": "t", "instances": 5}]},
+        lens="x", id_prefix="x-",
+    )
+    assert findings == [] and errors == ["x[0]: 'instances' must be a list"]
+    votes, _ = T.parse_votes({"votes": [{"id": "F1", "verdict": "CONFIRMED", "evidence": 7}]},
+                             voter="v1", finding_ids=["F1"])
+    assert votes[0].verdict == "UNSURE"
+
+
+def test_unlocatable_blocking_finding_never_approves():
+    assert T.decide_verdict(preflight="success", tpr="complete", outcomes=[], agent_failures=0,
+                            unverified=1) == "COMMENT"

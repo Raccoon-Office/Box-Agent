@@ -94,6 +94,10 @@ class Finding:
     change_location: dict[str, Any] | None = None
     # Near-duplicates folded into this finding, kept whole for audit.
     merged_from: list[dict[str, Any]] = field(default_factory=list)
+    # "merged" when file/line point into the context pack's merged view, else the PR head.
+    view: str = "head"
+    # Posted or disputed in an earlier round and re-verified against this head.
+    carried: bool = False
 
     def fingerprint(self) -> str:
         """Best-effort identity across review rounds (line numbers drift)."""
@@ -118,6 +122,8 @@ class Finding:
             "instances": list(self.instances),
             "change_location": dict(self.change_location) if self.change_location else None,
             "merged_from": [dict(item) for item in self.merged_from],
+            "view": self.view,
+            "carried": self.carried,
             "fingerprint": self.fingerprint(),
         }
 
@@ -206,8 +212,12 @@ def parse_findings(raw: Any, *, lens: str, id_prefix: str) -> tuple[list[Finding
         if not path or line is None or severity is None or not title:
             errors.append(f"{where}: requires file, positive line, severity P0-P3 and title")
             continue
+        raw_instances = item.get("instances") or []
+        if not isinstance(raw_instances, list):
+            errors.append(f"{where}: 'instances' must be a list")
+            continue
         instances = []
-        for instance in item.get("instances") or []:
+        for instance in raw_instances:
             if isinstance(instance, Mapping):
                 instance_path = _normalize_path(instance.get("file"))
                 instance_line = _positive_int(instance.get("line"))
@@ -238,22 +248,61 @@ def parse_findings(raw: Any, *, lens: str, id_prefix: str) -> tuple[list[Finding
     return findings, errors
 
 
-def filter_findings(
-    findings: Iterable[Finding], *, previous_fingerprints: Iterable[str] = (),
-) -> tuple[list[Finding], list[dict[str, str]]]:
-    """Drop style-only categories and findings already posted in earlier rounds."""
+def filter_findings(findings: Iterable[Finding]) -> tuple[list[Finding], list[dict[str, str]]]:
+    """Drop style-only categories."""
 
-    known = set(previous_fingerprints)
     kept: list[Finding] = []
     dropped: list[dict[str, str]] = []
     for finding in findings:
         if finding.category in DROPPED_CATEGORIES:
             dropped.append({"id": finding.id, "reason": f"category '{finding.category}' is not reviewed"})
-        elif finding.fingerprint() in known:
-            dropped.append({"id": finding.id, "reason": "already posted in an earlier round"})
         else:
             kept.append(finding)
     return kept, dropped
+
+
+def finding_from_dict(data: Mapping[str, Any]) -> Finding:
+    """Rebuild a finding recorded in an earlier round's votes.json."""
+
+    names = {name for name in Finding.__dataclass_fields__}
+    values = {key: value for key, value in data.items() if key in names}
+    values.setdefault("lenses", [])
+    values.setdefault("instances", [])
+    for name in ("trigger", "impact", "evidence", "suggestion"):
+        values.setdefault(name, "")
+    return Finding(**values)
+
+
+def carry_previous(
+    findings: Sequence[Finding], previous: Sequence[Finding],
+) -> tuple[list[Finding], list[dict[str, str]]]:
+    """Put earlier rounds' posted and disputed findings back to the vote.
+
+    Skipping them as "already posted" would let an unfixed blocker vanish from the
+    verdict, so each is re-verified against this head: it stays only if verifiers
+    confirm it again. A new report of the same finding (same fingerprint) is folded
+    into the carried one instead of being posted twice.
+    """
+
+    carried = []
+    for index, item in enumerate(previous, start=1):
+        clone = Finding(**{**item.__dict__, "id": f"prev-{index}", "carried": True,
+                           "lenses": list(item.lenses), "instances": list(item.instances),
+                           "merged_from": list(item.merged_from)})
+        carried.append(clone)
+    by_fingerprint = {item.fingerprint(): item for item in carried}
+    fresh: list[Finding] = []
+    folded: list[dict[str, str]] = []
+    for finding in findings:
+        match = by_fingerprint.get(finding.fingerprint())
+        if match is None:
+            fresh.append(finding)
+            continue
+        for lens in finding.lenses:
+            if lens not in match.lenses:
+                match.lenses.append(lens)
+        folded.append({"id": finding.id, "reason": "same finding as one carried over from the previous round"})
+    return fresh + carried, folded
 
 
 LineCount = Callable[[str], "int | None"]
@@ -308,6 +357,7 @@ def _locate(path: str, line: int, line_count: LineCount, patch_map: Mapping[int,
 
 def locate_findings(
     findings: Iterable[Finding], *, line_count: LineCount, patch_map: Mapping[int, tuple[str, int]] | None = None,
+    merged_line_count: LineCount | None = None,
 ) -> tuple[list[Finding], list[dict[str, str]], list[dict[str, str]]]:
     """Check every finding points at a real line before verifiers spend tokens on it.
 
@@ -321,7 +371,12 @@ def locate_findings(
     dropped: list[dict[str, str]] = []
     remapped: list[dict[str, str]] = []
     for finding in findings:
-        line, note = _locate(finding.file, finding.line, line_count, patch_map)
+        # A merged-view location is checked against the merged file; the diff only
+        # describes the PR head, so its line numbers never remap a merged-view finding.
+        merged_view = finding.view == "merged" and merged_line_count is not None
+        view_count = merged_line_count if merged_view else line_count
+        view_map = {} if merged_view else patch_map
+        line, note = _locate(finding.file, finding.line, view_count, view_map)
         if line is None:
             dropped.append({"id": finding.id, "reason": f"unlocatable: {note}"})
             continue
@@ -330,7 +385,7 @@ def locate_findings(
             finding.line = line
         instances = []
         for instance in finding.instances:
-            instance_line, _ = _locate(instance["file"], instance["line"], line_count, patch_map)
+            instance_line, _ = _locate(instance["file"], instance["line"], view_count, view_map)
             if instance_line is not None:
                 instances.append({"file": instance["file"], "line": instance_line})
         finding.instances = instances
@@ -436,6 +491,12 @@ def merge_findings(findings: Sequence[Finding], *, line_window: int = LINE_WINDO
     return merged
 
 
+def _as_list(value: Any) -> list[Any]:
+    """Model output is untrusted: anything but a list counts as no entries."""
+
+    return value if isinstance(value, list) else []
+
+
 def _evidence_exists(entry: Mapping[str, Any], line_count: LineCount | None) -> bool:
     if line_count is None:
         return True
@@ -475,7 +536,7 @@ def parse_votes(
         cited = [
             {"file": _normalize_path(entry.get("file")), "line": _positive_int(entry.get("line")),
              "note": str(entry.get("note") or "").strip()}
-            for entry in (item.get("evidence") or [])
+            for entry in _as_list(item.get("evidence"))
             if isinstance(entry, Mapping) and _normalize_path(entry.get("file"))
             and _positive_int(entry.get("line")) is not None
         ]
@@ -689,13 +750,14 @@ def assess_proof(proof: str, *, lens_completed: bool, blocked: bool) -> str:
 
 def decide_verdict(
     *, preflight: str, tpr: str, outcomes: Sequence[Outcome], agent_failures: int,
-    merge_conflicts: int = 0, proof: str = "sufficient",
+    merge_conflicts: int = 0, proof: str = "sufficient", unverified: int = 0,
 ) -> str:
     """PR_REVIEW_STANDARD section 9, plus conditions that can never yield APPROVE.
 
     Failed agents, merge conflicts, an unverified Proof (``proof`` other than
     "sufficient", e.g. no proof lens at quick/standard depth), and a confirmed P0-P2
-    labelled Pre-existing (a change may still have exposed it) all hold at COMMENT.
+    labelled Pre-existing (a change may still have exposed it) all hold at COMMENT, as
+    do ``unverified`` P0-P2 findings that were dropped before any vote (unlocatable).
     """
 
     if preflight != "success":
@@ -711,7 +773,7 @@ def decide_verdict(
     if any(outcome.status == POSTED and outcome.pre_existing and outcome.severity in BLOCKING_SEVERITIES
            for outcome in outcomes):
         return "COMMENT"
-    if proof != "sufficient":
+    if proof != "sufficient" or unverified:
         return "COMMENT"
     return "APPROVE"
 
@@ -732,7 +794,9 @@ __all__ = [
     "changed_lines",
     "classify_tier",
     "decide_verdict",
+    "carry_previous",
     "drop_excluded",
+    "finding_from_dict",
     "filter_findings",
     "locate_findings",
     "matches_any",

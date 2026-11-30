@@ -88,31 +88,42 @@ class ReviewContext:
     exclude: list[str] = field(default_factory=list)
     excluded_files: list[str] = field(default_factory=list)
 
-    def line_counter(self) -> Callable[[str], int | None]:
-        """Line count of a repo-relative path as agents read it: the checkout, else the merged copy."""
+    def line_counter(self, view: str = "any") -> Callable[[str], int | None]:
+        """Line count of a repo-relative path in one view agents read.
 
-        cache: dict[str, int | None] = {}
+        ``head`` is the checkout, ``merged`` the context pack's merged copy (None when the
+        merge did not change the file, so the checkout stands for it), and ``any`` the
+        longer of the two, for evidence that may cite either.
+        """
+
         root = self.repo.resolve()
         merged = (root / self.pack["merged"]).resolve() if "merged" in self.pack else None
 
+        def lines_in(base: Path | None, path: str) -> int | None:
+            if base is None:
+                return None
+            candidate = (base / path).resolve()
+            if not candidate.is_relative_to(base) or not candidate.is_file():
+                return None
+            try:
+                data = candidate.read_bytes()
+            except OSError:
+                return None
+            return data.count(b"\n") + (0 if data.endswith(b"\n") or not data else 1)
+
+        cache: dict[str, int | None] = {}
+
         def count(path: str) -> int | None:
-            if path in cache:
-                return cache[path]
-            total = None
-            for base in (root, merged):
-                if base is None:
-                    continue
-                candidate = (base / path).resolve()
-                if not candidate.is_relative_to(base) or not candidate.is_file():
-                    continue
-                try:
-                    data = candidate.read_bytes()
-                except OSError:
-                    continue
-                total = data.count(b"\n") + (0 if data.endswith(b"\n") or not data else 1)
-                break
-            cache[path] = total
-            return total
+            if path not in cache:
+                head, in_merged = lines_in(root, path), lines_in(merged, path)
+                if view == "head":
+                    cache[path] = head
+                elif view == "merged":
+                    cache[path] = in_merged if in_merged is not None else head
+                else:
+                    known = [value for value in (head, in_merged) if value is not None]
+                    cache[path] = max(known) if known else None
+            return cache[path]
 
         return count
 
@@ -498,7 +509,7 @@ def _failure(agent_id: str, error: BaseException | str) -> dict[str, str]:
 
 async def run_review(
     ctx: ReviewContext, *, depth: str, tier: str, runner: AgentRunner, preflight: str,
-    concurrency: int = 4, previous_fingerprints: Iterable[str] = (), round_number: int = 1,
+    concurrency: int = 4, previous_findings: Sequence[T.Finding] = (), round_number: int = 1,
     local: bool = False,
 ) -> dict[str, Any]:
     """Run hunters and verifiers, then tally. Returns the JSON report."""
@@ -533,6 +544,8 @@ async def run_review(
         "exclude": list(ctx.exclude),
         "excluded_files": list(ctx.excluded_files),
         "remapped": [],
+        "unlocated": [],
+        "carried": len(previous_findings),
         "lenses": [],
         "coverage": {"complete": False, "lenses_completed": [], "lenses_failed": [], "verifiers_failed": 0},
         "verifiers_per_finding": 0,
@@ -552,11 +565,12 @@ async def run_review(
     elif not ctx.files:
         report["skipped_reason"] = "the review range has no changed files"
     if report["skipped_reason"]:
+        # Nothing was reviewed, so nothing can approve: an empty range (a --since at this head,
+        # or every file excluded) still has an unverified Proof and unverified earlier findings.
         verdict = T.decide_verdict(
             preflight=preflight, tpr=tpr, outcomes=[], agent_failures=0, merge_conflicts=len(target.conflicts),
+            proof="unavailable",
         )
-        if round_number > MAX_ROUNDS and verdict == "APPROVE":
-            verdict = "COMMENT"
         report["verdict"] = verdict
         return report
 
@@ -605,14 +619,22 @@ async def run_review(
         for finding in parsed:
             if merged_prefix and finding.file.startswith(merged_prefix):
                 finding.file = finding.file[len(merged_prefix):]
+                finding.view = "merged"
         findings.extend(parsed)
         report["parse_errors"].extend(errors)
 
-    kept, filtered = T.filter_findings(findings, previous_fingerprints=previous_fingerprints)
+    kept, filtered = T.filter_findings(findings)
     kept, excluded = T.drop_excluded(kept, ctx.exclude)
-    line_count = ctx.line_counter()
-    kept, unlocated, remapped = T.locate_findings(kept, line_count=line_count, patch_map=T.patch_line_map(ctx.diff))
-    report["filtered"] = filtered + excluded + unlocated
+    line_count = ctx.line_counter("any")
+    kept, unlocated, remapped = T.locate_findings(
+        kept, line_count=ctx.line_counter("head"), patch_map=T.patch_line_map(ctx.diff),
+        merged_line_count=ctx.line_counter("merged"),
+    )
+    severity_of = {finding.id: finding.severity for finding in findings}
+    report["unlocated"] = [{**item, "severity": severity_of.get(item["id"], "")} for item in unlocated]
+    # Earlier rounds' findings go back to the vote even if their lines moved; verifiers relocate them.
+    kept, folded = T.carry_previous(kept, previous_findings)
+    report["filtered"] = filtered + excluded + unlocated + folded
     report["remapped"] = remapped
     merged = T.merge_findings(kept)
     merged.sort(key=lambda item: (T.SEVERITIES.index(item.severity), item.file, item.line))
@@ -671,6 +693,7 @@ async def run_review(
         preflight=preflight, tpr=tpr, outcomes=outcomes,
         agent_failures=len(report["agent_failures"]), merge_conflicts=len(target.conflicts),
         proof=report["tpr_details"]["Proof"],
+        unverified=sum(1 for item in report["unlocated"] if item["severity"] in T.BLOCKING_SEVERITIES),
     )
     return report
 
@@ -686,6 +709,10 @@ def _finding_block(item: dict[str, Any]) -> list[str]:
         f"  - 投票：{item['confirmations']}/{item['voters']} CONFIRMED（需 {item['required']}）；"
         f"标签：{item['label']}；视角：{', '.join(finding['lenses'])}",
     ]
+    if finding.get("carried"):
+        lines.append("  - 来源：上一轮已发出，本轮在当前 head 上重新投票后仍成立")
+    if finding.get("view") == "merged":
+        lines.append("  - 位置：拟合并结果视图（context pack 的 merged/），不是 PR head 的行号")
     if item.get("reachability_capped"):
         lines.append("  - 级别：多数确认者认为触发条件难以出现，已降为 P3")
     if finding.get("change_location"):
@@ -712,7 +739,7 @@ def _target_line(report: dict[str, Any]) -> str:
 
 def _coverage_line(report: dict[str, Any]) -> str | None:
     if report["skipped_reason"]:
-        return None
+        return "Coverage: none（没有启动任何审查代理，见“验证证据”中的原因）"
     coverage = report["coverage"]
     if coverage["complete"]:
         return f"Coverage: complete（{len(report['lenses'])}/{len(report['lenses'])} 个视角完成）"
@@ -744,7 +771,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         _target_line(report),
         *([coverage_line] if coverage_line else []),
     ]
-    if coverage_line and not report["coverage"]["complete"]:
+    if coverage_line and not report["skipped_reason"] and not report["coverage"]["complete"]:
         lines += ["", "> **本次审查不完整，不能作为 G2 结论。** 未发现问题不代表没有问题，请先补跑。"]
     lines += [
         "",
@@ -813,6 +840,17 @@ def render_markdown(report: dict[str, Any]) -> str:
         residual.append(
             f"{len(report['agent_failures'])} 个代理失败或输出无法解析，相关视角或投票缺失，因此结论不会是 APPROVE："
             + "；".join(f"{item['agent']}（{item['error']}）" for item in report["agent_failures"])
+        )
+    if report["skipped_reason"]:
+        residual.append("本次没有审查任何代码，结论不会是 APPROVE：" + report["skipped_reason"])
+    if report.get("carried"):
+        residual.append(f"上一轮已发出或存疑的 {report['carried']} 条发现在当前 head 上重新投票；"
+                        "没有再次确认的视为已解决，结果见附录。")
+    blocking_unlocated = [item for item in report.get("unlocated", []) if item.get("severity") in T.BLOCKING_SEVERITIES]
+    if blocking_unlocated:
+        residual.append(
+            f"{len(blocking_unlocated)} 条 P0–P2 发现因位置无效在投票前丢弃，没有经过验证，因此结论不会是 APPROVE："
+            + "；".join(item["reason"] for item in blocking_unlocated)
         )
     if report.get("remapped"):
         residual.append(
@@ -1099,13 +1137,15 @@ def _build_llm(config: Any, model: str | None) -> Any:
     return client
 
 
-def _previous_fingerprints(path: Path | None) -> list[str]:
+def _previous_findings(path: Path | None) -> list[T.Finding]:
+    """Posted and disputed findings of the previous round, to be verified again on this head."""
+
     if path is None:
         return []
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         return [
-            item["finding"]["fingerprint"]
+            T.finding_from_dict(item["finding"])
             for item in data.get("outcomes", [])
             if item.get("status") in {T.POSTED, T.DISPUTED}
         ]
@@ -1148,7 +1188,7 @@ async def _main(args: argparse.Namespace) -> int:
         repo, base=args.base, head=args.head, since=args.since,
         tpr_file=args.tpr_file, out_dir=args.out_dir, exclude=exclude,
     )
-    previous = _previous_fingerprints(args.previous)
+    previous = _previous_findings(args.previous)
     tier, depth = resolve_depth(args.depth, ctx.files)
     will_run = (args.preflight == "success" or args.local) and args.round_number <= MAX_ROUNDS and ctx.files
     llms: dict[str, Any] = {}
@@ -1179,7 +1219,7 @@ async def _main(args: argparse.Namespace) -> int:
     try:
         report = await run_review(
             ctx, depth=depth, tier=tier, runner=runner, preflight=args.preflight,
-            concurrency=args.concurrency, previous_fingerprints=previous,
+            concurrency=args.concurrency, previous_findings=previous,
             round_number=args.round_number, local=args.local,
         )
     finally:

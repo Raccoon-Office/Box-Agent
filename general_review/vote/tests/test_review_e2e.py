@@ -776,3 +776,72 @@ async def test_new_entry_point_exposing_old_code_blocks(repo):
     assert report["outcomes"][0]["pre_existing"] is True
     assert report["verdict"] == "COMMENT"
     assert "无法确定是否由本次改动暴露" in R.render_markdown(report)
+
+
+async def test_empty_review_range_never_approves(repo, tmp_path):
+    tpr_file = tmp_path / "tpr.md"
+    tpr_file.write_text(TPR, encoding="utf-8")
+
+    async def runner(*_):
+        raise AssertionError("no agent starts for an empty range")
+
+    at_head = R.build_context(repo, base="main", head="HEAD", since="HEAD", tpr_file=tpr_file, out_dir=None)
+    assert at_head.files == []
+    everything = R.build_context(
+        repo, base="main", head="HEAD", since=None, tpr_file=tpr_file, out_dir=repo / "x", exclude=["*"],
+    )
+    assert everything.files == [] and everything.excluded_files == ["app.py"]
+    for ctx in (at_head, everything):
+        report = await R.run_review(ctx, depth="deep", tier="high", runner=runner, preflight="success")
+        assert report["verdict"] == "COMMENT"
+        markdown = R.render_markdown(report)
+        assert "Coverage: none" in markdown and "本次没有审查任何代码" in markdown
+
+
+def _previous_votes(tmp_path, finding):
+    outcome = {"finding": T.Finding(**finding).to_dict(), "status": T.POSTED}
+    path = tmp_path / "votes.json"
+    path.write_text(json.dumps({"outcomes": [outcome]}), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("verdict, expected_status, expected_verdict", [
+    ("CONFIRMED", T.POSTED, "REQUEST_CHANGES"),   # still unfixed on the new head
+    ("REJECTED", T.DROPPED, "COMMENT"),           # fixed: verifiers refute it (quick depth: no proof lens)
+])
+async def test_previous_round_blocker_is_reverified(repo, tmp_path, verdict, expected_status, expected_verdict):
+    old = dict(id="F1", file="app.py", line=10, category="correctness", severity="P1",
+               title="compute() is undefined", trigger="import", impact="NameError", evidence="app.py:10",
+               suggestion="define it", lenses=["correctness"])
+    previous = R._previous_findings(_previous_votes(tmp_path, old))
+    ctx = R.build_context(repo, base="main", head="HEAD", since=None, tpr_file=None, out_dir=None)
+    rediscovered = {key: old[key] for key in ("file", "line", "category", "severity", "title", "trigger", "impact")}
+    vote = {"id": "F1", "verdict": verdict, "severity": "P1", "reachability": "normal",
+            "evidence": [{"file": "app.py", "line": 10, "note": "read"}]}
+    report = await R.run_review(
+        ctx, depth="quick", tier="low", runner=_scripted_runner([rediscovered], [vote]), preflight="success",
+        previous_findings=previous, round_number=2,
+    )
+    [outcome] = report["outcomes"]
+    assert outcome["finding"]["carried"] is True
+    assert outcome["status"] == expected_status
+    assert report["verdict"] == expected_verdict
+    assert any("carried over" in item["reason"] for item in report["filtered"])
+
+
+async def test_merged_view_location_is_checked_against_the_merged_file(repo):
+    base_lines = [f"line_{i} = {i}" for i in range(1, 21)]
+    _advance_main(repo, "app.py", "\n".join(base_lines + [f"extra_{i} = {i}" for i in range(5)]) + "\n")
+    ctx = R.build_context(repo, base="main", head="HEAD", since=None, tpr_file=None, out_dir=None)
+    assert ctx.line_counter("head")("app.py") == 20 and ctx.line_counter("merged")("app.py") == 25
+    finding = {"file": f"{ctx.pack['merged']}/app.py", "line": 24, "category": T.TARGET_INTERACTION,
+               "severity": "P1", "title": "merge breaks extra_3", "trigger": "after merge", "impact": "i"}
+    vote = {"id": "F1", "verdict": "CONFIRMED", "severity": "P1", "reachability": "normal",
+            "evidence": [{"file": "app.py", "line": 24, "note": "merged view"}]}
+    report = await R.run_review(
+        ctx, depth="quick", tier="low", runner=_scripted_runner([finding], [vote]), preflight="success",
+    )
+    [outcome] = report["outcomes"]
+    assert (outcome["finding"]["line"], outcome["finding"]["view"]) == (24, "merged")
+    assert outcome["status"] == T.POSTED and report["verdict"] == "REQUEST_CHANGES"
+    assert report["unlocated"] == []

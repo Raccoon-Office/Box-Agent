@@ -29,7 +29,8 @@ uv run python general_review/vote/review.py --base origin/main --preflight succe
 uv run python general_review/vote/review.py --base main --local
 ```
 
-第 2、3 轮复审只看增量 diff，并跳过已发过的 finding：
+第 2、3 轮复审时，找问题的代理只看增量 diff；上一轮已发出或存疑的 finding 会带入本轮，在当前 head 上重新投票，
+再次确认的继续阻塞，被否决的视为已解决。本轮重复报告的同一 finding（指纹相同）并入带入的那一条，不会重复发出：
 
 ```bash
 uv run python general_review/vote/review.py --base origin/main --preflight success --since <上一轮 head> --previous <上一轮 votes.json> --round 2
@@ -68,7 +69,8 @@ vendored 或生成的代码不进审查 diff：在 [`tiers.json`](tiers.json) �
 
 ## 流程
 
-1. **门禁**：preflight 不是 `success`（且未加 `--local`）、超过 3 轮、或没有改动文件时，不启动任何代理。
+1. **门禁**：preflight 不是 `success`（且未加 `--local`）、超过 3 轮、或没有改动文件（例如 `--since` 指向当前 head、
+   或所有文件都被排除）时，不启动任何代理；这种情况下报告写 `Coverage: none`，结论不会是 `APPROVE`。
 2. **分级**：按 [`tiers.json`](tiers.json) 的路径规则取改动文件中最高的风险档位，映射到审查深度。
    同时计算这个 head 合入目标分支的结果。代理读到的是 PR head，所以目标分支的提交、合并 diff、
    合并后的文件都放进上下文包，用来发现 PR 自身看不出的语义合并冲突。
@@ -83,8 +85,9 @@ vendored 或生成的代码不进审查 diff：在 [`tiers.json`](tiers.json) �
 
 4. **过滤、定位与归并**（`tally.py`）：丢弃 style / naming / formatting / cleanup 类和落在排除路径里的；
    校验每条 finding 的位置：行号超出文件末尾时，如果它是同一文件在 `diff.patch` 里的行号就换算成源文件行号，
-   否则在投票前丢弃（Pre-existing 判定和验证者都依赖正确的位置）；
-   丢弃上一轮已发过的（指纹为文件 + 类别 + 标题）；只有不同视角对同一文件、同一类别、相距 3 行以内且标题相近（字符二元组 Dice ≥ 0.5）报告的才合并，
+   否则在投票前丢弃（Pre-existing 判定和验证者都依赖正确的位置）。指向 `merged/` 视图的 finding 按合并后的文件校验，
+   不用 PR head 的行数，也不按 diff.patch 换算。有 P0–P2 级 finding 因位置无效被丢弃时，结论不会是 `APPROVE`；
+   把上一轮的 finding 带入重新投票（见上文第 2、3 轮）；只有不同视角对同一文件、同一类别、相距 3 行以内且标题相近（字符二元组 Dice ≥ 0.5）报告的才合并，
    保留最严重的一条，被合并的报告完整记录在 `merged_from`；同一视角的多条、或标题不相近的都分别投票。
 5. **投票**：每 8 条为一批，每批启动 K 个全新上下文的验证代理。验证者看不到视角、
    原始严重级别、证据和建议，必须自己读源码并引用 `file:line`，否则该票记为 UNSURE；引用的文件不存在或行号超出文件末尾的证据会被丢弃。
