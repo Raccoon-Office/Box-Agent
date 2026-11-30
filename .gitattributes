@@ -1,3 +1,5 @@
 *.sh text eol=lf
+# The frozen upstream manifest is verified by its published SHA-256.
+tests/fixtures/ppt_design_0_6_8_release.json -text
 # Preserve upstream whitespace in the vendored presentation sources.
 box_agent/skills/presentation-design/skills/sn-ppt-dsl/vendor/doubao/** -text whitespace=-blank-at-eol,-blank-at-eof linguist-vendored

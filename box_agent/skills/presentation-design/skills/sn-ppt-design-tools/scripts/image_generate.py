@@ -8,13 +8,13 @@ import base64
 import binascii
 import json
 import os
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 from urllib import error, parse, request
 
 from env_config import inspection_fields, load_ppt_env
-import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "sn-ppt-dsl" / "scripts"))
 
 
@@ -260,4 +260,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     raise SystemExit(main())

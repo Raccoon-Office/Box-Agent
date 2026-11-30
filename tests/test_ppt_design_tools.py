@@ -1,0 +1,90 @@
+"""Exercise the four material CLIs with a legacy stdout and an offline provider."""
+
+import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from threading import Thread
+
+from PIL import Image
+import pytest
+
+
+SCRIPTS = (Path(__file__).resolve().parents[1] / "box_agent/skills/presentation-design"
+           / "skills/sn-ppt-design-tools/scripts")
+LABEL = "配图🌏"
+
+
+@pytest.fixture(scope="module")
+def local_provider():
+    png = io.BytesIO()
+    Image.new("RGB", (4, 3), "red").save(png, format="PNG")
+    responses = {
+        "/search": {"organic": [{"title": LABEL}]},
+        "/images": {"images": [{"title": LABEL}]},
+        "/generate": {"data": [{"b64_json": base64.b64encode(png.getvalue()).decode("ascii")}]},
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.end_headers()
+            self.wfile.write(png.getvalue())
+
+        def do_POST(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(responses[self.path]).encode("utf-8"))
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", png.getvalue()
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize("tool", ["web_search", "image_search", "image_generate", "fetch_image"])
+def test_standalone_cli_preserves_unicode_in_results_and_image_paths(tool, tmp_path, local_provider):
+    service, png = local_provider
+    asset_name = f"assets/{LABEL}.png"
+    image_args = ["--deck-dir", str(tmp_path), "--output", asset_name]
+    arguments = {
+        "web_search": [LABEL],
+        "image_search": [LABEL],
+        "image_generate": ["--prompt", LABEL, *image_args],
+        "fetch_image": [f"{service}/picture", *image_args],
+    }
+    env = {
+        **os.environ, "PYTHONIOENCODING": "cp1252:strict", "PYTHONUTF8": "0",
+        "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1",
+        "SN_PPT_ENV_FILE": str(tmp_path / "no-provider.env"),
+        "SN_PPT_WEB_SEARCH_URL": f"{service}/search",
+        "SN_PPT_IMAGE_SEARCH_URL": f"{service}/images",
+        "SN_PPT_IMAGE_GEN_URL": f"{service}/generate",
+        "SN_PPT_WEB_SEARCH_API_KEY": "fixture",
+        "SN_PPT_IMAGE_SEARCH_API_KEY": "fixture",
+        "SN_PPT_IMAGE_GEN_API_KEY": "fixture",
+        "SN_PPT_IMAGE_GEN_MODEL": "fixture",
+    }
+    proc = subprocess.run([sys.executable, str(SCRIPTS / f"{tool}.py"), *arguments[tool]],
+                          env=env, capture_output=True, timeout=15)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    assert LABEL.encode("utf-8") in proc.stdout
+    result = json.loads(proc.stdout.decode("utf-8"))
+    assert result["status"] == "ok"
+    if tool in {"web_search", "image_search"}:
+        assert result["results"][0]["title"] == LABEL
+    else:
+        assert Path(result["output"]) == tmp_path / asset_name
+        assert Path(result["output"]).read_bytes() == png
+        with Image.open(result["inspect"]) as view:
+            assert view.format == "JPEG"

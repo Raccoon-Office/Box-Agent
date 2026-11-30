@@ -2,6 +2,11 @@
   "version": "0.6.8",
   "release_manifest_sha256": "f426e5deacf74abe69c64ef6501b09acaf22ea095c8f9c78fc17c2efa04a72c0",
   "integration_overrides": [
+    "skills/sn-ppt-design-entry/requirements.txt",
+    "skills/sn-ppt-design-tools/scripts/fetch_image.py",
+    "skills/sn-ppt-design-tools/scripts/image_generate.py",
+    "skills/sn-ppt-design-tools/scripts/image_search.py",
+    "skills/sn-ppt-design-tools/scripts/web_search.py",
     "skills/sn-ppt-dsl/scripts/dsl.py",
     "skills/sn-ppt-dsl/scripts/render_scratch.py",
     "skills/sn-ppt-dsl/scripts/repair.py",
@@ -15,6 +20,9 @@
     "ppt068-doctor": "sn-ppt-design-doctor",
     "ppt068-dsl": "sn-ppt-dsl"
   },
+  "omitted_upstream_files": [
+    "modules/ppt068-entry/scripts/timing_helper.py"
+  ],
   "omitted": [
     "standalone client entry and macOS dependencies (the built-in entry and target-specific packages are supplied by the runtime)",
     "standalone license copies (npm packages include their license files)"
