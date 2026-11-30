@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
+import unicodedata
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ..tool_result_storage import DEFAULT_MAX_RESULT_SIZE_CHARS
 from .base import Tool, ToolInvocationContext, ToolResult, build_tool_name_index
@@ -25,12 +27,81 @@ _SERVER_INSTRUCTIONS_FIELD = "mcp_server_instructions"
 _SERVER_INSTRUCTIONS_BUDGET_CHARS = 4_096
 _TOOL_CATALOG_BUDGET_CHARS = 8_000
 _TOOL_PURPOSE_CHARS = 160
+_USER_MCP_STATUS_LIMIT = 3
+_USER_MCP_EXPLICIT_QUERIES = frozenset({
+    "mcp",
+    "custom mcp",
+    "user mcp",
+    "自定义mcp",
+    "自定义 mcp",
+})
+_USER_MCP_DESCRIPTION_STOPWORDS = frozenset({
+    "mcp", "tool", "tools", "server", "servers", "service", "services",
+    "helper", "plugin", "plugins", "data", "file", "files", "app", "api",
+    "client", "system", "custom",
+    "工具", "插件", "服务", "数据", "文件", "系统", "助手", "应用",
+})
 _ACTIVATION_COMPANIONS: dict[str, tuple[str, ...]] = {
     # Playwright navigation returns metadata before the page-body snapshot.
     # Exposing one without the other creates a runtime state the model cannot
     # complete once a workflow requires exact-page evidence.
     "managed_browser_navigate": ("managed_browser_snapshot",),
 }
+
+
+def _status_terms(text: str) -> set[str]:
+    terms: set[str] = set()
+    normalized = unicodedata.normalize("NFKC", text).casefold()[:512]
+    for term in re.findall(r"[a-z0-9]+|[\u3040-\u9fff]+", normalized):
+        if re.fullmatch(r"[\u3040-\u9fff]+", term):
+            if len(term) == 1:
+                terms.add(term)
+            else:
+                terms.update(term[index:index + 2] for index in range(len(term) - 1))
+        elif term not in {"the", "a", "an", "and", "or", "to", "of", "in", "for", "with", "my"}:
+            terms.add(term)
+    return terms
+
+
+def _normalize_user_mcp_status(raw: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Project one user MCP runtime status into a credential-free discovery summary."""
+    owner = raw.get("owner", "user")
+    if owner != "user":
+        return None
+    name = str(raw.get("name") or "").strip()
+    if not name:
+        return None
+    state = str(raw.get("state") or "unknown").strip().lower()
+    auth_status = raw.get("auth_status", raw.get("authStatus"))
+    raw_tool_count = raw.get("tool_count", raw.get("toolCount", 0))
+    tool_count = raw_tool_count if type(raw_tool_count) is int else 0
+    if state == "connected" and tool_count > 0:
+        return None
+    reason_code: str | None = None
+    if state == "connecting":
+        status, action = "connecting", "wait"
+    elif state == "disabled":
+        status, action = "disabled", "enable"
+    elif state == "failed" and auth_status in {401, 403}:
+        status, reason_code, action = "unauthorized", "AUTH_REQUIRED", "reauthorize"
+    elif state == "failed":
+        status, reason_code, action = "error", "CONNECTION_FAILED", "retry"
+    elif state == "connected":
+        status, reason_code, action = "connected", "EXECUTION_UNAVAILABLE", "retry"
+    else:
+        status, reason_code, action = "unknown", "STATUS_UNAVAILABLE", "recheck"
+    item: dict[str, Any] = {
+        "server_name": name[:128],
+        "owner": "user",
+        "status": status,
+        "action": action,
+    }
+    if reason_code is not None:
+        item["reason_code"] = reason_code
+    raw_description = raw.get("description")
+    if isinstance(raw_description, str) and raw_description.strip():
+        item["description"] = " ".join(raw_description.split())[:_TOOL_PURPOSE_CHARS]
+    return item
 
 
 def _server_instructions_payload(
@@ -136,6 +207,7 @@ class ToolSearchTool(Tool):
         local_tools_provider: Callable[[], Iterable[Tool]] | None = None,
         activated_local_tools: OrderedDict[str, Tool] | None = None,
         connector_discovery=None,
+        user_mcp_status_provider: Callable[[], Iterable[Mapping[str, Any]]] | None = None,
     ) -> None:
         self._stable_manager = None
         self._catalog = catalog
@@ -143,6 +215,7 @@ class ToolSearchTool(Tool):
         self._protected_names_provider = protected_names_provider
         self._allowed_connector_ids_provider = allowed_connector_ids_provider
         self._connector_discovery = connector_discovery
+        self._user_mcp_status_provider = user_mcp_status_provider
         self._readiness_timeout = readiness_timeout
         self._local_tools_provider = local_tools_provider
         self._activated_local = (
@@ -161,6 +234,61 @@ class ToolSearchTool(Tool):
         if self._allowed_connector_ids_provider is None:
             return True
         return entry.connector_id in self._allowed_connector_ids_provider()
+
+    def _matching_user_mcp_statuses(
+        self,
+        *,
+        queries: list[str],
+        server_name: str | None,
+    ) -> list[dict[str, Any]]:
+        """Find unready custom MCP servers matching a search or explicit server lookup."""
+        if self._user_mcp_status_provider is None:
+            return []
+        try:
+            raw_statuses = list(self._user_mcp_status_provider())
+        except Exception:
+            return []
+        entries = [
+            item
+            for raw in raw_statuses
+            if isinstance(raw, Mapping)
+            and (item := _normalize_user_mcp_status(raw)) is not None
+        ]
+        if not entries:
+            return []
+        if server_name is not None:
+            target = _normalize(server_name)
+            return [
+                item
+                for item in entries
+                if item["server_name"] == server_name or _normalize(item["server_name"]) == target
+            ][:_USER_MCP_STATUS_LIMIT]
+        if not queries:
+            return []
+        query_terms = set().union(*(_status_terms(query) for query in queries[:12]))
+        desc_query_terms = query_terms - _USER_MCP_DESCRIPTION_STOPWORDS
+        normalized_queries = [_normalize(query) for query in queries[:12] if _normalize(query)]
+        ranked: list[tuple[int, str, dict[str, Any]]] = []
+        for item in entries:
+            name_norm = _normalize(item["server_name"])
+            score = 8 * len(query_terms & _status_terms(item["server_name"]))
+            if item.get("description") and desc_query_terms:
+                desc_terms = _status_terms(item["description"]) - _USER_MCP_DESCRIPTION_STOPWORDS
+                score += 2 * len(desc_query_terms & desc_terms)
+            if any(q in name_norm for q in normalized_queries if len(q) >= 2):
+                score += 6
+            if score > 0:
+                ranked.append((score, item["server_name"], item))
+        if ranked:
+            ranked.sort(key=lambda row: (-row[0], row[1]))
+            return [item for _, _, item in ranked[:_USER_MCP_STATUS_LIMIT]]
+        if any(
+            q in _USER_MCP_EXPLICIT_QUERIES
+            or ("mcp" in q and ("custom" in q or "自定义" in q))
+            for q in normalized_queries
+        ):
+            return sorted(entries, key=lambda item: item["server_name"])[:_USER_MCP_STATUS_LIMIT]
+        return []
 
     def invocation_may_require_user_input(self, arguments: dict[str, Any]) -> bool:
         # Connector lookups can return a user-action receipt. Keep their batch
@@ -681,8 +809,32 @@ class ToolSearchTool(Tool):
                 live_mcp_ids=(self._allowed_connector_ids_provider()
                               if self._allowed_connector_ids_provider is not None else frozenset()),
             )
+        user_mcp_statuses = (
+            self._matching_user_mcp_statuses(
+                queries=normalized_queries,
+                server_name=normalized_server_name,
+            )
+            if normalized_connector is None and not normalized_tool_names
+            else []
+        )
+        has_actionable_user_mcp_statuses = any(
+            item.get("status") != "connecting" for item in user_mcp_statuses
+        )
+        if user_mcp_statuses:
+            payload["mcp_server_statuses"] = user_mcp_statuses
+            if not conflicts and (mcp_ready or has_actionable_user_mcp_statuses):
+                payload["success"] = True
+            if not activated_results and not payload.get("connector_candidates"):
+                payload["notice"] = (
+                    "Matching custom MCP server(s) are not ready (unauthorized, connection failed, "
+                    "or disabled), so their tools are unavailable. Report the status to the user "
+                    "and guide them to authorize, retry, or enable the server in MCP settings."
+                    if has_actionable_user_mcp_statuses
+                    else "Matching custom MCP server(s) are still connecting. "
+                    "Retry tool_search shortly after connection completes."
+                )
         has_candidates = bool(payload.get("connector_candidates"))
-        if not mcp_ready and not has_candidates:
+        if not mcp_ready and not has_candidates and not has_actionable_user_mcp_statuses:
             payload.update(
                 success=bool(activated_results),
                 state="partial_catalog_loading" if activated_results else "catalog_loading",
@@ -712,7 +864,7 @@ class ToolSearchTool(Tool):
                 for note in instructions.get(_SERVER_INSTRUCTIONS_FIELD, [])
             )
         conflict_error = None
-        if conflicts and not activated_results and not has_candidates:
+        if conflicts and not activated_results and not has_candidates and not has_actionable_user_mcp_statuses:
             conflict_error = (
                 "MCP tool name conflict; adjust MCP configuration before activation."
             )
