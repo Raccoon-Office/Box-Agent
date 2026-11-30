@@ -15,6 +15,7 @@ import urllib.request
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 from acp import RequestError, text_block, update_agent_message
@@ -506,7 +507,7 @@ async def test_acp_workspace_config_methods_share_profiles(tmp_path, monkeypatch
     loaded = await agent.ext_method("workspace/get", {"path": str(workspace)})
     listed = await agent.ext_method("workspace/list", {})
 
-    assert saved["workspace"]["task_type"] == "code"
+    assert saved["workspace"]["taskType"] == "code"
     assert loaded["workspace"] == saved["workspace"]
     assert listed["workspaces"] == [saved["workspace"]]
     assert Path(saved["configPath"]) == (
@@ -623,11 +624,11 @@ async def test_acp_registers_skillhub_search_only_for_capable_host(tmp_path) -> 
     assert "search_skillhub" in capable_agent.tools
     assert "install_skillhub_skill" not in capable_agent.tools
     assert "## Skill marketplace capability-gap fallback" in capable_agent.system_prompt
-    assert capable.field_meta["capabilities"]["skillhub_search_versions"] == [1]
+    assert capable.field_meta["capabilities"]["skillhubSearchVersions"] == [1]
     install_capable_agent = agent._sessions[install_capable.sessionId].agent
     assert "search_skillhub" in install_capable_agent.tools
     assert "install_skillhub_skill" in install_capable_agent.tools
-    assert install_capable.field_meta["capabilities"]["skillhub_install_versions"] == [1]
+    assert install_capable.field_meta["capabilities"]["skillhubInstallVersions"] == [1]
 
 
 @pytest.mark.asyncio
@@ -1139,7 +1140,7 @@ async def test_acp_session_update_send_times_out(tmp_path):
     agent._SESSION_UPDATE_TIMEOUT_SECONDS = 0.01
 
     with pytest.raises(TimeoutError, match="ACP session update timed out"):
-        await agent._send("session-1", update_agent_message(text_block("hello")))
+        await agent._send("session-1", "test-turn", update_agent_message(text_block("hello")))
 
 
 @pytest.mark.asyncio
@@ -1341,7 +1342,7 @@ async def test_slow_skill_validation_keeps_other_acp_updates_and_control_respons
     ))))
     try:
         assert await asyncio.to_thread(entered.wait, 1)
-        await asyncio.wait_for(agent._send(second.sessionId, update_agent_message(text_block("other session"))), 0.5)
+        await asyncio.wait_for(agent._send(second.sessionId, "test-turn", update_agent_message(text_block("other session"))), 0.5)
         await asyncio.wait_for(agent.cancel(**acp_params(SimpleNamespace(sessionId=second.sessionId))), 0.5)
         response = await asyncio.wait_for(prompt, 1)
         assert response.stopReason == "end_turn"
@@ -1393,7 +1394,7 @@ async def test_acp_session_creation_and_restore_do_not_scan_skills_on_event_loop
     try:
         if resume:
             assert await asyncio.to_thread(entered.wait, 1)
-        await asyncio.wait_for(agent._send(control.sessionId, update_agent_message(text_block("control"))), 0.5)
+        await asyncio.wait_for(agent._send(control.sessionId, "test-turn", update_agent_message(text_block("control"))), 0.5)
         await asyncio.wait_for(agent.cancel(**acp_params(SimpleNamespace(sessionId=control.sessionId))), 0.5)
         response = await asyncio.wait_for(creation, 3)
         assert response.sessionId
@@ -1560,7 +1561,7 @@ async def test_structured_image_attachment_invokes_image_tool_without_keyword_ma
     )
     updates = []
 
-    async def send(session_id, update):
+    async def send(session_id, turn_id, update):
         updates.append((session_id, update))
 
     adapter = SimpleNamespace(_send=send)
@@ -1636,7 +1637,7 @@ async def test_structured_image_attachment_uses_shared_permission_retry(
     )
     updates = []
 
-    async def send(session_id, update):
+    async def send(session_id, turn_id, update):
         updates.append((session_id, update))
 
     adapter = SimpleNamespace(_send=send, _conn=object())
@@ -4236,7 +4237,7 @@ async def test_acp_seeds_negotiated_session_continuation_once(
             field_meta={"session_id": "stable-product-session"},
         ))
     )
-    assert session.field_meta["capabilities"]["session_continuation_versions"] == [1]
+    assert session.field_meta["capabilities"]["sessionContinuationVersions"] == [1]
 
     continuation = {
         "schema_version": "officev3-session-continuation/v1",
@@ -5662,7 +5663,7 @@ async def test_acp_threads_session_turn_and_title_to_llm(tmp_path, monkeypatch):
 
     stream_calls = [call for call in llm.calls if call["mode"] == "stream"]
     assert stream_calls[1]["session_id"] == "office-session-a"
-    assert stream_calls[1]["turn_id"] == f"{session.sessionId}-turn-2"
+    assert UUID(stream_calls[1]["turn_id"]).version == 7
     assert stream_calls[1]["title"] == "Updated review"
 
 
@@ -6379,13 +6380,13 @@ async def test_acp_general_mode_keeps_cwd_and_injects_directory_policy(tmp_path)
     assert "cwd 空、文件少或均属本任务时直接使用 cwd" in state.agent.system_prompt
     assert "会生成多份相关文件" not in state.agent.system_prompt
     assert session.field_meta == {
-        "history_revision_id": "initial",
+        "historyRevisionId": "initial",
         "capabilities": {
-            "session_continuation_versions": [1],
-            "history_revision_versions": [1],
-            "managed_mcp_config_versions": [1],
-            "change_checkpoint_versions": [1],
-            "execution_result_partial_versions": [1],
+            "sessionContinuationVersions": [1],
+            "historyRevisionVersions": [1],
+            "managedMcpConfigVersions": [1],
+            "changeCheckpointVersions": [1],
+            "executionResultPartialVersions": [1],
         }
     }
 
@@ -8174,13 +8175,13 @@ async def test_acp_new_session_returns_only_metadata_and_first_prompt_loads_core
     )
 
     assert session.field_meta == {
-        "history_revision_id": "initial",
+        "historyRevisionId": "initial",
         "capabilities": {
-            "session_continuation_versions": [1],
-            "history_revision_versions": [1],
-            "managed_mcp_config_versions": [1],
-            "change_checkpoint_versions": [1],
-            "execution_result_partial_versions": [1],
+            "sessionContinuationVersions": [1],
+            "historyRevisionVersions": [1],
+            "managedMcpConfigVersions": [1],
+            "changeCheckpointVersions": [1],
+            "executionResultPartialVersions": [1],
         }
     }
     state = agent._sessions[session.sessionId]
@@ -9596,11 +9597,8 @@ async def test_acp_prompt_response_reports_turn_token_total(tmp_path):
     assert response.field_meta["usage"] == {
         "totalTokens": 30,
         "sessionId": session.sessionId,
-        "session_id": session.sessionId,
         "taskId": "turn-response-1",
-        "task_id": "turn-response-1",
         "turnId": "turn-response-1",
-        "turn_id": "turn-response-1",
     }
 
 
@@ -9647,8 +9645,8 @@ async def test_acp_registry_failure_preserves_successful_turn(tmp_path, monkeypa
         out["artifact"] for out in outputs
         if isinstance(out, dict) and out.get("event") == "artifact"
     )
-    assert [item["rel_path"] for item in artifacts] == ["report.md", "report.md"]
-    assert all("artifact_revision_id" not in item for item in artifacts)
+    assert [item["relPath"] for item in artifacts] == ["report.md", "report.md"]
+    assert all("artifactRevisionId" not in item for item in artifacts)
     assert response.field_meta["ok"] is True
     assert response.field_meta["completed"] is True
     assert response.field_meta["runStatus"] == "completed"
@@ -9833,8 +9831,9 @@ async def test_acp_token_meter_resets_between_turns(tmp_path):
     assert second.field_meta["usage"]["totalTokens"] == 25
     assert first.field_meta["usage"]["sessionId"] == session.sessionId
     assert second.field_meta["usage"]["sessionId"] == session.sessionId
-    assert first.field_meta["usage"]["turnId"] == f"{session.sessionId}-turn-1"
-    assert second.field_meta["usage"]["turnId"] == f"{session.sessionId}-turn-2"
+    assert UUID(first.field_meta["usage"]["turnId"]).version == 7
+    assert UUID(second.field_meta["usage"]["turnId"]).version == 7
+    assert first.field_meta["usage"]["turnId"] != second.field_meta["usage"]["turnId"]
 
 
 class SpeakThenToolLLM:
@@ -10263,9 +10262,9 @@ async def test_acp_sends_partial_receipts_only_to_hosts_that_declare_support(tmp
         tools=ToolsConfig(enable_sub_agent=False),
     )
     host = BoxACPAgent(DummyConn(), config, DummyLLM(), [], "system")
-    meta = {"host_capabilities": {"execution_result_partial": 1}} if declared else {}
+    meta = {"hostCapabilities": {"executionResultPartial": 1}} if declared else {}
     session = await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta=meta)))
-    assert session.field_meta["capabilities"]["execution_result_partial_versions"] == [1]
+    assert session.field_meta["capabilities"]["executionResultPartialVersions"] == [1]
 
     receipt = host._sessions[session.sessionId].agent.tools["report_execution_result"]
     result = await receipt.execute(**_PARTIAL_DRAFT)

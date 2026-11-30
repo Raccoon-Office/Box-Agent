@@ -43,14 +43,14 @@ def adapter(tmp_path, llm):
 
 
 def request(session, text, turn_id, edit=None):
-    meta = {"turn_id": turn_id}
+    meta = {"turnId": turn_id}
     if edit is not None:
-        meta["history_edit"] = edit
+        meta["historyEdit"] = edit
     return PromptRequest(session_id=session.sessionId, prompt=[{"type": "text", "text": text}], field_meta=meta)
 
 
 def edit(target, revision="initial"):
-    return {"target_turn_id": target, "expected_revision_id": revision}
+    return {"targetTurnId": target, "expectedRevisionId": revision}
 
 
 @pytest.mark.asyncio
@@ -65,7 +65,7 @@ async def test_edit_keeps_session_and_jsonl_and_survives_restart(tmp_path):
         log = state.agent.session_log
         original = log.path.read_bytes()
         result = await host.prompt(**acp_params(request(session, "edited-question", "t3", edit("t2"))))
-        assert result.field_meta["history_revision_id"] == "t3"
+        assert result.field_meta["historyRevisionId"] == "t3"
         assert state.agent.session_log is log
         assert log.path.read_bytes().startswith(original)
         assert log.header["id"] == "same-session"
@@ -73,7 +73,7 @@ async def test_edit_keeps_session_and_jsonl_and_survives_restart(tmp_path):
         assert "kept-question" in str(llm.requests[-1])
         assert "discarded-question" not in str(llm.requests[-1])
         resumed = await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={"session_id": "same-session"})))
-        assert resumed.field_meta["history_revision_id"] == "t3"
+        assert resumed.field_meta["historyRevisionId"] == "t3"
         await host.prompt(**acp_params(request(resumed, "follow-up", "t4")))
         assert "edited-question" in str(llm.requests[-1])
         assert "discarded-question" not in str(llm.requests[-1])
@@ -235,7 +235,7 @@ async def test_edit_error_reports_authoritative_revision_without_losing_history(
         await host.prompt(**acp_params(request(session, "old", "t1")))
         with pytest.raises(RequestError) as caught:
             await host.prompt(**acp_params(request(session, "new", "t2", edit("missing"))))
-        assert caught.value.data["history_revision_id"] == "initial"
+        assert caught.value.data["historyRevisionId"] == "initial"
         await host.prompt(**acp_params(request(session, "follow-up", "t3")))
         assert "old" in str(llm.requests[-1])
     finally:

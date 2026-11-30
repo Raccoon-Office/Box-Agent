@@ -169,7 +169,7 @@ async def test_slow_cleanup_check_keeps_other_session_execution_and_updates_resp
     )
     try:
         assert await asyncio.to_thread(entered.wait, 1)
-        await asyncio.wait_for(agent._send(session.sessionId, update_agent_message(text_block("still responsive"))), 0.5)
+        await asyncio.wait_for(agent._send(session.sessionId, "test-turn", update_agent_message(text_block("still responsive"))), 0.5)
         response = await asyncio.wait_for(agent.prompt(**acp_params(SimpleNamespace(
             sessionId=session.sessionId, prompt=[{"text": "hello"}],
         ))), 1)
