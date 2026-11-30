@@ -434,7 +434,7 @@ class DefaultContextEngine:
             projection = self._prepare_request(messages, **arguments)
             if not session_preload:
                 return projection
-            if projection.budget_blocked and history.system_block:
+            if projection.budget_blocked and history.system_block and not history.frozen:
                 history.omit_for_request()
                 projection = self._prepare_request(messages, **arguments)
             if projection.blocked_reason or not history.uses_system_prompt:

@@ -631,7 +631,7 @@ async def test_automatic_off_online_cloud_session_can_wake_pending_reconciliatio
 
 
 @pytest.mark.parametrize("fits_first", [False, True])
-async def test_budget_omission_preserves_the_first_usable_projection(host, fits_first):
+async def test_later_budget_preserves_the_prefix_admitted_on_first_dispatch(host, fits_first):
     manager = backend(host)
     try:
         host.sections["profile"]["content"] = "用户偏好" * 280
@@ -654,7 +654,11 @@ async def test_budget_omission_preserves_the_first_usable_projection(host, fits_
             small.on_dispatch()
         roomy = engine.prepare_request(messages, prepared_tools=tools, token_limit=40_000)
         assert not small.blocked_reason and "用户规则" in small.messages[0].content
-        assert "## Memory Rules" not in small.messages[0].content and "用户偏好" not in small.messages[0].content
+        if fits_first:
+            assert small.messages[0].content == first.messages[0].content
+        else:
+            assert "## Memory Rules" not in small.messages[0].content and "用户偏好" not in small.messages[0].content
+        assert roomy.messages[0].content == small.messages[0].content
         assert roomy.messages[0].role == "system" and snapshot.system_block in roomy.messages[0].content
         assert ("用户偏好" in roomy.messages[0].content) == fits_first
         assert bool(snapshot.system_block) == fits_first
@@ -1905,11 +1909,7 @@ async def test_provider_receives_request_while_optional_memory_is_gated(tmp_path
     from box_agent.desktop_memory.transport import MemoryHostTransport
 
     class Provider(RecordingLLM):
-        tight = False
-
         def estimate_text_tokens(self, text):
-            if self.tight and "profile-unique-data" in text:
-                return 10**7
             return len(text.encode("utf-8")) // 3
 
         async def generate_stream(self, **kwargs):
@@ -1958,10 +1958,9 @@ async def test_provider_receives_request_while_optional_memory_is_gated(tmp_path
             return write
         monkeypatch.setattr(log, "stage_ignorable", stage)
     elif gate_kind == "snapshot":
-        from box_agent.memory import SessionMemoryHistory
-        owner = SessionMemoryHistory("desktop", ("account-1", "personal", "subject-1", "cloud", 1)).name
+        # Crash before the first preload checkpoint: recovery cannot prove what was sent.
         read_snapshot = history._read_snapshot
-        log.append("memory/session-preload", {"backend": "desktop", "session_id": "s", "scope": owner, "block": "saved"}, ignorable=True)
+        log.append("request/header", {"turn": 1, "step": 1, "header": {}})
         log.flush()
         def delayed(*args):
             loop.call_soon_threadsafe(entered.set)
@@ -1995,23 +1994,24 @@ async def test_provider_receives_request_while_optional_memory_is_gated(tmp_path
             assert "## Memory Content" not in await run("three")
             await publish("four")
             assert await run("four") == first
-            model.tight = True
+            # A later conservative preload estimate cannot remove an admitted prefix.
+            guard = active.model_input_guard
+            monkeypatch.setattr(guard, "_input_tokens", lambda *_: 10**7)
             await publish("tight")
-            assert "## Memory Content" not in await run("tight")
-            model.tight = False
+            assert await run("tight") == first
             await publish("roomy")
             assert await run("roomy") == first
         else:
             assert "## Memory Content" not in await run("one")
             if gate_kind == "snapshot":
-                assert [e["data"]["block"] for e in log.events_of_type("memory/session-preload")] == ["saved"]
+                assert not list(log.events_of_type("memory/session-preload"))
                 disk_release.set()
                 await session.memory_runtime._restore_task
                 monkeypatch.setattr(history, "_read_snapshot", read_snapshot)
                 await publish("restored")
                 session.memory_runtime.prepare_session(log, "s")
                 await session.memory_runtime._restore_task
-                assert "saved" in await run("restored")
+                assert "profile-unique-data" not in await run("restored")
                 assert len(list(log.events_of_type("memory/session-preload"))) == 1
         await asyncio.wait_for(entered.wait(), 3)
     finally:
@@ -2020,4 +2020,100 @@ async def test_provider_receives_request_while_optional_memory_is_gated(tmp_path
         write.set_result(None)
         await session.aclose()
         await manager.aclose()
+        log.close()
+
+
+@pytest.mark.parametrize("reopen", [False, True], ids=["same-process", "reopen-log"])
+@pytest.mark.parametrize("ready", [False, True], ids=["empty-first", "warm-first"])
+async def test_pinned_prefix_reaches_provider_before_late_turn_grant(tmp_path, host, monkeypatch, ready, reopen):
+    import base64
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from box_agent.agent_service import AgentService
+    from box_agent.api import RunRequest
+    from box_agent.desktop_memory.transport import MemoryHostTransport
+
+    signer = Ed25519PrivateKey.generate()
+    process = backend(host)
+    process.desktop_config.preload_verify_key = base64.urlsafe_b64encode(
+        signer.public_key().public_bytes_raw()).decode().rstrip("=")
+    epoch = host.bootstrap["identity_epoch"]
+    binding = {"accountKey": "账号-🦝", "officeIdentity": "personal", "subject": "subject-1", "identityEpoch": epoch,
+               "sessionId": "s", "source": "cloud", "memoryGeneration": 1, "automaticRevision": 0,
+               "automaticAtStart": True, "onlineAtStart": True}
+    scope = hashlib.sha256(json.dumps(["账号-🦝", "personal", "subject-1", "cloud", 1]).encode()).hexdigest()
+
+    def receipt(turn, sequence):
+        body = json.dumps([epoch, "s", turn, sequence, scope], ensure_ascii=False, separators=(",", ":"))
+        signature = base64.urlsafe_b64encode(signer.sign(body.encode())).decode().rstrip("=")
+        return {"sequence": sequence, "scope": scope, "signature": signature}
+
+    context_gate = asyncio.Event()
+    async def hold_context(operation, payload):
+        if operation == "context":
+            await context_gate.wait()
+    host.before = hold_context
+    packets = asyncio.Queue()
+    async def watch(_, session_id, receive):
+        while True:
+            view, accepted = await packets.get()
+            receive(view)
+            accepted.set()
+    monkeypatch.setattr(MemoryHostTransport, "watch_preload", watch)
+
+    async def publish(turn, sequence, *, withdraw=False):
+        view = None if withdraw else {"binding": {**binding, "turnId": turn}, "sections": host.sections}
+        accepted = asyncio.Event()
+        await packets.put(({"sequence": sequence, "view": view}, accepted))
+        await asyncio.wait_for(accepted.wait(), 2)
+
+    config = session_config(tmp_path)
+    config.agent.memory_backend_type = "desktop"
+    model = RecordingLLM()
+    async def open_session(log):
+        opened = await AgentSession.open(config=config, host=HostBindings(
+            llm_client=model, memory_manager=process, tools=[], system_prompt="BASE", session_log=log,
+        ), options=SessionOptions(workspace_dir=tmp_path, profile="acp"))
+        opened.memory_runtime.prepare_session(log, "s")
+        return opened
+
+    root = tmp_path / "logs"
+    log = SessionLog.create(root, session_id="s", cwd=tmp_path)
+    session = await open_session(log)
+    async def run(turn, permit=None):
+        async with memory_user_turn(session, user_text="hello", session_id="s", turn_id=turn, preload_receipt=permit):
+            handle = await AgentService().start(RunRequest(turn, "s", "hello"), session=session)
+            assert (await asyncio.wait_for(handle.result(), 2)).status.value == "completed"
+        return model.requests[-1]["messages"][0].content
+
+    try:
+        if ready:
+            await publish("first", 1)
+        first = await run("first")
+        assert ("profile-unique-data" in first) == ready
+        host.sections["profile"]["content"] = "updated after first dispatch"
+        if reopen:
+            await session.aclose()
+            log.close()
+            log = SessionLog.open(root, session_id="s", cwd=tmp_path)
+            # The normal log open already decoded the saved record. An optional
+            # second scan must never be needed to send this resumed request.
+            def unavailable(*args):
+                raise OSError("optional history scan unavailable")
+            monkeypatch.setattr(type(process.memory_history), "_read_snapshot", unavailable)
+            monkeypatch.setattr(type(session.memory_runtime), "_attempt_events", unavailable)
+            session = await open_session(log)
+        # No second-turn watch notification or durable context can arrive until
+        # the provider has completed. The native request carries only permission.
+        await publish("first", 2, withdraw=True)
+        assert await run("second", receipt("second", 3)) == first
+        await publish("second", 4)
+        assert await run("third", receipt("third", 5)) == first
+        assert len(list(log.events_of_type("memory/session-preload"))) == 1
+        assert "profile-unique-data" not in await run("foreign", receipt("third", 5))
+        await publish("revoked", 9, withdraw=True)
+        assert "profile-unique-data" not in await run("revoked", receipt("revoked", 8))
+    finally:
+        context_gate.set()
+        await session.aclose()
+        await process.aclose()
         log.close()

@@ -394,7 +394,12 @@ class SessionLog:
         self.path = path
         self.header = dict(header)
         self._events = events
-        self._event_types = {event["type"] for event in events}
+        self._event_types: set[str] = set()
+        self._memory_preloads: dict[tuple[str, str], tuple[str | None, str]] = {}
+        self._memory_attempt_keys: set[str] = set()
+        self._valid_attempt_index = True
+        for event in events:
+            self._index_event(event)
         self._staging_lock = threading.Lock()
         self._staged: list[tuple[str, dict[str, Any], Future]] = []
         self.undispatched_header_seq: int | None = None
@@ -484,6 +489,32 @@ class SessionLog:
         if self._closed or self._failed:
             raise SessionLogDurabilityError("session log unavailable")
         return tuple(deepcopy(self._events[start:start + limit]))
+
+    def _index_event(self, event: dict[str, Any]) -> None:
+        kind = event["type"]
+        self._event_types.add(kind)
+        if kind == "memory/session-preload":
+            data = event["data"]
+            backend, session = data.get("backend"), data.get("session_id")
+            if isinstance(backend, str) and isinstance(session, str):
+                owner, block = data.get("scope"), data.get("block")
+                snapshot = (owner, block) if isinstance(owner, str) and isinstance(block, str) else (None, "")
+                self._memory_preloads.setdefault((backend, session), snapshot)
+        elif kind == "memory/desktop-attempt":
+            key, timestamp = event["data"].get("turn_key"), event["data"].get("timestamp")
+            if isinstance(key, str) and len(key) == 64 and type(timestamp) is int and timestamp >= 0:
+                self._memory_attempt_keys.add(key)
+            else:
+                self._valid_attempt_index = False
+
+    def memory_preload(self, backend: str, session: str) -> tuple[str | None, str] | None:
+        """The first recorded snapshot is indexed during mandatory log open, including empty text."""
+        if self._failed or self._closed:
+            raise SessionLogDurabilityError("session log unavailable")
+        return self._memory_preloads.get((backend, session))
+
+    def is_new_memory_attempt(self, key: str) -> bool:
+        return not self._failed and not self._closed and self._valid_attempt_index and key not in self._memory_attempt_keys
 
     def has_event_type(self, event_type: str) -> bool:
         return event_type in self._event_types
@@ -851,7 +882,7 @@ class SessionLog:
             self._failed = True
             raise SessionLogDurabilityError("session log append failed") from exc
         self._events.append(stored_event)
-        self._event_types.add(event_type)
+        self._index_event(stored_event)
         if event_type == "history/revise":
             # Revisions can restore nodes removed by earlier replacements.
             self._surface_cursor = None

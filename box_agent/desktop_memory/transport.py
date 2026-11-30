@@ -210,7 +210,7 @@ class MemoryHostTransport:
         try:
             async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=None) as client:
                 async with client.stream("POST", credentials.base_url + "/preload/watch",
-                        json={"session_id": session}, headers={
+                        json={"session_id": session, "ordered": True}, headers={
                             "Authorization": "Bearer " + credentials.control_token,
                             "Accept-Encoding": "identity", "X-Memory-Protocol": "2",
                             "X-Memory-Identity-Epoch": self.identity_epoch}) as response:

@@ -15,7 +15,7 @@ from ..config import DesktopMemoryConfig, ExternalMemoryConfig
 from ..memory import MemsenseMemoryBackend, MemoryEditError, SessionMemoryHistory
 from ..tools.base import check_tool_cancellation
 from .evidence import _redact
-from .preload import format_sections
+from .preload import format_sections, prompt_permission
 from .transport import MemoryHostTransport, MemoryProxyError
 from .visibility import CoreRead, DesktopInputGuard
 
@@ -95,6 +95,8 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
         self._view: tuple[TurnScope, str] | None = None
         self._prompt: tuple[str, str] | None = None
         self._native_grant = False
+        self._view_sequence = 0
+        self._receipt = (0, None)
         self._allow_preview = False
         self._core_file_locks = {path: asyncio.Lock() for path in self.core_tool_paths}
         self._records: dict[str, tuple[CoreRead, TurnScope, dict[str, Any]]] = {}
@@ -113,6 +115,12 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
             if self._watch is not asyncio.current_task():
                 return
             self._view = None
+            if isinstance(data, dict) and "sequence" in data:
+                sequence = data["sequence"]
+                if (set(data) != {"sequence", "view"} or type(sequence) is not int
+                        or not self._view_sequence < sequence <= 2**53 - 1):
+                    raise ValueError("invalid preload sequence")
+                self._view_sequence, data = sequence, data["view"]
             if data is not None:
                 if not isinstance(data, dict) or set(data) != {"binding", "sections"} or not isinstance(data["sections"], dict):
                     raise ValueError("invalid native preload")
@@ -128,7 +136,9 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
             except Exception as exc:
                 self.log_failure("preload_watch", type(exc).__name__)
             finally:
-                receive(None)
+                if self._watch is asyncio.current_task():
+                    self._receipt = (0, None)
+                    receive(None)
 
         self._watch = asyncio.create_task(watch(), name="desktop-memory-preload-watch")
 
@@ -139,13 +149,26 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
         ))
 
     def _apply_native_view(self) -> None:
-        if self._allow_preview and self._view is not None and self._prompt is not None:
-            scope, content = self._view
-            if ((scope.binding["sessionId"], scope.binding["turnId"]) == self._prompt
-                    and (self.current_scope is None or self._scope_key(scope) == self._scope_key(self.current_scope))):
+        sequence, owner = self._receipt
+        in_order = sequence > self._view_sequence
+        if self._allow_preview and self._prompt:
+            if self._view is not None:
+                scope, content = self._view
+                if ((scope.binding["sessionId"], scope.binding["turnId"]) == self._prompt
+                        and (self.current_scope is None or self._scope_key(scope) == self._scope_key(self.current_scope))):
+                    self._native_grant = True
+                    self._authorize_preload(scope)
+                    if not in_order or owner == self.memory_history.name:
+                        self.memory_history.offer(content)
+                        return
+            # The native prompt can arrive ahead of its control packet. Only an
+            # existing pinned block can use this permission without a live view.
+            if in_order and owner is not None and owner == self.memory_history.pinned_scope:
                 self._native_grant = True
-                self._authorize_preload(scope)
-                self.memory_history.offer(content)
+                if self.current_scope is not None:
+                    self._authorize_preload(self.current_scope)
+                else:
+                    self.memory_history.name = owner
                 return
         if self._native_grant:
             self.memory_history.set_scope(None, prompt_type="session")
@@ -161,10 +184,14 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
             self._allow_preview = True
             self._apply_native_view()
 
-    def start_prompt(self, session: str, turn: str) -> None:
+    def start_prompt(self, session: str, turn: str, receipt=None) -> None:
         self.end_turn()
         self._prompt = (session, turn)
         self.start_prompt_watch(session)
+        self._receipt = prompt_permission(
+            receipt, self.desktop_config.preload_verify_key, self.desktop_config.identity_epoch,
+            session, turn,
+        )
         self._apply_native_view()
 
     def clone_for_session(self) -> DesktopMemoryBackend:
@@ -424,6 +451,7 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
     def end_turn(self) -> None:
         self._prompt = None
         self._native_grant = False
+        self._receipt = (0, None)
         self._allow_preview = False
         self.context_task = None
         self.model_input_guard.reset()

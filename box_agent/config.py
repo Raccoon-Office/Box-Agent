@@ -259,6 +259,7 @@ class DesktopMemoryConfig(BaseModel):
 
     bootstrap_file: str = Field(default="", repr=False, max_length=4096)
     identity_epoch: str = Field(default="", repr=False, max_length=64)
+    preload_verify_key: str = Field(default="", repr=False, exclude=True, max_length=64)
 
 
 class AgentConfig(BaseModel):

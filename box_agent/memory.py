@@ -3171,7 +3171,10 @@ class SessionMemoryHistory(MemoryHistory):
         self._system_log, self.session_id = log, session_id
         self._pinned = None
         self._sent_during_restore = False
-        self._restore_pending = callable(getattr(log, "events_of_type", None)) and (
+        lookup = getattr(log, "memory_preload", None)
+        if callable(lookup):
+            self._pinned = lookup(self.backend, session_id)
+        self._restore_pending = self._pinned is None and callable(getattr(log, "events_of_type", None)) and (
             not hasattr(log, "has_event_type") or any(log.has_event_type(kind) for kind in (
                 "memory/session-preload", "assistant/message", "request/header", _SYSTEM_MEMORY_EVENT)))
 
@@ -3217,8 +3220,13 @@ class SessionMemoryHistory(MemoryHistory):
             snapshot, legacy = await run_session_io(self._read_snapshot, log, session_id, end)
             if self._system_log is not log or self.session_id != session_id or not self._restore_pending:
                 return
-            self._pinned = None if legacy else snapshot
             self._restore_pending = False
+            # Custom logs without an index can finish reading after dispatch.
+            # Keep the empty prefix that actually reached the provider.
+            if self._sent_during_restore and snapshot is not None and not legacy:
+                self._pinned = (None, "")
+                return
+            self._pinned = None if legacy else snapshot
             if legacy or (snapshot is None and self._sent_during_restore):
                 _, persist = self.claim_snapshot(None, "")
                 if persist is not None:
@@ -3238,6 +3246,10 @@ class SessionMemoryHistory(MemoryHistory):
     @property
     def has_pinned_content(self) -> bool:
         return bool(self._pinned and self._pinned[1])
+
+    @property
+    def pinned_scope(self) -> str | None:
+        return self._pinned[0] if self.has_pinned_content else None
 
     def offer(self, content: str) -> None:
         self._candidate = content
@@ -4123,6 +4135,7 @@ class _MemoryTurn:
     logged_user_text: str | None = None
     user_message: Any = None
     input_context: dict[str, Any] | None = None
+    preload_receipt: Any = None
 
 
 class MemoryRuntime:
@@ -4295,7 +4308,7 @@ class MemoryRuntime:
 @asynccontextmanager
 async def memory_user_turn(session: Any, *, user_text: str, session_id: str,
                            turn_id: str, logged_user_text: str | None = None,
-                           user_message: Any = None,
+                           user_message: Any = None, preload_receipt: Any = None,
                            input_context: dict[str, Any] | None = None) -> AsyncIterator[_MemoryTurn | None]:
     """宿主声明真实用户轮次，内部续跑复用同一边界。"""
     runtime = getattr(session, "memory_runtime", None)
@@ -4320,7 +4333,7 @@ async def memory_user_turn(session: Any, *, user_text: str, session_id: str,
         return
     turn = _MemoryTurn(user_text, session_id, turn_id, int(datetime.now(timezone.utc).timestamp() * 1000),
                        logged_user_text=logged_user_text, user_message=user_message,
-                       input_context=deepcopy(input_context))
+                       input_context=deepcopy(input_context), preload_receipt=preload_receipt)
     runtime.active = turn
     with runtime.user_turn_scope(turn):
         try:

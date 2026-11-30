@@ -163,10 +163,11 @@ class DesktopMemoryRuntime(MemoryRuntime):
             self.backend.log_failure("evidence", "log_unavailable")
         history = self.backend.memory_history
         self.prepare_session(log, turn.session_id)
-        self.backend.start_prompt(turn.session_id, turn.turn_id)
+        self.backend.start_prompt(turn.session_id, turn.turn_id, turn.preload_receipt)
         serial = self.backend._serial
         if key not in self._attempts and key not in self._awaiting_checkpoint and (
-                log is None or (log is self._attempt_log and self._attempts_complete)
+                log is None or (hasattr(log, "is_new_memory_attempt") and log.is_new_memory_attempt(key))
+                or (log is self._attempt_log and self._attempts_complete)
                 or (hasattr(log, "has_event_type") and not log.has_event_type("memory/desktop-attempt"))):
             self.backend.permit_fresh_prompt(serial)
         self.backend.log_context = {"session_id": turn.session_id, "turn_id": turn.turn_id}

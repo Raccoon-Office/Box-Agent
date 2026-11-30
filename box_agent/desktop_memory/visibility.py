@@ -211,7 +211,9 @@ class DesktopInputGuard(CoreVisibilityGuard):
             return self._input_tokens([*candidate, *tail], tools.definitions) + reserve_tokens + 1024 <= token_limit
 
         if history.uses_system_prompt:
-            if not history.system_block:
+            # Once sent, the block is part of the fixed system prefix. Let the
+            # normal request budget compact conversation history around it.
+            if not history.system_block or (isinstance(history, SessionMemoryHistory) and history.frozen):
                 return messages
             try:
                 if fits(messages):

@@ -298,6 +298,28 @@ def test_upgrading_a_session_freezes_its_empty_baseline(tmp_path, backend_type, 
         log.close()
 
 
+@pytest.mark.asyncio
+async def test_late_snapshot_from_an_unindexed_log_keeps_the_dispatched_empty_prefix(tmp_path, monkeypatch):
+    from box_agent.memory import SessionMemoryHistory
+    from box_agent.session_log import SessionLog
+
+    log = SessionLog.create(tmp_path / "logs", session_id="s", cwd=tmp_path)
+    try:
+        history = SessionMemoryHistory("desktop", ("owner",))
+        log.append("memory/session-preload", {"backend": "desktop", "session_id": "s",
+                                              "scope": history.name, "block": "old snapshot"}, ignorable=True)
+        monkeypatch.setattr(log, "memory_preload", None)
+        history.bind_session(log, "s")
+        history.select_for_request()
+        assert history.system_block == ""
+        assert history.claim_snapshot(*history.selected_snapshot) == (True, None)
+        await history.restore_session(log, "s", log.event_count)
+        history.select_for_request()
+        assert history.frozen and history.system_block == ""
+    finally:
+        log.close()
+
+
 @pytest.mark.parametrize("ended", [None, "interrupted", "cancelled_after_dispatch", "cancelled_before_dispatch"])
 def test_reopen_unknown_dispatch_keeps_private_preload_empty(tmp_path, ended):
     from box_agent.memory import SessionMemoryHistory
