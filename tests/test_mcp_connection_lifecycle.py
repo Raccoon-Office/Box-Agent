@@ -7,10 +7,11 @@ from types import SimpleNamespace
 
 import anyio
 import pytest
-from mcp import ClientSession, types
+from mcp import types
 from mcp.server.lowlevel import Server
 
 from box_agent.tools import mcp_apps, mcp_loader
+from box_agent.tools.engine.execution import stream_tool_invocation
 from box_agent.tools.mcp_sources import ResolvedMcpServer
 from box_agent.tools.mcp_tool_catalog import MCPToolCatalog
 
@@ -18,7 +19,7 @@ from box_agent.tools.mcp_tool_catalog import MCPToolCatalog
 @pytest.fixture(params=[False, True], ids=["plain-mcp", "mcp-apps"])
 def sdk_connection(monkeypatch, request):
     monkeypatch.setattr(mcp_apps, "_host_enabled", request.param)
-    session_class = mcp_loader.MCPAppsClientSession if request.param else ClientSession
+    session_class = mcp_loader.MCPAppsClientSession if request.param else mcp_loader.ClientSession
     server = Server("lifecycle-test")
 
     @server.list_tools()
@@ -86,6 +87,72 @@ def sdk_connection(monkeypatch, request):
     monkeypatch.setattr(mcp_loader.MCPServerConnection, "_connect_stdio", open_transport)
     conn = mcp_loader.MCPServerConnection("lifecycle-test", command="unused", connect_timeout=1)
     return conn, state
+
+
+async def test_stop_cancels_only_the_running_mcp_call_on_the_shared_connection(sdk_connection):
+    conn, state = sdk_connection
+    cancel = asyncio.Event()
+    started, peer_started, stopped, resume_peer = (asyncio.Event() for _ in range(4))
+
+    @state.server.call_tool()
+    async def handle(name, arguments):
+        message = arguments["message"]
+        if message == "stop":
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                stopped.set()
+                raise
+        if message == "peer":
+            peer_started.set()
+            await resume_peer.wait()
+        return [types.TextContent(type="text", text=message)]
+
+    assert await conn.connect()
+    async def run(message):
+        records = [record async for record in stream_tool_invocation(
+            conn.tools[0], {"message": message}, is_cancelled=cancel.is_set if message == "stop" else None,
+        )]
+        return records[-1].result
+
+    first = asyncio.create_task(run("stop"))
+    peer = asyncio.create_task(run("peer"))
+    try:
+        await asyncio.wait_for(asyncio.gather(started.wait(), peer_started.wait()), 3)
+        cancel.set()
+        result = await asyncio.wait_for(first, 3)
+        assert not result.success and "cancelled" in result.error
+        await asyncio.wait_for(stopped.wait(), 3)
+        assert not peer.done()
+        assert (await asyncio.wait_for(run("fresh"), 3)).content == "fresh"
+        resume_peer.set()
+        assert (await asyncio.wait_for(peer, 3)).content == "peer"
+    finally:
+        resume_peer.set()
+        for task in (first, peer):
+            task.cancel()
+        await asyncio.gather(first, peer, return_exceptions=True)
+        await conn.disconnect()
+
+
+async def test_blocked_mcp_cancel_notification_does_not_hold_the_call_open():
+    send, receive = anyio.create_memory_object_stream(0)
+    responses, reader = anyio.create_memory_object_stream(0)
+    async with send, receive, responses, reader:
+        session = mcp_loader.ClientSession(reader, send)
+        task = asyncio.create_task(session.call_tool("echo", {}))
+        try:
+            frame = await asyncio.wait_for(receive.receive(), 2)
+            assert frame.message.root.method == "tools/call"
+            task.cancel()
+            # Leave the outgoing transport unread while the notification is sent.
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(task), 2)
+            assert send.statistics().tasks_waiting_send == 0
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_installed_config_loads_namespaced_tools_without_rewriting_config_or_wire_names(

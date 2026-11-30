@@ -92,9 +92,13 @@ def bind_tool_cancellation(is_cancelled: Callable[[], bool]) -> Iterator[None]:
         _cancel_checker.reset(token)
 
 
-def check_tool_cancellation() -> None:
+def tool_cancellation_requested() -> bool:
     checker = _cancel_checker.get()
-    if checker is not None and checker():
+    return checker is not None and checker()
+
+
+def check_tool_cancellation() -> None:
+    if tool_cancellation_requested():
         raise ToolInvocationRejected("TOOL_EXECUTION_CANCELLED", "Tool execution cancelled before writing.")
 
 

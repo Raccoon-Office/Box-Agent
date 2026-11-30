@@ -12,6 +12,8 @@ In version 2, use `tool_search` to discover `query_jsonl`, `sub_agent`, `create_
 
 Execution events and durable tool call/result records include the backend `tool_id` and `server_name`. These identifiers use the same MCP namespace as the backing tools and remain stable across reconnections.
 
+Stopping a turn interrupts its pending image HTTP request and its first-party web or MCP tool calls, including serial calls. For an in-flight MCP call, the client attempts to send `notifications/cancelled` with that call's JSON-RPC ID. Other calls can continue on the shared connection. The server controls when its work stops. Check for external effects before repeating an interrupted operation.
+
 Both preloaded and searched descriptions identify `callable_function: "call_tool"`
 and include invocation guidance next to the capability's schema. The display `name`
 is not a directly callable function in version 2. Descriptions no longer supply the

@@ -388,6 +388,68 @@ main()
 
 
 @pytest.mark.asyncio
+async def test_cancel_running_bash_reaps_child_and_preserves_both_acp_sessions(request):
+    from acp import spawn_agent_process, text_block
+    import psutil
+
+    repository = Path(__file__).resolve().parents[1]
+    workspace = repository / "workspace"
+    workspace.mkdir(exist_ok=True)
+    directory = TemporaryDirectory(prefix="shell-stop-", dir=workspace)
+    request.addfinalizer(directory.cleanup)
+    tmp_path = Path(directory.name)
+    first_dir = tmp_path / "first"
+    first_dir.mkdir()
+    peer_dir = tmp_path / "peer"
+    peer_dir.mkdir()
+    marker = first_dir / "child.pid"
+    (first_dir / "timer.py").write_text(
+        "import os, time\nfrom pathlib import Path\n"
+        "Path('child.pid').write_text(str(os.getpid()))\ntime.sleep(60)\n"
+    )
+
+    class Client:
+        async def session_update(self, **kwargs):
+            pass
+
+    env = os.environ | {"BOX_AGENT_DESKTOP_TEST_ROOT": str(tmp_path), "PYTHONUTF8": "1",
+                        "BOX_AGENT_DESKTOP_TEST_SHELL_EXIT": "1"}
+    async with spawn_agent_process(
+        Client(), sys.executable, "-m", "tests.desktop_runtime_fixture",
+        cwd=repository, env=env, transport_kwargs={"stderr": asyncio.subprocess.DEVNULL},
+    ) as (conn, process):
+        await conn.initialize(protocol_version=1)
+        first = (await conn.new_session(cwd=str(first_dir), mcp_servers=[])).session_id
+        peer = (await conn.new_session(cwd=str(peer_dir), mcp_servers=[])).session_id
+
+        async def prompt(sid, text):
+            return await conn.prompt(session_id=sid, prompt=[text_block(text)])
+
+        task = asyncio.create_task(prompt(first, "fixture:shell_wait"))
+        try:
+            async def child_ready():
+                while not marker.exists() or not marker.read_text():
+                    if task.done():
+                        pytest.fail(f"Command finished before child startup: {await task}")
+                    await asyncio.sleep(.05)
+                return psutil.Process(int(marker.read_text()))
+
+            child = await asyncio.wait_for(child_ready(), 15)
+            assert (await asyncio.wait_for(prompt(peer, "fixture:normal"), 5)).stop_reason == "end_turn"
+            assert child.is_running() and not task.done()
+            await conn.cancel(session_id=first)
+            assert (await asyncio.wait_for(task, 6)).stop_reason == "cancelled"
+            assert not child.is_running()
+            assert (await asyncio.wait_for(prompt(first, "fixture:normal"), 5)).stop_reason == "end_turn"
+            assert process.returncode is None
+        finally:
+            if not task.done():
+                await conn.cancel(session_id=first)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["idle", "permission", "stream_wait"])
 @pytest.mark.parametrize("shutdown", ["eof", "sigterm", "eof_and_sigterm"])
 async def test_desktop_fixture_closes_resources_when_host_disconnects(mode, shutdown):

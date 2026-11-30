@@ -8,9 +8,10 @@ from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from typing import Any
 
-from mcp import ClientSession, types
+from mcp import types
 
 from ..session_log import SessionLog, run_session_write
+from .mcp_session import ClientSession
 
 
 class McpAppError(ValueError):
