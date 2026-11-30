@@ -237,7 +237,9 @@ def _safe_path_segment(value: str, fallback: str) -> str:
 def _save_result_text(path: Path, text: str) -> Path:
     """Publish complete files without overwriting a previous use of the call ID."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    pending = path.with_name(f"{path.stem}-{uuid4().hex}{path.suffix}")
+    # Keep temporary names independent of caller-supplied IDs so publishing a
+    # valid destination does not require another 33 characters of path budget.
+    pending = path.with_name(f".{uuid4().hex}{path.suffix}")
     digest = hashlib.sha256()
     stream = pending.open("xb")
     keep_pending = False
