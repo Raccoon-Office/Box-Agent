@@ -119,8 +119,12 @@ class _FileInformation(ctypes.Structure):
     )]
 
 
+class _SecurityAttributes(ctypes.Structure):
+    _fields_ = [("length", _DWORD), ("descriptor", _HANDLE), ("inherit", _BOOL)]
+
+
 class WindowsFileAPI:
-    """Documented Win32 APIs; handles are non-inheritable and never converted to CRT FDs."""
+    """Documented Win32 APIs for non-inheritable private file handles."""
 
     def __init__(self) -> None:
         if os.name != "nt":
@@ -134,6 +138,8 @@ class WindowsFileAPI:
             return function
 
         pointer = ctypes.c_void_p
+        self._from_sddl = bind(security, "ConvertStringSecurityDescriptorToSecurityDescriptorW", _BOOL,
+                               ctypes.c_wchar_p, _DWORD, ctypes.POINTER(pointer), pointer)
         self._process = bind(kernel, "GetCurrentProcess", _HANDLE)
         self._open_token = bind(security, "OpenProcessToken", _BOOL, _HANDLE, _DWORD, ctypes.POINTER(_HANDLE))
         self._token_info = bind(security, "GetTokenInformation", _BOOL, _HANDLE, _DWORD, pointer, _DWORD, ctypes.POINTER(_DWORD))
@@ -183,6 +189,26 @@ class WindowsFileAPI:
         if handle in {None, 0, ctypes.c_void_p(-1).value}:
             raise OSError("Windows private files unavailable")
         return handle
+
+    def open_log(self, path: str, *, exclusive: bool, user: bytes) -> int:
+        """Assign owner and DACL at creation. Existing files retain their descriptor."""
+        sid = "S-1-" + str(int.from_bytes(user[2:8], "big")) + "".join(
+            f"-{part}" for (part,) in struct.iter_unpack("<I", user[8:])
+        )
+        sddl = f"O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FA;;;BA)"
+        descriptor = _HANDLE()
+        if not self._from_sddl(sddl, 1, ctypes.byref(descriptor), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            attrs = _SecurityAttributes(ctypes.sizeof(_SecurityAttributes), descriptor.value, 0)
+            # GENERIC_WRITE | READ_CONTROL, share read/write, CREATE_NEW or OPEN_ALWAYS.
+            handle = self._create(path, 0x40020000, 3, ctypes.byref(attrs), 1 if exclusive else 4,
+                                  0x00200000, None)  # FILE_FLAG_OPEN_REPARSE_POINT
+            if handle in {None, 0, ctypes.c_void_p(-1).value}:
+                raise ctypes.WinError(ctypes.get_last_error())
+            return handle
+        finally:
+            self._free(descriptor)
 
     def info(self, handle: int) -> FileInfo:
         if self._type(handle) != 1:  # FILE_TYPE_DISK

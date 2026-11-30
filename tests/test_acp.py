@@ -1749,8 +1749,8 @@ async def test_standard_acp_image_is_persisted_and_sent_without_becoming_history
         images = agent.session_log.replay().images
         assert len(images) == 1 and images[0]["source"] == "user_upload"
         assert (agent.session_log.path.parent / images[0]["contentRef"]).is_file()
-        assert encoded not in agent.session_log.path.read_text()
-        trace = adapter._sessions[session.sessionId].trace_writer.file_path.read_text()
+        assert encoded not in agent.session_log.path.read_text(encoding="utf-8")
+        trace = adapter._sessions[session.sessionId].trace_writer.file_path.read_text(encoding="utf-8")
         assert encoded not in trace
         turn_input = next(json.loads(line) for line in trace.splitlines() if json.loads(line)["event"] == "turn.input")
         traced_image = turn_input["data"]["prompt"][1]
@@ -1802,7 +1802,7 @@ async def test_path_upload_without_vision_tool_is_archived_with_clear_not_delive
         assert "No visual analysis was performed" in request_text
         assert "already been analyzed" not in request_text
         assert all(isinstance(message.content, str) for message in llm.request)
-        assert encoded not in agent.session_log.path.read_text()
+        assert encoded not in agent.session_log.path.read_text(encoding="utf-8")
     finally:
         await host.aclose()
 
@@ -2581,11 +2581,11 @@ async def test_acp_preserves_incompatible_session_without_recovery_reset(tmp_pat
     path = log.path
     log.close()
     if unknown == "version":
-        lines = path.read_text().splitlines()
+        lines = path.read_text(encoding="utf-8").splitlines()
         header = json.loads(lines[0])
         header["version"] = 999
         lines[0] = json.dumps(header)
-        path.write_text("\n".join(lines) + "\n")
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     original = path.read_bytes()
     config = Config(llm=LLMConfig(api_key="test-key"), agent=AgentConfig(workspace_dir=str(tmp_path)),
                     tools=ToolsConfig(enable_sub_agent=False, enable_mcp=False))
@@ -8750,7 +8750,9 @@ async def test_acp_prompt_includes_skill_runtime_context(tmp_path, monkeypatch):
     prompt = agent._sessions[session.sessionId].agent.system_prompt
 
     assert "## Skill Runtime Context" in prompt
-    assert "$BOX_AGENT_PYTHON" in prompt
+    shell = agent._sessions[session.sessionId].agent.tools["bash"].shell_name
+    expected_python = '& "$env:BOX_AGENT_PYTHON"' if shell == "PowerShell" else '"$BOX_AGENT_PYTHON"'
+    assert expected_python in prompt
     assert "- Node:" in prompt
     assert "- Node: 初始化时未确认可用的 Node；当前可用性以实际检测和工具执行结果为准" in prompt
     assert "local_environment" in prompt
@@ -9682,7 +9684,7 @@ async def test_acp_exhausted_stream_recovery_reports_unfinished_task(tmp_path):
     workspace = Path(agent._sessions[session.sessionId].agent.workspace_dir)
     records = list((workspace / ".box-agent/task-registry/tasks").glob("*.json"))
     assert len(records) == 1
-    assert json.loads(records[0].read_text())["execution_status"] == "error"
+    assert json.loads(records[0].read_text(encoding="utf-8"))["execution_status"] == "error"
 
 
 @pytest.mark.asyncio
@@ -10075,7 +10077,7 @@ async def test_desktop_acp_keeps_tool_bodies_in_diagnostics_and_original_protoco
         assert llm.saw_result
         assert any(canary in str(update.model_dump()) for update in conn.updates)
         stderr = capsys.readouterr().err
-        detail = (tmp_path / 'runtime.log').read_text()
+        detail = (tmp_path / 'runtime.log').read_text(encoding='utf-8')
         assert 'ordinary ACP memory body' not in stderr
         assert 'payload_redacted' in stderr
         assert 'ordinary ACP memory body' in detail
