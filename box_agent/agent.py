@@ -22,7 +22,6 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 from .events import (
     AgentEvent,
     ArtifactEvent,
-    ContentEvent,
     DoneEvent,
     ErrorEvent,
     InjectedMessageEvent,
@@ -35,7 +34,6 @@ from .events import (
     StopReason,
     SubAgentEvent,
     SummarizationEvent,
-    ThinkingEvent,
     TokenUsageEvent,
     ToolCallStart,
 )
@@ -1520,21 +1518,7 @@ class Agent:
             own_injections.begin_run()
         def record_session_event(event: AgentEvent) -> None:
             nonlocal session_step, session_step_open, session_turn_open
-            if isinstance(event, (ContentEvent, ThinkingEvent)):
-                self.session_log.append(
-                    "assistant/chunk",
-                    {
-                        "turn": session_turn,
-                        "step": session_step,
-                        "kind": (
-                            "thinking"
-                            if isinstance(event, ThinkingEvent)
-                            else "text"
-                        ),
-                        "content": event.content,
-                    },
-                )
-            elif isinstance(event, StepStart):
+            if isinstance(event, StepStart):
                 session_step = event.step
                 self._persist_unlogged_messages(
                     turn=session_turn,
@@ -1614,7 +1598,7 @@ class Agent:
                     if callable(acknowledge):
                         await run_session_write(self.session_log, acknowledge)
                 if self.session_log is not None and session_turn is not None and isinstance(
-                    event, (ContentEvent, ThinkingEvent, StepStart, StepEnd, DoneEvent),
+                    event, (StepStart, StepEnd, DoneEvent),
                 ):
                     await run_session_write(self.session_log, record_session_event, event)
 

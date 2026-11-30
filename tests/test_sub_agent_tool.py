@@ -425,12 +425,13 @@ async def test_one_shot_child_has_independent_replayable_session_log(tmp_path):
     assert child.header["parentSession"] == "parent-session"
     assert child.header["origin"] == "subagent"
     assert child.header["delegationDepth"] == 1
-    assert any(event["type"] == "subagent/descriptor" for event in child.events)
-    assert [message.role for message in child.replay().messages] == [
-        "user",
-        "assistant",
-    ]
-    assert child.events[-1]["type"] == "turn/end"
+    event_types = [event["type"] for event in child.events]
+    assert "subagent/descriptor" in event_types
+    assert "assistant/chunk" not in event_types
+    messages = child.replay().messages
+    assert [message.role for message in messages] == ["user", "assistant"]
+    assert messages[-1].content == "child durable result"
+    assert event_types[-1] == "turn/end"
     child.close()
     parent_log.close()
 

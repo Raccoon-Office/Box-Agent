@@ -22,7 +22,6 @@ from uuid import uuid4
 from ..config import AgentConfig, ToolLimitsConfig
 from ..events import (
     ArtifactEvent,
-    ContentEvent,
     DoneEvent,
     ErrorEvent,
     LLMOutputEvent,
@@ -33,7 +32,6 @@ from ..events import (
     SubAgentEvent,
     ToolCallResult,
     ToolCallStart,
-    ThinkingEvent,
     WebSearchEvent,
 )
 from ..llm.model_routing import resolve_model_client
@@ -984,21 +982,7 @@ class SubAgentTool(EventEmittingTool):
 
         def record_event(event):
             nonlocal current_step, step_open, turn_open
-            if isinstance(event, (ContentEvent, ThinkingEvent)):
-                session_log.append(
-                    "assistant/chunk",
-                    {
-                        "turn": 1,
-                        "step": current_step,
-                        "kind": (
-                            "thinking"
-                            if isinstance(event, ThinkingEvent)
-                            else "text"
-                        ),
-                        "content": event.content,
-                    },
-                )
-            elif isinstance(event, StepStart):
+            if isinstance(event, StepStart):
                 current_step = event.step
                 session_log.append(
                     "step/start",
@@ -1072,7 +1056,7 @@ class SubAgentTool(EventEmittingTool):
                     parallel_window.notify_wrapup()
                     return wrapup_result()
                 if session_log is not None and isinstance(
-                    event, (ContentEvent, ThinkingEvent, StepStart, StepEnd, ToolCallResult, DoneEvent),
+                    event, (StepStart, StepEnd, ToolCallResult, DoneEvent),
                 ):
                     await run_session_write(session_log, record_event, event)
 

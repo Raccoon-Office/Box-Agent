@@ -14,7 +14,14 @@ from pathlib import Path
 import pytest
 
 from box_agent.agent import Agent
-from box_agent.events import DoneEvent, StopReason, SummarizationEvent, ToolCallResult
+from box_agent.events import (
+    ContentEvent,
+    DoneEvent,
+    StopReason,
+    SummarizationEvent,
+    ThinkingEvent,
+    ToolCallResult,
+)
 from box_agent.hooks import BaseHook
 from box_agent.schema import FunctionCall, LLMResponse, Message, StreamEvent, ToolCall, TokenUsage
 from box_agent.session_log import (
@@ -77,6 +84,7 @@ class _CheckpointInspectingLLM:
             "step/start",
             "request/header",
         ]
+        yield StreamEvent(type="thinking", delta="live reasoning")
         yield StreamEvent(type="text", delta="durable answer")
         yield StreamEvent(type="finish", finish_reason="stop")
 
@@ -101,15 +109,20 @@ async def test_agent_persists_request_before_provider_and_restores_messages(tmp_
 
     assert llm.saw_durable_request
     assert any(isinstance(event, DoneEvent) for event in events)
+    assert any(isinstance(event, ThinkingEvent) and event.content == "live reasoning" for event in events)
+    assert any(isinstance(event, ContentEvent) and event.content == "durable answer" for event in events)
+    assert "assistant/chunk" not in {event["type"] for event in _read_durable_events(log.path)}
     restored = SessionLog.open(
         tmp_path / "sessions",
         session_id=session_id,
         cwd=tmp_path,
     )
-    assert [(message.role, message.content) for message in restored.replay().messages] == [
+    messages = restored.replay().messages
+    assert [(message.role, message.content) for message in messages] == [
         ("user", "persist me"),
         ("assistant", "durable answer"),
     ]
+    assert messages[-1].thinking == "live reasoning"
     assert [event["type"] for event in restored.events][-2:] == [
         "step/end",
         "turn/end",

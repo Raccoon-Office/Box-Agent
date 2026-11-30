@@ -119,7 +119,7 @@ KNOWN_EVENT_TYPES = frozenset(
         "input/contract",
         "tools/contract",
         "input/adopted",
-        "assistant/chunk",
+        "assistant/chunk",  # Legacy stream events are still valid in version 1 logs.
         "assistant/message",
         "tool/call",
         "tool/result",
