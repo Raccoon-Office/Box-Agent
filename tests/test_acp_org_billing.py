@@ -82,7 +82,7 @@ async def wire_agent(tmp_path, provider=LLMProvider.OPENAI, respond=None,
     host._conn = server
 
     async def notification(method, params, is_notification):
-        if method == "_device/turn" and notifications is not None:
+        if method == "_session/state_update" and notifications is not None:
             notifications.append(params)
         if method == "session/request_permission":
             return {"outcome": {"outcome": "selected", "optionId": "approve"}}
@@ -308,10 +308,10 @@ async def test_queued_device_results_use_parent_turn_org(tmp_path):
                 await asyncio.sleep(0.001)
         await asyncio.wait_for(received_both_notifications(), 2)
         turn = next(iter(state.device_delegations.attempted_wakes))
-        assert [(note["turnId"], note["phase"]) for note in notifications] == [
-            (turn, "started"), (turn, "finished"),
+        assert [(note["_meta"]["turn_id"], note["update"]["state"]) for note in notifications] == [
+            (turn, "running"), (turn, "idle"),
         ]
-        assert "result" in notifications[1]
+        assert "stopReason" in notifications[1]["update"]
         host._schedule_device_wake(sid, state)
         await finish_device_wake(host, sid)
         assert len(notifications) == 2
@@ -339,8 +339,8 @@ async def test_ready_results_from_different_payers_do_not_start_model(tmp_path):
             while len(notifications) < 2:
                 await asyncio.sleep(0.001)
         await asyncio.wait_for(received_both_notifications(), 2)
-        assert [note["phase"] for note in notifications] == ["started", "finished"]
-        assert notifications[1]["error"]["data"]["code"] == "DEVICE_WAKE_ORG_CONFLICT"
+        assert [note["update"]["state"] for note in notifications] == ["running", "idle"]
+        assert notifications[1]["update"]["error"]["data"]["code"] == "DEVICE_WAKE_ORG_CONFLICT"
 
 
 @pytest.mark.asyncio
