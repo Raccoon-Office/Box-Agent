@@ -237,7 +237,8 @@ class JsonlQueryTool(ReadTool):
                 },
                 "fields": {
                     "type": "array",
-                    "items": {"type": "string", "pattern": "^/"},
+                    # Validate pointer prefixes in execute for model schema compatibility.
+                    "items": {"type": "string"},
                     "description": (
                         "Optional RFC 6901 JSON Pointers to return. Each must start with '/' "
                         "without leading whitespace: "
