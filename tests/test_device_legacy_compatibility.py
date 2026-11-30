@@ -183,11 +183,23 @@ async def _exercise_legacy_host(root):
     try:
         assert await probe.initialize() == initialized
         params = {"sessionId": retained_id, "cwd": str(cwd), "mcpServers": []}
+        saved_title = next(row["data"] for row in saved if row["type"] == "session/title")
+        metadata = []
+
+        def replay_frames():
+            history = []
+            for update in collect_session_updates(_ordinary_frames(probe)):
+                if update["sessionUpdate"] == "session_info_update":
+                    metadata.append(update)
+                else:
+                    history.append(update)
+            return history
+
         assert (await probe.request("session/resume", params))["_meta"]["historyRevisionId"]
-        assert collect_session_updates(_ordinary_frames(probe)) == []
+        assert replay_frames() == []
         full = await probe.request("session/load", {**params, "_meta": {"device": {"version": 2}}})
         assert full["_meta"]["replayed"] is True
-        load = collect_session_updates(_ordinary_frames(probe))
+        load = replay_frames()
         assert {update["_meta"]["turnId"] for update in load} == {"case-0", "historical-turn", "cancelled-turn"}
         user_chunks = [update["content"]["text"] for update in load if update["sessionUpdate"] == "user_message_chunk"]
         assert user_chunks == ["fixture:input_context", "fixture:stream_wait"]
@@ -198,10 +210,12 @@ async def _exercise_legacy_host(root):
 
         cursor = {**params, "_meta": {"replayFromTurnId": "case-0"}}
         assert (await probe.request("session/resume", cursor))["_meta"]["replayFromTurnId"] == "case-0"
-        assert collect_session_updates(_ordinary_frames(probe)) == load
+        assert replay_frames() == load
         with pytest.raises(RpcError, match="REPLAY_CURSOR_NOT_FOUND"):
             await probe.request("session/resume", {**params, "_meta": {"replayFromTurnId": "historical-turn"}})
-        assert collect_session_updates(_ordinary_frames(probe)) == []
+        assert replay_frames() == []
+        assert metadata == [{"sessionUpdate": "session_info_update", "title": saved_title["title"],
+                             "_meta": {"turnId": "case-0"}}]
         assert _model_requests(root) == before
 
         await probe.request("session/resume", params)

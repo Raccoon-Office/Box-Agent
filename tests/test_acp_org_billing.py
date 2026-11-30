@@ -52,7 +52,7 @@ def completion(request, provider):
 
 @asynccontextmanager
 async def wire_agent(tmp_path, provider=LLMProvider.OPENAI, respond=None,
-                     api_base="https://code-test.xiaohuanxiong.com/v1", notifications=None):
+                     api_base="https://code-test.xiaohuanxiong.com/v1", notifications=None, on_update=None):
     auth_file = tmp_path / "auth.json"
     auth_file.write_text(json.dumps({"access_token": "login-token", "office_identity": "legacy-team"}))
     requests = []
@@ -82,6 +82,8 @@ async def wire_agent(tmp_path, provider=LLMProvider.OPENAI, respond=None,
     host._conn = server
 
     async def notification(method, params, is_notification):
+        if method == "session/update" and on_update is not None:
+            on_update(params)
         if method == "_session/state_update" and notifications is not None:
             notifications.append(params)
         if method == "session/request_permission":
@@ -158,7 +160,7 @@ async def test_queued_device_event_keeps_initiating_org_after_other_prompt(tmp_p
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def respond(request):
-        if request.headers.get("X-Org-Code") == "busy-team":
+        if request.headers.get("X-Org-Code") == "busy-team" and json.loads(request.content).get("stream"):
             entered.set()
             await release.wait()
         return completion(request, LLMProvider.OPENAI)

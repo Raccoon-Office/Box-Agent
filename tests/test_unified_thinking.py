@@ -278,8 +278,9 @@ async def test_http_capability_conflict_reaches_acp_with_structured_code_without
         response = await request({}, method="session/prompt", session_id=reply["result"]["sessionId"])
         assert response["result"]["_meta"]["ok"] is False
         assert response["result"]["_meta"]["errorCode"] == "params_unsupport_error"
-        assert len(calls) == 1
-        assert calls[0]["raccoon_thinking_level"] == "level_5"
+        prompt_calls = [call for call in calls if call.get("stream")]
+        assert len(prompt_calls) == 1
+        assert prompt_calls[0]["raccoon_thinking_level"] == "level_5"
         assert state.raccoon_thinking_level == "level_5"
 
 @pytest.mark.parametrize("stream", [False, True])
