@@ -750,14 +750,16 @@ def assess_proof(proof: str, *, lens_completed: bool, blocked: bool) -> str:
 
 def decide_verdict(
     *, preflight: str, tpr: str, outcomes: Sequence[Outcome], agent_failures: int,
-    merge_conflicts: int = 0, proof: str = "sufficient", unverified: int = 0,
+    merge_conflicts: int = 0, proof: str = "sufficient", unverified: int = 0, target_unverified: bool = False,
 ) -> str:
     """PR_REVIEW_STANDARD section 9, plus conditions that can never yield APPROVE.
 
     Failed agents, merge conflicts, an unverified Proof (``proof`` other than
     "sufficient", e.g. no proof lens at quick/standard depth), and a confirmed P0-P2
     labelled Pre-existing (a change may still have exposed it) all hold at COMMENT, as
-    do ``unverified`` P0-P2 findings that were dropped before any vote (unlocatable).
+    do ``unverified`` P0-P2 findings that were dropped before any vote (unlocatable), and
+    ``target_unverified`` (no merge result could be computed, or the local base is not the
+    latest known target), because the merge consistency check did not really run.
     """
 
     if preflight != "success":
@@ -773,7 +775,7 @@ def decide_verdict(
     if any(outcome.status == POSTED and outcome.pre_existing and outcome.severity in BLOCKING_SEVERITIES
            for outcome in outcomes):
         return "COMMENT"
-    if proof != "sufficient" or unverified:
+    if proof != "sufficient" or unverified or target_unverified:
         return "COMMENT"
     return "APPROVE"
 

@@ -106,7 +106,7 @@ vendored 或生成的代码不进审查 diff：在 [`tiers.json`](tiers.json) �
    但 hunter 给出的 `change_location` 落在改动行上的 finding（本次改动让它变得可达，验证者要核对这条关联）。
    P0–P2 为 Important，P3 为 Nit。Verdict 按第 9 节规则计算，另加几条，满足任一条时不会是 `APPROVE`：
    任一代理失败或输出无法解析；存在合并冲突；存在存疑项（`COMMENT`）；有已确认的 P0–P2 被标为 Pre-existing
-   （无法确定是否由本次改动暴露，`COMMENT`）；Proof 未经 proof 视角核验，即 quick / standard 深度或 proof 视角未完成（`COMMENT`）。
+   （无法确定是否由本次改动暴露，`COMMENT`）；git 无法计算合并结果、或 `--base` 与远端跟踪分支不一致（合并一致性没有真正核对，`COMMENT`）；Proof 未经 proof 视角核验，即 quick / standard 深度或 proof 视角未完成（`COMMENT`）。
 8. **完整性**：任一代理失败时，报告写 `Coverage: incomplete`，并注明不能作为 G2 结论。
    `Proof` 只有在 proof 视角跑完且没有阻塞问题时才是 `sufficient`；段落已填写但没有评估时是 `unavailable`。
 

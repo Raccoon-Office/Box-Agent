@@ -694,6 +694,7 @@ async def run_review(
         agent_failures=len(report["agent_failures"]), merge_conflicts=len(target.conflicts),
         proof=report["tpr_details"]["Proof"],
         unverified=sum(1 for item in report["unlocated"] if item["severity"] in T.BLOCKING_SEVERITIES),
+        target_unverified=target.merge_check == "unavailable" or bool(target.remote_differs),
     )
     return report
 
@@ -823,11 +824,12 @@ def render_markdown(report: dict[str, Any]) -> str:
     if target["merge_check"] == "conflicts":
         residual.append("与目标分支有合并冲突，因此结论不会是 APPROVE：" + "、".join(target["conflicts"]))
     elif target["merge_check"] == "unavailable":
-        residual.append("git 无法计算合并结果（需要 git 2.38 以上），代理只看到目标分支自身的 diff，可能漏掉合并后的问题。")
+        residual.append("git 无法计算合并结果（需要 git 2.38 以上），代理只看到目标分支自身的 diff，可能漏掉合并后的问题；"
+                        "合并一致性没有真正核对，因此结论不会是 APPROVE。")
     if target["remote_differs"]:
         residual.append(
             f"--base 指向的提交与 {target['remote_differs']} 不一致，可能没有审到目标分支的最新状态；"
-            "请 fetch 后用远端分支重跑。"
+            "请 fetch 后用远端分支重跑。在此之前结论不会是 APPROVE。"
         )
     tools = report.get("agent_tools")
     if tools is not None and "grep" not in tools:

@@ -845,3 +845,22 @@ async def test_merged_view_location_is_checked_against_the_merged_file(repo):
     assert (outcome["finding"]["line"], outcome["finding"]["view"]) == (24, "merged")
     assert outcome["status"] == T.POSTED and report["verdict"] == "REQUEST_CHANGES"
     assert report["unlocated"] == []
+
+
+@pytest.mark.parametrize("state", ["checked", "no_merge_tree", "stale_base"])
+async def test_unverified_target_state_never_approves(repo, tmp_path, monkeypatch, state):
+    tpr_file = tmp_path / "tpr.md"
+    tpr_file.write_text(TPR, encoding="utf-8")
+    _advance_main(repo)
+    if state == "no_merge_tree":
+        monkeypatch.setattr(R, "_merge_tree", lambda *_: (None, []))
+    if state == "stale_base":
+        _git(repo, "update-ref", "refs/remotes/origin/main", _rev(repo, "main"))
+        _git(repo, "update-ref", "refs/heads/main", _rev(repo, "main~1"))
+    ctx = R.build_context(repo, base="main", head="HEAD", since=None, tpr_file=tpr_file, out_dir=None)
+    report = await R.run_review(ctx, depth="deep", tier="high", runner=_scripted_runner([]), preflight="success")
+    assert report["coverage"]["complete"] is True and report["tpr_details"]["Proof"] == "sufficient"
+    expected = "APPROVE" if state == "checked" else "COMMENT"
+    assert report["verdict"] == expected
+    if state != "checked":
+        assert "结论不会是 APPROVE" in R.render_markdown(report)
