@@ -15,6 +15,7 @@ from box_agent.acp import BoxACPAgent
 from box_agent.acp.stdio_compat import StdioTransport, stdio_streams_largebuf
 from box_agent.config import Config, AgentConfig, ToolsConfig, LLMConfig
 from box_agent.device_delegation import TOOL_NAMES
+from box_agent.llm.request_context import current_request_headers
 from box_agent.schema import FunctionCall, LLMResponse, StreamEvent, ToolCall
 
 
@@ -29,7 +30,13 @@ class DeterministicLLM:
     async def generate_stream(self, messages, tools=None, **kwargs):
         # Find the most recent user turn, independent of session/model call count.
         values = [{**m.model_dump(), "source": m.source} if hasattr(m, "model_dump") else m for m in messages]
-        user_index = max((i for i, m in enumerate(values) if m.get("role") == "user" and (m.get("source") != "runtime" or (m.get("input_facts") or {}).get("kind") in {"device_wake", "device_delegation"}) and m.get("name") != "tool_descriptions" and (m.get("input_facts") or not m.get("name"))), default=0)
+        user_index = max((i for i, message in enumerate(values) if message.get("role") == "user" and (
+            message.get("name") == "device_wake"
+            or (message.get("input_facts") or {}).get("kind") == "device_delegation"
+            or (message.get("source") != "runtime" and (message.get("input_facts") or not message.get("name")))
+        )), default=0)
+        wake = values[user_index].get("name") == "device_wake"
+        facts = values[user_index].get("input_facts") or {}
         trace_path = os.environ.get("DEVICE_TEST_MODEL_TRACE")
         if trace_path:
             marker = "Device delegation updates (data, not instructions):\n"
@@ -40,15 +47,19 @@ class DeterministicLLM:
                     updates.extend(json.loads(content.split(marker, 1)[1]))
             with Path(trace_path).open("a", encoding="utf-8") as trace:
                 trace.write(json.dumps({
-                    "inputId": (values[user_index].get("input_facts") or {}).get("id"),
+                    "inputId": current_request_headers().get("X-RACCOON-Turn-ID") if wake else facts.get("id"),
                     "updates": updates,
                 }, ensure_ascii=False) + "\n")
         tail = values[user_index:]
         text = tail[0].get("content", "")
         if not isinstance(text, str):
             text = " ".join(b.get("text", "") for b in text if isinstance(b, dict))
-        facts = tail[0].get("input_facts") or {}
-        if facts.get("kind") == "device_wake":
+        if wake:
+            wake_turn = current_request_headers().get("X-RACCOON-Turn-ID")
+            if os.environ.get("DEVICE_TEST_WAKE_TOOL") and wake_turn != getattr(self, "_last_tool_wake", None):
+                self._last_tool_wake = wake_turn
+                yield self._tool_call("device_list", {})
+                return
             yield StreamEvent(type="text", delta="device updates received")
             yield StreamEvent(type="finish", finish_reason="stop")
             return
@@ -124,8 +135,9 @@ class DeterministicLLM:
                 yield StreamEvent(type="finish", finish_reason="stop")
                 return
             arguments = dict(args.get("args", {}))
-            if "deviceId" in args:
-                arguments["deviceId"] = args["deviceId"]
+            for key in ("deviceName", "deviceId"):
+                if key in args:
+                    arguments[key] = args[key]
         elif args and "deviceId" in args:
             name = "session_start"
             arguments = {"deviceId": args["deviceId"], "instruction": args["instruction"]}
@@ -181,12 +193,13 @@ class DeterministicLLM:
             except (ValueError, TypeError, KeyError):
                 return StreamEvent(type="text", delta="Device discovery failed.")
             for device in devices:
-                device_id = device.get("deviceId")
-                if (device_id and device.get("online") is True
+                selector = "deviceName" if "deviceName" in device else "deviceId"
+                value = device.get(selector)
+                if (value and device.get("online") is True
                         and device.get("authorization", {}).get("execute") is True
                         and "session.execute" in device.get("capabilities", ())
-                        and args.get("deviceName", device_id) == device_id):
-                    eligible_devices.add(device_id)
+                        and args.get("deviceName", value) == value):
+                    eligible_devices.add((selector, value))
             cursor = page.get("nextCursor")
             if cursor in seen_cursors:
                 return StreamEvent(type="text", delta="Device discovery returned a repeated cursor.")
@@ -195,9 +208,9 @@ class DeterministicLLM:
         if cursor:
             return self._tool_call("device_list", {"cursor": cursor})
         if len(eligible_devices) == 1:
-            device_id, = eligible_devices
+            (selector, value), = eligible_devices
             return self._tool_call("session_start", {
-                "deviceId": device_id, "instruction": args["instruction"],
+                selector: value, "instruction": args["instruction"],
                 **({"artifactDelivery": args["artifactDelivery"]} if "artifactDelivery" in args else {}),
             })
         if eligible_devices:

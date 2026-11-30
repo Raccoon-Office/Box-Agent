@@ -4,6 +4,8 @@
 
 **当前进度**　Box-Agent 的对接实现见 PR #291（`feat/device-subagent-main`），桌面实现见 raccoon-lab MR !1276（`feat/device-subagent-cloud`）。两端已通过独立 `device-delegation-mock` 做源码联调。mock 以单进程内存保存路由，用 HTTP 轮询模拟云侧投递。生产 2c 的认证、持久投递和跨 Pod 路由仍由后端接手。2c 本地 `master@f8d82ef7e` 的 `internal/service/http/web/desktop_conversation_relay_ws_ticket.go`、`desktop_conversation_relay_publisher.go` 可分别参考现有连接鉴权和跨实例扇出。
 
+本次审批与续跑修订在 Box-Agent `feat/device-subagent-main`、桌面 `bugfix/device-delegation-controls`（目标 `feat/cloud-computer`）和独立 mock 上验证。2c `release/cloud-agent-v3@11b4ab8c` 的 `internal/pkg/acp/relay_gateway.go` 会映射扩展报文顶层 `sessionId`。线上验收需确认 A 接收设备命令、B 接收审批与续跑状态，以及原 RPC 的应答归属。
+
 ## 本轮改动与生产接入清单
 
 | 负责方 | 本轮协议要求 | 验收点 |
@@ -53,12 +55,12 @@ sequenceDiagram
 
 | 方向 | method | 谁处理，返回什么 |
 | --- | --- | --- |
-| 桌面 → 2c | `_device/register` | 校验登录账号和设备凭据，登记该条 WS 的主机名与能力，返回 `{"registered":true}` |
+| 桌面 → 2c | `_device/register` | 校验登录账号和设备凭据，登记该条 WS 的稳定 `deviceId`、`deviceName` 和能力，返回 `{"registered":true}` |
 | 云 Box → 2c → 执行方 | `_device/request` | 下表九项操作共用入口。读请求也带 `operationId` |
 | 桌面 → 2c → 云 Box | `_device/event` | 两跳都有请求 ID 和回执。2c 记录事件及待投递状态；云 Box 写 Session Log 后确认 |
 | 云 Harness → 2c → 父会话客户端 B → 2c → 云 Harness | `session/request_permission` 及同 ID 应答 | 沿父会话的 ACP 通道传递卡片，只接受有控制权的客户端应答 |
-| 云 Harness → 2c → 执行桌面 A | `_device/permission_decision` | 校验云身份、父会话、设备和待审批项归属，按设备路由。透传 A 给出的有序 ACP 选项及选中的原 `optionId`（取消传 `null`）。A 核对有效期和可选值并回填原请求，返回 `{"applied":true}` |
-| 云 Box → 云会话接入方 | `_device/turn` | 无 ID 通知。自动续跑开始时带 `version,sessionId,turnId,phase:"started"`。结束时使用同一 turnId、`phase:"finished"`，并在 params 内带 `result` 或 `error`。result 沿用普通 ACP PromptResponse 的 `stopReason` 和 `_meta`（如有），error 沿用 JSON-RPC 错误对象。普通用户轮次走原有 prompt 链路 |
+| 云 Harness → 2c → 执行桌面 A | `_device/request`，`operation:"permission.apply_decision"` | 顶层 `sessionId` 随通用路由从云 ACP ID 转为云业务 ID，`deviceId` 定位 A。保留 `args.sessionId`（本地子会话）、`args.turnId`、`args.approvalRequestId` 和 ACP `outcome`。以审批 ID 作为本次操作的稳定 `operationId`。A 校验原请求和选项并返回 `{"applied":true}` |
+| 云 Box → 云会话接入方 | `_session/state_update` 通知 | v1 扩展承载 v2 形态。按顶层 `sessionId` 和 `_meta.turn_id` 归属自主轮；`update.sessionUpdate="state_update"`，开始为 `state:"running"`，结束为 `state:"idle"` 并带 `stopReason`。错误为 `stopReason:"error"` 和 JSON-RPC `error`。既有业务元信息保留在 `update._meta`。普通用户轮照常使用 v1 prompt 回执。自主轮内的正文和工具使用普通 `session/update`，其 `params.update._meta.turn_id` 与开始、结束通知中的 `params._meta.turn_id` 相同。 |
 | 云会话接入方 → 云 Box | `_device/cancel_turn` | 按用户点击时的云 `{sessionId,turnId}` 停止当前父轮，返回 `{"accepted":true}` 或 `false`；子轮取消由 Harness 发出 |
 
 部署时桌面、路由和 Box-Agent 须一起切换；注册报文沿用 `version: 1`，注册和设备目录沿用现有 `capabilities` 字段。目录原样返回组名，`authorization` 仍由服务端提供。
@@ -89,7 +91,7 @@ sequenceDiagram
 
 | 模型工具 / 目标 operation | 改造前 operation | 执行方 | args | 返回要点 |
 | --- | --- | --- | --- | --- |
-| `device_list` / `list` | 同目标值 | 2c | 分页 | `devices[]` 含 `deviceId,online,capabilities,authorization.{view,execute}`；展示端允许无执行能力 |
+| `device_list` / `list` | 同目标值 | 2c | 分页 | 每项返回稳定 `deviceId`、账号内可区分的 `deviceName`、`online`、`capabilities` 和 `authorization.{view,execute}`。Box-Agent 向模型展示名称，向设备发请求时填对应 ID。旧目录缺名称时沿用 ID |
 | `session_list` / `session.list` | 同目标值 | 桌面 | 分页 | `sessions[]`；两侧按发起的云会话过滤受委派历史 |
 | `session_read` / `session.read` | 同目标值 | 桌面 | `sessionId`、分页 | `sessionId,messages[]`；先校验子会话归属 |
 | `session_start` / `session.start` | `subagent.start` | 桌面 | `instruction`，按需加 `artifactDelivery:"cloud"` | 新子会话、新子轮，落盘后立即回 `accepted` |
@@ -103,38 +105,38 @@ sequenceDiagram
 
 ### 串起来看的报文
 
-下例的 `PC-A` 表示先从 `list` 发现且具备执行授权的设备。ID 均为示意值。`cloud-1` 是父会话，`c1` 是发起委派的父轮；`remote-device-01` 和 `t1` 由桌面接单后分配。有身份校验的查询和取消始终使用 `(deviceId, 本地 sessionId, 本地 turnId)`。
+下例的 `PC-A` 是 2c 目录返回给模型选择的设备名，`installation-a` 代表它的稳定设备 ID。ID 均为示意值。`cloud-1` 是父会话，`c1` 是发起委派的父轮；`remote-device-01` 和 `t1` 由桌面接单后分配。有身份校验的查询和取消始终使用 `(deviceId, 本地 sessionId, 本地 turnId)`。
 
 ```json
 {"jsonrpc":"2.0","id":10,"method":"_device/request","params":{"version":1,"sessionId":"cloud-1","operationId":"list-01","operation":"list","args":{}}}
 ```
 
 ```json
-{"jsonrpc":"2.0","id":10,"result":{"devices":[{"deviceId":"PC-A","online":true,"capabilities":["session.history","session.execute","artifact.upload"],"authorization":{"view":true,"execute":true}}]}}
+{"jsonrpc":"2.0","id":10,"result":{"devices":[{"deviceId":"installation-a","deviceName":"PC-A","online":true,"capabilities":["session.history","session.execute","artifact.upload"],"authorization":{"view":true,"execute":true}}]}}
 ```
 
 ```json
-{"jsonrpc":"2.0","id":11,"method":"_device/request","params":{"version":1,"sessionId":"cloud-1","parentTurnId":"c1","operationId":"start-01","operation":"session.start","deviceId":"PC-A","args":{"instruction":"在默认工作区生成 report.txt 并报告结果"}}}
+{"jsonrpc":"2.0","id":11,"method":"_device/request","params":{"version":1,"sessionId":"cloud-1","parentTurnId":"c1","operationId":"start-01","operation":"session.start","deviceId":"installation-a","args":{"instruction":"在默认工作区生成 report.txt 并报告结果"}}}
 ```
 
 ```json
-{"jsonrpc":"2.0","id":11,"result":{"deviceId":"PC-A","sessionId":"remote-device-01","turnId":"t1","status":"accepted"}}
+{"jsonrpc":"2.0","id":11,"result":{"deviceId":"installation-a","sessionId":"remote-device-01","turnId":"t1","status":"accepted"}}
 ```
 
 ```json
-{"jsonrpc":"2.0","id":21,"method":"_device/event","params":{"version":1,"sessionId":"cloud-1","event":{"operationId":"start-01","deviceId":"PC-A","sessionId":"remote-device-01","turnId":"t1","seq":1,"status":"running"}}}
+{"jsonrpc":"2.0","id":21,"method":"_device/event","params":{"version":1,"sessionId":"cloud-1","event":{"operationId":"start-01","deviceId":"installation-a","sessionId":"remote-device-01","turnId":"t1","seq":1,"status":"running"}}}
 ```
 
 ```json
-{"jsonrpc":"2.0","id":12,"method":"_device/request","params":{"version":1,"sessionId":"cloud-1","operationId":"wait-01","operation":"session.wait","deviceId":"PC-A","args":{"targets":[{"deviceId":"PC-A","sessionId":"remote-device-01","turnId":"t1"}],"timeoutMs":0}}}
+{"jsonrpc":"2.0","id":12,"method":"_device/request","params":{"version":1,"sessionId":"cloud-1","operationId":"wait-01","operation":"session.wait","deviceId":"installation-a","args":{"targets":[{"deviceId":"installation-a","sessionId":"remote-device-01","turnId":"t1"}],"timeoutMs":0}}}
 ```
 
 ```json
-{"jsonrpc":"2.0","id":12,"result":{"timedOut":true,"results":[],"states":[{"deviceId":"PC-A","sessionId":"remote-device-01","turnId":"t1","status":"running","seq":1,"observedAt":"2026-11-19T10:00:01Z","deviceOnline":true,"source":"device"}]}}
+{"jsonrpc":"2.0","id":12,"result":{"timedOut":true,"results":[],"states":[{"deviceId":"installation-a","sessionId":"remote-device-01","turnId":"t1","status":"running","seq":1,"observedAt":"2026-11-19T10:00:01Z","deviceOnline":true,"source":"device"}]}}
 ```
 
 ```json
-{"jsonrpc":"2.0","id":22,"method":"_device/event","params":{"version":1,"sessionId":"cloud-1","event":{"operationId":"start-01","deviceId":"PC-A","sessionId":"remote-device-01","turnId":"t1","seq":2,"status":"succeeded","summary":"已在桌面工作区生成 report.txt"}}}
+{"jsonrpc":"2.0","id":22,"method":"_device/event","params":{"version":1,"sessionId":"cloud-1","event":{"operationId":"start-01","deviceId":"installation-a","sessionId":"remote-device-01","turnId":"t1","seq":2,"status":"succeeded","summary":"已在桌面工作区生成 report.txt"}}}
 ```
 
 `_device/event.params._meta.org` 可以由宿主/2c 提供，但事件只上报设备状态，该字段不参与计费，也不影响事件接收。云任务在退出登录后继续执行，自动续跑沿用发起相应设备工作的云端父轮 org；本地子轮中断或迟到事件都不把它改为个人或另一组织。同一次续跑若会消费不同父轮的结果且付款身份冲突，则不发模型请求并报告 `DEVICE_WAKE_ORG_CONFLICT`。重启恢复由新的 `session/resume`（或重新打开稳定会话的 `session/new`）提供 org，不从日志恢复旧身份，也不从登录文件推断。`session/load` 只回放历史；此后到达的设备事件仅落盘，直到明确的执行请求才允许自动续跑。取消操作不校验 org。
@@ -144,21 +146,21 @@ sequenceDiagram
 桌面已记录 seq=2 的终态。父会话再次等同一子轮时，使用新的请求标识，桌面立即返回完整结果。
 
 ```json
-{"jsonrpc":"2.0","id":13,"method":"_device/request","params":{"version":1,"sessionId":"cloud-1","operationId":"wait-02","operation":"session.wait","deviceId":"PC-A","args":{"targets":[{"deviceId":"PC-A","sessionId":"remote-device-01","turnId":"t1"}],"timeoutMs":30000}}}
+{"jsonrpc":"2.0","id":13,"method":"_device/request","params":{"version":1,"sessionId":"cloud-1","operationId":"wait-02","operation":"session.wait","deviceId":"installation-a","args":{"targets":[{"deviceId":"installation-a","sessionId":"remote-device-01","turnId":"t1"}],"timeoutMs":30000}}}
 ```
 
 ```json
-{"jsonrpc":"2.0","id":13,"result":{"timedOut":false,"results":[{"deviceId":"PC-A","sessionId":"remote-device-01","turnId":"t1","status":"succeeded","seq":2,"complete":true,"source":"device","deviceOnline":true,"observedAt":"2026-11-19T10:00:02Z","summary":"已在桌面工作区生成 report.txt"}]}}
+{"jsonrpc":"2.0","id":13,"result":{"timedOut":false,"results":[{"deviceId":"installation-a","sessionId":"remote-device-01","turnId":"t1","status":"succeeded","seq":2,"complete":true,"source":"device","deviceOnline":true,"observedAt":"2026-11-19T10:00:02Z","summary":"已在桌面工作区生成 report.txt"}]}}
 ```
 
 查询同一子轮使用 `session.get_turn`。外层 `sessionId` 标识发起方，`args.sessionId` 和 `args.turnId` 定位目标。get 直接返回子轮快照，wait 将就绪快照放入 `results[]`。
 
 ```json
-{"jsonrpc":"2.0","id":14,"method":"_device/request","params":{"version":1,"sessionId":"cloud-1","operationId":"get-01","operation":"session.get_turn","deviceId":"PC-A","args":{"sessionId":"remote-device-01","turnId":"t1"}}}
+{"jsonrpc":"2.0","id":14,"method":"_device/request","params":{"version":1,"sessionId":"cloud-1","operationId":"get-01","operation":"session.get_turn","deviceId":"installation-a","args":{"sessionId":"remote-device-01","turnId":"t1"}}}
 ```
 
 ```json
-{"jsonrpc":"2.0","id":14,"result":{"deviceId":"PC-A","sessionId":"remote-device-01","turnId":"t1","status":"succeeded","seq":2,"complete":true,"source":"device","deviceOnline":true,"observedAt":"2026-11-19T10:00:02Z","summary":"已在桌面工作区生成 report.txt"}}
+{"jsonrpc":"2.0","id":14,"result":{"deviceId":"installation-a","sessionId":"remote-device-01","turnId":"t1","status":"succeeded","seq":2,"complete":true,"source":"device","deviceOnline":true,"observedAt":"2026-11-19T10:00:02Z","summary":"已在桌面工作区生成 report.txt"}}
 ```
 
 ### wait 到期时怎样回包
@@ -178,11 +180,11 @@ sequenceDiagram
 同一请求只有一个 JSON-RPC `result` 或 `error`。结构化投递信息放在 `error.data`；2c 和 ACP 适配层应透传到 Box 的错误处理与工具结果。下列为对同一 start 请求的两种替代回包。
 
 ```json
-{"jsonrpc":"2.0","id":11,"error":{"code":-32004,"message":"DEVICE_OFFLINE","data":{"deviceId":"PC-A","delivery":"not_sent"}}}
+{"jsonrpc":"2.0","id":11,"error":{"code":-32004,"message":"DEVICE_OFFLINE","data":{"deviceId":"installation-a","delivery":"not_sent"}}}
 ```
 
 ```json
-{"jsonrpc":"2.0","id":11,"error":{"code":-32008,"message":"DEVICE_DELIVERY_UNKNOWN","data":{"deviceId":"PC-A","delivery":"unknown"}}}
+{"jsonrpc":"2.0","id":11,"error":{"code":-32008,"message":"DEVICE_DELIVERY_UNKNOWN","data":{"deviceId":"installation-a","delivery":"unknown"}}}
 ```
 
 | 触发点 | 发起方处理 |
@@ -198,13 +200,13 @@ sequenceDiagram
 
 普通 RPC 发起端上限 10 秒，start/send 只等接单；文件取件上限 130 秒。wait 的业务预算默认 30 秒、最长 60 秒，Box 从工具调用开始用单调时钟设置唯一硬截止：业务预算加 10 秒（默认 40 秒、最长 70 秒）。按剩余预算并行发组，各跳的计时须容纳业务等待及回包；重新分组、转发、重试均不得重新起算总预算。正常 `timedOut:true` 是桌面成功响应。RPC 超时释放等待并把错误交给父 loop，不据此取消子轮、判设备离线或自动轮询 get。Stop、首个结果或超时后释放发起端其余等待；下游挂起的 waiter 收到可见的断连即释放，否则最迟在其本地期限释放。
 
-注册回执及事件的 `recorded:true` 是逐跳基础设施确认。保留现有 `_device/event`、`_device/permission_decision`、`_device/turn`、`_device/cancel_turn` 及普通 ACP 会话入口。
+注册回执及事件的 `recorded:true` 是逐跳确认。审批经标准 `session/request_permission` 向观看端请求决定，再经 `_device/request` 下发执行端；两段 JSON-RPC 各自配对。审批等待与点击均不另开模型轮。父轮已经自然结束时，子任务终态由云 Harness 决定是否触发续跑。
 
 ## 3. 可靠投递和隔离
 
 | 生产场景 | 2c 要实现的行为 |
 | --- | --- |
-| 注册、换设备、账号切换 | 以已认证账号隔离设备目录，绑定设备凭据与注册名。`deviceId` 是桌面清洗后的主机名；授权取自服务端。同一持有者断线后可重连；另一持有者或仍在线的重名连接得到 `DEVICE_NAME_IN_USE`。已授权用户可换设备查看同一云会话，原子任务仍路由回接单设备 |
+| 注册、换设备、账号切换 | 按已认证账号与稳定 `deviceId` 绑定路由和授权。桌面另报 `deviceName`。2c 处理同账号下的重名，确保跨页返回的名称均能唯一选择设备。改名更新同一 ID 的目录记录，保留原授权。已授权用户可换设备查看同一云会话，原子任务仍路由回接单设备 |
 | 接单回包丢失、先到事件 | 转发前登记设备、父会话、父轮、`operationId` 及原参数。相同 start/send/cancel 重试原样投递；相同操作 ID 携带不同内容须拒绝。事件可先于接单回执到达；两者只可绑定同一个目标。send 尤须核对请求中的本地 sessionId。cancel 用自己的操作 ID，状态事件继续引用创建子轮的 start/send ID |
 | 重复、缺号、断线 | `seq` 在每个子轮从 1 开始。按子轮顺序投递，重复事件幂等确认。mock 在桌面入口遇到缺号返回 `DEVICE_EVENT_SEQUENCE_GAP`。云 Box 可暂存乱序事件，回执可带 `throughSeq,nextSeq`；从 `nextSeq` 补投，缺号补齐前不能将后续终态视为已连续交付 |
 | 云连接断开或跨 Pod | 让连接持有 Pod 转发，按账号、设备或云会话维护连接归属。连接代次用于防止旧连接的 close 清掉新路由。生产收到桌面事件，应在可恢复地保存事件及投递进度后回 `recorded:true`；云 Box 确认前可重投。桌面断开不应同时销毁云会话连接。WS 连接状态可配传输层保活，无需新增业务心跳 |
@@ -224,7 +226,7 @@ sequenceDiagram
 1. **打通单实例**。接入生产鉴权与注册回执，先跑通 `list → start → accepted → running → succeeded`。保留方法前缀，先在云侧维持一个独立于观看端的连接。
 2. **补可靠性**。落地操作幂等、子轮归属和待投递事件；验证发出前断线返回 not_sent、丢接单回执返回 unknown 且重试只执行一次、重连不重复交付。生产持久化与多 Pod 连接归属是后端交付项。
 3. **联合验收**。令云会话连接在 Pod A、新设备观看连接在 Pod B；原桌面断线再上线后，用户仍看到同一任务结果。验证未授权账号不能读历史或审批、超时不取消、晚到回执不唤醒已手动停止的父轮。
-4. **本地复现**。在独立 `device-delegation-mock` 仓执行 `npm ci`、`npm test`。`server.mjs` 提供测试传输，`broker.mjs` 处理路由，`device-registration.mjs` 和 `device-approval-control.mjs` 分别处理设备注册及审批。wait 由桌面处理，mock 负责转发。`_mock/cloud/register`、`_mock/events` 和 `/rpc` 是调试接口。两端整链复用这一个服务；桌面脚本保留丢包注入、SQLite 和回放断言。环境变量及证据读取方法见[桌面整链入口](DEVICE_DELEGATION_CLIENT_HANDOFF_CN.md#桌面整链入口)。
+4. **本地复现**。在独立 `device-delegation-mock` 仓执行 `npm ci`、`npm test`。`server.mjs` 提供测试传输，`broker.mjs` 处理设备路由和审批请求归属校验，`device-registration.mjs` 处理设备注册。wait 由桌面处理，mock 负责转发。`_mock/cloud/register`、`_mock/events` 和 `/rpc` 是调试接口。两端整链复用这一个服务；桌面脚本保留丢包注入、SQLite 和回放断言。环境变量及证据读取方法见[桌面整链入口](DEVICE_DELEGATION_CLIENT_HANDOFF_CN.md#桌面整链入口)。
 
 Box 侧字段和恢复规则见[设备委派协议说明](DEVICE_DELEGATION_LOCAL.md)。
 

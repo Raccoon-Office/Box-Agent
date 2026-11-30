@@ -57,8 +57,13 @@ async def test_delegated_approval_uses_one_card_and_delivers_only_its_users_choi
                       "approval": {**card, "title": "A different request"}}})
     clicked.set_result(decision)
     await asyncio.gather(*broker.pending)
-    assert calls == [("device/permission_decision", {**target(), "cloudSessionId": "cloud",
-                     "approvalRequestId": "approval-1", "decision": decision})]
+    expected = {"outcome": "selected", "optionId": decision} if decision else {"outcome": "cancelled"}
+    assert calls == [("device/request", {
+        "version": 1, "sessionId": "cloud", "deviceId": "d", "operation": "permission.apply_decision",
+        "operationId": "approval-1", "args": {"sessionId": "s", "turnId": "t",
+        "approvalRequestId": "approval-1", "outcome": expected},
+    })]
+    assert broker.next_wake() is None
     reopened = DeviceDelegations("cloud", deliver, lambda: "", log, ask_permission=ask)
     reopened.restore_approvals()
     assert not reopened.pending
@@ -110,7 +115,7 @@ async def test_resume_retries_recorded_decision_without_asking_user_again():
     broker = DeviceDelegations("cloud", deliver, lambda: "", log, ask_permission=ask)
     broker.restore_approvals()
     await asyncio.gather(*broker.pending)
-    assert len(calls) == 2 and calls[0] == calls[1] and calls[1]["decision"] == "deny"
+    assert len(calls) == 2 and calls[0] == calls[1] and calls[1]["args"]["outcome"] == {"outcome": "selected", "optionId": "deny"}
     assert broker.operations["op"]["approvalApplied"] == "approval-1"
 
 
@@ -136,8 +141,8 @@ async def test_loaded_approval_is_record_only_until_execution_binding(tmp_path, 
             return RequestPermissionResponse(outcome=AllowedOutcome(outcome="selected", option_id="allow_once"))
 
         async def ext_method(self, method, params):
-            assert method == "device/permission_decision"
-            decisions.append(params["decision"])
+            assert method == "device/request" and params["operation"] == "permission.apply_decision"
+            decisions.append(params["args"]["outcome"]["optionId"])
             return {"applied": True}
 
     config = Config(tools=ToolsConfig(), llm=LLMConfig(api_key="test"),
@@ -190,8 +195,8 @@ async def test_click_during_cancel_is_delivered_only_after_definite_non_delivery
         return await click
 
     async def request(method, params):
-        if method == "device/permission_decision":
-            decisions.append(params["decision"])
+        if method == "device/request" and params["operation"] == "permission.apply_decision":
+            decisions.append(params["args"]["outcome"]["optionId"])
             return {"applied": True}
         cancelling.set()
         await release.wait()
@@ -552,7 +557,8 @@ async def test_real_parent_discovers_and_targets_registered_device_name(tmp_path
     from box_agent.config import Config, ToolsConfig, LLMConfig, AgentConfig
     from examples.device_parent_demo import DeterministicLLM
     calls = []
-    device_id = "FixtureDesktop-" + uuid4().hex[:8]
+    device_id = str(uuid4())
+    device_name = "FixtureDesktop"
     eligible = {"online": True, "capabilities": ["session.execute"], "authorization": {"execute": True}}
     earlier_devices = [
         {**eligible, "deviceId": "OfflineFixture", "online": False},
@@ -569,7 +575,7 @@ async def test_real_parent_discovers_and_targets_registered_device_name(tmp_path
                 if not params["args"]:
                     return {"devices": earlier_devices, "nextCursor": "page-2"}
                 assert params["args"] == {"cursor": "page-2"}
-                return {"devices": [{**eligible, "deviceId": device_id}]}
+                return {"devices": [{**eligible, "deviceId": device_id, "deviceName": device_name}]}
             assert params["deviceId"] == device_id
             return {**target(device_id, "local", "child"), "status": "accepted"}
         async def session_update(self, *args, **kwargs):
@@ -580,9 +586,9 @@ async def test_real_parent_discovers_and_targets_registered_device_name(tmp_path
         sid = response.session_id
         prompt = {"instruction": "write"}
         if selection == "named":
-            prompt["deviceName"] = device_id
+            prompt["deviceName"] = device_name
         elif selection == "missing":
-            prompt["deviceName"] = device_id.lower()
+            prompt["deviceName"] = device_name.lower()
         await asyncio.wait_for(adapter.prompt(sid, [text_block(json.dumps(prompt))]), 20)
         operations = [params["operation"] for _, params in calls]
         if selection in {"ambiguous", "missing"}:
@@ -864,6 +870,80 @@ async def test_discovery_ignores_unknown_capability_groups():
     assert result.raw_output["devices"][0]["capabilities"] == [
         "session.history", "session.execute", "artifact.upload",
     ]
+
+
+@pytest.mark.asyncio
+async def test_named_child_keeps_original_device_on_resume_after_directory_reassigns_name():
+    import json
+    log = Log()
+    original = target("installation-a", "child", "t1")
+    page = [{"deviceId": original["deviceId"], "deviceName": "Work-PC"}]
+    calls = []
+
+    async def request(method, params):
+        calls.append(params)
+        if params["operation"] == "list":
+            return {"devices": page}
+        assert params["deviceId"] == original["deviceId"]
+        assert "deviceName" not in params["args"]
+        if params["operation"] == "session.wait":
+            assert params["args"]["targets"] == [original]
+            return {"timedOut": True, "results": [], "states": [{**original, "source": "device", "status": "running"}]}
+        if params["operation"] == "session.cancel":
+            return {"accepted": True}
+        return {**original, "status": "accepted"}
+
+    broker = DeviceDelegations("p", request, lambda: "parent", log)
+    listed = await DeviceTool(broker, "list").invoke({})
+    assert listed.raw_output["devices"][0]["deviceId"] == original["deviceId"]
+    assert json.loads(listed.content)["devices"] == [{"deviceName": "Work-PC", "capabilities": []}]
+    receipt = await DeviceTool(broker, "session.start").invoke({"deviceName": "Work-PC", "instruction": "write"})
+    child = {"deviceName": "Work-PC", "sessionId": "child", "turnId": "t1"}
+    assert receipt.raw_output == {**original, "status": "accepted"}
+    assert json.loads(receipt.content) == {**child, "status": "accepted"}
+    assert "installation-a" not in broker.request_injections([])[0].model_content()
+
+    broker = DeviceDelegations("p", request, lambda: "parent", log)
+    page[:] = [{"deviceId": "installation-b", "deviceName": "Work-PC"}]
+    await DeviceTool(broker, "list").invoke({})
+    waited = await DeviceTool(broker, "session.wait").invoke({"targets": [child], "timeoutMs": 0})
+    assert json.loads(waited.content)["states"][0]["deviceName"] == "Work-PC"
+    assert "installation-a" not in waited.content
+    assert (await DeviceTool(broker, "session.cancel").invoke(child)).success
+    assert [call["operation"] for call in calls] == ["list", "session.start", "list", "session.wait", "session.cancel"]
+
+
+@pytest.mark.asyncio
+async def test_unresolved_device_name_never_becomes_a_wire_id():
+    calls = []
+    async def request(method, params):
+        calls.append(params["operation"])
+        return {"devices": [{"deviceId": key, "deviceName": "PC"} for key in ("a", "b")]}
+
+    broker = DeviceDelegations("p", request, lambda: "parent")
+    await DeviceTool(broker, "list").invoke({})
+    for fields in ({"deviceName": "PC"}, {"deviceName": "missing"}, {"deviceName": "PC", "deviceId": "a"}):
+        result = await DeviceTool(broker, "session.start").invoke({**fields, "instruction": "write"})
+        assert not result.success
+    assert calls == ["list"]
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_start_never_retries_on_another_installation_with_the_same_name():
+    device_id = "original"
+    starts = []
+    async def request(method, params):
+        if params["operation"] == "list":
+            return {"devices": [{"deviceId": device_id, "deviceName": "Work-PC"}]}
+        starts.append(params["deviceId"])
+        raise ConnectionError("connection lost after dispatch")
+
+    broker = DeviceDelegations("p", request, lambda: "parent")
+    for device_id in ("original", "replacement"):
+        await DeviceTool(broker, "list").invoke({})
+        result = await DeviceTool(broker, "session.start").invoke({"deviceName": "Work-PC", "instruction": "write"})
+        assert not result.success
+    assert starts == ["original"]
 
 
 @pytest.mark.asyncio
@@ -1203,7 +1283,7 @@ async def test_real_parent_wakes_once_and_stale_stop_cannot_cancel_next_turn(tmp
         await reopened.aclose()
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["completed", "error", "cancelled"])
+@pytest.mark.parametrize("outcome", ["completed", "error", "model_error", "cancelled"])
 async def test_reopened_parent_reports_outcome_of_durable_uncommitted_wake(tmp_path, monkeypatch, outcome):
     from acp import text_block
     from box_agent.acp import BoxACPAgent
@@ -1214,17 +1294,20 @@ async def test_reopened_parent_reports_outcome_of_durable_uncommitted_wake(tmp_p
         def __init__(self):
             self.finished = asyncio.Event()
             self.notifications = []
+            self.chunks = []
 
         async def ext_method(self, method, params):
             return {"deviceId": "d", "sessionId": "s", "turnId": "child", "status": "accepted"}
 
         async def session_update(self, *args, **kwargs):
-            pass
+            update = kwargs["update"]
+            if update.session_update == "agent_message_chunk":
+                self.chunks.append(update)
 
         async def ext_notification(self, method, params):
-            assert method == "device/turn"
+            assert method == "session/state_update"
             self.notifications.append(params)
-            if params["phase"] == "finished":
+            if params["update"]["state"] == "idle":
                 self.finished.set()
 
     def open_adapter(conn):
@@ -1247,7 +1330,7 @@ async def test_reopened_parent_reports_outcome_of_durable_uncommitted_wake(tmp_p
             "deviceId": "d", "sessionId": "s", "turnId": "child", "seq": 1,
             "status": "succeeded", "result": "ready before restart"}})
         turn = broker.next_wake()
-        assert not broker.log.has_committed_input(turn)
+        assert not broker.log.has_committed_device_wake(turn)
     finally:
         await adapter.aclose()
     conn = Conn()
@@ -1255,6 +1338,10 @@ async def test_reopened_parent_reports_outcome_of_durable_uncommitted_wake(tmp_p
     try:
         if outcome != "completed":
             async def interrupt_wake(*args, **kwargs):
+                if outcome == "model_error":
+                    from acp.schema import PromptResponse
+
+                    return PromptResponse(stop_reason="end_turn", _meta={"ok": False, "error": "model failed"})
                 if outcome == "cancelled":
                     raise asyncio.CancelledError()
                 raise RequestError(-32000, "test wake failure", {"reason": "test interruption"})
@@ -1263,21 +1350,30 @@ async def test_reopened_parent_reports_outcome_of_durable_uncommitted_wake(tmp_p
         session = await adapter.new_session(str(tmp_path), [], device={"version": 1}, session_id="restart-parent")
         await asyncio.wait_for(conn.finished.wait(), 10)
         started, finished = conn.notifications
-        identity = {"version": 1, "sessionId": session.session_id, "turnId": turn}
-        assert started == {**identity, "phase": "started"}
+        identity = {"sessionId": session.session_id, "_meta": {"turn_id": turn}}
+        assert started == {**identity, "update": {"sessionUpdate": "state_update", "state": "running"}}
+        update = finished["update"]
+        assert finished == {**identity, "update": update}
+        assert update["sessionUpdate"] == "state_update" and update["state"] == "idle"
         if outcome == "completed":
-            assert finished == {**identity, "phase": "finished", "result": finished["result"]}
-            assert finished["result"]["stopReason"] == "end_turn"
-            assert "_meta" in finished["result"]
+            assert update["stopReason"] == "end_turn"
+            assert "_meta" in update
+            assert conn.chunks and all(chunk.field_meta["turn_id"] == turn for chunk in conn.chunks)
+            assert any("messageDisplay" in chunk.field_meta for chunk in conn.chunks)
             broker = adapter._sessions[session.session_id].device_delegations
-            assert broker.log.has_committed_input(turn)
+            assert broker.log.has_committed_device_wake(turn)
+            assert not broker.log.has_committed_input(turn)
             assert broker._consumed_seq(target("d", "s", "child")) == 1
         elif outcome == "cancelled":
-            assert finished == {**identity, "phase": "finished", "result": {"stopReason": "cancelled"}}
+            assert update["stopReason"] == "cancelled"
+        elif outcome == "model_error":
+            assert update["stopReason"] == "error"
+            assert update["error"] == {"code": -32603, "message": "model failed"}
+            assert update["_meta"]["ok"] is False
         else:
-            assert finished == {**identity, "phase": "finished",
-                                "error": {"code": -32000, "message": "test wake failure",
-                                          "data": {"reason": "test interruption"}}}
+            assert update["stopReason"] == "error"
+            assert update["error"] == {"code": -32000, "message": "test wake failure",
+                                       "data": {"reason": "test interruption"}}
     finally:
         await adapter.aclose()
 
@@ -1442,7 +1538,7 @@ async def test_delegation_provenance_requires_trusted_host_and_survives_load(tmp
 
 
 @pytest.mark.asyncio
-async def test_restart_after_wake_input_commit_before_model_response_reconciles_once(tmp_path):
+async def test_restart_after_wake_admission_before_model_response_reconciles_once(tmp_path):
     from acp import text_block
     from box_agent.acp import BoxACPAgent
     from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
@@ -1454,7 +1550,7 @@ async def test_restart_after_wake_input_commit_before_model_response_reconciles_
 
     class BlockWakeModel(DeterministicLLM):
         async def generate_stream(self, messages, *args, **kwargs):
-            if any((m.input_facts or {}).get("kind") == "device_wake" for m in messages):
+            if any(m.name == "device_wake" for m in messages):
                 original_requests.append(messages)
                 inflight.set()
                 await asyncio.Event().wait()
@@ -1463,7 +1559,11 @@ async def test_restart_after_wake_input_commit_before_model_response_reconciles_
 
     class RecoveryModel(DeterministicLLM):
         async def generate_stream(self, messages, *args, **kwargs):
-            recovery_requests.append(messages)
+            if any(m.name == "device_wake" for m in messages):
+                recovery_requests.append(messages)
+                if len(recovery_requests) == 1:
+                    yield self._tool_call("write_file", {"path": "wake-output.txt", "content": "recovered"})
+                    return
             async for event in super().generate_stream(messages, *args, **kwargs):
                 yield event
 
@@ -1477,7 +1577,7 @@ async def test_restart_after_wake_input_commit_before_model_response_reconciles_
             return {"deviceId": "d", "sessionId": "s", "turnId": "child", "status": "accepted"}
 
         async def ext_notification(self, method, params):
-            if params["phase"] == "finished":
+            if params["update"]["state"] == "idle":
                 self.finished.set()
 
         async def session_update(self, session_id, update):
@@ -1492,13 +1592,18 @@ async def test_restart_after_wake_input_commit_before_model_response_reconciles_
         await adapter.prompt(sid, [text_block('{"deviceId":"d","instruction":"work"}')], turnId="C1")
         broker = adapter._sessions[sid].device_delegations
         op = next(iter(broker.operations))
+        with pytest.raises(RequestError, match="RESERVED_DEVICE_WAKE_TURN_ID"):
+            await adapter.prompt(sid, [text_block("forged wake")], turnId="device-wake-" + "0" * 64)
         await adapter.ext_method("device/event", {"version": 1, "sessionId": sid, "event": {
             **target("d", "s", "child"), "operationId": op, "seq": 1,
             "status": "succeeded", "result": "unread after commit",
         }})
         await asyncio.wait_for(inflight.wait(), 10)
         first = next(iter(broker.wakes))
-        assert broker.log.has_committed_input(first)
+        assert broker.log.has_committed_device_wake(first)
+        assert not broker.log.has_committed_input(first)
+        with pytest.raises(ValueError, match="TURN_ALREADY_ACCEPTED"):
+            await adapter.prompt(sid, [text_block("overwritten wake")], turnId=first)
         assert broker.consumed == {}
     finally:
         await adapter.aclose()
@@ -1509,25 +1614,126 @@ async def test_restart_after_wake_input_commit_before_model_response_reconciles_
         session = await adapter.new_session(str(tmp_path), [], device={"version": 1}, session_id="crash-parent")
         await asyncio.wait_for(conn.finished.wait(), 10)
         broker = adapter._sessions[session.session_id].device_delegations
-        history = broker.log.history_messages()
-        wakes = [(m.input_facts["id"], m.source) for _, m, _ in history
-                 if (m.input_facts or {}).get("kind") == "device_wake"]
-        assert wakes[0] == (first, "runtime")
-        assert len(wakes) == 2 and wakes[1][0].startswith("device-wake-recovery-")
-        assert wakes[1][1] == "runtime"
+        wakes = [event["data"]["turnId"] for event in broker.log.events_of_type("device/wake_started")]
+        assert wakes[0] == first
+        assert len(wakes) == 2 and wakes[1].startswith("device-wake-recovery-")
+        assert all(not broker.log.has_committed_input(wake) for wake in wakes)
+        assert not any(m.name == "device_wake" for _, m, _ in broker.log.history_messages())
         assert len(original_requests) == 1
-        assert len(recovery_requests) == 1
+        assert len(recovery_requests) == 2
+        for messages, text in [(original_requests[0], "Review the device delegation updates"),
+                               (recovery_requests[0], "Reconcile unread device results after restart")]:
+            hints = [m for m in messages if m.name == "device_wake"]
+            assert len(hints) == 1
+            hint = hints[0]
+            assert hint.role == "user" and hint.source == "runtime" and hint.input_facts is None
+            assert text in hint.content
         assert broker._consumed_seq(target("d", "s", "child")) == 1
         assert broker.next_wake() is None
+        sid = session.session_id
+        assert (tmp_path / "wake-output.txt").read_text() == "recovered"
+        await adapter.prompt(sid, [text_block("write a file")], turnId="C2")
+        assert len(recovery_requests) == 2
         conn.updates.clear()
-        await adapter.resume_session(
-            str(tmp_path), session.session_id, replayFromTurnId=first, device={"version": 1},
-        )
-        inputs = [update.field_meta for update in conn.updates if update.session_update == "user_message_chunk"]
-        assert [meta["turnId"] for meta in inputs] == [turn_id for turn_id, _ in wakes]
-        assert all(meta["inputKind"] == "device_wake" and meta["inputSource"] == "runtime" for meta in inputs)
+        await adapter.resume_session(str(tmp_path), sid, replayFromTurnId=first)
+        assert adapter._sessions[sid].device_delegations is None
+        inputs = [update for update in conn.updates if update.session_update == "user_message_chunk"]
+        assert [(update.field_meta["turnId"], update.content.text) for update in inputs] == [("C2", "write a file")]
+        recovered = [update for update in conn.updates if update.field_meta["turnId"] == wakes[1]]
+        assert [update.session_update for update in recovered] == ["tool_call", "tool_call_update", "agent_message_chunk"]
+        assert all(update.field_meta["turnStatus"] == "complete" for update in recovered)
+        assert not any(update.field_meta["turnId"] in {"C1", first} for update in conn.updates)
     finally:
         await adapter.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_admitted", [False, True])
+async def test_legacy_wake_resumes_without_its_persisted_instruction(tmp_path, legacy_admitted):
+    from acp import text_block
+    from box_agent.acp import BoxACPAgent
+    from box_agent.api.input import UserInput
+    from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
+    from box_agent.input_preparation import prepare_user_input
+    from examples.device_parent_demo import DeterministicLLM
+
+    class Conn:
+        def __init__(self):
+            self.finished = asyncio.Event()
+            self.updates = []
+
+        async def ext_method(self, method, params):
+            assert params["operation"] == "session.start"
+            return {**target("d", "s", "child"), "status": "accepted"}
+
+        async def ext_notification(self, method, params):
+            if params["update"]["state"] == "idle":
+                self.finished.set()
+
+        async def session_update(self, session_id, update):
+            self.updates.append(update)
+
+    config = Config(agent=AgentConfig(workspace_dir=str(tmp_path)),
+                    tools=ToolsConfig(), llm=LLMConfig(api_key="test"))
+    session_args = {"device": {"version": 1}, "session_id": "legacy-wake-parent"}
+    legacy_text = "Review the device delegation updates and continue the existing task as needed."
+    adapter = BoxACPAgent(Conn(), config, DeterministicLLM(), [], "test")
+    try:
+        session = await adapter.new_session(str(tmp_path), [], **session_args)
+        sid = session.session_id
+        await adapter.prompt(sid, [text_block('{"deviceId":"d","instruction":"work"}')], turnId="C1")
+        state = adapter._sessions[sid]
+        broker = state.device_delegations
+        broker.event({"version": 1, "sessionId": sid, "event": {
+            **target("d", "s", "child"), "operationId": next(iter(broker.operations)), "seq": 1,
+            "status": "succeeded", "result": "unread legacy result",
+        }})
+        first = broker.next_wake()
+        broker.log.append("turn/binding", {"turn_id": first, "input_fingerprint": "legacy"})
+        broker.log.flush()
+        if legacy_admitted:
+            value = UserInput.text(legacy_text, input_id=first)
+            facts, _ = prepare_user_input(value, tmp_path)
+            facts["kind"] = "device_wake"
+            await state.agent.aadd_user_message(value, input_facts=facts, input_source="runtime")
+            assert broker.log.has_committed_input(first)
+        assert broker.log.has_committed_device_wake(first) == legacy_admitted
+    finally:
+        await adapter.aclose()
+
+    requests = []
+
+    class Model(DeterministicLLM):
+        async def generate_stream(self, messages, *args, **kwargs):
+            requests.append(messages)
+            async for event in super().generate_stream(messages, *args, **kwargs):
+                yield event
+
+    conn = Conn()
+    adapter = BoxACPAgent(conn, config, Model(), [], "test")
+    try:
+        session = await adapter.new_session(str(tmp_path), [], **session_args)
+        await asyncio.wait_for(conn.finished.wait(), 10)
+        state = adapter._sessions[session.session_id]
+        broker = state.device_delegations
+        admitted = list(broker.log.events_of_type("device/wake_started"))
+        assert len(admitted) == 1
+        wake = admitted[0]["data"]["turnId"]
+        assert (wake != first) == legacy_admitted
+        assert not any(legacy_text in str(message.content) for message in state.agent.messages)
+        assert len(requests) == 1
+        hints = [message for message in requests[0] if message.name == "device_wake"]
+        assert len(hints) == 1
+        assert ("Reconcile unread device results" in hints[0].content) == legacy_admitted
+        assert all(legacy_text not in str(message.content) for message in requests[0] if message is not hints[0])
+        conn.updates.clear()
+        await adapter.resume_session(str(tmp_path), session.session_id, replayFromTurnId=first, device={"version": 1})
+        visible = [update for update in conn.updates if update.field_meta.get("replay")]
+        assert [update.session_update for update in visible] == ["agent_message_chunk"]
+        assert visible[0].field_meta["turnId"] == wake
+    finally:
+        await adapter.aclose()
+
 
 @pytest.mark.asyncio
 async def test_unknown_delivery_does_not_claim_identical_instruction_in_a_new_parent_turn():
@@ -1645,21 +1851,24 @@ asyncio.run(demo.main())
         await asyncio.wait_for(wait_for_barrier(), 20)
         before = load_log()
         first = next(e["data"]["turnId"] for e in before if e["type"] == "device/wake")
-        assert any(e["type"] == "user/message" and (e["data"].get("input_facts") or {}).get("id") == first
-                   for e in before)
+        assert {"turnId": first} in [e["data"] for e in before if e["type"] == "device/wake_started"]
+        assert not any(e["type"] == "user/message" and (e["data"].get("input_facts") or {}).get("id") == first
+                       for e in before)
+        assert "Review the device delegation updates" not in json.dumps(before)
         assert not any(e["data"].get("runtimeInputReceipts") for e in before if e["type"] == "assistant/message")
         crashed.kill()
         await asyncio.wait_for(crashed.wait(), 10)
 
         restarted = await launch("-m", "examples.device_parent_demo")
         assert await open_session(restarted) == sid
-        finished = await receive(restarted, lambda m: m.get("method") == "_device/turn"
-                                 and m["params"]["phase"] == "finished", forbid_device_request=True)
-        assert finished["params"]["result"]["stopReason"] == "end_turn"
-        assert "_meta" in finished["params"]["result"]
+        finished = await receive(restarted, lambda m: m.get("method") == "_session/state_update"
+                                 and m["params"]["update"]["state"] == "idle", forbid_device_request=True)
+        assert finished["params"]["update"]["stopReason"] == "end_turn"
+        assert "_meta" in finished["params"]["update"]
         after = load_log()
         recovery = [e["data"] for e in after if e["type"] == "device/wake" and e["data"].get("recoveryOf")]
         assert len(recovery) == 1 and recovery[0]["recoveryOf"] == first
+        assert "Reconcile unread device results" not in json.dumps(after)
         assert any(e["data"].get("runtimeInputReceipts") for e in after if e["type"] == "assistant/message")
         original_tools = [e for e in before if e["type"] == "tool/result"]
         assert original_tools == [e for e in after if e["type"] == "tool/result"]
@@ -2197,7 +2406,7 @@ async def test_legacy_approval_without_descriptor_waits_for_actionable_update(tm
         assert restored.event({**envelope, "event": {
             **frame, "seq": 2, "status": "waiting_approval", "approval": approval(),
         }}) == {"recorded": True}
-        assert restored.next_wake() is not None
+        assert restored.next_wake() is None
         actionable = restored.request_injections([])[0]
         assert approval()["approvalRequestId"] in actionable.content
         receipts = restored.response_receipts([Message(
@@ -2250,12 +2459,14 @@ async def test_box_cannot_submit_permission_decision_from_tool_or_extension(tmp_
     try:
         session = await agent.new_session(str(tmp_path), [], device={"version": 1})
         tools = agent._sessions[session.session_id].agent.tools
-        assert "device_permission_decision" not in tools
-        response = await agent.ext_method("device/permission_decision", {
-            **target(), "cloudSessionId": session.session_id,
-            "approvalRequestId": "approval-1", "decision": "allow_once",
+        assert {"device_permission_decision", "permission_apply_decision", "permission.apply_decision"}.isdisjoint(tools)
+        response = await agent.ext_method("device/request", {
+            "version": 1, "sessionId": session.session_id, "deviceId": "d",
+            "operation": "permission.apply_decision", "operationId": "approval-1",
+            "args": {"sessionId": "s", "turnId": "t", "approvalRequestId": "approval-1",
+                     "outcome": {"outcome": "selected", "optionId": "allow_once"}},
         })
-        assert response == {"error": "unknown_method: device/permission_decision"}
+        assert response == {"error": "unknown_method: device/request"}
     finally:
         await agent.aclose()
 
@@ -2599,9 +2810,9 @@ async def test_device_send_schema_uses_receipt_session_without_a_turn_id():
 
     tool = DeviceTool(DeviceDelegations("p", request, lambda: "parent"), "session.send")
     schema = tool.parameters
-    assert set(schema["required"]) == {"deviceId", "sessionId", "instruction"}
-    assert set(schema["properties"]) == {"deviceId", "sessionId", "instruction", "artifactDelivery"}
-    assert "previous accepted start/send receipt" in schema["properties"]["deviceId"]["description"]
+    assert set(schema["required"]) == {"sessionId", "instruction"}
+    assert set(schema["properties"]) == {"deviceName", "deviceId", "sessionId", "instruction", "artifactDelivery"}
+    assert "receipt" in schema["properties"]["deviceName"]["description"]
     assert "previous accepted start/send receipt" in schema["properties"]["sessionId"]["description"]
     assert "report it directly" in tool.description
     assert not (await tool.invoke({"deviceId": "d", "instruction": "continue"})).success

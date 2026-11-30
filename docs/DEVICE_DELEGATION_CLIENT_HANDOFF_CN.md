@@ -8,7 +8,7 @@
 
 | 场景 | 当前实现 | 接手时看哪里 |
 | --- | --- | --- |
-| 登录、切账号、退出 | 主进程建立和回收 WS，以清洗后的本机主机名注册。路由凭据绑定登录账号，切换时先关闭旧连接。未配置或账号不匹配时保持普通客户端行为 | `runtime/electron/main/client/startClientHost.ts`、`runtime/electron/main/device/startDeviceRouter.ts`、`deviceRpcPeer.ts`。生产联调需与 2c 确定地址、设备凭据签发、更新和撤销 |
+| 登录、切账号、退出 | 主进程建立和回收 WS，注册本机稳定 ID、机器名和能力。路由凭据绑定登录账号，切换时先关闭旧连接。未配置或账号不匹配时保持普通客户端行为 | `runtime/electron/main/client/startClientHost.ts`、`runtime/electron/main/device/startDeviceRouter.ts`、`deviceRpcPeer.ts`。生产联调需与 2c 确定地址、设备凭据签发、更新和撤销 |
 | 接单、派发、停止 | host 持久化接单后即可返回；driver 通过现有 BoxAgentManager 驱动本地 ACP。新子会话使用客户端默认工作区（默认目录名 `RaccoonWork`），相同会话后续 send 沿用绑定；没有必填 workspaceId | `runtime/electron/main/device/deviceSubagentHost.ts`、`deviceBoxAgentDriver.ts`、`runtime/electron/main/agent/boxAgentManager.ts` |
 | 桌面历史、用户补答 | 本机已登录账号可见委派会话。入口保留只读历史，底部 DecisionCard 支持回答或取消。补答之后的流式消息和普通本地续跑共用历史写入 | `registerConversationHandlers.ts`、`decisionResolution.ts`、`decisionContinuation.ts` 均在 `runtime/electron/main/client/conversation/` 下 |
 | 云端查询本地历史 | `session.list`、`session.read` 限于当前父云会话委派给本机的子会话。账号切换后重新校验 | `runtime/electron/main/device/deviceSessionHistory.ts`、`runtime/electron/main/localChatStorage/repository.ts` |
@@ -17,10 +17,10 @@
 
 ## 2. 从注册到上报
 
-桌面在已认证的 WS 连接上发送 JSON-RPC 2.0，生产使用 `wss://`。同账号下的另一台设备即使同名，也不能接管仍被占用的设备名。以下示例使用虚构主机名 `PC-A`，实际由 `resolveDeviceRouterId()` 从 `os.hostname()` 取得。注册报文在 capabilities 中列出能力组。跨端工具中只有 `list` 由 2c 生成结果，其他业务结果由桌面生成。
+桌面在已认证的 WS 连接上发送 `_device/register`。`deviceId` 取自本地持久化的 `clientDeviceId`，`deviceName` 取自同一设备身份中的主机名。2c 按账号和稳定 ID 路由、授权，负责使目录返回的设备名在该账号下可区分。
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"_device/register","params":{"version":1,"deviceId":"PC-A","capabilities":["session.history","session.execute","artifact.upload"]}}
+{"jsonrpc":"2.0","id":1,"method":"_device/register","params":{"version":1,"deviceId":"installation-a","deviceName":"PC-A","capabilities":["session.history","session.execute","artifact.upload"]}}
 ```
 
 ```json
@@ -37,11 +37,11 @@
 例如，桌面收到的 start 请求、返回的接单结果和发给本地 ACP 的首轮请求如下。`operationId` 贯穿接单和事件；查询、取消用接单返回的 `deviceId/sessionId/turnId`。
 
 ```json
-{"jsonrpc":"2.0","id":11,"method":"_device/request","params":{"version":1,"sessionId":"cloud-1","parentTurnId":"c1","deviceId":"PC-A","operation":"session.start","operationId":"start-01","args":{"instruction":"生成 report.txt；缺少项目编号时先询问"}}}
+{"jsonrpc":"2.0","id":11,"method":"_device/request","params":{"version":1,"sessionId":"cloud-1","parentTurnId":"c1","deviceId":"installation-a","operation":"session.start","operationId":"start-01","args":{"instruction":"生成 report.txt；缺少项目编号时先询问"}}}
 ```
 
 ```json
-{"jsonrpc":"2.0","id":11,"result":{"deviceId":"PC-A","sessionId":"remote-device-01","turnId":"t1","status":"accepted"}}
+{"jsonrpc":"2.0","id":11,"result":{"deviceId":"installation-a","sessionId":"remote-device-01","turnId":"t1","status":"accepted"}}
 ```
 
 ```json
@@ -59,18 +59,18 @@
 
 同机 A 操作 B 的路径为：A 通过 ACP 反向发出 `_device/request` → 桌面主进程校验来源、设备和目标归属 → 复用设备执行宿主。启动和续发由 BoxAgentManager 在 B 的 ACP 会话中投递，取消定位到 B 的目标子轮。授权历史查询直接复用桌面会话库。桌面将 `_device/event` 投给来源 A，由其 Harness 处理状态与结果。本地开发时设置 `RACCOON_DEVICE_LOCAL_DELEGATION=1` 并使用已登录的桌面账号。独立 mock 仓的 `node examples/box-desktop-smoke.mjs --local` 用两个真实 ACP 进程验证设备发现、派发、等待、读取结果及父子 Session Log；该用例无需启动 backend。
 
-同机沿用同一份模型工具参数。本地宿主处理 A 的 `device_list` 时可直接提供本机设备及其实际能力，无需连接 2c。选定本机后传清洗后的真实 `deviceId`；若同时展示远端设备，由宿主标识哪一项是当前设备。模型调用 `session_send` 的示例：
+同机沿用同一份模型工具参数。本地宿主处理 A 的 `device_list` 时可直接提供本机设备及其实际能力，无需连接 2c。模型使用目录返回的 `deviceName` 选择本机，Harness 向桌面发送稳定 `deviceId`；若同时展示远端设备，由宿主标识哪一项是当前设备。模型调用 `session_send` 的示例：
 
 ```json
-{"deviceId":"PC-A","sessionId":"remote-device-01","instruction":"沿用上一轮的口径再算一次"}
+{"deviceName":"PC-A","sessionId":"remote-device-01","instruction":"沿用上一轮的口径再算一次"}
 ```
 
 桌面路由使用当前登录账号及设备绑定核对目标；同机与跨端均沿用桌面对外的子会话 ID。ACP 反向请求外层 `params.sessionId` 属于 A，`params.args.sessionId` 指向 B，桌面负责映射 B 的实际 ACP 会话。查轮次、等待和取消使用接单回执中的真实设备、子会话和子轮 ID。查询能力与执行授权分别校验；同机也只开放当前授权范围。验收时断开 2c，验证同机接单、等待和事件回执仍可完成；指定其他设备时不得误投本机。
 
-**父轮自动续跑。** 桌面按 `_device/turn started` 的 `sessionId,turnId` 登记续跑轮。上一轮仍在归档时，新轮也可能立即发出 `session.send`。两轮须分别归属，旧轮收尾只能清理自己的状态。接到同一 turnId 的 `finished` 后，通过桌面既有的终态事件发布结果。订阅方按续跑自己的 `promptId` 接收，错过通知时可在当前会话的内存缓存中通过 `getPromptOutcome` 查询最近的终态。成功、暂停和模型报告的失败按普通 PromptResponse 解析，取消使用 `result.stopReason:"cancelled"`，请求异常使用 `params.error`。
+**父轮自动续跑。** 接收 `_session/state_update`，按顶层云会话 ID 和 `_meta.turn_id` 区分轮次。`update.state` 从 `running` 转为 `idle`，由本轮的 `update.stopReason`、`update.error` 和 `update._meta` 发布终态。前一轮的归档只清理自身状态。普通 v1 prompt 继续由自己的 RPC 回执收尾。自主轮内的正文和工具使用普通 `session/update`，其 `params.update._meta.turn_id` 与开始、结束通知中的 `params._meta.turn_id` 相同。
 
 ```json
-{"jsonrpc":"2.0","method":"_device/turn","params":{"version":1,"sessionId":"parent-A","turnId":"device-wake-01","phase":"finished","result":{"stopReason":"end_turn","_meta":{"usage":{"totalTokens":120}}}}}
+{"jsonrpc":"2.0","method":"_session/state_update","params":{"sessionId":"cloud-public-1","_meta":{"turn_id":"device-wake-01"},"update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","_meta":{"ok":true}}}}
 ```
 
 ## 3. 子轮等答复，与子轮等授权
@@ -78,7 +78,7 @@
 **等待用户输入**　解析本地 ACP `session/update` 中的有效输入或决策工具结果，结合该轮的完成状态判断；普通 checkpoint 暂停不能靠一张没有请求 ID 的空卡继续。可取到问题时，按原逻辑子轮报 `waiting_input`。用户在原桌面子会话答复；云父会话可读状态和问题。二者使用不同的交付入口。
 
 ```json
-{"jsonrpc":"2.0","id":23,"method":"_device/event","params":{"version":1,"sessionId":"cloud-1","event":{"deviceId":"PC-A","sessionId":"remote-device-01","turnId":"t1","operationId":"start-01","seq":2,"status":"waiting_input","inputRequest":{"question":"项目编号是什么？"}}}}
+{"jsonrpc":"2.0","id":23,"method":"_device/event","params":{"version":1,"sessionId":"cloud-1","event":{"deviceId":"installation-a","sessionId":"remote-device-01","turnId":"t1","operationId":"start-01","seq":2,"status":"waiting_input","inputRequest":{"question":"项目编号是什么？"}}}}
 ```
 
 补答使用新的 ACP `turn_id`、同一个本地 ACP `sessionId`，并由 `DecisionResolutionService` 生成原请求的决策元数据。`continuationOfTurnId` 指向**紧邻的上一段已等待的 ACP 轮次**。多次提问时该指针逐段前移，向 2c 上报的 `turnId` 始终是根逻辑子轮 `t1`。下例只展示 `session/prompt.params._meta`；正文通过现有决策服务构造。没有单独 request ID 的输入请求使用真实 toolCallId 作为 request ID。
@@ -100,17 +100,17 @@
 {"approvalRequestId":"approval-7","title":"read · C:\\Users\\Alice\\Desktop · 授权目录 C:\\Users\\Alice\\Desktop","expiresAt":"2030-01-01T00:02:00Z","options":[{"optionId":"approve","kind":"allow_once","name":"仅本次允许"},{"optionId":"approve_session","kind":"allow_always","name":"始终允许此目录"},{"optionId":"reject","kind":"reject_once","name":"拒绝"}]}
 ```
 
-B 在 ACP `initialize` 的 `params._meta.deviceApprovalRelay` 传 `true`。云 Harness 向 B 发起标准 `session/request_permission`，携带 `params._meta.deviceApproval.{approvalRequestId,expiresAt}`、设备及授权范围和原选项。B 用原 JSON-RPC ID 回答。用户选择某项时，云 Harness 将原 `optionId` 作为 `decision`，取消时传 JSON `null`。
+B 在 ACP `initialize` 的 `params._meta.deviceApprovalRelay` 传 `true`。云 Harness 独立向 B 发起标准 `session/request_permission`，携带 `params._meta.deviceApproval.{approvalRequestId,expiresAt}` 和 A 的原选项。B 使用原 JSON-RPC ID 回答。云 Harness 在 `args.outcome` 中原样表达选择或取消，直接下发 A。拒绝是选中相应的拒绝选项，关闭卡片是 `{"outcome":"cancelled"}`。
 
 ```json
-{"jsonrpc":"2.0","id":42,"method":"_device/permission_decision","params":{"deviceId":"PC-A","cloudSessionId":"cloud-1","sessionId":"remote-device-01","turnId":"t1","approvalRequestId":"approval-7","decision":"approve_session"}}
+{"jsonrpc":"2.0","id":42,"method":"_device/request","params":{"version":1,"sessionId":"cloud-public-1","deviceId":"installation-a","operation":"permission.apply_decision","operationId":"approval-7","args":{"sessionId":"remote-device-01","turnId":"t1","approvalRequestId":"approval-7","outcome":{"outcome":"selected","optionId":"approve_session"}}}}
 ```
 
 2c 校验身份与归属并路由至 A。A 核对当前子会话、子轮、审批 ID、有效期和可选值，回填原 ACP 请求并返回 `{"applied":true}`。本机 Box 按原策略应用决定。标准模式下，允许访问目录可在本轮或当前子会话内生效，取决于所选项。原策略直接允许或禁止的操作均维持其结果。计费有独立确认流程。父轮自然结束后仍可应答待办审批。
 
 同一会话重新 `session/resume` 时，B 移除上一次绑定的审批卡。恢复成功后，同一 `approvalRequestId` 可以对应新的 JSON-RPC ID，B 仅向当前请求应答。已记录选择且仍待交付时，Harness 沿用原选择。使用稳定 ID 的 `session/new` 重开时也恢复待办；只读 `session/load` 期间仅记录审批事件，直到会话进入执行状态。
 
-独立 mock 用 `--desktop-running`、`--desktop-ended` 对照标准档下普通会话和委派会话访问桌面的行为，用 `--desktop-extended` 和 `--desktop-full` 验证另两档。用 `--approval-resume` 验证旧卡未点即恢复。
+独立 mock 用 `--desktop-running`、`--desktop-ended` 对照标准档下普通会话和委派会话访问桌面的行为，用 `--desktop-extended` 和 `--desktop-full` 验证另两档。用 `--approval-running`、`--approval-running-denied`、`--approval`、`--approval-denied` 验证父轮运行中与自然结束后的允许、拒绝，并与 A 的普通本地审批对照。`--approval-resume` 验证旧卡未点即恢复。
 
 ### 补答后的本地历史
 
@@ -132,12 +132,12 @@ B 在 ACP `initialize` 的 `params._meta.deviceApprovalRelay` 传 `true`。云 H
 | 桌面进程重启 | 从 journal 恢复接单和待投递事件。`running` 且 `deliveryStatus:"pending"` 的子轮继续交付已登记的产物。其他仍活跃的子轮登记为 `failed`，避免重跑可能已有副作用的工具。切账号时先退役旧 driver，账号与设备隔离 journal，存在 Office 身份时也纳入隔离键 |
 | 本地执行或上传期间 | 本地 ACP prompt 使用 BoxAgentManager 已有的防空闲挂起机制；文件上传通过 `withPowerSaveBlocker('device-upload', …)` 覆盖传输期。并发上传应在最后一项结束后释放，失败路径也要释放。在打包客户端验收操作系统的实际休眠行为 |
 | 用户点击云端 Stop | 云端以点击时的父轮 ID 发 `_device/cancel_turn`。桌面收到的取消是 `session.cancel`，只操作指定设备、会话和子轮。若正处于异步准备阶段，也须挡住随后发送的 ACP prompt |
-| 产物和历史 | 文件上报使用 `result.artifactRefs`，跨端取件及云端引用见后文“设备产物按需交付”。首轮本机委派在 Session Log 的 `source` 为 `runtime`，人工补答为 `user`，云父轮自动续跑为 `runtime`。读取或回放时保留这些来源 |
+| 产物和历史 | 文件上报使用 `result.artifactRefs`。首轮本机委派输入的 `source` 为 `runtime`，人工补答为 `user`。云父轮以 `device/wake` 记录待消费的结果批次，以 `device/wake_started` 记录该轮已接纳，组装模型请求时生成指令。恢复和游标回放保留该轮的助手输出和工具结果，界面没有对应的用户气泡 |
 
 ## 5. 联调与验收
 
 1. **桌面基础响应**。在已安装该分支依赖的 `apps/office-desktop` 运行 `pnpm desktop:test:device`。核对账号切换、待答、拒绝/过期审批、取消期间无额外 ACP prompt。桌面显示名、通知和历史页用真实登录账号验收。
-2. **连接独立 mock**。在 `device-delegation-mock` 按其 `README.md` 配置三个角色的凭据并启动。启动桌面进程前，显式设置 `RACCOON_DEVICE_ROUTER_URL`（mock 默认监听 `ws://127.0.0.1:8787/`）、`RACCOON_DEVICE_ROUTER_TOKEN`（对应 mock 的 `LOCAL_DESKTOP_TOKEN`）、`RACCOON_DEVICE_ROUTER_ACCOUNT_ID`（当前登录资料 ID）。缺少任一项或账号不匹配时，桌面跳过注册。连接成功后，首帧应为注册，设备 ID 应等于清洗后的主机名。
+2. **连接独立 mock**。在 `device-delegation-mock` 按其 `README.md` 配置三个角色的凭据并启动。启动桌面进程前，显式设置 `RACCOON_DEVICE_ROUTER_URL`（mock 默认监听 `ws://127.0.0.1:8787/`）、`RACCOON_DEVICE_ROUTER_TOKEN`（对应 mock 的 `LOCAL_DESKTOP_TOKEN`）、`RACCOON_DEVICE_ROUTER_ACCOUNT_ID`（当前登录资料 ID）。缺少任一项或账号不匹配时，桌面跳过注册。连接成功后，首帧应为注册，检查稳定 `deviceId` 和当前 `deviceName` 两个字段。
 3. **无界面跨仓复现**。先在独立 mock 仓安装依赖；`DEVICE_TEST_BOX` 指向 Box-Agent 功能工作树，`DEVICE_TEST_PYTHON` 指向装有其依赖的 Python，`DEVICE_TEST_DESKTOP` 指向桌面的 `apps/office-desktop`。Windows 可选设 `DEVICE_TEST_BASE` 为已有短路径。运行 `node examples/box-desktop-smoke.mjs --input-approval`；同一入口还支持 `--write`、`--waiting-input`、`--approval`、`--cancel`、`--artifact-required` 和 `--artifact-later`。文件场景还校验实际 PUT 的字节及 Session Log 中的补报。探针使用确定性模型和两个真实 ACP 源码进程。
 4. **看两侧结果**。在独立 mock 的跨仓探针输出目录检查 `journal.sqlite3`（`entries` 保存子轮，`events` 保存待确认的上报）、`local-profile/sessions/*/session.jsonl` 和 `cloud-profile/sessions/*/session.jsonl`。组合用例应看到人工答复保留用户来源、授权前文件不存在、授权后文件写成、父模型消费最终序号并自然结束。
 5. **上线前联合验收**。使用生产路由凭据和打包桌面完成登录/注销、主机同名冲突、桌面断线、换设备审批、设备历史账号隔离及长任务期间的防空闲睡眠。已验证的源码、SQLite、ACP 和 mock 结果不能代替这一步。
@@ -175,19 +175,19 @@ B 在 ACP `initialize` 的 `params._meta.deviceApprovalRelay` 传 `true`。云 H
 例如，需要桌面生成的报告直接进入云工作区时，云 Harness 发出以下报文。2c 将请求转给目标桌面。
 
 ```json
-{"jsonrpc":"2.0","id":16,"method":"_device/request","params":{"version":1,"sessionId":"cloud-parent","parentTurnId":"c1","deviceId":"OfficePC","operation":"session.start","operationId":"start-report","workspaceId":"cloud-work-42","args":{"instruction":"生成并发布 report.csv","artifactDelivery":"cloud"}}}
+{"jsonrpc":"2.0","id":16,"method":"_device/request","params":{"version":1,"sessionId":"cloud-parent","parentTurnId":"c1","deviceId":"installation-a","operation":"session.start","operationId":"start-report","workspaceId":"cloud-work-42","args":{"instruction":"生成并发布 report.csv","artifactDelivery":"cloud"}}}
 ```
 
 事后取件时，模型传已发布的 `artifactId` 和云工作区相对目录 `destinationDir`。Harness 根据父会话的产物记录补齐来源，并从会话上下文填入 `params.workspaceId`。例中的 `reports/2026` 为目标目录，`.` 表示工作区根目录。
 
 ```json
-{"jsonrpc":"2.0","id":17,"method":"_device/request","params":{"version":1,"operation":"artifact.upload","operationId":"fetch-17","sessionId":"cloud-parent","deviceId":"OfficePC","workspaceId":"cloud-work-42","args":{"sessionId":"local-child","turnId":"child-turn","artifactId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","destinationDir":"reports/2026"}}}
+{"jsonrpc":"2.0","id":17,"method":"_device/request","params":{"version":1,"operation":"artifact.upload","operationId":"fetch-17","sessionId":"cloud-parent","deviceId":"installation-a","workspaceId":"cloud-work-42","args":{"sessionId":"local-child","turnId":"child-turn","artifactId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","destinationDir":"reports/2026"}}}
 ```
 
 成功回执的 `result` 示例（地址仅示意，真实引用原样取自文件服务）。
 
 ```json
-{"deviceId":"OfficePC","sessionId":"local-child","turnId":"child-turn","artifactId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","name":"report.csv","destinationDir":"reports/2026","cloudFileRef":"file:///sandbox/cloud-work-42/reports/2026/report.csv"}
+{"deviceId":"installation-a","sessionId":"local-child","turnId":"child-turn","artifactId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","name":"report.csv","destinationDir":"reports/2026","cloudFileRef":"file:///sandbox/cloud-work-42/reports/2026/report.csv"}
 ```
 
 桌面根据当前账号和子轮记录定位文件，校验源文件身份、发布时的 SHA-256 和目标路径，通过已有云文件服务写入 `<destinationDir>/<name>`。自动交付使用 `device-artifacts/<artifactId>/<name>`。重复取到同一目的地复用回执，另选目录会返回新副本的 URI。子轮清单保留首份成功交付的引用。网关认证和短期 PUT 地址留在桌面文件服务内部。
