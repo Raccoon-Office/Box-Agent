@@ -20,8 +20,14 @@ from __future__ import annotations
 import json
 import re
 from typing import NamedTuple
+from urllib.parse import urlsplit
 
-from ..auth import HostedAuthRefreshError, HostedAuthRequiredError
+from ..auth import (
+    HostedAuthRefreshError,
+    HostedAuthRequiredError,
+    is_private_service_url,
+    should_attach_auth_header,
+)
 
 
 class FriendlyError(NamedTuple):
@@ -47,6 +53,8 @@ _REQUEST_BODY_LIMIT_TOKENS = (
     "payload too large", "request entity too large",
 )
 _REQUEST_BODY_LIMIT_MESSAGE = "本次请求超过接口大小限制。请减少每次查看的图片，或缩小单张图片的查看范围。"
+_RATE_LIMIT_MESSAGE = "请求过于频繁，已触发服务限流（429）。请稍候片刻再重试。"
+_GATEWAY_CHAT_PATHS = ("/api/web/llm/v2/chat/completions", "/api/desktop/llm/v1/chat/completions")
 
 
 # Ordered list of (category, substring-tokens, friendly-message). First match wins,
@@ -77,7 +85,7 @@ _RULES: tuple[tuple[str, tuple[str, ...], str], ...] = (
     (
         "rate_limit",
         ("rate limit", "rate_limit", "too many requests", "429", "tpm", "rpm"),
-        "请求过于频繁，已触发服务限流（429）。请稍候片刻再重试。",
+        _RATE_LIMIT_MESSAGE,
     ),
     (
         "quota",
@@ -317,8 +325,56 @@ def extract_llm_error_code(exc: BaseException) -> int | str | None:
         return None
 
 
-def client_error_details(exc: BaseException, client: object) -> dict[str, object]:
-    return structured_llm_error(exc, provider=_safe_attr(client, "provider"), model=_safe_attr(client, "model"))
+def is_gateway_chat_url(url: str) -> bool:
+    """Match the chat endpoint on the hosted gateway or its private deployment."""
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme not in {"http", "https"} or not should_attach_auth_header(url):
+            return False
+        path = parsed.path.rstrip("/")
+        return path in _GATEWAY_CHAT_PATHS or (
+            path.endswith(_GATEWAY_CHAT_PATHS) and is_private_service_url(url)
+        )
+    except ValueError:
+        return False
+
+
+def gateway_rate_limit(body: object) -> tuple[int, str | None] | None:
+    """Read a gateway envelope or the error object already unwrapped by the SDK."""
+    if not isinstance(body, dict):
+        return None
+    node = body.get("error", body)
+    if not isinstance(node, dict):
+        return None
+    code = _normalize_error_code(node.get("code"))
+    if not isinstance(code, int) or code not in (200103, 200108, 200109, 200110):
+        return None
+    # The gateway's top-level message is a machine identifier. Its display
+    # text lives in details; OpenAI-shaped errors use error.message instead.
+    if node is body and ("details" in node or "biz_code" in node):
+        message = node.get("details")
+    else:
+        message = node.get("message")
+    if not isinstance(message, str) or message.strip() in {"", "limiter_request_error"}:
+        message = None
+    return code, message
+
+
+def _gateway_chat_rate_limit(root: BaseException) -> tuple[int, str | None] | None:
+    if _safe_http_status_code(root) != 429:
+        return None
+    request = _safe_attr(_safe_attr(root, "response"), "request")
+    if _safe_attr(request, "method") != "POST":
+        return None
+    if not is_gateway_chat_url(_safe_str(_safe_attr(request, "url"))):
+        return None
+    return gateway_rate_limit(_safe_attr(root, "body"))
+
+
+def client_error_details(exc: BaseException, client: object, *, chat: bool = False) -> dict[str, object]:
+    return structured_llm_error(
+        exc, provider=_safe_attr(client, "provider"), model=_safe_attr(client, "model"), main_chat=chat,
+    )
 
 
 def structured_llm_error(
@@ -326,9 +382,17 @@ def structured_llm_error(
     *,
     provider: object = "",
     model: object = "",
+    main_chat: bool = False,
 ) -> dict[str, object]:
     """Return a stable, JSON-serializable provider error envelope."""
-    friendly = classify_llm_error(exc)
+    root = _safe_unwrap(exc)
+    gateway_limit = _gateway_chat_rate_limit(root) if main_chat else None
+    if gateway_limit is not None:
+        code, display_text = gateway_limit
+        friendly = FriendlyError(display_text or _RATE_LIMIT_MESSAGE, "rate_limit")
+    else:
+        code = extract_llm_error_code(exc)
+        friendly = classify_llm_error(exc)
     normalized_provider = _normalize_identity(provider)
     normalized_model = _normalize_identity(model)
     message = friendly.message
@@ -346,7 +410,6 @@ def structured_llm_error(
             f"请检查 model 名称及其与{provider_label} 的兼容性。"
         )
 
-    root = _safe_unwrap(exc)
     body = _safe_attr(root, "body")
     error_type = _normalize_error_code(_safe_attr(root, "type"))
     if error_type is None:
@@ -365,7 +428,7 @@ def structured_llm_error(
             request_id = None
 
     try:
-        retryable = is_retryable_llm_error(exc)
+        retryable = code != 200109 if gateway_limit is not None else is_retryable_llm_error(exc)
     except Exception:
         retryable = False
 
@@ -373,7 +436,7 @@ def structured_llm_error(
         "source": "llm_provider",
         "category": friendly.category,
         "reason": reason,
-        "code": extract_llm_error_code(exc),
+        "code": code,
         "type": error_type,
         "httpStatus": _safe_http_status_code(root),
         "provider": normalized_provider or None,
@@ -475,12 +538,16 @@ def _safe_http_status_code(exc: BaseException) -> int | None:
 
 
 
-def is_hosted_provider_auth_rejection(exc: BaseException) -> bool:
+def is_hosted_provider_auth_rejection(exc: BaseException, *, main_chat: bool = False) -> bool:
     """True when the provider rejected the request as unauthorized (401 / 200003)."""
     try:
         root = _unwrap(exc)
     except Exception:
         root = exc
+    if main_chat:
+        gateway_limit = _gateway_chat_rate_limit(root)
+        if gateway_limit is not None and gateway_limit[0] == 200109:
+            return False
     try:
         status = _http_status_code(root)
     except Exception:
@@ -499,7 +566,7 @@ def is_hosted_provider_auth_rejection(exc: BaseException) -> bool:
         haystack = ""
     return "200003" in haystack or "authorization_verify_error" in haystack
 
-def is_retryable_llm_error(exc: BaseException) -> bool:
+def is_retryable_llm_error(exc: BaseException, *, main_chat: bool = False) -> bool:
     """Whether a (non-streaming) LLM call error is worth retrying.
 
     Retries transient conditions — 429 rate limits, 5xx server errors, request
@@ -519,6 +586,11 @@ def is_retryable_llm_error(exc: BaseException) -> bool:
 
     if isinstance(root, HostedAuthRequiredError):
         return False
+
+    if main_chat:
+        gateway_limit = _gateway_chat_rate_limit(root)
+        if gateway_limit is not None:
+            return gateway_limit[0] != 200109
 
     # HTTP status is the most precise signal, so check it FIRST. A structured
     # 4xx must fail fast even when its message happens to contain a

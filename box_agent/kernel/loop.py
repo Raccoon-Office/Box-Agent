@@ -2238,7 +2238,7 @@ async def _run_agent_loop_impl(
                     yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
                     advance_step = True
                     break
-                error_details = client_error_details(exc, llm)
+                error_details = client_error_details(exc, llm, chat=not call_kind)
                 error_code = error_details.get("code")
                 if error_details["category"] == "context_length":
                     error_code = "CONTEXT_INPUT_BUDGET_EXCEEDED"

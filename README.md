@@ -479,6 +479,11 @@ In non-interactive `--task` mode and ACP sessions, active goals also use bounded
 
 ## ACP & Editor Integration
 
+For primary chat requests, Box Agent displays the hosted gateway's message for
+HTTP 429 business codes `200103`, `200108`, `200109`, and `200110`. The same
+message is available in the ACP prompt result's `_meta.error`. Code `200109`
+ends the turn on receipt and sets `_meta.errorDetails.retryable` to `false`.
+
 ACP `session/cancel` interrupts a pending primary model stream read without
 waiting for the next HTTP chunk or activity heartbeat, then closes the stream
 and finishes the turn with `stopReason: cancelled`. This does not restart the

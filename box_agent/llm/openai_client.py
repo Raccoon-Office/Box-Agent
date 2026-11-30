@@ -8,9 +8,11 @@ import os
 import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextvars import ContextVar
 from time import monotonic
 from typing import Any
 
+import httpx
 from openai import AsyncOpenAI, BadRequestError, DefaultAsyncHttpxClient
 
 from ..auth import is_private_service_url
@@ -33,7 +35,7 @@ from .image_payload import (
 )
 from ..client_info import should_attach_client_headers
 from ..session_trace import emit_session_trace
-from .error_messages import is_retryable_llm_error
+from .error_messages import gateway_rate_limit, is_gateway_chat_url, is_retryable_llm_error
 from .debug_logging import (
     log_llm_error_meta,
     log_llm_request,
@@ -42,6 +44,26 @@ from .debug_logging import (
 )
 
 logger = logging.getLogger(__name__)
+
+_OPENING_MAIN_CHAT_STREAM: ContextVar[bool] = ContextVar("opening_main_chat_stream", default=False)
+
+
+async def _check_gateway_retry(response: httpx.Response) -> None:
+    if (
+        response.status_code != 429 or not _OPENING_MAIN_CHAT_STREAM.get()
+        or response.request.method != "POST" or not is_gateway_chat_url(str(response.request.url))
+    ):
+        return
+    # The SDK decides whether to retry before reading a streaming error body.
+    # aread() caches the body for its normal RateLimitError handling.
+    await response.aread()
+    try:
+        limit = gateway_rate_limit(response.json())
+    except ValueError:
+        return
+    if limit is not None and limit[0] == 200109:
+        response.headers["x-should-retry"] = "false"
+
 
 # Fallback completion-token budget when no explicit value is supplied.
 # Many OpenAI-protocol relay/proxy gateways default to 4096, which silently
@@ -662,6 +684,9 @@ class OpenAIClient(LLMClientBase):
                 if is_private_service_url(api_base) else None
             ),
         )
+        if is_gateway_chat_url(f"{api_base.rstrip('/')}/chat/completions"):
+            # Keep the SDK-owned pool, timeout, redirect and cleanup behavior.
+            self.client._client.event_hooks["response"].append(_check_gateway_retry)
 
     async def _bound_request_body(
         self, params: dict[str, Any], *, turn_id: str, preserve_image_bytes: bool = False,
@@ -1249,6 +1274,7 @@ class OpenAIClient(LLMClientBase):
         oversized_info: list[dict[str, Any]] = []
         provider_request_id: str | None = None
         provider_response_id: str | None = None
+        main_chat = not call_kind
 
         async def _open_stream() -> Any:
             nonlocal provider_request_id
@@ -1279,9 +1305,13 @@ class OpenAIClient(LLMClientBase):
                 except AttributeError:
                     return await _await_if_needed(self.client.chat.completions.create(**params))
 
-            return await self._call_with_token_limit_fallback(
-                lambda: self._call_with_hosted_auth_retry(_once), params,
-            )
+            token = _OPENING_MAIN_CHAT_STREAM.set(main_chat)
+            try:
+                return await self._call_with_token_limit_fallback(
+                    lambda: self._call_with_hosted_auth_retry(_once, main_chat=main_chat), params,
+                )
+            finally:
+                _OPENING_MAIN_CHAT_STREAM.reset(token)
 
         import asyncio as _asyncio
 
@@ -1308,7 +1338,7 @@ class OpenAIClient(LLMClientBase):
                 log_llm_error_meta(provider="openai", mode="stream", exc=exc)
                 if (
                     attempt < max_attempts - 1
-                    and is_retryable_llm_error(exc)
+                    and is_retryable_llm_error(exc, main_chat=main_chat)
                     and is_retryable_stream_error(exc)
                 ):
                     delay = self.retry_config.calculate_delay(attempt)
@@ -1441,7 +1471,7 @@ class OpenAIClient(LLMClientBase):
                             break
             except Exception as exc:
                 log_llm_error_meta(provider="openai", mode="stream", exc=exc)
-                if is_retryable_llm_error(exc) and is_retryable_stream_error(exc):
+                if is_retryable_llm_error(exc, main_chat=main_chat) and is_retryable_stream_error(exc):
                     if any_user_yield:
                         # Once we've yielded deltas to the consumer we cannot
                         # rewind — surface partial content instead of retrying.
