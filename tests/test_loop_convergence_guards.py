@@ -522,6 +522,33 @@ def test_visual_qa_budget_exempts_root_and_user_referenced_inputs_and_separates_
         is False
     )
 
+    # Non-temp paths outside the workspace in ordinary user folders named qa/tmp/build/screenshots
+    # must remain classified as user input assets, while .box-agent* scratch folders are rejected.
+    home_ws = "/Users/alice/project/workspace"
+    for ext_user_img in (
+        "/Users/alice/Pictures/photo.png",
+        "/Users/alice/qa/photo.png",
+        "/Users/alice/work/tmp/photo.png",
+        "/Users/alice/Documents/build/photo.png",
+        "/Users/alice/Documents/screenshots/photo.png",
+    ):
+        assert budget.reserve(
+            "inspect_images", {"image_paths": [ext_user_img]}, workspace_dir=home_ws
+        ) == (True, None)
+    for internal_scratch_img in (
+        "/Users/alice/.box-agent-scratch/s1/photo.png",
+        "/Users/alice/.box-agent/tool-results/photo.png",
+        "/Users/alice/qa/qa_render.png",
+    ):
+        assert (
+            budget.reserve(
+                "inspect_images",
+                {"image_paths": [internal_scratch_img]},
+                workspace_dir=home_ws,
+            )[0]
+            is False
+        )
+
 
 # ── 2. External anti-bot / 403 circuit breaker & closeout tool reserve ───────
 
