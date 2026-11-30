@@ -488,7 +488,10 @@ def _assert_schema_contract(tools, profile):
                 " For large text or long lines, set byte_offset (zero-based) to read up to 16 KiB "
                 "without line numbering. Continue with next_byte_offset until it is null. "
                 "Byte mode overrides offset/limit and reads toward EOF. Oversized line pages "
-                "automatically return the first byte chunk from their starting line."
+                "automatically return the first byte chunk from their starting line. "
+                "Numbered output normalizes line endings; EOF newline metadata identifies "
+                "the original final terminator. Use byte_offset=0 to preserve original "
+                "line endings when copying text."
             )
             entry["schema"]["input_schema"]["properties"]["byte_offset"] = {
                 "type": "integer", "minimum": 0,

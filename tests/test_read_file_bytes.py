@@ -92,6 +92,8 @@ async def test_model_eof_metadata_keeps_repeated_read_coverage_and_receipts(tmp_
     assert ledger.source_ids == ("first",)
     assert ledger.receipt_ids == ("repeat",)
     assert outcomes[0].model_content != outcomes[1].model_content
+    assert len(outcomes[1].model_content) <= 300
+    assert "Sources: first" in outcomes[1].model_content
 
 
 async def test_model_eof_metadata_does_not_register_hook_modified_read_coverage(tmp_path):

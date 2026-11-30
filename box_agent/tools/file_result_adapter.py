@@ -209,12 +209,15 @@ def _tool_message_content_for_model(
     if not result.success:
         return f"Error: {visible_error}"
 
+    if resource_receipt is not None:
+        return resource_receipt
+
     # read_file now enforces bounded line pagination and rejects pages above
     # its character safety limit. Preserve each successful page verbatim so
     # offset/limit can reliably retrieve content instead of replacing the
     # requested region with another history preview.
     if tool_name == "read_file" and (result.raw_output or {}).get("truncated") is False:
-        content = resource_receipt if resource_receipt is not None else visible_content
+        content = visible_content
         newline = (result.raw_output or {}).get("eof_newline")
         if isinstance(newline, str) and newline in {"", "\n", "\r\n", "\r"}:
             return (
@@ -223,9 +226,6 @@ def _tool_message_content_for_model(
                 "to preserve original line endings when copying text.]"
             )
         return content
-
-    if resource_receipt is not None:
-        return resource_receipt
 
     if (
         tool_name != "read_file"
@@ -296,6 +296,7 @@ def _context_resource_history_decision(
             descriptor,
             source_ids,
             refresh_unchanged=refresh_requested,
+            eof_newline=(result.raw_output or {}).get("eof_newline"),
         ),
     )
 
