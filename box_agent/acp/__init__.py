@@ -213,7 +213,7 @@ from box_agent.input_preparation import prepare_user_input, resource_image_paths
 from box_agent.input_images import MAX_INPUT_IMAGES
 from box_agent.task_context import TaskContext, normalize_task_id
 from box_agent.session_continuation import import_continuation_images, parse_session_continuation
-from box_agent.session_history import prompt_fingerprint, revision_request, revise_agent_history
+from box_agent.session_history import device_wake_turn_id, prompt_fingerprint, revision_request, revise_agent_history
 from box_agent.input_context import normalize_input_context, original_request, project_input_context
 from box_agent.input_resources import normalize_file_inputs
 from box_agent.task_registry import (
@@ -1027,7 +1027,7 @@ def _tool_result_raw_output(
     }
 
 
-_DEVICE_RUNTIME_INPUT_KINDS = {"device_wake", "device_delegation"}
+_DEVICE_RUNTIME_INPUT_KINDS = {"device_delegation"}
 _DEVICE_INPUT_KINDS = _DEVICE_RUNTIME_INPUT_KINDS | {"device_delegation_continuation"}
 
 
@@ -2989,10 +2989,33 @@ class BoxACPAgent:
             session_log = state.agent.session_log
             events = session_log._active_events(checkpoint=checkpoint)
             history = session_log.history_messages(events=events, checkpoint=checkpoint)
+            replay_status = {}
+            wake_anchors = []
+            seen_wakes = set()
+            bound_turn = None
+            for event in events:
+                checkpoint()
+                kind, data = event["type"], event["data"]
+                if kind == "surface/reset":
+                    bound_turn = None
+                    wake_anchors.clear()
+                    seen_wakes.clear()
+                    replay_status.clear()
+                elif (wake_id := device_wake_turn_id(kind, data)) is not None:
+                    # Legacy compaction copies may repeat the original input facts.
+                    if wake_id not in seen_wakes:
+                        bound_turn = wake_id
+                        seen_wakes.add(wake_id)
+                        wake_anchors.append((event["seq"], wake_id))
+                elif kind == "turn/binding":
+                    bound_turn = data.get("turn_id")
+                elif kind == "turn/end" and bound_turn:
+                    replay_status[bound_turn] = {"completed": "complete", "aborted": "cancelled",
+                                                 "error": "error"}.get(data.get("reason", {}).get("kind"), "interrupted")
             if replay_from_turn_id is not None:
                 # Resolve against effective display history, not physical log records:
                 # revised/reset turns must never become valid replay anchors again.
-                starts = [index for index, (_, message, _) in enumerate(history)
+                starts = [seq for seq, message, _ in history
                           if message.role == "user" and message.input_facts
                           and (message.source == "user" or (
                               replay_device_inputs
@@ -3000,29 +3023,27 @@ class BoxACPAgent:
                           ))
                           and message.input_facts.get("kind") != "user_supplement"
                           and message.input_facts.get("id") == replay_from_turn_id]
+                starts.extend(seq for seq, turn_id in wake_anchors if turn_id == replay_from_turn_id)
                 if len(starts) != 1:
                     raise RequestError(-32602, "REPLAY_CURSOR_NOT_FOUND", {
                         "code": "REPLAY_CURSOR_NOT_FOUND", "turnId": replay_from_turn_id,
                     })
-                history = history[starts[0]:]
-            replay_status = {}
-            bound_turn = None
-            for event in events:
-                checkpoint()
-                if event["type"] == "turn/binding":
-                    bound_turn = event["data"].get("turn_id")
-                if event["type"] == "turn/end" and bound_turn:
-                    replay_status[bound_turn] = {"completed": "complete", "aborted": "cancelled",
-                                                 "error": "error"}.get(event["data"].get("reason", {}).get("kind"), "interrupted")
-            return history, replay_status
+                history = [item for item in history if item[0] >= starts[0]]
+                wake_anchors = [item for item in wake_anchors if item[0] >= starts[0]]
+            return history, replay_status, wake_anchors
 
         try:
-            history, replay_status = await run_session_write(state.agent.session_log, prepare_history)
+            history, replay_status, wake_anchors = await run_session_write(state.agent.session_log, prepare_history)
             log.info("session/replay", session_id=session_id, request_id=request_id,
                      phase="history_ready", duration_ms=round((perf_counter() - started) * 1000))
             replay_turn_id = None
+            anchors = iter(wake_anchors)
+            wake_anchor = next(anchors, None)
             sent = 0
             for seq, message, saved_data in history:
+                while wake_anchor is not None and wake_anchor[0] <= seq:
+                    replay_turn_id = wake_anchor[1]
+                    wake_anchor = next(anchors, None)
                 if message.input_facts and message.input_facts.get("kind") != "user_supplement":
                     replay_turn_id = message.input_facts["id"]
                 updates = []
@@ -3083,8 +3104,7 @@ class BoxACPAgent:
                     elif origin_kind in _DEVICE_INPUT_KINDS:
                         update.field_meta.update(inputKind=origin_kind, inputSource=message.source,
                                                  inputId=message.input_facts["id"])
-                        if origin_kind != "device_wake":
-                            update.field_meta["deviceDelegation"] = message.input_facts["deviceDelegation"]
+                        update.field_meta["deviceDelegation"] = message.input_facts["deviceDelegation"]
                     call_id = getattr(update, "tool_call_id", None)
                     if isinstance(call_id, str):
                         app_marker = self._mcp_apps.marker(state, call_id)
@@ -3245,6 +3265,12 @@ class BoxACPAgent:
                 ui_language=_meta_string(meta, "ui_language", "uiLanguage").lower(),
             )), *params.prompt]
         requested_turn_id = _meta_string(meta, "turn_id", "turnId")
+        broker = state.device_delegations
+        if broker is not None and wake_turn is None:
+            if requested_turn_id in broker.wakes:
+                raise ValueError("TURN_ALREADY_ACCEPTED")
+            if broker.reserves_wake_turn_id(requested_turn_id):
+                raise RequestError(-32602, "RESERVED_DEVICE_WAKE_TURN_ID")
         if state.device_delegations is not None and not requested_turn_id:
             # The session log can contain Stop records from earlier ACP bindings.
             requested_turn_id = f"{session_id}-turn-{uuid4().hex}"
@@ -3257,7 +3283,7 @@ class BoxACPAgent:
                     else [input_fingerprint, provenance, continuation_response], sort_keys=True,
                 ).encode(),
             ).hexdigest()
-        if input_value.input_id and state.agent.session_log is not None:
+        if wake_turn is None and input_value.input_id and state.agent.session_log is not None:
             previous = state.agent.session_log.turn_binding(input_value.input_id)
             if (previous is not None and "input_fingerprint" in previous
                     and (previous["input_fingerprint"] != input_fingerprint
@@ -3309,7 +3335,7 @@ class BoxACPAgent:
                 from box_agent.device_delegation import delegated_approval_turn
 
                 delegated_turn = delegated_approval_turn(log_store, device_origin, turn_id, continuation_response)
-            if log_store is not None and (turn_id or context):
+            if wake_turn is None and log_store is not None and (turn_id or context):
                 def bind_input():
                     if turn_id:
                         binding = log_store.turn_binding(turn_id)
@@ -3331,7 +3357,7 @@ class BoxACPAgent:
 
                 await run_session_write(log_store, bind_input)
             if state.device_delegations is not None and turn_id in state.device_delegations.wakes:
-                await self._notify_device_turn(session_id, turn_id, "started")
+                await self._notify_session_state(session_id, turn_id, "running")
             # Routing, memory refresh and final QA handoff run outside the
             # main model iterator. Their tasks inherit this prompt's writer.
             turn_id = turn_id or f"{session_id}-turn-{state.turn_counter + 1}"
@@ -3352,7 +3378,9 @@ class BoxACPAgent:
             if not state.device_auto_wake_enabled:
                 self._enable_device_approvals(state)
             state.device_auto_wake_enabled = True
-            with scoped_device_approval_turn(delegated_turn), private_payload_scope(config.agent.memory_backend_type == "desktop"):
+            wake_scope = broker.wake_request(wake_turn) if wake_turn is not None else nullcontext()
+            with (scoped_device_approval_turn(delegated_turn), wake_scope,
+                  private_payload_scope(config.agent.memory_backend_type == "desktop")):
                 return await self._prompt_for_session(params, session_id, state, turn_id, context, prepared_input)
         except SessionLogDurabilityError as exc:
             raise _session_storage_error(exc, "prompt") from exc
@@ -3430,30 +3458,24 @@ class BoxACPAgent:
                         org = broker.wake_org(turn)
                     except RequestError as error:
                         broker.attempted_wakes.add(turn)
-                        await self._notify_device_turn(session_id, turn, "started")
-                        await self._notify_device_turn(session_id, turn, "finished", error=error.to_error_obj())
+                        await self._notify_session_state(session_id, turn, "running")
+                        await self._notify_session_state(session_id, turn, "idle", error=error.to_error_obj())
                         return
                     try:
                         broker.attempted_wakes.add(turn)
-                        instruction = (
-                            "Reconcile unread device results after restart. Use retained tool outcomes, "
-                            "including unknown outcomes. Do not repeat prior tool actions."
-                            if turn.startswith("device-wake-recovery-") else
-                            "Review the device delegation updates and continue the existing task as needed."
-                        )
                         with scoped_request_org(org):
                             response = await self._submit_prompt(
-                                session_id, [text_block(instruction)],
+                                session_id, [],
                                 {"turnId": turn, "org": org or None}, wake_turn=turn,
                             )
                     except asyncio.CancelledError:
-                        await self._notify_device_turn(session_id, turn, "finished", result={"stopReason": "cancelled"})
+                        await self._notify_session_state(session_id, turn, "idle", stopReason="cancelled")
                         raise
                     except Exception as exc:
                         error = exc if isinstance(exc, RequestError) else RequestError.internal_error()
-                        await self._notify_device_turn(session_id, turn, "finished", error=error.to_error_obj())
+                        await self._notify_session_state(session_id, turn, "idle", error=error.to_error_obj())
                         raise
-                    await self._notify_device_turn(session_id, turn, "finished", result=response.model_dump(
+                    await self._notify_session_state(session_id, turn, "idle", **response.model_dump(
                         mode="json", by_alias=True, exclude_none=True, exclude_unset=True,
                     ))
             except Exception as exc:
@@ -3463,18 +3485,26 @@ class BoxACPAgent:
 
         state.device_wake_task = asyncio.create_task(run(), name=f"device-wake:{session_id}")
 
-    async def _notify_device_turn(
-        self, session_id: str, turn: str, phase: str, **outcome: dict[str, Any],
+    async def _notify_session_state(
+        self, session_id: str, turn: str, state: str, **details: Any,
     ) -> None:
         notify = getattr(self._conn, "ext_notification", None)
         if notify is None:
             return
+        # Ordinary v1 prompt responses encode execution failures in _meta.
+        # Autonomous turns expose that same outcome in the v2 idle update.
+        meta = details.get("_meta") or {}
+        if details.get("stopReason") == "end_turn" and meta.get("ok") is False:
+            details["error"] = {"code": -32603, "message": meta.get("error") or "Agent execution failed."}
+        if "error" in details:
+            details["stopReason"] = "error"
         try:
-            await asyncio.wait_for(notify("device/turn", {
-                "version": 1, "sessionId": session_id, "turnId": turn, "phase": phase, **outcome,
+            await asyncio.wait_for(notify("session/state_update", {
+                "sessionId": session_id, "_meta": {"turn_id": turn},
+                "update": {"sessionUpdate": "state_update", "state": state, **details},
             }), timeout=self._SESSION_UPDATE_TIMEOUT_SECONDS)
         except Exception as exc:
-            log.warn("device/turn_notification_failed", session_id=session_id, error=str(exc))
+            log.warn("session/state_notification_failed", session_id=session_id, error=str(exc))
 
     async def _revise_session_history(
         self, params: PromptRequest, state: SessionState, edit: Any, context: dict[str, Any],
@@ -3556,6 +3586,7 @@ class BoxACPAgent:
         prepared_input: dict[str, Any] | None = None,
     ) -> PromptResponse:
         self._config_for_session(state)
+        device_wake = (prepared_input or {}).get("kind") == "device_wake"
 
         # Prompt-scoped grants cover both deterministic attachment processing
         # and the subsequent agent loop. Clear them once at the actual prompt
@@ -3830,7 +3861,7 @@ class BoxACPAgent:
             state.upstream_title = provided_title
         billing_session_id = state.upstream_session_id or session_id
         state.current_turn_id = turn_id
-        if state.trace_writer is not None:
+        if state.trace_writer is not None and not device_wake:
             state.trace_writer.write(
                 "turn.input",
                 turn_id=turn_id,
@@ -4116,16 +4147,22 @@ class BoxACPAgent:
         )
         input_kind = prepared_input.get("kind")
         runtime_input = (
-            input_kind in _DEVICE_RUNTIME_INPUT_KINDS
+            device_wake or input_kind in _DEVICE_RUNTIME_INPUT_KINDS
             or (input_kind == "device_delegation_continuation" and user_decision_response is not None
                 and user_decision_response["trigger"] == "timeout")
         )
-        if runtime_input:
-            image_kwargs["input_source"] = "runtime"
-        await state.agent.aadd_user_message(
-            input_value, input_facts=prepared_input,
-            host_connector_status=host_connector_status, **image_kwargs,
-        )
+        if device_wake:
+            broker = state.device_delegations
+            async with session_write_lock(broker.log):
+                if not state.prompt_stop_requested:
+                    broker.admit_wake(turn_id)
+        else:
+            if runtime_input:
+                image_kwargs["input_source"] = "runtime"
+            await state.agent.aadd_user_message(
+                input_value, input_facts=prepared_input,
+                host_connector_status=host_connector_status, **image_kwargs,
+            )
 
         if not cloud_handoff and state.pending_plan_approval is not None:
             if not (plan_approval_approved or revises_pending_plan):
@@ -6701,6 +6738,9 @@ class BoxACPAgent:
         return result.stop_reason
 
     async def _send(self, session_id: str, update: Any, *, best_effort: bool = False) -> bool:
+        state = self._sessions.get(session_id)
+        if state and state.device_delegations and (turn := state.device_delegations.current_wake_turn()):
+            update.field_meta = {**(update.field_meta or {}), "turn_id": turn}
         timeout = self._SESSION_UPDATE_TIMEOUT_SECONDS
         if best_effort:
             timeout = min(timeout, self._SESSION_PROGRESS_TIMEOUT_SECONDS)
