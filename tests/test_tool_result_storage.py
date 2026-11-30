@@ -97,6 +97,24 @@ def test_immediate_large_results_with_reused_id_keep_their_own_files(tmp_path: P
     assert "HEAD_FACT" not in second.content
 
 
+def test_long_call_id_can_publish_with_only_the_final_filename_budget(tmp_path, monkeypatch):
+    call_id = "call-" + "a" * 120
+    destination = tmp_path / "session" / "tool-results" / f"{call_id}.txt"
+    original_open = Path.open
+
+    def limited_open(path, *args, **kwargs):
+        if len(str(path)) > len(str(destination)):
+            raise OSError("path exceeds the filesystem limit")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", limited_open)
+    storage = ToolResultStorage(tmp_path, default_result_limit=1)
+    receipt = storage.process_message(_message("complete output", call_id), tool=None, session_id="session")
+    assert str(destination) in receipt.content
+    assert destination.read_text(encoding="utf-8") == "complete output"
+    assert list(destination.parent.iterdir()) == [destination]
+
+
 def test_complete_tool_payload_is_persisted_instead_of_bounded_host_view(
     tmp_path: Path,
 ) -> None:

@@ -374,7 +374,7 @@ async def test_edited_branch_retains_copied_image_until_body_limit(tmp_path, clo
         copied = branch_log.replay().images[0]
         assert copied["createdRound"] == image_ref["createdRound"]
         assert (branch_log.path.parent / copied["contentRef"]).read_bytes()
-        assert encoded not in branch_log.path.read_text()
+        assert encoded not in branch_log.path.read_text(encoding="utf-8")
         assert any(isinstance(message.content, list) for message in llm.requests[-1])
         await host.prompt(**acp_params(request(branch, "Third inference.", "branch-2")))
         assert any(isinstance(message.content, list) and any(block.get("type") == "input_image" for block in message.content)
