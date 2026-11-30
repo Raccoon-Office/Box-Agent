@@ -137,7 +137,17 @@ def test_kernel_write_guard_still_protects_in_session_chat_paths(tmp_path, monke
 
 
 @pytest.mark.asyncio
-async def test_bash_does_not_reject_unexecuted_python_defs_or_heredoc_scripts(tmp_path):
+@pytest.mark.parametrize("command,should_block", [
+    ("rm -f report.pdf", True),
+    ("python -c \"import os; os.remove('report.pdf')\"", True),
+    ("python -c \"import os; os.unlink('report.pdf')\"", True),
+    ("python - <<'PY'\nimport os\nos.remove('report.pdf')\nPY\n", True),
+    (f"{sys.executable} -c \"from pathlib import Path\ndef cleanup():\n    Path('report.pdf').unlink()\nprint('help')\"", False),
+    ("cat <<'PY' > helper.py\nfrom pathlib import Path\ndef cleanup():\n    Path('report.pdf').unlink()\nPY\n", False),
+])
+async def test_bash_static_top_level_python_checks_block_deletions_and_allow_unexecuted_defs(
+    tmp_path, command, should_block,
+):
     report = tmp_path / "report.pdf"
     report.write_text("original")
     guard = ChatReferences(tmp_path)
@@ -145,22 +155,10 @@ async def test_bash_does_not_reject_unexecuted_python_defs_or_heredoc_scripts(tm
     tool = BashTool(workspace_dir=str(tmp_path), bypass_dangerous_command_approval=True)
     ctx = ToolInvocationContext(chat_references=guard)
 
-    # Defining a function that references unlink without calling it must not be rejected.
-    res_def = await invoke_tool_once(
-        tool,
-        {"command": f"{sys.executable} -c \"from pathlib import Path\ndef cleanup():\n    Path('report.pdf').unlink()\nprint('help')\""},
-        ctx,
-    )
-    assert res_def.success, res_def.error
-    assert "help" in res_def.content
-    assert report.read_text() == "original"
-
-    # Writing a helper script via heredoc must not be rejected.
-    res_heredoc = await invoke_tool_once(
-        tool,
-        {"command": "cat <<'PY' > helper.py\nfrom pathlib import Path\ndef cleanup():\n    Path('report.pdf').unlink()\nPY\n"},
-        ctx,
-    )
-    assert res_heredoc.success, res_heredoc.error
-    assert (tmp_path / "helper.py").is_file()
+    result = await invoke_tool_once(tool, {"command": command}, ctx)
+    if should_block:
+        assert not result.success
+        assert "CHAT_REFERENCE_PROTECTED" in (result.error or "")
+    else:
+        assert result.success, result.error
     assert report.read_text() == "original"
