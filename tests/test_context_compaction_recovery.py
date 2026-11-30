@@ -61,6 +61,53 @@ def _history(rounds=9, size=600):
 
 
 @pytest.mark.asyncio
+async def test_first_summary_keeps_measured_history_and_charges_only_calibrated_changes():
+    provider = _Summary()
+    history = _history()
+    last_response = history[-3]
+    prior_input = history[:-3]
+    usage = TokenUsage(prompt_tokens=2_000, completion_tokens=80)
+    last_response.usage = usage
+    usage._request_snapshot = context_engine.capture_request_usage(prior_input, len(prior_input), [], provider)
+    rewritten = Message(role="system", content="Updated instructions")
+    history[0] = rewritten
+    calibration = context_engine.ContextTokenCalibration()
+    calibration.record(provider, 50, 100)
+    instruction = Message(role="user", source="runtime", content=context_engine._summary_request(8_192))
+    changes = [rewritten, *history[-2:], instruction]
+    local_delta = context_engine._fallback_context_estimate(changes, None, llm=provider)
+    limit = usage.context_tokens + calibration.provider_tokens(provider, local_delta)
+
+    outcome = await context_engine._maybe_summarize(
+        provider, history, 20_000, 0, False, force=True, calibration=calibration,
+        summary_input_token_limit=limit,
+    )
+    assert outcome.mode == "summary" and outcome.summary_retries == 0
+    assert len(provider.requests) == 1 and provider.requests[0][:-1] == history
+    with pytest.raises(context_engine._SummaryInputBudgetExceeded):
+        await context_engine._create_summary(provider, history, 1, input_token_limit=limit - 1,
+                                             calibration=calibration)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["missing_snapshot", "different_route", "retry"])
+async def test_summary_uses_full_estimate_without_a_verified_first_attempt(case):
+    provider = _Summary()
+    history = _history()
+    usage = TokenUsage(prompt_tokens=100, completion_tokens=20)
+    history[-3].usage = usage
+    if case != "missing_snapshot":
+        prior_route = _Summary()
+        if case == "different_route":
+            prior_route.model = "other-model"
+        usage._request_snapshot = context_engine.capture_request_usage(history[:-3], len(history) - 3, [], prior_route)
+    attempt = 2 if case == "retry" else 1
+    with pytest.raises(context_engine._SummaryInputBudgetExceeded):
+        await context_engine._create_summary(provider, history, attempt, input_token_limit=5_000)
+    assert not provider.requests
+
+
+@pytest.mark.asyncio
 async def test_summary_local_preflight_trims_whole_rounds_and_notes_unseen_history():
     provider = _Summary()
     history = _history()
@@ -346,8 +393,10 @@ async def test_reactive_reprojects_in_same_step_and_never_retries_output(tmp_pat
             assert len(provider.summary_provider.requests) == 2
             assert all("summaryRetries" in entry["data"] and "headTruncated" in entry["data"]
                        for entry in compactions)
-            assert all(entry["data"]["summaryPath"] == "shared" for entry in compactions)
-            assert all(event.summary_path == "shared" for event in events if isinstance(event, SummarizationEvent))
+            # Each rejection reports 13,000 tokens even as the request shrinks.
+            # With the measured ratio, only the independent summary fits.
+            assert [entry["data"]["summaryPath"] for entry in compactions] == ["independent"] * 2
+            assert [event.summary_path for event in events if isinstance(event, SummarizationEvent)] == ["independent"] * 2
             assert all(any(m.content == "Current task" or "Current task" in (m.earlier_user_messages or ())
                            for m in request) for request in provider.main_requests)
             assert len(provider.main_requests[1]) < len(provider.main_requests[0])
@@ -384,7 +433,8 @@ async def test_reactive_retries_do_not_execute_the_previous_tool_again(tmp_path)
     provider = _ReactiveProvider(1, tool_call=call)
     tool = CountedTool()
     agent = _agent(tmp_path, provider, tools=[tool], max_steps=2)
-    agent.messages.extend(_history(rounds=7, size=40)[1:])
+    # Leave enough old history to remove while retaining the latest tool result.
+    agent.messages.extend(_history(rounds=7, size=250)[1:])
     events = [event async for event in agent.run_events()]
     assert tool.calls == 1
     assert len(provider.main_requests) == 3
@@ -536,7 +586,13 @@ async def test_each_successful_request_gets_a_new_reactive_budget_in_provider_un
         max_steps=3, token_limit=20_000, context_engine=context,
     )]
     assert events[-1].stop_reason == StopReason.END_TURN, events[-1].final_content
-    assert llm.main_calls == 6 and len(llm.requests) == 3
+    assert llm.main_calls == 6
+    # Only the total-window fixture reports an actual input count. Repeating
+    # 13,000 against smaller requests eventually prices the summary over budget.
+    compactions = [event for event in events if isinstance(event, SummarizationEvent)]
+    expected_modes = ["summary", "fallback", "fallback"] if reserves_output else ["summary"] * 3
+    assert [event.mode for event in compactions] == expected_modes
+    assert len(llm.requests) == expected_modes.count("summary")
     reserve = 1_000 if reserves_output else 0
     expected = 12_000 - reserve - context_engine.REQUEST_INPUT_HEADROOM_TOKENS
     assert limits.count(expected) == 3, limits
