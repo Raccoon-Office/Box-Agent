@@ -1955,6 +1955,111 @@ async def test_wait_does_not_expose_an_invalid_ready_snapshot(defect):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["session.start", "session.send"])
+@pytest.mark.parametrize("event_first,error_frame", [(True, True), (True, False), (False, False)])
+async def test_lost_acceptance_uses_child_evidence_without_dispatching_twice(operation, event_first, error_frame):
+    calls = []
+    child = target()
+    def report():
+        broker.event({"version": 1, "sessionId": "parent", "event": {
+            **child, "operationId": calls[0]["operationId"], "seq": 1, "status": "running"}})
+
+    async def request(_, params):
+        calls.append(params)
+        if event_first:
+            report()
+        if error_frame:
+            return {"error": {"code": -32008, "message": "DEVICE_DELIVERY_UNKNOWN",
+                              "data": {"deviceId": "d", "delivery": "unknown"}}}
+        raise ConnectionError("receipt lost")
+
+    log = Log()
+    broker = DeviceDelegations("parent", request, lambda: "C1", log)
+    args = {"deviceId": "d", "instruction": "append", **({"sessionId": "s"} if operation == "session.send" else {})}
+    answer = await DeviceTool(broker, operation).invoke(args)
+    if not event_first:
+        assert not answer.success
+        report()
+        broker = DeviceDelegations("parent", request, lambda: "C1", log)
+        answer = await DeviceTool(broker, operation).invoke(args)
+    assert answer.success and answer.raw_output == {**child, "status": "accepted"}
+    assert len(calls) == 1
+    assert broker.operations[calls[0]["operationId"]]["status"] == "running"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed", [True, False])
+async def test_resume_distinguishes_durable_child_identity_from_a_committed_start_result(committed):
+    log, calls = Log(), []
+    async def request(_, params):
+        calls.append(params)
+        return {**target(turn=f"T{len(calls)}"), "status": "accepted"}
+
+    broker = DeviceDelegations("parent", request, lambda: "C1", log)
+    args = {"deviceId": "d", "instruction": "append"}
+    first = await DeviceTool(broker, "session.start").invoke(args)
+    if committed:
+        log.append("tool/result", {"message": {"name": "session_start"},
+                                   "result": {"success": True, "rawOutput": first.raw_output}})
+    broker = DeviceDelegations("parent", request, lambda: "C1", log)
+    second = await DeviceTool(broker, "session.start").invoke(args)
+    assert second.success
+    assert second.raw_output["turnId"] == ("T2" if committed else "T1")
+    assert len(calls) == (2 if committed else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["forbidden", "mismatched", "cancelled"])
+async def test_early_child_evidence_does_not_mask_explicit_refusal_bad_receipt_or_cancellation(failure):
+    log, calls = Log(), []
+    async def request(_, params):
+        calls.append(params)
+        if len(calls) == 2:
+            return {**target(), "status": "accepted"}
+        broker.event({"version": 1, "sessionId": "parent", "event": {
+            **target(), "operationId": params["operationId"], "seq": 1, "status": "running"}})
+        if failure == "mismatched":
+            return {**target(turn="wrong"), "status": "accepted"}
+        if failure == "cancelled":
+            raise asyncio.CancelledError()
+        raise RequestError(-32003, "DEVICE_NOT_AUTHORIZED")
+
+    broker = DeviceDelegations("parent", request, lambda: "C1", log)
+    expected = {"forbidden": RequestError, "mismatched": ValueError, "cancelled": asyncio.CancelledError}
+    with pytest.raises(expected[failure]):
+        await broker.start("d", "append")
+    assert next(iter(broker.operations.values()))["status"] == "running"
+    if failure != "cancelled":
+        broker = DeviceDelegations("parent", request, lambda: "C1", log)
+        result = await broker.start("d", "append")
+        assert result["status"] == "accepted"
+        assert len(calls) == 2 and calls[0] == calls[1]
+        assert broker.operations[result["operationId"]]["status"] == "running"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_event", [True, False])
+async def test_retry_restores_cloud_delivery_workspace_from_first_dispatch(late_event):
+    log, calls = Log(), []
+    async def request(_, params):
+        calls.append(params)
+        if len(calls) == 1:
+            raise ConnectionError("lost reply")
+        return {**target(), "status": "accepted"}
+
+    broker = DeviceDelegations("p", request, lambda: "C1", log, cwd="/mnt/user/workspaces/original/inputs")
+    with pytest.raises(RequestError):
+        await broker.start("d", "create file", artifact_delivery="cloud")
+    if late_event:
+        broker.event({"version": 1, "sessionId": "p", "event": {
+            **target(), "operationId": calls[0]["operationId"], "seq": 1, "status": "running"}})
+    restored = DeviceDelegations("p", request, lambda: "C1", log)
+    assert (await restored.start("d", "create file", artifact_delivery="cloud"))["turnId"] == "t"
+    assert calls == [calls[0]] * (1 if late_event else 2)
+    assert calls[0]["workspaceId"] == "original"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["session.start", "session.send"])
 async def test_start_and_send_retry_unknown_delivery_after_a_not_sent_attempt(operation):
     returned = iter(["not_sent", "unknown", "not_sent", "accepted"])
     calls = []
