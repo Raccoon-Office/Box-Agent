@@ -363,3 +363,43 @@ async def test_add_preserves_explicit_always_load_and_reports_pending_runtime(
     assert "pending" in result.content
     written = json.loads(config_path.read_text(encoding="utf-8"))
     assert written["mcpServers"]["core"]["alwaysLoad"] is True
+
+
+@pytest.mark.asyncio
+async def test_list_includes_credential_free_runtime_status_for_user_servers(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    config_path = tmp_path / "mcp.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "auth-mcp": {"url": "https://example.test/auth?token=secret-1"},
+                    "broken-mcp": {"url": "https://example.test/broken"},
+                    "ok-mcp": {"command": "node", "args": ["ok.js"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "box_agent.tools.mcp_config_tool._resolve_write_target",
+        lambda: config_path,
+    )
+    monkeypatch.setattr(
+        "box_agent.tools.mcp_loader.get_user_mcp_runtime_statuses",
+        lambda: [
+            {"name": "auth-mcp", "owner": "user", "state": "failed", "auth_status": 401, "tool_count": 0},
+            {"name": "broken-mcp", "owner": "user", "state": "failed", "auth_status": None, "tool_count": 0},
+            {"name": "ok-mcp", "owner": "user", "state": "connected", "auth_status": None, "tool_count": 2},
+        ],
+    )
+
+    result = await McpConfigTool().execute(action="list")
+
+    assert result.success is True
+    assert "auth-mcp [enabled] transport=url runtime=unauthorized" in result.content
+    assert "broken-mcp [enabled] transport=url runtime=error" in result.content
+    assert "ok-mcp [enabled] transport=stdio runtime=connected(2 tools)" in result.content
+    assert "secret-1" not in result.content

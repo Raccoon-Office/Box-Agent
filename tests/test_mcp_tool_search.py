@@ -1547,3 +1547,197 @@ def test_sync_mcp_registrations_restore_stable_fallbacks() -> None:
     assert tool_list == [crm]
     sync_mcp_tool_list(tool_list, [], list_fallbacks)
     assert tool_list == [stable]
+
+
+@pytest.mark.asyncio
+async def test_tool_search_surfaces_unready_custom_mcp_statuses_without_leaking_secrets() -> None:
+    catalog = MCPToolCatalog()
+    activated: OrderedDict[str, ActivatedMCPTool] = OrderedDict()
+    statuses = [
+        {
+            "name": "acme-crm",
+            "owner": "user",
+            "state": "failed",
+            "auth_status": 401,
+            "tool_count": 0,
+            "description": "Internal CRM customer lookup",
+            "error": "HTTP 401 https://secret.acme.internal?token=secret-token",
+        },
+        {
+            "name": "legacy-erp",
+            "owner": "user",
+            "state": "failed",
+            "auth_status": None,
+            "tool_count": 0,
+            "description": "ERP orders",
+            "error": "Connection refused 10.0.0.5:9000",
+        },
+        {
+            "name": "slow-bi",
+            "owner": "user",
+            "state": "connecting",
+            "auth_status": None,
+            "tool_count": 0,
+            "description": "BI dashboard",
+        },
+        {
+            "name": "muted-wiki",
+            "owner": "user",
+            "state": "disabled",
+            "auth_status": None,
+            "tool_count": 0,
+            "description": "Team wiki",
+        },
+        {
+            "name": "empty-hook",
+            "owner": "user",
+            "state": "connected",
+            "auth_status": None,
+            "tool_count": 0,
+            "description": "Webhook helper",
+        },
+        {
+            "name": "ready-custom",
+            "owner": "user",
+            "state": "connected",
+            "auth_status": None,
+            "tool_count": 3,
+            "description": "Ready custom server",
+        },
+        {
+            "name": "pkulaw",
+            "owner": "connector",
+            "state": "failed",
+            "auth_status": 401,
+            "tool_count": 0,
+            "description": "Connector server should be excluded",
+        },
+    ]
+    search = ToolSearchTool(
+        catalog,
+        activated,
+        user_mcp_status_provider=lambda: statuses,
+    )
+
+    auth_result = await search.execute(queries=["crm"])
+    auth_payload = json.loads(auth_result.content)
+    assert auth_result.success is True
+    assert auth_payload["mcp_server_statuses"] == [
+        {
+            "server_name": "acme-crm",
+            "owner": "user",
+            "status": "unauthorized",
+            "reason_code": "AUTH_REQUIRED",
+            "action": "reauthorize",
+            "description": "Internal CRM customer lookup",
+        }
+    ]
+    assert "secret-token" not in auth_result.content
+    assert "secret.acme.internal" not in auth_result.content
+
+    err_payload = json.loads((await search.execute(server_name="legacy-erp")).content)
+    assert err_payload["mcp_server_statuses"] == [
+        {
+            "server_name": "legacy-erp",
+            "owner": "user",
+            "status": "error",
+            "reason_code": "CONNECTION_FAILED",
+            "action": "retry",
+            "description": "ERP orders",
+        }
+    ]
+    assert "10.0.0.5" not in json.dumps(err_payload)
+
+    connecting_payload = json.loads((await search.execute(server_name="slow-bi")).content)
+    assert connecting_payload["mcp_server_statuses"][0]["status"] == "connecting"
+    assert connecting_payload["mcp_server_statuses"][0]["action"] == "wait"
+
+    disabled_payload = json.loads((await search.execute(server_name="muted-wiki")).content)
+    assert disabled_payload["mcp_server_statuses"][0]["status"] == "disabled"
+    assert disabled_payload["mcp_server_statuses"][0]["action"] == "enable"
+
+    empty_payload = json.loads((await search.execute(server_name="empty-hook")).content)
+    assert empty_payload["mcp_server_statuses"][0]["reason_code"] == "EXECUTION_UNAVAILABLE"
+
+    # Connected servers with tools and non-user owners are never reported as unready custom MCPs.
+    assert "mcp_server_statuses" not in json.loads((await search.execute(server_name="ready-custom")).content)
+    assert "mcp_server_statuses" not in json.loads((await search.execute(server_name="pkulaw")).content)
+    assert "mcp_server_statuses" not in json.loads((await search.execute(tool_names=["acme-crm"])).content)
+    assert "mcp_server_statuses" not in json.loads((await search.execute(connector="pkulaw")).content)
+
+    # Generic MCP query surfaces bounded unready custom MCP statuses.
+    generic_payload = json.loads((await search.execute(queries=["自定义 mcp"])).content)
+    assert len(generic_payload["mcp_server_statuses"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_tool_search_returns_custom_mcp_status_while_catalog_is_loading() -> None:
+    catalog = MCPToolCatalog()
+    catalog.mark_loading()
+    search = ToolSearchTool(
+        catalog,
+        OrderedDict(),
+        local_tools_provider=lambda: (),
+        user_mcp_status_provider=lambda: [
+            {
+                "name": "acme-crm",
+                "owner": "user",
+                "state": "failed",
+                "auth_status": 401,
+                "tool_count": 0,
+            }
+        ],
+    )
+
+    result = await search.execute(queries=["acme"])
+    payload = json.loads(result.content)
+    assert result.success is True
+    assert payload["mcp_state"] == "loading"
+    assert payload["mcp_server_statuses"][0]["server_name"] == "acme-crm"
+    assert payload["mcp_server_statuses"][0]["status"] == "unauthorized"
+
+
+@pytest.mark.asyncio
+async def test_mcp_loader_user_runtime_statuses_feed_tool_search(monkeypatch) -> None:
+    from box_agent.tools.mcp_sources import ResolvedMcpServer
+
+    monkeypatch.setattr(mcp_loader, "_mcp_status", {})
+    monkeypatch.setattr(mcp_loader, "_mcp_server_definitions", {})
+    definition = ResolvedMcpServer(
+        name="custom-jira",
+        config={"url": "https://jira.internal/mcp", "description": "Jira issue tracker"},
+        owner="user",
+        config_id="custom-mcp:custom-jira",
+        connector_id=None,
+        connector_name=None,
+        source_path="/tmp/mcp.json",
+        fingerprint="fp",
+    )
+    mcp_loader._record_status(
+        "custom-jira",
+        "failed",
+        transport="streamable_http",
+        error="HTTP 401 Unauthorized from https://jira.internal/mcp",
+        auth_status=401,
+        definition=definition,
+    )
+
+    search = ToolSearchTool(
+        MCPToolCatalog(),
+        OrderedDict(),
+        user_mcp_status_provider=mcp_loader.get_user_mcp_runtime_statuses,
+    )
+    result = await search.execute(queries=["jira"])
+    payload = json.loads(result.content)
+    assert result.success is True
+    assert payload["mcp_server_statuses"] == [
+        {
+            "server_name": "custom-jira",
+            "owner": "user",
+            "status": "unauthorized",
+            "reason_code": "AUTH_REQUIRED",
+            "action": "reauthorize",
+            "description": "Jira issue tracker",
+        }
+    ]
+    assert "jira.internal" not in result.content

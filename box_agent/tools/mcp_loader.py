@@ -2377,6 +2377,7 @@ class McpServerStatus:
     tools: list = field(default_factory=list)
     error: str | None = None
     auth_status: int | None = None
+    description: str = ""
 
 
 _mcp_status: dict[str, McpServerStatus] = {}
@@ -2491,6 +2492,12 @@ def _record_status(
         elif "HTTP 403" in error or "Authorization failed" in error:
             auth_status = 403
     definition = definition or _mcp_server_definitions.get(name)
+    raw_description = definition.config.get("description") if definition else None
+    description = (
+        " ".join(raw_description.split())[:256]
+        if isinstance(raw_description, str) and raw_description.strip()
+        else ""
+    )
     _mcp_status[name] = McpServerStatus(
         name=name,
         state=state,
@@ -2502,6 +2509,7 @@ def _record_status(
         transport=transport,
         tool_count=tool_count, tools=tools or [], error=error,
         auth_status=auth_status,
+        description=description,
     )
 
 
@@ -2569,6 +2577,22 @@ def get_mcp_status() -> list[dict]:
             entry["browser"] = browser
         statuses.append(entry)
     return statuses
+
+
+def get_user_mcp_runtime_statuses() -> list[dict]:
+    """Return credential-free runtime status summaries for user-configured MCP servers."""
+    return [
+        {
+            "name": s.name,
+            "owner": s.owner,
+            "state": s.state,
+            "auth_status": s.auth_status,
+            "tool_count": s.tool_count,
+            "description": s.description,
+        }
+        for s in _mcp_status.values()
+        if s.owner == "user"
+    ]
 
 
 def _determine_connection_type(server_config: dict) -> ConnectionType:

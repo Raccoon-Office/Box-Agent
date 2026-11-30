@@ -548,6 +548,7 @@ class Agent:
                 deferred_mcp=deferred_mcp_loading_enabled,
                 allowed_connector_ids_provider=allowed_connector_ids_provider,
             )
+            from .tools.mcp_loader import get_user_mcp_runtime_statuses
             self.tools["tool_search"] = ToolSearchTool(
                 catalog,
                 self.activated_mcp_tools,
@@ -561,6 +562,9 @@ class Agent:
                 activated_local_tools=self.activated_local_tools,
                 allowed_connector_ids_provider=allowed_connector_ids_provider,
                 connector_discovery=self.connector_discovery,
+                user_mcp_status_provider=(
+                    get_user_mcp_runtime_statuses if deferred_mcp_loading_enabled else None
+                ),
             )
             if self.stable_prefix:
                 from .tools.tool_call_tool import CallTool
