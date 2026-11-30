@@ -103,9 +103,10 @@ class FixtureLLM:
         results = [message for message in messages if message.role == "tool"]
         has_results = bool(results)
         mode = scenario.get()
-        if mode == "shell_exit":
+        if mode in {"shell_exit", "shell_wait"}:
             if not has_results:
-                invocation = call("bash", {"command": "exit 23"}, 0)
+                command = "exit 23" if mode == "shell_exit" else 'python timer.py'
+                invocation = call("bash", {"command": command}, 0)
                 yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[invocation])
             else:
                 result = next(message for message in messages if message.role == "tool")

@@ -425,6 +425,7 @@ class GenerateImageTool(Tool):
     """Generate an image through a configured HTTP service and save it locally."""
 
     aliases = ("image_generate",)
+    cancel_on_agent_cancel = True
     parallel_safe = True  # independent HTTP calls, output_path per call — no shared state
 
     def __init__(

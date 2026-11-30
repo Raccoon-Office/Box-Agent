@@ -18,14 +18,17 @@ from box_agent.schema import LLMProvider, StreamEvent
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("partial_output", [False, True])
-async def test_acp_cancel_wakes_stalled_model_and_keeps_sessions_usable(tmp_path, partial_output):
+@pytest.mark.parametrize("user_stop", [False, True])
+async def test_acp_cancel_wakes_stalled_model_and_keeps_sessions_usable(tmp_path, partial_output, user_stop):
     started, closed = asyncio.Event(), asyncio.Event()
     other_started, release_other = asyncio.Event(), asyncio.Event()
+    model_inputs = []
 
     class Model:
         calls = 0
 
         async def generate_stream(self, messages, tools=None, **kwargs):
+            model_inputs.append(list(messages))
             self.calls += 1
             if self.calls == 1:
                 try:
@@ -63,7 +66,11 @@ async def test_acp_cancel_wakes_stalled_model_and_keeps_sessions_usable(tmp_path
         await asyncio.wait_for(started.wait(), 2)
         other_pending = asyncio.create_task(prompt(second.sessionId))
         await asyncio.wait_for(other_started.wait(), 2)
-        await agent.cancel(**acp_params(SimpleNamespace(sessionId=first.sessionId)))
+        await agent.cancel(first.sessionId, cancelReason="user", turnId="an-older-turn")
+        assert not agent._sessions[first.sessionId].cancelled
+        reason = {"cancelReason": "user"} if user_stop else {}
+        await agent.cancel(first.sessionId, **reason)
+        await agent.cancel(first.sessionId, **reason)
         response = await asyncio.wait_for(asyncio.shield(pending), 1)
         assert response.stopReason == "cancelled"
         assert closed.is_set()
@@ -71,12 +78,24 @@ async def test_acp_cancel_wakes_stalled_model_and_keeps_sessions_usable(tmp_path
         assert not state._prompt_in_progress
         assert not state.run_handle.is_active
         assert not other_pending.done(), "cancelling one run must not interrupt another"
+        assert len(model_inputs) == 2
         release_other.set()
         other = await asyncio.wait_for(other_pending, 2)
         assert other.stopReason == "end_turn"
         # No runtime restart or replacement session is needed to send again.
         resumed = await asyncio.wait_for(prompt(first.sessionId), 2)
         assert resumed.stopReason == "end_turn"
+        def markers(messages):
+            return [m for m in messages if m.name == "turn_aborted"]
+        assert not markers(model_inputs[1])
+        saved = markers(state.agent.session_log.replay().messages)
+        live = markers(model_inputs[-1])
+        assert len(live) == len(saved) == int(user_stop)
+        if user_stop:
+            assert live[0].source == saved[0].source == "runtime"
+            assert live[0].role == "user" and live[0].content == saved[0].content
+            assert "The user stopped this turn." in live[0].content
+            assert model_inputs[-1].index(live[0]) < len(model_inputs[-1]) - 1
     finally:
         pending.cancel()
         await asyncio.gather(pending, return_exceptions=True)

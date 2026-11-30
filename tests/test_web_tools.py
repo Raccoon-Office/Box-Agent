@@ -11,6 +11,7 @@ import pytest
 from box_agent.mcp_servers.web_extract import WebExtractTool
 from box_agent.tools import mcp_loader, web_tools
 from box_agent.tools.base import ToolInvocationContext, ToolResult, bind_tool_cancellation
+from box_agent.tools.engine.execution import stream_tool_invocation
 from box_agent.tools.mcp_tool_catalog import MCPToolCatalog
 from box_agent.tools.web_tools import FirstPartyWebTool, create_web_tools
 from tests.test_mcp_tool_search import FakeMCPTool
@@ -71,7 +72,6 @@ async def test_cancelling_one_call_preserves_shared_connection_loading(web_backe
     ready = asyncio.Event()
 
     async def load():
-        started.set()
         await ready.wait()
         backend = FakeMCPTool("web_extract", "box-agent-web-extract")
         catalog.replace_server(backend.server_name, [backend])
@@ -79,20 +79,30 @@ async def test_cancelling_one_call_preserves_shared_connection_loading(web_backe
     shared = asyncio.create_task(load())
 
     async def wait(server_name):
+        started.set()
         await asyncio.shield(shared)
 
     monkeypatch.setattr(mcp_loader, "wait_for_mcp_server", wait)
     proxy = FirstPartyWebTool("web_extract")
-    first = asyncio.create_task(proxy.invoke({"url": "https://example.org"}))
-    await started.wait()
-    await asyncio.sleep(0)
-    first.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await first
-    assert not shared.done()
-    ready.set()
+    cancel = asyncio.Event()
+
+    async def invoke():
+        return [record async for record in stream_tool_invocation(
+            proxy, {"url": "https://example.org"}, is_cancelled=cancel.is_set,
+        )]
+
+    first = asyncio.create_task(invoke())
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        cancel.set()
+        records = await asyncio.wait_for(first, 2)
+        assert not records[-1].result.success and "cancelled" in records[-1].result.error
+        assert not shared.done()
+    finally:
+        ready.set()
+        first.cancel()
+        await asyncio.gather(first, shared, return_exceptions=True)
     assert (await proxy.invoke({"url": "https://example.org"})).success
-    await shared
 
 
 @pytest.mark.asyncio

@@ -72,7 +72,7 @@ async def _timeout_compat(delay: float) -> AsyncIterator[None]:
 
 _timeout = asyncio.timeout if sys.version_info >= (3, 11) else _timeout_compat
 
-from mcp import ClientSession, StdioServerParameters, types
+from mcp import StdioServerParameters, types
 from mcp.client.sse import sse_client
 from mcp.client.stdio import get_default_environment, stdio_client
 from mcp.shared.exceptions import McpError
@@ -112,6 +112,7 @@ from .browser_tool_names import (
     public_browser_tool_text,
 )
 from .mcp_bootstrap import is_default_hosted_search_url
+from .mcp_session import ClientSession
 from .mcp_apps import (
     MCP_APP_MODEL_GUIDANCE,
     MCPAppsClientSession, McpAppError, UI_MIME_TYPE, bounded_json,
@@ -947,6 +948,7 @@ class MCPTool(Tool):
     """Wrapper for MCP tools with timeout handling."""
 
     uses_invocation_context = True
+    cancel_on_agent_cancel = True
 
     def __init__(
         self,
@@ -1471,6 +1473,9 @@ class MCPTool(Tool):
                 image_source=image_source,
             )
 
+        except asyncio.CancelledError:
+            release_browser_runtime_after_call = browser_runtime_acquired
+            raise
         except TimeoutError:
             release_browser_runtime_after_call = browser_runtime_acquired
             if waiting_for_concurrency_slot:

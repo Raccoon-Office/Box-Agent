@@ -29,7 +29,7 @@ from pydantic import Field, model_validator
 from ..config import ToolsConfig
 from ..payload_privacy import redact_diagnostic_text
 from .chat_references import bash_chat_mutation_error
-from .base import Tool, ToolResult
+from .base import Tool, ToolResult, tool_cancellation_requested
 from .argument_limits import MAX_BASH_COMMAND_CHARS
 from .pptx_safety import (
     detect_pptx_image_status_command_bypass,
@@ -1899,6 +1899,12 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
             elif timeout > self.max_timeout_seconds:
                 timeout = self.max_timeout_seconds
 
+            if tool_cancellation_requested():
+                error = "Command cancelled before launch."
+                return BashOutputResult(
+                    success=False, error=error, stdout="", stderr=error, exit_code=-1,
+                )
+
             if run_in_background:
                 # Background execution: Create isolated process
                 bash_id = str(uuid.uuid4())[:8]
@@ -1943,6 +1949,13 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     deadline = time.monotonic() + timeout
                     resource_error: str | None = None
                     while not communicate_task.done():
+                        if tool_cancellation_requested():
+                            # The finally block reaps the foreground tree before the
+                            # tool returns. Earlier external effects may still exist.
+                            error = "Foreground command interrupted. Verify any partial effects before retrying."
+                            return BashOutputResult(
+                                success=False, error=error, stdout="", stderr=error, exit_code=-1,
+                            )
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             break
