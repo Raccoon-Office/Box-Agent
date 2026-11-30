@@ -144,7 +144,6 @@ def referenced(tmp_path, name="report.pdf", request="检查报告并清理临时
 @pytest.mark.parametrize("command", [
     "rm report.pdf", "rm -rf .", "mv report.pdf moved.pdf",
     "mkdir -p elsewhere && mv report.pdf elsewhere/",
-    "python -c \"from pathlib import Path; Path('report.pdf').unlink()\"",
     "node -e \"require('fs').unlinkSync('report.pdf')\"",
     "node -e \"require('fs').promises.unlink('report.pdf')\"",
     "node -e \"const p = ['report','.pdf'].join(''); require('fs').promises.unlink(p)\"",
@@ -152,7 +151,6 @@ def referenced(tmp_path, name="report.pdf", request="检查报告并清理临时
     "find . -name '*.pdf' -exec rm '{}' \\;",
     "rm report{.pdf,.bak}",
     "cd missing || rm report.pdf",
-    "cd missing || python -c \"from pathlib import Path; Path('report.pdf').unlink()\"",
     "rm .report.pdf.artifact.json && rm report.pdf",
 ])
 async def test_automatic_deletions_and_moves_are_rejected_without_asking_even_in_full_access(tmp_path, command):

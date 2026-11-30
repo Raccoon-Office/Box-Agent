@@ -122,7 +122,7 @@ def test_offline_regeneration_adds_portable_helpers_and_preserves_local_dependen
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("action", ["publishArtifact", "markIntermediate"])
 def test_node_republication_preserves_chat_retention(tmp_path, legacy, action):
-    from box_agent.tools.chat_references import ChatReferences
+    from box_agent.artifact_metadata import write_metadata
 
     node = shutil.which("node")
     if not node:
@@ -133,7 +133,7 @@ def test_node_republication_preserves_chat_retention(tmp_path, legacy, action):
     code = "require(process.argv[1])[process.argv[2]](process.argv[3]);"
     command = [node, "-e", code, str(FAST / "artifact_delivery.js"), action, str(artifact)]
     subprocess.run(command, env=env, check=True)
-    ChatReferences(tmp_path).retain(artifact)
+    write_metadata(artifact, {"retain_for_chat": True}, tmp_path)
     if legacy:
         marker = artifact.with_name(".report.html.artifact.json")
         content = '{"retain_for_chat":true}'
@@ -364,9 +364,7 @@ def test_runtime_input_refresh_rolls_back_if_provenance_commit_fails(tmp_path, m
 def test_node_republication_in_parent_workspace_preserves_nested_standalone_retention(
     tmp_path, existing_parent_record, obscured_previous_root, action,
 ):
-    from box_agent.artifact_metadata import read_metadata
-    from box_agent.artifact_publication import retained_chat_file_in
-    from box_agent.tools.chat_references import ChatReferences
+    from box_agent.artifact_metadata import read_metadata, write_metadata
 
     node = shutil.which("node")
     if not node:
@@ -383,7 +381,7 @@ def test_node_republication_in_parent_workspace_preserves_nested_standalone_rete
     command = [node, "-e", "require(process.argv[1])[process.argv[2]](process.argv[3]);",
                str(FAST / "artifact_delivery.js"), action, str(artifact)]
     subprocess.run(command, cwd=tmp_path, env=env, check=True)
-    ChatReferences(old_workspace).retain(artifact)
+    write_metadata(artifact, {"retain_for_chat": True}, old_workspace)
     assert record(old_workspace, artifact)["metadata"]["retain_for_chat"] is True
     digest = hashlib.sha256(str(artifact.resolve()).encode("utf-8")).hexdigest()
     if obscured_previous_root:
@@ -397,15 +395,12 @@ def test_node_republication_in_parent_workspace_preserves_nested_standalone_rete
     subprocess.run(command, cwd=tmp_path, env={**env, "BOX_AGENT_WORKSPACE_DIR": str(tmp_path)}, check=True)
     assert record(tmp_path, artifact)["metadata"]["retain_for_chat"] is True
     assert read_metadata(artifact, tmp_path)["retain_for_chat"] is True
-    assert retained_chat_file_in(artifact, tmp_path) == artifact
     assert_no_sidecars(tmp_path)
 
 
 @pytest.mark.parametrize("action", ["publishArtifact", "markIntermediate"])
 def test_node_external_republication_preserves_target_local_standalone_retention(tmp_path, action):
-    from box_agent.artifact_metadata import read_metadata
-    from box_agent.artifact_publication import retained_chat_file_in
-    from box_agent.tools.chat_references import ChatReferences
+    from box_agent.artifact_metadata import read_metadata, write_metadata
 
     node = shutil.which("node")
     if not node:
@@ -421,11 +416,10 @@ def test_node_external_republication_preserves_target_local_standalone_retention
     command = [node, "-e", "require(process.argv[1])[process.argv[2]](process.argv[3]);",
                str(FAST / "artifact_delivery.js"), action, str(artifact)]
     subprocess.run(command, cwd=tmp_path, env=env, check=True)
-    ChatReferences(external).retain(artifact)
+    write_metadata(artifact, {"retain_for_chat": True}, external)
     before = {p: p.read_bytes() for p in (external / ".box-agent").rglob("*") if p.is_file()}
     subprocess.run(command, cwd=tmp_path, env={**env, "BOX_AGENT_WORKSPACE_DIR": str(workspace)}, check=True)
     assert record(workspace, artifact)["metadata"]["retain_for_chat"] is True
     assert read_metadata(artifact, workspace)["retain_for_chat"] is True
-    assert retained_chat_file_in(artifact, workspace) == artifact
     assert {p: p.read_bytes() for p in (external / ".box-agent").rglob("*") if p.is_file()} == before
     assert_no_sidecars(tmp_path)

@@ -730,7 +730,15 @@ class ChatReferences:
     def _check_mutations(self, name: str, arguments: dict, approval: dict | None) -> tuple[ToolResult | None, frozenset[Path]]:
         impacted = []
         try:
-            changes = list(dict.fromkeys(mutations(name, arguments, self.root, python_runtime=False)))
+            changes = mutations(name, arguments, self.root, python_runtime=name == "bash")
+            if name == "bash":
+                # Keep explicit human-requested Python deletions eligible for confirmation
+                # without rejecting unexecuted function definitions or heredoc script writes.
+                changes.extend(
+                    change for change in mutations(name, arguments, self.root)
+                    if self.explicit_delete(change.path)
+                )
+            changes = list(dict.fromkeys(changes))
             for change in changes:
                 refs = self.paths.copy() if change.operation == "unresolved" else self.affected(change.path)
                 if refs:
@@ -841,7 +849,7 @@ def chat_mutation_error(path: Path, operation="write", workspace: str | Path | N
     return ToolResult(success=False, error=f"CHAT_REFERENCE_PROTECTED: Cleanup skipped; keep {path} available to chat; do not {operation} it as cleanup. Stop cleanup retries and continue the task. Normal edits and appends are allowed. Put future disposable scripts in $BOX_AGENT_SCRATCH_DIR and let the session clean them.")
 
 
-def bash_chat_mutation_error(command: str, workspace: Path, *, python_runtime=False, retention_workspace: str | Path | None = None) -> ToolResult | None:
+def bash_chat_mutation_error(command: str, workspace: Path, *, python_runtime=True, retention_workspace: str | Path | None = None) -> ToolResult | None:
     for mutation in dict.fromkeys(mutations("bash", {"command": command}, workspace, python_runtime=python_runtime)):
         if denied := chat_mutation_error(mutation.path, mutation.operation, retention_workspace or workspace):
             return denied

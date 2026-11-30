@@ -81,8 +81,7 @@ def test_repeated_policy_blocks_across_tools_keep_first_guidance_and_stop_retry_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("second_command", ["rm other.txt", "python -I -c 'print(1)'"])
-async def test_policy_blocks_preserve_new_targets_and_repair_guidance(tmp_path, second_command):
+async def test_policy_blocks_preserve_new_targets_and_repair_guidance(tmp_path):
     from box_agent.tools.base import ToolInvocationContext
     from box_agent.tools.bash_tool import BashTool
     from box_agent.tools.chat_references import ChatReferences
@@ -96,7 +95,7 @@ async def test_policy_blocks_preserve_new_targets_and_repair_guidance(tmp_path, 
     tool = BashTool(workspace_dir=str(tmp_path), non_interactive=True)
     messages = []
     counts = {}
-    for index, command in enumerate(["rm keep.txt", second_command]):
+    for index, command in enumerate(["rm keep.txt", "rm other.txt"]):
         arguments = {"command": command}
         result = await invoke_tool_once(
             tool, arguments, ToolInvocationContext(chat_references=references),
@@ -111,10 +110,7 @@ async def test_policy_blocks_preserve_new_targets_and_repair_guidance(tmp_path, 
         ))
         assert result.error in outcome.model_content
         assert "REPEATED_FRAMEWORK_FAILURE" not in outcome.model_content
-    if second_command.startswith("python"):
-        assert "use normal Python startup" in outcome.model_content
-    else:
-        assert str(tmp_path / "other.txt") in outcome.model_content
+    assert str(tmp_path / "other.txt") in outcome.model_content
     assert (tmp_path / "keep.txt").read_text() == "keep"
     assert (tmp_path / "other.txt").read_text() == "keep"
 

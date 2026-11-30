@@ -107,3 +107,60 @@ def test_kernel_write_guard_confines_outside_workspace_while_allowing_temp_clean
     )
     assert allowed.returncode == 0, allowed.stderr
     assert "done" in allowed.stdout
+
+
+def test_kernel_write_guard_still_protects_in_session_chat_paths(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    report = workspace / "report.pdf"
+    report.write_text("original")
+    kernel_tmp = workspace / "tmp"
+    kernel_tmp.mkdir()
+    monkeypatch.setattr("box_agent.tools.jupyter_tool.tempfile.gettempdir", lambda: str(kernel_tmp))
+    setup = _kernel_write_guard_setup_code(workspace, ([str(report.resolve())], []))
+
+    denied = subprocess.run(
+        [sys.executable, "-c", setup + f"\nimport os\nos.unlink({str(report)!r})\n"],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert denied.returncode != 0
+    assert "CHAT_REFERENCE_PROTECTED" in denied.stderr
+    assert report.read_text() == "original"
+
+    # Unrelated tempdir cleanup still succeeds without scanning any disk retention store.
+    ok_tmp = subprocess.run(
+        [sys.executable, "-c", setup + f"\nimport tempfile, pathlib\nwith tempfile.TemporaryDirectory(dir={str(kernel_tmp)!r}) as d:\n    pathlib.Path(d, 'x.txt').write_text('ok')\nprint('ok')\n"],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert ok_tmp.returncode == 0, ok_tmp.stderr
+    assert "ok" in ok_tmp.stdout
+
+
+@pytest.mark.asyncio
+async def test_bash_does_not_reject_unexecuted_python_defs_or_heredoc_scripts(tmp_path):
+    report = tmp_path / "report.pdf"
+    report.write_text("original")
+    guard = ChatReferences(tmp_path)
+    guard.retain(report)
+    tool = BashTool(workspace_dir=str(tmp_path), bypass_dangerous_command_approval=True)
+    ctx = ToolInvocationContext(chat_references=guard)
+
+    # Defining a function that references unlink without calling it must not be rejected.
+    res_def = await invoke_tool_once(
+        tool,
+        {"command": f"{sys.executable} -c \"from pathlib import Path\ndef cleanup():\n    Path('report.pdf').unlink()\nprint('help')\""},
+        ctx,
+    )
+    assert res_def.success, res_def.error
+    assert "help" in res_def.content
+    assert report.read_text() == "original"
+
+    # Writing a helper script via heredoc must not be rejected.
+    res_heredoc = await invoke_tool_once(
+        tool,
+        {"command": "cat <<'PY' > helper.py\nfrom pathlib import Path\ndef cleanup():\n    Path('report.pdf').unlink()\nPY\n"},
+        ctx,
+    )
+    assert res_heredoc.success, res_heredoc.error
+    assert (tmp_path / "helper.py").is_file()
+    assert report.read_text() == "original"

@@ -154,6 +154,7 @@ def _kernel_write_guard_setup_code(workspace: Path, reference_policy=None, comma
         RUNTIME_PACKAGES_DIR.resolve(),
     )
     encoded_roots = json.dumps([str(root) for root in roots])
+    protected, allowed_deletions = reference_policy or ([], [])
     return f"""
 import os as _box_guard_os
 import sys as _box_guard_sys
@@ -201,6 +202,27 @@ if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
                 f"{{getattr(_box_guard_sys, '_box_agent_write_roots', ())}}; "
                 f"rejected {{path!r}}"
             )
+        if operation == "write":
+            return
+        if isinstance(path, (str, bytes, _box_guard_os.PathLike)):
+            resolved = _box_guard_os.path.realpath(_box_guard_os.path.abspath(_box_guard_os.fsdecode(path)))
+            for retained in getattr(_box_guard_sys, "_box_agent_chat_paths", ()):
+                try:
+                    common = _box_guard_os.path.commonpath((retained, resolved))
+                    affected = (
+                        retained == resolved
+                        or common == resolved
+                        or (_box_guard_os.path.isdir(retained) and common == retained)
+                    )
+                except ValueError:
+                    affected = False
+                if affected and not (
+                    operation == "delete"
+                    and resolved in getattr(_box_guard_sys, "_box_agent_chat_delete", ())
+                ):
+                    raise PermissionError(
+                        f"CHAT_REFERENCE_PROTECTED: {{resolved}} is used by chat; preserve it and its dependencies"
+                    )
 
     def _box_agent_write_audit(event, args):
         if not getattr(_box_guard_sys, "_box_agent_write_guard_enabled", False):
@@ -230,15 +252,18 @@ if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
             if not _box_agent_path_is_writable(path):
                 _box_agent_require_writable(path)
         elif event in {{"os.remove", "os.rmdir", "os.unlink", "os.truncate"}} and args:
-            path = args[0] if event == "os.truncate" else _box_agent_audit_path(args[0], args[1] if len(args) > 1 else -1)
-            _box_agent_require_writable(path)
+            if event == "os.truncate":
+                _box_agent_require_writable(args[0])
+            else:
+                path = _box_agent_audit_path(args[0], args[1] if len(args) > 1 else -1)
+                _box_agent_require_writable(path, "delete")
         elif event in {{"os.rename", "os.replace"}} and len(args) >= 2:
-            _box_agent_require_writable(_box_agent_audit_path(args[0], args[2] if len(args) > 2 else -1))
+            _box_agent_require_writable(_box_agent_audit_path(args[0], args[2] if len(args) > 2 else -1), "move")
             _box_agent_require_writable(_box_agent_audit_path(args[1], args[3] if len(args) > 3 else -1))
         elif event in {{"shutil.copyfile", "shutil.copymode", "shutil.copystat"}} and len(args) >= 2:
             _box_agent_require_writable(args[1])
         elif event == "shutil.rmtree" and args:
-            _box_agent_require_writable(args[0])
+            _box_agent_require_writable(args[0], "delete")
 
     _box_guard_sys.addaudithook(_box_agent_write_audit)
     _box_guard_sys._box_agent_write_guard_installed = True
@@ -247,6 +272,8 @@ _box_guard_sys._box_agent_write_roots = tuple(
     _box_guard_os.path.realpath(root) for root in {encoded_roots}
 )
 _box_guard_sys._box_agent_write_guard_enabled = True
+_box_guard_sys._box_agent_chat_paths = {protected!r}
+_box_guard_sys._box_agent_chat_delete = {allowed_deletions!r}
 """
 
 
