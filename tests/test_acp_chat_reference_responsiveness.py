@@ -122,7 +122,7 @@ async def test_acp_scratch_reference_and_concurrent_goal_survive_log_reopen(tmp_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("direct_bash", [False, True])
-async def test_slow_cleanup_check_keeps_other_session_execution_and_updates_responsive(tmp_path, monkeypatch, direct_bash):
+async def test_slow_cleanup_check_keeps_other_session_execution_and_updates_responsive(tmp_path, monkeypatch, direct_bash, posix_shell):
     import box_agent.tools.chat_references as references
 
     command_text = "rm -rf cache"
@@ -187,7 +187,7 @@ async def test_slow_cleanup_check_keeps_other_session_execution_and_updates_resp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("direct_bash", [False, True])
-async def test_cancelled_reference_check_never_executes_pending_cleanup(tmp_path, monkeypatch, direct_bash):
+async def test_cancelled_reference_check_never_executes_pending_cleanup(tmp_path, monkeypatch, direct_bash, posix_shell):
     import box_agent.tools.chat_references as references
     from box_agent.tools.base import ToolInvocationContext
     from box_agent.tools.engine.execution import invoke_tool_once

@@ -97,8 +97,11 @@ async def test_bash_can_call_a_nested_sdk_writer(tmp_path, monkeypatch, disjoint
         assert result.success, result.error
         print('nested committed', flush=True)
     ''')
+    script = tmp_path / 'nested writer.py'
+    script.write_text(source, encoding='utf-8')
+    command = shlex.join([Path(sys.executable).as_posix(), script.as_posix()])
     result = await asyncio.wait_for(BashTool(workspace_dir=str(tmp_path), allow_full_access=True).invoke({
-        'command': shlex.quote(sys.executable) + ' -c ' + shlex.quote(source), 'timeout': 15,
+        'command': command, 'timeout': 15,
     }), 20)
     assert result.success, result.error
     assert 'nested committed' in result.content
@@ -278,8 +281,13 @@ async def test_publish_rechecks_destination_after_async_sealing(tmp_path, monkey
         result = await original(function, *args, **kwargs)
         if not moved:
             moved = True
-            (workspace / 'output').rename(outside)
-            (workspace / 'output').symlink_to(outside, target_is_directory=True)
+            if os.name == 'nt':
+                # The seal handle prevents moving its directory on Windows.
+                outside.mkdir()
+                (workspace / 'output' / 'report.pdf').symlink_to(outside / 'report.pdf')
+            else:
+                (workspace / 'output').rename(outside)
+                (workspace / 'output').symlink_to(outside, target_is_directory=True)
         return result
     monkeypatch.setattr(asyncio, 'to_thread', interleave)
     result = await tool.invoke({'action': 'commit', 'write_id': begin.raw_output['write_id']})

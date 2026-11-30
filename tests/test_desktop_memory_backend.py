@@ -33,6 +33,7 @@ from tests.test_desktop_memory_evidence import CREDENTIAL_SAMPLES
 from tests.test_memory_backends import set_memory_date
 from tests.test_session_plugins import RecordingLLM
 from tests.acp_helpers import acp_params
+from tests.private_files import private_bootstrap
 
 
 async def wait_for_context(session):
@@ -50,13 +51,9 @@ async def wait_for_context(session):
 @pytest.fixture
 def host(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
-    private = tmp_path / "private"
-    private.mkdir(mode=0o700)
-    path = private / "bootstrap.json"
     bootstrap = {"protocol": 2, "base_url": "http://127.0.0.1:49125/memory/v2", "token": secrets.token_urlsafe(32),
                  "control_token": secrets.token_urlsafe(32), "identity_epoch": str(uuid.uuid4()), "profile_id": str(uuid.uuid4())}
-    path.write_text(json.dumps(bootstrap))
-    path.chmod(0o600)
+    path = private_bootstrap(tmp_path, bootstrap)
     state = SimpleNamespace(bootstrap=bootstrap, path=path, calls=[], reads={}, active=set(), source="cloud", generation=1,
                             online=True, automatic=True, before=None, qa_release=None,
                             sections={key: {"content": key + "-unique-data", "revision": key + "-v1", "status": "ok"}
@@ -1698,8 +1695,8 @@ async def test_desktop_acp_trace_preserves_input_output_and_errors(tmp_path, mon
                 await adapter.prompt(**acp_params(request))
         else:
             await adapter.prompt(**acp_params(request))
-            assert canary in state.agent.session_log.path.read_text()
-        records = [json.loads(line) for line in state.trace_writer.file_path.read_text().splitlines()]
+            assert canary in state.agent.session_log.path.read_text(encoding="utf-8")
+        records = [json.loads(line) for line in state.trace_writer.file_path.read_text(encoding="utf-8").splitlines()]
         input_record = next(row for row in records if row['event'] == 'turn.input')
         assert input_record['data']['content'] == canary
         assert input_record['turn_id'] == 'trace-turn'
