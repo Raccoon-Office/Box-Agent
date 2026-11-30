@@ -129,6 +129,7 @@ class AgentRunOptions:
     initial_context_transition: InitialContextTransition | None = None
     # Non-task turns leave capability gates and pending checkpoints untouched.
     completion_checks_enabled: bool = True
+    user_stop_requested: Callable[[], bool] | None = None
 
 
 @dataclass
@@ -1601,6 +1602,18 @@ class Agent:
                     )
                     if callable(acknowledge):
                         await run_session_write(self.session_log, acknowledge)
+                if (isinstance(event, DoneEvent) and event.stop_reason is StopReason.CANCELLED
+                        and effective_options.user_stop_requested is not None
+                        and effective_options.user_stop_requested()):
+                    self.messages.append(Message(
+                        role="user", source="runtime", name="turn_aborted",
+                        content=(
+                            "<turn_aborted>\nThe user stopped this turn. Background tasks configured "
+                            "to continue across turns may still be running. Interrupted commands or "
+                            "remote tool calls may have partially executed. Check their state before "
+                            "retrying.\n</turn_aborted>"
+                        ),
+                    ))
                 if self.session_log is not None and session_turn is not None and isinstance(
                     event, (StepStart, StepEnd, DoneEvent),
                 ):

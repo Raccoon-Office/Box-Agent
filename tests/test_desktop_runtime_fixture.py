@@ -437,7 +437,7 @@ async def test_cancel_running_bash_reaps_child_and_preserves_both_acp_sessions(r
             child = await asyncio.wait_for(child_ready(), 15)
             assert (await asyncio.wait_for(prompt(peer, "fixture:normal"), 5)).stop_reason == "end_turn"
             assert child.is_running() and not task.done()
-            await conn.cancel(session_id=first)
+            await conn.cancel(session_id=first, cancelReason="user")
             assert (await asyncio.wait_for(task, 6)).stop_reason == "cancelled"
             assert not child.is_running()
             assert (await asyncio.wait_for(prompt(first, "fixture:normal"), 5)).stop_reason == "end_turn"
