@@ -499,6 +499,10 @@ class GrantStore:
 
     # ── capability-style grants ──
 
+    @property
+    def has_session_grants(self) -> bool:
+        return bool(self._session_grants or self._session_dirs)
+
     def has_grant(self, scope: str, requested_scope: str) -> bool:
         key = (scope, requested_scope)
         return key in self._session_grants or key in self._prompt_grants

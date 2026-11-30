@@ -143,6 +143,9 @@ class McpAppsACP:
         set_mcp_apps_host_capability(True)
         self._interactions: dict[tuple[str, str], _Interaction] = {}
 
+    def has_active_interaction(self, session_id: str) -> bool:
+        return any(key[0] == session_id and not item.task.done() for key, item in self._interactions.items())
+
     def capture(self, state: Any):
         def save(snapshot: dict[str, Any]) -> None:
             try:

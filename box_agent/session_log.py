@@ -393,6 +393,8 @@ class SessionLog:
     ) -> None:
         self.path = path
         self.header = dict(header)
+        self._last_header_bytes: bytes | None = None
+        self._last_request_header: dict[str, Any] | None = None
         self._events = events
         self._event_types: set[str] = set()
         self._memory_preloads: dict[tuple[str, str], tuple[str | None, str]] = {}
@@ -400,6 +402,8 @@ class SessionLog:
         self._valid_attempt_index = True
         for event in events:
             self._index_event(event)
+            if event["type"] == "request/header":
+                self._share_request_header(event)
         self._staging_lock = threading.Lock()
         self._staged: list[tuple[str, dict[str, Any], Future]] = []
         self.undispatched_header_seq: int | None = None
@@ -422,11 +426,23 @@ class SessionLog:
         if isinstance(recovery_name, str) and Path(recovery_name).name == recovery_name:
             self.recovery_source = path.parent / recovery_name
 
+    def _share_request_header(self, event: dict[str, Any]) -> None:
+        # Most model steps have byte-identical tools and system instructions.
+        # Keep each event and its original on-disk representation for replay.
+        header = event["data"].get("header")
+        if not isinstance(header, dict):
+            return
+        encoded = _encode_record(header)
+        if encoded != self._last_header_bytes:
+            self._last_request_header = deepcopy(header)
+            self._last_header_bytes = encoded
+        event["data"]["header"] = self._last_request_header
+
     @property
     def events(self) -> tuple[dict[str, Any], ...]:
         """Return detached committed and pending events in log order."""
 
-        return tuple(deepcopy(self._events))
+        return tuple(deepcopy(event) for event in self._events)
 
     def resolve_tool_interface_version(self, requested: int) -> int:
         """Read the protocol without publishing state during construction."""
@@ -488,7 +504,7 @@ class SessionLog:
             raise ValueError("invalid session event page")
         if self._closed or self._failed:
             raise SessionLogDurabilityError("session log unavailable")
-        return tuple(deepcopy(self._events[start:start + limit]))
+        return tuple(deepcopy(event) for event in self._events[start:start + limit])
 
     def _index_event(self, event: dict[str, Any]) -> None:
         kind = event["type"]
@@ -876,6 +892,9 @@ class SessionLog:
         if event_type in _SURFACE_MESSAGE_TYPES or event_type == "history/revise":
             stored_event = deepcopy(event)
         encoded = _encode_record(stored_event)
+        if event_type == "request/header":
+            stored_event = {**event, "data": dict(data)}
+            self._share_request_header(stored_event)
         try:
             self._handle.write(encoded)
         except OSError as exc:

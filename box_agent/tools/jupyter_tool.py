@@ -1511,6 +1511,10 @@ class JupyterSandboxTool(Tool):
             child.runtime_preparer = prepare_child_runtime
         return child
 
+    @property
+    def has_live_kernel(self) -> bool:
+        return bool(self._session_id and self._session_key(self._session_id) in self._sessions)
+
     async def shutdown_owned_sessions(self) -> None:
         """Stop only kernels in this tool's trusted owner namespace."""
         if not self.process_owner_id:

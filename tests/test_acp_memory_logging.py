@@ -210,12 +210,12 @@ async def test_prompt_failure_keeps_sanitized_diagnostics_and_releases_reservati
             logger.exception("session/prompt", exc, session_id="s-1")
             raise
 
-    stub = SimpleNamespace(_config=config, _require_accepting_requests=lambda: None,
-                           _session_bindings_in_progress={}, _sessions={"s-1": state},
-                           _prompt_for_session=fail_prompt)
+    host = BoxACPAgent(None, config, None, [], "test")
+    host._sessions["s-1"] = state
+    monkeypatch.setattr(host, "_prompt_for_session", fail_prompt)
     try:
         with pytest.raises(asyncio.CancelledError if cancelled else RuntimeError):
-            await BoxACPAgent.prompt(stub, session_id="s-1", prompt=[{"type": "text", "text": "original request"}])
+            await host.prompt(session_id="s-1", prompt=[{"type": "text", "text": "original request"}])
         assert not state._prompt_in_progress
         assert state._prompt_finished.done()
         output = capsys.readouterr().err
@@ -228,6 +228,7 @@ async def test_prompt_failure_keeps_sanitized_diagnostics_and_releases_reservati
         assert "fixture-prompt-secret" not in file_output
         assert "payload_redacted" not in file_output
     finally:
+        await host.aclose()
         logger.close()
 
 
