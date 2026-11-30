@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 from uuid import uuid4
 
-from .log_files import open_private_log
+from .log_files import open_session_trace
 from .payload_privacy import diagnostic_event_fields
 
 from box_agent.user_paths import state_path
@@ -321,7 +321,7 @@ class SessionTraceWriter:
             with _WRITE_LOCK:
                 self.trace_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
                 # Surrogate-escaped file names remain readable as JSON escapes.
-                with open_private_log(self.file_path, "a", errors="backslashreplace") as handle:
+                with open_session_trace(self.file_path) as handle:
                     handle.write(line + "\n")
                     handle.flush()
             _maybe_cleanup_session_traces(
