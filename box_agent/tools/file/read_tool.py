@@ -59,6 +59,7 @@ class _ReadPage:
     start_byte: int
     content_version: str
     replacement_seen: bool
+    eof_newline: str
 
 
 def _scan_read_page(stream: BinaryIO, offset: int, limit: int) -> _ReadPage:
@@ -72,6 +73,7 @@ def _scan_read_page(stream: BinaryIO, offset: int, limit: int) -> _ReadPage:
     line_parts: list[str] = []
     pending_cr = ""
     replacement_seen = False
+    last_bytes = b""
     selected_started = False
     raw = stream.readline(READ_BLOCK_BYTES)
     while raw:
@@ -87,6 +89,7 @@ def _scan_read_page(stream: BinaryIO, offset: int, limit: int) -> _ReadPage:
         source_chars += len(text)
         replacement_seen |= "\ufffd" in text
         hasher.update(raw)
+        last_bytes = (last_bytes + raw)[-2:]
         line_number = total_lines + 1
         if offset <= line_number < offset + limit:
             if not selected_started:
@@ -110,9 +113,12 @@ def _scan_read_page(stream: BinaryIO, offset: int, limit: int) -> _ReadPage:
             decoder.reset()
         byte_offset += len(raw)
         raw = following
+    eof_newline = next(
+        (ending for ending in ("\r\n", "\n", "\r") if last_bytes.endswith(ending.encode())), "",
+    )
     return _ReadPage(
         lines, source_chars, selected_chars, selected_lines, total_lines,
-        start_byte, hasher.hexdigest(), replacement_seen,
+        start_byte, hasher.hexdigest(), replacement_seen, eof_newline,
     )
 
 
@@ -284,7 +290,10 @@ class ReadTool(Tool):
             "For large text or long lines, set byte_offset (zero-based) to read up to 16 KiB "
             "without line numbering. Continue with next_byte_offset until it is null. "
             "Byte mode overrides offset/limit and reads toward EOF. Oversized line pages "
-            "automatically return the first byte chunk from their starting line."
+            "automatically return the first byte chunk from their starting line. "
+            "Numbered output normalizes line endings; EOF newline metadata identifies "
+            "the original final terminator. Use byte_offset=0 to preserve original "
+            "line endings when copying text."
         )
 
     @property
@@ -448,6 +457,7 @@ class ReadTool(Tool):
                 content=content,
                 raw_output={
                     "source_char_count": page.source_chars,
+                    "eof_newline": page.eof_newline,
                     "selected_char_count": selected_char_count,
                     "selected_line_count": selected_line_count,
                     "total_lines": total_lines,

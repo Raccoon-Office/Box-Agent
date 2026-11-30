@@ -209,15 +209,23 @@ def _tool_message_content_for_model(
     if not result.success:
         return f"Error: {visible_error}"
 
-    if resource_receipt is not None:
-        return resource_receipt
-
     # read_file now enforces bounded line pagination and rejects pages above
     # its character safety limit. Preserve each successful page verbatim so
     # offset/limit can reliably retrieve content instead of replacing the
     # requested region with another history preview.
     if tool_name == "read_file" and (result.raw_output or {}).get("truncated") is False:
-        return visible_content
+        content = resource_receipt if resource_receipt is not None else visible_content
+        newline = (result.raw_output or {}).get("eof_newline")
+        if isinstance(newline, str) and newline in {"", "\n", "\r\n", "\r"}:
+            return (
+                f"{content}\n\n[File EOF newline: {newline!r}; '' means none. "
+                "Numbered output normalizes line endings; use byte_offset=0 "
+                "to preserve original line endings when copying text.]"
+            )
+        return content
+
+    if resource_receipt is not None:
+        return resource_receipt
 
     if (
         tool_name != "read_file"
@@ -321,7 +329,13 @@ def _record_context_resource_history(
         return
     # Hook-modified or pre-compacted content is not an exact file body and
     # therefore cannot safely contribute coverage.
-    if model_content != visible_content or visible_content != result.content:
+    expected_content = visible_content
+    if (result.raw_output or {}).get("truncated") is False:
+        expected_content = _tool_message_content_for_model(
+            tool_name="read_file", arguments={}, result=result,
+            visible_content=visible_content, visible_error=None,
+        )
+    if model_content != expected_content or visible_content != result.content:
         return
     ledger.register_full_source(tool_call_id, descriptor, model_content)
     if ledger.source(tool_call_id) is not None:
