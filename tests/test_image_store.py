@@ -38,6 +38,17 @@ def test_image_store_round_trip_has_exact_bytes_without_inline_reference_data(tm
     assert len(list((tmp_path / "images").iterdir())) == 1
 
 
+def test_deep_profile_can_persist_and_reopen_images_by_relative_reference(tmp_path):
+    store = SessionImageStore(tmp_path / ("profile-" + "a" * 90) / ("session-" + "b" * 90) / "images")
+    block = image_block()
+    reference = store.persist_block(block)
+    assert reference is not None
+    assert reference["contentRef"] == f"images/{reference['sha256']}.png"
+    reopened = SessionImageStore(store.directory)
+    assert reopened.load_block(reference)["data"] == block["data"]
+    assert reopened.persist_block(block) == reference
+
+
 def test_images_are_persisted_and_reused_when_windows_requires_writable_sync(tmp_path, monkeypatch):
     store = SessionImageStore(tmp_path / "images")
     original_open = Path.open
