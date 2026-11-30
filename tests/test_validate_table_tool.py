@@ -432,10 +432,7 @@ async def test_inactive_completion_checks_preserve_receipts_and_ignore_new_input
 async def test_zero_tool_allowance_keeps_completion_checks_enabled(tmp_path, monkeypatch):
     from dataclasses import replace
     from box_agent.agent import Agent
-    from box_agent.turn_continuation import TurnContinuationController
-    from unittest.mock import AsyncMock
 
-    monkeypatch.setattr(TurnContinuationController, "evaluate", AsyncMock(return_value=None))
     tool, _, path = await setup_gate(tmp_path)
     agent = Agent(
         llm_client=ScriptedLLM([LLMResponse(content="Done", finish_reason="stop")] * 3),
@@ -479,12 +476,7 @@ async def test_agent_resumes_original_table_requirements_after_user_interaction(
     from box_agent.agent import Agent
     from box_agent.session_log import SessionLog
     from box_agent.tools.request_user_input_tool import RequestUserInputTool
-    from box_agent.turn_continuation import TurnContinuationController
 
-    async def no_judge(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr(TurnContinuationController, "evaluate", no_judge)
     tool, _, path = await setup_gate(tmp_path, rows=[row(1, amount="-1" if state in {"invalid", "diagnosis"} else "1")])
     log = SessionLog.create(tmp_path / "logs", session_id="resume", cwd=tmp_path) if storage != "memory" else None
     purpose = "diagnosis" if state == "diagnosis" else "computation"
@@ -542,12 +534,7 @@ async def test_reopened_session_retains_planned_file_operations_and_final_schema
     from box_agent.agent import Agent
     from box_agent.session_log import SessionLog
     from box_agent.tools.request_user_input_tool import RequestUserInputTool
-    from box_agent.turn_continuation import TurnContinuationController
 
-    async def no_judge(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr(TurnContinuationController, "evaluate", no_judge)
     path = tmp_path / "table.csv"
     path.write_text("old\nvalue\n")
     destination = tmp_path / "moved.csv"
@@ -612,12 +599,7 @@ async def test_declared_file_deletion_completes_only_when_the_file_is_actually_g
 ):
     import shlex
     from box_agent.tools.bash_tool import BashTool
-    from box_agent.turn_continuation import TurnContinuationController
 
-    async def no_judge(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr(TurnContinuationController, "evaluate", no_judge)
     path = tmp_path / "obsolete.csv"
     path.write_text('not even a parseable CSV\n"unterminated')
     tool = ValidateTableTool(str(tmp_path))
@@ -663,12 +645,7 @@ async def test_declared_file_deletion_completes_only_when_the_file_is_actually_g
 async def test_validated_table_rename_completes_after_external_move(
     tmp_path, monkeypatch, suffix, delimiter, subdirectory,
 ):
-    from box_agent.turn_continuation import TurnContinuationController
 
-    async def no_judge(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr(TurnContinuationController, "evaluate", no_judge)
     path = tmp_path / f"sales.{suffix}"
     path.write_text(f"id{delimiter}amount\n1{delimiter}12.50\n2{delimiter}20.00\n")
     destination = tmp_path / "archive" / f"sales history.{suffix}" if subdirectory else tmp_path / f"archive.{suffix}"
@@ -886,12 +863,7 @@ async def test_schema_edit_and_replacement_require_the_predeclared_final_contrac
     tmp_path, monkeypatch, mode, verify_final,
 ):
     from box_agent.tools.file_tools import WriteTool
-    from box_agent.turn_continuation import TurnContinuationController
 
-    async def no_judge(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr(TurnContinuationController, "evaluate", no_judge)
     path = tmp_path / "change.csv"
     path.write_text("old_col,value\nA,1\nB,2\n" if mode == "edit_target" else 'bad old file\n"unterminated')
     fields = {"old_col": {"type": "text"}, "value": {"type": "integer"}}
@@ -1012,12 +984,7 @@ async def test_original_scan_cannot_certify_a_declared_final_schema_without_the_
 async def test_wide_original_table_requires_every_column_before_completion(
     tmp_path, monkeypatch, suffix, delimiter, validation,
 ):
-    from box_agent.turn_continuation import TurnContinuationController
 
-    async def no_judge(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr(TurnContinuationController, "evaluate", no_judge)
     path = tmp_path / f"wide.{suffix}"
     fields = {f"column_{index}": {"type": "integer"} for index in range(257)}
     values = ["1"] * len(fields)
@@ -1055,12 +1022,7 @@ async def test_wide_original_table_requires_every_column_before_completion(
 
 @pytest.mark.asyncio
 async def test_generic_ledger_completes_with_negative_amount_zero_revision_and_extra_precision(tmp_path, monkeypatch):
-    from box_agent.turn_continuation import TurnContinuationController
 
-    async def no_judge(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr(TurnContinuationController, "evaluate", no_judge)
     path = tmp_path / "ledger.csv"
     path.write_text("id,status,revision,amount\nA,draft,0,-1.2345\n")
     fields = {"id": {"type": "text"}, "status": {"type": "text"},
@@ -1103,12 +1065,7 @@ async def test_in_place_table_writes_require_both_versions_and_preserve_write_re
     import hashlib
     from box_agent.session_log import SessionLog
     from box_agent.tools.file_tools import WriteTool, AppendTool, EditTool
-    from box_agent.turn_continuation import TurnContinuationController
 
-    async def no_judge(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr(TurnContinuationController, "evaluate", no_judge)
     path = tmp_path / f"orders.{suffix}"
     before = f"id{delimiter}price\n1{delimiter}10\n"
     after = before + f"2{delimiter}20\n" if operation == "append" else before.replace("10", "15")
@@ -1167,12 +1124,7 @@ async def test_supplemented_table_requires_a_new_receipt_without_losing_existing
     tmp_path, monkeypatch, initial_input, validate_added,
 ):
     import asyncio
-    from box_agent.turn_continuation import TurnContinuationController
 
-    async def no_judge(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr(TurnContinuationController, "evaluate", no_judge)
     tool, _, first = await setup_gate(tmp_path)
     added = tmp_path / "added.csv"
     write_table(added, [row(3)])
@@ -1218,10 +1170,6 @@ async def test_supplemented_table_requires_a_new_receipt_without_losing_existing
     (False, 5, True, "diagnosis"), (True, 5, False, "diagnosis"), (True, 5, True, "diagnosis"),
 ])
 async def test_runtime_completion_requires_actual_validator_invocation(tmp_path, monkeypatch, validate, max_steps, invalid, purpose):
-    from box_agent.turn_continuation import TurnContinuationController
-    async def no_judge(*args, **kwargs):
-        return None
-    monkeypatch.setattr(TurnContinuationController, "evaluate", no_judge)
     tool, _, path = await setup_gate(tmp_path, rows=[row(1, amount="NaN" if invalid else "1.25"), row(1, revision="2")])
     responses = []
     if validate:

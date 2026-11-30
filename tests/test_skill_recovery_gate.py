@@ -195,11 +195,7 @@ async def test_public_agent_recovers_complete_method_before_writing_receipt(tmp_
     from box_agent.schema import FunctionCall, StreamEvent, ToolCall
     from box_agent.skill_context import SkillReferenceContext
     from box_agent.tools.file_tools import WriteTool
-    from box_agent.turn_continuation import TurnContinuationController
 
-    async def no_judge(*args, **kwargs):
-        return None
-    monkeypatch.setattr(TurnContinuationController, 'evaluate', no_judge)
     runtime, _, _ = skill_context(tmp_path)
     path = tmp_path / 'skills/analysis/SKILL.md'
     path.write_text(path.read_text() + '\nSave the actual source response as audit-receipt.json.\n')

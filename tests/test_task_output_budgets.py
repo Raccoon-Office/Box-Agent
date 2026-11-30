@@ -25,7 +25,6 @@ from box_agent.schema import LLMResponse, Message, StreamEvent
 from box_agent.tools.file.read_tool import ReadTool
 from box_agent.tools.sub_agent_tool import SubAgentTool
 from box_agent.tools.image_inspection_tool import ImageInspectionTool
-from box_agent.turn_continuation import model_says_continue
 from tests.test_image_inspection_tool import _ONE_PIXEL_PNG
 from tests.test_lightweight_prompt import _StubAgent
 
@@ -228,45 +227,6 @@ async def test_web_summary_caps_server_default_and_rejects_truncated_result():
     assert summary is None
     assert "output token limit" in error
     assert llm.calls[-1]["max_tokens"] == 8_192
-    assert llm.max_output_tokens == 100_000
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("thinking", [False, True])
-async def test_anthropic_auxiliary_wire_budget_preserves_native_thinking_and_main_limit(thinking):
-    requests = []
-
-    async def transport(request):
-        body = json.loads(request.content)
-        requests.append(body)
-        return httpx.Response(200, json={
-            "id": "message-test", "type": "message", "role": "assistant", "model": body["model"],
-            "content": [{"type": "text", "text": '{"continue":false}'}],
-            "stop_reason": "end_turn", "stop_sequence": None,
-            "usage": {"input_tokens": 10, "output_tokens": 5},
-        })
-
-    llm = LLMClient(api_key="test", provider="anthropic", model="claude-test", max_output_tokens=100_000)
-    await llm.aclose()
-    llm._client.client = anthropic.AsyncAnthropic(
-        api_key="test", max_retries=0, timeout=30,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(transport)),
-    )
-    try:
-        await llm.generate([Message(role="user", content="hello")], thinking_enabled=thinking)
-        assert not await model_says_continue(
-            llm, user_request="create a file", candidate_response="I will create the file",
-            thinking_enabled=thinking,
-        )
-    finally:
-        await llm.aclose()
-    assert len(requests) == 2
-    main, judge = requests
-    assert main["max_tokens"] == 100_000
-    assert judge["max_tokens"] == (12_288 if thinking else 8_192)
-    assert judge.get("thinking") == main.get("thinking")
-    if thinking:
-        assert judge["max_tokens"] > judge["thinking"]["budget_tokens"] == 8_000
     assert llm.max_output_tokens == 100_000
 
 

@@ -226,12 +226,6 @@ from ..tools.base import (
 from ..tools.argument_limits import RECOMMENDED_GENERATED_BODY_CHARS
 from ..tools.browser_intent import BrowserToolIntentPolicy
 from ..tool_result_storage import ToolResultStorage
-from ..turn_continuation import (
-    ContinuationJudgeFacts,
-    ContinuationJudgeTimeout,
-    ContinuationLimitReached,
-    TurnContinuationController,
-)
 from ..turn_policy import (
     text_is_short_non_task_reply,
     text_requests_plan_start,
@@ -700,7 +694,6 @@ async def _run_agent_loop_impl(
     run_control: Any | None = None,
     initial_context_transition: InitialContextTransition | None = None,
     completion_checks_enabled: bool = True,
-    turn_continuation_judge_enabled: bool = False,
     tool_run_context_sink: Callable[[ToolRunContext], None] | None = None,
 ) -> AsyncIterator[AgentEvent]:
     """Execute the agent loop, yielding structured events.
@@ -745,10 +738,6 @@ async def _run_agent_loop_impl(
             parent turn can continue.
         artifact_detection_enabled: If False, skip cwd-rooted artifact
             snapshotting and detection.
-        turn_continuation_judge_enabled: If True, ask the model after each
-            text-only final reply whether it stopped before finishing and
-            re-prompt it (bounded). Off by default: a reply without tool calls
-            ends the turn, matching Claude Code / Codex.
         truncation_continuation_enabled: If True (default), re-prompt the
             model once when a reply ends mid-sentence while the provider
             reported a normal finish, so the answer completes in the same
@@ -811,10 +800,6 @@ async def _run_agent_loop_impl(
             (run_control is not None and run_control.cancelled)
             or (is_cancelled is not None and is_cancelled())
         )
-    # Capture before memory, repair and continuation messages can change history.
-    continuation_user_request = (
-        current_turn_text if current_turn_text is not None else _latest_user_text(messages)
-    )
     effective_tool_limits = tool_limits or ToolLimitsConfig()
     web_search_batch_size = effective_tool_limits.web_search.batch_size
     web_search_concurrency = effective_tool_limits.web_search.concurrency
@@ -1012,8 +997,6 @@ async def _run_agent_loop_impl(
     # curl scraping dozens of times. Disabled (None) for the top-level agent to
     # preserve existing behavior.
     no_progress_steps = 0
-    turn_continuation = TurnContinuationController()
-    continuation_evidence = ""
     completion_checks = await CompletionChecks.create(
         tools,
         CompletionContext(tuple(messages), cancelled, session_log, turn_id, resume_scope=messages,
@@ -1443,8 +1426,6 @@ async def _run_agent_loop_impl(
                         continue
                     injected_event = injection.apply(messages)
                 if injection.kind is InjectionKind.USER_SUPPLEMENT and injected_event.status == "injected":
-                    continuation_user_request = injection.content
-                    continuation_evidence = ""
                     await completion_checks.include_inputs(
                         tools, CompletionContext(tuple(messages), cancelled, session_log, turn_id,
                                                  resume_scope=messages,
@@ -1540,7 +1521,6 @@ async def _run_agent_loop_impl(
 
         append_tool_descriptions(messages)
         tool_list = list(prepared_tools.definitions)
-        offered_tools_by_name = prepared_tools.targets
         budget_tools_by_name = {tool.name: tool for tool in tool_list}
         request_context_messages = [
             message
@@ -1883,7 +1863,6 @@ async def _run_agent_loop_impl(
                 prepared_tools = _services.tool_engine.prepare_tools(
                     is_tool_visible=browser_intent_policy.is_tool_visible,
                 )
-                offered_tools_by_name = {**prepared_tools.targets, **prepared_tools.routed_targets}
 
             configured_max_output = getattr(llm, "max_output_tokens", None)
             request_max_output = configured_max_output if type(configured_max_output) is int else None
@@ -2936,7 +2915,6 @@ async def _run_agent_loop_impl(
                 ):
                     empty_final_answer_retry_injected = True
                     retry_text = empty_final_answer_retry_text(visible_tool_call_total)
-                    retry_text += prepared_tools.recovery_context(continuation_evidence)
                     yield MessageInjection(
                         InjectionKind.FINAL_RESPONSE, retry_text,
                     ).apply(messages)
@@ -2990,73 +2968,10 @@ async def _run_agent_loop_impl(
                 )
                 return
 
-            # assistant_msg was appended above; pass the live transcript so the
-            # judge can fork it without reconstructing or duplicating candidate
-            # text.  The judge request itself is kept out of this list.
-            # Like Claude Code / Codex, a text-only reply ends the turn by
-            # default; the model judge is an explicit opt-in because it costs a
-            # full-context request (no prompt-cache reuse) on every final answer.
-            continuation = None
-            if turn_continuation_judge_enabled:
-                try:
-                    continuation = await turn_continuation.evaluate(
-                        llm=llm,
-                        messages=messages,
-                        facts=ContinuationJudgeFacts(
-                            user_request=continuation_user_request,
-                            decision_tool_available=(
-                                "request_user_decision" in offered_tools_by_name
-                            ),
-                        ),
-                        finish_reason=response.finish_reason,
-                        tools_available=bool(tool_list) and not step_budget_exhausted,
-                        thinking_enabled=thinking_enabled,
-                        step=step,
-                        max_steps=max_steps,
-                        cancelled=cancelled(),
-                        session_id=session_id,
-                        turn_id=turn_id,
-                        title=title,
-                        timeout_seconds=effective_provider_stale_seconds,
-                        should_interrupt=lambda: cancelled() or (
-                            inject_queue is not None and not inject_queue.empty()
-                        ),
-                    )
-                except (ContinuationJudgeTimeout, ContinuationLimitReached) as exc:
-                    if cancelled() or (inject_queue is not None and not inject_queue.empty()):
-                        continuation = None
-                    else:
-                        if isinstance(exc, ContinuationJudgeTimeout):
-                            msg = "任务结束检查超时，暂时无法确认任务完成。已有输出已保留，请重试。"
-                            code, category = "TURN_COMPLETION_CHECK_TIMEOUT", "timeout"
-                            details = {"source": "turn_continuation", "timeoutSeconds": effective_provider_stale_seconds}
-                        else:
-                            msg = "自动续执行预算已用尽，任务仍未完成。已有输出已保留，请继续任务。"
-                            code, category = "TURN_COMPLETION_INCOMPLETE", "incomplete"
-                            details = {"source": "turn_continuation", "reason": "continuation_limit"}
-                        elapsed = perf_counter() - step_start
-                        total = perf_counter() - run_start
-                        if hook_mgr.hooks:
-                            await hook_mgr.fire_step_end(
-                                step=step + 1,
-                                elapsed_seconds=elapsed,
-                                total_elapsed_seconds=total,
-                            )
-                            await hook_mgr.fire_error(message=msg, is_fatal=True, exception=exc)
-                            await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=msg)
-                        yield StepEnd(
-                            step=step + 1,
-                            elapsed_seconds=elapsed,
-                            total_elapsed_seconds=total,
-                        )
-                        yield ErrorEvent(
-                            message=msg, is_fatal=True, exception=exc,
-                            error_code=code, error_category=category, error_details=details,
-                        )
-                        yield DoneEvent(stop_reason=StopReason.ERROR, final_content=msg)
-                        return
-            # Re-enter the existing cancellation/queue handlers before accepting
-            # a verdict made while the user was cancelling or changing the task.
+            # A text-only reply ends the turn (Claude Code / Codex parity); no
+            # model judge is asked whether the answer stopped early.
+            # Re-enter the cancellation/queue handlers before ending the turn,
+            # so input that arrived with the final answer reaches the next step.
             if cancelled() or (inject_queue is not None and not inject_queue.empty()):
                 elapsed = perf_counter() - step_start
                 total = perf_counter() - run_start
@@ -3072,29 +2987,8 @@ async def _run_agent_loop_impl(
                     total_elapsed_seconds=total,
                 )
                 continue
-            if continuation is not None:
-                continuation_evidence = continuation.evidence
-                yield MessageInjection(
-                    InjectionKind.TASK_CONTINUATION,
-                    continuation.prompt + prepared_tools.recovery_context(continuation_evidence),
-                ).apply(messages)
-                elapsed = perf_counter() - step_start
-                total = perf_counter() - run_start
-                if hook_mgr.hooks:
-                    await hook_mgr.fire_step_end(
-                        step=step + 1,
-                        elapsed_seconds=elapsed,
-                        total_elapsed_seconds=total,
-                    )
-                yield StepEnd(
-                    step=step + 1,
-                    elapsed_seconds=elapsed,
-                    total_elapsed_seconds=total,
-                )
-                continue
-
-            # Capability checks are deterministic and cannot be waived by the
-            # model judge, a completion claim, or a serialized tool result.
+            # Capability checks are deterministic and cannot be waived by a
+            # completion claim or a serialized tool result.
             # A budget wrap-up reports partial work; it does not claim completion.
             completion_issues = [] if step_budget_exhausted else await completion_checks.check()
             if cancelled() or (inject_queue is not None and not inject_queue.empty()):
@@ -3230,9 +3124,6 @@ async def _run_agent_loop_impl(
         if tool_summary is None:
             raise RuntimeError("Tool engine ended without a step summary")
         step_made_progress = tool_summary.made_progress
-        turn_continuation.record_tool_progress(step_made_progress)
-        if step_made_progress:
-            continuation_evidence = ""
         visible_tool_call_total += tool_summary.visible_calls
         completed_turn_ending_tool = tool_summary.completed_turn_ending_tool
         plan_write_succeeded = plan_write_succeeded or "plan_write" in tool_summary.successful_tools
@@ -3482,7 +3373,6 @@ async def run_agent_loop(
     context_resource_dedup_enabled: bool = True,
     session_turn: int | None = None,
     completion_checks_enabled: bool = True,
-    turn_continuation_judge_enabled: bool = False,
 ) -> AsyncIterator[AgentEvent]:
     """Run with capabilities resolved by the outer composition layer."""
     run_arguments = dict(locals())

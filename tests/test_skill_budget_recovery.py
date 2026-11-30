@@ -216,8 +216,6 @@ class Provider:
         self.summary_available = summary_available
 
     async def generate(self, messages, **kwargs):
-        if kwargs.get("call_kind") == "turn_continuation_judge":
-            return LLMResponse(content='{"continue":false}', finish_reason="stop")
         assert kwargs.get("call_kind") == "context_summary"
         self.summary_calls += 1
         if not self.summary_available:

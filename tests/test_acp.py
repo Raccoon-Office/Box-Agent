@@ -5230,8 +5230,7 @@ async def test_acp_prompt_reports_filtered_output_as_incomplete(tmp_path, prefix
 async def test_acp_text_only_reply_ends_turn_without_completion_judge(tmp_path):
     class NoJudgeLLM(DummyLLM):
         async def generate(self, messages, tools=None, **kwargs):
-            assert kwargs.get("call_kind") != "turn_continuation_judge"
-            raise TimeoutError("fixture: no auxiliary request expected")
+            raise AssertionError(f"unexpected auxiliary request: {kwargs.get('call_kind')}")
     config = Config(
         llm=LLMConfig(api_key="test-key"),
         agent=AgentConfig(max_steps=3, workspace_dir=str(tmp_path)),

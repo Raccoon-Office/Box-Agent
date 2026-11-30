@@ -62,14 +62,6 @@ def _agent(tmp_path, llm, executor=None):
                  deferred_mcp_loading_enabled=False, tool_interface_version=2, max_steps=6)
 
 
-@pytest.fixture(autouse=True)
-def _no_judge(monkeypatch):
-    from box_agent.turn_continuation import TurnContinuationController
-
-    async def no_judge(*args, **kwargs):
-        return None
-    monkeypatch.setattr(TurnContinuationController, "evaluate", no_judge)
-
 
 @pytest.mark.asyncio
 async def test_ordinary_turn_carries_no_validator_schema(tmp_path):

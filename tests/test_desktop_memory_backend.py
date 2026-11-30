@@ -1735,8 +1735,7 @@ async def test_desktop_acp_trace_correlates_recall_tools_model_rounds_and_qa(tmp
                 assert messages[1].content == job.prompt
                 await release_model.wait()
                 return LLMResponse(content='{"facts":[],"observations":[]}', finish_reason="stop")
-            assert kwargs["call_kind"] == "turn_continuation_judge"
-            return LLMResponse(content='{"continue":false}', finish_reason="stop")
+            raise AssertionError(f"unexpected auxiliary call: {kwargs['call_kind']}")
 
     monkeypatch.setenv("BOX_AGENT_SESSION_TRACE_ENABLED", "1")
     monkeypatch.setenv("BOX_AGENT_SESSION_TRACE_DIR", str(tmp_path / "diagnostics"))
@@ -1782,8 +1781,6 @@ async def test_desktop_acp_trace_correlates_recall_tools_model_rounds_and_qa(tmp
         by_call = {row["llm_call_id"]: row for row in records if row["event"] == "llm.response"}
         responses = [by_call[row["llm_call_id"]] for row in requests]
         assert len(requests) == len(responses) == len(provider.requests) == 2
-        assert all(row["data"].get("call_kind") != "turn_continuation_judge"
-                   for row in records if row["event"] == "llm.request")
         experience, = [row for row in records if row["event"] == "llm.request"
                        and row["data"]["call_kind"] == "memory_experience"]
         experience_reply = by_call[experience["llm_call_id"]]
