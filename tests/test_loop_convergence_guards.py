@@ -32,6 +32,9 @@ from box_agent.tools.delegated_budget import DelegatedBudget, bind_budgets
 from box_agent.tools.engine.budget import ToolBudgetState
 from box_agent.tools.engine.convergence import (
     DELIVERABLE_REPAIR_ROUND_LIMIT,
+    LOCAL_PAGE_SCREENSHOT_HARD_LIMIT,
+    LOCAL_PAGE_SCREENSHOT_SOFT_LIMIT,
+    PER_IMAGE_INSPECT_LIMIT,
     TOOL_CALL_CLOSEOUT_RESERVE,
     deliverable_target_path,
     extract_blocked_external_domain,
@@ -313,7 +316,8 @@ async def test_run_agent_loop_caps_runaway_visual_qa_while_keeping_publish_and_i
     tmp_path,
 ):
     soft_limit, hard_limit = post_deliverable_qa_limits(1)
-    assert (soft_limit, hard_limit) == (22, 36)
+    assert (soft_limit, hard_limit) == (12, 18)
+    assert post_deliverable_qa_limits(10) == (48, 72)
 
     async def _write_exec(**kwargs):
         out = tmp_path / kwargs.get("path", "index.html")
@@ -346,7 +350,7 @@ async def test_run_agent_loop_caps_runaway_visual_qa_while_keeping_publish_and_i
                 id=f"qa-{idx}",
                 type="function",
                 function=FunctionCall(
-                    name="inspect_images", arguments={"image_paths": ["shot.png"]}
+                    name="inspect_images", arguments={"image_paths": [f"shot_{idx}.png"]}
                 ),
             )
         )
@@ -387,7 +391,7 @@ async def test_run_agent_loop_caps_runaway_visual_qa_while_keeping_publish_and_i
     ]
 
     injected = [ev.content for ev in events if isinstance(ev, InjectedMessageEvent)]
-    assert sum("软阈值 22 次" in text for text in injected) == 1
+    assert sum("软阈值 12 次" in text for text in injected) == 1
 
     results_by_id = {
         ev.tool_call_id: ev for ev in events if isinstance(ev, ToolCallResult)
@@ -438,7 +442,7 @@ def test_visual_qa_budget_exempts_root_and_user_referenced_inputs_and_separates_
     )
     index_key = str((ws / "index.html").resolve(strict=False))
     _, hard_limit = post_deliverable_qa_limits(1)
-    assert hard_limit == 36
+    assert hard_limit == 18
 
     # Inspecting pre-existing root photo.png or external_ref.png does NOT consume visual QA
     # budget and does NOT falsely mark index.html as verified!
@@ -452,8 +456,8 @@ def test_visual_qa_budget_exempts_root_and_user_referenced_inputs_and_separates_
     assert budget.post_deliverable_qa_calls == 0
     assert budget.deliverable_verified_since_write[index_key] is False
 
-    # 40 local browser navigate/snapshot/evaluate calls go to post_deliverable_browser_qa_calls
-    # without exhausting the visual screenshot / inspect_images budget!
+    # 39 local browser navigate/snapshot/evaluate calls go to post_deliverable_browser_qa_calls
+    # without exhausting browser screenshots or inspect_images!
     budget.observe_completed_call(
         "managed_browser_navigate",
         {"url": "http://127.0.0.1:8000/index.html"},
@@ -471,13 +475,68 @@ def test_visual_qa_budget_exempts_root_and_user_referenced_inputs_and_separates_
     assert budget.post_deliverable_qa_calls == 0
     assert budget.deliverable_verified_since_write[index_key] is True
 
-    # Visual screenshot / rendered-artifact inspections still have full 36-call budget, then cap.
-    for _ in range(hard_limit):
+    # Local browser screenshots are capped independently per normalized (host:port, path) at 10
+    # (collapsing ?r=cachebust query params and localhost/127.0.0.1), with soft nudge at 6.
+    for shot_idx in range(LOCAL_PAGE_SCREENSHOT_HARD_LIMIT):
+        budget.observe_completed_call(
+            "managed_browser_navigate",
+            {"url": f"http://localhost:8000/index.html?r={shot_idx}"},
+            ok,
+            workspace_dir=str(ws),
+        )
         assert budget.reserve(
             "managed_browser_take_screenshot", {}, workspace_dir=str(ws)
         ) == (True, None)
         budget.observe_completed_call(
             "managed_browser_take_screenshot", {}, ok, workspace_dir=str(ws)
+        )
+    assert len(budget.pending_local_page_guidance) == 1
+    assert f"软阈值 {LOCAL_PAGE_SCREENSHOT_SOFT_LIMIT} 次" in budget.pending_local_page_guidance[0]
+    allowed_same_page, err_same_page = budget.reserve(
+        "managed_browser_take_screenshot", {}, workspace_dir=str(ws)
+    )
+    assert allowed_same_page is False and "Local page screenshot budget reached" in (
+        err_same_page or ""
+    )
+
+    # Navigating to another deliverable page (/about.html) OR an unrelated local service/page
+    # (:3000/dashboard, file:///.../existing.html) gets its own fresh per-URL screenshot bucket!
+    for other_local_url in (
+        "http://127.0.0.1:8000/about.html",
+        "http://localhost:3000/dashboard",
+        f"file://{(outside / 'existing.html').resolve(strict=False)}",
+    ):
+        budget.observe_completed_call(
+            "managed_browser_navigate", {"url": other_local_url}, ok, workspace_dir=str(ws)
+        )
+        assert budget.reserve(
+            "managed_browser_take_screenshot", {}, workspace_dir=str(ws)
+        ) == (True, None)
+
+    # Browser screenshots NEVER consumed the inspect_images budget (still 0/18).
+    assert budget.post_deliverable_qa_calls == 0
+
+    # Per-image-path cap (8) stops one slice from starving other deliverables, while other paths work.
+    for _ in range(PER_IMAGE_INSPECT_LIMIT):
+        assert budget.reserve(
+            "inspect_images", {"image_paths": ["renders/index.png"]}, workspace_dir=str(ws)
+        ) == (True, None)
+        budget.observe_completed_call(
+            "inspect_images", {"image_paths": ["renders/index.png"]}, ok, workspace_dir=str(ws)
+        )
+    allowed_repeat, err_repeat = budget.reserve(
+        "inspect_images", {"image_paths": ["renders/index.png"]}, workspace_dir=str(ws)
+    )
+    assert allowed_repeat is False and "Visual inspection budget reached" in (err_repeat or "")
+
+    # Remaining inspect_images calls on distinct render slices hit total cap 18.
+    for extra_idx in range(hard_limit - PER_IMAGE_INSPECT_LIMIT):
+        slice_path = f"renders/slice_{extra_idx}.png"
+        assert budget.reserve(
+            "inspect_images", {"image_paths": [slice_path]}, workspace_dir=str(ws)
+        ) == (True, None)
+        budget.observe_completed_call(
+            "inspect_images", {"image_paths": [slice_path]}, ok, workspace_dir=str(ws)
         )
     assert budget.post_deliverable_qa_calls == hard_limit
     allowed_render, err_render = budget.reserve(
@@ -485,7 +544,7 @@ def test_visual_qa_budget_exempts_root_and_user_referenced_inputs_and_separates_
     )
     assert allowed_render is False and "visual QA budget reached" in (err_render or "")
 
-    # Even after visual QA hits 36, untouched root photo.png, external_ref.png, and newly
+    # Even after inspect_images hits 18, untouched root photo.png, external_ref.png, and newly
     # user-referenced supplement_chart.png remain allowed!
     supplement_img = ws / "supplement_chart.png"
     supplement_img.write_bytes(_png_bytes(80, 60, "green"))
@@ -505,6 +564,16 @@ def test_visual_qa_budget_exempts_root_and_user_referenced_inputs_and_separates_
         "inspect_images", {"image_paths": ["overwritten.png"]}, workspace_dir=str(ws)
     )
     assert allowed_overwritten is False
+
+    # Writing a second deliverable (about.html) expands total inspect_images cap from 18 -> 24.
+    budget.observe_completed_call(
+        "write_file", {"path": "about.html"}, committed, workspace_dir=str(ws)
+    )
+    assert budget.reserve(
+        "inspect_images", {"image_paths": ["renders/about.png"]}, workspace_dir=str(ws)
+    ) == (True, None)
+    # Restore hard-cap state on N=2 to test external path exemptions below.
+    budget.post_deliverable_qa_calls = post_deliverable_qa_limits(2)[1]
 
     # Linux /tmp/pytest-of-runner/... path structure: leading /tmp mount component must not
     # be mistaken for a workspace "tmp/" scratch directory on sibling reference folders.

@@ -16,7 +16,7 @@ import re
 import stat
 import tempfile
 from typing import Any, Final, Literal
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 # Reserve this many tool calls on large runs (max_tool_calls >= 100) so multi-step
 # closeout actions (export + artifact publication) receive an advance warning
@@ -26,12 +26,19 @@ TOOL_CALL_CLOSEOUT_MIN_BUDGET: Final[int] = 100
 
 # Post-deliverable verification/repair convergence thresholds.
 # Keep 2 full QA -> repair cycles per deliverable file untouched for genuine bug
-# fixes; nudge on entering round 3+. Scale visual-QA call budgets with the number
-# of distinct visual deliverable files so multi-page outputs keep per-page room.
+# fixes; nudge on entering round 3+. Generated-image inspections use a tightened
+# linear pool (12 + 6*N, soft 8 + 4*N) plus a per-image-path cap (8) so one
+# slice cannot starve multi-page deliverables, while local browser screenshots
+# are capped independently per normalized (host:port, path) page URL (soft 6 /
+# hard 10) without blocking other pages or unrelated local services.
 DELIVERABLE_REPAIR_ROUND_LIMIT: Final[int] = 2
-POST_DELIVERABLE_QA_SOFT_BASE: Final[int] = 18
-POST_DELIVERABLE_QA_HARD_BASE: Final[int] = 32
-POST_DELIVERABLE_QA_PER_FILE: Final[int] = 4
+POST_DELIVERABLE_QA_SOFT_BASE: Final[int] = 8
+POST_DELIVERABLE_QA_SOFT_PER_FILE: Final[int] = 4
+POST_DELIVERABLE_QA_HARD_BASE: Final[int] = 12
+POST_DELIVERABLE_QA_HARD_PER_FILE: Final[int] = 6
+PER_IMAGE_INSPECT_LIMIT: Final[int] = 8
+LOCAL_PAGE_SCREENSHOT_SOFT_LIMIT: Final[int] = 6
+LOCAL_PAGE_SCREENSHOT_HARD_LIMIT: Final[int] = 10
 
 # External anti-bot / 403 circuit breaker threshold per hostname.
 BLOCKED_DOMAIN_CONSECUTIVE_LIMIT: Final[int] = 3
@@ -286,6 +293,31 @@ def is_local_url(url: str) -> bool:
     if parsed.scheme not in {"http", "https"}:
         return False
     return _host_is_non_external(parsed.hostname or "")
+
+
+def local_browser_page_key(url: str | None) -> str | None:
+    """Normalize a local browser URL to ``(host:port, path)`` without query/hash."""
+    if not isinstance(url, str) or not url.strip():
+        return None
+    if not is_local_url(url):
+        return None
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return None
+    if parsed.scheme == "file":
+        norm_path = unquote(parsed.path or "")
+        if len(norm_path) > 1:
+            norm_path = norm_path.rstrip("/") or "/"
+        return f"file://{norm_path}"
+    host = (parsed.hostname or "").casefold().strip(".")
+    if host == "localhost":
+        host = "127.0.0.1"
+    netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+    norm_path = unquote(parsed.path or "/") or "/"
+    if len(norm_path) > 1:
+        norm_path = norm_path.rstrip("/") or "/"
+    return f"{netloc}{norm_path}"
 
 
 def _resolve_candidate_path(raw_path: str, resolved_ws: Path | None) -> Path | None:
@@ -554,6 +586,48 @@ def _is_single_input_image_target(
     return False
 
 
+def extract_non_input_inspect_paths(
+    arguments: Mapping[str, Any],
+    workspace_dir: str | None = None,
+    *,
+    known_input_paths: Set[str] = frozenset(),
+    input_file_signatures: Mapping[str, tuple[int, int]] | None = None,
+    preexisting_images: Mapping[str, tuple[int, int]] | None = None,
+    generated_paths: Set[str] = frozenset(),
+    run_started_ns: int | None = None,
+) -> tuple[str, ...]:
+    """Return deduplicated canonical paths in ``inspect_images`` that are not input assets."""
+    raw_paths = arguments.get("image_paths") or arguments.get("paths")
+    if not isinstance(raw_paths, list) or not raw_paths:
+        return ()
+    resolved_ws = (
+        Path(workspace_dir).expanduser().resolve(strict=False)
+        if workspace_dir
+        else None
+    )
+    non_inputs: list[str] = []
+    seen: set[str] = set()
+    for item in raw_paths:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if _is_single_input_image_target(
+            item,
+            resolved_ws=resolved_ws,
+            known_input_paths=known_input_paths,
+            input_file_signatures=input_file_signatures,
+            preexisting_images=preexisting_images,
+            generated_paths=generated_paths,
+            run_started_ns=run_started_ns,
+        ):
+            continue
+        norm = _resolve_candidate_path(item, resolved_ws)
+        key = str(norm) if norm is not None else item.strip()
+        if key not in seen:
+            seen.add(key)
+            non_inputs.append(key)
+    return tuple(non_inputs)
+
+
 def _inspect_targets_only_input_assets(
     arguments: Mapping[str, Any],
     workspace_dir: str | None = None,
@@ -565,29 +639,20 @@ def _inspect_targets_only_input_assets(
     run_started_ns: int | None = None,
 ) -> bool:
     raw_paths = arguments.get("image_paths") or arguments.get("paths")
-    if not isinstance(raw_paths, list) or not raw_paths:
+    if not isinstance(raw_paths, list):
         return False
-    resolved_ws = (
-        Path(workspace_dir).expanduser().resolve(strict=False)
-        if workspace_dir
-        else None
+    has_any = any(isinstance(item, str) and item.strip() for item in raw_paths)
+    if not has_any:
+        return False
+    return not extract_non_input_inspect_paths(
+        arguments,
+        workspace_dir=workspace_dir,
+        known_input_paths=known_input_paths,
+        input_file_signatures=input_file_signatures,
+        preexisting_images=preexisting_images,
+        generated_paths=generated_paths,
+        run_started_ns=run_started_ns,
     )
-    checked = 0
-    for item in raw_paths:
-        if not isinstance(item, str) or not item.strip():
-            continue
-        checked += 1
-        if not _is_single_input_image_target(
-            item,
-            resolved_ws=resolved_ws,
-            known_input_paths=known_input_paths,
-            input_file_signatures=input_file_signatures,
-            preexisting_images=preexisting_images,
-            generated_paths=generated_paths,
-            run_started_ns=run_started_ns,
-        ):
-            return False
-    return checked > 0
 
 
 def classify_post_deliverable_qa_call(
@@ -745,9 +810,12 @@ def match_verified_deliverables(
 
 
 def post_deliverable_qa_limits(visual_deliverable_count: int) -> tuple[int, int]:
-    """Return ``(soft_limit, hard_limit)`` scaled by distinct visual deliverables."""
-    extra = max(0, visual_deliverable_count) * POST_DELIVERABLE_QA_PER_FILE
-    return POST_DELIVERABLE_QA_SOFT_BASE + extra, POST_DELIVERABLE_QA_HARD_BASE + extra
+    """Return ``(soft_limit, hard_limit)`` for generated-image inspections."""
+    n = max(0, visual_deliverable_count)
+    return (
+        POST_DELIVERABLE_QA_SOFT_BASE + n * POST_DELIVERABLE_QA_SOFT_PER_FILE,
+        POST_DELIVERABLE_QA_HARD_BASE + n * POST_DELIVERABLE_QA_HARD_PER_FILE,
+    )
 
 
 def closeout_tool_reserve_guidance(
@@ -808,11 +876,47 @@ def visual_qa_budget_guidance(
 
 
 def visual_qa_budget_message(limit: int) -> str:
-    """Synthetic error once runaway post-deliverable screenshot/vision QA hits hard cap."""
+    """Synthetic error once runaway post-deliverable generated-image QA hits hard cap."""
     return (
         f"Post-deliverable visual QA budget reached ({limit} inspection calls). "
-        "Stop calling inspect_images or taking further screenshots; file, export, and "
+        "Stop calling inspect_images on newly rendered outputs; file, export, and "
         "publication tools remain available so you can finalize and deliver the current artifact now."
+    )
+
+
+def per_image_inspect_budget_message(display_path: str, limit: int) -> str:
+    """Synthetic error once one rendered image path is repeatedly inspected past its cap."""
+    return (
+        f"Visual inspection budget reached for '{display_path}' ({limit} calls on the same rendered image). "
+        "Stop re-inspecting this image; inspect other deliverables if needed or finalize and publish now."
+    )
+
+
+def local_page_screenshot_guidance(
+    page_key: str,
+    count: int,
+    limit: int,
+    *,
+    has_publish_artifact: bool = True,
+) -> str:
+    """One-shot nudge when one local browser URL accumulates repeated screenshots."""
+    publish_phrase = (
+        "完成必要的最终导出与 `publish_artifact` 交付，"
+        if has_publish_artifact
+        else "完成必要的最终导出与结果交付，"
+    )
+    return (
+        f"⚠️ 本地页面 `{page_key}` 已累计截图 {count} 次（软阈值 {limit} 次）。"
+        "请基于当前已验证版本" + publish_phrase +
+        "不要再对同一页面反复截图微调；若需验收其他页面请导航到目标页面。"
+    )
+
+
+def local_page_screenshot_budget_message(page_key: str, limit: int) -> str:
+    """Synthetic error once repeated screenshots on one local URL hit its per-page cap."""
+    return (
+        f"Local page screenshot budget reached for '{page_key}' ({limit} screenshots on this page URL). "
+        "Stop taking more screenshots of this page; navigate to another page if needed, or finalize and deliver now."
     )
 
 

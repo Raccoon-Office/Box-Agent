@@ -208,6 +208,7 @@ class DefaultToolEngine:
         if tools_exhausted:
             budget.pending_blocked_domain_guidance.clear()
             budget.pending_deliverable_guidance.clear()
+            budget.pending_local_page_guidance.clear()
             return guidance
 
         large_budget_candidates: list[tuple[int, int]] = []
@@ -243,6 +244,9 @@ class DefaultToolEngine:
         if budget.pending_deliverable_guidance:
             guidance.extend(budget.pending_deliverable_guidance)
             budget.pending_deliverable_guidance.clear()
+        if budget.pending_local_page_guidance:
+            guidance.extend(budget.pending_local_page_guidance)
+            budget.pending_local_page_guidance.clear()
         visual_count = budget.visual_deliverable_count()
         if visual_count > 0:
             soft_qa_limit, hard_qa_limit = post_deliverable_qa_limits(visual_count)
