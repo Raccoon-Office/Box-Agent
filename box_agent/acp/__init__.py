@@ -65,7 +65,7 @@ from acp import (
 )
 from acp.agent.connection import AgentSideConnection
 from acp.schema import AgentCapabilities, Implementation, McpCapabilities, PromptCapabilities
-from acp.schema import LoadSessionResponse, UserMessageChunk
+from acp.schema import LoadSessionResponse, SessionInfoUpdate, UserMessageChunk
 from acp.schema import ResumeSessionResponse, SessionCapabilities, SessionResumeCapabilities
 
 from box_agent import __version__
@@ -74,6 +74,7 @@ from box_agent.artifacts import is_intermediate_artifact
 from box_agent.agent_session import AgentSession
 from box_agent.cloud_handoff import cloud_handoff_instruction, validate_cloud_handoff
 from box_agent.acp.message_display import MessageDisplay
+from box_agent.acp.session_title import SessionTitle, generate_session_title, restore_title, save_title
 from box_agent.injections import InjectionKind, InjectionManager, MessageInjection
 from box_agent.payload_privacy import (
     diagnostic_continuation_quote,
@@ -1095,6 +1096,12 @@ def _session_storage_root(session_id: str) -> Path:
 
 
 @dataclass
+class _SessionBinding:
+    handles: tuple[str, ...]
+    done: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+@dataclass
 class _SessionReplay:
     request_id: int | None
     stop: Event
@@ -1174,6 +1181,9 @@ class SessionState(AgentSession):
     current_task_id: str = ""
     task_registry_error: str = ""
     upstream_title: str = _DEFAULT_AGENT_TITLE
+    auto_title_pending: bool = False
+    session_title: SessionTitle | None = None
+    title_delivered: bool = False
     follow_up_suggestions_enabled: bool = False
     follow_up_suggestions_task: asyncio.Task[None] | None = None
     mcp_runtime_updates_requested: bool = False
@@ -1442,8 +1452,9 @@ class BoxACPAgent:
         # Background services belong to a product session within this adapter,
         # not its replaceable ACP handle. No per-session owner cache is needed.
         self._process_owner_namespace = uuid4()
-        self._session_bindings_in_progress: dict[str, tuple[str, ...]] = {}
+        self._session_bindings_in_progress: dict[str, _SessionBinding] = {}
         self._session_creation_tasks: set[asyncio.Task[NewSessionResponse]] = set()
+        self._session_title_tasks: dict[str, asyncio.Task[None]] = {}
         self._session_replays: dict[str, _SessionReplay] = {}
         self._closing = False
         self._close_lock = asyncio.Lock()
@@ -1497,6 +1508,10 @@ class BoxACPAgent:
         for task in creating:
             task.cancel()
         await asyncio.gather(*creating, *(r.task for r in replays), return_exceptions=True)
+        titles = tuple(self._session_title_tasks.values())
+        for task in titles:
+            task.cancel()
+        await asyncio.gather(*titles, return_exceptions=True)
         errors = []
         if self._memory_bootstrap_task is not None:
             self._memory_bootstrap_task.cancel()
@@ -1971,7 +1986,7 @@ class BoxACPAgent:
 
         reserved = self._session_bindings_in_progress.get(upstream_session_id)
         if reserved is not None:
-            raise _session_busy_error(next(iter(reserved), None), rebinding=True)
+            raise _session_busy_error(next(iter(reserved.handles), None), rebinding=True)
         import base64
         stable_handle = "acp-v1-" + base64.urlsafe_b64encode(upstream_session_id.encode()).decode().rstrip("=")
         existing = tuple(
@@ -1986,11 +2001,13 @@ class BoxACPAgent:
         # No await between checking and reserving. Keep retired handles reserved
         # through close/open awaits too, so prompt cannot auto-create a session
         # while the original handle is temporarily absent from _sessions.
-        self._session_bindings_in_progress[upstream_session_id] = existing
+        binding = _SessionBinding(existing)
+        self._session_bindings_in_progress[upstream_session_id] = binding
         try:
             return await self._new_session(params, upstream_session_id, load_existing=load_existing)
         finally:
             del self._session_bindings_in_progress[upstream_session_id]
+            binding.done.set()
 
     async def _new_session(
         self, params: NewSessionRequest, upstream_session_id: str, *, load_existing=False,
@@ -2519,6 +2536,7 @@ class BoxACPAgent:
         session_log: SessionLog | None = None
         session_projection = None
         session_log_restored = False
+        auto_title_pending, session_title = not utility, None
         resumed = False
         if upstream_session_id:
             for existing_handle, existing_state in list(self._sessions.items()):
@@ -2575,6 +2593,10 @@ class BoxACPAgent:
                 except OSError as exc:
                     raise _session_storage_error(exc, "open") from exc
                 if resumed:
+                    if not utility:
+                        auto_title_pending, session_title = await run_session_write(
+                            session_log, restore_title, session_log, session_projection.has_messages,
+                        )
                     # Validate Skill sources before resume repair appends records.
                     restore_loader = (session_skill_loader if session_skill_loader is not None
                                       else AgentService.resolve_skill_loader(self._base_tools))
@@ -2680,6 +2702,8 @@ class BoxACPAgent:
                 upstream_session_id=upstream_session_id if supplied_product_id else "",
                 current_task_id=initial_task_id,
                 upstream_title=upstream_title,
+                auto_title_pending=auto_title_pending, session_title=session_title,
+                title_delivered=bool(bound_state and bound_state.title_delivered and bound_state.session_title == session_title),
                 force_plan_start=force_plan_start,
                 require_plan_approval=require_plan_approval,
                 follow_up_suggestions_enabled=follow_up_suggestions_enabled,
@@ -2873,6 +2897,7 @@ class BoxACPAgent:
         state.device_auto_wake_enabled = not load_existing
         self._sessions[session_id] = state
         if not load_existing:
+            self._start_session_title(session_id, state)
             if state.device_delegations is not None:
                 state.device_delegations.bind_pending_org(current_request_org() or "")
                 state.device_delegations.retry_stopped_cancellations()
@@ -2931,6 +2956,7 @@ class BoxACPAgent:
         if replay_from is not None:
             await self._replay_session_history(session_id, replay_from_turn_id=replay_from)
         state = self._sessions[session_id]
+        self._start_session_title(session_id, state)
         if state.device_delegations is not None:
             state.device_delegations.bind_pending_org(current_request_org() or "", replace=True)
             state.device_auto_wake_enabled = True
@@ -2962,6 +2988,9 @@ class BoxACPAgent:
             log.info("session/replay", session_id=session_id, request_id=request_id,
                      phase="bound", duration_ms=round((perf_counter() - started) * 1000))
             await self._replay_session_history(session_id, request_id=request_id, stop=stop)
+            state = self._sessions[session_id]
+            if state.session_title and state.session_title.title is not None:
+                self._start_session_title(session_id, state)
             return LoadSessionResponse(field_meta={**(response.field_meta or {}), "replayed": True})
 
         task = asyncio.create_task(restore_and_replay(), name="acp-session-load")
@@ -3240,7 +3269,7 @@ class BoxACPAgent:
             provenance = {"kind": kind, "deviceDelegation": device_origin}
         params = PromptRequest(session_id=session_id, prompt=prompt, field_meta=meta or None)
         context = normalize_input_context(meta)
-        if any(session_id in handles for handles in self._session_bindings_in_progress.values()):
+        if any(session_id in binding.handles for binding in self._session_bindings_in_progress.values()):
             raise _session_busy_error(session_id, rebinding=True)
         state = self._sessions.get(session_id)
         if not state:
@@ -3807,6 +3836,8 @@ class BoxACPAgent:
                 seeded_chars = sum(
                     len(message.content) for message in continuation.messages
                 )
+                if seeded_count:
+                    state.auto_title_pending = False
                 log.info(
                     "session/continuation_applied",
                     session_id=session_id,
@@ -4169,10 +4200,28 @@ class BoxACPAgent:
         else:
             if runtime_input:
                 image_kwargs["input_source"] = "runtime"
+            title_input = None
+            if state.auto_title_pending:
+                prepared_input["policy"]["session_title"] = "deferred"
+                if (not self._closing and input_kind not in _DEVICE_INPUT_KINDS and not cloud_handoff
+                        and not user_decision_response and not prompt_meta.get("auto_recovery")
+                        and not prompt_meta.get("history_edit")):
+                    files = context.get("files") or []
+                    name = files[0].get("name", "") if files else ""
+                    if not name and prompt_images:
+                        name = {"zh": "图片", "ja": "画像"}.get(ui_language, "Image")
+                    if request_text.strip() or name:
+                        title_input = SessionTitle(turn_id, request_text, name)
+                        prepared_input["policy"]["session_title"] = {"attachmentName": name} if name else {}
             await state.agent.aadd_user_message(
                 input_value, input_facts=prepared_input,
                 host_connector_status=host_connector_status, **image_kwargs,
             )
+            if title_input:
+                state.auto_title_pending = False
+                state.session_title = title_input
+            if state.session_title and state.session_title.title is None:
+                self._start_session_title(session_id, state, pending_llm)
 
         if not cloud_handoff and state.pending_plan_approval is not None:
             if not (plan_approval_approved or revises_pending_plan):
@@ -4784,7 +4833,7 @@ class BoxACPAgent:
             sid = params.get("sessionId", "")
             if not isinstance(sid, str):
                 raise ValueError("invalid device sessionId")
-            if any(sid in handles for handles in self._session_bindings_in_progress.values()):
+            if any(sid in binding.handles for binding in self._session_bindings_in_progress.values()):
                 raise _session_busy_error(sid, rebinding=True)
             state = self._sessions.get(sid)
             if state is None or state.device_delegations is None:
@@ -6746,6 +6795,43 @@ class BoxACPAgent:
             )
             return StopReason.ERROR.value
         return result.stop_reason
+
+    def _start_session_title(self, session_id: str, state: SessionState, llm: Any = None) -> None:
+        work = state.session_title
+        if self._closing or work is None or work.title == "" or state.title_delivered or session_id in self._session_title_tasks:
+            return
+        self._session_title_tasks[session_id] = asyncio.create_task(self._publish_session_title(
+            session_id, state.upstream_session_id, work, llm or state.session_llm or state.agent.llm,
+        ), name=f"session-title:{session_id}")
+
+    async def _publish_session_title(self, session_id: str, business_id: str, work: SessionTitle, llm: Any) -> None:
+        try:
+            title = work.title
+            if title is None:
+                title = await generate_session_title(llm, work.request, session_id=business_id or session_id,
+                                                     turn_id=work.turn_id, attachment_name=work.attachment_name)
+            # A same-process resume replaces the SessionLog writer while the model is in flight.
+            while binding := self._session_bindings_in_progress.get(business_id):
+                await binding.done.wait()
+            state = self._sessions.get(session_id)
+            if state is None or state.session_title != work:
+                return
+            if work.title is None:
+                store = state.agent.session_log
+                if store is not None:
+                    await run_session_write(store, save_title, store, work.turn_id, title)
+                state.session_title = SessionTitle(work.turn_id, title=title)
+            if title:
+                delivered = await self._send(session_id, work.turn_id, SessionInfoUpdate(
+                    session_update="session_info_update", title=title,
+                ), best_effort=True)
+                current = self._sessions.get(session_id)
+                if delivered and current and current.session_title == state.session_title:
+                    current.title_delivered = True
+        except Exception as exc:
+            log.warn("session/title_failed", session_id=session_id, error=type(exc).__name__)
+        finally:
+            self._session_title_tasks.pop(session_id, None)
 
     async def _send(self, session_id: str, turn_id: str, update: Any, *, best_effort: bool = False) -> bool:
         update.field_meta = {**(update.field_meta or {}), "turnId": turn_id}

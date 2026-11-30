@@ -136,6 +136,12 @@ async def test_acp_cancel_chunk_race_waits_for_http_cleanup(
 
     async def handler(request):
         nonlocal requests
+        if not json.loads(request.content).get("stream"):
+            return httpx.Response(200, json={
+                "id": "title", "object": "chat.completion", "created": 0, "model": "test-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello"},
+                             "finish_reason": "stop"}],
+            })
         await asyncio.sleep(startup_delay)
         requests += 1
         return httpx.Response(
