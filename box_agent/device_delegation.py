@@ -6,7 +6,7 @@ import json
 import logging
 import math
 from hashlib import sha256
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from copy import deepcopy
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -344,6 +344,8 @@ class DeviceDelegations:
         self.turn_id = turn_id
         self.log = session_log
         self.operations: dict[str, dict[str, Any]] = {}
+        self._dispatching: set[str] = set()
+        self._returned_starts: set[str] = set()
         self._turn_operations: dict[tuple[str, ...], str] = {}
         self.stopped_turns: set[str] = set()
         self.pending: set[asyncio.Task] = set()
@@ -449,12 +451,20 @@ class DeviceDelegations:
             active = events
 
         self.consumed.clear()
+        self._returned_starts.clear()
         self.superseded_wakes.clear()
         legacy_cursors: dict[str, int] = {}
         for item in active:
             kind, data = item["type"], item["data"]
             if kind == "device/consumed":
                 legacy_cursors.update(data["cursors"])
+            elif kind == "tool/result" and data.get("message", {}).get("name") in {"session_start", "session_send"}:
+                # Only the committed tool result proves the caller got its receipt before a restart.
+                result = data.get("result") or {}
+                receipt = result.get("rawOutput")
+                if result.get("success") is True and isinstance(receipt, dict) and receipt.get("status") == "accepted":
+                    if op := self._operation_for(receipt):
+                        self._returned_starts.add(op)
             elif kind == "assistant/message":
                 self.confirm_receipts({"device": legacy_cursors})
                 self.confirm_receipts(data.get("runtimeInputReceipts", {}))
@@ -695,7 +705,10 @@ class DeviceDelegations:
         self.bind_turn_org(turn, current_request_org() or "")
         task = asyncio.create_task(self._start(device_id, instruction, turn, session_id, artifact_delivery))
         self._track(task)
-        return await asyncio.shield(task)
+        result = await asyncio.shield(task)
+        if result.get("status") == "accepted":
+            self._returned_starts.add(result["operationId"])
+        return result
 
     def _track(self, task: asyncio.Task) -> None:
         self.pending.add(task)
@@ -768,36 +781,52 @@ class DeviceDelegations:
         for op in self.operations:
             self.retry_stopped_cancellation(op)
 
+    def _unreturned_starts(self, turn: str, instruction: str, session_id: str | None,
+                           artifact_delivery: str | None) -> Iterator[dict[str, Any]]:
+        return (item for op, item in self.operations.items()
+                if op not in self._returned_starts and op not in self.discarded_operations
+                and item["parentTurnId"] == turn and item["status"] != "rejected"
+                and item.get("instruction") == instruction and item.get("artifactDelivery") == artifact_delivery
+                and item.get("requestedSessionId") == session_id)
+
+    @staticmethod
+    def _known_receipt(record: dict[str, Any]) -> dict[str, Any] | None:
+        if record.get("receiptVerificationRequired") or not all(record.get(key) for key in IDENTITY_FIELDS):
+            return None
+        return {key: record[key] for key in (*IDENTITY_FIELDS, "operationId")} | {"status": "accepted"}
+
     def _prepare_start(
         self, device_id: str, instruction: str, turn: str,
         session_id: str | None, artifact_delivery: str | None,
     ) -> tuple[dict[str, Any], bool]:
         if self.closed or not turn or turn != self.turn_id() or turn in self.stopped_turns:
             raise ValueError("parent turn is not active")
-        destination = self._upload_workspace_id() if artifact_delivery else None
         args = {"instruction": instruction}
         if artifact_delivery:
             args["artifactDelivery"] = artifact_delivery
         if session_id is not None:
             args["sessionId"] = session_id
-        matching = [item for item in self.operations.values()
-                    if item["parentTurnId"] == turn and item["deviceId"] == device_id
-                    and item.get("instruction") == instruction and item.get("artifactDelivery") == artifact_delivery
-                    and item.get("requestedSessionId") == session_id]
-        if any(item["status"] == "requesting" for item in matching):
+        matching = [item for item in self._unreturned_starts(turn, instruction, session_id, artifact_delivery)
+                    if item["deviceId"] == device_id]
+        if any(item["operationId"] in self._dispatching for item in matching):
             raise ValueError("identical device request already in flight for this parent turn")
-        record = next((deepcopy(item) for item in matching
-                       if item["status"] == "unknown_delivery"), None)
+        if len(matching) > 1:
+            raise ValueError("multiple unconfirmed device dispatches match this request")
+        record = deepcopy(matching[0]) if matching else None
         is_retry = record is not None
+        if record is not None and (receipt := self._known_receipt(record)):
+            return receipt, True
         if record is None:
             record = {"operationId": uuid4().hex, "deviceId": device_id,
                       "parentTurnId": turn, "instruction": instruction,
                       "requestedSessionId": session_id, "seq": 0}
         if artifact_delivery:
             record["artifactDelivery"] = artifact_delivery
-            record.setdefault("workspaceId", destination)
+            if "workspaceId" not in record:
+                record["workspaceId"] = self._upload_workspace_id()
         op = record["operationId"]
-        record["status"] = "requesting"
+        if "turnId" not in record:
+            record["status"] = "requesting"
         self.save(record)
         return {
             "version": 1, "sessionId": self.session_id, "deviceId": device_id,
@@ -810,25 +839,33 @@ class DeviceDelegations:
                      session_id: str | None = None, artifact_delivery: str | None = None) -> dict[str, Any]:
         async with session_write_lock(self.log):
             payload, is_retry = self._prepare_start(device_id, instruction, turn, session_id, artifact_delivery)
-        op = payload["operationId"]
+            if payload.get("status") == "accepted":
+                return payload
+            op = payload["operationId"]
+            self._dispatching.add(op)
         try:
-            result = await self._request(payload)
-        except (Exception, asyncio.CancelledError) as exc:
+            try:
+                result = await self._request(payload)
+            except (Exception, asyncio.CancelledError) as exc:
+                async with session_write_lock(self.log):
+                    receipt = self._settle_start_failure(op, exc, is_retry=is_retry)
+                    if receipt:
+                        return receipt
+                raise
             async with session_write_lock(self.log):
-                self._settle_start_failure(op, exc, is_retry=is_retry)
-            raise
-        async with session_write_lock(self.log):
-            return self._settle_start_receipt(op, result, device_id, session_id, is_retry=is_retry)
+                return self._settle_start_receipt(op, result, device_id, session_id, is_retry=is_retry)
+        finally:
+            self._dispatching.discard(op)
 
     def _settle_start_receipt(
         self, op: str, result: Any, device_id: str, session_id: str | None, *, is_retry: bool,
     ) -> dict[str, Any]:
         if isinstance(result, dict) and ("error" in result or result.get("accepted") is False):
             error = result.get("error", result)
-            self._settle_start_failure(
+            receipt = self._settle_start_failure(
                 op, error, is_retry=is_retry, rejected=result.get("accepted") is False,
             )
-            return {"error": error}
+            return receipt or {"error": error}
         if (
             not isinstance(result, dict)
             or result.get("deviceId") != device_id
@@ -837,33 +874,42 @@ class DeviceDelegations:
             or not all(isinstance(result.get(k), str) and result[k]
                        for k in ("sessionId", "turnId"))
         ):
-            self._settle_start_failure(op, "invalid device start receipt", is_retry=is_retry)
+            self._settle_start_failure(op, "invalid device start receipt", is_retry=is_retry, invalid_receipt=True)
             raise ValueError("invalid device start receipt")
         # Events can arrive before the start receipt. Preserve their state.
         record = deepcopy(self.operations[op])
         for key in ("sessionId", "turnId"):
             if key in record and record[key] != result[key]:
+                self._settle_start_failure(op, "device receipt identity mismatch", is_retry=is_retry, invalid_receipt=True)
                 raise ValueError("device receipt identity mismatch")
             record[key] = result[key]
         if record["status"] == "requesting":
             record["status"] = "accepted"
+        record.pop("receiptVerificationRequired", None)
         self.save(record)
         self.retry_stopped_cancellation(op)
         return {**result, "operationId": op}
 
     def _settle_start_failure(
-        self, op: str, error: Any, *, is_retry: bool, rejected: bool = False,
-    ) -> None:
+        self, op: str, error: Any, *, is_retry: bool, rejected: bool = False, invalid_receipt: bool = False,
+    ) -> dict[str, Any] | None:
         record = self.operations[op]
+        delivery = _delivery_problem(error, record["deviceId"])
+        if not rejected and delivery and delivery["delivery"] == "unknown":
+            if receipt := self._known_receipt(record):
+                return receipt
+        refused = rejected or _is_definite_rejection(error)
+        updated = dict(record)
+        if invalid_receipt or refused:
+            # An event cannot overrule a refusal or resolve conflicting identities.
+            updated["receiptVerificationRequired"] = True
         if record["status"] == "requesting" and "turnId" not in record:
-            delivery = _delivery_problem(error, record["deviceId"])
-            if delivery:
-                rejected = delivery["delivery"] == "not_sent"
-            else:
-                rejected = rejected or _is_definite_rejection(error)
+            not_sent = delivery is not None and delivery["delivery"] == "not_sent"
             # A refusal for this attempt cannot rule out an earlier acceptance.
-            status = "rejected" if rejected and not is_retry else "unknown_delivery"
-            self.save({**record, "status": status})
+            updated["status"] = "rejected" if (refused or not_sent) and not is_retry else "unknown_delivery"
+        if updated != record:
+            self.save(updated)
+        return None
 
     async def cancel(self, operation_id: str, *, explicit: bool = False) -> dict[str, Any]:
         if operation_id not in self.operations:
