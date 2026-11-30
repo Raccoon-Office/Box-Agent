@@ -6,10 +6,15 @@ bytes, the SessionLog owns recovery, and this controller owns retention only.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
+import hashlib
 import inspect
+import os
 from pathlib import Path
+import re
+import stat
 from tempfile import TemporaryDirectory
 from typing import Any, Callable
 from uuid import uuid4
@@ -33,10 +38,11 @@ class ImageProjection:
 class ImageContext:
     def __init__(
         self, session_log: Any = None, config: ImageContextConfig | None = None,
-        *, restore: bool = True,
+        *, restore: bool = True, pin_small_turn_uploads: bool = False,
     ):
         self.session_log = session_log
         self.config = config or ImageContextConfig()
+        self.pin_small_turn_uploads = pin_small_turn_uploads
         self._temporary = None
         path = getattr(session_log, "path", None)
         if isinstance(path, (str, Path)):
@@ -51,6 +57,17 @@ class ImageContext:
         self._selected: list[str] = []
         self._notice_ids: list[str] = []
         self._notices: dict[str, str] = {}
+        self._live_source_paths: dict[str, str] = {}
+        self._turn_compaction_baselines: dict[
+            int | str, tuple[tuple[str, str, str], ...]
+        ] = {}
+        header = getattr(session_log, "header", None)
+        raw_cwd = header.get("cwd") if isinstance(header, Mapping) else None
+        self._workspace_cwd: str | None = (
+            str(Path(raw_cwd).resolve(strict=False))
+            if isinstance(raw_cwd, str) and raw_cwd.strip()
+            else None
+        )
         replay = getattr(session_log, "replay", None)
         if restore and callable(replay):
             projection = replay()
@@ -61,7 +78,12 @@ class ImageContext:
         """Adopt trusted session occurrences, including pending omission notices."""
         for ref in deepcopy(refs):
             self.images.append(ref)
-            if ref.get("evicted") and not ref.get("delivered") and not ref.get("noticeDelivered"):
+            if (
+                ref.get("evicted")
+                and not ref.get("delivered")
+                and not ref.get("noticeDelivered")
+                and ref.get("evictionReason") != "superseded_by_newer_inspection"
+            ):
                 self._notices[ref["imageId"]] = self._notice(ref, ref.get("evictionReason", "unavailable"))
         # Branch messages may be edited into a different order. Restore the
         # imported prefix's original occurrence order before newer local images.
@@ -74,6 +96,8 @@ class ImageContext:
         self._selected.clear()
         self._notice_ids.clear()
         self._notices.clear()
+        self._live_source_paths.clear()
+        self._turn_compaction_baselines.clear()
 
     def register(self, message: Message, blocks: list[dict[str, Any]], *,
                  source: str, eligible: bool = True) -> list[dict[str, Any]]:
@@ -100,6 +124,12 @@ class ImageContext:
             ref["imageIndex"] = len(refs) + 1
             if isinstance(block.get("source_label"), str):
                 ref["sourceLabel"] = block["source_label"]
+            if isinstance(block.get("source_file_sha256"), str) and block["source_file_sha256"]:
+                ref["sourceFileSha256"] = block["source_file_sha256"]
+            if isinstance(block.get("source_path"), str) and block["source_path"]:
+                self._live_source_paths[image_id] = os.path.normcase(
+                    str(Path(block["source_path"]).resolve(strict=False))
+                )
             if message.tool_call_id:
                 ref["toolCallId"] = message.tool_call_id
             if message.name:
@@ -131,12 +161,95 @@ class ImageContext:
         return (f"[Image {ref['imageId']} ({ref.get('source', 'unknown')}) was not delivered "
                 f"to the model: {reason}. Do not assume its contents were seen.]")
 
+    def _resolve_inspect_source_path(self, ref: dict[str, Any]) -> Path | None:
+        if ref.get("source") != "image_inspect":
+            return None
+        live = self._live_source_paths.get(ref.get("imageId", ""))
+        if live:
+            return Path(live).resolve(strict=False)
+        label = ref.get("sourceLabel")
+        if not isinstance(label, str) or not self._workspace_cwd:
+            return None
+        matched = re.match(r"^Image\s+\d+:\s+(.+)$", label.strip())
+        if not matched:
+            return None
+        raw_rel = matched.group(1).strip()
+        rel = Path(raw_rel)
+        if rel.is_absolute() or ".." in rel.parts:
+            return None
+        ws_root = Path(self._workspace_cwd).resolve(strict=False)
+        candidate = (ws_root / rel).resolve(strict=False)
+        if not candidate.is_relative_to(ws_root):
+            return None
+        return candidate
+
+    def _inspect_target_key(self, ref: dict[str, Any]) -> str | None:
+        if ref.get("source") != "image_inspect":
+            return None
+        resolved = self._resolve_inspect_source_path(ref)
+        if resolved is not None:
+            return os.path.normcase(str(resolved))
+        label = ref.get("sourceLabel")
+        if isinstance(label, str):
+            matched = re.match(r"^Image\s+\d+:\s+(.+)$", label.strip())
+            if matched:
+                return os.path.normcase(os.path.normpath(matched.group(1).strip()))
+        return None
+
+    def _source_file_was_modified(self, ref: dict[str, Any]) -> bool:
+        if (
+            ref.get("source") != "image_inspect"
+            or ref.get("toolName") == "read_video"
+            or not ref.get("delivered")
+        ):
+            return False
+        expected_sha = ref.get("sourceFileSha256")
+        path = self._resolve_inspect_source_path(ref)
+        if path is None or not isinstance(expected_sha, str) or not expected_sha:
+            return False
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            # Scratch/extracted frames (e.g. video frames) may be cleaned up after
+            # SessionImageStore archives them; only in-place file rewrites are stale.
+            return False
+        except OSError:
+            return False
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 20 * 1024 * 1024:
+            return True
+        try:
+            digest = hashlib.sha256()
+            with path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            actual_sha = digest.hexdigest()
+            return actual_sha != expected_sha
+        except OSError:
+            return False
+
+    @staticmethod
+    def _is_turn_start_user_message(message: Message) -> bool:
+        if message.role != "user" or message.source != "user":
+            return False
+        if (
+            isinstance(message.input_facts, Mapping)
+            and message.input_facts.get("kind") == "user_supplement"
+        ):
+            return False
+        if isinstance(message.content, str) and message.content.startswith(
+            "The user sent the following message while the current task was already running.\n"
+        ):
+            return False
+        return True
+
     def preview(self, messages: list[Message], **options: Any) -> ImageProjection:
         """Prepare against isolated retention state until the request is accepted."""
         staged = copy(self)
         staged.session_log = None
         staged.images = deepcopy(self.images)
         staged._notices = dict(self._notices)
+        staged._live_source_paths = dict(self._live_source_paths)
+        staged._turn_compaction_baselines = dict(self._turn_compaction_baselines)
         projection = staged.prepare(messages, **options)
 
         def commit() -> None:
@@ -144,6 +257,7 @@ class ImageContext:
             self._notices = staged._notices
             self._selected = staged._selected
             self._notice_ids = staged._notice_ids
+            self._turn_compaction_baselines = staged._turn_compaction_baselines
 
         return replace(projection, on_committed=commit)
 
@@ -154,24 +268,114 @@ class ImageContext:
         request_round = self.model_round + 1
         evicted: list[dict[str, Any]] = []
 
-        def evict(ref: dict[str, Any], reason: str) -> None:
+        def evict(ref: dict[str, Any], reason: str, *, suppress_notice: bool = False) -> None:
             ref.update(active=False, evicted=True, evictionReason=reason)
+            if suppress_notice:
+                ref["noticeDelivered"] = True
             evicted.append({"imageId": ref["imageId"], "reason": reason,
                             "neverDelivered": not ref.get("delivered", False)})
-            if not ref.get("delivered", False):
+            if not ref.get("delivered", False) and not suppress_notice:
                 self._notices[ref["imageId"]] = self._notice(ref, reason)
 
-        compacted = any(m.source == "runtime" and (_is_summary_marker(m) or m.runtime_kind == "compaction_notice")
-                        for m in messages)
+        def _is_compaction_marker(msg: Message) -> bool:
+            return msg.source == "runtime" and (
+                _is_summary_marker(msg)
+                or msg.compaction_node == "fallback_head"
+                or msg.runtime_kind == "compaction_notice"
+            )
+
+        compacted = any(_is_compaction_marker(m) for m in messages)
         visible_uploads = {ref.get("imageId") for m in messages if m.input_facts
                            for ref in m.input_facts.get("images", ())}
+        pinned_turn_uploads: set[str] = set()
+        if self.pin_small_turn_uploads:
+            turn_start_idx = next(
+                (
+                    idx
+                    for idx in range(len(messages) - 1, -1, -1)
+                    if self._is_turn_start_user_message(messages[idx])
+                ),
+                None,
+            )
+            if turn_start_idx is not None:
+                turn_start_msg = messages[turn_start_idx]
+                turn_start_seq = turn_start_msg._surface_seq
+                turn_imgs: list[dict[str, Any]] = []
+                for msg in messages[turn_start_idx:]:
+                    if msg.role == "user" and isinstance(msg.input_facts, Mapping):
+                        for item in msg.input_facts.get("images", ()):
+                            if isinstance(item, dict) and isinstance(item.get("imageId"), str):
+                                turn_imgs.append(item)
+                if (
+                    0 < len(turn_imgs) <= 2
+                    and sum(int(item.get("base64Bytes", 0) or 0) for item in turn_imgs) <= 2 * 1024 * 1024
+                ):
+                    anchor_key: int | str = (
+                        turn_start_seq
+                        if turn_start_seq is not None
+                        else turn_imgs[0]["imageId"]
+                    )
+                    pre_markers = tuple(
+                        (m.compaction_node or "", m.runtime_kind or "", str(m.content))
+                        for m in messages[:turn_start_idx]
+                        if _is_compaction_marker(m)
+                    )
+                    if purpose == "main" and anchor_key not in self._turn_compaction_baselines:
+                        self._turn_compaction_baselines[anchor_key] = pre_markers
+                    baseline_markers = self._turn_compaction_baselines.get(
+                        anchor_key, pre_markers
+                    )
+                    seq_compacted = (
+                        turn_start_seq is not None
+                        and any(
+                            _is_compaction_marker(m)
+                            and m._surface_seq is not None
+                            and m._surface_seq > turn_start_seq
+                            for m in messages
+                        )
+                    )
+                    post_turn_compacted = any(
+                        _is_compaction_marker(m) for m in messages[turn_start_idx + 1:]
+                    )
+                    current_turn_compacted = (
+                        post_turn_compacted
+                        or seq_compacted
+                        or pre_markers != baseline_markers
+                    )
+                    if not current_turn_compacted:
+                        pinned_turn_uploads = {item["imageId"] for item in turn_imgs}
+
+        latest_inspect_entry: dict[str, tuple[int, int, str]] = {}
+        for idx, ref in enumerate(self.images):
+            if not ref.get("active", True) or not ref.get("eligible", True) or ref.get("evicted"):
+                continue
+            target_key = self._inspect_target_key(ref)
+            if target_key is not None:
+                rank = (ref.get("createdRound", request_round), idx)
+                prev = latest_inspect_entry.get(target_key)
+                if prev is None or rank >= (prev[0], prev[1]):
+                    latest_inspect_entry[target_key] = (rank[0], rank[1], ref["imageId"])
+
         candidates = []
         for ref in self.images:
             if not ref.get("active", True) or not ref.get("eligible", True) or ref.get("evicted"):
                 continue
             if compacted and ref.get("source") == "user_upload" and ref["imageId"] not in visible_uploads:
                 continue
-            if request_round - ref.get("createdRound", request_round) >= self.config.keep_rounds:
+            target_key = self._inspect_target_key(ref)
+            if (
+                target_key is not None
+                and latest_inspect_entry.get(target_key, (0, 0, ""))[2] != ref["imageId"]
+            ):
+                evict(ref, "superseded_by_newer_inspection", suppress_notice=True)
+                continue
+            if request_round > ref.get("createdRound", request_round) and self._source_file_was_modified(ref):
+                evict(ref, "source_file_modified")
+                continue
+            if (
+                ref["imageId"] not in pinned_turn_uploads
+                and request_round - ref.get("createdRound", request_round) >= self.config.keep_rounds
+            ):
                 evict(ref, "round_limit")
             else:
                 candidates.append(ref)
@@ -230,6 +434,11 @@ class ImageContext:
                          f"size={ref.get('width', '?')}x{ref.get('height', '?')}")
                 if ref.get("sourceLabel"):
                     label += f" | {ref['sourceLabel']}"
+                if (
+                    ref.get("source") == "image_inspect"
+                    and request_round > ref.get("createdRound", request_round)
+                ):
+                    label += " | status=historical_snapshot (captured before later tool steps)"
                 blocks.extend(({"type": "text", "text": label}, block))
             return (Message(role="user", source="runtime", content=blocks, trace_redact_content=True)
                     if blocks else None)

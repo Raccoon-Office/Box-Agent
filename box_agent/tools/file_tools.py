@@ -12,6 +12,7 @@ import re
 import threading
 import time
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
@@ -705,8 +706,13 @@ class _CommittedTextWrite:
     result: ToolResult
 
 
+_active_completion_gate: ContextVar[_WriteCompletionCheck | None] = ContextVar(
+    "write_file_completion_gate", default=None
+)
+
+
 class _WriteCompletionCheck:
-    """Require writes attempted in this run to reach an atomic commit."""
+    """Require writes attempted in this run to reach an atomic commit or explicit cancel."""
 
     def __init__(self, tool: WriteTool):
         self.tool = tool
@@ -717,27 +723,30 @@ class _WriteCompletionCheck:
 
     def observe(self, result: ToolResult) -> None:
         output = result.raw_output or {}
-        path = output.get("path")
-        if not isinstance(path, str):
+        raw_path = output.get("path")
+        if not isinstance(raw_path, str):
             return
+        norm_path = str(self.tool._target(raw_path))
         state = output.get("transaction_state")
-        if state == "committed" and result.success:
-            self.uncommitted.discard(path)
+        if state in {"committed", "cancelled"} and result.success:
+            self.uncommitted.discard(norm_path)
         elif state in {"active", "discarded", "none"}:
-            self.uncommitted.add(path)
+            self.uncommitted.add(norm_path)
 
     async def check(self) -> CompletionIssue | None:
         if not self.uncommitted:
             return None
         instructions = []
         for path in sorted(self.uncommitted):
-            state = self.tool._pending.get(Path(path))
+            state = self.tool._pending.get(self.tool._target(path))
             index = state.next_index if state is not None else 0
             instructions.append(f"{path}: continue with chunk_index={index}")
         return CompletionIssue(
             "WRITE_FILE_UNCOMMITTED",
             "Uncommitted write_file output. Finish the remaining content and set "
-            "final=true on the last chunk; " + "; ".join(instructions),
+            "final=true on the last chunk, or pass content='' and cancel=true "
+            "only if that path was intentionally abandoned; "
+            + "; ".join(instructions),
         )
 
 
@@ -756,13 +765,22 @@ class WriteTool(FileChangeReceiptMixin, Tool):
         if not all(isinstance(path, str) for path in state["uncommitted"]):
             raise ValueError("Invalid write_file completion paths")
         gate = _WriteCompletionCheck(self)
-        gate.uncommitted.update(state["uncommitted"])
+        gate.uncommitted.update(str(self._target(path)) for path in state["uncommitted"])
         return gate
 
     async def _invoke_validated(self, arguments: dict, *, context: ToolInvocationContext | None):
-        result = await super()._invoke_validated(arguments, context=context)
-        if context is not None and isinstance(context.completion_gate, _WriteCompletionCheck):
-            context.completion_gate.observe(result)
+        gate = (
+            context.completion_gate
+            if context is not None and isinstance(context.completion_gate, _WriteCompletionCheck)
+            else None
+        )
+        token = _active_completion_gate.set(gate)
+        try:
+            result = await super()._invoke_validated(arguments, context=context)
+        finally:
+            _active_completion_gate.reset(token)
+        if gate is not None:
+            gate.observe(result)
         return result
 
     def __init__(
@@ -843,6 +861,14 @@ class WriteTool(FileChangeReceiptMixin, Tool):
                     "type": "boolean",
                     "default": False,
                     "description": "On the final chunk, explicitly mark a new disposable file for later approval-free exact rm. Does not grant cleanup rights over existing files or published deliverables.",
+                },
+                "cancel": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Discard an uncommitted transaction for path when that target "
+                        "was intentionally abandoned; pass content=''."
+                    ),
                 },
             },
             "required": ["path", "content"],
@@ -1274,6 +1300,7 @@ class WriteTool(FileChangeReceiptMixin, Tool):
         chunk_index: int | None = None,
         final: bool = True,
         temporary: bool = False,
+        cancel: bool = False,
     ) -> ToolResult:
         """Write one complete file or advance a path-keyed chunk transaction."""
         state: _PendingTextWrite | None = None
@@ -1282,6 +1309,55 @@ class WriteTool(FileChangeReceiptMixin, Tool):
             state = self._pending.get(target)
             if error := self._permission_error(target):
                 return self._active_result(state, error) if state is not None else error
+            if cancel:
+                if content != "":
+                    err = ToolResult(
+                        success=False,
+                        error=(
+                            "WRITE_FILE_CANCEL_WITH_CONTENT: cancel=true requires "
+                            "empty content ('')."
+                        ),
+                    )
+                    return self._active_result(state, err) if state is not None else err
+                if temporary:
+                    err = ToolResult(
+                        success=False,
+                        error=(
+                            "WRITE_FILE_CANCEL_INVALID_OPTIONS: cancel=true cannot "
+                            "be combined with temporary=true."
+                        ),
+                    )
+                    return self._active_result(state, err) if state is not None else err
+                gate = _active_completion_gate.get()
+                has_gate_uncommitted = gate is not None and str(target) in gate.uncommitted
+                if state is None and not has_gate_uncommitted:
+                    return ToolResult(
+                        success=False,
+                        error=(
+                            "WRITE_FILE_TRANSACTION_NOT_FOUND: no uncommitted write "
+                            f"for {target} to cancel."
+                        ),
+                        raw_output={
+                            "type": "write_file_transaction_cancel_missing",
+                            "path": str(target),
+                            "cancelled": False,
+                        },
+                    )
+                raw_output: dict[str, Any] = {
+                    "type": "write_file_transaction_cancelled",
+                    "path": str(target),
+                    "transaction_state": "cancelled",
+                    "cancelled": True,
+                }
+                if state is not None:
+                    cleanup_error = self._discard(state)
+                    if cleanup_error is not None:
+                        raw_output["cleanup_error"] = cleanup_error
+                return ToolResult(
+                    success=True,
+                    content=f"Cancelled uncommitted write_file transaction for {target}.",
+                    raw_output=raw_output,
+                )
             if chunk_index is None:
                 if state is not None:
                     return self._active_result(

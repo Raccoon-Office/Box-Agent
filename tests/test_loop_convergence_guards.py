@@ -1,0 +1,1249 @@
+"""Regression tests for post-deliverable loop convergence, anti-bot domain
+breakers, closeout tool reserves, ImageContext stale-snapshot eviction /
+deep-upload pinning, and explicit write_file transaction cancellation.
+"""
+
+from __future__ import annotations
+
+import base64
+from copy import deepcopy
+import hashlib
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
+
+from PIL import Image
+import pytest
+
+from box_agent.agent_session import AgentSession
+from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
+from box_agent.core import run_agent_loop
+from box_agent.events import ErrorEvent, InjectedMessageEvent, ToolCallResult
+from box_agent.image_context import ImageContext
+from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
+from box_agent.session_log import SessionLog
+from box_agent.tools.argument_limits import (
+    RECOMMENDED_GENERATED_BODY_CHARS,
+    RECOMMENDED_WRITE_FILE_CHUNK_CHARS,
+)
+from box_agent.tools.base import Tool, ToolInvocationContext, ToolResult
+from box_agent.tools.completion_checks import CompletionChecks, CompletionContext
+from box_agent.tools.delegated_budget import DelegatedBudget, bind_budgets
+from box_agent.tools.engine.budget import ToolBudgetState
+from box_agent.tools.engine.convergence import (
+    DELIVERABLE_REPAIR_ROUND_LIMIT,
+    LOCAL_PAGE_SCREENSHOT_HARD_LIMIT,
+    LOCAL_PAGE_SCREENSHOT_SOFT_LIMIT,
+    PER_IMAGE_INSPECT_LIMIT,
+    TOOL_CALL_CLOSEOUT_RESERVE,
+    deliverable_target_path,
+    extract_blocked_external_domain,
+    post_deliverable_qa_limits,
+)
+from box_agent.tools.file_tools import WriteTool
+from box_agent.tools.image_inspection_tool import ImageInspectionTool
+from box_agent.tools.setup import build_sandbox_info_prompt
+
+
+def _png_bytes(width: int = 80, height: int = 60, color: str = "red") -> bytes:
+    buf = BytesIO()
+    Image.new("RGB", (width, height), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _image_block(width: int = 80, height: int = 60, color: str = "red") -> dict:
+    raw = _png_bytes(width, height, color)
+    return {
+        "type": "input_image",
+        "media_type": "image/png",
+        "width": width,
+        "height": height,
+        "data": base64.b64encode(raw).decode("ascii"),
+    }
+
+
+def _extract_overlay_texts(messages: list[Message]) -> list[str]:
+    texts: list[str] = []
+    for msg in messages:
+        if isinstance(msg.content, list):
+            for block in msg.content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    texts.append(str(block.get("text", "")))
+    return texts
+
+
+def _extract_image_blocks(messages: list[Message]) -> list[dict]:
+    return [
+        block
+        for msg in messages
+        if isinstance(msg.content, list)
+        for block in msg.content
+        if isinstance(block, dict) and block.get("type") == "input_image"
+    ]
+
+
+class _ScriptedVisionLLM:
+    model = "test-vision"
+    capabilities = {"image_input": True}
+    max_output_tokens = 1024
+
+    def __init__(self, responses: list[ToolCall | list[ToolCall] | str]):
+        self.responses = list(responses)
+        self.requests: list[list[Message]] = []
+
+    async def generate_stream(self, *, messages, **kwargs):
+        self.requests.append(deepcopy(messages))
+        nxt = self.responses.pop(0) if self.responses else "All done."
+        if isinstance(nxt, list):
+            yield StreamEvent(
+                type="finish", finish_reason="tool_calls", tool_calls=nxt
+            )
+        elif isinstance(nxt, ToolCall):
+            yield StreamEvent(
+                type="finish", finish_reason="tool_calls", tool_calls=[nxt]
+            )
+        else:
+            yield StreamEvent(type="text", delta=str(nxt))
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+
+class _StubTool(Tool):
+    parallel_safe = False
+
+    def __init__(self, name: str, handler):
+        super().__init__()
+        self._name = name
+        self._handler = handler
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def description(self) -> str:
+        return f"Stub tool {self._name}"
+
+    @property
+    def parameters(self) -> dict:
+        return {"type": "object", "properties": {}, "additionalProperties": True}
+
+    async def execute(self, **kwargs) -> ToolResult:
+        return await self._handler(**kwargs)
+
+
+# ── 1. Deliverable QA-repair convergence & visual QA soft/hard caps ──────────
+
+
+def test_deliverable_target_path_supports_tmp_workspaces_and_filters_scratch_staging(
+    tmp_path,
+):
+    ws = str(tmp_path)
+    ok_res = SimpleNamespace(
+        success=True, raw_output={"transaction_state": "committed"}
+    )
+
+    # Linux CI / container workspaces under /tmp/pytest-of-runner/... must work!
+    linux_tmp_ws = "/tmp/pytest-of-runner/pytest-0/test_case0"
+    linux_res = SimpleNamespace(
+        success=True,
+        raw_output={
+            "path": f"{linux_tmp_ws}/slides/slide_01.html",
+            "transaction_state": "committed",
+        },
+    )
+    assert deliverable_target_path(
+        "write_file",
+        {"path": "slides/slide_01.html"},
+        linux_res,
+        workspace_dir=linux_tmp_ws,
+    ) == str(Path(f"{linux_tmp_ws}/slides/slide_01.html").resolve(strict=False))
+
+    # Scratch, staging, temporary, intermediate image assets, and outside-/tmp paths are filtered.
+    assert (
+        deliverable_target_path(
+            "write_file",
+            {"path": "app.html", "chunk_index": 0, "final": False},
+            SimpleNamespace(success=True, raw_output={"transaction_state": "active"}),
+            workspace_dir=ws,
+        )
+        is None
+    )
+    assert (
+        deliverable_target_path(
+            "write_file",
+            {"path": "app.html"},
+            SimpleNamespace(success=True, raw_output={"temporary": True}),
+            workspace_dir=ws,
+        )
+        is None
+    )
+    assert (
+        deliverable_target_path(
+            "write_file",
+            {"path": ".box-agent-staging/artifact-1/report.html"},
+            ok_res,
+            workspace_dir=ws,
+        )
+        is None
+    )
+    assert (
+        deliverable_target_path(
+            "generate_image",
+            {"path": "hero.png", "publish_artifact": False},
+            SimpleNamespace(
+                success=True,
+                raw_output={"type": "intermediate_asset", "path": f"{ws}/hero.png"},
+            ),
+            workspace_dir=ws,
+        )
+        is None
+    )
+    assert (
+        deliverable_target_path(
+            "write_file", {"path": "/tmp/outside_preview.html"}, ok_res, workspace_dir=ws
+        )
+        is None
+    )
+    assert (
+        deliverable_target_path(
+            "write_file", {"path": "qa/render.png"}, ok_res, workspace_dir=ws
+        )
+        is None
+    )
+    assert (
+        deliverable_target_path(
+            "write_file", {"path": "outline.md"}, ok_res, workspace_dir=ws
+        )
+        is None
+    )
+    assert (
+        deliverable_target_path(
+            "write_file", {"path": "build/calc.js"}, ok_res, workspace_dir=ws
+        )
+        is None
+    )
+
+    # Committed staged_file_write and publish_artifact register deliverables.
+    expected = str((tmp_path / "report.html").resolve(strict=False))
+    assert (
+        deliverable_target_path(
+            "publish_artifact",
+            {"action": "commit", "path": "report.html"},
+            SimpleNamespace(success=True, raw_output={"abs_path": expected}),
+            workspace_dir=ws,
+        )
+        == expected
+    )
+
+
+def test_deliverable_repair_convergence_matches_specific_slides_and_batches_edits(
+    tmp_path,
+):
+    ws = str(tmp_path)
+    budget = ToolBudgetState(
+        tool_call_limits={},
+        max_tool_calls=200,
+        max_delegated_tool_calls=None,
+        search_files_empty_result_limit=3,
+    )
+    ok = SimpleNamespace(success=True, content="ok", error="", raw_output={})
+    committed = SimpleNamespace(
+        success=True, raw_output={"transaction_state": "committed"}
+    )
+
+    # Writing non-visual CSV/MD files + scraping external pages via browser must NOT
+    # inflate visual QA counters or exhaust visual QA caps.
+    budget.observe_completed_call("write_file", {"path": "extracted.csv"}, committed, workspace_dir=ws)
+    budget.observe_completed_call(
+        "managed_browser_navigate", {"url": "https://example.com/data"}, ok, workspace_dir=ws
+    )
+    for _ in range(40):
+        budget.observe_completed_call("managed_browser_snapshot", {}, ok, workspace_dir=ws)
+        budget.observe_completed_call(
+            "inspect_images", {"image_paths": ["inputs/scan_01.png"]}, ok, workspace_dir=ws
+        )
+    assert budget.post_deliverable_qa_calls == 0
+    assert budget.reserve("inspect_images", {"image_paths": ["shot.png"]}, workspace_dir=ws) == (
+        True,
+        None,
+    )
+
+    # Batch-create multiple slides upfront before per-slide QA.
+    for s in (1, 2):
+        budget.observe_completed_call(
+            "write_file", {"path": f"slides/slide_0{s}.html"}, committed, workspace_dir=ws
+        )
+    s1_key = str((tmp_path / "slides/slide_01.html").resolve(strict=False))
+    s2_key = str((tmp_path / "slides/slide_02.html").resolve(strict=False))
+
+    # Inspecting renders/slide_01.png marks ONLY slide_01 as verified, NOT slide_02!
+    budget.observe_completed_call(
+        "inspect_images", {"image_paths": ["renders/slide_01.png"]}, ok, workspace_dir=ws
+    )
+    assert budget.deliverable_verified_since_write[s1_key] is True
+    assert budget.deliverable_verified_since_write[s2_key] is False
+
+    # Multiple consecutive edit_file calls on slide_01 before next QA count as 1 repair round.
+    budget.observe_completed_call("edit_file", {"path": "slides/slide_01.html"}, ok, workspace_dir=ws)
+    budget.observe_completed_call("edit_file", {"path": "slides/slide_01.html"}, ok, workspace_dir=ws)
+    assert budget.deliverable_repair_rounds[s1_key] == 1
+    assert budget.pending_deliverable_guidance == []
+
+    # Second QA + repair on slide_01 -> round 2, still no nudge.
+    budget.observe_completed_call(
+        "inspect_images", {"image_paths": ["renders/slide_01.png"]}, ok, workspace_dir=ws
+    )
+    budget.observe_completed_call("edit_file", {"path": "slides/slide_01.html"}, ok, workspace_dir=ws)
+    assert budget.deliverable_repair_rounds[s1_key] == DELIVERABLE_REPAIR_ROUND_LIMIT
+    assert budget.pending_deliverable_guidance == []
+
+    # Now inspecting slide_02.png must NOT prematurely fire slide_01's convergence guidance!
+    budget.observe_completed_call(
+        "inspect_images", {"image_paths": ["renders/slide_02.png"]}, ok, workspace_dir=ws
+    )
+    assert budget.pending_deliverable_guidance == []
+
+    # Re-inspecting slide_01.png after round 2 triggers one-shot convergence guidance for slide_01.
+    budget.observe_completed_call(
+        "inspect_images", {"image_paths": ["renders/slide_01.png"]}, ok, workspace_dir=ws
+    )
+    assert len(budget.pending_deliverable_guidance) == 1
+    assert "slides/slide_01.html" in budget.pending_deliverable_guidance[0]
+
+
+@pytest.mark.asyncio
+async def test_run_agent_loop_caps_runaway_visual_qa_while_keeping_publish_and_input_images_open(
+    tmp_path,
+):
+    soft_limit, hard_limit = post_deliverable_qa_limits(1)
+    assert (soft_limit, hard_limit) == (12, 18)
+    assert post_deliverable_qa_limits(10) == (48, 72)
+
+    async def _write_exec(**kwargs):
+        out = tmp_path / kwargs.get("path", "index.html")
+        out.write_text("<h1>ok</h1>", encoding="utf-8")
+        return ToolResult(
+            success=True,
+            content="written",
+            raw_output={"path": str(out), "transaction_state": "committed"},
+        )
+
+    async def _ok_exec(**kwargs):
+        return ToolResult(success=True, content="ok")
+
+    tools = {
+        "write_file": _StubTool("write_file", _write_exec),
+        "inspect_images": _StubTool("inspect_images", _ok_exec),
+        "publish_artifact": _StubTool("publish_artifact", _ok_exec),
+    }
+
+    script: list[ToolCall | str] = [
+        ToolCall(
+            id="w-0",
+            type="function",
+            function=FunctionCall(name="write_file", arguments={"path": "index.html"}),
+        )
+    ]
+    for idx in range(hard_limit + 1):
+        script.append(
+            ToolCall(
+                id=f"qa-{idx}",
+                type="function",
+                function=FunctionCall(
+                    name="inspect_images", arguments={"image_paths": [f"shot_{idx}.png"]}
+                ),
+            )
+        )
+    # Input-asset inspection and publish_artifact must still be allowed after hard cap!
+    script.append(
+        ToolCall(
+            id="input-img",
+            type="function",
+            function=FunctionCall(
+                name="inspect_images",
+                arguments={"image_paths": ["input_images/ref.png"]},
+            ),
+        )
+    )
+    script.append(
+        ToolCall(
+            id="pub-final",
+            type="function",
+            function=FunctionCall(
+                name="publish_artifact", arguments={"path": "index.html"}
+            ),
+        )
+    )
+    script.append("Delivered final artifact.")
+
+    llm = _ScriptedVisionLLM(script)
+    msgs = [Message(role="system", content="sys"), Message(role="user", content="build")]
+    events = [
+        ev
+        async for ev in run_agent_loop(
+            llm=llm,
+            tools=tools,
+            messages=msgs,
+            workspace_dir=str(tmp_path),
+            max_steps=hard_limit + 10,
+            max_tool_calls=200,
+        )
+    ]
+
+    injected = [ev.content for ev in events if isinstance(ev, InjectedMessageEvent)]
+    assert sum("软阈值 12 次" in text for text in injected) == 1
+
+    results_by_id = {
+        ev.tool_call_id: ev for ev in events if isinstance(ev, ToolCallResult)
+    }
+    assert results_by_id[f"qa-{hard_limit - 1}"].success is True
+    assert results_by_id[f"qa-{hard_limit}"].success is False
+    assert "Post-deliverable visual QA budget reached" in (
+        results_by_id[f"qa-{hard_limit}"].error or ""
+    )
+    assert results_by_id["input-img"].success is True
+    assert results_by_id["pub-final"].success is True
+
+
+def test_visual_qa_budget_exempts_root_and_user_referenced_inputs_and_separates_browser_dom_budget(
+    tmp_path,
+):
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    outside = tmp_path / "outside_refs"
+    outside.mkdir()
+
+    # Pre-existing user images in workspace root (NOT under inputs/) and outside workspace:
+    root_photo = ws / "photo.png"
+    root_photo.write_bytes(_png_bytes(64, 64, "blue"))
+    overwritten_target = ws / "overwritten.png"
+    overwritten_target.write_bytes(_png_bytes(64, 64, "gray"))
+    external_ref = outside / "external_ref.png"
+    external_ref.write_bytes(_png_bytes(64, 64, "orange"))
+
+    budget = ToolBudgetState(
+        tool_call_limits={},
+        max_tool_calls=300,
+        max_delegated_tool_calls=None,
+        search_files_empty_result_limit=3,
+    )
+    ok = SimpleNamespace(success=True, content="ok", error="", raw_output={})
+    committed = SimpleNamespace(
+        success=True, raw_output={"transaction_state": "committed"}
+    )
+
+    # First tool reservation snapshots workspace baseline before deliverable writes.
+    assert budget.reserve("write_file", {"path": "index.html"}, workspace_dir=str(ws)) == (
+        True,
+        None,
+    )
+    budget.observe_completed_call(
+        "write_file", {"path": "index.html"}, committed, workspace_dir=str(ws)
+    )
+    index_key = str((ws / "index.html").resolve(strict=False))
+    _, hard_limit = post_deliverable_qa_limits(1)
+    assert hard_limit == 18
+
+    # Inspecting pre-existing root photo.png or external_ref.png does NOT consume visual QA
+    # budget and does NOT falsely mark index.html as verified!
+    for img_arg in ("photo.png", str(external_ref)):
+        assert budget.reserve(
+            "inspect_images", {"image_paths": [img_arg]}, workspace_dir=str(ws)
+        ) == (True, None)
+        budget.observe_completed_call(
+            "inspect_images", {"image_paths": [img_arg]}, ok, workspace_dir=str(ws)
+        )
+    assert budget.post_deliverable_qa_calls == 0
+    assert budget.deliverable_verified_since_write[index_key] is False
+
+    # 39 local browser navigate/snapshot/evaluate calls go to post_deliverable_browser_qa_calls
+    # without exhausting browser screenshots or inspect_images!
+    budget.observe_completed_call(
+        "managed_browser_navigate",
+        {"url": "http://127.0.0.1:8000/index.html"},
+        ok,
+        workspace_dir=str(ws),
+    )
+    for _ in range(19):
+        budget.observe_completed_call(
+            "managed_browser_snapshot", {}, ok, workspace_dir=str(ws)
+        )
+        budget.observe_completed_call(
+            "managed_browser_evaluate", {"function": "() => 1"}, ok, workspace_dir=str(ws)
+        )
+    assert budget.post_deliverable_browser_qa_calls == 39
+    assert budget.post_deliverable_qa_calls == 0
+    assert budget.deliverable_verified_since_write[index_key] is True
+
+    # Local browser screenshots are capped independently per normalized (host:port, path) at 10
+    # (collapsing ?r=cachebust query params and localhost/127.0.0.1), with soft nudge at 6.
+    for shot_idx in range(LOCAL_PAGE_SCREENSHOT_HARD_LIMIT):
+        budget.observe_completed_call(
+            "managed_browser_navigate",
+            {"url": f"http://localhost:8000/index.html?r={shot_idx}"},
+            ok,
+            workspace_dir=str(ws),
+        )
+        assert budget.reserve(
+            "managed_browser_take_screenshot", {}, workspace_dir=str(ws)
+        ) == (True, None)
+        budget.observe_completed_call(
+            "managed_browser_take_screenshot", {}, ok, workspace_dir=str(ws)
+        )
+    assert len(budget.pending_local_page_guidance) == 1
+    assert f"软阈值 {LOCAL_PAGE_SCREENSHOT_SOFT_LIMIT} 次" in budget.pending_local_page_guidance[0]
+    allowed_same_page, err_same_page = budget.reserve(
+        "managed_browser_take_screenshot", {}, workspace_dir=str(ws)
+    )
+    assert allowed_same_page is False and "Local page screenshot budget reached" in (
+        err_same_page or ""
+    )
+
+    # Navigating to another deliverable page (/about.html) OR an unrelated local service/page
+    # (:3000/dashboard, file:///.../existing.html) gets its own fresh per-URL screenshot bucket!
+    for other_local_url in (
+        "http://127.0.0.1:8000/about.html",
+        "http://localhost:3000/dashboard",
+        f"file://{(outside / 'existing.html').resolve(strict=False)}",
+    ):
+        budget.observe_completed_call(
+            "managed_browser_navigate", {"url": other_local_url}, ok, workspace_dir=str(ws)
+        )
+        assert budget.reserve(
+            "managed_browser_take_screenshot", {}, workspace_dir=str(ws)
+        ) == (True, None)
+
+    # Browser screenshots NEVER consumed the inspect_images budget (still 0/18).
+    assert budget.post_deliverable_qa_calls == 0
+
+    # Per-image-path cap (8) stops one slice from starving other deliverables, while other paths work.
+    for _ in range(PER_IMAGE_INSPECT_LIMIT):
+        assert budget.reserve(
+            "inspect_images", {"image_paths": ["renders/index.png"]}, workspace_dir=str(ws)
+        ) == (True, None)
+        budget.observe_completed_call(
+            "inspect_images", {"image_paths": ["renders/index.png"]}, ok, workspace_dir=str(ws)
+        )
+    allowed_repeat, err_repeat = budget.reserve(
+        "inspect_images", {"image_paths": ["renders/index.png"]}, workspace_dir=str(ws)
+    )
+    assert allowed_repeat is False and "Visual inspection budget reached" in (err_repeat or "")
+
+    # Remaining inspect_images calls on distinct render slices hit total cap 18.
+    for extra_idx in range(hard_limit - PER_IMAGE_INSPECT_LIMIT):
+        slice_path = f"renders/slice_{extra_idx}.png"
+        assert budget.reserve(
+            "inspect_images", {"image_paths": [slice_path]}, workspace_dir=str(ws)
+        ) == (True, None)
+        budget.observe_completed_call(
+            "inspect_images", {"image_paths": [slice_path]}, ok, workspace_dir=str(ws)
+        )
+    assert budget.post_deliverable_qa_calls == hard_limit
+    allowed_render, err_render = budget.reserve(
+        "inspect_images", {"image_paths": ["new_render.png"]}, workspace_dir=str(ws)
+    )
+    assert allowed_render is False and "visual QA budget reached" in (err_render or "")
+
+    # Even after inspect_images hits 18, untouched root photo.png, external_ref.png, and newly
+    # user-referenced supplement_chart.png remain allowed!
+    supplement_img = ws / "supplement_chart.png"
+    supplement_img.write_bytes(_png_bytes(80, 60, "green"))
+    budget.sync_user_messages(
+        [Message(role="user", content="请对照 supplement_chart.png 检查配色")],
+        workspace_dir=str(ws),
+    )
+    for allowed_input in ("photo.png", str(external_ref), "supplement_chart.png"):
+        assert budget.reserve(
+            "inspect_images", {"image_paths": [allowed_input]}, workspace_dir=str(ws)
+        ) == (True, None)
+
+    # Conversely, if a pre-existing image was overwritten on disk during the run (e.g. render output),
+    # its changed file signature disqualifies input exemption and hits the cap!
+    overwritten_target.write_bytes(_png_bytes(120, 90, "black"))
+    allowed_overwritten, _ = budget.reserve(
+        "inspect_images", {"image_paths": ["overwritten.png"]}, workspace_dir=str(ws)
+    )
+    assert allowed_overwritten is False
+
+    # Writing a second deliverable (about.html) expands total inspect_images cap from 18 -> 24.
+    budget.observe_completed_call(
+        "write_file", {"path": "about.html"}, committed, workspace_dir=str(ws)
+    )
+    assert budget.reserve(
+        "inspect_images", {"image_paths": ["renders/about.png"]}, workspace_dir=str(ws)
+    ) == (True, None)
+    # Restore hard-cap state on N=2 to test external path exemptions below.
+    budget.post_deliverable_qa_calls = post_deliverable_qa_limits(2)[1]
+
+    # Linux /tmp/pytest-of-runner/... path structure: leading /tmp mount component must not
+    # be mistaken for a workspace "tmp/" scratch directory on sibling reference folders.
+    assert budget.reserve(
+        "inspect_images",
+        {"image_paths": ["/tmp/pytest-of-runner/pytest-0/case0/outside_refs/ref.png"]},
+        workspace_dir="/tmp/pytest-of-runner/pytest-0/case0/workspace",
+    ) == (True, None)
+    assert (
+        budget.reserve(
+            "inspect_images",
+            {"image_paths": ["/tmp/qa_shot.png"]},
+            workspace_dir="/tmp/pytest-of-runner/pytest-0/case0/workspace",
+        )[0]
+        is False
+    )
+
+    # Non-temp paths outside the workspace in ordinary user folders named qa/tmp/build/screenshots
+    # must remain classified as user input assets, while .box-agent* scratch folders are rejected.
+    home_ws = "/Users/alice/project/workspace"
+    for ext_user_img in (
+        "/Users/alice/Pictures/photo.png",
+        "/Users/alice/qa/photo.png",
+        "/Users/alice/work/tmp/photo.png",
+        "/Users/alice/Documents/build/photo.png",
+        "/Users/alice/Documents/screenshots/photo.png",
+    ):
+        assert budget.reserve(
+            "inspect_images", {"image_paths": [ext_user_img]}, workspace_dir=home_ws
+        ) == (True, None)
+    for internal_scratch_img in (
+        "/Users/alice/.box-agent-scratch/s1/photo.png",
+        "/Users/alice/.box-agent/tool-results/photo.png",
+        "/Users/alice/qa/qa_render.png",
+    ):
+        assert (
+            budget.reserve(
+                "inspect_images",
+                {"image_paths": [internal_scratch_img]},
+                workspace_dir=home_ws,
+            )[0]
+            is False
+        )
+
+
+# ── 2. External anti-bot / 403 circuit breaker & closeout tool reserve ───────
+
+
+def test_blocked_external_domain_breaker_handles_verification_required_tech_docs_and_proxies():
+    # Local/loopback/non-global URLs must never count as external domains.
+    for local_url in (
+        "http://127.0.0.1:8000/index.html",
+        "http://127.0.1.1:8000/",
+        "http://0.0.0.0:5173/app",
+        "http://[::1]:3000/",
+        "http://preview.localhost:4173/",
+    ):
+        assert extract_blocked_external_domain(
+            "managed_browser_navigate",
+            {"url": local_url},
+            SimpleNamespace(success=False, content="", error="403 Forbidden"),
+        ) == (None, "ignore")
+
+    # Successful web_extract on technical docs mentioning "403 Forbidden" / "Turnstile" is clean!
+    assert extract_blocked_external_domain(
+        "web_extract",
+        {"url": "https://developers.cloudflare.com/turnstile/"},
+        SimpleNamespace(
+            success=True,
+            content="Returns 403 Forbidden or Access Denied when captcha Turnstile token fails.",
+            error="",
+        ),
+    ) == ("developers.cloudflare.com", "clean")
+
+    # WebExtractTool's native WEB_VERIFICATION_REQUIRED error is recognized as blocked.
+    assert extract_blocked_external_domain(
+        "web_extract",
+        {"url": "https://www.ebay.com/itm/123"},
+        SimpleNamespace(
+            success=False,
+            content="",
+            error="WEB_VERIFICATION_REQUIRED: The page is a verification challenge",
+            raw_output={"status": "verification_required"},
+        ),
+    ) == ("ebay.com", "blocked")
+
+    # Transient non-403 network timeout returns "ignore" so prior block counts are not wiped.
+    budget = ToolBudgetState(
+        tool_call_limits={},
+        max_tool_calls=150,
+        max_delegated_tool_calls=None,
+        search_files_empty_result_limit=3,
+    )
+    blocked = SimpleNamespace(
+        success=False, content="", error="HTTP 403 Forbidden - Verify you are human"
+    )
+    budget.observe_completed_call(
+        "web_extract", {"url": "https://www.ebay.com/itm/1"}, blocked
+    )
+    budget.observe_completed_call(
+        "bash",
+        {"command": "(curl -x http://127.0.0.1:7890 -i https://www.ebay.com/itm/2)"},
+        SimpleNamespace(success=True, content="HTTP/2 403\ncf-chl", error=""),
+    )
+    assert budget.blocked_domain_counts["ebay.com"] == 2
+
+    # Timeout does not reset count to 0.
+    budget.observe_completed_call(
+        "web_extract",
+        {"url": "https://ebay.com/itm/40391"},
+        SimpleNamespace(success=False, content="", error="ReadTimeout: timed out"),
+    )
+    assert budget.blocked_domain_counts["ebay.com"] == 2
+
+    # Third block trips guidance; clean success resets count.
+    budget.observe_completed_call(
+        "managed_browser_navigate",
+        {"url": "https://ebay.com/itm/3"},
+        SimpleNamespace(success=False, content="", error="BROWSER_WEBVIEW_REQUEST_REJECTED"),
+    )
+    assert len(budget.pending_blocked_domain_guidance) == 1
+    assert "ebay.com" in budget.pending_blocked_domain_guidance[0]
+
+
+@pytest.mark.asyncio
+async def test_closeout_tool_reserve_guidance_respects_ancestor_budget_and_exhaustion(
+    tmp_path,
+):
+    async def _noop(**kwargs):
+        return ToolResult(success=True, content="ok")
+
+    tools = {"ping": _StubTool("ping", _noop)}
+
+    # When max_tool_calls (100) is completely exhausted in one step, do NOT emit
+    # conflicting closeout_tool_reserve_guidance alongside total_tool_call_budget_wrapup_text.
+    exhaust_calls = [
+        ToolCall(
+            id=f"e-{i}",
+            type="function",
+            function=FunctionCall(name="ping", arguments={"i": i}),
+        )
+        for i in range(100)
+    ]
+    exhaust_llm = _ScriptedVisionLLM([exhaust_calls, "final synthesis"])
+    exhaust_events = [
+        ev
+        async for ev in run_agent_loop(
+            llm=exhaust_llm,
+            tools=tools,
+            messages=[Message(role="system", content="s"), Message(role="user", content="u")],
+            workspace_dir=str(tmp_path),
+            max_steps=5,
+            max_tool_calls=100,
+        )
+    ]
+    injected_texts = [
+        ev.content for ev in exhaust_events if isinstance(ev, InjectedMessageEvent)
+    ]
+    assert any("总预算已达到上限" in t for t in injected_texts)
+    assert not any("工具调用额度仅剩" in t for t in injected_texts)
+
+    # Sub-agent bound to an ancestor DelegatedBudget(limit=110, used=80) has 30 remaining;
+    # after 6 calls (24 remaining), reserve guidance fires without mentioning publish_artifact.
+    ancestor = DelegatedBudget(110, used=80)
+    sub_calls = [
+        ToolCall(
+            id=f"sub-{i}",
+            type="function",
+            function=FunctionCall(name="ping", arguments={"i": i}),
+        )
+        for i in range(6)
+    ]
+    sub_llm = _ScriptedVisionLLM([sub_calls, "sub done"])
+    with bind_budgets((ancestor,)):
+        sub_events = [
+            ev
+            async for ev in run_agent_loop(
+                llm=sub_llm,
+                tools=tools,
+                messages=[Message(role="system", content="s"), Message(role="user", content="u")],
+                workspace_dir=str(tmp_path),
+                max_steps=5,
+                max_tool_calls=48,
+            )
+        ]
+    sub_reserve = [
+        ev.content
+        for ev in sub_events
+        if isinstance(ev, InjectedMessageEvent) and "工具调用额度仅剩 24 次" in ev.content
+    ]
+    assert len(sub_reserve) == 1
+    assert "publish_artifact" not in sub_reserve[0]
+
+
+# ── 3. ImageContext stale-snapshot eviction, restore, same-round & deep pin ──
+
+
+@pytest.mark.asyncio
+async def test_image_context_evicts_modified_file_across_followup_and_session_log_restore_py310(
+    tmp_path, monkeypatch
+):
+    # Enforce Python 3.10 stdlib compatibility (hashlib.file_digest is Python 3.11+).
+    monkeypatch.delattr(hashlib, "file_digest", raising=False)
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    slide_path = ws / "slide.png"
+    slide_path.write_bytes(_png_bytes(2200, 1400, "navy"))
+
+    llm = _ScriptedVisionLLM([])
+    tool = ImageInspectionTool(
+        llm, workspace_dir=str(ws), native_supported=True, native_capability_llm=llm
+    )
+
+    log1 = SessionLog.create(tmp_path / "sessions", session_id="s-img-restore", cwd=ws)
+    try:
+        ctx1 = ImageContext(session_log=log1)
+        user_msg = Message(role="user", content="check slide")
+        res = await tool.execute(
+            image_paths=["slide.png"], instruction="Inspect slide", strategy="native"
+        )
+        tool_msg = Message(
+            role="tool",
+            tool_call_id="inspect-1",
+            name="inspect_images",
+            content=res.content,
+        )
+        ctx1.register(tool_msg, res.image_content, source="image_inspect")
+        log1.append_unlogged_messages([user_msg, tool_msg], turn=1, step=1)
+        proj1 = ctx1.prepare([user_msg, tool_msg], llm=llm)
+        assert len(_extract_image_blocks(proj1.messages)) == 1
+        asst_msg = Message(role="assistant", content="Checked.")
+        ctx1.mark_response(asst_msg)
+        log1.append_unlogged_messages([user_msg, tool_msg, asst_msg], turn=1, step=1)
+        log1.flush()
+
+        # Live follow-up request in the same session after delivery (without file_digest):
+        follow_proj = ctx1.prepare([user_msg, tool_msg, asst_msg], llm=llm)
+        assert follow_proj.manifest["evicted"] == []
+        assert len(_extract_image_blocks(follow_proj.messages)) == 1
+    finally:
+        log1.close()
+
+    # Reopen SessionLog in a fresh ImageContext (_live_source_paths is empty!).
+    log2 = SessionLog.open(tmp_path / "sessions", session_id="s-img-restore", cwd=ws)
+    try:
+        ctx2 = ImageContext(session_log=log2)
+        assert ctx2._live_source_paths == {}
+        history = [user_msg, tool_msg, asst_msg]
+
+        # Untouched on disk: retained with historical_snapshot label.
+        proj2 = ctx2.prepare(history, llm=llm)
+        assert proj2.manifest["evicted"] == []
+        assert any(
+            "status=historical_snapshot" in t for t in _extract_overlay_texts(proj2.messages)
+        )
+        ctx2.mark_response(Message(role="assistant", content="Still valid."))
+
+        # Overwrite slide.png on disk -> restored ref is evicted via sourceFileSha256!
+        slide_path.write_bytes(_png_bytes(2200, 1400, "crimson"))
+        proj3 = ctx2.prepare(history, llm=llm)
+        assert _extract_image_blocks(proj3.messages) == []
+        assert any(
+            ev["reason"] == "source_file_modified" for ev in proj3.manifest["evicted"]
+        )
+    finally:
+        log2.close()
+
+
+@pytest.mark.asyncio
+async def test_image_context_same_round_and_dot_segment_superseding_emits_no_error_notice(
+    tmp_path,
+):
+    (tmp_path / "sub").mkdir()
+    render_path = tmp_path / "render.png"
+    render_path.write_bytes(_png_bytes(120, 90, "green"))
+
+    llm = _ScriptedVisionLLM([])
+    tool = ImageInspectionTool(
+        llm, workspace_dir=str(tmp_path), native_supported=True, native_capability_llm=llm
+    )
+    ctx = ImageContext()
+
+    # Two inspections in the SAME model_round, using "sub/../render.png" then "render.png".
+    res1 = await tool.execute(
+        image_paths=["sub/../render.png"], instruction="First", strategy="native"
+    )
+    msg1 = Message(role="tool", tool_call_id="i-1", name="inspect_images", content=res1.content)
+    refs1 = ctx.register(msg1, res1.image_content, source="image_inspect")
+
+    render_path.write_bytes(_png_bytes(120, 90, "purple"))
+    res2 = await tool.execute(
+        image_paths=["render.png"], instruction="Second", strategy="native"
+    )
+    msg2 = Message(role="tool", tool_call_id="i-2", name="inspect_images", content=res2.content)
+    refs2 = ctx.register(msg2, res2.image_content, source="image_inspect")
+
+    proj = ctx.prepare([Message(role="user", content="u"), msg1, msg2], llm=llm)
+    selected_ids = {item["imageId"] for item in proj.manifest["selected"]}
+    assert selected_ids == {refs2[0]["imageId"]}
+    assert any(
+        ev["imageId"] == refs1[0]["imageId"]
+        and ev["reason"] == "superseded_by_newer_inspection"
+        for ev in proj.manifest["evicted"]
+    )
+    # Superseded pre-delivery snapshot must NOT emit false IMAGE_NOT_DELIVERED notices!
+    assert proj.notices == ()
+
+
+@pytest.mark.asyncio
+async def test_deep_session_keeps_pinned_upload_across_user_supplement_and_unpins_on_plain_next_turn(
+    tmp_path,
+):
+    async def _step_exec(**kwargs):
+        return ToolResult(success=True, content="step ok")
+
+    step_tool = _StubTool("step_work", _step_exec)
+    turn1_script: list[ToolCall | str] = [
+        ToolCall(
+            id=f"t1-{i}",
+            type="function",
+            function=FunctionCall(name="step_work", arguments={"step": i}),
+        )
+        for i in range(5)
+    ] + ["Turn 1 complete."]
+    turn2_script: list[ToolCall | str] = [
+        ToolCall(
+            id=f"t2-{i}",
+            type="function",
+            function=FunctionCall(name="step_work", arguments={"step": i}),
+        )
+        for i in range(4)
+    ] + ["Turn 2 complete."]
+
+    llm = _ScriptedVisionLLM(turn1_script + turn2_script)
+    cfg = Config(
+        llm=LLMConfig(api_key="test-key"),
+        agent=AgentConfig(
+            workspace_dir=str(tmp_path),
+            max_steps=12,
+            goal_autopilot_enabled=False,
+            enable_memory_extraction=False,
+        ),
+        tools=ToolsConfig(
+            enable_mcp=False,
+            enable_skills=False,
+            enable_bash=False,
+            enable_file_tools=False,
+            enable_todo=False,
+            enable_plan=False,
+            enable_sub_agent=False,
+        ),
+    )
+    session = AgentSession.create(
+        config=cfg,
+        llm_client=llm,
+        system_prompt="system",
+        tools=[step_tool],
+        execution_profile="standard",
+    )
+    agent = session.agent
+    # Even when options are prebuilt before toggling execution_profile, run_events syncs it.
+    prebuilt_opts = session.build_run_options(logger=None)
+    session.execution_profile = "deep"
+
+    upload_turn1 = _image_block(96, 96, "teal")
+    agent.add_user_message("Reconstruct this slide", image_content=[upload_turn1])
+    turn1_img_id = agent.image_context.images[0]["imageId"]
+
+    # Queue a mid-turn text user_supplement ("Use darker blue") before starting Turn 1!
+    session.inject_queue.put_nowait("Use darker blue")
+    turn1_events = [ev async for ev in session.run_events(options=prebuilt_opts)]
+    assert not any(isinstance(ev, ErrorEvent) for ev in turn1_events)
+    assert len(llm.requests) == 6
+    assert [len(_extract_image_blocks(req)) for req in llm.requests] == [1, 1, 1, 1, 1, 1]
+
+    # Turn 2: plain user message with input_facts=None must unpin Turn 1's image!
+    agent.messages.append(Message(role="user", content="Now summarize in plain text"))
+    _ = [
+        ev
+        async for ev in session.run_events(
+            options=session.build_run_options(logger=None)
+        )
+    ]
+    first_ref = next(r for r in agent.image_context.images if r["imageId"] == turn1_img_id)
+    assert first_ref["evicted"] is True
+    assert first_ref["evictionReason"] == "round_limit"
+
+
+def test_deep_upload_pinning_ignores_prior_turn_compaction_and_unpins_on_active_turn_compaction():
+    llm = _ScriptedVisionLLM([])
+
+    def _new_upload_msg(ctx: ImageContext, text: str, color: str) -> tuple[Message, str]:
+        msg = Message(role="user", content=text, input_facts={})
+        refs = ctx.register(msg, [_image_block(64, 64, color)], source="user_upload")
+        msg.input_facts = {
+            "images": [
+                {
+                    "imageId": refs[0]["imageId"],
+                    "base64Bytes": refs[0]["base64Bytes"],
+                }
+            ]
+        }
+        return msg, refs[0]["imageId"]
+
+    # Case A: Prior turn already compacted (summary_head + compaction_notice before Turn 2).
+    # Turn 2 uploads a new small image -> stays pinned across 5 rounds (> keep_rounds=3),
+    # including across non-compaction runtime appends (e.g. tool_descriptions), and only
+    # unpins once active-turn compaction appends a compaction_notice!
+    ctx_a = ImageContext(pin_small_turn_uploads=True)
+    _, old_turn1_img_id = _new_upload_msg(ctx_a, "Turn 1 omitted upload", "gray")
+    prior_summary = Message(
+        role="user",
+        source="runtime",
+        compaction_node="summary_head",
+        content="[Earlier conversation summary]\nTurn 1 summary.",
+    )
+    prior_notice = Message(
+        role="user",
+        source="runtime",
+        runtime_kind="compaction_notice",
+        compaction_node="appended",
+        content="Earlier conversation was omitted from context.",
+    )
+    turn2_user, turn2_img_id = _new_upload_msg(
+        ctx_a, "Turn 2: reconstruct this chart", "teal"
+    )
+    history_a: list[Message] = [
+        Message(role="system", content="sys"),
+        prior_summary,
+        prior_notice,
+        turn2_user,
+    ]
+    for step_idx in range(5):
+        if step_idx == 2:
+            # Post-compaction non-compaction runtime updates must NOT break pinning.
+            history_a.append(
+                Message(
+                    role="user",
+                    source="runtime",
+                    runtime_kind="tool_descriptions",
+                    compaction_node="appended",
+                    content="Loaded MCP tool schema.",
+                )
+            )
+        proj = ctx_a.preview(history_a, llm=llm)
+        assert proj.on_committed is not None
+        proj.on_committed()
+        selected_ids = {item["imageId"] for item in proj.manifest["selected"]}
+        assert selected_ids == {turn2_img_id}
+        assert old_turn1_img_id not in selected_ids
+        asst = Message(role="assistant", content=f"step {step_idx}")
+        ctx_a.mark_response(asst)
+        history_a.append(asst)
+
+    # Active-turn fallback compaction appends a new compaction_notice after turn2_user -> unpins!
+    history_a.append(
+        Message(
+            role="user",
+            source="runtime",
+            runtime_kind="compaction_notice",
+            compaction_node="appended",
+            content="Mid-turn compaction notice.",
+        )
+    )
+    proj_after_compact = ctx_a.prepare(history_a, llm=llm)
+    assert _extract_image_blocks(proj_after_compact.messages) == []
+    assert any(
+        ev["imageId"] == turn2_img_id and ev["reason"] == "round_limit"
+        for ev in proj_after_compact.manifest["evicted"]
+    )
+
+    # Case B: Mid-turn summary compaction rewrites messages[1] (summary_head before turn_start)
+    # without appending any message after turn_start -> also detected and unpinned!
+    ctx_b = ImageContext(pin_small_turn_uploads=True)
+    turn2_b, img_b = _new_upload_msg(ctx_b, "Turn 2 B", "purple")
+    history_b: list[Message] = [
+        Message(role="system", content="sys"),
+        prior_summary,
+        turn2_b,
+    ]
+    for step_idx in range(4):
+        proj_b = ctx_b.prepare(history_b, llm=llm)
+        assert len(_extract_image_blocks(proj_b.messages)) == 1
+        asst_b = Message(role="assistant", content=f"b-{step_idx}")
+        ctx_b.mark_response(asst_b)
+        history_b.append(asst_b)
+
+    # Rewrite summary_head at index 1 with updated summary content mid-turn:
+    history_b[1] = Message(
+        role="user",
+        source="runtime",
+        compaction_node="summary_head",
+        content="[Earlier conversation summary]\nUpdated mid-turn summary.",
+    )
+    proj_b_compacted = ctx_b.prepare(history_b, llm=llm)
+    assert _extract_image_blocks(proj_b_compacted.messages) == []
+    assert any(
+        ev["imageId"] == img_b and ev["reason"] == "round_limit"
+        for ev in proj_b_compacted.manifest["evicted"]
+    )
+
+
+# ── 4. write_file chunk threshold, multi-file completion gate & explicit cancel ──
+
+
+def test_write_file_chunk_guidance_uses_24000_while_preserving_5500_for_staged_recovery():
+    assert RECOMMENDED_WRITE_FILE_CHUNK_CHARS == 24_000
+    assert RECOMMENDED_GENERATED_BODY_CHARS == 5_500
+    sandbox_prompt = build_sandbox_info_prompt(
+        {"execute_code", "write_file", "read_file", "bash"}
+    )
+    assert "24,000" in sandbox_prompt
+
+
+@pytest.mark.asyncio
+async def test_write_completion_check_blocks_uncommitted_multi_file_deliveries_and_pause_resume(
+    tmp_path,
+):
+    tool = WriteTool(str(tmp_path))
+
+    # Case A: Different filenames in the same directory (index.html uncommitted + about.html committed)
+    # MUST NOT infer replacement from same .html suffix, and MUST survive suspend/resume!
+    scope_a: list = []
+    ctx_a = CompletionContext((), lambda: False, resume_scope=scope_a)
+    checks_a = await CompletionChecks.create({tool.name: tool}, ctx_a)
+    gate_a = checks_a.gates[tool.name]
+    await tool.invoke(
+        {"path": "index.html", "content": "<main>part 1", "chunk_index": 0, "final": False},
+        context=ToolInvocationContext(completion_gate=gate_a),
+    )
+    pending_index = tool._pending[(tmp_path / "index.html").resolve()].temporary
+    await tool.invoke(
+        {"path": "about.html", "content": "<main>about complete</main>"},
+        context=ToolInvocationContext(completion_gate=gate_a),
+    )
+    issues_a = await checks_a.check()
+    assert len(issues_a) == 1 and issues_a[0].code == "WRITE_FILE_UNCOMMITTED"
+    assert "index.html: continue with chunk_index=1" in issues_a[0].message
+    assert pending_index.exists()
+
+    # Pause & resume: uncommitted index.html remains tracked and blocks completion until committed.
+    checks_a.suspend()
+    tool.cleanup_pending_writes()
+    assert not pending_index.exists()
+    resumed_a = await CompletionChecks.create({tool.name: tool}, ctx_a)
+    resumed_issues_a = await resumed_a.check()
+    assert len(resumed_issues_a) == 1 and resumed_issues_a[0].code == "WRITE_FILE_UNCOMMITTED"
+    assert "index.html: continue with chunk_index=0" in resumed_issues_a[0].message
+    await tool.invoke(
+        {"path": "index.html", "content": "<main>part 1 + part 2</main>"},
+        context=ToolInvocationContext(completion_gate=resumed_a.gates[tool.name]),
+    )
+    assert await resumed_a.check() == []
+    resumed_a.close()
+
+    # Case B: Same filename in different directories (en/index.html uncommitted + zh/index.html committed)
+    # MUST block both live and across suspend/resume!
+    scope_b: list = []
+    ctx_b = CompletionContext((), lambda: False, resume_scope=scope_b)
+    checks_b = await CompletionChecks.create({tool.name: tool}, ctx_b)
+    gate_b = checks_b.gates[tool.name]
+    await tool.invoke(
+        {"path": "en/index.html", "content": "<h1>EN", "chunk_index": 0, "final": False},
+        context=ToolInvocationContext(completion_gate=gate_b),
+    )
+    for other_args in (
+        {"path": "_probe.js", "content": "1", "temporary": True},
+        {"path": "zh/index.html", "content": "<h1>ZH</h1>"},
+        {"path": "slides/slide_02.html", "content": "<section>2</section>"},
+    ):
+        await tool.invoke(other_args, context=ToolInvocationContext(completion_gate=gate_b))
+
+    issues_b = await checks_b.check()
+    assert len(issues_b) == 1 and issues_b[0].code == "WRITE_FILE_UNCOMMITTED"
+    assert "en/index.html: continue with chunk_index=1" in issues_b[0].message
+
+    # Continuing chunk_index=1 live succeeds because check() did not discard _pending.
+    res_en = await tool.invoke(
+        {"path": "en/index.html", "content": "</h1>", "chunk_index": 1, "final": True},
+        context=ToolInvocationContext(completion_gate=gate_b),
+    )
+    assert res_en.success is True
+    assert (tmp_path / "en/index.html").read_text(encoding="utf-8") == "<h1>EN</h1>"
+    assert await checks_b.check() == []
+    checks_b.close()
+
+
+@pytest.mark.asyncio
+async def test_write_file_explicit_cancel_discards_only_targeted_uncommitted_write_live_and_after_resume(
+    tmp_path,
+):
+    tool = WriteTool(str(tmp_path))
+    existing = tmp_path / "existing.html"
+    existing.write_text("<h1>kept</h1>", encoding="utf-8")
+
+    # 1. Live explicit cancel preserves existing file on disk and rejects invalid cancel options.
+    ctx_live = CompletionContext((), lambda: False)
+    checks_live = await CompletionChecks.create({tool.name: tool}, ctx_live)
+    gate_live = checks_live.gates[tool.name]
+
+    # Cancelling a path with no uncommitted write fails without marking that path uncommitted.
+    missing_cancel = await tool.invoke(
+        {"path": "never_started.html", "content": "", "cancel": True},
+        context=ToolInvocationContext(completion_gate=gate_live),
+    )
+    assert missing_cancel.success is False
+    assert "WRITE_FILE_TRANSACTION_NOT_FOUND" in (missing_cancel.error or "")
+    assert await checks_live.check() == []
+
+    await tool.invoke(
+        {"path": "existing.html", "content": "<h1>draft", "chunk_index": 0, "final": False},
+        context=ToolInvocationContext(completion_gate=gate_live),
+    )
+    temp_part = tool._pending[existing.resolve()].temporary
+    assert temp_part.exists()
+
+    bad_content = await tool.invoke(
+        {"path": "existing.html", "content": "non-empty", "cancel": True},
+        context=ToolInvocationContext(completion_gate=gate_live),
+    )
+    assert bad_content.success is False
+    assert "WRITE_FILE_CANCEL_WITH_CONTENT" in (bad_content.error or "")
+    assert temp_part.exists()
+
+    bad_temp = await tool.invoke(
+        {"path": "existing.html", "content": "", "temporary": True, "cancel": True},
+        context=ToolInvocationContext(completion_gate=gate_live),
+    )
+    assert bad_temp.success is False
+    assert "WRITE_FILE_CANCEL_INVALID_OPTIONS" in (bad_temp.error or "")
+    assert temp_part.exists()
+
+    ok_cancel = await tool.invoke(
+        {"path": "existing.html", "content": "", "cancel": True},
+        context=ToolInvocationContext(completion_gate=gate_live),
+    )
+    assert ok_cancel.success is True
+    assert ok_cancel.raw_output["transaction_state"] == "cancelled"
+    assert not temp_part.exists()
+    assert existing.read_text(encoding="utf-8") == "<h1>kept</h1>"
+    assert await checks_live.check() == []
+
+    # 2. Pause + resume explicit cancel clears restored uncommitted checkpoint cleanly.
+    scope_resume: list = []
+    ctx_resume = CompletionContext((), lambda: False, resume_scope=scope_resume)
+    checks_1 = await CompletionChecks.create({tool.name: tool}, ctx_resume)
+    await tool.invoke(
+        {"path": "draft_v1.html", "content": "<div>abandoned", "chunk_index": 0, "final": False},
+        context=ToolInvocationContext(completion_gate=checks_1.gates[tool.name]),
+    )
+    await tool.invoke(
+        {"path": "final_app.html", "content": "<div>delivered</div>"},
+        context=ToolInvocationContext(completion_gate=checks_1.gates[tool.name]),
+    )
+    # Committing final_app.html alone does NOT clear draft_v1.html!
+    assert (await checks_1.check())[0].code == "WRITE_FILE_UNCOMMITTED"
+
+    checks_1.suspend()
+    tool.cleanup_pending_writes()
+    resumed = await CompletionChecks.create({tool.name: tool}, ctx_resume)
+    assert (await resumed.check())[0].code == "WRITE_FILE_UNCOMMITTED"
+
+    resumed_cancel = await tool.invoke(
+        {"path": "./draft_v1.html", "content": "", "cancel": True},
+        context=ToolInvocationContext(completion_gate=resumed.gates[tool.name]),
+    )
+    assert resumed_cancel.success is True
+    assert await resumed.check() == []
+    resumed.suspend()
+    resumed_again = await CompletionChecks.create({tool.name: tool}, ctx_resume)
+    assert await resumed_again.check() == []
+    resumed_again.close()

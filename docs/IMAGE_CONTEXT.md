@@ -15,7 +15,11 @@ Both values must be positive integers. The byte limit counts the base64 bytes
 actually sent, independently for each occurrence, even when occurrences share
 one file. Provider full-request limits also include text, tools and JSON
 framing. A 10 MiB image budget does not guarantee that a provider accepts 10 MiB
-of images. No source has priority or a first-delivery exemption.
+of images. No source has a first-delivery byte-budget exemption; in non-utility
+`deep` execution-profile sessions, up to two small user-uploaded images (`<= 2 MiB`
+total base64) in the active user turn are exempt from `keep_rounds` aging during
+that turn (unless compaction runs within that active turn) while remaining
+subject to `max_encoded_bytes` and provider body-size preflight.
 
 ## Files and version-one event metadata
 
@@ -37,7 +41,9 @@ rewritten. Optional fields extend existing events:
 
 Each `ImageRef` has a unique occurrence `imageId`, source, hash, session-relative
 `contentRef`, MIME, dimensions, file bytes, `base64Bytes`, `createdRound` and
-message/tool-call association. Metadata contains no image base64. Failed
+message/tool-call association (plus optional `sourceFileSha256` for native
+`image_inspect` snapshots, without persisting raw host filesystem paths).
+Metadata contains no image base64. Failed
 snapshots retain an unavailable occurrence and explicit text instead of a
 broken image reference. `Message.content` remains ordinary history, so image
 metadata does not participate in surface equality or trigger history rewriting.
@@ -50,12 +56,16 @@ corrupt image files never reset the conversation.
 
 ## Requests and lifetime
 
-At request preparation, the shared `ImageContext` first removes over-age
-occurrences, then removes the oldest occurrences to satisfy the encoded-byte
-budget, then checks the complete provider request. Each selected image and
-its label are appended in one request-only multimodal overlay. The label
-identifies the occurrence, source, tool call, image index and dimensions (and
-filename when available). The overlay is never logged as a new user message.
+At request preparation, the shared `ImageContext` first retires stale
+`image_inspect` occurrences whose target path has a newer active inspection
+(`superseded_by_newer_inspection`) or whose workspace source file changed after
+delivery (`source_file_modified`), removes over-age occurrences, then removes
+the oldest occurrences to satisfy the encoded-byte budget, then checks the
+complete provider request. Each selected image and its label are appended in
+one request-only multimodal overlay. The label identifies the occurrence,
+source, tool call, image index and dimensions (filename when available, plus
+`status=historical_snapshot` for `image_inspect` occurrences retained from an
+earlier committed round). The overlay is never logged as a new user message.
 
 An image available for request R can participate in R, R+1 and R+2. Only an
 accepted, committed main-model response advances the counter. Empty or

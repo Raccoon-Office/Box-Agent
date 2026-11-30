@@ -17,9 +17,19 @@ from ...artifact_publication import apply_delivery_policy
 from ..chat_references import ChatReferences
 from ...kernel.hook_types import HookContext, ResultText, copy_data
 from ...loop_guards import (
-    FINAL_SUMMARY_EXCLUDED_TOOLS, delegated_tool_call_budget_wrapup_text,
-    search_files_empty_result_guidance, search_files_result_is_empty,
-    tool_call_budget_wrapup_text, total_tool_call_budget_wrapup_text,
+    FINAL_SUMMARY_EXCLUDED_TOOLS,
+    delegated_tool_call_budget_wrapup_text,
+    search_files_empty_result_guidance,
+    search_files_result_is_empty,
+    tool_call_budget_wrapup_text,
+    total_tool_call_budget_wrapup_text,
+)
+from .convergence import (
+    TOOL_CALL_CLOSEOUT_MIN_BUDGET,
+    TOOL_CALL_CLOSEOUT_RESERVE,
+    closeout_tool_reserve_guidance,
+    post_deliverable_qa_limits,
+    visual_qa_budget_guidance,
 )
 from ...schema import Message, ToolCall
 from ...session_log import SessionLogDurabilityError, run_session_write
@@ -130,7 +140,14 @@ class DefaultToolEngine:
             max_delegated_tool_calls=None,
             search_files_empty_result_limit=options.search_files_empty_result_limit,
             logger=_log,
+            has_publish_artifact="publish_artifact" in self._tools,
         )
+        self._budget.sync_user_messages(
+            context.messages, workspace_dir=context.workspace_dir
+        )
+        if self._references is not None:
+            self._budget.record_chat_reference_paths(self._references.paths)
+        self._step_blocked_all_tools = False
         self._search = WebSearchPolicy(options.web_search_batch_size, options.tool_call_limits.get("web_search", 0))
         self._recovery: _ModelHistoryPlaceholderRecovery | None = None
         self._placeholder_repairs = 0
@@ -171,10 +188,93 @@ class DefaultToolEngine:
                 and not self._empty_search_guidance):
             self._empty_search_guidance = True
             guidance.append(search_files_empty_result_guidance(options.search_files_empty_result_limit))
+        has_publish = "publish_artifact" in self._tools
+        remaining_candidates: list[int] = []
+        if options.max_tool_calls is not None:
+            remaining_candidates.append(options.max_tool_calls - budget.tool_call_total)
+        for ancestor in self._ancestor_budgets:
+            remaining_candidates.append(ancestor.limit - ancestor.used)
+        effective_remaining = min(remaining_candidates) if remaining_candidates else None
+
         if (options.max_tool_calls is not None and budget.tool_call_total >= options.max_tool_calls
                 and "__total__" not in budget.tool_budget_wrapup_injected):
             budget.tool_budget_wrapup_injected.add("__total__")
             guidance.append(total_tool_call_budget_wrapup_text(options.max_tool_calls))
+
+        tools_exhausted = (
+            self._step_blocked_all_tools
+            or (effective_remaining is not None and effective_remaining <= 0)
+        )
+        if tools_exhausted:
+            budget.pending_blocked_domain_guidance.clear()
+            budget.pending_deliverable_guidance.clear()
+            budget.pending_local_page_guidance.clear()
+            return guidance
+
+        large_budget_candidates: list[tuple[int, int]] = []
+        if (
+            options.max_tool_calls is not None
+            and options.max_tool_calls >= TOOL_CALL_CLOSEOUT_MIN_BUDGET
+        ):
+            large_budget_candidates.append(
+                (options.max_tool_calls - budget.tool_call_total, options.max_tool_calls)
+            )
+        for ancestor in self._ancestor_budgets:
+            if ancestor.limit >= TOOL_CALL_CLOSEOUT_MIN_BUDGET:
+                large_budget_candidates.append((ancestor.limit - ancestor.used, ancestor.limit))
+        if large_budget_candidates and not budget.closeout_reserve_guidance_injected:
+            cand_rem, cand_lim = min(large_budget_candidates, key=lambda item: item[0])
+            shown_rem = (
+                min(cand_rem, effective_remaining)
+                if effective_remaining is not None
+                else cand_rem
+            )
+            if cand_rem <= TOOL_CALL_CLOSEOUT_RESERVE:
+                budget.closeout_reserve_guidance_injected = True
+                guidance.append(
+                    closeout_tool_reserve_guidance(
+                        max(0, shown_rem),
+                        cand_lim,
+                        has_publish_artifact=has_publish,
+                    )
+                )
+        if budget.pending_blocked_domain_guidance:
+            guidance.extend(budget.pending_blocked_domain_guidance)
+            budget.pending_blocked_domain_guidance.clear()
+        if budget.pending_deliverable_guidance:
+            guidance.extend(budget.pending_deliverable_guidance)
+            budget.pending_deliverable_guidance.clear()
+        if budget.pending_local_page_guidance:
+            guidance.extend(budget.pending_local_page_guidance)
+            budget.pending_local_page_guidance.clear()
+        visual_count = budget.visual_deliverable_count()
+        if visual_count > 0:
+            soft_qa_limit, hard_qa_limit = post_deliverable_qa_limits(visual_count)
+            if (
+                not budget.visual_qa_guidance_injected
+                and budget.post_deliverable_qa_calls >= soft_qa_limit
+            ):
+                budget.visual_qa_guidance_injected = True
+                guidance.append(
+                    visual_qa_budget_guidance(
+                        budget.post_deliverable_qa_calls,
+                        soft_qa_limit,
+                        has_publish_artifact=has_publish,
+                    )
+                )
+            elif (
+                not budget.visual_qa_guidance_injected
+                and not budget.browser_qa_guidance_injected
+                and budget.post_deliverable_browser_qa_calls >= hard_qa_limit
+            ):
+                budget.browser_qa_guidance_injected = True
+                guidance.append(
+                    visual_qa_budget_guidance(
+                        budget.post_deliverable_browser_qa_calls,
+                        hard_qa_limit,
+                        has_publish_artifact=has_publish,
+                    )
+                )
         return guidance
 
     def _event(self, record: ToolEngineProgress | ToolEngineActivity, step: int) -> AgentEvent:
@@ -253,7 +353,9 @@ class DefaultToolEngine:
         elif call.name == "web_search":
             call.allowed, call.rejection = self._search.reserve(call.arguments, search, self._budget)
         else:
-            call.allowed, call.rejection = self._budget.reserve(call.name)
+            call.allowed, call.rejection = self._budget.reserve(
+                call.name, call.arguments, workspace_dir=context.workspace_dir
+            )
         call.user_visible = call.allowed or (
             placeholder is not None and self._placeholder_repairs >= _MODEL_HISTORY_PLACEHOLDER_REPAIR_LIMIT
         )
@@ -427,6 +529,17 @@ class DefaultToolEngine:
             self._recovery, call.name, call.arguments, result,
         )
         self._budget.record_delegated_tool_budget(call.name, result.raw_output, call.call_id)
+        if call.executed:
+            if call.screenshot_target is not None and result.success:
+                self._budget.record_generated_path(
+                    str(call.screenshot_target.resolve(strict=False))
+                )
+            self._budget.observe_completed_call(
+                call.name,
+                call.arguments,
+                result,
+                workspace_dir=context.workspace_dir,
+            )
         if call.name == "search_files":
             if search_files_result_is_empty(result):
                 self._budget.search_files_consecutive_empty_results += 1
@@ -565,6 +678,12 @@ class DefaultToolEngine:
     async def _execute_calls(self, prepared: PreparedTools, calls: list[ToolCall],
                              control: ToolStepControl) -> AsyncIterator[AgentEvent | ToolStepSummary]:
         context = self._context
+        self._budget.sync_user_messages(
+            context.messages, workspace_dir=context.workspace_dir
+        )
+        self._step_blocked_all_tools = (
+            control.allowed_names is not None and len(control.allowed_names) == 0
+        )
         self._execution_targets.clear()
         self._execution_targets.update(prepared.targets)
         self._execution_targets.update(prepared.routed_targets)
