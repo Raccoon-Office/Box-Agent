@@ -312,6 +312,7 @@ async def test_desktop_capabilities_are_searchable_without_changing_direct_web_a
     queries = {
         "generate_image": ("生成图片", "图片生成", "改图"),
         "local_environment": ("检查本地环境",),
+        "memory_read": ("日期摘要", "每日摘要", "按日期读取摘要"),
         "memory_managed_read": ("按引用读取记忆",),
         "memory_experience_search": ("检索历史经验",),
     }
@@ -342,6 +343,25 @@ async def test_desktop_capabilities_are_searchable_without_changing_direct_web_a
             prepared = engine.prepare_tools()
             assert prepared.routed_targets[name] is engine._tools[name]
             assert {item.name for item in prepared.definitions} == names
+
+
+@pytest.mark.parametrize("desktop", [True, False])
+def test_first_turn_date_summary_hint_requires_a_date_capable_reader(tmp_path, desktop):
+    from box_agent.agent import Agent
+    from box_agent.desktop_memory.tools import create_desktop_memory_tools
+    from box_agent.tools.memory_tool import MemoryReadTool
+
+    tools = create_desktop_memory_tools(None) if desktop else [MemoryReadTool(None)]
+    agent = Agent(llm_client=None, system_prompt="BASE", tools=tools, workspace_dir=str(tmp_path),
+                  deferred_mcp_loading_enabled=False, tool_interface_version=2)
+    first_prompt = agent.messages[0].content
+    if desktop:
+        assert "日期摘要" in first_prompt
+        assert "date-memory/YYYY-MM-DD.md" in first_prompt
+        assert "→ memory_read" in first_prompt
+    else:
+        assert "日期摘要" not in first_prompt
+        assert "date-memory/" not in first_prompt
 
 
 def test_initial_common_and_explicit_tools_remain_direct_when_policy_changes():

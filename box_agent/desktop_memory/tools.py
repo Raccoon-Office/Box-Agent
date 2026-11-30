@@ -29,7 +29,8 @@ class DesktopMemoryTool(ExternalMemoryTool):
     def description(self) -> str:
         return {
             "read": ("完整读取 user.md 或 memory.md，也可用 date-memory/YYYY-MM-DD.md 按 UTC 日期读取当天摘要。"
-                     "日期摘要仅供查阅。核心文件全文真正进入模型请求后才可修改，预载不代替读取。"),
+                     "日期摘要只读。仅在目标日期返回 exists=false 时回答无摘要；空搜索结果或读取失败无法确认。"
+                     "核心文件全文真正进入模型请求后才可修改，预载不代替读取。"),
             "write": "完整写入 user.md 或 memory.md；须先完整 memory_read 并取得资格，保护条目不得重写。每次写后必须重新读取。",
             "edit": ("追加、替换或删除 user.md 或 memory.md 的完整条目。修改前须先完整 memory_read 同一路径，"
                      "每次修改后重新读取。要求忘记时按 memory-guide 操作，确认条目已删除后再告知用户。保护项不得改删。"),

@@ -52,7 +52,7 @@ from .schema import Message
 from .session_log import SessionLog, SessionLogReplayError, run_session_write
 from .session_projection import SessionProjection
 from .tools.base import Tool, ToolResult, build_tool_name_index
-from .tools.local_tool_exposure import V2_CAPABILITY_HINTS, LocalToolExposurePolicy
+from .tools.local_tool_exposure import LocalToolExposurePolicy, v2_capability_hints
 from .tools.mcp_tool_catalog import MCPToolCatalog, get_mcp_tool_catalog
 from .tools.mcp_tool_search import (
     ActivatedMCPTool,
@@ -636,7 +636,7 @@ class Agent:
                 "are already visible without search. "
             )
             if self.stable_prefix:
-                hints = [f"{label} → {name}" for name, label in V2_CAPABILITY_HINTS.items() if name in self.tools]
+                hints = [f"{label} → {name}" for name, label in v2_capability_hints(self.tools).items()]
                 if hints:
                     discovery_instructions += "首次使用时用 tool_search 的 tool_names 精确查找：" + "；".join(hints) + "。 "
             from .tools.connector_discovery import PROMPT as connector_discovery_prompt
