@@ -76,12 +76,17 @@ and exact `tool_names` lookups) matches active user-configured custom MCP server
 (`owner="user"`) that are not yet ready, it returns a bounded `mcp_server_statuses`
 list (up to 3 entries) without exposing URLs, headers, credentials, or raw error
 text. Statuses align with connector discovery recovery actions: `unauthorized`
-(`AUTH_REQUIRED` / `reauthorize`), `error` (`CONNECTION_FAILED` / `retry`),
-`disabled` (`enable`), `connected` with zero tools (`EXECUTION_UNAVAILABLE` /
-`retry`), and `connecting` (`wait`). While the MCP catalog is still loading,
-matches that are only `connecting` preserve the normal `catalog_loading` /
-`partial_catalog_loading` retry response while attaching `mcp_server_statuses`;
-removed servers whose definitions have been reconciled away are excluded.
+(`AUTH_REQUIRED` / `reauthorize`), `authorizing` when a host-declared OAuth
+server is waiting for runtime credentials (`AUTH_REQUIRED` / `reauthorize`),
+`error` (`CONNECTION_FAILED` / `retry`), `disabled` (`enable`), `connected` with
+zero tools (`EXECUTION_UNAVAILABLE` / `retry`), and `connecting` (`wait`). While
+the MCP catalog is still loading, matches that are only `connecting` preserve
+the normal `catalog_loading` / `partial_catalog_loading` retry response while
+attaching `mcp_server_statuses`; when an actionable status (`unauthorized`,
+`authorizing`, `error`, `disabled`, etc.) matches while other MCP servers are
+still loading, the response reports `state="partial_catalog_loading"` and
+includes a retry hint alongside `mcp_server_statuses`. Removed servers whose
+definitions have been reconciled away are excluded.
 `mcp_config(action="list")` also appends a credential-free `runtime=...` tag
 when a live user-server status snapshot exists; this tag reflects the latest
 runtime state and may lag behind recent config edits until hot reload completes.

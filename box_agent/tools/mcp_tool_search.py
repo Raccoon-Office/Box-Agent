@@ -73,12 +73,15 @@ def _normalize_user_mcp_status(raw: Mapping[str, Any]) -> dict[str, Any] | None:
         return None
     state = str(raw.get("state") or "unknown").strip().lower()
     auth_status = raw.get("auth_status", raw.get("authStatus"))
+    awaiting_credential = bool(raw.get("awaiting_credential", False))
     raw_tool_count = raw.get("tool_count", raw.get("toolCount", 0))
     tool_count = raw_tool_count if type(raw_tool_count) is int else 0
     if state == "connected" and tool_count > 0:
         return None
     reason_code: str | None = None
-    if state == "connecting":
+    if state == "connecting" and awaiting_credential:
+        status, reason_code, action = "authorizing", "AUTH_REQUIRED", "reauthorize"
+    elif state == "connecting":
         status, action = "connecting", "wait"
     elif state == "disabled":
         status, action = "disabled", "enable"
@@ -826,12 +829,19 @@ class ToolSearchTool(Tool):
                 payload["success"] = True
             if not activated_results and not payload.get("connector_candidates"):
                 payload["notice"] = (
-                    "Matching custom MCP server(s) are not ready (unauthorized, connection failed, "
-                    "or disabled), so their tools are unavailable. Report the status to the user "
-                    "and guide them to authorize, retry, or enable the server in MCP settings."
+                    "Matching custom MCP server(s) are not ready (unauthorized, authorizing, "
+                    "connection failed, or disabled), so their tools are unavailable. Report the "
+                    "status to the user and guide them to authorize, retry, or enable the server "
+                    "in MCP settings."
                     if has_actionable_user_mcp_statuses
                     else "Matching custom MCP server(s) are still connecting. "
                     "Retry tool_search shortly after connection completes."
+                )
+            if not mcp_ready and has_actionable_user_mcp_statuses:
+                payload["state"] = "partial_catalog_loading"
+                payload["notice"] = (
+                    f"{payload['notice']} Other MCP servers are still loading; retry "
+                    "tool_search after the runtime readiness update if you need other tools."
                 )
         has_candidates = bool(payload.get("connector_candidates"))
         if not mcp_ready and not has_candidates and not has_actionable_user_mcp_statuses:
