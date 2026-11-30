@@ -15,7 +15,8 @@ Rules implemented here (see ``general_review/vote/README.md``):
 * A finding is posted when CONFIRMED votes reach ``ceil(2K/3)`` of the K
   requested verifiers. Missing, malformed or evidence-free votes are UNSURE.
 * A P0/P1 finding with at least one confirmation but below the threshold is
-  kept as "disputed" for human review instead of being dropped.
+  kept as "disputed" for human review instead of being dropped. So is a P0-P2
+  finding no verifier decided either way (every vote missing or UNSURE).
 * Final severity is the median of the confirming verifiers' severities; ties
   resolve toward the more severe level.
 * A majority of confirmers calling the trigger "contrived" caps a non-P0
@@ -464,9 +465,14 @@ def tally_finding(
     capped = severity in BLOCKING_SEVERITIES - {"P0"} and contrived * 2 > len(confirmed)
     if capped:
         severity = "P3"
+    decisive = [vote for vote in votes if vote.verdict in {"CONFIRMED", "REJECTED"}]
     if len(confirmed) >= required:
         status = POSTED
     elif confirmed and severity in {"P0", "P1"}:
+        status = DISPUTED
+    elif not decisive and finding.severity in BLOCKING_SEVERITIES:
+        # Nobody verified it either way (all votes missing, UNSURE or evidence-free):
+        # a human must look, instead of the finding silently disappearing.
         status = DISPUTED
     else:
         status = DROPPED

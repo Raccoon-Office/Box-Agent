@@ -50,7 +50,9 @@ vendored 或生成的代码不进审查 diff：在 [`tiers.json`](tiers.json) �
 代理依赖 ripgrep 提供 `grep` / `glob`。PATH 上没有 `rg` 时可设置 `BOX_AGENT_RG`；
 都没有时仍能运行，但定位代码更慢、token 更多，报告的“残余风险”会提示。
 
-输出写到 `workspace/review-vote/<head 前 12 位>/`（已被 `.gitignore` 忽略）：
+输出写到 `workspace/review-vote/<head 前 12 位>/`（已被 `.gitignore` 忽略），或 `--out-dir` 指定的目录。
+每次运行都会覆盖其中的文件并重建 `merged/`，所以工具只使用不存在的目录、空目录，或带有 `.review-vote-output` 标记的目录
+（工具首次使用时创建）；已有其他文件的目录会被拒绝，审查不启动。各文件：
 
 | 文件 | 内容 |
 | --- | --- |
@@ -89,6 +91,8 @@ vendored 或生成的代码不进审查 diff：在 [`tiers.json`](tiers.json) �
 6. **计票**（`tally.py`）：
    - 确认票 ≥ ⌈2K/3⌉ → 发出；严重级别取确认者给出级别的中位数，平局取更严重的一级；
    - 未达阈值但有确认票、且严重级别为 P0/P1 → “存疑·需人工复核”，不阻塞；
+   - P0–P2 级 finding 没有任何有效票（全部缺失或 UNSURE）→ 同样列入“存疑·需人工复核”，不会被悄悄丢弃；
+     验证者漏投某条 finding 时记为验证代理失败，结论不会是 `APPROVE`；
    - 其余丢弃，只记录在 `votes.json`；
    - 缺失或格式错误的票按 UNSURE 计，阈值按请求的 K 计算；
    - 确认者同时给出触发条件的可达性（`normal` / `edge` / `contrived`）。超过半数判为 `contrived` 时，

@@ -345,3 +345,12 @@ def test_quoted_git_paths_are_decoded():
     patch = f"diff --git {quoted.replace('b/', 'a/')} {quoted}\n--- /dev/null\n+++ {quoted}\n@@ -0,0 +1,2 @@\n+a\n+b\n"
     assert T.changed_lines(patch) == {'审查 "x".py': {1, 2}}
     assert T.patch_line_map(patch)[6] == ('审查 "x".py', 2)
+
+
+def test_finding_nobody_decided_is_kept_for_humans_only_when_it_could_block():
+    unsure = [_vote("UNSURE", voter=f"v{i}") for i in range(3)]
+    assert T.tally_finding(_finding(severity="P2"), unsure, voters=3, pre_existing=False).status == T.DISPUTED
+    assert T.tally_finding(_finding(severity="P2"), [], voters=3, pre_existing=False).status == T.DISPUTED
+    assert T.tally_finding(_finding(severity="P3"), unsure, voters=3, pre_existing=False).status == T.DROPPED
+    rejected = [_vote("REJECTED", voter="v1")] + unsure[:2]
+    assert T.tally_finding(_finding(severity="P2"), rejected, voters=3, pre_existing=False).status == T.DROPPED

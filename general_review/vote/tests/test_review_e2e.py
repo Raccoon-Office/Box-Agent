@@ -689,3 +689,45 @@ async def test_built_client_sends_every_http_request_through_the_gate(repo):
             pass
     assert len(requests) == gate.acquired == R.RATE_LIMIT_RETRIES + 1
     assert gate.rate_limited == R.RATE_LIMIT_RETRIES
+
+
+def test_out_dir_with_foreign_files_is_refused_and_left_intact(repo):
+    foreign = repo / "notes"
+    (foreign / "merged").mkdir(parents=True)
+    (foreign / "merged" / "important.txt").write_text("keep me", encoding="utf-8")
+    (foreign / "diff.patch").write_text("my own patch", encoding="utf-8")
+    _advance_main(repo)  # a moved target would rebuild merged/
+    for out_dir in (foreign, repo):
+        with pytest.raises(R.ReviewError, match="did not create"):
+            R.build_context(repo, base="main", head="HEAD", since=None, tpr_file=None, out_dir=out_dir)
+    assert (foreign / "merged" / "important.txt").read_text(encoding="utf-8") == "keep me"
+    assert (foreign / "diff.patch").read_text(encoding="utf-8") == "my own patch"
+
+
+def test_out_dir_is_claimed_once_and_reused_by_later_runs(repo):
+    fresh = repo / "reviews" / "pr"
+    first = R.build_context(repo, base="main", head="HEAD", since=None, tpr_file=None, out_dir=fresh)
+    assert (fresh / R.OUT_DIR_MARKER).is_file() and (fresh / "diff.patch").is_file()
+    again = R.build_context(repo, base="main", head="HEAD", since=None, tpr_file=None, out_dir=fresh)
+    assert again.out_dir == first.out_dir
+    default = R.build_context(repo, base="main", head="HEAD", since=None, tpr_file=None, out_dir=None)
+    R.build_context(repo, base="main", head="HEAD", since=None, tpr_file=None, out_dir=None)
+    assert (default.out_dir / R.OUT_DIR_MARKER).is_file()
+
+
+async def test_empty_votes_are_a_verifier_failure_not_a_clean_pass(repo, tmp_path):
+    tpr_file = tmp_path / "tpr.md"
+    tpr_file.write_text(TPR, encoding="utf-8")
+    ctx = R.build_context(repo, base="main", head="HEAD", since=None, tpr_file=tpr_file, out_dir=None)
+    finding = {"file": "app.py", "line": 10, "category": "correctness", "severity": "P1",
+               "title": "compute() is undefined", "trigger": "import", "impact": "NameError"}
+    report = await R.run_review(
+        ctx, depth="standard", tier="medium", runner=_scripted_runner([finding], []), preflight="success",
+    )
+    [outcome] = report["outcomes"]
+    assert outcome["status"] == T.DISPUTED
+    assert report["coverage"]["complete"] is False
+    assert report["coverage"]["verifiers_failed"] == 3
+    assert report["verdict"] == "COMMENT"
+    markdown = R.render_markdown(report)
+    assert "Coverage: incomplete" in markdown and "compute() is undefined" in markdown

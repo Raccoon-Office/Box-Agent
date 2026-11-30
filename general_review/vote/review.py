@@ -226,6 +226,32 @@ def _build_target(
     return target, pack
 
 
+OUT_DIR_MARKER = ".review-vote-output"
+
+
+def _claim_out_dir(target: Path) -> None:
+    """Use ``target`` only if this tool owns it, since a review rewrites and deletes files in it.
+
+    A missing or empty directory is claimed with a marker file; one that already holds
+    the marker is ours from an earlier run. Anything else may hold the user's untracked
+    data, which git status cannot protect, so the review refuses to start.
+    """
+
+    if target.exists() and not target.is_dir():
+        raise ReviewError(f"--out-dir is not a directory: {target}")
+    marker = target / OUT_DIR_MARKER
+    if target.is_dir() and not marker.is_file() and any(target.iterdir()):
+        raise ReviewError(
+            f"output directory {target} already has files that this tool did not create; "
+            "a review overwrites files and deletes merged/ there. Pass an empty or new --out-dir, "
+            "or remove the directory first"
+        )
+    target.mkdir(parents=True, exist_ok=True)
+    if not marker.is_file():
+        marker.write_text("Created by general_review/vote/review.py; files here are replaced on each run.\n",
+                          encoding="utf-8")
+
+
 def build_context(
     repo: Path, *, base: str, head: str, since: str | None,
     tpr_file: Path | None, out_dir: Path | None, exclude: Sequence[str] = (),
@@ -281,7 +307,7 @@ def build_context(
         rel = target.relative_to(repo)
     except ValueError as exc:
         raise ReviewError(f"--out-dir must be inside the repository so read-only agents can read it: {target}") from exc
-    target.mkdir(parents=True, exist_ok=True)
+    _claim_out_dir(target)
     pack = {
         "diff": "diff.patch",
         "files": "files.txt",
@@ -617,6 +643,12 @@ async def run_review(
             payload, voter=agent_id, finding_ids=[item.id for item in batch], line_count=line_count,
         )
         report["parse_errors"].extend(errors)
+        missing = [item.id for item in batch if item.id not in {vote.finding_id for vote in votes}]
+        if missing:
+            # A skipped finding was never verified; counting silence as a clean pass would let
+            # an empty votes list approve the PR with complete coverage.
+            report["agent_failures"].append(_failure(agent_id, f"no vote for {', '.join(missing)}"))
+            report["coverage"]["verifiers_failed"] += 1
         for vote in votes:
             votes_by_id[vote.finding_id].append(vote)
 
@@ -717,7 +749,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines += [line for item in blocking for line in _finding_block(item)] or ["无"]
     lines += ["", "## 非阻塞建议"]
     lines += [line for item in advisory for line in _finding_block(item)] or ["无"]
-    lines += ["", "## 存疑·需人工复核", "P0/P1 级、有确认票但未达阈值的发现，不阻塞，但请人工判断。"]
+    lines += ["", "## 存疑·需人工复核", "P0/P1 级有确认票但未达阈值，或 P0–P2 级没有任何有效验证票的发现，不阻塞，但请人工判断。"]
     lines += [line for item in disputed for line in _finding_block(item)] or ["无"]
     lines += [
         "",
