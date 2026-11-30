@@ -136,8 +136,10 @@ _BASELINE_SKIP_DIRS: Final[frozenset[str]] = _SCRATCH_PATH_PARTS | frozenset(
         "screenshots",
     }
 )
+# Token boundaries keep a failed path match from rescanning every suffix.
 _USER_IMAGE_TOKEN_RE: Final = re.compile(
-    r"""(?P<path>(?:[A-Za-z]:[\\/]|[~./\\])?[^\s'"`<>|*?()[\]{}:;，。！？、]+\.(?:png|jpe?g|webp|gif|bmp|tiff?|svg))(?![A-Za-z0-9_])""",
+    r"""(?P<path>(?:[A-Za-z]:[\\/]|(?<![^\s'"`<>|*?()[\]{}:;，。！？、]))"""
+    r"""[^\s'"`<>|*?()[\]{}:;，。！？、]+\.(?:png|jpe?g|webp|gif|bmp|tiff?|svg))(?![A-Za-z0-9_])""",
     re.IGNORECASE,
 )
 _URL_IN_COMMAND_RE: Final = re.compile(r"https?://[^\s'\"<>\\]+", re.IGNORECASE)
