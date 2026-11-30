@@ -372,9 +372,9 @@ async def test_acp_wire_binds_actual_write_to_its_original_tool_and_turn(tmp_pat
     start = next(u for u in conn.updates if u.sessionUpdate == 'tool_call' and u.toolCallId == 'writer')
     finish = next(u for u in conn.updates if u.sessionUpdate == 'tool_call_update' and
                   u.toolCallId == 'writer' and isinstance(u.rawOutput, dict) and u.rawOutput.get('file_changes_version') == 2)
-    assert start.model_dump(by_alias=True)['_meta']['tool_name'] == 'write_file'
-    assert finish.rawOutput['task_id'] == start.field_meta['task_id']
-    assert finish.rawOutput['turn_id'] == start.field_meta['turn_id']
+    assert start.model_dump(by_alias=True)['_meta']['toolName'] == 'write_file'
+    assert finish.rawOutput['task_id'] == start.field_meta['taskId']
+    assert finish.rawOutput['turn_id'] == start.field_meta['turnId']
     assert finish.rawOutput['session_id'] == 'host-session'
     assert finish.rawOutput['file_changes'] == [{'path': 'own.txt', 'before_sha256': None, 'after_sha256': digest(b'own')}]
 
@@ -803,7 +803,7 @@ async def test_acp_advertises_change_checkpoint_capability_and_scopes_turn_captu
         cwd=str(workspace),
         field_meta={'session_mode': 'code_agent', 'session_id': 'cp-session'},
     )))
-    assert session.field_meta['capabilities']['change_checkpoint_versions'] == [1]
+    assert session.field_meta['capabilities']['changeCheckpointVersions'] == [1]
 
     response = await adapter.prompt(**acp_params(SimpleNamespace(
         sessionId=session.sessionId,
@@ -1091,7 +1091,7 @@ async def test_acp_resume_and_load_advertise_change_checkpoint_and_warn_on_inval
         cwd=str(workspace),
         field_meta={'session_mode': 'code_agent', 'session_id': 'cap-session'},
     )))
-    assert created.field_meta['capabilities']['change_checkpoint_versions'] == [1]
+    assert created.field_meta['capabilities']['changeCheckpointVersions'] == [1]
 
     # Prompt with overlapping checkpoint_dir should warn with reason code and still succeed.
     prompt_res = await adapter.prompt(**acp_params(SimpleNamespace(
@@ -1112,7 +1112,7 @@ async def test_acp_resume_and_load_advertise_change_checkpoint_and_warn_on_inval
         cwd=str(workspace),
         field_meta={'session_mode': 'code_agent'},
     )))
-    assert resumed.field_meta['capabilities']['change_checkpoint_versions'] == [1]
+    assert resumed.field_meta['capabilities']['changeCheckpointVersions'] == [1]
     adapter2._sessions[created.sessionId].agent.session_log.close()
 
     adapter3 = BoxACPAgent(Connection(), config, Model(), [], 'system')
@@ -1121,7 +1121,7 @@ async def test_acp_resume_and_load_advertise_change_checkpoint_and_warn_on_inval
         cwd=str(workspace),
         field_meta={'session_mode': 'code_agent'},
     )))
-    assert loaded.field_meta['capabilities']['change_checkpoint_versions'] == [1]
+    assert loaded.field_meta['capabilities']['changeCheckpointVersions'] == [1]
     adapter3._sessions[created.sessionId].agent.session_log.close()
 
 

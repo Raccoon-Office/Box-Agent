@@ -36,10 +36,10 @@ def config(tmp_path, interface=2):
 
 
 async def create(host, tmp_path, name="session", *, enabled=True, catalog=None):
-    meta = {"session_id": name, "selected_connector_ids": []}
+    meta = {"businessSessionId": name, "selectedConnectorIds": []}
     if enabled:
-        meta["host_capabilities"] = {"connector_discovery": 1}
-        meta["connector_discovery"] = snapshot() if catalog is None else catalog
+        meta["hostCapabilities"] = {"connectorDiscovery": 1}
+        meta["connectorDiscovery"] = snapshot() if catalog is None else catalog
     return await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta=meta)))
 
 
@@ -56,9 +56,9 @@ async def test_initialize_and_session_negotiation_keep_legacy_fallback(tmp_path,
     host = BoxACPAgent(DummyConn(), config(tmp_path, interface), llm, [], "system")
     try:
         initialized = await host.initialize(protocol_version=1)
-        assert initialized.field_meta["connector_discovery"] == {"versions": [1]}
+        assert initialized.field_meta["connectorDiscovery"] == {"versions": [1]}
         session = await create(host, tmp_path, enabled=enabled)
-        assert ("connector_discovery_versions" in session.field_meta["capabilities"]) is expected
+        assert ("connectorDiscoveryVersions" in session.field_meta["capabilities"]) is expected
         await prompt(host, session.sessionId, metadata={"connector_discovery": snapshot()})
         request = json.dumps(llm.requests[-1], ensure_ascii=False)
         assert ("Search or call only connected connectors" in request) is not expected
@@ -75,16 +75,16 @@ async def test_session_mode_restores_and_existing_v2_sessions_do_not_upgrade(tmp
     host = BoxACPAgent(DummyConn(), config(tmp_path), CaptureLLM(), [], "system")
     try:
         original = await create(host, tmp_path, "new-mode")
-        assert original.field_meta["capabilities"]["connector_discovery_versions"] == [1]
+        assert original.field_meta["capabilities"]["connectorDiscoveryVersions"] == [1]
         restored = await create(host, tmp_path, "new-mode")
-        assert restored.field_meta["capabilities"]["connector_discovery_versions"] == [1]
+        assert restored.field_meta["capabilities"]["connectorDiscoveryVersions"] == [1]
         await create(host, tmp_path, "old-mode", enabled=False)
         old = await create(host, tmp_path, "old-mode", enabled=True)
-        assert "connector_discovery_versions" not in old.field_meta["capabilities"]
+        assert "connectorDiscoveryVersions" not in old.field_meta["capabilities"]
         downgraded = await create(host, tmp_path, "new-mode", enabled=False)
-        assert "connector_discovery_versions" not in downgraded.field_meta["capabilities"]
+        assert "connectorDiscoveryVersions" not in downgraded.field_meta["capabilities"]
         restored = await create(host, tmp_path, "new-mode", enabled=True)
-        assert restored.field_meta["capabilities"]["connector_discovery_versions"] == [1]
+        assert restored.field_meta["capabilities"]["connectorDiscoveryVersions"] == [1]
     finally:
         await host.aclose()
 

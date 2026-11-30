@@ -187,7 +187,7 @@ async def test_acp_session_injects_expert_prompt_and_returns_meta(tmp_path) -> N
     assert "## Expert Profile" in state.agent.system_prompt
     assert "PPT 设计师" in state.agent.system_prompt
     assert "先统一结构" in state.agent.system_prompt
-    assert session.field_meta["expert_context"]["expert"]["id"] == "ppt-designer"
+    assert session.field_meta["expertContext"]["expert"]["id"] == "ppt-designer"
 
 
 @pytest.mark.asyncio

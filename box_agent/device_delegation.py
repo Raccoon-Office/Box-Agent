@@ -23,6 +23,7 @@ from box_agent.injections import InjectionKind, MessageInjection
 from box_agent.schema import Message
 from box_agent.session_history import device_wake_turn_id, effective_events
 from box_agent.session_log import session_write_lock
+from box_agent.task_context import new_turn_id
 from box_agent.tools.base import Tool, ToolResult
 from box_agent.tools.request_user_decision_tool import decision_response_fields
 from box_agent.tools.schema_validation import ToolArgumentIssue
@@ -374,7 +375,7 @@ class DeviceDelegations:
         self.superseded_wakes: set[str] = set()
         self.discarded_operations: set[str] = set()
         self.discarded_wakes: set[str] = set()
-        self.history_branch: int | None = None
+        self.recovery_wakes: set[str] = set()
         if session_log:
             events = session_log.events
             for item in events:
@@ -440,8 +441,6 @@ class DeviceDelegations:
             for index, item in enumerate(active):
                 if item["type"] == "surface/reset":
                     start = index + 1
-                if item["type"] in history_changes:
-                    self.history_branch = item["seq"]
             active = active[start:]
             active_sequences = {item["seq"] for item in active}
             origins = {}
@@ -461,6 +460,7 @@ class DeviceDelegations:
         self.consumed.clear()
         self._returned_starts.clear()
         self.superseded_wakes.clear()
+        self.recovery_wakes.clear()
         legacy_cursors: dict[str, int] = {}
         for item in active:
             kind, data = item["type"], item["data"]
@@ -481,6 +481,7 @@ class DeviceDelegations:
                 legacy_cursors.clear()
             elif kind == "device/wake" and (predecessor := data.get("recoveryOf")):
                 self.superseded_wakes.add(predecessor)
+                self.recovery_wakes.add(data["turnId"])
 
     def _record(self, kind: str, data: dict[str, Any]) -> None:
         if self.log:
@@ -509,15 +510,12 @@ class DeviceDelegations:
             if self.log is None or not self.log.has_committed_device_wake(turn):
                 return turn
             if turn in self.restored_wakes and turn not in self.ended_turns:
-                digest = sha256(turn.encode()).hexdigest()
-                recovery = f"device-wake-recovery-{digest}"
-                if recovery in self.discarded_wakes:
-                    digest = sha256(f"{self.history_branch}:{turn}".encode()).hexdigest()
-                    recovery = f"device-wake-recovery-{digest}"
+                recovery = new_turn_id()
                 self._record("device/wake", {
                     "turnId": recovery, "events": batch, "recoveryOf": turn,
                 })
                 self.wakes[recovery] = batch
+                self.recovery_wakes.add(recovery)
                 self.superseded_wakes.add(turn)
                 return recovery
         batch = sorted((op, seq) for op, record in self.operations.items()
@@ -525,11 +523,7 @@ class DeviceDelegations:
                        if (op, seq) not in claimed and self._wakeable(op, seq))
         if not batch or self.log is None:
             return None
-        digest = sha256(json.dumps(batch).encode()).hexdigest()
-        turn = f"device-wake-{digest}"
-        if turn in self.discarded_wakes:
-            digest = sha256(json.dumps([self.history_branch, batch]).encode()).hexdigest()
-            turn = f"device-wake-{digest}"
+        turn = new_turn_id()
         self._record("device/wake", {"turnId": turn, "events": batch})
         self.wakes[turn] = batch
         return turn
@@ -597,7 +591,7 @@ class DeviceDelegations:
             instruction = (
                 "Reconcile unread device results after restart. Use retained tool outcomes, "
                 "including unknown outcomes. Do not repeat prior tool actions."
-                if turn.startswith("device-wake-recovery-") else
+                if turn in self.recovery_wakes else
                 "Review the device delegation updates and continue the existing task as needed."
             )
             injections.append(MessageInjection(
