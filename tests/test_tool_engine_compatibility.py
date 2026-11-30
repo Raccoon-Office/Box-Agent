@@ -446,6 +446,8 @@ def _assert_schema_contract(tools, profile):
                 "description": "Only when a previously read method is missing after compaction AND unrelated to this turn: explain why it is not needed instead of reading it. Do not use this for a method the user asks to resume.",
             }
         if tool.name == "query_jsonl":
+            items = entry["schema"]["input_schema"]["properties"]["fields"]["items"]
+            assert items.pop("pattern") == "^/"
             before = (
                 "If a one-line read exceeds that limit, use another permitted file-copy "
                 "method without printing the record, or report the limit; do not reserialize query "

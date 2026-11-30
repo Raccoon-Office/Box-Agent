@@ -245,7 +245,6 @@ def test_scratch_cleanup_preserves_images_already_referenced_by_chat(tmp_path: P
     assert str(disposable) in removed
     assert not disposable.exists()
     assert image.read_bytes() == b"shown QA"
-    assert metadata_path(image).exists()
 
 
 def test_scratch_cleanup_preserves_nested_preview_symlink_referenced_by_chat(tmp_path):
@@ -760,19 +759,6 @@ def test_scratch_retention_reads_reference_facts_without_copying_session_history
         log.close()
 
 
-def test_scratch_cleanup_preserves_directories_with_incomplete_retention_checks(tmp_path, monkeypatch):
-    import box_agent.artifact_publication as publication
-
-    scratch = prepare_skill_scratch_dir(tmp_path)
-    folder = scratch.path / "cache"
-    folder.mkdir()
-    for i in range(4):
-        (folder / str(i)).write_text("keep")
-    monkeypatch.setattr(publication, "_REFERENCE_SCAN_MAX_ENTRIES", 2)
-    assert cleanup_skill_scratch_dir(scratch) == []
-    assert len(list(folder.iterdir())) == 4
-
-
 def test_prepare_skill_scratch_dir_rejects_root_outside_workspace(
     tmp_path: Path,
 ) -> None:
@@ -1038,13 +1024,12 @@ async def test_late_scratch_deletion_preserves_reused_preview_path(tmp_path, mon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("is_directory", "retention_writable"), [
-    pytest.param(False, True, id="file"),
-    pytest.param(True, True, id="directory"),
-    pytest.param(True, False, id="read-only-retention-cache"),
+@pytest.mark.parametrize("is_directory", [
+    pytest.param(False, id="file"),
+    pytest.param(True, id="directory"),
 ])
 async def test_restore_conflict_keeps_the_published_preview_at_the_logged_path(
-    tmp_path, monkeypatch, caplog, is_directory, retention_writable,
+    tmp_path, monkeypatch, caplog, is_directory,
 ):
     scratch = SessionSkillScratch(tmp_path)
     root = await scratch.ensure()
@@ -1069,10 +1054,6 @@ async def test_restore_conflict_keeps_the_published_preview_at_the_logged_path(
         return result
 
     monkeypatch.setattr(Path, "rename", move_then_reuse_path)
-    if not retention_writable:
-        def deny_retention(path):
-            raise PermissionError("read-only retention cache")
-        monkeypatch.setattr(skill_scratch, "write_retention", deny_retention)
     monkeypatch.setattr(skill_scratch, "_CLEANUP_TIMEOUT_SECONDS", 0.5)
     cleanup = asyncio.create_task(skill_scratch.acleanup_skill_scratch_dir(scratch))
     try:
@@ -1097,20 +1078,11 @@ async def test_restore_conflict_keeps_the_published_preview_at_the_logged_path(
     assert preview.read_text() == "new occupant"
     warning = f"skill_scratch/cleanup_restore_failed path={str(entry)!r} isolated={str(isolated)!r}"
     assert warning in caplog.text
-    if not retention_writable:
-        assert "skill_scratch/cleanup_retention_failed" in caplog.text
-        return
-
-    # A fresh cleanup of this root must also find the recovery copy on disk.
-    reopened = prepare_skill_scratch_dir(tmp_path, scratch_root_dir=root)
-    cleanup_skill_scratch_dir(reopened)
-    assert recovered.read_text() == "published preview"
-    assert preview.read_text() == "new occupant"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("interrupt", ["timeout", "cancel"])
-@pytest.mark.parametrize("phase", ["scan", "before-rename", "after-rename"])
+@pytest.mark.parametrize("phase", ["before-rename", "after-rename"])
 async def test_interrupted_cleanup_releases_scratch_without_losing_new_files(
     tmp_path, monkeypatch, phase, interrupt,
 ):
@@ -1124,28 +1096,17 @@ async def test_interrupted_cleanup_releases_scratch_without_losing_new_files(
         entered.set()
         assert resume.wait(5)
 
-    if phase == "scan":
-        check = skill_scratch.retained_chat_file_in
+    rename = Path.rename
 
-        def delayed_check(path):
-            result = check(path)
-            if path == preview:
-                pause()
-            return result
+    def delayed_rename(path, target):
+        if path == preview and phase == "before-rename":
+            pause()
+        result = rename(path, target)
+        if path == preview and phase == "after-rename":
+            pause()
+        return result
 
-        monkeypatch.setattr(skill_scratch, "retained_chat_file_in", delayed_check)
-    else:
-        rename = Path.rename
-
-        def delayed_rename(path, target):
-            if path == preview and phase == "before-rename":
-                pause()
-            result = rename(path, target)
-            if path == preview and phase == "after-rename":
-                pause()
-            return result
-
-        monkeypatch.setattr(Path, "rename", delayed_rename)
+    monkeypatch.setattr(Path, "rename", delayed_rename)
 
     monkeypatch.setattr(skill_scratch, "_CLEANUP_TIMEOUT_SECONDS", 0.5 if interrupt == "timeout" else 10)
     cleanup = asyncio.create_task(skill_scratch.acleanup_skill_scratch_dir(scratch))

@@ -6,6 +6,16 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-11-30 — JSONL tool schema compatibility
+
+- Remove the prefix-only `^/` pattern from `query_jsonl.fields` in the model-facing
+  schema so constrained schema parsers do not need to support it. The tool's
+  existing entry-point validation still requires every field and filter key to
+  start with `/`, including pointers with escaped characters or newlines.
+- Invalid field prefixes now receive the tool's JSON Pointer error through
+  `invoke`, matching direct execution. No configuration or data migration is
+  needed. Source tests do not establish model-service or packaged-host behavior.
+
 ## Windows ACP console interrupts
 
 On Windows, a pipe-hosted ACP process (stdin is not a console) installs a Win32
