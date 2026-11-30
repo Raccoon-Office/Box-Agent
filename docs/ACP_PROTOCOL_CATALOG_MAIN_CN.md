@@ -276,6 +276,7 @@ image_refs 的字段：`imageId` 必填，`contentRef,sha256,media_type,messageS
 
 | 方向 | 功能 / sessionUpdate | 当前协议参数 | 示例 update | 应使用参数 |
 |---|---|---|---|---|
+| D通知 | 会话自动标题 `session_info_update` | `title: string`，`_meta.turnId` 为提供标题来源的用户轮 ID | `{"sessionUpdate":"session_info_update","title":"季度营收分析","_meta":{"turnId":"t-1"}}` | 按外层 `params.sessionId` 更新标题，本地由桌面客户端保存，云端由 2c 保存。用户手动改名优先。通知无需回包 |
 | D通知 | 助手正文 `agent_message_chunk` | `content:TextContent,_meta.messageDisplay?` | `{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"结果"}}` | 同一outputId的片段按到达顺序追加；仅对快照与流式正文的重复展示做对齐，见6.1 |
 | D通知 | 思考 `agent_thought_chunk` | `content:TextContent` | `{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"正在分析"}}` | 保留，不能当最终回答 |
 | D通知 | 工具开始 `tool_call` | `toolCallId,title,kind,status?,rawInput,_meta?`；常用kind=execute | `{"sessionUpdate":"tool_call","toolCallId":"c1","title":"read_file","kind":"execute","rawInput":{"path":"a.txt"},"_meta":{"tool_name":"read_file","task_id":"task-a","turn_id":"t-1"}}` | 保留，工具参数随工具Schema变化 |
@@ -283,6 +284,12 @@ image_refs 的字段：`imageId` 必填，`contentRef,sha256,media_type,messageS
 | D通知 | load 历史回放 | `user_message_chunk/agent_message_chunk/tool_call/tool_call_update`；update._meta 见2.2 | `{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"原提问"},"_meta":{"replay":true,"eventId":"7:0","turnId":"t1","turnStatus":"complete"}}` | 缓冲后提交；不触发实时动作，不混用流式正文去重规则 |
 
 有些结构化更新使用合成 toolCallId，并没有对应真实工具开始事件，例如 llm-output、agent-progress、turn-usage。客户端应允许独立更新；工具 `user_visible=false` 不直接展示，但可参与用量/技能事件。InjectedMessageEvent不是新的标准上行消息，实际展示由下面的文本marker承担。
+
+本地和云端 Box-Agent 都在首条普通用户请求入日志后异步生成标题。恢复指令保留这次命名机会。只有附件时使用附件显示名，图片可以使用图片标签。标题模型调用失败时可用用户原文生成简短标题。
+
+ACP 标题是会话元数据，通知中的 `_meta.turnId` 指向提供标题来源的用户轮。生成中断时，`resume` 根据该轮的输入事实补生成；已有结果从 Session Log 重发。只读 `load` 可以重发已有结果。重绑期间提前到达的标题在绑定成功后交付。旧日志沿用原有标题。
+
+桌面客户端将通知中的标题保存到本地会话记录，并保留用户手动设置的标题。云会话收到通知后，客户端读取 2c 会话列表中的标题，按请求顺序合并结果。如果通知先于标题入库，客户端会重试读取。跨端手动改名以 2c 保存的值为准。
 
 ### 6.1 正文片段、完整快照与补写的消费规则
 

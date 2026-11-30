@@ -4,6 +4,12 @@
 
 Session Log 是会话持久事实源，不是 ACP 消息录屏，也不是每次模型请求的完整副本。物理日志、有效历史和模型上下文必须分开读取。
 
+### ACP 自动标题扩展（基线之后）
+
+支持自动命名的 ACP 写入方把标题来源和该轮 `user/message` 原子保存。查看 `data.input_facts.policy.session_title`。值为对象时，用该轮原始用户输入和可选的 `attachmentName` 命名；值为 `"deferred"` 时，继续等待首条普通输入。没有标记的历史用户消息沿用原有命名。
+
+生成完成后追加可忽略的 `session/title` 事件，其 `data` 形如 `{"turnId":"t1","title":"季度营收分析"}`。空标题记录内容过滤结果。会话恢复可据此重发标题；只有来源、尚无结果的会话在恢复执行时补生成。标题事件不产生聊天气泡或模型上下文。
+
 ## 1. 存放位置与读取视图
 
 默认目录为 `~/.box-agent/sessions/<sha256(session_id)>/session.jsonl`；配置 `BOX_AGENT_HOME` 后为该 profile 下的 `sessions`，调用者也可显式提供 root。目录哈希使用日志逻辑 session_id，不是 ACP `acp-v1-*` 句柄。ACP 有产品 ID 时使用产品 ID 建日志；子代理有自己的日志、父身份及深度。
