@@ -147,8 +147,6 @@ async def _start_sandbox_kernel(
 
 def _kernel_write_guard_setup_code(workspace: Path, reference_policy=None, command_guard="") -> str:
     """Build kernel code that confines user writes to artifact/internal roots."""
-    from ..artifact_metadata import retention_directory
-
     roots = (
         workspace.resolve(),
         Path(tempfile.gettempdir()).resolve(),
@@ -156,22 +154,27 @@ def _kernel_write_guard_setup_code(workspace: Path, reference_policy=None, comma
         RUNTIME_PACKAGES_DIR.resolve(),
     )
     encoded_roots = json.dumps([str(root) for root in roots])
-    protected, allowed_deletions = reference_policy or ([], [])
     return f"""
 import os as _box_guard_os
 import sys as _box_guard_sys
-import json as _box_guard_json
-import hashlib as _box_guard_hashlib
-import time as _box_guard_time
-{command_guard}
 if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
     def _box_agent_audit_path(path, directory=-1):
-        if directory in (-1, None) or _box_guard_os.path.isabs(path):
+        if directory in (-1, None):
             return path
-        guard = getattr(_box_guard_sys, "_box_agent_command_guard", None)
-        if guard is None:
-            raise PermissionError("CHAT_REFERENCE_PROTECTED: cannot resolve mutation dir_fd")
-        return guard["_path"](path, directory)
+        try:
+            raw = _box_guard_os.fsdecode(path)
+        except TypeError:
+            return path
+        if _box_guard_os.path.isabs(raw):
+            return raw
+        if _box_guard_sys.platform == "darwin":
+            import fcntl as _box_guard_fcntl
+            base = _box_guard_os.fsdecode(_box_guard_fcntl.fcntl(directory, 50, b"\\0" * 1024).split(b"\\0", 1)[0])
+        elif _box_guard_sys.platform.startswith("linux"):
+            base = _box_guard_os.readlink("/proc/self/fd/" + str(directory))
+        else:
+            raise PermissionError("EXECUTE_CODE_WRITE_OUTSIDE_WORKSPACE: cannot resolve dir_fd")
+        return _box_guard_os.path.join(base, raw)
 
     def _box_agent_path_is_writable(path):
         try:
@@ -198,144 +201,6 @@ if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
                 f"{{getattr(_box_guard_sys, '_box_agent_write_roots', ())}}; "
                 f"rejected {{path!r}}"
             )
-        if operation == "write":
-            return
-        if isinstance(path, (str, bytes, _box_guard_os.PathLike)):
-            resolved = _box_guard_os.path.realpath(_box_guard_os.path.abspath(path))
-            if isinstance(resolved, bytes):
-                resolved = _box_guard_os.fsdecode(resolved)
-            guard = getattr(_box_guard_sys, "_box_agent_command_guard", None)
-            if guard is not None:
-                guard["_check"](kind="mutation", path=resolved, operation=operation)
-                return
-            if resolved.endswith(".artifact.json"):
-                folder, name = _box_guard_os.path.split(resolved)
-                if name.startswith("."):
-                    resolved = _box_guard_os.path.join(folder, name[1:-len(".artifact.json")])
-            # Recreated kernels read central records and legacy markers without
-            # project imports. Bound every directory scan and fail closed.
-            deadline = _box_guard_time.monotonic() + 0.5
-            count = 0
-            def checked():
-                nonlocal count
-                count += 1
-                if count > 10000 or _box_guard_time.monotonic() >= deadline:
-                    raise PermissionError("CHAT_REFERENCE_PROTECTED: retention scan incomplete; preserve files")
-            def check_marker(marker, original=None):
-                checked()
-                if _box_guard_os.path.islink(marker):
-                    raise PermissionError("CHAT_REFERENCE_PROTECTED: redirected retention cache; preserve files")
-                try:
-                    if _box_guard_os.path.getsize(marker) > (4096 if original else 16384):
-                        return
-                    with open(marker, encoding="utf-8") as stream:
-                        value = _box_guard_json.load(stream)
-                    if original is None:
-                        original = value.get("path")
-                        if not isinstance(original, str) or not _box_guard_os.path.isabs(original):
-                            return
-                        owner = value.get("workspace")
-                        if isinstance(owner, str) and _box_guard_os.path.isabs(owner):
-                            if (_box_guard_os.path.dirname(_box_guard_os.path.dirname(marker)) != getattr(_box_guard_sys, "_box_agent_retention_directory")
-                                    or _box_guard_os.path.basename(_box_guard_os.path.dirname(marker)) != _box_guard_hashlib.sha256(original.encode("utf-8")).hexdigest()
-                                    or _box_guard_os.path.basename(marker) != _box_guard_hashlib.sha256(owner.encode("utf-8")).hexdigest() + ".json"):
-                                return
-                            value = {{"retain_for_chat": True}}
-                        else:
-                            value = value.get("metadata")
-                            if not isinstance(value, dict) or _box_guard_os.path.basename(marker) != _box_guard_hashlib.sha256(original.encode("utf-8")).hexdigest() + ".json":
-                                return
-                        if len(_box_guard_json.dumps(value, ensure_ascii=False).encode("utf-8")) > 4096:
-                            return
-                    retained = value.get("retain_for_chat") is True
-                except FileNotFoundError:
-                    return
-                except (OSError, ValueError, AttributeError) as exc:
-                    if isinstance(exc, OSError):
-                        raise PermissionError("CHAT_REFERENCE_PROTECTED: cannot check retention cache; preserve files") from exc
-                    return
-                try:
-                    common = _box_guard_os.path.commonpath((original, resolved))
-                    affected = (original == resolved or common == resolved
-                        or _box_guard_os.path.isdir(original) and common == original
-                        or marker == resolved or _box_guard_os.path.commonpath((marker, resolved)) == resolved)
-                except ValueError:
-                    affected = False
-                if retained and affected and not (operation == "delete" and resolved in getattr(_box_guard_sys, "_box_agent_chat_delete", ())):
-                    raise PermissionError(f"CHAT_REFERENCE_PROTECTED: {{resolved}} is used by chat; preserve it and its dependencies")
-            candidates = [resolved]
-            parent = _box_guard_os.path.dirname(resolved)
-            while parent and parent != _box_guard_os.path.dirname(parent):
-                candidates.append(parent)
-                parent = _box_guard_os.path.dirname(parent)
-            stores = {{_box_guard_os.path.join(getattr(_box_guard_sys, "_box_agent_metadata_workspace"), ".box-agent", "artifact-metadata", "files")}}
-            for candidate in candidates:
-                folder, name = _box_guard_os.path.split(candidate)
-                check_marker(_box_guard_os.path.join(folder, "." + name + ".artifact.json"), candidate)
-                stores.add(_box_guard_os.path.join(folder, ".box-agent", "artifact-metadata", "files"))
-            for store in stores:
-                for internal in (store, _box_guard_os.path.dirname(store), _box_guard_os.path.dirname(_box_guard_os.path.dirname(store))):
-                    if _box_guard_os.path.islink(internal):
-                        raise PermissionError("CHAT_REFERENCE_PROTECTED: redirected retention storage; preserve files")
-                for candidate in candidates:
-                    digest = _box_guard_hashlib.sha256(candidate.encode("utf-8")).hexdigest()
-                    check_marker(_box_guard_os.path.join(store, digest + ".json"))
-            if _box_guard_os.path.basename(_box_guard_os.path.dirname(resolved)) == "files":
-                check_marker(resolved)
-            shared = getattr(_box_guard_sys, "_box_agent_retention_directory")
-            for internal in (shared, _box_guard_os.path.dirname(shared), _box_guard_os.path.dirname(_box_guard_os.path.dirname(shared))):
-                if _box_guard_os.path.islink(internal):
-                    raise PermissionError("CHAT_REFERENCE_PROTECTED: redirected retention storage; preserve files")
-            owners = [_box_guard_os.path.join(shared, _box_guard_hashlib.sha256(candidate.encode("utf-8")).hexdigest()) for candidate in candidates]
-            if _box_guard_os.path.isdir(resolved):
-                try:
-                    with _box_guard_os.scandir(shared) as entries:
-                        for entry in entries:
-                            checked()
-                            if entry.is_symlink():
-                                raise PermissionError("CHAT_REFERENCE_PROTECTED: redirected retention storage; preserve files")
-                            if entry.is_dir(follow_symlinks=False):
-                                owners.append(entry.path)
-                except FileNotFoundError:
-                    pass
-            for owner in set(owners):
-                if _box_guard_os.path.islink(owner):
-                    raise PermissionError("CHAT_REFERENCE_PROTECTED: redirected retention storage; preserve files")
-                try:
-                    with _box_guard_os.scandir(owner) as entries:
-                        for entry in entries:
-                            checked()
-                            if entry.name.endswith(".json"):
-                                check_marker(entry.path)
-                except FileNotFoundError:
-                    pass
-            if _box_guard_os.path.dirname(_box_guard_os.path.dirname(resolved)) == shared:
-                check_marker(resolved)
-            if _box_guard_os.path.isdir(resolved) and not _box_guard_os.path.islink(resolved):
-                pending = [resolved]
-                while pending:
-                    try:
-                        with _box_guard_os.scandir(pending.pop()) as entries:
-                            for entry in entries:
-                                checked()
-                                if entry.is_dir(follow_symlinks=False):
-                                    pending.append(entry.path)
-                                elif entry.name.startswith(".") and entry.name.endswith(".artifact.json"):
-                                    check_marker(entry.path, _box_guard_os.path.join(_box_guard_os.path.dirname(entry.path), entry.name[1:-len(".artifact.json")]))
-                                elif entry.name.endswith(".json") and _box_guard_os.path.basename(_box_guard_os.path.dirname(entry.path)) == "files" and _box_guard_os.path.basename(_box_guard_os.path.dirname(_box_guard_os.path.dirname(_box_guard_os.path.dirname(entry.path)))) == ".box-agent":
-                                    check_marker(entry.path)
-                                elif entry.is_symlink() and entry.name in {{".box-agent", "artifact-metadata", "files"}}:
-                                    raise PermissionError("CHAT_REFERENCE_PROTECTED: redirected retention storage; preserve files")
-                    except OSError as exc:
-                        raise PermissionError("CHAT_REFERENCE_PROTECTED: retention scan unavailable; preserve files") from exc
-            for retained in getattr(_box_guard_sys, "_box_agent_chat_paths", ()):
-                try:
-                    common = _box_guard_os.path.commonpath((retained, resolved))
-                    affected = retained == resolved or common == resolved or _box_guard_os.path.isdir(retained) and common == retained
-                except ValueError:
-                    affected = False
-                if affected and not (operation == "delete" and resolved in getattr(_box_guard_sys, "_box_agent_chat_delete", ())):
-                    raise PermissionError(f"CHAT_REFERENCE_PROTECTED: {{resolved}} is used by chat; preserve it and its dependencies")
 
     def _box_agent_write_audit(event, args):
         if not getattr(_box_guard_sys, "_box_agent_write_guard_enabled", False):
@@ -360,35 +225,20 @@ if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
             )
             if writes:
                 _box_agent_require_writable(args[0])
-        elif event in {{
-            "os.mkdir",
-        }} and args:
-            # mkdir cannot destroy an existing reference. Libraries routinely
-            # call mkdir(exist_ok=True) on a deliverable's parent directory.
+        elif event == "os.mkdir" and args:
             path = _box_agent_audit_path(args[0], args[2] if len(args) > 2 else -1)
             if not _box_agent_path_is_writable(path):
                 _box_agent_require_writable(path)
         elif event in {{"os.remove", "os.rmdir", "os.unlink", "os.truncate"}} and args:
-            if event == "os.truncate":
-                _box_agent_require_writable(args[0])
-            else:
-                path = _box_agent_audit_path(args[0], args[1] if len(args) > 1 else -1)
-                _box_agent_require_writable(path, "delete")
+            path = args[0] if event == "os.truncate" else _box_agent_audit_path(args[0], args[1] if len(args) > 1 else -1)
+            _box_agent_require_writable(path)
         elif event in {{"os.rename", "os.replace"}} and len(args) >= 2:
-            source = _box_agent_audit_path(args[0], args[2] if len(args) > 2 else -1)
-            destination = _box_agent_audit_path(args[1], args[3] if len(args) > 3 else -1)
-            _box_agent_require_writable(source, "move")
-            _box_agent_require_writable(destination)
+            _box_agent_require_writable(_box_agent_audit_path(args[0], args[2] if len(args) > 2 else -1))
+            _box_agent_require_writable(_box_agent_audit_path(args[1], args[3] if len(args) > 3 else -1))
         elif event in {{"shutil.copyfile", "shutil.copymode", "shutil.copystat"}} and len(args) >= 2:
             _box_agent_require_writable(args[1])
         elif event == "shutil.rmtree" and args:
-            _box_agent_require_writable(args[0], "delete")
-        elif event in {{"os.system", "subprocess.Popen", "os.exec", "os.posix_spawn"}}:
-            guard = getattr(_box_guard_sys, "_box_agent_command_guard", None)
-            if guard is not None:
-                guard["_audit_command"](event, args)
-            elif getattr(_box_guard_sys, "_box_agent_chat_paths", ()):
-                raise PermissionError("CHAT_REFERENCE_PROTECTED: child command check unavailable; preserve files")
+            _box_agent_require_writable(args[0])
 
     _box_guard_sys.addaudithook(_box_agent_write_audit)
     _box_guard_sys._box_agent_write_guard_installed = True
@@ -396,24 +246,13 @@ if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
 _box_guard_sys._box_agent_write_roots = tuple(
     _box_guard_os.path.realpath(root) for root in {encoded_roots}
 )
-_box_guard_sys._box_agent_metadata_workspace = {str(workspace.resolve())!r}
-_box_guard_sys._box_agent_retention_directory = {str(retention_directory())!r}
 _box_guard_sys._box_agent_write_guard_enabled = True
-_box_guard_sys._box_agent_chat_paths = {protected!r}
-_box_guard_sys._box_agent_chat_delete = {allowed_deletions!r}
 """
 
 
 _KERNEL_WRITE_GUARD_DISABLE_CODE = """
 import sys as _box_guard_sys
 _box_guard_sys._box_agent_write_guard_enabled = False
-_box_guard_sys._box_agent_command_guard = None
-for _box_key, _box_value in getattr(_box_guard_sys, "_box_agent_command_env", {}).items():
-    if _box_value is None:
-        _box_guard_sys.modules["os"].environ.pop(_box_key, None)
-    else:
-        _box_guard_sys.modules["os"].environ[_box_key] = _box_value
-_box_guard_sys._box_agent_command_env = {}
 """
 
 
@@ -424,11 +263,8 @@ def _execute_with_kernel_write_guard(
     reference_policy=None,
     scratch_dir: str | None = None,
 ) -> tuple[str, list[str], Optional[str]]:
-    from .python_mutation_guard import PythonMutationGuard
-
-    guard = PythonMutationGuard({**os.environ, "BOX_AGENT_WORKSPACE_DIR": str(session.workspace.resolve())})
     try:
-        setup = _kernel_write_guard_setup_code(session.workspace, reference_policy, guard.kernel_setup_code())
+        setup = _kernel_write_guard_setup_code(session.workspace, reference_policy)
         if scratch_dir is not None and scratch_dir != session.sandbox_env.runtime_env.get(SKILL_SCRATCH_ENV):
             # A cleanup handoff can retire the directory inherited at kernel startup.
             setup += f"\n_box_guard_os.environ[{SKILL_SCRATCH_ENV!r}] = {scratch_dir!r}\n"
@@ -437,10 +273,7 @@ def _execute_with_kernel_write_guard(
             return setup_result
         return session.execute(code, timeout)
     finally:
-        try:
-            session.execute(_KERNEL_WRITE_GUARD_DISABLE_CODE, timeout=5)
-        finally:
-            guard.close()
+        session.execute(_KERNEL_WRITE_GUARD_DISABLE_CODE, timeout=5)
 
 # Whitelist of pip package names allowed for on-demand installation in
 # frozen/runtime mode.  Packages NOT in this set are rejected with a clear
@@ -1815,8 +1648,6 @@ class JupyterSandboxTool(Tool):
         if isinstance(session, JupyterKernelSession):
             scratch_dir = self.runtime_env.get(SKILL_SCRATCH_ENV) if self._skill_scratch_dir is not None else None
             return _execute_with_kernel_write_guard(session, code, timeout, reference_policy, scratch_dir)
-        if reference_policy and reference_policy[0]:
-            return "", [], "CHAT_REFERENCE_PROTECTED: an isolated kernel is required when chat references are active"
         return session.execute(code, timeout)
 
     @property

@@ -1,245 +1,109 @@
-"""Publication and cleanup remain correct across profile paths and workspaces."""
+"""In-session chat references and workspace sandbox remain intact without global retention or Python audit guards."""
 
-import hashlib
-import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
-from box_agent.artifact_metadata import metadata_path
+from box_agent import artifact_metadata as storage
 from box_agent.artifact_publication import apply_delivery_policy, retained_chat_file_in
+from box_agent.tools.bash_tool import BashTool
+from box_agent.tools.base import ToolInvocationContext
 from box_agent.tools.chat_references import ChatReferences, bind_chat_references, chat_mutation_error
 from box_agent.tools.engine.artifact_results import _detect_artifacts
+from box_agent.tools.engine.execution import invoke_tool_once
 from box_agent.tools.jupyter_tool import _kernel_write_guard_setup_code
-from box_agent.tools.python_mutation_guard import PythonMutationGuard
 
 
-def test_profile_workspace_deliverables_are_published_and_retained(tmp_path):
-    workspace = tmp_path / '.box-agent/sandbox/sessions/chat'
+def test_profile_workspace_deliverables_are_published_and_retained_in_session(tmp_path):
+    workspace = tmp_path / ".box-agent/sandbox/sessions/chat"
     workspace.mkdir(parents=True)
-    report = workspace / 'report.txt'
-    report.write_text('deliverable')
-    assert len(_detect_artifacts('call', 'bash', '[report.txt]', str(workspace))) == 1
-    result = apply_delivery_policy({'type': 'artifact', 'abs_path': str(report)}, str(workspace))
-    assert result['type'] == 'artifact'
+    report = workspace / "report.txt"
+    report.write_text("deliverable")
+    assert len(_detect_artifacts("call", "bash", "[report.txt]", str(workspace))) == 1
+    result = apply_delivery_policy({"type": "artifact", "abs_path": str(report)}, str(workspace))
+    assert result["type"] == "artifact"
     guard = ChatReferences(workspace)
     guard.retain(report)
     assert report in guard.paths
-    assert chat_mutation_error(report, 'delete', workspace) is not None
-    assert not _detect_artifacts('call', 'bash', f'[{metadata_path(report, workspace)}]', str(workspace))
+    with bind_chat_references(guard):
+        assert chat_mutation_error(report, "delete", workspace) is not None
+    assert not _detect_artifacts("call", "bash", f"[{storage.metadata_path(report, workspace)}]", str(workspace))
 
 
-@pytest.mark.parametrize('entry', ['guard', 'child', 'kernel'])
-def test_other_workspace_preserves_external_attachment_and_dependencies(tmp_path, monkeypatch, entry):
-    first, second, external = (tmp_path / name for name in ('first', 'second', 'external'))
-    for folder in (first, second, external):
-        folder.mkdir()
-    report, image = external / 'report.html', external / 'image.png'
-    report.write_text('<img src="image.png">')
-    image.write_bytes(b'image')
-    ChatReferences(first).retain(report)
-    for target in (report, image, external):
-        if entry == 'guard':
-            with bind_chat_references(ChatReferences(second)):
-                assert chat_mutation_error(target, 'delete', second) is not None
-        else:
-            operation = f'from pathlib import Path; Path({str(target)!r}).' + ('rmdir()' if target == external else 'unlink()')
-            if entry == 'child':
-                guard = PythonMutationGuard({**os.environ, 'BOX_AGENT_WORKSPACE_DIR': str(second)})
-                try:
-                    result = subprocess.run([sys.executable, '-c', operation], env=guard.environment,
-                                            capture_output=True, text=True, timeout=10)
-                finally:
-                    guard.close()
-            else:
-                # Explicit pytest temp roots can be outside the OS temp root.
-                # Permit the fixture sandbox so this exercises retention itself.
-                monkeypatch.setattr('box_agent.tools.jupyter_tool.SANDBOX_BASE_DIR', tmp_path)
-                result = subprocess.run([sys.executable, '-c', _kernel_write_guard_setup_code(second) + '\n' + operation],
-                                        capture_output=True, text=True, timeout=10)
-            assert result.returncode != 0
-            assert 'CHAT_REFERENCE_PROTECTED' in result.stderr
-        assert target.exists()
-    assert set(external.iterdir()) == {report, image}
-
-
-def test_confirmed_deletion_releases_all_workspace_caches_for_reused_path(tmp_path):
-    first, second = tmp_path / 'first', tmp_path / 'second'
-    first.mkdir()
-    second.mkdir()
-    report, other = tmp_path / 'report.txt', tmp_path / 'other.txt'
-    report.write_text('old report')
-    other.write_text('preserve')
-    ChatReferences(first).retain(report)
-    ChatReferences(first).retain(other)
-    guard = ChatReferences(second)
-    guard.retain(report)
-    report.unlink()
-    guard.deleted(frozenset({report}))
-    report.write_text('unrelated replacement')
-    for workspace in (first, second):
-        assert chat_mutation_error(report, 'delete', workspace) is None
-    assert chat_mutation_error(other, 'delete', second) is not None
-
-
-@pytest.mark.parametrize('directory', [False, True])
-def test_publication_history_does_not_block_unrelated_cleanup(tmp_path, directory):
-    store = tmp_path / '.box-agent/artifact-metadata/files'
-    store.mkdir(parents=True)
-    for index in range(10001):
-        original = str(tmp_path / f'old-{index}.png')
-        digest = hashlib.sha256(original.encode()).hexdigest()
-        (store / f'{digest}.json').write_text(json.dumps({
-            'path': original, 'metadata': {'type': 'intermediate_asset'},
-        }))
-    scratch = tmp_path / 'scratch'
-    if directory:
-        scratch.mkdir()
-        (scratch / 'temporary.txt').write_text('temporary')
-        operation = f'import os; os.unlink({str(scratch / "temporary.txt")!r}); os.rmdir({str(scratch)!r})'
-    else:
-        scratch.write_text('temporary')
-        operation = f'import os; os.unlink({str(scratch)!r})'
-    assert retained_chat_file_in(scratch, tmp_path) is None
-    result = subprocess.run([sys.executable, '-c', _kernel_write_guard_setup_code(tmp_path) + '\n' + operation],
-                            capture_output=True, text=True, timeout=10)
-    assert result.returncode == 0, result.stderr
-    assert not scratch.exists()
-
-
-def test_shared_retention_cache_cannot_be_deleted_as_cleanup(tmp_path):
-    workspace = tmp_path / 'workspace'
+def test_global_retained_store_is_not_written_or_scanned(tmp_path, monkeypatch):
+    profile = tmp_path / "profile"
+    monkeypatch.setenv("BOX_AGENT_HOME", str(profile))
+    workspace = tmp_path / "workspace"
     workspace.mkdir()
-    report = tmp_path / 'report.txt'
-    report.write_text('report')
+    report = workspace / "report.txt"
+    report.write_text("report")
     ChatReferences(workspace).retain(report)
-    profile = Path.home() / '.box-agent'
-    denied = chat_mutation_error(profile, 'delete', workspace)
-    assert denied is not None
-    assert 'CHAT_REFERENCE_PROTECTED' in denied.error
+    assert not storage.retention_directory().exists()
+    assert list(storage.iter_retention_records()) == []
+    assert retained_chat_file_in(workspace, workspace) is None
 
 
-def test_shared_cache_rebuilds_missing_workspace_cache_from_session_log(tmp_path):
-    from types import SimpleNamespace
-
-    path = tmp_path / 'report.txt'
-    path.write_text('report')
-    ChatReferences(tmp_path).retain(path)
-    metadata_path(path, tmp_path).unlink()
-    log = SimpleNamespace(events=[{'type': 'chat/reference', 'data': {'paths': [str(path)]}}])
-    ChatReferences(tmp_path, session_log=log)
-    assert metadata_path(path, tmp_path).exists()
+def test_session_log_restores_in_session_chat_references(tmp_path):
+    path = tmp_path / "report.txt"
+    path.write_text("report")
+    log = SimpleNamespace(events=[{"type": "chat/reference", "data": {"paths": [str(path)]}}])
+    guard = ChatReferences(tmp_path, session_log=log)
+    assert path.resolve() in guard.paths
+    with bind_chat_references(guard):
+        assert chat_mutation_error(path, "delete", tmp_path) is not None
 
 
-def test_kernel_metadata_publication_and_temp_cleanup_ignore_publication_history(tmp_path):
-    store = tmp_path / '.box-agent/artifact-metadata/files'
-    store.mkdir(parents=True)
-    for index in range(5000):
-        original = str(tmp_path / f'old-{index}.png')
-        digest = hashlib.sha256(original.encode()).hexdigest()
-        (store / f'{digest}.json').write_text(json.dumps({
-            'path': original, 'metadata': {'type': 'intermediate_asset'},
-        }))
-    module = Path(__file__).resolve().parents[1] / 'box_agent/artifact_metadata.py'
-    guard = PythonMutationGuard({**os.environ, 'BOX_AGENT_WORKSPACE_DIR': str(tmp_path)})
-    try:
-        setup = _kernel_write_guard_setup_code(tmp_path, command_guard=guard.kernel_setup_code())
-        program = (setup + f'\nimport runpy, tempfile\n'
-                   f"metadata = runpy.run_path({str(module)!r})\n"
-                   f"metadata['write_metadata']({str(tmp_path / 'preview.png')!r}, {{'type': 'intermediate_asset'}})\n"
-                   "with tempfile.TemporaryDirectory(): pass\n")
-        result = subprocess.run([sys.executable, '-c', program], env=os.environ.copy(), cwd=tmp_path,
-                                capture_output=True, text=True, timeout=20)
-    finally:
-        guard.close()
-    assert result.returncode == 0, result.stderr
-    assert json.loads(metadata_path(tmp_path / 'preview.png', tmp_path).read_text())['metadata']['type'] == 'intermediate_asset'
+@pytest.mark.asyncio
+async def test_bash_allows_python_tempdir_and_isolated_flags_while_blocking_rm_of_chat_ref(tmp_path):
+    report = tmp_path / "report.txt"
+    report.write_text("keep")
+    guard = ChatReferences(tmp_path)
+    guard.retain(report)
+    tool = BashTool(workspace_dir=str(tmp_path), bypass_dangerous_command_approval=True)
+    ctx = ToolInvocationContext(chat_references=guard)
+
+    # Static rm of a referenced file in the current session is still blocked.
+    denied = await invoke_tool_once(tool, {"command": "rm report.txt"}, ctx)
+    assert not denied.success
+    assert "CHAT_REFERENCE_PROTECTED" in (denied.error or "")
+    assert report.read_text() == "keep"
+
+    # Python tempfile.TemporaryDirectory and -I run cleanly without a runtime audit hook.
+    ok_tmp = await invoke_tool_once(
+        tool,
+        {"command": f"{sys.executable} -I -c \"import tempfile, pathlib; d = tempfile.TemporaryDirectory(); pathlib.Path(d.name, 'a.txt').write_text('x'); d.cleanup(); print('ok')\""},
+        ctx,
+    )
+    assert ok_tmp.success, ok_tmp.error
+    assert "ok" in ok_tmp.content
 
 
-def test_kernel_producer_does_not_need_write_access_to_shared_profile(tmp_path, monkeypatch):
-    first, second, profile = (tmp_path / name for name in ('first', 'second', 'profile'))
-    first.mkdir()
-    second.mkdir()
-    monkeypatch.setenv('BOX_AGENT_HOME', str(profile))
-    report = second / 'report.txt'
-    report.write_text('report')
-    ChatReferences(first).retain(report)
-    module = Path(__file__).resolve().parents[1] / 'box_agent/artifact_metadata.py'
-    guard = PythonMutationGuard({**os.environ, 'BOX_AGENT_WORKSPACE_DIR': str(second)})
-    try:
-        monkeypatch.setattr('box_agent.tools.jupyter_tool.tempfile.gettempdir', lambda: str(second / 'tmp'))
-        setup = _kernel_write_guard_setup_code(second, command_guard=guard.kernel_setup_code())
-        result = subprocess.run([sys.executable, '-c', setup + f'\nimport runpy\n'
-                                 f"runpy.run_path({str(module)!r})['write_metadata']({str(report)!r}, {{'type': 'artifact'}})"],
-                                env=os.environ.copy(), cwd=second, capture_output=True, text=True, timeout=10)
-    finally:
-        guard.close()
-    assert result.returncode == 0, result.stderr
-    assert chat_mutation_error(report, 'delete', second) is not None
+def test_kernel_write_guard_confines_outside_workspace_while_allowing_temp_cleanup(tmp_path, monkeypatch):
+    outside = tmp_path / "outside.txt"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    kernel_tmp = workspace / "tmp"
+    kernel_tmp.mkdir()
+    monkeypatch.setattr("box_agent.tools.jupyter_tool.tempfile.gettempdir", lambda: str(kernel_tmp))
+    setup = _kernel_write_guard_setup_code(workspace)
 
+    # Writing outside workspace/tempdir is still blocked.
+    blocked = subprocess.run(
+        [sys.executable, "-c", setup + f"\nopen({str(outside)!r}, 'w').write('no')\n"],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert blocked.returncode != 0
+    assert "EXECUTE_CODE_WRITE_OUTSIDE_WORKSPACE" in blocked.stderr
+    assert not outside.exists()
 
-def test_released_shared_targets_do_not_accumulate_directory_cleanup_work(tmp_path, monkeypatch):
-    for index in range(6):
-        report = tmp_path / f'report-{index}.txt'
-        report.write_text('report')
-        guard = ChatReferences(tmp_path)
-        guard.retain(report)
-        report.unlink()
-        guard.deleted(frozenset({report}))
-    scratch = tmp_path / 'scratch'
-    scratch.mkdir()
-    monkeypatch.setattr('box_agent.artifact_publication._REFERENCE_SCAN_MAX_ENTRIES', 3)
-    assert retained_chat_file_in(scratch, tmp_path) is None
-
-
-@pytest.mark.parametrize('failure', ['unreadable', 'redirected'])
-def test_unavailable_shared_retention_rejects_cross_workspace_deletion(tmp_path, monkeypatch, failure):
-    from box_agent.artifact_metadata import retention_directory
-
-    first, second = tmp_path / 'first', tmp_path / 'second'
-    first.mkdir()
-    second.mkdir()
-    report = tmp_path / 'report.txt'
-    report.write_text('preserve')
-    ChatReferences(first).retain(report)
-    directory = retention_directory()
-    if failure == 'unreadable':
-        marker = next(directory.glob('*/*.json'))
-        original_open = Path.open
-
-        def unreadable(path, *args, **kwargs):
-            if path == marker:
-                raise PermissionError('unreadable shared reference')
-            return original_open(path, *args, **kwargs)
-
-        monkeypatch.setattr(Path, 'open', unreadable)
-    else:
-        backup = tmp_path / 'redirected-reference-cache'
-        directory.rename(backup)
-        try:
-            directory.symlink_to(backup, target_is_directory=True)
-        except OSError:
-            pytest.skip('directory symlinks unavailable')
-    denied = chat_mutation_error(report, 'delete', second)
-    assert denied is not None
-    assert 'CHAT_REFERENCE_PROTECTED' in denied.error
-    assert report.exists()
-
-
-def test_producer_workspace_does_not_keep_another_chats_released_retention(tmp_path):
-    from box_agent.artifact_metadata import write_metadata
-
-    first, second, producer = (tmp_path / name for name in ('first', 'second', 'producer'))
-    for directory in (first, second, producer):
-        directory.mkdir()
-    report = tmp_path / 'report.txt'
-    report.write_text('old report')
-    ChatReferences(first).retain(report)
-    write_metadata(report, {'type': 'artifact'}, producer)
-    report.unlink()
-    ChatReferences(second).deleted(frozenset({report}))
-    report.write_text('unrelated replacement')
-    assert chat_mutation_error(report, 'delete', producer) is None
+    # Cleaning up a TemporaryDirectory inside the allowed tempdir succeeds cleanly.
+    allowed = subprocess.run(
+        [sys.executable, "-c", setup + f"\nimport tempfile, pathlib\nwith tempfile.TemporaryDirectory(dir={str(kernel_tmp)!r}) as d:\n    pathlib.Path(d, 'x.txt').write_text('ok')\nprint('done')\n"],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert allowed.returncode == 0, allowed.stderr
+    assert "done" in allowed.stdout

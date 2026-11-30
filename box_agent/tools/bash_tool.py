@@ -1166,37 +1166,15 @@ class BashTool(Tool):
     async def _create_subprocess(
         self, command: str, *, merge_stderr: bool = False,
     ) -> asyncio.subprocess.Process:
-        from .python_mutation_guard import PythonMutationGuard, uses_python
-
         environment = self._subprocess_env
         if self._skill_scratch_dir is not None:
             environment = {
                 **(environment if environment is not None else os.environ),
                 SKILL_SCRATCH_ENV: str(self._skill_scratch_dir.path),
             }
-        guard = None
-        if uses_python(command):
-            startup = asyncio.create_task(asyncio.to_thread(PythonMutationGuard, environment))
-            try:
-                guard = await asyncio.shield(startup)
-            except asyncio.CancelledError:
-                guard = await asyncio.shield(startup)
-                await asyncio.to_thread(guard.close)
-                raise
-        try:
-            process = await self._spawn_subprocess(
-                command, merge_stderr=merge_stderr,
-                environment=guard.environment if guard else environment,
-            )
-        except BaseException:
-            if guard:
-                await asyncio.to_thread(guard.close)
-            raise
-        if guard:
-            # The lease belongs to the process, including background jobs. It
-            # must outlive execute() and never mutate the tool's cached env.
-            process._box_agent_guard_task = asyncio.create_task(guard.close_on_exit(process))
-        return process
+        return await self._spawn_subprocess(
+            command, merge_stderr=merge_stderr, environment=environment,
+        )
 
     async def _spawn_subprocess(
         self, command: str, *, merge_stderr: bool = False, environment: dict | None = None,

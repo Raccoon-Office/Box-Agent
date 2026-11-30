@@ -447,14 +447,8 @@ class ChatReferences:
             self.log.flush()
 
     def _cache_reference(self, path: Path, *, scratch_reference: bool) -> None:
-        try:
-            if path.exists():
-                retain_chat_file(path, self.root)
-        except OSError as error:
-            if not scratch_reference:
-                raise
+        if scratch_reference:
             protect_scratch_reference(path)
-            _log.warning("Could not cache scratch chat reference for %s: %s", path, error)
 
     def _references_in_text(self, content) -> set[Path]:
         if isinstance(content, list):
@@ -686,7 +680,6 @@ class ChatReferences:
                         result.add(ref)
         if not path.name:
             return result
-        result.update(retained_chat_files_in(path, self.root))
         return result
 
     def _user_request(self) -> str:
@@ -737,18 +730,9 @@ class ChatReferences:
     def _check_mutations(self, name: str, arguments: dict, approval: dict | None) -> tuple[ToolResult | None, frozenset[Path]]:
         impacted = []
         try:
-            changes = mutations(name, arguments, self.root, python_runtime=name == "bash")
-            if name == "bash":
-                # Literal inline deletions can still use the existing explicit
-                # user confirmation. Ordinary Python branches are checked only
-                # when they execute, so function definitions cannot block help.
-                changes.extend(change for change in mutations(name, arguments, self.root)
-                               if self.explicit_delete(change.path))
-            changes = dict.fromkeys(changes)
+            changes = list(dict.fromkeys(mutations(name, arguments, self.root, python_runtime=False)))
             for change in changes:
                 refs = self.paths.copy() if change.operation == "unresolved" else self.affected(change.path)
-                if not refs and (retained := retained_chat_file_in(change.path, self.root)):
-                    refs.add(retained)
                 if refs:
                     impacted.append((change, refs))
         except ChatReferenceScanError as exc:
@@ -849,23 +833,15 @@ def chat_mutation_error(path: Path, operation="write", workspace: str | Path | N
         return None
     path = path.resolve()
     current = _CURRENT.get()
-    try:
-        protected = current[0].affected(path) if current else set()
-        retained = None if protected else retained_chat_file_in(path, current[0].root if current else workspace)
-    except ChatReferenceScanError as exc:
-        return ToolResult(success=False, error=str(exc))
-    if not protected and retained is None:
+    protected = current[0].affected(path) if current else set()
+    if not protected:
         return None
     if operation == "delete" and current and path in current[1]:
         return None
     return ToolResult(success=False, error=f"CHAT_REFERENCE_PROTECTED: Cleanup skipped; keep {path} available to chat; do not {operation} it as cleanup. Stop cleanup retries and continue the task. Normal edits and appends are allowed. Put future disposable scripts in $BOX_AGENT_SCRATCH_DIR and let the session clean them.")
 
 
-def bash_chat_mutation_error(command: str, workspace: Path, *, python_runtime=True, retention_workspace: str | Path | None = None) -> ToolResult | None:
-    from .python_mutation_guard import python_guard_error
-
-    if error := python_guard_error(command):
-        return ToolResult(success=False, error=error)
+def bash_chat_mutation_error(command: str, workspace: Path, *, python_runtime=False, retention_workspace: str | Path | None = None) -> ToolResult | None:
     for mutation in dict.fromkeys(mutations("bash", {"command": command}, workspace, python_runtime=python_runtime)):
         if denied := chat_mutation_error(mutation.path, mutation.operation, retention_workspace or workspace):
             return denied
