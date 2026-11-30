@@ -18,8 +18,8 @@ framing. A 10 MiB image budget does not guarantee that a provider accepts 10 MiB
 of images. No source has a first-delivery byte-budget exemption; in non-utility
 `deep` execution-profile sessions, up to two small user-uploaded images (`<= 2 MiB`
 total base64) in the active user turn are exempt from `keep_rounds` aging during
-that turn while remaining subject to `max_encoded_bytes` and provider body-size
-preflight.
+that turn (unless compaction runs within that active turn) while remaining
+subject to `max_encoded_bytes` and provider body-size preflight.
 
 ## Files and version-one event metadata
 

@@ -894,6 +894,120 @@ async def test_deep_session_keeps_pinned_upload_across_user_supplement_and_unpin
     assert first_ref["evictionReason"] == "round_limit"
 
 
+def test_deep_upload_pinning_ignores_prior_turn_compaction_and_unpins_on_active_turn_compaction():
+    llm = _ScriptedVisionLLM([])
+
+    def _new_upload_msg(ctx: ImageContext, text: str, color: str) -> tuple[Message, str]:
+        msg = Message(role="user", content=text, input_facts={})
+        refs = ctx.register(msg, [_image_block(64, 64, color)], source="user_upload")
+        msg.input_facts = {
+            "images": [
+                {
+                    "imageId": refs[0]["imageId"],
+                    "base64Bytes": refs[0]["base64Bytes"],
+                }
+            ]
+        }
+        return msg, refs[0]["imageId"]
+
+    # Case A: Prior turn already compacted (summary_head + compaction_notice before Turn 2).
+    # Turn 2 uploads a new small image -> stays pinned across 5 rounds (> keep_rounds=3),
+    # including across non-compaction runtime appends (e.g. tool_descriptions), and only
+    # unpins once active-turn compaction appends a compaction_notice!
+    ctx_a = ImageContext(pin_small_turn_uploads=True)
+    _, old_turn1_img_id = _new_upload_msg(ctx_a, "Turn 1 omitted upload", "gray")
+    prior_summary = Message(
+        role="user",
+        source="runtime",
+        compaction_node="summary_head",
+        content="[Earlier conversation summary]\nTurn 1 summary.",
+    )
+    prior_notice = Message(
+        role="user",
+        source="runtime",
+        runtime_kind="compaction_notice",
+        compaction_node="appended",
+        content="Earlier conversation was omitted from context.",
+    )
+    turn2_user, turn2_img_id = _new_upload_msg(
+        ctx_a, "Turn 2: reconstruct this chart", "teal"
+    )
+    history_a: list[Message] = [
+        Message(role="system", content="sys"),
+        prior_summary,
+        prior_notice,
+        turn2_user,
+    ]
+    for step_idx in range(5):
+        if step_idx == 2:
+            # Post-compaction non-compaction runtime updates must NOT break pinning.
+            history_a.append(
+                Message(
+                    role="user",
+                    source="runtime",
+                    runtime_kind="tool_descriptions",
+                    compaction_node="appended",
+                    content="Loaded MCP tool schema.",
+                )
+            )
+        proj = ctx_a.preview(history_a, llm=llm)
+        assert proj.on_committed is not None
+        proj.on_committed()
+        selected_ids = {item["imageId"] for item in proj.manifest["selected"]}
+        assert selected_ids == {turn2_img_id}
+        assert old_turn1_img_id not in selected_ids
+        asst = Message(role="assistant", content=f"step {step_idx}")
+        ctx_a.mark_response(asst)
+        history_a.append(asst)
+
+    # Active-turn fallback compaction appends a new compaction_notice after turn2_user -> unpins!
+    history_a.append(
+        Message(
+            role="user",
+            source="runtime",
+            runtime_kind="compaction_notice",
+            compaction_node="appended",
+            content="Mid-turn compaction notice.",
+        )
+    )
+    proj_after_compact = ctx_a.prepare(history_a, llm=llm)
+    assert _extract_image_blocks(proj_after_compact.messages) == []
+    assert any(
+        ev["imageId"] == turn2_img_id and ev["reason"] == "round_limit"
+        for ev in proj_after_compact.manifest["evicted"]
+    )
+
+    # Case B: Mid-turn summary compaction rewrites messages[1] (summary_head before turn_start)
+    # without appending any message after turn_start -> also detected and unpinned!
+    ctx_b = ImageContext(pin_small_turn_uploads=True)
+    turn2_b, img_b = _new_upload_msg(ctx_b, "Turn 2 B", "purple")
+    history_b: list[Message] = [
+        Message(role="system", content="sys"),
+        prior_summary,
+        turn2_b,
+    ]
+    for step_idx in range(4):
+        proj_b = ctx_b.prepare(history_b, llm=llm)
+        assert len(_extract_image_blocks(proj_b.messages)) == 1
+        asst_b = Message(role="assistant", content=f"b-{step_idx}")
+        ctx_b.mark_response(asst_b)
+        history_b.append(asst_b)
+
+    # Rewrite summary_head at index 1 with updated summary content mid-turn:
+    history_b[1] = Message(
+        role="user",
+        source="runtime",
+        compaction_node="summary_head",
+        content="[Earlier conversation summary]\nUpdated mid-turn summary.",
+    )
+    proj_b_compacted = ctx_b.prepare(history_b, llm=llm)
+    assert _extract_image_blocks(proj_b_compacted.messages) == []
+    assert any(
+        ev["imageId"] == img_b and ev["reason"] == "round_limit"
+        for ev in proj_b_compacted.manifest["evicted"]
+    )
+
+
 # ── 4. write_file chunk threshold, multi-file completion gate & explicit cancel ──
 
 

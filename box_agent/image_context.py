@@ -58,6 +58,9 @@ class ImageContext:
         self._notice_ids: list[str] = []
         self._notices: dict[str, str] = {}
         self._live_source_paths: dict[str, str] = {}
+        self._turn_compaction_baselines: dict[
+            int | str, tuple[tuple[str, str, str], ...]
+        ] = {}
         header = getattr(session_log, "header", None)
         raw_cwd = header.get("cwd") if isinstance(header, Mapping) else None
         self._workspace_cwd: str | None = (
@@ -94,6 +97,7 @@ class ImageContext:
         self._notice_ids.clear()
         self._notices.clear()
         self._live_source_paths.clear()
+        self._turn_compaction_baselines.clear()
 
     def register(self, message: Message, blocks: list[dict[str, Any]], *,
                  source: str, eligible: bool = True) -> list[dict[str, Any]]:
@@ -245,6 +249,7 @@ class ImageContext:
         staged.images = deepcopy(self.images)
         staged._notices = dict(self._notices)
         staged._live_source_paths = dict(self._live_source_paths)
+        staged._turn_compaction_baselines = dict(self._turn_compaction_baselines)
         projection = staged.prepare(messages, **options)
 
         def commit() -> None:
@@ -252,6 +257,7 @@ class ImageContext:
             self._notices = staged._notices
             self._selected = staged._selected
             self._notice_ids = staged._notice_ids
+            self._turn_compaction_baselines = staged._turn_compaction_baselines
 
         return replace(projection, on_committed=commit)
 
@@ -271,12 +277,18 @@ class ImageContext:
             if not ref.get("delivered", False) and not suppress_notice:
                 self._notices[ref["imageId"]] = self._notice(ref, reason)
 
-        compacted = any(m.source == "runtime" and (_is_summary_marker(m) or m.runtime_kind == "compaction_notice")
-                        for m in messages)
+        def _is_compaction_marker(msg: Message) -> bool:
+            return msg.source == "runtime" and (
+                _is_summary_marker(msg)
+                or msg.compaction_node == "fallback_head"
+                or msg.runtime_kind == "compaction_notice"
+            )
+
+        compacted = any(_is_compaction_marker(m) for m in messages)
         visible_uploads = {ref.get("imageId") for m in messages if m.input_facts
                            for ref in m.input_facts.get("images", ())}
         pinned_turn_uploads: set[str] = set()
-        if self.pin_small_turn_uploads and not compacted:
+        if self.pin_small_turn_uploads:
             turn_start_idx = next(
                 (
                     idx
@@ -286,6 +298,8 @@ class ImageContext:
                 None,
             )
             if turn_start_idx is not None:
+                turn_start_msg = messages[turn_start_idx]
+                turn_start_seq = turn_start_msg._surface_seq
                 turn_imgs: list[dict[str, Any]] = []
                 for msg in messages[turn_start_idx:]:
                     if msg.role == "user" and isinstance(msg.input_facts, Mapping):
@@ -296,7 +310,40 @@ class ImageContext:
                     0 < len(turn_imgs) <= 2
                     and sum(int(item.get("base64Bytes", 0) or 0) for item in turn_imgs) <= 2 * 1024 * 1024
                 ):
-                    pinned_turn_uploads = {item["imageId"] for item in turn_imgs}
+                    anchor_key: int | str = (
+                        turn_start_seq
+                        if turn_start_seq is not None
+                        else turn_imgs[0]["imageId"]
+                    )
+                    pre_markers = tuple(
+                        (m.compaction_node or "", m.runtime_kind or "", str(m.content))
+                        for m in messages[:turn_start_idx]
+                        if _is_compaction_marker(m)
+                    )
+                    if purpose == "main" and anchor_key not in self._turn_compaction_baselines:
+                        self._turn_compaction_baselines[anchor_key] = pre_markers
+                    baseline_markers = self._turn_compaction_baselines.get(
+                        anchor_key, pre_markers
+                    )
+                    seq_compacted = (
+                        turn_start_seq is not None
+                        and any(
+                            _is_compaction_marker(m)
+                            and m._surface_seq is not None
+                            and m._surface_seq > turn_start_seq
+                            for m in messages
+                        )
+                    )
+                    post_turn_compacted = any(
+                        _is_compaction_marker(m) for m in messages[turn_start_idx + 1:]
+                    )
+                    current_turn_compacted = (
+                        post_turn_compacted
+                        or seq_compacted
+                        or pre_markers != baseline_markers
+                    )
+                    if not current_turn_compacted:
+                        pinned_turn_uploads = {item["imageId"] for item in turn_imgs}
 
         latest_inspect_entry: dict[str, tuple[int, int, str]] = {}
         for idx, ref in enumerate(self.images):
