@@ -36,12 +36,7 @@ class _ReplyModel:
         self.finish_event = finish_event
 
     async def generate(self, messages, tools=None, **kwargs):
-        content = (
-            '{"continue":false}'
-            if kwargs.get("call_kind") == "turn_continuation_judge"
-            else self.reply
-        )
-        return LLMResponse(content=content, finish_reason="stop")
+        return LLMResponse(content=self.reply, finish_reason="stop")
 
     async def generate_stream(self, messages, tools=None, **kwargs):
         chunks = list(self.reply) if self.character_chunks else [self.reply]
@@ -177,8 +172,6 @@ async def test_stream_exhaustion_and_nonstream_keep_the_same_metadata_boundary(b
     assert "".join(event.delta or "" for event in events if event.type == "text") == "回答。\n"
     assert wrapped.follow_up_suggestions == _SUGGESTIONS
     assert (await wrapped.generate([])).content == "回答。\n"
-    await wrapped.generate([], call_kind="turn_continuation_judge")
-    assert wrapped.follow_up_suggestions == _SUGGESTIONS
 
 
 @pytest.mark.asyncio

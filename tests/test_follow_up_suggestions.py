@@ -71,8 +71,6 @@ class _DedicatedFollowUpLLM:
         return cloned
 
     async def generate(self, messages, tools=None, **_):
-        if _.get("call_kind") == "turn_continuation_judge":
-            return LLMResponse(content='{"continue":false}', finish_reason="stop")
         self.generate_calls.append({**_, "max_tokens": self.max_output_tokens,
                                     "messages": [message.model_copy(deep=True) for message in messages]})
         await self.release_suggestions.wait()
@@ -84,16 +82,6 @@ class _DedicatedFollowUpLLM:
     async def generate_stream(self, messages, tools=None, **_):
         yield StreamEvent(type="text", delta="React 当前 npm 稳定最新版是 19.2.7。")
         yield StreamEvent(type="finish", finish_reason="stop")
-
-
-class _JudgedFollowUpLLM(_FollowUpLLM):
-    def __init__(self):
-        self.generate_calls = []
-
-    async def generate(self, messages, tools=None, **kwargs):
-        self.generate_calls.append(kwargs.get("call_kind"))
-        assert kwargs.get("call_kind") == "turn_continuation_judge"
-        return LLMResponse(content='{"continue":false}', finish_reason="stop")
 
 
 class _DecisionThenStopLLM:
@@ -684,7 +672,6 @@ def test_prompt_requires_a_structured_follow_up_block_only_after_completion() ->
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("judge_enabled", [False, True])
 @pytest.mark.parametrize("fenced, invalid_bare", [
     (False, ""),
     (True, ""),
@@ -695,10 +682,10 @@ def test_prompt_requires_a_structured_follow_up_block_only_after_completion() ->
     ),
 ])
 async def test_acp_strips_model_metadata_across_activity_and_emits_suggestions(
-    tmp_path, judge_enabled, fenced, invalid_bare,
+    tmp_path, fenced, invalid_bare,
 ) -> None:
     conn = _RecordingConn()
-    llm = _JudgedFollowUpLLM() if judge_enabled else _FollowUpLLM()
+    llm = _FollowUpLLM()
     llm.fenced = fenced
     llm.prefix += invalid_bare
     agent = BoxACPAgent(
@@ -722,9 +709,6 @@ async def test_acp_strips_model_metadata_across_activity_and_emits_suggestions(
     )
 
     assert response.stopReason == "end_turn"
-    if judge_enabled:
-        assert llm.generate_calls == ["turn_continuation_judge"]
-        assert agent._sessions[session.sessionId].follow_up_suggestions_task is None
     visible_text = "".join(
         update.update.content.text
         for update in conn.updates

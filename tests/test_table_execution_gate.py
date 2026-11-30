@@ -94,10 +94,6 @@ async def test_missing_or_disabled_gate_preserves_execution_and_gate_errors_fail
 
 @pytest.mark.asyncio
 async def test_real_engine_blocks_then_retries_after_validation(tmp_path, monkeypatch):
-    from box_agent.turn_continuation import TurnContinuationController
-    async def no_judge(*args, **kwargs):
-        return None
-    monkeypatch.setattr(TurnContinuationController, "evaluate", no_judge)
     validator, _, path = await setup_gate(tmp_path)
     executor = Executor()
     responses = [scripted_call(executor.name, {}, "early"),
@@ -121,13 +117,9 @@ async def test_discovered_executor_cannot_bypass_gate_through_call_tool(tmp_path
     from box_agent.tools.mcp_tool_catalog import MCPToolCatalog
     from box_agent.tools.mcp_tool_search import MCPToolExposureManager, ToolSearchTool
     from box_agent.tools.tool_call_tool import CallTool
-    from box_agent.turn_continuation import TurnContinuationController
     from box_agent.tools import local_tool_exposure
     monkeypatch.setattr(local_tool_exposure, "DISCOVERABLE_LOCAL_NAMES",
                         local_tool_exposure.DISCOVERABLE_LOCAL_NAMES | {"sub_agent"})
-    async def no_judge(*args, **kwargs):
-        return None
-    monkeypatch.setattr(TurnContinuationController, "evaluate", no_judge)
     validator, _, path = await setup_gate(tmp_path)
     executor = Executor("sub_agent")
     catalog, active = MCPToolCatalog(), OrderedDict()

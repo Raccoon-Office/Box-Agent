@@ -1302,8 +1302,6 @@ async def test_file_inputs_keep_default_search_tools_and_explicit_read_batch(
             self.requests.append((kwargs.get("call_kind"), [
                 message.model_copy(deep=True) for message in messages
             ]))
-            if kwargs.get("call_kind") == "turn_continuation_judge":
-                return LLMResponse(content='{"continue":false}', finish_reason="stop")
             self.generate_calls += 1
             return LLMResponse(content="Plan read.", finish_reason="stop")
 

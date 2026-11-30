@@ -370,9 +370,7 @@ async def test_handoff_preserves_paused_table_checks_for_local_resume(
     tmp_path, monkeypatch, pause_tool, outcome, resume,
 ):
     from box_agent.tools.request_user_input_tool import RequestUserInputTool
-    from box_agent.turn_continuation import TurnContinuationController
 
-    monkeypatch.setattr(TurnContinuationController, "evaluate", AsyncMock(return_value=None))
     validation, _, path = await setup_gate(tmp_path)
     llm = HandoffLLM(json.dumps({"instruction": "Continue the table task", "dependency_paths": [str(path)]}))
     phase = "pause"

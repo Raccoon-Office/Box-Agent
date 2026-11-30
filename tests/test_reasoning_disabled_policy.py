@@ -242,11 +242,10 @@ async def test_profile_switch_uses_its_own_policy_without_leaking_fallback(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_utility_image_web_and_continuation_judge_share_provider_policy(tmp_path):
+async def test_utility_image_and_web_share_provider_policy(tmp_path):
     from PIL import Image
     from box_agent.tools.image_inspection_tool import ImageInspectionTool
     from box_agent.mcp_servers.web_extract import WebExtractTool
-    from box_agent.turn_continuation import model_says_continue
     image = tmp_path / "image.png"
     Image.new("RGB", (10, 10), "white").save(image)
     async with wire_client(policy="low") as (client, requests):
@@ -257,15 +256,8 @@ async def test_utility_image_web_and_continuation_judge_share_provider_policy(tm
         summary, error = await WebExtractTool(llm=client)._summarize(
             "Evidence text", "https://example.invalid", requested_model="", requested_max_output_tokens=None)
         assert summary and error is None
-        assert not await model_says_continue(
-            client,
-            messages=[
-                Message(role="user", content="Do the task"),
-                Message(role="assistant", content="Completed"),
-            ],
-        )
-        assert len(requests) == 3
-        assert [r["reasoning_effort"] for r in requests] == ["low", "low", "low"]
+        assert len(requests) == 2
+        assert [r["reasoning_effort"] for r in requests] == ["low", "low"]
 
 
 @pytest.mark.asyncio

@@ -21,6 +21,24 @@ Linux are unchanged. Rollback is a runtime revert. See the
 [host contract](../integration/acp-sdk-0.12.md#长驻进程约束) and the
 [native Windows checks](../../.github/workflows/windows-acp.yml).
 
+## 2026-11-30 — Remove the turn continuation judge (PR #337)
+
+- **Change:** A final reply without tool calls now ends the turn, matching
+  Claude Code / Codex. `box_agent/turn_continuation.py` (the
+  `turn_continuation_judge` auxiliary request, its continuation prompt and
+  `PreparedTools.recovery_context`) is deleted, together with the
+  `TURN_COMPLETION_CHECK_TIMEOUT` / `TURN_COMPLETION_INCOMPLETE` error codes.
+  Empty-final-answer retry, truncation continuation and capability
+  `completion_checks` are unchanged; follow-up suggestions never depended on it.
+- **Evidence:** a real-model A/B on `sn-deepseek-v4-pro` and
+  `sn-sensenova-6-8-flash-lite` (27 existing cases plus 8 premature-stop
+  probes × 3) made 96 judge calls with 0 "continue" verdicts, while the judge
+  cost 7–12% extra uncached input tokens and seconds of latency per turn.
+- **Risk / rollback:** models that announce work and stop are no longer
+  re-prompted. MiniMax-class models and multi-turn tasks were not measured.
+  Rollback is a revert of PR #337; there is no config, protocol or Session Log
+  migration. Hosts that matched `TURN_COMPLETION_*` codes simply stop seeing them.
+
 ## 2026-11-27 — Context compaction display notice
 
 - **Change:** The `codex/context-compaction-notice` contribution adds optional ACP
@@ -424,7 +442,7 @@ decision, read those entries together.
 | Shell safety inspection | `shell_inspection.py`, `safety.py`, `bash_tool.py`, dangerous commands, DWS | Policy checks inspect shell structure and executable invocations while treating embedded-language bodies as data; bounded parsing fails closed for policy-relevant ambiguity. | Pending PR #63; must be reviewed as a security-boundary change. | [PR #63](#2026-08-21--structure-aware-shell-policy-inspection-pr-63) |
 | Compaction display notice | `SummarizationEvent`, ACP `context_compaction` | Committed compaction emits bounded optional metadata; hosts own display snapshots. | Adds to existing compression contracts; no replay backfill or data migration. | [2026-11-27 notice](#2026-11-27--context-compaction-display-notice) |
 | Context compression | `box_agent/core.py`, tool-call arguments, history summarization | Normal unsummarized history retains exact tool-call arguments; whole-history summarization remains a separate boundary. | Current at this baseline. | [PR #35](#2026-08-17--preserve-tool-call-arguments-in-normal-history-pr-35) |
-| Turn continuation judge | `turn_continuation.py`, `AgentLoopKernel`, `turn_continuation_judge`, `request_user_decision` | The auxiliary judge evaluates an isolated copy of the already-appended transcript, with only read-only runtime facts; it cannot mutate main history. Provider/client timeout remains authoritative, while caller cancellation or new user input interrupts the auxiliary request. | Hardens the existing model-guided continuation behavior without a public protocol or Session Log migration. | [PR #161](#2026-09-21--continuation-judge-transcript-isolation-and-timeout-authority-pr-161) |
+| Turn end (former continuation judge) | `AgentLoopKernel`, text-only final replies | A reply without tool calls ends the turn; no auxiliary judge request is made. | Removes the PR #161 judge and its `TURN_COMPLETION_*` error codes. | [2026-11-30 removal](#2026-11-30--remove-the-turn-continuation-judge-pr-337) |
 | Agent kernel and plugin composition | `box_agent/kernel/`, `box_agent/plugins/`, `composition.py`, `KernelServices`, `AgentLoopKernel`, `PluginHost` | ACP/CLI public entry points keep their signatures while the shared loop consumes an immutable Port bundle resolved by an explicit startup-static plugin host. | Pending implementation; reorganizes ownership without adding discovery, hot reload, or a protocol migration. | [2026-09-03 kernel/plugin boundary](#2026-09-03--stable-kernel-and-static-plugin-composition) |
 | Hook dispatch and static providers | `hook_bus.py`, `kernel/hook_types.py`, `plugins/hooks.py`, HookDispatchPort, HookProviderPort | One frozen bus per Run dispatches lifecycle observers, tool-argument decisions and visible-result decisions; cleanup finishes before plugin disposal. | Extends static plugin composition and the Tool Engine execution seam while preserving legacy hooks, context ownership and Session Log contracts. | [2026-09-10 HookBus](#2026-09-10--run-scoped-hookbus-and-static-hook-providers), [kernel/plugin boundary](#2026-09-03--stable-kernel-and-static-plugin-composition), [Tool Engine](#2026-09-09--tool-engine-ownership-and-local-discovery) |
 | MCP deferred loading | `mcp_tool_catalog.py`, `mcp_tool_search.py`, `tool_search` | Ordinary MCP schemas are hidden by default until session-scoped activation; `alwaysLoad` remains eager. | Current; later research hardening may also apply to research paths. | [PR #31](#2026-08-17--deferred-mcp-catalog-and-session-exposure-pr-31), [later hardening](#other-target-branch-changes-after-or-adjacent-to-those-prs) |

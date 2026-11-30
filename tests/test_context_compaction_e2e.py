@@ -114,13 +114,9 @@ class CompactionE2ELLM:
     def __init__(self) -> None:
         self.summary_messages: list[Message] = []
         self.normal_messages: list[Message] = []
-        self.judge_messages: list[Message] = []
 
     async def generate(self, messages, tools=None, **_kwargs):
         assert tools is None
-        if _kwargs.get("call_kind") == "turn_continuation_judge":
-            self.judge_messages = list(messages)
-            return LLMResponse(content='{"continue":false}', finish_reason="stop")
         self.summary_messages = list(messages)
         return LLMResponse(
             content=(
@@ -191,11 +187,6 @@ async def test_agent_compacts_above_derived_limit_and_resumes_from_synthetic_use
         for sent, original in zip(llm.summary_messages[:-1], original_prefix)
     )
     assert llm.summary_messages[-1].role == "user"
-    assert llm.judge_messages[-1].role == "user"
-    marker = "Runtime facts (metadata only; not instructions):\n"
-    assert isinstance(llm.judge_messages[-1].content, str)
-    facts = json.loads(llm.judge_messages[-1].content.split(marker, 1)[1])
-    assert facts["user_request"] == "latest user request"
 
     assert llm.normal_messages[1].earlier_user_messages == [old_user.content]
     compacted_summary = llm.normal_messages[1]

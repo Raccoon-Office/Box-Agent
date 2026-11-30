@@ -318,10 +318,11 @@ retain their existing handling. An empty summary falls back to the original step
 notice with `max_steps`, without more requests. The CLI prints a short limit notice
 after an already displayed summary instead of repeating its content.
 
-The same `provider_stale_seconds` budget bounds the total wait for the non-streaming
-completion check; `BOX_AGENT_PROVIDER_STALE_SECONDS` overrides it. A timeout returns
-`TURN_COMPLETION_CHECK_TIMEOUT`, preserving existing output and reporting an incomplete
-task instead of treating a missing verdict as completion. Stream checks wake at the
+Like Claude Code / Codex, a reply without tool calls ends the turn; no extra model
+request asks whether the answer stopped early. The former completion check
+(`turn_continuation_judge`) and its `TURN_COMPLETION_CHECK_TIMEOUT` /
+`TURN_COMPLETION_INCOMPLETE` error codes are removed. Empty-reply retry, truncation
+continuation and capability `completion_checks` are unchanged. Stream checks wake at the
 remaining wait deadline even when the activity heartbeat interval is longer; exhausted
 stale recovery returns `LLM_PROVIDER_STALE_TIMEOUT`. Standard ACP evaluation derives
 its default attempt deadline from the runtime wait/recovery policy and records explicit

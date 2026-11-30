@@ -12,7 +12,6 @@ from box_agent.retry import RetryConfig
 from box_agent.runtime import run_agent_loop
 from box_agent.schema import Message
 from box_agent.tools.file_tools import ReadTool
-from box_agent.turn_continuation import model_says_continue
 
 
 PLACEHOLDER = "（该轮模型未返回可见回复。）"
@@ -210,28 +209,6 @@ async def test_thinking_only_assistant_is_not_replaced(wire_client, stream, api_
 
 
 @pytest.mark.asyncio
-async def test_judge_fills_assistant_made_empty_by_reasoning_redaction(wire_client):
-    client, requests, _ = wire_client
-    messages = [
-        Message(role="user", content="Old request."),
-        Message(role="assistant", content="", thinking="Original reasoning."),
-        Message(role="user", content="Finish the task."),
-        Message(role="assistant", content="I will continue working."),
-    ]
-    before = [message.model_copy(deep=True) for message in messages]
-
-    assert not await model_says_continue(client, messages=messages)
-
-    assert len(requests) == 1
-    assert requests[0]["messages"][1] == {"role": "assistant", "content": PLACEHOLDER}
-    assert requests[0]["messages"][3] == {
-        "role": "assistant", "content": "I will continue working.",
-    }
-    assert requests[0]["messages"][-1]["role"] == "user"
-    assert messages == before
-
-
-@pytest.mark.asyncio
 async def test_tool_empty_final_retry_excludes_the_discarded_empty_response(wire_client, tmp_path):
     client, requests, stream_replies = wire_client
     path = tmp_path / "answer.txt"
@@ -253,7 +230,7 @@ async def test_tool_empty_final_retry_excludes_the_discarded_empty_response(wire
         workspace_dir=str(tmp_path), artifact_detection_enabled=False,
     )]
 
-    assert len(requests) == 4  # Tool call, empty final, retry, continuation judge.
+    assert len(requests) == 3  # Tool call, empty final, retry.
     # An empty attempt is not an accepted inference round. Keep the tool
     # protocol group, but do not commit a synthetic empty assistant reply.
     assert requests[2]["messages"][3]["role"] == "user"
