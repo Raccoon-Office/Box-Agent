@@ -71,7 +71,7 @@ def test_office_skill_uses_public_app_input_methods():
         assert retired not in text
     for checkpoint in ("AXRow", "目标父目录", "原路径", "段落标记", 'app.pressKey("ctrl+g")'):
         assert checkpoint in text
-    powerpoint = text.split("## PowerPoint 占位框", 1)[1]
+    powerpoint = text.split("## PowerPoint 幻灯片与对象", 1)[1]
     assert powerpoint.index("文字光标或文字选区") < powerpoint.index("await app.paste(text)")
     assert "外框控制点" in powerpoint
     assert "选中的缩略图和状态栏的页码" in powerpoint
@@ -112,11 +112,22 @@ def test_native_guides_show_decodable_call_envelope_and_distinct_recovery_paths(
         assert "Down" in menu and "Up" in menu and "Return" in menu
 
 
+def test_documented_direct_and_routed_cua_calls_carry_the_same_target_input():
+    root = Path(__file__).resolve().parents[1] / "box_agent/skills"
+    skill = (root / "computer-use/SKILL.md").read_text()
+    routed, direct = [
+        json.loads(block.split("\n```", 1)[0])
+        for block in skill.split("```json\n")[1:3]
+    ]
+    assert json.loads(routed["arguments_json"]) == direct
+    assert {"code"} <= direct.keys() <= {"code", "title", "timeout_ms"}
+
+
 def test_native_guides_observe_finder_panel_before_sending_more_input():
     root = Path(__file__).resolve().parents[1] / "box_agent" / "skills"
     skill = (root / "computer-use/SKILL.md").read_text()
-    for guide, stop in ((skill, "停止向该浮层发键"), (manual("cua", None), "stop and report the panel")):
-        recovery = guide.split("AttachmentUnverified", 1)[1].split(stop, 1)
+    for guide in (skill, manual("cua", None)):
+        recovery = guide.split("AttachmentUnverified", 1)[1].split("stop and report the panel", 1)
         assert len(recovery) == 2
         assert "await app.getAXStateAndScreenshot({disableDiffing: true})" in recovery[0]
 
@@ -127,8 +138,8 @@ def test_office_guide_advances_from_observed_app_checkpoints():
     for section, checkpoints in (
         ("WPS 自定义选择器", ("可写字段", "读回完整值", "核对文档标题")),
         ("Word 文本编辑", ("读回新文字", "插入点位于该段", "核对样式名称")),
-        ("Excel：", ("键盘焦点已回到工作表", "单独提交", "在公式栏核对公式")),
-        ("PowerPoint 占位框", ("原占位框和完整新文字", "继续下一项", "完成后保存")),
+        ("## Excel 工作表", ("键盘焦点已回到工作表", "单独提交", "在公式栏核对公式")),
+        ("## PowerPoint 幻灯片与对象", ("原占位框和完整新文字", "继续下一项", "完成后保存")),
     ):
         paragraph = text.split(section, 1)[1].split("\n## ", 1)[0]
         for checkpoint in checkpoints:
@@ -138,15 +149,28 @@ def test_office_guide_advances_from_observed_app_checkpoints():
 def test_native_guides_rebind_the_requested_app_before_input():
     root = Path(__file__).resolve().parents[1] / "box_agent/skills"
     skill = (root / "computer-use/SKILL.md").read_text()
-    for guide, marker in ((skill, "`WindowChanged`，且初始化失败"),
+    for guide, marker in ((skill, "`WindowChanged` during initialization"),
                           (manual("cua", None), "`WindowChanged` during getApp")):
         assert "var app = await cua.getApp(targetApp)" in guide
         recovery = guide.split(marker, 1)[1].splitlines()[0]
         assert "app = await cua.getApp(targetApp)" in recovery
         assert "TextEdit" not in recovery
-    example = skill.split("## 示例：", 1)[1].split("## 观察和恢复", 1)[0]
-    assert example.index("正文已获得焦点") < example.index("await app.typeText(")
+    example = skill.split("### Example: Create a TextEdit document", 1)[1].split("## Screenshots", 1)[0]
+    assert example.index("the editor has focus") < example.index("await app.typeText(")
     assert "await app.getAXState(" in example.split("await app.typeText(", 1)[1]
+
+
+def test_native_guides_distinguish_ax_errors_warnings_and_paste_recovery():
+    root = Path(__file__).resolve().parents[1] / "box_agent/skills"
+    for guide in ((root / "computer-use/SKILL.md").read_text(), manual("cua", None)):
+        normalized = " ".join(guide.lower().split())
+        assert "the cell stops" in normalized
+        assert "the cell continues" in normalized
+        assert "put the double-click in its own cell." in normalized
+        paste = normalized.split("`app.paste(text)` fails", 1)[1]
+        assert "the clipboard may have changed" in paste
+        assert "do not repeat" in paste
+        assert "a model with image input" in normalized
 
 
 def test_desktop_office_request_can_discover_the_gui_guide_and_its_dependency():

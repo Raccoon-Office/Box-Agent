@@ -16,7 +16,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Mapping, Optional
 
 from box_agent.config import Config, ToolLimitsConfig
-from box_agent.skill_paths import host_plugin_skills_dir, managed_builtin_skills_dir, resolve_builtin_skills_dir
+from box_agent.skill_paths import (
+    bundled_gui_skill_dirs,
+    host_plugin_skills_dir,
+    managed_builtin_skills_dir,
+    resolve_builtin_skills_dir,
+)
 from box_agent.llm.capabilities import image_input_support, model_candidate_has_tag
 from box_agent.llm.model_routing import ModelRoutingError, resolve_model_client
 from box_agent.llm.task_budgets import LONG_TASK_MAX_OUTPUT_TOKENS
@@ -425,6 +430,7 @@ async def initialize_base_tools(
             sources = [
                 (user_skills_dir, "user"),
                 (connector_skills_dir, "connector"),
+                *((directory, "builtin") for directory in bundled_gui_skill_dirs(builtin_dir)),
                 (builtin_dir, "builtin"),
             ]
             plugin_dir = host_plugin_skills_dir()

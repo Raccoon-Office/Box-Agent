@@ -35,14 +35,32 @@ def manual(capability: str, mode: str | None) -> str:
 ## Native App workflow
 
 CUA uses cua_repl_js and cua_repl_reset. For web tasks use browser-use.
-To call the bound App in a later cell, send this object to call_tool with the current reference:
+Choose the call format from the functions offered for this request.
+
+- **Direct call.** If the target itself is listed as a callable function, pass its input object directly.
+- **Via `call_tool`.** If the route specifies `call_tool`, copy its current `tool_ref`.
+  Build the target input from its schema and serialize it once into `arguments_json`.
+  Send exactly those two fields to `call_tool`.
+- **Search first.** If there is no direct function and the reference or its schema is missing or stale,
+  search by target name, e.g. `tool_search` with `{"tool_names":["cua_repl_js"]}`. Use the returned route on the next model step.
+
+For example, to read an already bound App, the arguments to `call_tool` are:
 
 ```json
-{"tool_ref":"<returned tool_ref>","arguments_json":"{\"code\":\"await app.getAXState();\",\"title\":\"Read the current window\"}"}
+{"tool_ref":"<returned tool_ref>","arguments_json":"{\"code\":\"await app.getAXState();\",\"title\":\"Read window\"}"}
 ```
 
-An unexpected outer fields error or Invalid arguments_json means JS did not run.
-Serialize code and optional title together inside arguments_json and resend with the same valid reference.
+Passing `"arguments_json":{"code":"await app.getAXState();","title":"Read window"}` gives
+`Invalid arguments_json`. Putting target fields at the outer level gives
+`unexpected outer fields` when both required fields are present. Both errors occur
+before JS runs. Keep the valid reference and correct the arguments as shown above.
+
+For a direct call to `cua_repl_js`, pass the same input as an object:
+
+```json
+{"code":"await app.getAXState();","title":"Read window"}
+```
+
 If identifying the application first, run only `await cua.listApps()` in that
 cell. Initialize the App in a separate cell using the observed name or bundle ID.
 
@@ -76,8 +94,9 @@ Switching to paste, Escape or reset does not establish focus.
 - `StaleElement` or target missing from an AX diff: read full AX with
   `await app.getAXState({disableDiffing: true})`. Select an ID from that result.
 - On TargetUnverified during an AX click, this input was refused. Read full AX and
-  verify the window and control. If a refreshed menu item is still refused, stop
-  clicking it. Only in the same open menu with an observable highlight, navigate
+  verify the window and control. If AX says `Options only; no on-screen menu opened`,
+  use a current enabled menu item ID or press `Escape` to leave. If the refreshed
+  item is still refused, stop clicking it. Only in a visibly open menu with an observable highlight, navigate
   with `await app.pressKey("Down")` or Up and read back each change. Once the
   desired item is highlighted, press Return and check the parent dialog's value.
 - For Finder inline rename, keep focus in the observed editor for the selected
@@ -85,10 +104,26 @@ Switching to paste, Escape or reset does not establish focus.
   Read full AX to verify the edited name and extension before Return, then
   check the file listing. If the editor disappears or its owner changes, stop
   input and observe Finder again. Clicking the main window can end editing.
-- Use coordinates only when you receive the current image. Follow the coordinate
-  bounds below for attached surfaces; use AX when the image is unavailable.
-  If a menu image includes the parent dialog or blank space and the item cannot
-  be mapped to the menu bounds, stop coordinate input.
+- `app.click(target)` defaults to one left click. For an ordinary AX ID, use a
+  single left, right or middle click, or a left double-click with `{clickCount: 2}`.
+  For an application menu AX ID, use one left click on an enabled item.
+  A coordinate click also accepts pointer options such as `{mouseButton: "right"}`.
+- **Ordinary window.** Measure from the top-left of the current original CUA
+  screenshot in pixels. A button at pixel `[1200, 300]` in a 1600 × 1000 image
+  takes `await app.click([1200, 300])`, even when `app.listWindows()` reports
+  800 × 500. Do not divide by 2 or add the window's desktop origin. If you used
+  a crop or resized preview, map the point back to the original image once.
+- **Verified attached menu.** When the screenshot covers exactly the menu,
+  measure from its top-left. Multiply x by menu width / image width and y by
+  menu height / image height, using the reported menu bounds. With a 328 × 308
+  image and 164 × 154 menu bounds, pixel `[164, 230]` takes `await app.click([82, 115])`.
+  If the image includes the parent dialog or padding and the mapping is unclear,
+  use a verified AX item or navigate by a visible keyboard highlight.
+- After a click, check fresh AX or a screenshot for the intended change, such as
+  the selected tab or the new dialog title. If it is present, continue from there.
+  If another view opened, use a verified control to return when needed. Observe
+  the intended view again and locate the control by a fresh AX ID or on the new
+  image before retrying. If the target is still ambiguous, report what you see.
 - For a coordinate click after Escape, end the first cell with
   `await app.pressKey('Escape'); await app.getScreenshot();`. Read the new image,
   then choose the point and click it in the next cell. For example, re-locate the
@@ -102,32 +137,41 @@ Switching to paste, Escape or reset does not establish focus.
 
 ## Output and recovery
 
-Observations emit AX text and available images automatically. With
-`emit:false`, use `nodeRepl.write` for saved text and `nodeRepl.emitImage`
-for saved image bytes. Use `await cua.rewriteDocumentation()` if only the
-manual is missing and the session is still active.
+Observations emit available text and images by default. With `emit:false`, use
+`nodeRepl.write(value)` for saved text or `await nodeRepl.emitImage(bytes)` for a
+still-current capture. `getScreenshot()` can throw when capture is unavailable.
+`getAXStateAndScreenshot()` can return only `{state}` if only AX is available.
+Image delivery requires screenshot feeding and a model with image input.
+If only AX text, a path or dimensions are visible to the model, use the AX
+state or read fresh AX. Continue with a current AX ID or a shortcut whose target
+and effect you can verify. If the step requires pixels and you cannot see the
+current image, stop and report that limit. Use `await cua.rewriteDocumentation()`
+to recover the manual while the session is still active.
 
 - `Coordinates require a current screenshot of this window` means the click
   was blocked before sending input. Any screenshot after the rejected click
   in that cell was skipped. Run only `await app.getScreenshot()` or
   `await app.getAXStateAndScreenshot()` in the next cell, then pick a point
   from the new image. An intervening AX-only read, input or window switch requires a fresh image.
-- If a single AX click reports `AXPress` returned `-25204`, its effect is
-  unknown. In the next cell only observe: use
+- If a single left AX click throws an error reporting `AXPress` returned
+  `-25204`, the cell stops and the click may have taken effect. In the next cell use
   `await app.getAXState({disableDiffing: true})` or
   `await app.getAXStateAndScreenshot()`. For example, if Excel's Sort dialog
   is open, continue with its fresh controls. Consider clicking again only
   when the observation establishes the action did not take effect. If the
   evidence is ambiguous, inspect further.
-- An ordinary JS error preserves bindings. If a click returns an AXOpen
-  warning, read the current AX in a separate cell to see whether it took
-  effect before considering another click.
+- If a left AX double-click emits an `AXOpen` warning, the cell continues
+  even though the effect is unknown. Put the double-click in its own cell.
+  Read back the window before sending more input or deciding whether to retry.
+- If `app.paste(text)` fails, the clipboard may have changed and the text may
+  already be in the target field. Observe that field in a new cell using full AX
+  or the current screenshot before sending any further input. Do not repeat
+  the paste. If the field cannot be verified, report the uncertainty.
 - The timeout covers the whole cell (default 60 seconds, maximum 120).
   If the error says `Session reset`, initialize the intended App in a fresh
   cell and read its initial AX to see which earlier actions took effect.
-- For explicit reset, call `cua_repl_reset` with target input {}. Use the current
-  tool_ref with call_tool; discover it first if missing or expired. On an interface
-  that only offers names, use the offered name. Rebind app and inspect the
+- For explicit reset, invoke `cua_repl_reset` using the same routing rules, with
+  target input `{}` (use `"arguments_json":"{}"` through `call_tool`). Rebind app and inspect the
   current window or menu. Open documents and prior edits survive reset.
 """
     managed = r"""
