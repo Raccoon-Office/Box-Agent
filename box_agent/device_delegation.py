@@ -992,8 +992,10 @@ class DeviceDelegations:
             raise
         finally:
             # A missed retry cannot undo an earlier cancel whose delivery was unknown.
-            if explicit and not already_requested and (problem := _delivery_problem(error, record["deviceId"])):
-                if problem["delivery"] == "not_sent":
+            if explicit and not already_requested:
+                problem = _delivery_problem(error, record["deviceId"])
+                if (_is_definite_rejection(error, _DEFINITE_CANCEL_REJECTIONS)
+                        or (problem and problem["delivery"] == "not_sent")):
                     async with session_write_lock(self.log):
                         self.save({**self.operations[operation_id], "cancelRequested": False})
                         self._sync_approval(operation_id)
