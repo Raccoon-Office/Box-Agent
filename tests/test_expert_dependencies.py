@@ -342,18 +342,20 @@ def test_installed_market_skill_keeps_complete_host_profile_compatible(tmp_path,
 
 
 @pytest.mark.parametrize("missing_index", [0, 12])
-def test_team_preflight_checks_only_members_kept_by_session_assembly(missing_index):
+def test_team_preflight_checks_all_member_required_skills(tmp_path, missing_index):
     members = [{"id": f"member-{index}", "name": f"Member {index}"} for index in range(13)]
     members[missing_index]["defaultSkills"] = ["local-only"]
     meta = {"expert_team": {"id": "team", "name": "Team", "members": members}}
     context = ExpertSessionContext.from_meta(meta)
-    assert len(context.team.members) == 12
-    if missing_index == 0:
-        with pytest.raises(ExpertDependencyError) as raised:
-            validate_expert_dependencies(meta, context, None, ())
-        assert raised.value.dependencies[0]["expertId"] == "member-0"
-    else:
+    assert len(context.team.members) == 13
+    with pytest.raises(ExpertDependencyError) as raised:
         validate_expert_dependencies(meta, context, None, ())
+    assert [(item["expertId"], item["name"], item["state"], item["required"])
+            for item in raised.value.dependencies] == [
+        (f"member-{missing_index}", "local-only", "missing", True),
+    ]
+    _write_skill(tmp_path, "local-only")
+    validate_expert_dependencies(meta, context, _loader((tmp_path, "user")), ())
 
 
 @pytest.mark.parametrize("selection,field,count", [
