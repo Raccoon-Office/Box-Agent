@@ -71,6 +71,70 @@ async def test_delegated_approval_uses_one_card_and_delivers_only_its_users_choi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rpc_error", [False, True])
+@pytest.mark.parametrize("earlier_unknown", [False, True])
+async def test_rejected_child_cancel_only_keeps_approval_blocked_after_unknown_delivery(rpc_error, earlier_unknown):
+    cancel_started = asyncio.Event()
+    reject_cancel = asyncio.Event()
+    viewer_requests = []
+    applied = []
+    unknown = earlier_unknown
+
+    async def ask(*args):
+        viewer_requests.append(args)
+        return "allow_once"
+
+    async def request(_method, params):
+        nonlocal unknown
+        if params["operation"] == "permission.apply_decision":
+            applied.append(params["args"])
+            return {"applied": True}
+        assert params["operation"] == "session.cancel"
+        if unknown:
+            unknown = False
+            raise RequestError(-32008, "DEVICE_DELIVERY_UNKNOWN", {"deviceId": "d", "delivery": "unknown"})
+        cancel_started.set()
+        await reject_cancel.wait()
+        if rpc_error:
+            raise RequestError(-32602, "TURN_NOT_AUTHORIZED")
+        return {"error": {"code": "TURN_NOT_AUTHORIZED"}}
+
+    broker = DeviceDelegations("cloud", request, lambda: "parent", Log(), ask_permission=ask)
+    broker.save({**target(), "operationId": "op", "parentTurnId": "parent", "status": "running", "seq": 0})
+    cancel_task = None
+    try:
+        if earlier_unknown:
+            with pytest.raises(RequestError, match="DEVICE_DELIVERY_UNKNOWN"):
+                await broker.cancel_target(target())
+        cancel_task = asyncio.create_task(broker.cancel_target(target()))
+        await asyncio.wait_for(cancel_started.wait(), 1)
+        card = approval()
+        assert broker.event({"version": 1, "sessionId": "cloud", "event": {
+            **target(), "operationId": "op", "seq": 1, "status": "waiting_approval", "approval": card,
+        }}) == {"recorded": True}
+        assert not broker.pending
+
+        reject_cancel.set()
+        if rpc_error:
+            with pytest.raises(RequestError, match="TURN_NOT_AUTHORIZED"):
+                await cancel_task
+        else:
+            assert await cancel_task == {"error": {"code": "TURN_NOT_AUTHORIZED"}}
+        await asyncio.wait_for(asyncio.gather(*broker.pending), 1)
+        if earlier_unknown:
+            assert not viewer_requests and not applied
+        else:
+            assert viewer_requests == [("cloud", "d", card)]
+            assert applied == [{"sessionId": "s", "turnId": "t", "approvalRequestId": "approval-1",
+                                "outcome": {"outcome": "selected", "optionId": "allow_once"}}]
+    finally:
+        reject_cancel.set()
+        if cancel_task is not None:
+            await asyncio.gather(cancel_task, return_exceptions=True)
+        await broker.aclose()
+
+
+@pytest.mark.asyncio
 async def test_delegation_ending_while_card_is_open_cannot_authorize_a_stale_file_request():
     async def ask(*args):
         await asyncio.Future()
