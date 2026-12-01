@@ -184,9 +184,14 @@ async def test_write_file_accepts_empty_final_chunk_with_or_without_transaction(
 
 
 @pytest.mark.asyncio
-async def test_write_file_conflict_discards_pending_write_and_can_restart(tmp_path):
+@pytest.mark.parametrize("existing_target", [False, True])
+async def test_write_file_conflict_discards_pending_write_and_can_restart(
+    tmp_path, existing_target,
+):
     tool = WriteTool(workspace_dir=str(tmp_path))
-    (tmp_path / "a.txt").write_text("original")
+    target = tmp_path / "a.txt"
+    if existing_target:
+        target.write_text("original")
     await tool.execute(path="a.txt", content="first", chunk_index=0, final=False)
 
     conflict = await tool.execute(
@@ -198,8 +203,14 @@ async def test_write_file_conflict_discards_pending_write_and_can_restart(tmp_pa
     assert conflict.raw_output["next_chunk_index"] == 0
     assert conflict.raw_output["restart_required"] is True
     assert conflict.raw_output["action"] == "restart"
+    assert conflict.raw_output["target_written"] is False
     assert "restart from chunk_index=0" in conflict.error
-    assert (tmp_path / "a.txt").read_text() == "original"
+    assert "Do not delete the target" in conflict.error
+    assert "cancel=true" in conflict.error
+    if existing_target:
+        assert target.read_text() == "original"
+    else:
+        assert not target.exists()
     assert not list(tmp_path.glob(".a.txt.box-agent-*.part"))
 
     restarted = await tool.execute(path="a.txt", content="changed")

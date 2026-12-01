@@ -70,6 +70,39 @@ async def test_uncommitted_write_requirement_survives_pause_and_does_not_leak_to
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("existing_target", [False, True])
+async def test_discarded_write_can_be_abandoned_without_deleting_target(tmp_path, existing_target):
+    from box_agent.tools.base import ToolInvocationContext
+    from box_agent.tools.file_tools import WriteTool
+
+    target = tmp_path / "build.js"
+    if existing_target:
+        target.write_text("existing script")
+    tool = WriteTool(str(tmp_path))
+    checks = await CompletionChecks.create({tool.name: tool}, CompletionContext((), lambda: False))
+    context = ToolInvocationContext(completion_gate=checks.gates[tool.name])
+    await tool.invoke({"path": "build.js", "content": "first", "final": False}, context=context)
+    conflict = await tool.invoke(
+        {"path": "build.js", "content": "replacement", "chunk_index": 0, "final": False},
+        context=context,
+    )
+    assert not conflict.success
+    assert (await checks.check())[0].code == "WRITE_FILE_UNCOMMITTED"
+
+    cancelled = await tool.invoke(
+        {"path": "build.js", "content": "", "cancel": True}, context=context,
+    )
+
+    assert cancelled.success
+    assert await checks.check() == []
+    if existing_target:
+        assert target.read_text() == "existing script"
+    else:
+        assert not target.exists()
+    assert not list(tmp_path.glob(".build.js.box-agent-*.part"))
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["creation", "check"])
 async def test_failed_completion_check_is_fatal_not_silent_success(stage):
     class BrokenTool(GatedTool):

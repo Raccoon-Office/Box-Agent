@@ -1009,6 +1009,7 @@ class WriteTool(FileChangeReceiptMixin, Tool):
             "path": str(state.target),
             "transaction_state": "discarded",
             "transaction_discarded": True,
+            "target_written": False,
             "reason": reason,
             "next_chunk_index": state.next_index,
             "size_bytes": state.size_bytes,
@@ -1024,7 +1025,12 @@ class WriteTool(FileChangeReceiptMixin, Tool):
             raw_output["cleanup_error"] = cleanup_error
         return ToolResult(
             success=False,
-            error=error,
+            error=(
+                f"{error} This transaction did not write the target. "
+                "Do not delete the target to recover or restart. "
+                "To abandon this output, call write_file for the same path "
+                "with content='' and cancel=true."
+            ),
             raw_output=raw_output,
         )
 
