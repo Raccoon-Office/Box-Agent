@@ -1,3 +1,5 @@
+from uuid import UUID
+
 import pytest
 
 from acp import RequestError
@@ -7,12 +9,13 @@ from tests.test_acp_history_edit import CaptureLLM, adapter
 
 
 @pytest.mark.asyncio
-async def test_business_id_survives_restart_and_is_distinct_from_acp_handle(tmp_path):
+async def test_new_session_returns_distinct_uuid7_and_resumes_its_log_after_restart(tmp_path):
     host = adapter(tmp_path, CaptureLLM())
     try:
-        created = await host.new_session(str(tmp_path), businessSessionId="product-42")
+        created = await host.new_session(str(tmp_path))
         handle = created.session_id
-        assert handle != "product-42"
+        assert UUID(handle).version == 7 and str(UUID(handle)) == handle
+        assert (await host.new_session(str(tmp_path))).session_id != handle
         result = await host.prompt(handle, [{"type": "text", "text": "hello"}], turnId="caller-turn")
         assert result.field_meta["turnId"] == "caller-turn"
         assert result.field_meta["historyRevisionId"] == "initial"
@@ -21,10 +24,8 @@ async def test_business_id_survives_restart_and_is_distinct_from_acp_handle(tmp_
 
     host = adapter(tmp_path, CaptureLLM())
     try:
-        with pytest.raises(RequestError, match="SESSION_ID_MISMATCH"):
-            await host.resume_session(str(tmp_path), handle, businessSessionId="different")
-        await host.resume_session(str(tmp_path), handle, businessSessionId="product-42")
-        assert host._sessions[handle].agent.session_log.header["id"] == "product-42"
+        await host.resume_session(str(tmp_path), handle)
+        assert host._sessions[handle].agent.session_log.header["id"] == handle
     finally:
         await host.aclose()
 

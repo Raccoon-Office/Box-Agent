@@ -163,15 +163,15 @@ async def probe():
     config = Config(llm=LLMConfig(api_key="fixture-key"),
         agent=AgentConfig(workspace_dir=str(root / "workspace"), enable_memory=False, max_steps=2),
         tools=ToolsConfig(enable_mcp=False, enable_skills=False, enable_sub_agent=False))
-    request = SimpleNamespace(cwd=str(root / "workspace"), field_meta={"session_id": "isolated-fixture"})
+    request = SimpleNamespace(cwd=str(root / "workspace"), field_meta={})
     first = BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system")
     session = await first.new_session(**acp_params(request))
     response = await first.prompt(session_id=session.session_id, prompt=[{"type": "text", "text": "fixture"}])
     assert response.field_meta["ok"] is True
     first._sessions[session.sessionId].agent.session_log.close()
     second = BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system")
-    restored = await second.new_session(**acp_params(request))
-    state = second._sessions[restored.sessionId]
+    await second.resume_session(cwd=str(root / "workspace"), session_id=session.sessionId)
+    state = second._sessions[session.sessionId]
     assert [message.content for message in state.agent.messages if message.source != "runtime"][-2:] == [
         "fixture", "done",
     ]

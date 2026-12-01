@@ -9,7 +9,7 @@ from box_agent.acp import RequestError
 from box_agent.input_context import normalize_input_context, original_request, project_input_context
 from box_agent.injections import InjectionManager
 from box_agent.session_history import prompt_fingerprint
-from tests.acp_helpers import acp_params
+from tests.acp_helpers import acp_params, resume_created_session
 from tests.test_acp_history_edit import CaptureLLM, adapter, edit, request
 
 
@@ -120,7 +120,7 @@ async def test_model_receives_facts_history_restores_them_and_edits_drop_discard
     llm = CaptureLLM()
     host = adapter(tmp_path, llm)
     try:
-        session = await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={"session_id": "facts"})))
+        session = await host.new_session(cwd=str(tmp_path))
         req = request(session, "解释这段，不要改文件", "t1")
         req.field_meta.update(facts())
         await host.prompt(**acp_params(req))
@@ -131,7 +131,7 @@ async def test_model_receives_facts_history_restores_them_and_edits_drop_discard
             assert value in model_text
         assert "<desktop_response_format>" not in model_text
         assert any(event["type"] == "input/context" for event in state.agent.session_log.events)
-        session = await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={"session_id": "facts"})))
+        session = await resume_created_session(host, session.sessionId, cwd=str(tmp_path))
         await host.prompt(**acp_params(request(session, "继续解释", "t2")))
         assert "MAPLE excerpt" in str(llm.requests[-1])
         await host.prompt(**acp_params(request(session, "new branch without context", "t3", edit("t1"))))

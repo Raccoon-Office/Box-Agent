@@ -67,6 +67,7 @@ async def test_gateway_429_reaches_chat_chunk_and_prompt_result(tmp_path, monkey
 async def test_second_acp_session_can_stream_after_chat_ban(tmp_path, monkeypatch):
     message = "账号已临时限制使用 [200109]"
     streaming_sessions = []
+    allocated = []
 
     async def respond(_transport, request):
         session_id = request.headers.get("X-RACCOON-Session-ID")
@@ -77,7 +78,7 @@ async def test_second_acp_session_can_stream_after_chat_ban(tmp_path, monkeypatc
                              "message": {"role": "assistant", "content": '{"continue":false}'}}],
             })
         streaming_sessions.append(session_id)
-        if session_id == "restricted":
+        if session_id == allocated[0]:
             return httpx.Response(429, headers={"retry-after-ms": "1"}, json={
                 "error": {"code": 200109, "message": message},
             })
@@ -95,14 +96,15 @@ async def test_second_acp_session_can_stream_after_chat_ban(tmp_path, monkeypatc
             await request({}, method="initialize")
             outcomes = []
             for name in ("restricted", "independent"):
-                session = await request({"businessSessionId": name, "sessionMode": "general"})
+                session = await request({"sessionMode": "general"})
                 session_id = session["result"]["sessionId"]
+                allocated.append(session_id)
                 reply = await request({}, method="session/prompt", session_id=session_id)
                 outcomes.append(reply["result"]["_meta"])
     finally:
         await llm.aclose()
 
-    assert streaming_sessions == ["restricted", "independent"]
+    assert streaming_sessions == allocated and len(set(allocated)) == 2
     failed, successful = outcomes
     assert failed["error"] == message
     assert successful["ok"] is True

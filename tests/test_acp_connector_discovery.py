@@ -35,12 +35,15 @@ def config(tmp_path, interface=2):
     ), tools=ToolsConfig(enable_sub_agent=False, allow_full_access=True))
 
 
-async def create(host, tmp_path, name="session", *, enabled=True, catalog=None):
-    meta = {"businessSessionId": name, "selectedConnectorIds": []}
+async def create(host, tmp_path, name="session", *, enabled=True, catalog=None, resume=None):
+    meta = {"selectedConnectorIds": []}
     if enabled:
         meta["hostCapabilities"] = {"connectorDiscovery": 1}
         meta["connectorDiscovery"] = snapshot() if catalog is None else catalog
-    return await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta=meta)))
+    params = acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta=meta))
+    if resume:
+        return await host.resume_session(session_id=resume, **params)
+    return await host.new_session(**params)
 
 
 async def prompt(host, session_id, text="你好", *, metadata=None):
@@ -99,14 +102,14 @@ async def test_session_mode_restores_and_existing_v2_sessions_do_not_upgrade(tmp
     try:
         original = await create(host, tmp_path, "new-mode")
         assert original.field_meta["capabilities"]["connectorDiscoveryVersions"] == [1]
-        restored = await create(host, tmp_path, "new-mode")
+        restored = await create(host, tmp_path, resume=original.sessionId)
         assert restored.field_meta["capabilities"]["connectorDiscoveryVersions"] == [1]
-        await create(host, tmp_path, "old-mode", enabled=False)
-        old = await create(host, tmp_path, "old-mode", enabled=True)
+        legacy = await create(host, tmp_path, enabled=False)
+        old = await create(host, tmp_path, resume=legacy.sessionId)
         assert "connectorDiscoveryVersions" not in old.field_meta["capabilities"]
-        downgraded = await create(host, tmp_path, "new-mode", enabled=False)
+        downgraded = await create(host, tmp_path, enabled=False, resume=original.sessionId)
         assert "connectorDiscoveryVersions" not in downgraded.field_meta["capabilities"]
-        restored = await create(host, tmp_path, "new-mode", enabled=True)
+        restored = await create(host, tmp_path, resume=original.sessionId)
         assert restored.field_meta["capabilities"]["connectorDiscoveryVersions"] == [1]
     finally:
         await host.aclose()

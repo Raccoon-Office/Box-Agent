@@ -1,6 +1,6 @@
 """Integration tests for the Box ACP adapter."""
 
-from tests.acp_helpers import acp_params
+from tests.acp_helpers import acp_params, resume_created_session
 from acp.schema import SessionNotification
 
 import ast
@@ -1374,7 +1374,7 @@ async def test_acp_session_creation_and_restore_do_not_scan_skills_on_event_loop
                     tools=ToolsConfig(enable_sub_agent=False, enable_mcp=False))
     agent = BoxACPAgent(DummyConn(), config, DoneLLM(), tools, "system", skill_loader=loader)
     control = await agent.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
-    request = SimpleNamespace(cwd=None, field_meta={"session_mode": "general", "session_id": "restore-demo"})
+    request = SimpleNamespace(cwd=str(tmp_path), field_meta={"session_mode": "general"})
     if resume:
         previous = await agent.new_session(**acp_params(request))
         state = agent._sessions[previous.sessionId]
@@ -1390,7 +1390,7 @@ async def test_acp_session_creation_and_restore_do_not_scan_skills_on_event_loop
         return original(entry)
 
     monkeypatch.setattr(loader, "_source_signature", scan)
-    creation = asyncio.create_task(agent.new_session(**acp_params(request)))
+    creation = asyncio.create_task(resume_created_session(agent, previous.sessionId, **acp_params(request)) if resume else agent.new_session(**acp_params(request)))
     try:
         if resume:
             assert await asyncio.to_thread(entered.wait, 1)
@@ -2243,7 +2243,7 @@ async def test_acp_restarts_with_same_product_session_from_jsonl(
     first_agent._sessions[first.sessionId].agent.session_log.close()
 
     restarted_agent = BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system")
-    restarted = await restarted_agent.new_session(**acp_params(request))
+    restarted = await resume_created_session(restarted_agent, first.sessionId, **acp_params(request))
     state = restarted_agent._sessions[restarted.sessionId]
 
     assert restarted.sessionId == first.sessionId
@@ -2261,7 +2261,7 @@ async def test_acp_restarts_with_same_product_session_from_jsonl(
             field_meta={
                 "session_continuation": {
                     "schema_version": "officev3-session-continuation/v1",
-                    "product_session_id": "stable-restart-session",
+                    "product_session_id": first.sessionId,
                     "reason": "acp_epoch_recreated",
                     "messages": [
                         {"role": "user", "content": "stale migration seed"},
@@ -2339,7 +2339,7 @@ async def test_acp_resumes_and_answers_when_previous_skills_are_unavailable(
         restarted = BoxACPAgent(
             DummyConn(), config, llm, [], "system", skill_loader=current_loader
         )
-        session = await restarted.new_session(**acp_params(request))
+        session = await resume_created_session(restarted, session.sessionId, **acp_params(request))
         state = restarted._sessions[session.sessionId]
         try:
             expected_names = ("available-skill",) if availability == "partial" else ()
@@ -2408,8 +2408,8 @@ async def test_acp_resumes_history_and_answers_with_optional_skill_source_faults
         ]},
     }
     try:
-        session = await agent.new_session(str(tmp_path), businessSessionId="skill-source-fault", sessionMode="general")
-        other = await agent.new_session(str(tmp_path), businessSessionId="other-session", sessionMode="general")
+        session = await agent.new_session(str(tmp_path), sessionMode="general")
+        other = await agent.new_session(str(tmp_path), sessionMode="general")
         await agent.prompt(session.sessionId, [text_block("remember me")])
         if fault is not None:
             original = agent._sessions[session.sessionId].agent
@@ -2528,10 +2528,17 @@ async def test_acp_recovers_optional_state_and_accepts_matching_host_history(
     request = SimpleNamespace(cwd=str(tmp_path), field_meta={"session_id": "recovery"})
     # A restart between creating the replacement log and sending must not lose
     # the opportunity to seed trusted host history into the still-empty session.
+    handle = "acp-v1-cmVjb3Zlcnk"
     for attempt in range(2):
         llm = DoneLLM()
         adapter = BoxACPAgent(DummyConn(), config, llm, [], "system", skill_loader=loader)
-        session = await adapter.new_session(**acp_params(request))
+        if damage == "orphan" and attempt == 0:
+            with pytest.raises(RequestError, match="UNKNOWN_SESSION_ID|SESSION_LOG_CORRUPTED"):
+                await adapter.resume_session(str(tmp_path), handle)
+            session = await adapter.new_session(str(tmp_path), recoverSessionStorage=True)
+            handle = session.sessionId
+        else:
+            session = await resume_created_session(adapter, handle, cwd=str(tmp_path))
         state = adapter._sessions[session.sessionId]
         try:
             assert state.continuation_applied == optional_state
@@ -2545,7 +2552,7 @@ async def test_acp_recovers_optional_state_and_accepts_matching_host_history(
                     sessionId=session.sessionId, prompt=[{"text": "continue"}],
                     field_meta={"session_continuation": {
                         "schema_version": "officev3-session-continuation/v1",
-                        "product_session_id": "recovery",
+                        "product_session_id": state.upstream_session_id,
                         "messages": [{"role": "user", "content": "trusted host history"}],
                     }},
                 )))
@@ -2582,8 +2589,8 @@ async def test_acp_preserves_incompatible_session_without_recovery_reset(tmp_pat
     adapter = BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system")
     try:
         for _ in range(2):
-            with pytest.raises(SessionLogIncompatible):
-                await adapter.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={"session_id": "future"})))
+            with pytest.raises((RequestError, SessionLogIncompatible)):
+                await adapter.resume_session(str(tmp_path), "acp-v1-ZnV0dXJl")
             assert path.read_bytes() == original
             assert not list(path.parent.glob("session.recovery-*.jsonl"))
     finally:
@@ -2614,8 +2621,8 @@ async def test_acp_rejects_workspace_change_without_dropping_existing_session(
         ))
     )
 
-    with pytest.raises(SessionLogWorkspaceMismatch, match="immutable workspace"):
-        await agent.new_session(
+    with pytest.raises(RequestError, match="SESSION_WORKSPACE_MISMATCH"):
+        await resume_created_session(agent, first.sessionId,
             **acp_params(SimpleNamespace(
                 cwd=str(second_workspace),
                 field_meta={"session_id": "immutable-workspace-session"},
@@ -2749,7 +2756,7 @@ async def test_overlapping_request_preserves_original_task_state(
 
         with pytest.raises(RequestError) as raised:
             if request_kind == "rebind":
-                await asyncio.wait_for(agent.new_session(**acp_params(SimpleNamespace(
+                await asyncio.wait_for(resume_created_session(agent, session.sessionId, **acp_params(SimpleNamespace(
                     cwd=str(tmp_path), field_meta={"session_id": "busy-product"},
                 ))), 5)
             else:
@@ -2794,7 +2801,7 @@ async def test_overlapping_request_preserves_original_task_state(
         assert response.stopReason == ("cancelled" if cancel_requested else "end_turn")
         if request_kind == "rebind":
             history = deepcopy(state.agent.messages)
-            replacement = await agent.new_session(**acp_params(SimpleNamespace(
+            replacement = await resume_created_session(agent, session.sessionId, **acp_params(SimpleNamespace(
                 cwd=str(tmp_path), field_meta={"session_id": "busy-product"},
             )))
             assert replacement.sessionId == session.sessionId
@@ -2842,7 +2849,7 @@ async def test_prompt_preparation_failure_allows_next_task(
             await agent.prompt(**acp_params(params))
         monkeypatch.setattr(agent, "_run_image_attachment_tool", original)
         if next_request == "rebind":
-            replacement = await agent.new_session(**acp_params(request))
+            replacement = await resume_created_session(agent, session.sessionId, **acp_params(request))
             assert replacement.sessionId == session.sessionId
             assert agent._sessions[session.sessionId] is not state
             params.sessionId = replacement.sessionId
@@ -2881,7 +2888,7 @@ async def test_rebinding_rejects_concurrent_prompt_and_rebind(tmp_path, monkeypa
         return await original(*args, **kwargs)
 
     monkeypatch.setattr(owner, name, blocked)
-    pending = asyncio.create_task(agent.new_session(**acp_params(request)))
+    pending = asyncio.create_task(resume_created_session(agent, session.sessionId, **acp_params(request)))
     try:
         await asyncio.wait_for(entered.wait(), 5)
         sessions = dict(agent._sessions)
@@ -2889,7 +2896,7 @@ async def test_rebinding_rejects_concurrent_prompt_and_rebind(tmp_path, monkeypa
             lambda: agent.prompt(**acp_params(SimpleNamespace(
                 sessionId=session.sessionId, prompt=[{"text": "must not run"}],
             ))),
-            lambda: agent.new_session(**acp_params(request)),
+            lambda: resume_created_session(agent, session.sessionId, **acp_params(request)),
         ):
             with pytest.raises(RequestError) as raised:
                 await asyncio.wait_for(call(), 5)
@@ -2946,16 +2953,22 @@ async def test_session_creation_failure_releases_product_reservation(
         return await original()
 
     monkeypatch.setattr(agent, "_ensure_skills_loaded", fail_once)
-    pending = asyncio.create_task(agent.new_session(**acp_params(request)))
+    async def bind():
+        if old is not None:
+            return await resume_created_session(agent, old.sessionId, **acp_params(request))
+        return await agent.new_session(**acp_params(request))
+
+    pending = asyncio.create_task(bind())
     try:
         await asyncio.wait_for(entered.wait(), 5)
-        with pytest.raises(RequestError) as raised:
-            await asyncio.wait_for(agent.new_session(**acp_params(request)), 5)
-        assert raised.value.code == -32010
-        expected = {"code": "SESSION_BUSY"}
         if old is not None:
-            expected["sessionId"] = old.sessionId
-        assert raised.value.data == expected
+            with pytest.raises(RequestError) as raised:
+                await asyncio.wait_for(bind(), 5)
+            assert raised.value.code == -32010
+            assert raised.value.data == {"code": "SESSION_BUSY", "sessionId": old.sessionId}
+        else:
+            independent = await asyncio.wait_for(bind(), 5)
+            assert independent.sessionId in agent._sessions
         release.set()
         with pytest.raises(RuntimeError if failure == "error" else asyncio.CancelledError):
             await asyncio.wait_for(pending, 5)
@@ -3009,7 +3022,7 @@ async def test_shutdown_cancels_rebinding_before_releasing_sessions(tmp_path, mo
         return await original(*args, **kwargs)
 
     monkeypatch.setattr(owner, name, blocked)
-    pending = asyncio.create_task(agent.new_session(**acp_params(request)))
+    pending = asyncio.create_task(resume_created_session(agent, session.sessionId, **acp_params(request)))
     closing = []
     try:
         await asyncio.wait_for(entered.wait(), 5)
@@ -4241,7 +4254,7 @@ async def test_acp_seeds_negotiated_session_continuation_once(
 
     continuation = {
         "schema_version": "officev3-session-continuation/v1",
-        "product_session_id": "stable-product-session",
+        "product_session_id": session.sessionId,
         "reason": "artifact_binding_changed",
         "source_task_id": "task-b",
         "target_task_id": "task-a",
@@ -5600,7 +5613,7 @@ async def test_acp_emits_turn_usage_for_tools_mcp_and_tokens(tmp_path, monkeypat
         == [{"server": "browser", "tool": "open", "name": "browser.open", "count": 1}]
         for item in turn_usage_outputs
     )
-    assert turn_usage_outputs[-1]["sessionId"] == "office-session-a"
+    assert turn_usage_outputs[-1]["sessionId"] == session.sessionId
     assert "session_id" not in turn_usage_outputs[-1]
     assert turn_usage_outputs[-1]["acpSessionId"] == session.sessionId
     assert turn_usage_outputs[-1]["turnId"] == "office-turn-1"
@@ -5649,7 +5662,7 @@ async def test_acp_threads_session_turn_and_title_to_llm(tmp_path, monkeypatch):
     )
 
     stream_calls = [call for call in llm.calls if call["mode"] == "stream"]
-    assert stream_calls[0]["session_id"] == "office-session-a"
+    assert stream_calls[0]["session_id"] == session.sessionId
     assert stream_calls[0]["turn_id"] == "office-turn-1"
     assert stream_calls[0]["title"] == "Quarterly review"
 
@@ -5662,7 +5675,7 @@ async def test_acp_threads_session_turn_and_title_to_llm(tmp_path, monkeypatch):
     )
 
     stream_calls = [call for call in llm.calls if call["mode"] == "stream"]
-    assert stream_calls[1]["session_id"] == "office-session-a"
+    assert stream_calls[1]["session_id"] == session.sessionId
     assert UUID(stream_calls[1]["turn_id"]).version == 7
     assert stream_calls[1]["title"] == "Updated review"
 
@@ -6467,7 +6480,7 @@ async def test_acp_ignores_host_artifact_root_dir(tmp_path, monkeypatch, capsys)
     search_tool = state.agent.tools["search_files"]
 
     assert not artifact_root.exists()
-    assert state.upstream_session_id == "office-session-a"
+    assert state.upstream_session_id == session.sessionId
     assert not (tmp_path / "output").exists()
     assert sandbox_tool._get_workspace("ignored") == workspace.resolve()
     assert bash_tool._subprocess_env["BOX_AGENT_WORKSPACE_DIR"] == str(workspace.resolve())
@@ -9599,7 +9612,7 @@ async def test_acp_prompt_response_reports_turn_token_total(tmp_path):
     assert response.field_meta["usage"] == {
         "totalTokens": 30,
         "sessionId": session.sessionId,
-        "taskId": "turn-response-1",
+        "taskId": session.sessionId,
         "turnId": "turn-response-1",
     }
 
@@ -9965,7 +9978,7 @@ async def test_acp_rebind_closes_retired_handles_browser_context(tmp_path, monke
     first = await agent.new_session(**acp_params(request))
     assert closed == []
     original_state = agent._sessions[first.sessionId]
-    second = await agent.new_session(**acp_params(request))
+    second = await resume_created_session(agent, first.sessionId, **acp_params(request))
 
     assert second.sessionId == first.sessionId
     assert closed == [first.sessionId]
