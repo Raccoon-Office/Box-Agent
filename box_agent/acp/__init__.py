@@ -65,7 +65,10 @@ from acp import (
 from acp.agent.connection import AgentSideConnection
 from acp.schema import AgentCapabilities, Implementation, McpCapabilities, PromptCapabilities
 from acp.schema import LoadSessionResponse, UserMessageChunk
-from acp.schema import ResumeSessionResponse, SessionCapabilities, SessionResumeCapabilities
+from acp.schema import (
+    CloseSessionResponse, ResumeSessionResponse, SessionCapabilities,
+    SessionCloseCapabilities, SessionResumeCapabilities,
+)
 
 from box_agent import __version__
 from box_agent.artifacts import is_intermediate_artifact
@@ -137,7 +140,7 @@ from box_agent.tools.skillhub_install_tool import (
     SKILLHUB_INSTALL_METHOD,
     SkillHubInstallTool,
 )
-from box_agent.tools.mcp_loader import close_browser_session
+from box_agent.tools.mcp_loader import close_browser_session, get_playwright_session_pool
 from box_agent.tools.completion_checks import CompletionChecks, CompletionContext
 from box_agent.tools.browser_runtime_scope import (
     release_browser_runtime,
@@ -1106,6 +1109,11 @@ class SessionState(AgentSession):
     _prompt_turn_id: str = field(default="", init=False, repr=False)
     _history_restore_failed: bool = field(default=False, init=False, repr=False)
     _mcp_apps_closing: bool = field(default=False, init=False, repr=False)
+    resume_params: NewSessionRequest | None = field(default=None, repr=False)
+    host_can_resume: bool = False
+    last_used: float = field(default_factory=perf_counter, init=False)
+    extension_calls: int = field(default=0, init=False)
+    mcp_app_calls: int = field(default=0, init=False)
     trace_writer: SessionTraceWriter | None = None
     session_mode: str | None = None
     llm_binding: dict[str, Any] | None = None
@@ -1125,6 +1133,14 @@ class SessionState(AgentSession):
     follow_up_suggestions_enabled: bool = False
     follow_up_suggestions_task: asyncio.Task[None] | None = None
     mcp_runtime_updates_requested: bool = False
+
+    def remember_binding_change(self, **values: Any) -> None:
+        # Later prompts may revoke a connector or switch models after the initial
+        # bind. A cold handle must not silently regain its original authority.
+        if self.resume_params is not None:
+            self.resume_params.field_meta.update(values)
+            self.resume_params.field_meta["idle_session_resume"] = False
+            self.host_can_resume = False
 
     async def aclose(self) -> None:
         task = self.follow_up_suggestions_task
@@ -1340,9 +1356,53 @@ def _bind_user_source_text(state: SessionState, user_request: str) -> None:
     )
 
 
+def _restored_user_source_text(store: SessionLog, stop: Event | None = None) -> str:
+    """Rebuild provenance from accepted user inputs, before model compaction."""
+    def checkpoint() -> None:
+        if stop is not None and stop.is_set():
+            raise asyncio.CancelledError
+
+    events = store._active_events(checkpoint=checkpoint)
+    user_inputs = set()
+    bound = False
+    awaiting_input = True
+    for event in events:
+        checkpoint()
+        kind, data = event["type"], event["data"]
+        if kind == "turn/binding":
+            bound, awaiting_input = True, True
+        elif kind == "turn/end" and bound:
+            awaiting_input = False
+        elif (kind == "user/message" and data.get("source", "user") == "user"
+              and event.get("surfaceOp") == "append" and not data.get("surfaceDerived")):
+            if not bound or awaiting_input:
+                user_inputs.add(event["seq"])
+                if bound:
+                    awaiting_input = False
+
+    source = ""
+    for seq, message, _ in store.history_messages(events=events, checkpoint=checkpoint):
+        checkpoint()
+        if seq not in user_inputs:
+            continue
+        facts = message.input_facts
+        context = facts.get("context", {}) if facts else {}
+        text = ("\n".join(block["text"] for block in facts["blocks"] if block["type"] == "text")
+                if facts else message.content if isinstance(message.content, str) else "")
+        if "input_context" in context:
+            text = original_request(text, context)
+        elif source.strip():
+            text = _latest_user_request_for_plan_detection(text)
+        else:
+            text = _user_source_text_for_binding(text)
+        source = bind_user_source_text({}, source, text)
+    return source
+
+
 class BoxACPAgent:
     """Minimal ACP adapter wrapping the existing Agent runtime."""
 
+    _MAX_IDLE_SESSIONS = 8
     # Session updates are local ACP notifications. If the host stops draining
     # them, one stuck update must not freeze the agent loop forever.
     _SESSION_UPDATE_TIMEOUT_SECONDS: float = 15.0
@@ -1381,6 +1441,12 @@ class BoxACPAgent:
         self._base_tools = base_tools
         self._system_prompt = system_prompt
         self._sessions: dict[str, SessionState] = {}
+        self._retirements: dict[str, asyncio.Task[None]] = {}
+        # Legacy callers can continue using an issued handle directly. Only the
+        # original connection-scoped binding survives eviction, never the Agent,
+        # log, tool instances or conversation history. Desktop owns its own binding.
+        self._dormant: dict[str, NewSessionRequest] = {}
+        self._waking_prompts: dict[str, tuple[str, asyncio.Event]] = {}
         from .mcp_apps import McpAppsACP
         self._mcp_apps = McpAppsACP(self._sessions, self._notify_mcp_status_changed)
         # Background services belong to a product session within this adapter,
@@ -1426,6 +1492,8 @@ class BoxACPAgent:
             if self._mcp_status_notice is not None:
                 self._mcp_status_notice.cancel()
                 await asyncio.gather(self._mcp_status_notice, return_exceptions=True)
+            await asyncio.gather(*tuple(self._retirements.values()), return_exceptions=True)
+            self._dormant.clear()
             await self._history_imports.aclose()
             await self._mcp_apps.close()
             await self._close_sessions()
@@ -1822,7 +1890,7 @@ class BoxACPAgent:
             protocol_version=PROTOCOL_VERSION,
             agent_capabilities=AgentCapabilities(
                 load_session=True, prompt_capabilities=PromptCapabilities(image=True),
-                session_capabilities=SessionCapabilities(resume=SessionResumeCapabilities()),
+                session_capabilities=SessionCapabilities(resume=SessionResumeCapabilities(), close=SessionCloseCapabilities()),
             ),
             agent_info=Implementation(name="box-agent", title="Box-Agent", version=__version__),
         )
@@ -1868,7 +1936,115 @@ class BoxACPAgent:
         task.add_done_callback(self._session_creation_tasks.discard)
         return await task
 
-    async def _new_session_with_binding(self, params: NewSessionRequest, *, load_existing=False) -> NewSessionResponse:
+    def _session_in_use(self, handle: str, state: SessionState) -> bool:
+        return bool(
+            state._prompt_in_progress or state.turn_active or state.run_handle.is_active
+            or state._history_edit_in_progress or state.extension_calls or state.mcp_app_calls
+            or handle in self._session_replays
+            or state.upstream_session_id in self._session_bindings_in_progress
+            or handle in self._waking_prompts or self._mcp_apps.has_active_interaction(handle)
+            or (state.follow_up_suggestions_task and not state.follow_up_suggestions_task.done())
+        )
+
+    def _trim_idle_sessions(self) -> None:
+        if self._closing or len(self._sessions) - len(self._retirements) <= self._MAX_IDLE_SESSIONS:
+            return
+        pool = get_playwright_session_pool()
+        browser_sessions = set(pool.active_keys()) if pool is not None else set()
+        idle = [
+            (handle, state) for handle, state in self._sessions.items()
+            if handle not in self._retirements and not state._closing and not state._mcp_apps_closing
+            and not self._session_in_use(handle, state)
+            and handle not in browser_sessions
+            and not (state.agent.session_log and state.agent.session_log.failed)
+            and not getattr(state.agent.tools.get("execute_code"), "has_live_kernel", False)
+            and not (state.grant_store and state.grant_store.has_session_grants)
+            and not state.connector_skill_grants and state.pending_llm_binding is None
+            and not state.waiting_for_user_input and not state.pending_plan_approval
+            and not state._history_restore_failed and state.inject_queue.empty()
+        ]
+        idle.sort(key=lambda item: item[1].last_used)
+        for handle, state in idle[:-self._MAX_IDLE_SESSIONS]:
+            self._start_retirement(handle, state, idle=True)
+
+    async def _release_session(self, handle: str, state: SessionState, *, close_browser: bool) -> None:
+        await self._mcp_apps.close_session(handle)
+        await state.aclose()
+        for tool in state.agent.tools.values():
+            shutdown = getattr(tool, "shutdown_owned_sessions", None)
+            if callable(shutdown) and getattr(tool, "process_owner_id", ""):
+                await shutdown()
+        store = state.agent.session_log
+        if store is not None:
+            try:
+                await run_session_write(store, store.close)
+            except OSError as exc:
+                raise _session_storage_error(exc, "close") from exc
+        if close_browser:
+            try:
+                await close_browser_session(handle)
+            except Exception as exc:
+                log.warn("browser/session_close_failed", session_id=handle, error_type=type(exc).__name__)
+        self._sessions.pop(handle)
+
+    def _start_retirement(self, handle: str, state: SessionState, *, idle: bool = False) -> asyncio.Task[None]:
+        # Reserve synchronously. An arriving prompt cannot race a closing writer.
+        async def retire() -> None:
+            try:
+                await self._release_session(handle, state, close_browser=not idle)
+                if idle and not state.host_can_resume and state.resume_params is not None:
+                    self._dormant[handle] = state.resume_params
+            finally:
+                self._retirements.pop(handle, None)
+
+        task = self._retirements[handle] = asyncio.create_task(retire(), name="acp-session-retire")
+
+        def report_error(done: asyncio.Task[None]) -> None:
+            if not done.cancelled() and (error := done.exception()) is not None:
+                log.warn("session/close_failed", session_id=handle, error_type=type(error).__name__)
+        task.add_done_callback(report_error)
+        return task
+
+    async def _wait_for_retirement(self, handle: str) -> None:
+        task = self._retirements.get(handle)
+        if task is not None:
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=5)
+            except asyncio.TimeoutError as exc:
+                raise _session_busy_error(handle, rebinding=True) from exc
+
+    async def _bound_session(self, handle: str) -> SessionState | None:
+        await self._wait_for_retirement(handle)
+        binding = self._dormant.get(handle)
+        if binding is not None:
+            await self._new_session_with_binding(
+                binding, load_existing=True, restored_id=self._upstream_from_handle(handle),
+            )
+        state = self._sessions.get(handle)
+        if state is not None and (state._closing or state._mcp_apps_closing):
+            raise _session_busy_error(handle, rebinding=True)
+        return state
+
+    async def close_session(self, session_id: str, **meta: Any) -> CloseSessionResponse:
+        self._require_accepting_requests()
+        if session_id.startswith("acp-v1-") and (
+            self._upstream_from_handle(session_id) in self._session_bindings_in_progress
+            or session_id in self._session_replays
+            or session_id in self._waking_prompts
+        ):
+            raise _session_busy_error(session_id, rebinding=True)
+        state = self._sessions.get(session_id)
+        if state is not None and session_id not in self._retirements:
+            if self._session_in_use(session_id, state):
+                raise _session_busy_error(session_id)
+            self._start_retirement(session_id, state)
+        await self._wait_for_retirement(session_id)
+        self._dormant.pop(session_id, None)
+        return CloseSessionResponse()
+
+    async def _new_session_with_binding(
+        self, params: NewSessionRequest, *, load_existing=False, restored_id: str | None = None,
+    ) -> NewSessionResponse:
         meta = getattr(params, "field_meta", None) or {}
         try:
             if "reasoning_effort" in meta:
@@ -1884,13 +2060,15 @@ class BoxACPAgent:
         raw_upstream = meta.get("session_id") if isinstance(meta, dict) else None
         upstream_session_id = raw_upstream.strip() if isinstance(raw_upstream, str) else ""
         if not upstream_session_id:
-            upstream_session_id = str(uuid4())
+            upstream_session_id = restored_id or str(uuid4())
 
+        import base64
+        stable_handle = "acp-v1-" + base64.urlsafe_b64encode(upstream_session_id.encode()).decode().rstrip("=")
+        await self._wait_for_retirement(stable_handle)
+        self._require_accepting_requests()
         reserved = self._session_bindings_in_progress.get(upstream_session_id)
         if reserved is not None:
             raise _session_busy_error(next(iter(reserved), None), rebinding=True)
-        import base64
-        stable_handle = "acp-v1-" + base64.urlsafe_b64encode(upstream_session_id.encode()).decode().rstrip("=")
         existing = tuple(
             handle for handle, state in self._sessions.items()
             if state.upstream_session_id == upstream_session_id or handle == stable_handle
@@ -1898,7 +2076,7 @@ class BoxACPAgent:
         for handle in existing:
             state = self._sessions[handle]
             if (state._prompt_in_progress or state.turn_active or state.run_handle.is_active
-                    or state._history_edit_in_progress):
+                    or state._history_edit_in_progress or state.extension_calls):
                 raise _session_busy_error(handle)
         # No await between checking and reserving. Keep retired handles reserved
         # through close/open awaits too, so prompt cannot auto-create a session
@@ -1908,6 +2086,7 @@ class BoxACPAgent:
             return await self._new_session(params, upstream_session_id, load_existing=load_existing)
         finally:
             del self._session_bindings_in_progress[upstream_session_id]
+            self._trim_idle_sessions()
 
     async def _new_session(
         self, params: NewSessionRequest, upstream_session_id: str, *, load_existing=False,
@@ -2332,26 +2511,7 @@ class BoxACPAgent:
                 existing_log = existing_state.agent.session_log
                 if existing_log is not None:
                     existing_log.assert_workspace(workspace)
-                await self._mcp_apps.close_session(existing_handle)
-                await existing_state.aclose()
-                if existing_log is not None:
-                    try:
-                        await run_session_write(existing_log, existing_log.close)
-                    except OSError as error:
-                        log.warn("session/log_close_failed", session_id=existing_handle,
-                                 error_type=type(error).__name__)
-                self._sessions.pop(existing_handle, None)
-                # The retired handle owned a managed BrowserContext (if it ever
-                # used the browser); release it so it does not linger until
-                # the idle reaper or count against the session cap.
-                try:
-                    await close_browser_session(existing_handle)
-                except Exception as browser_error:  # noqa: BLE001
-                    log.error(
-                        "browser/session_close_failed",
-                        session_id=existing_handle,
-                        error=str(browser_error),
-                    )
+                await self._release_session(existing_handle, existing_state, close_browser=True)
 
             def open_log():
                 # Retain ownership even if cancellation arrives before the
@@ -2516,6 +2676,11 @@ class BoxACPAgent:
                     tool_version=state.agent.tool_interface_version,
                 )
             agent = state.agent
+            if resumed:
+                replay = self._session_replays.get(session_id)
+                _bind_user_source_text(state, await run_session_io(
+                    _restored_user_source_text, session_log, replay.stop if replay is not None else None,
+                ))
             session_skill_loader = state.skill_loader
             tools = list(agent.tools.values())
             if runtime_environment_tool is not None:
@@ -2665,14 +2830,18 @@ class BoxACPAgent:
                 prepare_memory(state.agent.session_log, upstream_session_id or session_id)
             except Exception:
                 log.warn("memory", message="Native preload unavailable")
+        binding = dict(meta)
+        for key in ("goal", "goalObjective", "goal_objective"):
+            binding.pop(key, None)  # Creation actions must never be replayed.
+        state.resume_params = params.model_copy(update={"field_meta": binding})
+        state.host_can_resume = meta.get("idle_session_resume") is True
+        state.last_used = perf_counter()
+        self._dormant.pop(session_id, None)
         self._sessions[session_id] = state
         return response
 
-    async def _restore_session(
-        self, cwd: str, session_id: str, mcp_servers=None, additional_directories=None, **meta: Any,
-    ) -> NewSessionResponse:
-        """Bind an existing log using the same validation for load and resume."""
-        self._require_accepting_requests()
+    @staticmethod
+    def _upstream_from_handle(session_id: str) -> str:
         import base64
         try:
             if not session_id.startswith("acp-v1-") or len(session_id) > 4096:
@@ -2684,6 +2853,14 @@ class BoxACPAgent:
                 raise ValueError("UNKNOWN_SESSION_ID")
         except (ValueError, UnicodeError) as exc:
             raise RequestError(-32602, "UNKNOWN_SESSION_ID") from exc
+        return upstream
+
+    async def _restore_session(
+        self, cwd: str, session_id: str, mcp_servers=None, additional_directories=None, **meta: Any,
+    ) -> NewSessionResponse:
+        """Bind an existing log using the same validation for load and resume."""
+        self._require_accepting_requests()
+        upstream = self._upstream_from_handle(session_id)
         supplied = meta.get("session_id")
         if supplied is not None and supplied != upstream:
             raise RequestError(-32602, "SESSION_ID_MISMATCH")
@@ -2754,6 +2931,7 @@ class BoxACPAgent:
         finally:
             if self._session_replays.get(session_id) is replay:
                 self._session_replays.pop(session_id)
+            self._trim_idle_sessions()
 
     async def _replay_session_history(
         self, session_id: str, *, replay_from_turn_id: str | None = None,
@@ -2883,6 +3061,9 @@ class BoxACPAgent:
             raise
         finally:
             state._prompt_in_progress = False
+            state.last_used = perf_counter()
+            if session_id not in self._session_replays:
+                self._trim_idle_sessions()
 
     def _filesystem_access_prompt(self, workspace, policy):
         from box_agent.session_assembly import _filesystem_access_prompt
@@ -2951,12 +3132,49 @@ class BoxACPAgent:
     async def prompt(
         self, session_id: str, prompt: list[Any], **meta: Any,
     ) -> PromptResponse:
+        try:
+            return await self._prompt(session_id, prompt, **meta)
+        except RequestError as error:
+            state = self._sessions.get(session_id)
+            if error.data is None or isinstance(error.data, dict):
+                data = dict(error.data or {})
+                data.pop("session_writes_stopped", None)
+                if state is not None and not (
+                    self._session_in_use(session_id, state)
+                    or state._closing or state._mcp_apps_closing
+                    or session_id in self._retirements
+                ):
+                    data["session_writes_stopped"] = True
+                if data or error.data is not None:
+                    error.data = data
+            raise
+
+    async def _prompt(
+        self, session_id: str, prompt: list[Any], **meta: Any,
+    ) -> PromptResponse:
         self._require_accepting_requests()
         params = PromptRequest(session_id=session_id, prompt=prompt, field_meta=meta or None)
         context = normalize_input_context(meta)
+        if session_id in self._waking_prompts:
+            raise _session_busy_error(session_id, rebinding=True)
+        if session_id in self._retirements or session_id in self._dormant:
+            cancelled = asyncio.Event()
+            self._waking_prompts[session_id] = (_meta_string(meta, "turn_id", "turnId"), cancelled)
+            try:
+                state = await self._bound_session(session_id)
+                if cancelled.is_set():
+                    return PromptResponse(stop_reason="cancelled")
+            finally:
+                self._waking_prompts.pop(session_id, None)
+                if cancelled.is_set():
+                    self._trim_idle_sessions()
+        else:
+            state = await self._bound_session(session_id)
+        self._require_accepting_requests()
         if any(session_id in handles for handles in self._session_bindings_in_progress.values()):
             raise _session_busy_error(session_id, rebinding=True)
-        state = self._sessions.get(session_id)
+        if state is None and session_id.startswith("acp-v1-"):
+            raise RequestError(-32012, "SESSION_RESUME_REQUIRED", {"code": "SESSION_RESUME_REQUIRED"})
         if not state:
             # Auto-create session if not found (compatibility with clients that skip newSession)
             log.warn("session/prompt", session_id=session_id, message="Session not found, auto-creating")
@@ -3088,6 +3306,8 @@ class BoxACPAgent:
                 reset_session_trace_writer(trace_token)
             state._prompt_in_progress = False
             state._prompt_turn_id = ""
+            state.last_used = perf_counter()
+            self._trim_idle_sessions()
             if not finished.done():
                 finished.set_result(None)
 
@@ -3141,6 +3361,7 @@ class BoxACPAgent:
                 state.agent, checked_revision(), cancelled=lambda: state._history_cancel_requested,
             )
             state.source_text = ""
+            _bind_user_source_text(state, await run_session_io(_restored_user_source_text, log_store))
             state.pending_plan_approval = None
             state.waiting_for_user_input = False
             state.preloaded_skill_names.clear()
@@ -3213,16 +3434,25 @@ class BoxACPAgent:
             if discovery is not None:
                 discovery.update(prompt_meta.get("connector_discovery"),
                                  skipped_connector_id=skipped_connector_id, ready_only=skip_video)
+                snapshot = prompt_meta.get("connector_discovery")
+                if state.resume_params and state.resume_params.field_meta.get("connector_discovery") != snapshot:
+                    state.remember_binding_change(connector_discovery=snapshot)
             skill_tool = state.agent.tools.get("get_skill")
             if isinstance(skill_tool, GetSkillTool):
                 skill_tool.allow_component_setup = not (skip_video or skipped_connector_id)
                 skill_tool.skip_video_generation = skip_video
             selected_connector_ids = _connector_ids_from_meta(prompt_meta)
             if selected_connector_ids is not None:
+                if selected_connector_ids != state.selected_connector_ids:
+                    state.remember_binding_change(selected_connector_ids=sorted(selected_connector_ids))
                 state.selected_connector_ids.clear()
                 state.selected_connector_ids.update(selected_connector_ids)
             connector_statuses = _connector_statuses_from_meta(prompt_meta)
             if connector_statuses is not None:
+                if connector_statuses != state.connector_statuses or state.connector_status_unavailable:
+                    state.remember_binding_change(connector_statuses=[
+                        {"id": key, "name": name, "status": status} for key, name, status in connector_statuses
+                    ], connector_status_unavailable=False)
                 state.connector_statuses = connector_statuses
                 state.connector_status_unavailable = False
             else:
@@ -3230,6 +3460,10 @@ class BoxACPAgent:
                     prompt_meta
                 )
                 if connector_status_unavailable is not None:
+                    if connector_status_unavailable != state.connector_status_unavailable:
+                        state.remember_binding_change(connector_status_unavailable=connector_status_unavailable)
+                        if connector_status_unavailable:
+                            state.remember_binding_change(connector_statuses=None)
                     state.connector_status_unavailable = connector_status_unavailable
                     if connector_status_unavailable:
                         state.connector_statuses = None
@@ -3305,6 +3539,8 @@ class BoxACPAgent:
                 state.session_llm.max_output_tokens = requested_max_output_tokens
                 state.session_llm.set_auto_model_candidates(candidates)
                 state.agent.token_limit = requested_token_limit
+                if state.llm_binding != requested_llm_binding:
+                    state.remember_binding_change(llm_binding=requested_llm_binding)
                 state.llm_binding = requested_llm_binding
                 log.info(
                     "session/model_binding",
@@ -3409,6 +3645,8 @@ class BoxACPAgent:
             or state.upstream_session_id
             or turn_id
         )
+        if task_id != (state.current_task_id or state.upstream_session_id):
+            state.remember_binding_change(task_id=task_id)
         state.current_task_id = task_id
         task_context = TaskContext(
             session_id=state.upstream_session_id or session_id,
@@ -3436,6 +3674,8 @@ class BoxACPAgent:
             "sessionTitle",
         )
         if provided_title:
+            if provided_title != state.upstream_title:
+                state.remember_binding_change(title=provided_title)
             state.upstream_title = provided_title
         billing_session_id = state.upstream_session_id or session_id
         state.current_turn_id = turn_id
@@ -3682,7 +3922,7 @@ class BoxACPAgent:
         if state.skill_loader is not None:
             for skill_name in matched_skill_names:
                 skill = state.skill_loader.get_skill(skill_name)
-                if skill is not None and _connector_skill_is_available(
+                if skill is not None and getattr(skill, "source", None) == "connector" and _connector_skill_is_available(
                     skill, state.selected_connector_ids, getattr(state.agent, "connector_discovery", None)
                 ):
                     state.connector_skill_grants.add(skill.name)
@@ -4145,6 +4385,14 @@ class BoxACPAgent:
         )
 
     async def cancel(self, session_id: str, **meta: Any) -> None:
+        waking = self._waking_prompts.get(session_id)
+        if waking is not None:
+            turn_id, cancelled = waking
+            target_turn = _meta_string(meta, "turnId", "turn_id")
+            if meta.get("cancelReason") == "user" and target_turn and target_turn != turn_id:
+                return
+            cancelled.set()
+            return
         state = self._sessions.get(session_id)
         if state:
             if meta.get("cancelReason") == "user":
@@ -4255,6 +4503,37 @@ class BoxACPAgent:
 
     async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """Handle custom ACP extension methods (called as ``_<method>``)."""
+        handle = params.get("sessionId")
+        mcp_app = method.startswith("mcp/apps/")
+        session_method = method in {"goal", "inject", "cancel_inject", "request_wrap_up",
+                                    "memory_proposal_list", "memory_proposal_apply"} or mcp_app
+        if not session_method or not isinstance(handle, str):
+            return await self._dispatch_ext_method(method, params)
+        # Explicit rebinding revokes admission and settles MCP interaction receipts.
+        # Preserve the MCP-specific rejection while its previous owner is retiring.
+        state = self._sessions.get(handle)
+        if mcp_app and state is not None and state._mcp_apps_closing and handle not in self._retirements:
+            return await self._dispatch_ext_method(method, params)
+        state = await self._bound_session(handle)
+        if state is None:
+            if handle.startswith("acp-v1-"):
+                raise RequestError(-32012, "SESSION_RESUME_REQUIRED", {"code": "SESSION_RESUME_REQUIRED"})
+            return await self._dispatch_ext_method(method, params)
+        if mcp_app:
+            state.mcp_app_calls += 1
+        else:
+            state.extension_calls += 1
+        try:
+            return await self._dispatch_ext_method(method, params)
+        finally:
+            if mcp_app:
+                state.mcp_app_calls -= 1
+            else:
+                state.extension_calls -= 1
+            state.last_used = perf_counter()
+            self._trim_idle_sessions()
+
+    async def _dispatch_ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method in {"history/import", "history/import_cancel"}:
             from box_agent.session_import_jobs import HistoryImportJobError
 
@@ -5593,6 +5872,7 @@ class BoxACPAgent:
             def _clear_finished_task(completed: asyncio.Task[None]) -> None:
                 if state.follow_up_suggestions_task is completed:
                     state.follow_up_suggestions_task = None
+                    self._trim_idle_sessions()
 
             task.add_done_callback(_clear_finished_task)
 
@@ -6966,7 +7246,7 @@ async def run_acp_server(config: Config | None = None) -> None:
 
         connection = AgentSideConnection(
             create_adapter, StdioTransport(reader, writer, on_disconnect=shutdown_event.set),
-            # SDK 0.12.1 gates session/resume behind this flag. The other
+            # SDK 0.12.1 gates session/resume and session/close behind this flag. Other
             # gated lifecycle methods have no handler on BoxACPAgent.
             use_unstable_protocol=True,
         )

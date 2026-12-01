@@ -26,6 +26,72 @@ from box_agent.session_log import (
 )
 
 
+@pytest.mark.parametrize("failure_phase", ["before", "after"])
+def test_failed_stream_close_retains_writer_until_explicit_retry(tmp_path, failure_phase):
+    log = SessionLog.create(tmp_path, session_id="retry-close", cwd=tmp_path)
+    original = log._handle
+
+    class FailingClose:
+        attempts = 0
+
+        def __getattr__(self, name):
+            return getattr(original, name)
+
+        def close(self):
+            self.attempts += 1
+            if self.attempts == 1:
+                if failure_phase == "after":
+                    original.close()
+                raise OSError(errno.EIO, "temporary stream close failure")
+            original.close()
+
+    handle = log._handle = FailingClose()
+    try:
+        with pytest.raises(OSError, match="temporary stream close failure"):
+            log.close()
+        assert not log._closed
+        assert log.failed
+        assert original.closed == (failure_phase == "after")
+        with pytest.raises(SessionLogInUseError):
+            SessionLog.open(tmp_path, session_id="retry-close", cwd=tmp_path)
+        with pytest.raises(SessionLogDurabilityError):
+            log.stage_ignorable("input/context", {})
+        with pytest.raises(SessionLogDurabilityError):
+            log.append("goal/change", {})
+        log.close()
+        log.close()
+        assert log._closed and original.closed and handle.attempts == 2
+        SessionLog.open(tmp_path, session_id="retry-close", cwd=tmp_path).close()
+    finally:
+        log.close()
+
+
+@pytest.mark.parametrize("release_first", [False, True])
+def test_failed_lock_close_can_be_retried_without_releasing_twice(tmp_path, monkeypatch, release_first):
+    log = SessionLog.create(tmp_path, session_id="retry-unlock", cwd=tmp_path)
+    release = session_log_module._release_writer_lock
+    attempts = []
+
+    def fail_once(handle):
+        attempts.append(handle)
+        if len(attempts) == 1:
+            if release_first:
+                release(handle)
+            raise OSError(errno.EIO, "temporary lock close failure")
+        release(handle)
+
+    monkeypatch.setattr(session_log_module, "_release_writer_lock", fail_once)
+    try:
+        with pytest.raises(OSError, match="temporary lock close failure"):
+            log.close()
+        assert not log._closed and log._handle.closed
+        log.close()
+        log.close()
+        assert log._closed and len(attempts) == 2
+    finally:
+        log.close()
+
+
 @pytest.mark.asyncio
 async def test_cancelled_checkpoint_keeps_its_place_until_disk_write_finishes(tmp_path, monkeypatch):
     log = SessionLog.create(tmp_path, session_id="ordered", cwd=tmp_path)
@@ -1338,5 +1404,36 @@ def test_reset_then_append_and_compact_preserves_only_the_new_surface_after_reop
         assert projection.skills[0]["name"] == "method"
         assert any(event["type"] == "surface/reset" for event in reopened.events)
         assert any(event.get("data", {}).get("content") == "cleared history" for event in reopened.events)
+    finally:
+        reopened.close()
+
+
+def test_repeated_request_headers_reuse_memory_and_remain_independent_audit_records(tmp_path):
+    log = SessionLog.create(tmp_path, session_id="headers", cwd=tmp_path)
+    header = {"system": "instructions", "tools": [{"name": "reader"}]}
+    try:
+        for turn in (1, 2):
+            log.append("request/header", {"turn": turn, "header": header})
+        header["tools"][0]["name"] = "writer"
+        log.append("request/header", {"turn": 3, "header": header})
+        log.flush()
+        original = log.path.read_bytes()
+
+        def check(store):
+            events = store._events
+            assert events[0]["data"]["header"] is events[1]["data"]["header"]
+            assert events[1]["data"]["header"] is not events[2]["data"]["header"]
+            exported = store.event_page(0)
+            exported[0]["data"]["header"]["tools"].clear()
+            assert [e["data"]["header"]["tools"][0]["name"] for e in store.events] == ["reader", "reader", "writer"]
+            assert exported[1]["data"]["header"]["tools"] == [{"name": "reader"}]
+
+        check(log)
+    finally:
+        log.close()
+    reopened = SessionLog.open(tmp_path, session_id="headers", cwd=tmp_path)
+    try:
+        check(reopened)
+        assert reopened.path.read_bytes() == original
     finally:
         reopened.close()

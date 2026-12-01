@@ -199,6 +199,9 @@ async def test_cancel_load_by_request_id_releases_writer_before_resume(tmp_path,
         assert cancelled.value.data == {"code": "SESSION_REPLAY_CANCELLED"}
         assert not updates
 
+        # Resume now reads original inputs to restore provenance as well.
+        # Unblock disk reads only after proving cancellation released the writer.
+        release.set()
         await host.resume_session(str(tmp_path), session_id)
         result = await host.prompt(session_id, [{"type": "text", "text": "follow-up"}], turn_id="t4")
         assert result.stop_reason == "end_turn"

@@ -81,6 +81,7 @@ class WindowsSessionLock:
             self._api.CloseHandle(handle)
             raise error
         self._handle = handle
+        self._unlocked = False
 
     def _open(self, access: int, disposition: int) -> int:
         handle = self._api.CreateFileW(
@@ -90,9 +91,19 @@ class WindowsSessionLock:
             raise _last_error(self._path)
         return handle
 
+    @property
+    def closed(self) -> bool:
+        return self._handle is None
+
     def close(self) -> None:
+        if self.closed:
+            return
         try:
-            if not self._api.UnlockFileEx(self._handle, 0, 1, 0, ctypes.byref(_Overlapped())):
-                raise _last_error(self._path)
+            if not self._unlocked:
+                if not self._api.UnlockFileEx(self._handle, 0, 1, 0, ctypes.byref(_Overlapped())):
+                    raise _last_error(self._path)
+                self._unlocked = True
         finally:
-            self._api.CloseHandle(self._handle)
+            if not self._api.CloseHandle(self._handle):
+                raise _last_error(self._path)
+            self._handle = None
