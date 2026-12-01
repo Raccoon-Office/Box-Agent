@@ -80,7 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--model-binding-json",
-        help="complete ACP llm_binding JSON for automatic or advanced routing",
+        help="complete ACP llmBinding JSON for automatic or advanced routing",
     )
     return parser
 
