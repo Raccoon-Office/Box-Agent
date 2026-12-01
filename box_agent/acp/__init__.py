@@ -7688,7 +7688,7 @@ class BoxACPAgent:
             timeout = min(timeout, self._SESSION_PROGRESS_TIMEOUT_SECONDS)
         try:
             await asyncio.wait_for(
-                self._conn.session_update(session_id=session_id, update=update),
+                self._conn.session_update(session_id=session_id, update=update, turnId=turn_id),
                 timeout=timeout,
             )
         except asyncio.TimeoutError as exc:
