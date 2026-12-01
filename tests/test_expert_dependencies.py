@@ -359,21 +359,56 @@ def test_team_preflight_checks_only_members_kept_by_session_assembly(missing_ind
 @pytest.mark.parametrize("selection,field,count", [
     ("expert", "defaultSkills", 12),
     ("expert", "required_skills", 12),
-    ("expertTeam", "default_skills", 8),
+    ("leader", "defaultSkills", 8),
+    ("member", "default_skills", 8),
 ])
-def test_preflight_uses_session_normalized_skill_selection(selection, field, count):
-    kept = [f"tool-{index}" for index in range(count)]
-    profile = {"id": "custom", "name": "Custom", field: [*kept, "outside-selection"],
-               "skillBindings": [{"slug": name, "source": "TOOL"} for name in kept]}
-    meta = ({"expert": profile} if selection == "expert" else {
-        selection: {"id": "team", "name": "Team", "members": [profile]},
-    })
+@pytest.mark.parametrize("missing", ["bash", "tool-" + "x" * 320 + "-tail"])
+def test_preflight_checks_every_required_tool_regardless_of_order(selection, field, count, missing):
+    enabled = [f"tool-{index}" for index in range(count)]
+    failures = []
+    for names in ([missing, *enabled], [*enabled, missing]):
+        profile = {"id": "custom", "name": "Custom", field: names,
+                   "skillBindings": [{"slug": name, "source": "TOOL"} for name in names]}
+        meta = ({"expert": profile} if selection == "expert" else {"expertTeam": {
+            "id": "team", "name": "Team",
+            **({"leader": profile} if selection == "leader" else {"members": [profile]}),
+        }})
+        context = ExpertSessionContext.from_meta(meta)
+        with pytest.raises(ExpertDependencyError) as raised:
+            validate_expert_dependencies(meta, context, None, enabled)
+        failures.append(raised.value.dependencies)
+        assert context.skill_names() == names
+        assert [(item["name"], item["source"], item["state"], item["required"])
+                for item in raised.value.dependencies] == [(missing, "TOOL", "unavailable", True)]
+        validate_expert_dependencies(meta, context, None, [*enabled, missing])
+    assert failures[0] == failures[1]
+
+
+@pytest.mark.parametrize("selection", ["expert", "member"])
+def test_optional_dependencies_beyond_the_previous_limit_stay_optional(selection):
+    names = [f"optional-{index}" for index in range(13)]
+    profile = {"id": "custom", "name": "Custom", "optionalSkills": names}
+    meta = ({"expert": profile} if selection == "expert" else {"expertTeam": {
+        "id": "team", "name": "Team", "members": [profile],
+    }})
     context = ExpertSessionContext.from_meta(meta)
-    assert context.skill_names() == kept
-    validate_expert_dependencies(meta, context, None, kept)
-    with pytest.raises(ExpertDependencyError) as raised:
-        validate_expert_dependencies(meta, context, None, kept[1:])
-    assert [item["name"] for item in raised.value.dependencies] == [kept[0]]
+    assert context.skill_names() == names
+    validate_expert_dependencies(meta, context, None, ())
+
+
+def test_thirteenth_package_skill_keeps_its_exact_binding_and_catalog_source(tmp_path):
+    meta = _package_expert(tmp_path)
+    profile = meta["expert"]
+    tools = [f"tool-{index}" for index in range(12)]
+    profile["defaultSkills"] = [*tools, "review"]
+    profile["requiredSkills"] = []
+    profile["skillBindings"][:0] = [{"slug": name, "source": "TOOL"} for name in tools]
+    context, loader = _bound(meta)
+    directory = Path(profile["packageSnapshot"]["skills"][0]["directory"])
+    assert context.skill_bindings_by_directory[directory] == frozenset({"review"})
+    assert context.skill_bindings_by_path[directory / "SKILL.md"] == "review"
+    validate_expert_dependencies(meta, context, loader, tools)
+    assert loader.get_skill("review").source == "expert"
 
 
 @pytest.mark.parametrize("selection", ["expert_team", "expertTeam"])

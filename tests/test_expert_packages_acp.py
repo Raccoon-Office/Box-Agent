@@ -1232,6 +1232,94 @@ async def test_dependency_preflight_error_keeps_acp_connection_and_sessions_usab
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["new_session", "load_session", "resume_session"])
+@pytest.mark.parametrize("kind", ["expert", "team"])
+async def test_downloaded_tail_tool_rejection_preserves_logs_and_acp_sessions(
+    host, tmp_path, monkeypatch, entry, kind,
+):
+    from acp.agent.connection import AgentSideConnection
+    from acp.client.connection import ClientSideConnection
+    from box_agent.acp.stdio_compat import StdioTransport
+
+    received_text = asyncio.Queue()
+
+    class RecordingClient(Connection):
+        async def session_update(self, session_id, update, **meta):
+            await super().session_update(session_id, update, **meta)
+            if update.sessionUpdate == "agent_message_chunk" and update.content.type == "text":
+                received_text.put_nowait((session_id, update.content.text))
+
+    host._config.tools.enable_file_tools = True
+    enabled = ["read_file", "query_jsonl", "validate_table", "search_files", "write_file",
+               "append_file", "edit_file", "get_skill", "list_skills", "goal_read", "goal_write"]
+    local, remote = socket.socketpair()
+    client_reader, client_writer = await asyncio.open_connection(sock=local)
+    agent_reader, agent_writer = await asyncio.open_connection(sock=remote)
+    server = AgentSideConnection(host, StdioTransport(agent_reader, agent_writer), use_unstable_protocol=True)
+    host._conn = server
+    client = ClientSideConnection(RecordingClient(), StdioTransport(client_reader, client_writer))
+    try:
+        await asyncio.wait_for(client.initialize(protocol_version=1), 10)
+        cwd = str(tmp_path / "workspace")
+        first = await asyncio.wait_for(client.new_session(**new_params(tmp_path)), 10)
+        peer = await asyncio.wait_for(client.new_session(cwd=cwd), 10)
+        original = host._sessions[first.sessionId]
+        context_before, prompt_before = original.expert_context, original.agent.system_prompt
+        states_before = dict(host._sessions)
+        logs_before = {path: path.read_bytes()
+                       for path in (tmp_path / "profile" / "sessions").rglob("session.jsonl")}
+        assert logs_before
+        assert set(enabled) <= original.agent.tools.keys()
+        assert "bash" not in original.agent.tools
+
+        # The bundled method and eleven enabled tools put bash in position 13.
+        body = archive_bytes(kind, tool_requests=[*enabled, "bash"])
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, content=body))
+
+        async def prepare_meta(meta):
+            return await packages.prepare_expert_meta(meta, transport=transport)
+
+        monkeypatch.setattr(acp_module, "prepare_expert_meta", prepare_meta)
+        key = "expert" if kind == "expert" else "expertTeam"
+        selected = {key: reference(body)}
+        call = getattr(client, entry)
+        params = {"cwd": cwd, **binding_id(entry, first.sessionId), **selected}
+        with pytest.raises(RequestError) as error:
+            await asyncio.wait_for(call(**params), 10)
+        assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
+        assert [(item["name"], item["source"], item["state"], item["required"])
+                for item in error.value.data["dependencies"]] == [("bash", "TOOL", "unavailable", True)]
+        assert host._sessions.keys() == states_before.keys()
+        assert all(host._sessions[key] is state for key, state in states_before.items())
+        assert original.expert_context is context_before
+        assert original.agent.system_prompt == prompt_before
+        assert all(path.read_bytes() == before for path, before in logs_before.items())
+        for session_id in (first.sessionId, peer.sessionId):
+            response = await asyncio.wait_for(client.prompt(
+                session_id=session_id, prompt=[{"type": "text", "text": "continue"}],
+            ), 10)
+            assert response.stopReason == "end_turn"
+            assert await asyncio.wait_for(received_text.get(), 10) == (session_id, "done")
+
+        host._config.tools.enable_bash = True
+        retried = await asyncio.wait_for(call(**params), 10)
+        session_id = retried.sessionId if entry == "new_session" else first.sessionId
+        current = host._sessions[session_id]
+        profile = (current.expert_context.expert if kind == "expert"
+                   else current.expert_context.team.leader)
+        assert profile.default_skills == [f"method-{kind}", *enabled, "bash"]
+        assert set([*enabled, "bash"]) <= current.agent.tools.keys()
+        assert (await current.agent.tools["get_skill"].execute(f"method-{kind}")).success
+    finally:
+        await host.aclose()
+        await client.close()
+        await server.close()
+        client_writer.close()
+        agent_writer.close()
+        await asyncio.gather(client_writer.wait_closed(), agent_writer.wait_closed())
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["expert", "team"])
 @pytest.mark.parametrize("version,tool_name", [
     (1, "goal_read"), (1, "goal_write"),
