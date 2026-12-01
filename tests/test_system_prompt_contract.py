@@ -110,7 +110,8 @@ def test_system_prompt_requires_source_readback_before_reusing_record_facts():
     assert "先用工具回读将要引用的源记录或已核验报告" in prompt
     assert "摘要和助手先前写的说明不算这次回读" in prompt
     assert "只陈述排除或分组事实，不为每条记录补状态或原因" in prompt
-    assert "以实际产物回读结果逐项核对" in prompt
+    assert "关键数据、状态与用户验收项须有实际产物的核验证据" in prompt
+    assert "复用本轮已完成的对应检查" in prompt
 
 
 def test_system_prompt_keeps_user_prohibitions_during_error_recovery():

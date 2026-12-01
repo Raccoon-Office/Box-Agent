@@ -102,7 +102,14 @@ def test_large_table_guidance_requires_full_processing_and_validation(tools, exe
     assert "不得静默跳过" in table_rule
     assert "解析错误" in table_rule
     assert "记录数" in table_rule
-    assert "保存后重新读取" in table_rule
+    assert "全部最终产物" in table_rule
+    assert "一轮完整回读" in table_rule
+    assert "同时满足保存后和交付前的核验" in table_rule
+    assert "输入未改变且验收项已覆盖" in table_rule
+    assert "全部数值结论" in table_rule
+    assert "新增数字须先补计算与断言" in table_rule
+    assert "单位和币种只能依据输入或用户说明" in table_rule
+    assert "不得默认添加元、人民币等单位" in table_rule
     assert "逐条语义审阅" in table_rule
     assert "指定全文" in table_rule
     if executor == "bash":

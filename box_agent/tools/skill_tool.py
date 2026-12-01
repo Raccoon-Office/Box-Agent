@@ -58,8 +58,10 @@ class GetSkillTool(Tool):
             "Skill guidance does not grant tools or permission. Use list_skills for names and availability. "
             "After compaction, reread a missing method before resuming its work; a summary is insufficient. "
             "Only for an unrelated method, set not_needed_reason to explicitly defer it for this turn. "
-            "Before finishing, check every required deliverable in the method, including separate audit "
+            "Track every required deliverable in the method and verify each once, including separate audit "
             "receipts and sidecar files; values embedded in another report do not replace required files. "
+            "Reuse successful checks for unchanged inputs and files only when they cover the same requirements; "
+            "confirm the delivery checklist before finishing without repeating those checks. "
             + SKILL_USAGE_GUIDANCE
         )
 

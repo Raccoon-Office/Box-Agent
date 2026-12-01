@@ -83,7 +83,7 @@ Keep the scope proportional to the request. Covers, contents pages, tables, appe
 For requested tables, images, complex layout, or detailed formatting, use **docx-js** and the workflow below. Use the user's requested scope; the tutorial's examples are API references, not a checklist of features to add.
 
 1. **MANDATORY - READ ENTIRE FILE**: Read [`docx-js.md`](docx-js.md) (~500 lines) completely from start to finish. **NEVER set any range limits when reading this file.** Read the full file content for detailed syntax, critical formatting rules, and best practices before proceeding with document creation.
-2. Create a JavaScript/TypeScript file using Document, Paragraph, TextRun components (You can assume all dependencies are installed, but if not, refer to the dependencies section below)
+2. Save CommonJS generation scripts as `.cjs` under `$BOX_AGENT_SCRATCH_DIR` using Document, Paragraph, TextRun components. Use the managed Node command and module paths from the runtime context. The `.cjs` suffix works even when the script path belongs to a package with `"type": "module"`; do not save `require()` examples as `.js` or rename protected workspace files to recover. Use ESM syntax only when deliberately writing an ESM script.
 3. Export as .docx using Packer.toBuffer()
 
 ### Temporary files and recovery
@@ -221,6 +221,8 @@ pdftoppm -jpeg -r 150 -f 2 -l 5 document.pdf page  # Converts only pages 2-5
 - Avoid unnecessary print statements
 
 ## Dependencies
+
+Use the runtime context's known interpreters and module paths first. Do not preflight every dependency for a simple document. When a requested conversion, page-count check, or an actual failure requires discovery, run `python scripts/probe_environment.py` with the managed Python command. It reports each module and command independently; a missing optional utility is not proof that all document creation is unavailable. Read the individual results and choose only capabilities needed by the task. For example, use available `pypdf` for PDF page counts without requiring `pdfinfo`; rendering still requires an available converter and image tool. If a required capability has no valid alternative, report that specific unverified requirement rather than claiming success. Do not join independent optional probes with `&&`.
 
 Required dependencies (install if not available):
 

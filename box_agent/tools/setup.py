@@ -178,7 +178,7 @@ def build_sandbox_info_prompt(
 Python 代码通过 `execute_code` 在**隔离 Jupyter kernel** 中运行，和 host Python 独立：
 
 - **运行位置**：{location_line}
-- **状态持久**：同会话内变量、import、已加载数据保留到下一次调用；保持分步执行避免错误。
+- **状态持久**：同会话内变量、import、已加载数据保留到下一次调用；无需等待其他工具结果的读取、计算、生成和核验可在一次调用中按依赖顺序完成，需要外部结果或发现错误时再分步，不为分步本身增加调用。
 - **预装包**：pandas、numpy、matplotlib、seaborn、scikit-learn、openpyxl、xlrd、python-docx、pypdf、pdfplumber、reportlab、python-pptx、beautifulsoup4、lxml、pillow、requests、pyyaml、python-dateutil、chardet + 标准库——**不要重装**，会拖慢首次执行。
 - **装新包**：仅在确认缺失时安装，并确认目标解释器。kernel 可用时，可在 `execute_code` 内用 `%pip install <pkg>`；使用 shell 时，应通过目标解释器的 `-m pip` 安装，不能假定其他环境的包会被当前 kernel 使用。
 - **用 execute_code**：数据分析、可视化、CSV/Excel/JSON/图片读写、Word/PDF/PPT 处理、多步计算、需保留状态的脚本。
@@ -192,7 +192,7 @@ Python 代码通过 `execute_code` 在**隔离 Jupyter kernel** 中运行，和 
 Excel/Word/PDF/PowerPoint 优先在沙箱内用 Python 包，避免外部 CLI：
 
 - **Excel**：`pandas`+`openpyxl` 读写，`xlrd` 读 `.xls`；仅公式重算才考虑 LibreOffice。
-- **Word**：`python-docx` 读写；写入后用 `python-docx` 按文档实际结构读回核对一次（正文段落之外，含表格等写入的内容），不要转成图片或截图检查，除非用户要求版式；含修订（插入/删除标记）的文档 `python-docx` 读不全，改用 `pandoc --track-changes=all` 读回核对，pandoc 不可用时直接读 `word/document.xml` 中的 `w:ins`/`w:del`，都无法确认就在交付中注明修订未核对；跨格式转换也用 `pandoc`。
+- **Word**：`python-docx` 读写；写入后用 `python-docx` 按文档实际结构读回核对一次（正文段落之外，含表格等写入的内容）。生成器已有回执覆盖对应内容且文件未改时复用，不另做相同回读；回执未覆盖的表格、格式或页数等要求仍须核验。不要转成图片或截图检查，除非用户要求版式；含修订（插入/删除标记）的文档 `python-docx` 读不全，改用 `pandoc --track-changes=all` 读回核对，pandoc 不可用时直接读 `word/document.xml` 中的 `w:ins`/`w:del`，都无法确认就在交付中注明修订未核对；跨格式转换也用 `pandoc`。
 - **PDF**：`pypdf`（合并/拆分）、`pdfplumber`（文本/表格抽取）、`reportlab`（生成）。
 - **PowerPoint**：`python-pptx` 可用于读取、抽取、检查和编辑；复杂创作任务优先遵循已激活的格式 Skill。
 
