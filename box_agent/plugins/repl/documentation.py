@@ -232,7 +232,12 @@ history. Read the snapshot before picking the next ref.
   promptText: 'text'}` for a prompt. Follow the user's intent before accepting;
   observe the page again afterwards. A file chooser uses uploadFile instead.
 
-When human verification is visible, leave the page open and wait for the user. If switching from headless resets the session, reopen only the original navigation URL. Never replay the click, form submission or purchase that led to the challenge. After user confirmation, take a fresh snapshot in the same browser before continuing.
+The desktop host controls panel visibility in either launch mode and can retain
+profile cookies across a reset. Verify presentation and login state before reporting them.
+When human verification is visible, leave the page open and wait for the user. If the headless
+page cannot be shown and switching resets the session, reopen only the original navigation URL.
+Never replay the click, form submission or purchase that led to the challenge. After user
+confirmation, take a fresh snapshot in the same browser before continuing.
 
 Use tab.hover(ref), tab.pressKey('super+a') (Command+A on a Mac), and tab.scroll({deltaY: 450}).
 Tab rejects fn, F1–F12, Caps Lock and standalone modifier keys. Use tab.fill(ref, text)

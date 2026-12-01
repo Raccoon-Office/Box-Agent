@@ -984,6 +984,8 @@ async def test_managed_press_key_converts_valid_chords_and_rejects_invalid_befor
     for call in ["'a', {modifiers:4}", "'F1'", "'fn+a'", "'ctrl'", "'no-such-key'", "null", ""]:
         result = await js(runtime, f"await t.pressKey({call})")
         assert not result.success and "InvalidArguments: Tab.pressKey" in result.error
+        if call == "'no-such-key'":
+            assert "tab.getState()" in result.error and "tab.fill(ref, text)" in result.error
     assert press.calls == []
     for key, chord in [("super+a", "Meta+a"), ("shift+Left", "Shift+ArrowLeft"),
                        ("ctrl+alt+shift+a", "Alt+Control+Shift+A"), ("plus", "Shift++"),

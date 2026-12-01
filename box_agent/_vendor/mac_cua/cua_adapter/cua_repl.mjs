@@ -125,7 +125,12 @@ if (process.argv.includes('--self-test')) {
         if (Object.hasOwn(keyNames, lower)) names = keyNames[lower];
         else if (/^f(?:[1-9]|1[0-2])$/.test(lower)) names = [lower, null];
         else if (lower.length === 1 && lower.charCodeAt(0) < 128 && physicalKeys.includes(lower)) names = [lower, lower];
-        else throw invalid(`unknown key ${JSON.stringify(base)}; use typeText for exact text`);
+        else {
+            const hint = receiver === 'Tab'
+                ? 'get a fresh field ref with tab.getState(), then use tab.fill(ref, text) for exact text'
+                : 'use typeText for exact text';
+            throw invalid(`unknown key ${JSON.stringify(base)}; ${hint}`);
+        }
         if (receiver === 'Tab' && (names[1] === null || ['shift', 'ctrl', 'option', 'cmd'].includes(names[0]))) {
             throw invalid(`key ${JSON.stringify(base)} is unsupported by browser input`);
         }
