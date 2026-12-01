@@ -60,6 +60,8 @@ For parent-stop testing, send:
 
 After acceptance the parent model waits. Send `session/cancel` to the parent to stop that active parent turn and its direct device delegations. A separate `session.cancel` operation targets the exact child sessionId and turnId. The parent acknowledges Stop after recording it locally. Delivery to the device runs separately with a bounded RPC timeout and capped exponential backoff. It keeps the original operation ID across retries and across an opted-in reopen. A definitive rejection or terminal child event stops the retry loop. Device acceptance leaves child status unchanged until a child event arrives. To invoke the explicit cancellation tool, use the target from the start/send receipt. For example, send `{"operation":"session.cancel","deviceId":"<deviceId from receipt>","args":{"sessionId":"local-9","turnId":"t1"}}`.
 
+If the first explicit cancellation is definitively rejected, pending approvals can still be relayed. If an earlier attempt has an unknown outcome, keep approvals blocked while cancellation is unresolved.
+
 Deliver device progress through an id-bearing `_device/event` request:
 
 ```json
