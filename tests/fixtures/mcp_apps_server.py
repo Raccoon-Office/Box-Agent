@@ -74,6 +74,8 @@ async def call_tool(name, arguments):
     if record:
         with Path(record).open("a", encoding="utf-8") as stream:
             stream.write(json.dumps({"name": name, "arguments": arguments, "revision": revision}) + "\n")
+    if os.environ.get("MCP_APPS_FIXTURE_EXIT_AFTER_TOOL") == name:
+        os._exit(0)  # The peer accepted the call but cannot deliver its reply.
     flights = [{"id": index, "airline": ["Cathay Pacific", "United", "Air Canada", "ANA"][index % 4],
                 "departure": ["12:55", "14:10", "17:45", "21:05"][index % 4],
                 "price": 1020 + index * 9 + revision} for index in range(125)]

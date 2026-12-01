@@ -1368,6 +1368,8 @@ class BoxACPAgent:
         lite_llm: LLMClient | None = None,
     ):
         self._conn = conn
+        self._mcp_status_notice: asyncio.Task[None] | None = None
+        self._mcp_status_dirty = False
         from box_agent.session_import_jobs import HistoryImportJobs
         self._history_imports = HistoryImportJobs(self._notify_history_import_progress)
         self._plugin_runtime = create_application_runtime()
@@ -1380,7 +1382,7 @@ class BoxACPAgent:
         self._system_prompt = system_prompt
         self._sessions: dict[str, SessionState] = {}
         from .mcp_apps import McpAppsACP
-        self._mcp_apps = McpAppsACP(self._sessions, self._sync_current_mcp_registries)
+        self._mcp_apps = McpAppsACP(self._sessions, self._notify_mcp_status_changed)
         # Background services belong to a product session within this adapter,
         # not its replaceable ACP handle. No per-session owner cache is needed.
         self._process_owner_namespace = uuid4()
@@ -1421,6 +1423,9 @@ class BoxACPAgent:
         """Release sessions and application plugins, retaining interrupted owners."""
         self._closing = True
         async with self._close_lock:
+            if self._mcp_status_notice is not None:
+                self._mcp_status_notice.cancel()
+                await asyncio.gather(self._mcp_status_notice, return_exceptions=True)
             await self._history_imports.aclose()
             await self._mcp_apps.close()
             await self._close_sessions()
@@ -1681,6 +1686,26 @@ class BoxACPAgent:
         if not self._config.tools.mcp.deferred_loading_enabled:
             from box_agent.tools.mcp_loader import get_all_mcp_tools
             self._sync_mcp_registries(get_all_mcp_tools())
+
+    def _notify_mcp_status_changed(self) -> None:
+        self._sync_current_mcp_registries()
+        notify = getattr(self._conn, "ext_notification", None)
+        if notify is None or self._closing:
+            return
+        self._mcp_status_dirty = True
+        if self._mcp_status_notice is not None and not self._mcp_status_notice.done():
+            return
+
+        async def publish() -> None:
+            # Notification latency is independent of the card's recovery deadline.
+            while self._mcp_status_dirty and not self._closing:
+                self._mcp_status_dirty = False
+                try:
+                    await asyncio.wait_for(notify("mcp/status_changed", {}), timeout=1)
+                except Exception as exc:
+                    log.warn("mcp/status_notification_failed", error_type=type(exc).__name__)
+
+        self._mcp_status_notice = asyncio.create_task(publish(), name="mcp-status-notice")
 
     def _sub_agent_capability_state(self) -> str:
         """Expose MCP readiness without leaking configuration or permissions."""
@@ -4393,6 +4418,16 @@ class BoxACPAgent:
                 }
             except WorkspaceRegistryError as exc:
                 return {"error": str(exc)}
+        if method == "mcp/network_state":
+            self._require_accepting_requests()
+            online = params.get("online")
+            if not isinstance(online, bool):
+                raise RequestError(-32602, "online must be a boolean")
+            from box_agent.tools.mcp_loader import update_mcp_network_state
+            count = await update_mcp_network_state(
+                online, self._notify_mcp_status_changed, initial=params.get("initial") is True,
+            )
+            return {"reconnected": count}
         if method == "mcp/status":
             from box_agent.tools.mcp_loader import (
                 get_browser_isolation_status,

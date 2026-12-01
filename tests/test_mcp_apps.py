@@ -705,7 +705,8 @@ async def test_hosted_app_auth_rejects_changed_scope_at_transport(
         "flights", connection_type="streamable_http", url="https://fixture.example/mcp",
         auth=mcp_loader.DynamicBearerAuth(auth_file=str(login_file)),
     )
-    # Exercise a transport whose App identity has already been published.
+    # Exercise a live transport whose App identity has already been published.
+    connection.session = object()
     connection.auth.app_scope_bound = True
     monkeypatch.setattr(mcp_loader, "_mcp_connections", [connection])
     sent = []

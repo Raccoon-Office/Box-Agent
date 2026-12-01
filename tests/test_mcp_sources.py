@@ -288,6 +288,164 @@ def isolated_connector_runtime(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_same_connector_can_be_readded_while_cancelled_removal_finishes(
+    monkeypatch, isolated_connector_runtime,
+):
+    import asyncio
+    import sys
+
+    name = "restoring"
+    configured = {"mcpServers": {name: {"_connectorId": "fixture", "command": sys.executable,
+                                        "args": [str(Path(__file__).parent / "fixtures/mcp_apps_server.py")]}}}
+    monkeypatch.setattr(mcp_loader, "_mcp_retiring_connections", {})
+    monkeypatch.setattr(mcp_loader, "_mcp_interrupted_remotes", {})
+
+    async def update(config):
+        return await mcp_loader.replace_mcp_source("connector", config, ["fixture"])
+
+    assert (await update(configured))["success"]
+    original, = mcp_loader._mcp_connections
+    closing, release, joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    close = original._close_owned_connection
+    disconnect = original.disconnect
+
+    async def slow_close():
+        closing.set()
+        await release.wait()
+        await close()
+
+    async def join_close():
+        if closing.is_set():
+            joined.set()
+        await disconnect()
+
+    monkeypatch.setattr(original, "_close_owned_connection", slow_close)
+    monkeypatch.setattr(original, "disconnect", join_close)
+    removing = asyncio.create_task(update({"mcpServers": {}}))
+    readding = None
+    try:
+        await asyncio.wait_for(closing.wait(), 3)
+        removing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await removing
+        readding = asyncio.create_task(update(configured))
+        await asyncio.wait_for(joined.wait(), 3)
+        assert not readding.done() and not mcp_loader.get_mcp_tools_for_server(name)
+        release.set()
+        assert (await asyncio.wait_for(readding, 3))["success"]
+        replacement, = mcp_loader._mcp_connections
+        assert replacement is not original and mcp_loader.get_mcp_tools_for_server(name)
+        assert name in mcp_loader._mcp_server_definitions and not mcp_loader._mcp_retiring_connections
+        assert mcp_loader._mcp_status[name].state == "connected"
+    finally:
+        release.set()
+        await asyncio.gather(removing, return_exceptions=True)
+        if readding is not None:
+            await asyncio.gather(readding, return_exceptions=True)
+        for connection in mcp_loader._owned_mcp_connections():
+            await connection.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", ["fixture.test", "127.0.0.1", "127.1"])
+@pytest.mark.parametrize("change", ["remove", "disable", "interrupted", "different-source"])
+async def test_explicit_app_recovery_and_source_reconciliation_preserve_config_boundaries(
+    monkeypatch, tmp_path, isolated_connector_runtime, change, host,
+):
+    import asyncio
+    import httpx
+    from box_agent.tools import mcp_apps
+
+    config = tmp_path / "mcp.json"
+    login = tmp_path / "auth.json"
+    name = "inventory"
+    server = {"url": f"https://{host}/mcp"}
+    uri = "ui://inventory/page"
+    _write(config, {name: server})
+    login.write_text(json.dumps({"access_token": "fixture-first"}))
+    monkeypatch.setattr(mcp_loader, "_mcp_auth_file", str(login))
+    monkeypatch.setattr(mcp_loader, "_mcp_auth_token", "")
+    monkeypatch.setattr(mcp_loader, "_mcp_interrupted_remotes", {})
+    monkeypatch.setattr(mcp_loader, "_mcp_network_online", False)
+    monkeypatch.setattr(mcp_loader, "_mcp_network_epoch", 0)
+    monkeypatch.setattr(mcp_apps, "_host_enabled", True)
+    monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "true")
+    monkeypatch.setenv("RACCOON_PRIVATE_OFFICE_URL", f"https://{host}")
+    handshakes = []
+    calls = []
+    expired = False
+
+    async def handle(request):
+        if request.method != "POST":
+            return httpx.Response(405)
+        msg = json.loads(request.content)
+        method = msg["method"]
+        if expired and request.headers.get("mcp-session-id") == "1":
+            return httpx.Response(404)
+        if method == "initialize":
+            handshakes.append(str(request.url))
+            result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                      "serverInfo": {"name": name, "version": "1"}}
+        elif method.startswith("notifications/"):
+            return httpx.Response(202)
+        elif method == "tools/list":
+            result = {"tools": [{"name": "inventory", "inputSchema": {"type": "object"},
+                                 "_meta": {"ui": {"resourceUri": uri}}}]}
+        else:
+            assert method == "tools/call"
+            calls.append(msg["params"]["name"])
+            result = {"content": [{"type": "text", "text": "ok"}]}
+        return httpx.Response(200, headers={"mcp-session-id": str(len(handshakes))},
+                              json={"jsonrpc": "2.0", "id": msg["id"], "result": result})
+
+    def client(**options):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handle), **options)
+
+    monkeypatch.setattr(mcp_loader, "_mcp_http_client_options", lambda _: {"httpx_client_factory": client})
+    assert (await mcp_loader.reconnect_mcp_server(name))["success"]
+    original, = mcp_loader._mcp_connections
+    try:
+        if change in {"interrupted", "different-source"}:
+            expired = True
+            assert not (await original.tools[0].execute()).success
+            await asyncio.wait_for(asyncio.shield(original._connection_task), 2)
+            assert mcp_loader._mcp_status[name].state == "failed"
+            if host != "fixture.test":
+                assert await mcp_loader.update_mcp_network_state(True, lambda: None) == 0
+                assert len(handshakes) == 1
+            if change == "different-source":
+                _write(config, {name: {"url": f"https://{host}/other"}})
+        else:
+            _write(config, {} if change == "remove" else {name: {**server, "disabled": True}})
+
+        login.write_text(json.dumps({"access_token": "fixture-second"}))
+        if change == "interrupted":
+            assert await mcp_loader.prepare_mcp_app_connection(name, frozenset, lambda: None, retry_connection=True)
+            assert mcp_loader._mcp_status[name].state == "connected"
+            assert len(handshakes) == 2
+            assert (await mcp_loader.get_mcp_tools_for_server(name)[0].execute()).success
+            assert calls == ["inventory"]
+        elif change == "different-source":
+            await mcp_loader.update_mcp_network_state(False, lambda: None)
+            assert await mcp_loader.update_mcp_network_state(True, lambda: None) == 0
+            assert len(handshakes) == 1 and not calls
+        else:
+            updates = await mcp_loader.reconcile_mcp_sources("user")
+            action = "removed" if change == "remove" else "disabled"
+            assert updates["success"]
+            assert len(updates["results"]) == 1 and updates["results"][0]["action"] == action
+            assert not mcp_loader._mcp_connections and not mcp_loader.get_mcp_tool_catalog().snapshot()
+            assert mcp_loader._mcp_status[name].state == "disabled"
+            login.write_text(json.dumps({"access_token": "fixture-first"}))
+            with pytest.raises(mcp_apps.McpAppError, match="APP_SERVER_UNAVAILABLE"):
+                mcp_loader.current_mcp_app_binding(name, frozenset)
+            assert len(handshakes) == 1 and not calls
+    finally:
+        for connection in list(mcp_loader._mcp_connections):
+            await connection.disconnect()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("private_mode", [None, "false", "true"])
 @pytest.mark.parametrize("isolated", [False, True])
 @pytest.mark.parametrize("reconnect_first", [False, True])

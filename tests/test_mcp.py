@@ -1445,7 +1445,7 @@ class TestMCPServerConnectionTimeout:
             return object(), object()
 
         monkeypatch.setattr(mcp_loader, "AsyncExitStack", FakeExitStack)
-        monkeypatch.setattr(mcp_loader, "ClientSession", lambda *_args: FakeSession())
+        monkeypatch.setattr(mcp_loader, "ClientSession", lambda *_args, **_kwargs: FakeSession())
         monkeypatch.setattr(conn, "_connect_streamable_http", fake_transport)
 
         assert await conn.connect() is False

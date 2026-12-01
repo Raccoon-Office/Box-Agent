@@ -16,11 +16,14 @@ from datetime import date
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
+from functools import partial
+from ipaddress import ip_address
 from pathlib import Path
 from secrets import token_hex
 from typing import Any, Literal
 
 import httpx
+from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 
 
 class _MCPDeadline:
@@ -112,16 +115,16 @@ from .browser_tool_names import (
     public_browser_tool_text,
 )
 from .mcp_bootstrap import is_default_hosted_search_url
-from .mcp_session import ClientSession
 from .mcp_apps import (
     MCP_APP_MODEL_GUIDANCE,
     MCPAppsClientSession, McpAppError, UI_MIME_TYPE, bounded_json,
     bind_mcp_app_admission, check_mcp_app_dispatch,
     acapture_mcp_app_result, capture_raw_app_result, mcp_app_invocation,
-    mcp_app_result_is_host_only, mcp_apps_host_enabled, mcp_tool_allows,
+    is_mcp_app_interaction, mcp_app_result_is_host_only, mcp_apps_host_enabled, mcp_tool_allows,
     tool_visibility, ui_resource_uri,
 )
 from .mcp_tool_catalog import get_mcp_tool_catalog
+from .mcp_session import ClientSession, ReplyBodyLost, RequestNotSent, SessionRejected, preserve_tool_outcome_at_deadline
 from .mcp_sources import (
     McpConfigSource,
     ResolvedMcpServer,
@@ -1245,6 +1248,7 @@ class MCPTool(Tool):
         release_browser_runtime_after_call = False
         concurrency_slot_acquired = False
         waiting_for_concurrency_slot = self._concurrency_limiter is not None
+        awaiting_session_reply = None
 
         try:
             # Legacy shared-browser mode only: one Playwright stdio session for
@@ -1267,7 +1271,9 @@ class MCPTool(Tool):
                         ),
                     )
 
-            async with _timeout(timeout):
+            timer = _timeout(timeout)
+            app_call = is_mcp_app_interaction()
+            async with (preserve_tool_outcome_at_deadline(timer) if app_call else timer) as deadline:
                 if self._concurrency_limiter is not None:
                     await self._concurrency_limiter.acquire()
                     concurrency_slot_acquired = True
@@ -1337,12 +1343,17 @@ class MCPTool(Tool):
                     result = await self._call_hosted_search(call_arguments, call_options)
                 else:
                     check_mcp_app_dispatch()
+                    awaiting_session_reply = self._session
                     result = await self._session.call_tool(
                         self._remote_name,
                         arguments=call_arguments,
                         **call_options,
                     )
+                    awaiting_session_reply = None
 
+            if app_call and deadline.result is not None:
+                result = deadline.result
+                awaiting_session_reply = None
             host_only_result = mcp_app_result_is_host_only(self)
             try:
                 await acapture_mcp_app_result(self, result)
@@ -1497,6 +1508,13 @@ class MCPTool(Tool):
             return ToolResult(success=False, content="", error=str(e))
         except Exception as e:
             release_browser_runtime_after_call = browser_runtime_acquired
+            if (awaiting_session_reply is not None
+                    and (isinstance(e, ReplyBodyLost)
+                         or _report_terminal_session_error(self._server_name, awaiting_session_reply, e))
+                    and is_mcp_app_interaction()):
+                refused = isinstance(e, (RequestNotSent, SessionRejected))
+                code = "APP_SERVER_UNAVAILABLE" if refused else "MCP_APP_OUTCOME_UNKNOWN"
+                raise McpAppError(code) from e
             error = public_browser_tool_text(self._server_name, str(e))
             return ToolResult(
                 success=False,
@@ -1539,11 +1557,7 @@ class MCPTool(Tool):
                         if connection._active_search_calls == 0:
                             connection._search_calls_drained.set()
             except McpError as error:
-                expired = (
-                    error.error.code in (32600, -32000)
-                    and error.error.message == "Session terminated"
-                )
-                if attempt or not expired:
+                if attempt or not _is_terminated_session(error):
                     raise
                 _warn(f"[mcp] search session expired; reconnecting server={self._server_name!r}")
                 outcome = await reconnect_mcp_server(
@@ -1626,8 +1640,9 @@ async def _open_streamable_http(
     auth: httpx.Auth | None,
     connect_timeout: float,
     sse_read_timeout: float,
+    on_response: Callable | None = None,
 ):
-    """Open a Streamable HTTP transport on ``exit_stack`` and return (read, write).
+    """Open the SDK streams on ``exit_stack``, retaining the optional session-ID accessor.
 
     Shared by the per-server discovery connection and the per-session
     Playwright clients so both speak the same MCP 1.x / 2.x dialect.
@@ -1669,12 +1684,24 @@ async def _open_streamable_http(
             http_client.follow_redirects = False
         if _should_attach_mcp_session_header(url or ""):
             http_client.event_hooks.setdefault("request", []).append(_attach_mcp_session_header)
+        if on_response is not None:
+            http_client.event_hooks.setdefault("response", []).append(on_response)
         streams = await exit_stack.enter_async_context(
             streamable_http_client(url=url, http_client=http_client)
         )
     else:
         # MCP 1.x accepts transport configuration directly and returns
         # (read, write, get_session_id).
+        options = _mcp_http_client_options(url)
+        if on_response is not None and "httpx_client_factory" in parameters:
+            factory = options.get("httpx_client_factory", create_mcp_http_client)
+
+            def observed_client(**kwargs):
+                client = factory(**kwargs)
+                client.event_hooks.setdefault("response", []).append(on_response)
+                return client
+
+            options = {**options, "httpx_client_factory": observed_client}
         streams = await exit_stack.enter_async_context(
             streamable_http_client(
                 url=url,
@@ -1682,11 +1709,10 @@ async def _open_streamable_http(
                 timeout=connect_timeout,
                 sse_read_timeout=sse_read_timeout,
                 auth=auth,
-                **_mcp_http_client_options(url),
+                **options,
             )
         )
-    read_stream, write_stream = streams[:2]
-    return read_stream, write_stream
+    return streams
 
 
 _MCP_CONNECTION_CLOSE_TIMEOUT = 30.0
@@ -1750,6 +1776,7 @@ class MCPServerConnection:
         # Connection state
         self.last_error: str | None = None
         self.last_auth_status: int | None = None
+        self._connect_error: BaseException | None = None
         self.session: ClientSession | None = None
         self.exit_stack: AsyncExitStack | None = None
         self.tools: list[MCPTool] = []
@@ -1757,6 +1784,8 @@ class MCPServerConnection:
         self._connection_task: asyncio.Task[None] | None = None
         self._close_requested = asyncio.Event()
         self._close_error: BaseException | None = None
+        self._on_network_loss: Callable[[], object] | None = None
+        self._interrupted_source: str | None = None
         # ``stdio_http`` only: the server process we own and the per-session
         # client pool that hands every agent session its own BrowserContext.
         self.server_process: ManagedHttpServerProcess | None = None
@@ -1769,9 +1798,59 @@ class MCPServerConnection:
             return self.command or ""
         return self.url or self.command or ""
 
+    @property
+    def is_remote_http(self) -> bool:
+        if self.connection_type not in {"sse", "http", "streamable_http"}:
+            return False
+        try:
+            host = httpx.URL(self.url or "").host.rstrip(".").lower()
+        except httpx.InvalidURL:
+            return False
+        if not host or host == "localhost" or host.endswith(".localhost"):
+            return False
+        try:
+            address = ip_address(host)
+        except ValueError:
+            # Socket transports also accept numeric IPv4 forms such as 127.1.
+            # inet_aton parses only numbers and never performs a DNS lookup.
+            try:
+                address = ip_address(socket.inet_aton(host))
+            except (OSError, ValueError):
+                return True
+        address = getattr(address, "ipv4_mapped", None) or address
+        return not (address.is_loopback or address.is_unspecified)
+
     def _get_connect_timeout(self) -> float:
         """Get effective connect timeout."""
         return self.connect_timeout or _default_timeout_config.connect_timeout
+
+    def _remember_interrupted_source(self) -> None:
+        """Capture the published configuration before asynchronous transport teardown."""
+        if self in _mcp_connections and self._app_epoch is _mcp_connection_epochs.get(self.name):
+            definition = _mcp_server_definitions.get(self.name)
+            if definition is not None:
+                self._interrupted_source = definition.fingerprint
+
+    def _publish_interruption(self, auth_status: int | None = None) -> None:
+        if self not in _mcp_connections or self._app_epoch is not _mcp_connection_epochs.get(self.name):
+            return
+        if self._interrupted_source is not None and self.is_remote_http:
+            _mcp_interrupted_remotes[self.name] = self._interrupted_source
+        _record_status(self.name, "failed", error=self.last_error, auth_status=auth_status)
+        if self._on_network_loss is not None:
+            self._on_network_loss()
+
+    def _invalidate_session(self, reason: str) -> None:
+        if self._close_requested.is_set():
+            return
+        # The exit stack owns SDK teardown. Fence the dead session immediately so
+        # the next caller can join recovery even while its owner is unwinding.
+        self._close_requested.set()
+        self.last_error = reason
+        self.session = None
+        self.tools = []
+        self._remember_interrupted_source()
+        self._publish_interruption()
 
     def _get_sse_read_timeout(self) -> float:
         """Get effective SSE read timeout."""
@@ -1803,6 +1882,8 @@ class MCPServerConnection:
 
             self.tools = []
             self._close_error = None
+            self._on_network_loss = None
+            self._interrupted_source = None
             self._close_requested = asyncio.Event()
             ready = asyncio.get_running_loop().create_future()
             self._connection_task = asyncio.create_task(
@@ -1840,6 +1921,8 @@ class MCPServerConnection:
             self.last_error = str(error)
         finally:
             unexpected_stop = ready.done() and not self._close_requested.is_set()
+            if unexpected_stop:
+                self._remember_interrupted_source()
             self._close_requested.set()
             self.tools = []
             if self in _mcp_connections:
@@ -1853,12 +1936,15 @@ class MCPServerConnection:
             finally:
                 if not ready.done():
                     ready.set_result(False)
-                elif unexpected_stop:
-                    # An SDK background task may fail after initialization.
-                    self.last_error = self.last_error or "MCP connection task stopped unexpectedly"
-                    _warn(f"[mcp] connection:stopped server={self.name!r} error={self.last_error}")
-                    if self in _mcp_connections:
-                        _record_status(self.name, "failed", error=self.last_error)
+                else:
+                    if unexpected_stop:
+                        self.last_error = self.last_error or "MCP connection task stopped unexpectedly"
+                        _warn(f"[mcp] connection:stopped server={self.name!r} error={self.last_error}")
+                    # A concurrent request can report 401/403 while a previously
+                    # rejected session is unwinding. Publish the final auth evidence.
+                    auth_status = _mcp_auth_status(self._close_error)
+                    if unexpected_stop or (self._interrupted_source is not None and auth_status is not None):
+                        self._publish_interruption(auth_status)
 
     async def _wait_for_connection_close(self) -> None:
         task = self._connection_task
@@ -1897,6 +1983,7 @@ class MCPServerConnection:
     async def _connect_in_owner(self) -> bool:
         """Connect to the MCP server with timeout protection."""
         self.last_auth_status = None
+        self._connect_error = None
         connect_timeout = self._get_connect_timeout()
         started_at = time.monotonic()
         stage = "open-transport"
@@ -1938,6 +2025,7 @@ class MCPServerConnection:
 
             # Wrap connection with timeout
             async with _timeout(connect_timeout):
+                session_options = {}
                 if self.connection_type == "stdio_http":
                     stage = "spawn-http-server"
                     await self._start_multiplexed_server(connect_timeout)
@@ -1949,9 +2037,11 @@ class MCPServerConnection:
                 elif self.connection_type == "sse":
                     stage = "open-sse-transport"
                     read_stream, write_stream = await self._connect_sse()
+                    session_options["on_eof"] = partial(self._invalidate_session, "MCP SSE stream closed")
                 else:  # http / streamable_http
                     stage = "open-http-transport"
                     read_stream, write_stream = await self._connect_streamable_http()
+                    session_options["on_eof"] = partial(self._invalidate_session, "MCP HTTP stream closed")
 
                 _warn(
                     f"[mcp] connect:transport-open server={self.name!r} "
@@ -1960,7 +2050,7 @@ class MCPServerConnection:
 
                 # Enter client session context
                 session_class = MCPAppsClientSession if self.apps_enabled else ClientSession
-                session = await self.exit_stack.enter_async_context(session_class(read_stream, write_stream))
+                session = await self.exit_stack.enter_async_context(session_class(read_stream, write_stream, **session_options))
                 self.session = session
 
                 # Initialize the session
@@ -2066,6 +2156,7 @@ class MCPServerConnection:
             return True
 
         except TimeoutError as e:
+            self._connect_error = e
             self.last_error = f"Connection timed out after {connect_timeout}s during {stage}"
             cleanup_error = await _close_exit_stack()
             self.last_auth_status = _mcp_auth_status(e, cleanup_error)
@@ -2085,6 +2176,7 @@ class MCPServerConnection:
             return False
 
         except asyncio.CancelledError as e:
+            self._connect_error = e
             cleanup_error = await _close_exit_stack()
             self.last_auth_status = _mcp_auth_status(e, cleanup_error)
             self.last_error = _mcp_connection_error_message(e, cleanup_error)
@@ -2102,6 +2194,7 @@ class MCPServerConnection:
             return False
 
         except Exception as e:
+            self._connect_error = e
             cleanup_error = await _close_exit_stack()
             self.last_auth_status = _mcp_auth_status(e, cleanup_error)
             self.last_error = _mcp_connection_error_message(e, cleanup_error)
@@ -2229,14 +2322,29 @@ class MCPServerConnection:
 
     async def _connect_streamable_http(self):
         """Connect via Streamable HTTP transport with timeout parameters."""
-        return await _open_streamable_http(
+        # Keep the SDK session that opened this transport, including while its
+        # owner unpublishes it and another in-flight POST is receiving a reply.
+        transport_session = None
+
+        async def observe_response(response):
+            nonlocal transport_session
+            if transport_session is None:
+                transport_session = self.session
+            if transport_session is not None:
+                transport_session.observe_http_response(response, get_session_id)
+
+        get_session_id = None
+        streams = await _open_streamable_http(
             self.exit_stack,
             url=self.url,
             headers=self.headers,
             auth=self.auth,
             connect_timeout=self._get_connect_timeout(),
             sse_read_timeout=self._get_sse_read_timeout(),
+            on_response=observe_response,
         )
+        get_session_id = streams[2] if len(streams) > 2 and callable(streams[2]) else None
+        return streams[:2]
 
     # ------------------------------------------------------------------
     # stdio_http (Playwright multiplexing) helpers
@@ -2278,7 +2386,7 @@ class MCPServerConnection:
 
         async def _session_factory(exit_stack: AsyncExitStack) -> ClientSession:
             async with _timeout(connect_timeout):
-                read_stream, write_stream = await _open_streamable_http(
+                read_stream, write_stream, *_ = await _open_streamable_http(
                     exit_stack,
                     url=self.url or "",
                     headers=self.headers,
@@ -2306,7 +2414,7 @@ class MCPServerConnection:
             exit_stack.push_async_callback(process.stop)
             async with _timeout(connect_timeout):
                 await process.start(connect_timeout)
-                read_stream, write_stream = await _open_streamable_http(
+                read_stream, write_stream, *_ = await _open_streamable_http(
                     exit_stack, url=process.url, headers=self.headers, auth=self.auth,
                     connect_timeout=connect_timeout,
                     sse_read_timeout=self._get_sse_read_timeout(),
@@ -2345,11 +2453,38 @@ class MCPServerConnection:
             await self._wait_for_connection_close()
 
 
-# Global connections registry
+@dataclass(frozen=True)
+class _RetiringMcpConnection:
+    owner: MCPServerConnection
+    removed_source: ResolvedMcpServer | None
+
+
+# Unpublished connections remain owned until their transports finish closing.
 _mcp_connections: list[MCPServerConnection] = []
+_mcp_retiring_connections: dict[int, _RetiringMcpConnection] = {}
 _mcp_reconnect_locks: dict[str, asyncio.Lock] = {}
 _mcp_connection_epochs: dict[str, object] = {}
+_mcp_interrupted_remotes: dict[str, str] = {}
+_mcp_network_online: bool | None = None
+_mcp_network_epoch = 0
+_MCP_NETWORK_RECOVERY_DELAYS = (0, 2, 5)
+_mcp_recovery_jobs: set[asyncio.Task] = set()
 _mcp_source_reconcile_lock = asyncio.Lock()
+
+
+def _start_mcp_recovery(coro, name: str, on_done: Callable[[], None] | None = None) -> asyncio.Task:
+    task = asyncio.create_task(coro, name=name)
+    _mcp_recovery_jobs.add(task)
+
+    def finished(job: asyncio.Task) -> None:
+        _mcp_recovery_jobs.discard(job)
+        if not job.cancelled():
+            job.exception()  # A timed-out card may no longer be waiting for this result.
+            if on_done is not None:
+                on_done()
+
+    task.add_done_callback(finished)
+    return task
 
 
 def _begin_mcp_connection(name: str) -> object:
@@ -2450,27 +2585,50 @@ def get_all_mcp_tools() -> list:
     return [tool for connection in _mcp_connections for tool in connection.tools]
 
 
-async def disconnect_mcp_server(name: str) -> dict:
-    """Disconnect a named MCP server and return its removed tool names."""
+def _owned_mcp_connections() -> list[MCPServerConnection]:
+    return [*_mcp_connections, *(r.owner for r in _mcp_retiring_connections.values())]
+
+
+async def disconnect_mcp_server(name: str, *, remove_definition: bool = False) -> dict:
+    """Revoke a named server now and retain ownership through transport cleanup."""
     global _mcp_connections
+    _mcp_interrupted_remotes.pop(name, None)
     epoch = _begin_mcp_connection(name)
-    connections = [c for c in _mcp_connections if c.name == name]
+    connections = [c for c in _owned_mcp_connections() if c.name == name]
+    definition = _mcp_server_definitions.get(name)
+    removing = remove_definition or (definition is not None and any(
+        r.removed_source is definition for r in _mcp_retiring_connections.values()
+    ))
     _mcp_connections = [c for c in _mcp_connections if c.name != name]
     get_mcp_tool_catalog().remove_server(name)
     removed_tools = [t.name for conn in connections for t in conn.tools]
-    error = None
     for conn in connections:
-        try:
-            await conn.disconnect()
-        except Exception as failure:
-            error = str(failure)
-            if _mcp_connection_epochs.get(name) is epoch:
-                _mcp_connections.append(conn)
-        finally:
-            conn.tools = []
-    if _mcp_connection_epochs.get(name) is epoch:
+        conn.tools = []
+        _mcp_retiring_connections[id(conn)] = _RetiringMcpConnection(conn, definition if removing else None)
+
+    async def finish() -> dict:
+        error = None
+        for conn in connections:
+            try:
+                await conn.disconnect()
+            except Exception as failure:
+                error = str(failure)
+                if _mcp_connection_epochs.get(name) is epoch:
+                    _mcp_connections.append(conn)
+                    _mcp_retiring_connections.pop(id(conn), None)
+            else:
+                _mcp_retiring_connections.pop(id(conn), None)
+        if _mcp_connection_epochs.get(name) is not epoch:
+            return {"success": False, "superseded": True, "removedTools": removed_tools}
         _record_status(name, "failed" if error else "disabled", error=error)
-    return {"success": error is None, "removedTools": removed_tools, **({"error": error} if error else {})}
+        if removing and error is None and _mcp_server_definitions.get(name) is definition:
+            _mcp_server_definitions.pop(name, None)
+        return {"success": error is None, "removedTools": removed_tools, **({"error": error} if error else {})}
+
+    # A cancelled caller must not cancel the close or its final bookkeeping.
+    if connections:
+        return await asyncio.shield(finish())
+    return await finish()
 
 
 def _record_status(
@@ -2489,6 +2647,8 @@ def _record_status(
             auth_status = 401
         elif "HTTP 403" in error or "Authorization failed" in error:
             auth_status = 403
+    if state in {"connected", "disabled"} or auth_status in {401, 403}:
+        _mcp_interrupted_remotes.pop(name, None)
     definition = definition or _mcp_server_definitions.get(name)
     raw_description = definition.config.get("description") if definition else None
     description = (
@@ -2839,6 +2999,10 @@ def _resolve_registered_sources(config_path: str) -> dict[str, ResolvedMcpServer
         )
         sources.insert(user_index, connector_source)
         _mcp_sources = tuple(sources)
+    return _read_registered_servers(_mcp_sources)
+
+
+def _read_registered_servers(sources: tuple[McpConfigSource, ...]) -> dict[str, ResolvedMcpServer]:
     raw_reserved_names = os.environ.get("BOX_AGENT_RESERVED_MCP_SERVER_NAMES", "")
     reserved_names: set[str] = set()
     if raw_reserved_names:
@@ -2853,10 +3017,10 @@ def _resolve_registered_sources(config_path: str) -> dict[str, ResolvedMcpServer
         except json.JSONDecodeError:
             _warn("Ignoring invalid BOX_AGENT_RESERVED_MCP_SERVER_NAMES JSON")
     resolved = resolve_mcp_sources(
-        _mcp_sources,
-        _mcp_runtime_credential_versions,
+        sources,
+        _mcp_runtime_credential_versions.copy(),
         reserved_names,
-        _mcp_source_overrides,
+        _mcp_source_overrides.copy(),
     )
     for conflict in resolved.conflicts:
         _warn(f"Skipping conflicting MCP server: {conflict}")
@@ -2875,9 +3039,10 @@ def _resolve_registered_sources(config_path: str) -> dict[str, ResolvedMcpServer
             and not is_private_service_url(search.config["url"])
         ):
             servers.pop(HOSTED_WEB_SEARCH_SERVER_NAME)
-    if _cua_service is not None:
-        name = _cua_service.name
-        config = _cua_service.server_config
+    cua_service = _cua_service
+    if cua_service is not None:
+        name = cua_service.name
+        config = cua_service.server_config
         existing = servers.get(name)
         if existing and existing.config.get("disabled"):
             return servers  # Explicit disable always wins, including host mode.
@@ -3114,11 +3279,20 @@ async def load_mcp_tools_async(
 async def cleanup_mcp_connections():
     """Clean up all MCP connections."""
     global _mcp_connections, _mcp_server_definitions, _mcp_sources, _cua_service
+    global _mcp_network_online, _mcp_network_epoch
+    _mcp_network_online = None
+    _mcp_network_epoch += 1
+    _mcp_interrupted_remotes.clear()
     _mcp_connection_epochs.clear()
+    recovery_jobs = tuple(_mcp_recovery_jobs)
+    for job in recovery_jobs:
+        job.cancel()
+    if recovery_jobs:
+        await asyncio.gather(*recovery_jobs, return_exceptions=True)
     failed = []
     closed = []
     try:
-        for connection in _mcp_connections:
+        for connection in _owned_mcp_connections():
             try:
                 await connection.disconnect()
             except Exception as error:
@@ -3132,6 +3306,8 @@ async def cleanup_mcp_connections():
                 get_mcp_tool_catalog().remove_server(connection.name)
     finally:
         _mcp_connections = [connection for connection in _mcp_connections if connection not in closed]
+        for connection in closed:
+            _mcp_retiring_connections.pop(id(connection), None)
         if _cua_service is not None:
             await _cua_service.close()
             _cua_service = None
@@ -3152,11 +3328,23 @@ async def cleanup_mcp_connections():
 
 async def reconnect_mcp_server(
     name: str, *, expected_session: ClientSession | None = None,
+    retry_if: Callable[[ResolvedMcpServer | None], bool] | None = None,
+    wait_for_lock: bool = True,
 ) -> dict:
     """Serialize hot reconnects for one server name."""
     global _mcp_server_definitions
     lock = _mcp_reconnect_locks.setdefault(name, asyncio.Lock())
-    async with lock:
+    if wait_for_lock:
+        await lock.acquire()
+    else:
+        # A fair Lock can be unlocked and already promised to a waiter. Only its
+        # immediate acquire path may admit a prompt's opportunistic login refresh.
+        try:
+            async with _timeout(0):
+                await lock.acquire()
+        except TimeoutError:
+            return {"success": False, "skipped": True}
+    try:
         if expected_session is not None:
             current = next((conn for conn in _mcp_connections if conn.name == name), None)
             if current is None:
@@ -3168,7 +3356,24 @@ async def reconnect_mcp_server(
             await current._search_calls_drained.wait()
             if current not in _mcp_connections:
                 return {"success": False, "error": "MCP connection was removed during recovery"}
-        if _mcp_config_path:
+        if retry_if is not None:
+            # Recovery checks the latest enabled source before publishing anything.
+            # A slow config file must not hold up other ACP sessions.
+            definitions = _mcp_server_definitions
+            if _mcp_config_path:
+                try:
+                    definitions = await asyncio.to_thread(_read_registered_servers, _mcp_sources)
+                except (OSError, ValueError) as error:
+                    return {"success": False, "error": str(error)}
+            definition = definitions.get(name)
+            if not retry_if(definition):
+                connected = any(c.name == name and c.session is not None for c in _mcp_connections)
+                return {"success": connected, "skipped": True}
+            if definition is None or definition.config.get("disabled"):
+                retired = await _retire_mcp_server_locked(name, _mcp_server_definitions.get(name), definition)
+                return retired or {"success": True, "skipped": True}
+            _mcp_server_definitions[name] = definition
+        elif _mcp_config_path:
             try:
                 # Reading another server's new credential version does not mean
                 # its existing connection has used it. Update this server only.
@@ -3176,15 +3381,98 @@ async def reconnect_mcp_server(
                 if name in current:
                     _mcp_server_definitions[name] = current[name]
                 else:
-                    if name in _mcp_server_definitions or any(c.name == name for c in _mcp_connections):
+                    if name in _mcp_server_definitions or any(c.name == name for c in _owned_mcp_connections()):
                         # 过滤或删除配置后先撤销旧连接/工具，再移除定义，避免先重连时遗留可用工具。
-                        retired = await disconnect_mcp_server(name)
+                        retired = await disconnect_mcp_server(name, remove_definition=True)
                         if not retired.get("success"):
                             return retired
-                    _mcp_server_definitions.pop(name, None)
             except Exception as error:
                 return {"success": False, "error": str(error)}
         return await _reconnect_mcp_server_locked(name)
+    finally:
+        lock.release()
+
+
+def _start_network_recovery(name: str, epoch: int, on_reconnect: Callable[[], None]) -> asyncio.Task[bool] | None:
+    status = _mcp_status.get(name)
+    fingerprint = _mcp_interrupted_remotes.get(name)
+    lock = _mcp_reconnect_locks.get(name)
+    pending = lock is not None and lock.locked()
+    if status is not None and status.auth_status in {401, 403}:
+        # Teardown can establish an auth failure after a network retry was queued.
+        on_reconnect()
+        return None
+    if (epoch != _mcp_network_epoch or fingerprint is None or status is None
+            or not (status.state == "failed" or (pending and status.state == "connecting"))):
+        return None
+
+    def still_interrupted(definition: ResolvedMcpServer | None) -> bool:
+        # Under this server's lock: an attempt already in flight at the new
+        # online edge may have succeeded, or published a *new* failed status.
+        current = _mcp_status.get(name)
+        return (epoch == _mcp_network_epoch and current is not None and current.state == "failed"
+                and (current is status or pending)
+                and _mcp_interrupted_remotes.get(name) == fingerprint
+                and definition is not None and definition.fingerprint == fingerprint
+                and not definition.config.get("disabled"))
+
+    interrupted = next((c for c in _mcp_connections if c.name == name
+                        and c._interrupted_source == fingerprint and c._app_epoch is _mcp_connection_epochs.get(name)), None)
+    owner = interrupted._connection_task if interrupted is not None else None
+
+    async def recover() -> bool:
+        nonlocal status, pending
+        try:
+            if owner is not None and not owner.done():
+                async with _timeout(_MCP_CONNECTION_CLOSE_TIMEOUT):
+                    await asyncio.shield(owner)
+            for delay in _MCP_NETWORK_RECOVERY_DELAYS:
+                if delay:
+                    _warn(f"[mcp] network recovery retry server={name!r} delay_s={delay}")
+                    await asyncio.sleep(delay)
+                if epoch != _mcp_network_epoch or _mcp_interrupted_remotes.get(name) != fingerprint:
+                    return False
+                result = await reconnect_mcp_server(name, retry_if=still_interrupted)
+                if result.get("skipped") or result.get("superseded"):
+                    return False
+                # Capture this attempt before the next await. Other attempts must still win.
+                status, pending = _mcp_status.get(name), False
+                on_reconnect()
+                if result.get("success"):
+                    return True
+                if not result.get("retryable"):
+                    return False
+        except Exception as error:
+            _warn(f"[mcp] network recovery failed server={name!r} error={type(error).__name__}")
+            on_reconnect()
+        return False
+
+    return _start_mcp_recovery(recover(), f"mcp-network-recovery:{name}")
+
+
+async def update_mcp_network_state(online: bool, on_reconnect: Callable[[], None], *, initial: bool = False) -> int:
+    """Recover previously connected remote transports once per network restoration."""
+    global _mcp_network_online, _mcp_network_epoch
+    if _mcp_network_online is online or (initial and _mcp_network_online is None):
+        _mcp_network_online = online
+        return 0
+    _mcp_network_online = online
+    _mcp_network_epoch += 1
+    epoch = _mcp_network_epoch
+    if not online:
+        return 0
+
+    # An old stream can report its loss after the browser is already online.
+    # Only arm those existing transports; replacement connections get no retry loop.
+    for connection in _mcp_connections:
+        if connection.is_remote_http and connection._connection_task and not connection._connection_task.done():
+            connection._on_network_loss = partial(_start_network_recovery, connection.name, epoch, on_reconnect)
+    tasks = [task for name in _mcp_interrupted_remotes
+             if (task := _start_network_recovery(name, epoch, on_reconnect)) is not None]
+    if not tasks:
+        return 0
+    done, _ = await asyncio.wait(tasks, timeout=15)
+    return sum(task.result() for task in done if not task.cancelled())
 
 
 async def _mcp_startup_ready() -> bool:
@@ -3274,6 +3562,22 @@ async def replace_mcp_source(
         return result
 
 
+async def _retire_mcp_server_locked(name: str, before: ResolvedMcpServer | None,
+                                    after: ResolvedMcpServer | None) -> dict | None:
+    """Revoke the published tools and transport for a removed or disabled definition."""
+    if after is None:
+        result = await disconnect_mcp_server(name, remove_definition=True)
+        return {"name": name, "action": "removed", **result}
+    _mcp_server_definitions[name] = after
+    if before is None or not before.config.get("disabled", False) or any(
+        connection.name == name for connection in _owned_mcp_connections()
+    ):
+        result = await disconnect_mcp_server(name)
+        return {"name": name, "action": "disabled", **result}
+    _record_status(name, "disabled", definition=after)
+    return None
+
+
 async def _reconcile_mcp_sources_locked(
     source: str | None = None, connector_ids: list[str] | None = None,
 ) -> dict:
@@ -3295,24 +3599,7 @@ async def _reconcile_mcp_sources_locked(
         # close it. Return only after that same server's critical section ends.
         lock = _mcp_reconnect_locks.setdefault(name, asyncio.Lock())
         async with lock:
-            if after is None:
-                result = await disconnect_mcp_server(name)
-                if not result.get("success"):
-                    return {"name": name, "action": "removed", **result}
-                if before is not None:
-                    _record_status(name, "disabled", definition=before)
-                _mcp_server_definitions.pop(name, None)
-                return {"name": name, "action": "removed", **result}
-            _mcp_server_definitions[name] = after
-            if before is None or not before.config.get("disabled", False) or any(
-                connection.name == name for connection in _mcp_connections
-            ):
-                result = await disconnect_mcp_server(name)
-                if result.get("success"):
-                    _record_status(name, "disabled", definition=after)
-                return {"name": name, "action": "disabled", **result}
-            _record_status(name, "disabled", definition=after)
-            return None
+            return await _retire_mcp_server_locked(name, before, after)
 
     async def reconnect(name: str, action: str) -> dict:
         result = await reconnect_mcp_server(name)
@@ -3343,9 +3630,10 @@ async def _reconcile_mcp_sources_locked(
             continue
         if before is not None and before.fingerprint == after.fingerprint:
             status = _mcp_status.get(name)
-            # An unchanged configuration is not proof of a successful connection.
-            # Retry failures, but leave healthy or still-loading servers alone.
-            if status is None or status.state != "failed":
+            # Re-adding the same source while its old owner is retiring is a new
+            # activation. Join the close and publish a replacement before acknowledging.
+            removing = any(r.removed_source is before for r in _mcp_retiring_connections.values())
+            if not removing and (status is None or status.state != "failed"):
                 continue
         operations.append(reconnect(name, "added" if before is None else "modified"))
 
@@ -3380,7 +3668,9 @@ async def _reconnect_mcp_server_locked(name: str) -> dict:
         return {"success": False, "error": str(error)}
 
     if server_config.get("disabled"):
-        _record_status(name, "disabled", definition=definition)
+        retired = await _retire_mcp_server_locked(name, definition, definition)
+        if retired is not None and not retired["success"]:
+            return retired
         return {"success": False, "error": "Server is disabled", "configPath": definition.source_path}
 
     if _cua_service is not None and name == _cua_service.name:
@@ -3397,22 +3687,25 @@ async def _reconnect_mcp_server_locked(name: str) -> dict:
     catalog = get_mcp_tool_catalog()
     catalog.mark_server_loading(name)
     try:
-        # Drop any existing connection for this server. Searches wait on the
-        # per-server refresh marker until the replacement snapshot is stable.
-        old_conn = next((c for c in _mcp_connections if c.name == name), None)
+        # Revoke tools now, but keep ownership of the old transport until its
+        # teardown finishes. Global shutdown also joins it if this job is cancelled.
+        old_conn = next((c for c in _owned_mcp_connections() if c.name == name), None)
         if old_conn:
-            _mcp_connections = [c for c in _mcp_connections if c.name != name]
+            old_conn.tools = []
             catalog.remove_server(name)
             try:
                 await old_conn.disconnect()
+            except asyncio.CancelledError:
+                if not obsolete():
+                    _record_status(name, "failed", error="MCP reconnection cancelled", definition=definition)
+                raise
             except Exception as error:
                 if obsolete():
                     return superseded
-                old_conn.tools = []
-                _mcp_connections.append(old_conn)
-                catalog.remove_server(name)
                 _record_status(name, "failed", error=str(error), definition=definition)
                 return {"success": False, "error": str(error), "configPath": definition.source_path}
+            _mcp_connections = [c for c in _mcp_connections if c is not old_conn]
+            _mcp_retiring_connections.pop(id(old_conn), None)
             if obsolete():
                 return superseded
 
@@ -3436,6 +3729,17 @@ async def _reconnect_mcp_server_locked(name: str) -> dict:
                 conn._web_search_concurrency_limiter = getattr(old_conn, "_web_search_concurrency_limiter", None)
             success = await conn.connect()
         except asyncio.CancelledError:
+            owner = conn._connection_task if conn is not None else None
+            if owner is not None and not owner.done():
+                # The bounded startup cancellation expired. Retain only until this owner exits.
+                key, retiring = id(conn), _RetiringMcpConnection(conn, None)
+                _mcp_retiring_connections[key] = retiring
+
+                def released(_):
+                    if _mcp_retiring_connections.get(key) is retiring:
+                        del _mcp_retiring_connections[key]
+
+                owner.add_done_callback(released)
             if not obsolete():
                 _record_status(name, "failed", transport=transport_label, error="MCP reconnection cancelled")
             raise
@@ -3474,16 +3778,27 @@ async def _reconnect_mcp_server_locked(name: str) -> dict:
             error=conn.last_error,
             auth_status=conn.last_auth_status,
         )
-        return {"success": False, "error": conn.last_error or "connect() returned False", "configPath": definition.source_path}
+        result = {"success": False, "error": conn.last_error or "connect() returned False", "configPath": definition.source_path}
+        network_error = any(
+            isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, socket.gaierror))
+            for cause in (getattr(conn, "_connect_error", None), getattr(conn, "_close_error", None))
+            for error in _walk_exception_tree(cause)
+        )
+        if network_error and conn.is_remote_http and conn.last_auth_status is None:
+            result["retryable"] = True
+        return result
     finally:
         catalog.mark_server_ready(name)
 
 
 def _resolve_mcp_app_connection(
     server_name: str, *, server_identity: str | None, allowed_connector_ids: frozenset[str] | Callable[[], frozenset[str]],
+    completed_call: bool = False,
 ) -> MCPServerConnection:
     connection = next((item for item in _mcp_connections if item.name == server_name), None)
-    if connection is None or connection.session is None or not connection.apps_enabled:
+    if connection is None or not connection.apps_enabled:
+        raise McpAppError("APP_SERVER_UNAVAILABLE")
+    if not completed_call and (connection.session is None or connection._close_requested.is_set()):
         raise McpAppError("APP_SERVER_UNAVAILABLE")
     if (not connection.server_identity
             or (server_identity is not None and connection.server_identity != server_identity)
@@ -3503,49 +3818,89 @@ class McpAppBinding:
 
 
 def current_mcp_app_binding(
-    server_name: str, allowed_connector_ids: Callable[[], frozenset[str]],
+    server_name: str, allowed_connector_ids: Callable[[], frozenset[str]], *, completed_call: bool = False,
 ) -> McpAppBinding:
     connection = _resolve_mcp_app_connection(
-        server_name, server_identity=None, allowed_connector_ids=allowed_connector_ids,
+        server_name, server_identity=None, allowed_connector_ids=allowed_connector_ids, completed_call=completed_call,
     )
     return McpAppBinding(connection.server_identity, connection.app_generation)
 
 
 async def prepare_mcp_app_connection(
     server_name: str, selected_connectors: Callable[[], frozenset[str]], on_reconnect: Callable[[], None] | None,
-) -> None:
-    """Only an unbound historical open may wait for discovery or renew a stale transport."""
+    *, retry_connection: bool = False,
+) -> bool:
+    """Return whether this open used or joined a replacement connection."""
+    observed_status = _mcp_status.get(server_name) if retry_connection else None
+    initial_connection = next((item for item in _mcp_connections if item.name == server_name), None)
+    observed_epoch = _mcp_connection_epochs.get(server_name)
     async with _timeout(15):
         await wait_for_mcp_server(server_name)
+        if (observed_status is not None and observed_status.state in {"connected", "failed"}
+                and observed_status.auth_status not in {401, 403} and initial_connection is not None
+                and initial_connection in _mcp_connections and initial_connection._interrupted_source is not None
+                and initial_connection._app_epoch is observed_epoch
+                and _mcp_connection_epochs.get(server_name) is observed_epoch):
+            # The SDK owner knows it lost the transport but may still be closing.
+            # Its final status distinguishes an interruption from a 401/403.
+            owner = initial_connection._connection_task
+            if owner is not None and not owner.done():
+                await asyncio.shield(owner)
+            if observed_status.state == "connected" and _mcp_connection_epochs.get(server_name) is observed_epoch:
+                observed_status = _mcp_status.get(server_name)
+            await wait_for_mcp_server(server_name)
         connection = next((item for item in _mcp_connections if item.name == server_name), None)
-        if connection is None or connection.session is None:
+        if connection is None or connection.session is None or connection._close_requested.is_set():
             status = _mcp_status.get(server_name)
             if status and status.auth_status in {401, 403}:
                 raise McpAppError("APP_AUTH_REQUIRED")
-            return
-        if (not connection.apps_enabled or not isinstance(connection.auth, DynamicBearerAuth)
-                or not connection.auth.app_scope_changed()):
-            return
-        selected = selected_connectors()
-        if connection.connector_id is not None and connection.connector_id not in selected:
-            raise McpAppError("APP_CONNECTOR_DISABLED")
-        expected_session = connection.session
+            if retry_connection and status and status.state == "disabled":
+                raise McpAppError("APP_CONNECTOR_DISABLED")
+            if status is None or status is not observed_status or status.state != "failed":
+                return False
 
-        async def renew():
-            try:
-                return await reconnect_mcp_server(server_name, expected_session=expected_session)
-            finally:
-                if on_reconnect is not None:
-                    on_reconnect()
+            def retry_failed(definition: ResolvedMcpServer | None) -> bool:
+                # A disconnect revokes its epoch before cleanup publishes the final status.
+                # Another completed attempt also replaces the status, even on failure.
+                if (_mcp_status.get(server_name) is not observed_status
+                        or _mcp_connection_epochs.get(server_name) is not observed_epoch
+                        or any(r.owner.name == server_name for r in _mcp_retiring_connections.values())):
+                    return False
+                selected = selected_connectors()
+                if definition is None:
+                    raise McpAppError("APP_SERVER_UNAVAILABLE")
+                if (definition.config.get("disabled")
+                        or (definition.connector_id is not None and definition.connector_id not in selected)):
+                    raise McpAppError("APP_CONNECTOR_DISABLED")
+                return True
 
-        # Other opens share the reconnect lock. A view timing out must not
-        # cancel the replacement or leave ordinary tools bound to the old session.
-        result = await asyncio.shield(renew())
+            reconnect = reconnect_mcp_server(server_name, retry_if=retry_failed)
+        else:
+            if retry_connection and (
+                connection is not initial_connection or observed_epoch is not _mcp_connection_epochs.get(server_name)
+                or (observed_status is not None and observed_status.state != "connected")
+            ):
+                # This click joined a replacement while waiting, including when its login has since changed.
+                return True
+            if (not connection.apps_enabled or not isinstance(connection.auth, DynamicBearerAuth)
+                    or not connection.auth.app_scope_changed()):
+                return False
+            selected = selected_connectors()
+            if connection.connector_id is not None and connection.connector_id not in selected:
+                raise McpAppError("APP_CONNECTOR_DISABLED")
+            reconnect = reconnect_mcp_server(server_name, expected_session=connection.session)
+
+        # One card may time out while another is waiting for this shared handshake.
+        job = _start_mcp_recovery(reconnect, f"mcp-app-recovery:{server_name}", on_reconnect)
+        result = await asyncio.shield(job)
         if not result.get("success"):
             status = _mcp_status.get(server_name)
             if status and status.auth_status in {401, 403}:
                 raise McpAppError("APP_AUTH_REQUIRED")
+            if retry_connection and status and status.state == "disabled":
+                raise McpAppError("APP_CONNECTOR_DISABLED")
             raise McpAppError("APP_SERVER_UNAVAILABLE")
+        return True
 
 
 def resolve_mcp_app_tool(
@@ -3573,6 +3928,20 @@ def resolve_mcp_app_tool(
     if not mcp_tool_allows(tool, actor):
         raise McpAppError("APP_TOOL_NOT_ALLOWED")
     return tool
+
+
+def _is_terminated_session(error: McpError) -> bool:
+    return error.error.code in (32600, -32000) and error.error.message == "Session terminated"
+
+
+def _report_terminal_session_error(name: str, session: ClientSession | None, error: Exception) -> bool:
+    if not isinstance(error, (SessionRejected, ClosedResourceError, BrokenResourceError, EndOfStream)):
+        return False
+    for connection in _mcp_connections:
+        if session is not None and connection.name == name and connection.session is session:
+            connection._invalidate_session("MCP session closed")
+            break
+    return True
 
 
 def is_mcp_app_resource_not_found(
@@ -3623,12 +3992,15 @@ async def read_mcp_app_resource(
             raise McpAppError("APP_RESOURCE_NOT_ALLOWED")
 
     check_resource()
+    session = connection.session
     async with _timeout(connection._get_execute_timeout()):
         try:
-            response = await connection.session.read_resource(resource_uri)
+            response = await session.read_resource(resource_uri)
         except Exception as exc:
             if _mcp_auth_status(exc) is not None:
                 raise McpAppError("APP_AUTH_REQUIRED") from exc
+            if _report_terminal_session_error(server_name, session, exc):
+                raise McpAppError("APP_SERVER_UNAVAILABLE") from exc
             if isinstance(exc, McpError) and is_mcp_app_resource_not_found(exc.error, resource_uri):
                 raise McpAppError("APP_RESOURCE_NOT_FOUND") from exc
             raise
@@ -3649,8 +4021,8 @@ async def read_mcp_app_resource(
                     seen_cursors: set[str] = set()
                     while True:
                         listed = (
-                            await connection.session.list_resources()
-                            if cursor is None else await connection.session.list_resources(
+                            await session.list_resources()
+                            if cursor is None else await session.list_resources(
                                 params=types.PaginatedRequestParams(cursor=cursor),
                             )
                         )
@@ -3666,10 +4038,11 @@ async def read_mcp_app_resource(
                         if cursor is None or cursor in seen_cursors:
                             break
                         seen_cursors.add(cursor)
-                except (McpError, AttributeError):
+                except (McpError, AttributeError, ClosedResourceError, BrokenResourceError, EndOfStream) as exc:
                     # UI-only resources need not be listed. Missing policy remains
                     # restrictive in the host; this never loosens a declared CSP.
-                    pass
+                    if _report_terminal_session_error(server_name, session, exc):
+                        raise McpAppError("APP_SERVER_UNAVAILABLE") from exc
         current = _resolve_mcp_app_connection(
             server_name, server_identity=server_identity,
             allowed_connector_ids=allowed_connector_ids,
