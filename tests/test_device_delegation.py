@@ -1500,7 +1500,7 @@ async def test_delegation_provenance_requires_trusted_host_and_survives_load(tmp
         def __init__(self):
             self.updates = []
 
-        async def session_update(self, session_id, update):
+        async def session_update(self, session_id, update, **meta):
             self.updates.append(update)
 
     conn = Conn()
@@ -1584,7 +1584,7 @@ async def test_restart_after_wake_admission_before_model_response_reconciles_onc
             if params["update"]["state"] == "idle":
                 self.finished.set()
 
-        async def session_update(self, session_id, update):
+        async def session_update(self, session_id, update, **meta):
             self.updates.append(update)
 
     config = Config(agent=AgentConfig(workspace_dir=str(tmp_path)),
@@ -1674,7 +1674,7 @@ async def test_legacy_wake_resumes_without_its_persisted_instruction(tmp_path, l
             if params["update"]["state"] == "idle":
                 self.finished.set()
 
-        async def session_update(self, session_id, update):
+        async def session_update(self, session_id, update, **meta):
             self.updates.append(update)
 
     config = Config(agent=AgentConfig(workspace_dir=str(tmp_path)),
