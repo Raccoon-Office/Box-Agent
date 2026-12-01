@@ -198,6 +198,10 @@ def check_mcp_app_dispatch() -> None:
             raise McpAppError(error)
 
 
+def is_mcp_app_interaction() -> bool:
+    return _raw_capture.get() is not None
+
+
 def mcp_app_result_is_host_only(tool: Any) -> bool:
     return _raw_capture.get() is not None or bool(tool.mcp_ui_resource_uri and _capture.get() is not None)
 

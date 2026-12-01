@@ -2,13 +2,16 @@
 
 import asyncio
 import json
+import socket
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import anyio
+import httpx
 import pytest
 from mcp import types
 from mcp.server.lowlevel import Server
+from mcp.shared.message import SessionMessage
 
 from box_agent.tools import mcp_apps, mcp_loader
 from box_agent.tools.engine.execution import stream_tool_invocation
@@ -153,6 +156,78 @@ async def test_blocked_mcp_cancel_notification_does_not_hold_the_call_open():
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_sdk_write_refusal_is_known_even_with_the_read_stream_open():
+    send, peer_read = anyio.create_memory_object_stream()
+    peer_send, receive = anyio.create_memory_object_stream()
+    async with peer_send, mcp_loader.ClientSession(receive, send) as session:
+        await peer_read.aclose()
+        with pytest.raises(mcp_loader.RequestNotSent):
+            await asyncio.wait_for(session.send_ping(), 1)
+
+
+@pytest.mark.parametrize("taken", [False, True], ids=["refused-by-peer-close", "taken-at-eof"])
+async def test_queued_send_at_eof_uses_the_writer_handoff(taken):
+    send, peer_read = anyio.create_memory_object_stream()
+    peer_send, receive = anyio.create_memory_object_stream()
+    async with peer_read, peer_send, mcp_loader.ClientSession(receive, send) as session:
+        first = asyncio.create_task(session.send_ping())
+        await asyncio.wait_for(peer_read.receive(), 1)
+        queued = asyncio.create_task(session.send_ping())
+
+        async def wait_for_backpressure():
+            while not send.statistics().tasks_waiting_send:
+                await asyncio.sleep(0)
+
+        await asyncio.wait_for(wait_for_backpressure(), 1)
+        await peer_send.aclose()
+        await asyncio.wait_for(asyncio.shield(session._close_signal), 1)
+        if taken:
+            await asyncio.wait_for(peer_read.receive(), 1)
+        await peer_read.aclose()
+        accepted, waiting = await asyncio.wait_for(asyncio.gather(first, queued, return_exceptions=True), 2)
+        assert type(accepted) is anyio.ClosedResourceError
+        assert type(waiting) is (anyio.ClosedResourceError if taken else mcp_loader.RequestNotSent)
+
+
+@pytest.mark.parametrize("error_data", [None, {"source": "remote"}])
+async def test_concurrent_requests_keep_their_own_reply_or_http_refusal_at_eof(monkeypatch, error_data):
+    hooks = []
+
+    async def open_transport(*args, on_response, **kwargs):
+        hooks.append(on_response)
+        return None, None, lambda: "fixture-session"
+
+    monkeypatch.setattr(mcp_loader, "_open_streamable_http", open_transport)
+    connection = mcp_loader.MCPServerConnection("wire", "streamable_http", url="https://fixture.test/mcp")
+    await connection._connect_streamable_http()
+    send, peer_read = anyio.create_memory_object_stream(3)
+    peer_send, receive = anyio.create_memory_object_stream(3)
+    async with peer_read, peer_send, mcp_loader.ClientSession(receive, send) as session:
+        tasks = []
+        ids = []
+        for _ in range(3):
+            tasks.append(asyncio.create_task(session.send_ping()))
+            ids.append((await asyncio.wait_for(peer_read.receive(), 1)).message.root.id)
+        connection.session = session
+        # A response POST to a peer-initiated ping can share an ID with our outstanding request.
+        for frame in ({"id": ids[1], "result": {}}, {"id": ids[1], "error": {"code": -32600, "message": "bad"}},
+                      {"id": ids[0], "method": "ping"}):
+            request = httpx.Request("POST", connection.url, json={"jsonrpc": "2.0", **frame},
+                                    headers={"mcp-session-id": "fixture-session"})
+            await hooks[0](httpx.Response(404, request=request))
+        for request_id, code, message in [(ids[0], 32600, "Session terminated"),
+                                          (ids[1], types.CONNECTION_CLOSED, "Connection closed")]:
+            error = types.JSONRPCError(jsonrpc="2.0", id=request_id,
+                                       error=types.ErrorData(code=code, message=message, data=error_data))
+            await peer_send.send(SessionMessage(types.JSONRPCMessage(error)))
+        await peer_send.aclose()
+        refused, replied, missing = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 1)
+        assert isinstance(refused, mcp_loader.SessionRejected)
+        assert type(replied) is mcp_loader.McpError and replied.error.data == error_data
+        assert not mcp_loader._report_terminal_session_error("fixture", session, replied)
+        assert isinstance(missing, anyio.ClosedResourceError) and not isinstance(missing, mcp_loader.RequestNotSent)
 
 
 async def test_installed_config_loads_namespaced_tools_without_rewriting_config_or_wire_names(
@@ -334,6 +409,506 @@ async def test_cleanup_failure_is_reported_once_and_connection_can_retry(sdk_con
     assert state.transports == 0
 
 
+@pytest.mark.parametrize("edge", ["before_loss", "during_teardown", "after_loss", "manual_during_teardown",
+                                   "manual_and_online_during_teardown", "manual_disable_during_teardown"])
+async def test_network_restore_recovers_only_the_lost_remote_once(sdk_connection, monkeypatch, edge):
+    conn, state = sdk_connection
+    conn.connection_type, conn.url = "streamable_http", "https://remote.example/mcp"
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "_connect_streamable_http",
+                        mcp_loader.MCPServerConnection._connect_stdio)
+    definition = ResolvedMcpServer(conn.name, {"type": conn.connection_type, "url": conn.url},
+                                   "user", "test", None, None, "fixture.json", "configured")
+    for key, value in {
+        "_mcp_connections": [conn], "_mcp_server_definitions": {conn.name: definition}, "_mcp_status": {},
+        "_mcp_reconnect_locks": {}, "_mcp_connection_epochs": {}, "_mcp_interrupted_remotes": {},
+        "_mcp_recovery_jobs": set(), "_mcp_network_online": None, "_mcp_network_epoch": 0, "_mcp_config_path": None,
+    }.items():
+        monkeypatch.setattr(mcp_loader, key, value)
+    catalog = MCPToolCatalog()
+    monkeypatch.setattr(mcp_loader, "get_mcp_tool_catalog", lambda: catalog)
+    lost = state.transport_failure = asyncio.Event()
+    restored = asyncio.Event()
+    assert await conn.connect()
+    mcp_loader._replace_server_catalog(conn)
+    mcp_loader._record_status(conn.name, "connected")
+    owner = state.owners[0]
+    closing, release = asyncio.Event(), asyncio.Event()
+    close = conn._close_owned_connection
+
+    async def slow_close():
+        # A real transport may still be unwinding its cancelled SDK scopes.
+        with anyio.CancelScope(shield=True):
+            closing.set()
+            await release.wait()
+        await close()
+
+    during_teardown = edge.endswith("during_teardown")
+    manual_retry = None
+    if during_teardown:
+        monkeypatch.setattr(conn, "_close_owned_connection", slow_close)
+    try:
+        await mcp_loader.update_mcp_network_state(False, restored.set)
+        if edge == "before_loss":
+            assert await mcp_loader.update_mcp_network_state(True, restored.set) == 0
+            assert len(state.owners) == 1
+        state.transport_failure = None
+        lost.set()
+        if during_teardown:
+            await asyncio.wait_for(closing.wait(), 2)
+            assert conn._close_requested.is_set() and not owner.done()
+            if edge.startswith("manual"):
+                assert mcp_loader._mcp_status[conn.name].state == "connected"
+                manual_retry = asyncio.create_task(mcp_loader.prepare_mcp_app_connection(
+                    conn.name, frozenset, restored.set, retry_connection=True,
+                ))
+                await asyncio.sleep(0)
+                assert not manual_retry.done()
+            if edge == "manual_disable_during_teardown":
+                from dataclasses import replace
+
+                mcp_loader._mcp_server_definitions[conn.name] = replace(
+                    definition, config={**definition.config, "disabled": True},
+                )
+                release.set()
+                with pytest.raises(mcp_apps.McpAppError, match="APP_CONNECTOR_DISABLED"):
+                    await asyncio.wait_for(manual_retry, 2)
+                assert len(state.owners) == 1 and not state.calls
+                return
+            if edge != "manual_during_teardown":
+                assert await mcp_loader.update_mcp_network_state(True, restored.set) == 0
+            release.set()
+            if manual_retry is not None:
+                assert await asyncio.wait_for(manual_retry, 2)
+        await asyncio.wait_for(asyncio.shield(owner), 2)
+        if edge == "after_loss":
+            assert mcp_loader._mcp_status[conn.name].state == "failed"
+            await asyncio.gather(
+                mcp_loader.update_mcp_network_state(True, restored.set),
+                mcp_loader.update_mcp_network_state(True, restored.set),
+                mcp_loader.prepare_mcp_app_connection(conn.name, frozenset, restored.set, retry_connection=True),
+            )
+        await asyncio.wait_for(restored.wait(), 2)
+        assert await mcp_loader.update_mcp_network_state(True, restored.set) == 0
+        assert len(state.owners) == 2
+        assert mcp_loader._mcp_status[conn.name].state == "connected"
+        assert not state.calls
+        assert not mcp_loader._mcp_interrupted_remotes
+    finally:
+        release.set()
+        if manual_retry is not None:
+            await asyncio.gather(manual_retry, return_exceptions=True)
+        for connection in mcp_loader._mcp_connections:
+            await connection.disconnect()
+
+
+@pytest.mark.parametrize("online", ["manual", "before-loss", "during-teardown", "offline-again"])
+async def test_recovery_uses_the_auth_status_from_the_finished_owner(sdk_connection, monkeypatch, online):
+    conn, state = sdk_connection
+    conn.connection_type, conn.url = "streamable_http", "https://remote.example/mcp"
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "_connect_streamable_http",
+                        mcp_loader.MCPServerConnection._connect_stdio)
+    definition = ResolvedMcpServer(conn.name, {"url": conn.url}, "user", "x", None, None, "fixture", "source")
+    for attr, value in {
+        "_mcp_connections": [conn], "_mcp_status": {}, "_mcp_connection_epochs": {},
+        "_mcp_server_definitions": {conn.name: definition}, "_mcp_config_path": None, "_mcp_reconnect_locks": {},
+        "_mcp_interrupted_remotes": {}, "_mcp_recovery_jobs": set(), "_mcp_network_online": False, "_mcp_network_epoch": 0,
+    }.items():
+        monkeypatch.setattr(mcp_loader, attr, value)
+    catalog = MCPToolCatalog()
+    monkeypatch.setattr(mcp_loader, "get_mcp_tool_catalog", lambda: catalog)
+    assert await conn.connect()
+    mcp_loader._replace_server_catalog(conn)
+    mcp_loader._record_status(conn.name, "connected")
+    entered, release = asyncio.Event(), asyncio.Event()
+    close = conn._close_owned_connection
+
+    async def concurrent_auth_failure():
+        entered.set()
+        await release.wait()
+        await close()
+        request = httpx.Request("POST", conn.url)
+        httpx.Response(403, request=request).raise_for_status()
+
+    monkeypatch.setattr(conn, "_close_owned_connection", concurrent_auth_failure)
+    notices = []
+    def notify():
+        notices.append(mcp_loader._mcp_status[conn.name].auth_status)
+
+    network = None
+    if online == "before-loss":
+        assert await mcp_loader.update_mcp_network_state(True, notify) == 0
+    conn._invalidate_session("HTTP session rejected")
+    manual = asyncio.create_task(mcp_loader.prepare_mcp_app_connection(conn.name, frozenset, None, retry_connection=True))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert not manual.done()
+        if online in {"during-teardown", "offline-again"}:
+            network = asyncio.create_task(mcp_loader.update_mcp_network_state(True, notify))
+            await asyncio.sleep(0)
+            assert not network.done()
+            if online == "offline-again":
+                assert await mcp_loader.update_mcp_network_state(False, notify) == 0
+        release.set()
+        with pytest.raises(mcp_apps.McpAppError, match="APP_AUTH_REQUIRED"):
+            await asyncio.wait_for(manual, 2)
+        await asyncio.gather(*mcp_loader._mcp_recovery_jobs)
+        if network is not None:
+            assert await network == 0
+        assert notices == ([] if online == "manual" else [403])
+        assert mcp_loader._mcp_status[conn.name].auth_status == 403
+        assert not mcp_loader._mcp_interrupted_remotes and len(state.owners) == 1
+    finally:
+        release.set()
+        await asyncio.gather(manual, return_exceptions=True)
+        if network is not None:
+            await asyncio.gather(network, return_exceptions=True)
+        for connection in mcp_loader._mcp_connections:
+            await connection.disconnect()
+
+
+@pytest.mark.parametrize("mode", ["dns", "tcp", "connect-timeout", "unreachable", "auth", "offline", "disable", "manual"])
+async def test_online_recovery_waits_for_connectivity_and_respects_later_changes(monkeypatch, mode):
+    name, uri = "network-fixture", "ui://network-fixture/card"
+    definition = ResolvedMcpServer(name, {"type": "streamable_http", "url": "https://fixture.invalid/mcp"},
+                                   "user", "fixture", None, None, "fixture", "same")
+    for attr, value in {
+        "_mcp_connections": [], "_mcp_server_definitions": {name: definition}, "_mcp_status": {},
+        "_mcp_reconnect_locks": {}, "_mcp_connection_epochs": {}, "_mcp_interrupted_remotes": {},
+        "_mcp_recovery_jobs": set(), "_mcp_network_online": False, "_mcp_network_epoch": 0, "_mcp_config_path": None,
+        "_mcp_retiring_connections": {}, "_MCP_NETWORK_RECOVERY_DELAYS": (0, .02, .02),
+    }.items():
+        monkeypatch.setattr(mcp_loader, attr, value, raising=False)
+    catalog = MCPToolCatalog()
+    monkeypatch.setattr(mcp_loader, "get_mcp_tool_catalog", lambda: catalog)
+    monkeypatch.setattr(mcp_apps, "_host_enabled", True)
+    handshakes, calls, notices = [], [], []
+    expired, ready = False, False
+    failed = asyncio.Event()
+
+    async def handle(request):
+        if request.method != "POST":
+            return httpx.Response(405)
+        msg = json.loads(request.content)
+        method = msg["method"]
+        if expired and request.headers.get("mcp-session-id") == "session-1":
+            return httpx.Response(404)
+        if method == "initialize":
+            handshakes.append(method)
+            if expired and not ready and (mode == "unreachable" or len(handshakes) < 4):
+                if mode == "auth":
+                    return httpx.Response(403)
+                if mode == "dns":
+                    raise socket.gaierror(socket.EAI_NONAME, "DNS not ready")
+                failure = httpx.ConnectTimeout if mode == "connect-timeout" else httpx.ConnectError
+                raise failure("Connection not ready", request=request)
+            result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}, "resources": {}},
+                      "serverInfo": {"name": name, "version": "1"}}
+        elif method == "tools/list":
+            result = {"tools": [{"name": "generate", "inputSchema": {"type": "object"},
+                                 "_meta": {"ui": {"resourceUri": uri}}}]}
+        elif method == "tools/call":
+            calls.append(method)
+            result = {"content": [{"type": "text", "text": "saved result"}]}
+        elif method == "resources/read":
+            result = {"contents": [{"uri": uri, "mimeType": mcp_apps.UI_MIME_TYPE, "text": "<p>Saved card</p>",
+                                   "_meta": {"ui": {}}}]}
+        else:
+            return httpx.Response(202)
+        return httpx.Response(200, headers={"mcp-session-id": f"session-{len(handshakes)}"},
+                              json={"jsonrpc": "2.0", "id": msg["id"], "result": result})
+
+    def client(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handle), **kwargs)
+
+    monkeypatch.setattr(mcp_loader, "_mcp_http_client_options", lambda _: {"httpx_client_factory": client})
+    async def page():
+        binding = mcp_loader.current_mcp_app_binding(name, frozenset)
+        return await mcp_loader.read_mcp_app_resource(name, uri, server_identity=binding.server_identity,
+                    generation=binding.generation, allowed_connector_ids=frozenset, saved_ui_uri=uri)
+
+    def notify():
+        state = mcp_loader._mcp_status[name].state
+        notices.append(state)
+        if state == "failed":
+            failed.set()
+
+    assert (await mcp_loader.reconnect_mcp_server(name))["success"]
+    original, = mcp_loader._mcp_connections
+    recovery = None
+    try:
+        assert (await original.tools[0].execute()).success
+        expired = True
+        with pytest.raises(mcp_apps.McpAppError, match="APP_SERVER_UNAVAILABLE"):
+            await page()
+        recovery = asyncio.create_task(mcp_loader.update_mcp_network_state(True, notify))
+        await asyncio.wait_for(failed.wait(), 2)
+        if mode == "offline":
+            assert await mcp_loader.update_mcp_network_state(False, notify) == 0
+        elif mode == "disable":
+            assert (await mcp_loader.disconnect_mcp_server(name))["success"]
+        elif mode == "manual":
+            ready = True
+            assert await mcp_loader.prepare_mcp_app_connection(name, frozenset, None, retry_connection=True)
+        restored = mode in {"dns", "tcp", "connect-timeout"}
+        assert await asyncio.wait_for(recovery, 3) == int(restored)
+        assert len(handshakes) == (4 if restored or mode == "unreachable" else 3 if mode == "manual" else 2)
+        if restored or mode == "manual":
+            assert (await page())["contents"][0]["text"] == "<p>Saved card</p>"
+        if restored:
+            assert notices == ["failed", "failed", "connected"]
+        assert calls == ["tools/call"]
+    finally:
+        if recovery is not None:
+            recovery.cancel()
+            await asyncio.gather(recovery, return_exceptions=True)
+        for connection in mcp_loader._mcp_connections:
+            await connection.disconnect()
+
+
+async def test_latest_online_edge_survives_a_previous_handshake(monkeypatch):
+    name = "flapping-remote"
+    definition = ResolvedMcpServer(name, {"url": "https://remote.example/mcp"}, "user",
+                                   "fixture", None, None, "fixture.json", "same-config")
+    for attr, value in {
+        "_mcp_server_definitions": {name: definition}, "_mcp_config_path": None, "_mcp_connections": [],
+        "_mcp_reconnect_locks": {}, "_mcp_status": {}, "_mcp_network_online": None, "_mcp_network_epoch": 0,
+        "_mcp_recovery_jobs": set(), "_mcp_interrupted_remotes": {name: definition.fingerprint},
+    }.items():
+        monkeypatch.setattr(mcp_loader, attr, value)
+    mcp_loader._record_status(name, "failed")
+    started, release = asyncio.Event(), asyncio.Event()
+    attempts = []
+
+    async def handshake(server):
+        attempts.append(server)
+        mcp_loader._record_status(server, "connecting")
+        if len(attempts) == 1:
+            started.set()
+            await release.wait()
+            mcp_loader._record_status(server, "failed")
+            return {"success": False}
+        mcp_loader._record_status(server, "connected")
+        return {"success": True}
+
+    monkeypatch.setattr(mcp_loader, "_reconnect_mcp_server_locked", handshake)
+    changes = []
+    async def edge(online, *, initial=False):
+        return await mcp_loader.update_mcp_network_state(online, lambda: changes.append(name), initial=initial)
+
+    assert await edge(True, initial=True) == 0
+    assert not attempts
+    await edge(False)
+    old = asyncio.create_task(edge(True))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        await edge(False)
+        # The replacement preload is already online and missed the event.
+        latest = asyncio.create_task(edge(True, initial=True))
+        await asyncio.sleep(0)
+        assert len(attempts) == 1
+        assert await edge(True) == 0
+    finally:
+        release.set()
+        await old
+    assert await latest == 1
+    assert attempts == [name, name]
+    assert changes == [name, name]
+
+
+@pytest.mark.parametrize("loss", ["sse-eof", "sse-read-error", "expired-resource", "expired-tool", "stateless-404"])
+@pytest.mark.parametrize("manual", [True, False], ids=["manual", "online"])
+async def test_sdk_recovery_distinguishes_session_loss_from_missing_resources(monkeypatch, loss, manual):
+    name, uri = "transport-fixture", "ui://transport-fixture/card.html"
+    is_sse = loss.startswith("sse")
+    transport = "sse" if is_sse else "streamable_http"
+    definition = ResolvedMcpServer(name, {"type": transport, "url": "https://remote.example/mcp"},
+                                   "user", "fixture", None, None, "fixture.json", "configured")
+    for attr, value in {
+        "_mcp_config_path": None, "_mcp_server_definitions": {name: definition}, "_mcp_connections": [],
+        "_mcp_reconnect_locks": {}, "_mcp_connection_epochs": {}, "_mcp_status": {}, "_mcp_recovery_jobs": set(),
+        "_mcp_interrupted_remotes": {}, "_mcp_network_online": False, "_mcp_network_epoch": 0,
+    }.items():
+        monkeypatch.setattr(mcp_loader, attr, value)
+    catalog = MCPToolCatalog()
+    monkeypatch.setattr(mcp_loader, "get_mcp_tool_catalog", lambda: catalog)
+    monkeypatch.setattr(mcp_apps, "_host_enabled", True)
+    events = asyncio.Queue()
+    handshakes, business_calls = [], []
+    expired = False
+    hold_remaining = 0
+    posted, release_requests = asyncio.Event(), asyncio.Event()
+
+    class Events(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"event: endpoint\ndata: /messages\n\n"
+            while True:
+                event = await events.get()
+                if event is None:
+                    return
+                if isinstance(event, Exception):
+                    raise event
+                yield f"event: message\ndata: {json.dumps(event)}\n\n".encode()
+
+    async def handle(request):
+        nonlocal hold_remaining
+        if request.method == "GET" and is_sse:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Events())
+        if request.method != "POST":
+            return httpx.Response(405)
+        msg = json.loads(request.content)
+        method = msg["method"]
+        headers = {}
+        if method == "tools/call":
+            business_calls.append(msg["params"]["name"])
+        if hold_remaining and method in {"resources/read", "tools/call"}:
+            hold_remaining -= 1
+            if not hold_remaining:
+                posted.set()
+            if is_sse:
+                return httpx.Response(202)  # The replies would arrive on the SSE stream.
+            await release_requests.wait()
+        if expired and (request.headers.get("mcp-session-id") == "session-1" or loss == "stateless-404"):
+            return httpx.Response(404)
+        if method == "initialize":
+            handshakes.append(method)
+            if loss != "stateless-404":
+                headers = {"mcp-session-id": f"session-{len(handshakes)}"}
+            result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}, "resources": {}},
+                      "serverInfo": {"name": name, "version": "1"}}
+        elif method.startswith("notifications/"):
+            return httpx.Response(202)
+        elif method == "tools/list":
+            result = {"tools": [{"name": "generate", "inputSchema": {"type": "object"},
+                                 "_meta": {"ui": {"resourceUri": uri}}}]}
+        elif method == "tools/call":
+            result = {"content": [{"type": "text", "text": "generated"}]}
+        else:
+            assert method == "resources/read"
+            result = {"contents": [{"uri": uri, "mimeType": mcp_apps.UI_MIME_TYPE, "text": "<p>Card</p>",
+                                    "_meta": {"ui": {}}}]}
+        response = {"jsonrpc": "2.0", "id": msg["id"], "result": result}
+        if method == "resources/read" and msg["params"]["uri"] != uri:
+            message = "Connection closed" if msg["params"]["uri"].endswith("/downstream") else "Session terminated"
+            response = {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": message}}
+        if is_sse:
+            await events.put(response)
+            return httpx.Response(202)
+        return httpx.Response(200, headers=headers, json=response)
+
+    def client(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handle), **kwargs)
+
+    monkeypatch.setattr(mcp_loader, "_mcp_http_client_options", lambda _: {"httpx_client_factory": client})
+
+    async def page(resource_uri=uri):
+        binding = mcp_loader.current_mcp_app_binding(name, frozenset)
+        response = await mcp_loader.read_mcp_app_resource(
+            name, resource_uri, server_identity=binding.server_identity, generation=binding.generation,
+            allowed_connector_ids=frozenset, saved_ui_uri=resource_uri,
+        )
+        return response["contents"][0]["text"]
+
+    assert (await mcp_loader.reconnect_mcp_server(name))["success"]
+    original, = mcp_loader._mcp_connections
+    pending = []
+    try:
+        assert (await original.tools[0].execute()).success
+        for suffix in ("/downstream", "/expired-backend"):
+            with pytest.raises(mcp_loader.McpError):
+                await page(uri + suffix)
+            assert mcp_loader._mcp_status[name].state == "connected"
+            assert len(handshakes) == 1
+        assert await page() == "<p>Card</p>"
+        if loss != "stateless-404":
+            hold_remaining = 5
+            pending = [asyncio.create_task(page()) for _ in range(3)]
+            pending.append(asyncio.create_task(original.tools[0].execute()))
+            cancelled = asyncio.create_task(page())
+            pending.append(cancelled)
+            await asyncio.wait_for(posted.wait(), 2)
+            async def cancel_on_loss():
+                await original._close_requested.wait()
+                return cancelled.cancel()
+            cancellation = asyncio.create_task(cancel_on_loss())
+        if is_sse:
+            await events.put(None if loss == "sse-eof" else httpx.ReadError("fixture stream ended"))
+            await asyncio.wait_for(asyncio.shield(original._connection_task), 2)
+        else:
+            expired = True
+            if loss == "stateless-404":
+                with pytest.raises(mcp_loader.McpError):
+                    await page()
+                assert mcp_loader._mcp_status[name].state == "connected"
+                await mcp_loader.prepare_mcp_app_connection(name, frozenset, None, retry_connection=manual)
+                assert len(handshakes) == 1
+                return
+            elif loss == "expired-resource":
+                with pytest.raises(mcp_apps.McpAppError, match="APP_SERVER_UNAVAILABLE"):
+                    await page()
+            else:
+                # The peer rejected this tools/call's own POST with an expired session.
+                with mcp_apps.capture_raw_app_result(lambda _: None):
+                    with pytest.raises(mcp_apps.McpAppError, match="APP_SERVER_UNAVAILABLE"):
+                        await original.tools[0].execute()
+        assert mcp_loader._mcp_status[name].state == "failed"
+        results = await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), 2)
+        assert all(isinstance(error, mcp_apps.McpAppError) and error.code == "APP_SERVER_UNAVAILABLE"
+                   for error in results[:3])
+        assert not results[3].success
+        assert await cancellation
+        assert isinstance(results[4], asyncio.CancelledError)
+        if manual:
+            await mcp_loader.prepare_mcp_app_connection(name, frozenset, None, retry_connection=True)
+        else:
+            assert await mcp_loader.update_mcp_network_state(True, lambda: None) == 1
+        assert await page() == "<p>Card</p>"
+        assert len(handshakes) == 2
+        assert business_calls == ["generate"] * (3 if loss == "expired-tool" else 2)
+    finally:
+        release_requests.set()
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        for conn in mcp_loader._mcp_connections:
+            await conn.disconnect()
+
+
+@pytest.mark.parametrize("case", ["initial_failure", "disabled", "reauthorized_config", "auth", "removed"])
+async def test_network_restore_skips_ineligible_sources(monkeypatch, case):
+    name = "remote"
+    definition = ResolvedMcpServer(name, {"url": "https://example.test/mcp", "disabled": case == "disabled"},
+                                   "user", "test", None, None, "fixture.json", "current")
+    monkeypatch.setattr(mcp_loader, "_mcp_server_definitions", {} if case == "removed" else {name: definition})
+    monkeypatch.setattr(mcp_loader, "_mcp_connections", [])
+    monkeypatch.setattr(mcp_loader, "_mcp_config_path", None)
+    monkeypatch.setattr(mcp_loader, "_mcp_status", {})
+    monkeypatch.setattr(mcp_loader, "_mcp_reconnect_locks", {})
+    monkeypatch.setattr(mcp_loader, "_mcp_network_online", False)
+    monkeypatch.setattr(mcp_loader, "_mcp_network_epoch", 0)
+    interrupted = {} if case == "initial_failure" else {name: "old" if case == "reauthorized_config" else "current"}
+    monkeypatch.setattr(mcp_loader, "_mcp_interrupted_remotes", interrupted)
+    mcp_loader._record_status(name, "failed", auth_status=401 if case == "auth" else None)
+    attempts = []
+
+    async def unexpected_attempt(target):
+        attempts.append(target)
+        return {"success": False}
+
+    monkeypatch.setattr(mcp_loader, "_reconnect_mcp_server_locked", unexpected_attempt)
+    assert await mcp_loader.update_mcp_network_state(True, lambda: None) == 0
+    assert not attempts
+
+
+@pytest.mark.parametrize(("transport", "url"), [
+    ("stdio", None), ("stdio_http", None), ("streamable_http", "http://127.0.0.2/mcp"),
+    ("sse", "http://[::1]/sse"), ("http", "http://service.localhost/mcp"),
+    ("http", "http://127.1/mcp"), ("http", "http://2130706433/mcp"),
+    ("http", "http://0x7f000001/mcp"), ("http", "http://0/mcp"),
+])
+def test_network_restore_excludes_local_transports(transport, url):
+    assert not mcp_loader.MCPServerConnection("local", transport, url=url).is_remote_http
+
+
 async def test_reconnect_after_transport_failure_replaces_closed_connection(
     sdk_connection, monkeypatch, capsys,
 ):
@@ -448,6 +1023,166 @@ async def test_cleanup_failure_is_not_hidden_by_connection_registry(monkeypatch,
         assert conn in mcp_loader._mcp_connections
     assert mcp_loader._mcp_status["blocked"].state == "failed"
     assert mcp_loader.get_all_mcp_tools() == []
+
+
+@pytest.fixture
+def recovery_transport(sdk_connection, monkeypatch):
+    conn, state = sdk_connection
+    conn.connection_type, conn.url = "streamable_http", "https://remote.example/mcp"
+    monkeypatch.setattr(mcp_loader.MCPServerConnection, "_connect_streamable_http",
+                        mcp_loader.MCPServerConnection._connect_stdio)
+    definition = ResolvedMcpServer(conn.name, {"url": conn.url}, "user", "test", None, None, "fixture", "v1")
+    for attr, value in {
+        "_mcp_connections": [], "_mcp_server_definitions": {conn.name: definition}, "_mcp_status": {},
+        "_mcp_reconnect_locks": {}, "_mcp_connection_epochs": {}, "_mcp_interrupted_remotes": {},
+        "_mcp_recovery_jobs": set(), "_mcp_network_online": False, "_mcp_network_epoch": 0, "_mcp_config_path": None,
+        "_mcp_source_overrides": {}, "_mcp_credential_targets": {}, "_mcp_initial_connections": {},
+        "_mcp_initial_connections_ready": None, "_mcp_sources": (), "_cua_service": None,
+        "_mcp_retiring_connections": {},
+    }.items():
+        monkeypatch.setattr(mcp_loader, attr, value)
+    catalog = MCPToolCatalog()
+    monkeypatch.setattr(mcp_loader, "get_mcp_tool_catalog", lambda: catalog)
+    return conn, state, definition, catalog
+
+
+async def test_network_recovery_reports_failure_when_old_transport_cleanup_times_out(recovery_transport, monkeypatch):
+    conn, state, _, _ = recovery_transport
+    mcp_loader._mcp_connections.append(conn)
+    assert await conn.connect()
+    mcp_loader._replace_server_catalog(conn)
+    mcp_loader._record_status(conn.name, "connected")
+    owner = conn._connection_task
+    state.closing, state.release_close = asyncio.Event(), asyncio.Event()
+    monkeypatch.setattr(mcp_loader, "_MCP_CONNECTION_CLOSE_TIMEOUT", .05)
+    notices = []
+
+    def notify():
+        notices.append(mcp_loader._mcp_status[conn.name].state)
+
+    try:
+        conn._invalidate_session("MCP HTTP stream closed")
+        await asyncio.wait_for(state.closing.wait(), 2)
+        assert await mcp_loader.update_mcp_network_state(True, notify) == 0
+        assert notices == ["failed"]
+        assert not owner.done()
+        state.release_close.set()
+        await asyncio.wait_for(asyncio.shield(owner), 2)
+        assert await mcp_loader.update_mcp_network_state(True, notify) == 0
+        assert notices == ["failed"]
+        assert len(state.owners) == 1 and not state.calls
+    finally:
+        state.release_close.set()
+        await mcp_loader.cleanup_mcp_connections()
+
+
+@pytest.mark.parametrize("operation", ["network-reconnect", "disable", "remove"])
+async def test_shutdown_joins_the_old_transport(recovery_transport, monkeypatch, operation):
+    conn, state, definition, catalog = recovery_transport
+    mcp_loader._mcp_connections.append(conn)
+    assert await conn.connect()
+    mcp_loader._replace_server_catalog(conn)
+    owner = conn._connection_task
+    state.closing, state.release_close = asyncio.Event(), asyncio.Event()
+    closing_for_retry, closing_for_shutdown = asyncio.Event(), asyncio.Event()
+    disconnect = conn.disconnect
+
+    async def join_owner():
+        if asyncio.current_task() is shutdown:
+            closing_for_shutdown.set()
+        else:
+            closing_for_retry.set()
+        await disconnect()
+
+    monkeypatch.setattr(conn, "disconnect", join_owner)
+    if operation == "network-reconnect":
+        conn._invalidate_session("test transport lost")
+        await asyncio.wait_for(state.closing.wait(), 2)
+        retry = asyncio.create_task(mcp_loader.update_mcp_network_state(True, lambda: None))
+    else:
+        from dataclasses import replace
+
+        disk = {} if operation == "remove" else {
+            conn.name: replace(definition, config={**definition.config, "disabled": True}),
+        }
+        monkeypatch.setattr(mcp_loader, "_mcp_config_path", "fixture.json")
+        monkeypatch.setattr(mcp_loader, "_read_registered_servers", lambda _: disk)
+        retry = asyncio.create_task(mcp_loader.reconnect_mcp_server(conn.name, retry_if=lambda _: True))
+    shutdown = None
+    try:
+        if operation == "network-reconnect":
+            async def recovery_started():
+                while not mcp_loader._mcp_recovery_jobs:
+                    await asyncio.sleep(0)
+
+            await asyncio.wait_for(recovery_started(), 2)
+            assert not retry.done()
+        else:
+            await asyncio.wait_for(closing_for_retry.wait(), 2)
+            await asyncio.wait_for(state.closing.wait(), 2)
+            assert conn not in mcp_loader._mcp_connections and not catalog.snapshot()
+            assert not mcp_loader.get_all_mcp_tools()
+            retry.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await retry
+        shutdown = asyncio.create_task(mcp_loader.cleanup_mcp_connections())
+        await asyncio.wait_for(closing_for_shutdown.wait(), 2)
+        assert not shutdown.done() and not owner.done()
+        assert not mcp_loader.get_all_mcp_tools()
+    finally:
+        state.release_close.set()
+        await asyncio.gather(retry, owner, return_exceptions=True)
+        if shutdown is not None:
+            await shutdown
+    assert owner.done() and not mcp_loader._mcp_retiring_connections
+    assert not mcp_loader._mcp_connections and not mcp_loader._mcp_recovery_jobs
+    assert not mcp_loader._mcp_status and not mcp_loader._mcp_server_definitions
+
+
+async def test_shutdown_joins_the_unpublished_handshake_after_a_card_times_out(recovery_transport, monkeypatch):
+    conn, state, _, catalog = recovery_transport
+    monkeypatch.setattr(mcp_loader, "_build_connection", lambda _: conn)
+    mcp_loader._record_status(conn.name, "failed")
+    state.stall = asyncio.Event()
+    card = asyncio.create_task(mcp_loader.prepare_mcp_app_connection(conn.name, frozenset, None, retry_connection=True))
+    try:
+        await asyncio.wait_for(state.stall.wait(), 2)
+        owner = conn._connection_task
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(card, 0)
+        assert not owner.done() and not mcp_loader._mcp_connections
+        await asyncio.wait_for(mcp_loader.cleanup_mcp_connections(), 2)
+        assert owner.done() and state.transports == 0
+        assert not mcp_loader._mcp_recovery_jobs and not catalog.snapshot()
+    finally:
+        card.cancel()
+        await asyncio.gather(card, return_exceptions=True)
+        if conn._connection_task is not None and not conn._connection_task.done():
+            conn._connection_task.cancel()
+            await conn.disconnect()
+
+
+async def test_card_can_retry_after_cancelled_handshake_finishes_closing(recovery_transport, monkeypatch):
+    conn, state, _, _ = recovery_transport
+    monkeypatch.setattr(mcp_loader, "_build_connection", lambda _: conn)
+    monkeypatch.setattr(mcp_loader, "_MCP_CONNECTION_CLOSE_TIMEOUT", .05)
+    state.stall, state.closing, state.release_close = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    attempt = asyncio.create_task(mcp_loader.reconnect_mcp_server(conn.name))
+    try:
+        await asyncio.wait_for(state.stall.wait(), 2)
+        owner = conn._connection_task
+        attempt.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(attempt, 2)
+        assert not owner.done()
+        state.release_close.set()
+        await asyncio.wait_for(asyncio.shield(owner), 2)
+        state.stall = None
+        assert await mcp_loader.prepare_mcp_app_connection(conn.name, frozenset, None, retry_connection=True)
+        assert state.transports == 1
+    finally:
+        state.release_close.set()
+        await mcp_loader.cleanup_mcp_connections()
 
 
 async def test_cancelled_global_cleanup_keeps_unfinished_connections_for_retry(monkeypatch):

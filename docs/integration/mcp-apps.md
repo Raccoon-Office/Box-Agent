@@ -41,7 +41,7 @@ Seko，或继续该指定任务的图片修改时使用 Seko；无关新任务�
 
 | 方法 | 参数 | 返回 |
 | --- | --- | --- |
-| `_mcp/apps/snapshot` | `{sessionId, toolCallId}` | `{version:1, resourceUri, tool, arguments, result}` |
+| `_mcp/apps/snapshot` | `{sessionId, toolCallId, retryConnection?: boolean}` | `{version:1, resourceUri, tool, arguments, result}` |
 | `_mcp/apps/resource` | `{sessionId, toolCallId, uri}` | `ReadResourceResult`：`{contents:[...]}`；读取历史入口 UI 时另返回 `resolvedResourceUri` |
 | `_mcp/apps/call` | `{sessionId, toolCallId, interactionId, name, arguments}` | 标准 `CallToolResult` |
 | `_mcp/apps/cancel` | `{sessionId, interactionId}` | `{cancelled:boolean}` |
@@ -69,6 +69,27 @@ Seko，或继续该指定任务的图片修改时使用 Seko；无关新任务�
 打开时优先读取该历史 URI，不要求它仍出现在当前工具声明或资源列表中。
 ACP 根据有效 Session Log 中的原调用定位当前已选服务。首次打开最多等待目标服务 15 秒，
 遇到已续期的托管登录时通过现有连接管理器重连。等待后重新核对会话、历史和连接。
+用户手动重试时，宿主可为本次快照请求传入 `retryConnection: true`。如果原卡片的服务连接
+已失败且配置仍启用，ACP 在同一等待期限内尝试重连一次。连接器仍须在本次选择中。
+同一服务的并发重试共用一次尝试。鉴权失败返回授权错误，恢复只读取历史快照和页面。
+手动重试若遇到旧连接正在异常关闭，会在同一次等待期限内等清理完成，再确认授权、配置和重连状态。
+产品登录更新不会在普通对话中触发重连。历史卡片的打开或手动重试仍可对原服务做有界恢复，包括私有部署的回环地址。配置刷新读取到服务已删除或禁用时，运行时撤下工具并关闭旧连接，退出时等待传输清理完成。
+主窗口的网络状态变化通过 `_mcp/network_state` 传入布尔值 `online`。重新上线后，
+Box-Agent 为曾成功连接、传输异常退出且当前配置仍匹配的远程 HTTP/SSE 服务发起重连。
+若上线时 DNS/TCP 仍未就绪，建连失败后分别等待 2 秒、5 秒再尝试，总共最多三次。
+每次继续核对网络状态、配置和最新连接状态；鉴权失败、配置变化或其他请求已完成恢复时结束自动尝试。
+上线时仍存活的旧连接若随后报告断流，也可使用这次恢复机会。手动和自动恢复共用服务级重连。
+网络通知不会启动 Agent、重新授权、提交工具操作或重新挂载卡片。
+`_mcp/network_state` 返回 `{reconnected: number}`，计入本次请求等待期间已经恢复的服务。
+窗口每次加载都以 `initial: true` 上报当前状态。首次采样建立基线，后续采样可补报重载期间的上线。
+旧握手期间再次上线会等待该服务的握手结果。旧握手失败时，仍有效的最新上线事件可以重试一次。
+接收流已关闭，或携带原会话 ID 的 HTTP POST 返回 404 时，运行时可确认传输失效。工具自己的 JSON-RPC 错误只影响当前请求。
+每次恢复结算会发送 `_mcp/status_changed` 通知，桌面重新读取连接状态，包含网络请求返回后的后台恢复。
+通知由 ACP 在后台发送。手动快照请求成功时，若本次已重连或等到了其他请求的新连接，
+响应另带 `retryConnectionUsed: true`。若需刷新连接器状态，该回执随 `APP_CONNECTOR_DISABLED` 的错误数据传递。
+状态刷新后的快照请求继续携带本次手动重试标记和已消费的回执，机会已用完时只检查当前连接。
+桌面仅在读取页面才发现连接不可用、且本次还有重试机会时，
+重新读取快照和页面。该回执只属于本次请求，保存的快照与传给卡片的工具结果均不含该字段。
 桌面若在等待前读到了断开的连接器状态，会重新读取状态；确认已连接后最多再取一次快照。
 原工具改名、下线或移除 UI 声明时，原页面仍可由当前 MCP 提供。
 
@@ -95,6 +116,8 @@ URI 只记录摘要，不记录路径、查询参数或片段；异常消息、�
 伪造。Lab 使用它校验、加载 HTML 和其 CSP，并在视图内单独记录；历史快照地址不改写。
 AppBridge 仍回放原输入和完整结果，恢复不会重跑原业务工具或代确认。
 新页面解释旧数据的兼容性由 MCP 服务负责；宿主不猜版本号或迁移服务业务字段。
+
+发送流拒绝交付、或当前操作因会话失效被 HTTP 404 明确拒绝时，回执为 `APP_SERVER_UNAVAILABLE`。已交付但因断线丢失回包时，回执为 `MCP_APP_OUTCOME_UNKNOWN`。已收到的成功回包或业务错误优先于本地执行超时。断流后若执行时限先到，仍按该请求的交付证据记录结果。同一 `interactionId` 在重连后仍返回原回执。
 
 卡片不再持有跨请求的连接 `bindingId`。每次资源读取或工具调用都由
 `sessionId` 和 `toolCallId` 定位有效历史中的原调用，再使用当前同名 MCP 连接。

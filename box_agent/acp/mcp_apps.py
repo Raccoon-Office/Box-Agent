@@ -213,13 +213,13 @@ class McpAppsACP:
             raise _error("MCP_APP_SNAPSHOT_UNAVAILABLE")
         return session_id, state, snapshot
 
-    def _resolve(self, params: dict[str, Any], *, opening: bool = False):
+    def _resolve(self, params: dict[str, Any], *, opening: bool = False, completed_call: bool = False):
         from box_agent.tools.mcp_apps import McpAppError
         from box_agent.tools.mcp_loader import current_mcp_app_binding
         session_id, state, snapshot = self._history(params)
         try:
             binding = current_mcp_app_binding(
-                snapshot["serverName"], lambda: self._allowed_connectors(state, params),
+                snapshot["serverName"], lambda: self._allowed_connectors(state, params), completed_call=completed_call,
             )
         except McpAppError as exc:
             # A credential update may revoke the old epoch just before its
@@ -237,6 +237,7 @@ class McpAppsACP:
             raise _error("MCP_APP_SESSION_UNAVAILABLE")
 
     async def dispatch(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        used_connection_retry = False
         try:
             if method not in {"mcp/apps/snapshot", "mcp/apps/resource", "mcp/apps/call", "mcp/apps/cancel"}:
                 raise _error("MCP_APP_METHOD_UNSUPPORTED")
@@ -254,13 +255,20 @@ class McpAppsACP:
                     self._history(params)
                     return self._allowed_connectors(state, params, selection_only=True)
 
-                await prepare_mcp_app_connection(saved["serverName"], selected_connectors, self._on_reconnect)
+                manual_retry = params.get("retryConnection") is True
+                used_connection_retry = manual_retry and params.get("retryConnectionUsed") is True
+                if not used_connection_retry:
+                    used_connection_retry = await prepare_mcp_app_connection(
+                        saved["serverName"], selected_connectors, self._on_reconnect, retry_connection=manual_retry,
+                    )
                 self._assert_current(session_id, state)
             session_id, state, snapshot, binding = self._resolve(params, opening=method == "mcp/apps/snapshot")
             if method == "mcp/apps/snapshot":
-                return {"version": VERSION,
-                        "resourceUri": snapshot["resourceUri"], "tool": snapshot["tool"],
-                        "arguments": snapshot["arguments"], "result": snapshot["result"]}
+                result = {"version": VERSION, "resourceUri": snapshot["resourceUri"], "tool": snapshot["tool"],
+                          "arguments": snapshot["arguments"], "result": snapshot["result"]}
+                if params.get("retryConnection") is True and used_connection_retry:
+                    result["retryConnectionUsed"] = True
+                return result
             if method == "mcp/apps/resource":
                 from box_agent.tools.mcp_apps import McpAppError
                 from box_agent.tools.mcp_loader import (
@@ -326,9 +334,9 @@ class McpAppsACP:
             if method == "mcp/apps/call":
                 result = await self._call(session_id, state, snapshot, binding, params)
                 self._assert_current(session_id, state)
-                # Keep completed receipts, but do not deliver a reply across a
-                # connection replacement within this request.
-                if self._resolve(params)[3] != binding:
+                # A received reply survives physical EOF. Recheck the original grant,
+                # connection identity and catalog generation before delivering it.
+                if self._resolve(params, completed_call=True)[3] != binding:
                     raise _error("APP_BINDING_EXPIRED")
                 return result
             raise _error("MCP_APP_METHOD_UNSUPPORTED")
@@ -340,6 +348,10 @@ class McpAppsACP:
             raise
         except Exception as exc:
             code = getattr(exc, "code", "MCP_APP_UNAVAILABLE")
+            if code == "APP_CONNECTOR_DISABLED" and used_connection_retry and params.get("retryConnection") is True:
+                # The host may need to refresh pre-handshake connector metadata.
+                # Preserve the consumed retry even though this read cannot return a snapshot.
+                raise RequestError(-32000, code, {"code": code, "retryConnectionUsed": True}) from exc
             raise _error(code if isinstance(code, str) else "MCP_APP_UNAVAILABLE") from exc
 
     def _interaction_record(self, state: Any, interaction_id: str):

@@ -34,6 +34,10 @@ FIXTURE = Path(__file__).parent / "fixtures" / "mcp_apps_server.py"
 class Connection:
     def __init__(self):
         self.updates = []
+        self.notifications = []
+
+    async def ext_notification(self, method, params):
+        self.notifications.append((method, params))
 
     async def session_update(self, session_id, update, **meta):
         self.updates.append(update.model_dump(mode="json", by_alias=True, exclude_none=True))
@@ -80,7 +84,7 @@ class StableFlightsLLM(FlightsLLM):
 
 
 @asynccontextmanager
-async def environment(tmp_path, monkeypatch, *, interface_version=1):
+async def environment(tmp_path, monkeypatch, *, interface_version=1, exit_after_tool=None):
     conn, llm = Connection(), (StableFlightsLLM() if interface_version == 2 else FlightsLLM())
     config = Config(llm=LLMConfig(api_key="test"),
         agent=AgentConfig(workspace_dir=str(tmp_path), max_steps=4, tool_interface_version=interface_version),
@@ -89,8 +93,11 @@ async def environment(tmp_path, monkeypatch, *, interface_version=1):
     response = await host.initialize(PROTOCOL_VERSION)
     assert "mcp_apps" not in (response.field_meta or {})
     record = tmp_path / "fixture-calls.jsonl"
+    env = {"MCP_APPS_FIXTURE_LOG": str(record)}
+    if exit_after_tool:
+        env["MCP_APPS_FIXTURE_EXIT_AFTER_TOOL"] = exit_after_tool
     backend = mcp_loader.MCPServerConnection("flight-fixture", command=sys.executable,
-        args=[str(FIXTURE)], env={"MCP_APPS_FIXTURE_LOG": str(record)}, connect_timeout=10)
+        args=[str(FIXTURE)], env=env, connect_timeout=10)
     monkeypatch.setattr(mcp_loader, "_mcp_connections", [backend])
     monkeypatch.setattr(mcp_loader, "_mcp_connection_epochs", {})
     catalog = mcp_loader.get_mcp_tool_catalog()
@@ -535,8 +542,8 @@ async def test_accepted_credential_change_revokes_app_binding_before_reconnect(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["revoked", "catalog", "connection"])
-async def test_app_reply_is_withheld_after_connection_change_but_receipt_survives(tmp_path, monkeypatch, change):
+@pytest.mark.parametrize("change", ["revoked", "catalog", "connection", "eof-after-reply", "revoked-after-eof"])
+async def test_app_reply_checks_its_original_binding_and_preserves_its_receipt(tmp_path, monkeypatch, change):
     async with environment(tmp_path, monkeypatch) as (host, _, llm, backend, session_id, record):
         await host.ext_method("mcp/apps/snapshot", request(session_id))
         result_received, send_reply = asyncio.Event(), asyncio.Event()
@@ -560,6 +567,10 @@ async def test_app_reply_is_withheld_after_connection_change_but_receipt_survive
                 mcp_loader._begin_mcp_connection(backend.name)
             elif change == "catalog":
                 mcp_loader._replace_server_catalog(backend)
+            elif change in {"eof-after-reply", "revoked-after-eof"}:
+                backend._invalidate_session("transport closed after the reply")
+                if change == "revoked-after-eof":
+                    mcp_loader._begin_mcp_connection(backend.name)
             else:
                 await backend.disconnect()
                 replacement = mcp_loader.MCPServerConnection(backend.name, command=backend.command,
@@ -569,9 +580,15 @@ async def test_app_reply_is_withheld_after_connection_change_but_receipt_survive
                 assert await replacement.connect(), replacement.last_error
                 mcp_loader._replace_server_catalog(replacement)
             send_reply.set()
-            expected = "APP_SERVER_CHANGED" if change == "revoked" else "APP_BINDING_EXPIRED"
-            with pytest.raises(RequestError, match=expected):
-                await asyncio.wait_for(pending, timeout=5)
+            if change == "eof-after-reply":
+                assert (await asyncio.wait_for(pending, timeout=5))["structuredContent"]["revision"] == 2
+                await backend.disconnect()
+                assert await backend.connect()
+                mcp_loader._replace_server_catalog(backend)
+            else:
+                expected = "APP_SERVER_CHANGED" if change in {"revoked", "revoked-after-eof"} else "APP_BINDING_EXPIRED"
+                with pytest.raises(RequestError, match=expected):
+                    await asyncio.wait_for(pending, timeout=5)
             log = host._sessions[session_id].agent.session_log
             receipts = [event["data"] for event in log.events_of_type(INTERACTION_EVENT)]
             assert [item["status"] for item in receipts] == ["started", "completed"]
@@ -579,7 +596,10 @@ async def test_app_reply_is_withheld_after_connection_change_but_receipt_survive
             assert completed["structuredContent"]["revision"] == 2
             assert [item["name"] for item in calls(record)] == ["list_flights", "refresh_flights"]
 
-            if change == "revoked":
+            if change == "revoked-after-eof":
+                await backend.disconnect()
+                assert await backend.connect()
+            if change in {"revoked", "revoked-after-eof"}:
                 mcp_loader._replace_server_catalog(backend)
             # A new request may recover the completed receipt on the current
             # connection, including after reload, without repeating the write.
@@ -1283,8 +1303,530 @@ async def test_history_open_waits_for_target_publication_and_rechecks_history(tm
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("initially_reachable", [True, False])
+async def test_manual_history_retries_share_a_connection_attempt_and_never_replay_tools(
+    tmp_path, monkeypatch, initially_reachable,
+):
+    async with environment(tmp_path, monkeypatch) as (host, client, _, backend, session_id, record):
+        method = "mcp/apps/snapshot"
+        original = await host.ext_method(method, request(session_id))
+        await backend.disconnect()
+        definition = ResolvedMcpServer(backend.name, {
+            "command": backend.command, "args": backend.args, "env": backend.env,
+        }, "connector", "flight-config", "travel", "Travel", "fixture.json", "fixture")
+        monkeypatch.setattr(mcp_loader, "_mcp_server_definitions", {backend.name: definition})
+        monkeypatch.setattr(mcp_loader, "_mcp_config_path", None)
+        monkeypatch.setattr(mcp_loader, "_mcp_status", {})
+        monkeypatch.setattr(mcp_loader, "_mcp_reconnect_locks", {})
+        monkeypatch.setattr(mcp_loader, "_mcp_connection_epochs", {})
+        mcp_loader._record_status(backend.name, "failed")
+        started, release = asyncio.Event(), asyncio.Event()
+        attempts = []
+        reachable = initially_reachable
+        connect = mcp_loader.MCPServerConnection.connect
+
+        async def connect_when_released(connection):
+            attempts.append(connection.name)
+            started.set()
+            await release.wait()
+            if not reachable:
+                connection.last_error = "fixture offline"
+                return False
+            return await connect(connection)
+
+        monkeypatch.setattr(mcp_loader.MCPServerConnection, "connect", connect_when_released)
+        context = {"selected_connector_ids": ["travel"], "connector_statuses": [
+            {"id": "travel", "name": "Travel", "status": "connected"},
+        ]}
+        params = request(session_id, connectorContext=context, retryConnection=True)
+        with pytest.raises(RequestError, match="APP_SERVER_UNAVAILABLE"):
+            await host.ext_method(method, request(session_id, retryConnection="true"))
+        assert not attempts
+        stale_context = {**context, "connector_statuses": [{"id": "travel", "name": "Travel", "status": "disconnected"}]}
+        stale = {**params, "connectorContext": stale_context}
+        opens = [asyncio.create_task(host.ext_method(method, p)) for p in (params, params, stale)]
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            release.set()
+            results = await asyncio.gather(*opens, return_exceptions=True)
+            assert attempts == [backend.name]
+            if reachable:
+                assert results[:2] == [{**original, "retryConnectionUsed": True}] * 2
+                assert isinstance(results[2], RequestError)
+                assert results[2].data == {"code": "APP_CONNECTOR_DISABLED", "retryConnectionUsed": True}
+                with pytest.raises(RequestError) as healthy:
+                    await host.ext_method(method, stale)
+                assert healthy.value.data == {"code": "APP_CONNECTOR_DISABLED"}
+            else:
+                assert all(isinstance(error, RequestError) and error.data["code"] == "APP_SERVER_UNAVAILABLE"
+                           for error in results)
+                reachable = True
+                assert await host.ext_method(method, params) == {**original, "retryConnectionUsed": True}
+            assert await host.ext_method(method, params) == original
+            page = await host.ext_method("mcp/apps/resource", request(
+                session_id, connectorContext=context, uri=original["resourceUri"],
+            ))
+            assert page["contents"][0]["uri"] == original["resourceUri"]
+            assert ("mcp/status_changed", {}) in client.notifications
+            assert [item["name"] for item in calls(record)] == ["list_flights"]
+            assert len(attempts) == (1 if initially_reachable else 2)
+        finally:
+            release.set()
+            await asyncio.gather(*opens, return_exceptions=True)
+            for connection in mcp_loader._mcp_connections:
+                if connection is not backend:
+                    await connection.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("selected", "disabled", "auth_status", "code"), [
+    (False, False, None, "APP_CONNECTOR_DISABLED"),
+    (True, True, None, "APP_CONNECTOR_DISABLED"),
+    (True, False, 401, "APP_AUTH_REQUIRED"),
+    (True, False, 403, "APP_AUTH_REQUIRED"),
+])
+async def test_manual_history_retry_respects_current_connector_access(monkeypatch, selected, disabled, auth_status, code):
+    name = "flight-fixture"
+    definition = ResolvedMcpServer(name, {"disabled": disabled}, "connector", "flight-config",
+                                   "travel", "Travel", "fixture.json", "fixture")
+    monkeypatch.setattr(mcp_loader, "_mcp_server_definitions", {name: definition})
+    monkeypatch.setattr(mcp_loader, "_mcp_config_path", None)
+    monkeypatch.setattr(mcp_loader, "_mcp_connections", [])
+    monkeypatch.setattr(mcp_loader, "_mcp_reconnect_locks", {})
+    monkeypatch.setattr(mcp_loader, "_mcp_status", {})
+    mcp_loader._record_status(name, "failed", auth_status=auth_status)
+
+    async def unexpected_reconnect(_):
+        pytest.fail("an unavailable grant or disabled connector must not open a transport")
+
+    monkeypatch.setattr(mcp_loader, "_reconnect_mcp_server_locked", unexpected_reconnect)
+    with pytest.raises(mcp_loader.McpAppError, match=code):
+        await mcp_loader.prepare_mcp_app_connection(
+            name, lambda: frozenset({"travel"} if selected else ()), None, retry_connection=True,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dispatched,code", [
+    (True, "MCP_APP_OUTCOME_UNKNOWN"), (False, "APP_SERVER_UNAVAILABLE"),
+], ids=["reply-lost", "already-closed"])
+async def test_transport_failure_preserves_interaction_outcome_after_reconnect(tmp_path, monkeypatch, dispatched, code):
+    async with environment(tmp_path, monkeypatch, exit_after_tool="refresh_flights" if dispatched else None) as (
+        host, _, _, backend, session_id, record,
+    ):
+        if not dispatched:
+            monkeypatch.setattr(backend.session, "_requests_closed", True)
+        params = request(session_id, interactionId="transport-loss", name="refresh_flights", arguments={"previous": 1})
+        with pytest.raises(RequestError, match=code):
+            await host.ext_method("mcp/apps/call", params)
+        await backend.disconnect()
+        assert await backend.connect()
+        mcp_loader._replace_server_catalog(backend)
+        with pytest.raises(RequestError, match=code):
+            await host.ext_method("mcp/apps/call", params)
+        receipts = [e["data"] for e in host._sessions[session_id].agent.session_log.events_of_type(INTERACTION_EVENT)]
+        assert [(r["status"], r.get("error")) for r in receipts] == [("started", None), ("failed", code)]
+        assert [entry["name"] for entry in calls(record)].count("refresh_flights") == int(dispatched)
+
+
+@pytest.mark.parametrize("content_type,status,loss", [
+    ("Application/JSON; charset=utf-8", 200, "read-error"), ("text/event-stream; charset=UTF-8", 201, "read-error"),
+    ("application/json", 201, "truncated-eof"), ("text/event-stream", 200, "truncated-eof"),
+    ("application/json", 200, "shared-eof"),
+])
+async def test_lost_post_body_preserves_receipts_and_connection_state(tmp_path, monkeypatch, content_type, status, loss):
+    import httpx
+
+    reading, release = asyncio.Event(), asyncio.Event()
+    received = []
+
+    class InterruptedBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"jsonrpc":' if content_type.lower().startswith("application/json") else b'event: message\ndata: {"jsonrpc":'
+            reading.set()
+            await release.wait()
+            if loss == "read-error":
+                raise httpx.ReadError("fixture body interrupted")
+
+    async def peer(req):
+        if req.method != "POST":
+            return httpx.Response(405)
+        msg = json.loads(req.content)
+        if msg["method"] == "initialize":
+            result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                      "serverInfo": {"name": "fixture", "version": "1"}}
+        elif msg["method"] == "tools/list":
+            result = {"tools": [{"name": "refresh_flights", "inputSchema": {"type": "object"},
+                                 "_meta": {"ui": {"visibility": ["app"]}}}]}
+        elif msg["method"] == "tools/call":
+            value = msg["params"]["arguments"]["previous"]
+            received.append(value)
+            if value == 1:
+                return httpx.Response(status, headers={"content-type": content_type}, stream=InterruptedBody())
+            result = {"content": [{"type": "text", "text": "ok"}]}
+        elif msg["method"] == "notifications/roots/list_changed":
+            return httpx.Response(500)  # The SDK closes the shared transport on this failed notification.
+        else:
+            return httpx.Response(202)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": msg["id"], "result": result})
+
+    def client(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(peer), **kwargs)
+
+    async with environment(tmp_path, monkeypatch) as (host, _, _, _, sid, _):
+        monkeypatch.setattr(mcp_loader, "_mcp_http_client_options", lambda _: {"httpx_client_factory": client})
+        backend = mcp_loader.MCPServerConnection("flight-fixture", "streamable_http", url="https://fixture.invalid/mcp",
+                                                 execute_timeout=1 if loss == "truncated-eof" else 60)
+        assert await backend.connect()
+        monkeypatch.setattr(mcp_loader, "_mcp_connections", [backend])
+        mcp_loader._replace_server_catalog(backend)
+        session = backend.session
+        def call(value):
+            return host.ext_method("mcp/apps/call", request(sid, interactionId=f"body-{value}",
+                                   name="refresh_flights", arguments={"previous": value}))
+
+        first = asyncio.create_task(call(1))
+        try:
+            await asyncio.wait_for(reading.wait(), 2)
+            assert (await asyncio.wait_for(call(2), 2))["content"][0]["text"] == "ok"
+            release.set()
+            if loss == "shared-eof":
+                await session.send_roots_list_changed()
+            with pytest.raises(RequestError, match="MCP_APP_OUTCOME_UNKNOWN"):
+                await asyncio.wait_for(first, 3)
+            if loss == "shared-eof":
+                assert backend.session is None and mcp_loader._mcp_status[backend.name].state == "failed"
+            else:
+                assert backend.session is session
+                assert (await call(3))["content"][0]["text"] == "ok"
+            await backend.disconnect()
+            assert await backend.connect()
+            mcp_loader._replace_server_catalog(backend)
+            with pytest.raises(RequestError, match="MCP_APP_OUTCOME_UNKNOWN"):
+                await call(1)
+            events = host._sessions[sid].agent.session_log.events_of_type(INTERACTION_EVENT)
+            assert [(e["data"]["status"], e["data"].get("error")) for e in events
+                    if e["data"]["interactionId"] == "body-1"] == [("started", None), ("failed", "MCP_APP_OUTCOME_UNKNOWN")]
+            assert received == ([1, 2] if loss == "shared-eof" else [1, 2, 3])
+        finally:
+            release.set()
+            await asyncio.gather(first, return_exceptions=True)
+            await backend.disconnect()
+
+
+async def test_card_deadline_preserves_a_confirmed_send_refusal_with_open_input(tmp_path, monkeypatch):
+    import anyio
+
+    async with environment(tmp_path, monkeypatch) as (host, _, _, backend, sid, record):
+        send, peer_read = anyio.create_memory_object_stream()
+        peer_send, receive = anyio.create_memory_object_stream()
+        owner = None
+
+        @asynccontextmanager
+        async def deadline(_delay):
+            nonlocal owner
+            owner = asyncio.current_task()
+            try:
+                yield
+            except asyncio.CancelledError as exc:
+                raise TimeoutError() from exc
+
+        original_send = send.send
+        async def refused_at_deadline(msg):
+            try:
+                await original_send(msg)
+            except anyio.BrokenResourceError:
+                asyncio.get_running_loop().call_soon(owner.cancel)
+                raise
+
+        params = request(sid, interactionId="refused", name="refresh_flights", arguments={"previous": 1})
+        await peer_read.aclose()
+        async with peer_send, mcp_loader.ClientSession(receive, send) as wire:
+            monkeypatch.setattr(send, "send", refused_at_deadline)
+            monkeypatch.setattr(backend.session, "call_tool", wire.call_tool)
+            with monkeypatch.context() as patch:
+                patch.setattr(mcp_loader, "_timeout", deadline)
+                with pytest.raises(RequestError, match="APP_SERVER_UNAVAILABLE"):
+                    await asyncio.wait_for(host.ext_method("mcp/apps/call", params), 2)
+        await backend.disconnect()
+        assert await backend.connect()
+        mcp_loader._replace_server_catalog(backend)
+        with pytest.raises(RequestError, match="APP_SERVER_UNAVAILABLE"):
+            await host.ext_method("mcp/apps/call", params)
+        events = host._sessions[sid].agent.session_log.events_of_type(INTERACTION_EVENT)
+        assert [(e["data"]["status"], e["data"].get("error")) for e in events] == [
+            ("started", None), ("failed", "APP_SERVER_UNAVAILABLE"),
+        ]
+        assert [c["name"] for c in calls(record)] == ["list_flights"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["eof", "open-stream"])
+@pytest.mark.parametrize("reply", ["result", "tool-error", "rpc-error", "invalid-result"])
+async def test_known_app_reply_survives_its_execution_deadline(tmp_path, monkeypatch, reply, trigger):
+    import anyio
+    from mcp.shared.message import SessionMessage
+
+    async with environment(tmp_path, monkeypatch) as (host, _, _, backend, sid, record):
+        send, peer_read = anyio.create_memory_object_stream()
+        peer_send, receive = anyio.create_memory_object_stream(1)
+        expire = None
+
+        @asynccontextmanager
+        async def deadline(_delay):
+            nonlocal expire
+            task = asyncio.current_task()
+            fired = False
+
+            def expire_now():
+                nonlocal fired
+                fired = True
+                task.cancel()
+
+            expire = expire_now
+            try:
+                yield
+            except asyncio.CancelledError as error:
+                if fired:
+                    raise TimeoutError() from error
+                raise
+
+        def native_deadline(delay):
+            nonlocal expire
+            timer = asyncio.timeout(delay)
+            expire = lambda: timer.reschedule(asyncio.get_running_loop().time())
+            return timer
+
+        def eof():
+            backend._invalidate_session("closed after the reply")
+            expire()
+
+        if trigger == "open-stream":
+            original_receive = receive.receive
+
+            async def receive_at_deadline():
+                frame = await original_receive()
+                expire()
+                return frame
+
+            monkeypatch.setattr(receive, "receive", receive_at_deadline)
+
+        params = request(sid, interactionId="known-at-deadline", name="refresh_flights", arguments={"previous": 1})
+        async with peer_read, peer_send, mcp_loader.ClientSession(
+            receive, send, on_eof=eof if trigger == "eof" else None,
+        ) as wire:
+            wire._tool_output_schemas["refresh_flights"] = {
+                "type": "object", "required": ["revision"], "properties": {"revision": {"type": "integer"}},
+            }
+            monkeypatch.setattr(backend.session, "call_tool", wire.call_tool)
+            with monkeypatch.context() as patch:
+                patch.setattr(mcp_loader, "_timeout", native_deadline if hasattr(asyncio, "timeout") else deadline)
+                action = asyncio.create_task(host.ext_method("mcp/apps/call", params))
+                try:
+                    sent = (await asyncio.wait_for(peer_read.receive(), 2)).message.root
+                    assert sent.method == "tools/call"
+                    if reply == "rpc-error":
+                        frame = types.JSONRPCError(jsonrpc="2.0", id=sent.id,
+                            error=types.ErrorData(code=-32000, message="fixture business error"))
+                    else:
+                        frame = types.JSONRPCResponse(jsonrpc="2.0", id=sent.id, result={
+                            "content": [{"type": "text", "text": "fixture response"}], "isError": reply == "tool-error",
+                            "structuredContent": {"revision": "invalid" if reply == "invalid-result" else 2},
+                        })
+                    await peer_send.send(SessionMessage(types.JSONRPCMessage(frame)))
+                    if trigger == "eof":
+                        await peer_send.aclose()
+                    result = await asyncio.wait_for(action, 2)
+                finally:
+                    if not action.done():
+                        action.cancel()
+                    await asyncio.gather(action, return_exceptions=True)
+        if reply in {"result", "tool-error"}:
+            assert result["structuredContent"] == {"revision": 2}
+            assert bool(result.get("isError")) == (reply == "tool-error")
+        else:
+            assert result["isError"]
+            detail = "fixture business error" if reply == "rpc-error" else "Invalid structured content"
+            assert detail in result["content"][0]["text"]
+        await backend.disconnect()
+        assert await backend.connect()
+        mcp_loader._replace_server_catalog(backend)
+        assert await host.ext_method("mcp/apps/call", params) == result
+        assert [e["data"]["status"] for e in host._sessions[sid].agent.session_log.events_of_type(INTERACTION_EVENT)] == [
+            "started", "completed",
+        ]
+        assert [c["name"] for c in calls(record)] == ["list_flights"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("eof", [False, True], ids=["ordinary-timeout", "deadline-after-eof"])
+async def test_app_tool_deadline_persists_the_observed_transport_outcome(tmp_path, monkeypatch, eof):
+    import anyio
+
+    async with environment(tmp_path, monkeypatch) as (host, _, _, backend, sid, record):
+        tool = next(t for t in backend.tools if t.remote_name == "refresh_flights")
+        monkeypatch.setattr(tool, "_execute_timeout", .3)
+        send, peer_read = anyio.create_memory_object_stream()
+        peer_send, receive = anyio.create_memory_object_stream()
+        params = request(sid, interactionId="deadline", name=tool.remote_name, arguments={"previous": 1})
+        async with peer_read, peer_send, mcp_loader.ClientSession(receive, send) as blocked:
+            monkeypatch.setattr(backend.session, "call_tool", blocked.call_tool)
+            action = asyncio.create_task(host.ext_method("mcp/apps/call", params))
+
+            async def wait_until_queued():
+                while not send.statistics().tasks_waiting_send:
+                    await asyncio.sleep(0)
+
+            try:
+                await asyncio.wait_for(wait_until_queued(), 2)
+                if eof:
+                    # The writer is still busy when the execution deadline expires.
+                    await peer_send.aclose()
+                    with pytest.raises(RequestError, match="MCP_APP_OUTCOME_UNKNOWN"):
+                        await asyncio.wait_for(action, 2)
+                else:
+                    result = await asyncio.wait_for(action, 2)
+                    assert result["isError"] and "timed out" in result["content"][0]["text"]
+            finally:
+                if not action.done():
+                    action.cancel()
+                await asyncio.gather(action, return_exceptions=True)
+
+        await backend.disconnect()
+        assert await backend.connect()
+        mcp_loader._replace_server_catalog(backend)
+        events = host._sessions[sid].agent.session_log.events_of_type(INTERACTION_EVENT)
+        if eof:
+            assert [(e["data"]["status"], e["data"].get("error")) for e in events] == [
+                ("started", None), ("failed", "MCP_APP_OUTCOME_UNKNOWN"),
+            ]
+            with pytest.raises(RequestError, match="MCP_APP_OUTCOME_UNKNOWN"):
+                await host.ext_method("mcp/apps/call", params)
+        else:
+            assert [e["data"]["status"] for e in events] == ["started", "completed"]
+            assert await host.ext_method("mcp/apps/call", params) == result
+        assert [c["name"] for c in calls(record)] == ["list_flights"]
+
+
+@pytest.mark.asyncio
+async def test_card_retry_joins_closing_transport_with_the_latest_login(tmp_path, monkeypatch):
+    async with environment(tmp_path, monkeypatch) as (host, _, _, backend, sid, record):
+        original = await host.ext_method("mcp/apps/snapshot", request(sid))
+        login_file = tmp_path / "hosted-login.json"
+        login_file.write_text(json.dumps({"access_token": "fixture-first"}))
+        auth = mcp_loader.DynamicBearerAuth(auth_file=str(login_file))
+        auth.app_scope = auth.current_app_scope()
+        monkeypatch.setattr(backend, "auth", auth)
+        monkeypatch.setattr(mcp_loader, "_mcp_auth_file", str(login_file))
+        monkeypatch.setattr(mcp_loader, "_mcp_auth_token", "")
+        definition = ResolvedMcpServer(backend.name, {"command": backend.command, "args": backend.args, "env": backend.env},
+                                       "user", "fixture", None, None, "fixture.json", "fixture")
+        reading, release_config = threading.Event(), threading.Event()
+
+        def read_sources(_):
+            reading.set()
+            assert release_config.wait(4)
+            return {backend.name: definition}
+
+        monkeypatch.setattr(mcp_loader, "_mcp_config_path", "fixture.json")
+        monkeypatch.setattr(mcp_loader, "_read_registered_servers", read_sources)
+        monkeypatch.setattr(mcp_loader, "_mcp_server_definitions", {backend.name: definition})
+        monkeypatch.setattr(mcp_loader, "_mcp_reconnect_locks", {})
+        monkeypatch.setattr(mcp_loader, "_mcp_status", {})
+        closing, release = asyncio.Event(), asyncio.Event()
+        close = backend._close_owned_connection
+
+        async def slow_close():
+            closing.set()
+            await release.wait()
+            await close()
+
+        monkeypatch.setattr(backend, "_close_owned_connection", slow_close)
+        replacement = asyncio.create_task(mcp_loader.reconnect_mcp_server(backend.name, retry_if=lambda _: True))
+        retry = None
+        try:
+            assert await asyncio.to_thread(reading.wait, 2)
+            login_file.write_text(json.dumps({"access_token": "fixture-during-config"}))
+            assert auth.app_scope_changed()
+            release_config.set()
+            await asyncio.wait_for(closing.wait(), 2)
+            assert backend in mcp_loader._mcp_connections and backend.session is not None
+            with pytest.raises(RequestError, match="APP_SERVER_UNAVAILABLE"):
+                await host.ext_method("mcp/apps/resource", request(sid, uri=original["resourceUri"]))
+            retry = asyncio.create_task(host.ext_method("mcp/apps/snapshot", request(sid, retryConnection=True)))
+            login_file.write_text(json.dumps({"access_token": "fixture-second"}))
+            assert auth.app_scope_changed()
+            release.set()
+            assert (await replacement)["success"]
+            assert await retry == {**original, "retryConnectionUsed": True}
+            page = await host.ext_method("mcp/apps/resource", request(sid, uri=original["resourceUri"]))
+            assert page["contents"][0]["uri"] == original["resourceUri"]
+            assert [entry["name"] for entry in calls(record)] == ["list_flights"]
+        finally:
+            release_config.set()
+            release.set()
+            await asyncio.gather(replacement, return_exceptions=True)
+            if retry is not None:
+                await asyncio.gather(retry, return_exceptions=True)
+            for connection in mcp_loader._mcp_connections:
+                if connection is not backend:
+                    await connection.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_manual_retry_cannot_reopen_a_service_being_disconnected(monkeypatch):
+    name = "revoked-while-reading"
+    reading, release_read = threading.Event(), threading.Event()
+    closing, release_close = asyncio.Event(), asyncio.Event()
+    definition = ResolvedMcpServer(name, {"url": "https://fixture.test"}, "connector",
+                                   "test", "travel", "Travel", "fixture.json", "fixture")
+
+    def read_sources(_):
+        reading.set()
+        assert release_read.wait(3)
+        return {name: definition}
+
+    async def close_transport():
+        closing.set()
+        await release_close.wait()
+
+    async def unexpected_handshake(_):
+        pytest.fail("disconnect already revoked this connection")
+
+    monkeypatch.setattr(mcp_loader, "_mcp_connections", [
+        SimpleNamespace(name=name, session=None, tools=[], disconnect=close_transport, _interrupted_source=None),
+    ])
+    monkeypatch.setattr(mcp_loader, "_mcp_config_path", "fixture.json")
+    monkeypatch.setattr(mcp_loader, "_mcp_server_definitions", {name: definition})
+    monkeypatch.setattr(mcp_loader, "_mcp_connection_epochs", {name: object()})
+    monkeypatch.setattr(mcp_loader, "_mcp_status", {})
+    monkeypatch.setattr(mcp_loader, "_mcp_reconnect_locks", {})
+    monkeypatch.setattr(mcp_loader, "_read_registered_servers", read_sources)
+    monkeypatch.setattr(mcp_loader, "_reconnect_mcp_server_locked", unexpected_handshake)
+    mcp_loader._record_status(name, "failed")
+    retry = asyncio.create_task(mcp_loader.prepare_mcp_app_connection(
+        name, lambda: frozenset({"travel"}), None, retry_connection=True,
+    ))
+    try:
+        assert await asyncio.to_thread(reading.wait, 2)
+        disconnect = asyncio.create_task(mcp_loader.disconnect_mcp_server(name))
+        try:
+            await asyncio.wait_for(closing.wait(), 2)
+            release_read.set()
+            with pytest.raises(mcp_loader.McpAppError, match="APP_SERVER_UNAVAILABLE"):
+                await retry
+        finally:
+            release_close.set()
+            await disconnect
+        assert mcp_loader._mcp_status[name].state == "disabled"
+    finally:
+        release_read.set()
+        await asyncio.gather(retry, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_history_open_renews_changed_hosted_login_without_a_prompt(tmp_path, monkeypatch):
-    async with environment(tmp_path, monkeypatch) as (host, _, llm, backend, session_id, record):
+    async with environment(tmp_path, monkeypatch) as (host, client, llm, backend, session_id, record):
         first = await host.ext_method("mcp/apps/snapshot", request(session_id))
         login_file = tmp_path / "auth.json"
         def login(token):
@@ -1302,11 +1844,35 @@ async def test_history_open_renews_changed_hosted_login_without_a_prompt(tmp_pat
             mcp_loader._replace_server_catalog(backend)
             return {"success": True}
         monkeypatch.setattr(mcp_loader, "reconnect_mcp_server", reconnect)
+        sending, release_notice, delivered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def slow_notice(method, _params):
+            assert method == "mcp/status_changed"
+            sending.set()
+            await release_notice.wait()
+            delivered.set()
+
+        monkeypatch.setattr(client, "ext_notification", slow_notice)
         stale = request(session_id, uri=first["resourceUri"])
         with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
             await host.ext_method("mcp/apps/resource", stale)
+        with pytest.raises(RequestError, match="APP_SERVER_UNAVAILABLE"):
+            await host.ext_method("mcp/apps/snapshot", request(session_id, retryConnection=True, retryConnectionUsed=True))
+
+        async def join_replacement(name):
+            mcp_loader._begin_mcp_connection(name)
+            mcp_loader._replace_server_catalog(backend)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(mcp_loader, "wait_for_mcp_server", join_replacement)
+            with pytest.raises(RequestError, match="APP_SERVER_UNAVAILABLE"):
+                await host.ext_method("mcp/apps/snapshot", request(session_id, retryConnection=True))
         assert not renewals
-        current = await host.ext_method("mcp/apps/snapshot", request(session_id))
+        current = await asyncio.wait_for(host.ext_method("mcp/apps/snapshot", request(session_id)), .5)
+        await asyncio.wait_for(sending.wait(), 1)
+        assert not delivered.is_set()
+        release_notice.set()
+        await asyncio.wait_for(delivered.wait(), 1)
         assert current == first
         page = await host.ext_method("mcp/apps/resource", stale)
         assert page["contents"][0]["uri"] == first["resourceUri"]
