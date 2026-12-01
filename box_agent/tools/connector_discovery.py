@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import unicodedata
 from collections.abc import Callable, Iterable
+from html import escape
 from typing import Any
 
 
@@ -22,6 +24,7 @@ PROMPT = (
     "Never set up connectors through other tools."
 )
 _ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_TRANSITIONAL = {"configuring", "authorizing", "connecting", "cancelling", "disconnecting"}
 _STATES = frozenset({"disconnected", "configuring", "authorizing", "connecting", "connected",
                      "unauthorized", "error", "cancelling", "disconnecting", "disabled", "unknown"})
 _ENTRY_FIELDS = frozenset({"id", "name", "description", "kind", "auth_mode", "skills", "keywords",
@@ -153,14 +156,35 @@ class ConnectorDiscovery:
                 or (snapshot["state_revision"] == self.state_revision and snapshot != self._snapshot)
             ):
                 raise ValueError("Stale or conflicting connector discovery revision")
-        except ValueError:
+        except ValueError as exc:
             self.available = False
-            raise
+            logging.getLogger(__name__).warning("Ignoring unavailable host connector snapshot: %s", exc)
+            return
         self._snapshot = snapshot
         self.available = snapshot["available"]
         self.state_revision = snapshot["state_revision"]
         self.catalog_revision = snapshot["catalog_revision"]
         self.entries = {entry["id"]: entry for entry in snapshot["entries"]}
+
+    def prompt_statuses(self) -> tuple[tuple[str, str, str], ...]:
+        """Mirror the desktop chat picker using only this turn's in-memory state."""
+        if not self.available:
+            return ()
+        selected = self._selected()
+        rows = []
+        for entry in self.entries.values():
+            connector_id = entry["id"]
+            if not entry["configured"] and connector_id not in selected:
+                continue
+            status = entry["status"]
+            if (entry["configured"] and not entry["enabled"]
+                    and status != "unauthorized" and status not in _TRANSITIONAL):
+                status = "disabled"
+            if connector_id not in selected:
+                status += " (not selected)"
+            name = escape(" ".join(entry["name"].splitlines()), quote=False)
+            rows.append((connector_id, name, status))
+        return tuple(rows)
 
     def permitted(self, connector_id: str) -> bool:
         entry = self.entries.get(connector_id)
@@ -173,7 +197,7 @@ class ConnectorDiscovery:
         if (not self.available or entry["status"] == "unknown"
                 or entry.get("reason_code", "").upper().startswith("UNSUPPORTED")):
             return "recheck"
-        if entry["status"] in {"configuring", "authorizing", "connecting", "cancelling", "disconnecting"}:
+        if entry["status"] in _TRANSITIONAL:
             return "wait"
         if entry["status"] == "unauthorized":
             return "reauthorize"

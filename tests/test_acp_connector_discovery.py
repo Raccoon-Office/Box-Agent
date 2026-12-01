@@ -60,11 +60,12 @@ async def test_initialize_and_session_negotiation_keep_legacy_fallback(tmp_path,
         session = await create(host, tmp_path, enabled=enabled)
         assert ("connector_discovery_versions" in session.field_meta["capabilities"]) is expected
         await prompt(host, session.sessionId, metadata={"connector_discovery": snapshot()})
-        request = json.dumps(llm.requests[-1], ensure_ascii=False)
+        messages = llm.requests[-1]["messages"]
+        request = json.dumps(messages, ensure_ascii=False)
         assert ("Search or call only connected connectors" in request) is not expected
         assert ("For videos, short videos or storyboard stories, suggest SEKO Canvas" in request) is expected
         assert ("unless the user chose otherwise" in request) is expected
-        assert ("<connector-status>" in request) is not expected
+        assert "<connector-status>" in messages[0]["content"]
         assert "腾讯会议" not in request
     finally:
         await host.aclose()
@@ -105,6 +106,97 @@ async def test_final_model_request_does_not_grow_with_unsearched_catalog(tmp_pat
             assert "catalog_revision" not in serialized and "connector_discovery" not in serialized
             sizes.append(len(serialized))
         assert len(set(sizes)) == 1, sizes
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_acp_injects_only_picker_states_and_supersedes_changed_snapshots(tmp_path, monkeypatch):
+    llm = CaptureLLM()
+    host = BoxACPAgent(DummyConn(), config(tmp_path), llm, [], "system")
+    catalog = snapshot([
+        entry("mubu", name="幕布", configured=True, status="unauthorized"),
+        entry("dida", name="滴答清单", configured=True, enabled=True, status="connected", execution_ready=True),
+        entry("off", name="已关闭", configured=True, status="connected"),
+        entry("pending", name="正在连接", status="connecting"),
+        entry("market", name="仅市场可见"),
+    ])
+
+    def user_content(turn_text):
+        return next(message["content"] for message in reversed(llm.requests[-1]["messages"])
+                    if message["role"] == "user" and turn_text in message["content"])
+
+    def unexpected_status_probe():
+        pytest.fail("Discovery status injection must read the host snapshot without probing MCP servers")
+
+    try:
+        session = await create(host, tmp_path, catalog=catalog)
+        monkeypatch.setattr(acp_module, "_connector_server_statuses", unexpected_status_probe)
+        metadata = {"connector_discovery": catalog, "selected_connector_ids": ["pending"]}
+        await prompt(host, session.sessionId, "第一轮", metadata=metadata)
+        content = user_content("第一轮")
+        assert "<connector-status>" in content
+        assert "mubu 幕布: unauthorized (not selected)" in content
+        assert "dida 滴答清单: connected (not selected)" in content
+        assert "off 已关闭: disabled" in content
+        assert "pending 正在连接: connecting" in content
+        assert "仅市场可见" not in content
+        discovery = host._sessions[session.sessionId].agent.connector_discovery
+        assert not discovery.permitted("dida")
+
+        await prompt(host, session.sessionId, "状态不变", metadata=metadata)
+        assert "<connector-status>" not in user_content("状态不变")
+
+        await prompt(host, session.sessionId, "选中滴答", metadata={
+            "connector_discovery": catalog, "selected_connector_ids": ["dida"],
+        })
+        assert "dida 滴答清单: connected" in user_content("选中滴答").splitlines()
+        assert "pending 正在连接" not in user_content("选中滴答")
+        assert discovery.permitted("dida")
+
+        await prompt(host, session.sessionId, "清空", metadata={
+            "connector_discovery": snapshot([], revision=2), "selected_connector_ids": [],
+        })
+        cleared = user_content("清空")
+        assert "<connector-status>" in cleared and "</connector-status>" in cleared
+        assert "幕布" not in cleared and "滴答清单" not in cleared
+
+        assert not discovery.permitted("dida")
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_invalid_discovery_isolated_to_its_session_and_recovers(tmp_path):
+    llm = CaptureLLM()
+    host = BoxACPAgent(DummyConn(), config(tmp_path), llm, [], "system")
+    invalid = {"entries": []}
+    ready = snapshot([entry(configured=True, enabled=True, status="connected", execution_ready=True)])
+    meta = {"connector_discovery": ready, "selected_connector_ids": ["tmeet"]}
+    try:
+        affected = await create(host, tmp_path, "affected", catalog=invalid)
+        unavailable = await prompt(host, affected.sessionId, "照常回复", metadata={"connector_discovery": invalid})
+        assert unavailable.field_meta["runStatus"] == "completed"
+        assert any("status: unavailable" in msg["content"] for msg in llm.requests[-1]["messages"]
+                   if msg["role"] == "user")
+        discovery = host._sessions[affected.sessionId].agent.connector_discovery
+        assert not discovery.available and not discovery.permitted("tmeet")
+
+        other = await create(host, tmp_path, "independent", catalog=ready)
+        reply = await prompt(host, other.sessionId, metadata=meta)
+        assert reply.field_meta["runStatus"] == "completed"
+        assert host._sessions[other.sessionId].agent.connector_discovery.permitted("tmeet")
+
+        recovered = await prompt(host, affected.sessionId, "恢复", metadata=meta)
+        assert recovered.field_meta["runStatus"] == "completed"
+        assert discovery.permitted("tmeet")
+        assert any("恢复" in msg["content"] and "tmeet 腾讯会议: connected" in msg["content"]
+                   for msg in llm.requests[-1]["messages"] if msg["role"] == "user")
+
+        await prompt(host, affected.sessionId, "快照缺失")
+        assert not discovery.permitted("tmeet")
+        assert any("快照缺失" in msg["content"] and "status: unavailable" in msg["content"]
+                   for msg in llm.requests[-1]["messages"] if msg["role"] == "user")
     finally:
         await host.aclose()
 
@@ -199,7 +291,8 @@ async def test_real_acp_waits_at_receipt_and_uses_fresh_selection_on_resume(
         final_request = llm.requests[-1]
         user_text = [message["content"] for message in final_request["messages"] if message["role"] == "user"]
         assert sum(task_text in str(content) for content in user_text) == 1
-        assert "<connector-status>" not in json.dumps(final_request, ensure_ascii=False)
+        assert any(f"{connector_id} {initial_entry['name']}: connected" in str(content)
+                   for content in user_text)
         assert host._sessions[session.sessionId].agent.connector_discovery.permitted(connector_id)
     finally:
         await host.aclose()

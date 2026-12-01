@@ -3503,12 +3503,12 @@ class BoxACPAgent:
         if hints and not state.utility_session:
             user_text = "\n\n".join([user_text.rstrip(), *hints])
         host_connector_status = None
-        if not state.utility_session and getattr(state.agent, "connector_discovery", None) is None:
+        if not state.utility_session:
             try:
                 host_connector_status = _connector_status_context(
                     state.selected_connector_ids,
-                    state.connector_statuses,
-                    state.connector_status_unavailable,
+                    discovery.prompt_statuses() if discovery is not None else state.connector_statuses,
+                    not discovery.available if discovery is not None else state.connector_status_unavailable,
                 )
             except Exception as exc:
                 log.warn("connector/context_unavailable", session_id=session_id,

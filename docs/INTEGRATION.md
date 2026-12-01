@@ -68,7 +68,9 @@ SDK 0.12.1 与配套 Lab 的接口、生命周期约束和回归矩阵见
 保持 legacy 行为，不因后续提供元数据自动升级。新模式会话恢复时需要宿主重新提供
 能力声明和快照；旧宿主重绑时使用 legacy 行为，保留已存的模式供受支持宿主恢复。
 `session/new` 可同时传新快照与旧 `connector_statuses`，以支持工具接口 v1 回退。
-新模式不会把旧完整状态清单注入模型。
+新模式从本轮内存快照取出输入框可见的连接器（已配置或当前会话已选中），
+把 ID、名称和状态随用户消息写入 `<connector-status>`，未选中的行标注 `(not selected)`。
+首个快照和后续变化才追加到对话，最新快照覆盖之前的状态。执行仍需通过实时工具权限检查。
 
 用户在任务暂停时选择暂不连接或使用，宿主验证原任务的可信回执后，在同一会话发送一次继续请求。
 `session/prompt._meta.connector_continuation` 带有稳定 `request_id` 和 `skip_connector_id`。
@@ -110,14 +112,14 @@ skills 最多 16 项、每项 128 字符；keywords 最多 16 项、每项 64 �
 所有长度按 Unicode 字符计，禁止控制换行；未知字段（包括凭据、地址和 schema）拒绝。
 state_revision 是非负 JavaScript 安全整数，同一绑定内不可回退，同 revision 内容不可变化；
 选择变化只通过 `selected_connector_ids` 表达。快照每轮更新，缺失时使已知能力变为
-不可执行；无效或倒退快照使本轮失败并撤销 ready 状态。`available: false` 表示宿主
-状态读取不可用，不把所有项目误报为断开连接。
+不可执行。快照缺失、无效、版本倒退或 `available: false` 时，状态块标记为
+`unavailable`，撤销连接器的执行资格，普通对话继续。
 
 原生 status 保留 `disconnected`、`configuring`、`authorizing`、`connecting`、
-`connected`、`unauthorized`、`error`、`cancelling`、`disconnecting` 和 `unknown`。
+`connected`、`unauthorized`、`error`、`cancelling`、`disconnecting`、`disabled` 和 `unknown`。
 建议的 reason_code 包括 `STATUS_UNAVAILABLE`、`SKILL_UNAVAILABLE`、`AUTH_REQUIRED`、
 `CONNECTION_FAILED`、`EXECUTION_UNAVAILABLE`、`UNSUPPORTED_*`，不放底层错误或凭据。
-模型只在 `tool_search(query/queries)` 时看到最多 3 个相关候选，候选用途最多
+模型通过 `tool_search(query/queries)` 还能看到最多 3 个相关候选，候选用途最多
 160 字符；候选、状态、action、CLI 方法名与附加 notice 的实际 JSON 文本总计最多
 2400 字符（包括转义）。完整清单不进入模型消息或工具定义，固定引导不超过 600 字符。
 已在当前请求可见的候选简介不重复发送；压缩、移除后可再次完整发现，状态仍逐次返回。
