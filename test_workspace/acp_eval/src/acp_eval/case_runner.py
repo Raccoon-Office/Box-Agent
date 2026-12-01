@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import mimetypes
 import os
@@ -67,7 +66,6 @@ class _AttemptState:
     acp_status: str = "error"
     process_exit_code: int | None = None
     error: str | None = None
-    upstream_session_id: str | None = None
     acp_session_id: str | None = None
     stdout_terminal: bool = False
     collection_error: bool = False
@@ -208,35 +206,35 @@ def _new_attempt_dir(case_dir: Path) -> tuple[str, Path]:
 
 
 def _session_params(
-    workspace: Path, case_id: str, metadata: CaseMetadata | None = None,
+    workspace: Path, metadata: CaseMetadata | None = None,
     *, model: str | None = None, model_max_tokens: int | None = None,
     model_binding: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     workspace = workspace.resolve()
     metadata = metadata or CaseMetadata()
-    identity = hashlib.sha256(f"{case_id}\n{workspace}".encode("utf-8")).hexdigest()[:24]
     params = {
         "cwd": str(workspace),
         "mcpServers": [],
         "_meta": {
             "title": "acp",
-            "session_id": f"eval-acp-{identity}",
-            "permission_mode": "default",
-            "filesystem_policy": {
-                "session_workspace_root": str(workspace),
-                "allowed_directories": list(metadata.allowed_directories),
-                "filesystem_scope": "session_workspace",
+            "permissionMode": "default",
+            "filesystemPolicy": {
+                "sessionWorkspaceRoot": str(workspace),
+                "allowedDirectories": list(metadata.allowed_directories),
+                "filesystemScope": "session_workspace",
             },
-            **metadata.session,
         },
     }
+    for case_key, wire_key in (("deep_think", "deepThink"), ("session_mode", "sessionMode")):
+        if case_key in metadata.session:
+            params["_meta"][wire_key] = metadata.session[case_key]
     binding = dict(model_binding) if model_binding is not None else None
     if binding is None and model:
         binding = {"source": "builtin", "model": model}
         if model_max_tokens is not None:
             binding["maxTokens"] = model_max_tokens
     if binding is not None:
-        params["_meta"].update(llm_binding=binding, enableBuiltinModelRouting=True)
+        params["_meta"].update(llmBinding=binding, enableBuiltinModelRouting=True)
     return params
 
 
@@ -312,13 +310,11 @@ def _prompt_params(
             "text": "Attached input files (copied into this session workspace):\n"
             + json.dumps(attachments, ensure_ascii=False),
         })
-    return {
-        "sessionId": session_id,
-        "prompt": prompt,
-        "_meta": {
-            "title": "acp", "turnId": f"eval-acp-{case_id}-turn-{turn_number}", **metadata.prompt,
-        },
-    }
+    meta: dict[str, Any] = {"title": "acp", "turnId": f"eval-acp-{case_id}-turn-{turn_number}"}
+    for case_key, wire_key in (("auto_approve_plan", "autoApprovePlan"), ("selected_skill_names", "selectedSkillNames")):
+        if case_key in metadata.prompt:
+            meta[wire_key] = metadata.prompt[case_key]
+    return {"sessionId": session_id, "prompt": prompt, "_meta": meta}
 
 
 async def _drain_stdout(
@@ -388,19 +384,10 @@ async def _exchange(
 ) -> None:
     deadline = monotonic() + timeout_seconds
     session_params = _session_params(
-        workspace, case_id, metadata,
+        workspace, metadata,
         model=model, model_max_tokens=model_max_tokens,
         model_binding=_resolve_model_binding(model_binding, query),
     )
-    session_meta = session_params.get("_meta")
-    upstream_session_id = (
-        session_meta.get("session_id")
-        if isinstance(session_meta, Mapping)
-        else None
-    )
-    if not isinstance(upstream_session_id, str) or not upstream_session_id:
-        raise RuntimeError("ACP session/new request has no upstream session id")
-    state.upstream_session_id = upstream_session_id
     state.phase = "initialize"
     await _send(
         process,
@@ -752,7 +739,6 @@ def _process_events(path: Path) -> list[dict[str, Any]]:
 def _trace_validation(
     agent_dir: Path,
     attempt_id: str,
-    upstream_session_id: str | None,
     acp_session_id: str | None,
 ) -> tuple[list[str], bool]:
     traces = sorted(agent_dir.glob("*.jsonl"))
@@ -779,8 +765,8 @@ def _trace_validation(
             if isinstance(observed, str) and observed != attempt_id:
                 mismatch = True
             if (
-                upstream_session_id is not None
-                and event.get("session_id") != upstream_session_id
+                acp_session_id is not None
+                and event.get("session_id") != acp_session_id
             ):
                 upstream_mismatch = True
             if (
@@ -936,8 +922,8 @@ def _identity_validation(
                 issues.append(f"identity_mismatch:{name}:{key}")
         if name == "run.json":
             if (
-                state.upstream_session_id is not None
-                and document.get("session_id") != state.upstream_session_id
+                state.acp_session_id is not None
+                and document.get("session_id") != state.acp_session_id
             ):
                 issues.append("identity_mismatch:run.json:session_id")
             if (
@@ -953,15 +939,6 @@ def _identity_validation(
         params = message.get("params")
         if not isinstance(params, Mapping):
             continue
-        if method == "session/new" and state.upstream_session_id is not None:
-            metadata = params.get("_meta")
-            requested = (
-                metadata.get("session_id")
-                if isinstance(metadata, Mapping)
-                else None
-            )
-            if requested != state.upstream_session_id:
-                issues.append("identity_mismatch:protocol:upstream_session_id")
         if method == "session/prompt":
             if (
                 state.acp_session_id is not None
@@ -1016,7 +993,7 @@ def _identity_validation(
                 observed_turn = raw_output.get("turnId", raw_output.get("turn_id"))
                 if (
                     isinstance(observed_upstream, str)
-                    and observed_upstream != state.upstream_session_id
+                    and observed_upstream != state.acp_session_id
                 ):
                     issues.append("identity_mismatch:protocol:upstream_session_id")
                 if (
@@ -1050,7 +1027,7 @@ def _identity_validation(
         )
         if (
             isinstance(observed_upstream, str)
-            and observed_upstream != state.upstream_session_id
+            and observed_upstream != state.acp_session_id
         ):
             issues.append("identity_mismatch:protocol:upstream_session_id")
         if (
@@ -1083,7 +1060,6 @@ def _completeness(
     issues, corrupt = _trace_validation(
         attempt_dir / "agent",
         attempt_id,
-        state.upstream_session_id,
         state.acp_session_id,
     )
     events = _process_events(attempt_dir / "process.jsonl")
@@ -1181,7 +1157,7 @@ def _run_payload(
         turn_id = state.prompt_turn_id
     payload.update(
         {
-            "session_id": state.upstream_session_id,
+            "session_id": state.acp_session_id,
             "acp_session_id": state.acp_session_id,
             "turn_id": turn_id if isinstance(turn_id, str) else None,
             "turn_id_source": turn_id_source if isinstance(turn_id, str) else None,
