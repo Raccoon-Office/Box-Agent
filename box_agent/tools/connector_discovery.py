@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import re
 import unicodedata
 from collections.abc import Callable, Iterable
@@ -156,9 +155,8 @@ class ConnectorDiscovery:
                 or (snapshot["state_revision"] == self.state_revision and snapshot != self._snapshot)
             ):
                 raise ValueError("Stale or conflicting connector discovery revision")
-        except ValueError as exc:
+        except ValueError:
             self.available = False
-            logging.getLogger(__name__).warning("Ignoring unavailable host connector snapshot: %s", exc)
             return
         self._snapshot = snapshot
         self.available = snapshot["available"]
