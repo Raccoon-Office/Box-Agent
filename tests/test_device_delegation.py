@@ -153,7 +153,7 @@ async def test_loaded_approval_is_record_only_until_execution_binding(tmp_path, 
     child = {**target(), "operationId": "op"}
     try:
         await adapter.initialize(1, deviceApprovalRelay=True)
-        created = await adapter.new_session(str(tmp_path), businessSessionId="stable", **opts)
+        created = await adapter.new_session(str(tmp_path), **opts)
         sid = created.session_id
         adapter._sessions[sid].device_delegations.save({
             **child, "status": "running", "seq": 0, "parentTurnId": "first",
@@ -168,7 +168,9 @@ async def test_loaded_approval_is_record_only_until_execution_binding(tmp_path, 
         if recorded:
             broker.save({**broker.operations["op"], "approvalChoice": {"id": "approval-1", "decision": "deny"}})
         if entry == "new":
-            await adapter.new_session(str(tmp_path), businessSessionId="stable", **opts)
+            other = await adapter.new_session(str(tmp_path), **opts)
+            assert other.session_id != sid and not cards and not decisions
+            return
         elif entry == "resume":
             await adapter.resume_session(str(tmp_path), sid, **opts)
         else:
@@ -1239,7 +1241,7 @@ async def test_real_parent_wakes_once_and_stale_stop_cannot_cancel_next_turn(tmp
             tools=ToolsConfig(), llm=LLMConfig(api_key="test")), Model(), [], "test")
 
     adapter = open_adapter()
-    session = await adapter.new_session(str(tmp_path), [], device={"version": 1}, businessSessionId="stable-parent")
+    session = await adapter.new_session(str(tmp_path), [], device={"version": 1})
     sid = session.session_id
     try:
         response = await adapter.prompt(sid, [text_block('{"deviceId":"d","instruction":"write"}')], turnId="C1")
@@ -1276,7 +1278,8 @@ async def test_real_parent_wakes_once_and_stale_stop_cannot_cancel_next_turn(tmp
         await adapter.aclose()
     reopened = open_adapter()
     try:
-        restored = await reopened.new_session(str(tmp_path), [], device={"version": 1}, businessSessionId="stable-parent")
+        await reopened.resume_session(str(tmp_path), session.session_id, device={"version": 1})
+        restored = session
         broker = reopened._sessions[restored.session_id].device_delegations
         assert len(broker.wakes) == 1
         assert broker.next_wake() is None
@@ -1318,7 +1321,7 @@ async def test_reopened_parent_reports_outcome_of_durable_uncommitted_wake(tmp_p
 
     conn = Conn()
     adapter = open_adapter(conn)
-    session = await adapter.new_session(str(tmp_path), [], device={"version": 1}, businessSessionId="restart-parent")
+    session = await adapter.new_session(str(tmp_path), [], device={"version": 1})
     sid = session.session_id
     try:
         await adapter.prompt(sid, [text_block('{"deviceId":"d","instruction":"write"}')], turnId="C1")
@@ -1348,7 +1351,7 @@ async def test_reopened_parent_reports_outcome_of_durable_uncommitted_wake(tmp_p
                 raise RequestError(-32000, "test wake failure", {"reason": "test interruption"})
 
             monkeypatch.setattr(adapter, "_prompt_for_session", interrupt_wake)
-        session = await adapter.new_session(str(tmp_path), [], device={"version": 1}, businessSessionId="restart-parent")
+        await adapter.resume_session(str(tmp_path), session.session_id, device={"version": 1})
         await asyncio.wait_for(conn.finished.wait(), 10)
         started, finished = conn.notifications
         identity = {"sessionId": session.session_id, "_meta": {"turnId": turn}}
@@ -1505,7 +1508,7 @@ async def test_delegation_provenance_requires_trusted_host_and_survives_load(tmp
                     tools=ToolsConfig(), llm=LLMConfig(api_key="test"))
     adapter = BoxACPAgent(conn, config, DeterministicLLM(), [], "test")
     try:
-        session = await adapter.new_session(str(tmp_path), [], businessSessionId="child")
+        session = await adapter.new_session(str(tmp_path), [])
         sid = session.session_id
         origin = {"parentSessionId": "cloud", "operationId": "start-id", "parentTurnId": "C1"}
         with pytest.raises(RequestError, match="DEVICE_DELEGATION_RECEIVER_REQUIRED"):
@@ -1588,7 +1591,7 @@ async def test_restart_after_wake_admission_before_model_response_reconciles_onc
                     tools=ToolsConfig(), llm=LLMConfig(api_key="test"))
     adapter = BoxACPAgent(Conn(), config, BlockWakeModel(), [], "test")
     try:
-        session = await adapter.new_session(str(tmp_path), [], device={"version": 1}, businessSessionId="crash-parent")
+        session = await adapter.new_session(str(tmp_path), [], device={"version": 1})
         sid = session.session_id
         await adapter.prompt(sid, [text_block('{"deviceId":"d","instruction":"work"}')], turnId="C1")
         broker = adapter._sessions[sid].device_delegations
@@ -1612,7 +1615,7 @@ async def test_restart_after_wake_admission_before_model_response_reconciles_onc
     conn = Conn()
     adapter = BoxACPAgent(conn, config, RecoveryModel(), [], "test")
     try:
-        session = await adapter.new_session(str(tmp_path), [], device={"version": 1}, businessSessionId="crash-parent")
+        await adapter.resume_session(str(tmp_path), session.session_id, device={"version": 1})
         await asyncio.wait_for(conn.finished.wait(), 10)
         broker = adapter._sessions[session.session_id].device_delegations
         wakes = [event["data"]["turnId"] for event in broker.log.events_of_type("device/wake_started")]
@@ -1676,7 +1679,7 @@ async def test_legacy_wake_resumes_without_its_persisted_instruction(tmp_path, l
 
     config = Config(agent=AgentConfig(workspace_dir=str(tmp_path)),
                     tools=ToolsConfig(), llm=LLMConfig(api_key="test"))
-    session_args = {"device": {"version": 1}, "businessSessionId": "legacy-wake-parent"}
+    session_args = {"device": {"version": 1}}
     legacy_text = "Review the device delegation updates and continue the existing task as needed."
     adapter = BoxACPAgent(Conn(), config, DeterministicLLM(), [], "test")
     try:
@@ -1713,7 +1716,7 @@ async def test_legacy_wake_resumes_without_its_persisted_instruction(tmp_path, l
     conn = Conn()
     adapter = BoxACPAgent(conn, config, Model(), [], "test")
     try:
-        session = await adapter.new_session(str(tmp_path), [], **session_args)
+        await adapter.resume_session(str(tmp_path), sid, **session_args)
         await asyncio.wait_for(conn.finished.wait(), 10)
         state = adapter._sessions[session.session_id]
         broker = state.device_delegations
@@ -1811,15 +1814,16 @@ asyncio.run(demo.main())
 
         return await asyncio.wait_for(read(), 20)
 
-    async def open_session(proc):
+    async def open_session(proc, sid=None):
         await send(proc, id=1, method="initialize", params={"protocolVersion": 1})
         await receive(proc, lambda m: m.get("id") == 1)
-        await send(proc, id=2, method="session/new", params={
+        await send(proc, id=2, method="session/resume" if sid else "session/new", params={
+            **({"sessionId": sid} if sid else {}),
             "cwd": str(tmp_path), "mcpServers": [],
-            "_meta": {"device": {"version": 1}, "businessSessionId": "hard-crash"},
+            "_meta": {"device": {"version": 1}},
         })
         response = await receive(proc, lambda m: m.get("id") == 2)
-        return response["result"]["sessionId"]
+        return sid or response["result"]["sessionId"]
 
     async def prompt(proc, request_id, sid, turn_id, text):
         await send(proc, id=request_id, method="session/prompt", params={
@@ -1861,7 +1865,7 @@ asyncio.run(demo.main())
         await asyncio.wait_for(crashed.wait(), 10)
 
         restarted = await launch("-m", "examples.device_parent_demo")
-        assert await open_session(restarted) == sid
+        assert await open_session(restarted, sid) == sid
         finished = await receive(restarted, lambda m: m.get("method") == "_session/state_update"
                                  and m["params"]["update"]["state"] == "idle", forbid_device_request=True)
         assert finished["params"]["update"]["stopReason"] == "end_turn"
@@ -2935,7 +2939,7 @@ async def test_opt_in_default_turn_id_is_durable_and_unique_after_stopping_and_r
 
     adapter = open_adapter()
     try:
-        session = await adapter.new_session(str(tmp_path), [], businessSessionId="durable-device-id", device={"version": 1})
+        session = await adapter.new_session(str(tmp_path), [], device={"version": 1})
         prompt = asyncio.create_task(adapter.prompt(session.session_id, [
             text_block('{"deviceId":"d","instruction":"wait","hold":true}'),
         ]))
@@ -2948,7 +2952,7 @@ async def test_opt_in_default_turn_id_is_durable_and_unique_after_stopping_and_r
 
     reopened = open_adapter()
     try:
-        session = await reopened.new_session(str(tmp_path), [], businessSessionId="durable-device-id", device={"version": 1})
+        await reopened.resume_session(str(tmp_path), session.session_id, device={"version": 1})
         state = reopened._sessions[session.session_id]
         assert first_id in state.device_delegations.stopped_turns
         assert state.agent.session_log.turn_binding(first_id) is not None
@@ -3135,7 +3139,7 @@ async def test_waiting_input_reaches_the_model_once_and_does_not_end_the_child(
                     agent=AgentConfig(workspace_dir=str(tmp_path)))
     adapter = BoxACPAgent(Connection(), config, Model(), [], "test")
     try:
-        session = await adapter.new_session(str(tmp_path), [], businessSessionId="parent", device={"version": 1})
+        session = await adapter.new_session(str(tmp_path), [], device={"version": 1})
         sid = session.session_id
         state = adapter._sessions[sid]
         broker = state.device_delegations
@@ -3199,7 +3203,7 @@ async def test_deterministic_delegated_child_requests_input_and_next_local_turn_
     adapter = BoxACPAgent(Connection(), config, DeterministicLLM(), [], "test")
     await adapter.initialize(1, deviceDelegationReceiver={"version": 1})
     try:
-        session = await adapter.new_session(str(tmp_path), [], businessSessionId="device-child")
+        session = await adapter.new_session(str(tmp_path), [])
         sid = session.session_id
         response = await adapter.prompt(sid, [text_block("ask for project code then write result.txt")],
                                         turnId="delegated", deviceDelegation={
@@ -3326,7 +3330,7 @@ async def test_history_edit_hides_removed_device_turn_and_keeps_late_event_recei
     monkeypatch.setattr("box_agent.acp.close_browser_session", yield_to_queued_wake)
     first = open_adapter()
     try:
-        session = await first.new_session(str(tmp_path), [], device={"version": 1}, businessSessionId="history-device")
+        session = await first.new_session(str(tmp_path), [], device={"version": 1})
         sid = session.session_id
         await first.prompt(sid, [text_block('{"deviceId":"d","instruction":"old task"}')], turnId="old-turn")
         state = first._sessions[sid]
@@ -3357,7 +3361,7 @@ async def test_history_edit_hides_removed_device_turn_and_keeps_late_event_recei
 
     reopened = open_adapter()
     try:
-        session = await reopened.new_session(str(tmp_path), [], device={"version": 1}, businessSessionId="history-device")
+        await reopened.resume_session(str(tmp_path), session.session_id, device={"version": 1})
         state = reopened._sessions[session.session_id]
         broker = state.device_delegations
         assert broker.operations[operation]["status"] == "succeeded"
@@ -3398,7 +3402,7 @@ async def test_rebinding_device_events_retry_without_starting_work_on_the_closed
     enter_close = asyncio.Event()
     finish_close = asyncio.Event()
     try:
-        session = await adapter.new_session(str(tmp_path), [], device={"version": 1}, businessSessionId="close-fence")
+        session = await adapter.new_session(str(tmp_path), [], device={"version": 1})
         sid = session.session_id
         state = adapter._sessions[sid]
         old_broker = state.device_delegations
@@ -3472,7 +3476,7 @@ async def test_parent_waiting_for_its_user_holds_child_result_until_actual_reply
                     agent=AgentConfig(workspace_dir=str(tmp_path)))
     adapter = BoxACPAgent(Connection(), config, Model(), [], "test")
     try:
-        session = await adapter.new_session(str(tmp_path), [], device={"version": 1}, businessSessionId="ask-parent")
+        session = await adapter.new_session(str(tmp_path), [], device={"version": 1})
         sid = session.session_id
         await adapter.prompt(sid, [text_block('{"deviceId":"d","instruction":"run"}')], turnId="first")
         wait = await adapter.prompt(sid, [text_block("ask for project code then write result.txt")], turnId="ask")
@@ -3536,7 +3540,7 @@ async def test_trusted_local_answer_keeps_original_device_approval_identity_and_
     adapter = BoxACPAgent(Connection(), config, DeterministicLLM(), [], "test")
     await adapter.initialize(1, deviceDelegationReceiver={"version": 1})
     try:
-        session = await adapter.new_session(str(workspace), [], businessSessionId="ask-approval",
+        session = await adapter.new_session(str(workspace), [],
                                             permissionMode="default")
         sid = session.session_id
         origin = {"parentSessionId": "cloud", "parentTurnId": "cloud-turn", "operationId": "delegation"}
@@ -3640,7 +3644,7 @@ async def test_delegated_decision_requires_a_recorded_choice_and_keeps_timeout_p
     adapter = BoxACPAgent(Connection(), config, Model(), [], "test")
     await adapter.initialize(1, deviceDelegationReceiver={"version": 1})
     try:
-        session = await adapter.new_session(str(tmp_path), [], businessSessionId="structured-decision")
+        session = await adapter.new_session(str(tmp_path), [])
         sid = session.session_id
         origin = {"parentSessionId": "cloud", "operationId": "structured"}
         initial = await adapter.prompt(sid, [text_block("Ask about the format")],

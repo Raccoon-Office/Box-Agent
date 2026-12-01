@@ -35,7 +35,7 @@ async def test_title_is_delivered_once_after_first_turn_even_across_resume(tmp_p
     async def respond(req):
         if req.headers.get("X-RACCOON-Call-Kind") == "title_generate":
             assert req.headers["X-Org-Code"] == "team-a"
-            assert req.headers["X-RACCOON-Session-ID"] == "product-a"
+            assert req.headers["X-RACCOON-Session-ID"] == sid
             assert req.headers["X-RACCOON-Turn-ID"] == "first"
             body = json.loads(req.content)
             assert not body.get("tools")
@@ -45,8 +45,7 @@ async def test_title_is_delivered_once_after_first_turn_even_across_resume(tmp_p
         return completion(req, LLMProvider.OPENAI)
 
     async with wire_agent(tmp_path, respond=respond, on_update=observe) as (rpc, host, requests, _):
-        sid = await new(rpc, cwd, businessSessionId="product-a")
-        assert sid != "product-a"
+        sid = await new(rpc, cwd)
         reply = await prompt(rpc, sid, turnId="first", org="team-a", inputContext={
             "schemaVersion": 1, "userRequest": "分析季度营收",
         })
@@ -114,7 +113,7 @@ async def test_cloud_recovery_prompt_leaves_existing_title_alone(tmp_path, cloud
 @pytest.mark.asyncio
 async def test_cloud_resume_in_a_fresh_host_does_not_rename_existing_history(tmp_path, cloud_cwd):
     async with wire_agent(tmp_path) as (rpc, host, first_requests, _):
-        sid = await new(rpc, cloud_cwd, businessSessionId="product-a")
+        sid = await new(rpc, cloud_cwd)
         await prompt(rpc, sid, turnId="first")
         await asyncio.gather(*tuple(host._session_title_tasks.values()))
         assert any(r.headers.get("X-RACCOON-Call-Kind") == "title_generate" for r in first_requests)
@@ -170,7 +169,7 @@ async def test_interrupted_title_recovers_original_turn_and_republishes_without_
 async def test_first_ordinary_input_after_recovery_and_empty_seed_can_title(tmp_path, cloud_cwd, cloud):
     cwd = cloud_cwd if cloud else str(tmp_path)
     async with wire_agent(tmp_path) as (rpc, host, requests, _):
-        sid = await new(rpc, cwd, businessSessionId="example")
+        sid = await new(rpc, cwd)
         await prompt(rpc, sid, turnId="hidden", autoRecovery=True)
         assert all(r.headers.get("X-RACCOON-Call-Kind") != "title_generate" for r in requests)
     async with wire_agent(tmp_path) as (rpc, host, requests, _):

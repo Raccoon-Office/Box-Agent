@@ -13,7 +13,7 @@ from acp import RequestError
 
 _FIELDS = {
     "request": (
-        "session_id task_id turn_id session_mode expert_team llm_binding reasoning_effort "
+        "task_id turn_id session_mode expert_team llm_binding reasoning_effort "
         "raccoon_thinking_level deep_think execution_profile host_client_info host_capabilities "
         "permission_mode filesystem_policy officev3_permissions_override artifact_mode workspace_layout "
         "env_context session_continuation history_edit input_context selection_context database_context "
@@ -87,15 +87,13 @@ _FIELDS = {
 }
 
 
-def _wire_name(path: str, field: str) -> str:
-    if path == "request" and field == "session_id":
-        return "businessSessionId"
+def _wire_name(field: str) -> str:
     first, *parts = field.split("_")
     return first + "".join(word.capitalize() for word in parts)
 
 
 _ENCODE = {
-    path: {name: _wire_name(path, name) for name in fields.split()}
+    path: {name: _wire_name(name) for name in fields.split()}
     for path, fields in _FIELDS.items()
 }
 _DECODE = {path: {wire: local for local, wire in names.items()} for path, names in _ENCODE.items()}

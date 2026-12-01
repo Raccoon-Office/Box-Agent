@@ -402,7 +402,7 @@ async def test_acp_wire_binds_actual_write_to_its_original_tool_and_turn(tmp_pat
     conn = Connection()
     adapter = BoxACPAgent(conn, config, Model(), [], 'system')
     session = await adapter.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={
-        'session_mode': 'code_agent', 'session_id': 'host-session',
+        'session_mode': 'code_agent',
     })))
     response = await adapter.prompt(**acp_params(SimpleNamespace(sessionId=session.sessionId, prompt=[{'text': 'write'}], field_meta={})))
     assert response.field_meta['ok'] is True
@@ -412,7 +412,7 @@ async def test_acp_wire_binds_actual_write_to_its_original_tool_and_turn(tmp_pat
     assert start.model_dump(by_alias=True)['_meta']['toolName'] == 'write_file'
     assert finish.rawOutput['task_id'] == start.field_meta['taskId']
     assert finish.rawOutput['turn_id'] == start.field_meta['turnId']
-    assert finish.rawOutput['session_id'] == 'host-session'
+    assert finish.rawOutput['session_id'] == session.sessionId
     assert finish.rawOutput['file_changes'] == [{'path': 'own.txt', 'before_sha256': None, 'after_sha256': digest(b'own')}]
 
 
@@ -480,7 +480,7 @@ async def test_acp_native_revisions_keep_delivery_policy_without_workspace_snaps
     conn = Connection()
     adapter = BoxACPAgent(conn, config, Model(), [], 'system')
     session = await adapter.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={
-        'session_mode': 'code_agent', 'session_id': 'host-session',
+        'session_mode': 'code_agent',
     })))
     original_agent = adapter._sessions[session.sessionId].agent
     if tool_name == 'append_file':
@@ -502,7 +502,7 @@ async def test_acp_native_revisions_keep_delivery_policy_without_workspace_snaps
             and isinstance(update.rawOutput, dict)
         ]
         receipt = next(raw for raw in writes if raw.get('file_changes_version') == 2)
-        assert receipt['session_id'] == 'host-session'
+        assert receipt['session_id'] == session.sessionId
         assert receipt['task_id'] == f'task-{revision}'
         assert receipt['turn_id'] == f'turn-{revision}'
         assert receipt['file_changes'][0]['after_sha256'] == digest(target.read_bytes())

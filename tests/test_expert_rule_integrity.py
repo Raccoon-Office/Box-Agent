@@ -214,7 +214,7 @@ async def test_new_load_resume_keep_long_full_object_rules_and_base_system(tmp_p
         tools=ToolsConfig(enable_file_tools=False, enable_bash=False, enable_sub_agent=False, enable_mcp=False))
     host = BoxACPAgent(QuietConnection(), config, object(), [], "BASE_SYSTEM_MARKER")
     try:
-        first = await host.new_session(cwd=str(tmp_path / "work"), businessSessionId=f"long-{kind}", **{key: profile})
+        first = await host.new_session(cwd=str(tmp_path / "work"), **{key: profile})
         assert text in host._sessions[first.sessionId].agent.system_prompt
         for method in (host.load_session, host.resume_session):
             await method(cwd=str(tmp_path / "work"), session_id=first.sessionId, **{key: profile})

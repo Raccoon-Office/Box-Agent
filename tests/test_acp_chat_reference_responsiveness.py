@@ -111,7 +111,7 @@ async def test_acp_scratch_reference_and_concurrent_goal_survive_log_reopen(tmp_
 
     assert preview.read_bytes() == b"preview"
     assert not disposable.exists()
-    with closing(SessionLog.open(default_session_root(), session_id=session_id, cwd=tmp_path)) as reopened:
+    with closing(SessionLog.open(default_session_root(), session_id=session.sessionId, cwd=tmp_path)) as reopened:
         references = list(reopened.events_of_type("chat/reference"))
         goals = list(reopened.events_of_type("goal/change"))
         assert len(references) == len(goals) == 1

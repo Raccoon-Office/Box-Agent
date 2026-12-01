@@ -817,7 +817,7 @@ async def test_acp_generates_suggestions_in_background_without_blocking_prompt(
             "suggestions": ["核对项目当前的 React 版本", "查看 React 19.2 的新增内容"],
         }
     ]
-    assert llm.generate_calls[-1]["session_id"] == "office-session-1"
+    assert llm.generate_calls[-1]["session_id"] == session.sessionId
     assert llm.generate_calls[-1]["turn_id"] == "office-turn-1"
     assert llm.generate_calls[-1]["title"] == "React 版本查询"
 

@@ -67,7 +67,7 @@ async def host(tmp_path, monkeypatch):
 
 
 def binding_id(method, identity):
-    return {"businessSessionId": identity} if method == "new_session" else {"session_id": identity}
+    return {} if method == "new_session" else {"session_id": identity}
 
 
 def new_params(tmp_path, kind="expert", **meta):
@@ -419,7 +419,7 @@ async def test_market_identity_change_blocks_restore_selection_and_recovers_afte
 async def test_transitively_required_market_identity_failure_keeps_live_session(host, tmp_path, method):
     marker = _installed_market_method(host, tmp_path, required_by="root-method")
     cwd = str(tmp_path / "workspace")
-    first = await host.new_session(cwd=cwd, businessSessionId="stable-market-chat")
+    first = await host.new_session(cwd=cwd)
     original = host._sessions[first.sessionId]
     meta = _optional_market_expert(default_skills=["root-method"])
     ident = "stable-market-chat" if method == "new_session" else first.sessionId
@@ -450,7 +450,7 @@ async def test_omitted_market_binding_cannot_be_satisfied_by_another_members_ide
             "required_skills: [intermediate]\n---\nRead the intermediate method.\n",
         )
     cwd = str(tmp_path / "workspace")
-    first = await host.new_session(cwd=cwd, businessSessionId="transitive-market-chat")
+    first = await host.new_session(cwd=cwd)
     original = host._sessions[first.sessionId]
     before = original.agent.session_log.path.read_bytes()
     selected = _mixed_market_team(required_role=required_role, dependent_skill="member-root")
@@ -704,7 +704,7 @@ async def test_busy_chat_does_not_start_download(host, tmp_path, monkeypatch):
     monkeypatch.setattr(acp_module, "prepare_expert_meta", unexpected)
     try:
         with pytest.raises(RequestError) as error:
-            await host.new_session(**new_params(tmp_path, session_id="busy-chat"))
+            await host.resume_session(session_id=first.sessionId, **new_params(tmp_path))
         assert error.value.data["code"] == "SESSION_BUSY"
     finally:
         state._prompt_in_progress = False
@@ -775,7 +775,7 @@ async def test_ungranted_connector_dependency_rejects_rebind_and_keeps_live_expe
     original = host._sessions[first.sessionId]
 
     with pytest.raises(RequestError) as error:
-        await host.new_session(cwd=str(tmp_path / "workspace"), businessSessionId="legal-chat",
+        await host.new_session(cwd=str(tmp_path / "workspace"),
                                **_connector_expert_profile(kind))
 
     assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
@@ -828,10 +828,10 @@ async def test_transitive_ungranted_connector_dependency_blocks_expert_session(h
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["new_session", "resume_session", "load_session"])
+@pytest.mark.parametrize("method", ["resume_session", "load_session"])
 async def test_legacy_session_cannot_enable_cli_connector_by_changing_rebind_metadata(host, tmp_path, method):
     _add_connector_skills(host, tmp_path)
-    first = await host.new_session(cwd=str(tmp_path / "workspace"), businessSessionId="legacy-legal-chat")
+    first = await host.new_session(cwd=str(tmp_path / "workspace"))
     original = host._sessions[first.sessionId]
     requested = {**_ready_cli_connector_meta(), **_connector_expert_profile("expert")}
     session_id = "legacy-legal-chat" if method == "new_session" else first.sessionId
@@ -891,7 +891,7 @@ async def test_prepared_local_market_profiles_keep_full_object_and_restore_compa
 async def test_ready_cli_expert_reads_connector_skill_after_cold_restore(host, tmp_path, kind, method):
     _add_connector_skills(host, tmp_path)
     meta = {**_ready_cli_connector_meta(), **_connector_expert_profile(kind)}
-    first = await host.new_session(cwd=str(tmp_path / "workspace"), businessSessionId="cold-cli-chat", **meta)
+    first = await host.new_session(cwd=str(tmp_path / "workspace"), **meta)
     original = host._sessions[first.sessionId]
     session_log = original.agent.session_log
     await original.aclose()
@@ -912,7 +912,7 @@ async def test_ready_cli_expert_reads_connector_skill_after_cold_restore(host, t
 @pytest.mark.parametrize("method", ["resume_session", "load_session"])
 async def test_cold_legacy_restore_cannot_enable_cli_discovery_from_new_metadata(host, tmp_path, method):
     _add_connector_skills(host, tmp_path)
-    first = await host.new_session(cwd=str(tmp_path / "workspace"), businessSessionId="cold-legacy-chat")
+    first = await host.new_session(cwd=str(tmp_path / "workspace"))
     original = host._sessions[first.sessionId]
     session_log = original.agent.session_log
     await original.aclose()
@@ -926,7 +926,7 @@ async def test_cold_legacy_restore_cannot_enable_cli_discovery_from_new_metadata
     assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
     assert not host._sessions
     retained, _ = SessionLog.open_with_projection(
-        tmp_path / "profile/sessions", session_id="cold-legacy-chat", cwd=tmp_path / "workspace",
+        tmp_path / "profile/sessions", session_id=first.sessionId, cwd=tmp_path / "workspace",
     )
     try:
         assert not list(retained.events_of_type("connectors/discovery-contract"))
@@ -934,7 +934,7 @@ async def test_cold_legacy_restore_cannot_enable_cli_discovery_from_new_metadata
         retained.close()
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("entry", ["new_session", "load_session", "resume_session"])
+@pytest.mark.parametrize("entry", ["load_session", "resume_session"])
 @pytest.mark.parametrize("team_key", ["expertTeam"])
 @pytest.mark.parametrize("failure", ["missing-member", "missing-title", "missing-member-id"])
 async def test_invalid_required_team_workstream_is_rejected_without_replacing_live_session(
@@ -951,7 +951,7 @@ async def test_invalid_required_team_workstream_is_rejected_without_replacing_li
         ]},
     }
     cwd = str(tmp_path / "workspace")
-    first = await host.new_session(cwd=cwd, businessSessionId="stable-team", **{team_key: team})
+    first = await host.new_session(cwd=cwd, **{team_key: team})
     original = host._sessions[first.sessionId]
     before = original.agent.session_log.path.read_bytes()
     incomplete = copy.deepcopy(team)
@@ -996,17 +996,17 @@ async def test_invalid_required_workstream_keeps_acp_connection_usable(host, tmp
     try:
         await asyncio.wait_for(client.initialize(protocol_version=1), 10)
         cwd = str(tmp_path / "workspace")
-        first = await client.new_session(cwd=cwd, businessSessionId="wire-team")
+        first = await client.new_session(cwd=cwd)
         original = host._sessions[first.sessionId]
         with pytest.raises(RequestError) as error:
-            await asyncio.wait_for(client.new_session(cwd=cwd, businessSessionId="wire-team", expertTeam={
+            await asyncio.wait_for(client.new_session(cwd=cwd, expertTeam={
                 "id": "team", "name": "Team", "leader": {"id": "lead", "name": "Lead"},
                 "orchestration": {"workstreams": [{"memberId": "lead", "required": True}]},
             }), 10)
         assert error.value.code == -32602
         assert error.value.data["code"] == "EXPERT_TEAM_INVALID_WORKSTREAM"
         assert host._sessions[first.sessionId] is original
-        second = await asyncio.wait_for(client.new_session(cwd=cwd, businessSessionId="other-team"), 10)
+        second = await asyncio.wait_for(client.new_session(cwd=cwd), 10)
         for session_id in (first.sessionId, second.sessionId):
             response = await asyncio.wait_for(client.prompt(
                 session_id=session_id, prompt=[{"type": "text", "text": "continue"}],
@@ -1065,12 +1065,12 @@ async def test_downloaded_expert_can_require_enabled_workspace_tool(
     _set_workspace_tool(host, tool_name, True)
     cwd = str(tmp_path / "workspace")
     # The normal session proves native registration; do not add the tool to _base_tools.
-    first = await host.new_session(cwd=cwd, businessSessionId="workspace-tool-chat")
+    first = await host.new_session(cwd=cwd)
     assert tool_name in host._sessions[first.sessionId].agent.tools
     assert tool_name not in {tool.name for tool in host._base_tools}
     selected = _workspace_tool_package(monkeypatch, kind, tool_name)
     if entry == "new_session":
-        response = await host.new_session(cwd=cwd, businessSessionId="expert-workspace-tool-chat", **selected)
+        response = await host.new_session(cwd=cwd, **selected)
         target_session_id = response.sessionId
     else:
         # Exercise cold restore as well as the live rebind path covered below.
@@ -1095,7 +1095,7 @@ async def test_downloaded_expert_can_require_enabled_workspace_tool(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("entry", ["new_session", "load_session", "resume_session"])
+@pytest.mark.parametrize("entry", ["load_session", "resume_session"])
 @pytest.mark.parametrize("kind", ["expert", "team"])
 @pytest.mark.parametrize("tool_name", ["bash", "read_file"])
 async def test_disabled_workspace_dependency_preserves_live_session_and_can_retry(
@@ -1103,7 +1103,7 @@ async def test_disabled_workspace_dependency_preserves_live_session_and_can_retr
 ):
     _set_workspace_tool(host, tool_name, False)
     cwd = str(tmp_path / "workspace")
-    first = await host.new_session(cwd=cwd, businessSessionId="disabled-tool-chat")
+    first = await host.new_session(cwd=cwd)
     original = host._sessions[first.sessionId]
     assert tool_name not in original.agent.tools
     selected = _workspace_tool_package(monkeypatch, kind, tool_name)
@@ -1187,10 +1187,10 @@ async def test_dependency_preflight_error_keeps_acp_connection_and_sessions_usab
     try:
         await asyncio.wait_for(client.initialize(protocol_version=1), 10)
         cwd = str(tmp_path / "workspace")
-        first = await asyncio.wait_for(client.new_session(cwd=cwd, businessSessionId="wire-chat"), 10)
+        first = await asyncio.wait_for(client.new_session(cwd=cwd), 10)
         original = host._sessions[first.sessionId]
         with pytest.raises(RequestError) as error:
-            await asyncio.wait_for(client.new_session(cwd=cwd, businessSessionId="wire-chat", **selected), 10)
+            await asyncio.wait_for(client.new_session(cwd=cwd, **selected), 10)
         assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
         assert host._sessions[first.sessionId] is original
 
@@ -1211,8 +1211,8 @@ async def test_dependency_preflight_error_keeps_acp_connection_and_sessions_usab
             selected["selectedConnectorIds"] = ["pkulaw"]
         else:
             _set_workspace_tool(host, dependency, True)
-        retried = await asyncio.wait_for(client.new_session(cwd=cwd, businessSessionId="wire-chat", **selected), 10)
-        assert retried.sessionId == first.sessionId
+        retried = await asyncio.wait_for(client.new_session(cwd=cwd, **selected), 10)
+        assert retried.sessionId != first.sessionId
         current = host._sessions[retried.sessionId]
         if dependency in {"bash", "read_file"}:
             assert dependency in current.agent.tools
@@ -1269,13 +1269,13 @@ async def test_v1_expert_cannot_require_call_tool_and_keeps_original_session(
 ):
     host._config.agent.tool_interface_version = 1
     cwd = str(tmp_path / "workspace")
-    ordinary = await host.new_session(cwd=cwd, businessSessionId="native-v1-chat")
+    ordinary = await host.new_session(cwd=cwd)
     original = host._sessions[ordinary.sessionId]
     assert "call_tool" not in original.agent.tools
     selected = _workspace_tool_package(monkeypatch, kind, "call_tool")
 
     with pytest.raises(RequestError) as error:
-        await host.new_session(cwd=cwd, businessSessionId="native-v1-chat", **selected)
+        await host.new_session(cwd=cwd, **selected)
 
     assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
     assert any(item["name"] == "call_tool" and item["state"] == "unavailable"
@@ -1288,7 +1288,7 @@ async def test_v1_expert_cannot_require_call_tool_and_keeps_original_session(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("entry", ["new_session", "load_session", "resume_session"])
+@pytest.mark.parametrize("entry", ["load_session", "resume_session"])
 @pytest.mark.parametrize("cold", [False, True], ids=["live-rebind", "cold-restore"])
 @pytest.mark.parametrize("saved_version", [1, 2], ids=["saved-v1-config-v2", "saved-v2-config-v1"])
 async def test_expert_call_tool_preflight_uses_saved_interface_version(
@@ -1296,7 +1296,7 @@ async def test_expert_call_tool_preflight_uses_saved_interface_version(
 ):
     host._config.agent.tool_interface_version = saved_version
     cwd = str(tmp_path / "workspace")
-    first = await host.new_session(cwd=cwd, businessSessionId="native-interface-chat")
+    first = await host.new_session(cwd=cwd)
     original = host._sessions[first.sessionId]
     assert original.agent.tool_interface_version == saved_version
     host._config.agent.tool_interface_version = 3 - saved_version
@@ -1373,7 +1373,7 @@ async def test_expert_preflight_matches_final_agent_tool_registry(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("entry", ["new_session", "load_session", "resume_session"])
+@pytest.mark.parametrize("entry", ["load_session", "resume_session"])
 @pytest.mark.parametrize("owner", ["workspace", "agent"])
 async def test_added_tool_definition_reaches_expert_preflight_and_registration(
     host, tmp_path, monkeypatch, entry, owner,
@@ -1417,7 +1417,7 @@ async def test_added_tool_definition_reaches_expert_preflight_and_registration(
         monkeypatch.setattr(agent_module, "_agent_tool_registrations", extended)
 
     cwd = str(tmp_path / "workspace")
-    first = await host.new_session(cwd=cwd, businessSessionId="registered-tool-chat")
+    first = await host.new_session(cwd=cwd)
     original = host._sessions[first.sessionId]
     assert tool_name in original.agent.tools
     assert len(constructed) == 1
@@ -1484,7 +1484,7 @@ async def test_connected_mcp_expert_prepares_without_granting_reads_before_the_t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("entry", ["new_session", "load_session", "resume_session"])
+@pytest.mark.parametrize("entry", ["load_session", "resume_session"])
 @pytest.mark.parametrize("cold", [False, True])
 @pytest.mark.parametrize("discovery", [False, True])
 async def test_connected_mcp_expert_restore_preserves_previously_read_skill(
@@ -1494,7 +1494,7 @@ async def test_connected_mcp_expert_restore_preserves_previously_read_skill(
     monkeypatch.setattr(acp_module, "_connected_connector_ids", lambda ids: frozenset(ids))
     cwd = str(tmp_path / "workspace")
     meta = _selected_mcp_meta(discovery)
-    first = await host.new_session(cwd=cwd, businessSessionId="connected-mcp", **meta)
+    first = await host.new_session(cwd=cwd, **meta)
     original = host._sessions[first.sessionId]
     await host.prompt(session_id=first.sessionId, prompt=[{"type": "text", "text": "使用 pkulaw 核对法律材料。"}],
                       **meta)
@@ -1522,7 +1522,7 @@ async def test_unavailable_mcp_expert_keeps_live_session_and_can_retry(
     monkeypatch.setattr(acp_module, "_connected_connector_ids", lambda ids: frozenset(ids & connected))
     cwd = str(tmp_path / "workspace")
     ready = _selected_mcp_meta(True)
-    first = await host.new_session(cwd=cwd, businessSessionId="mcp-retry", **ready)
+    first = await host.new_session(cwd=cwd, **ready)
     original = host._sessions[first.sessionId]
     await host.prompt(session_id=first.sessionId, prompt=[{"type": "text", "text": "使用 pkulaw 核对法律材料。"}],
                       **ready)
@@ -1565,7 +1565,7 @@ def _add_research_skills(host, tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("entry", ["new_session", "load_session", "resume_session"])
+@pytest.mark.parametrize("entry", ["load_session", "resume_session"])
 @pytest.mark.parametrize("kind", ["expert", "team"])
 @pytest.mark.parametrize("restriction", ["fast", "reader-blocked", "reader-scope"])
 async def test_expert_reader_restrictions_reject_before_retiring_live_session(
@@ -1575,7 +1575,7 @@ async def test_expert_reader_restrictions_reject_before_retiring_live_session(
 
     _add_research_skills(host, tmp_path)
     cwd = str(tmp_path / "workspace")
-    first = await host.new_session(cwd=cwd, businessSessionId="reader-retry")
+    first = await host.new_session(cwd=cwd)
     original = host._sessions[first.sessionId]
     before = original.agent.session_log.path.read_bytes()
     reader = next(tool for tool in host._base_tools if isinstance(tool, GetSkillTool))
@@ -1657,7 +1657,7 @@ async def test_slow_expert_archive_write_does_not_block_other_acp_session(host, 
     preparation = None
     try:
         await asyncio.wait_for(client.initialize(protocol_version=1), 10)
-        first = await client.new_session(cwd=str(tmp_path / "workspace"), businessSessionId="still-responsive")
+        first = await client.new_session(cwd=str(tmp_path / "workspace"))
         preparation = asyncio.create_task(client.new_session(**new_params(tmp_path, session_id="slow-archive")))
         assert await asyncio.to_thread(entered.wait, 5)
         response = await asyncio.wait_for(client.prompt(

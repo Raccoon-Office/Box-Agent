@@ -1,6 +1,6 @@
 """Real Agent construction and provider exposure for ACP utility sessions."""
 
-from tests.acp_helpers import acp_params
+from tests.acp_helpers import acp_params, resume_created_session
 
 from types import SimpleNamespace
 
@@ -103,7 +103,7 @@ async def test_utility_preserves_box_session_log_context_after_recreation(tmp_pa
     first, workspace = configured_adapter(tmp_path, monkeypatch, first_llm)
     request = SimpleNamespace(
         cwd=str(workspace),
-        field_meta={"utility": True, "session_id": "utility-restart"},
+        field_meta={"utility": True},
     )
     session = await first.new_session(**acp_params(request))
     log = first._sessions[session.sessionId].agent.session_log
@@ -119,7 +119,7 @@ async def test_utility_preserves_box_session_log_context_after_recreation(tmp_pa
         log.close()
     llm = RecordingLLM()
     restarted, _ = configured_adapter(tmp_path, monkeypatch, llm)
-    session = await restarted.new_session(**acp_params(request))
+    session = await resume_created_session(restarted, session.sessionId, **acp_params(request))
     state = restarted._sessions[session.sessionId]
     try:
         assert state.agent.tools == {}

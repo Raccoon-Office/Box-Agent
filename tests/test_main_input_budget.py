@@ -91,7 +91,7 @@ async def test_resumed_smaller_model_summarizes_on_previous_provider_before_targ
             original_binding = {**target, "model": llm.model, "contextWindow": 256_000, "maxTokens": 63_999}
             if binding_source == "profile":
                 original_binding["profileRevision"] = "original"
-            created = await adapter.new_session(str(tmp_path), businessSessionId="smaller-model-wire",
+            created = await adapter.new_session(str(tmp_path),
                                                 llmBinding=original_binding)
             original = adapter._sessions[created.session_id]
             original.agent.add_user_message("Retain the saved decision.")

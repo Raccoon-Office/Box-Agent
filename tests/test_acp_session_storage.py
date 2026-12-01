@@ -55,7 +55,7 @@ async def test_another_session_can_finish_while_a_checkpoint_is_on_disk(tmp_path
         sessions = []
         for name in ("slow", "independent"):
             response = await client.send_request("session/new", {
-                "cwd": str(workspace), "mcpServers": [], "_meta": {"businessSessionId": name},
+                "cwd": str(workspace), "mcpServers": [], "_meta": {},
             })
             sessions.append(response["sessionId"])
         slow, independent = sessions
@@ -117,7 +117,13 @@ async def test_recovered_id_created_by_older_agent_resumes_from_legacy_directory
     try:
         with monkeypatch.context() as legacy:
             legacy.setattr(acp, "_session_storage_root", lambda _: profile / "sessions")
-            created = await old.new_session(str(workspace), businessSessionId=session_id)
+            import base64
+            from acp.schema import NewSessionRequest
+
+            handle = "acp-v1-" + base64.urlsafe_b64encode(session_id.encode()).decode().rstrip("=")
+            created = await old._new_session(
+                NewSessionRequest(cwd=str(workspace), mcp_servers=[]), session_id, handle,
+            )
             await old.prompt(**acp_params(request(created, "old runtime context", "previous")))
             path = old._sessions[created.sessionId].agent.session_log.path
     finally:
@@ -145,11 +151,11 @@ async def test_resume_storage_failure_allows_text_in_a_separate_session(tmp_path
     monkeypatch.setenv("BOX_AGENT_HOME", str(profile))
     source = adapter(workspace, CaptureLLM())
     try:
-        original = await source.new_session(cwd=str(workspace), businessSessionId="original")
+        original = await source.new_session(cwd=str(workspace))
         await source.prompt(**acp_params(request(original, "prior request", "previous-turn")))
         original_path = source._sessions[original.sessionId].agent.session_log.path
         original_bytes = original_path.read_bytes()
-        task_record = workspace / ".box-agent/task-registry/tasks/original.json"
+        task_record = workspace / ".box-agent/task-registry/tasks" / f"{original.sessionId}.json"
         task_bytes = task_record.read_bytes()
     finally:
         await source.aclose()
@@ -160,7 +166,7 @@ async def test_resume_storage_failure_allows_text_in_a_separate_session(tmp_path
     flush = SessionLog.flush
 
     def open_log(root, **options):
-        if options["session_id"] == "original":
+        if options["session_id"] == original.sessionId:
             if failure in {"sharing", "lock_access"}:
                 error = PermissionError(errno.EACCES, "open failed", str(original_path.with_name(".writer.lock")))
                 error.winerror = 32 if failure == "sharing" else 5
@@ -194,8 +200,8 @@ async def test_resume_storage_failure_allows_text_in_a_separate_session(tmp_path
 
         unchanged_since_failure = original_path.read_bytes()
         assert unchanged_since_failure.startswith(original_bytes)
-        replacement_id = "desktop-recovery-1e2ec0dc-4603-4516-b385-273ada194b7d"
-        replacement = await host.new_session(cwd=str(workspace), businessSessionId=replacement_id)
+        replacement = await host.new_session(cwd=str(workspace), recoverSessionStorage=True)
+        replacement_id = replacement.sessionId
         prompt = request(replacement, "new request", "next-turn")
         prompt.field_meta["session_continuation"] = {
             "schema_version": "officev3-session-continuation/v1",
@@ -225,7 +231,7 @@ async def test_prompt_write_failure_has_a_terminal_storage_result_without_replay
     llm = CaptureLLM()
     host = adapter(tmp_path, llm)
     try:
-        session = await host.new_session(cwd=str(tmp_path), businessSessionId="original")
+        session = await host.new_session(cwd=str(tmp_path))
         log = host._sessions[session.sessionId].agent.session_log
         append = log.append
 
@@ -304,7 +310,7 @@ async def test_denied_scratch_keeps_tools_running_and_acp_serving(tmp_path, monk
 
     async def new_session(name):
         result = await client.send_request("session/new", {
-            "cwd": str(workspace), "mcpServers": [], "_meta": {"businessSessionId": name},
+            "cwd": str(workspace), "mcpServers": [], "_meta": {},
         })
         return result["sessionId"]
 
