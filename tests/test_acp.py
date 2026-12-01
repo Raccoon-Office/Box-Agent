@@ -271,7 +271,7 @@ def test_acp_context_summary_routes_auto_by_tags_and_locks_manual_model(tmp_path
 def test_acp_normalizes_structured_user_decision_response_meta():
     assert _user_decision_response_from_meta(
         {
-            "userDecision": {
+            "user_decision": {
                 "request_id": "decision-1",
                 "decision_kind": "delivery_scope",
                 "selected_option_id": "keep_full",
@@ -2408,8 +2408,8 @@ async def test_acp_resumes_history_and_answers_with_optional_skill_source_faults
         ]},
     }
     try:
-        session = await agent.new_session(str(tmp_path), session_id="skill-source-fault", session_mode="general")
-        other = await agent.new_session(str(tmp_path), session_id="other-session", session_mode="general")
+        session = await agent.new_session(str(tmp_path), businessSessionId="skill-source-fault", sessionMode="general")
+        other = await agent.new_session(str(tmp_path), businessSessionId="other-session", sessionMode="general")
         await agent.prompt(session.sessionId, [text_block("remember me")])
         if fault is not None:
             original = agent._sessions[session.sessionId].agent
@@ -2458,7 +2458,7 @@ async def test_acp_resumes_history_and_answers_with_optional_skill_source_faults
                 resume_patch.setattr(SkillLoader, "avalidate_references", validate_references)
 
             _, other_reply = await asyncio.gather(
-                agent.resume_session(str(tmp_path), session.sessionId, expert=expert, session_mode="general"),
+                agent.resume_session(str(tmp_path), session.sessionId, expert=expert, sessionMode="general"),
                 agent.prompt(other.sessionId, [text_block("keep the other session responsive")]),
             )
             assert other_reply.stopReason == "end_turn"
@@ -5601,10 +5601,10 @@ async def test_acp_emits_turn_usage_for_tools_mcp_and_tokens(tmp_path, monkeypat
         for item in turn_usage_outputs
     )
     assert turn_usage_outputs[-1]["sessionId"] == "office-session-a"
-    assert turn_usage_outputs[-1]["session_id"] == "office-session-a"
+    assert "session_id" not in turn_usage_outputs[-1]
     assert turn_usage_outputs[-1]["acpSessionId"] == session.sessionId
     assert turn_usage_outputs[-1]["turnId"] == "office-turn-1"
-    assert turn_usage_outputs[-1]["turn_id"] == "office-turn-1"
+    assert "turn_id" not in turn_usage_outputs[-1]
     assert turn_usage_outputs[-1]["tokenUsage"] == {
         "promptTokens": 12,
         "completionTokens": 6,
@@ -6554,7 +6554,7 @@ def test_acp_artifact_raw_output_gets_session_metadata():
     )
 
     assert output["session_id"] == "office-session-a"
-    assert output["sessionId"] == "office-session-a"
+    assert "sessionId" not in output
     assert "artifact_role" not in output
     assert "output_dir" not in output
 

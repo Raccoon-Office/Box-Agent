@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 from pydantic import BaseModel
 
+from box_agent.acp.wire_fields import _translate
+
 
 def acp_params(params):
     values = params.model_dump() if isinstance(params, BaseModel) else vars(params).copy()
@@ -25,4 +27,4 @@ def acp_params(params):
         "mcpServers": "mcp_servers", "clientCapabilities": "client_capabilities",
         "clientInfo": "client_info",
     }
-    return {names.get(key, key): value for key, value in values.items()} | meta
+    return {names.get(key, key): value for key, value in values.items()} | _translate(meta, "request", encode=True)

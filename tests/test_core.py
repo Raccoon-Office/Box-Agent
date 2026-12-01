@@ -6387,7 +6387,7 @@ def test_artifact_envelope_shape(tmp_path):
     assert env["tool_call_id"] == "tc-1"
     assert "output_dir" not in env
     assert env["session_id"] == "office-session-1"
-    assert env["sessionId"] == "office-session-1"
+    assert "sessionId" not in env
     # canonical schema only — no legacy aliases
     assert "artifact_type" not in env
     assert "path" not in env

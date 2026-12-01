@@ -22,6 +22,7 @@ _FIELDS = {
         "user_decision billing_resume memory_preload_receipt browser_host_binding goal_objective "
         "ui_language session_title image_attachment_paths plan_approval plan_approval_decision "
         "plan_approval_request_id desktop_request_id auto_recovery force_occupy recovery_turn_id artifact_scope_new "
+        "incomplete_source_run_id writing_skill change_tracking source_client_platform "
         "force_plan_start require_plan_approval follow_up_suggestions auto_approve_plan skip_plan_approval"
     ),
     "request.hostClientInfo": "os_version device_id",
@@ -111,6 +112,8 @@ def _translate(value: Any, path: str, *, encode: bool) -> Any:
     names = (_ENCODE if encode else _DECODE).get(path, {})
     converted = {}
     for key, item in value.items():
+        if not encode and key in _ENCODE.get(path, {}):
+            raise RequestError(-32602, f"Expected ACP field {_ENCODE[path][key]} at {path}")
         target = names.get(key, key)
         wire = target if encode else _ENCODE.get(path, {}).get(target, key)
         item = _translate(item, f"{path}.{wire}", encode=encode)
