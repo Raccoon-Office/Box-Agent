@@ -150,6 +150,10 @@ async def test_acp_injects_picker_and_seko_states_and_supersedes_changed_snapsho
         await prompt(host, session.sessionId, "状态不变", metadata=metadata)
         assert "<connector-status>" not in user_content("状态不变")
 
+        await prompt(host, session.sessionId, "刚打开滴答的开关", metadata={"selected_connector_ids": ["dida"]})
+        assert user_content("刚打开滴答的开关") == "刚打开滴答的开关"
+        assert not discovery.permitted("dida")
+
         await prompt(host, session.sessionId, "选中滴答", metadata={
             "connector_discovery": catalog, "selected_connector_ids": ["dida"],
         })

@@ -648,7 +648,10 @@ class Agent:
             )
             if self.connector_discovery is not None:
                 connector_instructions += (
-                    "A turn may omit the snapshot. Omission conveys no connector status. "
+                    "A turn may omit the snapshot. If the user changes a connector switch, an earlier snapshot "
+                    "may be stale. Without a new snapshot, do not infer that a connector is still on or off. "
+                    "When the task needs that connector or the user asks about its current status, check fresh "
+                    "tool_search results. If they are inconclusive, say the current status is unconfirmed. "
                     "The snapshot covers SEKO and configured or selected connectors. Other connectors are discoverable. "
                     "A listed status does not grant tool access. " + connector_discovery_prompt
                 )
