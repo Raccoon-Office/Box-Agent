@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
+from uuid import UUID
 
 import pytest
 
@@ -216,6 +217,7 @@ class _StubAgent:
         from box_agent.config import Config, LLMConfig, AgentConfig, ToolsConfig
         self._config = Config(llm=LLMConfig(api_key="synthetic"), agent=AgentConfig(), tools=ToolsConfig())
         self._llm = llm
+        self._sessions = {}
         self._default_llm_binding = None
         self._lite_llm = llm
 
@@ -256,7 +258,7 @@ async def test_extmethod_llm_prompt_success():
     assert "durationMs" in resp
     call = llm.calls[0]
     assert call["session_id"].startswith("local-agent-utility-")
-    assert call["turn_id"].startswith(f'{call["session_id"]}-turn-')
+    assert UUID(call["turn_id"]).version == 7
     assert call["title"] == "local_agent_title"
 
 
@@ -333,14 +335,12 @@ async def test_extmethod_llm_prompt_content_filter_returns_code():
 
 @pytest.mark.asyncio
 async def test_extmethod_llm_prompt_does_not_create_session():
-    """The endpoint must never touch BoxACPAgent._sessions."""
+    """A standalone utility call leaves the session registry empty."""
     llm = _FakeLLM(content="ok")
     agent = _StubAgent(llm)
-    # _sessions isn't even attached to the stub — if the impl reached for it,
-    # we'd get an AttributeError.
     resp = await agent.ext_method("llm/prompt", {"prompt": "hi"})
     assert resp.get("text") == "ok"
-    assert not hasattr(agent, "_sessions")
+    assert not agent._sessions
 
 
 @pytest.mark.asyncio

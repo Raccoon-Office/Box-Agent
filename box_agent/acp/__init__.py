@@ -49,7 +49,7 @@ from pathlib import Path
 from threading import Event, current_thread, main_thread
 from time import perf_counter
 from typing import TYPE_CHECKING, Any
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from acp import (
     PROTOCOL_VERSION,
@@ -221,7 +221,7 @@ from box_agent.api.input import UserInput
 from box_agent.input_preparation import prepare_user_input, resource_image_paths
 from box_agent.input_images import MAX_INPUT_IMAGES
 from box_agent.acp.wire_fields import permission_input, request_metadata, response_metadata
-from box_agent.task_context import TaskContext, new_turn_id, normalize_task_id
+from box_agent.task_context import TaskContext, new_turn_id, normalize_task_id, uuid7
 from box_agent.session_continuation import import_continuation_images, parse_session_continuation
 from box_agent.session_history import device_wake_turn_id, prompt_fingerprint, revision_request, revise_agent_history
 from box_agent.input_context import normalize_input_context, original_request, project_input_context
@@ -1087,7 +1087,8 @@ _RECOVERY_PROMPT = (
 def _session_storage_root(session_id: str) -> Path:
     root = state_path("sessions")
     if not _RECOVERY_SESSION_ID.fullmatch(session_id):
-        return root
+        recovered = state_path("recovered-sessions")
+        return recovered if SessionLog.has_session_directory(recovered, session_id) else root
     # Older Agents stored these IDs in sessions. Keep their existing writer lock
     # and history there, including a directory whose first write is still active.
     try:
@@ -1823,26 +1824,13 @@ class BoxACPAgent:
         )
         return bound
 
-    def _utility_llm_for_meta(self, meta: dict[str, Any]) -> SessionBoundLLM:
+    def _utility_llm_for_meta(self, meta: dict[str, Any], session_id: str = "") -> SessionBoundLLM:
         """Resolve the session/manual binding carried by a utility request."""
 
         binding = _normalize_llm_binding(meta)
-        raw_session_id = meta.get("session_id")
-        upstream_session_id = (
-            raw_session_id.strip() if isinstance(raw_session_id, str) else ""
-        )
-        if binding is None and upstream_session_id:
-            state = next(
-                (
-                    candidate
-                    for candidate in getattr(self, "_sessions", {}).values()
-                    if candidate.upstream_session_id == upstream_session_id
-                    and candidate.session_llm is not None
-                ),
-                None,
-            )
-            if state is not None and state.session_llm is not None:
-                return state.session_llm
+        state = self._sessions.get(session_id) if session_id else None
+        if binding is None and state is not None and state.session_llm is not None:
+            return state.session_llm
 
         binding = binding or self._default_llm_binding
         bound = SessionBoundLLM(self._llm_for_binding(binding))
@@ -2123,13 +2111,18 @@ class BoxACPAgent:
             mcp_servers=mcp_servers or [], additional_directories=additional_directories,
             field_meta=request_metadata(meta) or None,
         )
+        return await self._start_session_binding(params, str(uuid7()))
+
+    def _start_session_binding(
+        self, params: NewSessionRequest, session_id: str, *, stored_id: str | None = None,
+    ) -> asyncio.Task[NewSessionResponse]:
         task = asyncio.create_task(
-            self._new_session_with_binding(params), name="acp-session-create",
+            self._new_session_with_binding(params, session_id=session_id, stored_id=stored_id),
+            name="acp-session-binding",
         )
         self._session_creation_tasks.add(task)
-        # Also release tasks cancelled before their coroutine ever starts.
         task.add_done_callback(self._session_creation_tasks.discard)
-        return await task
+        return task
 
     def _session_in_use(self, handle: str, state: SessionState) -> bool:
         return bool(
@@ -2222,7 +2215,7 @@ class BoxACPAgent:
         binding = self._dormant.get(handle)
         if binding is not None:
             await self._new_session_with_binding(
-                binding, load_existing=True, restored_id=self._upstream_from_handle(handle),
+                binding, session_id=handle, stored_id=self._upstream_from_handle(handle),
             )
         state = self._sessions.get(handle)
         if state is not None and (state._closing or state._mcp_apps_closing):
@@ -2497,8 +2490,9 @@ class BoxACPAgent:
 
     async def close_session(self, session_id: str, **meta: Any) -> CloseSessionResponse:
         self._require_accepting_requests()
-        if session_id.startswith("acp-v1-") and (
-            self._upstream_from_handle(session_id) in self._session_bindings_in_progress
+        if (
+            session_id in self._session_bindings_in_progress
+            or any(session_id in binding.handles for binding in self._session_bindings_in_progress.values())
             or session_id in self._session_replays
             or session_id in self._waking_prompts
         ):
@@ -2528,8 +2522,9 @@ class BoxACPAgent:
         return CloseSessionResponse()
 
     async def _new_session_with_binding(
-        self, params: NewSessionRequest, *, load_existing=False, restored_id: str | None = None,
+        self, params: NewSessionRequest, *, session_id: str, stored_id: str | None = None,
     ) -> NewSessionResponse:
+        upstream_session_id = stored_id or session_id
         meta = getattr(params, "field_meta", None) or {}
         try:
             if "reasoning_effort" in meta:
@@ -2542,22 +2537,17 @@ class BoxACPAgent:
                     raise ValueError("reasoning_effort and raccoon_thinking_level are mutually exclusive")
         except ValueError as exc:
             raise RequestError(-32602, "Invalid params", {"detail": str(exc)}) from exc
-        raw_upstream = meta.get("session_id") if isinstance(meta, dict) else None
-        upstream_session_id = raw_upstream.strip() if isinstance(raw_upstream, str) else ""
-        if not upstream_session_id:
-            upstream_session_id = restored_id or str(uuid4())
-
-        import base64
-        stable_handle = "acp-v1-" + base64.urlsafe_b64encode(upstream_session_id.encode()).decode().rstrip("=")
-        await self._wait_for_retirement(stable_handle)
+        await self._wait_for_retirement(session_id)
         self._require_accepting_requests()
         reserved = self._session_bindings_in_progress.get(upstream_session_id)
         if reserved is not None:
             raise _session_busy_error(next(iter(reserved.handles), None), rebinding=True)
         existing = tuple(
             handle for handle, state in self._sessions.items()
-            if state.upstream_session_id == upstream_session_id or handle == stable_handle
+            if state.upstream_session_id == upstream_session_id or handle == session_id
         )
+        if existing and stored_id is None:
+            raise _session_busy_error(session_id, rebinding=True)
         # No await between checking and reserving. Keep retired handles reserved
         # through close/open awaits too, so prompt cannot auto-create a session
         # while the original handle is temporarily absent from _sessions.
@@ -2575,18 +2565,16 @@ class BoxACPAgent:
                 if (state._prompt_in_progress or state.turn_active or state.run_handle.is_active
                         or state._history_edit_in_progress or state.extension_calls):
                     raise _session_busy_error(handle)
-            return await self._new_session(params, upstream_session_id, load_existing=load_existing)
+            return await self._new_session(params, upstream_session_id, session_id, load_existing=stored_id is not None)
         finally:
             del self._session_bindings_in_progress[upstream_session_id]
             binding.done.set()
             self._trim_idle_sessions()
 
     async def _new_session(
-        self, params: NewSessionRequest, upstream_session_id: str, *, load_existing=False,
+        self, params: NewSessionRequest, upstream_session_id: str, session_id: str, *, load_existing=False,
     ) -> NewSessionResponse:
         meta = getattr(params, "field_meta", None) or {}
-        import base64
-        session_id = "acp-v1-" + base64.urlsafe_b64encode(upstream_session_id.encode()).decode().rstrip("=")
         previous = self._sessions.get(session_id)
         llm_binding = (_normalize_llm_binding(meta)
                        or (previous.pending_llm_binding if previous is not None else None)
@@ -2605,7 +2593,6 @@ class BoxACPAgent:
         # is populated on the first turn). This is a no-op after the first
         # session — the task caches its result.
         await self._ensure_skills_loaded()
-        supplied_product_id = bool((getattr(params, "field_meta", None) or {}).get("session_id"))
         bash_process_owner_id = (
             f"acp-{uuid5(self._process_owner_namespace, upstream_session_id).hex}"
             if upstream_session_id else session_id
@@ -3107,9 +3094,8 @@ class BoxACPAgent:
             connector_discovery = prepare_connector_discovery(bound_state.agent.session_log, new_session=False)
             await asyncio.to_thread(preflight_expert_dependencies, bound_state.agent.session_log)
 
-        recovery_prompt = (
-            _RECOVERY_PROMPT if upstream_session_id and _RECOVERY_SESSION_ID.fullmatch(upstream_session_id) else None
-        )
+        recovery_storage = not load_existing and meta.get("recoverSessionStorage") is True
+        recovery_prompt = _RECOVERY_PROMPT if recovery_storage or _RECOVERY_SESSION_ID.fullmatch(upstream_session_id) else None
         session_log: SessionLog | None = None
         session_projection = None
         session_log_restored = False
@@ -3128,20 +3114,16 @@ class BoxACPAgent:
                 # Retain ownership even if cancellation arrives before the
                 # worker's result is delivered to this coroutine.
                 nonlocal session_log
-                session_root = _session_storage_root(upstream_session_id)
-                try:
+                session_root = state_path("recovered-sessions") if recovery_storage else _session_storage_root(upstream_session_id)
+                if load_existing:
                     session_log, projection = SessionLog.open_with_projection(
-                        session_root, session_id=upstream_session_id,
-                        cwd=workspace, recover=not load_existing,
+                        session_root, session_id=upstream_session_id, cwd=workspace, recover=False,
                     )
-                except FileNotFoundError:
-                    if load_existing:
-                        raise
-                    session_log = SessionLog.create(
-                        session_root, session_id=upstream_session_id, cwd=workspace,
-                    )
-                    return session_log.replay(), False
-                return projection, True
+                    return projection, True
+                session_log = SessionLog.create(
+                    session_root, session_id=upstream_session_id, cwd=workspace,
+                )
+                return session_log.replay(), False
 
             try:
                 try:
@@ -3151,6 +3133,8 @@ class BoxACPAgent:
                 except OSError as exc:
                     raise _session_storage_error(exc, "open") from exc
                 if resumed:
+                    if session_log.path.is_relative_to(state_path("recovered-sessions")):
+                        recovery_prompt = _RECOVERY_PROMPT
                     if not utility:
                         auto_title_pending, session_title = await run_session_write(
                             session_log, restore_title, session_log, session_projection.has_messages,
@@ -3257,7 +3241,7 @@ class BoxACPAgent:
                 execution_profile=execution_profile,
                 env_context=env_context,
                 expert_context=expert_context,
-                upstream_session_id=upstream_session_id if supplied_product_id else "",
+                upstream_session_id=upstream_session_id,
                 current_task_id=initial_task_id,
                 upstream_title=upstream_title,
                 auto_title_pending=auto_title_pending, session_title=session_title,
@@ -3481,13 +3465,18 @@ class BoxACPAgent:
     def _upstream_from_handle(session_id: str) -> str:
         import base64
         try:
-            if not session_id.startswith("acp-v1-") or len(session_id) > 4096:
-                raise ValueError("UNKNOWN_SESSION_ID")
-            encoded = session_id[len("acp-v1-"):]
-            upstream = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True).decode()
-            canonical = "acp-v1-" + base64.urlsafe_b64encode(upstream.encode()).decode().rstrip("=")
-            if not upstream or canonical != session_id:
-                raise ValueError("UNKNOWN_SESSION_ID")
+            if session_id.startswith("acp-v1-"):
+                if len(session_id) > 4096:
+                    raise ValueError("UNKNOWN_SESSION_ID")
+                encoded = session_id[len("acp-v1-"):]
+                upstream = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True).decode()
+                if not upstream or base64.urlsafe_b64encode(upstream.encode()).decode().rstrip("=") != encoded:
+                    raise ValueError("UNKNOWN_SESSION_ID")
+            else:
+                parsed = UUID(session_id)
+                if parsed.version != 7 or str(parsed) != session_id:
+                    raise ValueError("UNKNOWN_SESSION_ID")
+                upstream = session_id
         except (ValueError, UnicodeError) as exc:
             raise RequestError(-32602, "UNKNOWN_SESSION_ID") from exc
         return upstream
@@ -3499,14 +3488,11 @@ class BoxACPAgent:
         self._require_accepting_requests()
         upstream = self._upstream_from_handle(session_id)
         meta = request_metadata(meta)
-        supplied = meta.get("session_id")
-        if supplied is not None and supplied != upstream:
-            raise RequestError(-32602, "SESSION_ID_MISMATCH")
         params = NewSessionRequest(cwd=cwd, mcp_servers=mcp_servers or [],
                                    additional_directories=additional_directories,
-                                   field_meta={**meta, "session_id": upstream})
+                                   field_meta=meta)
         try:
-            return await self._new_session_with_binding(params, load_existing=True)
+            return await self._start_session_binding(params, session_id, stored_id=upstream)
         except SessionLogInUseError as exc:
             data = {"code": "SESSION_BUSY", "resource": "writer_lock"}
             winerror = getattr(exc.__cause__, "winerror", None)
@@ -6124,7 +6110,7 @@ class BoxACPAgent:
             call_kind = "context_summary"
         else:
             call_kind = "utility"
-        raw_session_id = meta.get("session_id")
+        raw_session_id = params.get("sessionId")
         session_id = raw_session_id.strip() if isinstance(raw_session_id, str) else ""
         turn_id = _meta_string(meta, "turn_id")
         title = (
@@ -6167,7 +6153,7 @@ class BoxACPAgent:
             routing_tags = None
             routing_ability = None
 
-        utility_llm = self._utility_llm_for_meta(meta)
+        utility_llm = self._utility_llm_for_meta(meta, session_id)
         utility_llm, routing_diagnostic = resolve_model_client(
             utility_llm,
             task=" ".join(
@@ -6184,8 +6170,9 @@ class BoxACPAgent:
             required_ability_level=routing_ability,
             max_output_tokens_cap=max_output_tokens_cap,
         )
+        bound_state = self._sessions.get(session_id) if session_id else None
         utility_llm.set_request_context(
-            session_id=session_id,
+            session_id=bound_state.upstream_session_id if bound_state else session_id,
             turn_id=turn_id,
             title=title,
             call_kind=call_kind,

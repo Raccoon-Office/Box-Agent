@@ -1,6 +1,6 @@
 # 云端委派到本机 · raccoon-lab 客户端交接
 
-本地 stdio 与云 WS 使用相同的 ACP 字段。新版客户端发送 `_meta.businessSessionId` 指定业务会话，`params.sessionId` 引用 ACP 句柄；提问、编辑及取消按各自协议使用 `turnId`。普通更新按 `params.update._meta.turnId` 分组，自主轮状态按 `params._meta.turnId` 分组，最终回执读取 `result._meta.turnId`。同一轮的多条通知都需要消费。
+本地 stdio 与云 WS 使用相同的 ACP 字段。客户端创建会话时不传 ID，保存返回的 `result.sessionId` 与产品会话的映射，后续通过 `params.sessionId` 引用该句柄；提问、编辑及取消按各自协议使用 `turnId`。普通更新按 `params.update._meta.turnId` 分组，自主轮状态按 `params._meta.turnId` 分组，最终回执读取 `result._meta.turnId`。同一轮的多条通知都需要消费。
 
 | 客户端功能 | ACP 字段示例 |
 | --- | --- |

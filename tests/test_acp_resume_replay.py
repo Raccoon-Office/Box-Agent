@@ -226,7 +226,7 @@ async def test_every_live_update_can_be_grouped_and_replayed_without_state_notif
 
     host._conn.session_update = collect
     try:
-        sid = (await host.new_session(str(tmp_path), businessSessionId="history-test")).session_id
+        sid = (await host.new_session(str(tmp_path))).session_id
         for meta in ({"turnId": "host-turn"}, {}):
             updates.clear()
             response = await host.prompt(sid, [{"type": "text", "text": "hello"}], **meta)

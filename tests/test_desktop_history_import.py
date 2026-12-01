@@ -311,7 +311,7 @@ async def test_import_restart_resume_and_failed_import_isolation():
             await second.initialize()
             identifier = imported["sessionId"]
             await second.request("session/resume", {"sessionId": identifier, "cwd": str(cwd), "mcpServers": []})
-            await second.session_prompt(identifier, "fixture:file_inputs continue", meta={"turn_id": "follow-up"})
+            await second.session_prompt(identifier, "fixture:file_inputs continue", meta={"turnId": "follow-up"})
             events = [json.loads(line) for line in (root / "lifecycle.jsonl").read_text().splitlines()]
             sent = next(e["messages"] for e in events if e["event"] == "file_model_input")
             assert [(m["role"], m["content"]) for m in sent if str(m["content"]).startswith("imported-")] == [

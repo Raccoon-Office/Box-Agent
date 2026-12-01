@@ -7,6 +7,8 @@
 
 实现位置：Box-Agent `feat/acp-resume-replay`，基于 main `4ab76461`。下面描述含本扩展的代码行为；上线前需确认云端运行时已包含该改动。源码与本地协议测试已通过，云端部署及联调待完成。
 
+宿主为损坏的本地会话创建替代会话时，可在 `session/new` 传入 `_meta.recoverSessionStorage: true`。Agent 在独立恢复目录中创建日志并返回新的 UUIDv7。后续用返回的 ID 调用 `session/resume`。
+
 ## 后端要完成的工作
 
 1. 保存产品会话与 Box-Agent 返回的 ACP `sessionId`、云端 `cwd` 的关联，以及每轮请求使用的 `turnId`。产品会话 ID 不能直接替代 ACP sessionId。
@@ -55,7 +57,7 @@ sequenceDiagram
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| sessionId | string | 创建会话时 Box-Agent 返回的 ACP ID，原样保存和传入 |
+| sessionId | string | 创建时返回的 UUIDv7，原样保存和传入；已有会话继续使用原先保存的 `acp-v1-…` 句柄 |
 | cwd | string | 原会话在云沙盒中的工作区路径，不是本地客户端路径；工作区不匹配会失败 |
 | mcpServers | array | 按现有恢复配置传入；未配置时为 `[]` |
 | _meta.replayFromTurnId | string，可省略 | 有效轮次 ID，精确匹配；不要自行加前缀、格式化或改写 |
@@ -125,7 +127,6 @@ sequenceDiagram
 | 同一实例会话正在运行、绑定或回放 | `-32010` / `SESSION_BUSY` | 保留补齐需求，等执行结束或适度退避后重试；不要自动取消任务 |
 | 日志被其他写入者持有 | `-32012` / `SESSION_BUSY` | 检查会话路由、实例归属和锁占用后重试；不能当损坏日志重建 |
 | sessionId 非法或日志不存在 | `UNKNOWN_SESSION_ID`（可能为 `-32602` 或 `-32012`） | 检查保存的 ID、沙盒及会话归属 |
-| 恢复元数据中的 `businessSessionId` 与 ACP 句柄绑定的业务会话不符 | `-32602` / message=`SESSION_ID_MISMATCH` | 修正会话映射；通常只需传标准 `params.sessionId` |
 | 工作区不匹配 | `-32012` / `SESSION_WORKSPACE_MISMATCH` | 使用原云端工作区路径 |
 | 日志损坏 | `-32012` / `SESSION_LOG_CORRUPTED` | 保留已有历史并报错，人工排查；不要自动覆盖原日志 |
 | 断线、超时、发送失败、无匹配完成回执 | 可能无完整 JSON-RPC 响应 | 放弃未提交暂存批次，确认连接/前次操作状态后，从原游标重新请求 |
