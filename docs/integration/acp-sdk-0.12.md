@@ -70,6 +70,8 @@ Lab 真实 SDK 子进程测试使用 9 个中文/空格/特殊字符同名文件
 
 `input_facts` 随有效 `user/message` 一次提交，保存原文块、关联资料、资源版本、图片引用及策略事实。图片正文保存在既有会话图片存储，日志只记摘要和引用。语言、连接器、资料指导及图片分析结果只进入派生模型视图。接收入队不等于有效历史；提交失败不发送 injected 确认。
 
+仅发送附件时，客户端可直接传 `resource_link`。如果旧客户端同时传入长度为零的文本块，发送给模型时会省略该空块，历史消息也按相同规则处理。Session Log 保留原始输入顺序与内容。
+
 `request/context.inputContext.phase=candidate` 表示准备候选；`PreparedContext.on_committed` 复核版本并写 `input/adopted`。有效响应前不静默换版本，必需图片超出预算或丢失时明确阻止模型调用。摘要压缩保留原始展示历史及资源引用，现有资源存储不因移出模型上下文而删除图片；此变更不新增垃圾回收。摘要计算成本为 O(文件总字节数)，按 1 MiB 流式读取；约束仅覆盖声明的输入资源，不快照整个工作区。
 
 稳定 ACP ID 为 `acp-v1-` 加产品会话 ID 的 base64url 编码。`session/load` 只打开既有日志，按原有效历史顺序回放 user/assistant/tool 更新，再返回成功；不调用模型、不执行工具、不重新上传附件。回放 `_meta` 包含 `replay`、`eventId`、`turnId`，补充带 `inputKind`/`inputId`，回放中断关闭 writer。

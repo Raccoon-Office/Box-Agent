@@ -85,6 +85,38 @@ async def test_resource_image_preparation_result_is_durable_and_replayed_without
 
 
 @pytest.mark.asyncio
+async def test_file_only_prompt_replays_without_sending_or_rewriting_empty_text(tmp_path):
+    path = tmp_path / "sample.pdf"
+    path.write_bytes(b"%PDF-1.4")
+    blocks = [{"type": "text", "text": ""}, {**link(path), "mimeType": "application/pdf"}]
+    llm = CaptureLLM()
+    host = adapter(tmp_path, llm)
+    try:
+        session = await host.new_session(str(tmp_path), session_id="file-only")
+        await host.prompt(session.session_id, blocks, turn_id="file")
+        log = host._sessions[session.session_id].agent.session_log
+        original = next(message.input_facts for message in log.replay().messages if message.input_facts)
+        assert original["blocks"] == blocks
+    finally:
+        await host.aclose()
+
+    restored = adapter(tmp_path, llm)
+    try:
+        await restored.load_session(str(tmp_path), session.session_id)
+        await restored.prompt(session.session_id, [{"type": "text", "text": "continue"}])
+        log = restored._sessions[session.session_id].agent.session_log
+        restored_facts = next(message.input_facts for message in log.replay().messages if message.input_facts)
+        assert restored_facts == original
+        for request in (llm.requests[0], llm.requests[-1]):
+            content = next(message.model_content() for message in request if message.input_facts == original)
+            assert all(block.get("text") != "" for block in content)
+            assert any("sample.pdf" in block.get("text", "") for block in content)
+            assert any("请分析这些文件。" in block.get("text", "") for block in content)
+    finally:
+        await restored.aclose()
+
+
+@pytest.mark.asyncio
 async def test_original_and_order_survive_restart_while_model_gets_projection(tmp_path):
     path = tmp_path / "中文.txt"
     path.write_text("CEDAR-719")
