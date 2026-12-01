@@ -349,15 +349,15 @@ async def test_acp_narrower_model_commits_only_after_the_complete_request_fits(t
         session.agent.session_log.flush()
         if entrypoint == "new":
             await adapter.new_session(
-                cwd=str(tmp_path), session_id="context-transition-test",
-                llm_binding=target_binding, execution_profile="deep",
+                cwd=str(tmp_path), businessSessionId="context-transition-test",
+                llmBinding=target_binding, executionProfile="deep",
             )
         else:
             restore = adapter.resume_session if entrypoint.startswith("resume") else adapter.load_session
             await restore(cwd=str(tmp_path), session_id=response.sessionId,
-                          llm_binding=target_binding, execution_profile="deep")
+                          llmBinding=target_binding, executionProfile="deep")
             if entrypoint == "resume_twice":
-                await restore(cwd=str(tmp_path), session_id=response.sessionId, execution_profile="deep")
+                await restore(cwd=str(tmp_path), session_id=response.sessionId, executionProfile="deep")
         session = adapter._sessions[response.sessionId]
 
     prompt = [{"type": "text", "text": "Keep this pending message."}]
@@ -427,17 +427,17 @@ async def test_pending_smaller_model_can_be_replaced_before_the_next_prompt(tmp_
     try:
         created = await adapter.new_session(str(tmp_path))
         target = {"source": "builtin", "model": "small", "contextWindow": 48_000, "maxTokens": 1_000}
-        await adapter.resume_session(str(tmp_path), created.session_id, llm_binding=target)
+        await adapter.resume_session(str(tmp_path), created.session_id, llmBinding=target)
         state = adapter._sessions[created.session_id]
         assert state.session_llm.model == "model-main"
         assert state.pending_llm_binding["model"] == "small"
         replacement = {"source": "builtin", "model": "replacement",
                        "contextWindow": 300_000, "maxTokens": 80_000}
         if override_at == "resume":
-            await adapter.resume_session(str(tmp_path), created.session_id, llm_binding=replacement)
+            await adapter.resume_session(str(tmp_path), created.session_id, llmBinding=replacement)
         result = await adapter.prompt(
             created.session_id, [{"type": "text", "text": "Continue."}],
-            **({"llm_binding": replacement} if override_at == "prompt" else {}),
+            **({"llmBinding": replacement} if override_at == "prompt" else {}),
         )
         state = adapter._sessions[created.session_id]
         assert result.field_meta["ok"] is True

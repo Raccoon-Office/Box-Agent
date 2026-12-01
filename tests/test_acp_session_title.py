@@ -114,7 +114,7 @@ async def test_cloud_recovery_prompt_leaves_existing_title_alone(tmp_path, cloud
 @pytest.mark.asyncio
 async def test_cloud_resume_in_a_fresh_host_does_not_rename_existing_history(tmp_path, cloud_cwd):
     async with wire_agent(tmp_path) as (rpc, host, first_requests, _):
-        sid = await new(rpc, cloud_cwd, session_id="product-a")
+        sid = await new(rpc, cloud_cwd, businessSessionId="product-a")
         await prompt(rpc, sid, turnId="first")
         await asyncio.gather(*tuple(host._session_title_tasks.values()))
         assert any(r.headers.get("X-RACCOON-Call-Kind") == "title_generate" for r in first_requests)

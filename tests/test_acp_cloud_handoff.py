@@ -136,7 +136,7 @@ async def test_handoff_preserves_ordered_attachments_and_projects_instruction(
         {"type": "text", "text": "Keep the existing constraints"},
     ]
     response = await adapter.prompt(
-        session_id=session_id, prompt=blocks, cloudHandoff=True, turn_id="handoff-turn",
+        session_id=session_id, prompt=blocks, cloudHandoff=True, turnId="handoff-turn",
     )
     assert response.field_meta["cloudHandoff"] is True
     state = adapter._sessions[session_id]
@@ -149,7 +149,7 @@ async def test_handoff_preserves_ordered_attachments_and_projects_instruction(
                for message in llm.last_messages)
     # The action is part of the accepted input identity, not only transient metadata.
     with pytest.raises(ValueError, match="TURN_IDEMPOTENCY_CONFLICT"):
-        await adapter.prompt(session_id=session_id, prompt=blocks, turn_id="handoff-turn")
+        await adapter.prompt(session_id=session_id, prompt=blocks, turnId="handoff-turn")
 
 
 @pytest.mark.asyncio

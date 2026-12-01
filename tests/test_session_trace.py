@@ -228,7 +228,7 @@ async def test_acp_continues_with_unsafe_default_trace_directory(tmp_path, monke
     adapter = BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system")
     try:
         for text in ("first turn", "second turn"):
-            session = await adapter.new_session(str(workspace), session_id="unsafe-trace-session")
+            session = await adapter.new_session(str(workspace), businessSessionId="unsafe-trace-session")
             state = adapter._sessions[session.session_id]
             assert state.trace_writer.enabled is False
             result = await adapter.prompt(session.session_id, [{"type": "text", "text": text}])

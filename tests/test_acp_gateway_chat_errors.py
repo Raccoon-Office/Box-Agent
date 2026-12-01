@@ -42,8 +42,9 @@ async def test_gateway_429_reaches_chat_chunk_and_prompt_result(tmp_path, monkey
     )
     conn = DummyConn()
     agent = BoxACPAgent(conn, config, llm, [], "system")
+    monkeypatch.setattr(agent, "_start_session_title", lambda *_: None)
     try:
-        session = await agent.new_session(cwd=str(tmp_path), session_mode="general")
+        session = await agent.new_session(cwd=str(tmp_path), sessionMode="general")
         response = await agent.prompt(session.session_id, [text_block("hello")])
     finally:
         await agent.aclose()
@@ -94,7 +95,7 @@ async def test_second_acp_session_can_stream_after_chat_ban(tmp_path, monkeypatc
             await request({}, method="initialize")
             outcomes = []
             for name in ("restricted", "independent"):
-                session = await request({"session_id": name, "session_mode": "general"})
+                session = await request({"businessSessionId": name, "sessionMode": "general"})
                 session_id = session["result"]["sessionId"]
                 reply = await request({}, method="session/prompt", session_id=session_id)
                 outcomes.append(reply["result"]["_meta"])

@@ -204,7 +204,7 @@ class QuietConnection:
 async def test_new_load_resume_keep_long_full_object_rules_and_base_system(tmp_path, monkeypatch, kind):
     monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path / "profile"))
     text = body("RESTORED_RULE_TAIL")
-    key = "expert" if kind == "expert" else "expert_team"
+    key = "expert" if kind == "expert" else "expertTeam"
     profile = ({"id": "writer", "name": "Writer", "instructions": [text], "visibleRules": [text]}
         if kind == "expert" else {"id": "writers", "name": "Writers", "workflow": [text],
             "visibleRules": [text], "leader": {"id": "lead", "name": "Lead", "instructions": [text]}})
@@ -214,7 +214,7 @@ async def test_new_load_resume_keep_long_full_object_rules_and_base_system(tmp_p
         tools=ToolsConfig(enable_file_tools=False, enable_bash=False, enable_sub_agent=False, enable_mcp=False))
     host = BoxACPAgent(QuietConnection(), config, object(), [], "BASE_SYSTEM_MARKER")
     try:
-        first = await host.new_session(cwd=str(tmp_path / "work"), session_id=f"long-{kind}", **{key: profile})
+        first = await host.new_session(cwd=str(tmp_path / "work"), businessSessionId=f"long-{kind}", **{key: profile})
         assert text in host._sessions[first.sessionId].agent.system_prompt
         for method in (host.load_session, host.resume_session):
             await method(cwd=str(tmp_path / "work"), session_id=first.sessionId, **{key: profile})
