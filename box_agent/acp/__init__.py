@@ -349,18 +349,13 @@ def _artifact_envelope(
         payload["edit_mode"] = art.edit_mode
     if session_id:
         payload["session_id"] = session_id
-        payload["sessionId"] = session_id
     if task_id:
         payload["task_id"] = task_id
-        payload["taskId"] = task_id
     if turn_id:
         payload["turn_id"] = turn_id
-        payload["turnId"] = turn_id
     if lineage is not None:
         payload["artifact_id"] = lineage.artifact_id
-        payload["artifactId"] = lineage.artifact_id
         payload["artifact_revision_id"] = lineage.artifact_revision_id
-        payload["artifactRevisionId"] = lineage.artifact_revision_id
         payload["sha256"] = lineage.sha256
         payload["manifest_path"] = lineage.manifest_path
     return payload
@@ -505,6 +500,12 @@ def _meta_bool(meta: Any, *keys: str) -> bool:
     return any(bool(meta.get(key, False)) for key in keys)
 
 
+def _valid_replay_request_id(value: object) -> bool:
+    return (type(value) is int and value >= 1) or (
+        isinstance(value, str) and 0 < len(value) <= 256 and bool(value.strip())
+    )
+
+
 def _meta_string(meta: Any, *keys: str) -> str:
     if not isinstance(meta, dict):
         return ""
@@ -557,7 +558,7 @@ def _normalize_llm_binding(meta: Any) -> dict[str, Any] | None:
     """Parse the host-owned, session-scoped LLM binding extension."""
     if not isinstance(meta, dict):
         return None
-    raw = meta.get("llm_binding") or meta.get("llmBinding")
+    raw = meta.get("llm_binding")
     if raw is None:
         return None
     if not isinstance(raw, dict):
@@ -636,12 +637,12 @@ def _normalize_llm_binding(meta: Any) -> dict[str, Any] | None:
 def _plan_approval_from_meta(meta: Any) -> dict[str, Any] | None:
     if not isinstance(meta, dict):
         return None
-    raw = meta.get("planApproval") or meta.get("plan_approval")
+    raw = meta.get("plan_approval")
     if isinstance(raw, dict):
         return dict(raw)
-    decision = meta.get("planApprovalDecision") or meta.get("plan_approval_decision")
+    decision = meta.get("plan_approval_decision")
     if isinstance(decision, str) and decision.strip():
-        request_id = meta.get("planApprovalRequestId") or meta.get("plan_approval_request_id")
+        request_id = meta.get("plan_approval_request_id")
         payload: dict[str, Any] = {"decision": decision.strip()}
         if isinstance(request_id, str) and request_id.strip():
             payload["request_id"] = request_id.strip()
@@ -655,7 +656,7 @@ def _user_decision_response_from_meta(meta: Any) -> dict[str, str] | None:
         return None
     from box_agent.tools.request_user_decision_tool import decision_response_fields
 
-    raw = decision_response_fields(meta.get("userDecision") or meta.get("user_decision"))
+    raw = decision_response_fields(meta.get("user_decision"))
     request_id = str(raw.get("request_id") or "").strip()
     decision_kind = str(raw.get("decision_kind") or "").strip()
     option_id = str(raw.get("selected_option_id") or "").strip()
@@ -908,7 +909,6 @@ def _deprecated_artifact_fields(meta: Any) -> list[str]:
     fields: list[str] = []
     for key in (
         "artifact_mode",
-        "artifactMode",
         "artifact_root",
         "artifactRoot",
         "artifact_root_dir",
@@ -918,7 +918,7 @@ def _deprecated_artifact_fields(meta: Any) -> list[str]:
     ):
         if key in meta:
             fields.append(key)
-    layout = meta.get("workspace_layout") or meta.get("workspaceLayout")
+    layout = meta.get("workspace_layout")
     if isinstance(layout, dict):
         for key in (
             "artifact_root",
@@ -983,7 +983,7 @@ def _goal_request_from_meta(meta: Any) -> dict[str, Any] | None:
             request["action"] = "set"
         return request
 
-    raw_objective = meta.get("goal_objective") or meta.get("goalObjective")
+    raw_objective = meta.get("goal_objective")
     if isinstance(raw_objective, str) and raw_objective.strip():
         return {"action": "set", "objective": raw_objective.strip()}
     return None
@@ -1019,16 +1019,12 @@ def _tool_result_raw_output(
                     continue
             if session_id:
                 payload.setdefault("session_id", session_id)
-                payload.setdefault("sessionId", session_id)
         if session_id and payload.get("file_changes_version") in {1, 2}:
             payload.setdefault("session_id", session_id)
-            payload.setdefault("sessionId", session_id)
         if task_id:
             payload.setdefault("task_id", task_id)
-            payload.setdefault("taskId", task_id)
         if turn_id:
             payload.setdefault("turn_id", turn_id)
-            payload.setdefault("turnId", turn_id)
         if policy_decision is not None:
             payload["policy_decision"] = policy_decision
         return payload
@@ -1111,7 +1107,7 @@ class _SessionBinding:
 
 @dataclass
 class _SessionReplay:
-    request_id: int | None
+    request_id: int | str | None
     stop: Event
     task: asyncio.Task[LoadSessionResponse]
 
@@ -1299,7 +1295,7 @@ def _connector_ids_from_meta(meta: Any) -> set[str] | None:
     """Read the host's per-conversation connector selection without guessing IDs."""
     if not isinstance(meta, dict):
         return None
-    marker = meta.get("selected_connector_ids", meta.get("selectedConnectorIds"))
+    marker = meta.get("selected_connector_ids")
     if marker is None:
         return None
     if not isinstance(marker, list):
@@ -1321,7 +1317,7 @@ def _connector_statuses_from_meta(
     """Read the host's complete connector catalog snapshot for one turn."""
     if not isinstance(meta, dict):
         return None
-    marker = meta.get("connector_statuses", meta.get("connectorStatuses"))
+    marker = meta.get("connector_statuses")
     if marker is None:
         return None
     if not isinstance(marker, list):
@@ -1362,9 +1358,7 @@ def _connector_status_unavailable_from_meta(meta: Any) -> bool | None:
     """Read the host signal that the connector snapshot could not be refreshed."""
     if not isinstance(meta, dict):
         return None
-    marker = meta.get(
-        "connector_status_unavailable", meta.get("connectorStatusUnavailable")
-    )
+    marker = meta.get("connector_status_unavailable")
     if marker is None:
         return None
     if not isinstance(marker, bool):
@@ -2669,11 +2663,10 @@ class BoxACPAgent:
             raccoon_thinking_level = meta.get("raccoon_thinking_level")
             if utility:
                 deep_think = False
-            force_plan_start = _meta_bool(meta, "force_plan_start", "forcePlanStart")
+            force_plan_start = _meta_bool(meta, "force_plan_start")
             require_plan_approval = _meta_bool(
                 meta,
                 "require_plan_approval",
-                "requirePlanApproval",
             )
             deprecated_artifact_fields = _deprecated_artifact_fields(meta)
             if deprecated_artifact_fields:
@@ -2690,11 +2683,8 @@ class BoxACPAgent:
             follow_up_suggestions_enabled = _meta_bool(
                 meta,
                 "follow_up_suggestions",
-                "followUpSuggestions",
             )
-            host_capabilities = meta.get("host_capabilities") or meta.get(
-                "hostCapabilities"
-            )
+            host_capabilities = meta.get("host_capabilities")
             if isinstance(host_capabilities, dict):
                 host_operation_cancellation = (
                     type(host_capabilities.get("host_operation_cancellation")) is int
@@ -2741,10 +2731,10 @@ class BoxACPAgent:
                     "code": exc.code, "detail": str(exc),
                 }) from None
             initial_task_id = normalize_task_id(
-                meta.get("task_id") or meta.get("taskId")
+                meta.get("task_id")
             ) or ""
             upstream_title = (
-                _meta_string(meta, "title", "session_title", "sessionTitle")
+                _meta_string(meta, "title", "session_title")
                 or _DEFAULT_AGENT_TITLE
             )
         selected_connector_ids = _connector_ids_from_meta(meta) or set()
@@ -3220,7 +3210,7 @@ class BoxACPAgent:
                     session_mode=session_mode, allow_full_access=session_allow_full_access,
                     permission_mode=permission_mode, effective_policy=effective_policy,
                     process_owner_id=process_owner_id,
-                    workspace_layout=_normalize_workspace_layout(meta.get("workspace_layout") or meta.get("workspaceLayout") if isinstance(meta, dict) else None),
+                    workspace_layout=_normalize_workspace_layout(meta.get("workspace_layout") if isinstance(meta, dict) else None),
                     follow_up_suggestions_enabled=follow_up_suggestions_enabled,
                 ),
                 host=HostBindings(
@@ -3563,7 +3553,7 @@ class BoxACPAgent:
         """Open and replay existing facts; never create a missing session or run tools."""
         self._require_accepting_requests()
         request_id = meta.pop("replayRequestId", None)
-        if request_id is not None and (type(request_id) is not int or request_id < 1):
+        if request_id is not None and not _valid_replay_request_id(request_id):
             raise RequestError(-32602, "Invalid replay request ID")
         if session_id in self._session_replays:
             raise _session_busy_error(session_id, rebinding=True)
@@ -3597,7 +3587,7 @@ class BoxACPAgent:
 
     async def _replay_session_history(
         self, session_id: str, *, replay_from_turn_id: str | None = None,
-        request_id: int | None = None, stop: Event | None = None,
+        request_id: int | str | None = None, stop: Event | None = None,
     ) -> None:
         """Send retained history using the same wire format for load and resume."""
         state = self._sessions[session_id]
@@ -3791,7 +3781,7 @@ class BoxACPAgent:
     ) -> _ImageAttachmentContext | None:
         """Adapt the shared preparation's genuine tool results to ACP updates."""
         from box_agent.input_images import prepare_image_attachments
-        paths = _meta_string_list(prompt_meta, "image_attachment_paths", "imageAttachmentPaths", limit=MAX_INPUT_IMAGES)
+        paths = _meta_string_list(prompt_meta, "image_attachment_paths", limit=MAX_INPUT_IMAGES)
         trace = getattr(state, "trace_writer", None)
 
         async def started(call_id, name, arguments):
@@ -3866,12 +3856,12 @@ class BoxACPAgent:
             if not self._device_delegation_receiver:
                 raise RequestError(-32602, "DEVICE_DELEGATION_RECEIVER_REQUIRED")
             device_origin = validate_delegation_input(
-                meta["deviceDelegation"], _meta_string(meta, "turnId", "turn_id"),
+                meta["deviceDelegation"], _meta_string(meta, "turn_id"),
             )
             kind = "device_delegation"
             if "continuationOfTurnId" in device_origin:
                 kind = "device_delegation_continuation"
-                continuation_response = meta.get("userDecision") or meta.get("user_decision")
+                continuation_response = meta.get("user_decision")
             provenance = {"kind": kind, "deviceDelegation": device_origin}
         params = PromptRequest(session_id=session_id, prompt=prompt, field_meta=meta or None)
         context = normalize_input_context(meta)
@@ -3948,7 +3938,7 @@ class BoxACPAgent:
                 return PromptResponse(stop_reason="refusal")
 
         meta = getattr(params, "field_meta", None) or {}
-        continuation = meta.get("session_continuation") or meta.get("sessionContinuation")
+        continuation = meta.get("session_continuation")
         if isinstance(continuation, dict) and continuation.get("schema_version") == "officev3-session-continuation/v2":
             raise RequestError(-32011, "HISTORY_EDIT_UNSUPPORTED_CONTINUATION", {
                 "code": "HISTORY_EDIT_UNSUPPORTED_CONTINUATION",
@@ -3964,9 +3954,9 @@ class BoxACPAgent:
         if meta.get("cloudHandoff") is True:
             params.prompt = [text_block(cloud_handoff_instruction(
                 "", state.agent.workspace_dir,
-                ui_language=_meta_string(meta, "ui_language", "uiLanguage").lower(),
+                ui_language=_meta_string(meta, "ui_language").lower(),
             )), *params.prompt]
-        requested_turn_id = _meta_string(meta, "turnId", "turn_id")
+        requested_turn_id = _meta_string(meta, "turn_id")
         broker = state.device_delegations
         if broker is not None and wake_turn is None:
             if requested_turn_id in broker.wakes:
@@ -4294,7 +4284,7 @@ class BoxACPAgent:
         log_store = state.agent.session_log
         if log_store is None:
             raise ValueError("HISTORY_LOG_UNAVAILABLE")
-        turn_id = _meta_string(getattr(params, "field_meta", None) or {}, "turnId", "turn_id")
+        turn_id = _meta_string(getattr(params, "field_meta", None) or {}, "turn_id")
         def checked_revision():
             return revision_request(
                 list(log_store.events), target_turn_id=edit["target_turn_id"], turn_id=turn_id,
@@ -4482,7 +4472,7 @@ class BoxACPAgent:
                 "Explain the choice if the user asks; a timeout must not be described as a user click.]\n\n"
                 f"{user_text}"
             )
-        ui_language = _meta_string(prompt_meta, "ui_language", "uiLanguage").lower()
+        ui_language = _meta_string(prompt_meta, "ui_language").lower()
         if ui_language in {"en", "ja", "zh"}:
             display_language = {"en": "English", "ja": "Japanese", "zh": "Chinese"}[ui_language]
             user_text = (
@@ -4560,9 +4550,7 @@ class BoxACPAgent:
             else:
                 apply_model_binding()
         if state.turn_counter == 0 and not state.continuation_applied:
-            raw_continuation = prompt_meta.get("session_continuation") or prompt_meta.get(
-                "sessionContinuation"
-            )
+            raw_continuation = prompt_meta.get("session_continuation")
             continuation = parse_session_continuation(raw_continuation)
             if (
                 continuation is not None
@@ -4634,9 +4622,9 @@ class BoxACPAgent:
                     )
             state.continuation_applied = True
         state.turn_counter += 1
-        provided_turn_id = _meta_string(prompt_meta, "turnId", "turn_id")
+        provided_turn_id = _meta_string(prompt_meta, "turn_id")
         provided_task_id = normalize_task_id(
-            prompt_meta.get("task_id") or prompt_meta.get("taskId")
+            prompt_meta.get("task_id")
         )
         task_id = (
             provided_task_id
@@ -4670,7 +4658,6 @@ class BoxACPAgent:
             prompt_meta,
             "title",
             "session_title",
-            "sessionTitle",
         )
         if provided_title:
             if provided_title != state.upstream_title:
@@ -4748,9 +4735,7 @@ class BoxACPAgent:
         auto_approve_plan = not cloud_handoff and _meta_bool(
             prompt_meta,
             "auto_approve_plan",
-            "autoApprovePlan",
             "skip_plan_approval",
-            "skipPlanApproval",
         )
         session_force_plan_start = state.force_plan_start
         if session_force_plan_start and not cloud_handoff:
@@ -4764,7 +4749,6 @@ class BoxACPAgent:
         prompt_force_plan_hint = _meta_bool(
             prompt_meta,
             "force_plan_start",
-            "forcePlanStart",
         )
         host_plan_hint = session_force_plan_start or prompt_force_plan_hint
         force_plan_start = (
@@ -4812,7 +4796,7 @@ class BoxACPAgent:
         attachment_meter_token = start_token_meter()
         resource_paths = resource_image_paths(prepared_input) if prepared_input else []
         if resource_paths:
-            legacy_paths = _meta_string_list(prompt_meta, "image_attachment_paths", "imageAttachmentPaths", limit=MAX_INPUT_IMAGES)
+            legacy_paths = _meta_string_list(prompt_meta, "image_attachment_paths", limit=MAX_INPUT_IMAGES)
             prompt_meta = {**prompt_meta, "image_attachment_paths": list(dict.fromkeys([*legacy_paths, *resource_paths]))}
         try:
             image_attachment_context = await self._run_image_attachment_tool(
@@ -4853,7 +4837,6 @@ class BoxACPAgent:
             explicit_skill = None
         requested_host_skills = (
             _meta_string_list(prompt_meta, "selected_skill_names", limit=8)
-            or _meta_string_list(prompt_meta, "selectedSkillNames", limit=8)
         )
         host_selected_skill_names = tuple(
             name
@@ -5448,8 +5431,9 @@ class BoxACPAgent:
             return
         targeted_cancel = state.device_delegations is not None or self._device_delegation_receiver
         user_stop = meta.get("cancelReason") == "user"
-        target = _meta_string(meta, "turnId", "turn_id") if targeted_cancel or user_stop else ""
-        if targeted_cancel and not target and ("turnId" in meta or "turn_id" in meta):
+        meta = request_metadata(meta)
+        target = _meta_string(meta, "turn_id") if targeted_cancel or user_stop else ""
+        if targeted_cancel and not target and "turn_id" in meta:
             return
         await self._cancel_turn(state, session_id, target, targeted_cancel=targeted_cancel, user_stop=user_stop)
 
@@ -5496,8 +5480,8 @@ class BoxACPAgent:
             action = "set"
         evidence = params.get("evidence")
         progress = params.get("progress")
-        blocked_reason = params.get("blocked_reason") or params.get("blockedReason")
-        completed_by = params.get("completed_by") or params.get("completedBy")
+        blocked_reason = params.get("blockedReason")
+        completed_by = params.get("completedBy")
 
         if action == "get":
             return {"ok": True, "goal": _goal_payload(agent)}
@@ -5611,7 +5595,7 @@ class BoxACPAgent:
             self._trim_idle_sessions()
 
     async def _dispatch_ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
-        if method in {"inject", "llm/prompt"} and isinstance(params.get("_meta"), dict):
+        if method in {"inject", "llm/prompt", "memory_proposal_list"} and isinstance(params.get("_meta"), dict):
             params = {**params, "_meta": request_metadata(params["_meta"])}
         if method == "session/ping":
             nonce = params.get("nonce")
@@ -5659,7 +5643,7 @@ class BoxACPAgent:
                 raise RequestError(-32602, "HISTORY_IMPORT_FAILED") from exc
         if method == "cancel_session_replay":
             session_id, request_id = params.get("sessionId"), params.get("requestId")
-            if not isinstance(session_id, str) or type(request_id) is not int or request_id < 1:
+            if not isinstance(session_id, str) or not _valid_replay_request_id(request_id):
                 raise RequestError(-32602, "Invalid replay cancellation")
             replay = self._session_replays.get(session_id)
             if replay is not None and replay.request_id == request_id:
@@ -5821,7 +5805,7 @@ class BoxACPAgent:
                 return {"error": str(exc)}
         if method == "workspace/set":
             workspace_path = params.get("path", "")
-            task_type = params.get("taskType") or params.get("task_type")
+            task_type = params.get("taskType")
             if not isinstance(workspace_path, str) or not workspace_path.strip():
                 return {"error": "path is required"}
             try:
@@ -6142,9 +6126,9 @@ class BoxACPAgent:
             call_kind = "utility"
         raw_session_id = meta.get("session_id")
         session_id = raw_session_id.strip() if isinstance(raw_session_id, str) else ""
-        turn_id = _meta_string(meta, "turnId", "turn_id")
+        turn_id = _meta_string(meta, "turn_id")
         title = (
-            _meta_string(meta, "title", "session_title", "sessionTitle")
+            _meta_string(meta, "title", "session_title")
             or str(purpose).strip()
             or str(params.get("workspaceLabel") or "").strip()
             or _DEFAULT_AGENT_TITLE
@@ -6328,8 +6312,8 @@ class BoxACPAgent:
                 "hits": e.hits,
                 "confidence": e.confidence,
                 "created": e.created,
-                "last_used": e.last_used,
-                "last_proposed": e.last_proposed,
+                "lastUsed": e.last_used,
+                "lastProposed": e.last_proposed,
             }
             for e in entries
         ]
@@ -6804,12 +6788,9 @@ class BoxACPAgent:
                 "type": "turn_usage",
                 "version": 3,
                 "sessionId": billing_session_id or state.upstream_session_id or session_id,
-                "session_id": billing_session_id or state.upstream_session_id or session_id,
                 "acpSessionId": session_id,
                 "taskId": task_context.task_id,
-                "task_id": task_context.task_id,
                 "turnId": turn_id,
-                "turn_id": turn_id,
                 "skills": list(used_skill_names),
                 "skillInvocations": list(skill_invocations),
                 "tools": [

@@ -46,7 +46,7 @@ async def test_another_session_can_finish_while_a_checkpoint_is_on_disk(tmp_path
 
     async def prompt(session, turn):
         return await client.send_request("session/prompt", {
-            "sessionId": session, "prompt": [{"type": "text", "text": turn}], "_meta": {"turn_id": turn},
+            "sessionId": session, "prompt": [{"type": "text", "text": turn}], "_meta": {"turnId": turn},
         })
 
     first = None
@@ -55,7 +55,7 @@ async def test_another_session_can_finish_while_a_checkpoint_is_on_disk(tmp_path
         sessions = []
         for name in ("slow", "independent"):
             response = await client.send_request("session/new", {
-                "cwd": str(workspace), "mcpServers": [], "_meta": {"session_id": name},
+                "cwd": str(workspace), "mcpServers": [], "_meta": {"businessSessionId": name},
             })
             sessions.append(response["sessionId"])
         slow, independent = sessions
@@ -117,7 +117,7 @@ async def test_recovered_id_created_by_older_agent_resumes_from_legacy_directory
     try:
         with monkeypatch.context() as legacy:
             legacy.setattr(acp, "_session_storage_root", lambda _: profile / "sessions")
-            created = await old.new_session(str(workspace), session_id=session_id)
+            created = await old.new_session(str(workspace), businessSessionId=session_id)
             await old.prompt(**acp_params(request(created, "old runtime context", "previous")))
             path = old._sessions[created.sessionId].agent.session_log.path
     finally:
@@ -145,7 +145,7 @@ async def test_resume_storage_failure_allows_text_in_a_separate_session(tmp_path
     monkeypatch.setenv("BOX_AGENT_HOME", str(profile))
     source = adapter(workspace, CaptureLLM())
     try:
-        original = await source.new_session(cwd=str(workspace), session_id="original")
+        original = await source.new_session(cwd=str(workspace), businessSessionId="original")
         await source.prompt(**acp_params(request(original, "prior request", "previous-turn")))
         original_path = source._sessions[original.sessionId].agent.session_log.path
         original_bytes = original_path.read_bytes()
@@ -195,7 +195,7 @@ async def test_resume_storage_failure_allows_text_in_a_separate_session(tmp_path
         unchanged_since_failure = original_path.read_bytes()
         assert unchanged_since_failure.startswith(original_bytes)
         replacement_id = "desktop-recovery-1e2ec0dc-4603-4516-b385-273ada194b7d"
-        replacement = await host.new_session(cwd=str(workspace), session_id=replacement_id)
+        replacement = await host.new_session(cwd=str(workspace), businessSessionId=replacement_id)
         prompt = request(replacement, "new request", "next-turn")
         prompt.field_meta["session_continuation"] = {
             "schema_version": "officev3-session-continuation/v1",
@@ -225,7 +225,7 @@ async def test_prompt_write_failure_has_a_terminal_storage_result_without_replay
     llm = CaptureLLM()
     host = adapter(tmp_path, llm)
     try:
-        session = await host.new_session(cwd=str(tmp_path), session_id="original")
+        session = await host.new_session(cwd=str(tmp_path), businessSessionId="original")
         log = host._sessions[session.sessionId].agent.session_log
         append = log.append
 
@@ -304,14 +304,14 @@ async def test_denied_scratch_keeps_tools_running_and_acp_serving(tmp_path, monk
 
     async def new_session(name):
         result = await client.send_request("session/new", {
-            "cwd": str(workspace), "mcpServers": [], "_meta": {"session_id": name},
+            "cwd": str(workspace), "mcpServers": [], "_meta": {"businessSessionId": name},
         })
         return result["sessionId"]
 
     async def prompt(session_id, turn_id):
         response = await client.send_request("session/prompt", {
             "sessionId": session_id, "prompt": [{"type": "text", "text": turn_id}],
-            "_meta": {"turn_id": turn_id},
+            "_meta": {"turnId": turn_id},
         })
         assert response["stopReason"] == "end_turn"
 

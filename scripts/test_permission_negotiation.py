@@ -153,7 +153,7 @@ async def run_test(grant_mode: str | None) -> None:
                 "cwd": str(workspace),
                 "mcpServers": [],
                 "_meta": {
-                    "session_mode": None,
+                    "sessionMode": None,
                     # No officev3_permissions_override — negotiation handles it
                 },
             })
