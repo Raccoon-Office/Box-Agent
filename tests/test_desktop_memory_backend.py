@@ -1794,8 +1794,7 @@ async def test_desktop_acp_trace_correlates_recall_tools_model_rounds_and_qa(tmp
     process = backend(host)
     adapter = BoxACPAgent(DummyConn(), config, model, [TraceTool()], "BASE", memory_manager=process)
     try:
-        opened = await adapter.new_session(**acp_params(SimpleNamespace(
-            cwd=str(tmp_path), field_meta={"session_id": "trace-session"})))
+        opened = await adapter.new_session(cwd=str(tmp_path))
         state = adapter._sessions[opened.sessionId]
         original_refresh = state.memory_runtime.refresh
 
@@ -1834,14 +1833,14 @@ async def test_desktop_acp_trace_correlates_recall_tools_model_rounds_and_qa(tmp
         experience, = [row for row in records if row["event"] == "llm.request"
                        and row["data"]["call_kind"] == "memory_experience"]
         experience_reply = by_call[experience["llm_call_id"]]
-        assert experience["session_id"] == experience_reply["session_id"] == "trace-session"
+        assert experience["session_id"] == experience_reply["session_id"] == opened.sessionId
         assert experience["turn_id"] == experience_reply["turn_id"] == "event"
         assert experience["data"]["messages"][1]["content"] == job.prompt
         assert json.loads(experience_reply["data"]["content"]) == job.proposal
         assert all(row["event"] != "caller.after_prompt" for row in records)
         assert next(row for row in records if row["event"] == "turn.input")["data"]["content"] == "Run the trace fixture."
         for request, response, actual in zip(requests, responses, provider.requests):
-            assert request["session_id"] == response["session_id"] == "trace-session"
+            assert request["session_id"] == response["session_id"] == opened.sessionId
             assert request["turn_id"] == response["turn_id"] == "trace-turn"
             assert request["llm_call_id"] == response["llm_call_id"]
             expected = []
