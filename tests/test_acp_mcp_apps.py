@@ -101,7 +101,7 @@ async def environment(tmp_path, monkeypatch, *, interface_version=1):
         host._base_tools = [tool for tool in backend.tools if "model" in tool.mcp_visibility]
         session = await host.new_session(str(tmp_path))
         session_id = session.session_id
-        await host.prompt(session_id, [{"type": "text", "text": "Find flights"}], turn_id="initial-turn")
+        await host.prompt(session_id, [{"type": "text", "text": "Find flights"}], turnId="initial-turn")
         yield host, conn, llm, backend, session_id, record
     finally:
         await host.aclose()
@@ -432,7 +432,7 @@ async def test_app_call_after_user_decision_keeps_model_checkpoint_and_history(
 
         monkeypatch.setattr(llm, "generate_stream", pause)
         response = await host.prompt(session_id, [{"type": "text", "text": "Help me choose a scope"}],
-                                     turn_id="waiting-turn")
+                                     turnId="waiting-turn")
         assert response.field_meta["lastStopReason"] == "waiting_for_user"
         assert agent.active_tool_run_context is None
         checkpoint = list(agent.session_log.events_of_type("completion.paused"))[-1]["data"]
@@ -1168,7 +1168,7 @@ async def test_app_context_persistence_endpoints_are_removed_and_old_ignorable_e
 async def test_history_edit_preserves_app_interaction_receipts_after_reload(tmp_path, monkeypatch, outcome):
     async with environment(tmp_path, monkeypatch) as (host, conn, llm, backend, session_id, record):
         snapshot = await host.ext_method('mcp/apps/snapshot', request(session_id))
-        await host.prompt(session_id, [{'type': 'text', 'text': 'A later question'}], turn_id='later-turn')
+        await host.prompt(session_id, [{'type': 'text', 'text': 'A later question'}], turnId='later-turn')
         params = request(session_id, interactionId='same-write',
                          name='refresh_flights', arguments={'previous': 1})
         if outcome == 'unknown':
@@ -1186,7 +1186,7 @@ async def test_history_edit_preserves_app_interaction_receipts_after_reload(tmp_
         assert [item['name'] for item in calls(record)] == ['list_flights', 'refresh_flights']
 
         await host.prompt(session_id, [{'type': 'text', 'text': 'Edited later question'}],
-            turn_id='edited-turn', history_edit={'target_turn_id': 'later-turn', 'expected_revision_id': 'initial'})
+            turnId='edited-turn', historyEdit={'targetTurnId': 'later-turn', 'expectedRevisionId': 'initial'})
         log = host._sessions[session_id].agent.session_log
         assert not any(event['type'] == INTERACTION_EVENT for event in log._active_events())
         current = await host.ext_method('mcp/apps/snapshot', request(session_id))
@@ -1209,7 +1209,7 @@ async def test_history_edit_preserves_app_interaction_receipts_after_reload(tmp_
 
         # Audit receipts must not revive a card whose original turn was removed.
         await host.prompt(session_id, [{'type': 'text', 'text': 'Replace original question'}],
-            turn_id='replace-original', history_edit={'target_turn_id': 'initial-turn', 'expected_revision_id': 'edited-turn'})
+            turnId='replace-original', historyEdit={'targetTurnId': 'initial-turn', 'expectedRevisionId': 'edited-turn'})
         with pytest.raises(RequestError, match='MCP_APP_SNAPSHOT_UNAVAILABLE'):
             await host.ext_method('mcp/apps/call', params)
         assert len(calls(record)) == 2

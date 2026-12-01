@@ -71,7 +71,7 @@ Box-Agent 发出的每条 `session/update` 用 `params.sessionId` 标识正在�
 | --- | --- |
 | ACP 外壳、Box 管理的更新元数据 | 字段名用 lowerCamelCase，如 `sessionId`、`sessionUpdate`、`toolCallId`、`turnId`、`taskId`、`toolName`、`messageDisplay`、`messageId`、`outputId`、`eventId`。工具开始携带 `taskId`、`toolName` 时也放在 `update._meta`。 |
 | ACP 方法、保留键与枚举值 | 保留各自约定，如 `session/update`、`_session/state_update`、`_meta`、`agent_message_chunk` 和 `tool_call_update`。 |
-| 工具参数、业务输出与内部存储 | `rawInput` 使用工具自己的 schema，`rawOutput` 使用对应业务协议（例如产物的 `rel_path`、`tool_call_id`，用量中的历史别名 `turn_id`，以及模型快照的 `finish_reason`）。Session Log 与数据库沿用各自字段。归轮直接读取更新元数据。 |
+| 工具参数、业务输出与内部存储 | `rawInput` 使用工具自己的 schema，`rawOutput` 使用对应业务协议（例如产物的 `rel_path`、`tool_call_id`，用量中的 `turnId`，以及模型快照的 `finish_reason`）。Session Log 与数据库沿用各自字段。归轮直接读取更新元数据。 |
 | 发布边界 | 新云电脑由升级后的客户端接入。Box-Agent、客户端和 2c 按同一套线上字段发布。已有本地 Session Log 由 Box-Agent 读取并投影为新版 ACP 更新。 |
 
 | 报文 / 消费点 | 线上 JSON 路径 | 2c 的动作 |

@@ -28,7 +28,10 @@ async def test_permission_controls_real_external_write(lab, allow):
     try:
         request = await engine.permission()
         assert not target.exists(), 'Side effect happened before permission response'
-        assert str(target) in json.dumps(request)
+        permission = request["params"]["toolCall"]["rawInput"]
+        assert permission["path"] == str(target)
+        assert permission["grantDirectory"] == str(target.parent)
+        assert "grant_directory" not in permission
         await engine.answer(request, allow=allow)
         result = await pending
         assert result['stopReason'] == 'end_turn'
@@ -180,7 +183,7 @@ async def test_explicit_plan_gate_allows_approval_or_a_new_task(lab, follow_up):
                  tool('plan_write', action='set', title='Contract plan',
                       steps=[{'title': 'Write the approved result'}], verification=['Read the file']),
                  {'text': 'Awaiting approval.'})
-    await engine.prompt(session, 'plan', input_context={
+    await engine.prompt(session, 'plan', inputContext={
         'schemaVersion': 1, 'userRequest': 'Please plan first.',
     })
     assert not (workspace / 'must-wait.txt').exists()
@@ -194,7 +197,7 @@ async def test_explicit_plan_gate_allows_approval_or_a_new_task(lab, follow_up):
         assert (workspace / 'must-wait.txt').read_text() == 'APPROVED_PLAN'
     else:
         model.script('new-task', tool('write_file', path='summary.txt', content='SUMMARY'), {'text': 'Done.'})
-        await engine.prompt(session, 'new-task', forcePlanStart=True, input_context={
+        await engine.prompt(session, 'new-task', forcePlanStart=True, inputContext={
             'schemaVersion': 1, 'userRequest': 'Summarize the project plan in a new file.',
         })
         assert (workspace / 'summary.txt').read_text() == 'SUMMARY'

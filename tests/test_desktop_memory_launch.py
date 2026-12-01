@@ -102,7 +102,7 @@ async def test_acp_initialize_advertises_adapter_without_private_launch_data(tmp
     config = Config(llm=LLMConfig(api_key="synthetic"), agent=settings, tools=ToolsConfig())
     agent = BoxACPAgent(SimpleNamespace(), config, SimpleNamespace(), [], "base")
     agent._start_memory_bootstrap = lambda: None
-    response = await agent.initialize(protocol_version=1, host_client_info={"name": "office-desktop"})
+    response = await agent.initialize(protocol_version=1, hostClientInfo={"name": "office-desktop"})
     assert response.field_meta["desktopMemory"] == {
         "protocolVersion": 2, "backend": "desktop", "enabled": True, "attemptLogV1": True,
     }
