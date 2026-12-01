@@ -220,7 +220,10 @@ from box_agent.windows_session_lock import ERROR_ACCESS_DENIED
 from box_agent.api.input import UserInput
 from box_agent.input_preparation import prepare_user_input, resource_image_paths
 from box_agent.input_images import MAX_INPUT_IMAGES
-from box_agent.acp.wire_fields import permission_input, request_metadata, response_metadata
+from box_agent.acp.wire_fields import (
+    activity_output, artifact_output, expert_progress, llm_usage, permission_input, plan_snapshot,
+    request_metadata, response_metadata, tool_receipt,
+)
 from box_agent.task_context import TaskContext, new_turn_id, normalize_task_id, uuid7
 from box_agent.session_continuation import import_continuation_images, parse_session_continuation
 from box_agent.session_history import device_wake_turn_id, prompt_fingerprint, revision_request, revise_agent_history
@@ -358,7 +361,7 @@ def _artifact_envelope(
         payload["artifact_revision_id"] = lineage.artifact_revision_id
         payload["sha256"] = lineage.sha256
         payload["manifest_path"] = lineage.manifest_path
-    return payload
+    return artifact_output(payload)
 
 
 def _inject_item_text(item: Any) -> str:
@@ -1019,22 +1022,31 @@ def _tool_result_raw_output(
                     continue
             if session_id:
                 payload.setdefault("session_id", session_id)
-        if session_id and payload.get("file_changes_version") in {1, 2}:
+        if session_id and payload.get("file_changes_version") in (1, 2):
             payload.setdefault("session_id", session_id)
+        is_artifact = payload.get("type") in ("artifact", "intermediate_asset")
+        if not is_artifact and payload.get("file_changes_version") not in (1, 2):
+            # A device tool can return the child turn's identity. The parent
+            # turn is already carried by the ACP update metadata.
+            if task_id:
+                payload.setdefault("taskId", task_id)
+            if turn_id:
+                payload.setdefault("turnId", turn_id)
+            if policy_decision is not None:
+                payload.update(tool_receipt({"policy_decision": policy_decision}))
+            return plan_snapshot(payload) if payload.get("type") == "plan_snapshot" else payload
         if task_id:
             payload.setdefault("task_id", task_id)
         if turn_id:
             payload.setdefault("turn_id", turn_id)
         if policy_decision is not None:
             payload["policy_decision"] = policy_decision
-        return payload
+        if is_artifact:
+            return artifact_output(payload)
+        return tool_receipt(payload)
     if policy_decision is None:
         return result_text
-    return {
-        "type": "tool_result",
-        "text": result_text,
-        "policy_decision": policy_decision,
-    }
+    return tool_receipt({"type": "tool_result", "text": result_text, "policy_decision": policy_decision})
 
 
 _DEVICE_RUNTIME_INPUT_KINDS = {"device_delegation"}
@@ -6553,7 +6565,7 @@ class BoxACPAgent:
                 try:
                     await self._send(
                         session_id, turn_id,
-                        update_tool_call(progress_id, raw_output=team_progress),
+                        update_tool_call(progress_id, raw_output=expert_progress(team_progress)),
                     )
                 except Exception as exc:
                     log.exception("expert_team/progress_send_error", exc, session_id=session_id)
@@ -6939,7 +6951,7 @@ class BoxACPAgent:
                         f"follow-up-suggestions-{uuid4().hex[:8]}",
                         raw_output={
                             "type": "follow_up_suggestions",
-                            "turn_id": expected_turn_id,
+                            "turnId": expected_turn_id,
                             "suggestions": suggestions,
                         },
                     ),
@@ -7160,7 +7172,7 @@ class BoxACPAgent:
                                     plan_call_id,
                                     status="completed",
                                     content=[tool_content(text_block(title))],
-                                    raw_output=payload,
+                                    raw_output=plan_snapshot(payload),
                                 ),
                             )
 
@@ -7180,10 +7192,10 @@ class BoxACPAgent:
                                 "step": s,
                                 "content": content,
                                 "thinking": thinking,
-                                "tool_calls": tool_calls,
-                                "finish_reason": finish_reason,
-                                "usage": usage,
-                                "provider_request_id": provider_request_id,
+                                "toolCalls": tool_calls,
+                                "finishReason": finish_reason,
+                                "usage": llm_usage(usage),
+                                "providerRequestId": provider_request_id,
                             }
                             log.debug(
                                 "llm/output",
@@ -7201,7 +7213,7 @@ class BoxACPAgent:
 
                         case LLMActivityEvent(step=s, payload=activity):
                             payload = {
-                                **activity,
+                                **activity_output(activity),
                                 "type": "agent_activity_v1",
                                 "step": s,
                             }
@@ -7517,24 +7529,24 @@ class BoxACPAgent:
                             # Send structured progress so officev3 can render sub-agent activity
                             progress: dict = {
                                 "type": "sub_agent_progress",
-                                "parent_tool_call_id": tid,
-                                "sub_agent_id": sub_agent_id,
-                                "task_preview": preview,
+                                "parentToolCallId": tid,
+                                "subAgentId": sub_agent_id,
+                                "taskPreview": preview,
                                 "title": sub_title or preview,
                             }
                             match inner:
                                 case StepStart(step=s, max_steps=mx):
                                     progress["event"] = "step_start"
                                     progress["step"] = s
-                                    progress["max_steps"] = mx
+                                    progress["maxSteps"] = mx
                                 case ToolCallStartEvent(tool_name=name):
                                     progress["event"] = "tool_start"
-                                    progress["tool_name"] = name
+                                    progress["toolName"] = name
                                 case ToolCallResultEvent(tool_name=name, success=ok, raw_output=child_output):
                                     progress["event"] = "tool_result"
-                                    progress["tool_name"] = name
+                                    progress["toolName"] = name
                                     progress["success"] = ok
-                                    if isinstance(child_output, dict) and child_output.get("file_changes_version") in {1, 2}:
+                                    if isinstance(child_output, dict) and child_output.get("file_changes_version") in (1, 2):
                                         receipt = _tool_result_raw_output(
                                             {"file_changes_version": child_output["file_changes_version"], "file_changes": child_output.get("file_changes")},
                                             "", None, session_id=state.upstream_session_id,
@@ -7582,10 +7594,10 @@ class BoxACPAgent:
                                     progress["step"] = s
                                     progress["content"] = content
                                     progress["thinking"] = thinking
-                                    progress["tool_calls"] = tool_calls
-                                    progress["finish_reason"] = finish_reason
-                                    progress["usage"] = usage
-                                    progress["provider_request_id"] = provider_request_id
+                                    progress["toolCalls"] = tool_calls
+                                    progress["finishReason"] = finish_reason
+                                    progress["usage"] = llm_usage(usage)
+                                    progress["providerRequestId"] = provider_request_id
                                 case _:
                                     progress["event"] = type(inner).__name__
                             log.debug("sub_agent/progress", session_id=session_id, tool_call_id=tid, progress=progress)
