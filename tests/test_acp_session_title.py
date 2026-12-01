@@ -56,6 +56,7 @@ async def test_title_is_delivered_once_after_first_turn_even_across_resume(tmp_p
         release.set()
         assert await asyncio.wait_for(titles.get(), 3) == {
             "sessionId": sid,
+            "_meta": {"turnId": "first"},
             "update": {"sessionUpdate": "session_info_update", "title": "ok", "_meta": {"turnId": "first"}},
         }
         assert sum(r.headers.get("X-RACCOON-Call-Kind") == "title_generate" for r in requests) == 1
@@ -157,7 +158,9 @@ async def test_interrupted_title_recovers_original_turn_and_republishes_without_
         async with wire_agent(tmp_path, respond=respond, on_update=observe) as (rpc, host, requests, _):
             await rpc(method, params)
             assert await asyncio.wait_for(titles.get(), 3) == {
-                "sessionId": sid, "update": {"sessionUpdate": "session_info_update", "title": "ok", "_meta": {"turnId": "first"}},
+                "sessionId": sid,
+                "_meta": {"turnId": "first"},
+                "update": {"sessionUpdate": "session_info_update", "title": "ok", "_meta": {"turnId": "first"}},
             }
             records = list(host._sessions[sid].agent.session_log.events_of_type("session/title"))
             assert [r["data"] for r in records] == [{"turnId": "first", "title": "ok"}]
