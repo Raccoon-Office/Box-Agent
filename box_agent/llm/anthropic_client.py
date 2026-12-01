@@ -192,7 +192,7 @@ class AnthropicClient(LLMClientBase):
                 params["extra_body"] = {"output_config": {"effort": effort}}
         elif thinking_enabled and effort != "fast":
             budget = {
-                "medium": 4000, "high": 8000, "xhigh": 16000, "max": 32000,
+                "low": 2000, "medium": 4000, "high": 8000, "xhigh": 16000, "max": 32000,
             }.get(effort, _THINKING_BUDGET)
             # Thinking and the final response share max_tokens. Reserve a
             # quarter (at least 1024 tokens) for text or tool arguments rather

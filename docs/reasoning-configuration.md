@@ -62,10 +62,10 @@ The business backend owns native model translation and must be deployed with
 its matching LiteLLM support. Capability availability gates adoption; local tests
 do not establish deployment or live-provider acceptance.
 
-## Five-level native host selection
+## Native host selection
 
 ACP `session/new` and `session/load` accept optional `_meta.reasoning_effort`:
-`fast`, `medium`, `high`, `xhigh`, or `max`. Invalid values fail validation.
+`fast`, `low`, `medium`, `high`, `xhigh`, or `max`. Invalid values fail validation.
 When present, this field takes precedence over `deep_think`; omission keeps the
 legacy boolean behavior. It is independent of the three-level `execution_profile`.
 Hosts must recreate/load the ACP session to change effort between turns.
@@ -74,6 +74,11 @@ The session owns an isolated provider view. Model rebinding and child model
 clones preserve the choice without modifying process defaults. Calls that
 explicitly disable thinking (such as summaries) retain their existing policy.
 
+Choosing `low` enables thinking on the main request. The OpenAI-compatible
+adapter sends `reasoning_effort: "low"` and enables any native thinking switch
+it normally uses for that model. Expose this choice for endpoints that accept
+the parameter.
+
 | Provider dialect | Translation |
 | --- | --- |
 | OpenAI-compatible, including SenseNova | Forward the selected effort exactly; `fast` uses the existing disabled-thinking policy. GPT-6 Astra / GPT-6.1 Sol/Terra fast calls use `low`. |
@@ -81,7 +86,7 @@ explicitly disable thinking (such as summaries) retain their existing policy.
 | DeepSeek V4 family | Medium/high/xhigh use `high`; max uses `max`; fast disables native thinking. |
 | Gemini | Medium uses `medium`; higher settings use `high`; fast retains its model-specific policy. |
 | Qwen, Doubao, older DeepSeek | Retain their native on/off controls. |
-| Anthropic manual-thinking models | Native thinking budgets: 4,000 / 8,000 / 16,000 / 32,000 tokens, capped to leave at least 25% of `max_output_tokens` (minimum 1,024 tokens) for the response; fast omits thinking. |
+| Anthropic manual-thinking models | Low through max use native thinking budgets of 2,000 / 4,000 / 8,000 / 16,000 / 32,000 tokens, capped to leave at least 25% of `max_output_tokens` (minimum 1,024 tokens) for the response. Fast omits thinking. |
 
 Claude Opus 4.7/4.8 use `thinking.type=adaptive` plus `output_config.effort`
 for explicit non-Fast native selections. Fast, omitted choices, and utilities
@@ -103,7 +108,7 @@ explicitly opted into that dialect through `BOX_AGENT_SENSENOVA_MODEL_PREFIXES`.
 In the latter case, `reasoning_effort_when_disabled: low` remains effective even
 when the session has an explicit effort.
 
-Five host choices do not imply five distinct native levels on every model.
+Several host choices can map to the same native level.
 OpenAI-compatible gateways that reject an explicit effort return the provider
 error; there is no hidden retry at another level. On 2026-11-09, a rebuilt
 1.0.0 darwin-arm64 runtime installed in the raccoon-lab development client
