@@ -86,6 +86,24 @@ def test_trace_keeps_error_details_in_private_files_only(tmp_path):
     ]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows file handles")
+@pytest.mark.parametrize("existing", [False, True])
+def test_windows_trace_creates_and_appends_without_identity_lookup(tmp_path, monkeypatch, existing):
+    from box_agent.desktop_memory.windows_files import WindowsFileAPI
+
+    def no_identity_lookup(*args):
+        pytest.fail("Session diagnostics must not require owner or ACL lookup")
+
+    monkeypatch.setattr(WindowsFileAPI, "user_sid", no_identity_lookup)
+    monkeypatch.setattr(WindowsFileAPI, "security", no_identity_lookup)
+    writer = SessionTraceWriter(session_id="export", acp_session_id="test", trace_dir=tmp_path, enabled=True)
+    if existing:
+        writer.file_path.touch()
+    writer.write("turn.input", data={"content": "输入"})
+    writer.write("turn.output", data={"content": "回复"})
+    assert [row["event"] for row in _records(writer)] == ["turn.input", "turn.output"]
+
+
 def test_writer_appends_jsonl_and_preserves_ids_with_redaction(tmp_path):
     writer = SessionTraceWriter(
         session_id="office/session 1",

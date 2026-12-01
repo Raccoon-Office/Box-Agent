@@ -65,6 +65,16 @@ same-name server yields an empty list even when the user credential was removed.
 - A server configuration construction failure is recorded for that server and
   does not prevent other valid servers from connecting during cold startup.
 - The host reconnects the target with `_mcp/reconnect` after setting headers.
+  The host runs this operation independently of `session/prompt`: the reconnect
+  request still returns its final result, but ordinary prompts can complete on
+  the same ACP connection while it is pending. Failure updates only that server.
+- Sending a prompt (ACP or CLI) no longer scans product-login token changes to
+  reconnect all MCP servers with a previous 401/403. A product-login refresh does
+  not refresh third-party OAuth credentials. Failed hosted services now require
+  an explicit targeted retry or reload; sending another message is not a retry.
+  Dynamic bearer headers still read the current product token for eligible URLs.
+  MCP App authorization-scope checks and the bounded, targeted renewal when
+  opening a historical App remain in place.
 - Clear does not close an existing transport. On expired/revoked authorization,
   the host also disconnects the target to remove its tools.
 - Bindings are lost when the Agent exits. The host restores credentials and

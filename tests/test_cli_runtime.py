@@ -1178,6 +1178,30 @@ def _exercise_cli_source_binding(
     return captured, bash
 
 
+@pytest.mark.parametrize("interactive", [False, True])
+def test_cli_login_refresh_does_not_retry_unrelated_failed_mcp(tmp_path, monkeypatch, interactive):
+    from box_agent.tools import mcp_loader
+
+    monkeypatch.setattr(mcp_loader, "resolve_auth_token", lambda *_args: "new-product-login")
+    monkeypatch.setattr(mcp_loader, "_mcp_status", {
+        "unrelated": mcp_loader.McpServerStatus(name="unrelated", state="failed", auth_status=403),
+    })
+    monkeypatch.setattr(mcp_loader, "_mcp_connections", [])
+    reconnects = []
+
+    async def reconnect(name):
+        reconnects.append(name)
+        return {"success": False, "error": "unrelated service is unavailable"}
+
+    monkeypatch.setattr(mcp_loader, "reconnect_mcp_server", reconnect)
+    captured, _ = _exercise_cli_source_binding(
+        tmp_path, monkeypatch, task=None if interactive else "hello",
+        inputs=("hello",) if interactive else (),
+    )
+    assert captured == ["hello"]
+    assert reconnects == []
+
+
 def test_cli_task_binds_verbatim_source_for_skill_subprocesses(tmp_path, monkeypatch):
     task = "生成 PPT，不需要生图。\n保留字符：$HOME、`literal`、引号'\"。"
     captured, _ = _exercise_cli_source_binding(tmp_path, monkeypatch, task=task)

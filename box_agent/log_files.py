@@ -67,3 +67,31 @@ def open_private_log(
 ) -> TextIO:
     """Open a diagnostic file after verifying access on the open descriptor."""
     return open(path, mode, encoding="utf-8", buffering=buffering, errors=errors, opener=_private_log_descriptor)
+
+
+def _windows_trace_descriptor(path: str, flags: int) -> int:
+    import _winapi
+    import msvcrt
+
+    # Append or create with inherited permissions; open the entry itself to reject links.
+    # FILE_APPEND_DATA | FILE_READ_ATTRIBUTES, SHARE_READ | SHARE_WRITE, OPEN_ALWAYS, OPEN_REPARSE_POINT.
+    handle = _winapi.CreateFile(path, 0x84, 3, 0, 4, 0x00200000, 0)
+    try:
+        descriptor = msvcrt.open_osfhandle(handle, os.O_BINARY | os.O_WRONLY)
+    except BaseException:
+        _winapi.CloseHandle(handle)
+        raise
+    try:
+        info = os.fstat(descriptor)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise PermissionError("Session trace destination must be a regular file with one link")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def open_session_trace(path: Path) -> TextIO:
+    opener = _windows_trace_descriptor if os.name == "nt" else _private_log_descriptor
+    return open(path, "a", encoding="utf-8", errors="backslashreplace", opener=opener)
