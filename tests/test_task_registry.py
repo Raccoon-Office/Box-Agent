@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 
@@ -16,6 +17,7 @@ def _artifact(path: Path, *, rel_path: str = "report.md") -> ArtifactEvent:
         abs_path=str(path),
         uri=path.as_uri(),
         size=path.stat().st_size,
+        sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
         produced_at="2026-08-21T00:00:00+00:00",
     )
 
@@ -109,3 +111,7 @@ def test_artifact_envelope_exposes_canonical_lineage(tmp_path: Path) -> None:
     assert payload["artifactId"] == lineage.artifact_id
     assert payload["artifactRevisionId"] == lineage.artifact_revision_id
     assert payload["taskId"] == "task-1"
+    assert payload["sessionId"] == context.session_id
+    assert payload["turnId"] == context.turn_id
+    assert payload["absPath"] == str(file_path)
+    assert payload["sha256"] == artifact.sha256
