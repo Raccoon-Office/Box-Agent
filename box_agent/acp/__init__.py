@@ -1356,6 +1356,51 @@ def _bind_user_source_text(state: SessionState, user_request: str) -> None:
     )
 
 
+def _restored_user_source_text(store: SessionLog, stop: Event | None = None) -> str:
+    """Rebuild provenance from accepted user inputs, before model compaction."""
+    from box_agent.session_history import effective_events
+
+    def checkpoint() -> None:
+        if stop is not None and stop.is_set():
+            raise asyncio.CancelledError
+
+    events = effective_events(store.events, checkpoint=checkpoint)
+    user_inputs = set()
+    bound = False
+    awaiting_input = True
+    for event in events:
+        checkpoint()
+        kind, data = event["type"], event["data"]
+        if kind == "turn/binding":
+            bound, awaiting_input = True, True
+        elif kind == "turn/end" and bound:
+            awaiting_input = False
+        elif (kind == "user/message" and data.get("source", "user") == "user"
+              and event.get("surfaceOp") == "append" and not data.get("surfaceDerived")):
+            if not bound or awaiting_input:
+                user_inputs.add(event["seq"])
+                if bound:
+                    awaiting_input = False
+
+    source = ""
+    for seq, message, _ in store.history_messages(events=events, checkpoint=checkpoint):
+        checkpoint()
+        if seq not in user_inputs:
+            continue
+        facts = message.input_facts
+        context = facts.get("context", {}) if facts else {}
+        text = ("\n".join(block["text"] for block in facts["blocks"] if block["type"] == "text")
+                if facts else message.content if isinstance(message.content, str) else "")
+        if "input_context" in context:
+            text = original_request(text, context)
+        elif source.strip():
+            text = _latest_user_request_for_plan_detection(text)
+        else:
+            text = _user_source_text_for_binding(text)
+        source = bind_user_source_text({}, source, text)
+    return source
+
+
 class BoxACPAgent:
     """Minimal ACP adapter wrapping the existing Agent runtime."""
 
@@ -1403,7 +1448,7 @@ class BoxACPAgent:
         # original connection-scoped binding survives eviction, never the Agent,
         # log, tool instances or conversation history. Desktop owns its own binding.
         self._dormant: dict[str, NewSessionRequest] = {}
-        self._waking_prompts: dict[str, asyncio.Event] = {}
+        self._waking_prompts: dict[str, tuple[str, asyncio.Event]] = {}
         from .mcp_apps import McpAppsACP
         self._mcp_apps = McpAppsACP(self._sessions, self._notify_mcp_status_changed)
         # Background services belong to a product session within this adapter,
@@ -1927,6 +1972,10 @@ class BoxACPAgent:
     async def _release_session(self, handle: str, state: SessionState, *, close_browser: bool) -> None:
         await self._mcp_apps.close_session(handle)
         await state.aclose()
+        for tool in state.agent.tools.values():
+            shutdown = getattr(tool, "shutdown_owned_sessions", None)
+            if callable(shutdown) and getattr(tool, "process_owner_id", ""):
+                await shutdown()
         store = state.agent.session_log
         if store is not None:
             try:
@@ -2629,6 +2678,11 @@ class BoxACPAgent:
                     tool_version=state.agent.tool_interface_version,
                 )
             agent = state.agent
+            if resumed:
+                replay = self._session_replays.get(session_id)
+                _bind_user_source_text(state, await run_session_io(
+                    _restored_user_source_text, session_log, replay.stop if replay is not None else None,
+                ))
             session_skill_loader = state.skill_loader
             tools = list(agent.tools.values())
             if runtime_environment_tool is not None:
@@ -3106,7 +3160,8 @@ class BoxACPAgent:
         if session_id in self._waking_prompts:
             raise _session_busy_error(session_id, rebinding=True)
         if session_id in self._retirements or session_id in self._dormant:
-            cancelled = self._waking_prompts[session_id] = asyncio.Event()
+            cancelled = asyncio.Event()
+            self._waking_prompts[session_id] = (_meta_string(meta, "turn_id", "turnId"), cancelled)
             try:
                 state = await self._bound_session(session_id)
                 if cancelled.is_set():
@@ -3308,6 +3363,7 @@ class BoxACPAgent:
                 state.agent, checked_revision(), cancelled=lambda: state._history_cancel_requested,
             )
             state.source_text = ""
+            _bind_user_source_text(state, await run_session_io(_restored_user_source_text, log_store))
             state.pending_plan_approval = None
             state.waiting_for_user_input = False
             state.preloaded_skill_names.clear()
@@ -4333,7 +4389,12 @@ class BoxACPAgent:
     async def cancel(self, session_id: str, **meta: Any) -> None:
         waking = self._waking_prompts.get(session_id)
         if waking is not None:
-            waking.set()
+            turn_id, cancelled = waking
+            target_turn = _meta_string(meta, "turnId", "turn_id")
+            if meta.get("cancelReason") == "user" and target_turn and target_turn != turn_id:
+                return
+            cancelled.set()
+            return
         state = self._sessions.get(session_id)
         if state:
             if meta.get("cancelReason") == "user":

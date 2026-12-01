@@ -4886,6 +4886,7 @@ async def test_rebound_product_session_can_manage_original_runtime_service(
 
 @pytest.mark.asyncio
 async def test_rebinding_does_not_expose_previous_handles_python_kernels(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
     from box_agent.tools.jupyter_tool import JupyterSandboxTool
 
     config = Config(
@@ -4898,14 +4899,17 @@ async def test_rebinding_does_not_expose_previous_handles_python_kernels(tmp_pat
     try:
         first = await agent.new_session(**acp_params(request))
         old_tool = agent._sessions[first.sessionId].agent.tools["execute_code"]
+        stopped = AsyncMock()
         monkeypatch.setattr(JupyterSandboxTool, "_sessions", {
             old_tool._session_key("analysis"): SimpleNamespace(
-                is_alive=lambda: True, workspace=tmp_path,
+                is_alive=lambda: True, workspace=tmp_path, stop=stopped,
             ),
         })
         assert old_tool.get_status()["total_sessions"] == 1
 
         rebound = await agent.new_session(**acp_params(request))
+        stopped.assert_awaited_once()
+        assert not JupyterSandboxTool._sessions
         new_tool = agent._sessions[rebound.sessionId].agent.tools["execute_code"]
         assert new_tool.get_status()["total_sessions"] == 0
         assert new_tool.process_owner_id != old_tool.process_owner_id

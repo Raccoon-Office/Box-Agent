@@ -1523,16 +1523,22 @@ class JupyterSandboxTool(Tool):
         if not self.process_owner_id:
             raise ValueError("Kernel cleanup requires a trusted process owner.")
         prefix = f"{self.process_owner_id}::"
+        errors = []
         for key in list(self._sessions):
             if not key.startswith(prefix):
                 continue
-            session = self._sessions.pop(key)
+            session = self._sessions[key]
             try:
                 await session.stop()
-            except Exception:
+            except Exception as error:
+                errors.append(error)
                 logging.getLogger(__name__).warning(
                     "Child kernel cleanup failed: %s", key, exc_info=True,
                 )
+            else:
+                self._sessions.pop(key, None)
+        if errors:
+            raise errors[0]
         self._session_id = None
     def update_runtime_env(self, values: Mapping[str, str]) -> None:
         self.runtime_env.update(values)

@@ -612,6 +612,152 @@ async def test_cancel_while_reopening_keeps_peer_responsive_and_connector_revoke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["retiring", "dormant"])
+@pytest.mark.parametrize("target", ["old-turn", "new-turn"])
+async def test_targeted_cancel_only_stops_the_matching_reopening_turn(tmp_path, monkeypatch, phase, target):
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    llm = CaptureLLM()
+    host = adapter(tmp_path, llm)
+    host._MAX_IDLE_SESSIONS = 1
+    closing, close_release = asyncio.Event(), asyncio.Event()
+    waking, wake_release = asyncio.Event(), asyncio.Event()
+    pending = None
+    try:
+        first = await host.new_session(str(tmp_path), session_id="first")
+        await host.prompt(**acp_params(request(first, "initial input", "old-turn")))
+        original_close = host._release_session
+
+        async def gated_close(handle, state, **kwargs):
+            if handle == first.session_id:
+                closing.set()
+                await close_release.wait()
+            await original_close(handle, state, **kwargs)
+
+        monkeypatch.setattr(host, "_release_session", gated_close)
+        peer = await host.new_session(str(tmp_path), session_id="peer")
+        await asyncio.wait_for(closing.wait(), 5)
+        if phase == "dormant":
+            close_release.set()
+            await asyncio.gather(*tuple(host._retirements.values()))
+            assert first.session_id not in host._sessions
+        original_bound = host._bound_session
+
+        async def gated_bound(handle):
+            if handle == first.session_id:
+                waking.set()
+                await wake_release.wait()
+            return await original_bound(handle)
+
+        monkeypatch.setattr(host, "_bound_session", gated_bound)
+        pending = asyncio.create_task(host.prompt(**acp_params(request(first, "new input", "new-turn"))))
+        await asyncio.wait_for(waking.wait(), 5)
+        await host.cancel(first.session_id, cancelReason="user", turnId=target)
+        assert (await host.prompt(**acp_params(request(peer, "peer input", "peer-turn")))).stop_reason == "end_turn"
+        close_release.set()
+        wake_release.set()
+        response = await asyncio.wait_for(pending, 5)
+        assert response.stop_reason == ("cancelled" if target == "new-turn" else "end_turn")
+        assert len(llm.requests) == (2 if target == "new-turn" else 3)
+        assert not host._waking_prompts
+    finally:
+        close_release.set()
+        wake_release.set()
+        if pending is not None:
+            await asyncio.gather(pending, return_exceptions=True)
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_once", [False, True])
+async def test_explicit_close_stops_only_owned_kernels_and_can_retry(tmp_path, monkeypatch, fail_once):
+    from box_agent.tools.jupyter_tool import JupyterSandboxTool
+
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    monkeypatch.setattr(JupyterSandboxTool, "_sessions", {})
+    host = adapter(tmp_path, CaptureLLM())
+    stopped = []
+
+    class Kernel:
+        def __init__(self, name):
+            self.name = name
+            self.attempts = 0
+
+        async def stop(self):
+            self.attempts += 1
+            if fail_once and self.name == "first" and self.attempts == 1:
+                raise OSError("kernel stop failed")
+            stopped.append(self.name)
+
+    try:
+        first = await host.new_session(str(tmp_path), session_id="kernels")
+        peer = await host.new_session(str(tmp_path), session_id="peer")
+        state = host._sessions[first.session_id]
+        tool = JupyterSandboxTool(workspace_dir=str(tmp_path), process_owner_id="owned")
+        state.agent.tools["execute_code"] = tool
+        kernels = JupyterSandboxTool._sessions
+        kernels.update({"owned::a": Kernel("first"), "owned::b": Kernel("second"),
+                        "other::a": Kernel("peer")})
+        store = state.agent.session_log
+        if fail_once:
+            with pytest.raises(OSError, match="kernel stop failed"):
+                await host.close_session(first.session_id)
+            assert host._sessions[first.session_id] is state
+            assert not store._handle.closed and "owned::a" in kernels
+            assert (await host.prompt(**acp_params(request(peer, "still usable", "peer")))).stop_reason == "end_turn"
+        await host.close_session(first.session_id)
+        assert sorted(stopped) == ["first", "second"]
+        assert list(kernels) == ["other::a"] and kernels["other::a"].attempts == 0
+        assert store._handle.closed and first.session_id not in host._sessions
+        await host.resume_session(str(tmp_path), first.session_id)
+        assert not host._sessions[first.session_id].agent.tools.get("execute_code", tool).has_live_kernel
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host_restores", [False, True])
+@pytest.mark.parametrize("edited", [False, True])
+async def test_reopening_preserves_only_effective_user_source_facts(tmp_path, monkeypatch, host_restores, edited):
+    import base64
+    from box_agent.schema import Message
+
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    host = adapter(tmp_path, CaptureLLM())
+    host._MAX_IDLE_SESSIONS = 1
+    try:
+        first = await host.new_session(str(tmp_path), session_id="facts", idle_session_resume=host_restores)
+        await host.prompt(**acp_params(request(first, "host-rendered input", "first")),
+                          input_context={"schemaVersion": 1, "userRequest": "Annual revenue is 120 million."})
+        await host.prompt(**acp_params(request(first, "Discarded revenue is 999 million.", "second")))
+        if edited:
+            await host.prompt(**acp_params(request(first, "Keep the original revenue.", "replacement",
+                                                   {"target_turn_id": "second", "expected_revision_id": "initial"})))
+        state = host._sessions[first.session_id]
+        await state.agent.aadd_user_message("synthetic-continuation")
+        # Model compaction cannot replace the original user's provenance.
+        state.agent.session_log.replace_surface(
+            [Message(role="user", content="synthetic-summary")], turn=3, step=1,
+        )
+        await host.new_session(str(tmp_path), session_id="peer", idle_session_resume=host_restores)
+        await asyncio.gather(*tuple(host._retirements.values()))
+        assert first.session_id not in host._sessions
+        if host_restores:
+            await host.resume_session(str(tmp_path), first.session_id, idle_session_resume=True)
+        await host.prompt(**acp_params(request(first, "Continue with the original figures.", "followup")))
+        state = host._sessions[first.session_id]
+        assert "Annual revenue is 120 million." in state.source_text
+        assert ("999 million" in state.source_text) is not edited
+        assert "Continue with the original figures." in state.source_text
+        assert all(text not in state.source_text for text in (
+            "generated-answer", "host-rendered input", "synthetic-summary", "synthetic-continuation",
+        ))
+        bash = state.agent.tools["bash"]
+        assert base64.b64decode(bash._subprocess_env["BOX_AGENT_SOURCE_TEXT_B64"]).decode() == state.source_text
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
 async def test_idle_retirement_keeps_stalled_prompt_and_peer_independent(tmp_path, monkeypatch):
     from acp.agent.connection import AgentSideConnection
     from acp.connection import Connection
