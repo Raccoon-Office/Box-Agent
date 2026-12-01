@@ -167,14 +167,14 @@ class ConnectorDiscovery:
         self.entries = {entry["id"]: entry for entry in snapshot["entries"]}
 
     def prompt_statuses(self) -> tuple[tuple[str, str, str], ...]:
-        """Mirror the desktop chat picker using only this turn's in-memory state."""
+        """Expose the chat picker's connectors and SEKO from this turn's host snapshot."""
         if not self.available:
             return ()
         selected = self._selected()
         rows = []
         for entry in self.entries.values():
             connector_id = entry["id"]
-            if not entry["configured"] and connector_id not in selected:
+            if connector_id != "seko" and not entry["configured"] and connector_id not in selected:
                 continue
             status = entry["status"]
             if (entry["configured"] and not entry["enabled"]

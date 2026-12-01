@@ -649,7 +649,7 @@ class Agent:
             )
             if self.connector_discovery is not None:
                 connector_instructions += (
-                    "The snapshot covers configured or selected connectors. Other connectors are discoverable. "
+                    "The snapshot covers SEKO and configured or selected connectors. Other connectors are discoverable. "
                     "A listed status does not grant tool access. " + connector_discovery_prompt
                 )
             else:

@@ -111,7 +111,7 @@ async def test_final_model_request_does_not_grow_with_unsearched_catalog(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_acp_injects_only_picker_states_and_supersedes_changed_snapshots(tmp_path, monkeypatch):
+async def test_acp_injects_picker_and_seko_states_and_supersedes_changed_snapshots(tmp_path, monkeypatch):
     llm = CaptureLLM()
     host = BoxACPAgent(DummyConn(), config(tmp_path), llm, [], "system")
     catalog = snapshot([
@@ -119,6 +119,7 @@ async def test_acp_injects_only_picker_states_and_supersedes_changed_snapshots(t
         entry("dida", name="滴答清单", configured=True, enabled=True, status="connected", execution_ready=True),
         entry("off", name="已关闭", configured=True, status="connected"),
         entry("pending", name="正在连接", status="connecting"),
+        entry("seko", name="Seko 画布", kind="mcp", skills=[]),
         entry("market", name="仅市场可见"),
     ])
 
@@ -140,9 +141,11 @@ async def test_acp_injects_only_picker_states_and_supersedes_changed_snapshots(t
         assert "dida 滴答清单: connected (not selected)" in content
         assert "off 已关闭: disabled" in content
         assert "pending 正在连接: connecting" in content
+        assert "seko Seko 画布: disconnected (not selected)" in content.splitlines()
         assert "仅市场可见" not in content
         discovery = host._sessions[session.sessionId].agent.connector_discovery
         assert not discovery.permitted("dida")
+        assert not discovery.permitted("seko")
 
         await prompt(host, session.sessionId, "状态不变", metadata=metadata)
         assert "<connector-status>" not in user_content("状态不变")
@@ -160,6 +163,7 @@ async def test_acp_injects_only_picker_states_and_supersedes_changed_snapshots(t
         cleared = user_content("清空")
         assert "<connector-status>" in cleared and "</connector-status>" in cleared
         assert "幕布" not in cleared and "滴答清单" not in cleared
+        assert "seko" not in cleared
 
         assert not discovery.permitted("dida")
     finally:
