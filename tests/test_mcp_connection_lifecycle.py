@@ -158,6 +158,64 @@ async def test_blocked_mcp_cancel_notification_does_not_hold_the_call_open():
             await asyncio.gather(task, return_exceptions=True)
 
 
+@pytest.mark.parametrize("deadline_kind", ["compat", "native"])
+async def test_blocked_cancel_notification_preserves_execution_timeout(deadline_kind):
+    timer = mcp_loader._timeout_compat if deadline_kind == "compat" else getattr(asyncio, "timeout", None)
+    if timer is None:
+        pytest.skip("asyncio.timeout requires Python 3.11")
+    send, receive = anyio.create_memory_object_stream(0)
+    responses, reader = anyio.create_memory_object_stream(0)
+    async with send, receive, responses, reader:
+        session = mcp_loader.ClientSession(reader, send)
+
+        async def call():
+            async with timer(0.05):
+                await session.call_tool("echo", {})
+
+        task = asyncio.create_task(call())
+        try:
+            await asyncio.wait_for(receive.receive(), 2)
+            # The notification's own deadline must not become a caller cancellation.
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(task), 2)
+            assert send.statistics().tasks_waiting_send == 0
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("message", [None, "caller"])
+async def test_caller_cancellation_during_mcp_notification_cleanup_is_preserved(monkeypatch, message):
+    send, receive = anyio.create_memory_object_stream(0)
+    responses, reader = anyio.create_memory_object_stream(0)
+    async with send, receive, responses, reader:
+        session = mcp_loader.ClientSession(reader, send)
+        notifying = asyncio.Event()
+        send_notification = session.send_notification
+
+        async def observe_notification(*args, **kwargs):
+            notifying.set()
+            await send_notification(*args, **kwargs)
+
+        monkeypatch.setattr(session, "send_notification", observe_notification)
+
+        async def call():
+            async with mcp_loader._timeout_compat(0.05):
+                await session.call_tool("echo", {})
+
+        task = asyncio.create_task(call())
+        try:
+            await asyncio.wait_for(receive.receive(), 2)
+            await asyncio.wait_for(notifying.wait(), 2)
+            task.cancel(message)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(task), 2)
+            assert send.statistics().tasks_waiting_send == 0
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_sdk_write_refusal_is_known_even_with_the_read_stream_open():
     send, peer_read = anyio.create_memory_object_stream()
     peer_send, receive = anyio.create_memory_object_stream()

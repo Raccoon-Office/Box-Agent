@@ -235,9 +235,23 @@ class ClientSession(SDKClientSession):
                 notification = types.CancelledNotification(params=types.CancelledNotificationParams(
                     requestId=call.request_id, reason="Tool call interrupted by the client",
                 ))
-                try:
+
+                async def send_cancel_notification() -> None:
                     with anyio.move_on_after(0.5, shield=True):
                         await self.send_notification(types.ClientNotification(notification))
+
+                try:
+                    # The notification's timeout must not cancel the task whose
+                    # execution deadline or caller cancellation we are preserving.
+                    notification_task = asyncio.create_task(
+                        send_cancel_notification(), name="mcp-tool-cancellation",
+                    )
+                    try:
+                        await asyncio.shield(notification_task)
+                    finally:
+                        if not notification_task.done():
+                            notification_task.cancel()
+                        await asyncio.gather(notification_task, return_exceptions=True)
                 except Exception:
                     logging.getLogger(__name__).debug("Could not send MCP tool cancellation", exc_info=True)
             raise

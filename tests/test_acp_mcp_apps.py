@@ -971,6 +971,66 @@ async def test_app_call_replies_when_cancelled_during_its_initial_checkpoint(tmp
 
 
 @pytest.mark.asyncio
+async def test_mcp_notification_timeout_leaves_another_acp_session_responsive(tmp_path, monkeypatch):
+    import anyio
+    from acp.agent.connection import AgentSideConnection
+    from acp.client.connection import ClientSideConnection
+    from box_agent.acp.stdio_compat import StdioTransport
+
+    async with environment(tmp_path, monkeypatch) as (host, conn, _, backend, session_id, _):
+        local, remote = socket.socketpair()
+        client_reader, client_writer = await asyncio.open_connection(sock=local)
+        agent_reader, agent_writer = await asyncio.open_connection(sock=remote)
+        original_connection = host._conn
+
+        def bind(connection):
+            host._conn = connection
+            return host
+
+        server = AgentSideConnection(bind, StdioTransport(agent_reader, agent_writer))
+        client = ClientSideConnection(conn, StdioTransport(client_reader, client_writer))
+        send, peer_read = anyio.create_memory_object_stream()
+        peer_send, receive = anyio.create_memory_object_stream()
+        try:
+            await client.ext_method("mcp/apps/snapshot", request(session_id))
+            tool = next(t for t in backend.tools if t.remote_name == "refresh_flights")
+            monkeypatch.setattr(tool, "_execute_timeout", 3)
+            monkeypatch.setattr(mcp_loader, "_timeout", mcp_loader._timeout_compat)
+            async with peer_read, peer_send, mcp_loader.ClientSession(receive, send) as blocked:
+                monkeypatch.setattr(backend.session, "call_tool", blocked.call_tool)
+                params = request(session_id, interactionId="blocked-wire", name=tool.remote_name,
+                                 arguments={"previous": 1})
+                action = asyncio.create_task(client.ext_method("mcp/apps/call", params))
+                try:
+                    frame = (await asyncio.wait_for(peer_read.receive(), 2)).message.root
+                    assert frame.method == "tools/call"
+                    peer_workspace = tmp_path / "peer"
+                    peer_workspace.mkdir()
+                    second = await asyncio.wait_for(client.new_session(str(peer_workspace)), 2)
+                    before = len(conn.updates)
+                    reply = await asyncio.wait_for(client.prompt(
+                        second.session_id, [{"type": "text", "text": "Reply while the first call waits"}],
+                    ), 2)
+                    assert reply.stop_reason == "end_turn"
+                    assert any(update.get("sessionUpdate") == "agent_message_chunk"
+                               for update in conn.updates[before:])
+                    assert not action.done()
+                    result = await asyncio.wait_for(action, 5)
+                    assert result["isError"] and "timed out" in result["content"][0]["text"]
+                    assert send.statistics().tasks_waiting_send == 0
+                finally:
+                    action.cancel()
+                    await asyncio.gather(action, return_exceptions=True)
+        finally:
+            await client.close()
+            await server.close()
+            client_writer.close()
+            agent_writer.close()
+            await asyncio.gather(client_writer.wait_closed(), agent_writer.wait_closed())
+            host._conn = original_connection
+
+
+@pytest.mark.asyncio
 async def test_default_v2_call_tool_captures_original_call_id_and_full_input(tmp_path, monkeypatch):
     async with environment(tmp_path, monkeypatch, interface_version=2) as (host, conn, llm, backend, session_id, record):
         assert host._sessions[session_id].agent.tool_interface_version == 2
