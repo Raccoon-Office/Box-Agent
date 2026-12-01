@@ -40,8 +40,8 @@ def _profiles(meta: Mapping[str, Any], context: ExpertSessionContext):
         raw = team.get("leader")
         raw = raw if isinstance(raw, dict) else {}
         yield context.team.leader, raw, raw.get("packageSnapshot", team.get("packageSnapshot"))
-    # The context already owns normalization and member limits. Match only the
-    # surviving raw objects in source order to retain each member's resource identity.
+    # The context already owns member normalization. Match valid raw objects in
+    # source order to retain each member's resource identity.
     raw_members = (
         member for member in team.get("members", [])
         if isinstance(member, dict) and isinstance(member.get("name"), str) and member["name"].strip()
