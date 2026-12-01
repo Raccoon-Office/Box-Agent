@@ -199,9 +199,9 @@ def test_follow_up_turns_share_session_and_preserve_each_result(tmp_path, mode, 
     assert [m["id"] for m in prompts] == list(range(3, 3 + len(statuses)))
     assert [m["params"]["_meta"]["turnId"] for m in prompts] == [
         f"eval-acp-{mode}-turn-{i}" for i in range(1, 1 + len(statuses))]
-    assert prompts[1]["params"]["_meta"]["selected_skill_names"] == ["slides"]
+    assert prompts[1]["params"]["_meta"]["selectedSkillNames"] == ["slides"]
     if len(prompts) == 3:
-        assert "selected_skill_names" not in prompts[2]["params"]["_meta"]
+        assert "selectedSkillNames" not in prompts[2]["params"]["_meta"]
     assert turns[0]["assistant_text"] == "answer-1"
     assert turns[0]["token_usage"]["promptTokens"] == 10
     assert [f["path"] for f in read_json(attempt / "files-after-turn-1.json")["files"]] == ["turn-1.txt"]
@@ -257,13 +257,16 @@ def test_relative_profile_cannot_redirect_trace_capture(tmp_path):
         case_runner_module._trace_directory(tmp_path, {"BOX_AGENT_HOME": "relative"})
 
 
-def test_repeated_case_uses_distinct_session_identity_for_each_workspace(tmp_path):
-    first = case_runner_module._session_params(tmp_path / "attempt-first/workspace", "same-case")
-    second = case_runner_module._session_params(tmp_path / "attempt-second/workspace", "same-case")
-    assert first["_meta"]["session_id"] != second["_meta"]["session_id"]
-    assert len(first["_meta"]["session_id"]) == 33
-    assert first == case_runner_module._session_params(tmp_path / "attempt-first/workspace", "same-case")
-    assert first["_meta"]["permission_mode"] == second["_meta"]["permission_mode"] == "default"
+def test_repeated_case_uses_the_server_session_id_for_each_attempt(tmp_path):
+    session_ids = []
+    for directory in ("first", "second"):
+        _, attempt, _, _ = run_mode(tmp_path / directory, "normal")
+        protocol = read_jsonl(attempt / "protocol.jsonl")
+        created = next(row["message"]["result"]["sessionId"] for row in protocol
+                       if row["direction"] == "received" and row["message"].get("id") == 2)
+        assert read_json(attempt / "run.json")["session_id"] == created
+        session_ids.append(created)
+    assert session_ids[0] != session_ids[1]
 
 
 def test_explicit_case_metadata_reaches_acp_without_granting_permissions(tmp_path: Path) -> None:
@@ -290,12 +293,12 @@ def test_explicit_case_metadata_reaches_acp_without_granting_permissions(tmp_pat
                    if message.get("method") == "session/new")
     prompt = next(message["params"] for message in sent
                   if message.get("method") == "session/prompt")
-    assert session["_meta"]["deep_think"] is True
-    assert session["_meta"]["permission_mode"] == "default"
-    assert session["_meta"]["filesystem_policy"]["allowed_directories"] == [external]
-    assert session["_meta"]["filesystem_policy"]["filesystem_scope"] == "session_workspace"
-    assert prompt["_meta"]["auto_approve_plan"] is True
-    assert prompt["_meta"]["selected_skill_names"] == ["sn-ppt-web"]
+    assert session["_meta"]["deepThink"] is True
+    assert session["_meta"]["permissionMode"] == "default"
+    assert session["_meta"]["filesystemPolicy"]["allowedDirectories"] == [external]
+    assert session["_meta"]["filesystemPolicy"]["filesystemScope"] == "session_workspace"
+    assert prompt["_meta"]["autoApprovePlan"] is True
+    assert prompt["_meta"]["selectedSkillNames"] == ["sn-ppt-web"]
     assert prompt["_meta"]["turnId"] == "eval-acp-normal-turn-1"
     assert prompt["prompt"] == [{"type": "text", "text": record["query"]}]
     assert next(message for message in sent if message.get("id") == 81)["result"] == {
@@ -340,8 +343,8 @@ def test_input_attachments_reach_acp_with_original_bytes_and_session_scoped_path
     assert staged.read_bytes() == source.read_bytes() == payload
     before = read_json(attempt / "files-before.json")
     assert before["files"][0]["sha256"] == hashlib.sha256(payload).hexdigest()
-    assert session["_meta"]["filesystem_policy"]["allowed_directories"] == []
-    assert session["_meta"]["filesystem_policy"]["filesystem_scope"] == "session_workspace"
+    assert session["_meta"]["filesystemPolicy"]["allowedDirectories"] == []
+    assert session["_meta"]["filesystemPolicy"]["filesystemScope"] == "session_workspace"
     assert result.acp_status == "completed"
 
 
@@ -354,10 +357,10 @@ def test_absent_case_metadata_keeps_acp_defaults(tmp_path: Path) -> None:
     prompt = next(message["params"] for message in sent
                   if message.get("method") == "session/prompt")
     assert set(session["_meta"]) == {
-        "title", "session_id", "permission_mode", "filesystem_policy"
+        "title", "permissionMode", "filesystemPolicy"
     }
     assert session["cwd"] == str((attempt / "workspace").resolve())
-    assert session["_meta"]["filesystem_policy"]["allowed_directories"] == []
+    assert session["_meta"]["filesystemPolicy"]["allowedDirectories"] == []
     assert prompt["_meta"] == {"title": "acp", "turnId": "eval-acp-normal-turn-1"}
     assert "clientCapabilities" not in sent[0]["params"]
 
@@ -467,12 +470,12 @@ def test_normal_case_writes_self_contained_complete_attempt(tmp_path: Path) -> N
     )
 
     trace_files = list((attempt / "agent").glob("*.jsonl"))
-    upstream_id = next(message["params"]["_meta"]["session_id"] for message in sent
-                       if message.get("method") == "session/new")
+    session_new = next(message for message in received if message.get("id") == 2)
+    upstream_id = session_new["result"]["sessionId"]
     assert [path.name for path in trace_files] == [f"{upstream_id}.jsonl"]
     trace = read_jsonl(trace_files[0])
     assert trace[0]["session_id"] == upstream_id
-    assert trace[0]["acp_session_id"] == "sess-0-fake"
+    assert trace[0]["acp_session_id"] == upstream_id
     assert not list(config.repo_root.rglob(f"{upstream_id}.jsonl"))
 
     before = read_json(attempt / "files-before.json")
@@ -488,7 +491,7 @@ def test_normal_case_writes_self_contained_complete_attempt(tmp_path: Path) -> N
     assert (attempt / "assistant.txt").read_text(encoding="utf-8") == "hello world"
     run_document = read_json(attempt / "run.json")
     assert run_document["session_id"] == upstream_id
-    assert run_document["acp_session_id"] == "sess-0-fake"
+    assert run_document["acp_session_id"] == upstream_id
     assert run_document["turn_id"] == "eval-acp-normal-turn-1"
     assert run_document["permission_request_count"] == 1
     assert run_document["token_usage"] == {
@@ -504,16 +507,14 @@ def test_normal_case_writes_self_contained_complete_attempt(tmp_path: Path) -> N
     assert read_json(attempt / "manifest.json")["status"] == "finished"
     assert result.acp_status == "completed"
 
-    session_new = next(message for message in received if message.get("id") == 2)
-    assert session_new["result"]["sessionId"] == "sess-0-fake"
     prompt = next(message for message in sent if message.get("method") == "session/prompt")
-    assert prompt["params"]["sessionId"] == "sess-0-fake"
+    assert prompt["params"]["sessionId"] == upstream_id
     updates = [
         message for message in received if message.get("method") == "session/update"
     ]
     assert updates
     assert {message["params"]["sessionId"] for message in updates} == {
-        "sess-0-fake"
+        upstream_id
     }
     final_response = next(message for message in received if message.get("id") == 3)
     assert final_response["result"]["_meta"]["usage"]["sessionId"] == (
@@ -546,7 +547,7 @@ def test_selected_model_is_bound_on_the_acp_session(tmp_path: Path) -> None:
     session_new = next(
         message for message in sent if message.get("method") == "session/new"
     )
-    assert session_new["params"]["_meta"]["llm_binding"] == {
+    assert session_new["params"]["_meta"]["llmBinding"] == {
         "source": "builtin",
         "model": "sn-deepseek-v4-pro",
         "maxTokens": 100000,
@@ -598,7 +599,7 @@ def test_auto_model_binding_is_resolved_per_task_before_acp_session(tmp_path: Pa
     session_new = next(
         message for message in sent if message.get("method") == "session/new"
     )
-    binding = session_new["params"]["_meta"]["llm_binding"]
+    binding = session_new["params"]["_meta"]["llmBinding"]
     assert binding["model"] == "sn-deepseek-v4-pro"
     assert binding["maxTokens"] == 100000
     assert binding["autoRouting"] == {"models": candidates}
@@ -1241,11 +1242,11 @@ def test_model_metadata_and_staged_attachments_reach_the_same_acp_session(tmp_pa
     sent = read_jsonl(attempt / "acp-stdin.raw")
     session = next(message["params"] for message in sent if message.get("method") == "session/new")
     prompt = next(message["params"] for message in sent if message.get("method") == "session/prompt")
-    assert session["_meta"]["llm_binding"] == {"source": "builtin", "model": "sn-model", "maxTokens": 4096}
-    assert session["_meta"]["deep_think"] is True
-    assert session["_meta"]["permission_mode"] == "default"
+    assert session["_meta"]["llmBinding"] == {"source": "builtin", "model": "sn-model", "maxTokens": 4096}
+    assert session["_meta"]["deepThink"] is True
+    assert session["_meta"]["permissionMode"] == "default"
     assert "workspace_layout" not in session["_meta"]
-    assert prompt["_meta"]["selected_skill_names"] == ["analysis"]
+    assert prompt["_meta"]["selectedSkillNames"] == ["analysis"]
     attachment = next(block for block in prompt["prompt"] if block["type"] == "resource_link")
     staged = attempt / "workspace" / "payload.txt"
     assert attachment["uri"] == staged.resolve().as_uri()
@@ -1264,7 +1265,7 @@ def test_session_mode_reaches_acp_and_rejects_unknown_modes(tmp_path: Path) -> N
     attempt = next((config.evaluation_dir / "cases/normal/attempts").iterdir())
     sent = [entry["message"] for entry in read_jsonl(attempt / "protocol.jsonl") if entry["direction"] == "sent"]
     session = next(message["params"] for message in sent if message.get("method") == "session/new")
-    assert session["_meta"]["session_mode"] == "code_agent"
+    assert session["_meta"]["sessionMode"] == "code_agent"
     with pytest.raises(ValueError, match="session_mode"):
         CaseMetadata.from_record({"session_meta": {"session_mode": "ppt"}})
 

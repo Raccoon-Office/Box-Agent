@@ -170,7 +170,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model-max-tokens", type=int)
     parser.add_argument(
         "--model-binding-json",
-        help="完整的 ACP llm_binding JSON；用于自动路由等高级模型配置",
+        help="完整的 ACP llmBinding JSON；用于自动路由等高级模型配置",
     )
     return parser
 
