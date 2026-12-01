@@ -16,18 +16,8 @@ Box-Agent emits per-user-turn usage snapshots as `update_tool_call.rawOutput.typ
 
 Display-only `agent_progress` and `turn_usage` notifications are best effort. If one of these sends times out, notifications of these types are skipped for a short cooldown (about 10 seconds) and then retried, so some intermediate snapshots may be missing; `turn_usage` snapshots are cumulative, so the next delivered one is current. Final token totals remain available in the prompt response when it is delivered.
 
-Hosts should pass the business conversation id and optional display title on
-`session/new._meta`, and the business turn id on every `session/prompt._meta.turnId`
-(or `_meta.turn_id`):
-
-```json
-{
-  "_meta": {
-    "session_id": "chat-a",
-    "title": "季度复盘"
-  }
-}
-```
+Use the session ID returned by `session/new`. Hosts may send the display title in
+`session/new` metadata and should send the business turn ID on each prompt.
 
 ```json
 {
@@ -48,8 +38,7 @@ helper calls. Controlled presentation steps use `presentation_<stage>` so the
 gateway and latency traces can distinguish research, outline, scaffold, patch,
 and QA generation. The call-kind header is omitted for an ordinary main Agent call;
 the gateway treats an omitted value as `agent_step`. A prompt
-may override the cached title with `_meta.title`, `_meta.session_title`, or
-`_meta.sessionTitle`. If no title is provided, the title defaults to
+may override the cached title with `_meta.title` or `_meta.sessionTitle`. If no title is provided, the title defaults to
 `Box-Agent`. Empty session or turn ids are omitted.
 
 When a model-tool context with a session ID is available, remote MCP tool calls
@@ -135,9 +124,9 @@ a refresh response of 401 instead asks the user to log in again. Neither case
 is retried automatically. A user-configured API key and non-hosted endpoint do
 not use this hosted-login preflight.
 
-Hosts may supply `_meta.host_client_info` during ACP initialize, session creation,
-or a lightweight LLM prompt. Supported fields are `name`, `platform`, `version`, `os_version`
-(or `osVersion`), `channel`, and `device_id` (or `deviceId`). On allowed model
+Hosts may supply `_meta.hostClientInfo` during ACP initialize, session creation,
+or a lightweight LLM prompt. Supported fields are `name`, `platform`, `version`, `osVersion`,
+`channel`, and `deviceId`. On allowed model
 requests, `x-client-name` uses the host-supplied `name` after trimming whitespace;
 a missing, blank, or unsafe name falls back to `raccoon`. A missing or unsafe
 platform falls back to `unknown`. The host's product version is emitted as
@@ -154,12 +143,12 @@ The stream payload includes both the host-facing ids and the ACP-local session i
 ```json
 {
   "type": "turn_usage",
-  "version": 1,
-  "sessionId": "chat-a",
-  "session_id": "chat-a",
-  "acpSessionId": "sess-0-abcd1234",
+  "version": 3,
+  "sessionId": "019ab301-0000-7000-8000-000000000001",
+  "acpSessionId": "019ab301-0000-7000-8000-000000000001",
+  "taskId": "task-a",
   "turnId": "chat-a-turn-17",
-  "turn_id": "chat-a-turn-17",
+  "skillInvocations": [],
   "skills": [],
   "tools": [{"name": "echo", "count": 1}],
   "mcp": [],
@@ -172,7 +161,7 @@ The stream payload includes both the host-facing ids and the ACP-local session i
 }
 ```
 
-The final `PromptResponse._meta.usage` carries the same `sessionId` and `turnId` plus `totalTokens`. If the host omits `turnId`, Box-Agent emits a local fallback such as `sess-0-abcd1234-turn-1`; use that only as a temporary compatibility value, not as the authoritative billing id. When a user switches from conversation A to B and then back to A, keep passing A's `session_id` with a new A turn id; the backend can store each usage event by `(sessionId, turnId)` and order history by event timestamp.
+The final `PromptResponse._meta.usage` carries the same `sessionId` and `turnId` plus `totalTokens`. The host can group usage by `(sessionId, turnId)` and order snapshots by event timestamp.
 
 ## Sub-agent progress
 
@@ -183,30 +172,30 @@ Example:
 ```json
 {
   "type": "sub_agent_progress",
-  "parent_tool_call_id": "call_abc",
-  "sub_agent_id": "subagent-...",
-  "task_preview": "Inspect one file",
+  "parentToolCallId": "call_abc",
+  "subAgentId": "subagent-...",
+  "taskPreview": "Inspect one file",
   "event": "tool_start",
-  "tool_name": "read"
+  "toolName": "read"
 }
 ```
 
 Grouping key:
 
-1. Group all updates under `parent_tool_call_id` inside the parent `sub_agent` tool card.
-2. Inside that card, group child rows by `sub_agent_id`.
-3. Use `task_preview` only as a display label, not as an identifier.
+1. Group all updates under `parentToolCallId` inside the parent `sub_agent` tool card.
+2. Inside that card, group child rows by `subAgentId`.
+3. Use `taskPreview` only as a display label, not as an identifier.
 
 Known `event` values:
 
-- `step_start`: includes `step`, `max_steps`.
-- `tool_start`: includes `tool_name`.
-- `tool_result`: includes `tool_name`, `success`.
-- `artifact`: includes artifact metadata such as `filename`, `path`, `mime_type`, `size_bytes`.
+- `step_start`: includes `step`, `maxSteps`.
+- `tool_start`: includes `toolName`.
+- `tool_result`: includes `toolName`, `success`.
+- `artifact`: carries a nested `artifact` object with `filename`, `absPath`, `relPath`, `kind`, `mime`, and `size`.
 - `error`: includes `message`.
 - Other values may appear for forward compatibility; render them as low-priority detail rows.
 
-Final sub-agent summaries still arrive on the parent tool-call result (`tool_name = sub_agent`). Hosts may show the summary in the tool card, while the main conversation should wait for the parent agent's assistant message.
+Final sub-agent summaries still arrive on the parent tool-call result (`toolName = sub_agent`). Hosts may show the summary in the tool card, while the main conversation should wait for the parent agent's assistant message.
 
 Flat capability delegation also adds a final diagnostic payload to the parent
 result:
@@ -244,8 +233,8 @@ When the user explicitly asks to plan first, Box-Agent may emit an early skeleto
     "verification": [],
     "risks": [],
     "assumptions": [],
-    "created_at": "...",
-    "updated_at": "..."
+    "createdAt": "...",
+    "updatedAt": "..."
   },
   "summary": {
     "steps": 0,
@@ -256,9 +245,9 @@ When the user explicitly asks to plan first, Box-Agent may emit an early skeleto
 }
 ```
 
-ACP starts this flow when the current user request explicitly asks to plan first, for example `先规划一下`, `plan first`, or `/plan`. The `_meta.forcePlanStart` and `_meta.force_plan_start` fields are compatibility hints. Box-Agent emits the early `action: "start"` skeleton before the model call and requires the model to publish the full plan through `plan_write`. If it answers before publishing a plan, Box-Agent gives it one retry.
+ACP starts this flow when the current user request explicitly asks to plan first, for example `先规划一下`, `plan first`, or `/plan`. A host can request this flow with `_meta.forcePlanStart`. Box-Agent emits the early `action: "start"` skeleton before the model call and requires the model to publish the full plan through `plan_write`. If it answers before publishing a plan, Box-Agent gives it one retry.
 
-An explicit planning turn waits for confirmation unless the host sends `_meta.autoApprovePlan: true` or its equivalent `_meta.auto_approve_plan`. A confirmation reply continues the pending plan, and an explicit request such as `修改当前计划` can revise it. An ordinary request in the same session supersedes the pending plan and executes immediately. A model-initiated `plan_write` during an ordinary turn can publish a snapshot while execution continues.
+An explicit planning turn waits for confirmation unless the host sends `_meta.autoApprovePlan: true`. A confirmation reply continues the pending plan, and an explicit request such as `修改当前计划` can revise it. An ordinary request in the same session supersedes the pending plan and executes immediately. A model-initiated `plan_write` during an ordinary turn can publish a snapshot while execution continues.
 
 The full plan later replaces the skeleton with `action: "set"`:
 
@@ -283,8 +272,8 @@ The full plan later replaces the skeleton with `action: "set"`:
     "verification": ["Check rawOutput.type in tool-call updates."],
     "risks": ["Older runtimes do not emit plan_snapshot."],
     "assumptions": ["Host renders structured rawOutput payloads."],
-    "created_at": "...",
-    "updated_at": "..."
+    "createdAt": "...",
+    "updatedAt": "..."
   },
   "summary": {
     "steps": 1,
@@ -394,9 +383,9 @@ function handleToolUpdate(update: ToolCallUpdate) {
 
   if (raw && typeof raw === 'object' && raw.type === 'sub_agent_progress') {
     upsertSubAgentProgress({
-      parentToolCallId: raw.parent_tool_call_id ?? update.toolCallId,
-      subAgentId: raw.sub_agent_id,
-      taskPreview: raw.task_preview,
+      parentToolCallId: raw.parentToolCallId,
+      subAgentId: raw.subAgentId,
+      taskPreview: raw.taskPreview,
       event: raw,
     });
     return;
@@ -423,7 +412,6 @@ function handleToolUpdate(update: ToolCallUpdate) {
 
 ## Compatibility notes
 
-- Older runtimes may emit `sub_agent_progress` without `sub_agent_id`; hosts can fall back to `parent_tool_call_id + task_preview` with lower confidence.
 - Older runtimes may return no `sub_agent_delegation` diagnostic; keep the generic parent tool-result renderer as fallback.
 - Older runtimes may not emit `plan_snapshot`; hosts should keep rendering ordinary assistant text and generic tool details as fallback.
 - Older runtimes may return todo results as plain text only; hosts should keep the generic tool renderer as fallback.

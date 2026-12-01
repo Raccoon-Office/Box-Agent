@@ -106,6 +106,6 @@ def test_artifact_envelope_exposes_canonical_lineage(tmp_path: Path) -> None:
         lineage=lineage,
     )
 
-    assert payload["artifact_id"] == lineage.artifact_id
-    assert payload["artifact_revision_id"] == lineage.artifact_revision_id
-    assert payload["task_id"] == "task-1"
+    assert payload["artifactId"] == lineage.artifact_id
+    assert payload["artifactRevisionId"] == lineage.artifact_revision_id
+    assert payload["taskId"] == "task-1"

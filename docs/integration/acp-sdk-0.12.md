@@ -144,7 +144,7 @@ Lab 原生 SQLite 保存 ACP ID、产品 ID 和工作区绑定。普通重开直
 
 ## 工具来源元数据
 
-现有 `tool_call._meta` 透传 `tool_name`、`tool_id`、`server_name`、任务和轮次信息。可见子代理工具开始时的 `sub_agent_progress` 额外携带原工具调用 ID 与来源；不增加子代理命令参数。MCP App 快照返回 `serverName`，打开快照本身不代表业务调用。字段为可选业务元数据，旧客户端可忽略；不增加专用埋点通知、采集队列或执行钩子。客户端后台按可见业务调用开始计数，不依赖结果或区分成功、失败、拒绝与取消，不展开 Agent 内部重试或 REPL 子动作。
+现有 `tool_call._meta` 透传 `toolName`、`toolId`、`serverName`、任务和轮次信息。可见子代理工具开始时的 `subAgentProgress` 额外携带原工具调用 ID 与来源；不增加子代理命令参数。MCP App 快照返回 `serverName`，打开快照本身不代表业务调用。字段为可选业务元数据，旧客户端可忽略；不增加专用埋点通知、采集队列或执行钩子。客户端后台按可见业务调用开始计数，不依赖结果或区分成功、失败、拒绝与取消，不展开 Agent 内部重试或 REPL 子动作。
 
 ## 长驻进程约束
 

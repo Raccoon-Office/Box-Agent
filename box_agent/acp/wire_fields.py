@@ -11,7 +11,26 @@ from typing import Any
 from acp import RequestError
 
 
+_POLICY_FIELDS = "tool_name retry_count requested_scope temporary_supported persistent_supported persistent_label"
+_TOKEN_FIELDS = "prompt_tokens completion_tokens total_tokens cached_tokens"
+
 _FIELDS = {
+    "toolContext": "task_id turn_id policy_decision",
+    "toolContext.policyDecision": _POLICY_FIELDS,
+    "toolReceipt": "session_id task_id turn_id policy_decision file_changes_version file_changes",
+    "planSnapshot.approval": "request_id plan_id",
+    "planSnapshot.plan": "created_at updated_at",
+    "activity": "tool_name argument_chars seconds_since_provider_chunk",
+    "toolReceipt.fileChanges": "before_sha256 after_sha256",
+    "toolReceipt.policyDecision": _POLICY_FIELDS,
+    "artifact.policyDecision": _POLICY_FIELDS,
+    "llmUsage": _TOKEN_FIELDS,
+    "expertProgress": "visible_rules",
+    "expertProgress.team": "execution_mode",
+    "expertProgress.members": "source_expert_id",
+    "expertProgress.leader": "source_expert_id",
+    "expertProgress.orchestration": "review_checklist",
+    "expertProgress.orchestration.workstreams": "member_id",
     "request": (
         "task_id turn_id session_mode expert_team llm_binding reasoning_effort "
         "raccoon_thinking_level deep_think execution_profile host_client_info host_capabilities "
@@ -42,7 +61,7 @@ _FIELDS = {
     "request.envContext.runtimes.python": "shell_path sandbox_path",
     "request.envContext.runtimes.node": "node_modules",
     "request.llmBinding": "max_tokens context_window routing_mode profile_id profile_revision auto_routing",
-    "request.planApproval": "request_id",
+    "request.planApproval": "request_id plan_id",
     "request.historyEdit": "target_turn_id expected_revision_id",
     "request.sessionContinuation": (
         "schema_version product_session_id source_session_id source_task_id target_task_id"
@@ -81,6 +100,13 @@ _FIELDS = {
     "response.expertContext.expertTeam.leader": "source_expert_id",
     "response.expertContext.expertTeam.orchestration": "stage_count workstream_count required_workstreams",
     "response.expertContext.expertTeam.orchestration.requiredWorkstreams": "member_id",
+    "artifact": (
+        "rel_path abs_path absolute_path produced_at tool_call_id layout_id edit_mode session_id task_id "
+        "turn_id artifact_id artifact_revision_id manifest_path artifact_type artifact_rel_path mime_type size_bytes "
+        "requested_width requested_height image_mode reference_images alt_text aigc_metadata_applied output_dir "
+        "transaction_state backup_path policy_decision file_changes_version file_changes"
+    ),
+    "artifact.fileChanges": "before_sha256 after_sha256",
     "permission": (
         "requested_scope temporary_supported persistent_supported persistent_label grant_directory turn_id invocation_id"
     ),
@@ -95,6 +121,10 @@ def _wire_name(field: str) -> str:
 _ENCODE = {
     path: {name: _wire_name(name) for name in fields.split()}
     for path, fields in _FIELDS.items()
+}
+_HOST_PERMISSION_FIELDS = {
+    "type", "scope", "reason", "command", "risk", "path", "operation", "blocked", "prohibited",
+    "deviceApprovalTurnId", *_ENCODE["permission"],
 }
 _DECODE = {path: {wire: local for local, wire in names.items()} for path, names in _ENCODE.items()}
 _PATHS = {path.rsplit(".", 1)[0] for path in _FIELDS} | set(_FIELDS)
@@ -130,4 +160,31 @@ def response_metadata(meta: dict) -> dict:
 
 
 def permission_input(raw: dict) -> dict:
-    return _translate(raw, "permission", encode=True)
+    return _translate({key: value for key, value in raw.items() if key in _HOST_PERMISSION_FIELDS}, "permission", encode=True)
+
+
+def artifact_output(raw: dict) -> dict:
+    return _translate(raw, "artifact", encode=True)
+
+
+def tool_receipt(raw: dict) -> dict:
+    if raw.get("type") == "plan_snapshot":
+        raw = plan_snapshot(raw)
+    path = "toolReceipt" if raw.get("file_changes_version") in (1, 2) else "toolContext"
+    return _translate(raw, path, encode=True)
+
+
+def plan_snapshot(raw: dict) -> dict:
+    return _translate(raw, "planSnapshot", encode=True)
+
+
+def activity_output(raw: dict) -> dict:
+    return _translate(raw, "activity", encode=True)
+
+
+def llm_usage(usage: dict | None) -> dict | None:
+    return _translate(usage, "llmUsage", encode=True)
+
+
+def expert_progress(raw: dict) -> dict:
+    return _translate(raw, "expertProgress", encode=True)
