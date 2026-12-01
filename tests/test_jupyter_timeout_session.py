@@ -198,6 +198,18 @@ class _OwnedSession:
         return True
 
 
+def test_live_kernel_retention_checks_all_owned_kernels(tmp_path, monkeypatch):
+    monkeypatch.setattr(JupyterSandboxTool, "_sessions", {})
+    tool = JupyterSandboxTool(workspace_dir=str(tmp_path), process_owner_id="acp-first")
+    tool._session_id = "timed-out-B"
+    tool._sessions[tool._session_key("A")] = _OwnedSession(tmp_path)
+    tool._sessions["acp-second::A"] = _OwnedSession(tmp_path)
+
+    assert tool.has_live_kernel
+    del tool._sessions[tool._session_key("A")]
+    assert not tool.has_live_kernel
+
+
 @pytest.fixture
 def ready_sandbox(monkeypatch):
     """Keep timeout tests independent of real sandbox bootstrap state."""

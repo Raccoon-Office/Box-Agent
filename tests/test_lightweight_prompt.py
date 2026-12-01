@@ -223,6 +223,7 @@ class _StubAgent:
     from box_agent.acp import BoxACPAgent
 
     ext_method = BoxACPAgent.ext_method
+    _dispatch_ext_method = BoxACPAgent._dispatch_ext_method
     _llm_prompt = BoxACPAgent._llm_prompt
     _run_llm_prompt = BoxACPAgent._run_llm_prompt
     _llm_for_binding = BoxACPAgent._llm_for_binding

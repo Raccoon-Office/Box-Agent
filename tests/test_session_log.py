@@ -1340,3 +1340,34 @@ def test_reset_then_append_and_compact_preserves_only_the_new_surface_after_reop
         assert any(event.get("data", {}).get("content") == "cleared history" for event in reopened.events)
     finally:
         reopened.close()
+
+
+def test_repeated_request_headers_reuse_memory_and_remain_independent_audit_records(tmp_path):
+    log = SessionLog.create(tmp_path, session_id="headers", cwd=tmp_path)
+    header = {"system": "instructions", "tools": [{"name": "reader"}]}
+    try:
+        for turn in (1, 2):
+            log.append("request/header", {"turn": turn, "header": header})
+        header["tools"][0]["name"] = "writer"
+        log.append("request/header", {"turn": 3, "header": header})
+        log.flush()
+        original = log.path.read_bytes()
+
+        def check(store):
+            events = store._events
+            assert events[0]["data"]["header"] is events[1]["data"]["header"]
+            assert events[1]["data"]["header"] is not events[2]["data"]["header"]
+            exported = store.event_page(0)
+            exported[0]["data"]["header"]["tools"].clear()
+            assert [e["data"]["header"]["tools"][0]["name"] for e in store.events] == ["reader", "reader", "writer"]
+            assert exported[1]["data"]["header"]["tools"] == [{"name": "reader"}]
+
+        check(log)
+    finally:
+        log.close()
+    reopened = SessionLog.open(tmp_path, session_id="headers", cwd=tmp_path)
+    try:
+        check(reopened)
+        assert reopened.path.read_bytes() == original
+    finally:
+        reopened.close()
