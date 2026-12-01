@@ -18,8 +18,8 @@ session mode before consulting the user MCP config file. A runtime response uses
 proof of a live browser. Shared or externally owned connections report mode
 unknown and do not support session switching.
 
-Use `mcp_config(action="set_browser_mode", mode="headed")` to open a visible
-independent browser, or `mode="headless"` for background work. This requires the
+Use `mcp_config(action="set_browser_mode", mode="headed")` or `mode="headless"`
+to request a launch mode. The embedded host controls panel visibility in either mode. This requires the
 existing owned, isolated Playwright pool. The operation waits for the session's
 in-flight tool call, closes its old context, and verifies a page in the requested
 mode. Other sessions and the default MCP configuration remain unchanged.
@@ -29,17 +29,16 @@ alternate mode owns an additional managed MCP process; the existing pool limit,
 idle reaper, session close and runtime shutdown clean it up. No duplicate server
 entries or host-wide reconnects are used.
 
-Changing mode resets tabs, cookies, login, form state and element refs. The result
-reports `changed` and `state_reset`; callers must navigate again and obtain a new
-snapshot after reset. There is no automatic state migration. Re-selecting an
+The result reports `changed` and `state_reset`. Unsaved form edits can be lost.
+After reset, reopen the intended URL, bind the tab again and obtain a fresh snapshot.
+An embedded profile can retain cookies, so check login on the page. Re-selecting an
 already active mode preserves the context. Failed or cancelled startup is not a
 successful switch and its client is closed. Session mode is ephemeral and ends
 when the session or runtime closes.
 
 OfficeV3 keeps `--headless --isolated` as the new-session default. Its system MCP
-file and user-editable MCP file remain separate. The browser-use skill selects
-headed for “打开浏览器” or a request to show a page, uses background mode for
-independent retrieval, and preserves the mode for follow-up actions. Existing
+file and user-editable MCP file remain separate. To show an existing embedded page,
+use the host's presentation control and confirm that the page is visible. Existing
 user tabs and login state still require Browser Connector; a headed managed
 window does not inherit them.
 

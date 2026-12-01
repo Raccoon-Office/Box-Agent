@@ -70,9 +70,15 @@ async def test_list_is_config_only_and_does_not_expose_connection_secrets(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("launch_env", "profile"), [
+    ({}, "ephemeral-isolated"),
+    ({"RACCOON_BROWSER_HOST_FILE": "/host/browser.json"}, "host-managed"),
+])
 async def test_inspect_browser_reports_current_headed_isolated_config(
     tmp_path,
     monkeypatch,
+    launch_env,
+    profile,
 ) -> None:
     config_path = tmp_path / "mcp.json"
     config_path.write_text(
@@ -81,6 +87,7 @@ async def test_inspect_browser_reports_current_headed_isolated_config(
                 "mcpServers": {
                     "playwright": {
                         "command": "node",
+                        "env": launch_env,
                         "args": [
                             "bootstrap.js",
                             "playwright-mcp.js",
@@ -105,7 +112,7 @@ async def test_inspect_browser_reports_current_headed_isolated_config(
     assert f"Browser automation config: {config_path}" in result.content
     assert "mode=headed" in result.content
     assert "isolated=true" in result.content
-    assert "profile=ephemeral-isolated" in result.content
+    assert f"profile={profile}" in result.content
     assert "executable=configured=true" in result.content
     assert "enabled=true" in result.content
     assert "not proof of the running process" in result.content

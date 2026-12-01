@@ -127,6 +127,21 @@ _PPTX_ENTRY_SCHEMA_CHANGES = json.loads(
 _TOOL_HANDOFF_SCHEMA_CHANGES = json.loads(
     (Path(__file__).parent / "fixtures/tool_engine/tool_handoff_schema_changes.json").read_text()
 )
+_BROWSER_MODE_SCHEMA_CHANGES = {
+    "mcp_config": (
+        {
+            "path": ["input_schema", "properties", "mode", "description"],
+            "before": (
+                "Required for set_browser_mode. Switching resets this session's tabs, "
+                "login and form state; other sessions are unaffected."
+            ),
+            "after": (
+                "Session launch mode. A switch may discard tabs and unsaved form edits. "
+                "Embedded hosts control panel visibility and may retain profile cookies."
+            ),
+        },
+    ),
+}
 _IMAGE_CONTEXT_SCHEMA_CHANGES = {
     "inspect_images": (
         {
@@ -411,6 +426,7 @@ def _assert_schema_contract(tools, profile):
             *_CWD_SCHEMA_CHANGES.get(tool.name, ()),
             *_PPTX_ENTRY_SCHEMA_CHANGES.get(tool.name, ()),
             *_TOOL_HANDOFF_SCHEMA_CHANGES.get(tool.name, ()),
+            *_BROWSER_MODE_SCHEMA_CHANGES.get(tool.name, ()),
             *_IMAGE_CONTEXT_SCHEMA_CHANGES.get(tool.name, ()),
             *_IMAGE_LABEL_SCHEMA_CHANGES.get(tool.name, ()),
             *_BACKGROUND_OUTPUT_SCHEMA_CHANGES.get(tool.name, ()),

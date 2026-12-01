@@ -31,7 +31,7 @@
       "source_sha256": "25e57e74ff2fbf094850cbc8773a56a650f05cef2a2ee7139221c9ee0187b269"
     },
     "cua_adapter/cua_repl.mjs": {
-      "sha256": "724201f37c99e45f6e98170ba02530bb3c8bb1f7677df3dcd84f7dda337d3ccd",
+      "sha256": "bf981154ae3c3d831bc899ad6414cec9fa94f202e31e1e0c4c73404569334a94",
       "source_sha256": "2b741784ffe7ec633906f6b46454273d87b578af46bb4a7d862f6829aeb2a947"
     },
     "cua_adapter/cua_service.py": {
@@ -119,6 +119,10 @@
     {
       "file": "0017-repl-worker-error-handling.patch",
       "sha256": "a36d08e99a884ad2d82a59f2a21f011f6821f4d8b60163eada67139ebdcf3691"
+    },
+    {
+      "file": "0018-tab-press-key-text-hint.patch",
+      "sha256": "8810d64dbe5ca29733642418e8b0f29738d1ee248158c57e6ad3db09c5b140dd"
     }
   ],
   "source_branch": "dev/codex_v2.0",

@@ -103,7 +103,7 @@ class BrowserSessionExpiredError(RuntimeError):
             "session was discarded. The next browser call will create a fresh "
             "context. The failed action was not replayed and may have already "
             "taken effect. Navigate and inspect the page before deciding whether "
-            "to retry; old tabs, cookies and element references are no longer valid."
+            "to retry. Reacquire the tab and element refs and verify the current login state."
         )
 
 
@@ -289,7 +289,7 @@ class PlaywrightSessionPool:
                 **self.browser_status(key),
                 "changed": changed,
                 "state_reset": reset,
-                "note": "After state_reset, navigate again and obtain fresh refs. Login and form state are not restored.",
+                "note": "After state_reset, reopen the intended URL and obtain fresh refs. Verify login on the page. Embedded panel visibility is controlled by the host.",
             }
 
     def snapshot(self) -> dict[str, Any]:

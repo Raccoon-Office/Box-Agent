@@ -32,6 +32,7 @@ and patched SHA-256 hashes. Never edit the generated vendor files directly.
 - 0016: terminate trailing line comments before Node parses top-level await.
 - 0017: report worker errors to the active cell through Node’s REPL error hook
   or its legacy domain on older runtimes.
+- 0018: point browser text-entry errors to a fresh field ref and `tab.fill()`.
 
 All patches are local, not submitted upstream. On upgrade, compare contracts,
 remove patches already incorporated upstream, regenerate and run the REPL tests.
