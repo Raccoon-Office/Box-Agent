@@ -1,6 +1,6 @@
 """Large history restoration must preserve state without blocking ACP control."""
 
-from tests.acp_helpers import acp_params
+from tests.acp_helpers import acp_params, resume_created_session
 from acp.schema import SessionNotification
 
 import asyncio
@@ -179,7 +179,7 @@ async def test_acp_reuses_validated_history_and_refreshes_crash_repair(
     monkeypatch.setattr(SessionLog, "replay", replay)
     monkeypatch.setattr(SessionLog, "events", property(forbid_snapshot))
     try:
-        response = await host.new_session(**acp_params(request(tmp_path, "restore")))
+        response = await resume_created_session(host, "acp-v1-cmVzdG9yZQ", cwd=str(tmp_path))
         state = host._sessions[response.sessionId]
         assert response.field_meta["historyRevisionId"] == "initial"
         assert state.continuation_applied
@@ -260,7 +260,7 @@ async def test_slow_restore_keeps_control_responsive_and_owns_lock_until_worker_
         monkeypatch.setattr(SessionLog, "open_with_projection", staticmethod(slow))
     else:
         monkeypatch.setattr(SessionLog, "prepare_resume_projection", slow)
-    pending = asyncio.create_task(host.new_session(**acp_params(request(tmp_path, "restore"))))
+    pending = asyncio.create_task(resume_created_session(host, "acp-v1-cmVzdG9yZQ", cwd=str(tmp_path)))
     closing = None
     try:
         assert await asyncio.to_thread(entered.wait, 2)
@@ -276,7 +276,7 @@ async def test_slow_restore_keeps_control_responsive_and_owns_lock_until_worker_
             assert not pending.done()
             assert not closing.done()
             with pytest.raises(RequestError):
-                await host.new_session(**acp_params(request(tmp_path, "restore")))
+                await resume_created_session(host, "acp-v1-cmVzdG9yZQ", cwd=str(tmp_path))
             with pytest.raises(SessionLogInUseError):
                 SessionLog.open(tmp_path / "profile" / "sessions", session_id="restore", cwd=tmp_path)
         release.set()
@@ -309,7 +309,7 @@ async def test_cancelled_failed_restore_releases_writer_for_retry(tmp_path, monk
         raise OSError("restore read failed")
 
     monkeypatch.setattr(SessionLog, "replay", fail_replay)
-    pending = asyncio.create_task(host.new_session(**acp_params(request(tmp_path, "restore"))))
+    pending = asyncio.create_task(resume_created_session(host, "acp-v1-cmVzdG9yZQ", cwd=str(tmp_path)))
     try:
         assert await asyncio.to_thread(entered.wait, 2)
         pending.cancel()
@@ -318,7 +318,7 @@ async def test_cancelled_failed_restore_releases_writer_for_retry(tmp_path, monk
         with pytest.raises(asyncio.CancelledError):
             await pending
         monkeypatch.setattr(SessionLog, "replay", original)
-        assert (await host.new_session(**acp_params(request(tmp_path, "restore")))).sessionId
+        assert (await resume_created_session(host, "acp-v1-cmVzdG9yZQ", cwd=str(tmp_path))).sessionId
     finally:
         release.set()
         await asyncio.gather(pending, return_exceptions=True)

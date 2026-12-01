@@ -1050,11 +1050,11 @@ async def test_llm_prompt_without_session_binding_inherits_main_client(tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_llm_prompt_threads_meta_session_id_to_main_client_without_binding(tmp_path):
+async def test_llm_prompt_threads_session_id_to_main_client_without_binding(tmp_path):
     agent, main, lite = _make_agent(tmp_path, lite=True)
     result = await agent._llm_prompt({
         "prompt": "title this",
-        "_meta": {"session_id": "office-session-1"},
+        "sessionId": "office-session-1",
     })
 
     assert "error" not in result
@@ -1256,12 +1256,11 @@ async def test_session_utilities_and_compaction_keep_their_model_after_default_c
         "llm_binding": {"source": "builtin", "model": "default-model"},
     })))
     session = await agent.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={
-        "session_id": "original-session",
         "llm_binding": {"source": "builtin", "model": "session-model"},
     })))
     state = agent._sessions[session.sessionId]
-    result = await agent._llm_prompt({"prompt": "title", "_meta": {
-        "session_id": "original-session", "purpose": "title",
+    result = await agent._llm_prompt({"prompt": "title", "sessionId": session.sessionId, "_meta": {
+        "purpose": "title",
     }})
     assert result["text"] == "reply-from-bound-session-model"
     assert agent._summary_llm_for_session(

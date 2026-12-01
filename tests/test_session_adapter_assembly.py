@@ -1,6 +1,6 @@
 """Managed adapter assembly behavior, using deterministic local capabilities."""
 
-from tests.acp_helpers import acp_params
+from tests.acp_helpers import acp_params, resume_created_session
 from types import SimpleNamespace
 import pytest
 import box_agent.acp as acp
@@ -232,10 +232,10 @@ async def test_acp_sessions_share_runtime_and_rebind_closes_only_old_session(tmp
     monkeypatch.setattr(acp, "state_path", lambda _name: tmp_path / "sessions")
     config = Config(llm=LLMConfig(api_key="test"), agent=AgentConfig(workspace_dir=str(tmp_path), enable_memory=False), tools=ToolsConfig(enable_mcp=False, enable_skills=False))
     adapter = acp.BoxACPAgent(DummyConn(), config, DoneLLM(), [], "base")
-    request = SimpleNamespace(cwd=None, field_meta={"utility": True, "session_id": "product-managed"})
+    request = SimpleNamespace(cwd=str(tmp_path), field_meta={"utility": True})
     first = await adapter.new_session(**acp_params(request))
     old = adapter._sessions[first.sessionId]
-    second = await adapter.new_session(**acp_params(request))
+    second = await resume_created_session(adapter, first.sessionId, **acp_params(request))
     current = adapter._sessions[second.sessionId]
     assert old._closed
     assert not current._closed
@@ -412,13 +412,16 @@ async def test_acp_late_initialization_failure_releases_resources_and_allows_ret
 
     monkeypatch.setattr(assembly, "prepare_tools", tools)
     adapter = acp.BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system")
-    request = {"cwd": str(workspace), "session_id": "retry-late-initialization"}
+    request = {"cwd": str(workspace)}
+    allocated = acp.uuid7()
     try:
         if existing:
             session = await adapter.new_session(**request)
             await adapter.prompt(session.session_id, [{"type": "text", "text": "kept history"}])
 
         with monkeypatch.context() as failing:
+            if not existing:
+                failing.setattr(acp, "uuid7", lambda: allocated)
             expected_error = asyncio.CancelledError if failure == "cancelled" else ValueError
             expected_message = "late initialization failed"
 
@@ -429,20 +432,24 @@ async def test_acp_late_initialization_failure_releases_resources_and_allows_ret
             # Python 3.10 can drop a cancelled child task's exception message.
             match = None if failure == "cancelled" else expected_message
             with pytest.raises(expected_error, match=match):
-                await adapter.new_session(**request)
+                if existing:
+                    await adapter.resume_session(session_id=session.session_id, **request)
+                else:
+                    await adapter.new_session(**request)
 
         assert len(closed) == 1 + existing
         assert adapter._sessions == {}
         assert adapter._plugin_runtime._sessions == {}
         assert adapter._session_bindings_in_progress == {}
-        restored = SessionLog.open(profile / "sessions", session_id=request["session_id"], cwd=workspace)
+        restored = SessionLog.open(profile / "sessions", session_id=session.session_id if existing else str(allocated), cwd=workspace)
         try:
             if existing:
                 assert any(message.content == "kept history" for message in restored.replay().messages)
         finally:
             restored.close()
 
-        session = await adapter.new_session(**request)
+        session = (await resume_created_session(adapter, session.session_id, **request) if existing
+                   else await adapter.new_session(**request))
         state = adapter._sessions[session.session_id]
         if existing:
             assert any(message.content == "kept history" for message in state.agent.messages)
@@ -489,9 +496,11 @@ async def test_acp_initialization_error_keeps_primary_error_and_unlocks_when_cle
 
     monkeypatch.setattr(assembly, "prepare_tools", tools)
     adapter = acp.BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system")
-    request = {"cwd": str(tmp_path), "session_id": "cleanup-failure"}
+    request = {"cwd": str(tmp_path)}
+    allocated = acp.uuid7()
     try:
         with monkeypatch.context() as failing:
+            failing.setattr(acp, "uuid7", lambda: allocated)
             failing.setattr(acp, "SessionTraceWriter", fail_trace)
             with pytest.raises(ValueError, match="trace initialization failed") as caught:
                 await adapter.new_session(**request)
@@ -500,7 +509,7 @@ async def test_acp_initialization_error_keeps_primary_error_and_unlocks_when_cle
         assert primary_error.__cause__.errors == (cleanup_error,)
         assert closed == [True]
         assert adapter._sessions == {}
-        restored = SessionLog.open(state_path("sessions"), session_id=request["session_id"], cwd=tmp_path)
+        restored = SessionLog.open(state_path("sessions"), session_id=str(allocated), cwd=tmp_path)
         restored.close()
         await adapter.new_session(**request)
     finally:

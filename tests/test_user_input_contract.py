@@ -33,7 +33,7 @@ async def test_twenty_images_reach_model_and_twenty_one_are_rejected_before_hist
     llm.capabilities = {"image_input": True}
     host = adapter(tmp_path, llm)
     try:
-        session = await host.new_session(str(tmp_path), businessSessionId=f"twenty-{kind}")
+        session = await host.new_session(str(tmp_path))
         await host.prompt(session.session_id, images[:20], turnId="accepted")
         projected = [block for message in llm.requests[-1] if isinstance(message.content, list)
                      for block in message.content if block.get("type") == "input_image"]
@@ -57,7 +57,7 @@ async def test_resource_image_preparation_result_is_durable_and_replayed_without
     llm = CaptureLLM()
     llm.capabilities = {"image_input": True}
     host = adapter(tmp_path, llm)
-    created = await host.new_session(str(tmp_path), businessSessionId="image-result")
+    created = await host.new_session(str(tmp_path))
     await host.prompt(created.session_id, [{**link(picture), "mimeType": "image/png"}], turnId="image-turn")
     store = host._sessions[created.session_id].agent.session_log
     message = next(message for message in store.replay().messages if message.input_facts)
@@ -122,7 +122,7 @@ async def test_original_and_order_survive_restart_while_model_gets_projection(tm
     path.write_text("CEDAR-719")
     llm = CaptureLLM()
     host = adapter(tmp_path, llm)
-    response = await host.new_session(str(tmp_path), businessSessionId="input-original")
+    response = await host.new_session(str(tmp_path))
     blocks = [{"type": "text", "text": "first"}, link(path), {"type": "text", "text": "last"}]
     await host.prompt(response.session_id, blocks, turnId="t1", uiLanguage="en")
     state = host._sessions[response.session_id]
@@ -159,7 +159,7 @@ async def test_lost_injection_response_retry_reports_prior_receipt(tmp_path, mut
     path = tmp_path / "file.txt"
     path.write_text("one")
     host = adapter(tmp_path, CaptureLLM())
-    response = await host.new_session(str(tmp_path), businessSessionId="receipt")
+    response = await host.new_session(str(tmp_path))
     state = host._sessions[response.session_id]
     state.turn_active = True
     params = {"sessionId": response.session_id, "injectionId": "i1", "prompt": [link(path)]}
@@ -220,7 +220,7 @@ async def test_unknown_load_never_creates_a_new_log(tmp_path):
 async def test_corrupt_load_preserves_original_log_and_does_not_call_provider(tmp_path):
     llm = CaptureLLM()
     host = adapter(tmp_path, llm)
-    created = await host.new_session(str(tmp_path), businessSessionId="corrupt-input")
+    created = await host.new_session(str(tmp_path))
     await host.prompt(created.session_id, [{"type": "text", "text": "saved"}])
     path = host._sessions[created.session_id].agent.session_log.path
     await host.aclose()

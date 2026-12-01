@@ -189,7 +189,7 @@ async def test_queued_device_event_keeps_initiating_org_after_other_prompt(tmp_p
 @pytest.mark.parametrize("org", [None, "restored-team"])
 async def test_restored_device_work_uses_new_execution_identity(tmp_path, method, org):
     async with wire_agent(tmp_path) as (rpc, host, requests, _):
-        sid = await new(rpc, tmp_path, device={"version": 1}, businessSessionId="device-restore")
+        sid = await new(rpc, tmp_path, device={"version": 1})
         event = pending_device_result(host, sid)
         host._sessions[sid].waiting_for_user_input = True
         await rpc("_device/event", {**event, "_meta": {"org": "old-team"}})
@@ -209,8 +209,7 @@ async def test_restored_device_work_uses_new_execution_identity(tmp_path, method
 async def test_loaded_device_event_waits_for_execution_request(tmp_path, continuation):
     notifications = []
     async with wire_agent(tmp_path, notifications=notifications) as (rpc, host, requests, _):
-        upstream = "read-only-device"
-        sid = await new(rpc, tmp_path, device={"version": 1}, businessSessionId=upstream)
+        sid = await new(rpc, tmp_path, device={"version": 1})
         event = pending_device_result(host, sid)
         await rpc("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": [],
                                    "_meta": {"device": {"version": 1}, "org": "load-team"}})
@@ -227,8 +226,10 @@ async def test_loaded_device_event_waits_for_execution_request(tmp_path, continu
             await rpc(continuation, {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": [],
                                      "_meta": {"device": {"version": 1}, "org": "next-team"}})
         elif continuation == "session/new":
-            assert await new(rpc, tmp_path, device={"version": 1},
-                             businessSessionId=upstream, org="next-team") == sid
+            other = await new(rpc, tmp_path, device={"version": 1}, org="next-team")
+            assert other != sid
+            assert not host._sessions[sid].device_auto_wake_enabled
+            return
         elif continuation == "session/prompt":
             await prompt(rpc, sid, org="next-team", turnId="continue")
         else:
@@ -243,7 +244,7 @@ async def test_loaded_device_event_waits_for_execution_request(tmp_path, continu
 @pytest.mark.asyncio
 async def test_device_event_during_session_load_replay_does_not_wake(tmp_path):
     async with wire_agent(tmp_path) as (rpc, host, requests, _):
-        sid = await new(rpc, tmp_path, device={"version": 1}, businessSessionId="replay-device")
+        sid = await new(rpc, tmp_path, device={"version": 1})
         event = pending_device_result(host, sid)
         entered, release = asyncio.Event(), asyncio.Event()
         replay = host._replay_session_history
@@ -446,7 +447,7 @@ async def test_independent_utility_request_uses_org_on_nonstreaming_wire(tmp_pat
 @pytest.mark.parametrize("method", ["session/load", "session/resume"])
 async def test_restored_session_uses_next_prompt_org_without_storing_restore_org(tmp_path, method):
     async with wire_agent(tmp_path) as (rpc, _, requests, _):
-        session = await new(rpc, tmp_path, businessSessionId="restored", org="team-a")
+        session = await new(rpc, tmp_path, org="team-a")
         await prompt(rpc, session, org="team-a")
         count = len(requests)
         await rpc(method, {"sessionId": session, "cwd": str(tmp_path), "mcpServers": [],
@@ -466,8 +467,8 @@ async def test_invalid_org_rejects_only_its_request_before_side_effects(tmp_path
         assert error.value.code == -32602
         assert error.value.data["code"] == "INVALID_ORG"
         assert not missing.exists() and not requests
-        first = await new(rpc, tmp_path, businessSessionId="first")
-        peer = await new(rpc, tmp_path, businessSessionId="peer")
+        first = await new(rpc, tmp_path)
+        peer = await new(rpc, tmp_path)
         log = host._sessions[first].agent.session_log
         before = log.path.read_bytes()
         with pytest.raises(RequestError):
@@ -489,8 +490,8 @@ async def test_stalled_org_request_does_not_change_concurrent_personal_request(t
         return completion(request, LLMProvider.OPENAI)
 
     async with wire_agent(tmp_path, respond=respond) as (rpc, _, requests, _):
-        first = await new(rpc, tmp_path, businessSessionId="slow")
-        peer = await new(rpc, tmp_path, businessSessionId="peer")
+        first = await new(rpc, tmp_path)
+        peer = await new(rpc, tmp_path)
         slow = asyncio.create_task(prompt(rpc, first, org="slow-team"))
         try:
             await asyncio.wait_for(entered.wait(), 3)
@@ -500,9 +501,9 @@ async def test_stalled_org_request_does_not_change_concurrent_personal_request(t
             release.set()
             await slow
         assert {r.headers.get("X-Org-Code") for r in requests
-                if r.headers.get("X-RACCOON-Session-ID") == "slow"} == {"slow-team"}
+                if r.headers.get("X-RACCOON-Session-ID") == first} == {"slow-team"}
         assert {r.headers.get("X-Org-Code") for r in requests
-                if r.headers.get("X-RACCOON-Session-ID") == "peer"} == {None}
+                if r.headers.get("X-RACCOON-Session-ID") == peer} == {None}
 
 
 @pytest.mark.asyncio
