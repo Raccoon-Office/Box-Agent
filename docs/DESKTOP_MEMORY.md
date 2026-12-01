@@ -45,9 +45,12 @@ Hosts must implement the named proxy operations and enforce identity, session, r
 ## Diagnostics and revocation
 
 ACP and CLI record desktop turns in the session trace at the default log level. Trace events include user input, the messages and memory supplied to the model, and tool arguments and results. Background Experience calls scheduled during refresh or QA handoff inherit the session writer. Look for a request with `call_kind: memory_experience` and the job's event ID as its `turn_id`, then match its response by `llm_call_id`. Run logs and provider debug logs follow their normal level, preview and full-payload settings. Credential filtering applies to diagnostic output. On POSIX, the run log directory, new trace directories
-and detailed log files are restricted to their owner. On Windows, the writer checks the file's inherited access
-list before adding details. Existing shared files are skipped because another
-reader may already have them open. Desktop stderr carries event metadata so
+and detailed log files are restricted to their owner. On Windows, new session trace files inherit the destination
+directory's permissions, while existing trace files are appended with their current permissions. The session trace
+writer does not query Windows accounts, file owners or ACLs. It still requires a regular, single-link, non-reparse
+file. Directory and existing-file permissions determine who can read trace content. Trace creation or write failures
+are best effort and do not stop the conversation. Other detailed Windows logs retain their access-list checks and
+skip existing shared files because another reader may already have them open. Desktop stderr carries event metadata so
 hosts can record it independently of the detailed files.
 
 The first model request pins the available authorized memory text, including an empty result on a cache miss. The Agent stores it in an ignorable `memory/session-preload` event keyed by session ID and backend. Reopening the session, crossing midnight, compacting history and updating the Host cache all preserve this choice. A new session can use the refreshed cache. Sessions without a persistent log keep their snapshot in memory. Continuing a session that only has the old daily snapshot format uses an empty baseline. A new session can preload current long-term entries.
