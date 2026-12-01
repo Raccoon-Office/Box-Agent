@@ -198,6 +198,7 @@ class _StdoutWriteTiming:
     written_ns: int | None = None
     flushed_ns: int | None = None
     reported: bool = False
+    settled_reported: bool = False
 
     def elapsed_ms(self, stamp_ns: int | None) -> float | None:
         return None if stamp_ns is None else round((stamp_ns - self.scheduled_ns) / 1_000_000, 3)
@@ -301,7 +302,7 @@ class _StdoutTransport(asyncio.BaseTransport):
         await self._run_write(data, timing)
 
     async def drain_frame(self) -> None:
-        frame = self._frame
+        frame, timing = self._frame, self._timing
         if frame is None:
             return
         try:
@@ -311,6 +312,10 @@ class _StdoutTransport(asyncio.BaseTransport):
             raise
         finally:
             if frame.done():
+                # A done callback may still be queued when close drains a frame.
+                # Enqueue its diagnostic before close retires the timing sink.
+                if timing is not None and timing.reported:
+                    self._report_settled_timing(timing, frame)
                 self._frame = None
                 self._timing = None
 
@@ -323,6 +328,9 @@ class _StdoutTransport(asyncio.BaseTransport):
         frame.add_done_callback(lambda done: self._report_settled_timing(timing, done))
 
     def _report_settled_timing(self, timing: _StdoutWriteTiming, frame: asyncio.Task[None]) -> None:
+        if timing.settled_reported:
+            return
+        timing.settled_reported = True
         if frame.cancelled():
             outcome = "cancelled"
         else:

@@ -409,6 +409,54 @@ async def test_windows_stdout_reports_the_stalled_phase_and_late_completion(monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("callback_before_close", [False, True], ids=["callback-pending", "callback-ran"])
+@pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled"])
+async def test_windows_stdout_reports_settlement_once_before_closing_diagnostics(
+    monkeypatch, callback_before_close, outcome,
+):
+    monkeypatch.delenv("BOX_AGENT_ACP_STDIO_TIMING", raising=False)
+    monkeypatch.setattr(stdio_compat.sys, "stdout", SimpleNamespace(buffer=io.BytesIO()))
+    events = []
+    stdout_transport = stdio_compat._StdoutTransport()
+    stdout_transport._timing_log = SimpleNamespace(
+        emit=events.append,
+        close=lambda: events.append({"event": "sink_closed"}),
+    )
+    frame = asyncio.get_running_loop().create_future()
+    stdout_transport._frame = frame
+    stdout_transport._timing = stdio_compat._StdoutWriteTiming(0, 1, 0, 0)
+    transport = stdio_compat.StdioTransport(
+        asyncio.StreamReader(), SimpleNamespace(transport=stdout_transport),
+    )
+    stdout_transport.report_cancelled_wait("write_completion")
+    if outcome == "completed":
+        frame.set_result(None)
+    elif outcome == "failed":
+        frame.set_exception(OSError("fixture write failure"))
+    else:
+        frame.cancel()
+    if callback_before_close:
+        await asyncio.sleep(0)
+
+    try:
+        if outcome == "completed":
+            await transport.close()
+        else:
+            error = OSError if outcome == "failed" else asyncio.CancelledError
+            with pytest.raises(error):
+                await transport.close()
+        # Run the deferred callback too: it must not emit a second settlement.
+        await asyncio.sleep(0)
+        assert [record["event"] for record in events] == [
+            "wait_cancelled", "write_settled", "sink_closed",
+        ]
+        assert events[1]["outcome"] == outcome
+    finally:
+        if not stdout_transport.is_closing():
+            stdout_transport.release()
+
+
+@pytest.mark.asyncio
 async def test_stdout_timing_queue_stays_bounded_when_the_file_writer_is_blocked(monkeypatch, tmp_path):
     loop = asyncio.get_running_loop()
     entered = asyncio.Event()
