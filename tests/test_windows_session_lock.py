@@ -67,6 +67,31 @@ def test_windows_unreadable_marker_is_access_failure(monkeypatch, tmp_path):
     api.LockFileEx.assert_not_called()
 
 
+def test_windows_close_retries_handle_without_unlocking_twice(monkeypatch, tmp_path):
+    api = fake_api(monkeypatch, opens=[41], errors=[5])
+    api.CloseHandle.side_effect = [False, True]
+    lock = session_log._acquire_writer_lock(tmp_path / ".writer.lock")
+    with pytest.raises(OSError):
+        session_log._release_writer_lock(lock)
+    assert not lock.closed
+    session_log._release_writer_lock(lock)
+    session_log._release_writer_lock(lock)
+    assert lock.closed
+    api.UnlockFileEx.assert_called_once()
+    assert api.CloseHandle.call_count == 2
+
+
+def test_windows_unlock_error_does_not_close_an_already_closed_handle_twice(monkeypatch, tmp_path):
+    api = fake_api(monkeypatch, opens=[41], errors=[5])
+    api.UnlockFileEx.return_value = False
+    lock = session_log._acquire_writer_lock(tmp_path / ".writer.lock")
+    with pytest.raises(OSError):
+        session_log._release_writer_lock(lock)
+    assert lock.closed
+    session_log._release_writer_lock(lock)
+    api.CloseHandle.assert_called_once()
+
+
 @pytest.mark.skipif(os.name != "nt", reason="requires the native Windows lock APIs")
 def test_windows_no_share_handle_is_distinct_from_a_byte_lock(tmp_path):
     session = SessionLog.create(tmp_path, session_id="old", cwd=tmp_path)

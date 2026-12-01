@@ -3080,6 +3080,26 @@ class BoxACPAgent:
     async def prompt(
         self, session_id: str, prompt: list[Any], **meta: Any,
     ) -> PromptResponse:
+        try:
+            return await self._prompt(session_id, prompt, **meta)
+        except RequestError as error:
+            state = self._sessions.get(session_id)
+            if error.data is None or isinstance(error.data, dict):
+                data = dict(error.data or {})
+                data.pop("session_writes_stopped", None)
+                if state is not None and not (
+                    self._session_in_use(session_id, state)
+                    or state._closing or state._mcp_apps_closing
+                    or session_id in self._retirements
+                ):
+                    data["session_writes_stopped"] = True
+                if data or error.data is not None:
+                    error.data = data
+            raise
+
+    async def _prompt(
+        self, session_id: str, prompt: list[Any], **meta: Any,
+    ) -> PromptResponse:
         self._require_accepting_requests()
         params = PromptRequest(session_id=session_id, prompt=prompt, field_meta=meta or None)
         context = normalize_input_context(meta)

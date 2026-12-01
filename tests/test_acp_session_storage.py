@@ -441,16 +441,20 @@ async def test_failed_idle_close_keeps_ownership_until_explicit_close_succeeds(t
     try:
         first = await host.new_session(str(tmp_path), session_id="failed-close")
         store = host._sessions[first.session_id].agent.session_log
-        close = store.close
+        handle = store._handle
         attempts = []
 
-        def fail_once():
-            attempts.append(True)
-            if len(attempts) == 1:
-                raise PermissionError(errno.EACCES, "temporary close failure")
-            close()
+        class FailingClose:
+            def __getattr__(self, name):
+                return getattr(handle, name)
 
-        monkeypatch.setattr(store, "close", fail_once)
+            def close(self):
+                attempts.append(True)
+                if len(attempts) == 1:
+                    raise PermissionError(errno.EACCES, "temporary close failure")
+                handle.close()
+
+        monkeypatch.setattr(store, "_handle", FailingClose())
         await host.new_session(str(tmp_path), session_id="peer-one")
         results = await asyncio.gather(*tuple(host._retirements.values()), return_exceptions=True)
         assert any(isinstance(result, RequestError) for result in results)
@@ -466,6 +470,48 @@ async def test_failed_idle_close_keeps_ownership_until_explicit_close_succeeds(t
         assert len(attempts) == 2 and store._handle.closed
         assert first.session_id not in host._sessions
         SessionLog.open(store.path.parent.parent, session_id="failed-close", cwd=tmp_path).close()
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_prompt_error_confirms_writes_stopped_only_after_its_cleanup(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        session = await host.new_session(str(tmp_path), session_id="error-proof")
+
+        async def rejected(*args):
+            raise RequestError(-32099, "custom handler failure", {"code": "CUSTOM_FAILURE"})
+
+        monkeypatch.setattr(host, "_prompt_for_session", rejected)
+        with pytest.raises(RequestError) as error:
+            await host.prompt(**acp_params(request(session, "rejected", "error-turn")))
+        assert error.value.code == -32099
+        assert error.value.data == {"code": "CUSTOM_FAILURE", "session_writes_stopped": True}
+        assert not host._sessions[session.session_id]._prompt_in_progress
+
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def waiting(*args):
+            entered.set()
+            await release.wait()
+            return await rejected()
+
+        monkeypatch.setattr(host, "_prompt_for_session", waiting)
+        active = asyncio.create_task(host.prompt(**acp_params(request(session, "running", "active-turn"))))
+        await entered.wait()
+        try:
+            with pytest.raises(RequestError) as conflict:
+                await host.prompt(**acp_params(request(session, "edit", "edit-turn", {
+                    "target_turn_id": "active-turn", "expected_revision_id": "stale-revision",
+                })))
+            assert conflict.value.data["code"] == "HISTORY_REVISION_CONFLICT"
+            assert "session_writes_stopped" not in conflict.value.data
+            assert not active.done()
+        finally:
+            release.set()
+            await asyncio.gather(active, return_exceptions=True)
     finally:
         await host.aclose()
 

@@ -364,6 +364,8 @@ def _acquire_writer_lock(path: Path) -> BinaryIO | WindowsSessionLock:
 
 
 def _release_writer_lock(handle: BinaryIO | WindowsSessionLock) -> None:
+    if handle.closed:
+        return
     if isinstance(handle, WindowsSessionLock):
         handle.close()
         return
@@ -1740,12 +1742,16 @@ class SessionLog:
             self._closed = True
             staged, self._staged = self._staged, []
         for _, _, ready in staged:
-            ready.set_exception(SessionLogDurabilityError("session log closed before checkpoint"))
+            if not ready.done():
+                ready.set_exception(SessionLogDurabilityError("session log closed before checkpoint"))
         self._pending_message_metadata.clear()
         try:
             self._handle.close()
-        finally:
-            try:
-                _release_writer_lock(self._lock_handle)
-            finally:
-                self._closed = True
+            _release_writer_lock(self._lock_handle)
+        except BaseException:
+            # _closed gates new staging during close. A failed resource close
+            # must still be retryable, while _failed forbids further writes.
+            with self._staging_lock:
+                self._failed = True
+                self._closed = False
+            raise

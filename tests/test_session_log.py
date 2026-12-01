@@ -26,6 +26,72 @@ from box_agent.session_log import (
 )
 
 
+@pytest.mark.parametrize("failure_phase", ["before", "after"])
+def test_failed_stream_close_retains_writer_until_explicit_retry(tmp_path, failure_phase):
+    log = SessionLog.create(tmp_path, session_id="retry-close", cwd=tmp_path)
+    original = log._handle
+
+    class FailingClose:
+        attempts = 0
+
+        def __getattr__(self, name):
+            return getattr(original, name)
+
+        def close(self):
+            self.attempts += 1
+            if self.attempts == 1:
+                if failure_phase == "after":
+                    original.close()
+                raise OSError(errno.EIO, "temporary stream close failure")
+            original.close()
+
+    handle = log._handle = FailingClose()
+    try:
+        with pytest.raises(OSError, match="temporary stream close failure"):
+            log.close()
+        assert not log._closed
+        assert log.failed
+        assert original.closed == (failure_phase == "after")
+        with pytest.raises(SessionLogInUseError):
+            SessionLog.open(tmp_path, session_id="retry-close", cwd=tmp_path)
+        with pytest.raises(SessionLogDurabilityError):
+            log.stage_ignorable("input/context", {})
+        with pytest.raises(SessionLogDurabilityError):
+            log.append("goal/change", {})
+        log.close()
+        log.close()
+        assert log._closed and original.closed and handle.attempts == 2
+        SessionLog.open(tmp_path, session_id="retry-close", cwd=tmp_path).close()
+    finally:
+        log.close()
+
+
+@pytest.mark.parametrize("release_first", [False, True])
+def test_failed_lock_close_can_be_retried_without_releasing_twice(tmp_path, monkeypatch, release_first):
+    log = SessionLog.create(tmp_path, session_id="retry-unlock", cwd=tmp_path)
+    release = session_log_module._release_writer_lock
+    attempts = []
+
+    def fail_once(handle):
+        attempts.append(handle)
+        if len(attempts) == 1:
+            if release_first:
+                release(handle)
+            raise OSError(errno.EIO, "temporary lock close failure")
+        release(handle)
+
+    monkeypatch.setattr(session_log_module, "_release_writer_lock", fail_once)
+    try:
+        with pytest.raises(OSError, match="temporary lock close failure"):
+            log.close()
+        assert not log._closed and log._handle.closed
+        log.close()
+        log.close()
+        assert log._closed and len(attempts) == 2
+    finally:
+        log.close()
+
+
 @pytest.mark.asyncio
 async def test_cancelled_checkpoint_keeps_its_place_until_disk_write_finishes(tmp_path, monkeypatch):
     log = SessionLog.create(tmp_path, session_id="ordered", cwd=tmp_path)
