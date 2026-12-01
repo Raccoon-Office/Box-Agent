@@ -2,7 +2,7 @@
 
 本文说明宿主通过 ACP 向 Box-Agent 提供专家包下载引用的接口。宿主负责专家目录、用户选择和下载票据；Box-Agent 负责下载、校验、缓存、装配规则和检查当前运行环境中的依赖。专家目录不随 runtime 发布，`initialize` 不返回可选专家清单。
 
-技能来源、身份约束与权限的实现说明见 [Skill 引擎设计](../design/skill-engine.md#专家与专家团技能)。ACP 恢复及历史回放契约见 [ACP SDK 对接](acp-sdk-0.12.md)。
+技能来源、身份约束与权限的实现说明见 [Skill 引擎设计](../design/skill-engine.md#专家与专家团技能)。历史回放的其他规则见 [ACP SDK 对接](acp-sdk-0.12.md)。
 
 ## 1. 能力协商与兼容
 
@@ -12,13 +12,13 @@
 {
   "result": {
     "_meta": {
-      "expert_package_download": 1
+      "expertPackageDownload": 1
     }
   }
 }
 ```
 
-宿主确认该值为整数 `1` 后，才能使用本文的 `packageDownload` 格式。当前不需要在 `host_capabilities` 中回传同名开关；该声明也不表示市场技能、工具或连接器已经可用。
+宿主确认该值为整数 `1` 后，才能使用本文的 `packageDownload` 格式。当前不需要在 `hostCapabilities` 中回传同名开关；该声明也不表示市场技能、工具或连接器已经可用。
 
 若字段缺失或版本不受支持，宿主应沿用已验证的完整专家对象协议，或提示更新 runtime。不能直接把下载引用或仅含 `id` 的对象发给旧 runtime，也不能只根据客户端版本推断服务端支持情况。
 
@@ -39,7 +39,6 @@
     "cwd": "/workspace/review",
     "mcpServers": [],
     "_meta": {
-      "session_id": "chat-review-001",
       "expert": {
         "id": "catalog-reviewer",
         "name": "代码审查专家",
@@ -66,8 +65,7 @@
     "cwd": "/workspace/team-review",
     "mcpServers": [],
     "_meta": {
-      "session_id": "chat-team-001",
-      "expert_team": {
+      "expertTeam": {
         "id": "catalog-review-team",
         "name": "代码审查专家团",
         "source": "builtin",
@@ -82,11 +80,11 @@
 }
 ```
 
-推荐使用 `expert_team`；兼容别名为 `expertTeam`，一个请求选择一种写法。团长、成员及工作流由团队包解析，宿主不需要在下载引用里重复传入。
+当前 ACP 专家团字段使用 `expertTeam`；旧蛇形字段会返回 `-32602` 参数错误。团长、成员及工作流由团队包解析，宿主不需要在下载引用里重复传入。
 
 ### 下载引用字段
 
-下表中的路径相对于 `expert` 或 `expert_team` 对象：
+下表中的路径相对于 `expert` 或 `expertTeam` 对象：
 
 | 字段 | 要求与含义 |
 | --- | --- |
@@ -123,12 +121,49 @@ ZIP 必须包含原始专家包结构：`.box-agent-plugin/plugin.json`、指令
 
 准备完成后再检查实际会话能力：
 
-- 必需/default 技能、其传递依赖及请求的工具必须在当前会话可用。工具注册、执行模式和连接器选择等限制仍然生效。
+- 必需/default 技能、其传递依赖及请求的工具必须在当前会话可用。依赖声明按完整列表处理，不会因条目数量较多而静默忽略尾部条目；每项必需依赖都参与预检。工具注册、执行模式和连接器选择等限制仍然生效。
 - 包中 `required: false` 的技能进入所属专家的 `optionalSkills`，缺少它本身不阻止启动；一旦成为必需技能的依赖，仍需通过启动预检。
 - 专家包下载不会自动安装 HUB/市场技能。宿主需通过已有安装或资源同步流程，将技能和匹配的 `.skill-installation.json` 安装凭据放入云端实际技能来源；不能只复制同名目录或伪造标记。
 - MARKET 的 `skillId` 在读取、依赖解析及子 Agent 委派时继续校验。可选入口的依赖身份不符时，拒绝该入口，不拿其他专家的同名技能正文替代；目录或安装标记变化后重新判断。
 
-成功响应的 `_meta.expert_context` 是本次生效选择的摘要，可含 `expert`、`expert_team`，以及冲突可选项的 `unavailable_optional_skills` 诊断。它不是完整专家配置或下载票据，不能直接拿来恢复配置。宿主只在请求成功后更新当前专家选择；包准备、团队声明或必需依赖预检失败时，已有活动会话保留。
+成功响应的 `_meta.expertContext` 是本次生效选择的摘要，可含 `expert`、`expertTeam`，以及冲突可选项的 `unavailableOptionalSkills` 诊断。它不是完整专家配置或下载票据，不能直接拿来恢复配置。宿主只在请求成功后更新当前专家选择；包准备、团队声明或必需依赖预检失败时，已有活动会话保留。
+
+以下为单专家新建成功响应的最小片段，省略了其他会话能力字段：
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "sessionId": "019f2038-6240-7f15-8cf9-d8c8bcb872f6",
+    "_meta": {
+      "expertContext": {
+        "expert": {
+          "id": "catalog-reviewer",
+          "name": "代码审查专家"
+        }
+      }
+    }
+  }
+}
+```
+
+当前 `session/new` 总是由服务端生成新的 UUID7 `result.sessionId`。宿主应将它与自己的业务会话 ID 分开保存；新建请求不传 `_meta.session_id`，也不要将它改名为 `_meta.sessionId`。后续任务和恢复请求都将成功回执中的 ID 原样放入顶层 `params.sessionId`，不要自行拼接或派生：
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 4,
+  "method": "session/prompt",
+  "params": {
+    "sessionId": "019f2038-6240-7f15-8cf9-d8c8bcb872f6",
+    "prompt": [
+      {"type": "text", "text": "请审查当前工作区的代码。"}
+    ],
+    "_meta": {"turnId": "review-turn-001"}
+  }
+}
+```
 
 ## 4. 恢复与重新选择
 
@@ -139,10 +174,10 @@ ZIP 必须包含原始专家包结构：`.box-agent-plugin/plugin.json`、指令
 ```json
 {
   "jsonrpc": "2.0",
-  "id": 4,
+  "id": 5,
   "method": "session/resume",
   "params": {
-    "sessionId": "acp-v1-Y2hhdC1yZXZpZXctMDAx",
+    "sessionId": "019f2038-6240-7f15-8cf9-d8c8bcb872f6",
     "cwd": "/workspace/review",
     "mcpServers": [],
     "_meta": {
@@ -160,7 +195,9 @@ ZIP 必须包含原始专家包结构：`.box-agent-plugin/plugin.json`、指令
 }
 ```
 
-需要回放历史时，将方法改为 `session/load`，其他选择字段相同。`load` 会回放历史；`resume` 默认不回放，显式请求增量回放的规则沿用 ACP SDK 对接文档。恢复请求可省略 `_meta.session_id`；提供时必须与返回 ID 对应的原业务会话一致。
+需要完整回放历史时，将方法改为 `session/load`，其他选择字段相同。恢复请求不传 `_meta.session_id` 或 `_meta.sessionId`，会话身份只使用顶层 `params.sessionId`。旧 `acp-v1-...` ID 仅用于已有历史会话的兼容恢复，不用于新建会话。
+
+`session/resume` 默认不回放；需要增量回放时，在同一请求的 `_meta` 中额外传入 `replayFromTurnId`，值为已记录的非空回合 ID，例如 `"review-turn-001"`。服务端从该轮开始回放历史（包含该轮），成功响应的 `_meta` 带有 `replayed: true` 和对应的 `replayFromTurnId`。参数为空或类型错误时返回 `INVALID_REPLAY_CURSOR`，找不到对应回合时返回 `REPLAY_CURSOR_NOT_FOUND`；两者均通过 `error.data.code` 返回。
 
 `session/prompt` 不重新准备专家资源，也不能通过临时传入专家元数据切换选择。切换应通过会话重新绑定流程进行，并等待成功回执；有正在执行的回合时按已有会话忙碌规则处理。
 
@@ -236,7 +273,7 @@ ZIP 必须包含原始专家包结构：`.box-agent-plugin/plugin.json`、指令
 源码回归入口：
 
 ```bash
-uv run pytest tests/test_expert_packages.py tests/test_expert_package_format.py tests/test_expert_packages_acp.py tests/test_expert_dependencies.py tests/test_expert_preparation_freshness.py -q
+uv run pytest tests/test_expert_packages.py tests/test_expert_package_format.py tests/test_expert_packages_acp.py tests/test_expert_dependencies.py tests/test_expert_preparation_freshness.py tests/test_acp_wire_fields.py -q
 ```
 
 这些测试覆盖 mock 下载、缓存、依赖身份和 ACP 生命周期，不能证明生产下载服务、Linux 分发包或前端集成已经可用。准备发布时按 [生产指南](../PRODUCTION_GUIDE_CN.md) 构建对应目标平台的 runtime；仓库构建入口为 `uv run box-agent-build-runtime`。本机 macOS 构建结果不能作为 Linux runtime 证据。

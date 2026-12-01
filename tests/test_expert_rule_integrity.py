@@ -12,7 +12,7 @@ from box_agent import expert_packages
 from box_agent.acp import BoxACPAgent
 from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
 from box_agent.context_input import DefaultContextEngine
-from box_agent.experts import ExpertProfile, ExpertSessionContext, ExpertTeamProfile
+from box_agent.experts import ExpertProfile, ExpertSessionContext, ExpertTeamMember, ExpertTeamProfile
 from box_agent.schema import Message
 from box_agent.tools.engine.preparation import prepare_tools
 from tests.expert_package_helpers import archive_bytes, reference
@@ -137,14 +137,45 @@ def test_duplicate_visible_workflow_retains_permission_only_for_declared_steps()
 
 
 def test_short_identity_fields_and_structural_limits_keep_existing_validation():
-    meta = {"id": "i" * 100, "name": "n" * 150, "revision": "r" * 150,
-            "defaultSkills": ["s" * 350] + [f"skill-{i}" for i in range(20)]}
+    meta = {"id": "i" * 100, "name": "n" * 150, "revision": "r" * 150}
     expert = ExpertProfile.from_meta(meta)
     assert len(expert.id) == 80 and len(expert.name) == len(expert.revision) == 120
-    assert len(expert.default_skills) == 12 and len(expert.default_skills[0]) == 320
     team = ExpertTeamProfile.from_meta({"name": "Team", "members":
         [{"id": str(i), "name": f"Member {i}"} for i in range(20)]})
     assert len(team.members) == 12
+
+
+@pytest.mark.parametrize("profile_type,field,attr", [
+    (ExpertProfile, "defaultSkills", "default_skills"),
+    (ExpertProfile, "default_skills", "default_skills"),
+    (ExpertProfile, "requiredSkills", "required_skills"),
+    (ExpertProfile, "required_skills", "required_skills"),
+    (ExpertProfile, "optionalSkills", "optional_skills"),
+    (ExpertProfile, "optional_skills", "optional_skills"),
+    (ExpertTeamMember, "defaultSkills", "default_skills"),
+    (ExpertTeamMember, "default_skills", "default_skills"),
+    (ExpertTeamMember, "optionalSkills", "optional_skills"),
+    (ExpertTeamMember, "optional_skills", "optional_skills"),
+])
+def test_dependency_names_keep_all_entries_and_distinct_long_tails(profile_type, field, attr):
+    prefix = "skill-" + "x" * 320
+    names = [f"skill-{index}" for index in range(13)] + [prefix + "-first", prefix + "-second"]
+    raw = {"id": "selected", "name": "Selected",
+           field: [None, " \n", *[f"  {name}\t" for name in names], names[-1]]}
+    original = copy.deepcopy(raw)
+    profile = profile_type.from_meta(raw)
+    assert getattr(profile, attr) == names
+    assert all(name in profile.render_prompt() for name in names)
+    assert raw == original
+
+
+@pytest.mark.parametrize("form", [list, tuple, "lines"])
+def test_dependency_name_input_forms_keep_whitespace_cleanup_and_first_seen_order(form):
+    names = ["first skill", "second", *[f"skill-{index}" for index in range(13)]]
+    values = [" first\t skill ", " second ", *names[2:], "first skill", "  "]
+    raw = "\n".join(values) if form == "lines" else form(values)
+    profile = ExpertProfile.from_meta({"name": "Selected", "defaultSkills": raw})
+    assert profile.default_skills == names
 
 
 def test_existing_context_budget_rejects_oversized_rules_without_cutting_them():

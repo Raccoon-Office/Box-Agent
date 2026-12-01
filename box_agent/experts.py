@@ -38,7 +38,8 @@ def _clean_text(value: Any, *, max_len: int = _MAX_TEXT) -> str:
     return " ".join(value.replace("\r", "\n").split())[:max_len]
 
 
-def _clean_list(value: Any, *, max_items: int = _MAX_ITEMS, max_len: int = 320) -> list[str]:
+def _clean_list(value: Any) -> list[str]:
+    """Normalize dependency names without truncating entries or their identities."""
     if isinstance(value, str):
         raw_items: list[Any] = value.split("\n")
     elif isinstance(value, (list, tuple)):
@@ -48,12 +49,10 @@ def _clean_list(value: Any, *, max_items: int = _MAX_ITEMS, max_len: int = 320) 
     items: list[str] = []
     seen: set[str] = set()
     for item in raw_items:
-        text = _clean_text(item, max_len=max_len)
+        text = " ".join(item.split()) if isinstance(item, str) else ""
         if text and text not in seen:
             items.append(text)
             seen.add(text)
-        if len(items) >= max_items:
-            break
     return items
 
 
@@ -440,8 +439,8 @@ class ExpertTeamMember:
             role=_rule_text(raw.get("role")),
             source_expert_id=_clean_text(raw.get("sourceExpertId") or raw.get("source_expert_id"), max_len=80),
             instructions=_rule_list(raw.get("instructions")),
-            default_skills=_clean_list(raw.get("defaultSkills") or raw.get("default_skills"), max_items=8),
-            optional_skills=_clean_list(raw.get("optionalSkills") or raw.get("optional_skills"), max_items=8),
+            default_skills=_clean_list(raw.get("defaultSkills") or raw.get("default_skills")),
+            optional_skills=_clean_list(raw.get("optionalSkills") or raw.get("optional_skills")),
         )
 
     def render_prompt(self) -> str:
