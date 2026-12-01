@@ -691,7 +691,7 @@ def identity_enabled(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("field", ["access_token", "office_identity"])
-async def test_hosted_app_auth_checks_scope_at_transport_and_requests_reconnect(
+async def test_hosted_app_auth_rejects_changed_scope_at_transport(
     tmp_path, monkeypatch, identity_enabled, field,
 ):
     login_file = tmp_path / "auth.json"
@@ -700,7 +700,6 @@ async def test_hosted_app_auth_checks_scope_at_transport_and_requests_reconnect(
     monkeypatch.setattr(mcp_loader, "_mcp_auth_file", str(login_file))
     monkeypatch.setattr(mcp_loader, "_mcp_auth_token", "")
     monkeypatch.setattr(mcp_loader, "_mcp_status", {})
-    monkeypatch.setattr(mcp_loader, "_mcp_auth_fingerprint", mcp_loader._current_mcp_auth_fingerprint())
     monkeypatch.setattr(mcp_loader, "should_attach_auth_header", lambda url: True)
     connection = mcp_loader.MCPServerConnection(
         "flights", connection_type="streamable_http", url="https://fixture.example/mcp",
@@ -722,14 +721,6 @@ async def test_hosted_app_auth_checks_scope_at_transport_and_requests_reconnect(
         with pytest.raises(mcp_apps.McpAppError, match="APP_SERVER_CHANGED"):
             await client.post(connection.url)
     assert sent == ["Bearer fixture-token"]
-
-    async def reconnect(name):
-        return {"success": name == connection.name}
-
-    monkeypatch.setattr(mcp_loader, "reconnect_mcp_server", reconnect)
-    assert await mcp_loader.reconnect_auth_failed_mcp_servers_if_token_changed() == [
-        {"name": "flights", "success": True},
-    ]
 
 
 @pytest.mark.asyncio

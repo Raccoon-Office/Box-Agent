@@ -2402,15 +2402,6 @@ _mcp_runtime_credential_versions: dict[str | tuple[str, str], int] = {}
 # DynamicBearer / Authorization headers the cold-start path would build.
 _mcp_auth_file: str = ""
 _mcp_auth_token: str = ""
-_mcp_auth_fingerprint: str = ""
-
-
-def _current_mcp_auth_fingerprint() -> str:
-    """Return a non-reversible marker for the currently resolved login token."""
-    token = resolve_auth_token(_mcp_auth_token, _mcp_auth_file)
-    if not token:
-        return ""
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 def is_mcp_loading() -> bool:
@@ -2970,7 +2961,7 @@ async def load_mcp_tools_async(
     """
     global _mcp_connections, _mcp_status, _mcp_loading, _mcp_config_path
     global _mcp_server_definitions
-    global _mcp_auth_file, _mcp_auth_token, _mcp_auth_fingerprint
+    global _mcp_auth_file, _mcp_auth_token
     _mcp_loading = True
     catalog = get_mcp_tool_catalog()
     prepare_mcp_loading()
@@ -2980,7 +2971,6 @@ async def load_mcp_tools_async(
     _mcp_auth_file = auth_file
     _mcp_auth_token = auth_token
     try:
-        _mcp_auth_fingerprint = _current_mcp_auth_fingerprint()
         config_file = _resolve_mcp_config_path(config_path)
         if config_file is None and not any(
             os.environ.get(name, "").strip()
@@ -3369,39 +3359,6 @@ async def _reconcile_mcp_sources_locked(
         "results": results,
         "configPaths": get_mcp_config_paths(),
     }
-
-
-async def reconnect_auth_failed_mcp_servers_if_token_changed() -> list[dict]:
-    """Reconnect auth-failed or App-bound MCP servers after a login-scope change.
-
-    Hosted MCP discovery happens once during CLI startup. If that initial
-    connection receives a 401, there is no persistent HTTP client on which the
-    dynamic bearer hook can observe a later desktop-login refresh. App
-    transports pin an authorization scope and need a fresh connection before
-    serving new calls under the new login.
-    """
-    global _mcp_auth_fingerprint
-
-    current_fingerprint = _current_mcp_auth_fingerprint()
-    if not current_fingerprint:
-        return []
-
-    names = []
-    if current_fingerprint != _mcp_auth_fingerprint:
-        _mcp_auth_fingerprint = current_fingerprint
-        names.extend(
-            status.name for status in _mcp_status.values()
-            if status.state == "failed" and status.auth_status in {401, 403}
-        )
-    names.extend(
-        connection.name for connection in _mcp_connections
-        if isinstance(connection.auth, DynamicBearerAuth) and connection.auth.app_scope_changed()
-    )
-    results: list[dict] = []
-    for name in dict.fromkeys(names):
-        result = await reconnect_mcp_server(name)
-        results.append({"name": name, **result})
-    return results
 
 
 async def _reconnect_mcp_server_locked(name: str) -> dict:

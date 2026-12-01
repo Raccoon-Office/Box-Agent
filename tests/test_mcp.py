@@ -35,7 +35,6 @@ from box_agent.tools.mcp_loader import (
     get_mcp_timeout_config,
     load_mcp_tools_async,
     McpServerStatus,
-    reconnect_auth_failed_mcp_servers_if_token_changed,
     set_mcp_timeout_config,
 )
 from box_agent.tools.mcp_sources import ResolvedMcpServer
@@ -175,51 +174,6 @@ async def test_mcp_tool_preserves_inline_image_content_for_host_persistence():
     assert result.raw_output == {
         "mcp_inline_images": [{"data": "aW1hZ2U=", "mime_type": "image/png"}]
     }
-
-
-@pytest.mark.asyncio
-async def test_auth_refresh_reconnects_structured_401_and_403_failures(monkeypatch):
-    calls: list[str] = []
-    monkeypatch.setattr(mcp_loader, "_mcp_auth_token", "old-token")
-    monkeypatch.setattr(mcp_loader, "_mcp_auth_file", "")
-    monkeypatch.setattr(mcp_loader, "_mcp_auth_fingerprint", "old-fingerprint")
-    monkeypatch.setattr(
-        mcp_loader,
-        "_mcp_status",
-        {
-            "unauthenticated": McpServerStatus(
-                name="unauthenticated",
-                state="failed",
-                auth_status=401,
-            ),
-            "forbidden": McpServerStatus(
-                name="forbidden",
-                state="failed",
-                auth_status=403,
-            ),
-            "timeout": McpServerStatus(
-                name="timeout",
-                state="failed",
-                error="connection timeout",
-            ),
-        },
-    )
-    monkeypatch.setattr(mcp_loader, "resolve_auth_token", lambda *_args, **_kwargs: "new-token")
-
-    async def reconnect(name: str) -> dict:
-        calls.append(name)
-        return {"success": True}
-
-    monkeypatch.setattr(mcp_loader, "reconnect_mcp_server", reconnect)
-
-    result = await reconnect_auth_failed_mcp_servers_if_token_changed()
-
-    assert calls == ["unauthenticated", "forbidden"]
-    assert result == [
-        {"name": "unauthenticated", "success": True},
-        {"name": "forbidden", "success": True},
-    ]
-    assert await reconnect_auth_failed_mcp_servers_if_token_changed() == []
 
 
 def test_recorded_auth_status_is_exposed_without_parsing_at_retry_time(monkeypatch):

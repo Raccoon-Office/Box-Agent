@@ -78,11 +78,7 @@ from box_agent.payload_privacy import DiagnosticFormatter, private_payload_scope
 from box_agent.tools.base import Tool
 from box_agent.tools.browser_runtime_scope import set_browser_session_key
 from box_agent.tools.jupyter_tool import JupyterSandboxTool, SandboxStatusTool
-from box_agent.tools.mcp_loader import (
-    cleanup_mcp_connections,
-    get_all_mcp_tools,
-    reconnect_auth_failed_mcp_servers_if_token_changed,
-)
+from box_agent.tools.mcp_loader import cleanup_mcp_connections
 from box_agent.tools.skill_preload import (
     resolve_explicit_skill_invocation,
 )
@@ -2327,25 +2323,6 @@ async def run_agent(
                     agent.skill_runtime.select((explicit.name,) if explicit else ())
                 _sync_cli_cache_fingerprint_context()
 
-            async def _refresh_mcp_after_auth_change() -> None:
-                results = await reconnect_auth_failed_mcp_servers_if_token_changed()
-                if not results:
-                    return
-                if not agent_session.config.tools.mcp.deferred_loading_enabled:
-                    register_mcp_tools(agent.tools, get_all_mcp_tools())
-                for result in results:
-                    name = result["name"]
-                    if result.get("success"):
-                        print(
-                            f"{Colors.GREEN}✅ Reconnected MCP server '{name}' "
-                            f"after login token refresh{Colors.RESET}"
-                        )
-                    else:
-                        print(
-                            f"{Colors.YELLOW}⚠️  MCP reconnect failed for '{name}': "
-                            f"{result.get('error') or 'unknown error'}{Colors.RESET}"
-                        )
-
             # Diagnostics and kernel runs use the same logical Session identity.
             trace_session_id = logical_session_id
             try:
@@ -2384,7 +2361,6 @@ async def run_agent(
                 loaded_mcp_tools = await await_mcp_tools(mcp_task)
                 if not agent_session.config.tools.mcp.deferred_loading_enabled:
                     register_mcp_tools(agent.tools, loaded_mcp_tools)
-                await _refresh_mcp_after_auth_change()
                 await _select_cli_skills(task)
                 _apply_skill_filter(task)
                 agent_session.source_text = bind_user_source_text(
@@ -2736,7 +2712,6 @@ async def run_agent(
                     loaded_mcp_tools = await await_mcp_tools(mcp_task)
                     if not agent_session.config.tools.mcp.deferred_loading_enabled:
                         register_mcp_tools(agent.tools, loaded_mcp_tools)
-                    await _refresh_mcp_after_auth_change()
                     mcp_task = None  # clear so we don't re-await the cached result each turn
 
                     print(

@@ -171,7 +171,7 @@ async def test_installed_config_loads_namespaced_tools_without_rewriting_config_
     for name, value in {
         "_mcp_connections": [], "_mcp_status": {}, "_mcp_config_path": None,
         "_mcp_reconnect_locks": {}, "_cua_service": None, "_mcp_loading": False,
-        "_mcp_auth_file": "", "_mcp_auth_token": "", "_mcp_auth_fingerprint": "",
+        "_mcp_auth_file": "", "_mcp_auth_token": "",
         "_mcp_server_definitions": {}, "_mcp_sources": (), "_mcp_source_overrides": {},
         "_mcp_runtime_credentials": {}, "_mcp_runtime_credential_versions": {},
     }.items():
@@ -476,7 +476,7 @@ async def test_connection_lost_before_publication_is_not_registered(
     for name, value in {
         "_mcp_connections": [], "_mcp_status": {}, "_mcp_config_path": None,
         "_mcp_reconnect_locks": {}, "_cua_service": None, "_mcp_loading": False,
-        "_mcp_auth_file": "", "_mcp_auth_token": "", "_mcp_auth_fingerprint": "",
+        "_mcp_auth_file": "", "_mcp_auth_token": "",
         "_mcp_server_definitions": {conn.name: definition},
     }.items():
         monkeypatch.setattr(mcp_loader, name, value)
