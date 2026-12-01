@@ -473,6 +473,9 @@ async def test_acp_prompt_emits_expert_team_progress_without_internal_rules(tmp_
     assert len(progress) == 1
     assert progress[0]["event"] == "team_start"
     assert progress[0]["team"]["id"] == "report-team"
+    assert "executionMode" in progress[0]["team"]
+    assert "visibleRules" in progress[0]
+    assert "memberId" in progress[0]["orchestration"]["workstreams"][0]
     assert progress[0]["leader"]["name"] == "团长"
     assert progress[0]["orchestration"]["workstreams"][0]["title"] == "写作线"
     assert "展示成员贡献" in str(progress[0])
