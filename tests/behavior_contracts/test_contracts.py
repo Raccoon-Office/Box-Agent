@@ -110,9 +110,9 @@ async def test_published_artifact_is_real_and_delivered(lab):
     deliveries = [n['params']['update'].get('rawOutput', {}) for n in engine.notifications
                   if 'update' in n.get('params', {})]
     artifact = next(x for x in deliveries if x.get('type') == 'artifact'
-                    and x.get('rel_path') == 'report.md' and x.get('placement') == 'primary')
+                    and x.get('relPath') == 'report.md' and x.get('placement') == 'primary')
     assert artifact['sha256'] == hashlib.sha256((workspace / 'report.md').read_bytes()).hexdigest()
-    assert artifact['session_id'] == session
+    assert artifact['sessionId'] == session
     assert artifact['size'] == (workspace / 'report.md').stat().st_size
 
 
