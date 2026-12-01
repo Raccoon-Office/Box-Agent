@@ -1,11 +1,45 @@
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
 
 from acp import RequestError
+from acp.agent.connection import AgentSideConnection
+from acp.schema import AgentMessageChunk, TextContentBlock
 
 from box_agent.acp.wire_fields import permission_input, request_metadata, response_metadata
 from tests.test_acp_history_edit import CaptureLLM, adapter
+
+
+@pytest.mark.asyncio
+async def test_session_update_serializes_matching_turn_ids_and_preserves_replay_metadata(tmp_path):
+    host = adapter(tmp_path, CaptureLLM())
+    connection = AgentSideConnection.__new__(AgentSideConnection)
+    transport = AsyncMock()
+    connection._conn = transport
+    host._conn = connection
+    update = AgentMessageChunk(
+        session_update="agent_message_chunk",
+        content=TextContentBlock(type="text", text="hello"),
+        field_meta={"replay": True, "eventId": "1:0"},
+    )
+
+    try:
+        assert await host._send("session", "caller-turn", update)
+        transport.send_notification.assert_awaited_once_with(
+            "session/update",
+            {
+                "sessionId": "session",
+                "_meta": {"turnId": "caller-turn"},
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "hello"},
+                    "_meta": {"replay": True, "eventId": "1:0", "turnId": "caller-turn"},
+                },
+            },
+        )
+    finally:
+        await host.aclose()
 
 
 @pytest.mark.asyncio
