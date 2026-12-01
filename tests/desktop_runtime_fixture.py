@@ -455,12 +455,13 @@ def install_fixture(acp, root):
             mode = match[1] if match else "normal"
             token = scenario.set(mode)
             calls_token = executions.set([])
+            previous_handle = getattr(self._sessions.get(session_id), "_run_handle", None)
             try:
                 return await super().prompt(session_id=session_id, prompt=prompt, **meta)
             finally:
                 state = self._sessions.get(session_id)
                 handle = getattr(state, "_run_handle", None)
-                if handle is not None and not handle.is_active:
+                if handle is not None and handle is not previous_handle and not handle.is_active:
                     result = await handle.result()
                     record = {"scenario": mode, "session_id": session_id,
                               "status": result.status.value, "stop_reason": result.stop_reason,

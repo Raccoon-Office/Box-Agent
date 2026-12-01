@@ -124,7 +124,12 @@ async def _exercise_legacy_host(root):
             new_session = await probe.request("session/new", new_params)
             session_id = new_session["sessionId"]
             assert "device" not in new_session.get("_meta", {})
-            meta = {"turnId": f"case-{index}", "input_context": _CONTEXT}
+            if index == 0:
+                with pytest.raises(RpcError) as obsolete:
+                    await probe.session_prompt(session_id, "fixture:input_context", meta={"input_context": _CONTEXT})
+                assert obsolete.value.code == -32602
+                assert "inputContext" in obsolete.value.message
+            meta = {"turnId": f"case-{index}", "inputContext": _CONTEXT}
             assert (await probe.session_prompt(session_id, "fixture:input_context", meta=meta))["stopReason"] == "end_turn"
             updates = collect_session_updates(_ordinary_frames(probe))
             assert any(update["sessionUpdate"] == "tool_call" and update.get("rawInput") == {"n": 1}
@@ -147,10 +152,12 @@ async def _exercise_legacy_host(root):
             })
             if index == 0:
                 retained_id = session_id
-                for duplicate in ("fixture:input_context", "different input"):
+                for duplicate, reason in (("fixture:input_context", "TURN_ALREADY_ACCEPTED"),
+                                          ("different input", "TURN_IDEMPOTENCY_CONFLICT")):
                     with pytest.raises(RpcError) as rejected:
                         await probe.session_prompt(session_id, duplicate, meta=meta)
                     assert rejected.value.code == -32603
+                    assert rejected.value.data["details"] == reason
                 assert _model_requests(root) == requests
                 _ordinary_frames(probe)
 
@@ -161,10 +168,10 @@ async def _exercise_legacy_host(root):
         trace["permission"] = {key: value for key, value in reverse[0]["params"].items() if key != "sessionId"}
 
         assert (await probe.session_prompt(retained_id, "historical delegated input",
-                                           meta={"turn_id": "historical-turn"}))["stopReason"] == "end_turn"
+                                           meta={"turnId": "historical-turn"}))["stopReason"] == "end_turn"
         _ordinary_frames(probe)
         prompt = asyncio.create_task(probe.session_prompt(retained_id, "fixture:stream_wait",
-                                                          meta={"turn_id": "cancelled-turn"}))
+                                                          meta={"turnId": "cancelled-turn"}))
         try:
             trace["cancel"] = await _cancel_legacy_prompt(probe, retained_id, prompt)
         finally:
