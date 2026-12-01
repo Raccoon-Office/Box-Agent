@@ -82,6 +82,7 @@ A user may ask you to create, edit, or analyze the contents of an .xlsx file. Yo
   ```
 - Use `worksheet.auto_filter.ref` only for a plain cell range that does not overlap any table.
 - Before delivering every `.xlsx` or `.xlsm` file, run `python scripts/validate_xlsx.py <excel_file>`. Treat an `invalid` result as a blocking error, fix every reported overlap, and rerun until the script returns `valid`.
+- Run this validator once for each final file version. Reuse its successful result in later workflow steps while the workbook is unchanged; rerun after a relevant edit. Combine independent content, formula, chart, and package checks in the same execution when possible. This structural validator does not verify requested values, formulas, charts, or other deliverables: those requirements still need their own evidence, which may be collected in that same execution.
 
 ## Reading and analyzing data
 
