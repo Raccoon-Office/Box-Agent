@@ -57,7 +57,7 @@ from box_agent.llm import SessionBoundLLM
 from box_agent.kernel.ports import KernelServices
 from box_agent.runtime import invoke_tool_with_permissions
 from box_agent.schema import FunctionCall, LLMResponse, StreamEvent, TokenUsage, ToolCall
-from box_agent.session_log import SessionLog, SessionLogIncompatible, SessionLogWorkspaceMismatch
+from box_agent.session_log import SessionLog, SessionLogIncompatible
 from box_agent.tools.base import Tool, ToolResult
 from box_agent.tools.bash_tool import BackgroundShell, BackgroundShellManager
 from box_agent.tools.jupyter_tool import MAX_EXECUTE_CODE_CHARS
@@ -4819,12 +4819,9 @@ async def test_rebound_product_session_can_manage_original_runtime_service(
         tools=ToolsConfig(enable_sub_agent=False, enable_mcp=False),
     )
     agent = BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system")
-    request = SimpleNamespace(cwd=str(tmp_path), field_meta={"session_id": "service"})
-    first = await agent.new_session(**acp_params(request))
+    first = await agent.new_session(cwd=str(tmp_path))
     original_tools = agent._sessions[first.sessionId].agent.tools
-    peer = await agent.new_session(**acp_params(SimpleNamespace(
-        cwd=str(tmp_path), field_meta={"session_id": "peer"},
-    )))
+    peer = await agent.new_session(cwd=str(tmp_path))
     peer_tools = agent._sessions[peer.sessionId].agent.tools
     try:
         service = await original_tools["bash"].execute(
@@ -4852,25 +4849,19 @@ async def test_rebound_product_session_can_manage_original_runtime_service(
             monkeypatch.setattr(assembly, "finish_session", fail)
             error = asyncio.CancelledError if failed_rebind == "cancelled" else RuntimeError
             with pytest.raises(error):
-                await agent.new_session(**acp_params(request))
+                await agent.resume_session(str(tmp_path), first.sessionId)
             monkeypatch.setattr(assembly, "finish_session", original_finish)
             assert shell.process.returncode is None
-            with pytest.raises(SessionLogWorkspaceMismatch):
-                await agent.new_session(**acp_params(SimpleNamespace(
-                    cwd=str(tmp_path / "other"), field_meta=request.field_meta,
-                )))
+            with pytest.raises(RequestError, match="SESSION_WORKSPACE_MISMATCH"):
+                await agent.resume_session(str(tmp_path / "other"), first.sessionId)
         elif failed_rebind == "workspace":
-            with pytest.raises(SessionLogWorkspaceMismatch):
-                await agent.new_session(**acp_params(SimpleNamespace(
-                    cwd=str(tmp_path / "other"), field_meta=request.field_meta,
-                )))
+            with pytest.raises(RequestError, match="SESSION_WORKSPACE_MISMATCH"):
+                await agent.resume_session(str(tmp_path / "other"), first.sessionId)
             assert shell.process.returncode is None
 
-        previous_handle = first.sessionId
         for _ in range(3):
-            rebound = await agent.new_session(**acp_params(request))
-            assert rebound.sessionId == previous_handle
-            state = agent._sessions[rebound.sessionId]
+            await agent.resume_session(str(tmp_path), first.sessionId)
+            state = agent._sessions[first.sessionId]
             tools = state.agent.tools
             # Exercise the model-facing exposure as well as direct execution.
             offered = state.agent.mcp_tool_exposure.prepare_tools(
@@ -4881,14 +4872,13 @@ async def test_rebound_product_session_can_manage_original_runtime_service(
             assert output.success
             assert output.lifetime == "runtime"
             assert shell.process.returncode is None
-            previous_handle = rebound.sessionId
 
         # An ordinary turn on the replacement must still clean only turn tasks.
         turn = await tools["bash"].execute(command="sleep 30", run_in_background=True)
         assert turn.success
         turn_shell = BackgroundShellManager.get(turn.bash_id)
         response = await agent.prompt(**acp_params(SimpleNamespace(
-            sessionId=rebound.sessionId, prompt=[{"text": "continue"}],
+            sessionId=first.sessionId, prompt=[{"text": "continue"}],
         )))
         assert response.stopReason == "end_turn"
         assert BackgroundShellManager.get(turn.bash_id) is None
@@ -4920,9 +4910,8 @@ async def test_rebinding_does_not_expose_previous_handles_python_kernels(tmp_pat
         tools=ToolsConfig(enable_sub_agent=False, enable_mcp=False),
     )
     agent = BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system")
-    request = SimpleNamespace(cwd=str(tmp_path), field_meta={"session_id": "python"})
     try:
-        first = await agent.new_session(**acp_params(request))
+        first = await agent.new_session(cwd=str(tmp_path))
         old_tool = agent._sessions[first.sessionId].agent.tools["execute_code"]
         stopped = AsyncMock()
         monkeypatch.setattr(JupyterSandboxTool, "_sessions", {
@@ -4932,10 +4921,10 @@ async def test_rebinding_does_not_expose_previous_handles_python_kernels(tmp_pat
         })
         assert old_tool.get_status()["total_sessions"] == 1
 
-        rebound = await agent.new_session(**acp_params(request))
+        await agent.resume_session(str(tmp_path), first.sessionId)
         stopped.assert_awaited_once()
         assert not JupyterSandboxTool._sessions
-        new_tool = agent._sessions[rebound.sessionId].agent.tools["execute_code"]
+        new_tool = agent._sessions[first.sessionId].agent.tools["execute_code"]
         assert new_tool.get_status()["total_sessions"] == 0
         assert new_tool.process_owner_id != old_tool.process_owner_id
         assert new_tool.process_owner_id.startswith("acp-runtime-")
