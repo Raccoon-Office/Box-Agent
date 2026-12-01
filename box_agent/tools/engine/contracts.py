@@ -145,10 +145,18 @@ class PreparedTools:
                 or not getattr(self._tool_exposure, "stable_prefix", False)):
             return result, False, None
         args = result.function.arguments
-        if (not isinstance(args, dict) or set(args) != {"tool_ref", "arguments_json"}
-                or not isinstance(args["tool_ref"], str)
-                or not isinstance(args["arguments_json"], (str, dict))):
+        required = {"tool_ref", "arguments_json"}
+        if not isinstance(args, dict) or not required.issubset(args):
             return result, True, "Invalid call_tool arguments: expected tool_ref string and arguments_json string or object."
+        if extra := args.keys() - required:
+            return result, True, (
+                f"Invalid call_tool arguments: unexpected outer fields {sorted(extra)}. "
+                "Put target fields inside arguments_json according to the discovered input_schema."
+            )
+        if not isinstance(args["tool_ref"], str):
+            return result, True, "Invalid call_tool arguments: copy the tool_ref string returned by discovery."
+        if not isinstance(args["arguments_json"], (str, dict)):
+            return result, True, "Invalid arguments_json: expected a JSON string or object matching the discovered input_schema."
         name = self.route_refs.get(args["tool_ref"])
         if name is None:
             return result, True, "Unknown or expired tool_ref; search again on a later model step."
