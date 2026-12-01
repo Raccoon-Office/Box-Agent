@@ -181,8 +181,8 @@ async def test_invalid_discovery_isolated_to_its_session_and_recovers(tmp_path):
         affected = await create(host, tmp_path, "affected", catalog=invalid)
         unavailable = await prompt(host, affected.sessionId, "照常回复", metadata={"connector_discovery": invalid})
         assert unavailable.field_meta["runStatus"] == "completed"
-        assert any("status: unavailable" in msg["content"] for msg in llm.requests[-1]["messages"]
-                   if msg["role"] == "user")
+        assert any(msg["role"] == "user" and msg["content"] == "照常回复"
+                   for msg in llm.requests[-1]["messages"])
         discovery = host._sessions[affected.sessionId].agent.connector_discovery
         assert not discovery.available and not discovery.permitted("tmeet")
 
@@ -197,10 +197,15 @@ async def test_invalid_discovery_isolated_to_its_session_and_recovers(tmp_path):
         assert any("恢复" in msg["content"] and "tmeet 腾讯会议: connected" in msg["content"]
                    for msg in llm.requests[-1]["messages"] if msg["role"] == "user")
 
-        await prompt(host, affected.sessionId, "快照缺失")
-        assert not discovery.permitted("tmeet")
-        assert any("快照缺失" in msg["content"] and "status: unavailable" in msg["content"]
-                   for msg in llm.requests[-1]["messages"] if msg["role"] == "user")
+        for text, metadata in [
+            ("快照缺失", {}),
+            ("快照读取失败", {"connector_discovery": snapshot([], revision=2, available=False)}),
+        ]:
+            reply = await prompt(host, affected.sessionId, text, metadata=metadata)
+            assert reply.field_meta["runStatus"] == "completed"
+            assert any(msg["role"] == "user" and msg["content"] == text
+                       for msg in llm.requests[-1]["messages"])
+            assert not discovery.permitted("tmeet")
     finally:
         await host.aclose()
 

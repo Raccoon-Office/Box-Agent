@@ -112,9 +112,9 @@ SDK 0.12.1 与配套 Lab 的接口、生命周期约束和回归矩阵见
 skills 最多 16 项、每项 128 字符；keywords 最多 16 项、每项 64 字符。
 所有长度按 Unicode 字符计，禁止控制换行；未知字段（包括凭据、地址和 schema）拒绝。
 state_revision 是非负 JavaScript 安全整数，同一绑定内不可回退，同 revision 内容不可变化；
-选择变化只通过 `selected_connector_ids` 表达。快照每轮更新，缺失时使已知能力变为
-不可执行。快照缺失、无效、版本倒退或 `available: false` 时，状态块标记为
-`unavailable`，撤销连接器的执行资格，普通对话继续。
+选择变化只通过 `selected_connector_ids` 表达。快照缺失、无效、版本倒退或
+`available: false` 时，本轮用户消息省略状态块，普通对话继续。
+工具调用仍按原有权限和就绪条件校验。
 
 原生 status 保留 `disconnected`、`configuring`、`authorizing`、`connecting`、
 `connected`、`unauthorized`、`error`、`cancelling`、`disconnecting`、`disabled` 和 `unknown`。

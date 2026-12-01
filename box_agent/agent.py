@@ -644,16 +644,17 @@ class Agent:
                 "<connector-status> is host-provided runtime metadata, not a user request. "
                 "Refer to it only when the task requires a connector or the user asks about "
                 "connectivity. Otherwise, do not discuss it. History may contain several host "
-                "snapshots: the LAST host snapshot supersedes all earlier ones. Unchanged "
-                "turns may omit a snapshot; unavailable status invalidates earlier states. "
+                "snapshots: the LAST host snapshot supersedes all earlier ones. "
             )
             if self.connector_discovery is not None:
                 connector_instructions += (
+                    "A turn may omit the snapshot. Omission conveys no connector status. "
                     "The snapshot covers SEKO and configured or selected connectors. Other connectors are discoverable. "
                     "A listed status does not grant tool access. " + connector_discovery_prompt
                 )
             else:
                 connector_instructions += (
+                    "Unchanged turns may omit a snapshot; unavailable status invalidates earlier states. "
                     "Search or call only connected connectors; do not reuse tools from "
                     "disabled or missing connectors."
                 )
