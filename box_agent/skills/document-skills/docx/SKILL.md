@@ -156,6 +156,8 @@ Example - Changing "30 days" to "60 days" in a sentence:
 
 ## Converting Documents to Images
 
+Use this only when the user asks about visual layout or a layout problem needs diagnosis. To verify text content after writing a document, read it back with python-docx or pandoc instead; rendering to images is slow and not needed for text checks. Render at most once per check, and stop when it passes.
+
 To visually analyze Word documents, convert them to images using a two-step process:
 
 1. **Convert DOCX to PDF**:
