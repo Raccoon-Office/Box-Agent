@@ -53,5 +53,16 @@ def test_named_fields_do_not_rewrite_user_maps_or_tool_arguments():
     assert permission_input({"grant_directory": "/home", "arguments": options}) == {
         "grantDirectory": "/home", "arguments": options,
     }
-    with pytest.raises(RequestError, match="Conflicting ACP metadata field: targetTurnId"):
+    with pytest.raises(RequestError, match="Expected ACP field targetTurnId"):
         request_metadata({"historyEdit": {"targetTurnId": "a", "target_turn_id": "b"}})
+
+
+@pytest.mark.parametrize("raw", [
+    {"turn_id": "obsolete"},
+    {"turnId": "same", "turn_id": "same"},
+    {"historyEdit": {"target_turn_id": "old", "expectedRevisionId": "initial"}},
+    {"userDecision": {"decision_kind": "choice"}},
+])
+def test_declared_snake_case_request_fields_are_rejected(raw):
+    with pytest.raises(RequestError, match="Expected ACP field"):
+        request_metadata(raw)

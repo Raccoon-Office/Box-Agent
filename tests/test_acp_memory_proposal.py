@@ -112,7 +112,7 @@ async def test_memory_proposal_list_returns_eligible_candidates(tmp_path: Path):
     # Wire fields surfaced for the host UI.
     sample = result["candidates"][0]
     assert sample["hits"] == 7
-    assert "created" in sample and "last_used" in sample and "last_proposed" in sample
+    assert "created" in sample and "lastUsed" in sample and "lastProposed" in sample
 
 
 @pytest.mark.asyncio
