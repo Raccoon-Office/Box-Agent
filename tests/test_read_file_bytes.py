@@ -9,6 +9,7 @@ import tracemalloc
 import pytest
 
 from box_agent.context_resources import ContextResourceLedger
+from box_agent.kernel.tool_result_pipeline import ToolResultPipelineInput, process_tool_result
 from box_agent.runtime import run_agent_loop
 from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
 from box_agent.tool_result_storage import ToolResultStorage
@@ -19,6 +20,132 @@ from box_agent.tools.file.read_tool import ReadTool
 
 def fragment_text(content):
     return content.split("\n", 1)[1].rsplit("\n[Hint: ", 1)[0]
+
+
+@pytest.mark.parametrize("data,ending", [
+    (b"alpha\n", "\n"), (b"alpha", ""), (b"alpha\r\n", "\r\n"),
+    (b"alpha\r", "\r"), (b"", ""), (b"alpha\n\n", "\n"),
+])
+async def test_model_read_view_identifies_original_eof_newline(tmp_path, monkeypatch, data, ending):
+    # Exercise CRLF across scan blocks as well as the ordinary line-view path.
+    monkeypatch.setattr(read_tool, "READ_BLOCK_BYTES", 1)
+    path = tmp_path / "source.txt"
+    path.write_bytes(data)
+    result = await ReadTool(str(tmp_path)).execute(str(path))
+    assert result.success, result.error
+    assert result.raw_output["eof_newline"] == ending
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="read", tool_name="read_file", arguments={"path": str(path)},
+        result=result, visible_content=result.content, visible_error=None,
+        result_storage=ToolResultStorage(tmp_path / "results"),
+    ))
+    assert outcome.visible_content == result.content
+    assert outcome.model_content.startswith(result.content)
+    assert f"File EOF newline: {ending!r}; '' means none." in outcome.model_content
+    assert "byte_offset=0" in outcome.model_content
+
+
+async def test_model_read_views_expose_newline_difference_hidden_by_numbered_lines(tmp_path):
+    views = []
+    for name, data in [("source.json", b'{"amount":29}\n'), ("copy.json", b'{"amount":29}')]:
+        path = tmp_path / name
+        path.write_bytes(data)
+        result = await ReadTool(str(tmp_path)).execute(str(path))
+        assert result.success, result.error
+        outcome = process_tool_result(ToolResultPipelineInput(
+            messages=[], tool_call_id=name, tool_name="read_file", arguments={"path": str(path)},
+            result=result, visible_content=result.content, visible_error=None,
+            result_storage=ToolResultStorage(tmp_path / "results"),
+        ))
+        views.append(outcome)
+    assert views[0].visible_content == views[1].visible_content
+    assert views[0].model_content != views[1].model_content
+    assert "File EOF newline: '\\n';" in views[0].model_content
+    assert "File EOF newline: '';" in views[1].model_content
+
+
+@pytest.mark.parametrize("legacy_first_read", [False, True])
+async def test_model_eof_metadata_keeps_repeated_read_coverage_and_receipts(tmp_path, legacy_first_read):
+    path = tmp_path / "source.txt"
+    path.write_bytes(b"alpha\n")
+    tool = ReadTool(str(tmp_path))
+    ledger = ContextResourceLedger()
+    messages = []
+    outcomes = []
+    for call_id in ("first", "repeat"):
+        result = await tool.execute(str(path))
+        if legacy_first_read and call_id == "first":
+            result.raw_output.pop("eof_newline")
+        outcome = process_tool_result(ToolResultPipelineInput(
+            messages=messages, tool_call_id=call_id, tool_name="read_file",
+            arguments={"path": str(path)}, result=result,
+            visible_content=result.content, visible_error=None,
+            result_storage=ToolResultStorage(tmp_path / "results"), resource_ledger=ledger,
+        ))
+        assert ledger.source("first") is not None
+        assert messages[-1].content == outcome.model_content
+        if legacy_first_read and call_id == "first":
+            assert outcome.model_content == result.content
+        else:
+            assert "File EOF newline: '\\n';" in outcome.model_content
+        outcomes.append(outcome)
+    assert ledger.source_ids == ("first",)
+    assert ledger.receipt_ids == ("repeat",)
+    assert outcomes[0].model_content != outcomes[1].model_content
+    assert len(outcomes[1].model_content) <= 300
+    assert "Sources: first" in outcomes[1].model_content
+
+
+async def test_multi_source_read_receipt_keeps_guidance_and_eof_newline(tmp_path):
+    path = tmp_path / "source.txt"
+    path.write_bytes(b"alpha\r\nbeta\r\ngamma\r\n")
+    tool = ReadTool(str(tmp_path))
+    ledger = ContextResourceLedger()
+    storage = ToolResultStorage(tmp_path / "results")
+    messages = []
+
+    async def read(call_id, offset, limit, *, refresh=False):
+        arguments = dict(path=str(path), offset=offset, limit=limit, refresh=refresh)
+        result = await tool.execute(**arguments)
+        assert result.success, result.error
+        return process_tool_result(ToolResultPipelineInput(
+            messages=messages, tool_call_id=call_id, tool_name="read_file",
+            arguments=arguments, result=result, visible_content=result.content,
+            visible_error=None, result_storage=storage, resource_ledger=ledger,
+        )).model_content
+
+    page_ids = [f"call_{digit * 36}" for digit in "0123"]
+    await read(page_ids[0], 1, 1)
+    await read(page_ids[1], 1, 1, refresh=True)  # Use the one full reload for this version.
+    await read(page_ids[2], 2, 1)
+    await read(page_ids[3], 3, 1)
+    for refresh, guidance in (
+        (False, "Use refresh=true once if exact content must be reloaded."),
+        (True, "File content version is unchanged. Reuse sources; reread after changes."),
+    ):
+        call_id = f"repeat-{refresh}"
+        receipt = await read(call_id, 1, 3, refresh=refresh)
+        assert call_id in ledger.receipt_ids
+        assert len(receipt) <= 300
+        assert guidance in receipt.splitlines()
+        assert "File EOF newline: '\\r\\n';" in receipt
+        sources = next(line.removeprefix("Sources: ") for line in receipt.splitlines()
+                       if line.startswith("Sources: ")).split(",")
+        assert 0 < len(sources) < 3
+        assert set(sources) <= set(page_ids)
+
+
+async def test_model_eof_metadata_does_not_register_hook_modified_read_coverage(tmp_path):
+    path = tmp_path / "source.txt"
+    path.write_bytes(b"alpha\n")
+    result = await ReadTool(str(tmp_path)).execute(str(path))
+    ledger = ContextResourceLedger()
+    process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="modified", tool_name="read_file", arguments={"path": str(path)},
+        result=result, visible_content="hook changed the output", visible_error=None,
+        result_storage=ToolResultStorage(tmp_path / "results"), resource_ledger=ledger,
+    ))
+    assert ledger.source_ids == ()
 
 
 @pytest.mark.parametrize("relative,pinned", [

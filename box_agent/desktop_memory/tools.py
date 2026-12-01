@@ -8,7 +8,7 @@ from typing import Any
 from ..memory import MemoryEditError
 from ..tools.base import Tool, ToolResult
 from ..tools.memory_tool import ExternalMemoryTool
-from .backend import model_json
+from .backend import DATE_READ_PATH_PATTERN, model_json
 from .transport import MemoryProxyError
 
 
@@ -28,7 +28,9 @@ class DesktopMemoryTool(ExternalMemoryTool):
     @property
     def description(self) -> str:
         return {
-            "read": "完整读取 user.md 或 memory.md。只有全文真正进入模型请求后才可修改；预载不代替读取。",
+            "read": ("完整读取 user.md 或 memory.md，也可用 date-memory/YYYY-MM-DD.md 按 UTC 日期读取当天摘要。"
+                     "日期摘要只读。仅在目标日期返回 exists=false 时回答无摘要；空搜索结果或读取失败无法确认。"
+                     "核心文件全文真正进入模型请求后才可修改，预载不代替读取。"),
             "write": "完整写入 user.md 或 memory.md；须先完整 memory_read 并取得资格，保护条目不得重写。每次写后必须重新读取。",
             "edit": ("追加、替换或删除 user.md 或 memory.md 的完整条目。修改前须先完整 memory_read 同一路径，"
                      "每次修改后重新读取。要求忘记时按 memory-guide 操作，确认条目已删除后再告知用户。保护项不得改删。"),
@@ -41,7 +43,11 @@ class DesktopMemoryTool(ExternalMemoryTool):
     def parameters(self) -> dict[str, Any]:
         path = {"type": "string", "enum": ["user.md", "memory.md"]}
         if self.operation == "read":
-            properties = {"path": path}
+            properties = {"path": {
+                "type": "string",
+                "pattern": rf"^(?:user\.md|memory\.md|{DATE_READ_PATH_PATTERN})$",
+                "description": "user.md、memory.md 或 date-memory/YYYY-MM-DD.md（UTC 日期）",
+            }}
             required = ["path"]
         elif self.operation == "write":
             properties = {"path": path, "content": {"type": "string", "description": "全部 <mem>...</mem> 条目，不带属性"}}
@@ -77,7 +83,7 @@ class DesktopMemoryTool(ExternalMemoryTool):
                 # Explicit tools can use a nearly-ready Host binding, but an
                 # unavailable optional journal must never hold a model tool round.
                 await asyncio.wait((pending,), timeout=3)
-            method = {"read": self._backend.read_core_memory, "write": self._backend.write_core_memory,
+            method = {"read": self._backend.read_memory, "write": self._backend.write_core_memory,
                       "edit": self._backend.edit_core_memory, "search": self._backend.search_memory,
                       "managed_read": self._backend.managed_read, "experience_search": self._backend.experience_search}[self.operation]
             data = await method(**arguments)

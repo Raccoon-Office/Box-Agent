@@ -52,7 +52,7 @@ from .schema import Message
 from .session_log import SessionLog, SessionLogReplayError, run_session_write
 from .session_projection import SessionProjection
 from .tools.base import Tool, ToolResult, build_tool_name_index
-from .tools.local_tool_exposure import V2_CAPABILITY_HINTS, LocalToolExposurePolicy
+from .tools.local_tool_exposure import LocalToolExposurePolicy, v2_capability_hints
 from .tools.mcp_tool_catalog import MCPToolCatalog, get_mcp_tool_catalog
 from .tools.mcp_tool_search import (
     ActivatedMCPTool,
@@ -129,6 +129,7 @@ class AgentRunOptions:
     initial_context_transition: InitialContextTransition | None = None
     # Non-task turns leave capability gates and pending checkpoints untouched.
     completion_checks_enabled: bool = True
+    user_stop_requested: Callable[[], bool] | None = None
 
 
 @dataclass
@@ -548,6 +549,7 @@ class Agent:
                 deferred_mcp=deferred_mcp_loading_enabled,
                 allowed_connector_ids_provider=allowed_connector_ids_provider,
             )
+            from .tools.mcp_loader import get_user_mcp_runtime_statuses
             self.tools["tool_search"] = ToolSearchTool(
                 catalog,
                 self.activated_mcp_tools,
@@ -561,6 +563,9 @@ class Agent:
                 activated_local_tools=self.activated_local_tools,
                 allowed_connector_ids_provider=allowed_connector_ids_provider,
                 connector_discovery=self.connector_discovery,
+                user_mcp_status_provider=(
+                    get_user_mcp_runtime_statuses if deferred_mcp_loading_enabled else None
+                ),
             )
             if self.stable_prefix:
                 from .tools.tool_call_tool import CallTool
@@ -631,7 +636,7 @@ class Agent:
                 "are already visible without search. "
             )
             if self.stable_prefix:
-                hints = [f"{label} → {name}" for name, label in V2_CAPABILITY_HINTS.items() if name in self.tools]
+                hints = [f"{label} → {name}" for name, label in v2_capability_hints(self.tools).items()]
                 if hints:
                     discovery_instructions += "首次使用时用 tool_search 的 tool_names 精确查找：" + "；".join(hints) + "。 "
             from .tools.connector_discovery import PROMPT as connector_discovery_prompt
@@ -1597,6 +1602,18 @@ class Agent:
                     )
                     if callable(acknowledge):
                         await run_session_write(self.session_log, acknowledge)
+                if (isinstance(event, DoneEvent) and event.stop_reason is StopReason.CANCELLED
+                        and effective_options.user_stop_requested is not None
+                        and effective_options.user_stop_requested()):
+                    self.messages.append(Message(
+                        role="user", source="runtime", name="turn_aborted",
+                        content=(
+                            "<turn_aborted>\nThe user stopped this turn. Background tasks configured "
+                            "to continue across turns may still be running. Interrupted commands or "
+                            "remote tool calls may have partially executed. Check their state before "
+                            "retrying.\n</turn_aborted>"
+                        ),
+                    ))
                 if self.session_log is not None and session_turn is not None and isinstance(
                     event, (StepStart, StepEnd, DoneEvent),
                 ):

@@ -90,40 +90,11 @@ async def test_relocated_profile_allows_publication_and_preserves_retention(
     assert list(storage.iter_metadata_records(workspace)) == [marker]
     if location == "profile-parent":
         assert marker.is_relative_to(target)
-    ChatReferences(workspace).retain(report)
-    assert storage.retention_directory() == target / "artifact-metadata/retained"
-    records = list(storage.iter_retention_records(report))
-    assert len(records) == 1
-    assert storage.read_retention_record(records[0]) == (report.resolve(), workspace.resolve())
-    other_workspace = tmp_path / "other-workspace"
-    other_workspace.mkdir()
-    assert retained_chat_file_in(report.resolve(), other_workspace) == report.resolve()
-    assert chat_mutation_error(report.resolve(), "delete", other_workspace) is not None
-    assert chat_mutation_error(records[0], "delete", other_workspace) is not None
     assert storage.is_metadata_record(marker)
     assert is_publication_metadata(marker, workspace)
-    assert chat_mutation_error(marker, "delete", workspace) is not None
     storage.remove_metadata(report, workspace)
-    assert not records[0].exists()
     assert not marker.exists()
     assert report.read_text() == "report"
-
-
-@pytest.mark.parametrize("child", ["artifact-metadata", "artifact-metadata/retained"])
-def test_relocated_profile_still_rejects_redirected_retention_children(
-    tmp_path, relocated_profile, child,
-):
-    _, target = relocated_profile
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    link = target / child
-    link.parent.mkdir(parents=True, exist_ok=True)
-    redirect_directory(link, outside)
-
-    with pytest.raises(OSError, match="redirected"):
-        storage.write_retention(tmp_path / "report.txt", tmp_path)
-
-    assert list(outside.iterdir()) == []
 
 
 @pytest.mark.parametrize("child", ["artifact-metadata", "artifact-metadata/files", "artifact-metadata/scopes"])
@@ -146,16 +117,6 @@ def test_relocated_profile_still_rejects_redirected_publication_children(
     assert list(outside.iterdir()) == []
 
 
-def test_relocated_profile_with_missing_target_is_not_recreated(relocated_profile):
-    _, target = relocated_profile
-    target.rmdir()
-
-    with pytest.raises(OSError):
-        storage.write_retention(target.parent / "report.txt", target.parent)
-
-    assert not target.exists()
-
-
 @pytest.mark.parametrize("child", [".box-agent", ".box-agent/artifact-metadata/files"])
 async def test_relocated_profile_does_not_allow_workspace_metadata_redirects(
     tmp_path, relocated_profile, child,
@@ -175,33 +136,6 @@ async def test_relocated_profile_does_not_allow_workspace_metadata_redirects(
     assert not result.success
     assert "redirected" in result.error
     assert list(outside.iterdir()) == []
-
-
-def test_relocated_profile_rejects_non_directory_target(relocated_profile):
-    _, target = relocated_profile
-    target.rmdir()
-    target.write_text("preserve")
-
-    with pytest.raises(OSError):
-        storage.write_retention(target.parent / "report.txt", target.parent)
-
-    assert target.read_text() == "preserve"
-
-
-def test_relocated_profile_rejects_cyclic_target(relocated_profile):
-    from box_agent.tools.engine.artifact_results import _detect_regex_artifacts
-
-    profile, target = relocated_profile
-    target.rmdir()
-    redirect_directory(target, profile)
-
-    with pytest.raises((OSError, RuntimeError)):
-        storage.write_retention(target.parent / "report.txt", target.parent)
-
-    assert list(target.parent.iterdir()) == [target]
-    report = profile.parent / "report.json"
-    report.write_text("{}")
-    assert _detect_regex_artifacts("read", "bash", "[report.json]", None, str(profile.parent))[0] == []
 
 
 @pytest.mark.parametrize("kind", ["files", "scopes"])
@@ -234,18 +168,6 @@ def test_workspace_replacement_cannot_redirect_metadata_writes(tmp_path, monkeyp
 
     assert swapped
     assert list(external_store.iterdir()) == []
-
-
-def test_relocated_producer_retention_protects_its_record_without_shared_cache(relocated_profile):
-    profile, _ = relocated_profile
-    report = profile.parent / "report.txt"
-    report.write_text("report")
-    storage.write_metadata(report, {"retain_for_chat": True}, profile.parent)
-    marker = storage.metadata_path(report, profile.parent)
-
-    assert not list(storage.iter_retention_records(report))
-    for protected in (report, marker, marker.parent):
-        assert chat_mutation_error(protected, "delete", profile.parent) is not None
 
 
 @pytest.mark.parametrize("operation", ["copy-delete", "rename"])

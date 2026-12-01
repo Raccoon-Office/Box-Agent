@@ -72,7 +72,7 @@ async def _timeout_compat(delay: float) -> AsyncIterator[None]:
 
 _timeout = asyncio.timeout if sys.version_info >= (3, 11) else _timeout_compat
 
-from mcp import ClientSession, StdioServerParameters, types
+from mcp import StdioServerParameters, types
 from mcp.client.sse import sse_client
 from mcp.client.stdio import get_default_environment, stdio_client
 from mcp.shared.exceptions import McpError
@@ -112,6 +112,7 @@ from .browser_tool_names import (
     public_browser_tool_text,
 )
 from .mcp_bootstrap import is_default_hosted_search_url
+from .mcp_session import ClientSession
 from .mcp_apps import (
     MCP_APP_MODEL_GUIDANCE,
     MCPAppsClientSession, McpAppError, UI_MIME_TYPE, bounded_json,
@@ -947,6 +948,7 @@ class MCPTool(Tool):
     """Wrapper for MCP tools with timeout handling."""
 
     uses_invocation_context = True
+    cancel_on_agent_cancel = True
 
     def __init__(
         self,
@@ -1471,6 +1473,9 @@ class MCPTool(Tool):
                 image_source=image_source,
             )
 
+        except asyncio.CancelledError:
+            release_browser_runtime_after_call = browser_runtime_acquired
+            raise
         except TimeoutError:
             release_browser_runtime_after_call = browser_runtime_acquired
             if waiting_for_concurrency_slot:
@@ -2377,6 +2382,8 @@ class McpServerStatus:
     tools: list = field(default_factory=list)
     error: str | None = None
     auth_status: int | None = None
+    description: str = ""
+    awaiting_credential: bool = False
 
 
 _mcp_status: dict[str, McpServerStatus] = {}
@@ -2484,6 +2491,7 @@ def _record_status(
     error: str | None = None,
     auth_status: int | None = None,
     definition: ResolvedMcpServer | None = None,
+    awaiting_credential: bool = False,
 ) -> None:
     if auth_status is None and error:
         if "HTTP 401" in error or "Authentication failed" in error:
@@ -2491,6 +2499,12 @@ def _record_status(
         elif "HTTP 403" in error or "Authorization failed" in error:
             auth_status = 403
     definition = definition or _mcp_server_definitions.get(name)
+    raw_description = definition.config.get("description") if definition else None
+    description = (
+        " ".join(raw_description.split())[:256]
+        if isinstance(raw_description, str) and raw_description.strip()
+        else ""
+    )
     _mcp_status[name] = McpServerStatus(
         name=name,
         state=state,
@@ -2502,6 +2516,8 @@ def _record_status(
         transport=transport,
         tool_count=tool_count, tools=tools or [], error=error,
         auth_status=auth_status,
+        description=description,
+        awaiting_credential=awaiting_credential,
     )
 
 
@@ -2569,6 +2585,25 @@ def get_mcp_status() -> list[dict]:
             entry["browser"] = browser
         statuses.append(entry)
     return statuses
+
+
+def get_user_mcp_runtime_statuses() -> list[dict]:
+    """Return credential-free runtime status summaries for active user-configured MCP servers."""
+    return [
+        {
+            "name": s.name,
+            "owner": s.owner,
+            "state": s.state,
+            "auth_status": s.auth_status,
+            "tool_count": s.tool_count,
+            "description": s.description,
+            "awaiting_credential": s.awaiting_credential,
+        }
+        for s in _mcp_status.values()
+        if s.owner == "user"
+        and (definition := _mcp_server_definitions.get(s.name)) is not None
+        and definition.owner == "user"
+    ]
 
 
 def _determine_connection_type(server_config: dict) -> ConnectionType:
@@ -2983,11 +3018,15 @@ async def load_mcp_tools_async(
                     _record_status(
                         server_name, "connecting",
                         error="Waiting for host credential", definition=definition,
+                        awaiting_credential=True,
                     )
                     continue
 
                 if _defer_user_mcp_startup(definition):
-                    _record_status(server_name, "connecting", definition=definition)
+                    _record_status(
+                        server_name, "connecting",
+                        definition=definition, awaiting_credential=True,
+                    )
                     continue
 
                 if _cua_service is not None and server_name == _cua_service.name:

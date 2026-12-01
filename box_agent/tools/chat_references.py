@@ -273,8 +273,17 @@ class Mutation:
     operation: str
 
 
+def _iter_top_level_nodes(node: ast.AST) -> Iterable[ast.AST]:
+    """Walk module-level executable AST nodes, skipping unexecuted def/class/lambda bodies."""
+    yield node
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        yield from _iter_top_level_nodes(child)
+
+
 def _python_mutations(code: str, root: Path) -> list[Mutation]:
-    """Resolve literal/assigned paths; the kernel audit hook checks dynamic I/O."""
+    """Resolve top-level literal/assigned deletion paths without flagging unexecuted defs."""
     try:
         tree = ast.parse(code)
     except SyntaxError:
@@ -283,7 +292,8 @@ def _python_mutations(code: str, root: Path) -> list[Mutation]:
     path_objects: set[str] = set()
     filesystem_modules = {"os", "shutil"}
     imported_calls: dict[str, str] = {}
-    for node in ast.walk(tree):
+    nodes = list(_iter_top_level_nodes(tree))
+    for node in nodes:
         if isinstance(node, ast.Import):
             filesystem_modules.update(alias.asname or alias.name for alias in node.names if alias.name in {"os", "shutil"})
         elif isinstance(node, ast.ImportFrom) and node.module in {"os", "shutil"}:
@@ -317,7 +327,7 @@ def _python_mutations(code: str, root: Path) -> list[Mutation]:
         return None
 
     result = []
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:
@@ -404,13 +414,11 @@ def mutations(tool_name: str, arguments: dict, root: Path, *, python_runtime=Fal
                     if script.is_file() and script.stat().st_size <= 1024 * 1024:
                         for execution_dir in directories:
                             result.extend(_javascript_mutations(script.read_text(errors="replace"), execution_dir))
-        elif name.startswith(("python", "pypy")) and "-c" in args and not python_runtime:
+        elif name.startswith(("python", "pypy")) and "-c" in args:
             index = args.index("-c")
             if index + 1 < len(args):
                 for directory in directories:
                     result.extend(_python_mutations(args[index + 1], directory))
-        # External Python files are not executed in their entirety. The child
-        # audit hook checks actual I/O, including imports and dynamic paths.
         for target, operation in targets:
             if any(char in target for char in "$`{}"):
                 result.append(Mutation(root, "unresolved"))
@@ -419,7 +427,11 @@ def mutations(tool_name: str, arguments: dict, root: Path, *, python_runtime=Fal
                 path = directory / target
                 candidates = [path, *glob.glob(str(path))] if glob.has_magic(str(path)) else [path]
                 result.extend(Mutation(Path(candidate).absolute(), operation) for candidate in candidates)
-    for match in re.finditer(r"<<-?\s*['\"]?(\w+)['\"]?[^\n]*\n(.*?)\n\1(?:\n|$)", command if not python_runtime else "", re.S):
+    for match in re.finditer(
+        r"(?:^|[;&|()]\s*)(?:\S*/)?(?:python[\d.]*|pypy[\d.]*)\b[^\n]*<<-?\s*['\"]?(\w+)['\"]?[^\n]*\n(.*?)\n\1(?:\n|$)",
+        command,
+        re.S | re.M,
+    ):
         for directory in directories:
             result.extend(_python_mutations(match[2], directory))
     return result
@@ -447,14 +459,8 @@ class ChatReferences:
             self.log.flush()
 
     def _cache_reference(self, path: Path, *, scratch_reference: bool) -> None:
-        try:
-            if path.exists():
-                retain_chat_file(path, self.root)
-        except OSError as error:
-            if not scratch_reference:
-                raise
+        if scratch_reference:
             protect_scratch_reference(path)
-            _log.warning("Could not cache scratch chat reference for %s: %s", path, error)
 
     def _references_in_text(self, content) -> set[Path]:
         if isinstance(content, list):
@@ -686,7 +692,6 @@ class ChatReferences:
                         result.add(ref)
         if not path.name:
             return result
-        result.update(retained_chat_files_in(path, self.root))
         return result
 
     def _user_request(self) -> str:
@@ -737,18 +742,9 @@ class ChatReferences:
     def _check_mutations(self, name: str, arguments: dict, approval: dict | None) -> tuple[ToolResult | None, frozenset[Path]]:
         impacted = []
         try:
-            changes = mutations(name, arguments, self.root, python_runtime=name == "bash")
-            if name == "bash":
-                # Literal inline deletions can still use the existing explicit
-                # user confirmation. Ordinary Python branches are checked only
-                # when they execute, so function definitions cannot block help.
-                changes.extend(change for change in mutations(name, arguments, self.root)
-                               if self.explicit_delete(change.path))
-            changes = dict.fromkeys(changes)
+            changes = list(dict.fromkeys(mutations(name, arguments, self.root)))
             for change in changes:
                 refs = self.paths.copy() if change.operation == "unresolved" else self.affected(change.path)
-                if not refs and (retained := retained_chat_file_in(change.path, self.root)):
-                    refs.add(retained)
                 if refs:
                     impacted.append((change, refs))
         except ChatReferenceScanError as exc:
@@ -849,23 +845,15 @@ def chat_mutation_error(path: Path, operation="write", workspace: str | Path | N
         return None
     path = path.resolve()
     current = _CURRENT.get()
-    try:
-        protected = current[0].affected(path) if current else set()
-        retained = None if protected else retained_chat_file_in(path, current[0].root if current else workspace)
-    except ChatReferenceScanError as exc:
-        return ToolResult(success=False, error=str(exc))
-    if not protected and retained is None:
+    protected = current[0].affected(path) if current else set()
+    if not protected:
         return None
     if operation == "delete" and current and path in current[1]:
         return None
     return ToolResult(success=False, error=f"CHAT_REFERENCE_PROTECTED: Cleanup skipped; keep {path} available to chat; do not {operation} it as cleanup. Stop cleanup retries and continue the task. Normal edits and appends are allowed. Put future disposable scripts in $BOX_AGENT_SCRATCH_DIR and let the session clean them.")
 
 
-def bash_chat_mutation_error(command: str, workspace: Path, *, python_runtime=True, retention_workspace: str | Path | None = None) -> ToolResult | None:
-    from .python_mutation_guard import python_guard_error
-
-    if error := python_guard_error(command):
-        return ToolResult(success=False, error=error)
+def bash_chat_mutation_error(command: str, workspace: Path, *, python_runtime=False, retention_workspace: str | Path | None = None) -> ToolResult | None:
     for mutation in dict.fromkeys(mutations("bash", {"command": command}, workspace, python_runtime=python_runtime)):
         if denied := chat_mutation_error(mutation.path, mutation.operation, retention_workspace or workspace):
             return denied

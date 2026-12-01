@@ -298,9 +298,17 @@ class McpConfigTool(Tool):
                         "capability discovery."
                     ),
                 )
+            from .mcp_loader import get_user_mcp_runtime_statuses
+
+            runtime_by_name = {
+                str(item["name"]): item
+                for item in get_user_mcp_runtime_statuses()
+                if isinstance(item, dict) and item.get("name")
+            }
             lines = [
                 f"MCP config: {target}",
                 "note=Configuration entries only; not proof of connection and not a tool inventory.",
+                "note=Runtime status reflects the latest live snapshot and may lag behind recent config edits until reload.",
                 "note=Use tool_search to discover connected MCP capabilities.",
                 "",
             ]
@@ -314,7 +322,23 @@ class McpConfigTool(Tool):
                     if scfg.get("command")
                     else "unknown"
                 )
-                lines.append(f"  {sname} [{status}] transport={transport}")
+                runtime_suffix = ""
+                runtime = runtime_by_name.get(sname)
+                if runtime is not None:
+                    rstate = str(runtime.get("state") or "unknown").lower()
+                    rauth = runtime.get("auth_status")
+                    rtools = runtime.get("tool_count", 0)
+                    if rstate == "connected":
+                        runtime_suffix = f" runtime=connected({rtools} tools)"
+                    elif rstate == "connecting" and runtime.get("awaiting_credential"):
+                        runtime_suffix = " runtime=authorizing"
+                    elif rstate == "failed" and rauth in {401, 403}:
+                        runtime_suffix = " runtime=unauthorized"
+                    elif rstate == "failed":
+                        runtime_suffix = " runtime=error"
+                    else:
+                        runtime_suffix = f" runtime={rstate}"
+                lines.append(f"  {sname} [{status}] transport={transport}{runtime_suffix}")
             return ToolResult(success=True, content="\n".join(lines))
 
         if action == "inspect_browser":

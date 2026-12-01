@@ -20,8 +20,6 @@ from typing import TypeVar
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
-from ..artifact_metadata import write_retention
-from ..artifact_publication import ChatReferenceScanError, retained_chat_file_in
 
 
 SKILL_SCRATCH_DIR_NAME = ".box-agent-scratch"
@@ -397,11 +395,6 @@ class _CleanupLease:
                 protect_scratch_reference(recovery_dir)
                 _log.warning("skill_scratch/cleanup_restore_failed path=%r isolated=%r",
                              str(entry), str(isolated), exc_info=True)
-                try:
-                    write_retention(recovery_dir)
-                except OSError:
-                    _log.warning("skill_scratch/cleanup_retention_failed path=%r",
-                                 str(recovery_dir), exc_info=True)
         return not expired
 
 
@@ -480,11 +473,7 @@ def _clean_prepared_scratch(prepared: SkillScratchDirectory, lease: _CleanupLeas
                 break
             if entry == quarantine or entry.name in protected_entries:
                 continue
-            try:
-                retained = retained_chat_file_in(entry)
-            except ChatReferenceScanError:
-                continue
-            if retained is not None or lease.stopped:
+            if lease.stopped:
                 continue
             if quarantine is None:
                 quarantine = Path(tempfile.mkdtemp(prefix=".cleanup-", dir=scratch_dir))

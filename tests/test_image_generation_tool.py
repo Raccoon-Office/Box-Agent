@@ -15,6 +15,7 @@ from box_agent.llm.debug_logging import reset_llm_debug_sink, set_llm_debug_sink
 from box_agent.llm.request_context import scoped_request_context
 from box_agent.tools.base import bind_tool_cancellation
 from box_agent.tools.billing import confirmation
+from box_agent.tools.engine.execution import stream_tool_invocation
 from box_agent.tools.image_generation_tool import GenerateImageTool
 from box_agent.tools.setup import (
     add_workspace_tools,
@@ -38,6 +39,47 @@ def patch_async_client(monkeypatch: pytest.MonkeyPatch, handler) -> None:
         "AsyncClient",
         lambda **kwargs: original(transport=httpx.MockTransport(handler), **kwargs),
     )
+
+
+@pytest.mark.asyncio
+async def test_stop_serial_image_request_closes_http_connection_before_response(tmp_path, monkeypatch):
+    received, closed, cancel = (asyncio.Event() for _ in range(3))
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+
+    async def hold_response(reader, writer):
+        try:
+            headers = await reader.readuntil(b"\r\n\r\n")
+            length = httpx.Headers(
+                line.split(b":", 1) for line in headers.split(b"\r\n")[1:] if line
+            )["content-length"]
+            await reader.readexactly(int(length))
+            received.set()
+            if await reader.read() == b"":
+                closed.set()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_server(hold_response, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        tool = GenerateImageTool(workspace_dir=str(tmp_path), api_key="test",
+                                 endpoint=f"http://127.0.0.1:{port}/v1/images/generations")
+        async def invoke():
+            return [record async for record in stream_tool_invocation(
+                tool, {"prompt": "draw", "output_path": "result.png"}, is_cancelled=cancel.is_set,
+            )]
+
+        task = asyncio.create_task(invoke())
+        try:
+            await asyncio.wait_for(received.wait(), 3)
+            cancel.set()
+            records = await asyncio.wait_for(task, 3)
+            assert not records[-1].result.success and "cancelled" in records[-1].result.error
+            await asyncio.wait_for(closed.wait(), 3)
+            assert not (tmp_path / "result.png").exists()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

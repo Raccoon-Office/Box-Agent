@@ -446,6 +446,8 @@ def _assert_schema_contract(tools, profile):
                 "description": "Only when a previously read method is missing after compaction AND unrelated to this turn: explain why it is not needed instead of reading it. Do not use this for a method the user asks to resume.",
             }
         if tool.name == "query_jsonl":
+            items = entry["schema"]["input_schema"]["properties"]["fields"]["items"]
+            assert items.pop("pattern") == "^/"
             before = (
                 "If a one-line read exceeds that limit, use another permitted file-copy "
                 "method without printing the record, or report the limit; do not reserialize query "
@@ -486,7 +488,10 @@ def _assert_schema_contract(tools, profile):
                 " For large text or long lines, set byte_offset (zero-based) to read up to 16 KiB "
                 "without line numbering. Continue with next_byte_offset until it is null. "
                 "Byte mode overrides offset/limit and reads toward EOF. Oversized line pages "
-                "automatically return the first byte chunk from their starting line."
+                "automatically return the first byte chunk from their starting line. "
+                "Numbered output normalizes line endings; EOF newline metadata identifies "
+                "the original final terminator. Use byte_offset=0 to preserve original "
+                "line endings when copying text."
             )
             entry["schema"]["input_schema"]["properties"]["byte_offset"] = {
                 "type": "integer", "minimum": 0,

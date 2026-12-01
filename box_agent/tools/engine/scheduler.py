@@ -205,19 +205,35 @@ class ToolEngine:
             return
 
         exec_task: asyncio.Task[ToolResult] | None = None
+        interruptible = getattr(tool, "cancel_on_agent_cancel", False)
+        wait_interval = self._activity_interval_seconds
+        if interruptible:
+            wait_interval = min(wait_interval, self._event_poll_interval_seconds)
+        last_activity = perf_counter()
+        cancellation_sent = False
         try:
             exec_task = asyncio.create_task(
                 self._invoke_with_optional_events(request, None)
             )
             while True:
+                if interruptible and not cancellation_sent and self._is_cancelled() and not exec_task.done():
+                    cancellation_sent = exec_task.cancel()
+                    # Keep the invocation owned until its transport and local
+                    # cleanup finish, with the usual activity heartbeat.
+                    wait_interval = self._activity_interval_seconds
                 done, _ = await asyncio.wait(
                     {exec_task},
-                    timeout=self._activity_interval_seconds,
+                    timeout=wait_interval,
                 )
                 if done:
-                    result = exec_task.result()
+                    if cancellation_sent and exec_task.cancelled():
+                        result = self._cancelled_result(timed_out=False, timeout_seconds=None)
+                    else:
+                        result = exec_task.result()
                     break
-                yield ToolEngineActivity(tool_name=request.tool_name)
+                if perf_counter() - last_activity >= self._activity_interval_seconds:
+                    yield ToolEngineActivity(tool_name=request.tool_name)
+                    last_activity = perf_counter()
         except asyncio.CancelledError:
             raise
         except Exception as exc:

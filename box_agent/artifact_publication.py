@@ -92,78 +92,13 @@ def write_metadata(path: Path, value: dict, workspace: str | Path | None = None)
 
 
 def retain_chat_file(path: Path, workspace: str | Path | None = None) -> None:
-    """Cache retention without promoting a file's delivery placement."""
-    if is_publication_metadata(path, workspace) or not path.resolve().name:
-        return
-    value = storage.read_metadata(path, workspace)
-    if (value.get("retain_for_chat") is not True
-            or not storage.metadata_path(path, workspace).exists()):
-        write_metadata(path, {**value, "retain_for_chat": True}, workspace)
-    storage.write_retention(path, workspace)
+    """Global cross-session retention cache is retired; session log owns chat references."""
+    return None
 
 
 def retained_chat_files_in(path: Path, workspace: str | Path | None = None) -> Iterator[Path]:
-    """Check legacy and central caches with bounded, non-following scans."""
-    if not path.name:
-        return
-    deadline = monotonic() + _REFERENCE_SCAN_TIMEOUT_SECONDS
-    count = 0
-
-    def checked():
-        nonlocal count
-        count += 1
-        if count > _REFERENCE_SCAN_MAX_ENTRIES or monotonic() >= deadline:
-            raise ChatReferenceScanError(
-                f"CHAT_REFERENCE_PROTECTED: retention scan incomplete for {path}; preserve it or use a narrower cleanup target"
-            )
-
-    try:
-        original = path.with_name(path.name[1:-len(SUFFIX)]) if is_publication_sidecar(path) else path
-        for candidate in (original, *original.parents):
-            if not candidate.name:
-                continue
-            if storage.read_metadata(candidate, workspace).get("retain_for_chat") is True:
-                yield candidate
-            for marker in storage.iter_retention_records(candidate):
-                checked()
-                record = storage.read_retention_record(marker)
-                if record and record[0] == candidate.resolve():
-                    yield record[0]
-        if storage.is_metadata_record(path):
-            record = storage.read_record(path)
-            if record and record[1].get("retain_for_chat") is True:
-                yield record[0]
-        if record := storage.read_retention_record(path):
-            yield record[0]
-        if path.is_dir() and not path.is_symlink():
-            # Publication history is unrelated to retention. Only the shared
-            # reference cache and the affected subtree need enumeration.
-            for marker in storage.iter_retention_records():
-                checked()
-                record = storage.read_retention_record(marker)
-                if record and (record[0].is_relative_to(original.resolve())
-                               or marker.is_relative_to(path)):
-                    yield record[0]
-            pending = [path]
-            while pending:
-                with os.scandir(pending.pop()) as entries:
-                    for entry in entries:
-                        checked()
-                        if entry.is_dir(follow_symlinks=False):
-                            pending.append(Path(entry.path))
-                        elif is_publication_sidecar(Path(entry.path)):
-                            if read_metadata(Path(entry.path)).get("retain_for_chat") is True:
-                                yield Path(entry.path).with_name(entry.name[1:-len(SUFFIX)])
-                        elif storage.is_metadata_record(Path(entry.path)):
-                            record = storage.read_record(Path(entry.path))
-                            if record and record[1].get("retain_for_chat") is True:
-                                yield record[0]
-                        elif entry.is_symlink() and entry.name in {".box-agent", "artifact-metadata", "files"}:
-                            raise OSError("redirected retention storage")
-    except (OSError, RuntimeError) as exc:
-        if isinstance(exc, ChatReferenceScanError):
-            raise
-        raise ChatReferenceScanError(f"CHAT_REFERENCE_PROTECTED: cannot check retention for {path}; preserve it") from exc
+    """Global cross-session retention scanning is retired; yields nothing."""
+    return iter(())
 
 
 def retained_chat_file_in(path: Path, workspace: str | Path | None = None) -> Path | None:

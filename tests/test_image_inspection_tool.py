@@ -737,6 +737,32 @@ async def test_inspect_images_retries_provider_timeout_with_smaller_view(tmp_pat
     assert llm.widths[1] < llm.widths[0]
 
 
+@pytest.mark.asyncio
+async def test_inspect_images_proxy_timeout_suggests_native_when_supported(tmp_path: Path, monkeypatch):
+    import box_agent.tools.image_inspection_tool as module
+
+    assert module._IMAGE_INSPECTION_TIMEOUT == 60.0
+    monkeypatch.setattr(module, "_IMAGE_INSPECTION_TIMEOUT", 0.01)
+    image = tmp_path / "poster.png"
+    image.write_bytes(_ONE_PIXEL_PNG)
+
+    class AlwaysTimeoutLLM:
+        async def generate(self, messages, **_kwargs):
+            await asyncio.sleep(1)
+
+    tool = ImageInspectionTool(
+        AlwaysTimeoutLLM(),
+        workspace_dir=str(tmp_path),
+        native_supported=True,
+    )
+    result = await tool.invoke(
+        {"image_paths": ["poster.png"], "instruction": "Review it.", "strategy": "proxy"}
+    )
+    assert not result.success
+    assert "category=timeout" in (result.error or "")
+    assert "strategy='native'" in (result.error or "")
+
+
 class ToolConfig:
     class Tools:
         enable_bash = False

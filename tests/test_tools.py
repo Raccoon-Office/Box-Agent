@@ -78,6 +78,7 @@ async def test_read_tool():
         }
         assert {k: v for k, v in result.raw_output.items() if k != "context_resource"} == {
             "source_char_count": len("Hello, World!"),
+            "eof_newline": "",
             "selected_char_count": len("Hello, World!"),
             "selected_line_count": 1,
             "total_lines": 1,
@@ -202,6 +203,7 @@ async def test_read_tool_reports_selected_range_completeness(tmp_path):
     }
     assert {k: v for k, v in result.raw_output.items() if k != "context_resource"} == {
         "source_char_count": len("one\ntwo\nthree\n"),
+        "eof_newline": "\n",
         "selected_char_count": len("two\n"),
         "selected_line_count": 1,
         "total_lines": 3,

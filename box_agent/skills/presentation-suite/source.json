@@ -252,9 +252,9 @@
     },
     "skills/sn-ppt-dazzle/scripts/artifact_metadata.py": {
       "input_path": "box_agent/artifact_metadata.py",
-      "sha256": "02fbb9f565fac8044ab51f058df3ec44485e3c88ccd9c7cb399aee9c28ae40c4",
+      "sha256": "c3a114fe33726648ec4f09c2308c2c78401e1b72f43f53d74d5c0f5ed21b1464",
       "source_path": "skills/sn-ppt-dazzle/scripts/artifact_metadata.py",
-      "source_sha256": "02fbb9f565fac8044ab51f058df3ec44485e3c88ccd9c7cb399aee9c28ae40c4"
+      "source_sha256": "c3a114fe33726648ec4f09c2308c2c78401e1b72f43f53d74d5c0f5ed21b1464"
     },
     "skills/sn-ppt-dazzle/scripts/render_deck.py": {
       "sha256": "a49fe283b43839979eca02d672de815c6efb62bed69da006125dca1c0c91c767",
@@ -293,9 +293,9 @@
     },
     "skills/sn-ppt-entry/scripts/artifact_metadata.py": {
       "input_path": "box_agent/artifact_metadata.py",
-      "sha256": "02fbb9f565fac8044ab51f058df3ec44485e3c88ccd9c7cb399aee9c28ae40c4",
+      "sha256": "c3a114fe33726648ec4f09c2308c2c78401e1b72f43f53d74d5c0f5ed21b1464",
       "source_path": "skills/sn-ppt-entry/scripts/artifact_metadata.py",
-      "source_sha256": "02fbb9f565fac8044ab51f058df3ec44485e3c88ccd9c7cb399aee9c28ae40c4"
+      "source_sha256": "c3a114fe33726648ec4f09c2308c2c78401e1b72f43f53d74d5c0f5ed21b1464"
     },
     "skills/sn-ppt-entry/scripts/parse_user_docs.py": {
       "sha256": "4be3eb83b91731206665bbb7ff9cb69834e01cbc905a4a70ef36642b9fdb7672",
@@ -406,9 +406,9 @@
     },
     "skills/sn-ppt-standard/scripts/artifact_metadata.py": {
       "input_path": "box_agent/artifact_metadata.py",
-      "sha256": "02fbb9f565fac8044ab51f058df3ec44485e3c88ccd9c7cb399aee9c28ae40c4",
+      "sha256": "c3a114fe33726648ec4f09c2308c2c78401e1b72f43f53d74d5c0f5ed21b1464",
       "source_path": "skills/sn-ppt-standard/scripts/artifact_metadata.py",
-      "source_sha256": "02fbb9f565fac8044ab51f058df3ec44485e3c88ccd9c7cb399aee9c28ae40c4"
+      "source_sha256": "c3a114fe33726648ec4f09c2308c2c78401e1b72f43f53d74d5c0f5ed21b1464"
     },
     "skills/sn-ppt-standard/scripts/deck.py": {
       "sha256": "2f8fe47b1121755752e65380d379f23058d54cdefed39f451830953c996fce20",

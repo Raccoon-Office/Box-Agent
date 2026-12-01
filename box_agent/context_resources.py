@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from enum import Enum
+from itertools import islice
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -269,23 +270,31 @@ def build_resource_receipt(
     source_tool_call_ids: Iterable[str],
     *,
     refresh_unchanged: bool = False,
+    eof_newline: str | None = None,
 ) -> str:
     """Build a bounded receipt that never claims to be a coverage source."""
-    sources = ",".join(tuple(source_tool_call_ids)[:3])
     guidance = (
-        "Refresh checked the file and its content version is unchanged. "
-        "Reuse the sources above; reread only after the file changes."
+        "File content version is unchanged. Reuse sources; reread after changes."
         if refresh_unchanged
         else "Use refresh=true once if exact content must be reloaded."
     )
-    text = (
-        "[Resource already available in current model context]\n"
-        f"Path: {_safe_resource_label(descriptor.resource_id)}\n"
-        f"Version: {descriptor.content_version[:12]} Lines: "
-        f"{descriptor.start_line}-{descriptor.end_line}\n"
-        f"Sources: {sources}\n{guidance}"
+    eof_note = (
+        f"\n[File EOF newline: {eof_newline!r}; '' means none.]"
+        if isinstance(eof_newline, str) and eof_newline in {"", "\n", "\r\n", "\r"}
+        else ""
     )
-    return text[:MAX_RESOURCE_RECEIPT_CHARS]
+    prefix = "[Resource already available in current model context]\nPath: "
+    version = f"\nVersion: {descriptor.content_version[:12]} Lines: {descriptor.start_line}-{descriptor.end_line}"
+    suffix = f"\n{guidance}{eof_note}"
+    available = MAX_RESOURCE_RECEIPT_CHARS - len(prefix + version + suffix)
+    min_label_chars = 16
+    sources = ""
+    for call_id in islice(source_tool_call_ids, 3):
+        entry = ("," if sources else "\nSources: ") + call_id
+        if len(sources) + len(entry) <= available - min_label_chars:
+            sources += entry
+    label = _safe_resource_label(descriptor.resource_id, min(112, available - len(sources)))
+    return prefix + label + version + sources + suffix
 
 
 def build_resource_shedding_placeholder(source: ContextResourceSource) -> str:

@@ -48,50 +48,6 @@ def test_storage_symlink_is_rejected_without_writes_outside_workspace(tmp_path, 
     assert list(outside.iterdir()) == []
 
 
-def test_explicit_workspace_stores_external_attachment_and_protects_after_restart(tmp_path):
-    from box_agent.tools.chat_references import ChatReferences
-    from box_agent.artifact_publication import retained_chat_file_in
-    workspace = tmp_path / 'workspace'
-    workspace.mkdir()
-    external = tmp_path / 'external/report.txt'
-    external.parent.mkdir()
-    external.write_text('attachment')
-    guard = ChatReferences(workspace)
-    guard.retain(external)
-    assert not external.with_name('.report.txt.artifact.json').exists()
-    assert list((workspace / '.box-agent/artifact-metadata/files').glob('*.json'))
-    assert retained_chat_file_in(external, workspace) == external
-
-
-@pytest.mark.parametrize('target', ['record', 'store'])
-def test_central_cache_cannot_be_deleted_to_bypass_retention(tmp_path, target):
-    from box_agent.tools.chat_references import ChatReferences, chat_mutation_error
-    from box_agent.artifact_publication import retained_chat_file_in
-    attachment = tmp_path / 'report.txt'
-    attachment.write_text('report')
-    ChatReferences(tmp_path).retain(attachment)
-    marker = metadata_path(attachment, tmp_path)
-    deletion = marker if target == 'record' else tmp_path / '.box-agent/artifact-metadata'
-    assert retained_chat_file_in(deletion, tmp_path) == attachment
-    assert chat_mutation_error(deletion, 'delete') is not None
-
-
-def test_recreated_kernel_guards_central_cache_and_original(tmp_path):
-    import subprocess
-    import sys
-    from box_agent.tools.chat_references import ChatReferences
-    from box_agent.tools.jupyter_tool import _kernel_write_guard_setup_code
-    path = tmp_path / 'report.txt'
-    path.write_text('report')
-    ChatReferences(tmp_path).retain(path)
-    for target in (path, metadata_path(path, tmp_path)):
-        program = _kernel_write_guard_setup_code(tmp_path) + '\nimport os\nos.unlink(' + repr(str(target)) + ')'
-        result = subprocess.run([sys.executable, '-c', program], capture_output=True, text=True)
-        assert result.returncode != 0
-        assert 'CHAT_REFERENCE_PROTECTED' in result.stderr
-        assert target.exists()
-
-
 def test_metadata_is_ignored_in_nested_git_workspace_without_gitignore(tmp_path):
     import subprocess
     root = tmp_path / 'repo'
@@ -193,46 +149,6 @@ def test_git_worktree_records_use_local_shared_exclusion(tmp_path):
     assert not (worktree / '.gitignore').exists()
 
 
-def test_python_child_checks_external_cache_with_explicit_workspace(tmp_path):
-    import os
-    import subprocess
-    import sys
-    from box_agent.tools.chat_references import ChatReferences
-    from box_agent.tools.python_mutation_guard import PythonMutationGuard
-    workspace = tmp_path / 'workspace'
-    workspace.mkdir()
-    external = tmp_path / 'external.txt'
-    external.write_text('attachment')
-    ChatReferences(workspace).retain(external)
-    guard = PythonMutationGuard({**os.environ, 'BOX_AGENT_WORKSPACE_DIR': str(workspace)})
-    try:
-        result = subprocess.run([sys.executable, '-c', 'import os; os.unlink(' + repr(str(external)) + ')'], env=guard.environment, capture_output=True, text=True)
-    finally:
-        guard.close()
-    assert result.returncode != 0
-    assert 'CHAT_REFERENCE_PROTECTED' in result.stderr
-    assert external.read_text() == 'attachment'
-
-
-def test_kernel_propagates_workspace_to_producer_and_restores_environment(tmp_path):
-    import os
-    import subprocess
-    import sys
-    from box_agent.tools.jupyter_tool import _kernel_write_guard_setup_code, _KERNEL_WRITE_GUARD_DISABLE_CODE
-    from box_agent.tools.python_mutation_guard import PythonMutationGuard
-    guard = PythonMutationGuard({**os.environ, 'BOX_AGENT_WORKSPACE_DIR': str(tmp_path)})
-    try:
-        setup = _kernel_write_guard_setup_code(tmp_path, command_guard=guard.kernel_setup_code())
-        program = ('import os\nos.environ["BOX_AGENT_WORKSPACE_DIR"] = "old"\n' + setup
-                   + '\nassert os.environ["BOX_AGENT_WORKSPACE_DIR"] == ' + repr(str(tmp_path))
-                   + '\n' + _KERNEL_WRITE_GUARD_DISABLE_CODE
-                   + '\nassert os.environ["BOX_AGENT_WORKSPACE_DIR"] == "old"')
-        result = subprocess.run([sys.executable, '-c', program], capture_output=True, text=True)
-    finally:
-        guard.close()
-    assert result.returncode == 0, result.stderr
-
-
 def test_explicit_workspace_does_not_fall_back_to_another_workspace_environment(tmp_path, monkeypatch):
     from box_agent.artifact_metadata import read_metadata as read, write_metadata as write
     first, second = tmp_path / 'first', tmp_path / 'second'
@@ -243,93 +159,6 @@ def test_explicit_workspace_does_not_fall_back_to_another_workspace_environment(
     write(output, {'type': 'intermediate_asset'}, first)
     monkeypatch.setenv('BOX_AGENT_WORKSPACE_DIR', str(first))
     assert read(output, second) == {}
-
-
-def test_unreadable_central_retention_cache_rejects_deletion(tmp_path, monkeypatch):
-    from box_agent.tools.chat_references import ChatReferences, chat_mutation_error
-    path = tmp_path / 'report.txt'
-    path.write_text('report')
-    ChatReferences(tmp_path).retain(path)
-    marker = metadata_path(path, tmp_path)
-    original = Path.open
-    def unreadable(self, *args, **kwargs):
-        if self == marker:
-            raise PermissionError('unreadable central cache')
-        return original(self, *args, **kwargs)
-    monkeypatch.setattr(Path, 'open', unreadable)
-    denied = chat_mutation_error(path, 'delete', tmp_path)
-    assert denied is not None
-    assert 'CHAT_REFERENCE_PROTECTED' in denied.error
-    assert path.exists()
-
-
-def test_bash_reference_check_uses_workspace_for_external_attachment(tmp_path):
-    from box_agent.tools.chat_references import ChatReferences, bash_chat_mutation_error
-    workspace = tmp_path / 'workspace'
-    workspace.mkdir()
-    external = tmp_path / 'external.txt'
-    external.write_text('attachment')
-    ChatReferences(workspace).retain(external)
-    denied = bash_chat_mutation_error('rm ' + str(external), workspace)
-    assert denied is not None
-    assert 'CHAT_REFERENCE_PROTECTED' in denied.error
-
-
-def test_parent_publication_preserves_nested_standalone_retention_with_environment(tmp_path, monkeypatch):
-    from box_agent.artifact_metadata import read_metadata as read, write_metadata as write
-    from box_agent.artifact_publication import retained_chat_file_in
-    monkeypatch.chdir(tmp_path)
-    target = tmp_path / 'nested/report.txt'
-    target.parent.mkdir()
-    target.write_text('report')
-    write(target, {'retain_for_chat': True})
-    monkeypatch.setenv('BOX_AGENT_WORKSPACE_DIR', str(tmp_path))
-    assert retained_chat_file_in(target, tmp_path) == target
-    write(target, {'type': 'artifact'})
-    assert read(target, tmp_path) == {'type': 'artifact', 'retain_for_chat': True}
-    monkeypatch.delenv('BOX_AGENT_WORKSPACE_DIR')
-    assert retained_chat_file_in(target, tmp_path) == target
-
-
-def test_confirmed_deletion_releases_nested_standalone_cache_before_path_reuse(tmp_path, monkeypatch):
-    from box_agent.artifact_publication import retain_chat_file
-    from box_agent.tools.chat_references import ChatReferences, chat_mutation_error
-    monkeypatch.chdir(tmp_path)
-    path = tmp_path / 'nested/report.txt'
-    path.parent.mkdir()
-    path.write_text('old report')
-    retain_chat_file(path, path.parent)
-    guard = ChatReferences(tmp_path)
-    guard.retain(path)
-    path.unlink()
-    guard.deleted(frozenset({path}))
-    path.write_text('unrelated new file')
-    assert chat_mutation_error(path, 'delete', tmp_path) is None
-
-
-@pytest.mark.parametrize('environment_root', [False, True])
-def test_external_standalone_dependencies_are_retained_from_runtime_workspace(tmp_path, monkeypatch, environment_root):
-    from box_agent.artifact_metadata import read_metadata as read, write_metadata as write
-    from box_agent.tools.chat_references import ChatReferences, chat_mutation_error
-    workspace, external = tmp_path / 'workspace', tmp_path / 'external'
-    workspace.mkdir()
-    external.mkdir()
-    book, source = external / 'book.bin', external / 'source.dat'
-    book.write_bytes(b'book')
-    source.write_bytes(b'source')
-    write(book, {'type': 'artifact', 'dependencies': [str(source)], 'retain_for_chat': True}, external)
-    old_record = metadata_path(book, external).read_bytes()
-    if environment_root:
-        monkeypatch.setenv('BOX_AGENT_WORKSPACE_DIR', str(workspace))
-    else:
-        monkeypatch.delenv('BOX_AGENT_WORKSPACE_DIR', raising=False)
-    assert read(book, workspace)['dependencies'] == [str(source)]
-    guard = ChatReferences(workspace)
-    guard.retain(book)
-    assert {book, source}.issubset(guard.paths)
-    assert chat_mutation_error(source, 'delete', workspace) is not None
-    assert metadata_path(book, external).read_bytes() == old_record
-    assert not list(external.glob('.*.artifact.json'))
 
 
 def test_explicit_metadata_precedes_external_fallback_with_unrelated_environment(tmp_path, monkeypatch):
@@ -344,24 +173,3 @@ def test_explicit_metadata_precedes_external_fallback_with_unrelated_environment
     write(book, {'type': 'artifact', 'description': 'current'}, workspace)
     assert read(book, workspace) == {'type': 'artifact', 'description': 'current', 'retain_for_chat': True}
     assert not (unrelated / '.box-agent').exists()
-
-
-def test_confirmed_external_deletion_releases_target_local_cache_only(tmp_path):
-    from box_agent.artifact_publication import retain_chat_file
-    from box_agent.tools.chat_references import ChatReferences, chat_mutation_error
-    workspace, external = tmp_path / 'workspace', tmp_path / 'external'
-    workspace.mkdir()
-    external.mkdir()
-    book, other = external / 'book.bin', external / 'other.bin'
-    for path in (book, other):
-        path.write_bytes(b'old')
-        retain_chat_file(path, external)
-    other_record = metadata_path(other, external).read_bytes()
-    guard = ChatReferences(workspace)
-    guard.retain(book)
-    book.unlink()
-    guard.deleted(frozenset({book}))
-    assert not metadata_path(book, external).exists()
-    book.write_bytes(b'new unrelated file')
-    assert chat_mutation_error(book, 'delete', workspace) is None
-    assert metadata_path(other, external).read_bytes() == other_record

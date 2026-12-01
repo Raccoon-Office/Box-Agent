@@ -12,6 +12,10 @@ In version 2, use `tool_search` to discover `query_jsonl`, `sub_agent`, `create_
 
 Execution events and durable tool call/result records include the backend `tool_id` and `server_name`. These identifiers use the same MCP namespace as the backing tools and remain stable across reconnections.
 
+Stopping a turn interrupts its pending image HTTP request and its first-party web or MCP tool calls, including serial calls. For an in-flight MCP call, the client attempts to send `notifications/cancelled` with that call's JSON-RPC ID. Other calls can continue on the shared connection. The server controls when its work stops. Check for external effects before repeating an interrupted operation.
+
+When the desktop identifies an explicit user stop and the active turn finishes as cancelled, the agent records a runtime `<turn_aborted>` message in that conversation. The next prompt includes it in the model history. The marker does not start a model call or appear as user-authored chat text.
+
 Both preloaded and searched descriptions identify `callable_function: "call_tool"`
 and include invocation guidance next to the capability's schema. The display `name`
 is not a directly callable function in version 2. Descriptions no longer supply the
@@ -70,6 +74,26 @@ instead. Each group identifies its `server_name` and contains only discoverable
 tools without a connector ID from that same server. Different user/system MCP
 servers remain separate, even when a server name equals a connector ID. This
 fallback does not assign a connector identity or change tool authorization.
+
+When `tool_search` (by `query`/`queries` or `server_name`, excluding `connector`
+and exact `tool_names` lookups) matches active user-configured custom MCP servers
+(`owner="user"`) that are not yet ready, it returns a bounded `mcp_server_statuses`
+list (up to 3 entries) without exposing URLs, headers, credentials, or raw error
+text. Statuses align with connector discovery recovery actions: `unauthorized`
+(`AUTH_REQUIRED` / `reauthorize`), `authorizing` when a host-declared OAuth
+server is waiting for runtime credentials (`AUTH_REQUIRED` / `reauthorize`),
+`error` (`CONNECTION_FAILED` / `retry`), `disabled` (`enable`), `connected` with
+zero tools (`EXECUTION_UNAVAILABLE` / `retry`), and `connecting` (`wait`). While
+the MCP catalog is still loading, matches that are only `connecting` preserve
+the normal `catalog_loading` / `partial_catalog_loading` retry response while
+attaching `mcp_server_statuses`; when an actionable status (`unauthorized`,
+`authorizing`, `error`, `disabled`, etc.) matches while other MCP servers are
+still loading, the response reports `state="partial_catalog_loading"` and
+includes a retry hint alongside `mcp_server_statuses`. Removed servers whose
+definitions have been reconciled away are excluded.
+`mcp_config(action="list")` also appends a credential-free `runtime=...` tag
+when a live user-server status snapshot exists; this tag reflects the latest
+runtime state and may lag behind recent config edits until hot reload completes.
 
 Purposes are whitespace-normalized and limited to 160 characters. Catalogs share
 an 8,000-character JSON budget per search across connector and server groups,

@@ -29,7 +29,7 @@ from pydantic import Field, model_validator
 from ..config import ToolsConfig
 from ..payload_privacy import redact_diagnostic_text
 from .chat_references import bash_chat_mutation_error
-from .base import Tool, ToolResult
+from .base import Tool, ToolResult, tool_cancellation_requested
 from .argument_limits import MAX_BASH_COMMAND_CHARS
 from .pptx_safety import (
     detect_pptx_image_status_command_bypass,
@@ -1166,37 +1166,15 @@ class BashTool(Tool):
     async def _create_subprocess(
         self, command: str, *, merge_stderr: bool = False,
     ) -> asyncio.subprocess.Process:
-        from .python_mutation_guard import PythonMutationGuard, uses_python
-
         environment = self._subprocess_env
         if self._skill_scratch_dir is not None:
             environment = {
                 **(environment if environment is not None else os.environ),
                 SKILL_SCRATCH_ENV: str(self._skill_scratch_dir.path),
             }
-        guard = None
-        if uses_python(command):
-            startup = asyncio.create_task(asyncio.to_thread(PythonMutationGuard, environment))
-            try:
-                guard = await asyncio.shield(startup)
-            except asyncio.CancelledError:
-                guard = await asyncio.shield(startup)
-                await asyncio.to_thread(guard.close)
-                raise
-        try:
-            process = await self._spawn_subprocess(
-                command, merge_stderr=merge_stderr,
-                environment=guard.environment if guard else environment,
-            )
-        except BaseException:
-            if guard:
-                await asyncio.to_thread(guard.close)
-            raise
-        if guard:
-            # The lease belongs to the process, including background jobs. It
-            # must outlive execute() and never mutate the tool's cached env.
-            process._box_agent_guard_task = asyncio.create_task(guard.close_on_exit(process))
-        return process
+        return await self._spawn_subprocess(
+            command, merge_stderr=merge_stderr, environment=environment,
+        )
 
     async def _spawn_subprocess(
         self, command: str, *, merge_stderr: bool = False, environment: dict | None = None,
@@ -1921,6 +1899,12 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
             elif timeout > self.max_timeout_seconds:
                 timeout = self.max_timeout_seconds
 
+            if tool_cancellation_requested():
+                error = "Command cancelled before launch."
+                return BashOutputResult(
+                    success=False, error=error, stdout="", stderr=error, exit_code=-1,
+                )
+
             if run_in_background:
                 # Background execution: Create isolated process
                 bash_id = str(uuid.uuid4())[:8]
@@ -1965,6 +1949,13 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     deadline = time.monotonic() + timeout
                     resource_error: str | None = None
                     while not communicate_task.done():
+                        if tool_cancellation_requested():
+                            # The finally block reaps the foreground tree before the
+                            # tool returns. Earlier external effects may still exist.
+                            error = "Foreground command interrupted. Verify any partial effects before retrying."
+                            return BashOutputResult(
+                                success=False, error=error, stdout="", stderr=error, exit_code=-1,
+                            )
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             break

@@ -1102,6 +1102,8 @@ class SessionState(AgentSession):
     _prompt_finished: asyncio.Future[None] | None = field(default=None, init=False, repr=False)
     _history_edit_in_progress: bool = field(default=False, init=False, repr=False)
     _history_cancel_requested: bool = field(default=False, init=False, repr=False)
+    _user_stop_requested: bool = field(default=False, init=False, repr=False)
+    _prompt_turn_id: str = field(default="", init=False, repr=False)
     _history_restore_failed: bool = field(default=False, init=False, repr=False)
     _mcp_apps_closing: bool = field(default=False, init=False, repr=False)
     trace_writer: SessionTraceWriter | None = None
@@ -3033,13 +3035,16 @@ class BoxACPAgent:
         if state._prompt_in_progress or state.run_handle.is_active:
             raise _session_busy_error(session_id)
         state._prompt_in_progress = True
+        state._prompt_turn_id = _meta_string(meta, "turn_id", "turnId")
+        state._user_stop_requested = False
+        state.cancelled = False
         finished = asyncio.get_running_loop().create_future()
         state._prompt_finished = finished
         trace_token = None
         checkpoint_token = None
         try:
             log_store = state.agent.session_log
-            turn_id = _meta_string(meta, "turn_id", "turnId")
+            turn_id = state._prompt_turn_id
             if log_store is not None and (turn_id or context):
                 def bind_input():
                     if turn_id:
@@ -3095,6 +3100,7 @@ class BoxACPAgent:
             if trace_token is not None:
                 reset_session_trace_writer(trace_token)
             state._prompt_in_progress = False
+            state._prompt_turn_id = ""
             if not finished.done():
                 finished.set_result(None)
 
@@ -3183,7 +3189,6 @@ class BoxACPAgent:
         if pending_suggestions is not None and not pending_suggestions.done():
             pending_suggestions.cancel()
         state.follow_up_suggestions_task = None
-        state.cancelled = False
         state.wrap_up_requested = False
         prompt_images = _prompt_image_blocks(params.prompt)
         user_text = "\n".join(
@@ -4156,6 +4161,12 @@ class BoxACPAgent:
     async def cancel(self, session_id: str, **meta: Any) -> None:
         state = self._sessions.get(session_id)
         if state:
+            if meta.get("cancelReason") == "user":
+                target_turn = _meta_string(meta, "turnId", "turn_id")
+                if target_turn and target_turn != (state._prompt_turn_id or state.current_turn_id):
+                    return
+                if state.turn_active and not state.cancelled and not state.utility_session:
+                    state._user_stop_requested = True
             if state._history_edit_in_progress:
                 state._history_cancel_requested = True
             if state.trace_writer is not None:
@@ -5595,6 +5606,7 @@ class BoxACPAgent:
 
         run_options = run_handle.build_run_options(
             llm=llm,
+            user_stop_requested=lambda: state._user_stop_requested,
             summary_llm=pending_summary_llm or state.summary_llm,
             initial_context_transition=initial_context_transition,
             logger=None,  # ACP uses its own logging via the connection
