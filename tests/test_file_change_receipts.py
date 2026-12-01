@@ -328,7 +328,7 @@ async def test_publish_rechecks_permissions_and_scope_after_async_sealing(tmp_pa
 def test_acp_receipts_carry_session_task_and_turn():
     payload = _tool_result_raw_output({'file_changes_version': 2, 'file_changes': []}, '', None,
                                      session_id='session', task_id='task', turn_id='turn')
-    assert payload['session_id'] == 'session' and payload['task_id'] == 'task' and payload['turn_id'] == 'turn'
+    assert payload == {'sessionId': 'session', 'taskId': 'task', 'turnId': 'turn', 'fileChangesVersion': 2, 'fileChanges': []}
 
 
 @pytest.mark.skipif(not hasattr(os, 'mkfifo'), reason='POSIX FIFO')
@@ -408,12 +408,12 @@ async def test_acp_wire_binds_actual_write_to_its_original_tool_and_turn(tmp_pat
     assert response.field_meta['ok'] is True
     start = next(u for u in conn.updates if u.sessionUpdate == 'tool_call' and u.toolCallId == 'writer')
     finish = next(u for u in conn.updates if u.sessionUpdate == 'tool_call_update' and
-                  u.toolCallId == 'writer' and isinstance(u.rawOutput, dict) and u.rawOutput.get('file_changes_version') == 2)
+                  u.toolCallId == 'writer' and isinstance(u.rawOutput, dict) and u.rawOutput.get('fileChangesVersion') == 2)
     assert start.model_dump(by_alias=True)['_meta']['toolName'] == 'write_file'
-    assert finish.rawOutput['task_id'] == start.field_meta['taskId']
-    assert finish.rawOutput['turn_id'] == start.field_meta['turnId']
-    assert finish.rawOutput['session_id'] == session.sessionId
-    assert finish.rawOutput['file_changes'] == [{'path': 'own.txt', 'before_sha256': None, 'after_sha256': digest(b'own')}]
+    assert finish.rawOutput['taskId'] == start.field_meta['taskId']
+    assert finish.rawOutput['turnId'] == start.field_meta['turnId']
+    assert finish.rawOutput['sessionId'] == session.sessionId
+    assert finish.rawOutput['fileChanges'] == [{'path': 'own.txt', 'beforeSha256': None, 'afterSha256': digest(b'own')}]
 
 
 @pytest.mark.asyncio
@@ -501,11 +501,11 @@ async def test_acp_native_revisions_keep_delivery_policy_without_workspace_snaps
             and update.toolCallId == f'writer-{revision}'
             and isinstance(update.rawOutput, dict)
         ]
-        receipt = next(raw for raw in writes if raw.get('file_changes_version') == 2)
-        assert receipt['session_id'] == session.sessionId
-        assert receipt['task_id'] == f'task-{revision}'
-        assert receipt['turn_id'] == f'turn-{revision}'
-        assert receipt['file_changes'][0]['after_sha256'] == digest(target.read_bytes())
+        receipt = next(raw for raw in writes if raw.get('fileChangesVersion') == 2)
+        assert receipt['sessionId'] == session.sessionId
+        assert receipt['taskId'] == f'task-{revision}'
+        assert receipt['turnId'] == f'turn-{revision}'
+        assert receipt['fileChanges'][0]['afterSha256'] == digest(target.read_bytes())
         artifacts = [raw for raw in writes if raw.get('type') == 'artifact']
         if placement in {'intermediate', 'scope'}:
             assert receipt['type'] == 'intermediate_asset'
@@ -519,11 +519,11 @@ async def test_acp_native_revisions_keep_delivery_policy_without_workspace_snaps
             assert len(published) == 1
             artifact = published[0]
             assert artifact['placement'] == placement
-            assert artifact['rel_path'] == 'report.txt'
-            assert artifact['session_id'] == receipt['session_id']
-            assert artifact['task_id'] == receipt['task_id']
-            assert artifact['turn_id'] == receipt['turn_id']
-            assert artifact['sha256'] == receipt['file_changes'][0]['after_sha256']
+            assert artifact['relPath'] == 'report.txt'
+            assert artifact['sessionId'] == receipt['sessionId']
+            assert artifact['taskId'] == receipt['taskId']
+            assert artifact['turnId'] == receipt['turnId']
+            assert artifact['sha256'] == receipt['fileChanges'][0]['afterSha256']
 
 
 @pytest.mark.asyncio
