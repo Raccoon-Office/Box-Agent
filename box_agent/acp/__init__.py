@@ -1358,13 +1358,11 @@ def _bind_user_source_text(state: SessionState, user_request: str) -> None:
 
 def _restored_user_source_text(store: SessionLog, stop: Event | None = None) -> str:
     """Rebuild provenance from accepted user inputs, before model compaction."""
-    from box_agent.session_history import effective_events
-
     def checkpoint() -> None:
         if stop is not None and stop.is_set():
             raise asyncio.CancelledError
 
-    events = effective_events(store.events, checkpoint=checkpoint)
+    events = store._active_events(checkpoint=checkpoint)
     user_inputs = set()
     bound = False
     awaiting_input = True
