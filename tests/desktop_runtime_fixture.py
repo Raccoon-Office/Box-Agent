@@ -349,11 +349,10 @@ def install_fixture(acp, root):
                 }
             return await super().ext_method(method, params)
 
-        async def new_session(self, cwd, mcp_servers=None, additional_directories=None, **meta):
-            should_block = bool(binding_phase and meta.get("fixture_block_binding"))
+        async def _new_session_with_binding(self, params, *, session_id, stored_id=None):
+            should_block = bool(binding_phase and (params.field_meta or {}).get("fixture_block_binding"))
             if should_block and binding_phase == "close":
-                state = next(s for s in self._sessions.values()
-                             if s.upstream_session_id == meta["session_id"])
+                state = self._sessions[session_id]
                 original_close = state.plugin_session.aclose
 
                 async def close():
@@ -363,8 +362,7 @@ def install_fixture(acp, root):
                 state.plugin_session.aclose = close
             token = block_binding.set(should_block)
             try:
-                return await super().new_session(cwd=cwd, mcp_servers=mcp_servers,
-                    additional_directories=additional_directories, **meta)
+                return await super()._new_session_with_binding(params, session_id=session_id, stored_id=stored_id)
             finally:
                 block_binding.reset(token)
 

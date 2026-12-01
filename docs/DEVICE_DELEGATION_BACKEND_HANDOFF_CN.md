@@ -76,7 +76,7 @@ Box-Agent 发出的每条 `session/update` 用 `params.sessionId` 标识正在�
 
 | 报文 / 消费点 | 线上 JSON 路径 | 2c 的动作 |
 | --- | --- | --- |
-| 创建或重绑业务会话 | `session/new.params._meta.businessSessionId` | 调用方指定业务 ID 时按此查找绑定。标准 `params.sessionId` 仍按当前跳标识 ACP 会话。 |
+| 创建或恢复会话 | `session/new.result.sessionId`、`session/resume.params.sessionId` | Agent 分配句柄；2c 保存前端会话与 Agent 句柄的映射。 |
 | 普通轮派发和结束 | `session/prompt.params._meta.turnId`、回执 `result._meta.turnId` | 调用方已指定 ID 时沿用；2c 自行分配轮次时用同一 ID 派发、关联最终回执及入库。`desktopRequestId` 只标识客户端请求。 |
 | 增量输出和自主轮 | `session/update.params.update._meta.turnId`、`_session/state_update.params._meta.turnId` | 两种通知的字段位置不同。正文、工具都可直接归轮，回放帧按回放语义消费。 |
 | 编辑历史 | `params._meta.historyEdit.{targetTurnId,expectedRevisionId}`、成功 `result._meta.historyRevisionId`、冲突 `error.data.historyRevisionId` | 分别识别被编辑的旧轮、期望的历史版本及服务端确认的版本。新输入持有自己的 `turnId`。 |

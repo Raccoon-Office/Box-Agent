@@ -58,14 +58,15 @@ async def test_conversations_continue_after_host_transition(tmp_path, transition
 
         if transition == "rebind":
             previous_id = first
-            first = await bind(adapter, "first")
+            await adapter.resume_session(str(workspace), first)
             assert first == previous_id and adapter._sessions[first] is not old_state
             assert old_state._closed
         elif transition == "restart_adapter":
             await adapter.aclose()
             assert old_state._closed
             adapter = make_adapter()
-            first, peer = await bind(adapter, "first"), await bind(adapter, "peer")
+            await adapter.resume_session(str(workspace), first)
+            await adapter.resume_session(str(workspace), peer)
 
         assert users(adapter, first) == first_history
         assert users(adapter, peer) == peer_history

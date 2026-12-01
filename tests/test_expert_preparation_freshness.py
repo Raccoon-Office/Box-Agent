@@ -67,13 +67,13 @@ async def host(tmp_path, monkeypatch):
 @pytest.mark.parametrize("entry", ["new_session", "load_session", "resume_session"])
 async def test_same_process_retries_uploaded_skill_for_each_session_entry(host, tmp_path, entry):
     cwd = str(tmp_path / "workspace")
-    first = await host.new_session(cwd=cwd, businessSessionId="stable-chat")
+    first = await host.new_session(cwd=cwd)
     original = host._sessions[first.sessionId]
     call = getattr(host, entry)
-    session_id = "stable-chat" if entry == "new_session" else first.sessionId
+    params = {} if entry == "new_session" else {"session_id": first.sessionId}
 
     async def prepare():
-        return await call(cwd=cwd, **{("businessSessionId" if entry == "new_session" else "session_id"): session_id}, expert=expert())
+        return await call(cwd=cwd, **params, expert=expert())
 
     with pytest.raises(RequestError) as error:
         await prepare()
@@ -86,7 +86,7 @@ async def test_same_process_retries_uploaded_skill_for_each_session_entry(host, 
     (directory / "references/style.txt").write_text("UPLOAD_REFERENCE_OK", encoding="utf-8")
     assert host._skill_loader.get_skill("review") is None
     response = await prepare()
-    current = host._sessions[first.sessionId]
+    current = host._sessions[response.sessionId if entry == "new_session" else first.sessionId]
     assert current is not original
     assert current.expert_context.expert.id == "user-editor"
     assert response.field_meta["expertContext"]["expert"]["id"] == "user-editor"
@@ -99,7 +99,7 @@ async def test_same_process_retries_uploaded_skill_for_each_session_entry(host, 
 @pytest.mark.asyncio
 async def test_uploading_a_reported_child_dependency_allows_same_process_retry(host, tmp_path):
     write_skill(tmp_path / "user-skills", "review", required=["evidence"])
-    params = {"cwd": str(tmp_path / "workspace"), "businessSessionId": "child-upload-chat", "expert": expert()}
+    params = {"cwd": str(tmp_path / "workspace"), "expert": expert()}
     with pytest.raises(RequestError) as error:
         await host.new_session(**params)
     item = error.value.data["dependencies"][0]
@@ -142,7 +142,7 @@ async def test_initialize_does_not_wait_for_first_skill_discovery(host):
 async def test_refresh_timeout_never_uses_old_catalog_or_retires_live_session(host, tmp_path, monkeypatch, entry):
     write_skill(tmp_path / "user-skills", "review")
     cwd = str(tmp_path / "workspace")
-    first = await host.new_session(cwd=cwd, businessSessionId="stable-chat", expert=expert())
+    first = await host.new_session(cwd=cwd, expert=expert())
     original = host._sessions[first.sessionId]
     loader = host._skill_loader
     calls = []
@@ -154,7 +154,7 @@ async def test_refresh_timeout_never_uses_old_catalog_or_retires_live_session(ho
     monkeypatch.setattr(loader, "avalidate_references", unfinished)
     call = getattr(host, entry)
     with pytest.raises(RequestError) as error:
-        await call(cwd=cwd, **({"businessSessionId": "stable-chat"} if entry == "new_session" else {"session_id": first.sessionId}),
+        await call(cwd=cwd, **({} if entry == "new_session" else {"session_id": first.sessionId}),
                    expert=expert())
     assert error.value.data["code"] == "SKILL_VALIDATION_TIMEOUT"
     assert calls == [((), False)]
@@ -167,7 +167,7 @@ async def test_refresh_timeout_never_uses_old_catalog_or_retires_live_session(ho
 async def test_slow_scan_times_out_without_blocking_initialize_or_replacing_session(host, tmp_path, monkeypatch):
     write_skill(tmp_path / "user-skills", "review")
     cwd = str(tmp_path / "workspace")
-    first = await host.new_session(cwd=cwd, businessSessionId="slow-refresh-chat")
+    first = await host.new_session(cwd=cwd)
     original = host._sessions[first.sessionId]
     loader = host._skill_loader
     loader.validation_timeout_seconds = 0.03
@@ -181,7 +181,7 @@ async def test_slow_scan_times_out_without_blocking_initialize_or_replacing_sess
         return signature(source)
 
     monkeypatch.setattr(loader, "_source_signature", blocked_signature)
-    preparation = asyncio.create_task(host.new_session(cwd=cwd, businessSessionId="slow-refresh-chat", expert=expert()))
+    preparation = asyncio.create_task(host.new_session(cwd=cwd, expert=expert()))
     try:
         assert await asyncio.to_thread(entered.wait, 1)
         initialized = await asyncio.wait_for(host.initialize(protocol_version=1), timeout=0.25)

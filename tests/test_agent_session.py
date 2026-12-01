@@ -289,7 +289,7 @@ async def test_model_switch_keeps_explicit_session_budget_after_default_changes(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["fits", "compacts", "recheck_rejects"])
-@pytest.mark.parametrize("entrypoint", ["prompt", "resume", "resume_twice", "load", "new"])
+@pytest.mark.parametrize("entrypoint", ["prompt", "resume", "resume_twice", "load"])
 async def test_acp_narrower_model_commits_only_after_the_complete_request_fits(tmp_path, case, entrypoint):
     from box_agent.acp import BoxACPAgent
     from box_agent.schema import Message
@@ -347,17 +347,11 @@ async def test_acp_narrower_model_commits_only_after_the_complete_request_fits(t
     if entrypoint != "prompt":
         session.agent.session_log.append_unlogged_messages(session.agent.messages[1:], turn=0, step=None)
         session.agent.session_log.flush()
-        if entrypoint == "new":
-            await adapter.new_session(
-                cwd=str(tmp_path), businessSessionId="context-transition-test",
-                llmBinding=target_binding, executionProfile="deep",
-            )
-        else:
-            restore = adapter.resume_session if entrypoint.startswith("resume") else adapter.load_session
-            await restore(cwd=str(tmp_path), session_id=response.sessionId,
-                          llmBinding=target_binding, executionProfile="deep")
-            if entrypoint == "resume_twice":
-                await restore(cwd=str(tmp_path), session_id=response.sessionId, executionProfile="deep")
+        restore = adapter.resume_session if entrypoint.startswith("resume") else adapter.load_session
+        await restore(cwd=str(tmp_path), session_id=response.sessionId,
+                      llmBinding=target_binding, executionProfile="deep")
+        if entrypoint == "resume_twice":
+            await restore(cwd=str(tmp_path), session_id=response.sessionId, executionProfile="deep")
         session = adapter._sessions[response.sessionId]
 
     prompt = [{"type": "text", "text": "Keep this pending message."}]

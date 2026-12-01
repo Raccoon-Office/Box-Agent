@@ -70,7 +70,7 @@ async def wire_session(tmp_path, host, llm=None, tools=(), *, include_memory_too
         assert initialized["result"]["_meta"]["desktopMemory"]["enabled"] is True
         assert adapter._client_info.name == "office-desktop"
         opened = await request("session/new", {"cwd": str(tmp_path), "mcpServers": [],
-                                               "_meta": {"businessSessionId": "input-provenance"}})
+                                               "_meta": {}})
         session_id = opened["result"]["sessionId"]
         yield request, adapter._sessions[session_id], session_id
     finally:

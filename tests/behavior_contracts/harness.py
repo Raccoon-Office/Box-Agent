@@ -258,7 +258,7 @@ class BoxEngine:
     async def open(self, workspace: Path, identity: str) -> str:
         workspace.mkdir(parents=True, exist_ok=True)
         result = await self.rpc('session/new', {'cwd': str(workspace), 'mcpServers': [], '_meta': {
-            'businessSessionId': identity, 'permissionMode': 'default',
+            'permissionMode': 'default',
             'filesystemPolicy': {'sessionWorkspaceRoot': str(workspace),
                                   'allowedDirectories': [], 'filesystemScope': 'session_workspace'},
             'followUpSuggestions': False}})
