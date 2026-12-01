@@ -998,12 +998,15 @@ def test_equally_bound_team_packages_preserve_existing_order(tmp_path):
 
 @pytest.mark.parametrize("team_key", ["expert_team", "expertTeam"])
 @pytest.mark.parametrize("member_key", ["memberId", "member_id"])
-def test_expert_team_rejects_undefined_required_members(team_key, member_key):
+@pytest.mark.parametrize("valid_prefix_count", [0, 12])
+def test_expert_team_rejects_undefined_required_members(team_key, member_key, valid_prefix_count):
     team = {
         "id": "review-team", "name": "Review team",
         "leader": {"id": "lead", "name": "Lead"},
         "members": [{"id": "present", "name": "Present"}],
         "orchestration": {"workstreams": [
+            *[{member_key: "present", "title": f"Review {index}", "required": True}
+              for index in range(valid_prefix_count)],
             {member_key: " missing ", "title": "Required review", "required": True},
             {member_key: "missing", "title": "Second review", "required": True},
             {member_key: "another", "title": "Required delivery", "required": True},
@@ -1015,6 +1018,37 @@ def test_expert_team_rejects_undefined_required_members(team_key, member_key):
     assert error.value.code == "EXPERT_TEAM_INVALID_MEMBER_REFERENCE"
     assert error.value.team_id == "review-team"
     assert error.value.missing_member_ids == ["missing", "another"]
+
+
+def test_team_keeps_all_members_stages_and_workstreams_through_prompt_and_metadata():
+    members = [{"id": f"member-{index}", "name": f"Member {index}"} for index in range(13)]
+    stages = [{"id": f"stage-{index}", "title": f"Stage {index}", "owner": member["id"]}
+              for index, member in enumerate(members)]
+    workstreams = [{"memberId": member["id"], "title": f"Workstream {index}", "required": True}
+                   for index, member in enumerate(members)]
+    context = ExpertSessionContext.from_meta({"expertTeam": {
+        "id": "review-team", "name": "Review team", "members": members,
+        "orchestration": {"stages": stages, "workstreams": workstreams},
+    }})
+    team = context.team
+    member_ids = [member["id"] for member in members]
+    stage_ids = [stage["id"] for stage in stages]
+    assert [member.id for member in team.members] == member_ids
+    assert [stage.id for stage in team.orchestration.stages] == stage_ids
+    assert [stream.member_id for stream in team.orchestration.workstreams] == member_ids
+    rendered = context.render_prompt()
+    assert all(member["name"] in rendered for member in members)
+    assert all(stage["title"] in rendered for stage in stages)
+    assert all(stream["title"] in rendered for stream in workstreams)
+    metadata = context.to_metadata()["expert_team"]
+    assert [member["id"] for member in metadata["members"]] == member_ids
+    assert metadata["orchestration"]["stage_count"] == 13
+    assert metadata["orchestration"]["workstream_count"] == 13
+    assert [stream["member_id"] for stream in metadata["orchestration"]["required_workstreams"]] == member_ids
+    progress = context.team_progress_payload()
+    assert [member["id"] for member in progress["members"]] == member_ids
+    assert [stage["id"] for stage in progress["orchestration"]["stages"]] == stage_ids
+    assert [stream["member_id"] for stream in progress["orchestration"]["workstreams"]] == member_ids
 
 
 def test_expert_team_accepts_required_leader_and_member_workstreams():

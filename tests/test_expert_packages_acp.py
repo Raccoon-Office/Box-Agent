@@ -1233,9 +1233,12 @@ async def test_dependency_preflight_error_keeps_acp_connection_and_sessions_usab
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["new_session", "load_session", "resume_session"])
-@pytest.mark.parametrize("kind", ["expert", "team"])
-async def test_downloaded_tail_tool_rejection_preserves_logs_and_acp_sessions(
-    host, tmp_path, monkeypatch, entry, kind,
+@pytest.mark.parametrize("kind,tail", [
+    ("expert", "tool"), ("team", "tool"),
+    ("team", "member"), ("team", "workstream"),
+])
+async def test_tail_expert_declarations_preserve_logs_and_acp_sessions(
+    host, tmp_path, monkeypatch, entry, kind, tail,
 ):
     from acp.agent.connection import AgentSideConnection
     from acp.client.connection import ClientSideConnection
@@ -1272,23 +1275,60 @@ async def test_downloaded_tail_tool_rejection_preserves_logs_and_acp_sessions(
         assert set(enabled) <= original.agent.tools.keys()
         assert "bash" not in original.agent.tools
 
-        # The bundled method and eleven enabled tools put bash in position 13.
-        body = archive_bytes(kind, tool_requests=[*enabled, "bash"])
-        transport = httpx.MockTransport(lambda request: httpx.Response(200, content=body))
+        if tail == "workstream":
+            selected = {"expertTeam": {
+                "id": "tail-team", "name": "Tail team",
+                "members": [{"id": f"member-{index}", "name": f"Member {index}"}
+                            for index in range(1, 14)],
+                "orchestration": {
+                    "stages": [{"id": f"stage-{index}", "title": f"Stage {index}"}
+                               for index in range(1, 14)],
+                    "workstreams": [{"memberId": f"member-{index}", "title": f"Workstream {index}",
+                                     "required": True} for index in range(1, 14)],
+                },
+            }}
+            selected["expertTeam"]["orchestration"]["workstreams"][-1]["memberId"] = "missing-member"
+        else:
+            # The bundled method and eleven enabled tools put bash in position 13.
+            body = archive_bytes(kind, tool_requests=[*enabled, "bash"] if tail == "tool" else [])
+            if tail == "member":
+                with zipfile.ZipFile(io.BytesIO(body)) as archive:
+                    files = {name: archive.read(name) for name in archive.namelist()}
+                manifest = json.loads(files[".box-agent-plugin/plugin.json"])
+                template = manifest["agents"][1]
+                members = [{**template, "id": f"member-{index}"} for index in range(1, 14)]
+                members[-1]["toolRequests"] = ["bash"]
+                manifest["agents"] = [manifest["agents"][0], *members]
+                manifest["team"]["memberAgents"] = [member["id"] for member in members]
+                files[".box-agent-plugin/plugin.json"] = json.dumps(manifest).encode()
+                files["files.json"] = json.dumps([
+                    {"path": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                    for name, data in files.items() if name != "files.json"
+                ]).encode()
+                stream = io.BytesIO()
+                with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
+                    for name, data in files.items():
+                        archive.writestr(name, data)
+                body = stream.getvalue()
+            transport = httpx.MockTransport(lambda request: httpx.Response(200, content=body))
 
-        async def prepare_meta(meta):
-            return await packages.prepare_expert_meta(meta, transport=transport)
+            async def prepare_meta(meta):
+                return await packages.prepare_expert_meta(meta, transport=transport)
 
-        monkeypatch.setattr(acp_module, "prepare_expert_meta", prepare_meta)
-        key = "expert" if kind == "expert" else "expertTeam"
-        selected = {key: reference(body)}
+            monkeypatch.setattr(acp_module, "prepare_expert_meta", prepare_meta)
+            key = "expert" if kind == "expert" else "expertTeam"
+            selected = {key: reference(body)}
         call = getattr(client, entry)
         params = {"cwd": cwd, **binding_id(entry, first.sessionId), **selected}
         with pytest.raises(RequestError) as error:
             await asyncio.wait_for(call(**params), 10)
-        assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
-        assert [(item["name"], item["source"], item["state"], item["required"])
-                for item in error.value.data["dependencies"]] == [("bash", "TOOL", "unavailable", True)]
+        if tail == "workstream":
+            assert error.value.data["code"] == "EXPERT_TEAM_INVALID_MEMBER_REFERENCE"
+            assert error.value.data["missingMemberIds"] == ["missing-member"]
+        else:
+            assert error.value.data["code"] == "EXPERT_DEPENDENCIES_NOT_READY"
+            assert [(item["name"], item["source"], item["state"], item["required"])
+                    for item in error.value.data["dependencies"]] == [("bash", "TOOL", "unavailable", True)]
         assert host._sessions.keys() == states_before.keys()
         assert all(host._sessions[key] is state for key, state in states_before.items())
         assert original.expert_context is context_before
@@ -1301,15 +1341,28 @@ async def test_downloaded_tail_tool_rejection_preserves_logs_and_acp_sessions(
             assert response.stopReason == "end_turn"
             assert await asyncio.wait_for(received_text.get(), 10) == (session_id, "done")
 
-        host._config.tools.enable_bash = True
+        if tail == "workstream":
+            selected["expertTeam"]["orchestration"]["workstreams"][-1]["memberId"] = "member-13"
+        else:
+            host._config.tools.enable_bash = True
         retried = await asyncio.wait_for(call(**params), 10)
         session_id = retried.sessionId if entry == "new_session" else first.sessionId
         current = host._sessions[session_id]
-        profile = (current.expert_context.expert if kind == "expert"
-                   else current.expert_context.team.leader)
-        assert profile.default_skills == [f"method-{kind}", *enabled, "bash"]
-        assert set([*enabled, "bash"]) <= current.agent.tools.keys()
-        assert (await current.agent.tools["get_skill"].execute(f"method-{kind}")).success
+        if tail in {"member", "workstream"}:
+            team = current.expert_context.team
+            assert [member.id for member in team.members] == [f"member-{index}" for index in range(1, 14)]
+        if tail == "workstream":
+            assert len(team.orchestration.stages) == len(team.orchestration.workstreams) == 13
+            assert team.orchestration.workstreams[-1].member_id == "member-13"
+            assert "Workstream 13" in current.agent.system_prompt
+            assert "Stage 13" in current.agent.system_prompt
+        else:
+            profile = (current.expert_context.expert if kind == "expert"
+                       else current.expert_context.team.members[-1] if tail == "member"
+                       else current.expert_context.team.leader)
+            assert profile.default_skills == [f"method-{kind}", *(enabled if tail == "tool" else []), "bash"]
+            assert set([*enabled, "bash"]) <= current.agent.tools.keys()
+            assert (await current.agent.tools["get_skill"].execute(f"method-{kind}")).success
     finally:
         await host.aclose()
         await client.close()

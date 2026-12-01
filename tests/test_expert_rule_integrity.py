@@ -136,13 +136,10 @@ def test_duplicate_visible_workflow_retains_permission_only_for_declared_steps()
     assert "Workflow steps explicitly marked visible" not in hidden_team.render_prompt()
 
 
-def test_short_identity_fields_and_structural_limits_keep_existing_validation():
+def test_short_identity_fields_keep_existing_validation():
     meta = {"id": "i" * 100, "name": "n" * 150, "revision": "r" * 150}
     expert = ExpertProfile.from_meta(meta)
     assert len(expert.id) == 80 and len(expert.name) == len(expert.revision) == 120
-    team = ExpertTeamProfile.from_meta({"name": "Team", "members":
-        [{"id": str(i), "name": f"Member {i}"} for i in range(20)]})
-    assert len(team.members) == 12
 
 
 @pytest.mark.parametrize("profile_type,field,attr", [

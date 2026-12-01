@@ -8,7 +8,6 @@ from typing import Any
 
 
 _MAX_TEXT = 2000
-_MAX_ITEMS = 12
 _EXPERT_TEAM_EXECUTION_MODES = {"advisory", "orchestrated", "review_panel"}
 
 
@@ -343,7 +342,7 @@ class ExpertTeamOrchestration:
             stage
             for stage in (ExpertTeamWorkflowStage.from_meta(item) for item in raw.get("stages", []))
             if stage is not None
-        ][:_MAX_ITEMS]
+        ]
         workstreams = []
         for index, item in enumerate(raw.get("workstreams", [])):
             stream = ExpertTeamWorkstream.from_meta(item)
@@ -351,7 +350,6 @@ class ExpertTeamOrchestration:
                 workstreams.append(stream)
             elif isinstance(item, dict) and _clean_bool(item.get("required")):
                 raise ExpertTeamValidationError(team_id, [], invalid_workstream_index=index)
-        workstreams = workstreams[:_MAX_ITEMS]
         review_checklist = _rule_list(raw.get("reviewChecklist") or raw.get("review_checklist"))
         trigger = _rule_text(raw.get("trigger"))
         if not trigger and not stages and not workstreams and not review_checklist:
@@ -508,7 +506,7 @@ class ExpertTeamProfile:
             member
             for member in (ExpertTeamMember.from_meta(item) for item in raw.get("members", []))
             if member is not None
-        ][:_MAX_ITEMS]
+        ]
         leader = ExpertTeamMember.from_meta(raw.get("leader"))
         orchestration = ExpertTeamOrchestration.from_meta(raw.get("orchestration"), team_id=team_id)
         if orchestration:
