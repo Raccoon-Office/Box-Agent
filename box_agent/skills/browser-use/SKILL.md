@@ -87,7 +87,9 @@ In a fresh REPL, run the initialization shown above once. For user mode, use
 - Work on the current page in either mode: `tab = await browser.getTab("current");`
 
 Binding displays a snapshot or, for a named managed tab with a pending modal,
-its modal notice. To navigate a bound managed tab to a known URL, run
+its modal notice. If it reports only the modal, handle the observed dialog on
+that tab according to the user's intent, then read a fresh snapshot. To navigate
+a bound managed tab to a known URL, run
 `await tab.goto(url); await tab.getState();`. Reserve `newTab` for a new page.
 For a field, use `await tab.fill(ref, text)` directly. A click consumes its ref,
 including inside the same cell. Use a new snapshot before any subsequent ref action.
@@ -108,7 +110,8 @@ A URL given as the expected current page is a check on page identity. For that r
 
 ### Managed multi-tab workflow
 
-Opening or closing a tab expires previous managed IDs. On `StaleTab` or
+Opening or closing a tab expires previous managed IDs. An independent redirect
+can also expire an ID while the tab count stays the same. On `StaleTab` or
 `HandleScopeMismatch`, use the managed manual's list-and-rebind example:
 inspect the latest URL, title and active status in `browser.listTabs()`, then assign
 `tab = await browser.getTab(id)` using its fresh ID. Inspect ambiguous matches.
@@ -146,7 +149,7 @@ is available only in managed mode.
 | `StaleObservation` | In a new cell run only `await tab.getState()` on the intended page. Read its returned snapshot. In the next cell copy the target's complete ref from that output. A literal copied before the refresh still refers to the old snapshot. |
 | File chooser already open | Use `tab.uploadFile(null, path)` on the same tab. Snapshots or a second click may fail while the chooser is open. To open it from the page, use `tab.uploadFile(ref, path)` with the latest ref of its control. Use an existing, user-selected file in the session workspace. |
 | Target outside a nonzero viewport | Confirm the intended page, scroll the target into view, then get a new ref before clicking. |
-| `BROWSER_VIEW_EMPTY` or a more specific empty-capture code | Check the intended view and viewport dimensions. For a zero viewport restore the panel and retry once. With positive dimensions, keep the layout and report the capture error alongside the snapshot evidence. |
+| `BROWSER_VIEW_EMPTY` or a more specific empty-capture code | Bring the intended task and its managed view into view. Check the viewport dimensions. For a zero viewport, restore the panel and retry once after layout recovers. With positive dimensions, keep the layout and report the capture error alongside the snapshot evidence. |
 
 Write top-level `await` statements without a top-level `return`. If using an
 async IIFE, await the IIFE itself.
@@ -162,11 +165,11 @@ Background operations default to headless unless the host provides an integrated
 Use the discovered `mcp_config` tool with the following target inputs via the current tool interface.
 
 1. Call `mcp_config(action="inspect_browser")`. Prefer `source=runtime`; a config-file result does not prove a running browser exists.
-2. Use `mcp_config(action="set_browser_mode", mode="headed")` for a visible window, or `mode="headless"` for an explicitly background operation. This verifies browser startup for the current session; it does not modify global configuration or restart other sessions.
-3. Switching an existing session resets tabs, cookies, login, forms and old element refs. Explain this before switching when the session contains user work; do not imply a seamless state transfer. If preserving unsaved work is required, keep the current mode.
-4. After a successful switch with `state_reset=true`, navigate afresh to the task URL and obtain a new snapshot. Never reuse old refs. No page state is automatically restored.
+2. Use `mcp_config(action="set_browser_mode", mode="headed")` or `mode="headless"` to request the launch mode. This verifies startup for the current session. It does not modify global configuration or restart other sessions. In the desktop client the host controls panel visibility in either mode.
+3. A restart can lose open tabs, unsaved forms and element refs. Keep the current session when the user's unsaved work must be preserved.
+4. After `state_reset=true`, reopen the intended URL, bind the tab again and take a fresh snapshot. The embedded host can retain cookies in its profile. Verify the page's login state before reporting it.
 5. If switching is unsupported or fails, report that a visible window has not been verified. Do not patch global MCP arguments, create duplicate config entries, or silently use the user's real browser.
-6. Confirm the integrated page is presented or that the headed launch succeeded before claiming the page is visible. Headless navigation means “已在后台访问页面”. Do not suggest enabling Playwright when runtime tools are already working.
+6. Confirm that the host or the user can see the intended page before reporting it as visible. If the page was accessed in the background, say “已在后台访问页面”. Do not suggest enabling Playwright when runtime tools are already working.
 
 ## Recover from headless-only failures
 
@@ -174,6 +177,6 @@ Use headed recovery when the current managed MCP is headless and there is concre
 
 If the verification page is visible, leave it open and wait for the user. If headless and the current page cannot be shown, use the switch procedure above once; after a reset reopen only the original navigation URL. Never replay the click, form submission or purchase that led to the challenge. After the user confirms completion, take a fresh snapshot in the same browser and verify the page before continuing. Do not solve, outsource, or circumvent the verification.
 
-Window mode is session-local and lasts until the session/runtime closes. Host configuration remains the default for new sessions. Even with `mode=headed`, `isolated=true` still means an independent managed Chromium that does not inherit the user's Chrome login state.
+Window mode is session-local and lasts until the session/runtime closes. Host configuration remains the default for new sessions. The managed browser uses its own profile, separate from the user's Chrome login.
 
 Describe the two modes to users as the independent browser and their currently logged-in browser.

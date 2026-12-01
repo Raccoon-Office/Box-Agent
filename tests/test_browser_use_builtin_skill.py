@@ -114,8 +114,10 @@ def test_browser_intent_preloads_full_builtin_instructions() -> None:
     assert "There are exactly two browser modes" in rendered.system_prompt
     assert "Playwright MCP" in rendered.system_prompt
     assert "Recover from headless-only failures" in rendered.system_prompt
-    assert "Switching an existing session resets tabs, cookies, login, forms" in rendered.system_prompt
-    assert "No page state is automatically restored" in rendered.system_prompt
+    assert "the host controls panel visibility in either mode" in rendered.system_prompt
+    assert "A restart can lose open tabs, unsaved forms and element refs" in rendered.system_prompt
+    assert "reopen the intended URL, bind the tab again and take a fresh snapshot" in rendered.system_prompt
+    assert "Verify the page's login state before reporting it" in rendered.system_prompt
     assert "Retry the blocked step once in headed mode" not in rendered.system_prompt
     assert "Do not solve, outsource, or circumvent the verification" in rendered.system_prompt
     assert "submitting retain their confirmation requirements" in rendered.system_prompt
