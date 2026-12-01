@@ -82,9 +82,9 @@ def normalize(payload: dict, workspace: Path) -> dict:
     """Remove the per-run workspace path and current date."""
     text = _compact(payload)
     for path in sorted({str(workspace.resolve()), str(workspace)}, key=len, reverse=True):
-        text = text.replace(path, "<WORKSPACE>")
+        text = text.replace(json.dumps(path, ensure_ascii=False)[1:-1], "<WORKSPACE>")
     for path in sorted({str(workspace.parent.resolve()), str(workspace.parent)}, key=len, reverse=True):
-        text = text.replace(path, "<ROOT>")
+        text = text.replace(json.dumps(path, ensure_ascii=False)[1:-1], "<ROOT>")
     text = re.sub(r"<current_date>\d{4}-\d{2}-\d{2}</current_date>",
                   "<current_date><DATE></current_date>", text)
     return json.loads(text)
