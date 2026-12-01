@@ -203,6 +203,36 @@ class RoutedModel:
 
 
 @pytest.mark.asyncio
+async def test_malformed_envelopes_explain_the_correction_before_dispatch():
+    from box_agent.events import ToolCallResult
+    from box_agent.runtime import run_agent_loop
+
+    executed = []
+
+    class Recording(Deferred):
+        async def execute(self, value):
+            executed.append(value)
+            return ToolResult(success=True, content=value)
+
+    manager, tools, ref = await prepared_runtime(Recording())
+    outer_title = call(ref, '{"value":"misplaced title"}')
+    outer_title.function.arguments["title"] = "unexpected"
+    object_input = call(ref, {"value": "unserialized"})
+    valid = call(ref, '{"value":"corrected"}')
+    outer_title.id, object_input.id, valid.id = "outer", "object", "valid"
+    results = {
+        event.tool_call_id: event async for event in run_agent_loop(
+            llm=RoutedModel([outer_title, object_input, valid]), tools=tools,
+            tool_exposure_manager=manager, messages=[Message(role="user", content="go")],
+            max_steps=2,
+        ) if isinstance(event, ToolCallResult)
+    }
+    assert not results["outer"].success and "unexpected outer fields ['title']" in results["outer"].error
+    assert not results["object"].success and "JSON string" in results["object"].error
+    assert results["valid"].success and executed == ["corrected"]
+
+
+@pytest.mark.asyncio
 async def test_routed_hook_sees_real_name_and_arguments_and_validation_after_change():
     from box_agent.events import ToolCallResult
     from box_agent.hooks import BaseHook
