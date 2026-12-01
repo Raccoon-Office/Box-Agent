@@ -1,3 +1,8 @@
+import asyncio
+import json
+import re
+import socket
+from pathlib import Path
 from unittest.mock import AsyncMock
 from uuid import UUID
 
@@ -9,6 +14,89 @@ from acp.schema import AgentMessageChunk, TextContentBlock
 
 from box_agent.acp.wire_fields import permission_input, request_metadata, response_metadata
 from tests.test_acp_history_edit import CaptureLLM, adapter
+
+
+def test_expert_handoff_examples_use_canonical_metadata_and_returned_session_id():
+    document = Path(__file__).resolve().parents[1] / "docs/integration/expert-packages.md"
+    examples = [json.loads(block) for block in re.findall(r"```json\n(.*?)\n```", document.read_text(encoding="utf-8"), re.S)]
+    requests = [example for example in examples if "method" in example]
+    for request in requests:
+        meta = request["params"].get("_meta", {})
+        assert "session_id" not in meta and "sessionId" not in meta
+        decoded = request_metadata(meta)
+        if "expertTeam" in meta:
+            assert decoded["expert_team"] == meta["expertTeam"]
+
+    created = next(example["result"] for example in examples if "sessionId" in example.get("result", {}))
+    assert UUID(created["sessionId"]).version == 7
+    expert = next(request["params"]["_meta"]["expert"] for request in requests
+                  if request["method"] == "session/new" and "expert" in request["params"]["_meta"])
+    assert created["_meta"]["expertContext"]["expert"]["id"] == expert["id"]
+    followups = [request for request in requests if request["method"] in ("session/prompt", "session/resume")]
+    assert {request["method"] for request in followups} == {"session/prompt", "session/resume"}
+    assert all(request["params"]["sessionId"] == created["sessionId"] for request in followups)
+
+
+@pytest.mark.asyncio
+async def test_expert_wire_contract_rejects_old_team_field_without_disrupting_peer_session(tmp_path):
+    from acp.connection import Connection
+    from box_agent.acp.stdio_compat import StdioTransport
+
+    updates = []
+
+    async def on_message(method, params, notification):
+        if method == "session/update":
+            updates.append(params)
+
+    host = adapter(tmp_path, CaptureLLM())
+    local, remote = socket.socketpair()
+    client_reader, client_writer = await asyncio.open_connection(sock=local)
+    agent_reader, agent_writer = await asyncio.open_connection(sock=remote)
+    server = AgentSideConnection(host, StdioTransport(agent_reader, agent_writer), use_unstable_protocol=True)
+    host._conn = server
+    client = Connection(on_message, StdioTransport(client_reader, client_writer))
+
+    async def call(method, params):
+        return await asyncio.wait_for(client.send_request(method, params), 10)
+
+    try:
+        initialized = await call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        assert initialized["_meta"]["expertPackageDownload"] == 1
+        assert "expert_package_download" not in initialized["_meta"]
+        peer = await call("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+        original = host._sessions[peer["sessionId"]]
+        team = {"id": "review-team", "name": "Review team", "leader": {"id": "lead", "name": "Lead"}}
+        with pytest.raises(RequestError, match="Expected ACP field expertTeam") as error:
+            await call("session/new", {"cwd": str(tmp_path), "mcpServers": [], "_meta": {"expert_team": team}})
+        assert error.value.code == -32602
+        assert host._sessions[peer["sessionId"]] is original
+        reply = await call("session/prompt", {
+            "sessionId": peer["sessionId"], "prompt": [{"type": "text", "text": "continue"}],
+            "_meta": {"turnId": "peer-turn"},
+        })
+        assert reply["stopReason"] == "end_turn"
+        assert any(update["sessionId"] == peer["sessionId"] and
+                   update["update"]["sessionUpdate"] == "agent_message_chunk" for update in updates)
+
+        created = await call("session/new", {
+            "cwd": str(tmp_path), "mcpServers": [], "_meta": {"expertTeam": team, "hostCapabilities": {}},
+        })
+        assert UUID(created["sessionId"]).version == 7
+        assert created["_meta"]["expertContext"]["expertTeam"]["id"] == team["id"]
+        assert "expert_context" not in created["_meta"]
+        assert "expert_team" not in created["_meta"]["expertContext"]
+        resumed = await call("session/resume", {
+            "sessionId": created["sessionId"], "cwd": str(tmp_path), "mcpServers": [],
+            "_meta": {"expertTeam": team},
+        })
+        assert resumed["_meta"]["expertContext"]["expertTeam"]["id"] == team["id"]
+    finally:
+        await host.aclose()
+        await client.close()
+        await server.close()
+        client_writer.close()
+        agent_writer.close()
+        await asyncio.gather(client_writer.wait_closed(), agent_writer.wait_closed())
 
 
 @pytest.mark.asyncio
