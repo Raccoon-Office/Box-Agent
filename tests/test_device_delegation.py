@@ -3158,6 +3158,73 @@ async def test_waiting_input_is_ready_for_get_and_wait_and_clears_when_the_child
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("host_resumes_first", [False, True])
+async def test_unknown_dispatch_releases_idle_writer_and_late_result_wakes_once(tmp_path, monkeypatch, host_resumes_first):
+    from acp import text_block
+    from box_agent.acp import BoxACPAgent
+    from box_agent.auth import current_request_org
+    from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
+    from examples.device_parent_demo import DeterministicLLM
+
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    dispatches = []
+    wake_orgs = []
+
+    class Connection:
+        async def ext_method(self, method, params):
+            assert method == "device/request" and params["operation"] == "session.start"
+            dispatches.append(params["operationId"])
+            raise asyncio.TimeoutError
+
+        async def session_update(self, *args, **kwargs):
+            pass
+
+    class Model(DeterministicLLM):
+        async def generate_stream(self, messages, *args, **kwargs):
+            if any(message.name == "device_wake" for message in messages):
+                wake_orgs.append(current_request_org())
+            async for event in super().generate_stream(messages, *args, **kwargs):
+                yield event
+
+    config = Config(tools=ToolsConfig(), llm=LLMConfig(api_key="test"),
+                    agent=AgentConfig(workspace_dir=str(tmp_path)))
+    host = BoxACPAgent(Connection(), config, Model(), [], "test")
+    host._MAX_IDLE_SESSIONS = 1
+    try:
+        session = await host.new_session(str(tmp_path), device={"version": 1}, idleSessionResume=True)
+        sid = session.session_id
+        old = host._sessions[sid]
+        reply = await host.prompt(sid, [text_block('{"deviceId":"d","instruction":"begin"}')],
+                                  turnId="parent", org="team-a")
+        assert reply.stop_reason == "end_turn"
+        if old.device_wake_task is not None:
+            await asyncio.wait_for(old.device_wake_task, 5)
+        operation_id, = dispatches
+        assert old.device_delegations.operations[operation_id]["status"] == "unknown_delivery"
+
+        await host.new_session(str(tmp_path))
+        await asyncio.gather(*tuple(host._retirements.values()))
+        assert sid not in host._sessions and old.agent.session_log._handle.closed
+
+        if host_resumes_first:
+            await host.resume_session(str(tmp_path), sid, device={"version": 1}, idleSessionResume=True, org="team-b")
+        event = {"version": 1, "sessionId": sid, "event": {
+            **target(), "operationId": operation_id, "seq": 1, "status": "succeeded", "summary": "Complete",
+        }}
+        for _ in range(2):
+            assert await host.ext_method("device/event", event) == {"recorded": True}
+            state = host._sessions[sid]
+            if state.device_wake_task is not None:
+                await asyncio.wait_for(state.device_wake_task, 5)
+        assert state is not old
+        assert state.device_delegations._consumed_seq(target()) == 1
+        assert wake_orgs == ["team-a"]
+        assert dispatches == [operation_id]
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("during_parent_turn", [True, False])
 async def test_waiting_input_reaches_the_model_once_and_does_not_end_the_child(
     tmp_path, during_parent_turn, monkeypatch,
