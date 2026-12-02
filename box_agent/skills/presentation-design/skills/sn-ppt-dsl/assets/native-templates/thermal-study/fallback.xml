@@ -1,0 +1,150 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="fallback">
+  <style>
+    <fill>
+      <fillColor color="rgb(11,22,31)" />
+    </fill>
+  </style>
+  <data>
+    <shape id="title" type="text" topLeftX="52" topLeftY="38" width="856" height="58">
+      <content fontFamily="Noto Sans SC" fontSize="42" color="rgb(241,247,249)" bold="true" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <line id="header-rule" startX="52" startY="119" endX="908" endY="119">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <shape id="header-mark" type="rect" topLeftX="52" topLeftY="117" width="56" height="4">
+      <fill>
+        <fillColor color="rgb(75,230,219)" />
+      </fill>
+    </shape>
+    <shape id="peak-warning-mark" type="rect" topLeftX="52" topLeftY="159" width="4" height="74">
+      <fill>
+        <fillColor color="rgb(255,151,135)" />
+      </fill>
+    </shape>
+    <line id="peak-row-rule" startX="52" startY="249" endX="316" endY="249">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <shape id="peak-name" type="text" topLeftX="72" topLeftY="149" width="231" height="30">
+      <content fontFamily="Noto Sans SC" fontSize="23" color="rgb(241,247,249)" bold="true" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{peak_name}}</p>
+      </content>
+    </shape>
+    <shape id="peak-trigger" type="text" topLeftX="72" topLeftY="182" width="239" height="65">
+      <content fontFamily="Bahnschrift" fontSize="53" color="rgb(255,151,135)" bold="false" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{peak_trigger}}</p>
+      </content>
+    </shape>
+    <shape id="peak-input-terminal" type="ellipse" topLeftX="312" topLeftY="203" width="8" height="8">
+      <fill>
+        <fillColor color="rgb(255,151,135)" />
+      </fill>
+    </shape>
+    <line id="peak-input" startX="320" startY="207" endX="412" endY="207">
+      <border color="rgb(255,151,135)" width="2" dashArray="solid" />
+    </line>
+    <shape id="temperature-warning-mark" type="rect" topLeftX="52" topLeftY="274" width="4" height="74">
+      <fill>
+        <fillColor color="rgb(255,151,135)" />
+      </fill>
+    </shape>
+    <line id="temperature-row-rule" startX="52" startY="364" endX="316" endY="364">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <shape id="temperature-name" type="text" topLeftX="72" topLeftY="264" width="231" height="30">
+      <content fontFamily="Noto Sans SC" fontSize="23" color="rgb(241,247,249)" bold="true" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{temperature_name}}</p>
+      </content>
+    </shape>
+    <shape id="temperature-trigger" type="text" topLeftX="72" topLeftY="297" width="239" height="65">
+      <content fontFamily="Bahnschrift" fontSize="53" color="rgb(255,151,135)" bold="false" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{temperature_trigger}}</p>
+      </content>
+    </shape>
+    <shape id="temperature-input-terminal" type="ellipse" topLeftX="312" topLeftY="318" width="8" height="8">
+      <fill>
+        <fillColor color="rgb(255,151,135)" />
+      </fill>
+    </shape>
+    <line id="temperature-input" startX="320" startY="322" endX="412" endY="322">
+      <border color="rgb(255,151,135)" width="2" dashArray="solid" />
+    </line>
+    <line id="trigger-merge" startX="412" startY="207" endX="412" endY="322">
+      <border color="rgb(255,151,135)" width="2" dashArray="solid" />
+    </line>
+    <line id="trigger-output" startX="412" startY="265" endX="557" endY="265">
+      <border color="rgb(255,151,135)" width="2" dashArray="solid" />
+      <endArrow type="solid-triangle" />
+    </line>
+    <shape id="trigger-junction" type="ellipse" topLeftX="407" topLeftY="260" width="10" height="10">
+      <fill>
+        <fillColor color="rgb(255,151,135)" />
+      </fill>
+    </shape>
+    <shape id="trigger-logic" type="text" topLeftX="425" topLeftY="225" width="123" height="32">
+      <content fontFamily="Noto Sans SC" fontSize="20" color="rgb(255,151,135)" bold="true" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{trigger_logic}}</p>
+      </content>
+    </shape>
+    <shape id="execution-surface" type="rect" topLeftX="562" topLeftY="147" width="346" height="225">
+      <fill>
+        <fillColor color="rgb(21,37,49)" />
+      </fill>
+    </shape>
+    <shape id="execution-mark" type="rect" topLeftX="562" topLeftY="147" width="346" height="3">
+      <fill>
+        <fillColor color="rgb(255,151,135)" />
+      </fill>
+    </shape>
+    <shape id="stop-action" type="text" topLeftX="584" topLeftY="161" width="300" height="55">
+      <content fontFamily="Noto Sans SC" fontSize="40" color="rgb(241,247,249)" bold="true" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{stop_action}}</p>
+      </content>
+    </shape>
+    <line id="stop-to-switch" startX="598" startY="220" endX="598" endY="252">
+      <border color="rgb(255,151,135)" width="2" dashArray="solid" />
+      <endArrow type="solid-triangle" />
+    </line>
+    <shape id="switch-action" type="text" topLeftX="584" topLeftY="267" width="300" height="75">
+      <content fontFamily="Noto Sans SC" fontSize="28" color="rgb(241,247,249)" bold="true" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{switch_action}}</p>
+      </content>
+    </shape>
+    <line id="restricted-divider" startX="52" startY="409" endX="908" endY="409">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <shape id="restricted-mark" type="rect" topLeftX="52" topLeftY="434" width="4" height="51">
+      <fill>
+        <fillColor color="rgb(255,203,119)" />
+      </fill>
+    </shape>
+    <shape id="restricted-scope" type="text" topLeftX="69" topLeftY="443" width="154" height="34">
+      <content fontFamily="Noto Sans SC" fontSize="21" color="rgb(255,203,119)" bold="true" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{restricted_scope}}</p>
+      </content>
+    </shape>
+    <line id="restricted-example-divider" startX="232" startY="437" endX="232" endY="482">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <shape id="restricted-example" type="text" topLeftX="253" topLeftY="437" width="230" height="45">
+      <content fontFamily="Noto Sans SC" fontSize="28" color="rgb(241,247,249)" bold="true" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{restricted_example}}</p>
+      </content>
+    </shape>
+    <shape id="restricted-peak" type="text" topLeftX="528" topLeftY="445" width="146" height="30">
+      <content fontFamily="Noto Sans SC" fontSize="19" color="rgb(165,186,198)" bold="false" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{restricted_peak}}</p>
+      </content>
+    </shape>
+    <shape id="restricted-temperature" type="text" topLeftX="706" topLeftY="445" width="202" height="30">
+      <content fontFamily="Noto Sans SC" fontSize="19" color="rgb(165,186,198)" bold="false" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{restricted_temperature}}</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content />
+  </note>
+</slide>

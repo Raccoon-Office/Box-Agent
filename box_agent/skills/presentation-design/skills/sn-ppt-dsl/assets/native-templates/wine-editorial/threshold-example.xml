@@ -1,0 +1,157 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="threshold-example">
+  <style>
+    <fill>
+      <fillColor color="rgb(253,248,240)" />
+    </fill>
+  </style>
+  <data>
+    <line id="masthead-rule" startX="46" startY="43" endX="914" endY="43">
+      <border color="rgb(220,201,197)" width="1" dashArray="solid" />
+    </line>
+    <shape id="title" topLeftX="45" topLeftY="59" width="870" height="66" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="41" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <shape id="threshold-rule" topLeftX="46" topLeftY="127" width="867" height="32" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="18" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{threshold_rule}}</p>
+      </content>
+    </shape>
+    <shape id="entity" topLeftX="47" topLeftY="177" width="134" height="37" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="22" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{category_1}}</p>
+      </content>
+    </shape>
+    <shape id="case-label" topLeftX="185" topLeftY="181" width="256" height="29" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{case_label}}</p>
+      </content>
+    </shape>
+    <shape id="case-value" topLeftX="43" topLeftY="218" width="175" height="91" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="64" color="rgb(116,38,60)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{change_1}}</p>
+      </content>
+    </shape>
+    <shape id="version-label" topLeftX="297" topLeftY="224" width="149" height="28" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="14" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{version_label}}</p>
+      </content>
+    </shape>
+    <shape id="case-before" topLeftX="296" topLeftY="254" width="49" height="35" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="21" color="rgb(64,38,40)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{before_1}}</p>
+      </content>
+    </shape>
+    <shape id="comparison-arrow" topLeftX="345" topLeftY="254" width="31" height="35" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="20" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{comparison_arrow}}</p>
+      </content>
+    </shape>
+    <shape id="case-after" topLeftX="377" topLeftY="254" width="56" height="35" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="21" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{after_1}}</p>
+      </content>
+    </shape>
+    <shape id="case-status-paper" topLeftX="46" topLeftY="318" width="394" height="42" type="rect">
+      <fill>
+        <fillColor color="rgb(246,228,225)" />
+      </fill>
+    </shape>
+    <shape id="case-status" topLeftX="60" topLeftY="321" width="361" height="35" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="19" color="rgb(116,38,60)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{case_status}}</p>
+      </content>
+    </shape>
+    <shape id="case-action" topLeftX="47" topLeftY="375" width="392" height="39" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="23" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{case_action}}</p>
+      </content>
+    </shape>
+    <shape id="rollup-paper" topLeftX="478" topLeftY="175" width="436" height="246" type="rect">
+      <fill>
+        <fillColor color="rgb(247,235,231)" />
+      </fill>
+    </shape>
+    <shape id="rollup-label" topLeftX="499" topLeftY="181" width="396" height="39" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="19" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{rollup_label}}</p>
+      </content>
+    </shape>
+    <shape id="component-name-1" topLeftX="500" topLeftY="230" width="122" height="28" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="15" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{category_1}}</p>
+      </content>
+    </shape>
+    <shape id="component-value-1" topLeftX="499" topLeftY="259" width="123" height="51" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="32" color="{{change_1_color}}" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{change_1}}</p>
+      </content>
+    </shape>
+    <shape id="component-name-2" topLeftX="632" topLeftY="230" width="122" height="28" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="15" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{category_2}}</p>
+      </content>
+    </shape>
+    <shape id="component-value-2" topLeftX="631" topLeftY="259" width="123" height="51" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="32" color="{{change_2_color}}" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{change_2}}</p>
+      </content>
+    </shape>
+    <shape id="component-name-3" topLeftX="763" topLeftY="230" width="122" height="28" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="15" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{category_3}}</p>
+      </content>
+    </shape>
+    <shape id="component-value-3" topLeftX="762" topLeftY="259" width="123" height="51" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="32" color="{{change_3_color}}" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{change_3}}</p>
+      </content>
+    </shape>
+    <line id="rollup-rule" startX="499" startY="318" endX="893" endY="318">
+      <border color="rgb(191,146,152)" width="1" dashArray="solid" />
+    </line>
+    <shape id="net-label" topLeftX="499" topLeftY="327" width="237" height="39" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="18" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{net_label}}</p>
+      </content>
+    </shape>
+    <shape id="rollup-net" topLeftX="740" topLeftY="321" width="154" height="55" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="40" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="right" wrap="false">
+        <p>{{net_change}}</p>
+      </content>
+    </shape>
+    <shape id="rollup-comparison" topLeftX="499" topLeftY="380" width="172" height="30" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{total_comparison}}</p>
+      </content>
+    </shape>
+    <shape id="rollup-boundary" topLeftX="691" topLeftY="380" width="203" height="30" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="15" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="right" wrap="false">
+        <p>{{rollup_boundary}}</p>
+      </content>
+    </shape>
+    <line id="guardrail-top" startX="46" startY="448" endX="914" endY="448">
+      <border color="rgb(116,38,60)" width="2" dashArray="solid" />
+    </line>
+    <shape id="guardrail-label" topLeftX="47" topLeftY="460" width="115" height="36" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(116,38,60)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{guardrail_label}}</p>
+      </content>
+    </shape>
+    <shape id="guardrail" topLeftX="168" topLeftY="458" width="746" height="39" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="18" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{guardrail}}</p>
+      </content>
+    </shape>
+    <shape id="source" topLeftX="46" topLeftY="503" width="868" height="27" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="13" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{source}}</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content />
+  </note>
+</slide>

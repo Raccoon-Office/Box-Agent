@@ -1,0 +1,169 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="monthly-compare">
+  <style>
+    <fill>
+      <fillColor color="rgb(253,248,240)" />
+    </fill>
+  </style>
+  <data>
+    <line id="masthead-rule" startX="46" startY="43" endX="72" endY="43">
+      <border color="rgb(116,38,60)" width="2" dashArray="solid" />
+    </line>
+    <shape id="kicker" topLeftX="84" topLeftY="30" width="817" height="25" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="15" color="rgb(116,38,60)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{kicker}}</p>
+      </content>
+    </shape>
+    <shape id="title" topLeftX="45" topLeftY="63" width="870" height="61" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="40" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <shape id="subtitle" topLeftX="46" topLeftY="125" width="869" height="30" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{subtitle}}</p>
+      </content>
+    </shape>
+    <shape id="prior-swatch" topLeftX="47" topLeftY="167" width="12" height="12" type="rect">
+      <fill>
+        <fillColor color="rgb(169,154,155)" />
+      </fill>
+    </shape>
+    <shape id="prior-series" topLeftX="66" topLeftY="160" width="128" height="26" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="14" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{series_1}}</p>
+      </content>
+    </shape>
+    <shape id="new-swatch" topLeftX="197" topLeftY="167" width="12" height="12" type="rect">
+      <fill>
+        <fillColor color="rgb(80,54,62)" />
+      </fill>
+    </shape>
+    <shape id="new-series" topLeftX="216" topLeftY="160" width="128" height="26" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="14" color="rgb(64,38,40)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{series_2}}</p>
+      </content>
+    </shape>
+    <shape id="chart-unit" topLeftX="584" topLeftY="160" width="85" height="26" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="14" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="right" wrap="false">
+        <p>{{units}}</p>
+      </content>
+    </shape>
+    <chart id="version-compare" topLeftX="44" topLeftY="189" width="630" height="239">
+      <chartPlotArea>
+        <chartPlot type="column">
+          <chartLabels value="true" position="top" fontSize="15" color="rgb(64,38,40)" format="0" />
+        </chartPlot>
+        <chartAxes>
+          <chartAxis type="x">
+            <chartLabel fontSize="14" color="rgb(64,38,40)" />
+          </chartAxis>
+          <chartAxis type="y" min="{{axis_min}}" max="{{axis_max}}">
+            <chartLabel fontSize="12" color="rgb(106,81,77)" />
+            <chartGridLine color="rgb(220,201,197)" width="1" />
+          </chartAxis>
+        </chartAxes>
+      </chartPlotArea>
+      <chartData>
+        <dim1>
+          <chartField name="{{category_label}}" valueType="string">{{category_csv}}</chartField>
+        </dim1>
+        <dim2>
+          <chartField name="{{series_1}}" valueType="number">{{before_csv}}</chartField>
+          <chartField name="{{series_2}}" valueType="number">{{after_csv}}</chartField>
+        </dim2>
+      </chartData>
+      <chartStyle>
+        <chartColorTheme>
+          <color value="rgb(169,154,155)" />
+          <color value="rgb(80,54,62)" />
+        </chartColorTheme>
+      </chartStyle>
+    </chart>
+    <line id="total-rule" startX="710" startY="191" endX="915" endY="191">
+      <border color="rgb(116,38,60)" width="2" dashArray="solid" />
+    </line>
+    <shape id="total-label" topLeftX="710" topLeftY="202" width="205" height="29" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(106,81,77)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{total_label}}</p>
+      </content>
+    </shape>
+    <shape id="total-net" topLeftX="704" topLeftY="230" width="211" height="91" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="62" color="rgb(116,38,60)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{net_change}}</p>
+      </content>
+    </shape>
+    <shape id="total-comparison" topLeftX="710" topLeftY="324" width="205" height="40" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="28" color="rgb(64,38,40)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{total_comparison}}</p>
+      </content>
+    </shape>
+    <shape id="total-context" topLeftX="710" topLeftY="368" width="205" height="28" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{total_context}}</p>
+      </content>
+    </shape>
+    <shape id="delta-rail" topLeftX="46" topLeftY="438" width="869" height="38" type="rect">
+      <fill>
+        <fillColor color="rgb(246,228,225)" />
+      </fill>
+    </shape>
+    <shape id="delta-label" topLeftX="57" topLeftY="443" width="184" height="28" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="15" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{delta_label}}</p>
+      </content>
+    </shape>
+    <line id="delta-rule-1" startX="246" startY="447" endX="246" endY="468">
+      <border color="rgb(191,146,152)" width="1" dashArray="solid" />
+    </line>
+    <shape id="delta-category-1" topLeftX="263" topLeftY="443" width="114" height="28" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="15" color="rgb(64,38,40)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{category_1}}</p>
+      </content>
+    </shape>
+    <shape id="delta-value-1" topLeftX="380" topLeftY="441" width="68" height="32" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="20" color="{{change_1_color}}" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{change_1}}</p>
+      </content>
+    </shape>
+    <line id="delta-rule-2" startX="478" startY="447" endX="478" endY="468">
+      <border color="rgb(191,146,152)" width="1" dashArray="solid" />
+    </line>
+    <shape id="delta-category-2" topLeftX="495" topLeftY="443" width="114" height="28" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="15" color="rgb(64,38,40)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{category_2}}</p>
+      </content>
+    </shape>
+    <shape id="delta-value-2" topLeftX="612" topLeftY="441" width="68" height="32" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="20" color="{{change_2_color}}" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{change_2}}</p>
+      </content>
+    </shape>
+    <line id="delta-rule-3" startX="710" startY="447" endX="710" endY="468">
+      <border color="rgb(191,146,152)" width="1" dashArray="solid" />
+    </line>
+    <shape id="delta-category-3" topLeftX="727" topLeftY="443" width="114" height="28" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="15" color="rgb(64,38,40)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{category_3}}</p>
+      </content>
+    </shape>
+    <shape id="delta-value-3" topLeftX="844" topLeftY="441" width="68" height="32" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="20" color="{{change_3_color}}" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{change_3}}</p>
+      </content>
+    </shape>
+    <shape id="caution" topLeftX="46" topLeftY="480" width="869" height="26" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{caution}}</p>
+      </content>
+    </shape>
+    <shape id="source" topLeftX="46" topLeftY="509" width="869" height="24" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="12" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{source}}</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content />
+  </note>
+</slide>

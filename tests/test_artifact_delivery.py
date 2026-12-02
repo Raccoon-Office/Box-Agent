@@ -14,7 +14,6 @@ from box_agent.tools.engine.artifact_results import (
 
 REPO = Path(__file__).resolve().parents[1]
 FAST = REPO / "box_agent/skills/document-skills/pptx/scripts"
-STANDARD = REPO / "box_agent/skills/presentation-suite/skills/sn-ppt-standard/scripts"
 
 
 @pytest.mark.parametrize("reference", ["exact", "directory", "same-basename"])
@@ -184,88 +183,6 @@ def test_fast_producer_declaration_and_explicit_deliveries(tmp_path):
     events = _detect_tool_artifacts("publish", "bash", result.stdout, None, before,
                                     _snapshot_workspace_signatures(str(tmp_path)), str(tmp_path))
     assert [event.filename for event in events] == ["image.png"]
-
-
-def test_standard_prepare_declares_scope_and_build_registers_final_deliveries(tmp_path, monkeypatch):
-    monkeypatch.syspath_prepend(str(STANDARD))
-    main = runpy.run_path(str(STANDARD / "deck.py"))["main"]
-    state = main.__globals__
-
-    def prepare(root, expected):
-        assert delivery_scope(root / "assets/hero.png", root) == root
-        (root / "hero.png").write_bytes(b"hero")
-        (root / "contact-sheet-assets.png").write_bytes(b"working sheet")
-
-    monkeypatch.setitem(state, "_prepare_workspace", prepare)
-    assert main(["prepare", str(tmp_path)]) == 0
-    assert published(tmp_path) == set()
-    for name in ["_ensure_canvas_reset", "_ensure_runtime_assets", "_normalize_runtime_references",
-                 "_validate_no_pictographs", "_validate_image_presentations", "_sync_speech",
-                 "_validate_referenced_assets", "_validate_render_quality", "_validate_runtime_dependencies"]:
-        monkeypatch.setitem(state, name, lambda *args, **kwargs: None)
-
-    def build(root, expected):
-        (root / "present.html").write_text("finished deck")
-        return 0
-
-    def contact(root, expected):
-        (root / "renders").mkdir(exist_ok=True)
-        (root / "renders/contact-sheet.png").write_bytes(b"final overview")
-
-    monkeypatch.setitem(state, "_build_player", build)
-    monkeypatch.setitem(state, "_build_contact", contact)
-    assert main(["build", str(tmp_path)]) == 0
-    assert published(tmp_path) == {"present.html", "contact-sheet.png"}
-
-
-def test_standard_failed_build_does_not_publish_partial_html(tmp_path, monkeypatch):
-    monkeypatch.syspath_prepend(str(STANDARD))
-    main = runpy.run_path(str(STANDARD / "deck.py"))["main"]
-    state = main.__globals__
-    for name in ["_ensure_canvas_reset", "_ensure_runtime_assets", "_normalize_runtime_references",
-                 "_validate_no_pictographs", "_validate_image_presentations", "_sync_speech",
-                 "_validate_referenced_assets", "_validate_render_quality"]:
-        monkeypatch.setitem(state, name, lambda *args, **kwargs: None)
-
-    def build(root, expected):
-        (root / "present.html").write_text("partial deck")
-        return 1
-
-    monkeypatch.setitem(state, "_build_player", build)
-    assert main(["build", str(tmp_path)]) == 1
-    assert published(tmp_path) == set()
-
-
-def test_standard_asset_contact_is_private_until_explicitly_requested(tmp_path, monkeypatch, capsys):
-    from PIL import Image
-
-    monkeypatch.syspath_prepend(str(STANDARD))
-    main = runpy.run_path(str(STANDARD / "deck.py"))["main"]
-    (tmp_path / "assets").mkdir()
-    Image.new("RGB", (32, 18), "orange").save(tmp_path / "assets/hero.png")
-    assert main(["asset-register", str(tmp_path), "--path", "assets/hero.png", "--origin", "generated",
-                 "--generator-model", "test-model", "--prompt", "travel illustration"]) == 0
-    assert main(["asset-assign", str(tmp_path), "--path", "assets/hero.png", "--asset-id", "hero", "--group-id", "cover"]) == 0
-    assert main(["asset-contact", str(tmp_path), "--group-id", "cover"]) == 0
-    assert (tmp_path / "assets/contact-sheet-cover.png").is_file()
-    assert published(tmp_path) == set()
-    capsys.readouterr()
-    before = _snapshot_workspace_signatures(str(tmp_path))
-    assert main(["publish", str(tmp_path), "--path", "assets/hero.png"]) == 0
-    events = _detect_tool_artifacts("publish", "bash", capsys.readouterr().out, None, before,
-                                    _snapshot_workspace_signatures(str(tmp_path)), str(tmp_path))
-    assert [event.filename for event in events] == ["hero.png"]
-    assert published(tmp_path) == {"hero.png"}
-
-
-def test_standard_cannot_publish_files_outside_its_scope(tmp_path, monkeypatch):
-    monkeypatch.syspath_prepend(str(STANDARD))
-    main = runpy.run_path(str(STANDARD / "deck.py"))["main"]
-    (tmp_path / "outside.png").write_bytes(b"outside")
-    root = tmp_path / "deck"
-    root.mkdir()
-    assert main(["publish", str(root), "--path", "../outside.png"]) == 1
-    assert not (tmp_path / ".outside.png.artifact.json").exists()
 
 
 @pytest.mark.parametrize("deliver", [False, True])

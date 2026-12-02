@@ -13,7 +13,7 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 FAST = REPO / "box_agent/skills/document-skills/pptx/scripts"
-SUITE = REPO / "box_agent/skills/presentation-suite/skills"
+SUITE = REPO / "box_agent/skills/presentation-design/skills"
 
 
 def record(root, target, kind="files"):
@@ -99,26 +99,6 @@ def test_node_producer_resolves_standalone_workspace(tmp_path, marker):
     assert_no_sidecars(workspace)
 
 
-def test_offline_regeneration_adds_portable_helpers_and_preserves_local_dependencies(tmp_path):
-    import runpy
-
-    bundle = tmp_path / "bundle"
-    shutil.copytree(REPO / "box_agent/skills/presentation-suite", bundle,
-                    ignore=shutil.ignore_patterns("node_modules", "__pycache__"))
-    local = bundle / "skills/sn-ppt-standard/scripts/export_pptx/node_modules/local/keep.js"
-    local.parent.mkdir(parents=True)
-    local.write_text("user dependency")
-    sync = runpy.run_path(str(REPO / "scripts/sync_presentation_suite.py"))
-    first = sync["refresh_host_overlays"](bundle)
-    assert (bundle / "skills/sn-ppt-dazzle/scripts/artifact_metadata.py").is_file()
-    assert local.read_text() == "user dependency"
-    before = (bundle / "source.json").read_bytes()
-    assert sync["refresh_host_overlays"](bundle) == first
-    assert (bundle / "source.json").read_bytes() == before
-    for relative, entry in first["files"].items():
-        assert hashlib.sha256((bundle / relative).read_bytes()).hexdigest() == entry["sha256"]
-
-
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("action", ["publishArtifact", "markIntermediate"])
 def test_node_republication_preserves_chat_retention(tmp_path, legacy, action):
@@ -163,38 +143,9 @@ def test_node_producer_excludes_internal_metadata_from_git_status(tmp_path):
     assert result.stdout.strip() == "?? report.html"
 
 
-def test_offline_migration_converts_legacy_renderer_and_adds_verified_helpers(tmp_path):
-    import runpy
-
-    sync = runpy.run_path(str(REPO / "scripts/sync_presentation_suite.py"))
-    old = runpy.run_path(str(REPO / "scripts/presentation_suite_overlays/artifact_publication.py"))["_HELPER"]
-    relative = "skills/sn-ppt-standard/scripts/render.py"
-    bundle = tmp_path / "bundle"
-    target = bundle / relative
-    target.parent.mkdir(parents=True)
-    target.write_text(old)
-    digest = hashlib.sha256(target.read_bytes()).hexdigest()
-    marker = bundle / "source.json"
-    marker.write_text(json.dumps({"name": sync["BUNDLE_NAME"], "revision": sync["PINNED_REVISION"],
-        "overlays": sync["OVERLAYS"][:sync["OVERLAYS"].index("centralized-artifact-metadata")],
-        "files": {relative: {"source_sha256": digest, "sha256": digest}}}))
-    first = sync["refresh_host_overlays"](bundle)
-    image = tmp_path / "preview.png"
-    env = {**os.environ, "BOX_AGENT_WORKSPACE_DIR": str(tmp_path), "PYTHONPATH": ""}
-    subprocess.run([sys.executable, "-c",
-        "import runpy,sys; runpy.run_path(sys.argv[1])['_mark_intermediate_artifact'](sys.argv[2])",
-        str(target), str(image)], env=env, cwd=tmp_path, check=True)
-    assert record(tmp_path, image)["metadata"] == {"type": "intermediate_asset"}
-    assert first["files"][relative]["source_sha256"] == digest
-    before = marker.read_bytes()
-    assert sync["refresh_host_overlays"](bundle) == first
-    assert marker.read_bytes() == before
-    assert_no_sidecars(tmp_path)
-
-
 def test_shipped_python_helpers_match_shared_storage_source():
     expected = (REPO / "box_agent/artifact_metadata.py").read_bytes()
-    for directory in [FAST, *(SUITE / f"sn-ppt-{name}/scripts" for name in ("standard", "dazzle", "entry"))]:
+    for directory in [FAST, SUITE / "sn-ppt-dazzle/scripts"]:
         assert (directory / "artifact_metadata.py").read_bytes() == expected
 
 
@@ -287,75 +238,6 @@ def test_node_standalone_output_ignores_unrelated_cwd_checkout(tmp_path):
                    cwd=checkout, env=env, check=True, capture_output=True)
     assert record(outputs, artifact)["metadata"] == {"type": "artifact"}
     assert not (checkout / ".box-agent").exists()
-
-
-def test_offline_migration_rolls_back_if_a_managed_file_replacement_fails(tmp_path, monkeypatch):
-    import runpy
-
-    sync = runpy.run_path(str(REPO / "scripts/sync_presentation_suite.py"))
-    old = runpy.run_path(str(REPO / "scripts/presentation_suite_overlays/artifact_publication.py"))["_HELPER"]
-    relative = "skills/sn-ppt-standard/scripts/render.py"
-    target = tmp_path / relative
-    target.parent.mkdir(parents=True)
-    target.write_text(old)
-    digest = hashlib.sha256(target.read_bytes()).hexdigest()
-    marker = tmp_path / "source.json"
-    marker.write_text(json.dumps({"name": sync["BUNDLE_NAME"], "revision": sync["PINNED_REVISION"],
-        "overlays": sync["OVERLAYS"][:sync["OVERLAYS"].index("centralized-artifact-metadata")],
-        "files": {relative: {"source_sha256": digest, "sha256": digest}}}))
-    before = {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
-    replace = Path.replace
-    injected = False
-
-    def fail_once(source, destination):
-        nonlocal injected
-        if not injected and Path(destination).name == "artifact_metadata.py":
-            injected = True
-            raise OSError("injected replacement failure")
-        return replace(source, destination)
-
-    monkeypatch.setattr(Path, "replace", fail_once)
-    with pytest.raises(OSError, match="injected replacement failure"):
-        sync["refresh_host_overlays"](tmp_path)
-    assert injected
-    assert {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
-    # A repaired filesystem can immediately retry the generator.
-    assert sync["refresh_host_overlays"](tmp_path)["overlays"] == sync["OVERLAYS"]
-
-
-def test_runtime_input_refresh_rolls_back_if_provenance_commit_fails(tmp_path, monkeypatch):
-    import runpy
-
-    sync = runpy.run_path(str(REPO / "scripts/sync_presentation_suite.py"))
-    inputs = tmp_path / "inputs"
-    inputs.mkdir()
-    bundle = tmp_path / "bundle"
-    bundle.mkdir()
-    files = {}
-    for name in ("render_runtime.py", "render_runtime_windows.py"):
-        (inputs / name).write_text("new runtime")
-        relative = f"skills/sn-ppt-standard/scripts/{name}"
-        target = bundle / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("old runtime")
-        digest = hashlib.sha256(target.read_bytes()).hexdigest()
-        files[relative] = {"sha256": digest, "source_sha256": digest,
-                           "input_path": f"scripts/presentation_suite_overlays/{name}"}
-    marker = bundle / "source.json"
-    marker.write_text(json.dumps({"revision": sync["PINNED_REVISION"], "overlays": sync["OVERLAYS"], "files": files}))
-    before = {p.relative_to(bundle): p.read_bytes() for p in bundle.rglob("*") if p.is_file()}
-    monkeypatch.setitem(sync["refresh_runtime_inputs"].__globals__, "RUNTIME_INPUT_DIR", inputs)
-    replace = Path.replace
-
-    def fail_provenance(source, destination):
-        if Path(destination) == marker:
-            raise OSError("injected provenance failure")
-        return replace(source, destination)
-
-    monkeypatch.setattr(Path, "replace", fail_provenance)
-    with pytest.raises(OSError, match="injected provenance failure"):
-        sync["refresh_runtime_inputs"](bundle)
-    assert {p.relative_to(bundle): p.read_bytes() for p in bundle.rglob("*") if p.is_file()} == before
 
 
 @pytest.mark.parametrize("existing_parent_record", [False, True])

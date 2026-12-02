@@ -1,0 +1,541 @@
+{
+  "schema": "ppt_native_template_slots_v1",
+  "template_id": "lilac-orbit.evidence-matrix",
+  "title": {
+    "type": "text",
+    "max_chars": 18,
+    "max_lines": 1
+  },
+  "slots": {
+    "gate": {
+      "type": "text",
+      "max_chars": 44,
+      "max_lines": 1
+    },
+    "heading_scenario": {
+      "type": "text",
+      "max_chars": 5,
+      "max_lines": 1
+    },
+    "heading_strategy": {
+      "type": "text",
+      "max_chars": 5,
+      "max_lines": 1
+    },
+    "heading_peak": {
+      "type": "text",
+      "max_chars": 14,
+      "max_lines": 1
+    },
+    "heading_temperature": {
+      "type": "text",
+      "max_chars": 15,
+      "max_lines": 1
+    },
+    "heading_status": {
+      "type": "text",
+      "max_chars": 9,
+      "max_lines": 1
+    },
+    "scenario_1": {
+      "type": "text",
+      "max_chars": 5,
+      "max_lines": 1
+    },
+    "strategy_1": {
+      "type": "text",
+      "max_chars": 3,
+      "max_lines": 1
+    },
+    "peak_1_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "peak_1_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "peak_1": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "temperature_1_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "temperature_1_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "temperature_1": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "status_1_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "status_1_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "status_1": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "strategy_2": {
+      "type": "text",
+      "max_chars": 3,
+      "max_lines": 1
+    },
+    "peak_2_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "peak_2_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "peak_2": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "temperature_2_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "temperature_2_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "temperature_2": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "status_2_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "status_2_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "status_2": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "strategy_3": {
+      "type": "text",
+      "max_chars": 3,
+      "max_lines": 1
+    },
+    "peak_3_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "peak_3_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "peak_3": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "temperature_3_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "temperature_3_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "temperature_3": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "status_3_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "status_3_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "status_3": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "scenario_2": {
+      "type": "text",
+      "max_chars": 5,
+      "max_lines": 1
+    },
+    "strategy_4": {
+      "type": "text",
+      "max_chars": 3,
+      "max_lines": 1
+    },
+    "peak_4_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "peak_4_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "peak_4": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "temperature_4_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "temperature_4_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "temperature_4": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "status_4_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "status_4_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "status_4": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "strategy_5": {
+      "type": "text",
+      "max_chars": 3,
+      "max_lines": 1
+    },
+    "peak_5_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "peak_5_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "peak_5": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "temperature_5_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "temperature_5_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "temperature_5": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "status_5_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "status_5_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "status_5": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "strategy_6": {
+      "type": "text",
+      "max_chars": 3,
+      "max_lines": 1
+    },
+    "peak_6_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "peak_6_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "peak_6": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "temperature_6_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "temperature_6_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "temperature_6": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "status_6_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "status_6_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "status_6": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "scenario_3": {
+      "type": "text",
+      "max_chars": 5,
+      "max_lines": 1
+    },
+    "strategy_7": {
+      "type": "text",
+      "max_chars": 3,
+      "max_lines": 1
+    },
+    "peak_7_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "peak_7_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "peak_7": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "temperature_7_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "temperature_7_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "temperature_7": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "status_7_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "status_7_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "status_7": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "strategy_8": {
+      "type": "text",
+      "max_chars": 3,
+      "max_lines": 1
+    },
+    "peak_8_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "peak_8_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "peak_8": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "temperature_8_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "temperature_8_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "temperature_8": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "status_8_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "status_8_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "status_8": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "strategy_9": {
+      "type": "text",
+      "max_chars": 3,
+      "max_lines": 1
+    },
+    "peak_9_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "peak_9_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "peak_9": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "temperature_9_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "temperature_9_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "temperature_9": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "status_9_tone": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "status_9_fill": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    },
+    "status_9": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "focus_scope": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "focus_strategy": {
+      "type": "text",
+      "max_chars": 2,
+      "max_lines": 1
+    },
+    "focus_result": {
+      "type": "text",
+      "max_chars": 9,
+      "max_lines": 1
+    },
+    "secondary_result": {
+      "type": "text",
+      "max_chars": 25,
+      "max_lines": 2
+    },
+    "takeaway": {
+      "type": "text",
+      "max_chars": 38,
+      "max_lines": 1
+    },
+    "source": {
+      "type": "text",
+      "max_chars": 50,
+      "max_lines": 1
+    }
+  },
+  "notes": {
+    "type": "notes",
+    "max_paragraphs": 10,
+    "max_chars": 4000
+  }
+}

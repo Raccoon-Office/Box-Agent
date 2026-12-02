@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "pages": [
+    {
+      "page": 1,
+      "id": "cobalt-poster-opening",
+      "recipe": "template",
+      "template_id": "cobalt-poster.cover",
+      "title": "月度需求预测复盘",
+      "slots": {
+        "kicker": "青屿装配中心",
+        "version_line": "旧版 2026-03-02 · 新版 2026-03-09",
+        "alert_value": "2",
+        "alert_action": "交采购复核",
+        "alert_one": "晴汐 4 月  +16",
+        "alert_two": "晴汐 5 月  −18",
+        "alert_support": "单产品单月变化 · 单位千件",
+        "net_label": "三个月预测净变化",
+        "net_value": "+3 千件",
+        "net_context": "较旧版 +0.37%",
+        "source": "forecast.csv · 2026 年 4–6 月 · 合成数据",
+        "alert_unit": "条备料预警"
+      },
+      "media": {
+        "path": "assets/hero-assembly.png",
+        "role": "scene_illustration",
+        "crop": "cover",
+        "focal_point": "top",
+        "caption": "装配中心场景示意（AI 生成）"
+      },
+      "notes": [
+        "这次复盘只回答一个问题：在总量只小幅变动的情况下，这一周哪些备料动作要做、哪些不应做。",
+        "我们比较的是 3 月 2 日和 3 月 9 日发布的两版预测，两版都是预测量，单位千件。两个版本三个月合计从 811 千件变成 814 千件，净变化只有正 3 千件、约百分之零点三七。",
+        "总量几乎没动，但这不代表每个产品都不动。后面几页会把总量拆回九个产品月，逐项看清楚。"
+      ]
+    }
+  ]
+}

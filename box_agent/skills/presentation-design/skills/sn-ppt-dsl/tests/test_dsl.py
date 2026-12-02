@@ -85,3 +85,20 @@ def test_invalid_layout_and_unsupported_features_never_replace_output(tmp_path):
     assert result.returncode != 0
     assert '图片用途' in json.loads(result.stderr)['error']
     assert output.read_bytes() == b'previous-good-deck'
+
+
+def test_xml_export_binds_numeric_units_and_tightens_unary_signs(tmp_path):
+    source = tmp_path / 'units.xml'
+    output = tmp_path / 'units.pptx'
+    source.write_text(
+        slide(text(60, 100, 700, 120, '受限工况 − 18 kW，温偏 2.5 °C (1.2 vs 2.0)，差值 100 - 20 件', 20), 1),
+        encoding='utf-8',
+    )
+    result = run('build', source, '--output', output)
+    assert result.returncode == 0, result.stderr
+    with zipfile.ZipFile(output) as archive:
+        xml = archive.read('ppt/slides/slide1.xml').decode('utf-8')
+        assert '−18\u00a0kW' in xml
+        assert '2.5\u00a0°\ufeffC' in xml
+        assert 'vs\u00a02.0' in xml
+        assert '100 - 20\u00a0件' in xml

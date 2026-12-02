@@ -1,0 +1,66 @@
+{
+  "schema": "ppt_native_template_slots_v1",
+  "template_id": "blue-yellow.rules",
+  "title": {
+    "type": "text",
+    "max_chars": 12,
+    "max_lines": 1
+  },
+  "slots": {
+    "action_one": {
+      "type": "text",
+      "max_chars": 10,
+      "max_lines": 1
+    },
+    "action_two": {
+      "type": "text",
+      "max_chars": 10,
+      "max_lines": 1
+    },
+    "baseline_label": {
+      "type": "text",
+      "max_chars": 13,
+      "max_lines": 1
+    },
+    "baseline_statement": {
+      "type": "text",
+      "max_chars": 16,
+      "max_lines": 2
+    },
+    "condition_one": {
+      "type": "text",
+      "max_chars": 20,
+      "max_lines": 1
+    },
+    "condition_two": {
+      "type": "text",
+      "max_chars": 22,
+      "max_lines": 1
+    },
+    "subtitle": {
+      "type": "text",
+      "max_chars": 36,
+      "max_lines": 1
+    },
+    "window_prefix": {
+      "type": "text",
+      "max_chars": 2,
+      "max_lines": 1
+    },
+    "window_unit": {
+      "type": "text",
+      "max_chars": 3,
+      "max_lines": 1
+    },
+    "window_value": {
+      "type": "text",
+      "max_chars": 1,
+      "max_lines": 1
+    }
+  },
+  "notes": {
+    "type": "notes",
+    "max_paragraphs": 10,
+    "max_chars": 4000
+  }
+}

@@ -1,0 +1,80 @@
+{
+  "schema": "ppt_native_template_slots_v1",
+  "template_id": "blue-yellow.chart",
+  "title": {
+    "type": "text",
+    "max_chars": 12,
+    "max_lines": 1
+  },
+  "slots": {
+    "category_label": {
+      "type": "text",
+      "max_chars": 4,
+      "max_lines": 1
+    },
+    "change_label": {
+      "type": "text",
+      "max_chars": 4,
+      "max_lines": 1
+    },
+    "chart_caption": {
+      "type": "text",
+      "max_chars": 20,
+      "max_lines": 1
+    },
+    "source": {
+      "type": "text",
+      "max_chars": 54,
+      "max_lines": 1
+    },
+    "subtitle": {
+      "type": "text",
+      "max_chars": 36,
+      "max_lines": 1
+    },
+    "table_caption": {
+      "type": "text",
+      "max_chars": 13,
+      "max_lines": 1
+    },
+    "total_label": {
+      "type": "text",
+      "max_chars": 10,
+      "max_lines": 1
+    },
+    "units": {
+      "type": "text",
+      "max_chars": 5,
+      "max_lines": 1
+    }
+  },
+  "notes": {
+    "type": "notes",
+    "max_paragraphs": 10,
+    "max_chars": 4000
+  },
+  "chart": {
+    "type": "native_chart",
+    "categories": 3,
+    "input_series": 2,
+    "series_order": [
+      "before",
+      "after"
+    ],
+    "mode": "delta",
+    "value_range": [
+      0,
+      999
+    ],
+    "max_category_chars": 3,
+    "max_series_chars": 5,
+    "highlight": "first_category",
+    "generated_content": [
+      "series labels",
+      "category labels",
+      "after minus before",
+      "net change",
+      "native comparison table values"
+    ]
+  }
+}

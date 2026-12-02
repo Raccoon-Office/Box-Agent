@@ -1,0 +1,91 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="cover">
+  <style>
+    <fill>
+      <fillColor color="linear-gradient(125deg,rgba(17,25,60,1) 0%,rgba(35,29,98,1) 65%,rgba(58,35,127,1) 100%)" />
+    </fill>
+  </style>
+  <data>
+    <shape id="cover-00" topLeftX="500" topLeftY="33" width="438" height="486" type="parallelogram">
+      <fill>
+        <fillColor color="linear-gradient(130deg,rgba(35,51,100,0.4) 0%,rgba(85,125,239,0.4) 70%,rgba(181,136,255,0.45) 100%)" />
+      </fill>
+    </shape>
+    <shape id="cover-01" topLeftX="519" topLeftY="47" width="398" height="458" type="round-rect" presetHandlers="18">
+      <fill>
+        <fillColor color="linear-gradient(90deg,rgba(80,221,235,1) 0%,rgba(117,130,255,1) 56%,rgba(167,120,255,1) 100%)" />
+      </fill>
+    </shape>
+    <shape id="cover-02" topLeftX="523" topLeftY="51" width="390" height="450" type="round-rect" presetHandlers="15">
+      <fill>
+        <fillColor color="rgb(29,40,93)" />
+      </fill>
+    </shape>
+    <img id="cover-03" topLeftX="529" topLeftY="57" width="378" height="410" src="{{media_src}}">
+      <crop type="round-rect" presetHandlers="14" />
+    </img>
+    <shape id="cover-04" topLeftX="52" topLeftY="66" width="83" height="7" type="round-rect" presetHandlers="4">
+      <fill>
+        <fillColor color="linear-gradient(90deg,rgba(80,221,235,1) 0%,rgba(117,130,255,1) 56%,rgba(167,120,255,1) 100%)" />
+      </fill>
+    </shape>
+    <shape id="cover-05" topLeftX="146" topLeftY="66" width="7" height="7" type="ellipse">
+      <fill>
+        <fillColor color="rgb(255,153,140)" />
+      </fill>
+    </shape>
+    <shape id="cover-06" topLeftX="52" topLeftY="88" width="233" height="30" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(91,226,243)" bold="true" lineSpacing="multiple:1.13" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{kicker}}</p>
+      </content>
+    </shape>
+    <shape id="cover-07" topLeftX="49" topLeftY="151" width="435" height="85" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="60" color="rgb(255,255,255)" bold="true" lineSpacing="multiple:1.13" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <shape id="cover-08" topLeftX="52" topLeftY="251" width="434" height="49" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="24" color="rgb(216,223,255)" bold="false" lineSpacing="multiple:1.13" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{subtitle}}</p>
+      </content>
+    </shape>
+    <shape id="cover-09" topLeftX="52" topLeftY="337" width="409" height="86" type="round-rect" presetHandlers="15">
+      <fill>
+        <fillColor color="linear-gradient(90deg,rgba(53,68,120,0.7) 0%,rgba(66,47,133,0.7) 100%)" />
+      </fill>
+      <border color="rgb(105,117,168)" width="1" />
+    </shape>
+    <shape id="cover-10" topLeftX="64" topLeftY="352" width="4" height="55" type="round-rect" presetHandlers="2">
+      <fill>
+        <fillColor color="linear-gradient(90deg,rgba(80,221,235,1) 0%,rgba(117,130,255,1) 56%,rgba(167,120,255,1) 100%)" />
+      </fill>
+    </shape>
+    <shape id="cover-11" topLeftX="82" topLeftY="350" width="199" height="24" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="13" color="rgb(214,219,255)" bold="true" lineSpacing="multiple:1.13" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{version_label}}</p>
+      </content>
+    </shape>
+    <shape id="cover-12" topLeftX="81" topLeftY="378" width="354" height="31" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="20" color="rgb(255,255,255)" bold="true" lineSpacing="multiple:1.13" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{version_range}}</p>
+      </content>
+    </shape>
+    <line id="cover-13" startX="52" startY="477" endX="135" endY="477">
+      <border color="rgb(109,132,198)" width="1" dashArray="dash" />
+    </line>
+    <shape id="cover-14" topLeftX="146" topLeftY="474" width="6" height="6" type="ellipse">
+      <fill>
+        <fillColor color="rgb(91,226,243)" />
+      </fill>
+    </shape>
+    <shape id="cover-15" topLeftX="540" topLeftY="472" width="190" height="24" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="12" color="rgb(210,218,255)" bold="false" lineSpacing="multiple:1.13" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{media_caption}}</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content>
+      </content>
+  </note>
+</slide>

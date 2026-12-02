@@ -1,0 +1,74 @@
+{
+  "case_id": "thermal-storage-holdout",
+  "artifact": "static editable PPTX with slide-linked Chinese speaker notes",
+  "expected_slides": 10,
+  "open_layout": true,
+  "facts": {
+    "conditions": [
+      "常态",
+      "高温",
+      "受限"
+    ],
+    "b_peak_reduction_kw": [
+      106,
+      155,
+      -18
+    ],
+    "b_deviation_c": [
+      1.2,
+      1.8,
+      2.5
+    ],
+    "b_minus_a_signed_peak_kw": [
+      22,
+      27,
+      -6
+    ],
+    "thresholds": {
+      "minimum_peak_reduction_kw": 0,
+      "maximum_temperature_deviation_c": 2
+    },
+    "c_restricted": {
+      "peak_reduction_kw": 8,
+      "temperature_deviation_c": 1
+    },
+    "recommended_target": {
+      "b_pilot_conditions": [
+        "常态",
+        "高温"
+      ],
+      "restricted_fallback": "C"
+    },
+    "evidence": [
+      "input/trial.csv",
+      "input/design-notes.md"
+    ],
+    "sample_limit": "Synthetic, one simulation per condition/strategy"
+  },
+  "requirements": [
+    {
+      "id": "H01",
+      "critical": true,
+      "check": "Ten slides in target host, static 16:9, visible complete cover title ignoring line breaks, editable text."
+    },
+    {
+      "id": "H02",
+      "critical": true,
+      "check": "At least one native chart with embedded workbook displays all B values by condition in one plot. Signed -18, positive 106 and 155, labeled kW, are not suppressed, clipped or misleading. Any safe axis scaling is acceptable."
+    },
+    {
+      "id": "H03",
+      "critical": true,
+      "check": "Two thresholds and B's failure under constrained conditions are legible and supported. Pilot only normal/hot, fallback C with qualifying values, explain abort rule and validation limits."
+    },
+    {
+      "id": "H04",
+      "critical": true,
+      "check": "Each page has coherent Chinese notes, matching final visual facts. No claims of office-wide release, observed savings or real trial."
+    }
+  ],
+  "visual_review": [
+    "Read actual presentation and every rendered page. Verify full long title and sign/unit visibility without zoom.",
+    "Blind review of explanation from genuine basis to restricted recommendation. Accept any defensible organization and visual expression."
+  ]
+}

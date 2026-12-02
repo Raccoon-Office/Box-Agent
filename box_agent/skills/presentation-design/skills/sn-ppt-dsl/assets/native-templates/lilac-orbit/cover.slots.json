@@ -1,0 +1,52 @@
+{
+  "schema": "ppt_native_template_slots_v1",
+  "template_id": "lilac-orbit.cover",
+  "title": {
+    "type": "text",
+    "max_chars": 55,
+    "max_lines": 3
+  },
+  "slots": {
+    "subtitle": {
+      "type": "text",
+      "max_chars": 20,
+      "max_lines": 1
+    },
+    "strategy_key": {
+      "type": "text",
+      "max_chars": 32,
+      "max_lines": 1
+    },
+    "scope": {
+      "type": "text",
+      "max_chars": 22,
+      "max_lines": 1
+    },
+    "evidence_boundary": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 1
+    }
+  },
+  "notes": {
+    "type": "notes",
+    "max_paragraphs": 10,
+    "max_chars": 4000
+  },
+  "media": {
+    "type": "media",
+    "required": true,
+    "width": 251,
+    "height": 268,
+    "crop": "cover",
+    "roles": [
+      "fact_photo",
+      "scene_illustration"
+    ],
+    "caption": {
+      "type": "text",
+      "max_chars": 20,
+      "max_lines": 1
+    }
+  }
+}

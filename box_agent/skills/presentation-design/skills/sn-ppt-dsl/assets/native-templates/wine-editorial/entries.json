@@ -1,0 +1,259 @@
+{
+  "entries": [
+    {
+      "id": "wine-editorial",
+      "kind": "family",
+      "preview_quality": "family_preview",
+      "status": "native_template",
+      "title": "酒红编辑报告",
+      "description": "暖纸、酒红宋体与疏密分明的经营报告页型",
+      "roles": [
+        "cover",
+        "chart",
+        "comparison",
+        "evidence",
+        "table",
+        "rules",
+        "decision",
+        "summary"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "image",
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_path": "wine-editorial/cover.jpg",
+      "tags": [
+        "原生",
+        "可编辑",
+        "暖白",
+        "酒红",
+        "宋体",
+        "横幅摄影"
+      ]
+    },
+    {
+      "id": "wine-editorial.cover",
+      "kind": "layout",
+      "family_id": "wine-editorial",
+      "preview_quality": "exact_preview",
+      "source_path": "wine-editorial/cover.xml",
+      "slot_schema_path": "wine-editorial/cover.slots.json",
+      "capability": {
+        "template_id": "wine-editorial.cover"
+      },
+      "status": "native_template",
+      "title": "酒红编辑封面",
+      "description": "宋体标题与独立摘要置于横幅场景图之上",
+      "roles": [
+        "cover"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_path": "wine-editorial/cover.jpg",
+      "tags": [
+        "原生",
+        "可编辑",
+        "暖白",
+        "酒红",
+        "宋体",
+        "横幅摄影"
+      ]
+    },
+    {
+      "id": "wine-editorial.monthly-compare",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "wine-editorial",
+      "title": "两版对照图",
+      "description": "并列柱图承载对照，合计侧注与横向差值带分担结论",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "wine-editorial/monthly-compare.jpg",
+      "source_path": "wine-editorial/monthly-compare.xml",
+      "slot_schema_path": "wine-editorial/monthly-compare.slots.json",
+      "capability": {
+        "template_id": "wine-editorial.monthly-compare"
+      },
+      "tags": [
+        "原生",
+        "可编辑",
+        "暖白",
+        "酒红",
+        "宋体"
+      ]
+    },
+    {
+      "id": "wine-editorial.action-ledger",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "wine-editorial",
+      "title": "分量证据与处置",
+      "description": "首条事项放大，另外两条以清单呈现，数字与措辞可分别换入",
+      "roles": [
+        "evidence",
+        "table"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "wine-editorial/action-ledger.jpg",
+      "source_path": "wine-editorial/action-ledger.xml",
+      "slot_schema_path": "wine-editorial/action-ledger.slots.json",
+      "capability": {
+        "template_id": "wine-editorial.action-ledger"
+      },
+      "tags": [
+        "原生",
+        "可编辑",
+        "暖白",
+        "酒红",
+        "宋体"
+      ]
+    },
+    {
+      "id": "wine-editorial.baseline-exceptions",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "wine-editorial",
+      "title": "共同基线与例外",
+      "description": "基线沿侧栏维持，两条条件各通向一个动作，通用约束单列",
+      "roles": [
+        "rules",
+        "decision"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "wine-editorial/baseline-exceptions.jpg",
+      "source_path": "wine-editorial/baseline-exceptions.xml",
+      "slot_schema_path": "wine-editorial/baseline-exceptions.slots.json",
+      "capability": {
+        "template_id": "wine-editorial.baseline-exceptions"
+      },
+      "tags": [
+        "原生",
+        "可编辑",
+        "暖白",
+        "酒红",
+        "宋体"
+      ]
+    },
+    {
+      "id": "wine-editorial.summary",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "wine-editorial",
+      "title": "处置结论",
+      "description": "优先动作、要维持的事项和审批边界分别取得空间",
+      "roles": [
+        "summary",
+        "decision"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "wine-editorial/summary.jpg",
+      "source_path": "wine-editorial/summary.xml",
+      "slot_schema_path": "wine-editorial/summary.slots.json",
+      "capability": {
+        "template_id": "wine-editorial.summary"
+      },
+      "tags": [
+        "原生",
+        "可编辑",
+        "暖白",
+        "酒红",
+        "宋体"
+      ]
+    },
+    {
+      "id": "wine-editorial.next-review",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "wine-editorial",
+      "title": "下一次复核安排",
+      "description": "完整复核日期居首，两方或多方共同责任、三项并列核对和独立行动边界",
+      "roles": [
+        "summary",
+        "decision",
+        "schedule"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "wine-editorial/next-review.jpg",
+      "source_path": "wine-editorial/next-review.xml",
+      "slot_schema_path": "wine-editorial/next-review.slots.json",
+      "capability": {
+        "template_id": "wine-editorial.next-review"
+      },
+      "tags": [
+        "原生",
+        "可编辑",
+        "酒红",
+        "复核",
+        "日期",
+        "责任方",
+        "核对",
+        "日程",
+        "安排"
+      ]
+    }
+  ]
+}

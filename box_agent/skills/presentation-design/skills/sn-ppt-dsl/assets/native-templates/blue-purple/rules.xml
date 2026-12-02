@@ -1,0 +1,127 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="rules">
+  <style>
+    <fill>
+      <fillColor color="rgb(236,241,255)" />
+    </fill>
+  </style>
+  <data>
+    <shape id="rules-00" topLeftX="52" topLeftY="38" width="10" height="51" type="round-rect" presetHandlers="5">
+      <fill>
+        <fillColor color="linear-gradient(90deg,rgba(80,221,235,1) 0%,rgba(117,130,255,1) 56%,rgba(167,120,255,1) 100%)" />
+      </fill>
+    </shape>
+    <shape id="rules-01" topLeftX="78" topLeftY="35" width="635" height="57" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="39" color="rgb(22,32,68)" bold="true" lineSpacing="multiple:1.13" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <shape id="rules-02" topLeftX="78" topLeftY="99" width="750" height="32" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="19" color="rgb(77,88,117)" bold="false" lineSpacing="multiple:1.13" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{subtitle}}</p>
+      </content>
+    </shape>
+    <shape id="rules-03" topLeftX="52" topLeftY="154" width="261" height="326" type="round-rect" presetHandlers="16">
+      <fill>
+        <fillColor color="linear-gradient(134deg,rgba(25,35,83,1) 0%,rgba(61,42,156,1) 100%)" />
+      </fill>
+    </shape>
+    <shape id="rules-04" topLeftX="72" topLeftY="180" width="64" height="5" type="round-rect" presetHandlers="3">
+      <fill>
+        <fillColor color="linear-gradient(90deg,rgba(80,221,235,1) 0%,rgba(117,130,255,1) 56%,rgba(167,120,255,1) 100%)" />
+      </fill>
+    </shape>
+    <shape id="rules-05" topLeftX="72" topLeftY="198" width="169" height="26" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="15" color="rgb(91,226,243)" bold="true" lineSpacing="multiple:1.13" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{baseline_label}}</p>
+      </content>
+    </shape>
+    <shape id="rules-06" topLeftX="70" topLeftY="231" width="223" height="61" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="39" color="rgb(255,255,255)" bold="true" lineSpacing="multiple:1.13" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{baseline_window}}</p>
+      </content>
+    </shape>
+    <shape id="rules-07" topLeftX="72" topLeftY="316" width="222" height="83" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="27" color="rgb(226,232,255)" bold="true" lineSpacing="multiple:1.13" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{baseline_statement}}</p>
+      </content>
+    </shape>
+    <line id="rules-08" startX="72" startY="442" endX="263" endY="442">
+      <border color="rgb(137,151,219)" width="1" dashArray="dash" />
+    </line>
+    <shape id="rules-09" topLeftX="268" topLeftY="439" width="6" height="6" type="ellipse">
+      <fill>
+        <fillColor color="rgb(91,226,243)" />
+      </fill>
+    </shape>
+    <shape id="rules-10" topLeftX="334" topLeftY="154" width="574" height="156" type="round-rect" presetHandlers="14">
+      <fill>
+        <fillColor color="rgb(255,248,250)" />
+      </fill>
+      <border color="rgb(221,226,244)" width="1" />
+    </shape>
+    <shape id="rules-11" topLeftX="350" topLeftY="174" width="5" height="116" type="round-rect" presetHandlers="2">
+      <fill>
+        <fillColor color="rgb(251,135,127)" />
+      </fill>
+    </shape>
+    <shape id="rules-12" topLeftX="691" topLeftY="183" width="198" height="98" type="round-rect" presetHandlers="13">
+      <fill>
+        <fillColor color="linear-gradient(90deg,rgba(70,56,181,1) 0%,rgba(102,85,233,1) 100%)" />
+      </fill>
+    </shape>
+    <line id="rules-13" startX="607" startY="231" endX="668" endY="231">
+      <border color="rgb(101,92,224)" width="2" dashArray="solid" />
+      <endArrow type="solid-triangle" />
+    </line>
+    <shape id="rules-14" topLeftX="334" topLeftY="324" width="574" height="156" type="round-rect" presetHandlers="14">
+      <fill>
+        <fillColor color="rgb(245,252,255)" />
+      </fill>
+      <border color="rgb(221,226,244)" width="1" />
+    </shape>
+    <shape id="rules-15" topLeftX="350" topLeftY="344" width="5" height="116" type="round-rect" presetHandlers="2">
+      <fill>
+        <fillColor color="rgb(60,200,229)" />
+      </fill>
+    </shape>
+    <shape id="rules-16" topLeftX="691" topLeftY="353" width="198" height="98" type="round-rect" presetHandlers="13">
+      <fill>
+        <fillColor color="linear-gradient(90deg,rgba(34,84,191,1) 0%,rgba(82,96,219,1) 100%)" />
+      </fill>
+    </shape>
+    <line id="rules-17" startX="607" startY="401" endX="668" endY="401">
+      <border color="rgb(101,92,224)" width="2" dashArray="solid" />
+      <endArrow type="solid-triangle" />
+    </line>
+    <shape id="rules-18" topLeftX="374" topLeftY="184" width="217" height="28" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="15" color="rgb(77,88,117)" bold="true" lineSpacing="multiple:1.13" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{condition_scope}}</p>
+      </content>
+    </shape>
+    <shape id="rules-19" topLeftX="373" topLeftY="216" width="222" height="44" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="30" color="rgb(22,32,68)" bold="true" lineSpacing="multiple:1.13" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{threshold}}</p>
+      </content>
+    </shape>
+    <shape id="rules-20" topLeftX="706" topLeftY="212" width="170" height="40" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="28" color="rgb(255,255,255)" bold="true" lineSpacing="multiple:1.13" verticalAlign="middle" textAlign="center" wrap="false">
+        <p>{{action_one}}</p>
+      </content>
+    </shape>
+    <shape id="rules-21" topLeftX="373" topLeftY="361" width="219" height="78" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="22" color="rgb(22,32,68)" bold="true" lineSpacing="multiple:1.13" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{condition_two}}</p>
+      </content>
+    </shape>
+    <shape id="rules-22" topLeftX="706" topLeftY="382" width="170" height="40" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="28" color="rgb(255,255,255)" bold="true" lineSpacing="multiple:1.13" verticalAlign="middle" textAlign="center" wrap="false">
+        <p>{{action_two}}</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content>
+      </content>
+  </note>
+</slide>

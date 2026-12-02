@@ -1,0 +1,98 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="cover">
+  <style>
+    <fill>
+      <fillColor color="rgb(253,248,240)" />
+    </fill>
+  </style>
+  <data>
+    <line id="masthead-rule" startX="43" startY="44" endX="69" endY="44">
+      <border color="rgb(116,38,60)" width="2" dashArray="solid" />
+    </line>
+    <shape id="kicker" topLeftX="81" topLeftY="31" width="464" height="28" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="17" color="rgb(108,67,73)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{kicker}}</p>
+      </content>
+    </shape>
+    <shape id="title" topLeftX="40" topLeftY="67" width="516" height="74" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="49" color="rgb(116,38,60)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <shape id="version-line" topLeftX="43" topLeftY="148" width="512" height="33" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(108,67,73)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{version_line}}</p>
+      </content>
+    </shape>
+    <shape id="summary-paper" topLeftX="570" topLeftY="30" width="345" height="158" type="rect">
+      <fill>
+        <fillColor color="rgb(246,228,225)" />
+      </fill>
+    </shape>
+    <shape id="alert-action" topLeftX="585" topLeftY="40" width="155" height="24" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="13" color="rgb(116,38,60)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{alert_action}}</p>
+      </content>
+    </shape>
+    <shape id="alert-value" topLeftX="582" topLeftY="64" width="148" height="59" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="43" color="rgb(116,38,60)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{alert_value}}</p>
+      </content>
+    </shape>
+    <line id="summary-divider" startX="739" startY="48" endX="739" endY="124">
+      <border color="rgb(191,146,152)" width="1" dashArray="solid" />
+    </line>
+    <shape id="net-label" topLeftX="752" topLeftY="40" width="147" height="22" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="13" color="rgb(108,67,73)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{net_label}}</p>
+      </content>
+    </shape>
+    <shape id="net-value" topLeftX="752" topLeftY="64" width="147" height="40" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="28" color="rgb(116,38,60)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{net_value}}</p>
+      </content>
+    </shape>
+    <shape id="net-context" topLeftX="752" topLeftY="105" width="147" height="21" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="14" color="rgb(108,67,73)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{net_context}}</p>
+      </content>
+    </shape>
+    <line id="summary-evidence-rule" startX="585" startY="130" endX="900" endY="130">
+      <border color="rgb(191,146,152)" width="1" dashArray="solid" />
+    </line>
+    <shape id="alert-one" topLeftX="585" topLeftY="135" width="153" height="24" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="14" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{alert_one}}</p>
+      </content>
+    </shape>
+    <shape id="alert-two" topLeftX="752" topLeftY="135" width="147" height="24" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="14" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{alert_two}}</p>
+      </content>
+    </shape>
+    <shape id="alert-support" topLeftX="585" topLeftY="160" width="314" height="21" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="12" color="rgb(108,67,73)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{alert_support}}</p>
+      </content>
+    </shape>
+    <img id="assembly-picture" topLeftX="43" topLeftY="207" width="872" height="270" src="{{media_src}}">
+      <crop type="rect" />
+    </img>
+    <shape id="media-caption" topLeftX="43" topLeftY="483" width="417" height="26" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="13" color="rgb(108,67,73)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{media_caption}}</p>
+      </content>
+    </shape>
+    <shape id="source" topLeftX="472" topLeftY="483" width="443" height="26" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="13" color="rgb(108,67,73)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="right" wrap="false">
+        <p>{{source}}</p>
+      </content>
+    </shape>
+    <line id="colophon-rule" startX="43" startY="520" endX="915" endY="520">
+      <border color="rgb(191,146,152)" width="1" dashArray="solid" />
+    </line>
+  </data>
+  <note>
+    <content />
+  </note>
+</slide>

@@ -1,0 +1,365 @@
+{
+  "version": 1,
+  "pages": [
+    {
+      "page": 1,
+      "id": "lilac-cover",
+      "recipe": "template",
+      "template_id": "lilac-orbit.cover",
+      "title": "园区蓄冷调度策略在高温和受限工况下的削峰效果、舒适边界与验证方案",
+      "slots": {
+        "subtitle": "三策略 · 三工况 · 试行双门槛",
+        "strategy_key": "A 现用时段规则 · B 候选自适应规则 · C 保守回退规则",
+        "scope": "面向技术负责人和运营代表",
+        "evidence_boundary": "合成演练数据 · 非园区实测"
+      },
+      "notes": [
+        "开场先定调：本次评审的是园区蓄冷调度的三条策略，重点是候选自适应规则B。",
+        "标题里的三个关键词就是今天的线索：削峰效果、舒适边界、验证方案。",
+        "先说明数据性质：这是合成演练，不是园区实测，后面所有数字都按这个口径理解。",
+        "右侧为园区蓄冷储能设施示意，由AI生成，不承载本次数据的证据。"
+      ],
+      "media": {
+        "path": "assets/cover-storage.png",
+        "role": "scene_illustration",
+        "crop": "cover",
+        "caption": "园区蓄冷储能设施示意（AI 生成）"
+      }
+    },
+    {
+      "page": 2,
+      "id": "lilac-scope",
+      "recipe": "template",
+      "template_id": "lilac-orbit.scope",
+      "title": "评审目标与数据边界",
+      "slots": {
+        "objective": "本轮只决定小范围试行",
+        "scope_limit": "限定工况的下一轮试行 · 尚未批准全工况推广",
+        "data_heading": "数据边界",
+        "evidence_kind": "合成演练，非园区实测",
+        "sampling_rule": "各工况使用同一套合成输入，每组只模拟一次。",
+        "known_limit": "无收益金额，也无跨园区推广证据。",
+        "strategy_heading": "评审策略",
+        "strategy_1_code": "A",
+        "strategy_1_label": "现用时段规则",
+        "strategy_2_code": "B",
+        "strategy_2_label": "候选自适应规则",
+        "strategy_3_code": "C",
+        "strategy_3_label": "待确认的保守回退规则"
+      },
+      "notes": [
+        "先把评审的边界说清楚，避免把一次模拟的结果当成全工况结论。",
+        "A是现在在用的时段规则，B是我们想验证的自适应规则，C是保守回退方案。",
+        "这轮的产出就是一个试行决定，不是推广决定。"
+      ]
+    },
+    {
+      "page": 3,
+      "id": "lilac-orbit-thresholds",
+      "recipe": "template",
+      "template_id": "lilac-orbit.thresholds",
+      "title": "削峰与温度口径",
+      "slots": {
+        "peak_name": "削峰量",
+        "temperature_name": "温度偏离",
+        "peak_limit": "≥ 0",
+        "peak_unit": "kW",
+        "temperature_limit": "≤ 2.0",
+        "temperature_unit": "°C",
+        "peak_failed": "增峰 · 未达标",
+        "peak_passed": "达标",
+        "temperature_passed": "达标",
+        "temperature_failed": "超限 · 未达标",
+        "peak_definition": "本工况基准峰值 − 该策略峰值",
+        "temperature_definition": "最大室温绝对偏差",
+        "gate": "同时满足",
+        "outcome": "方可试行"
+      },
+      "notes": [
+        "削峰是本工况基准峰值减该策略峰值的差值，单位千瓦；负值表示相对基准增峰。",
+        "温度偏离是最大室温绝对偏差，单位摄氏度，衡量舒适边界。",
+        "这两个门槛必须同时满足，削峰达标但温度越界也不通过，附件的定义就是如此。"
+      ]
+    },
+    {
+      "page": 4,
+      "id": "lilac-evidence-matrix",
+      "recipe": "template",
+      "template_id": "lilac-orbit.evidence-matrix",
+      "title": "试行门槛判定",
+      "slots": {
+        "gate": "双门槛 · 削峰量 ≥ 0 kW 且 温度偏离 ≤ 2.0 °C",
+        "heading_scenario": "工况",
+        "heading_strategy": "策略",
+        "heading_peak": "削峰量 (kW)",
+        "heading_temperature": "温度偏离 (°C)",
+        "heading_status": "判定",
+        "scenario_1": "常态",
+        "strategy_1": "A",
+        "peak_1_tone": "rgb(48,25,77)",
+        "peak_1_fill": "rgb(252,248,255)",
+        "peak_1": "84",
+        "temperature_1_tone": "rgb(48,25,77)",
+        "temperature_1_fill": "rgb(252,248,255)",
+        "temperature_1": "1.0",
+        "status_1_tone": "rgb(103,57,160)",
+        "status_1_fill": "rgb(252,248,255)",
+        "status_1": "通过",
+        "strategy_2": "B",
+        "peak_2_tone": "rgb(48,25,77)",
+        "peak_2_fill": "rgb(252,248,255)",
+        "peak_2": "106",
+        "temperature_2_tone": "rgb(48,25,77)",
+        "temperature_2_fill": "rgb(252,248,255)",
+        "temperature_2": "1.2",
+        "status_2_tone": "rgb(103,57,160)",
+        "status_2_fill": "rgb(252,248,255)",
+        "status_2": "通过",
+        "strategy_3": "C",
+        "peak_3_tone": "rgb(48,25,77)",
+        "peak_3_fill": "rgb(252,248,255)",
+        "peak_3": "92",
+        "temperature_3_tone": "rgb(48,25,77)",
+        "temperature_3_fill": "rgb(252,248,255)",
+        "temperature_3": "0.6",
+        "status_3_tone": "rgb(103,57,160)",
+        "status_3_fill": "rgb(252,248,255)",
+        "status_3": "通过",
+        "scenario_2": "高温",
+        "strategy_4": "A",
+        "peak_4_tone": "rgb(48,25,77)",
+        "peak_4_fill": "rgb(243,232,251)",
+        "peak_4": "128",
+        "temperature_4_tone": "rgb(48,25,77)",
+        "temperature_4_fill": "rgb(243,232,251)",
+        "temperature_4": "1.4",
+        "status_4_tone": "rgb(103,57,160)",
+        "status_4_fill": "rgb(243,232,251)",
+        "status_4": "通过",
+        "strategy_5": "B",
+        "peak_5_tone": "rgb(48,25,77)",
+        "peak_5_fill": "rgb(243,232,251)",
+        "peak_5": "155",
+        "temperature_5_tone": "rgb(48,25,77)",
+        "temperature_5_fill": "rgb(243,232,251)",
+        "temperature_5": "1.8",
+        "status_5_tone": "rgb(103,57,160)",
+        "status_5_fill": "rgb(243,232,251)",
+        "status_5": "通过",
+        "strategy_6": "C",
+        "peak_6_tone": "rgb(48,25,77)",
+        "peak_6_fill": "rgb(243,232,251)",
+        "peak_6": "116",
+        "temperature_6_tone": "rgb(48,25,77)",
+        "temperature_6_fill": "rgb(243,232,251)",
+        "temperature_6": "0.9",
+        "status_6_tone": "rgb(103,57,160)",
+        "status_6_fill": "rgb(243,232,251)",
+        "status_6": "通过",
+        "scenario_3": "受限",
+        "strategy_7": "A",
+        "peak_7_tone": "rgb(133,53,93)",
+        "peak_7_fill": "rgb(250,224,235)",
+        "peak_7": "−12",
+        "temperature_7_tone": "rgb(48,25,77)",
+        "temperature_7_fill": "rgb(252,248,255)",
+        "temperature_7": "0.7",
+        "status_7_tone": "rgb(133,53,93)",
+        "status_7_fill": "rgb(250,224,235)",
+        "status_7": "削峰越界",
+        "strategy_8": "B",
+        "peak_8_tone": "rgb(133,53,93)",
+        "peak_8_fill": "rgb(250,224,235)",
+        "peak_8": "−18",
+        "temperature_8_tone": "rgb(133,53,93)",
+        "temperature_8_fill": "rgb(250,224,235)",
+        "temperature_8": "2.5",
+        "status_8_tone": "rgb(133,53,93)",
+        "status_8_fill": "rgb(250,224,235)",
+        "status_8": "双越界",
+        "strategy_9": "C",
+        "peak_9_tone": "rgb(48,25,77)",
+        "peak_9_fill": "rgb(252,248,255)",
+        "peak_9": "8",
+        "temperature_9_tone": "rgb(48,25,77)",
+        "temperature_9_fill": "rgb(252,248,255)",
+        "temperature_9": "1.0",
+        "status_9_tone": "rgb(103,57,160)",
+        "status_9_fill": "rgb(252,248,255)",
+        "status_9": "通过",
+        "focus_scope": "受限工况",
+        "focus_strategy": "C",
+        "focus_result": "唯一双门槛通过",
+        "secondary_result": "B 在常态与高温通过\nC 在三工况均通过",
+        "takeaway": "受限工况 B 双越界，A 削峰越界，C 可作为回退。",
+        "source": "来源 trial.csv（合成数据、单次模拟） · design-notes.md"
+      },
+      "notes": [
+        "把两门槛套到每个格子，直接得出试行结论。",
+        "B在常态和高温两格都通过，是可试行的工况。",
+        "B在受限一格双越界：削峰量负18千瓦，温度偏离2.5度；A在受限削峰量负12千瓦未过削峰门槛。",
+        "只有C三格全通过，这也是受限工况回退的依据。"
+      ]
+    },
+    {
+      "page": 5,
+      "id": "lilac-fallback",
+      "recipe": "template",
+      "template_id": "lilac-orbit.fallback",
+      "title": "回退触发条件",
+      "slots": {
+        "peak_name": "削峰量",
+        "peak_trigger": "< 0 kW",
+        "temperature_name": "温度偏离",
+        "temperature_trigger": "> 2.0 °C",
+        "trigger_logic": "任一触发",
+        "stop_action": "立即终止试行",
+        "switch_action": "切到本工况已通过双门槛的保守方案",
+        "example_scope": "受限工况示例",
+        "example_action": "回退至候选 C",
+        "example_peak": "削峰 8 kW",
+        "example_temperature": "温度偏离 1.0 °C"
+      },
+      "notes": [
+        "回退规则是任一指标越界就停，两个条件满足其一即触发。",
+        "削峰量低于0千瓦，或者温度偏离超过2.0度，都立即终止这一轮验证。",
+        "停下来以后切到该工况已经通过双门槛的保守方案；本工况双门槛合格才回退，受限工况就用C。"
+      ]
+    },
+    {
+      "page": 6,
+      "id": "lilac-decisions",
+      "recipe": "template",
+      "template_id": "lilac-orbit.decisions",
+      "title": "下一轮验证与试行建议",
+      "slots": {
+        "pilot_code": "B",
+        "fallback_code": "C",
+        "pilot_scope": "常态与高温",
+        "pilot_action": "小范围试行",
+        "pilot_detail": "候选自适应规则",
+        "fallback_scope": "受限工况",
+        "fallback_action": "候选保守方案",
+        "fallback_detail": "同工况回退使用",
+        "verification_heading": "下一轮验证",
+        "verification_1": "多日变化",
+        "verification_2": "采集窗口",
+        "verification_3": "回退执行",
+        "pilot_boundary": "单次合成模拟 · 本轮限定工况小范围验证"
+      },
+      "notes": [
+        "建议落在两条：常态和高温小范围试行B，受限工况用保守方案C并作为回退。",
+        "下一轮要复核多日变化、采集窗口和回退能不能真正执行这三件事。",
+        "再次强调数据是合成的单次模拟，所以这一轮只批限定工况的小范围试行，尚未批准全工况推广。"
+      ]
+    },
+    {
+      "page": 7,
+      "id": "p04",
+      "recipe": "template",
+      "template_id": "lilac-orbit.temperature-analysis",
+      "title": "三工况温度偏离",
+      "slots": {
+        "metric_label": "最大室温绝对偏差（°C）",
+        "category_label": "工况",
+        "focus_label": "受限工况 · 策略 B",
+        "focus_units": "°C",
+        "focus_comparison": "超出上限 0.5 °C",
+        "threshold": "温偏门槛 ≤ 2.0 °C",
+        "other_status": "其余 8 组均在温偏门槛内",
+        "source": "数据 trial.csv（合成单次模拟）  ·  门槛 design-notes.md"
+      },
+      "data": {
+        "categories": [
+          "常态",
+          "高温",
+          "受限"
+        ],
+        "series": [
+          {
+            "name": "A",
+            "values": [
+              1.0,
+              1.4,
+              0.7
+            ]
+          },
+          {
+            "name": "B",
+            "values": [
+              1.2,
+              1.8,
+              2.5
+            ]
+          },
+          {
+            "name": "C",
+            "values": [
+              0.6,
+              0.9,
+              1.0
+            ]
+          }
+        ]
+      },
+      "notes": [
+        "这张图从 trial.csv 读取三工况、三策略的九个读数。温度偏离是最大室温绝对偏差，单位是摄氏度。每个工况与策略组合各模拟一次，三工况共用同一套合成输入。",
+        "温偏门槛是 2.0 °C。常态和高温下三策略均达标，受限 A 为 0.7 °C、C 为 1.0 °C，均仍在门槛内。受限 B 是唯一超过温偏门槛的组合，2.5 °C 比上限高 0.5 °C。下一页再检查策略 B 的削峰门槛。"
+      ]
+    },
+    {
+      "page": 8,
+      "id": "p05",
+      "recipe": "template",
+      "template_id": "lilac-orbit.peak-analysis",
+      "title": "策略 B 三工况削峰对比",
+      "slots": {
+        "metric_label": "削峰量（kW）",
+        "peak_gate": "削峰门槛 ≥ 0 kW",
+        "category_label": "工况",
+        "metric_definition": "同工况基准峰值 − 策略峰值，负值表示相对基准增峰",
+        "analysis_heading": "策略 B 的试行判断",
+        "scenario_heading": "工况",
+        "temperature_heading": "温偏",
+        "verdict_heading": "双门槛与建议",
+        "temperature_1": "1.2 °C",
+        "verdict_1": "建议小范围试行",
+        "row_fill_1": "rgb(252,248,255)",
+        "verdict_color_1": "rgb(103,57,160)",
+        "temperature_2": "1.8 °C",
+        "verdict_2": "建议小范围试行",
+        "row_fill_2": "rgb(247,239,254)",
+        "verdict_color_2": "rgb(103,57,160)",
+        "temperature_3": "2.5 °C",
+        "verdict_3": "双越界 · 暂不试行",
+        "row_fill_3": "rgb(250,224,235)",
+        "verdict_color_3": "rgb(133,53,93)",
+        "fallback_candidate": "受限工况 · C 为待确认回退候选",
+        "fallback_label": "试行回退",
+        "fallback_rule": "任一越界即停试，切到本工况已通过双门槛的保守方案",
+        "source": "数据 trial.csv（合成单次模拟）  ·  门槛与回退 design-notes.md"
+      },
+      "data": {
+        "categories": [
+          "常态",
+          "高温",
+          "受限"
+        ],
+        "series": [
+          {
+            "name": "策略 B",
+            "values": [
+              106,
+              155,
+              -18
+            ]
+          }
+        ]
+      },
+      "notes": [
+        "策略 B 常态和高温分别削峰 106 kW、155 kW，受限为 −18 kW，表示相对本工况基准增峰 18 kW。削峰量是两种峰值功率之差，单位 kW。每个组合只有一次合成模拟。",
+        "同看温偏 1.2 °C、1.8 °C、2.5 °C 后，建议在常态、高温小范围试行 B。受限两指标均越界，C 是受限工况唯一双达标的待确认回退候选。试行中任一指标越界就停试，再切到本工况已通过双门槛的保守方案。"
+      ]
+    }
+  ]
+}

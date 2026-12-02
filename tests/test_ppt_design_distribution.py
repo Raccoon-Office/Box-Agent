@@ -46,7 +46,9 @@ def test_bundled_files_match_the_release_except_for_declared_changes():
     for root, directories, files in os.walk(DESIGN / "skills"):
         directories[:] = [d for d in directories if d not in {"node_modules", "__pycache__", "tests", ".pytest_cache"}]
         bundled.update((Path(root) / f).relative_to(DESIGN) for f in files if f != ".DS_Store")
-    assert bundled == expected
+    added = {Path(p) for p in source.get("added_files", [])}
+    assert not (expected & added)
+    assert bundled == expected | added
 
 
 def test_mac_preview_ships_all_locked_renderer_dependencies():

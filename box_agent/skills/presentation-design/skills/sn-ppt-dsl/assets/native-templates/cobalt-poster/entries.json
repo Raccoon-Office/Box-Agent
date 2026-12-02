@@ -1,0 +1,70 @@
+{
+  "entries": [
+    {
+      "id": "cobalt-poster",
+      "kind": "family",
+      "preview_quality": "family_preview",
+      "status": "native_template",
+      "title": "钴蓝数字海报",
+      "description": "大数字靠左，右图满边，适合短标题与单一行动焦点",
+      "roles": [
+        "cover"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_path": "cobalt-poster/cover.jpg",
+      "tags": [
+        "原生",
+        "可编辑",
+        "钴蓝",
+        "柠檬黄",
+        "海报",
+        "大数字"
+      ]
+    },
+    {
+      "id": "cobalt-poster.cover",
+      "kind": "layout",
+      "family_id": "cobalt-poster",
+      "preview_quality": "exact_preview",
+      "source_path": "cobalt-poster/cover.xml",
+      "slot_schema_path": "cobalt-poster/cover.slots.json",
+      "capability": {
+        "template_id": "cobalt-poster.cover"
+      },
+      "status": "native_template",
+      "title": "钴蓝数字海报",
+      "description": "大数字靠左，右图满边，适合短标题与单一行动焦点",
+      "roles": [
+        "cover"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_path": "cobalt-poster/cover.jpg",
+      "tags": [
+        "原生",
+        "可编辑",
+        "钴蓝",
+        "柠檬黄",
+        "海报",
+        "大数字"
+      ]
+    }
+  ]
+}

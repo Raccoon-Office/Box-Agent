@@ -1,26 +1,41 @@
 # 成品验收
 
+## 新用户编辑与自动返修
+
+两轮预算限制一次生成或用户编辑之后的自动返修，不限制文件今后接受新的用户编辑。入口按用户请求授权编辑后，在写稿前调用 `dsl.py edit-start "<DECK_DIR>"`，由宿主轨迹中的原始提示及会话/turn 身份确定事务。命令没有自填事务 ID 或清空历史参数，同一请求重复调用不增加预算。已有待修问题和旧观察继续保留。新请求首次正式预览前的写稿构建记为 `requested_edit`，无改动构建不消耗首次编辑；该事务实际产物完成正式预览后，或显式开始返修后，每页两轮自动修复开始计数且不再重置。历史尝试保留在原账本，可同时查看本事务次数和累计次数。
+
+只在用户确实要求新修改时调用。状态查询、自动补救、重冻大纲、编译器更新和重复构建均沿用当前事务；没有宿主请求证据时保留原预算。新事务不是成品通过，仍须完成实际预览、全页审阅与源稿检查。尚未完成的旧构建先恢复，不能通过另开事务隐藏。
+
 ## 程序检查范围
 
 `build` 检查 XML、导出文字与图表数据。原生图表的分类、系列名和值须同时与源 XML、OOXML 图表缓存及内嵌工作簿一致。这里只证明导出保真；统计口径、引用和事实正确仍须回到材料核对。
 
+新任务的冻结大纲、任务要求和已提交页源须保持同一修订。配方页还校验作者JSON、引用数据和展开XML；修改派生XML不能代替更新内容源。任何绑定或数据变化使旧成品语义判断失效，重新核对受影响主张与讲稿。
+
 `preview` 渲染真实 PPTX，按页比较原生文字与 PDF 文字，覆盖中文、英文、拼音、数字和单位。正常换行与 Unicode 等价编码不会视为缺字。缺字或数值变化会阻止预览交付，并在 `qa/rendered-text.json` 指出具体页码；抽取顺序变化只列为风险，需看原尺寸页确认，不能凭报告直接改版。
 
-## 看图与记录
+文字检查失败时，从错误消息的 `qa/diagnostics/text-*` 目录查看同一次渲染的 PDF 和逐页 PNG。`diagnostic.json` 记录该 PPTX 的 SHA-256、实际渲染器和异常页码，用于定位排版或抽取问题。诊断图仅用于排查，正式审阅依赖通过文字检查后生成的预览清单。
 
-1. 用 `contact-sheet.png` 看整体风格、节奏与素材重复情况；它不能替代小字阅读。
-2. 按 `manifest.json.batches` 看清晰的 2～4 页审阅图，完成全页覆盖。关注图片是否完成页面任务、正文可读、实际换行、遮挡、裁切和图表标签。只有一页时审阅图包含该页。
-3. 对疑似问题及 `risk_pages` 看原尺寸 `slide_NN.jpg`，必要时用宿主图像能力查看局部。风险页登记结论时必须包含对应的单页图证据。`chart_rendering` 表示图表标签需目视检查，`text_flow` 表示抽取文本不连续；它们不是已确认的缺陷。
-4. 使用 preview 回执中的完整 inspect 路径打开图片。登记时原样传入打开的路径，记录页码和具体观察。不同稿可能各有一张同名的 review_batch_02.jpg。`contact-sheet.png` 仅供全局扫视，不能作为逐页通过证据；非风险页用至多四页的 `review_batch_NN.jpg` 或原尺寸 `slide_NN.jpg`，风险页必须用原尺寸单页图。每次 `review` 最多记录四页，`--evidence-image` 可重复传入，但每个页码须由对应图片覆盖；按批次分别写具体观察。不要因为程序通过、图片生成成功或哈希匹配就声称已做视觉检查。
+`manifest.json` 的 `renderer` 记录实际渲染后端和版本。切换后端时重新生成预览。渲染器无法打开 PPTX 或预览子进程超时时，当次不会发布新图。
+
+## 看图与记录（仅用于自由页、原生填槽页、风险页或独立纯 XML 任务）
+
+> **重要门禁规则**：通过 `workflow.py produce` 生产的语义配方稿，若返回 `"ready_to_publish": true` 且 `"inspect_images_calls": []`，代表全部页面已通过确定性几何边界与 PDF 文字完整性核验（自动记为 `deterministic_recipe_gate` 通过），**严禁再执行下述 `review-plan` 或对预览图调用 `inspect_images`**，直接发布交付并结束本轮即可。以下步骤**仅**在 `inspect_images_calls` 非空或独立调试自由页时使用：
+
+1. 预览成功后运行 `review-plan`。它列出待审单页 `slide_NN.jpg`，每组最多四张，逐页模板的 `status` 和 `finding` 初始为空。`overview_paths` 的分批图和 `contact-sheet.png` 供检查全册风格、节奏与素材重复。逐页结论用对应单页图。
+2. 由当前会话的写稿 Agent 把每组 `inspect_paths` 传给 `inspect_images(image_paths=[...], instruction=..., strategy="native")`。等原图进入模型请求后再按实见情况写观察。重点看实际换行、遮挡、裁切、重复标题或日期，以及图表标签。`chart_rendering` 和 `text_flow` 是优先复核提示。
+3. 将计划的 `pptx_sha256` 和 `observations` 保存到 JSON。已看清的页填写对应 `page`、`status`（`pass` 或 `fix`）、具体 `finding` 和所见 `evidence_image`。删除本次未能审完的行，保留待审页码。每页自行判断，一次可提交全册。脚本先验证整批，再登记观察与待修问题。`fix` 自动绑定相应 `slides/slide_NN.xml`。
 
 ```bash
-python "<SKILL_ROOT>/scripts/dsl.py" review "<DECK_DIR>/presentation.pptx" --pages 1 2 --status pass --finding "标题正文清楚，无遮挡或裁切" --evidence-image "<实际打开的批图完整路径>"
-python "<SKILL_ROOT>/scripts/dsl.py" review "<DECK_DIR>/presentation.pptx" --pages 5 --status fix --finding "图表标签被折线穿过，需调整标签位置" --evidence-image "<实际打开的第 5 页图完整路径>" --source-file slides/slide_05.xml
+python "<SKILL_ROOT>/scripts/dsl.py" review-plan "<DECK_DIR>"
+python "<SKILL_ROOT>/scripts/dsl.py" review-file "<DECK_DIR>" --input "<DECK_DIR>/observations.json"
 ```
 
-`review` 命令只记录当前 Agent 的视觉结论，不调用视觉模型。审阅图或单页已经看清且未变化时不重复加载；画面无法辨认或发现实际问题时才放大、复查，不用固定调用次数代替质量判断。
+两条命令都接受任务目录或成品 PPTX。任务目录读取当前构建记录指向的同目录文件；历史目录没有构建记录时用 `presentation.pptx`。提交文件只含 `pptx_sha256` 和 `observations` 两键，空白状态、重复页码、过期成品和分批图证据均拒绝。
 
-最终审阅由写稿的 Agent 在当前会话完成。对最终 PPTX 的分批 JPG 和风险页原图，调用 `inspect_images(image_paths=[...], instruction=..., strategy="native")`。在接到这些图片的下一次作者回复中，根据可见内容逐页指出观察或登记返修。工具的 Loaded 回执只表示准备送图。若某图没有到达，或尺寸影响辨认，单独补看相应页。原生看图不可用时保留待审页码。代理意见不代替作者的最终观察。
+受控 ACP 运行的新语义页任务以 runner 注入的当前会话轨迹核验原图路径、内容哈希、原生工具成功及随后带同一图片的模型请求与响应，逐页记 `inspection_provenance=native_trace`。工具 Loaded 回执只表示准备送图。证据缺失时拒绝登记，也不能用旧 `review` 命令绕过。轨迹核验确认送图，具体观察与视觉判断由写稿 Agent 负责。
+
+人工或历史任务的观察记 `inspection_provenance=manual`。保留原 `review --pages ... --status ... --finding ... --evidence-image ...`，人工入口一次最多四页，可按旧规则选择分批图；风险页用单页图。`fix` 一次一页且须用 `--source-file` 绑定源文件。无法辨认时单独补看相应页，原生看图不可用时保留待审页码。
 
 
 ## 层级与阅读顺序的成品判断
@@ -31,6 +46,7 @@ python "<SKILL_ROOT>/scripts/dsl.py" review "<DECK_DIR>/presentation.pptx" --pag
 - 正文层级：主结论、支撑信息、辅助说明是否区分清楚；同级信息是否一致，是否有多个互相竞争的焦点。
 - 阅读顺序：主要信息从哪里开始，分成哪些组，各组按何种关系阅读；流程/对比/图表是否需要反复寻找下一处信息。
 - 跨页一致性：与本册设计基线相比，同类页的标题位置、字阶与强调方式是否稳定；例外是否服务于内容。
+- 使用外部参考时，用 `visual-plan.json` 的 `design_brief` 对照实际画面。确认外部参考的原则服务于本题信息，构图、分组、色彩编码和装饰作用落实在统一方案里。发现只换了颜色或页面像不同风格的拼贴时，在现有 finding 里指出要重排的区域与它应表达的关系。用户指定的自有模板按保样式目标核对。
 
 review 的 finding 对所登记的每页写明具体标题/正文位置、主次关系和阅读路径；不能仅写“标题正文清楚”。发现问题时指出页码和相应元素/区域，按既有 fix → repair-start → 修改 → build → preview → 复验流程处理，仍遵守每页最多两次返修。实际看不清或预算用尽时保留问题，不能因记录齐全而判 pass。字号比例和抽取顺序只可提示风险，不能替代看图结论。
 
@@ -42,7 +58,7 @@ review 的 finding 对所登记的每页写明具体标题/正文位置、主次
 - **图示与关系**：箭头和位置在表达先后、因果、分支还是并列？逐条核对关系是否有依据；状态流程中的触发、退出、恢复路径是否与内容一致。没有先后依据的并行项应改为并列或分区；真正的流程保留顺序，不把所有箭头一律删除。
 - **全册承接与增量**：按最终页序串起实际主张，结尾是否回应目标、建议是否有前文依据？跨章节对照同主题页：拿掉某页具体会失去哪条必要信息？用实际正文验证增量，不能只靠“概览/证据/总结”角色标签保留重复。不同职责的导航、详细依据和备查允许复现主题；有缺环时补已有依据、收窄结论或保留待验证条件，不用过渡句填补证据。
 
-先找疑点，再判断是否成立；不能看到熟悉的版式就自动判错。对疑点定位到页码、原句/图形区域及相关页，回查具体材料段落、表格或图示，区分“有证据的缺陷”和“尚不能确认的风险”。成立时在现有 `review --finding` 中说明冲突、修复动作及修后应看到的结果，逐页登记 `fix`；排除疑点也写出具体依据。不另建逐页审查报告，不要求每页重复展开上述三项长评语。
+先找疑点，再判断是否成立；不能看到熟悉的版式就自动判错。对疑点定位到页码、原句/图形区域及相关页，回查具体材料段落、表格或图示，区分“有证据的缺陷”和“尚不能确认的风险”。成立时在对应页的 `finding` 中说明冲突、修复动作及修后应看到的结果，登记 `fix`；排除疑点也写出具体依据。不另建逐页审查报告，不要求每页重复展开上述三项长评语。
 
 实现偏离大纲时由 DSL 修正对应 XML；需要改变大纲标题、核心结论、页序或页数时返回 Story，修改同一 `outline.md` 后再生产。新事实仍需按 Entry/Story 的证据路径补齐，不得为完成验收临时编证据。局部修复沿用现有 `fix → repair-start → 修改 → build → preview → 复验` 和每页最多两次预算；涉及增删页的内容问题须另行规划，不冒充局部修复，也不重置旧预算。
 
@@ -56,22 +72,23 @@ review 的 finding 对所登记的每页写明具体标题/正文位置、主次
 
 ## 修改后复查
 
-看到具体问题后，修改 `slides/slide_NN.xml` 或该页引用的素材。对任务目录构建成功后，脚本按源文件和已用素材的实际变化登记每一页的返修。共用素材变动会涉及所有使用页。也可以先登记观察并用已有的 `repair-start` 启动返修，两种顺序共用每页两次的预算。构建失败保留上一次可用成品，自动登记只在成功构建时计数。保留用户确认的页序和页数。
+看到具体问题后，配方页修改 `content.json` 或引用数据并运行 `recipes.py expand`；自由页修改草稿后运行带派工修订的 `bind-page`；无绑定的历史目录可直接修改 `slides/slide_NN.xml`。素材按其引用范围修改。对任务目录构建成功后，脚本按源文件和已用素材的实际变化登记每一页的返修。共用素材变动会涉及所有使用页。也可以先登记观察并用已有的 `repair-start` 启动返修，两种顺序共用每页两次的预算。构建失败保留上一次可用成品，自动登记只在成功构建时计数。保留用户确认的页序和页数。
 
 ```bash
 # 修改页源后，构建成功再生成本次预览
 python "<SKILL_ROOT>/scripts/dsl.py" build "<DECK_DIR>" && python "<SKILL_ROOT>/scripts/dsl.py" preview "<DECK_DIR>/presentation.pptx"
-# 实际查看本次预览返回的图片，再记录所见
-python "<SKILL_ROOT>/scripts/dsl.py" review "<DECK_DIR>/presentation.pptx" --pages 5 --status pass --finding "图表标签已避开折线" --evidence-image "<实际打开的第 5 页图完整路径>"
+# 查看当前预览中待复查的单页图，再填写并提交观察
+python "<SKILL_ROOT>/scripts/dsl.py" review-plan "<DECK_DIR>"
+python "<SKILL_ROOT>/scripts/dsl.py" review-file "<DECK_DIR>" --input "<DECK_DIR>/observations.json"
 ```
 
-重建后只复查受影响页。脚本核对原看图证据、页码、本页新旧 PNG 和风险项。已有通过记录且符合复用条件的页列入 `reviewed_pages`。批图中其他页改动时，原证据仍指向当时看过的批图。`pages_to_inspect` 给出本次待看、待修页及其图片地址。没有完成源文件修改、重建、当前预览复查三步时，待修页不能记为 `pass`。
+重建后先看 `pending_pages` 和相关页。新渲染仅在页码、单页 PNG 和所用审阅图的哈希都相同时复用旧结论；自动审阅还要求当前预览路径对应的单页图有送图轨迹。没有完成源文件修改、重建、当前预览复查三步时，待修页不能记为 `pass`。
 
 分批图、单页图、PPTX 哈希、页码覆盖和每页所看的证据图保存在 `preview/manifest.json` 和 `qa/visual_review.json`。预览重建会删除脚本管理的旧页图和旧分批图，保留目录内用户另放的文件；渲染失败保留上一次预览。
 
 预算用尽后，`repair_ledger.json` 保留未解决问题。保留当前可用 PPTX，说明页码、问题和已用次数；`visual_review` 和任务状态记为 `partial`。
 
-首次预览使用 `preview/`；重建 PPTX 后，默认入口自动选择新的 `qa/previews/pptx-*` 目录，避免覆盖已看过的图片。当前 PPTX 和有效预览都未变化时，`preview` 复用现有文件，不再重复渲染。`review` 默认使用当前预览；若手动指定 `--output`，两个命令须使用同一路径。最终运行 `dsl.py verify`。当前 PPTX 的 `visual_review=passed` 且 `fix_pages`、`pending_pages` 均为空时，记 `complete` 并调用 `publish_artifact`。仍有待修、待审或审阅记录已过期的页时，记 `partial` 并列出页码。
+首次预览使用 `preview/`；重建 PPTX 后，默认入口自动选择新的 `qa/previews/pptx-*` 目录，避免覆盖已看过的图片。当前 PPTX 和有效预览都未变化时，`preview` 复用现有文件，不再重复渲染。`review` 默认使用当前预览；若手动指定 `--output`，两个命令须使用同一路径。最终运行 `dsl.py verify`。当前 PPTX 的 `visual_review=passed` 且 `fix_pages`、`pending_pages` 均为空时，再检查源版本：新绑定／配方任务的 `current_source.status` 必须为 `current`，旧独立文件的 `legacy` 状态须同时没有未导出改动。符合后记 `complete` 并调用 `publish_artifact`。`stale`、`unverified` 或仍有待修、待审及过期审阅时，记 `partial` 并列出范围；历史文件的有效视觉记录仍保留。画面相同而讲稿或依据改变时，须单独复核本次语义。
 
 `qa/visual_review.json` 中的 `preview_directory` 按 PPTX 所在目录保存相对路径。`preview` 和 `review` 的相对 `--output` 也以 PPTX 所在目录为基准；移动整套任务目录后，仍按同一规则找到预览。运行时不写死某个用户的绝对目录。
 

@@ -1,0 +1,116 @@
+{
+  "version": 1,
+  "pages": [
+    {
+      "page": 1,
+      "id": "ledger-opening",
+      "recipe": "template",
+      "template_id": "ledger-study.cover",
+      "title": "月度需求预测复盘",
+      "slots": {
+        "kicker": "青屿装配中心",
+        "before_version": "旧版  2026-03-02",
+        "after_version": "新版  2026-03-09",
+        "net_label": "三个月预测净变化（千件）",
+        "net_metric": "+3",
+        "net_context": "较旧版 +0.37%",
+        "alert_label": "需采购复核的备料预警",
+        "alert_metric": "2",
+        "alert_unit": "条",
+        "alert_one": "晴汐 4 月  +16",
+        "alert_two": "晴汐 5 月  −18",
+        "alert_support": "单产品单月变化 · 单位千件",
+        "source": "来源  forecast.csv · 2026 年 4–6 月 · 合成数据"
+      },
+      "media": {
+        "path": "assets/hero-assembly.png",
+        "role": "scene_illustration",
+        "crop": "cover",
+        "focal_point": "top",
+        "caption": "装配中心场景示意（AI 生成）"
+      },
+      "notes": [
+        "这次复盘只回答一个问题：在总量只小幅变动的情况下，这一周哪些备料动作要做、哪些不应做。",
+        "我们比较的是 3 月 2 日和 3 月 9 日发布的两版预测，两版都是预测量，单位千件。两个版本三个月合计从 811 千件变成 814 千件，净变化只有正 3 千件、约百分之零点三七。",
+        "总量几乎没动，但这不代表每个产品都不动。后面几页会把总量拆回九个产品月，逐项看清楚。"
+      ]
+    },
+    {
+      "page": 2,
+      "id": "ledger-monthly",
+      "recipe": "template",
+      "template_id": "ledger-study.monthly-compare",
+      "title": "只有 5 月的预测合计下调",
+      "slots": {
+        "kicker": "两版预测 · 月度对照",
+        "subtitle": "2026 年 4–6 月预测合计较旧版增加 0.37%",
+        "category_label": "月份",
+        "units": "千件",
+        "total_label": "三个月合计（千件）",
+        "delta_label": "各月净变化（千件）",
+        "caution": "备料预警按单产品单月判定，月度合计只看净变化。",
+        "source": "来源  forecast.csv · 合成数据 · 变化按新版减旧版计算"
+      },
+      "data": {
+        "categories": [
+          "4 月",
+          "5 月",
+          "6 月"
+        ],
+        "series": [
+          {
+            "name": "旧版 03-02",
+            "values": [
+              250,
+              266,
+              295
+            ]
+          },
+          {
+            "name": "新版 03-09",
+            "values": [
+              255,
+              256,
+              303
+            ]
+          }
+        ]
+      },
+      "notes": [
+        "这是两版预测按月合计后的对照。旧版三个月分别是 250、266、295 千件，新版是 255、256、303 千件，柱子几乎一样高。",
+        "逐月净变化分别是加 5、减 10、加 8 千件，幅度都在百分之四以内。三个月总计净变化只有加 3 千件、百分之零点三七。",
+        "请大家记住一点：这张图看到的是抵销之后的净数。哪个月合计掉了十千件、哪个月涨了八千件，都不直接等于预警。真正的差异藏在单个产品里，下一页拆开看。"
+      ]
+    },
+    {
+      "page": 3,
+      "id": "ledger-rules",
+      "recipe": "template",
+      "template_id": "ledger-study.baseline-exceptions",
+      "title": "备料复核与审批边界",
+      "slots": {
+        "kicker": "备料决策",
+        "subtitle": "采购复核与另行审批分别按各自条件触发。",
+        "baseline_label": "共同基线",
+        "baseline_window": "未来 4 周",
+        "baseline_subject": "已确认的订单承诺",
+        "baseline_action": "按计划维持",
+        "exceptions_label": "触发条件与对应动作",
+        "threshold_scope": "单产品单月绝对变化",
+        "threshold": "≥ 10 千件",
+        "threshold_case": "本次：晴汐 4 月、5 月",
+        "action_one": "采购复核下料与备料",
+        "condition_two": "超出既定承诺或需跨产品调料",
+        "action_two": "另获批准后执行",
+        "constraint_label": "通用约束",
+        "constraint": "跨产品变化抵销后的净数不能用于承诺同一批材料。",
+        "source": "来源  context.md · 备料决策口径"
+      },
+      "notes": [
+        "这一页把每条触发条件和它自己的动作一一对应。第一行，未来四周已经确认的订单承诺维持不变，不因本次变化自动重排。第二行，只有触发了备料预警的单产品单月，也就是晴汐 4 月和 5 月，才交采购去复核下料和备料，这是采购复核这个独立工作动作的对象。第三行是审批门槛：超过既定承诺、或者需要跨产品调剂材料，必须另外获得批准。",
+        "下面单独列出一条通用约束：各产品有升有降时，不能用抵销后的净数去承诺同一批材料。这条不对应某一个具体动作，而是贯穿全部动作的边界，不属于例外审批可以放行的范围。",
+        "三行分别对应做、不做、需审批三类动作，通用约束约束全部。下面三页把其中最关键的两类展开。"
+      ]
+    }
+  ]
+}

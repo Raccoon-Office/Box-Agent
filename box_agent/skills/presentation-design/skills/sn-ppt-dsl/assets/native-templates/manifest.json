@@ -1,0 +1,3800 @@
+{
+  "entries": [
+    {
+      "id": "blue-purple",
+      "kind": "family",
+      "status": "native_template",
+      "title": "蓝紫商务",
+      "description": "蓝紫渐变、大色面和珊瑚色强调，适合经营复盘与备料决策",
+      "roles": [
+        "chart",
+        "comparison",
+        "cover",
+        "decision",
+        "rules",
+        "summary",
+        "table"
+      ],
+      "scenarios": [
+        "business",
+        "engineering"
+      ],
+      "image_use": [
+        "image",
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "family_preview",
+      "preview_path": "blue-purple/cover.jpg",
+      "tags": [
+        "原生",
+        "SML"
+      ]
+    },
+    {
+      "id": "blue-purple.cover",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "blue-purple",
+      "title": "蓝紫商务 · 图片封面",
+      "description": "左侧短标题及可编辑版本信息，右侧独立可换图片",
+      "roles": [
+        "cover"
+      ],
+      "scenarios": [
+        "business",
+        "engineering"
+      ],
+      "image_use": [
+        "image"
+      ],
+      "density": [
+        "low"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "blue-purple/cover.jpg",
+      "source_path": "blue-purple/cover.xml",
+      "slot_schema_path": "blue-purple/cover.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "cover"
+      ],
+      "capability": {
+        "template_id": "blue-purple.cover"
+      }
+    },
+    {
+      "id": "blue-purple.chart",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "blue-purple",
+      "title": "蓝紫商务 · 三组双版本对照",
+      "description": "精确三类双版本输入，原生图表并直接计算分项与汇总变动",
+      "roles": [
+        "chart"
+      ],
+      "scenarios": [
+        "business",
+        "engineering"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "blue-purple/chart.jpg",
+      "source_path": "blue-purple/chart.xml",
+      "slot_schema_path": "blue-purple/chart.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "chart"
+      ],
+      "capability": {
+        "template_id": "blue-purple.chart"
+      }
+    },
+    {
+      "id": "blue-purple.rules",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "blue-purple",
+      "title": "蓝紫商务 · 条件与行动",
+      "description": "独立基线与两条并行条件→行动关系，保留原生文字与箭头",
+      "roles": [
+        "rules"
+      ],
+      "scenarios": [
+        "business",
+        "engineering"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "blue-purple/rules.jpg",
+      "source_path": "blue-purple/rules.xml",
+      "slot_schema_path": "blue-purple/rules.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "rules"
+      ],
+      "capability": {
+        "template_id": "blue-purple.rules"
+      }
+    },
+    {
+      "id": "blue-yellow",
+      "kind": "family",
+      "status": "native_template",
+      "title": "蓝黄工程",
+      "description": "蓝色网格与黄色焦点，适合工程进展、差异对照与作业规则",
+      "roles": [
+        "chart",
+        "comparison",
+        "cover",
+        "decision",
+        "rules",
+        "summary",
+        "table"
+      ],
+      "scenarios": [
+        "business",
+        "engineering"
+      ],
+      "image_use": [
+        "image",
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "family_preview",
+      "preview_path": "blue-yellow/cover.jpg",
+      "tags": [
+        "原生",
+        "SML"
+      ]
+    },
+    {
+      "id": "blue-yellow.cover",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "blue-yellow",
+      "title": "蓝黄工程 · 图片封面",
+      "description": "左侧短标题及可编辑版本信息，右侧独立可换图片",
+      "roles": [
+        "cover"
+      ],
+      "scenarios": [
+        "business",
+        "engineering"
+      ],
+      "image_use": [
+        "image"
+      ],
+      "density": [
+        "low"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "blue-yellow/cover.jpg",
+      "source_path": "blue-yellow/cover.xml",
+      "slot_schema_path": "blue-yellow/cover.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "cover"
+      ],
+      "capability": {
+        "template_id": "blue-yellow.cover"
+      }
+    },
+    {
+      "id": "blue-yellow.chart",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "blue-yellow",
+      "title": "蓝黄工程 · 三组双版本对照",
+      "description": "精确三类双版本输入，原生图表并直接计算分项与汇总变动",
+      "roles": [
+        "chart"
+      ],
+      "scenarios": [
+        "business",
+        "engineering"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "blue-yellow/chart.jpg",
+      "source_path": "blue-yellow/chart.xml",
+      "slot_schema_path": "blue-yellow/chart.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "chart"
+      ],
+      "capability": {
+        "template_id": "blue-yellow.chart"
+      }
+    },
+    {
+      "id": "blue-yellow.rules",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "blue-yellow",
+      "title": "蓝黄工程 · 条件与行动",
+      "description": "独立基线与两条并行条件→行动关系，保留原生文字与箭头",
+      "roles": [
+        "rules"
+      ],
+      "scenarios": [
+        "business",
+        "engineering"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "blue-yellow/rules.jpg",
+      "source_path": "blue-yellow/rules.xml",
+      "slot_schema_path": "blue-yellow/rules.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "rules"
+      ],
+      "capability": {
+        "template_id": "blue-yellow.rules"
+      }
+    },
+    {
+      "id": "ledger-study",
+      "kind": "family",
+      "status": "native_template",
+      "title": "墨铜经营审阅",
+      "description": "按信息关系设计的原生可编辑版式资产",
+      "roles": [
+        "chart",
+        "comparison",
+        "cover",
+        "decision",
+        "rules",
+        "summary",
+        "table"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "image",
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "family_preview",
+      "preview_path": "ledger-study/cover.jpg",
+      "tags": [
+        "原生",
+        "可执行",
+        "design-v5"
+      ]
+    },
+    {
+      "id": "ledger-study.cover",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "ledger-study",
+      "title": "墨铜经营审阅 · 行动焦点封面",
+      "description": "先读复核对象，再读总量背景与版本范围",
+      "roles": [
+        "cover"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "ledger-study/cover.jpg",
+      "source_path": "ledger-study/cover.xml",
+      "slot_schema_path": "ledger-study/cover.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "design-v5"
+      ],
+      "capability": {
+        "template_id": "ledger-study.cover"
+      }
+    },
+    {
+      "id": "ledger-study.monthly-compare",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "ledger-study",
+      "title": "墨铜经营审阅 · 版本差量与总量",
+      "description": "原生双系列图与派生净变化共用一份数据",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "ledger-study/monthly-compare.jpg",
+      "source_path": "ledger-study/monthly-compare.xml",
+      "slot_schema_path": "ledger-study/monthly-compare.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "design-v5"
+      ],
+      "capability": {
+        "template_id": "ledger-study.monthly-compare"
+      }
+    },
+    {
+      "id": "ledger-study.baseline-exceptions",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "ledger-study",
+      "title": "墨铜经营审阅 · 基线与两个例外",
+      "description": "基线、触发、对应动作和贯穿约束分层",
+      "roles": [
+        "rules",
+        "decision"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "ledger-study/baseline-exceptions.jpg",
+      "source_path": "ledger-study/baseline-exceptions.xml",
+      "slot_schema_path": "ledger-study/baseline-exceptions.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "design-v5"
+      ],
+      "capability": {
+        "template_id": "ledger-study.baseline-exceptions"
+      }
+    },
+    {
+      "id": "thermal-study",
+      "kind": "family",
+      "status": "native_template",
+      "title": "冷青工程判定",
+      "description": "按信息关系设计的原生可编辑版式资产",
+      "roles": [
+        "chart",
+        "comparison",
+        "cover",
+        "criteria",
+        "decision",
+        "process",
+        "rules",
+        "summary",
+        "table"
+      ],
+      "scenarios": [
+        "engineering",
+        "research"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "family_preview",
+      "preview_path": "thermal-study/thresholds.jpg",
+      "tags": [
+        "原生",
+        "可执行",
+        "design-v5"
+      ]
+    },
+    {
+      "id": "thermal-study.thresholds",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "thermal-study",
+      "title": "冷青工程判定 · 双门槛准入",
+      "description": "两个独立物理量的判定标尺汇入 AND 准入",
+      "roles": [
+        "criteria",
+        "comparison"
+      ],
+      "scenarios": [
+        "engineering",
+        "research"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "thermal-study/thresholds.jpg",
+      "source_path": "thermal-study/thresholds.xml",
+      "slot_schema_path": "thermal-study/thresholds.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "design-v5"
+      ],
+      "capability": {
+        "template_id": "thermal-study.thresholds"
+      }
+    },
+    {
+      "id": "thermal-study.fallback",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "thermal-study",
+      "title": "冷青工程判定 · 越界合流与回退",
+      "description": "任一触发合流，立即终止后切换合格保守方案",
+      "roles": [
+        "process",
+        "rules"
+      ],
+      "scenarios": [
+        "engineering",
+        "research"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "thermal-study/fallback.jpg",
+      "source_path": "thermal-study/fallback.xml",
+      "slot_schema_path": "thermal-study/fallback.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "design-v5"
+      ],
+      "capability": {
+        "template_id": "thermal-study.fallback"
+      }
+    },
+    {
+      "id": "thermal-study.decisions",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "thermal-study",
+      "title": "冷青工程判定 · 工况选择与验证",
+      "description": "两组工况选择与三项并列验证形成不同层级",
+      "roles": [
+        "summary",
+        "decision"
+      ],
+      "scenarios": [
+        "engineering",
+        "research"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "thermal-study/decisions.jpg",
+      "source_path": "thermal-study/decisions.xml",
+      "slot_schema_path": "thermal-study/decisions.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "design-v5"
+      ],
+      "capability": {
+        "template_id": "thermal-study.decisions"
+      }
+    },
+    {
+      "id": "cobalt-poster",
+      "kind": "family",
+      "preview_quality": "family_preview",
+      "status": "native_template",
+      "title": "钴蓝数字海报",
+      "description": "大数字靠左，右图满边，适合短标题与单一行动焦点",
+      "roles": [
+        "chart",
+        "comparison",
+        "cover",
+        "decision",
+        "rules",
+        "summary",
+        "table"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_path": "cobalt-poster/cover.jpg",
+      "tags": [
+        "原生",
+        "可编辑",
+        "钴蓝",
+        "柠檬黄",
+        "海报",
+        "大数字"
+      ]
+    },
+    {
+      "id": "cobalt-poster.cover",
+      "kind": "layout",
+      "family_id": "cobalt-poster",
+      "preview_quality": "exact_preview",
+      "source_path": "cobalt-poster/cover.xml",
+      "slot_schema_path": "cobalt-poster/cover.slots.json",
+      "capability": {
+        "template_id": "cobalt-poster.cover"
+      },
+      "status": "native_template",
+      "title": "钴蓝数字海报",
+      "description": "大数字靠左，右图满边，适合短标题与单一行动焦点",
+      "roles": [
+        "cover"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_path": "cobalt-poster/cover.jpg",
+      "tags": [
+        "原生",
+        "可编辑",
+        "钴蓝",
+        "柠檬黄",
+        "海报",
+        "大数字"
+      ]
+    },
+    {
+      "status": "native_template",
+      "roles": [
+        "process",
+        "rules"
+      ],
+      "scenarios": [
+        "engineering",
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_path": "coral-cutout/fallback.jpg",
+      "tags": [
+        "原生",
+        "可编辑"
+      ],
+      "id": "coral-cutout",
+      "kind": "family",
+      "title": "珊瑚剪纸行动",
+      "description": "暖色斜切纸片合流，接入双色执行区与特定工况示例",
+      "preview_quality": "family_preview"
+    },
+    {
+      "status": "native_template",
+      "roles": [
+        "process",
+        "rules"
+      ],
+      "scenarios": [
+        "engineering",
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_path": "coral-cutout/fallback.jpg",
+      "tags": [
+        "原生",
+        "可编辑"
+      ],
+      "id": "coral-cutout.fallback",
+      "kind": "layout",
+      "family_id": "coral-cutout",
+      "title": "珊瑚剪纸行动 · 越界触发",
+      "description": "暖色斜切纸片合流，接入双色执行区与特定工况示例",
+      "preview_quality": "exact_preview",
+      "source_path": "coral-cutout/fallback.xml",
+      "slot_schema_path": "coral-cutout/fallback.slots.json",
+      "capability": {
+        "template_id": "coral-cutout.fallback"
+      }
+    },
+    {
+      "status": "native_template",
+      "roles": [
+        "summary",
+        "decision"
+      ],
+      "scenarios": [
+        "engineering",
+        "research"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "tags": [
+        "原生",
+        "设计差异",
+        "design-v6"
+      ],
+      "id": "forest-atlas",
+      "kind": "family",
+      "title": "森林图谱 · 工况决策",
+      "description": "左侧衬线标题与并列验证，右侧错位有机色面承载两类工况",
+      "preview_quality": "family_preview",
+      "preview_path": "forest-atlas/decisions.jpg"
+    },
+    {
+      "status": "native_template",
+      "roles": [
+        "summary",
+        "decision"
+      ],
+      "scenarios": [
+        "engineering",
+        "research"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "tags": [
+        "原生",
+        "设计差异",
+        "design-v6"
+      ],
+      "id": "forest-atlas.decisions",
+      "family_id": "forest-atlas",
+      "kind": "layout",
+      "title": "森林图谱 · 工况决策",
+      "description": "左侧衬线标题与并列验证，右侧错位有机色面承载两类工况",
+      "preview_quality": "exact_preview",
+      "preview_path": "forest-atlas/decisions.jpg",
+      "source_path": "forest-atlas/decisions.xml",
+      "slot_schema_path": "forest-atlas/decisions.slots.json",
+      "capability": {
+        "template_id": "forest-atlas.decisions"
+      }
+    },
+    {
+      "status": "native_template",
+      "roles": [
+        "chart",
+        "comparison",
+        "cover",
+        "decision",
+        "rules",
+        "summary",
+        "table"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "tags": [
+        "原生",
+        "设计差异",
+        "design-v6"
+      ],
+      "id": "lime-ledger",
+      "kind": "family",
+      "title": "青柠数据海报 · 月度对照",
+      "description": "顶部黑色数字海报，全宽原生图表与单行月净差",
+      "preview_quality": "family_preview",
+      "preview_path": "lime-ledger/monthly-compare.jpg"
+    },
+    {
+      "status": "native_template",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "tags": [
+        "原生",
+        "设计差异",
+        "design-v6"
+      ],
+      "id": "lime-ledger.monthly-compare",
+      "family_id": "lime-ledger",
+      "kind": "layout",
+      "title": "青柠数据海报 · 月度对照",
+      "description": "顶部黑色数字海报，全宽原生图表与单行月净差",
+      "preview_quality": "exact_preview",
+      "preview_path": "lime-ledger/monthly-compare.jpg",
+      "source_path": "lime-ledger/monthly-compare.xml",
+      "slot_schema_path": "lime-ledger/monthly-compare.slots.json",
+      "capability": {
+        "template_id": "lime-ledger.monthly-compare"
+      }
+    },
+    {
+      "status": "native_template",
+      "roles": [
+        "chart",
+        "comparison",
+        "cover",
+        "criteria",
+        "decision",
+        "evidence",
+        "process",
+        "rules",
+        "summary",
+        "table"
+      ],
+      "scenarios": [
+        "engineering",
+        "business"
+      ],
+      "image_use": [
+        "image",
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_path": "lilac-orbit/thresholds.jpg",
+      "tags": [
+        "原生",
+        "可编辑"
+      ],
+      "id": "lilac-orbit",
+      "kind": "family",
+      "title": "薰衣草环形判定",
+      "description": "薰衣草工程评审版式，含长题封面、证据、门槛、流程与关键决定",
+      "preview_quality": "family_preview"
+    },
+    {
+      "status": "native_template",
+      "roles": [
+        "criteria",
+        "comparison"
+      ],
+      "scenarios": [
+        "engineering",
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_path": "lilac-orbit/thresholds.jpg",
+      "tags": [
+        "原生",
+        "可编辑"
+      ],
+      "id": "lilac-orbit.thresholds",
+      "kind": "layout",
+      "family_id": "lilac-orbit",
+      "title": "薰衣草环形判定 · 双门槛准入",
+      "description": "浅紫渐变下的两枚独立阈值环，汇合到同时满足的准入结果",
+      "preview_quality": "exact_preview",
+      "source_path": "lilac-orbit/thresholds.xml",
+      "slot_schema_path": "lilac-orbit/thresholds.slots.json",
+      "capability": {
+        "template_id": "lilac-orbit.thresholds"
+      }
+    },
+    {
+      "status": "native_template",
+      "roles": [
+        "cover"
+      ],
+      "scenarios": [
+        "engineering",
+        "business"
+      ],
+      "image_use": [
+        "image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_path": "lilac-orbit/cover.jpg",
+      "tags": [
+        "原生",
+        "可编辑"
+      ],
+      "id": "lilac-orbit.cover",
+      "kind": "layout",
+      "family_id": "lilac-orbit",
+      "title": "长标题工程封面",
+      "description": "保留完整长题，原生右图与合成来源",
+      "preview_quality": "exact_preview",
+      "source_path": "lilac-orbit/cover.xml",
+      "slot_schema_path": "lilac-orbit/cover.slots.json",
+      "capability": {
+        "template_id": "lilac-orbit.cover"
+      }
+    },
+    {
+      "status": "native_template",
+      "roles": [
+        "evidence",
+        "comparison"
+      ],
+      "scenarios": [
+        "engineering",
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_path": "lilac-orbit/scope.jpg",
+      "tags": [
+        "原生",
+        "可编辑"
+      ],
+      "id": "lilac-orbit.scope",
+      "kind": "layout",
+      "family_id": "lilac-orbit",
+      "title": "试行边界与策略分组",
+      "description": "先立决策边界，再区分证据范围和策略身份",
+      "preview_quality": "exact_preview",
+      "source_path": "lilac-orbit/scope.xml",
+      "slot_schema_path": "lilac-orbit/scope.slots.json",
+      "capability": {
+        "template_id": "lilac-orbit.scope"
+      }
+    },
+    {
+      "status": "native_template",
+      "roles": [
+        "table",
+        "criteria"
+      ],
+      "scenarios": [
+        "engineering",
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_path": "lilac-orbit/evidence-matrix.jpg",
+      "tags": [
+        "原生",
+        "可编辑"
+      ],
+      "id": "lilac-orbit.evidence-matrix",
+      "kind": "layout",
+      "family_id": "lilac-orbit",
+      "title": "三工况判定证据",
+      "description": "三组九行原生状态表和可替换双指标证据",
+      "preview_quality": "exact_preview",
+      "source_path": "lilac-orbit/evidence-matrix.xml",
+      "slot_schema_path": "lilac-orbit/evidence-matrix.slots.json",
+      "capability": {
+        "template_id": "lilac-orbit.evidence-matrix"
+      }
+    },
+    {
+      "status": "native_template",
+      "roles": [
+        "process",
+        "rules"
+      ],
+      "scenarios": [
+        "engineering",
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_path": "lilac-orbit/fallback.jpg",
+      "tags": [
+        "原生",
+        "可编辑"
+      ],
+      "id": "lilac-orbit.fallback",
+      "kind": "layout",
+      "family_id": "lilac-orbit",
+      "title": "双路触发与保守回退",
+      "description": "任一触发先停止，再切换同工况合格方案",
+      "preview_quality": "exact_preview",
+      "source_path": "lilac-orbit/fallback.xml",
+      "slot_schema_path": "lilac-orbit/fallback.slots.json",
+      "capability": {
+        "template_id": "lilac-orbit.fallback"
+      }
+    },
+    {
+      "status": "native_template",
+      "roles": [
+        "summary",
+        "decision"
+      ],
+      "scenarios": [
+        "engineering",
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_path": "lilac-orbit/decisions.jpg",
+      "tags": [
+        "原生",
+        "可编辑"
+      ],
+      "id": "lilac-orbit.decisions",
+      "kind": "layout",
+      "family_id": "lilac-orbit",
+      "title": "特定工况选择与验证",
+      "description": "两项工况建议对照，并列验证清单",
+      "preview_quality": "exact_preview",
+      "source_path": "lilac-orbit/decisions.xml",
+      "slot_schema_path": "lilac-orbit/decisions.slots.json",
+      "capability": {
+        "template_id": "lilac-orbit.decisions"
+      }
+    },
+    {
+      "id": "wine-editorial",
+      "kind": "family",
+      "preview_quality": "family_preview",
+      "status": "native_template",
+      "title": "酒红编辑报告",
+      "description": "暖纸、酒红宋体与疏密分明的经营报告页型",
+      "roles": [
+        "chart",
+        "comparison",
+        "cover",
+        "decision",
+        "evidence",
+        "rules",
+        "schedule",
+        "summary",
+        "table"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "image",
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_path": "wine-editorial/cover.jpg",
+      "tags": [
+        "原生",
+        "可编辑",
+        "暖白",
+        "酒红",
+        "宋体",
+        "横幅摄影"
+      ]
+    },
+    {
+      "id": "wine-editorial.cover",
+      "kind": "layout",
+      "family_id": "wine-editorial",
+      "preview_quality": "exact_preview",
+      "source_path": "wine-editorial/cover.xml",
+      "slot_schema_path": "wine-editorial/cover.slots.json",
+      "capability": {
+        "template_id": "wine-editorial.cover"
+      },
+      "status": "native_template",
+      "title": "酒红编辑封面",
+      "description": "宋体标题与独立摘要置于横幅场景图之上",
+      "roles": [
+        "cover"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_path": "wine-editorial/cover.jpg",
+      "tags": [
+        "原生",
+        "可编辑",
+        "暖白",
+        "酒红",
+        "宋体",
+        "横幅摄影"
+      ]
+    },
+    {
+      "id": "wine-editorial.monthly-compare",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "wine-editorial",
+      "title": "两版对照图",
+      "description": "并列柱图承载对照，合计侧注与横向差值带分担结论",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "wine-editorial/monthly-compare.jpg",
+      "source_path": "wine-editorial/monthly-compare.xml",
+      "slot_schema_path": "wine-editorial/monthly-compare.slots.json",
+      "capability": {
+        "template_id": "wine-editorial.monthly-compare"
+      },
+      "tags": [
+        "原生",
+        "可编辑",
+        "暖白",
+        "酒红",
+        "宋体"
+      ]
+    },
+    {
+      "id": "wine-editorial.action-ledger",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "wine-editorial",
+      "title": "分量证据与处置",
+      "description": "首条事项放大，另外两条以清单呈现，数字与措辞可分别换入",
+      "roles": [
+        "evidence",
+        "table"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "wine-editorial/action-ledger.jpg",
+      "source_path": "wine-editorial/action-ledger.xml",
+      "slot_schema_path": "wine-editorial/action-ledger.slots.json",
+      "capability": {
+        "template_id": "wine-editorial.action-ledger"
+      },
+      "tags": [
+        "原生",
+        "可编辑",
+        "暖白",
+        "酒红",
+        "宋体"
+      ]
+    },
+    {
+      "id": "wine-editorial.baseline-exceptions",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "wine-editorial",
+      "title": "共同基线与例外",
+      "description": "基线沿侧栏维持，两条条件各通向一个动作，通用约束单列",
+      "roles": [
+        "rules",
+        "decision"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "wine-editorial/baseline-exceptions.jpg",
+      "source_path": "wine-editorial/baseline-exceptions.xml",
+      "slot_schema_path": "wine-editorial/baseline-exceptions.slots.json",
+      "capability": {
+        "template_id": "wine-editorial.baseline-exceptions"
+      },
+      "tags": [
+        "原生",
+        "可编辑",
+        "暖白",
+        "酒红",
+        "宋体"
+      ]
+    },
+    {
+      "id": "wine-editorial.summary",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "wine-editorial",
+      "title": "处置结论",
+      "description": "优先动作、要维持的事项和审批边界分别取得空间",
+      "roles": [
+        "summary",
+        "decision"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "wine-editorial/summary.jpg",
+      "source_path": "wine-editorial/summary.xml",
+      "slot_schema_path": "wine-editorial/summary.slots.json",
+      "capability": {
+        "template_id": "wine-editorial.summary"
+      },
+      "tags": [
+        "原生",
+        "可编辑",
+        "暖白",
+        "酒红",
+        "宋体"
+      ]
+    },
+    {
+      "id": "wine-editorial.next-review",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "wine-editorial",
+      "title": "下一次复核安排",
+      "description": "完整复核日期居首，两方或多方共同责任、三项并列核对和独立行动边界",
+      "roles": [
+        "summary",
+        "decision",
+        "schedule"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "wine-editorial/next-review.jpg",
+      "source_path": "wine-editorial/next-review.xml",
+      "slot_schema_path": "wine-editorial/next-review.slots.json",
+      "capability": {
+        "template_id": "wine-editorial.next-review"
+      },
+      "tags": [
+        "原生",
+        "可编辑",
+        "酒红",
+        "复核",
+        "日期",
+        "责任方",
+        "核对",
+        "日程",
+        "安排"
+      ]
+    },
+    {
+      "id": "wine-editorial.aggregate-structure",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "wine-editorial",
+      "title": "总量与结构",
+      "description": "把旧新合计、上调下调贡献与单项预警分层呈现",
+      "roles": [
+        "summary",
+        "comparison"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "wine-editorial/aggregate-structure.jpg",
+      "source_path": "wine-editorial/aggregate-structure.xml",
+      "slot_schema_path": "wine-editorial/aggregate-structure.slots.json",
+      "capability": {
+        "template_id": "wine-editorial.aggregate-structure"
+      },
+      "tags": [
+        "原生",
+        "可编辑",
+        "酒红",
+        "预测",
+        "备料"
+      ]
+    },
+    {
+      "id": "wine-editorial.threshold-example",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "wine-editorial",
+      "title": "用实例解释阈值",
+      "description": "同一个月的单产品变化与全产品净数对照，显示不同的业务动作",
+      "roles": [
+        "rules",
+        "comparison"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "wine-editorial/threshold-example.jpg",
+      "source_path": "wine-editorial/threshold-example.xml",
+      "slot_schema_path": "wine-editorial/threshold-example.slots.json",
+      "capability": {
+        "template_id": "wine-editorial.threshold-example"
+      },
+      "tags": [
+        "原生",
+        "可编辑",
+        "酒红",
+        "预测",
+        "备料"
+      ]
+    },
+    {
+      "id": "lilac-orbit.temperature-analysis",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "lilac-orbit",
+      "title": "温偏证据与越界焦点",
+      "description": "三工况三系列原生温偏柱，侧栏直读限值和越界幅度",
+      "roles": [
+        "chart",
+        "comparison",
+        "decision"
+      ],
+      "scenarios": [
+        "engineering"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "lilac-orbit/temperature-analysis.jpg",
+      "source_path": "lilac-orbit/temperature-analysis.xml",
+      "slot_schema_path": "lilac-orbit/temperature-analysis.slots.json",
+      "capability": {
+        "template_id": "lilac-orbit.temperature-analysis"
+      },
+      "tags": [
+        "原生",
+        "可编辑",
+        "工作簿",
+        "试行门槛",
+        "薰衣草"
+      ]
+    },
+    {
+      "id": "lilac-orbit.peak-analysis",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "lilac-orbit",
+      "title": "有符号削峰与试行判断",
+      "description": "单系列削峰纵柱与双门槛原生判定表，保留回退条件",
+      "roles": [
+        "chart",
+        "comparison",
+        "decision"
+      ],
+      "scenarios": [
+        "engineering"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "lilac-orbit/peak-analysis.jpg",
+      "source_path": "lilac-orbit/peak-analysis.xml",
+      "slot_schema_path": "lilac-orbit/peak-analysis.slots.json",
+      "capability": {
+        "template_id": "lilac-orbit.peak-analysis"
+      },
+      "tags": [
+        "原生",
+        "可编辑",
+        "工作簿",
+        "试行门槛",
+        "薰衣草"
+      ]
+    },
+    {
+      "id": "ocean-gold",
+      "kind": "family",
+      "status": "native_template",
+      "title": "深海流金 · 旗舰经营与服务诊断",
+      "description": "深海靛蓝撞流光琥珀金，主次卡片分层鲜明，适合运营复盘、服务台诊断与管理汇报",
+      "roles": [
+        "chart",
+        "comparison",
+        "cover",
+        "decision",
+        "rules",
+        "summary",
+        "table"
+      ],
+      "scenarios": [
+        "business",
+        "launch"
+      ],
+      "image_use": [
+        "image",
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "preview_quality": "family_preview",
+      "preview_path": "ocean-gold/hero-cover.jpg",
+      "tags": [
+        "原生",
+        "SML",
+        "design-v11"
+      ]
+    },
+    {
+      "id": "ocean-gold.hero-cover",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "ocean-gold",
+      "retheme_from": "cobalt-poster",
+      "title": "深海流金 · 主视觉大数字封面",
+      "description": "深色主视觉区配超大焦点数字、预警摘要与右侧独立现场图",
+      "roles": [
+        "cover"
+      ],
+      "scenarios": [
+        "business",
+        "launch"
+      ],
+      "image_use": [
+        "image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "ocean-gold/hero-cover.jpg",
+      "source_path": "cobalt-poster/cover.xml",
+      "slot_schema_path": "cobalt-poster/cover.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "cover"
+      ],
+      "capability": {
+        "template_id": "ocean-gold.hero-cover"
+      }
+    },
+    {
+      "id": "ocean-gold.split-compare",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "ocean-gold",
+      "retheme_from": "lime-ledger",
+      "title": "深海流金 · 双色横幅版本对照",
+      "description": "顶部深色英雄指标横幅配下方双系列柱状图与差值着色",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "business",
+        "launch"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "ocean-gold/split-compare.jpg",
+      "source_path": "lime-ledger/monthly-compare.xml",
+      "slot_schema_path": "lime-ledger/monthly-compare.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "comparison"
+      ],
+      "capability": {
+        "template_id": "ocean-gold.split-compare"
+      }
+    },
+    {
+      "id": "ocean-gold.chart-ledger",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "ocean-gold",
+      "retheme_from": "blue-yellow",
+      "title": "深海流金 · 左图右深色总表与KPI卡",
+      "description": "左侧差值柱状图配右侧深色明细表与高光合计卡片",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "business",
+        "launch"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "ocean-gold/chart-ledger.jpg",
+      "source_path": "blue-yellow/chart.xml",
+      "slot_schema_path": "blue-yellow/chart.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "comparison"
+      ],
+      "capability": {
+        "template_id": "ocean-gold.chart-ledger"
+      }
+    },
+    {
+      "id": "ocean-gold.peak-verdict",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "ocean-gold",
+      "retheme_from": "lilac-orbit",
+      "title": "深海流金 · 指标图与工况判定矩阵",
+      "description": "左侧原生图表配右侧三工况双门槛判定表与结论区",
+      "roles": [
+        "chart",
+        "decision"
+      ],
+      "scenarios": [
+        "business",
+        "launch"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "ocean-gold/peak-verdict.jpg",
+      "source_path": "lilac-orbit/peak-analysis.xml",
+      "slot_schema_path": "lilac-orbit/peak-analysis.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "ocean-gold.peak-verdict"
+      }
+    },
+    {
+      "id": "ocean-gold.evidence-matrix",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "ocean-gold",
+      "retheme_from": "lilac-orbit",
+      "title": "深海流金 · 多维证据与门槛矩阵",
+      "description": "结构化证据矩阵配重点高亮行与口径提示",
+      "roles": [
+        "table",
+        "decision"
+      ],
+      "scenarios": [
+        "business",
+        "launch"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "ocean-gold/evidence-matrix.jpg",
+      "source_path": "lilac-orbit/evidence-matrix.xml",
+      "slot_schema_path": "lilac-orbit/evidence-matrix.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "table",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "ocean-gold.evidence-matrix"
+      }
+    },
+    {
+      "id": "ocean-gold.action-rules",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "ocean-gold",
+      "retheme_from": "blue-yellow",
+      "title": "深海流金 · 基线窗口与并行触发规则",
+      "description": "锁定基线卡配两条并行触发条件与执行动作",
+      "roles": [
+        "rules",
+        "decision"
+      ],
+      "scenarios": [
+        "business",
+        "launch"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "ocean-gold/action-rules.jpg",
+      "source_path": "blue-yellow/rules.xml",
+      "slot_schema_path": "blue-yellow/rules.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "rules",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "ocean-gold.action-rules"
+      }
+    },
+    {
+      "id": "ocean-gold.exec-summary",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "ocean-gold",
+      "retheme_from": "wine-editorial",
+      "title": "深海流金 · 管理决策收束页",
+      "description": "清晰分层收束本轮结论、边界条件与后续动作时间点",
+      "roles": [
+        "summary",
+        "decision"
+      ],
+      "scenarios": [
+        "business",
+        "launch"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "ocean-gold/exec-summary.jpg",
+      "source_path": "wine-editorial/summary.xml",
+      "slot_schema_path": "wine-editorial/summary.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "summary",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "ocean-gold.exec-summary"
+      }
+    },
+    {
+      "id": "emerald-bronze",
+      "kind": "family",
+      "status": "native_template",
+      "title": "森屿古铜 · 战略提案与人文培训",
+      "description": "深松墨绿配古铜金与象牙宣纸底，温润高级，适合社区交接、入职培训、可持续发展与品牌提案",
+      "roles": [
+        "chart",
+        "comparison",
+        "cover",
+        "decision",
+        "rules",
+        "summary",
+        "table"
+      ],
+      "scenarios": [
+        "education",
+        "business",
+        "culture",
+        "nature"
+      ],
+      "image_use": [
+        "image",
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "preview_quality": "family_preview",
+      "preview_path": "emerald-bronze/hero-cover.jpg",
+      "tags": [
+        "原生",
+        "SML",
+        "design-v11"
+      ]
+    },
+    {
+      "id": "emerald-bronze.hero-cover",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "emerald-bronze",
+      "retheme_from": "cobalt-poster",
+      "title": "森屿古铜 · 主视觉大数字封面",
+      "description": "深色主视觉区配超大焦点数字、预警摘要与右侧独立现场图",
+      "roles": [
+        "cover"
+      ],
+      "scenarios": [
+        "education",
+        "business",
+        "culture",
+        "nature"
+      ],
+      "image_use": [
+        "image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "emerald-bronze/hero-cover.jpg",
+      "source_path": "cobalt-poster/cover.xml",
+      "slot_schema_path": "cobalt-poster/cover.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "cover"
+      ],
+      "capability": {
+        "template_id": "emerald-bronze.hero-cover"
+      }
+    },
+    {
+      "id": "emerald-bronze.split-compare",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "emerald-bronze",
+      "retheme_from": "lime-ledger",
+      "title": "森屿古铜 · 双色横幅版本对照",
+      "description": "顶部深色英雄指标横幅配下方双系列柱状图与差值着色",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "education",
+        "business",
+        "culture",
+        "nature"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "emerald-bronze/split-compare.jpg",
+      "source_path": "lime-ledger/monthly-compare.xml",
+      "slot_schema_path": "lime-ledger/monthly-compare.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "comparison"
+      ],
+      "capability": {
+        "template_id": "emerald-bronze.split-compare"
+      }
+    },
+    {
+      "id": "emerald-bronze.chart-ledger",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "emerald-bronze",
+      "retheme_from": "blue-yellow",
+      "title": "森屿古铜 · 左图右深色总表与KPI卡",
+      "description": "左侧差值柱状图配右侧深色明细表与高光合计卡片",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "education",
+        "business",
+        "culture",
+        "nature"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "emerald-bronze/chart-ledger.jpg",
+      "source_path": "blue-yellow/chart.xml",
+      "slot_schema_path": "blue-yellow/chart.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "comparison"
+      ],
+      "capability": {
+        "template_id": "emerald-bronze.chart-ledger"
+      }
+    },
+    {
+      "id": "emerald-bronze.peak-verdict",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "emerald-bronze",
+      "retheme_from": "lilac-orbit",
+      "title": "森屿古铜 · 指标图与工况判定矩阵",
+      "description": "左侧原生图表配右侧三工况双门槛判定表与结论区",
+      "roles": [
+        "chart",
+        "decision"
+      ],
+      "scenarios": [
+        "education",
+        "business",
+        "culture",
+        "nature"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "emerald-bronze/peak-verdict.jpg",
+      "source_path": "lilac-orbit/peak-analysis.xml",
+      "slot_schema_path": "lilac-orbit/peak-analysis.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "emerald-bronze.peak-verdict"
+      }
+    },
+    {
+      "id": "emerald-bronze.evidence-matrix",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "emerald-bronze",
+      "retheme_from": "lilac-orbit",
+      "title": "森屿古铜 · 多维证据与门槛矩阵",
+      "description": "结构化证据矩阵配重点高亮行与口径提示",
+      "roles": [
+        "table",
+        "decision"
+      ],
+      "scenarios": [
+        "education",
+        "business",
+        "culture",
+        "nature"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "emerald-bronze/evidence-matrix.jpg",
+      "source_path": "lilac-orbit/evidence-matrix.xml",
+      "slot_schema_path": "lilac-orbit/evidence-matrix.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "table",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "emerald-bronze.evidence-matrix"
+      }
+    },
+    {
+      "id": "emerald-bronze.action-rules",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "emerald-bronze",
+      "retheme_from": "blue-yellow",
+      "title": "森屿古铜 · 基线窗口与并行触发规则",
+      "description": "锁定基线卡配两条并行触发条件与执行动作",
+      "roles": [
+        "rules",
+        "decision"
+      ],
+      "scenarios": [
+        "education",
+        "business",
+        "culture",
+        "nature"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "emerald-bronze/action-rules.jpg",
+      "source_path": "blue-yellow/rules.xml",
+      "slot_schema_path": "blue-yellow/rules.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "rules",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "emerald-bronze.action-rules"
+      }
+    },
+    {
+      "id": "emerald-bronze.exec-summary",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "emerald-bronze",
+      "retheme_from": "wine-editorial",
+      "title": "森屿古铜 · 管理决策收束页",
+      "description": "清晰分层收束本轮结论、边界条件与后续动作时间点",
+      "roles": [
+        "summary",
+        "decision"
+      ],
+      "scenarios": [
+        "education",
+        "business",
+        "culture",
+        "nature"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "emerald-bronze/exec-summary.jpg",
+      "source_path": "wine-editorial/summary.xml",
+      "slot_schema_path": "wine-editorial/summary.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "summary",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "emerald-bronze.exec-summary"
+      }
+    },
+    {
+      "id": "obsidian-cyan",
+      "kind": "family",
+      "status": "native_template",
+      "title": "曜石电青 · 科技架构与数据洞察",
+      "description": "曜石深灰蓝配电光青与信号珊瑚红，高锐度现代数字风，适合技术评审、安全攻防与系统架构",
+      "roles": [
+        "chart",
+        "comparison",
+        "cover",
+        "decision",
+        "rules",
+        "summary",
+        "table"
+      ],
+      "scenarios": [
+        "engineering",
+        "research",
+        "business"
+      ],
+      "image_use": [
+        "image",
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "preview_quality": "family_preview",
+      "preview_path": "obsidian-cyan/hero-cover.jpg",
+      "tags": [
+        "原生",
+        "SML",
+        "design-v11"
+      ]
+    },
+    {
+      "id": "obsidian-cyan.hero-cover",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "obsidian-cyan",
+      "retheme_from": "cobalt-poster",
+      "title": "曜石电青 · 主视觉大数字封面",
+      "description": "深色主视觉区配超大焦点数字、预警摘要与右侧独立现场图",
+      "roles": [
+        "cover"
+      ],
+      "scenarios": [
+        "engineering",
+        "research",
+        "business"
+      ],
+      "image_use": [
+        "image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "obsidian-cyan/hero-cover.jpg",
+      "source_path": "cobalt-poster/cover.xml",
+      "slot_schema_path": "cobalt-poster/cover.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "cover"
+      ],
+      "capability": {
+        "template_id": "obsidian-cyan.hero-cover"
+      }
+    },
+    {
+      "id": "obsidian-cyan.split-compare",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "obsidian-cyan",
+      "retheme_from": "lime-ledger",
+      "title": "曜石电青 · 双色横幅版本对照",
+      "description": "顶部深色英雄指标横幅配下方双系列柱状图与差值着色",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "engineering",
+        "research",
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "obsidian-cyan/split-compare.jpg",
+      "source_path": "lime-ledger/monthly-compare.xml",
+      "slot_schema_path": "lime-ledger/monthly-compare.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "comparison"
+      ],
+      "capability": {
+        "template_id": "obsidian-cyan.split-compare"
+      }
+    },
+    {
+      "id": "obsidian-cyan.chart-ledger",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "obsidian-cyan",
+      "retheme_from": "blue-yellow",
+      "title": "曜石电青 · 左图右深色总表与KPI卡",
+      "description": "左侧差值柱状图配右侧深色明细表与高光合计卡片",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "engineering",
+        "research",
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "obsidian-cyan/chart-ledger.jpg",
+      "source_path": "blue-yellow/chart.xml",
+      "slot_schema_path": "blue-yellow/chart.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "comparison"
+      ],
+      "capability": {
+        "template_id": "obsidian-cyan.chart-ledger"
+      }
+    },
+    {
+      "id": "obsidian-cyan.peak-verdict",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "obsidian-cyan",
+      "retheme_from": "lilac-orbit",
+      "title": "曜石电青 · 指标图与工况判定矩阵",
+      "description": "左侧原生图表配右侧三工况双门槛判定表与结论区",
+      "roles": [
+        "chart",
+        "decision"
+      ],
+      "scenarios": [
+        "engineering",
+        "research",
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "obsidian-cyan/peak-verdict.jpg",
+      "source_path": "lilac-orbit/peak-analysis.xml",
+      "slot_schema_path": "lilac-orbit/peak-analysis.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "obsidian-cyan.peak-verdict"
+      }
+    },
+    {
+      "id": "obsidian-cyan.evidence-matrix",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "obsidian-cyan",
+      "retheme_from": "lilac-orbit",
+      "title": "曜石电青 · 多维证据与门槛矩阵",
+      "description": "结构化证据矩阵配重点高亮行与口径提示",
+      "roles": [
+        "table",
+        "decision"
+      ],
+      "scenarios": [
+        "engineering",
+        "research",
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "obsidian-cyan/evidence-matrix.jpg",
+      "source_path": "lilac-orbit/evidence-matrix.xml",
+      "slot_schema_path": "lilac-orbit/evidence-matrix.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "table",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "obsidian-cyan.evidence-matrix"
+      }
+    },
+    {
+      "id": "obsidian-cyan.action-rules",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "obsidian-cyan",
+      "retheme_from": "blue-yellow",
+      "title": "曜石电青 · 基线窗口与并行触发规则",
+      "description": "锁定基线卡配两条并行触发条件与执行动作",
+      "roles": [
+        "rules",
+        "decision"
+      ],
+      "scenarios": [
+        "engineering",
+        "research",
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "obsidian-cyan/action-rules.jpg",
+      "source_path": "blue-yellow/rules.xml",
+      "slot_schema_path": "blue-yellow/rules.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "rules",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "obsidian-cyan.action-rules"
+      }
+    },
+    {
+      "id": "obsidian-cyan.exec-summary",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "obsidian-cyan",
+      "retheme_from": "wine-editorial",
+      "title": "曜石电青 · 管理决策收束页",
+      "description": "清晰分层收束本轮结论、边界条件与后续动作时间点",
+      "roles": [
+        "summary",
+        "decision"
+      ],
+      "scenarios": [
+        "engineering",
+        "research",
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "obsidian-cyan/exec-summary.jpg",
+      "source_path": "wine-editorial/summary.xml",
+      "slot_schema_path": "wine-editorial/summary.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "summary",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "obsidian-cyan.exec-summary"
+      }
+    },
+    {
+      "id": "blue-yellow.split-compare",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "blue-yellow",
+      "retheme_from": "lime-ledger",
+      "title": "蓝黄工程 · 双色横幅版本对照",
+      "description": "顶部深色英雄指标横幅配下方双系列柱状图与差值着色",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "business",
+        "engineering"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "blue-yellow/split-compare.jpg",
+      "source_path": "lime-ledger/monthly-compare.xml",
+      "slot_schema_path": "lime-ledger/monthly-compare.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "comparison"
+      ],
+      "capability": {
+        "template_id": "blue-yellow.split-compare"
+      }
+    },
+    {
+      "id": "blue-yellow.peak-verdict",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "blue-yellow",
+      "retheme_from": "lilac-orbit",
+      "title": "蓝黄工程 · 指标图与工况判定矩阵",
+      "description": "左侧原生图表配右侧三工况双门槛判定表与结论区",
+      "roles": [
+        "chart",
+        "decision"
+      ],
+      "scenarios": [
+        "business",
+        "engineering"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "blue-yellow/peak-verdict.jpg",
+      "source_path": "lilac-orbit/peak-analysis.xml",
+      "slot_schema_path": "lilac-orbit/peak-analysis.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "blue-yellow.peak-verdict"
+      }
+    },
+    {
+      "id": "blue-yellow.evidence-matrix",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "blue-yellow",
+      "retheme_from": "lilac-orbit",
+      "title": "蓝黄工程 · 多维证据与门槛矩阵",
+      "description": "结构化证据矩阵配重点高亮行与口径提示",
+      "roles": [
+        "table",
+        "decision"
+      ],
+      "scenarios": [
+        "business",
+        "engineering"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "blue-yellow/evidence-matrix.jpg",
+      "source_path": "lilac-orbit/evidence-matrix.xml",
+      "slot_schema_path": "lilac-orbit/evidence-matrix.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "table",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "blue-yellow.evidence-matrix"
+      }
+    },
+    {
+      "id": "blue-yellow.exec-summary",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "blue-yellow",
+      "retheme_from": "wine-editorial",
+      "title": "蓝黄工程 · 管理决策收束页",
+      "description": "清晰分层收束本轮结论、边界条件与后续动作时间点",
+      "roles": [
+        "summary",
+        "decision"
+      ],
+      "scenarios": [
+        "business",
+        "engineering"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "blue-yellow/exec-summary.jpg",
+      "source_path": "wine-editorial/summary.xml",
+      "slot_schema_path": "wine-editorial/summary.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "summary",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "blue-yellow.exec-summary"
+      }
+    },
+    {
+      "id": "blue-purple.split-compare",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "blue-purple",
+      "retheme_from": "lime-ledger",
+      "title": "蓝紫商务 · 双色横幅版本对照",
+      "description": "顶部深色英雄指标横幅配下方双系列柱状图与差值着色",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "business",
+        "engineering"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "blue-purple/split-compare.jpg",
+      "source_path": "lime-ledger/monthly-compare.xml",
+      "slot_schema_path": "lime-ledger/monthly-compare.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "comparison"
+      ],
+      "capability": {
+        "template_id": "blue-purple.split-compare"
+      }
+    },
+    {
+      "id": "blue-purple.chart-ledger",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "blue-purple",
+      "retheme_from": "blue-yellow",
+      "title": "蓝紫商务 · 左图右深色总表与KPI卡",
+      "description": "左侧差值柱状图配右侧深色明细表与高光合计卡片",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "business",
+        "engineering"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "blue-purple/chart-ledger.jpg",
+      "source_path": "blue-yellow/chart.xml",
+      "slot_schema_path": "blue-yellow/chart.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "comparison"
+      ],
+      "capability": {
+        "template_id": "blue-purple.chart-ledger"
+      }
+    },
+    {
+      "id": "blue-purple.peak-verdict",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "blue-purple",
+      "retheme_from": "lilac-orbit",
+      "title": "蓝紫商务 · 指标图与工况判定矩阵",
+      "description": "左侧原生图表配右侧三工况双门槛判定表与结论区",
+      "roles": [
+        "chart",
+        "decision"
+      ],
+      "scenarios": [
+        "business",
+        "engineering"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "blue-purple/peak-verdict.jpg",
+      "source_path": "lilac-orbit/peak-analysis.xml",
+      "slot_schema_path": "lilac-orbit/peak-analysis.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "blue-purple.peak-verdict"
+      }
+    },
+    {
+      "id": "blue-purple.evidence-matrix",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "blue-purple",
+      "retheme_from": "lilac-orbit",
+      "title": "蓝紫商务 · 多维证据与门槛矩阵",
+      "description": "结构化证据矩阵配重点高亮行与口径提示",
+      "roles": [
+        "table",
+        "decision"
+      ],
+      "scenarios": [
+        "business",
+        "engineering"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "blue-purple/evidence-matrix.jpg",
+      "source_path": "lilac-orbit/evidence-matrix.xml",
+      "slot_schema_path": "lilac-orbit/evidence-matrix.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "table",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "blue-purple.evidence-matrix"
+      }
+    },
+    {
+      "id": "blue-purple.action-rules",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "blue-purple",
+      "retheme_from": "blue-yellow",
+      "title": "蓝紫商务 · 基线窗口与并行触发规则",
+      "description": "锁定基线卡配两条并行触发条件与执行动作",
+      "roles": [
+        "rules",
+        "decision"
+      ],
+      "scenarios": [
+        "business",
+        "engineering"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "blue-purple/action-rules.jpg",
+      "source_path": "blue-yellow/rules.xml",
+      "slot_schema_path": "blue-yellow/rules.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "rules",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "blue-purple.action-rules"
+      }
+    },
+    {
+      "id": "blue-purple.exec-summary",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "blue-purple",
+      "retheme_from": "wine-editorial",
+      "title": "蓝紫商务 · 管理决策收束页",
+      "description": "清晰分层收束本轮结论、边界条件与后续动作时间点",
+      "roles": [
+        "summary",
+        "decision"
+      ],
+      "scenarios": [
+        "business",
+        "engineering"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "blue-purple/exec-summary.jpg",
+      "source_path": "wine-editorial/summary.xml",
+      "slot_schema_path": "wine-editorial/summary.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "summary",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "blue-purple.exec-summary"
+      }
+    },
+    {
+      "id": "cobalt-poster.split-compare",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "cobalt-poster",
+      "retheme_from": "lime-ledger",
+      "title": "钴蓝数字海报 · 双色横幅版本对照",
+      "description": "顶部深色英雄指标横幅配下方双系列柱状图与差值着色",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "cobalt-poster/split-compare.jpg",
+      "source_path": "lime-ledger/monthly-compare.xml",
+      "slot_schema_path": "lime-ledger/monthly-compare.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "comparison"
+      ],
+      "capability": {
+        "template_id": "cobalt-poster.split-compare"
+      }
+    },
+    {
+      "id": "cobalt-poster.chart-ledger",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "cobalt-poster",
+      "retheme_from": "blue-yellow",
+      "title": "钴蓝数字海报 · 左图右深色总表与KPI卡",
+      "description": "左侧差值柱状图配右侧深色明细表与高光合计卡片",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "cobalt-poster/chart-ledger.jpg",
+      "source_path": "blue-yellow/chart.xml",
+      "slot_schema_path": "blue-yellow/chart.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "comparison"
+      ],
+      "capability": {
+        "template_id": "cobalt-poster.chart-ledger"
+      }
+    },
+    {
+      "id": "cobalt-poster.peak-verdict",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "cobalt-poster",
+      "retheme_from": "lilac-orbit",
+      "title": "钴蓝数字海报 · 指标图与工况判定矩阵",
+      "description": "左侧原生图表配右侧三工况双门槛判定表与结论区",
+      "roles": [
+        "chart",
+        "decision"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "cobalt-poster/peak-verdict.jpg",
+      "source_path": "lilac-orbit/peak-analysis.xml",
+      "slot_schema_path": "lilac-orbit/peak-analysis.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "cobalt-poster.peak-verdict"
+      }
+    },
+    {
+      "id": "cobalt-poster.evidence-matrix",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "cobalt-poster",
+      "retheme_from": "lilac-orbit",
+      "title": "钴蓝数字海报 · 多维证据与门槛矩阵",
+      "description": "结构化证据矩阵配重点高亮行与口径提示",
+      "roles": [
+        "table",
+        "decision"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "cobalt-poster/evidence-matrix.jpg",
+      "source_path": "lilac-orbit/evidence-matrix.xml",
+      "slot_schema_path": "lilac-orbit/evidence-matrix.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "table",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "cobalt-poster.evidence-matrix"
+      }
+    },
+    {
+      "id": "cobalt-poster.action-rules",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "cobalt-poster",
+      "retheme_from": "blue-yellow",
+      "title": "钴蓝数字海报 · 基线窗口与并行触发规则",
+      "description": "锁定基线卡配两条并行触发条件与执行动作",
+      "roles": [
+        "rules",
+        "decision"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "cobalt-poster/action-rules.jpg",
+      "source_path": "blue-yellow/rules.xml",
+      "slot_schema_path": "blue-yellow/rules.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "rules",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "cobalt-poster.action-rules"
+      }
+    },
+    {
+      "id": "cobalt-poster.exec-summary",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "cobalt-poster",
+      "retheme_from": "wine-editorial",
+      "title": "钴蓝数字海报 · 管理决策收束页",
+      "description": "清晰分层收束本轮结论、边界条件与后续动作时间点",
+      "roles": [
+        "summary",
+        "decision"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "cobalt-poster/exec-summary.jpg",
+      "source_path": "wine-editorial/summary.xml",
+      "slot_schema_path": "wine-editorial/summary.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "summary",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "cobalt-poster.exec-summary"
+      }
+    },
+    {
+      "id": "lime-ledger.hero-cover",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "lime-ledger",
+      "retheme_from": "cobalt-poster",
+      "title": "青柠数据海报 · 主视觉大数字封面",
+      "description": "深色主视觉区配超大焦点数字、预警摘要与右侧独立现场图",
+      "roles": [
+        "cover"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "lime-ledger/hero-cover.jpg",
+      "source_path": "cobalt-poster/cover.xml",
+      "slot_schema_path": "cobalt-poster/cover.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "cover"
+      ],
+      "capability": {
+        "template_id": "lime-ledger.hero-cover"
+      }
+    },
+    {
+      "id": "lime-ledger.chart-ledger",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "lime-ledger",
+      "retheme_from": "blue-yellow",
+      "title": "青柠数据海报 · 左图右深色总表与KPI卡",
+      "description": "左侧差值柱状图配右侧深色明细表与高光合计卡片",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "lime-ledger/chart-ledger.jpg",
+      "source_path": "blue-yellow/chart.xml",
+      "slot_schema_path": "blue-yellow/chart.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "comparison"
+      ],
+      "capability": {
+        "template_id": "lime-ledger.chart-ledger"
+      }
+    },
+    {
+      "id": "lime-ledger.peak-verdict",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "lime-ledger",
+      "retheme_from": "lilac-orbit",
+      "title": "青柠数据海报 · 指标图与工况判定矩阵",
+      "description": "左侧原生图表配右侧三工况双门槛判定表与结论区",
+      "roles": [
+        "chart",
+        "decision"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "lime-ledger/peak-verdict.jpg",
+      "source_path": "lilac-orbit/peak-analysis.xml",
+      "slot_schema_path": "lilac-orbit/peak-analysis.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "lime-ledger.peak-verdict"
+      }
+    },
+    {
+      "id": "lime-ledger.evidence-matrix",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "lime-ledger",
+      "retheme_from": "lilac-orbit",
+      "title": "青柠数据海报 · 多维证据与门槛矩阵",
+      "description": "结构化证据矩阵配重点高亮行与口径提示",
+      "roles": [
+        "table",
+        "decision"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "lime-ledger/evidence-matrix.jpg",
+      "source_path": "lilac-orbit/evidence-matrix.xml",
+      "slot_schema_path": "lilac-orbit/evidence-matrix.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "table",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "lime-ledger.evidence-matrix"
+      }
+    },
+    {
+      "id": "lime-ledger.action-rules",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "lime-ledger",
+      "retheme_from": "blue-yellow",
+      "title": "青柠数据海报 · 基线窗口与并行触发规则",
+      "description": "锁定基线卡配两条并行触发条件与执行动作",
+      "roles": [
+        "rules",
+        "decision"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "lime-ledger/action-rules.jpg",
+      "source_path": "blue-yellow/rules.xml",
+      "slot_schema_path": "blue-yellow/rules.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "rules",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "lime-ledger.action-rules"
+      }
+    },
+    {
+      "id": "lime-ledger.exec-summary",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "lime-ledger",
+      "retheme_from": "wine-editorial",
+      "title": "青柠数据海报 · 管理决策收束页",
+      "description": "清晰分层收束本轮结论、边界条件与后续动作时间点",
+      "roles": [
+        "summary",
+        "decision"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "lime-ledger/exec-summary.jpg",
+      "source_path": "wine-editorial/summary.xml",
+      "slot_schema_path": "wine-editorial/summary.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "summary",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "lime-ledger.exec-summary"
+      }
+    },
+    {
+      "id": "thermal-study.hero-cover",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "thermal-study",
+      "retheme_from": "cobalt-poster",
+      "title": "冷青工程判定 · 主视觉大数字封面",
+      "description": "深色主视觉区配超大焦点数字、预警摘要与右侧独立现场图",
+      "roles": [
+        "cover"
+      ],
+      "scenarios": [
+        "engineering",
+        "research"
+      ],
+      "image_use": [
+        "image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "thermal-study/hero-cover.jpg",
+      "source_path": "cobalt-poster/cover.xml",
+      "slot_schema_path": "cobalt-poster/cover.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "cover"
+      ],
+      "capability": {
+        "template_id": "thermal-study.hero-cover"
+      }
+    },
+    {
+      "id": "thermal-study.split-compare",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "thermal-study",
+      "retheme_from": "lime-ledger",
+      "title": "冷青工程判定 · 双色横幅版本对照",
+      "description": "顶部深色英雄指标横幅配下方双系列柱状图与差值着色",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "engineering",
+        "research"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "thermal-study/split-compare.jpg",
+      "source_path": "lime-ledger/monthly-compare.xml",
+      "slot_schema_path": "lime-ledger/monthly-compare.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "comparison"
+      ],
+      "capability": {
+        "template_id": "thermal-study.split-compare"
+      }
+    },
+    {
+      "id": "thermal-study.chart-ledger",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "thermal-study",
+      "retheme_from": "blue-yellow",
+      "title": "冷青工程判定 · 左图右深色总表与KPI卡",
+      "description": "左侧差值柱状图配右侧深色明细表与高光合计卡片",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "engineering",
+        "research"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "thermal-study/chart-ledger.jpg",
+      "source_path": "blue-yellow/chart.xml",
+      "slot_schema_path": "blue-yellow/chart.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "comparison"
+      ],
+      "capability": {
+        "template_id": "thermal-study.chart-ledger"
+      }
+    },
+    {
+      "id": "thermal-study.peak-verdict",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "thermal-study",
+      "retheme_from": "lilac-orbit",
+      "title": "冷青工程判定 · 指标图与工况判定矩阵",
+      "description": "左侧原生图表配右侧三工况双门槛判定表与结论区",
+      "roles": [
+        "chart",
+        "decision"
+      ],
+      "scenarios": [
+        "engineering",
+        "research"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "thermal-study/peak-verdict.jpg",
+      "source_path": "lilac-orbit/peak-analysis.xml",
+      "slot_schema_path": "lilac-orbit/peak-analysis.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "thermal-study.peak-verdict"
+      }
+    },
+    {
+      "id": "thermal-study.evidence-matrix",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "thermal-study",
+      "retheme_from": "lilac-orbit",
+      "title": "冷青工程判定 · 多维证据与门槛矩阵",
+      "description": "结构化证据矩阵配重点高亮行与口径提示",
+      "roles": [
+        "table",
+        "decision"
+      ],
+      "scenarios": [
+        "engineering",
+        "research"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "thermal-study/evidence-matrix.jpg",
+      "source_path": "lilac-orbit/evidence-matrix.xml",
+      "slot_schema_path": "lilac-orbit/evidence-matrix.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "table",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "thermal-study.evidence-matrix"
+      }
+    },
+    {
+      "id": "thermal-study.action-rules",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "thermal-study",
+      "retheme_from": "blue-yellow",
+      "title": "冷青工程判定 · 基线窗口与并行触发规则",
+      "description": "锁定基线卡配两条并行触发条件与执行动作",
+      "roles": [
+        "rules",
+        "decision"
+      ],
+      "scenarios": [
+        "engineering",
+        "research"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "thermal-study/action-rules.jpg",
+      "source_path": "blue-yellow/rules.xml",
+      "slot_schema_path": "blue-yellow/rules.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "rules",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "thermal-study.action-rules"
+      }
+    },
+    {
+      "id": "thermal-study.exec-summary",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "thermal-study",
+      "retheme_from": "wine-editorial",
+      "title": "冷青工程判定 · 管理决策收束页",
+      "description": "清晰分层收束本轮结论、边界条件与后续动作时间点",
+      "roles": [
+        "summary",
+        "decision"
+      ],
+      "scenarios": [
+        "engineering",
+        "research"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "thermal-study/exec-summary.jpg",
+      "source_path": "wine-editorial/summary.xml",
+      "slot_schema_path": "wine-editorial/summary.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "summary",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "thermal-study.exec-summary"
+      }
+    },
+    {
+      "id": "ledger-study.split-compare",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "ledger-study",
+      "retheme_from": "lime-ledger",
+      "title": "墨铜经营审阅 · 双色横幅版本对照",
+      "description": "顶部深色英雄指标横幅配下方双系列柱状图与差值着色",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "ledger-study/split-compare.jpg",
+      "source_path": "lime-ledger/monthly-compare.xml",
+      "slot_schema_path": "lime-ledger/monthly-compare.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "comparison"
+      ],
+      "capability": {
+        "template_id": "ledger-study.split-compare"
+      }
+    },
+    {
+      "id": "ledger-study.chart-ledger",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "ledger-study",
+      "retheme_from": "blue-yellow",
+      "title": "墨铜经营审阅 · 左图右深色总表与KPI卡",
+      "description": "左侧差值柱状图配右侧深色明细表与高光合计卡片",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "ledger-study/chart-ledger.jpg",
+      "source_path": "blue-yellow/chart.xml",
+      "slot_schema_path": "blue-yellow/chart.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "comparison"
+      ],
+      "capability": {
+        "template_id": "ledger-study.chart-ledger"
+      }
+    },
+    {
+      "id": "ledger-study.peak-verdict",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "ledger-study",
+      "retheme_from": "lilac-orbit",
+      "title": "墨铜经营审阅 · 指标图与工况判定矩阵",
+      "description": "左侧原生图表配右侧三工况双门槛判定表与结论区",
+      "roles": [
+        "chart",
+        "decision"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "ledger-study/peak-verdict.jpg",
+      "source_path": "lilac-orbit/peak-analysis.xml",
+      "slot_schema_path": "lilac-orbit/peak-analysis.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "ledger-study.peak-verdict"
+      }
+    },
+    {
+      "id": "ledger-study.evidence-matrix",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "ledger-study",
+      "retheme_from": "lilac-orbit",
+      "title": "墨铜经营审阅 · 多维证据与门槛矩阵",
+      "description": "结构化证据矩阵配重点高亮行与口径提示",
+      "roles": [
+        "table",
+        "decision"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "ledger-study/evidence-matrix.jpg",
+      "source_path": "lilac-orbit/evidence-matrix.xml",
+      "slot_schema_path": "lilac-orbit/evidence-matrix.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "table",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "ledger-study.evidence-matrix"
+      }
+    },
+    {
+      "id": "ledger-study.action-rules",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "ledger-study",
+      "retheme_from": "blue-yellow",
+      "title": "墨铜经营审阅 · 基线窗口与并行触发规则",
+      "description": "锁定基线卡配两条并行触发条件与执行动作",
+      "roles": [
+        "rules",
+        "decision"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "ledger-study/action-rules.jpg",
+      "source_path": "blue-yellow/rules.xml",
+      "slot_schema_path": "blue-yellow/rules.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "rules",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "ledger-study.action-rules"
+      }
+    },
+    {
+      "id": "ledger-study.exec-summary",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "ledger-study",
+      "retheme_from": "wine-editorial",
+      "title": "墨铜经营审阅 · 管理决策收束页",
+      "description": "清晰分层收束本轮结论、边界条件与后续动作时间点",
+      "roles": [
+        "summary",
+        "decision"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "low",
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "ledger-study/exec-summary.jpg",
+      "source_path": "wine-editorial/summary.xml",
+      "slot_schema_path": "wine-editorial/summary.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "summary",
+        "decision"
+      ],
+      "capability": {
+        "template_id": "ledger-study.exec-summary"
+      }
+    },
+    {
+      "id": "lilac-orbit.split-compare",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "lilac-orbit",
+      "retheme_from": "lime-ledger",
+      "title": "薰衣草环形判定 · 双色横幅版本对照",
+      "description": "顶部深色英雄指标横幅配下方双系列柱状图与差值着色",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "engineering",
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "lilac-orbit/split-compare.jpg",
+      "source_path": "lime-ledger/monthly-compare.xml",
+      "slot_schema_path": "lime-ledger/monthly-compare.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "comparison"
+      ],
+      "capability": {
+        "template_id": "lilac-orbit.split-compare"
+      }
+    },
+    {
+      "id": "lilac-orbit.chart-ledger",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "lilac-orbit",
+      "retheme_from": "blue-yellow",
+      "title": "薰衣草环形判定 · 左图右深色总表与KPI卡",
+      "description": "左侧差值柱状图配右侧深色明细表与高光合计卡片",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "engineering",
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "lilac-orbit/chart-ledger.jpg",
+      "source_path": "blue-yellow/chart.xml",
+      "slot_schema_path": "blue-yellow/chart.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "comparison"
+      ],
+      "capability": {
+        "template_id": "lilac-orbit.chart-ledger"
+      }
+    },
+    {
+      "id": "wine-editorial.split-compare",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "wine-editorial",
+      "retheme_from": "lime-ledger",
+      "title": "酒红编辑报告 · 双色横幅版本对照",
+      "description": "顶部深色英雄指标横幅配下方双系列柱状图与差值着色",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "wine-editorial/split-compare.jpg",
+      "source_path": "lime-ledger/monthly-compare.xml",
+      "slot_schema_path": "lime-ledger/monthly-compare.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "comparison"
+      ],
+      "capability": {
+        "template_id": "wine-editorial.split-compare"
+      }
+    },
+    {
+      "id": "wine-editorial.chart-ledger",
+      "kind": "layout",
+      "status": "native_template",
+      "family_id": "wine-editorial",
+      "retheme_from": "blue-yellow",
+      "title": "酒红编辑报告 · 左图右深色总表与KPI卡",
+      "description": "左侧差值柱状图配右侧深色明细表与高光合计卡片",
+      "roles": [
+        "chart",
+        "comparison"
+      ],
+      "scenarios": [
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium",
+        "high"
+      ],
+      "preview_quality": "exact_preview",
+      "preview_path": "wine-editorial/chart-ledger.jpg",
+      "source_path": "blue-yellow/chart.xml",
+      "slot_schema_path": "blue-yellow/chart.slots.json",
+      "tags": [
+        "原生",
+        "可编辑",
+        "retheme-v11",
+        "chart",
+        "comparison"
+      ],
+      "capability": {
+        "template_id": "wine-editorial.chart-ledger"
+      }
+    }
+  ]
+}

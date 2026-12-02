@@ -1,0 +1,301 @@
+{
+  "version": 1,
+  "pages": [
+    {
+      "page": 1,
+      "id": "wine-editorial-opening",
+      "recipe": "template",
+      "template_id": "wine-editorial.cover",
+      "title": "月度需求预测复盘",
+      "slots": {
+        "kicker": "青屿装配中心",
+        "version_line": "旧版 2026-03-02 · 新版 2026-03-09",
+        "alert_value": "2 条",
+        "alert_action": "备料预警 · 采购复核",
+        "alert_one": "晴汐 4 月  +16",
+        "alert_two": "晴汐 5 月  −18",
+        "alert_support": "单产品单月变化 · 单位千件",
+        "net_label": "三个月预测净变化",
+        "net_value": "+3 千件",
+        "net_context": "较旧版 +0.37%",
+        "source": "forecast.csv · 2026 年 4–6 月 · 合成数据"
+      },
+      "media": {
+        "path": "assets/hero-assembly.png",
+        "role": "scene_illustration",
+        "crop": "cover",
+        "focal_point": "center",
+        "caption": "装配中心场景示意（AI 生成）"
+      },
+      "notes": [
+        "这次复盘只回答一个问题：在总量只小幅变动的情况下，这一周哪些备料动作要做、哪些不应做。",
+        "我们比较的是 3 月 2 日和 3 月 9 日发布的两版预测，两版都是预测量，单位千件。两个版本三个月合计从 811 千件变成 814 千件，净变化只有正 3 千件、约百分之零点三七。",
+        "总量几乎没动，但这不代表每个产品都不动。后面几页会把总量拆回九个产品月，逐项看清楚。"
+      ]
+    },
+    {
+      "page": 2,
+      "id": "wine-monthly-compare",
+      "recipe": "template",
+      "template_id": "wine-editorial.monthly-compare",
+      "title": "只有 5 月预测合计下调",
+      "slots": {
+        "kicker": "两版预测 · 月度对照",
+        "subtitle": "2026 年 4–6 月合计，三个产品预测量按月对照",
+        "category_label": "月份",
+        "units": "千件",
+        "total_label": "三个月净变化（千件）",
+        "total_context": "较旧版 +0.37%",
+        "delta_label": "各月净变化（千件）",
+        "caution": "备料预警按单产品单月判定，月合计只看净变化。",
+        "source": "来源  forecast.csv · 合成数据 · 变化按新版减旧版计算"
+      },
+      "data": {
+        "categories": [
+          "4 月",
+          "5 月",
+          "6 月"
+        ],
+        "series": [
+          {
+            "name": "旧版 03-02",
+            "values": [
+              250,
+              266,
+              295
+            ]
+          },
+          {
+            "name": "新版 03-09",
+            "values": [
+              255,
+              256,
+              303
+            ]
+          }
+        ]
+      },
+      "notes": [
+        "这是两版预测按月合计后的对照。旧版三个月分别是 250、266、295 千件，新版是 255、256、303 千件，柱子几乎一样高。",
+        "逐月净变化分别是加 5、减 10、加 8 千件，幅度都在百分之四以内。三个月总计净变化只有加 3 千件、百分之零点三七。",
+        "请大家记住一点：这张图看到的是抵销之后的净数。哪个月合计掉了十千件、哪个月涨了八千件，都不直接等于预警。真正的差异藏在单个产品里，下一页拆开看。"
+      ]
+    },
+    {
+      "page": 3,
+      "id": "wine-action-ledger",
+      "recipe": "template",
+      "template_id": "wine-editorial.action-ledger",
+      "title": "5 月晴汐下调 18 千件",
+      "slots": {
+        "kicker": "单项证据 · 五月",
+        "subtitle": "晴汐是九项预测里绝对变化最大的单项",
+        "entity_label": "产品",
+        "before_label": "旧版 03-02",
+        "after_label": "新版 03-09",
+        "delta_label": "变化（千件）",
+        "action_label": "备料影响与动作",
+        "primary_status": "备料预警",
+        "context": "五月合计 266 → 256 千件，预警按单产品单月判定。",
+        "caution": "采购复核遵循既定承诺和审批边界，跨产品净数不能承诺同一批材料。",
+        "source": "来源  forecast.csv 与 context.md · 合成数据",
+        "primary_name": "晴汐",
+        "primary_before": "130",
+        "primary_after": "112",
+        "primary_delta": "−18",
+        "primary_meaning": "采购复核下料与备料",
+        "secondary_name": "青榆",
+        "secondary_before": "84",
+        "secondary_after": "90",
+        "secondary_delta": "+6",
+        "secondary_meaning": "小幅上调，按既定计划跟踪",
+        "tertiary_name": "杉屿",
+        "tertiary_before": "52",
+        "tertiary_after": "54",
+        "tertiary_delta": "+2",
+        "tertiary_meaning": "基本持平，维持原计划"
+      },
+      "notes": [
+        "本次九项对照中，绝对变化最大的是五月晴汐。按新版减旧版计算，晴汐从 130 千件降到 112 千件，变化 −18 千件。青榆从 84 千件升到 90 千件，变化 +6 千件。杉屿从 52 千件升到 54 千件，变化 +2 千件。",
+        "备料预警以单个产品、单个月份的绝对变化达到 10 千件为门槛。晴汐触发预警，由采购复核下料与备料。青榆和杉屿未达预警线，按既定计划跟踪。未来四周已确认的订单承诺维持，超出既定承诺或需要跨产品调料时须另获批准。",
+        "五月三个产品合计从 266 千件降到 256 千件。10 千件的门槛用于单个产品单个月份。采购不能用产品变动抵销后的数字承诺同一批材料。"
+      ]
+    },
+    {
+      "page": 4,
+      "id": "wine-baseline-exceptions",
+      "recipe": "template",
+      "template_id": "wine-editorial.baseline-exceptions",
+      "title": "备料复核与审批边界",
+      "slots": {
+        "kicker": "备料决策",
+        "subtitle": "两项触发条件分别适用，均遵循通用约束。",
+        "baseline_label": "共同基线",
+        "baseline_window": "未来 4 周",
+        "baseline_subject": "已确认的订单承诺",
+        "baseline_action": "按计划维持",
+        "exceptions_label": "触发条件与对应动作",
+        "first_condition": "单产品单月绝对变化\n≥ 10 千件",
+        "first_detail": "本次晴汐 4 月、5 月",
+        "first_action": "采购复核下料与备料",
+        "second_condition": "超出既定承诺\n或需跨产品调料",
+        "second_action": "另获批准后执行",
+        "constraint_label": "通用约束",
+        "constraint": "跨产品变化抵销后的净数不能用于承诺同一批材料。",
+        "source": "来源  context.md · 备料决策口径"
+      },
+      "notes": [
+        "这一页把每条触发条件和它自己的动作一一对应。第一行，未来四周已经确认的订单承诺维持不变，不因本次变化自动重排。第二行，只有触发了备料预警的单产品单月，也就是晴汐 4 月和 5 月，才交采购去复核下料和备料，这是采购复核这个独立工作动作的对象。第三行是审批门槛：超过既定承诺、或者需要跨产品调剂材料，必须另外获得批准。",
+        "下面单独列出一条通用约束：各产品有升有降时，不能用抵销后的净数去承诺同一批材料。这条不对应某一个具体动作，而是贯穿全部动作的边界，不属于例外审批可以放行的范围。",
+        "三行分别对应做、不做、需审批三类动作，通用约束约束全部。下面三页把其中最关键的两类展开。"
+      ]
+    },
+    {
+      "page": 5,
+      "id": "wine-summary",
+      "recipe": "template",
+      "template_id": "wine-editorial.summary",
+      "title": "备料决定",
+      "slots": {
+        "kicker": "本周处置",
+        "subtitle": "采购复核对应两条预警，已确认的订单继续按现计划执行。",
+        "primary_label": "本周优先",
+        "primary_action": "采购复核晴汐两条预警\n对应的下料与备料",
+        "first_evidence": "晴汐 4 月  +16 千件",
+        "second_evidence": "晴汐 5 月  −18 千件",
+        "secondary_label": "既定承诺",
+        "secondary_action": "未来 4 周\n按计划维持",
+        "secondary_detail": "适用于已确认的\n订单承诺",
+        "approval_label": "另行批准",
+        "approval_action": "超出既定承诺或需要跨产品调料时，另获批准后再执行。",
+        "source": "来源  forecast.csv 与 context.md · 合成数据"
+      },
+      "notes": [
+        "采购复核晴汐两条预警对应的下料与备料。四月预测上调 16 千件，五月预测下调 18 千件。",
+        "未来四周已确认的订单承诺按计划维持。超过既定承诺或需要跨产品调料的情况须另获批准。"
+      ]
+    },
+    {
+      "page": 6,
+      "id": "wine-next-review",
+      "recipe": "template",
+      "template_id": "wine-editorial.next-review",
+      "title": "下一次复核安排",
+      "slots": {
+        "date_label": "复核日期",
+        "review_date": "2026-03-16",
+        "owner_label": "共同责任方",
+        "owners": "采购与产线计划",
+        "check_label": "共同核对事项",
+        "check_1": "库存",
+        "check_2": "替代料",
+        "check_3": "订单变化",
+        "boundary_label": "既定行动边界",
+        "work_boundary": "未来 4 周已确认的订单承诺维持，采购复核已触发预警的下料与备料。",
+        "approval_boundary": "超出既定承诺或跨产品调料须另获批准，不能用跨产品净额承诺同一批材料。",
+        "source": "来源  context.md · 合成背景"
+      },
+      "notes": [
+        "下一次复核是 2026-03-16，由采购与产线计划共同核对库存、替代料和订单变化。",
+        "未来四周已确认的订单承诺按计划维持。采购复核触发预警的下料与备料。超过既定承诺或需要跨产品调料须另获批准，不能用产品抵销后的净数承诺同一批材料。"
+      ]
+    },
+    {
+      "page": 7,
+      "id": "p02",
+      "title": "总量几乎没动",
+      "recipe": "template",
+      "template_id": "wine-editorial.aggregate-structure",
+      "data": {
+        "categories": [
+          "上调合计",
+          "下调合计"
+        ],
+        "series": [
+          {
+            "name": "旧版 03-02",
+            "values": [
+              491,
+              320
+            ]
+          },
+          {
+            "name": "新版 03-09",
+            "values": [
+              529,
+              285
+            ]
+          }
+        ]
+      },
+      "slots": {
+        "rollup_label": "4–6 月预测合计（千件）",
+        "comparison_note": "较旧版约 +0.37%",
+        "decomposition_label": "各产品月的变化加总（千件）",
+        "equals": "=",
+        "net_label": "净变化",
+        "alerts_label": "2 条备料预警",
+        "alerts_scope": "9 个产品月 · 单位千件",
+        "alert_examples": "晴汐 4 月 +16 · 晴汐 5 月 −18",
+        "alert_action": "由采购复核两项预警对应的下料与备料",
+        "source": "来源  forecast.csv 与 context.md · 2026 年 4–6 月 · 合成数据"
+      },
+      "notes": [
+        "这是两版预测按月合计后的对照。旧版 4 至 6 月分别是 250、266、295 千件，新版是 255、256、303 千件。逐月净变化是加 5、减 10、加 8 千件，幅度都在百分之四以内，三个月总计只净增 3 千件、约百分之零点三七。",
+        "把九个产品月按新版减旧版分组。上调项分别为 16、6、2、5、9 千件，合计 +38 千件。下调项分别为 −8、−3、−18、−6 千件，合计 −35 千件，合在一起净增 3 千件。",
+        "请大家记住一点：月合计看到的是各产品相互抵销之后的净数。5 月合计掉了 10 千件、6 月涨了 8 千件，都不直接等于预警。真正的差异藏在单个产品里，后面拆开看。"
+      ]
+    },
+    {
+      "page": 8,
+      "id": "p06",
+      "title": "预警只看单项不看净数",
+      "recipe": "template",
+      "template_id": "wine-editorial.threshold-example",
+      "data": {
+        "categories": [
+          "晴汐",
+          "青榆",
+          "杉屿"
+        ],
+        "series": [
+          {
+            "name": "旧版 03-02",
+            "values": [
+              130,
+              84,
+              52
+            ]
+          },
+          {
+            "name": "新版 03-09",
+            "values": [
+              112,
+              90,
+              54
+            ]
+          }
+        ]
+      },
+      "slots": {
+        "threshold_rule": "单产品单月绝对变化达到 10 千件，列为备料预警。",
+        "case_label": "5 月 · 单品变化（千件）",
+        "version_label": "旧版 → 新版",
+        "comparison_arrow": "→",
+        "case_status": "绝对变化 18 ≥ 10，触发备料预警",
+        "case_action": "采购复核下料与备料",
+        "rollup_label": "5 月全产品合计（千件）",
+        "net_label": "三项相加的净变化",
+        "rollup_boundary": "月合计不适用预警阈值",
+        "guardrail_label": "备料边界",
+        "guardrail": "跨产品变化抵销后的净数不能用于承诺同一批材料。",
+        "source": "来源  forecast.csv 与 context.md · 单位千件 · 合成数据"
+      },
+      "notes": [
+        "这一页把预警口径的边界讲清楚。第一条是触发对象：10 千件门槛适用于单个产品、单个月份的绝对变化，本次只有晴汐 4 月和 5 月达到。第二条是不适用对象：把各产品变化抵销后的合计净数不适用这个门槛，所以 5 月合计下调 10 千件本身不是预警。",
+        "以 5 月为例，晴汐从 130 到 112 千件，变化 −18 千件。绝对变化 18 千件达到 10 千件，列为备料预警，由采购复核下料与备料。青榆和杉屿分别变化 +6 和 +2 千件，未达到预警线。",
+        "净数用于汇总总体方向，备料预警仍按每个产品、每个月的绝对变化判断。不能用产品相互抵销的净数承诺同一批材料。"
+      ]
+    }
+  ]
+}

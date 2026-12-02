@@ -1,0 +1,81 @@
+{
+  "schema": "ppt_native_template_slots_v1",
+  "template_id": "thermal-study.decisions",
+  "title": {
+    "type": "text",
+    "max_chars": 18,
+    "max_lines": 1
+  },
+  "slots": {
+    "pilot_code": {
+      "type": "text",
+      "max_chars": 1,
+      "max_lines": 1
+    },
+    "pilot_scope": {
+      "type": "text",
+      "max_chars": 10,
+      "max_lines": 1
+    },
+    "pilot_action": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "pilot_strategy": {
+      "type": "text",
+      "max_chars": 13,
+      "max_lines": 1
+    },
+    "fallback_code": {
+      "type": "text",
+      "max_chars": 1,
+      "max_lines": 1
+    },
+    "fallback_scope": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "fallback_action": {
+      "type": "text",
+      "max_chars": 6,
+      "max_lines": 1
+    },
+    "fallback_detail": {
+      "type": "text",
+      "max_chars": 9,
+      "max_lines": 1
+    },
+    "verification_heading": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "multiple_days": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "collection_window": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "fallback_execution": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "pilot_boundary": {
+      "type": "text",
+      "max_chars": 38,
+      "max_lines": 1
+    }
+  },
+  "notes": {
+    "type": "notes",
+    "max_paragraphs": 10,
+    "max_chars": 4000
+  }
+}

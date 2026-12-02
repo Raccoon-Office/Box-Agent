@@ -15,7 +15,6 @@ from box_agent.tools.skill_execution_env import build_skill_execution_env
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "box_agent/skills/document-skills/pptx/scripts"
-STANDARD = ROOT / "box_agent/skills/presentation-suite/skills/sn-ppt-standard/scripts"
 NODE = shutil.which("node")
 
 
@@ -28,7 +27,7 @@ def run_node(code, cwd, env):
     )
 
 
-@pytest.mark.parametrize("renderer", ["controlled", "standard"])
+@pytest.mark.parametrize("renderer", ["controlled"])
 @pytest.mark.parametrize("missing", [False, True])
 def test_host_sdk_overrides_old_workspace_sdk(tmp_path, renderer, missing):
     old = tmp_path / "node_modules/playwright/index.js"
@@ -41,10 +40,10 @@ def test_host_sdk_overrides_old_workspace_sdk(tmp_path, renderer, missing):
     workspace = tmp_path / "mnt/task"
     workspace.mkdir(parents=True)
     # Copy the real loader beside the stale ancestor package to exercise Node resolution.
-    source = SCRIPTS / "playwright_host.js" if renderer == "controlled" else STANDARD / "export_pptx/lib/browser_picker.mjs"
+    source = SCRIPTS / "playwright_host.js"
     loader = workspace / source.name
     shutil.copyfile(source, loader)
-    expression = "loader.loadPlaywright().chromium.source" if renderer == "controlled" else "loader.chromium.source"
+    expression = "loader.loadPlaywright().chromium.source"
     result = run_node(
         f"import * as loader from {json.dumps(loader.as_uri())}; console.log({expression});",
         workspace,
@@ -59,7 +58,7 @@ def test_host_sdk_overrides_old_workspace_sdk(tmp_path, renderer, missing):
     assert "stale SDK was loaded" not in result.stderr
 
 
-@pytest.mark.parametrize("renderer", ["controlled", "standard", "python"])
+@pytest.mark.parametrize("renderer", ["controlled"])
 @pytest.mark.parametrize("missing", [False, True])
 def test_host_browser_is_authoritative(tmp_path, monkeypatch, renderer, missing):
     host_browser = tmp_path / "host browser"
@@ -67,25 +66,8 @@ def test_host_browser_is_authoritative(tmp_path, monkeypatch, renderer, missing)
         host_browser.touch()
         host_browser.chmod(0o755)
     env = {"BOX_AGENT_PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH": str(host_browser)}
-    if renderer == "python":
-        monkeypatch.syspath_prepend(str(STANDARD))
-        monkeypatch.setenv("BOX_AGENT_PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH", str(host_browser))
-        namespace = runpy.run_path(str(STANDARD / "render.py"))
-        if missing:
-            with pytest.raises(namespace["BrowserUnavailable"]):
-                namespace["_ensure_browser_available"](SimpleNamespace())
-        else:
-            assert namespace["_ensure_browser_available"](SimpleNamespace()) == str(host_browser)
-        return
-    if renderer == "controlled":
-        loader = SCRIPTS / "playwright_host.js"
-        expression = "loader.chromiumLaunchOptions({}).options.executablePath"
-    else:
-        loader = STANDARD / "export_pptx/lib/browser_picker.mjs"
-        sdk = tmp_path / "sdk.js"
-        sdk.write_text("module.exports={chromium:{}};")
-        env["BOX_AGENT_PLAYWRIGHT_MODULE_PATH"] = str(sdk)
-        expression = "loader.pickBrowserExe()"
+    loader = SCRIPTS / "playwright_host.js"
+    expression = "loader.chromiumLaunchOptions({}).options.executablePath"
     result = run_node(
         f"import * as loader from {json.dumps(loader.as_uri())}; console.log({expression});",
         tmp_path, env,

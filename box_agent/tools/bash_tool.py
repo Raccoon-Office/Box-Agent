@@ -28,6 +28,7 @@ from pydantic import Field, model_validator
 
 from ..config import ToolsConfig
 from ..payload_privacy import redact_diagnostic_text
+from ..session_trace import active_session_trace_env
 from .chat_references import bash_chat_mutation_error
 from .base import Tool, ToolResult, tool_cancellation_requested
 from .argument_limits import MAX_BASH_COMMAND_CHARS
@@ -1167,10 +1168,16 @@ class BashTool(Tool):
         self, command: str, *, merge_stderr: bool = False,
     ) -> asyncio.subprocess.Process:
         environment = self._subprocess_env
-        if self._skill_scratch_dir is not None:
+        trace_env = active_session_trace_env()
+        if self._skill_scratch_dir is not None or trace_env:
             environment = {
                 **(environment if environment is not None else os.environ),
-                SKILL_SCRATCH_ENV: str(self._skill_scratch_dir.path),
+                **trace_env,
+                **(
+                    {SKILL_SCRATCH_ENV: str(self._skill_scratch_dir.path)}
+                    if self._skill_scratch_dir is not None
+                    else {}
+                ),
             }
         return await self._spawn_subprocess(
             command, merge_stderr=merge_stderr, environment=environment,

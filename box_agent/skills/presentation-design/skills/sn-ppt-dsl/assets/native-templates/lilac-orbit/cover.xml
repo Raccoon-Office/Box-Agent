@@ -1,0 +1,60 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="lilac-orbit-cover">
+  <style>
+    <fill>
+      <fillColor color="linear-gradient(128deg,rgba(52,25,83,1) 0%,rgba(68,34,108,1) 60%,rgba(103,58,151,1) 100%)" />
+    </fill>
+  </style>
+  <data>
+    <shape id="title" type="text" topLeftX="57" topLeftY="61" width="761" height="139">
+      <content fontFamily="Noto Sans SC" fontSize="37" color="rgb(252,248,255)" bold="true" textAlign="left" wrap="true" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <shape id="title-mark" type="rect" topLeftX="57" topLeftY="48" width="65" height="5">
+      <fill>
+        <fillColor color="rgb(200,166,247)" />
+      </fill>
+    </shape>
+    <line id="information-baseline" startX="57" startY="234" endX="584" endY="234">
+      <border color="rgb(150,116,183)" width="1" dashArray="solid" />
+    </line>
+    <shape id="subtitle" type="text" topLeftX="57" topLeftY="254" width="531" height="41">
+      <content fontFamily="Noto Sans SC" fontSize="25" color="rgb(250,240,255)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{subtitle}}</p>
+      </content>
+    </shape>
+    <shape id="strategy-key" type="text" topLeftX="57" topLeftY="321" width="532" height="34">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(250,240,255)" bold="false" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{strategy_key}}</p>
+      </content>
+    </shape>
+    <shape id="scope" type="text" topLeftX="57" topLeftY="377" width="474" height="27">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(225,206,247)" bold="false" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{scope}}</p>
+      </content>
+    </shape>
+    <shape id="evidence-boundary" type="text" topLeftX="57" topLeftY="415" width="474" height="29">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(225,206,247)" bold="false" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{evidence_boundary}}</p>
+      </content>
+    </shape>
+    <shape id="image-matte" type="rect" topLeftX="639" topLeftY="203" width="267" height="284">
+      <fill>
+        <fillColor color="rgb(106,73,150)" />
+      </fill>
+      <border color="rgb(195,156,235)" width="2" />
+    </shape>
+    <img id="scene-picture" topLeftX="647" topLeftY="211" width="251" height="268" src="{{media_src}}">
+      <crop type="rect" />
+    </img>
+    <shape id="media-caption" type="text" topLeftX="639" topLeftY="492" width="267" height="26">
+      <content fontFamily="Noto Sans SC" fontSize="14" color="rgb(250,240,255)" bold="false" textAlign="center" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{media_caption}}</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content />
+  </note>
+</slide>

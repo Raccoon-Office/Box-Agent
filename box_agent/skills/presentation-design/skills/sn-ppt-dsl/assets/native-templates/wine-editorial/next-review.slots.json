@@ -1,0 +1,76 @@
+{
+  "schema": "ppt_native_template_slots_v1",
+  "template_id": "wine-editorial.next-review",
+  "slots": {
+    "date_label": {
+      "type": "text",
+      "max_chars": 12,
+      "max_lines": 1
+    },
+    "review_date": {
+      "type": "text",
+      "max_chars": 10,
+      "max_lines": 1
+    },
+    "owner_label": {
+      "type": "text",
+      "max_chars": 12,
+      "max_lines": 1
+    },
+    "owners": {
+      "type": "text",
+      "max_chars": 18,
+      "max_lines": 2
+    },
+    "check_label": {
+      "type": "text",
+      "max_chars": 14,
+      "max_lines": 1
+    },
+    "check_1": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "check_2": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "check_3": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "boundary_label": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "work_boundary": {
+      "type": "text",
+      "max_chars": 40,
+      "max_lines": 1
+    },
+    "approval_boundary": {
+      "type": "text",
+      "max_chars": 42,
+      "max_lines": 1
+    },
+    "source": {
+      "type": "text",
+      "max_chars": 55,
+      "max_lines": 1
+    }
+  },
+  "notes": {
+    "type": "notes",
+    "max_paragraphs": 10,
+    "max_chars": 4000
+  },
+  "title": {
+    "type": "text",
+    "max_chars": 20,
+    "max_lines": 1
+  }
+}

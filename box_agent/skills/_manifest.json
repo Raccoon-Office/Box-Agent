@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "box_agent_version": "1.0.0",
-  "generated_at": "2026-12-02T01:58:05Z",
+  "generated_at": "2026-12-03T04:58:04Z",
   "skills": [
     {
       "name": "browser-use",
@@ -56,6 +56,10 @@
       "path": "pptx/SKILL.md"
     },
     {
+      "name": "sn-ppt-dazzle",
+      "path": "presentation-design/skills/sn-ppt-dazzle/SKILL.md"
+    },
+    {
       "name": "sn-ppt-design-doctor",
       "path": "presentation-design/skills/sn-ppt-design-doctor/SKILL.md"
     },
@@ -74,30 +78,6 @@
     {
       "name": "sn-ppt-dsl",
       "path": "presentation-design/skills/sn-ppt-dsl/SKILL.md"
-    },
-    {
-      "name": "sn-ppt-dazzle",
-      "path": "presentation-suite/skills/sn-ppt-dazzle/SKILL.md"
-    },
-    {
-      "name": "sn-ppt-doctor",
-      "path": "presentation-suite/skills/sn-ppt-doctor/SKILL.md"
-    },
-    {
-      "name": "sn-ppt-entry",
-      "path": "presentation-suite/skills/sn-ppt-entry/SKILL.md"
-    },
-    {
-      "name": "sn-ppt-standard",
-      "path": "presentation-suite/skills/sn-ppt-standard/SKILL.md"
-    },
-    {
-      "name": "sn-ppt-story",
-      "path": "presentation-suite/skills/sn-ppt-story/SKILL.md"
-    },
-    {
-      "name": "sn-ppt-tools",
-      "path": "presentation-suite/skills/sn-ppt-tools/SKILL.md"
     },
     {
       "name": "research-synthesis",

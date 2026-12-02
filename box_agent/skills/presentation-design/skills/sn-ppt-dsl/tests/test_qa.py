@@ -4,8 +4,11 @@ from collections import Counter
 from io import BytesIO
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
+from types import SimpleNamespace
 import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
@@ -17,12 +20,13 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(Path(__file__).parent))
 from fixtures import create_deck
 from chart_verification import source_charts
-from dsl import DeckError, check_source, load_source, to_node
-from render_scratch import office_scratch
+import dsl
+from dsl import load_source, to_node
 from review import current_review_status
 from repair import begin_repair, record_build, record_issue, unresolved_status, validate_build, validate_pass
 from review import file_hash
 from text_verification import compare_rendered_pages
+import verify
 from verify import verify_pptx
 
 
@@ -33,7 +37,54 @@ def run(*args):
     return json.loads(result.stdout)
 
 
-def review_evidence(manifest, pages, directory=Path()):
+@pytest.mark.parametrize("render_fails", [False, True])
+def test_build_result_survives_retention_denial_during_temporary_cleanup(tmp_path, monkeypatch, capsys, render_fails):
+    deck = create_deck(tmp_path / "deck")
+    pptx = deck / "presentation.pptx"
+    pptx.write_bytes(b"previous presentation")
+    original_rmtree = shutil.rmtree
+
+    def deny_stage_cleanup(path, *args, **kwargs):
+        if Path(path).name.startswith((".dsl-build-", "sn-ppt-dsl-")):
+            raise PermissionError("CHAT_REFERENCE_PROTECTED: retention scan incomplete")
+        return original_rmtree(path, *args, **kwargs)
+
+    def render(argv, **_):
+        if render_fails:
+            return SimpleNamespace(returncode=1, stderr="primary compilation failed", stdout="")
+        Path(argv[-1]).write_bytes(b"new presentation")
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True, "slides": 5}))
+
+    monkeypatch.setattr(shutil, "rmtree", deny_stage_cleanup)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(dsl, "find_node", lambda: "node")
+    monkeypatch.setattr(dsl.subprocess, "run", render)
+    monkeypatch.setattr(verify, "verify_pptx", lambda path, *_: {"sha256": file_hash(path)})
+    monkeypatch.setattr(sys, "argv", ["dsl.py", "build", str(deck)])
+
+    status = dsl.main()
+    captured = capsys.readouterr()
+    if render_fails:
+        assert status == 1
+        assert json.loads(captured.err)["error"] == "primary compilation failed"
+        assert pptx.read_bytes() == b"previous presentation"
+        assert not (deck / "qa/build.json").exists()
+        return
+
+    assert status == 0
+    result = json.loads(captured.out)
+    assert pptx.read_bytes() == b"new presentation"
+    assert result["verification"]["sha256"] == file_hash(pptx)
+    assert json.loads((deck / "qa/build.json").read_text(encoding="utf-8"))["output"] == str(pptx)
+    warnings = result["cleanup_warnings"]
+    assert [warning["code"] for warning in warnings] == ["CHAT_REFERENCE_PROTECTED"] * 2
+    paths = [Path(warning["directory"]) for warning in warnings]
+    assert all(path.is_dir() for path in paths)
+    assert paths[0].name.startswith("sn-ppt-dsl-")
+    assert paths[1].name.startswith(".dsl-build-")
+
+
+def review_evidence(manifest, pages):
     files = []
     for batch in manifest["batches"]:
         if set(batch["pages"]) & set(pages):
@@ -41,12 +92,12 @@ def review_evidence(manifest, pages, directory=Path()):
     for page in pages:
         if page in manifest["risk_pages"]:
             files.append(manifest["pages"][page - 1]["file"])
-    return [part for name in dict.fromkeys(files) for part in ("--evidence-image", str(directory / name))]
+    return [part for name in dict.fromkeys(files) for part in ("--evidence-image", name)]
 
 
-def review_command(pptx, manifest, pages, status, finding, directory=Path()):
+def review_command(pptx, manifest, pages, status, finding):
     return run("review", pptx, "--pages", *pages, "--status", status,
-               "--finding", finding, *review_evidence(manifest, pages, directory),
+               "--finding", finding, *review_evidence(manifest, pages),
                *(["--source-file", f"slides/slide_{pages[0]:02}.xml"] if status == "fix" else []))
 
 
@@ -58,51 +109,6 @@ def rewrite_archive(path, changes):
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as output:
         for name, content in contents.items():
             output.writestr(name, content)
-
-
-def test_render_cleanup_leaves_the_project_free_to_move(tmp_path, monkeypatch):
-    project = tmp_path / "project"
-    project.mkdir()
-    popen = subprocess.Popen
-    helpers = []
-
-    def launch(command, **kwargs):
-        scratch = Path(command[2])
-        assert Path(kwargs.get("cwd", Path.cwd())).resolve() == scratch.parent.resolve()
-        process = popen(command, **kwargs)
-        helpers.append(process)
-        return process
-
-    with monkeypatch.context() as patch:
-        patch.chdir(project)
-        patch.setattr(subprocess, "Popen", launch)
-        with office_scratch() as scratch:
-            (scratch / "test-output").write_bytes(b"rendered")
-    project.rename(tmp_path / "moved")
-    assert helpers[0].wait(timeout=15) == 0
-    assert not scratch.exists()
-
-
-def test_absolute_image_paths_still_require_a_local_project_asset(tmp_path, monkeypatch):
-    deck = create_deck(tmp_path / "deck")
-    page = deck / "slides/slide_05.xml"
-    document = ET.parse(page)
-    img = document.find(".//{*}img")
-    outside = tmp_path / "outside.png"
-    outside.write_bytes(b"outside project")
-    read = Path.read_bytes
-
-    def read_project_files(path):
-        assert path != outside, "An out-of-project image was opened"
-        return read(path)
-
-    monkeypatch.setattr(Path, "read_bytes", read_project_files)
-    for source, error in [(str(outside), "assets/"), ("https://example.org/photo.png", "本地路径"),
-                          ("x://host/photo.png", "本地路径"), ("file:///photo.png", "本地路径")]:
-        img.set("src", source)
-        document.write(page, encoding="utf-8")
-        with pytest.raises(DeckError, match=error):
-            check_source(deck, deck / "qa/check.json", selected_page=page)
 
 
 def test_rendered_pages_and_chart_data_cannot_hide_numeric_or_language_changes(tmp_path):
@@ -159,11 +165,7 @@ def test_preview_reviews_follow_current_pixels_and_remove_managed_stale_pages(tm
     assert all(2 <= len(batch["pages"]) <= 4 for batch in manifest["batches"])
     # 测试输入模拟人工记录；生产流程只有实际看图后才能调用 review。
     review_command(pptx, manifest, [1, 2, 3], "pass", "逐页核对首页、结构页与图表页，未见遮挡或裁切")
-    approved = review_command(pptx, manifest, [4, 5], "pass", "逐页核对原生对象与混排页，未见遮挡或裁切")
-    first_delivery = Path(approved["delivery_path"])
-    first_bytes = pptx.read_bytes()
-    assert first_delivery.read_bytes() == first_bytes
-    assert run("verify", pptx)["delivery_path"] == str(first_delivery)
+    review_command(pptx, manifest, [4, 5], "pass", "逐页核对原生对象与混排页，未见遮挡或裁切")
     assert current_review_status(pptx) == "passed"
     (preview / "user-note.txt").write_text("保留用户文件")
     (preview / "slide_99.png").write_bytes(b"stale")
@@ -187,10 +189,7 @@ def test_preview_reviews_follow_current_pixels_and_remove_managed_stale_pages(tm
     run("build", deck)
     run("preview", pptx, "--output", preview)
     manifest = json.loads((preview / "manifest.json").read_text())
-    updated = review_command(pptx, manifest, [1, 2, 3], "pass", "第 2 页修改后换行清楚，重新检查同批次页面及图表风险页")
-    assert Path(updated["delivery_path"]) != first_delivery
-    assert Path(updated["delivery_path"]).read_bytes() == pptx.read_bytes()
-    assert first_delivery.read_bytes() == first_bytes
+    review_command(pptx, manifest, [1, 2, 3], "pass", "第 2 页修改后换行清楚，重新检查同批次页面及图表风险页")
     assert current_review_status(pptx) == "passed"
     batch = preview / "review_batch_01.png"
     saved_batch = batch.read_bytes()
@@ -219,7 +218,6 @@ def test_default_preview_uses_new_directory_after_build_and_reuses_current_versi
     assert run("preview", pptx)["preview"]["reused"] is True
 
     manifest = json.loads((deck / "preview/manifest.json").read_text())
-    review_command(pptx, manifest, [1, 3, 4, 5], "pass", "本次检查的四页图文均完整")
     review_command(pptx, manifest, [2], "fix", "第二页标题需要局部调整")
     run("repair-start", pptx, "--pages", 2)
     page = deck / "slides" / "slide_02.xml"
@@ -227,15 +225,10 @@ def test_default_preview_uses_new_directory_after_build_and_reuses_current_versi
     run("build", deck)
     second = run("preview", pptx)["preview"]
     assert second["directory"] != first["directory"]
-    assert [p["page"] for p in second["pages_to_inspect"]] == [2]
-    directory = Path(second["directory"])
-    assert directory.parent == deck / "qa" / "previews" and directory.name.startswith("pptx-")
-    manifest = json.loads((directory / "manifest.json").read_text())
-    ambiguous = subprocess.run([sys.executable, str(ROOT / "scripts/dsl.py"), "review", str(pptx),
-                                "--pages", "2", "--status", "pass", "--finding", "第二页新版标题可读",
-                                *review_evidence(manifest, [2])], capture_output=True, text=True)
-    assert ambiguous.returncode and "对应不同画面" in ambiguous.stderr
-    review_command(pptx, manifest, [2], "pass", "第二页新版标题可读", directory)
+    assert Path(second["directory"]).parent == deck / "qa" / "previews"
+    assert Path(second["directory"]).name.startswith("pptx-")
+    manifest = json.loads((Path(second["directory"]) / "manifest.json").read_text())
+    review_command(pptx, manifest, [2], "pass", "第二页新版标题可读")
     assert json.loads((deck / "qa/visual_review.json").read_text())["preview_directory"] == Path(second["directory"]).relative_to(deck.resolve()).as_posix()
 
 
@@ -282,7 +275,7 @@ def test_post_preview_edit_is_registered_only_by_a_successful_build(tmp_path):
     assert len(ledger["issues"]["2"]["attempts"]) == 1
     final_preview = Path(run("preview", pptx)["preview"]["directory"])
     current = json.loads((final_preview / "manifest.json").read_text())
-    review_command(pptx, current, [2], "pass", "新版标题清晰，未见遮挡", final_preview)
+    review_command(pptx, current, [2], "pass", "新版标题清晰，未见遮挡")
     assert current_review_status(pptx) == "partial"
     ledger = json.loads((deck / "qa/repair_ledger.json").read_text())
     assert ledger["issues"]["2"]["status"] == "closed"

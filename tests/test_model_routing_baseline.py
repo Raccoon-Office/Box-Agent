@@ -30,7 +30,7 @@ MODELS = [
     pytest.param("这是什么？", {"files": ["synthetic.png"]}, "advanced", 3, id="vision-file"),
     pytest.param("请处理附件。", {"files": ["synthetic.pdf"]}, "office", 2, id="document-file"),
     pytest.param("完成任务。", {"required_tools": ["execute_code"]}, "advanced", 3, id="explicit-tool"),
-    pytest.param("制作成稿。", {"skills": ["sn-ppt-standard"]}, "office", 2, id="explicit-skill"),
+    pytest.param("制作成稿。", {"skills": ["sn-ppt-design-entry"]}, "office", 2, id="explicit-skill"),
     pytest.param("你好", {"estimated_input_tokens": 90_000}, "advanced", 1, id="long-context"),
     pytest.param("把这句话翻译成英文：这个错误已经修复。", {}, "light", 1,
                  id="translation-keyword-contamination"),

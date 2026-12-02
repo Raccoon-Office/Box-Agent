@@ -1,0 +1,52 @@
+{
+  "schema": "ppt_native_template_slots_v1",
+  "template_id": "blue-purple.cover",
+  "title": {
+    "type": "text",
+    "max_chars": 12,
+    "max_lines": 1
+  },
+  "slots": {
+    "kicker": {
+      "type": "text",
+      "max_chars": 14,
+      "max_lines": 1
+    },
+    "subtitle": {
+      "type": "text",
+      "max_chars": 36,
+      "max_lines": 1
+    },
+    "version_label": {
+      "type": "text",
+      "max_chars": 14,
+      "max_lines": 1
+    },
+    "version_range": {
+      "type": "text",
+      "max_chars": 36,
+      "max_lines": 1
+    }
+  },
+  "notes": {
+    "type": "notes",
+    "max_paragraphs": 10,
+    "max_chars": 4000
+  },
+  "media": {
+    "type": "media",
+    "required": true,
+    "width": 378,
+    "height": 410,
+    "crop": "cover",
+    "roles": [
+      "fact_photo",
+      "scene_illustration"
+    ],
+    "caption": {
+      "type": "text",
+      "max_chars": 20,
+      "max_lines": 1
+    }
+  }
+}

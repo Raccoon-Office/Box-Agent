@@ -1,0 +1,165 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="action-ledger">
+  <style>
+    <fill>
+      <fillColor color="rgb(253,248,240)" />
+    </fill>
+  </style>
+  <data>
+    <line id="masthead-rule" startX="46" startY="43" endX="72" endY="43">
+      <border color="rgb(116,38,60)" width="2" dashArray="solid" />
+    </line>
+    <shape id="kicker" topLeftX="84" topLeftY="30" width="817" height="25" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="15" color="rgb(116,38,60)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{kicker}}</p>
+      </content>
+    </shape>
+    <shape id="title" topLeftX="45" topLeftY="63" width="870" height="61" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="40" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <shape id="subtitle" topLeftX="46" topLeftY="125" width="869" height="30" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{subtitle}}</p>
+      </content>
+    </shape>
+    <shape id="entity-label" topLeftX="59" topLeftY="165" width="158" height="24" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="13" color="rgb(106,81,77)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{entity_label}}</p>
+      </content>
+    </shape>
+    <shape id="before-label" topLeftX="226" topLeftY="165" width="105" height="24" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="13" color="rgb(106,81,77)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{before_label}}</p>
+      </content>
+    </shape>
+    <shape id="after-label" topLeftX="338" topLeftY="165" width="105" height="24" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="13" color="rgb(106,81,77)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{after_label}}</p>
+      </content>
+    </shape>
+    <shape id="delta-label" topLeftX="452" topLeftY="165" width="120" height="24" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="13" color="rgb(106,81,77)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{delta_label}}</p>
+      </content>
+    </shape>
+    <shape id="action-label" topLeftX="594" topLeftY="165" width="304" height="24" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="13" color="rgb(106,81,77)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{action_label}}</p>
+      </content>
+    </shape>
+    <line id="ledger-cap" startX="46" startY="194" endX="915" endY="194">
+      <border color="rgb(116,38,60)" width="2" dashArray="solid" />
+    </line>
+    <shape id="primary-paper" topLeftX="46" topLeftY="196" width="869" height="105" type="rect">
+      <fill>
+        <fillColor color="rgb(246,228,225)" />
+      </fill>
+    </shape>
+    <shape id="primary-name" topLeftX="58" topLeftY="205" width="160" height="46" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="31" color="rgb(116,38,60)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{primary_name}}</p>
+      </content>
+    </shape>
+    <shape id="primary-status" topLeftX="59" topLeftY="253" width="158" height="32" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(116,38,60)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{primary_status}}</p>
+      </content>
+    </shape>
+    <shape id="primary-before" topLeftX="226" topLeftY="224" width="108" height="44" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="26" color="rgb(64,38,40)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{primary_before}}</p>
+      </content>
+    </shape>
+    <shape id="primary-after" topLeftX="338" topLeftY="224" width="108" height="44" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="26" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{primary_after}}</p>
+      </content>
+    </shape>
+    <shape id="primary-delta" topLeftX="449" topLeftY="200" width="132" height="83" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="52" color="rgb(116,38,60)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{primary_delta}}</p>
+      </content>
+    </shape>
+    <shape id="primary-meaning" topLeftX="594" topLeftY="207" width="305" height="82" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="19" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="true">
+        <p>{{primary_meaning}}</p>
+      </content>
+    </shape>
+    <shape id="secondary-name" topLeftX="59" topLeftY="315" width="159" height="40" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="21" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{secondary_name}}</p>
+      </content>
+    </shape>
+    <shape id="secondary-before" topLeftX="226" topLeftY="315" width="108" height="40" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="21" color="rgb(64,38,40)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{secondary_before}}</p>
+      </content>
+    </shape>
+    <shape id="secondary-after" topLeftX="338" topLeftY="315" width="108" height="40" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="21" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{secondary_after}}</p>
+      </content>
+    </shape>
+    <shape id="secondary-delta" topLeftX="452" topLeftY="315" width="119" height="40" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="24" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{secondary_delta}}</p>
+      </content>
+    </shape>
+    <shape id="secondary-meaning" topLeftX="594" topLeftY="315" width="304" height="40" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{secondary_meaning}}</p>
+      </content>
+    </shape>
+    <line id="secondary-rule" startX="46" startY="361" endX="915" endY="361">
+      <border color="rgb(220,201,197)" width="1" dashArray="solid" />
+    </line>
+    <shape id="tertiary-name" topLeftX="59" topLeftY="376" width="159" height="40" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="21" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{tertiary_name}}</p>
+      </content>
+    </shape>
+    <shape id="tertiary-before" topLeftX="226" topLeftY="376" width="108" height="40" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="21" color="rgb(64,38,40)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{tertiary_before}}</p>
+      </content>
+    </shape>
+    <shape id="tertiary-after" topLeftX="338" topLeftY="376" width="108" height="40" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="21" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{tertiary_after}}</p>
+      </content>
+    </shape>
+    <shape id="tertiary-delta" topLeftX="452" topLeftY="376" width="119" height="40" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="24" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{tertiary_delta}}</p>
+      </content>
+    </shape>
+    <shape id="tertiary-meaning" topLeftX="594" topLeftY="376" width="304" height="40" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{tertiary_meaning}}</p>
+      </content>
+    </shape>
+    <line id="tertiary-rule" startX="46" startY="422" endX="915" endY="422">
+      <border color="rgb(220,201,197)" width="1" dashArray="solid" />
+    </line>
+    <shape id="context" topLeftX="46" topLeftY="431" width="869" height="31" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{context}}</p>
+      </content>
+    </shape>
+    <shape id="caution" topLeftX="46" topLeftY="469" width="869" height="30" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{caution}}</p>
+      </content>
+    </shape>
+    <shape id="source" topLeftX="46" topLeftY="509" width="869" height="24" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="12" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{source}}</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content />
+  </note>
+</slide>

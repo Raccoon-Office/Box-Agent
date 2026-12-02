@@ -2217,6 +2217,50 @@ async def test_batch_files_uses_configurable_synthesis_timeout():
             "FILE_CONTENT_TRUNCATED",
         ),
         (
+            "first 500 lines with no truncation flag",
+            {
+                "source_char_count": 21_096,
+                "selected_char_count": 19_588,
+                "selected_line_count": 500,
+                "truncated": False,
+            },
+            "FILE_CONTENT_TRUNCATED",
+        ),
+        (
+            "character totals match but line range is incomplete",
+            {
+                "source_char_count": 10,
+                "selected_char_count": 10,
+                "selected_line_count": 1,
+                "total_lines": 2,
+                "truncated": False,
+            },
+            "FILE_CONTENT_TRUNCATED",
+        ),
+        (
+            "reported coverage starts after the beginning",
+            {
+                "source_char_count": 10,
+                "selected_char_count": 10,
+                "selected_line_count": 1,
+                "truncated": False,
+                "context_resource": {"start_line": 2, "end_line": 2, "total_lines": 2},
+            },
+            "FILE_CONTENT_TRUNCATED",
+        ),
+        (
+            "the reader reports a continuation despite matching character totals",
+            {
+                "source_char_count": 10,
+                "selected_char_count": 10,
+                "selected_line_count": 1,
+                "truncated": False,
+                "has_more": False,
+                "next_offset": 2,
+            },
+            "FILE_CONTENT_TRUNCATED",
+        ),
+        (
             "first fragment of a long line",
             {
                 "source_char_count": 120_000,
@@ -2266,6 +2310,50 @@ async def test_batch_files_rejects_unproven_or_incomplete_reads_before_model(
     assert result.raw_output["model_calls"] == 0
     llm.generate.assert_not_called()
     llm.generate_stream.assert_not_called()
+
+
+async def test_batch_files_prefetches_an_entire_native_read_over_500_lines(tmp_path):
+    path = tmp_path / "bundle.json"
+    payload = {"entries": [f"evidence {number}" for number in range(550)] + ["last evidence"]}
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    read_tool = ReadTool(workspace_dir=str(tmp_path), allow_full_access=False)
+
+    class BatchLLM:
+        async def generate(self, messages, tools=None, **kwargs):
+            assert tools is None
+            body = messages[-1].content
+            assert "evidence 0" in body and "last evidence" in body
+            assert "Use offset=501" not in body
+            return LLMResponse(content="reviewed full bundle", finish_reason="stop")
+
+    tool = SubAgentTool(llm=BatchLLM(), parent_tools={"read_file": read_tool})
+    result = await tool.execute(task="Review the bundle", required_tools=["read_file"], files=[path.name])
+
+    assert result.success, result.error
+    assert result.content == "reviewed full bundle"
+    assert result.raw_output["tool_calls"] == result.raw_output["model_calls"] == 1
+
+
+@pytest.mark.parametrize(
+    ("text", "code"),
+    [("evidence\n" * 2_001, "FILE_CONTENT_TRUNCATED"), ("x" * 64_001, "FILE_TOO_LARGE")],
+    ids=["line-bound", "character-bound"],
+)
+async def test_batch_files_cannot_exceed_existing_read_or_content_bounds(tmp_path, text, code):
+    path = tmp_path / "evidence.txt"
+    path.write_text(text, encoding="utf-8")
+    llm = AsyncMock()
+    tool = SubAgentTool(llm=llm, parent_tools={
+        "read_file": ReadTool(workspace_dir=str(tmp_path), allow_full_access=False),
+    })
+
+    result = await tool.execute(task="Review evidence", files=[path.name])
+
+    assert not result.success
+    assert result.raw_output["code"] == "BATCH_FILES_PREFETCH_FAILED"
+    assert result.raw_output["failures"][0]["code"] == code
+    assert result.raw_output["model_calls"] == 0
+    llm.generate.assert_not_called()
 
 
 async def test_batch_files_rejects_aggregate_over_200k_before_model():

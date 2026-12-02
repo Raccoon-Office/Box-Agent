@@ -35,7 +35,7 @@ metadata:
    PPT”“做一份介绍软件设计模式的 PPT”，以及对模式的提问、比较、引用或否定都不算。
    **明确要求制作“动态 PPT”“动态演示”或“带动效的幻灯片”时，也直接走 `design`，
    并指定 `dynamic_html` / `dazzle`，不再弹模式选择卡**；仍先加载
-   `sn-ppt-entry`，由 Entry → Story → Dazzle 执行，不能绕过前置步骤。
+   `sn-ppt-design-entry`，由 Entry → Story → Dazzle 执行，不能绕过前置步骤。
    动态必须是对演示形式的肯定要求；提问、比较、引用、否定，以及“行业动态”“动态规划”
    等内容主题都不算。例：“做一份动态 PPT”直接路由；“不要动态，做普通 PPT”仍需选模式。
    本轮同时明确要求“快速模式”和动态演示时，先澄清冲突，不能静默覆盖任一要求。
@@ -98,13 +98,13 @@ metadata:
 |---|---|---|
 | `fast` 快速模式 | `get_skill(skill_name="ppt-fast")` | 按已有主题、版式和编辑流程制作。用户要求 PPT/PPTX 文件时明确交接“导出 .pptx”；HTML 交付不能代替所需文件。 |
 | `design` 设计模式（新建 PPT/PPTX，或继续 XML 项目） | `get_skill(skill_name="sn-ppt-design-entry")` | Entry 整理材料，Story 维护唯一大纲，DSL 生成逐页 XML 和整册 PPTX，再回渲并检查最终页面。 |
-| `design` 设计模式（明确要求网页或续作原 HTML 项目） | `get_skill(skill_name="sn-ppt-entry")` | 静态网页交给 Standard，动态网页交给 Dazzle，沿用已选的交付格式。 |
+| `design` 设计模式（静态/动态 HTML 网页、同版 HTML+PPTX 或续作原 HTML 项目 / `dazzle`） | `get_skill(skill_name="sn-ppt-design-entry")` | 静态网页传 `choices.output="static_html"` 交付整册 `present.html`；同时要求 HTML 与 PPTX 传 `choices.output="html_and_pptx"` 交付同版 `present.html` 与 `presentation.pptx`；续作既有静态 HTML 项目用 `workflow.py legacy-html` 原地更新；动态演示传 `choices.output="dynamic_html"` / `ppt_mode="dazzle"` 交 `sn-ppt-dazzle` 交付 `deck.html`。 |
 
 用户选设计模式且需要新建 PowerPoint 文件时，默认采用 `choices.output="xml_pptx"`、`ppt_mode="dsl"`。最终交付同一任务目录中的 `.pptx`，按 DSL 的预览和看图流程完成验收。把素材和原题一并交给设计入口。Standard / Deep 完成大纲后沿用客户端大纲确认卡，收到批准后开始写页；用户已明确要求跳过大纲确认时直接继续。最终回复提供经过看图检查的 PPTX 的可点击文件链接。
 
-用户明确要求 HTML 文件（包括同时需要 HTML 和 PPTX）时，交给原网页入口。静态网页用 `static_html` / `standard`，交付审阅通过的整册 `present.html`，同时要求 PPTX 时运行对应导出。静态网页沿用 Standard 的 `deck.py review-prep`，检查最终全册像素；已有相同版本验收时不重复准备，并给出真实 HTML 链接。可播放的动态网页用 `dynamic_html` / `dazzle`，交付 `deck.html`。要求在 PowerPoint 内播放原生动画时，先澄清可接受的播放格式。
+用户明确要求 HTML 文件（包括仅需静态 HTML 或同时需要同版 HTML 和 PPTX）时，统一交给 `sn-ppt-design-entry`：静态网页设 `choices.output="static_html"`，由统一工作流生成并校验自包含整册 `<DECK_DIR>/present.html` 后发布；同时要求 HTML 和 PPTX 时设 `choices.output="html_and_pptx"`（或 `static_postprocess=["pptx"]`），从同一已核验版本同步导出并发布 `<DECK_DIR>/present.html` 与 `<DECK_DIR>/presentation.pptx`。可播放的动态 HTML 演示设 `choices.output="dynamic_html"` / `ppt_mode="dazzle"`，最终由 `sn-ppt-dazzle` 交付审阅通过的 `deck.html`。要求在 PowerPoint 内播放原生动画时，先澄清可接受的播放格式。
 
-继续已确认的设计任务时，复用 `task_pack.json` 的绝对 `deck_dir` 和已有输出。`xml_pptx` 继续 DSL 流程，`static_html` / `dynamic_html` 继续原网页流程。已有大纲、附件和用户确认随原任务传递。`sn-deep-research` 是可选外部 Skill，先确认可用再使用。
+继续已确认的设计任务时，复用 `task_pack.json` 的绝对 `deck_dir` 和已有输出契约：`xml_pptx`、`static_html`、`html_and_pptx` 继续统一 DSL 流程；历史静态 HTML 项目（`ppt_mode="standard"` 或含 `slides/slide_NN.html` / `present.html` 且无 XML 源）沿用原 HTML 页面通过 `workflow.py legacy-html <DECK_DIR>` 原地续作并按原契约重出 `present.html`（及所需的同版 `presentation.pptx`），不强制改建为纯 PPTX 或丢弃静态 HTML 产物；`dynamic_html` / `dazzle` 继续 Dazzle 流程。已有大纲、附件和用户确认随原任务传递。`sn-deep-research` 是可选外部 Skill，先确认可用再使用。
 
 内部后端按名称加载，只执行选中的一条链路。后端禁用、缺失或失败时说明实际阻碍，保留
 已有产物；不要自行启用 Skill 或悄悄换模式。用户选择设计模式却要求原位编辑已有 PPTX

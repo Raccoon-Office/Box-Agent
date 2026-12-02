@@ -20,6 +20,7 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from ..config import AgentConfig, ToolLimitsConfig
+from ..context_resources import CONTEXT_RESOURCE_RAW_KEY
 from ..events import (
     ArtifactEvent,
     DoneEvent,
@@ -40,6 +41,7 @@ from ..schema import Message
 from ..skill_dependencies import SkillDependencyError
 from ..session_log import SessionLog, SessionLogDurabilityError, run_session_io, run_session_write
 from .base import EventEmittingTool, ParallelToolWindow, Tool, ToolInvocationContext, ToolResult
+from .file.read_tool import MAX_READ_LINES, ReadTool
 from .file_change_receipts import FileWriteInvocationContext
 from .schema_validation import ToolArgumentIssue
 from .jupyter_tool import JupyterSandboxTool, SandboxStatusTool
@@ -71,6 +73,17 @@ _CHILD_MCP_BOUNDARY = (
     "The parent agent owns deferred MCP discovery. Use only the real MCP tools "
     "already present in this child tool list; `tool_search` is not available here."
 )
+
+
+def _batch_read_has_full_line_range(metadata: dict[str, Any], selected_lines: int) -> bool:
+    expected = {"start_line": 1, "end_line": selected_lines, "total_lines": selected_lines}
+    for fields in (metadata, metadata.get(CONTEXT_RESOURCE_RAW_KEY, {})):
+        if not isinstance(fields, dict) or any(
+            name in fields and (type(fields[name]) is not int or fields[name] != value)
+            for name, value in expected.items()
+        ):
+            return False
+    return True
 
 
 def _child_safe_parent_prompt(system_prompt: str) -> str:
@@ -1208,9 +1221,13 @@ class SubAgentTool(EventEmittingTool):
 
         async def read_one(path: str) -> tuple[str, ToolResult | Exception]:
             try:
+                arguments: dict[str, Any] = {"path": path}
+                if isinstance(read_tool, ReadTool):
+                    # The native reader already bounds both line and character reads.
+                    arguments.update(offset=1, limit=MAX_READ_LINES)
                 return path, await self._invoke_with_permission_retry(
                     read_tool,
-                    {"path": path},
+                    arguments,
                     invocation_context=ToolInvocationContext(
                         event_queue=queue,
                         parent_tool_call_id=parent_tool_call_id,
@@ -1229,6 +1246,7 @@ class SubAgentTool(EventEmittingTool):
             return await finish(wrapup_result())
         failures: list[dict[str, Any]] = []
         complete_contents: list[tuple[str, str]] = []
+        consumed_files: list[dict[str, Any]] = []
 
         for path, result in read_results:
             if isinstance(result, Exception):
@@ -1259,23 +1277,26 @@ class SubAgentTool(EventEmittingTool):
             metadata = result.raw_output if isinstance(result.raw_output, dict) else {}
             source_char_count = metadata.get("source_char_count")
             selected_char_count = metadata.get("selected_char_count")
+            selected_line_count = metadata.get("selected_line_count")
             truncated = metadata.get("truncated")
             has_metadata = (
-                isinstance(source_char_count, int)
-                and isinstance(selected_char_count, int)
-                and isinstance(metadata.get("selected_line_count"), int)
-                and isinstance(truncated, bool)
+                all(type(count) is int and count >= 0
+                    for count in (source_char_count, selected_char_count, selected_line_count))
+                and type(truncated) is bool
+            )
+            partial = (
+                truncated is True
+                or metadata.get("partial") is True
+                or metadata.get("has_more") is True
+                or metadata.get("next_offset") is not None
+                or metadata.get("next_byte_offset") is not None
+                or "[Content truncated:" in result.content
             )
             if not has_metadata:
-                code = (
-                    "FILE_CONTENT_TRUNCATED"
-                    if "[Content truncated:" in result.content
-                    else "READ_COMPLETENESS_UNVERIFIED"
-                )
                 failures.append(
                     {
                         "path": path,
-                        "code": code,
+                        "code": "FILE_CONTENT_TRUNCATED" if partial else "READ_COMPLETENESS_UNVERIFIED",
                         "source_char_count": source_char_count,
                         "limit": BATCH_FILE_MAX_CHARS,
                         "retryable": False,
@@ -1293,18 +1314,40 @@ class SubAgentTool(EventEmittingTool):
                     }
                 )
                 continue
-            if truncated or metadata.get("partial") is True or "[Content truncated:" in result.content:
+            if (partial or selected_char_count != source_char_count
+                    or not _batch_read_has_full_line_range(metadata, selected_line_count)):
                 failures.append(
                     {
                         "path": path,
                         "code": "FILE_CONTENT_TRUNCATED",
                         "source_char_count": source_char_count,
+                        "selected_char_count": selected_char_count,
+                        "selected_line_count": selected_line_count,
+                        "total_lines": metadata.get("total_lines"),
                         "limit": BATCH_FILE_MAX_CHARS,
                         "retryable": False,
                     }
                 )
                 continue
             complete_contents.append((path, result.content))
+            res_meta = metadata.get(CONTEXT_RESOURCE_RAW_KEY)
+            content_version = (
+                res_meta.get("content_version")
+                if isinstance(res_meta, dict)
+                else metadata.get("content_version")
+            )
+            resource_id = (
+                res_meta.get("resource_id")
+                if isinstance(res_meta, dict) and isinstance(res_meta.get("resource_id"), str)
+                else path
+            )
+            consumed_files.append(
+                {
+                    "path": path,
+                    "resolved_path": resource_id,
+                    "sha256": content_version if isinstance(content_version, str) else None,
+                }
+            )
 
         aggregate_chars = sum(len(content) for _, content in complete_contents)
         if not failures and aggregate_chars > BATCH_AGGREGATE_MAX_CHARS:
@@ -1490,6 +1533,7 @@ class SubAgentTool(EventEmittingTool):
             "tool_calls": len(files),
             "usage": usage,
             "aggregate_chars": aggregate_chars,
+            "consumed_files": consumed_files,
         }
         if not content.strip():
             return await finish(ToolResult(

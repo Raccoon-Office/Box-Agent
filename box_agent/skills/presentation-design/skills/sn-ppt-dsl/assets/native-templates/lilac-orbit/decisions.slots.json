@@ -1,0 +1,81 @@
+{
+  "schema": "ppt_native_template_slots_v1",
+  "template_id": "lilac-orbit.decisions",
+  "title": {
+    "type": "text",
+    "max_chars": 18,
+    "max_lines": 1
+  },
+  "slots": {
+    "pilot_code": {
+      "type": "text",
+      "max_chars": 1,
+      "max_lines": 1
+    },
+    "fallback_code": {
+      "type": "text",
+      "max_chars": 1,
+      "max_lines": 1
+    },
+    "pilot_scope": {
+      "type": "text",
+      "max_chars": 14,
+      "max_lines": 1
+    },
+    "pilot_action": {
+      "type": "text",
+      "max_chars": 10,
+      "max_lines": 1
+    },
+    "pilot_detail": {
+      "type": "text",
+      "max_chars": 18,
+      "max_lines": 1
+    },
+    "fallback_scope": {
+      "type": "text",
+      "max_chars": 14,
+      "max_lines": 1
+    },
+    "fallback_action": {
+      "type": "text",
+      "max_chars": 10,
+      "max_lines": 1
+    },
+    "fallback_detail": {
+      "type": "text",
+      "max_chars": 18,
+      "max_lines": 1
+    },
+    "verification_heading": {
+      "type": "text",
+      "max_chars": 12,
+      "max_lines": 1
+    },
+    "verification_1": {
+      "type": "text",
+      "max_chars": 10,
+      "max_lines": 1
+    },
+    "verification_2": {
+      "type": "text",
+      "max_chars": 10,
+      "max_lines": 1
+    },
+    "verification_3": {
+      "type": "text",
+      "max_chars": 10,
+      "max_lines": 1
+    },
+    "pilot_boundary": {
+      "type": "text",
+      "max_chars": 42,
+      "max_lines": 1
+    }
+  },
+  "notes": {
+    "type": "notes",
+    "max_paragraphs": 10,
+    "max_chars": 4000
+  }
+}

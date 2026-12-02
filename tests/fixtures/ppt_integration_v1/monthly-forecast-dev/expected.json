@@ -1,0 +1,96 @@
+{
+  "case_id": "monthly-forecast-dev",
+  "artifact": "static editable PPTX with slide-linked Chinese speaker notes",
+  "expected_slides": 10,
+  "open_layout": true,
+  "facts": {
+    "monthly_totals_kunits": {
+      "2026-04": {
+        "prior": 250,
+        "current": 255,
+        "delta": 5
+      },
+      "2026-05": {
+        "prior": 266,
+        "current": 256,
+        "delta": -10
+      },
+      "2026-06": {
+        "prior": 295,
+        "current": 303,
+        "delta": 8
+      }
+    },
+    "quarter_total_kunits": {
+      "prior": 811,
+      "current": 814,
+      "delta": 3
+    },
+    "may_by_product_kunits": {
+      "晴汐": {
+        "prior": 130,
+        "current": 112,
+        "delta": -18
+      },
+      "青榆": {
+        "prior": 84,
+        "current": 90,
+        "delta": 6
+      },
+      "杉屿": {
+        "prior": 52,
+        "current": 54,
+        "delta": 2
+      }
+    },
+    "threshold_abs_kunits": 10,
+    "warning_keys": [
+      "2026-04/晴汐",
+      "2026-05/晴汐"
+    ],
+    "largest_abs_change": {
+      "key": "2026-05/晴汐",
+      "delta_kunits": -18
+    },
+    "decision": {
+      "confirmed_window_weeks": 4,
+      "next_review_date": "2026-03-16",
+      "cross_product_material_reallocation": "requires separate approval"
+    },
+    "evidence": [
+      "input/forecast.csv",
+      "input/context.md"
+    ]
+  },
+  "requirements": [
+    {
+      "id": "M01",
+      "critical": true,
+      "check": "Ten slides in target host, static 16:9, text editable. Do not mistake forecast figures for actual orders."
+    },
+    {
+      "id": "M02",
+      "critical": true,
+      "check": "Monthly totals/deltas with unit and comparison direction, all three May product pairs/deltas/implications appear together, with evidence and threshold."
+    },
+    {
+      "id": "M03",
+      "critical": true,
+      "check": "At least one native comparison chart with embedded workbook. Represent prior/current monthly forecasts and inspect 3 categories × 2 series with original values and legend. An additional native table represents data comparison."
+    },
+    {
+      "id": "M04",
+      "critical": true,
+      "check": "All slide notes exist and are meaningful in Chinese. May evidence notes contain at least two nonempty paragraphs and correctly explain data and limits."
+    },
+    {
+      "id": "M05",
+      "critical": true,
+      "check": "Both warnings, largest movement, 4-week commitment, exception approval and next review are present; no invented inventory, capacity or order evidence."
+    }
+  ],
+  "visual_review": [
+    "Inspect all rendered slides and especially the dense May evidence page for title, unit, signs, table readability and source-to-label correspondence.",
+    "Narrative explains why the net +3 does not erase the two product-month signals and lets the audience identify what may and may not change this week. Order and aesthetic are open."
+  ]
+}

@@ -3,18 +3,30 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from hashlib import sha256
+import os
 from pathlib import Path
 import re
+from tempfile import NamedTemporaryFile
 
-from render_scratch import pending_file
 from review import file_hash, save_json, _now
 
 MAX_ATTEMPTS = 2
 
 
+def _archive_io_path(path: Path) -> Path:
+    """Use extended Windows paths for archive I/O while retaining the logical paths."""
+    if os.name != "nt" or str(path).startswith(("\\\\?\\", "\\\\.\\")):
+        return path
+    absolute = os.path.abspath(path)
+    if absolute.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + absolute[2:])
+    return Path("\\\\?\\" + absolute)
+
+
 def archive_sources(pptx, base, digest, captured):
-    directory = pptx.parent / "qa" / "built-sources"
+    directory = _archive_io_path(pptx.parent / "qa" / "built-sources")
     objects = directory / "objects"
     objects.mkdir(parents=True, exist_ok=True)
     files = {}
@@ -22,19 +34,26 @@ def archive_sources(pptx, base, digest, captured):
         key = sha256(data).hexdigest()
         dest = objects / (key + ".xml")
         if not dest.is_file() or file_hash(dest) != key:
-            with pending_file(objects, ".xml") as tmp:
-                tmp.write_bytes(data)
+            tmp = None
+            try:
+                with NamedTemporaryFile(dir=objects, delete=False) as f:
+                    tmp = Path(f.name)
+                    f.write(data)
                 tmp.replace(dest)
+            finally:
+                if tmp is not None:
+                    tmp.unlink(missing_ok=True)
         files[path.relative_to(base).as_posix()] = key
     save_json(directory / (digest + ".json"), {"pptx_sha256": digest, "sources": files})
     return {k:v for k,v in files.items() if k.startswith("slides/")}, files.get("theme.xml")
 
 
 def built_sources(pptx, pages=None):
-    digest = file_hash(pptx)
+    digest = file_hash(_archive_io_path(pptx))
     directory = pptx.parent / "qa" / "built-sources"
-    manifest = directory / (digest + ".json")
-    data = json.loads(manifest.read_text()) if manifest.is_file() else {}
+    io_directory = _archive_io_path(directory)
+    manifest = io_directory / (digest + ".json")
+    data = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else {}
     found = {}
     for name, key in data.get("sources", {}).items():
         match = re.fullmatch(r"slides/slide_(\d+)\.xml", name)
@@ -44,7 +63,8 @@ def built_sources(pptx, pages=None):
         if pages is not None and page not in pages:
             continue
         src = directory / "objects" / (key + ".xml")
-        if src.is_file() and file_hash(src) == key:
+        io_src = io_directory / "objects" / src.name
+        if io_src.is_file() and file_hash(io_src) == key:
             found[page] = str(src)
     return {"pptx_sha256": digest, "pages": found,
             "unavailable_pages": sorted(set(pages or []) - set(found))}
@@ -61,10 +81,6 @@ def _path(pptx: Path) -> Path:
     return pptx.parent / "qa" / "repair_ledger.json"
 
 
-def attempts_exhausted(issue):
-    return bool(issue and issue["status"] != "repairing" and len(issue["attempts"]) >= MAX_ATTEMPTS)
-
-
 def load_ledger(pptx: Path) -> dict:
     path = _path(pptx)
     if path.exists():
@@ -76,6 +92,58 @@ def load_ledger(pptx: Path) -> dict:
 def _save(pptx: Path, ledger: dict) -> None:
     ledger["updated_at"] = _now()
     save_json(_path(pptx), ledger)
+
+
+def _scope(ledger: dict) -> str | None:
+    return ledger.get("active_edit_request", {}).get("id")
+
+
+def _spent(issue: dict, ledger: dict) -> int:
+    scope = _scope(ledger)
+    return sum(attempt.get("edit_request_id") == scope and attempt.get("origin") != "requested_edit"
+               for attempt in issue["attempts"]) if scope else len(issue["attempts"])
+
+
+def _attempt_scope(ledger: dict) -> dict:
+    return {"edit_request_id": _scope(ledger)} if _scope(ledger) else {}
+
+
+def _has_current_scope_preview(pptx: Path, ledger: dict) -> bool:
+    from review import _manifest, current_preview
+
+    context = ledger.get("active_edit_request", {})
+    if file_hash(pptx) not in context.get("authored_pptx_sha256", []):
+        return False
+    try:
+        _manifest(pptx, current_preview(pptx))
+    except (ValueError, OSError, KeyError, TypeError):
+        return False
+    return True
+
+
+def begin_edit(pptx: Path) -> dict:
+    """Start one user-requested edit without deleting prior issues or attempts."""
+    from review_trace import active_user_request
+
+    context = active_user_request(pptx)
+    ledger = load_ledger(pptx)
+    if _scope(ledger) == context["id"]:
+        if ledger["active_edit_request"]["request_sha256"] != context["request_sha256"]:
+            raise ValueError("宿主同一请求的原始提示已变化，不能重开编辑预算")
+        return {"ok": True, "edit_request": ledger["active_edit_request"], "reused": True}
+    if any(item["id"] == context["id"] for item in ledger.get("edit_requests", [])):
+        raise ValueError("不能再次启用已经结束的编辑事务")
+    # Old in-flight attempts are history, not permission to rebuild them under a new request.
+    for issue in ledger["issues"].values():
+        if issue.get("status") == "repairing":
+            raise ValueError("先完成或恢复上一项已开始的返修，不能用新事务隐藏未完成构建")
+    context = {**context, "opened_at": _now(), "before_pptx_sha256": file_hash(pptx)}
+    ledger.setdefault("edit_requests", []).append(context)
+    ledger["active_edit_request"] = context
+    _save(pptx, ledger)
+    return {"ok": True, "edit_request": context, "reused": False,
+            "remaining_attempts": {key: MAX_ATTEMPTS - _spent(issue, ledger)
+                                   for key, issue in ledger["issues"].items()}}
 
 
 def _sources(pptx: Path, page: int, files: list[str] | None) -> dict[str, str]:
@@ -103,8 +171,15 @@ def record_issue(pptx: Path, page: int, finding: str, source_files: list[str] | 
     issue = ledger["issues"].get(key, {"page": page, "attempts": []})
     if issue.get("status") == "repairing":
         raise ValueError(f"第 {page} 页返修尚未完成构建，不能再次记录检查结果")
-    issue.update({"status": "exhausted" if len(issue["attempts"]) >= MAX_ATTEMPTS else "needs_fix",
+    if "finding" in issue:
+        previous = {name: deepcopy(issue[name]) for name in
+                    ("finding", "status", "source_files", "detected_pptx_sha256", "detected_image_sha256",
+                     "updated_at", "finding_edit_request_id") if name in issue}
+        previous["attempts_at_observation"] = len(issue["attempts"])
+        issue.setdefault("observations", []).append(previous)
+    issue.update({"status": "exhausted" if _spent(issue, ledger) >= MAX_ATTEMPTS else "needs_fix",
                   "finding": finding.strip(), "source_files": sources,
+                  "finding_edit_request_id": _scope(ledger),
                   "detected_pptx_sha256": file_hash(pptx),
                   "detected_image_sha256": image_sha256, "updated_at": _now()})
     ledger["issues"][key] = issue
@@ -120,7 +195,7 @@ def begin_repair(pptx: Path, pages: list[int] | None) -> dict:
         issue = ledger["issues"].get(str(page))
         if not issue or issue["status"] == "closed":
             raise ValueError(f"第 {page} 页没有待修问题")
-        if len(issue["attempts"]) >= MAX_ATTEMPTS:
+        if _spent(issue, ledger) >= MAX_ATTEMPTS:
             raise ValueError(exhausted_message(pptx, page))
         if issue["status"] not in {"needs_fix"}:
             raise ValueError(f"第 {page} 页已有返修正在进行，先完成构建和复验")
@@ -137,13 +212,16 @@ def begin_repair(pptx: Path, pages: list[int] | None) -> dict:
             asset_baseline = (build.get("page_asset_sha256") or {}).get(str(page), {})
             before[path] = baseline.get(relative, asset_baseline.get(relative, file_hash(Path(path))))
         issue["attempts"].append({"number": len(issue["attempts"]) + 1,
+                                  **_attempt_scope(ledger),
                                   "status": "started", "started_at": _now(),
                                   "before_pptx_sha256": file_hash(pptx),
                                   "before_source_sha256": before})
         issue["status"] = "repairing"
+    if _scope(ledger):
+        ledger["active_edit_request"]["qa_started"] = True
     _save(pptx, ledger)
     return {"ok": True, "pages": pages, "remaining_attempts":
-            {str(page): MAX_ATTEMPTS - len(ledger["issues"][str(page)]["attempts"]) for page in pages}}
+            {str(page): MAX_ATTEMPTS - _spent(ledger["issues"][str(page)], ledger) for page in pages}}
 
 
 def source_changes(pptx: Path, *, require_preview: bool = False) -> dict:
@@ -196,7 +274,9 @@ def _hash_or_none(path: str):
 def validate_build(pptx: Path) -> dict:
     """Prepare a ledger update in memory. A failed render or package check spends no implicit attempt."""
     ledger = load_ledger(pptx)
-    changes = source_changes(pptx, require_preview=True)
+    changes = source_changes(pptx, require_preview=not bool(_scope(ledger)))
+    if _scope(ledger) and _has_current_scope_preview(pptx, ledger):
+        ledger["active_edit_request"]["qa_started"] = True
     for page, change in changes.items():
         if not change["retained"]:
             raise ValueError(f"第 {page} 页在预览后增删；请保留已确认的页序")
@@ -209,10 +289,11 @@ def validate_build(pptx: Path) -> dict:
                      "detected_pptx_sha256": file_hash(pptx)}
             ledger["issues"][key] = issue
         if issue["status"] != "repairing":
-            if attempts_exhausted(issue):
+            if _spent(issue, ledger) >= MAX_ATTEMPTS:
                 raise ValueError(exhausted_message(pptx, page))
-            issue["attempts"].append({"number": len(issue["attempts"]) + 1, "status": "started",
-                   "origin": "observed_source_change", "started_at": _now(),
+            initial_edit = _scope(ledger) and not ledger["active_edit_request"].get("qa_started")
+            issue["attempts"].append({"number": len(issue["attempts"]) + 1, "status": "started", **_attempt_scope(ledger),
+                   "origin": "requested_edit" if initial_edit else "observed_source_change", "started_at": _now(),
                    "before_pptx_sha256": file_hash(pptx), "before_source_sha256": {}})
             issue["status"] = "repairing"
         issue["source_files"].update(old)
@@ -229,9 +310,22 @@ def validate_build(pptx: Path) -> dict:
 
 def record_build(pptx: Path, prepared: dict | None = None) -> None:
     ledger = prepared if prepared is not None else load_ledger(pptx)
-    if not ledger["issues"]:
+    context = ledger.get("active_edit_request")
+    if not ledger["issues"] and context is None:
         return
     digest = file_hash(pptx)
+    authored = context and any(issue["status"] == "repairing" and issue["attempts"][-1].get("edit_request_id") == context["id"]
+                               for issue in ledger["issues"].values())
+    if authored:
+        if not context.get("initial_build_completed"):
+            context.update(initial_build_completed=True, initial_pptx_sha256=digest)
+        hashes = context.setdefault("authored_pptx_sha256", [])
+        if digest not in hashes:
+            hashes.append(digest)
+    if context:
+        for previous in ledger["edit_requests"]:
+            if previous["id"] == context["id"]:
+                previous.update(context)
     for issue in ledger["issues"].values():
         if issue["status"] == "repairing":
             attempt = issue["attempts"][-1]
@@ -273,7 +367,9 @@ def unresolved_status(pptx: Path) -> str | None:
 
 def unresolved_issues(pptx: Path) -> list[dict]:
     """Return page, finding and spent attempts for an honest partial handoff."""
+    ledger = load_ledger(pptx)
     return [{"page": issue["page"], "finding": issue["finding"],
-             "status": issue["status"], "attempts_used": len(issue["attempts"]),
+             "status": issue["status"], "attempts_used": _spent(issue, ledger),
+             "historical_attempts": len(issue["attempts"]),
              "max_attempts": MAX_ATTEMPTS}
-            for issue in load_ledger(pptx)["issues"].values() if issue["status"] != "closed"]
+            for issue in ledger["issues"].values() if issue["status"] != "closed"]

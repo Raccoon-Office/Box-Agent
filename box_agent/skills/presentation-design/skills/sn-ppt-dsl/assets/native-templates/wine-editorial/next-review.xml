@@ -1,0 +1,116 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="next-review">
+  <style>
+    <fill>
+      <fillColor color="rgb(253,248,240)" />
+    </fill>
+  </style>
+  <data>
+    <line id="masthead-mark" startX="46" startY="39" endX="84" endY="39">
+      <border color="rgb(116,38,60)" width="2" dashArray="solid" />
+    </line>
+    <shape id="title" topLeftX="45" topLeftY="52" width="870" height="58" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="40" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <shape id="date-label" topLeftX="48" topLeftY="121" width="538" height="27" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(106,81,77)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{date_label}}</p>
+      </content>
+    </shape>
+    <shape id="review-date" topLeftX="42" topLeftY="149" width="570" height="109" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="85" color="rgb(116,38,60)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{review_date}}</p>
+      </content>
+    </shape>
+    <line id="owner-divider" startX="629" startY="139" endX="629" endY="249">
+      <border color="rgb(191,146,152)" width="1" dashArray="solid" />
+    </line>
+    <shape id="owner-label" topLeftX="654" topLeftY="146" width="259" height="28" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(106,81,77)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{owner_label}}</p>
+      </content>
+    </shape>
+    <shape id="owners" topLeftX="652" topLeftY="176" width="261" height="70" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="27" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="true">
+        <p>{{owners}}</p>
+      </content>
+    </shape>
+    <line id="review-baseline" startX="46" startY="271" endX="914" endY="271">
+      <border color="rgb(116,38,60)" width="2" dashArray="solid" />
+    </line>
+    <shape id="check-label" topLeftX="46" topLeftY="291" width="868" height="29" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="18" color="rgb(106,81,77)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{check_label}}</p>
+      </content>
+    </shape>
+    <shape id="check-mark-1" topLeftX="47" topLeftY="349" width="7" height="7" type="rect">
+      <fill>
+        <fillColor color="rgb(116,38,60)" />
+      </fill>
+    </shape>
+    <shape id="check-1" topLeftX="67" topLeftY="332" width="248" height="51" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="31" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{check_1}}</p>
+      </content>
+    </shape>
+    <line id="check-baseline-1" startX="47" startY="399" endX="322" endY="399">
+      <border color="rgb(220,201,197)" width="1" dashArray="solid" />
+    </line>
+    <shape id="check-mark-2" topLeftX="343" topLeftY="349" width="7" height="7" type="rect">
+      <fill>
+        <fillColor color="rgb(116,38,60)" />
+      </fill>
+    </shape>
+    <shape id="check-2" topLeftX="363" topLeftY="332" width="248" height="51" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="31" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{check_2}}</p>
+      </content>
+    </shape>
+    <line id="check-baseline-2" startX="343" startY="399" endX="618" endY="399">
+      <border color="rgb(220,201,197)" width="1" dashArray="solid" />
+    </line>
+    <shape id="check-mark-3" topLeftX="639" topLeftY="349" width="7" height="7" type="rect">
+      <fill>
+        <fillColor color="rgb(116,38,60)" />
+      </fill>
+    </shape>
+    <shape id="check-3" topLeftX="659" topLeftY="332" width="248" height="51" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="31" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{check_3}}</p>
+      </content>
+    </shape>
+    <line id="check-baseline-3" startX="639" startY="399" endX="914" endY="399">
+      <border color="rgb(220,201,197)" width="1" dashArray="solid" />
+    </line>
+    <shape id="boundary-paper" topLeftX="46" topLeftY="430" width="868" height="72" type="rect">
+      <fill>
+        <fillColor color="rgb(246,228,225)" />
+      </fill>
+    </shape>
+    <shape id="boundary-label" topLeftX="60" topLeftY="443" width="136" height="35" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(116,38,60)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{boundary_label}}</p>
+      </content>
+    </shape>
+    <shape id="work-boundary" topLeftX="205" topLeftY="437" width="694" height="28" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(64,38,40)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{work_boundary}}</p>
+      </content>
+    </shape>
+    <shape id="approval-boundary" topLeftX="205" topLeftY="465" width="694" height="28" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(64,38,40)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{approval_boundary}}</p>
+      </content>
+    </shape>
+    <shape id="source" topLeftX="46" topLeftY="507" width="868" height="23" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="13" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{source}}</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content />
+  </note>
+</slide>

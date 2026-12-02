@@ -1,0 +1,121 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="coral-cutout-fallback">
+  <style>
+    <fill>
+      <fillColor color="rgb(255,246,237)" />
+    </fill>
+  </style>
+  <data>
+    <shape id="title" type="text" topLeftX="57" topLeftY="39" width="843" height="58">
+      <content fontFamily="Noto Sans SC" fontSize="42" color="rgb(43,24,20)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <shape id="peak-trigger-cutout" type="parallelogram" topLeftX="55" topLeftY="119" width="395" height="123">
+      <fill>
+        <fillColor color="rgb(247,129,103)" />
+      </fill>
+    </shape>
+    <shape id="temperature-trigger-cutout" type="parallelogram" topLeftX="510" topLeftY="119" width="395" height="123">
+      <fill>
+        <fillColor color="rgb(247,129,103)" />
+      </fill>
+    </shape>
+    <shape id="peak-name" type="text" topLeftX="117" topLeftY="131" width="255" height="32">
+      <content fontFamily="Noto Sans SC" fontSize="22" color="rgb(43,24,20)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{peak_name}}</p>
+      </content>
+    </shape>
+    <shape id="temperature-name" type="text" topLeftX="572" topLeftY="131" width="255" height="32">
+      <content fontFamily="Noto Sans SC" fontSize="22" color="rgb(43,24,20)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{temperature_name}}</p>
+      </content>
+    </shape>
+    <shape id="peak-trigger" type="text" topLeftX="117" topLeftY="167" width="255" height="65">
+      <content fontFamily="Bahnschrift" fontSize="51" color="rgb(43,24,20)" bold="false" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{peak_trigger}}</p>
+      </content>
+    </shape>
+    <shape id="temperature-trigger" type="text" topLeftX="572" topLeftY="167" width="255" height="65">
+      <content fontFamily="Bahnschrift" fontSize="51" color="rgb(43,24,20)" bold="false" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{temperature_trigger}}</p>
+      </content>
+    </shape>
+    <line id="peak-or-input" startX="250" startY="245" endX="406" endY="276">
+      <border color="rgb(174,57,37)" width="3" dashArray="solid" />
+    </line>
+    <line id="temperature-or-input" startX="710" startY="245" endX="554" endY="276">
+      <border color="rgb(174,57,37)" width="3" dashArray="solid" />
+    </line>
+    <shape id="or-junction" type="parallelogram" topLeftX="407" topLeftY="256" width="146" height="40">
+      <fill>
+        <fillColor color="rgb(43,24,20)" />
+      </fill>
+    </shape>
+    <shape id="trigger-logic" type="text" topLeftX="421" topLeftY="260" width="118" height="32">
+      <content fontFamily="Noto Sans SC" fontSize="19" color="rgb(255,246,237)" bold="true" textAlign="center" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{trigger_logic}}</p>
+      </content>
+    </shape>
+    <line id="or-output-stem" startX="480" startY="297" endX="480" endY="307">
+      <border color="rgb(174,57,37)" width="3" dashArray="solid" />
+    </line>
+    <line id="or-output-to-stop" startX="480" startY="307" endX="281" endY="307">
+      <border color="rgb(174,57,37)" width="3" dashArray="solid" />
+    </line>
+    <line id="or-output" startX="281" startY="307" endX="281" endY="324">
+      <border color="rgb(174,57,37)" width="3" dashArray="solid" />
+      <endArrow type="solid-triangle" />
+    </line>
+    <shape id="composite-action" type="rect" topLeftX="55" topLeftY="327" width="850" height="164">
+      <fill>
+        <fillColor color="rgb(43,24,20)" />
+      </fill>
+    </shape>
+    <shape id="switch-cutout" type="parallelogram" topLeftX="347" topLeftY="327" width="558" height="164">
+      <fill>
+        <fillColor color="rgb(255,219,192)" />
+      </fill>
+    </shape>
+    <shape id="stop-action" type="text" topLeftX="82" topLeftY="347" width="254" height="59">
+      <content fontFamily="Noto Sans SC" fontSize="38" color="rgb(255,246,237)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{stop_action}}</p>
+      </content>
+    </shape>
+    <line id="stop-to-switch" startX="247" startY="426" endX="336" endY="426">
+      <border color="rgb(247,129,103)" width="3" dashArray="solid" />
+      <endArrow type="solid-triangle" />
+    </line>
+    <shape id="switch-action" type="text" topLeftX="426" topLeftY="339" width="414" height="76">
+      <content fontFamily="Noto Sans SC" fontSize="27" color="rgb(43,24,20)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{switch_action}}</p>
+      </content>
+    </shape>
+    <line id="case-separator" startX="426" startY="423" endX="826" endY="423">
+      <border color="rgb(220,154,124)" width="1" dashArray="solid" />
+    </line>
+    <shape id="restricted-scope" type="text" topLeftX="426" topLeftY="429" width="109" height="23">
+      <content fontFamily="Noto Sans SC" fontSize="15" color="rgb(174,57,37)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{restricted_scope}}</p>
+      </content>
+    </shape>
+    <shape id="restricted-example" type="text" topLeftX="548" topLeftY="428" width="207" height="25">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(43,24,20)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{restricted_example}}</p>
+      </content>
+    </shape>
+    <shape id="restricted-peak" type="text" topLeftX="426" topLeftY="455" width="109" height="24">
+      <content fontFamily="Noto Sans SC" fontSize="15" color="rgb(93,56,46)" bold="false" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{restricted_peak}}</p>
+      </content>
+    </shape>
+    <shape id="restricted-temperature" type="text" topLeftX="548" topLeftY="455" width="235" height="24">
+      <content fontFamily="Noto Sans SC" fontSize="15" color="rgb(93,56,46)" bold="false" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{restricted_temperature}}</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content />
+  </note>
+</slide>

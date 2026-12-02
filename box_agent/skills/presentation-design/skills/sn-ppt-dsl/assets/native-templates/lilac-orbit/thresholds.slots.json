@@ -1,0 +1,86 @@
+{
+  "schema": "ppt_native_template_slots_v1",
+  "template_id": "lilac-orbit.thresholds",
+  "title": {
+    "type": "text",
+    "max_chars": 18,
+    "max_lines": 1
+  },
+  "slots": {
+    "peak_name": {
+      "type": "text",
+      "max_chars": 10,
+      "max_lines": 1
+    },
+    "temperature_name": {
+      "type": "text",
+      "max_chars": 10,
+      "max_lines": 1
+    },
+    "peak_limit": {
+      "type": "text",
+      "max_chars": 4,
+      "max_lines": 1
+    },
+    "peak_unit": {
+      "type": "text",
+      "max_chars": 4,
+      "max_lines": 1
+    },
+    "temperature_limit": {
+      "type": "text",
+      "max_chars": 6,
+      "max_lines": 1
+    },
+    "temperature_unit": {
+      "type": "text",
+      "max_chars": 4,
+      "max_lines": 1
+    },
+    "peak_failed": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "peak_passed": {
+      "type": "text",
+      "max_chars": 9,
+      "max_lines": 1
+    },
+    "temperature_passed": {
+      "type": "text",
+      "max_chars": 9,
+      "max_lines": 1
+    },
+    "temperature_failed": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "peak_definition": {
+      "type": "text",
+      "max_chars": 18,
+      "max_lines": 1
+    },
+    "temperature_definition": {
+      "type": "text",
+      "max_chars": 18,
+      "max_lines": 1
+    },
+    "gate": {
+      "type": "text",
+      "max_chars": 5,
+      "max_lines": 1
+    },
+    "outcome": {
+      "type": "text",
+      "max_chars": 5,
+      "max_lines": 1
+    }
+  },
+  "notes": {
+    "type": "notes",
+    "max_paragraphs": 10,
+    "max_chars": 4000
+  }
+}

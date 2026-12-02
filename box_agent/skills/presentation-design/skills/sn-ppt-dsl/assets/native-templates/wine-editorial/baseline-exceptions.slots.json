@@ -1,0 +1,91 @@
+{
+  "schema": "ppt_native_template_slots_v1",
+  "template_id": "wine-editorial.baseline-exceptions",
+  "slots": {
+    "kicker": {
+      "type": "text",
+      "max_chars": 25,
+      "max_lines": 1
+    },
+    "subtitle": {
+      "type": "text",
+      "max_chars": 47,
+      "max_lines": 1
+    },
+    "baseline_label": {
+      "type": "text",
+      "max_chars": 13,
+      "max_lines": 1
+    },
+    "baseline_window": {
+      "type": "text",
+      "max_chars": 6,
+      "max_lines": 1
+    },
+    "baseline_subject": {
+      "type": "text",
+      "max_chars": 12,
+      "max_lines": 1
+    },
+    "baseline_action": {
+      "type": "text",
+      "max_chars": 9,
+      "max_lines": 1
+    },
+    "exceptions_label": {
+      "type": "text",
+      "max_chars": 23,
+      "max_lines": 1
+    },
+    "first_condition": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 2
+    },
+    "first_detail": {
+      "type": "text",
+      "max_chars": 17,
+      "max_lines": 1
+    },
+    "first_action": {
+      "type": "text",
+      "max_chars": 20,
+      "max_lines": 2
+    },
+    "second_condition": {
+      "type": "text",
+      "max_chars": 24,
+      "max_lines": 2
+    },
+    "second_action": {
+      "type": "text",
+      "max_chars": 20,
+      "max_lines": 2
+    },
+    "constraint_label": {
+      "type": "text",
+      "max_chars": 6,
+      "max_lines": 1
+    },
+    "constraint": {
+      "type": "text",
+      "max_chars": 40,
+      "max_lines": 2
+    },
+    "source": {
+      "type": "text",
+      "max_chars": 58,
+      "max_lines": 1
+    }
+  },
+  "notes": {
+    "type": "notes",
+    "max_paragraphs": 10,
+    "max_chars": 4000
+  },
+  "title": {
+    "type": "text",
+    "max_chars": 20,
+    "max_lines": 1
+  }
+}

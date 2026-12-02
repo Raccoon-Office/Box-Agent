@@ -58,12 +58,12 @@ def test_host_selected_skill_is_authoritative_over_semantic_preloads() -> None:
 
 def test_explicit_skill_selection_preloads_exact_skill() -> None:
     assert turn_preload_skill_names(
-        ("sn-ppt-entry",),
+        ("sn-ppt-design-entry",),
         None,
-        "/sn-ppt-entry topic",
-        selected_skill_names=("sn-ppt-entry",),
+        "/sn-ppt-design-entry topic",
+        selected_skill_names=("sn-ppt-design-entry",),
     ) == [
-        "sn-ppt-entry"
+        "sn-ppt-design-entry"
     ]
 
 
