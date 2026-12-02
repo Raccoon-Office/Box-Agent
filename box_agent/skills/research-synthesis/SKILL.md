@@ -1,7 +1,7 @@
 ---
 name: research-synthesis
 description: >
-  Investigate substantial questions using permitted web, internal, or supplied sources and write clear, substantive research reports in connected prose. Supply research material for documents and presentations when requested. Use for deep research, market or company analysis, technical investigations, and multi-source synthesis; not for casual conversation, simple lookups, or ordinary code changes.
+  Investigate substantial questions using permitted web, internal, or supplied sources and write clear, substantive research reports. Supply research material for documents and presentations when requested. Use for deep research, market or company analysis, technical investigations, and multi-source synthesis; not for casual conversation, simple lookups, or ordinary code changes.
 keywords: [
   deep-research, research, synthesis, summary, summarization, report, market, industry, competitor,
   policy, company, evidence, sources, cross-verification, source-backed, market-research,
@@ -18,13 +18,11 @@ metadata:
 
 When acting as a subagent, complete only the assigned research and write only the requested outputs within `write_scope`. The shared plan, report-wide summary and length requirements, and final delivery belong to the lead agent; do not create a separate plan or final report unless explicitly assigned.
 
-## Critical: User Needs and Opening Conclusions
+## Critical: User Needs and Report Lead
 
 Before the first search or delegation, save a research plan identifying the user's information needs, priorities, and research questions. Keep it within scope and mark uncertain inferences as assumptions.
 
-Immediately after the title, the report MUST give 3–5 concise unordered bullets answering those needs with core conclusions, implications, and essential uncertainty. Insert no heading, metadata, or introduction between the title and bullets; do not substitute topics or research activities for answers.
-
-This required summary overrides the minimal-list preference. Develop the rest in connected paragraphs with restrained formatting.
+Immediately after the title, open with a summary sentence formatted as a Markdown blockquote (`>`). Bring the main findings together in your own words so the reader can see how they answer the research question and why they matter.
 
 ## Scope and Planning
 
@@ -103,15 +101,15 @@ Read saved notes before repeating external requests and reserve time for synthes
 
 ### Priorities
 
-Follow **Critical: User Needs and Opening Conclusions** as the highest writing priority. Fully address the user's research needs, beginning with a descriptive title and 3–5 concise, evidence-based conclusions.
-
-Writing style, structure, and length must serve the user's needs rather than constrain the content.
+Give the report a descriptive title and follow **Critical: User Needs and Report Lead** for the opening. Let the user's research needs determine the scope, depth, and structure of the analysis.
 
 ### Writing Style
 
-Write in the user's language using connected paragraphs and restrained formatting. Organize comparisons and explanations around research questions, not paper-by-paper lists. Use headings and lists only when requested or needed for clarity.
+Write in the user's language. Choose an organizing principle that helps the reader answer the research question. Trace turning points when explaining change over time, group related approaches when comparing methods, or follow a source's own line of reasoning when interpreting an original work.
 
-Develop and substantiate the opening conclusions with evidence and analysis. Check important numbers, dates, names, and differing accounts; use concrete examples where useful. Explain patterns, implications, and uncertainties, distinguish facts from interpretation, and never invent facts, quotations, or sources.
+Give each section a distinct role in developing the central idea. Open with the point the reader needs at that stage, then use evidence, comparisons, and concrete examples to develop it. Use headings that make the progression clear.
+
+Check important numbers, dates, names, and differing accounts. Explain patterns, implications, and uncertainties, distinguish facts from interpretation, and never invent facts, quotations, or sources.
 
 Avoid unnecessary background, repetition, excessive formatting, formulaic closing summaries, and emojis.
 
@@ -119,7 +117,9 @@ Avoid unnecessary background, repetition, excessive formatting, formulaic closin
 
 Proactively use Markdown tables for comparisons and structured data, Mermaid diagrams for architectures, workflows, interactions, and decisions, and charts for quantitative trends supported by reliable data.
 
-Plan visuals during research planning and check for missed opportunities before delivery. Place them in relevant sections with cited evidence. Paragraph-first writing does not limit tables or figures. Never fabricate data or add decorative visuals to meet a quota.
+For an in-depth study of a single paper, consider placing a compact Markdown table immediately after the report lead to identify the paper. Useful fields include the title, authors, year, publication venue or preprint server, and a DOI or source link.
+
+Plan visuals during research planning and check for missed opportunities before delivery. Place them in relevant sections with cited evidence. Never fabricate data or add decorative visuals to meet a quota.
 
 ### Length
 
