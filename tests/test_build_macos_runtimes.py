@@ -19,6 +19,12 @@ def write_runtime(work_dir: Path, version: str, arch: str) -> Path:
     (runtime / "bin/_internal").mkdir(parents=True)
     (runtime / "bin/box-agent-acp").write_bytes(b"\xcf\xfa\xed\xfe" + arch.encode())
     (runtime / "bin/_internal/library.dylib").write_bytes(b"\xcf\xfa\xed\xfe" + b"dependency")
+    module = runtime / "skills/presentation-design/skills/sn-ppt-dsl/node_modules/@img"
+    for package, name in [(f"sharp-darwin-{arch}", f"sharp-darwin-{arch}.node"),
+                          (f"sharp-libvips-darwin-{arch}", "libvips.dylib")]:
+        file = module / package / "lib" / name
+        file.parent.mkdir(parents=True)
+        file.write_bytes(b"\xcf\xfa\xed\xfe" + arch.encode())
     (runtime / "VERSION").write_text(version + "\n")
     (runtime / "manifest.json").write_text(json.dumps({
         "version": version, "platform": "darwin", "arch": arch, "entry": "bin/box-agent-acp",
@@ -110,8 +116,8 @@ def test_validates_archive_metadata_and_every_native_binary(
     monkeypatch.setattr(dual.subprocess, "run", lambda args, **kwargs: calls.append(args))
     record = dual.validate_runtime(tmp_path, "0.9.13", arch)
     assert record["sha256"] == dual.file_sha256(archive)
-    assert record["nativeFilesVerified"] == 2
-    assert len(calls) == 2
+    assert record["nativeFilesVerified"] == 4
+    assert len(calls) == 4
     assert all(args[-1] == ("arm64" if arch == "arm64" else "x86_64") for args in calls)
 
 
@@ -158,6 +164,8 @@ def setup_orchestration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     root.mkdir()
     output = root / "dist/runtime"
     monkeypatch.setattr(dual.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(dual, "check_node_environment", lambda _: {"node": "v22.22.1"})
+    monkeypatch.setattr(dual, "check_disk_space", lambda _: None)
     monkeypatch.setattr(dual, "inspect_python", lambda python, arch, project_root: python_info(root, arch))
     def snapshot(project_root, destination):
         destination.mkdir()

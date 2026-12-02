@@ -36,6 +36,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from box_agent.tools.runtime import DEFAULT_NODE_VERSION, NodeRuntimeManager
+from scripts.mac_build_preflight import check_node_environment, check_disk_space, assert_ppt_native_packages
 from box_agent.tools.jupyter_tool import SANDBOX_DEFAULT_PACKAGES
 from box_agent.tools.mcp_bootstrap import MANAGED_MCP_CONFIG_VERSION
 
@@ -114,11 +115,14 @@ def install_ppt_design_dependencies(runtime_dir: Path, plat: str, arch: str) -> 
     npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
     if not npm:
         raise RuntimeError("Building the PPT design renderer requires npm on the build host")
+    options = {"env": {**os.environ, "npm_config_engine_strict": "true"}} if plat == "darwin" else {}
     subprocess.run(
         [npm, "ci", "--omit=dev", "--include=optional", "--ignore-scripts", "--no-bin-links",
          "--no-audit", "--no-fund", "--os=" + plat, "--cpu=" + arch],
-        check=True, cwd=module,
+        check=True, cwd=module, **options,
     )
+    if plat == "darwin":
+        assert_ppt_native_packages(module, arch)
     if plat == "win32":
         # npm may exit successfully even when the optional native package was skipped.
         native = f"sharp-win32-{arch}"
@@ -731,6 +735,9 @@ def build_runtime(
     """Build the runtime artifact and return the archive path."""
     plat, arch = parse_target(target)
     require_supported_build_process(plat, arch)
+    if plat == "darwin":
+        print("[mac-preflight] " + json.dumps(check_node_environment(PROJECT_ROOT)), flush=True)
+        check_disk_space(output_dir)
     if plat in {"darwin", "linux"}:
         external_python_sandbox = True
     project_root = PROJECT_ROOT
