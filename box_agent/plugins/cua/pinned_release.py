@@ -10,14 +10,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import platform
 import re
 import subprocess
-import sys
 import tempfile
 from uuid import uuid4
 
-from box_agent.tools.cua_install import executable, extract, shared_root, verify
+from box_agent.tools.cua_install import executable, extract, shared_root, supports_pinned_release, verify
 
 PINNED_VERSION = "0.38.0"
 
@@ -33,10 +31,6 @@ def digest(path: Path) -> str:
         while chunk := stream.read(1024 * 1024):
             result.update(chunk)
     return result.hexdigest()
-
-
-def supports_pinned_release() -> bool:
-    return sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}
 
 
 def validate_receipt(receipt: dict) -> None:

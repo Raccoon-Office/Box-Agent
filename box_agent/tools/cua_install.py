@@ -130,13 +130,24 @@ def verify(driver: Path) -> None:
             subprocess.run(args, check=True, capture_output=True, timeout=20)
 
 
-def install_cua() -> Path:
+def supports_pinned_release() -> bool:
+    return sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}
+
+
+def install_cua(*, archive: Path | None = None, manifest: Path | None = None,
+                allow_development: bool = False) -> Path:
+    """Install an explicit receipted package or reuse/download the official release."""
     from box_agent.plugins.cua import pinned_release
+
+    if archive is not None or manifest is not None or allow_development:
+        if archive is None or manifest is None:
+            raise ValueError("Supply both --archive and --manifest for a local Driver release")
+        return pinned_release.install_release(archive, manifest, allow_development=allow_development)
 
     url, expected = release(os.environ.get("RACCOON_CUA_DOWNLOAD_BASE_URL"))
     # The macOS ARM64 REPL consumes source-pinned releases. Other platforms
     # retain their existing standalone Driver installation contract.
-    mac_repl = pinned_release.supports_pinned_release()
+    mac_repl = supports_pinned_release()
     if mac_repl:
         installed = pinned_release.installed_pinned_driver()
         existing = Path(installed) if installed else None
