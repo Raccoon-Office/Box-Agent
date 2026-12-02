@@ -51,10 +51,13 @@ def _strip_plot_data(text: str) -> str:
     SSE events.  Keeping them in the model context wastes tokens and can
     cause context-length issues.
 
-    Returns a short placeholder when stripping leaves the string empty.
+    Returns a short placeholder when removing plot markers leaves no text.
     """
-    cleaned = _PLOT_DATA_RE.sub("", text).strip()
-    return cleaned if cleaned else "图表已生成"
+    without_markers, removed_count = _PLOT_DATA_RE.subn("", text)
+    cleaned = without_markers.strip()
+    if removed_count and not cleaned:
+        return "图表已生成"
+    return cleaned
 
 
 def _model_history_placeholder_argument(

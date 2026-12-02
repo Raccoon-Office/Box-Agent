@@ -24,6 +24,29 @@ _AUTO_SNAPSHOT = "- [Snapshot](.playwright-mcp/page-2026-11-19T18-06-05-997Z.yml
 _CONSOLE_EVENT = "- New console entries: .playwright-mcp/console-2026-11-19T18-06-05-970Z.log#L1"
 
 
+@pytest.mark.parametrize(
+    ("tool_name", "content", "expected_model_content"),
+    [
+        ("cua_repl_js", "", "(cua_repl_js completed with no output)"),
+        ("cua_repl_js", " \n", "(cua_repl_js completed with no output)"),
+        ("execute_code", '<!--PLOT_DATA:{"type":"bar"}-->', "图表已生成"),
+        ("execute_code", '<!--PLOT_DATA:{"type":"bar"}-->\nSaved chart.png', "Saved chart.png"),
+    ],
+)
+def test_tool_result_reports_chart_only_when_plot_marker_is_the_only_output(
+    tmp_path, tool_name, content, expected_model_content,
+):
+    messages = []
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=messages, tool_call_id="call-1", tool_name=tool_name,
+        arguments={}, result=ToolResult(success=True, content=content),
+        visible_content=content, visible_error=None, result_storage=ToolResultStorage(tmp_path),
+    ))
+
+    assert outcome.visible_content == content
+    assert messages[-1].content == outcome.model_content == expected_model_content
+
+
 @pytest.mark.parametrize("server_name, explicit_filename", [
     ("playwright", False), ("playwright", True), ("test-mcp", False),
 ])
