@@ -48,6 +48,8 @@ class LLMClientBase(ABC):
     regardless of the underlying API protocol (Anthropic, OpenAI, etc.).
     """
 
+    provider: str
+
     def __init__(
         self,
         api_key: str,
@@ -79,6 +81,11 @@ class LLMClientBase(ABC):
 
         # Callback for tracking retry count
         self.retry_callback = None
+
+    @property
+    def token_count_identity(self) -> tuple[str, str, str]:
+        """Identify the protocol, endpoint and model used for provider usage."""
+        return self.provider, self.api_base.rstrip("/"), self.model
 
     async def _auth_headers(
         self,

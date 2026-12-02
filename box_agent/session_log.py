@@ -211,6 +211,13 @@ def _context_usage_metadata(message: Message) -> dict[str, Any] | None:
         "contextTokens": usage.context_tokens,
         "outputTokens": usage.output_tokens or usage.completion_tokens,
     }
+    if usage._prefer_reported_total:
+        # A total-only response has no known input count, even after replay.
+        metadata["inputTokens"] = usage.prompt_tokens
+    if snapshot.local_input_tokens is not None:
+        metadata["localInputTokens"] = snapshot.local_input_tokens
+    if snapshot.local_reply_tokens is not None:
+        metadata["localReplyTokens"] = snapshot.local_reply_tokens
     metadata["sha256"] = _context_usage_hash(message, metadata)
     return metadata
 
@@ -232,6 +239,15 @@ def _restore_context_usage(message: Message, metadata: Any) -> None:
 
     history, tools = metadata.get("history"), metadata.get("tools")
     request_only = metadata.get("requestOnly")
+    reported_input = metadata.get("inputTokens")
+    if reported_input is not None and (type(reported_input) is not int or reported_input < 0):
+        return
+    local_input_tokens = metadata.get("localInputTokens")
+    if local_input_tokens is not None and (type(local_input_tokens) is not int or local_input_tokens < 1):
+        return
+    local_reply_tokens = metadata.get("localReplyTokens")
+    if local_reply_tokens is not None and (type(local_reply_tokens) is not int or local_reply_tokens < 0):
+        return
     context_tokens, output_tokens = metadata.get("contextTokens"), metadata.get("outputTokens")
     if (not is_hash(metadata.get("route"), "sha256:")
             or not isinstance(history, list) or not all(is_hash(value) for value in history)
@@ -239,7 +255,8 @@ def _restore_context_usage(message: Message, metadata: Any) -> None:
             or not all(isinstance(name, str) and is_hash(value, "sha256:") for name, value in tools.items())
             or not isinstance(request_only, list) or not all(is_hash(value, "sha256:") for value in request_only)
             or type(context_tokens) is not int or type(output_tokens) is not int
-            or not 0 <= output_tokens <= context_tokens or context_tokens <= 0):
+            or output_tokens < 0 or context_tokens <= 0
+            or (reported_input is None and output_tokens > context_tokens)):
         return
     try:
         if metadata.get("sha256") != _context_usage_hash(message, metadata):
@@ -248,11 +265,13 @@ def _restore_context_usage(message: Message, metadata: Any) -> None:
         return
     usage._request_snapshot = RequestUsageSnapshot(
         route=metadata["route"], history=tuple(history), tools=dict(tools), request_only=tuple(request_only),
+        local_input_tokens=local_input_tokens, local_reply_tokens=local_reply_tokens,
     )
     usage._request_route_unverified = False
     # Provider-specific input/cache fields are excluded from public serialization.
     # Restore their aggregate so context_tokens remains identical after replay.
-    usage.input_tokens = context_tokens - output_tokens
+    usage._prefer_reported_total = reported_input is not None
+    usage.input_tokens = reported_input if reported_input is not None else context_tokens - output_tokens
     usage.output_tokens = output_tokens
     usage.cache_creation_input_tokens = usage.cache_read_input_tokens = 0
 

@@ -67,7 +67,11 @@ async def test_compacted_preview_ignores_old_usage_and_accepts_the_next_response
     cost, source = engine._estimate_context_from_latest_response(result.messages, None, api_prompt_tokens=49_000)
     assert cost == result.estimated_after and source == "fallback"
     latest = Message(role="assistant", content="answer", usage=TokenUsage(prompt_tokens=813))
-    assert engine._estimate_context_from_latest_response([*result.messages, latest], None) == (813, "usage")
+    assert engine._estimate_context_from_latest_response([*result.messages, latest], None) == (
+        813 + engine._fallback_context_estimate([latest], None), "usage",
+    )
+    latest.usage.completion_tokens = 7
+    assert engine._estimate_context_from_latest_response([*result.messages, latest], None) == (820, "usage")
 
 
 async def test_summary_truncation_records_only_seqs_removed_from_the_provider_request():

@@ -14,7 +14,7 @@ inferences, subject to encoded-byte and provider request-body limits. Pixels sta
 outside durable message content; SessionLog records references and lifecycle
 metadata. See [Image context](IMAGE_CONTEXT.md) for the complete contract.
 
-Before each summary attempt the runtime counts the complete projected input, including instructions, images and offered tools, in the summary route’s calibrated tokens. For a known window it reserves 1,024 tokens of framing headroom and requires room for at least `min(8192, configured_output)` output tokens. The request and its instruction both use `max_tokens = min(configured_output, window − input − 1024)`. Tightening this number triggers another measurement of the rendered request. Clients with fixed output limits need room for the entire configured output. An undeclared output cap defaults to 8,192. With an unknown window, preflight uses the supplied session input limit.
+Summary preflight reuses applicable API usage from the same route. An input count reported for the rejected main request takes precedence over earlier response usage. New instructions, images and tool schemas contribute their local token cost multiplied by the route’s calibration ratio. Trimming and retries retain the measurement and apply the net change in projected input, even after the message carrying usage has been cut. If the summary service reports a newer input count, the next retry uses that count and excludes the discarded summary output. With no applicable usage, and after compaction until fresh usage arrives, the runtime uses the calibrated local estimate of the complete request. For a known window it reserves 1,024 tokens of framing headroom and requires room for at least `min(8192, configured_output)` output tokens. The request and its instruction both use `max_tokens = min(configured_output, window − input − 1024)`. Tightening this number triggers another measurement of the rendered request. Clients with fixed output limits need room for the entire configured output. An undeclared output cap defaults to 8,192. With an unknown window, preflight uses the supplied session input limit.
 
 When an ACP prompt selects a model with a smaller safe input budget, Box-Agent
 prepares the full request against the target model before changing the session
@@ -447,19 +447,26 @@ and independent task outcomes separate.
 
 ### Estimating the next request
 
+The counting identity consists of the provider protocol, API base URL and requested model. Session and ACP wrappers forward it. Clients bound to the same route share usage and calibration across output caps. A change of provider, endpoint or model isolates both. Older snapshots from the built-in wrappers can be matched by their original route hash when all three fields are known.
+
 The most recent available provider usage for the same route anchors the estimate.
 Anthropic's context count includes input, cache creation, cache reads, and output.
-OpenAI-compatible prompt totals already include cached input. A response that
-reports only `total_tokens` can anchor context size, while calibration needs a
-separately reported input count.
+OpenAI-compatible responses use `total_tokens` when present and otherwise sum input
+and output. Cache and reasoning details are already included in those counts.
+Input calibration requires an input count or a reported total and output count.
 
-The runtime adds estimated costs for new or changed messages and offered tool
-schemas. A snapshot fingerprints the prior request, including any appended
-material. Each unchanged occurrence uses its prior measured cost once. Added
-copies and changed content cost extra. Removing material from a snapshot-based
-request keeps its measured cost in the baseline until fresh usage arrives.
-Snapshotless in-memory usage deducts `request_only_input_tokens` and charges new
-messages and offered schemas. The runtime estimates the whole request when usage
+The next main request and first summary compare their projection with the request
+that produced the usage. Changes made before that request was sent are already
+accounted for. The runtime applies the calibrated net local cost of subsequent
+additions, removals and replacements, including temporary overlays and tool schemas.
+When the total includes the reply, only subsequent edits to that reply affect the delta.
+For the same route, the first summary starts from the main request budget and applies
+the net change in messages and schemas, including its instruction. An unchanged prefix
+retains the measured completion tokens. Fingerprint-only snapshots support append-only
+changes. If earlier input changed and its former cost is unavailable, the main request
+is estimated in full using the route calibration. Snapshotless in-memory usage deducts
+`request_only_input_tokens` and charges new messages and offered schemas.
+The runtime estimates the whole request when usage
 is absent, the route cannot be matched, or compaction has cleared the old usage.
 
 The Session Log keeps snapshot hashes and aggregate counts in private
@@ -501,9 +508,9 @@ also differ when the provider omits reasoning tokens from usage.
 The first summary attempt appends a temporary `user` instruction to the projected
 history. It uses the available main-request system and message prefix and the same
 ordered tool schemas so the provider can reuse its KV cache. The request leaves
-`tool_choice` unset and disables thinking. Summary projection replaces Skill
-bodies with receipts. The prefix can diverge at the first Skill body, and
-request-only Skill bodies may require using projected
+`tool_choice` unset and disables thinking. Summary projection preserves the exact tool results from
+`get_skill` and its alias `skill_view`, including the page originally returned.
+Runtime-injected Skill references may be shortened, and request-only Skill bodies may require using projected
 history in place of the main request history. One-request transient follow-up
 payloads stay in the main request.
 
@@ -578,8 +585,8 @@ message at 25,000. A truncated body directs the model to `get_skill` for the res
 Stale Skills and Skills whose bodies do not fit retain name and path locators.
 The delivery ledger credits only visible ranges, in both append-only and ordinary
 contexts. A Skill already in an effective system suffix needs no duplicate
-attachment. Summary input substitutes receipts for Skill bodies, and ordinary
-request delivery retains its 100,000-character reference budget. [Skill Engine](design/skill-engine.md)
+attachment. Summary input preserves historical Skill tool results. Runtime-injected Skill bodies
+can become receipts. Ordinary request delivery retains its 100,000-character reference budget. [Skill Engine](design/skill-engine.md)
 
 ### Fitting the compacted request
 
@@ -601,12 +608,12 @@ Each compaction starts with one shared-prefix request and allows three shared re
 
 | Failure | Next action |
 | --- | --- |
-| Local input preflight or provider `context_length` | Remove roughly one fifth of removable tokens, oldest groups first. Preserve system, all real users, previous summaries and compaction metadata. If no group can be removed, go directly to the independent request. |
+| Local input preflight or provider `context_length` | Remove the oldest eligible message group and check the remaining output room using the calibrated change in projected input. Stop at the first group boundary that fits. Keep tool calls with their results and preserve system messages, all real users, previous summaries and compaction metadata. If the provider rejects an input that passed preflight, drop one group and preflight again. |
 | Output limit reached before a complete summary | Ask for a complete rewrite including the closing tag. Quote the previous limit and the actual token allowance for this request. |
 | Tool call, ambiguous tags, empty or malformed summary | Append the strict format reminder. A single complete nonempty block is accepted on a length finish even if it has surrounding text. |
 | Connection, timeout, 429, 5xx, authentication, permission or other provider error | The model client applies its retry policy. The kernel ends the turn with the ordinary structured provider error. The prior message surface stays active. |
 
-After shared content retries, one independent request uses the same model, the latest trimmed source, a summary-only system instruction, strict formatting and no tools. Another content failure selects the local fallback. Local preflight retries consume a retry slot without sending a provider request. Each new compaction starts with a fresh allowance, including the next step after a fallback.
+After shared content retries, one independent request uses the same model, the latest trimmed source, a summary-only system instruction, strict formatting and no tools. Another content failure selects the local fallback. Preparing a shorter shared request consumes one retry slot, regardless of how many groups the local preflight removes. With no removable groups left, recovery proceeds to the independent request. Each new compaction starts with a fresh allowance, including the next step after a fallback.
 
 ### Local fallback and Session Log recovery
 

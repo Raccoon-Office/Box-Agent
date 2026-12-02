@@ -62,6 +62,14 @@ class InitialContextTransition:
 
 
 @dataclass(frozen=True, slots=True)
+class RequestInputMeasurement:
+    """Provider and local token counts covering the same request material."""
+
+    api_tokens: int
+    local_tokens: int
+
+
+@dataclass(frozen=True, slots=True)
 class CompactionInput:
     """Resolved run inputs; an engine commits no SessionLog state itself.
 
@@ -94,6 +102,9 @@ class CompactionInput:
     summary_tools: tuple[ToolDefinitionView, ...] | None = None
     summary_request_history: tuple[Message, ...] | None = None
     durable_history: tuple[Message, ...] | None = None
+    rejected_request_input: RequestInputMeasurement | None = None
+    # Budget the complete main projection, including overlays reserved for the main call.
+    main_request_history: tuple[Message, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)

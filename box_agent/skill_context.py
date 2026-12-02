@@ -486,6 +486,10 @@ class SkillReferenceContext:
     def compaction_source(self, messages: list[Message]) -> list[Message]:
         projected = []
         for message in project_legacy_system(messages, verified_system_suffixes(self.runtime)):
+            # Tool results already belong to the measured main-request prefix.
+            if message.role == "tool":
+                projected.append(message)
+                continue
             parsed = self._compaction_reference(message)
             if parsed is not None:
                 message = message.model_copy(update={"content": self._compaction_receipt(parsed[0])})

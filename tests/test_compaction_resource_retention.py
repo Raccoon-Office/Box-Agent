@@ -219,7 +219,8 @@ def test_restored_skill_is_visible_without_duplicate_selection_or_summary_body(t
     assert runtime.materialize_selected_messages(compacted) == ()
     assert context.read('analysis').raw_output['skill_reference']['reused']
     assert 'ANALYSIS_BODY' not in str(context.compaction_source(compacted))
-    assert 'ANALYSIS_BODY' not in str(context.compaction_source(history))
+    assert context.compaction_source(history)[-1] is history[-1]
+    assert 'ANALYSIS_BODY' in history[-1].content
 
 
 def test_reused_tool_read_updates_compaction_order(tmp_path):
@@ -453,7 +454,7 @@ async def test_agent_new_turn_preserves_prefix_then_compaction_persists_invoked_
         assert [m.model_dump() for m in model.normal_messages[:len(prefix)]] == prefix
         assert 'ANALYSIS_BODY' in str(model.normal_messages) and 'SLIDES_BODY' in str(model.normal_messages)
         agent.messages.append(Message(role='assistant', content='x' * 60000,
-                                      usage=TokenUsage(prompt_tokens=12000, total_tokens=12000)))
+                                      usage=TokenUsage(prompt_tokens=2000, completion_tokens=10000, total_tokens=12000)))
         agent.add_user_message('continue the slides task')
         third = [event async for event in agent.run_events()]
         assert any(isinstance(event, SummarizationEvent) for event in third)

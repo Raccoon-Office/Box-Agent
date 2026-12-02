@@ -264,7 +264,7 @@ async def test_underestimated_unicode_user_input_is_blocked_without_provider_cal
 
 
 @pytest.mark.parametrize("change", ["same", "removed", "duplicate", "text", "role", "image"])
-def test_measured_request_counts_only_new_occurrences_of_appended_content(change):
+def test_measured_request_prices_net_changes_to_appended_content(change):
     llm = SimpleNamespace(
         model="model", provider="openai", api_base="https://budget.invalid/v1",
         estimate_text_tokens=lambda text: (len(text.encode("utf-8")) + 1) // 2,
@@ -277,24 +277,21 @@ def test_measured_request_counts_only_new_occurrences_of_appended_content(change
     usage._request_snapshot = capture_request_usage([*history, overlay], len(history), [], llm)
     response = Message(role="assistant", content="answer", usage=usage)
     current = [overlay.model_copy(deep=True)]
-    added = []
     if change == "removed":
         current = []
     elif change == "duplicate":
         current.append(overlay.model_copy(deep=True))
-        added = [current[-1]]
     elif change == "text":
         current[0].content = "changed memory " * 100
-        added = current
     elif change == "role":
         current[0].role = "system"
-        added = current
     elif change == "image":
         current[0].content[0]["data"] = "BBBB"
-        added = current
 
     estimate = request_input_tokens([*history, response, *current], {}, llm=llm)
-    assert estimate == 1_010 + (_fallback_context_estimate(added, {}, llm=llm) if added else 0)
+    before = _fallback_context_estimate([*history, overlay], {}, llm=llm)
+    after = _fallback_context_estimate([*history, *current], {}, llm=llm)
+    assert estimate == 1_010 + after - before
 
 
 @pytest.mark.parametrize("snapshot_mode", ["missing", "different-route"])

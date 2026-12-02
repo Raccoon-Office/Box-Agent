@@ -571,9 +571,31 @@ def _get_field(value: Any, name: str) -> Any:
     return getattr(value, name, None)
 
 
+def _usage_count(provider_usage: Any, *fields: str) -> int | None:
+    for field in fields:
+        value = _get_field(provider_usage, field)
+        if isinstance(value, str) and value.isascii() and value.isdecimal():
+            try:
+                value = int(value)
+            except ValueError:
+                continue
+        if type(value) is int and value >= 0:
+            return value
+    return None
+
+
 def _token_usage_from_openai(provider_usage: Any) -> TokenUsage:
-    """Keep cached prompt tokens as a subset of the provider's prompt total."""
-    prompt_tokens = _get_field(provider_usage, "prompt_tokens") or 0
+    """Prefer the wire total and recover a missing component when both other counts are known."""
+    prompt = _usage_count(provider_usage, "prompt_tokens", "input_tokens")
+    completion = _usage_count(provider_usage, "completion_tokens", "output_tokens")
+    total = _usage_count(provider_usage, "total_tokens")
+    if total is None:
+        total = (prompt or 0) + (completion or 0)
+    elif prompt is None and completion is not None and completion <= total:
+        prompt = total - completion
+    elif completion is None and prompt is not None and prompt <= total:
+        completion = total - prompt
+    prompt_tokens = prompt or 0
     cached_tokens = _get_field(
         _get_field(provider_usage, "prompt_tokens_details"), "cached_tokens"
     )
@@ -592,16 +614,18 @@ def _token_usage_from_openai(provider_usage: Any) -> TokenUsage:
         or reasoning_tokens < 0
     ):
         reasoning_tokens = None
-    return TokenUsage(
+    usage = TokenUsage(
         prompt_tokens=prompt_tokens,
-        completion_tokens=_get_field(provider_usage, "completion_tokens") or 0,
-        total_tokens=_get_field(provider_usage, "total_tokens") or 0,
+        completion_tokens=completion or 0,
+        total_tokens=total,
         input_tokens=prompt_tokens - cached_tokens,
-        output_tokens=_get_field(provider_usage, "completion_tokens") or 0,
+        output_tokens=completion or 0,
         reasoning_tokens=reasoning_tokens,
         cache_read_input_tokens=cached_tokens,
         cache_read_input_tokens_reported=cache_reported,
     )
+    usage._prefer_reported_total = True
+    return usage
 
 
 def _reasoning_text_from_aliases(value: Any) -> str:
@@ -621,6 +645,8 @@ class OpenAIClient(LLMClientBase):
     - Tool calling
     - Retry logic
     """
+
+    provider = "openai"
 
     def __init__(
         self,

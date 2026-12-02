@@ -11,6 +11,7 @@ import re
 from collections import Counter
 from pathlib import Path, PurePath
 from typing import Any, Callable, Final
+from uuid import uuid4
 
 from ..cache_fingerprint import sha256_fingerprint
 from ..config import OUTPUT_RESERVE_CAP_TOKENS
@@ -25,7 +26,7 @@ from ..schema.schema import RequestUsageSnapshot, TokenUsage
 from ..session_log import SessionLog, run_session_write
 from ..tools.base import Tool, ToolResult
 from ..tools.engine.contracts import ToolDefinitionView
-from .context_types import CompactedHistoryProjector, CompactionOutcome, CompactionPlan
+from .context_types import CompactedHistoryProjector, CompactionOutcome, CompactionPlan, RequestInputMeasurement
 from .tool_messages import InvalidToolHistory, tool_message_groups
 
 
@@ -222,8 +223,60 @@ def _session_log_hint(session_log: SessionLog | None, tools: dict[str, Tool] | N
     )
 
 
+class _SummaryInputEstimate:
+    """Price changes to the summary request against its pre-compaction API usage."""
+
+    def __init__(
+        self, llm: Any, calibration: ContextTokenCalibration | None, *, require_snapshot: bool,
+        measurement: RequestInputMeasurement | None = None,
+        api_total_tokens: int = 0, api_prompt_tokens: int | None = None,
+    ):
+        self.llm = llm
+        self.ratio = calibration.ratio(llm) if calibration is not None else 1.0
+        self.require_snapshot = require_snapshot
+        self.measurement = measurement
+        self.api_total_tokens = api_total_tokens
+        self.api_prompt_tokens = api_prompt_tokens
+        self.request_local_tokens: int | None = None
+
+    def anchor(self, messages: list[Message], tools: dict[str, Any] | None, local_tokens: int) -> None:
+        usage = _latest_usage_and_local_delta(
+            messages, tools, llm=self.llm, require_snapshot=self.require_snapshot,
+            summary_input=True, api_total_tokens=self.api_total_tokens, api_prompt_tokens=self.api_prompt_tokens,
+        )
+        if usage is None:
+            self.measurement = RequestInputMeasurement(0, 0)
+        else:
+            api_tokens, additional_local_tokens = usage
+            self.measurement = RequestInputMeasurement(api_tokens, local_tokens - additional_local_tokens)
+
+    def estimate(
+        self, messages: list[Message], tools: dict[str, Any] | None, *, local_tokens: int | None = None,
+    ) -> tuple[int, int]:
+        if local_tokens is None:
+            local_tokens = _fallback_context_estimate(messages, tools, llm=self.llm)
+        if self.measurement is None:
+            self.anchor(messages, tools, local_tokens)
+        self.request_local_tokens = local_tokens
+        return self.from_local(local_tokens), local_tokens
+
+    def record_reported_input(self, actual: int) -> None:
+        if actual > 0 and self.request_local_tokens is not None:
+            self.measurement = RequestInputMeasurement(actual, self.request_local_tokens)
+
+    def from_local(self, local_tokens: int) -> int:
+        assert self.measurement is not None
+        delta = local_tokens - self.measurement.local_tokens
+        return max(1, self.measurement.api_tokens + math.ceil(delta * self.ratio))
+
+
 class _SummaryInputBudgetExceeded(RuntimeError):
     """The fully projected summary request cannot be sent within its budget."""
+
+    def __init__(self, message: str, input_limit: int, local_request_tokens: int | None):
+        super().__init__(message)
+        self.input_limit = input_limit
+        self.local_request_tokens = local_request_tokens
 
 
 class _SummaryOutputInvalid(RuntimeError):
@@ -276,6 +329,8 @@ async def _create_summary(
     client_is_capped: bool = False,
     calibration: ContextTokenCalibration | None = None,
     on_request: Callable[[list[Message]], None] | None = None,
+    input_estimate: _SummaryInputEstimate | None = None,
+    prefix_local_tokens: int | None = None,
 ) -> str:
     """Append one instruction to the exact history so provider KV cache survives."""
 
@@ -289,6 +344,8 @@ async def _create_summary(
     reached_output_limit = False
     output_tokens = _summary_output_tokens(llm)
     summary_llm = llm if client_is_capped else cap_auxiliary_client(llm, output_tokens)
+    if input_estimate is None:
+        input_estimate = _SummaryInputEstimate(summary_llm, calibration, require_snapshot=False)
     window = model_context_window(summary_llm)
     supports_override = accepts_request_output_tokens(summary_llm)
     budget_tools = {tool.name: tool for tool in tools} if tools else None
@@ -314,23 +371,27 @@ async def _create_summary(
 
         if window is None and input_token_limit is None:
             break
-        if attempt == 1:
-            input_tokens, _ = _estimate_context_from_latest_response(
-                summary_messages, budget_tools, llm=summary_llm, calibration=calibration,
-                require_snapshot=True,
-            )
+        local_tokens = None
+        if prefix_local_tokens is not None:
+            local_tokens = prefix_local_tokens + _local_message_tokens(instruction, context_text_counter(input_estimate.llm))
+        input_tokens, local_tokens = input_estimate.estimate(summary_messages, budget_tools, local_tokens=local_tokens)
+        if window is None:
+            assert input_token_limit is not None
+            input_limit = input_token_limit
+            overflow_message = "Summary request exceeds the safe input budget"
         else:
-            input_tokens = _calibrated_context_estimate(
-                summary_messages, budget_tools, llm=summary_llm, calibration=calibration,
+            minimum = min(SMALL_TASK_MAX_OUTPUT_TOKENS, output_tokens) if supports_override else output_tokens
+            input_limit = window - REQUEST_INPUT_HEADROOM_TOKENS - minimum
+            overflow_message = "Summary input leaves insufficient output room in the context window"
+        if input_tokens > input_limit:
+            # Without a projector, removing a group subtracts exactly its local cost.
+            # A projector may change overlays after each cut and must run again.
+            raise _SummaryInputBudgetExceeded(
+                overflow_message, input_limit, local_tokens if summary_projector is None else None,
             )
         if window is None:
-            if input_tokens > input_token_limit:
-                raise _SummaryInputBudgetExceeded("Summary request exceeds the safe input budget")
             break
         room = window - input_tokens - REQUEST_INPUT_HEADROOM_TOKENS
-        minimum = min(SMALL_TASK_MAX_OUTPUT_TOKENS, output_tokens) if supports_override else output_tokens
-        if room < minimum:
-            raise _SummaryInputBudgetExceeded("Summary input leaves insufficient output room in the context window")
         if request_output <= room:
             break
         request_output = room
@@ -351,6 +412,8 @@ async def _create_summary(
         call_kind="context_summary",
     )) as stream:
         async for event in stream:
+            if event.type == "finish" and event.usage is not None:
+                input_estimate.record_reported_input(reported_input_tokens(event.usage))
             if event.tool_calls or event.finish_reason in ("tool_calls", "tool_use", "function_call"):
                 raise _SummaryOutputInvalid("Context summary attempted to call tools")
             if event.type == "finish" and event.finish_reason in ("length", "max_tokens"):
@@ -382,31 +445,35 @@ async def _create_summary(
 
 
 def _truncate_summary_source(
-    messages: list[Message], llm: Any, calibration: ContextTokenCalibration | None = None,
+    messages: list[Message], input_estimate: _SummaryInputEstimate,
+    overflow: _SummaryInputBudgetExceeded | None = None,
 ) -> list[Message] | None:
-    """Drop about one fifth of the removable source, leaving protocol groups intact."""
-    groups: list[tuple[range, int]] = []
+    """Cut oldest complete groups until the remaining calibrated input fits."""
+    marker = Message(role="user", source="runtime", content=_SUMMARY_TRUNCATION_MARKER)
+    local_tokens = overflow.local_request_tokens if overflow is not None else None
+    count_text = context_text_counter(input_estimate.llm)
+    start = next((i for i, message in enumerate(messages) if message.role != "system"), len(messages))
+    has_marker = start < len(messages) and messages[start] == marker
+    if local_tokens is not None and not has_marker:
+        local_tokens += _local_message_tokens(marker, count_text)
+
     removed: set[int] = set()
-    for group in tool_message_groups(messages):
+    for group in tool_message_groups(messages, start + int(has_marker)):
         first = messages[group.start]
         if first.role == "system" or _is_real_user_message(first) or _is_compaction_metadata(first):
             continue
-        if first.source == "runtime" and first.content == _SUMMARY_TRUNCATION_MARKER:
-            removed.update(group)
-            continue
-        tokens = _calibrated_context_estimate(messages[group.start:group.stop], None, llm=llm, calibration=calibration)
-        groups.append((group, tokens))
-    if not groups:
-        return None
-    target = math.ceil(sum(tokens for _, tokens in groups) / 5)
-    for group, tokens in groups:
         removed.update(group)
-        target -= tokens
-        if target <= 0:
+        if overflow is None or local_tokens is None:
+            # Reproject after this cut, or retry a provider-rejected request.
             break
+        local_tokens -= sum(_local_message_tokens(messages[i], count_text) for i in group)
+        if input_estimate.from_local(max(1, local_tokens)) <= overflow.input_limit:
+            break
+    if not removed:
+        return None
     kept = [message for index, message in enumerate(messages) if index not in removed]
-    start = next((index for index, message in enumerate(kept) if message.role != "system"), len(kept))
-    kept.insert(start, Message(role="user", source="runtime", content=_SUMMARY_TRUNCATION_MARKER))
+    if not has_marker:
+        kept.insert(start, marker)
     return kept
 
 
@@ -601,6 +668,10 @@ def context_text_counter(llm: Any | None) -> Callable[[str], int]:
     return estimate_text_tokens
 
 
+def _local_message_tokens(message: Message, count_text: Callable[[str], int]) -> int:
+    return count_text(_summary_message_text(message)) + _budget_image_tokens(message.content)
+
+
 def _fallback_context_estimate(
     messages: list[Message],
     tools: dict[str, Tool] | None,
@@ -609,25 +680,58 @@ def _fallback_context_estimate(
 ) -> int:
     """Measure complete input with the uncalibrated local counter."""
 
-    serialized_parts = [_summary_message_text(message) for message in messages]
-    if tools:
-        serialized_parts.append(
-            json.dumps(
-                [tool.to_openai_schema() for tool in tools.values()],
-                ensure_ascii=False,
-                default=str,
-            )
-        )
     count_text = context_text_counter(llm)
-    text_tokens = sum(count_text(part) for part in serialized_parts)
-    image_tokens = sum(_budget_image_tokens(message.content) for message in messages)
-    return max(1, text_tokens + image_tokens)
+    tokens = sum(_local_message_tokens(message, count_text) for message in messages)
+    if tools:
+        tokens += count_text(json.dumps(
+            [tool.to_openai_schema() for tool in tools.values()], ensure_ascii=False, default=str,
+        ))
+    return max(1, tokens)
 
 
-def _usage_route(llm: Any) -> str:
-    route = (getattr(llm, "provider", None), getattr(llm, "model", None), getattr(llm, "api_base", None))
-    return sha256_fingerprint((type(llm).__qualname__, *(value if isinstance(value, str) else None
-                                                       for value in route)))
+def _counting_identity(llm: Any) -> tuple[str, str, str] | None:
+    identity = getattr(llm, "token_count_identity", None)
+    if identity is None:
+        identity = tuple(getattr(llm, key, None) for key in ("provider", "api_base", "model"))
+    if (isinstance(identity, tuple) and len(identity) == 3
+            and all(isinstance(part, str) and part.strip() for part in identity)):
+        return identity
+    return None
+
+
+def _usage_route(llm: Any) -> str | None:
+    identity = _counting_identity(llm)
+    if identity is not None:
+        return sha256_fingerprint(identity)
+    if hasattr(llm, "token_count_identity"):
+        # A transparent session handle can rebind to another unknown delegate.
+        return None
+
+    # An incomplete route is only reusable on this exact instance. A copied or
+    # restored client must not inherit an unknown client's measurement.
+    try:
+        state = vars(llm)
+    except TypeError:
+        return None
+    marker = state.get("_box_usage_instance")
+    if not isinstance(marker, tuple) or len(marker) != 2 or marker[0] != id(llm):
+        marker = state["_box_usage_instance"] = (id(llm), uuid4().hex)
+    parts = (getattr(llm, key, None) for key in ("provider", "api_base", "model"))
+    return sha256_fingerprint((marker, *(p if isinstance(p, str) else None for p in parts)))
+
+
+def _matches_usage_route(llm: Any, stored: str) -> bool:
+    if stored == _usage_route(llm):
+        return True
+    identity = _counting_identity(llm)
+    if identity is None:
+        return False
+    # Older Session Logs hashed the outer wrapper along with these same three
+    # fields (in a different order). Match the current writer or a built-in wrapper.
+    provider, api_base, model = identity
+    writers = (type(llm).__qualname__, "LLMClient", "SessionBoundLLM",
+               "_ActionHintNormalizingLLM", "_FollowUpSuggestionsExtractingLLM")
+    return any(stored == sha256_fingerprint((writer, provider, model, api_base)) for writer in writers)
 
 
 class ContextTokenCalibration:
@@ -637,11 +741,12 @@ class ContextTokenCalibration:
         self._ratios: dict[str, float] = {}
 
     def record(self, llm: Any, actual_input_tokens: int, local_input_tokens: int) -> None:
-        if actual_input_tokens > 0 and local_input_tokens > 0:
-            self._ratios[_usage_route(llm)] = actual_input_tokens / local_input_tokens
+        if actual_input_tokens > 0 and local_input_tokens > 0 and (route := _usage_route(llm)) is not None:
+            self._ratios[route] = actual_input_tokens / local_input_tokens
 
     def ratio(self, llm: Any) -> float:
-        return self._ratios.get(_usage_route(llm), 1.0)
+        route = _usage_route(llm)
+        return self._ratios.get(route, 1.0) if route is not None else 1.0
 
     def provider_tokens(self, llm: Any, local_tokens: int) -> int:
         return math.ceil(local_tokens * self.ratio(llm))
@@ -672,30 +777,80 @@ def _request_only_fingerprint(message: Message) -> str:
 
 def capture_request_usage(
     messages: list[Message], history_length: int, tools: list[Tool], llm: Any,
+    *, local_input_tokens: int | None = None,
 ) -> RequestUsageSnapshot | None:
     if len(messages) < history_length:
         return None
+    if local_input_tokens is None:
+        local_input_tokens = _fallback_context_estimate(messages, {tool.name: tool for tool in tools}, llm=llm)
     return RequestUsageSnapshot(
-        route=_usage_route(llm),
+        local_input_tokens=local_input_tokens,
+        # Keep an unmatchable snapshot for opaque clients so replay cannot
+        # mistake this measurement for legacy usage without route metadata.
+        route=_usage_route(llm) or sha256_fingerprint(uuid4().hex),
         history=tuple(_message_fingerprint(message) for message in messages[:history_length]),
         tools={tool.name: sha256_fingerprint(tool.to_openai_schema()) for tool in tools},
         request_only=tuple(_request_only_fingerprint(message) for message in messages[history_length:]),
     )
 
 
-def _estimate_context_from_latest_response(
+def _snapshot_local_delta(
+    messages: list[Message], index: int, tools: dict[str, Tool] | None, llm: Any,
+    snapshot: RequestUsageSnapshot, input_only: bool,
+) -> int | None:
+    """Price only additions on an intact prefix, or net changes to a rewritten request."""
+    changed = [
+        message for message, fingerprint in zip(messages[:index], snapshot.history)
+        if _message_fingerprint(message) != fingerprint
+    ]
+    prefix_changed = bool(changed) or len(snapshot.history) > index
+    changed.extend(messages[len(snapshot.history):index])
+    changed.extend(messages[index + 1:])
+    if input_only:
+        changed.append(messages[index])
+
+    remaining = Counter(snapshot.request_only)
+    added = []
+    for message in changed:
+        fingerprint = _request_only_fingerprint(message)
+        if remaining[fingerprint]:
+            remaining[fingerprint] -= 1
+        else:
+            added.append(message)
+    offered = tools or {}
+    changed_tools = {name: tool for name, tool in offered.items()
+                     if snapshot.tools.get(name) != sha256_fingerprint(tool.to_openai_schema())}
+    old_schema_changed = any(name not in offered or name in changed_tools for name in snapshot.tools)
+    if (prefix_changed or any(remaining.values()) or old_schema_changed
+            or (snapshot.local_input_tokens is not None and changed_tools)):
+        if snapshot.local_input_tokens is None:
+            # Fingerprints establish equality, but cannot price the removed input.
+            return None
+        # Only the previously sent projection is the baseline. It includes temporary
+        # overlays and the exact schemas, even if those are now entirely absent.
+        current = messages if input_only else [*messages[:index], *messages[index + 1:]]
+        delta = _fallback_context_estimate(current, offered, llm=llm) - snapshot.local_input_tokens
+    else:
+        # The measured prefix and old schemas are intact. Only additions cost tokens.
+        delta = _fallback_context_estimate(added, changed_tools, llm=llm) if added or changed_tools else 0
+
+    if not input_only and snapshot.local_reply_tokens is not None:
+        delta += _local_message_tokens(messages[index], context_text_counter(llm)) - snapshot.local_reply_tokens
+    return delta
+
+
+def _latest_usage_and_local_delta(
     messages: list[Message],
     tools: dict[str, Tool] | None,
     *,
     api_total_tokens: int = 0,
     api_prompt_tokens: int | None = None,
     llm: Any | None = None,
-    calibration: ContextTokenCalibration | None = None,
     require_snapshot: bool = False,
-) -> tuple[int, str]:
-    """Prefer matched provider usage and estimate only new request material."""
+    summary_input: bool = False,
+) -> tuple[int, int] | None:
+    """Return API tokens and the local cost of material outside that measurement."""
 
-    route = _usage_route(llm) if llm is not None else None
     unmatched_snapshot = False
     # A pre-commit preview or an in-memory store keeps the old response objects.
     # Only responses after this cut may measure the compacted prefix.
@@ -710,38 +865,12 @@ def _estimate_context_from_latest_response(
         if messages[index].role != "assistant" or usage is None or usage.context_tokens <= 0:
             continue
         snapshot = usage._request_snapshot
-        if snapshot is not None and snapshot.route == route and len(snapshot.history) <= index:
-            # Retain the measured cost of earlier input. Charge changed
-            # messages and tools in full without guessing how much to subtract.
-            changed_messages = [
-                message for message, fingerprint in zip(messages, snapshot.history)
-                if _message_fingerprint(message) != fingerprint
-            ]
-            changed_messages.extend(messages[len(snapshot.history) : index])
-            changed_messages.extend(messages[index + 1 :])
-            if (not (usage.output_tokens or usage.completion_tokens)
-                    and usage.total_tokens <= usage.prompt_tokens):
-                changed_messages.insert(0, messages[index])
-            # Usage already includes the previous request's appended content.
-            # Reuse each measured occurrence at most once, charging new copies
-            # and changed content without subtracting guessed token counts.
-            measured_request_only = Counter(snapshot.request_only)
-            unmeasured_messages = []
-            for message in changed_messages:
-                fingerprint = _request_only_fingerprint(message)
-                if measured_request_only[fingerprint]:
-                    measured_request_only[fingerprint] -= 1
-                else:
-                    unmeasured_messages.append(message)
-            changed_tools = {
-                name: tool for name, tool in (tools or {}).items()
-                if snapshot.tools.get(name) != sha256_fingerprint(tool.to_openai_schema())
-            }
-            delta = (_calibrated_context_estimate(unmeasured_messages, changed_tools, llm=llm, calibration=calibration)
-                     if unmeasured_messages or changed_tools else 0)
-            return usage.context_tokens + delta, "usage"
+        input_only = not (usage.output_tokens or usage.completion_tokens) and usage.total_tokens <= usage.prompt_tokens
+        if snapshot is not None and llm is not None and _matches_usage_route(llm, snapshot.route):
+            delta = _snapshot_local_delta(messages, index, tools, llm, snapshot, input_only)
+            return (usage.context_tokens, delta) if delta is not None else None
         if require_snapshot:
-            # The first summary can inherit only a verified measurement on its own route.
+            # A different summary route needs a matching request snapshot.
             break
         if snapshot is not None or usage._request_route_unverified:
             unmatched_snapshot = True
@@ -749,9 +878,9 @@ def _estimate_context_from_latest_response(
         if unmatched_snapshot:
             # A snapshotless older response does not establish its route.
             continue
-        added_messages = messages[index + 1 :]
+        added_messages = messages[index:] if input_only else messages[index + 1:]
         added_tokens = (
-            _calibrated_context_estimate(added_messages, tools, llm=llm, calibration=calibration)
+            _fallback_context_estimate(added_messages, tools, llm=llm)
             if added_messages or tools
             else 0
         )
@@ -761,7 +890,7 @@ def _estimate_context_from_latest_response(
         )
         # Without schema fingerprints, offered schemas may be new; charge
         # them conservatively without replacing the provider's usage anchor.
-        return durable_usage_tokens + added_tokens, "usage"
+        return durable_usage_tokens, added_tokens
 
     # Backward-compatible low-level callers may still provide a usage total
     # without response metadata attached to a Message.
@@ -771,7 +900,37 @@ def _estimate_context_from_latest_response(
         else api_total_tokens
     )
     if provided_usage > 0 and not require_snapshot and not unmatched_snapshot and not usage_floor:
-        return provided_usage, "usage"
+        response = next((i for i in reversed(range(len(messages))) if messages[i].role == "assistant"), None)
+        if response is None:
+            return None if summary_input else (provided_usage, 0)
+        includes_reply = api_total_tokens > (api_prompt_tokens or 0)
+        added = messages[response + int(includes_reply):]
+        delta = _fallback_context_estimate(added, tools, llm=llm) if added or tools else 0
+        measured = max(provided_usage, api_total_tokens) - messages[response].request_only_input_tokens
+        return max(0, measured), delta
+    return None
+
+
+def _estimate_context_from_latest_response(
+    messages: list[Message],
+    tools: dict[str, Tool] | None,
+    *,
+    api_total_tokens: int = 0,
+    api_prompt_tokens: int | None = None,
+    llm: Any | None = None,
+    calibration: ContextTokenCalibration | None = None,
+    require_snapshot: bool = False,
+) -> tuple[int, str]:
+    """Prefer matched provider usage and estimate only new request material."""
+
+    usage = _latest_usage_and_local_delta(
+        messages, tools, llm=llm, api_total_tokens=api_total_tokens,
+        api_prompt_tokens=api_prompt_tokens, require_snapshot=require_snapshot,
+    )
+    if usage is not None:
+        measured, delta = usage
+        adjusted = calibration.provider_tokens(llm, delta) if calibration is not None else delta
+        return max(1, measured + adjusted), "usage"
     return _calibrated_context_estimate(messages, tools, llm=llm, calibration=calibration), "fallback"
 
 
@@ -1235,6 +1394,8 @@ async def _maybe_summarize(
     summary_tools: tuple[ToolDefinitionView, ...] | None = None,
     summary_request_history: tuple[Message, ...] | None = None,
     durable_history: tuple[Message, ...] | None = None,
+    rejected_request_input: RequestInputMeasurement | None = None,
+    main_request_history: tuple[Message, ...] | None = None,
 ) -> CompactionOutcome:
     """Compact once when the complete next request exceeds its safe limit."""
     if skip_check:
@@ -1283,15 +1444,39 @@ async def _maybe_summarize(
     if before_summary is not None:
         await run_session_write(session_log, before_summary, estimated)
 
-    summary_source = compaction_source_projector(messages) if compaction_source_projector else messages
     summary_client = summary_llm or llm
-    attempt_source = summary_source
-    if summary_request_history is not None and _usage_route(summary_client) == _usage_route(llm):
+    summary_client = cap_auxiliary_client(summary_client, _summary_output_tokens(summary_client))
+    summary_route = _usage_route(summary_client)
+    same_route = summary_client is llm or (summary_route is not None and summary_route == _usage_route(llm))
+    main_body_limit = getattr(llm, "max_request_body_bytes", None)
+    input_estimate = _SummaryInputEstimate(
+        llm if same_route else summary_client, calibration, require_snapshot=not same_route,
+        measurement=rejected_request_input if same_route else None,
+        api_total_tokens=api_total_tokens, api_prompt_tokens=api_prompt_tokens,
+    )
+    prefix_local_tokens = None
+    main_local = None
+    main_prefix = main_request_history if main_request_history is not None else summary_request_history
+    main_request = list(main_prefix) if main_prefix is not None else messages
+    if same_route and input_estimate.measurement is None:
+        # Capture the main projection before summary-specific rewrites. Carry
+        # the unrounded measurement through retries so rounding never accumulates.
+        main_local = _fallback_context_estimate(main_request, budget_tools, llm=llm)
+        input_estimate.anchor(main_request, budget_tools, main_local)
+    attempt_source = messages
+    if (summary_request_history is not None and same_route
+            and image_input_support(summary_client) == image_input_support(llm)
+            and getattr(summary_client, "max_request_body_bytes", None) == main_body_limit):
         attempt_source = list(summary_request_history)
-        if compaction_source_projector is not None:
-            attempt_source = compaction_source_projector(attempt_source)
-        # Already projected for this route, including its overlays and images.
+        # Reuse the main projection only when the summary has the same image policy.
         summary_projector = None
+    if compaction_source_projector is not None:
+        attempt_source = compaction_source_projector(attempt_source)
+    if (main_local is not None and summary_projector is None
+            and len(attempt_source) == len(main_request)
+            and all(a is b for a, b in zip(attempt_source, main_request))
+            and tuple((budget_tools or {}).values()) == (summary_tools or ())):
+        prefix_local_tokens = main_local
     summary_calls = 0
     summary_retries = 0
     head_truncated = False
@@ -1308,8 +1493,8 @@ async def _maybe_summarize(
     error: str | None = None
     error_type: str | None = None
     summary_path = "shared"
+    checking_trimmed_source = False
     mode = "summary"
-    summary_client = cap_auxiliary_client(summary_client, _summary_output_tokens(summary_client))
     while True:
         try:
             summary_calls += 1
@@ -1319,7 +1504,8 @@ async def _maybe_summarize(
                 summary_projector=summary_projector, session_log=session_log,
                 input_token_limit=summary_input_token_limit, strict_format=strict, truncated_at=truncated_at,
                 tools=summary_tools, client_is_capped=True, calibration=calibration,
-                on_request=record_summary_input,
+                on_request=record_summary_input, input_estimate=input_estimate,
+                prefix_local_tokens=prefix_local_tokens if summary_retries == 0 else None,
             )
             if not summary.strip():
                 raise _SummaryOutputInvalid("summary provider returned empty content")
@@ -1330,6 +1516,8 @@ async def _maybe_summarize(
                 summary_calls -= 1  # No provider request was sent.
             details = client_error_details(exc, summary_client)
             input_overflow = local_overflow or details["category"] == "context_length"
+            if not local_overflow and input_overflow and type(actual := details.get("actualInputTokens")) is int:
+                input_estimate.record_reported_input(actual)
             if not (input_overflow or isinstance(exc, (_SummaryOutputInvalid, _SummaryOutputTruncated))):
                 failure = ErrorEvent(
                     message=str(details["message"]), is_fatal=True, exception=exc,
@@ -1344,20 +1532,27 @@ async def _maybe_summarize(
             if summary_path == "independent":
                 error, error_type = str(exc), type(exc).__name__
                 break
-            if summary_retries < _SHARED_SUMMARY_RETRY_LIMIT:
-                strict = isinstance(exc, _SummaryOutputInvalid)
-                truncated_at = exc.max_tokens if isinstance(exc, _SummaryOutputTruncated) else None
+            # Reprojecting successive local cuts prepares the same pending retry.
+            more_local_cuts = local_overflow and checking_trimmed_source
+            if more_local_cuts or summary_retries < _SHARED_SUMMARY_RETRY_LIMIT:
                 if input_overflow:
-                    shorter = _truncate_summary_source(attempt_source, summary_client, calibration)
+                    shorter = _truncate_summary_source(
+                        attempt_source, input_estimate, exc if local_overflow else None,
+                    )
                     if shorter is not None:
                         kept_seqs = {m._surface_seq for m in shorter}
                         omitted_seqs.update(m._surface_seq for m in attempt_source
                                             if m._surface_seq is not None and m._surface_seq not in kept_seqs)
                         attempt_source = shorter
                         head_truncated = True
-                        summary_retries += 1
+                        if not more_local_cuts:
+                            summary_retries += 1
+                        checking_trimmed_source = True
                         continue
                 else:
+                    strict = isinstance(exc, _SummaryOutputInvalid)
+                    truncated_at = exc.max_tokens if isinstance(exc, _SummaryOutputTruncated) else None
+                    checking_trimmed_source = False
                     summary_retries += 1
                     continue
             summary_path = "independent"

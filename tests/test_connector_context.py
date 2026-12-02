@@ -230,6 +230,10 @@ async def test_real_compaction_retains_current_state_without_summary_cooperation
     requests = []
 
     class Provider:
+        # The main trigger can be crossed while the full summary still fits.
+        context_window = 40_000
+        max_output_tokens = 8_192
+
         def estimate_text_tokens(self, text):
             return len(text.encode("utf-8")) // 3
 
