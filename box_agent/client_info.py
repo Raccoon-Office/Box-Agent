@@ -9,16 +9,51 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Iterator
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
-from .auth import is_private_service_url
+import httpx
+
+from .auth import is_private_service_url, should_attach_auth_header
 
 
 _MAX_HEADER_VALUE_LENGTH = 256
+_GATEWAY_CHAT_PATHS = ("/api/web/llm/v2/chat/completions", "/api/desktop/llm/v1/chat/completions")
+_BILLING_PATHS = (
+    *_GATEWAY_CHAT_PATHS,
+    "/api/web/llm/v2/responses",
+    "/api/web/llm/v2/images/gen",
+    "/api/web/llm/v2/images/edits",
+)
 _CURRENT_CLIENT_INFO: ContextVar[ClientInfo | None] = ContextVar(
     "box_agent_client_info",
     default=None,
 )
+
+
+def _matches_gateway_path(url: str, paths: tuple[str, ...]) -> bool:
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme not in {"http", "https"} or not should_attach_auth_header(url):
+            return False
+        path = parsed.path.rstrip("/")
+        return path in paths or (path.endswith(paths) and is_private_service_url(url))
+    except ValueError:
+        return False
+
+
+def is_gateway_chat_url(url: str) -> bool:
+    return _matches_gateway_path(url, _GATEWAY_CHAT_PATHS)
+
+
+async def apply_cloud_billing_header(request: httpx.Request) -> None:
+    """Classify cloud inference at send time, including retries and redirects."""
+    if os.environ.get("BOX_AGENT_RUNTIME_LOCATION", "").strip().lower() != "cloud":
+        return
+    if request.method == "POST" and _matches_gateway_path(str(request.url), _BILLING_PATHS):
+        request.headers["X-Raccoon-Client-Type"] = "web"
+    else:
+        # HTTPX copies custom headers to redirect targets.
+        request.headers.pop("X-Raccoon-Client-Type", None)
 
 
 def should_attach_client_headers(url: str) -> bool:
