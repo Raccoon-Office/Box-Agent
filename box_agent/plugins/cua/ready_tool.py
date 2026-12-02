@@ -46,7 +46,8 @@ class CuaService:
         if self.config.enabled:
             from .pinned_release import verify_source
             if not self.config.driver_path:
-                raise RuntimeError("Matching CUA Driver is not installed; install the pinned REPL release")
+                raise RuntimeError("Matching CUA Driver is not installed; run box-agent install-cua "
+                                   "or configure the desktop host's matching Driver")
             await asyncio.to_thread(verify_source, Path(self.config.driver_path))
         result = await self.manager.ensure_ready()
         if result.state != "ready":

@@ -35,11 +35,15 @@ def digest(path: Path) -> str:
     return result.hexdigest()
 
 
+def supports_pinned_release() -> bool:
+    return sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}
+
+
 def validate_receipt(receipt: dict) -> None:
-    if receipt.get("schema_version") != 1 or receipt.get("source_commit") != source_pin():
+    if (not isinstance(receipt, dict) or receipt.get("schema_version") != 1
+            or receipt.get("source_commit") != source_pin()):
         raise ValueError("Driver release does not match the imported mac-cua source pin")
-    if (sys.platform != "darwin" or platform.machine().lower() not in {"arm64", "aarch64"}
-            or receipt.get("platform") != "darwin-arm64"):
+    if not supports_pinned_release() or receipt.get("platform") != "darwin-arm64":
         raise ValueError("This Driver release requires macOS ARM64")
     if receipt.get("version") != PINNED_VERSION:
         raise ValueError("Unsupported pinned Driver version")
@@ -84,6 +88,18 @@ def installed_pinned_driver() -> str | None:
         return None
 
 
+def publish_verified_release(payload: Path, receipt: dict, staging: Path) -> Path:
+    """Activate a verified payload in the resource root containing its staging directory."""
+    root = staging.parent
+    (payload / "driver-release.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    directory = f"repl-{source_pin()}-{uuid4().hex}"
+    payload.rename(root / directory)
+    pointer = staging / "current-repl.json"
+    pointer.write_text(json.dumps({"directory": directory}) + "\n")
+    pointer.replace(root / "current-repl.json")
+    return executable(root / directory)
+
+
 def install_release(archive: Path, manifest: Path, *, allow_development: bool = False) -> Path:
     receipt = json.loads(manifest.read_text())
     validate_receipt(receipt)
@@ -108,13 +124,7 @@ def install_release(archive: Path, manifest: Path, *, allow_development: bool = 
         else:
             verify(driver)  # Retain Gatekeeper verification for non-development packages.
         verify_source(driver)
-        (stage / "driver-release.json").write_text(json.dumps(receipt, indent=2) + "\n")
-        directory = f"repl-{source_pin()}-{uuid4().hex}"
-        stage.rename(root / directory)
-        pointer = Path(task) / "current-repl.json"
-        pointer.write_text(json.dumps({"directory": directory}) + "\n")
-        pointer.replace(root / "current-repl.json")
-    return executable(root / directory)
+        return publish_verified_release(stage, receipt, Path(task))
 
 
 def main():

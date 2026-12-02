@@ -171,3 +171,105 @@ def test_no_browser_repl_configuration_still_uses_pinned_driver(monkeypatch):
         assert service.config.driver_path == "/pinned/driver"
     finally:
         service.adapter.cleanup()
+
+def stub_download(archive, monkeypatch):
+    from box_agent.tools import cua_install as installer
+
+    url = "https://driver.example/release.tar.gz"
+    monkeypatch.setattr(installer, "release", lambda base: (url, release.digest(archive)))
+    response = archive.open("rb")
+    response.url = url
+    download = Mock(return_value=response)
+    monkeypatch.setattr(installer, "build_opener", lambda *args: SimpleNamespace(open=download))
+    return download
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_cli_install", [False, True], ids=["fresh", "current-json-only"])
+async def test_cli_download_is_discovered_and_checked_by_repl(package, monkeypatch, old_cli_install):
+    from box_agent.tools import cua_install as installer
+
+    archive, _, root = package
+    if old_cli_install:
+        previous = root / "0.38.0-darwin-arm64-aabb"
+        old_driver = installer.executable(previous)
+        old_driver.parent.mkdir(parents=True)
+        old_driver.write_bytes(b"old standalone driver")
+        (root / "current.json").write_text(json.dumps({"directory": previous.name}))
+    download = stub_download(archive, monkeypatch)
+    signature = Mock()
+    monkeypatch.setattr(installer, "verify", signature)
+    driver = installer.install_cua()
+    active = json.loads((root / "current-repl.json").read_text())
+    receipt = json.loads((root / active["directory"] / "driver-release.json").read_text())
+    assert receipt["archive_sha256"] == release.digest(archive)
+    assert receipt["executable_sha256"] == release.digest(driver)
+    assert receipt["source_commit"] == release.source_pin()
+    assert signature.call_count == release.verify_source.call_count == 1
+    assert installer.install_cua() == driver
+    download.assert_called_once()
+    assert signature.call_count == release.verify_source.call_count == 2
+    if old_cli_install:
+        assert old_driver.read_bytes() == b"old standalone driver"
+    service = CuaService(CuaConfig(runtime=CuaRuntimeConfig(enabled=True)))
+    service.manager.ensure_ready = AsyncMock(return_value=SimpleNamespace(state="ready"))
+    try:
+        assert service.config.driver_path == str(driver)
+        await service.prepare()
+        release.verify_source.assert_called_with(driver)
+        service.manager.ensure_ready.assert_awaited_once()
+    finally:
+        await service.close()
+
+
+def test_download_with_wrong_source_preserves_active_release(package, monkeypatch, capsys):
+    from box_agent import cli
+    from box_agent.tools import cua_install as installer
+
+    archive, manifest, root = package
+    driver = release.install_release(archive, manifest, allow_development=True)
+    previous = (root / "current-repl.json").read_bytes()
+    stub_download(archive, monkeypatch)
+    monkeypatch.setattr(installer, "verify", Mock())
+    release.verify_source.side_effect = RuntimeError("CUA Driver identity mismatch")
+    monkeypatch.setattr("sys.argv", ["box-agent", "install-cua"])
+    assert cli.main() == 1
+    output = capsys.readouterr().out
+    assert "identity mismatch" in output and "--archive" in output
+    assert (root / "current-repl.json").read_bytes() == previous
+    assert release.installed_pinned_driver() == str(driver)
+
+
+def test_cli_local_package_requires_opt_in_and_uses_repl_record(package, monkeypatch, capsys):
+    from box_agent import cli
+
+    archive, manifest, root = package
+    args = ["box-agent", "install-cua", "--archive", str(archive), "--manifest", str(manifest)]
+    monkeypatch.setattr("sys.argv", args)
+    assert cli.main() == 1
+    assert not root.exists()
+    monkeypatch.setattr("sys.argv", [*args, "--allow-development-signature"])
+    assert cli.main() == 0
+    assert f"CuaDriver ready: {release.installed_pinned_driver()}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("args", [["--archive", "driver.tar.gz"], ["--manifest", "receipt.json"],
+                                  ["--allow-development-signature"]])
+def test_cli_incomplete_local_install_fails_before_download(package, monkeypatch, capsys, args):
+    from box_agent import cli
+
+    monkeypatch.setattr("sys.argv", ["box-agent", "install-cua", *args])
+    assert cli.main() == 1
+    assert "Supply both --archive and --manifest" in capsys.readouterr().out
+    assert not package[2].exists()
+
+
+def test_non_repl_platform_install_reports_standalone_scope(monkeypatch, capsys):
+    from box_agent import cli
+    from box_agent.tools import cua_install as installer
+
+    monkeypatch.setattr(release.sys, "platform", "linux")
+    monkeypatch.setattr(installer, "install_cua", lambda: Path("/installed/cua-driver"))
+    monkeypatch.setattr("sys.argv", ["box-agent", "install-cua"])
+    assert cli.main() == 0
+    assert "standalone Driver" in capsys.readouterr().out
