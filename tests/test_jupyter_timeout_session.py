@@ -210,6 +210,102 @@ def test_live_kernel_retention_checks_all_owned_kernels(tmp_path, monkeypatch):
     assert not tool.has_live_kernel
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_class", [JupyterKernelSession, InProcessKernelSession])
+async def test_real_stop_keeps_failed_channels_and_manager_for_retry(tmp_path, session_class):
+    class Channels:
+        attempts = 0
+        def stop_channels(self):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise OSError("channel stop failed")
+
+    class Manager:
+        attempts = 0
+        def shutdown_kernel(self, **kwargs):
+            self.attempts += 1
+
+    session = (session_class("a", tmp_path, object()) if session_class is JupyterKernelSession
+               else session_class("a", tmp_path))
+    channels, manager = Channels(), Manager()
+    session._kc, session._km = channels, manager
+    with pytest.raises(OSError, match="channel stop failed"):
+        await session.stop()
+    assert session._kc is channels and session._km is manager
+    assert manager.attempts == 0
+    await session.stop()
+    await session.stop()
+    assert session._kc is None and session._km is None
+    assert channels.attempts == 2 and manager.attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_shutdown_all_attempts_remaining_real_kernels_and_retains_failed_stop(tmp_path, monkeypatch):
+    class Manager:
+        def __init__(self, fail_once):
+            self.fail_once = fail_once
+            self.attempts = 0
+        def shutdown_kernel(self, **kwargs):
+            self.attempts += 1
+            if self.fail_once and self.attempts == 1:
+                raise OSError("kernel stop failed")
+
+    first = JupyterKernelSession("first", tmp_path, object())
+    second = InProcessKernelSession("second", tmp_path)
+    first_manager, second_manager = Manager(True), Manager(False)
+    first._km, second._km = first_manager, second_manager
+    monkeypatch.setattr(JupyterSandboxTool, "_sessions", {"first": first, "second": second})
+    with pytest.raises(OSError, match="kernel stop failed"):
+        await JupyterSandboxTool.shutdown_all()
+    assert list(JupyterSandboxTool._sessions) == ["first"]
+    assert first._km is first_manager and second._km is None
+    assert first_manager.attempts == second_manager.attempts == 1
+    await JupyterSandboxTool.shutdown_all()
+    assert not JupyterSandboxTool._sessions and first._km is None
+    assert first_manager.attempts == 2 and second_manager.attempts == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_class", [JupyterKernelSession, InProcessKernelSession])
+@pytest.mark.parametrize("interruption", ["cancel", "timeout"])
+async def test_real_stop_retry_joins_interrupted_shutdown(tmp_path, monkeypatch, session_class, interruption):
+    monkeypatch.setattr(jupyter_tool, "_KERNEL_STOP_TIMEOUT_SECONDS", 0.5, raising=False)
+    entered, release = threading.Event(), threading.Event()
+
+    class Manager:
+        attempts = 0
+        def shutdown_kernel(self, **kwargs):
+            self.attempts += 1
+            entered.set()
+            assert release.wait(2), "test did not release kernel shutdown"
+
+    session = (session_class("a", tmp_path, object()) if session_class is JupyterKernelSession
+               else session_class("a", tmp_path))
+    manager = Manager()
+    session._km = manager
+    first = asyncio.create_task(session.stop())
+    retry = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 1)
+        if interruption == "cancel":
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        else:
+            with pytest.raises(asyncio.TimeoutError):
+                await first
+        assert session._km is manager
+        retry = asyncio.create_task(session.stop())
+        await asyncio.sleep(0.01)
+        assert manager.attempts == 1 and not retry.done()
+        release.set()
+        await retry
+        assert session._km is None and manager.attempts == 1
+    finally:
+        release.set()
+        await asyncio.gather(first, *([retry] if retry is not None else []), return_exceptions=True)
+
+
 @pytest.fixture
 def ready_sandbox(monkeypatch):
     """Keep timeout tests independent of real sandbox bootstrap state."""
