@@ -501,10 +501,21 @@ class DeviceDelegations:
         """Keep the event receiver available while device work is outstanding."""
         return bool(self.pending) or any(
             op not in self.discarded_operations
-            and (record["status"] not in TERMINAL | {"rejected"}
+            and (record["status"] not in TERMINAL | {"rejected", "unknown_delivery"}
                  or self._wakeable(op, record.get("readySeq", record["seq"])))
             for op, record in self.operations.items()
         )
+
+    def idle_wake_orgs(self) -> dict[str, str]:
+        """Keep the payer in memory for late results after an idle reopen."""
+        orgs = {}
+        for record in self.operations.values():
+            if record["status"] == "unknown_delivery" and self._eligible(record):
+                turn = record["parentTurnId"]
+                org = self._turn_orgs.get(turn, self._restored_org)
+                if org is not None:
+                    orgs[turn] = org
+        return orgs
 
     def next_wake(self) -> str | None:
         if self.closed:

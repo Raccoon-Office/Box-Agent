@@ -65,6 +65,48 @@ async def test_title_is_delivered_once_after_first_turn_even_across_resume(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_pending_title_finishes_before_idle_retirement(tmp_path):
+    started, release = asyncio.Event(), asyncio.Event()
+    titles = asyncio.Queue()
+
+    def observe(params):
+        if params["update"]["sessionUpdate"] == "session_info_update":
+            titles.put_nowait(params["update"])
+
+    async def respond(req):
+        if req.headers.get("X-RACCOON-Call-Kind") == "title_generate":
+            started.set()
+            await release.wait()
+        return completion(req, LLMProvider.OPENAI)
+
+    async with wire_agent(tmp_path, respond=respond, on_update=observe) as (rpc, host, requests, _):
+        host._MAX_IDLE_SESSIONS = 1
+        sid = await new(rpc, tmp_path, idleSessionResume=True)
+        assert (await prompt(rpc, sid, turnId="first"))["stopReason"] == "end_turn"
+        await asyncio.wait_for(started.wait(), 5)
+        title_task = host._session_title_tasks[sid]
+        store = host._sessions[sid].agent.session_log
+
+        await new(rpc, tmp_path)
+        await asyncio.gather(*tuple(host._retirements.values()))
+        assert not store._handle.closed
+
+        release.set()
+        await asyncio.wait_for(title_task, 5)
+        assert (await asyncio.wait_for(titles.get(), 5))["_meta"]["turnId"] == "first"
+        await asyncio.gather(*tuple(host._retirements.values()))
+        assert sid not in host._sessions and store._handle.closed
+
+        await rpc("session/resume", {"cwd": str(tmp_path), "sessionId": sid, "mcpServers": []})
+        assert (await asyncio.wait_for(titles.get(), 5))["title"] == "ok"
+        reopened = host._sessions[sid].agent.session_log
+        assert [record["data"] for record in reopened.events_of_type("session/title")] == [
+            {"turnId": "first", "title": "ok"},
+        ]
+        assert sum(r.headers.get("X-RACCOON-Call-Kind") == "title_generate" for r in requests) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cloud", [True, False])
 async def test_title_failure_keeps_main_turn_and_sends_a_fallback(tmp_path, cloud_cwd, cloud):
     updates = []
