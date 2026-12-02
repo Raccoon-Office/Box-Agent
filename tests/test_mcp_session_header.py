@@ -152,6 +152,7 @@ async def test_shared_mcp_connection_sends_only_trusted_per_call_session_headers
         class Session:
             async def call_tool(self, name, arguments, **kwargs):
                 assert ("meta" in kwargs) == (trusted and arguments["id"] != "")
+                assert "box_agent_turn_id" not in kwargs.get("meta", {})
                 done = asyncio.get_running_loop().create_future()
                 await queue.put(({
                     "method": "tools/call",
@@ -167,7 +168,9 @@ async def test_shared_mcp_connection_sends_only_trusted_per_call_session_headers
         )
 
         async def invoke(session_id):
-            token = set_model_tool_context(model="m", max_output_tokens=100, session_id=session_id)
+            token = set_model_tool_context(
+                model="m", max_output_tokens=100, session_id=session_id, turn_id="parent-turn",
+            )
             try:
                 assert (await tool.execute(id=session_id)).success
             finally:

@@ -68,10 +68,15 @@ async def web_extract(
             value = meta.box_agent_org
             org = normalize_request_org(None if value == "" else value)
         session_id = getattr(meta, "box_agent_session_id", None)
-        if isinstance(session_id, str) and session_id.strip():
+        session_id = session_id.strip() if isinstance(session_id, str) else ""
+        turn_id = getattr(meta, "box_agent_turn_id", None)
+        turn_id = turn_id.strip() if isinstance(turn_id, str) else ""
+        if any(ord(char) < 32 or ord(char) == 127 for char in turn_id):
+            turn_id = ""
+        if session_id or turn_id:
             extractor = copy(extractor)
             extractor.llm = SessionBoundLLM(extractor.llm)
-            extractor.llm.set_request_context(session_id=session_id)
+            extractor.llm.set_request_context(session_id=session_id, turn_id=turn_id)
     with scoped_request_org(org):
         result = await extractor.execute(
             url=url,

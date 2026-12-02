@@ -51,9 +51,12 @@ When a 307 or 308 redirect preserves the POST body, the redirect target can
 receive the session metadata in that body. The HTTP correlation header remains
 scoped to Raccoon domains; this header restriction does not prevent the body
 from reaching a third-party redirect target.
-The local web-extract MCP receives session correlation through request metadata
-and forwards it to its model requests. These changes require an updated
-Box-Agent runtime and a restarted web-extract MCP process.
+The local web-extract MCP receives session and parent-turn correlation through
+request metadata (`box_agent_session_id` and `box_agent_turn_id`) and forwards
+them to its summary model requests, including calls from sub-agents. Missing
+turn metadata remains compatible with older callers and omits the turn header.
+These changes require an updated Box-Agent runtime and a restarted web-extract
+MCP process.
 
 In public deployments, both streaming and non-streaming OpenAI-compatible and
 Anthropic requests use this domain restriction. Third-party hosts, personal servers, localhost, and IP
