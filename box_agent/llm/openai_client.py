@@ -34,8 +34,9 @@ from .image_payload import (
     prepare_image_request,
     validate_image_request,
 )
+from ..client_info import apply_cloud_billing_header, is_gateway_chat_url, should_attach_client_headers
 from ..session_trace import emit_session_trace
-from .error_messages import gateway_rate_limit, is_gateway_chat_url, is_retryable_llm_error
+from .error_messages import gateway_rate_limit, is_retryable_llm_error
 from .debug_logging import (
     log_llm_error_meta,
     log_llm_request,
@@ -753,6 +754,7 @@ class OpenAIClient(LLMClientBase):
         )
         if is_gateway_chat_url(f"{api_base.rstrip('/')}/chat/completions"):
             # Keep the SDK-owned pool, timeout, redirect and cleanup behavior.
+            self.client._client.event_hooks["request"].append(apply_cloud_billing_header)
             self.client._client.event_hooks["response"].append(_check_gateway_retry)
 
     async def _bound_request_body(
