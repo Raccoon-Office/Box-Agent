@@ -99,7 +99,7 @@ class RecordingTool(Tool):
 
 @pytest.fixture
 async def runtime(tmp_path):
-    node = shutil.which("node")
+    node = os.environ.get("BOX_AGENT_TEST_REPL_NODE") or shutil.which("node")
     if not node:
         pytest.skip("Node is required for real-worker tests")
     value = ReplRuntime(node=node, workspace=tmp_path)
