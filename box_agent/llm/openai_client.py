@@ -222,6 +222,10 @@ def _apply_thinking_params(
         params, model=model, thinking_enabled=thinking_enabled and effort != "fast",
         reasoning_effort_when_disabled=reasoning_effort_when_disabled,
     )
+    if effort == "low" and thinking_enabled:
+        # Keep any native thinking switch enabled and honor the explicit API effort.
+        params["reasoning_effort"] = effort
+        return
     if re.search(r"(?:^|/)gpt-(?:4(?:\.1|o)?|3\.5)(?:$|[-/:])", (model or "").casefold()):
         params.pop("reasoning_effort", None)
         return

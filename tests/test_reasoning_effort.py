@@ -1,4 +1,4 @@
-"""Five-level host choices reach provider requests without cross-session leaks."""
+"""Host reasoning choices reach provider requests without cross-session leaks."""
 import json
 from types import SimpleNamespace
 
@@ -15,7 +15,7 @@ from box_agent.llm.reasoning import parse_reasoning_effort
 from box_agent.schema import LLMProvider
 from tests.acp_helpers import acp_params
 
-EFFORTS = ("fast", "medium", "high", "xhigh", "max")
+EFFORTS = ("fast", "low", "medium", "high", "xhigh", "max")
 
 
 @pytest.mark.asyncio
@@ -77,13 +77,15 @@ async def test_rebinding_and_child_models_keep_effort_isolated():
         await base.aclose()
 
 
-@pytest.mark.parametrize("bad", ["", "low", "ultra", 3, True, {}, []])
+@pytest.mark.parametrize("bad", ["", "ultra", 3, True, {}, []])
 def test_unknown_effort_is_rejected(bad):
     with pytest.raises(ValueError, match="reasoning_effort"):
         parse_reasoning_effort(bad)
 
 
-@pytest.mark.parametrize("effort,budget", [("fast", None), ("medium", 4000), ("high", 8000), ("xhigh", 16000), ("max", 32000)])
+@pytest.mark.parametrize("effort,budget", [
+    ("fast", None), ("low", 2000), ("medium", 4000), ("high", 8000), ("xhigh", 16000), ("max", 32000),
+])
 def test_anthropic_uses_native_budget(effort, budget):
     client = AnthropicClient.__new__(AnthropicClient)
     client.model = "claude-sonnet-4"
@@ -91,6 +93,31 @@ def test_anthropic_uses_native_budget(effort, budget):
     client.reasoning_effort = effort
     body = client._request_body_params(None, [], None, thinking_enabled=True)
     assert body.get("thinking", {}).get("budget_tokens") == budget
+
+
+def test_adaptive_anthropic_enables_thinking_at_low_effort():
+    client = AnthropicClient.__new__(AnthropicClient)
+    client.model = "claude-opus-4-8"
+    client.max_output_tokens = 64000
+    client.reasoning_effort = "low"
+    body = client._request_body_params(None, [], None, thinking_enabled=True)
+    assert body["thinking"] == {"type": "adaptive"}
+    assert body["extra_body"]["output_config"] == {"effort": "low"}
+
+
+@pytest.mark.parametrize("model,native_controls", [
+    ("kimi-k3", None),
+    ("glm-5.3", None),
+    ("gemini-3-flash", None),
+    ("qwen3", {"enable_thinking": True}),
+    ("deepseek-v4-pro", {"extra_body": {"thinking": {"type": "enabled"}}}),
+    ("doubao-seed", {"extra_body": {"thinking": {"type": "enabled"}}}),
+])
+def test_explicit_low_keeps_native_thinking_enabled(model, native_controls):
+    body = {}
+    _apply_thinking_params(body, model=model, thinking_enabled=True, reasoning_effort="low")
+    assert body["reasoning_effort"] == "low"
+    assert body.get("extra_body") == native_controls
 
 
 @pytest.mark.parametrize("model,effort,expected", [
@@ -106,7 +133,7 @@ def test_known_dialects_keep_supported_values(model, effort, expected):
     assert body["reasoning_effort"] == expected
 
 
-@pytest.mark.parametrize("effort", [None, "medium", "high", "xhigh", "max"])
+@pytest.mark.parametrize("effort", [None, *EFFORTS[1:]])
 @pytest.mark.parametrize("limit,max_thinking", [
     (2048, 1024), (4096, 3072), (8192, 6144), (8193, 6144), (12288, 9216),
 ])
@@ -123,7 +150,7 @@ def test_anthropic_thinking_leaves_room_for_response(effort, limit, max_thinking
         assert budget == max_thinking
 
 
-@pytest.mark.parametrize("effort", [None, "medium", "high", "xhigh", "max"])
+@pytest.mark.parametrize("effort", [None, *EFFORTS[1:]])
 @pytest.mark.parametrize("limit", [128, 1024, 1025, 2047])
 def test_anthropic_rejects_insufficient_thinking_and_response_space(effort, limit):
     client = AnthropicClient.__new__(AnthropicClient)
