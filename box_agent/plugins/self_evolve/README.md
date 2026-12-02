@@ -112,7 +112,7 @@ plugins:
 3. Fact 提取读取窗口内的工具名、参数、原始回执 `data.result`、错误和证据编号。每条 Fact 的 `evidence_ids` 对应自己的失败调用。同一轮的其他失败、错误中提到的依赖和之后的补读可以作为事实描述。模型侧页尾建议不进入提取窗口。
 4. 在线与归档使用同一归属规则。失败的 `get_skill` 或 `skill_view` 指向可识别的 Skill，或命令实际调用了已知 Skill 目录的脚本时，该 Skill 是直接归属。无法唯一确定时，取同一主会话在调用发起前最近一次成功读取的规范名称。分页和具名复用回执都算读取。宿主选中、列举、失败及显式暂缓都不会推进最近读取。此前没有成功读取就保留无归属的 Fact。
 5. 一条 Fact 引用多个失败时，先检查这些调用是否唯一指向同一个 Skill。如果直接目标有歧义或没有直接目标，以最早被引用的失败发起时间取最近读取。新 Fact 的首个实体是归属 Skill，之后可跟工具、格式等普通实体。无归属的 Fact 使用空实体列表。学习快照和 MemSense 共用原有的 `source_refs`。核对归属时，用 `source_qa_id` 找到原 QA，用 `evidence_id` 区分重叠的窗口，再用 `call_id` 和 `event_seqs` 定位原始调用与回执。按同一规则可复算判定依据、失败调用序号及所用的最近读取回执序号。
-6. 一次 `experience_consolidate` 调用在各归属内分别形成操作。同一 Skill、同一操作的 Facts 可以跨 QA 支撑同一经验。`create`、`update`、`merge`、`disable` 都校验来源和目标归属。新 Observation 的 `entities` 只存该 Skill 名，或在无归属时为空。`scenario` 用“在……时，”写出调用前的适用条件，`content` 写应核对、准备或满足的条件，`rationale` 记录失败、调整和验证范围。没有增量时返回 `{"operations":[]}`。
+6. 同一个 QA 的新 Facts 按 Skill 归属分组，无归属的单独成组。不同组可并发整理，同一组按提取顺序每次最多处理 8 条。每批重新读取该组全部有效的 Observation 及其支撑 Facts，上一批写入的经验可供下一批更新。完整输入超过模型预算时，该批保留待重试。同一 Skill、同一操作的 Facts 可以跨 QA 支撑同一经验。`create`、`update`、`merge`、`disable` 都校验来源和目标归属。新 Observation 的 `entities` 只存该 Skill 名，或在无归属时为空。`scenario` 用“在……时，”写出调用前的适用条件，`content` 写应核对、准备或满足的条件，`rationale` 记录失败、调整和验证范围。没有增量时返回 `{"operations":[]}`。
 
 ## Skill 召回与投递
 
