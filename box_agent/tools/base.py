@@ -22,6 +22,7 @@ from .schema_validation import (
 
 if TYPE_CHECKING:
     from .completion_checks import CompletionCheck, CompletionContext
+    from .engine.budget import ToolBudgetState
 
 
 class ToolResult(BaseModel):
@@ -30,6 +31,7 @@ class ToolResult(BaseModel):
     # Trusted invocation state, never inferred from tool-supplied raw output or
     # serialized into protocol/session-log payloads.
     _invocation_rejected: bool = PrivateAttr(default=False)
+    _user_browser_tab: str | None = PrivateAttr(default=None)
     _written_file_sha256: str | None = PrivateAttr(default=None)
     _artifact_evidence_files: tuple[Path, ...] = PrivateAttr(default=())
 
@@ -155,6 +157,7 @@ class ToolInvocationContext:
     capability_gates: tuple[Any, ...] = ()
     parallel_window: ParallelToolWindow | None = None
     managed_browser_click_requested: bool = False
+    browser_qa_budget: ToolBudgetState | None = None
 
 
 class Tool:

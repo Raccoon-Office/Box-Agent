@@ -2352,8 +2352,6 @@ class BoxACPAgent:
             )
         )
         # Python execution is independent of the session permission mode.
-        # Permission modes only control filesystem checks and dangerous-command
-        # approval for the corresponding tools.
         session_sandbox_mode = True
 
         if (

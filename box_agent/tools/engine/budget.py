@@ -155,6 +155,19 @@ class ToolBudgetState:
             if is_visual_deliverable_path(path)
         )
 
+    def observe_browser_repl_operation(
+        self, name: str, url: str | None, result: Any, *, workspace_dir: str,
+    ) -> None:
+        """Account for the observed tab without changing the legacy direct-tool cursor."""
+        if not url or not is_local_url(url):
+            return
+        previous = self.browser_on_local_url, self.last_local_browser_url
+        self.browser_on_local_url, self.last_local_browser_url = True, url
+        try:
+            self.observe_completed_call(name, {"url": url}, result, workspace_dir=workspace_dir)
+        finally:
+            self.browser_on_local_url, self.last_local_browser_url = previous
+
     def reserve(
         self,
         tool_name: str,

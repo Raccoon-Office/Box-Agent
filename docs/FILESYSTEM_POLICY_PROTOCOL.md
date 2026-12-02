@@ -68,6 +68,8 @@ Box-Agent 的权限引擎是**能力（capability）模型**：每个文件读/�
 
 未传 `permission_mode` 且 `tools.allow_full_access=false` 时，即使没有显式 `officev3` 配置，也会创建 `PermissionEngine`；无显式策略时使用默认的 `session_workspace` 范围，没有指定 `session_workspace_root` 时以当前 workspace 补齐。缺省模式不会被改写成显式 `default`，因此原有 `officev3` 范围和额外允许目录仍然保留。已配置的旧策略、全局全访问及两个显式全访问档位保持既有行为。
 
+macOS 宿主启用 `plugins.repl.trusted_local_code` 后，三个档位均可使用内置浏览器和用户浏览器。CUA 原生桌面控制要求显式 `unrestricted_filesystem` 或 `full_access`。省略或传入未知档位时，GUI 按标准权限处理。标准及扩展档位的 JS worker 在 macOS 沙箱内运行，浏览器和桌面操作通过宿主逐次校验。只有完整权限使用原有的可信本地 Node worker。找不到可执行的 Node 或所需的沙箱时，普通对话和其他已授权工具仍可用，模型收到组件不可用说明，会话诊断记录 `repl.unavailable`。
+
 ### 本会话临时文件清理
 
 危险命令审批与文件访问权限分开判断。宿主注入的

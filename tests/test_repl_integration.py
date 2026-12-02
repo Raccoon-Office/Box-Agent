@@ -40,12 +40,14 @@ async def test_shared_session_registration_binding_and_cleanup(tmp_path, monkeyp
     )
     service = SimpleNamespace(config=SimpleNamespace(enabled=True))
     monkeypatch.setattr("box_agent.plugins.repl.sys", SimpleNamespace(platform="linux"))
-    prepare_repl(resources, allow_full_access=True, cua_service=service)
+    prepare_repl(resources, permission_mode="full_access", cua_service=service)
     assert resources.tools == []
     monkeypatch.setattr("box_agent.plugins.repl.sys", SimpleNamespace(platform="darwin"))
-    prepare_repl(resources, allow_full_access=False, cua_service=service)
+    resources.context.config.plugins["repl"]["trusted_local_code"] = False
+    prepare_repl(resources, permission_mode="full_access", cua_service=service)
     assert resources.tools == []
-    prepare_repl(resources, allow_full_access=True, cua_service=service)
+    resources.context.config.plugins["repl"]["trusted_local_code"] = True
+    prepare_repl(resources, permission_mode="full_access", cua_service=service)
     assert {t.name for t in resources.tools} == {
         "cua_repl_js", "cua_repl_reset", "browser_repl_js", "browser_repl_reset",
     }
@@ -67,7 +69,7 @@ async def test_shared_session_registration_binding_and_cleanup(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_standard_permission_session_chats_with_repl_configured(tmp_path):
+async def test_restricted_python_sdk_session_chats_with_repl_configured(tmp_path):
     from box_agent.agent_session import AgentSession
     from box_agent.session_context import HostBindings, SessionOptions
     from tests.test_agent_session import session_config
@@ -92,6 +94,79 @@ async def test_standard_permission_session_chats_with_repl_configured(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "global_access", "cua", "sandboxed"), [
+    ("full_access", False, True, False),
+    ("unrestricted_filesystem", False, True, True),
+    ("default", True, False, True),
+    (None, True, False, True),
+    ("unknown", True, False, True),
+])
+async def test_acp_gui_tools_and_worker_isolation_follow_session_mode(
+    tmp_path, monkeypatch, mode, global_access, cua, sandboxed,
+):
+    from tests.test_acp_history_edit import adapter, CaptureLLM
+
+    host = adapter(tmp_path, CaptureLLM())
+    host._config.tools.allow_full_access = global_access
+    host._config.plugins["repl"] = {"trusted_local_code": True, "node_path": sys.executable}
+    monkeypatch.setattr("box_agent.plugins.repl.sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr("box_agent.plugins.repl.worker_sandbox.sandbox_available", lambda: True)
+    service = SimpleNamespace(config=SimpleNamespace(enabled=True))
+    monkeypatch.setattr("box_agent.tools.mcp_loader.get_cua_service", lambda: service)
+    try:
+        session = await host.new_session(str(tmp_path), **({"permission_mode": mode} if mode else {}))
+        tools = host._sessions[session.sessionId].agent.tools
+        expected = {"browser_repl_js", "browser_repl_reset"}
+        if cua:
+            expected.update({"cua_repl_js", "cua_repl_reset"})
+        assert {t.name for t in create_tools(None)}.intersection(tools) == expected
+        runtime = tools["browser_repl_js"].runtime
+        assert runtime.sandboxed is sandboxed
+        assert runtime.cua_service is (service if cua else None)
+        assert tools["bash"].bypass_dangerous_command_approval is (mode == "full_access")
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "node_present", "reason"), [
+    ("full_access", False, "node_unavailable"),
+    ("default", False, "node_unavailable"),
+    ("unrestricted_filesystem", True, "sandbox_unavailable"),
+])
+async def test_acp_missing_gui_dependency_omits_repls_and_can_still_answer(
+    tmp_path, monkeypatch, mode, node_present, reason,
+):
+    from tests.acp_helpers import acp_params
+    from tests.test_acp_history_edit import adapter, CaptureLLM, request
+
+    llm = CaptureLLM()
+    host = adapter(tmp_path, llm)
+    node = sys.executable if node_present else str(tmp_path / "missing-node")
+    host._config.plugins["repl"] = {"trusted_local_code": True, "node_path": node}
+    monkeypatch.setattr("box_agent.plugins.repl.worker_sandbox.sandbox_available", lambda: False)
+    monkeypatch.setenv("BOX_AGENT_SESSION_TRACE_ENABLED", "1")
+    monkeypatch.setattr("box_agent.plugins.repl.sys", SimpleNamespace(platform="darwin"))
+    service = SimpleNamespace(config=SimpleNamespace(enabled=True))
+    monkeypatch.setattr("box_agent.tools.mcp_loader.get_cua_service", lambda: service)
+    try:
+        session = await host.new_session(str(tmp_path), permission_mode=mode)
+        state = host._sessions[session.sessionId]
+        records = [json.loads(line) for line in state.trace_writer.file_path.read_text().splitlines()]
+        reasons = [row["data"]["reason"] for row in records if row["event"] == "repl.unavailable"]
+        assert reasons == [reason]
+        agent = state.agent
+        assert {tool.name for tool in create_tools(None)}.isdisjoint(agent.tools)
+        assert "read_file" in agent.tools
+        await host.prompt(**acp_params(request(session, "Hello", "t1")))
+        assert ("sandbox" if node_present else "Node") in llm.requests[-1][0].content
+        assert "REPL tools are unavailable" in llm.requests[-1][0].content
+        assert any(m.role == "assistant" and m.content == "generated-answer" for m in agent.messages)
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cua_enabled", [True, False])
 async def test_trusted_session_always_registers_browser_repl(tmp_path, monkeypatch, cua_enabled):
     monkeypatch.setattr("box_agent.plugins.repl.sys.platform", "darwin")
@@ -100,12 +175,12 @@ async def test_trusted_session_always_registers_browser_repl(tmp_path, monkeypat
                                 tools=[], cleanup=SessionCleanup())
     service = SimpleNamespace(config=SimpleNamespace(enabled=cua_enabled))
     try:
-        prepare_repl(resources, allow_full_access=True, cua_service=service)
+        prepare_repl(resources, permission_mode="full_access", cua_service=service)
         expected = {"browser_repl_js", "browser_repl_reset"}
         if cua_enabled:
             expected.update({"cua_repl_js", "cua_repl_reset"})
         assert {tool.name for tool in resources.tools} == expected
-        assert all(tool.runtime.cua_service is service for tool in resources.tools)
+        assert all(tool.runtime.cua_service is (service if cua_enabled else None) for tool in resources.tools)
     finally:
         await resources.cleanup.aclose()
 
@@ -270,3 +345,28 @@ async def test_real_worker_emits_actual_browser_image(tmp_path):
         assert result.image_content[0]["data"] == data
     finally:
         await runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "has_service", "offers_recovery"), [
+    ("default", True, False), ("unrestricted_filesystem", True, True),
+    ("full_access", True, True), ("full_access", False, False),
+])
+async def test_disabled_desktop_can_offer_setup_only_in_cua_permission_modes(
+    tmp_path, monkeypatch, mode, has_service, offers_recovery,
+):
+    monkeypatch.setenv("BOX_AGENT_CUA_RECOVERY_AVAILABLE", "1")
+    monkeypatch.setattr("box_agent.plugins.repl.sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr("box_agent.plugins.repl.worker_sandbox.sandbox_available", lambda: True)
+    config = SimpleNamespace(plugins={"repl": {"trusted_local_code": True, "node_path": sys.executable}})
+    resources = SimpleNamespace(context=SimpleNamespace(config=config, workspace=tmp_path),
+                                tools=[], cleanup=SessionCleanup())
+    try:
+        service = SimpleNamespace(config=SimpleNamespace(enabled=False)) if has_service else None
+        prepare_repl(resources, permission_mode=mode, cua_service=service)
+        tools = {tool.name: tool for tool in resources.tools}
+        assert ("cua_repl_js" in tools) is offers_recovery
+        assert "cua_repl_reset" not in tools
+        assert tools["browser_repl_js"].runtime.cua_service is None
+    finally:
+        await resources.cleanup.aclose()

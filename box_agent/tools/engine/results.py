@@ -203,6 +203,7 @@ def process_tool_result(
         content=model_content,
         tool_call_id=pipeline_input.tool_call_id,
         name=pipeline_input.tool_name,
+        user_browser_tab=result._user_browser_tab,
     )
     original_model_content = model_content
     try:
