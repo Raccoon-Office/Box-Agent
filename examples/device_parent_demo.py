@@ -196,7 +196,8 @@ class DeterministicLLM:
                 selector = "deviceName" if "deviceName" in device else "deviceId"
                 value = device.get(selector)
                 if (value and device.get("online") is True
-                        and device.get("authorization", {}).get("execute") is True
+                        and (device.get("authorization", {}).get("execute") is True
+                             or args.get("deviceName") == value or device.get("isCurrent") is True)
                         and "session.execute" in device.get("capabilities", ())
                         and args.get("deviceName", value) == value):
                     eligible_devices.add((selector, value))
