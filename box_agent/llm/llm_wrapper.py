@@ -250,6 +250,10 @@ class LLMClient:
 
         logger.info("Initialized LLM client with provider: %s, api_base: %s", provider, api_base)
 
+    @property
+    def token_count_identity(self) -> tuple[str, str, str]:
+        return self._client.token_count_identity
+
     async def aclose(self) -> None:
         """Close the SDK transport when its owning runtime releases it.
 
@@ -604,6 +608,11 @@ class SessionBoundLLM:
             self._delegate = self._delegate.for_raccoon_thinking_level(
                 self._raccoon_thinking_level,
             )
+
+    @property
+    def token_count_identity(self) -> tuple[str, str, str] | None:
+        """Read the current binding on every request, including after a rebind."""
+        return getattr(self._delegate, "token_count_identity", None)
 
     @property
     def auto_model_candidates(self) -> tuple[dict[str, Any], ...]:

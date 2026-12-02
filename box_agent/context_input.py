@@ -321,7 +321,7 @@ class DefaultContextEngine:
             return self.compact_history(original, compacted, **kwargs)
 
     def compaction_source(self, messages: list[Message]) -> list[Message]:
-        """Keep method bodies out of both generated and deterministic summaries."""
+        """Prepare summary input while preserving historical tool results."""
         from .memory import is_memory_history_message
 
         # 记忆由原后端重新供给，不能混进无法撤回的对话摘要。

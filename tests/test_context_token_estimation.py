@@ -2,6 +2,9 @@
 
 import json
 import math
+from contextlib import closing
+from copy import copy
+from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
@@ -45,6 +48,89 @@ def _tool(name, description):
     return SimpleNamespace(name=name, to_openai_schema=lambda: {"name": name, "description": description})
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_snapshot", [False, True])
+async def test_acp_usage_survives_reopen_and_summary_client_binding(tmp_path, legacy_snapshot):
+    from box_agent.acp import _ActionHintNormalizingLLM, _FollowUpSuggestionsExtractingLLM
+    from box_agent.cache_fingerprint import sha256_fingerprint
+    from box_agent.llm.llm_wrapper import LLMClient, SessionBoundLLM
+    from box_agent.schema import LLMProvider
+    from box_agent.session_log import SessionLog
+
+    endpoint, model = "https://example.test/v1", "service/model"
+    options = dict(provider=LLMProvider.OPENAI, api_base=endpoint, model=model)
+    main = LLMClient(api_key="first", **options)
+    summary = LLMClient(api_key="second", **{**options, "api_base": endpoint + "/"})
+    try:
+        wrapped = _FollowUpSuggestionsExtractingLLM(_ActionHintNormalizingLLM(SessionBoundLLM(main)))
+        bound = SessionBoundLLM(summary.for_model(model, max_output_tokens=8192))
+        assert wrapped.token_count_identity == bound.token_count_identity == ("openai", endpoint, model)
+        user = Message(role="user", content="Landmark inventory " * 1000)
+        usage = TokenUsage(prompt_tokens=1040, completion_tokens=10)
+        snapshot = capture_request_usage([user], 1, [], wrapped)
+        if legacy_snapshot:
+            # On-disk format written before wrappers exposed a counting identity.
+            snapshot = replace(snapshot, route=sha256_fingerprint((
+                "_FollowUpSuggestionsExtractingLLM", "openai", model, endpoint,
+            )))
+        usage._request_snapshot = snapshot
+        with closing(SessionLog.create(tmp_path, session_id="route", cwd=tmp_path)) as log:
+            log.append_unlogged_messages([user, Message(role="assistant", content="ok", usage=usage)],
+                                         turn=1, step=1)
+        with closing(SessionLog.open(tmp_path, session_id="route", cwd=tmp_path)) as log:
+            history = log.replay().messages
+        calibration = ContextTokenCalibration()
+        calibration.record(wrapped, 1040, 4160)
+        # A transparent adapter may expose a display name unrelated to routing.
+        wrapped.model = "display alias"
+        assert calibration.ratio(wrapped) == calibration.ratio(bound) == 0.25
+        assert _estimate_context_from_latest_response(history, {}, llm=bound) == (1050, "usage")
+        for other in (SimpleNamespace(**{**options, "api_base": endpoint + "/other"}),
+                      SimpleNamespace(**{**options, "provider": "anthropic"})):
+            assert _estimate_context_from_latest_response(history, {}, llm=other)[1] == "fallback"
+            assert calibration.ratio(other) == 1.0
+        bound.bind(summary.for_model("different-model"))
+        assert _estimate_context_from_latest_response(history, {}, llm=bound)[1] == "fallback"
+        assert calibration.ratio(bound) == 1.0
+    finally:
+        await main.aclose()
+        await summary.aclose()
+
+
+def test_incomplete_routes_share_no_measurements_across_client_instances():
+    first = SimpleNamespace(model="partial")
+    calibration = ContextTokenCalibration()
+    calibration.record(first, 50, 100)
+    history = [Message(role="user", content="Inventory")]
+    usage = TokenUsage(prompt_tokens=50, completion_tokens=10)
+    usage._request_snapshot = capture_request_usage(history, len(history), [], first)
+    history.append(Message(role="assistant", content="ok", usage=usage))
+    assert _estimate_context_from_latest_response(history, {}, llm=first) == (60, "usage")
+    class Opaque:
+        __slots__ = ()
+
+    for other in (copy(first), SimpleNamespace(model="partial"), Opaque()):
+        assert calibration.ratio(other) == 1.0
+        assert _estimate_context_from_latest_response(history, {}, llm=other)[1] == "fallback"
+
+
+def test_rebinding_an_opaque_client_cannot_reuse_the_previous_delegates_usage():
+    from box_agent.acp import _ActionHintNormalizingLLM
+    from box_agent.llm.llm_wrapper import SessionBoundLLM
+
+    bound = SessionBoundLLM(SimpleNamespace(model="partial"))
+    main = _ActionHintNormalizingLLM(bound)
+    history = [Message(role="user", content="Inventory")]
+    usage = TokenUsage(prompt_tokens=100, completion_tokens=10)
+    usage._request_snapshot = capture_request_usage(history, len(history), [], main)
+    history.append(Message(role="assistant", content="ok", usage=usage))
+    calibration = ContextTokenCalibration()
+    calibration.record(main, 50, 100)
+    bound.bind(SimpleNamespace(model="partial"))
+    assert calibration.ratio(main) == 1.0
+    assert _estimate_context_from_latest_response(history, {}, llm=main)[1] == "fallback"
+
+
 def test_same_route_usage_charges_only_changed_and_new_input():
     route = _llm("primary")
     unchanged = _tool("read", "Read a page")
@@ -62,11 +148,67 @@ def test_same_route_usage_charges_only_changed_and_new_input():
 
     estimate, source = _estimate_context_from_latest_response(messages, tools, llm=route)
     assert source == "usage"
-    assert estimate == 110 + _fallback_context_estimate([changed, recent], {changed_tool.name: changed_tool})
+    before = _fallback_context_estimate(original, {t.name: t for t in (unchanged, original_tool)})
+    after = _fallback_context_estimate([changed, original[1], recent], tools)
+    assert estimate == 110 + after - before
     assert estimate < _fallback_context_estimate(messages, tools)
 
     estimate, source = _estimate_context_from_latest_response(messages, tools, llm=_llm("secondary"))
     assert (estimate, source) == (_fallback_context_estimate(messages, tools), "fallback")
+
+
+@pytest.mark.parametrize("change", ["rewrite", "remove", "schema_replace", "schema_remove", "schema_add"])
+def test_legacy_usage_only_prices_additions_when_all_measured_material_is_intact(change):
+    route = _llm("primary")
+    tools = {"read": _tool("read", "read original")}
+    old = Message(role="tool", name="read", content="large original " * 200)
+    usage = TokenUsage(prompt_tokens=800, completion_tokens=83)
+    usage._request_snapshot = replace(capture_request_usage([old], 1, list(tools.values()), route),
+                                      local_input_tokens=None)
+    reply = Message(role="assistant", content="ok", usage=usage)
+    result = Message(role="tool", name="read", content="new tool result")
+    messages = [old, reply, result]
+    if change == "rewrite":
+        messages[0] = old.model_copy(update={"content": "modified old result"})
+    elif change == "remove":
+        messages = [reply, result]
+    elif change == "schema_replace":
+        tools["read"] = _tool("read", "different schema")
+    elif change == "schema_remove":
+        tools.clear()
+    else:
+        tools["write"] = _tool("write", "new schema")
+
+    calibration = ContextTokenCalibration()
+    calibration.record(route, 50, 100)
+    estimate, source = _estimate_context_from_latest_response(messages, tools, llm=route, calibration=calibration)
+    if change == "schema_add":
+        delta = _fallback_context_estimate([result], {"write": tools["write"]}, llm=route)
+        assert (estimate, source) == (883 + math.ceil(delta * 0.5), "usage")
+    else:
+        local = _fallback_context_estimate(messages, tools, llm=route)
+        assert (estimate, source) == (math.ceil(local * 0.5), "fallback")
+
+
+def test_measured_request_deducts_removed_history_and_tool_schema_once():
+    route = _llm("primary")
+    removed = Message(role="user", content="obsolete " * 30)
+    retained = Message(role="user", content="current task")
+    tool = _tool("read", "schema description " * 20)
+    usage = TokenUsage(prompt_tokens=1_000, completion_tokens=10, total_tokens=1_010)
+    usage._request_snapshot = capture_request_usage([removed, retained], 2, [tool], route)
+    response = Message(role="assistant", content="ok", usage=usage)
+    before = _fallback_context_estimate([removed, retained], {tool.name: tool}, llm=route)
+    after = _fallback_context_estimate([retained], {}, llm=route)
+    assert _estimate_context_from_latest_response([retained, response], {}, llm=route) == (
+        1_010 + after - before, "usage",
+    )
+
+    # The next API measurement already reflects both removals.
+    fresh = TokenUsage(prompt_tokens=241, completion_tokens=9, total_tokens=250)
+    fresh._request_snapshot = capture_request_usage([retained, response], 2, [], route)
+    history = [retained, response, Message(role="assistant", content="next answer", usage=fresh)]
+    assert _estimate_context_from_latest_response(history, {}, llm=route) == (250, "usage")
 
 
 def test_snapshotless_usage_keeps_anchor_and_removes_request_only_input():
@@ -148,6 +290,13 @@ async def test_main_request_records_usage_against_what_was_sent():
                                                  context_engine=context, token_limit=10_000)]
     assert messages[-1].usage._request_snapshot is not None
     assert calibration.ratio(llm) == 3.0
+    before, source = _estimate_context_from_latest_response(messages, {}, llm=llm, calibration=calibration)
+    assert source == "usage" and before == messages[-1].usage.total_tokens
+    edited = messages[-1].model_copy(update={"content": "amended answer " * 20})
+    local_delta = _fallback_context_estimate([edited], {}) - _fallback_context_estimate(messages[-1:], {})
+    assert _estimate_context_from_latest_response([*messages[:-1], edited], {}, llm=llm, calibration=calibration) == (
+        before + 3 * local_delta, "usage",
+    )
 
 
 @pytest.mark.asyncio

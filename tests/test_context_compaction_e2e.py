@@ -36,11 +36,13 @@ class _AnotherPrefixTool(_PrefixTool):
 
 
 @pytest.mark.asyncio
-async def test_reactive_summary_reuses_main_request_wire_prefix_and_tool_order(tmp_path):
+@pytest.mark.parametrize("skill_tool", ["get_skill", "skill_view"])
+async def test_reactive_summary_reuses_main_request_wire_prefix_and_tool_order(tmp_path, skill_tool):
     import httpx
     from openai import AsyncOpenAI
 
     from box_agent.schema import LLMProvider
+    from box_agent.skill_context import render_reference
 
     requests = []
 
@@ -71,8 +73,19 @@ async def test_reactive_summary_reuses_main_request_wire_prefix_and_tool_order(t
         agent = Agent(llm_client=model, system_prompt="`<current_date>` is the session date.",
                       tools=[_PrefixTool(), _AnotherPrefixTool()], max_steps=1, token_limit=10_000,
                       workspace_dir=str(tmp_path), deferred_mcp_loading_enabled=False)
-        agent.messages.extend([Message(role="user", content="First report"),
-                               Message(role="assistant", content="Already checked the first report.")])
+        skill_page = render_reference(
+            {"name": "reports", "source": "user", "revision": "v1", "path": "reports/SKILL.md"},
+            "Read the report in order.\n  Preserve this indentation.\n",
+        )
+        agent.messages.extend([
+            Message(role="user", content="First report"),
+            Message(role="assistant", content="", tool_calls=[ToolCall(
+                id="skill-read", type="function",
+                function=FunctionCall(name=skill_tool, arguments={"skill_name": "reports"}),
+            )]),
+            Message(role="tool", name=skill_tool, tool_call_id="skill-read", content=skill_page),
+            Message(role="assistant", content="Already checked the first report."),
+        ])
         agent.add_user_message("Summarize the checkpoints.")
         events = [event async for event in agent.run_events()]
 
@@ -80,6 +93,7 @@ async def test_reactive_summary_reuses_main_request_wire_prefix_and_tool_order(t
     assert len(requests) == 3
     initial, summary, _ = requests
     assert [tool["function"]["name"] for tool in initial["tools"][:2]] == ["second_by_name", "first_by_name"]
+    assert next(m["content"] for m in initial["messages"] if m.get("tool_call_id") == "skill-read") == skill_page
     assert summary["tools"] == initial["tools"]
     assert "tool_choice" not in summary
     assert any("<current_date>" in message["content"] for message in initial["messages"][1:])
@@ -181,11 +195,11 @@ async def test_agent_compacts_above_derived_limit_and_resumes_from_synthetic_use
     assert compaction.mode == "summary"
     assert compaction.summary_calls == 1
 
-    assert len(llm.summary_messages) == len(original_prefix) + 1
-    assert all(
-        sent is original
-        for sent, original in zip(llm.summary_messages[:-1], original_prefix)
-    )
+    # The previous API count already fills the safe input budget. Its large
+    # assistant message is removed to make room for the summary instruction.
+    assert compaction.head_truncated
+    assert llm.summary_messages[0] is original_prefix[0]
+    assert llm.summary_messages[2:-1] == [old_user, latest_user]
     assert llm.summary_messages[-1].role == "user"
 
     assert llm.normal_messages[1].earlier_user_messages == [old_user.content]

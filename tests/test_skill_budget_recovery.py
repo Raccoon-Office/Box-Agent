@@ -251,8 +251,8 @@ def crowded_history(runtime, *, prior_read=False, summary_fits=False):
         ])
     history.append(Message(
         role="assistant", content="old execution " * (3000 if summary_fits else 18000),
-        # Provider usage triggers compaction while the shared summary fits.
-        usage=TokenUsage(prompt_tokens=24000, total_tokens=24000) if summary_fits else None,
+        # Most of the measured context is the removable assistant output.
+        usage=TokenUsage(prompt_tokens=6000, completion_tokens=18000, total_tokens=24000) if summary_fits else None,
     ))
     history.extend(Message(role="assistant", content=f"recent result {index}") for index in range(6))
     history.append(Message(role="user", content="continue the current task"))

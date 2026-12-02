@@ -3,13 +3,14 @@
 import asyncio
 import json
 from contextlib import closing
+from dataclasses import replace
 
 import pytest
 
 from box_agent.agent import Agent
 from box_agent.events import ContentEvent, DoneEvent, ErrorEvent, StepStart, StopReason, SummarizationEvent
 from box_agent.kernel import context_engine
-from box_agent.kernel.context_types import ContextCompactionState
+from box_agent.kernel.context_types import ContextCompactionState, RequestInputMeasurement
 from box_agent.schema import FunctionCall, Message, StreamEvent, TokenUsage, ToolCall
 from box_agent.session_log import SessionLog
 from box_agent.tools.base import Tool, ToolResult
@@ -76,6 +77,7 @@ async def test_first_summary_keeps_measured_history_and_charges_only_calibrated_
     instruction = Message(role="user", source="runtime", content=context_engine._summary_request(8_192))
     changes = [rewritten, *history[-2:], instruction]
     local_delta = context_engine._fallback_context_estimate(changes, None, llm=provider)
+    local_delta -= context_engine._fallback_context_estimate(prior_input[:1], None, llm=provider)
     limit = usage.context_tokens + calibration.provider_tokens(provider, local_delta)
 
     outcome = await context_engine._maybe_summarize(
@@ -90,20 +92,226 @@ async def test_first_summary_keeps_measured_history_and_charges_only_calibrated_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["missing_snapshot", "different_route", "retry"])
-async def test_summary_uses_full_estimate_without_a_verified_first_attempt(case):
+@pytest.mark.parametrize("shortfall", [0, 1])
+async def test_summary_uses_main_completion_count_and_prices_only_its_own_changes(shortfall):
+    provider = _Summary()
+    history = _history(size=600)
+    prior = history[:-3]
+    overlay = Message(role="user", source="runtime", content="main-only context")
+    usage = TokenUsage(prompt_tokens=3_000, completion_tokens=730)
+    usage._request_snapshot = replace(
+        context_engine.capture_request_usage([*prior, overlay], len(prior), [], provider), local_input_tokens=None,
+    )
+    history[-3].usage = usage
+    calibration = context_engine.ContextTokenCalibration()
+    calibration.record(provider, 50, 100)
+    # Keep this prefix intact in the main request, then rewrite it only for
+    # the summary. Reopening its old snapshot after the rewrite would lose usage.
+    receipt = Message(role="tool", name="read", tool_call_id="read-0", content="read receipt")
+
+    def project(source):
+        return [*source[:3], receipt, *source[4:]]
+
+    main = [*history, overlay]
+    instruction = Message(role="user", source="runtime", content=context_engine._summary_request(8192))
+    summary = [*project(history), instruction]
+
+    def local(messages):
+        return context_engine._fallback_context_estimate(messages, {}, llm=provider)
+
+    assert context_engine.request_input_tokens(main, {}, llm=provider, calibration=calibration) == (
+        3730 + calibration.provider_tokens(provider, local(history[-2:]))
+    )
+    limit = 3730 + calibration.provider_tokens(provider, local(history[-2:]) + local(summary) - local(main))
+    outcome = await context_engine._maybe_summarize(
+        provider, history, 20_000, 0, False, force=True, calibration=calibration,
+        main_request_history=tuple(main), compaction_source_projector=project, summary_input_token_limit=limit - shortfall,
+    )
+    assert outcome.summary_calls == len(provider.requests) == 1
+    assert outcome.head_truncated == bool(shortfall)
+    assert (provider.requests[0] == summary) == (shortfall == 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy_change", ["vision", "body_limit"])
+async def test_same_counting_identity_prices_the_summary_clients_own_image_projection(policy_change):
+    main, summary = _Summary(), _Summary()
+    main.token_count_identity = summary.token_count_identity = ("openai", "https://example.test/v1", "model")
+    main.capabilities = {"image_input": True}
+    summary.capabilities = {"image_input": policy_change != "vision"}
+    if policy_change == "body_limit":
+        summary.max_request_body_bytes = 1024
+    history = _history()
+    image = Message(role="user", content=[{"type": "input_image", "data": "AA=="}])
+    prior = history[:-3]
+    usage = TokenUsage(prompt_tokens=4000, completion_tokens=35)
+    usage._request_snapshot = context_engine.capture_request_usage([*prior, image], len(prior), [], main)
+    history[-3].usage = usage
+    calibration = context_engine.ContextTokenCalibration()
+    calibration.record(main, 50, 100)
+    instruction = Message(role="user", source="runtime", content=context_engine._summary_request(8192))
+    delta = (context_engine._fallback_context_estimate([*history[-2:], instruction], None)
+             - context_engine._fallback_context_estimate([image], None))
+    limit = usage.context_tokens + calibration.provider_tokens(summary, delta)
+    seen = []
+
+    def project(messages, llm):
+        seen.append(llm)
+        return messages
+
+    outcome = await context_engine._maybe_summarize(
+        main, history, 20_000, 0, False, force=True, summary_llm=summary,
+        calibration=calibration, summary_input_token_limit=limit, summary_projector=project,
+        summary_request_history=(*history, image),
+    )
+    assert seen == [summary]
+    assert outcome.mode == "summary" and outcome.summary_retries == 0
+    assert len(summary.requests) == 1 and summary.requests[0] == [*history, instruction]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_projector", [False, True])
+@pytest.mark.parametrize("api_bias", [-900, 900])
+async def test_summary_keeps_api_count_through_trimming_and_format_retry(use_projector, api_bias):
+    provider = _Summary([("bad format", "stop"), ("<summary>Done</summary>", "stop")])
+    provider.max_output_tokens = 2_048
+    history = _history(rounds=10, size=250)
+    # Attach usage to the oldest tool call. Even after that call is trimmed,
+    # its measurement still anchors the remaining summary input.
+    history[0] = Message(role="system", content="system rules " * 350)
+    prior = history[:2]
+    ratio = 1.5
+    calibration = context_engine.ContextTokenCalibration()
+    calibration.record(provider, 3, 2)
+
+    def local(messages):
+        return context_engine._fallback_context_estimate(messages, None, llm=provider)
+
+    measured = local(history[:3])
+    usage = TokenUsage(prompt_tokens=round(measured * ratio) + api_bias - 10, completion_tokens=10)
+    history[2].usage = usage
+    usage._request_snapshot = context_engine.capture_request_usage(prior, len(prior), [], provider)
+
+    def project(messages, llm):
+        count = sum(m.role == "tool" for m in messages)
+        return [*messages, Message(role="user", source="runtime", content="overlay " * count)]
+
+    marker = Message(role="user", source="runtime", content=context_engine._SUMMARY_TRUNCATION_MARKER)
+    instruction = context_engine._summary_request(2_048)
+    kept = [history[0], marker, history[1], *history[4:]]
+
+    def request(body):
+        messages = [*kept, Message(role="user", source="runtime", content=body)]
+        return project(messages, provider) if use_projector else messages
+
+    first = request(instruction)
+    retry = request(instruction + context_engine._SUMMARY_FORMAT_RETRY)
+    # Both requests fit after exactly one group is cut, even at the boundary
+    # imposed by the longer retry instruction.
+    limit = usage.context_tokens + calibration.provider_tokens(provider, local(retry) - measured)
+    result = await context_engine._maybe_summarize(
+        provider, history, 50_000, 0, False, force=True, calibration=calibration,
+        summary_projector=project if use_projector else None, summary_input_token_limit=limit,
+    )
+    assert provider.requests == [first, retry]
+    assert result.summary_path == "shared" and result.summary_calls == 2
+    assert result.estimated_after == context_engine._calibrated_context_estimate(
+        result.messages, None, llm=provider, calibration=calibration,
+    )
+
+
+@pytest.mark.asyncio
+async def test_summary_retry_reuses_the_input_count_reported_for_the_previous_summary():
+    class Provider(_Summary):
+        async def generate_stream(self, messages, **kwargs):
+            self.requests.append(messages)
+            if len(self.requests) == 1:
+                yield StreamEvent(type="text", delta="bad format")
+                yield StreamEvent(type="finish", finish_reason="stop", usage=TokenUsage(
+                    prompt_tokens=limit + 1, completion_tokens=5_000,
+                ))
+            else:
+                yield StreamEvent(type="text", delta="<summary>Done</summary>")
+                yield StreamEvent(type="finish", finish_reason="stop")
+
+    provider = Provider()
+    history = _history(rounds=8, size=300)
+    instruction = Message(role="user", source="runtime", content=context_engine._summary_request(8_192))
+    limit = context_engine._fallback_context_estimate([*history, instruction], None, llm=provider) + 700
+    outcome = await context_engine._maybe_summarize(
+        provider, history, 50_000, 0, False, force=True, summary_input_token_limit=limit,
+    )
+    first, second = provider.requests
+    assert first[:-1] == history
+    assert [m.tool_call_id for m in second if m.role == "tool"] == [f"read-{i}" for i in range(1, 8)]
+    assert outcome.summary_calls == 2 and outcome.summary_path == "shared"
+
+
+@pytest.mark.asyncio
+async def test_summary_charges_assistant_reply_when_api_only_counted_the_prompt():
+    provider = _Summary()
+    history = _history(size=100)
+    history[-3].usage = TokenUsage(prompt_tokens=2_000)
+    instruction = Message(role="user", source="runtime", content=context_engine._summary_request(8_192))
+    delta = context_engine._fallback_context_estimate([*history[-3:], instruction], None, llm=provider)
+    with pytest.raises(context_engine._SummaryInputBudgetExceeded):
+        await context_engine._create_summary(provider, history, 1, input_token_limit=2_000 + delta - 1)
+    assert await context_engine._create_summary(provider, history, 1, input_token_limit=2_000 + delta)
+    assert provider.requests == [[*history, instruction]]
+
+
+@pytest.mark.asyncio
+async def test_summary_reuses_separately_supplied_counts_for_the_latest_response():
+    provider = _Summary()
+    history = _history()
+    instruction = Message(role="user", source="runtime", content=context_engine._summary_request(8_192))
+    # The API total includes the last assistant tool call, while the tool
+    # result, current user message and summary instruction came afterwards.
+    extra = context_engine._fallback_context_estimate([*history[-2:], instruction], None, llm=provider)
+    assert context_engine._estimate_context_from_latest_response(
+        history, None, llm=provider, api_total_tokens=2_100, api_prompt_tokens=2_000,
+    ) == (2_100 + context_engine._fallback_context_estimate(history[-2:], None, llm=provider), "usage")
+    result = await context_engine._maybe_summarize(
+        provider, history, 50_000, 2_100, False, api_prompt_tokens=2_000, force=True,
+        summary_input_token_limit=2_100 + extra,
+    )
+    assert not result.head_truncated and provider.requests == [[*history, instruction]]
+
+
+@pytest.mark.asyncio
+async def test_rejected_request_input_supersedes_older_response_usage_for_summary():
+    provider = _Summary()
+    history = _history(size=100)
+    history[-3].usage = TokenUsage(prompt_tokens=100_000, completion_tokens=80)
+    local = context_engine._fallback_context_estimate(history, None, llm=provider)
+    actual = local * 2
+    calibration = context_engine.ContextTokenCalibration()
+    calibration.record(provider, actual, local)
+    instruction = Message(role="user", source="runtime", content=context_engine._summary_request(8_192))
+    limit = actual + 2 * context_engine._fallback_context_estimate([instruction], None, llm=provider)
+    outcome = await context_engine._maybe_summarize(
+        provider, history, 50_000, 0, False, force=True, calibration=calibration,
+        summary_input_token_limit=limit, rejected_request_input=RequestInputMeasurement(actual, local),
+    )
+    assert outcome.summary_calls == 1 and not outcome.head_truncated
+    assert provider.requests == [[*history, instruction]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["different_route", "unverified_replay"])
+async def test_summary_uses_local_estimate_when_api_usage_is_from_an_unknown_or_different_route(case):
     provider = _Summary()
     history = _history()
     usage = TokenUsage(prompt_tokens=100, completion_tokens=20)
     history[-3].usage = usage
-    if case != "missing_snapshot":
-        prior_route = _Summary()
-        if case == "different_route":
-            prior_route.model = "other-model"
-        usage._request_snapshot = context_engine.capture_request_usage(history[:-3], len(history) - 3, [], prior_route)
-    attempt = 2 if case == "retry" else 1
+    if case == "different_route":
+        other = _Summary()
+        other.model = "other-model"
+        usage._request_snapshot = context_engine.capture_request_usage(history[:-3], len(history) - 3, [], other)
+    else:
+        usage._request_route_unverified = True
     with pytest.raises(context_engine._SummaryInputBudgetExceeded):
-        await context_engine._create_summary(provider, history, attempt, input_token_limit=5_000)
+        await context_engine._create_summary(provider, history, 1, input_token_limit=5_000)
     assert not provider.requests
 
 
@@ -129,6 +337,44 @@ async def test_summary_local_preflight_trims_whole_rounds_and_notes_unseen_histo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("groups_to_trim", [1, 7])
+@pytest.mark.parametrize("use_projector", [False, True])
+async def test_summary_sends_first_fitting_suffix_of_tool_groups(groups_to_trim, use_projector):
+    provider = _Summary()
+    provider.max_output_tokens = 2_048
+    history = _history(rounds=12, size=100)
+    for seq, message in enumerate(history):
+        message._surface_seq = seq
+    calibration = context_engine.ContextTokenCalibration()
+    calibration.record(provider, 3, 2)
+
+    def project(messages, llm):
+        # The cost of the overlay changes as tool groups are removed.
+        remaining = sum(message.role == "tool" for message in messages)
+        return [*messages, Message(role="user", source="runtime", content="overlay" * remaining)]
+
+    marker = Message(role="user", source="runtime", content=context_engine._SUMMARY_TRUNCATION_MARKER)
+    instruction = Message(role="user", source="runtime", content=context_engine._summary_request(2_048))
+    omitted = [(2 + 3 * i, 3 + 3 * i) for i in range(groups_to_trim)]
+    removed = {seq for pair in omitted for seq in pair}
+    expected = [history[0], marker, *(m for m in history[1:] if m._surface_seq not in removed), instruction]
+    if use_projector:
+        expected = project(expected, provider)
+    local_input = context_engine._fallback_context_estimate(expected, None, llm=provider)
+    provider.context_window = (calibration.provider_tokens(provider, local_input)
+                               + context_engine.REQUEST_INPUT_HEADROOM_TOKENS + provider.max_output_tokens)
+
+    result = await context_engine._maybe_summarize(
+        provider, history, 50_000, 0, False, force=True, calibration=calibration,
+        summary_projector=project if use_projector else None,
+    )
+    assert provider.requests == [expected]
+    assert result.summary_calls == result.summary_retries == 1
+    assert result.summary_path == "shared" and result.head_truncated
+    assert result.summary_omitted == omitted
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("all_fail", [False, True])
 async def test_summary_provider_overflow_is_retried_at_most_three_times(all_fail):
     provider = _Summary([_ContextOverflow("Prompt is too long")] * (5 if all_fail else 3))
@@ -140,7 +386,9 @@ async def test_summary_provider_overflow_is_retried_at_most_three_times(all_fail
     assert outcome.mode == ("fallback" if all_fail else "summary")
     assert outcome.summary_path == ("deterministic" if all_fail else "shared")
     shared = provider.requests[:4]
-    assert all(len(previous) > len(nxt) for previous, nxt in zip(shared, shared[1:]))
+    assert [[m.tool_call_id for m in request if m.role == "tool"] for request in shared] == [
+        [f"read-{i}" for i in range(first_kept, 16)] for first_kept in range(len(shared))
+    ]
     assert all(request[0] is history[0] and request[-2] is history[-1] for request in shared)
     if all_fail:
         assert outcome.messages[-1].runtime_kind == "compaction_notice"
@@ -393,10 +641,14 @@ async def test_reactive_reprojects_in_same_step_and_never_retries_output(tmp_pat
             assert len(provider.summary_provider.requests) == 2
             assert all("summaryRetries" in entry["data"] and "headTruncated" in entry["data"]
                        for entry in compactions)
-            # Each rejection reports 13,000 tokens even as the request shrinks.
-            # With the measured ratio, only the independent summary fits.
-            assert [entry["data"]["summaryPath"] for entry in compactions] == ["independent"] * 2
-            assert [event.summary_path for event in events if isinstance(event, SummarizationEvent)] == ["independent"] * 2
+            # The first request fits after trimming tool groups. After the second
+            # reported overflow, only the smaller independent system prompt fits.
+            expected_paths = ["shared", "independent"]
+            assert [entry["data"]["summaryPath"] for entry in compactions] == expected_paths
+            assert [event.summary_path for event in events if isinstance(event, SummarizationEvent)] == expected_paths
+            first, second = provider.summary_provider.requests
+            assert first[0].content == provider.main_requests[0][0].content
+            assert second[0].content == context_engine._INDEPENDENT_SUMMARY_SYSTEM
             assert all(any(m.content == "Current task" or "Current task" in (m.earlier_user_messages or ())
                            for m in request) for request in provider.main_requests)
             assert len(provider.main_requests[1]) < len(provider.main_requests[0])

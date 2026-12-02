@@ -120,6 +120,8 @@ class AnthropicClient(LLMClientBase):
     - Retry logic
     """
 
+    provider = "anthropic"
+
     def __init__(
         self,
         api_key: str,

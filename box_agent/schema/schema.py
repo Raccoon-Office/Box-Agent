@@ -76,6 +76,8 @@ class RequestUsageSnapshot:
     history: tuple[str, ...]
     tools: dict[str, str]
     request_only: tuple[str, ...] = ()
+    local_input_tokens: int | None = None
+    local_reply_tokens: int | None = None
 
 
 class TokenUsage(BaseModel):
@@ -93,6 +95,8 @@ class TokenUsage(BaseModel):
     cache_creation_input_tokens: int = Field(default=0, exclude=True)
     cache_read_input_tokens: int = Field(default=0, exclude=True)
     cache_read_input_tokens_reported: bool = Field(default=False, exclude=True)
+    # OpenAI-compatible routes supply one authoritative total for both metering and context.
+    _prefer_reported_total: bool = PrivateAttr(default=False)
     _request_snapshot: RequestUsageSnapshot | None = PrivateAttr(default=None)
     _request_route_unverified: bool = PrivateAttr(default=False)
 
@@ -110,6 +114,8 @@ class TokenUsage(BaseModel):
     def context_tokens(self) -> int:
         """Return the complete context size represented by this response."""
 
+        if self._prefer_reported_total:
+            return self.total_tokens
         explicit = (
             self.input_tokens
             + self.cache_creation_input_tokens

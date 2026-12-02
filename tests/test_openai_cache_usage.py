@@ -97,3 +97,25 @@ def test_openai_explicit_zero_cache_read_is_reported():
     })
 
     assert usage.reported_usage()["cached_tokens"] == 0
+
+
+@pytest.mark.parametrize(("fields", "expected"), [
+    ({"total_tokens": 900, "prompt_tokens": 30, "completion_tokens": 4}, (30, 4, 900)),
+    ({"total_tokens": 900, "completion_tokens": 4}, (896, 4, 900)),
+    ({"total_tokens": 900, "prompt_tokens": 30}, (30, 870, 900)),
+    ({"total_tokens": 900}, (0, 0, 900)),
+    ({"prompt_tokens": 30, "completion_tokens": 4}, (30, 4, 34)),
+    ({"input_tokens": 30, "output_tokens": 4}, (30, 4, 34)),
+    ({"prompt_tokens": "30", "completion_tokens": "4"}, (30, 4, 34)),
+    ({"prompt_tokens": 30, "completion_tokens": 4, "total_tokens": -1}, (30, 4, 34)),
+    ({"total_tokens": 0, "prompt_tokens": 0, "completion_tokens": 0}, (0, 0, 0)),
+])
+def test_openai_context_and_meter_prefer_the_reported_total(fields, expected):
+    from box_agent.kernel.context_engine import reported_input_tokens
+    from box_agent.llm.token_meter import TokenAccumulator
+
+    usage = _token_usage_from_openai(fields)
+    meter = TokenAccumulator()
+    meter.add(usage)
+    assert (reported_input_tokens(usage), usage.completion_tokens, usage.context_tokens) == expected
+    assert (meter.prompt_tokens, meter.completion_tokens, meter.total_tokens) == expected

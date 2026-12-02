@@ -150,7 +150,7 @@ async def test_cancelled_checkpoint_keeps_its_place_until_disk_write_finishes(tm
 @pytest.mark.parametrize("replace_surface", [False, True])
 @pytest.mark.parametrize("cache_usage", [False, True])
 def test_reopen_preserves_measured_context_and_request_only_fingerprints(tmp_path, replace_surface, cache_usage):
-    from box_agent.kernel.context_engine import capture_request_usage, request_input_tokens
+    from box_agent.kernel.context_engine import _fallback_context_estimate, capture_request_usage, request_input_tokens
 
     llm = SimpleNamespace(model="model", provider="openai", api_base="https://budget.invalid/v1",
                           estimate_text_tokens=lambda text: (len(text.encode("utf-8")) + 1) // 2)
@@ -181,6 +181,9 @@ def test_reopen_preserves_measured_context_and_request_only_fingerprints(tmp_pat
         restored = reopened.replay().messages
         assert request_input_tokens([history[0], *restored, overlay], {}, llm=llm) == before
         assert before == (1_110 if cache_usage else 1_010)
+        assert request_input_tokens([history[0], *restored], {}, llm=llm) == (
+            before - _fallback_context_estimate([overlay], {}, llm=llm)
+        )
         assert restored[-1].model_dump(mode="json", exclude_none=True) == public_response
         assert restored[-1].usage._request_snapshot == usage._request_snapshot
         assert reopened.append_unlogged_messages(restored, turn=2, step=1) == []
@@ -192,6 +195,51 @@ def test_reopen_preserves_measured_context_and_request_only_fingerprints(tmp_pat
         assert request_input_tokens([history[0], *restored, overlay], {}, llm=llm) > 10_000
     finally:
         reopened.close()
+
+
+def test_replay_recounts_input_when_legacy_snapshot_cannot_price_a_removed_overlay(tmp_path):
+    from dataclasses import replace
+    from box_agent.kernel.context_engine import capture_request_usage, request_input_tokens
+
+    route = SimpleNamespace(model="primary")
+    user = Message(role="user", content="hello")
+    overlay = Message(role="user", source="runtime", content="temporary note " * 10)
+    usage = TokenUsage(prompt_tokens=200, completion_tokens=8, total_tokens=208)
+    usage._request_snapshot = replace(capture_request_usage([user, overlay], 1, [], route), local_input_tokens=None)
+    log = SessionLog.create(tmp_path, session_id="legacy-usage", cwd=tmp_path)
+    try:
+        log.append_unlogged_messages([user, Message(role="assistant", content="ok", usage=usage)], turn=1, step=1)
+        restored = log.replay().messages
+        assert restored[-1].usage._request_snapshot.local_input_tokens is None
+        assert request_input_tokens(restored, {}, llm=route) == request_input_tokens(
+            [user, Message(role="assistant", content="ok")], {}, llm=route,
+        )
+        assert request_input_tokens([*restored, overlay], {}, llm=route) == 208
+    finally:
+        log.close()
+
+
+@pytest.mark.parametrize(("fields", "known_input"), [
+    ({"total_tokens": 100}, 0),
+    ({"total_tokens": 100, "prompt_tokens": 80, "completion_tokens": 10}, 80),
+])
+def test_replay_preserves_openai_total_and_known_input_separately(tmp_path, fields, known_input):
+    from box_agent.kernel.context_engine import capture_request_usage, reported_input_tokens
+    from box_agent.llm.openai_client import _token_usage_from_openai
+
+    route = SimpleNamespace(model="primary")
+    history = [Message(role="user", content="hello")]
+    usage = _token_usage_from_openai(fields)
+    usage._request_snapshot = capture_request_usage(history, len(history), [], route)
+    history.append(Message(role="assistant", content="ok", usage=usage))
+    log = SessionLog.create(tmp_path, session_id="openai-usage", cwd=tmp_path)
+    try:
+        log.append_unlogged_messages(history, turn=1, step=1)
+        restored = log.replay().messages[-1].usage
+        assert restored.context_tokens == usage.context_tokens == 100
+        assert reported_input_tokens(restored) == known_input
+    finally:
+        log.close()
 
 
 @pytest.mark.parametrize("corruption", [

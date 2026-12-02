@@ -62,6 +62,7 @@ from .context_engine import (
     _estimate_context_from_latest_response,
     _fallback_context_estimate,
     _is_real_user_message,
+    _local_message_tokens,
     _session_log_hint,
     _validate_transient_followup_result,
     accepts_request_output_tokens,
@@ -72,7 +73,8 @@ from .context_engine import (
     request_output_room,
 )
 from .context_types import (
-    CompactionInput, CompactionOutcome, ContextCompactionState, InitialContextTransition, project_ordered_history,
+    CompactionInput, CompactionOutcome, ContextCompactionState, InitialContextTransition,
+    RequestInputMeasurement, project_ordered_history,
 )
 from .ports import KernelServices
 from .tool_messages import ToolMessageCommitter, session_log_messages
@@ -1215,7 +1217,7 @@ async def _run_agent_loop_impl(
 
     async def prepare_compaction(
         history_token_limit, *, force=False, estimate_tools=None, skip_check=False, request_headroom_tokens=None,
-        summary_request_history=None,
+        main_projection=None, rejected_request_input=None,
     ):
         # Context may project effective rules before estimation and summary.
         # Older custom contexts retain the identity projection.
@@ -1262,6 +1264,15 @@ async def _run_agent_loop_impl(
             projected = project(messages, history, **kwargs)
             return await projected if inspect.isawaitable(projected) else projected
 
+        if main_projection is None:
+            main_request = (*messages, *request_context_messages)
+            if transient_message is not None:
+                main_request = (*main_request, transient_message)
+        else:
+            main_request = tuple(main_projection.messages)
+        # Request-only tool follow-ups and embedded Skill references are priced
+        # in the main request, but must not be forwarded to the summary.
+        share_prefix = transient_message is None and not getattr(main_projection, "input_tokens", 0)
         inputs = CompactionInput(
             history=tuple(effective_messages), durable_history=tuple(messages), token_limit=history_token_limit,
             llm=llm, api_total_tokens=api_total_tokens,
@@ -1280,7 +1291,8 @@ async def _run_agent_loop_impl(
             compaction_source_projector=getattr(context_engine, "compaction_source", None),
             calibration=calibration,
             summary_tools=tuple(tool_list),
-            summary_request_history=summary_request_history,
+            main_request_history=main_request, summary_request_history=main_request if share_prefix else None,
+            rejected_request_input=rejected_request_input,
         )
         try:
             result = await compact_engine.compact_if_needed(inputs)
@@ -1403,11 +1415,11 @@ async def _run_agent_loop_impl(
 
     async def compact_context(
         history_token_limit, *, force=False, estimate_tools=None, skip_check=False, abandon_if_cancelled=False,
-        summary_request_history=None,
+        main_projection=None, rejected_request_input=None,
     ):
         result = await prepare_compaction(
             history_token_limit, force=force, estimate_tools=estimate_tools, skip_check=skip_check,
-            summary_request_history=summary_request_history,
+            main_projection=main_projection, rejected_request_input=rejected_request_input,
         )
         if abandon_if_cancelled and cancelled():
             await run_session_write(session_log, end_failed_compaction, "cancelled", "Compaction cancelled")
@@ -1625,16 +1637,6 @@ async def _run_agent_loop_impl(
         if session_log is not None and session_turn is not None:
             await run_session_write(session_log, checkpoint_messages, step + 1)
 
-        def summary_prefix(projected):
-            if transient_message is not None:
-                # One-request follow-up payloads are reserved for the main call.
-                return None
-            if projected is None:
-                return (*messages, *request_context_messages)
-            # Request-only Skill references can be embedded inside a user block.
-            # Use the history projection when such material may have been added.
-            return None if getattr(projected, "input_tokens", 0) else tuple(projected.messages)
-
         # ── LLM call (streaming) ──────────────────────────────
         if context_engine is not None:
             output_budget = getattr(llm, "max_output_tokens", 0)
@@ -1676,7 +1678,7 @@ async def _run_agent_loop_impl(
                     result = await prepare_compaction(
                         history_token_limit, force=True, estimate_tools=budget_tools_by_name,
                         request_headroom_tokens=reserve,
-                        summary_request_history=summary_prefix(projection),
+                        main_projection=projection,
                     )
                     if result.messages is not None and not result.blocked and not cancelled():
                         result.messages[0] = messages[0]
@@ -1732,7 +1734,7 @@ async def _run_agent_loop_impl(
                         compaction_limit,
                         force=projection_budget_blocked,
                         estimate_tools=budget_tools_by_name,
-                        summary_request_history=summary_prefix(projection),
+                        main_projection=projection,
                         skip_check=(not projection.blocked_reason
                                     and projected_input_tokens(projection) <= token_limit),
                     )
@@ -1822,7 +1824,6 @@ async def _run_agent_loop_impl(
             # bundles; the canonical path above is prepare-first.
             result, summarization_event = await compact_context(
                 history_token_limit, estimate_tools=budget_tools_by_name,
-                summary_request_history=summary_prefix(None),
             )
             if summarization_event is not None:
                 yield summarization_event
@@ -2035,11 +2036,12 @@ async def _run_agent_loop_impl(
                 if output_override is not None:
                     stream_kwargs["max_output_tokens"] = output_override
                 request_only_input_tokens = request_overlay_tokens
-                request_usage_snapshot = capture_request_usage(
-                    provider_request_messages, len(messages), tool_list, llm,
-                )
                 request_local_input_tokens = _fallback_context_estimate(
                     provider_request_messages, budget_tools_by_name, llm=llm,
+                )
+                request_usage_snapshot = capture_request_usage(
+                    provider_request_messages, len(messages), tool_list, llm,
+                    local_input_tokens=request_local_input_tokens,
                 )
                 on_dispatch = getattr(projection, "on_dispatch", None) if context_engine is not None else None
                 if on_dispatch is None:
@@ -2250,8 +2252,10 @@ async def _run_agent_loop_impl(
                     actual_input = error_details.get("actualInputTokens")
                     reported_window = error_details.get("contextWindowTokens")
                     reported_input_limit = error_details.get("inputLimitTokens")
-                    if type(actual_input) is int:
+                    rejected_request_input = None
+                    if type(actual_input) is int and actual_input > 0:
                         calibration.record(llm, actual_input, request_local_input_tokens)
+                        rejected_request_input = RequestInputMeasurement(actual_input, request_local_input_tokens)
                     if not generated_output and reactive_compaction_attempts < MAX_REACTIVE_COMPACTION_ATTEMPTS:
                         reactive_compaction_attempts += 1
                         if type(reported_window) is int:
@@ -2292,8 +2296,8 @@ async def _run_agent_loop_impl(
                         tightened_limit = max(1, min(tightened_limit, history_token_limit))
                         result, summarization_event = await compact_context(
                             tightened_limit, force=True, estimate_tools=budget_tools_by_name,
-                            abandon_if_cancelled=True,
-                            summary_request_history=summary_prefix(projection if context_engine is not None else None),
+                            abandon_if_cancelled=True, rejected_request_input=rejected_request_input,
+                            main_projection=projection if context_engine is not None else None,
                         )
                         if summarization_event is not None:
                             yield summarization_event
@@ -2475,16 +2479,11 @@ async def _run_agent_loop_impl(
                 and ((response.content or "").strip() or response.tool_calls)):
             on_response_received()
 
-        assistant_usage = response.usage
-        if (assistant_usage is not None and request_usage_snapshot is not None
-                and assistant_usage.context_tokens > 0):
-            assistant_usage = assistant_usage.model_copy()
-            assistant_usage._request_snapshot = request_usage_snapshot
         assistant_msg = Message(
             role="assistant",
             content=response.content,
             thinking=response.thinking,
-            usage=assistant_usage,
+            usage=response.usage,
             request_only_input_tokens=request_only_input_tokens,
             tool_calls=(
                 [tool_call.model_copy(deep=True) for tool_call in response.tool_calls]
@@ -2492,6 +2491,13 @@ async def _run_agent_loop_impl(
                 else None
             ),
         )
+
+        if assistant_msg.usage is not None and request_usage_snapshot is not None and assistant_msg.usage.context_tokens > 0:
+            assistant_msg.usage = assistant_msg.usage.model_copy()
+            assistant_msg.usage._request_snapshot = replace(
+                request_usage_snapshot,
+                local_reply_tokens=_local_message_tokens(assistant_msg, context_text_counter(llm)),
+            )
 
         if response.finish_reason == "content_filter":
             await run_session_write(session_log, commit_model_response, assistant_msg)
