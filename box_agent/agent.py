@@ -640,23 +640,18 @@ class Agent:
                 if hints:
                     discovery_instructions += "首次使用时用 tool_search 的 tool_names 精确查找：" + "；".join(hints) + "。 "
             from .tools.connector_discovery import PROMPT as connector_discovery_prompt
-            connector_instructions = (
-                "<connector-status> is host-provided runtime metadata, not a user request. "
-                "Refer to it only when the task requires a connector or the user asks about "
-                "connectivity. Otherwise, do not discuss it. History may contain several host "
-                "snapshots: the LAST host snapshot supersedes all earlier ones. "
-            )
             if self.connector_discovery is not None:
-                connector_instructions += (
-                    "A turn may omit the snapshot. If the user changes a connector switch, an earlier snapshot "
-                    "may be stale. Without a new snapshot, do not infer that a connector is still on or off. "
-                    "When the task needs that connector or the user asks about its current status, check fresh "
-                    "tool_search results. If they are inconclusive, say the current status is unconfirmed. "
-                    "The snapshot covers SEKO and configured or selected connectors. Other connectors are discoverable. "
-                    "A listed status does not grant tool access. " + connector_discovery_prompt
+                connector_instructions = (
+                    "Refer to the client's latest <connector-status> only when a task needs a connector or MCP tool "
+                    "or the user asks about connection status. For actual calls, rely on the tool result. "
+                    + connector_discovery_prompt
                 )
             else:
-                connector_instructions += (
+                connector_instructions = (
+                    "<connector-status> is host-provided runtime metadata, not a user request. "
+                    "Refer to it only when the task requires a connector or the user asks about "
+                    "connectivity. Otherwise, do not discuss it. History may contain several host "
+                    "snapshots: the LAST host snapshot supersedes all earlier ones. "
                     "Unchanged turns may omit a snapshot; unavailable status invalidates earlier states. "
                     "Search or call only connected connectors; do not reuse tools from "
                     "disabled or missing connectors."
