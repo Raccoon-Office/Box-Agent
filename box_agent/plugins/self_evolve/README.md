@@ -118,7 +118,7 @@ plugins:
 
 成功执行 `get_skill` 或 `skill_view` 时，每次读取记录一次召回。宿主显式选中的 Skill 正文出现在实际请求里也会触发。插件按规范名称匹配 Observation 的 `entities`，读完召回分页，核验活动修订、支撑 Fact、撤回和遗忘状态。
 
-`assist` 只在这次实际返回全文或最后一页正文时追加 `## 操作经验`。在当前 Skill 的可投递集合内，先按不同支撑 Fact 的数量降序，再按 `observation_id` 升序。每条直接拼接已保存的 `scenario` 和 `content`。从分隔换行起，标题、列表符、正文和换行共用 2000 个 Unicode 字符。下一条放不下即停止，首条放不下就省略整个小节。
+`assist` 只在这次实际返回全文或最后一页正文时追加 `## 操作经验`。小节包含当前 Skill 的全部可投递 Observation，先按不同支撑 Fact 的数量降序，再按 `observation_id` 升序。每条完整拼接已保存的 `scenario` 和 `content`。
 
 中间页、具名复用回执和宿主正文只触发召回。列举、失败和 `not_needed_reason` 暂缓不附加经验。`shadow` 只记录命中，`assist --no-learn` 仍照常召回与投递。经验参与普通压缩。恢复时只重建通过原生校验的正文，压缩后再次实际读到末页会按当时的候选重排。
 
