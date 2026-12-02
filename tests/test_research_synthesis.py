@@ -653,7 +653,9 @@ def test_research_instructions_preserve_depth_without_rephrased_query_loops() ->
     assert "do not rerun a near-equivalent" in skill
     assert "shared **Web Access Routing**" in skill
     assert "not another channel priority" in skill
-    assert "`managed_browser_navigate` and `managed_browser_snapshot` together" in skill
+    assert "`browser_repl_js` in managed mode" in skill
+    assert "`await tab.goto(url)` followed by `await tab.getState()`" in skill
+    assert "managed_browser_" not in skill
     assert "Navigation metadata alone is not a failed body read" in skill
     assert "Do not route between browser modes through a" in skill
     assert "five distinct evidence intents" in routes

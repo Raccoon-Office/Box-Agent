@@ -257,11 +257,12 @@ async def test_gui_skill_opt_in_uses_runtime_guides_and_preserves_host_catalog(
         encoding="utf-8",
     )
     write_method(bundled, "unrelated-bundled-method")
+    write_method(host, "mac-cua", "Retired desktop method")
     (host / "_manifest.json").write_text(json.dumps({
         "desktopManaged": True,
         "skills": [
             {"name": name, "path": f"{name}/SKILL.md"}
-            for name in ("browser-use", "computer-use", "host-only")
+            for name in ("browser-use", "computer-use", "host-only", "mac-cua")
         ],
     }), encoding="utf-8")
     monkeypatch.setenv(BUILTIN_SKILLS_ENV, str(host))
@@ -278,6 +279,8 @@ async def test_gui_skill_opt_in_uses_runtime_guides_and_preserves_host_catalog(
     names = {item["name"] for item in listed.raw_output["skills"]}
     assert ("computer-use" in names) is prefer_bundled
     assert "host-only" in names
+    assert "mac-cua" not in names
+    assert loader.get_skill("mac-cua") is None
     tool = GetSkillTool(loader)
     root = bundled if prefer_bundled else host
     for name in ("browser-use", "computer-use"):
@@ -453,3 +456,17 @@ def test_cjk_watermark_font_is_loaded_from_release_skills(release):
     assert isolated["_BUNDLED_FONT"] == font
     _, name = isolated["_resolve_font"](40)
     assert name == font.name
+
+
+def test_retired_desktop_skill_name_remains_available_from_user_source(tmp_path):
+    from box_agent.tools.skill_loader import SkillLoader
+
+    user, host = tmp_path / "user", tmp_path / "host"
+    write_method(host, "mac-cua")
+    write_method(user, "mac-cua", "User-authored method")
+    (host / "_manifest.json").write_text(json.dumps({
+        "desktopManaged": True, "skills": ["mac-cua"],
+    }))
+    loader = SkillLoader(sources=[(user, "user"), (host, "builtin")])
+    loader.discover_skills()
+    assert loader.get_skill("mac-cua").skill_path == user / "mac-cua/SKILL.md"
