@@ -369,15 +369,15 @@ async def test_idle_sessions_release_writers_and_resume_in_the_original_workspac
     host = adapter(work, llm)
     host._MAX_IDLE_SESSIONS = 2
     try:
-        first = await host.new_session(str(work), session_id="original", idle_session_resume=host_restores)
+        first = await host.new_session(str(work), idleSessionResume=host_restores)
         await host.prompt(**acp_params(request(first, "preserve this message", "initial")))
         store = host._sessions[first.session_id].agent.session_log
-        for i in range(8):
-            await host.new_session(str(work), session_id=f"other-{i}", idle_session_resume=host_restores)
+        for _ in range(8):
+            await host.new_session(str(work), idleSessionResume=host_restores)
         await asyncio.gather(*tuple(host._retirements.values()))
         assert len(host._sessions) == 2
         assert store._handle.closed
-        SessionLog.open(store.path.parent.parent, session_id="original", cwd=work).close()
+        SessionLog.open(store.path.parent.parent, session_id=first.session_id, cwd=work).close()
         assert len(llm.requests) == 1
         if host_restores:
             assert not host._dormant
@@ -387,7 +387,7 @@ async def test_idle_sessions_release_writers_and_resume_in_the_original_workspac
             with pytest.raises(RequestError) as mismatch:
                 await host.resume_session(str(tmp_path / "different"), first.session_id)
             assert mismatch.value.data["code"] == "SESSION_WORKSPACE_MISMATCH"
-            await host.resume_session(str(work), first.session_id, idle_session_resume=True)
+            await host.resume_session(str(work), first.session_id, idleSessionResume=True)
         answer = await host.prompt(**acp_params(request(first, "follow-up", "followup")))
         assert answer.stop_reason == "end_turn" and len(llm.requests) == 2
         assert "preserve this message" in repr(llm.requests[-1])
@@ -396,6 +396,51 @@ async def test_idle_sessions_release_writers_and_resume_in_the_original_workspac
         await host.close_session(first.session_id)
         assert first.session_id not in host._sessions and first.session_id not in host._dormant
         assert store.path.is_file()
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_device_events_survive_idle_session_retirement(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    llm = CaptureLLM()
+    host = adapter(tmp_path, llm)
+    host._MAX_IDLE_SESSIONS = 1
+
+    async def unexpected_device_request(method, params):
+        pytest.fail(f"Unexpected outgoing device request: {method}")
+
+    monkeypatch.setattr(host._conn, "ext_method", unexpected_device_request, raising=False)
+    try:
+        session = await host.new_session(str(tmp_path), device={"version": 1}, idleSessionResume=True)
+        session_id = session.session_id
+        state = host._sessions[session_id]
+        broker = state.device_delegations
+        target = {"operationId": "operation", "deviceId": "device", "sessionId": "child", "turnId": "child-turn"}
+        broker.save({**target, "parentTurnId": "parent-turn", "seq": 0, "status": "running"})
+
+        for _ in range(2):
+            await host.new_session(str(tmp_path))
+        await asyncio.gather(*tuple(host._retirements.values()))
+        assert host._sessions[session_id] is state
+        assert not broker.log._handle.closed
+
+        event = {"version": 1, "sessionId": session_id, "event": {**target, "seq": 1, "status": "succeeded"}}
+        assert await host.ext_method("device/event", event) == {"recorded": True}
+        if state.device_wake_task is not None:
+            await state.device_wake_task
+        await host.new_session(str(tmp_path))
+        await asyncio.gather(*tuple(host._retirements.values()))
+        assert session_id not in host._sessions
+        assert broker.log._handle.closed
+        with pytest.raises(RequestError) as cold:
+            await host.prompt(**acp_params(request(session, "unsubmitted", "next-turn")))
+        assert cold.value.data["code"] == "SESSION_RESUME_REQUIRED"
+
+        assert await host.ext_method("device/event", event) == {"recorded": True}
+        reopened = host._sessions[session_id].device_delegations
+        assert reopened.operations["operation"]["seq"] == 1
+        assert not llm.requests
     finally:
         await host.aclose()
 
@@ -422,13 +467,13 @@ async def test_completed_ordinary_skill_sessions_release_their_writers(tmp_path,
     stores = []
     try:
         for index in range(4):
-            session = await host.new_session(str(tmp_path / "workspace"), session_id=f"skill-{index}")
+            session = await host.new_session(str(tmp_path / "workspace"))
             await host.prompt(**acp_params(request(session, "create a pptx slide deck", f"turn-{index}")))
             state = host._sessions[session.session_id]
             assert "pptx" in state.skill_selector.matched_skill_names
             stores.append(state.agent.session_log)
-        for index in range(4):
-            await host.new_session(str(tmp_path / "workspace"), session_id=f"blank-{index}")
+        for _ in range(4):
+            await host.new_session(str(tmp_path / "workspace"))
         await asyncio.gather(*tuple(host._retirements.values()))
         assert len(host._sessions) == 2
         assert all(store._handle.closed for store in stores)
@@ -445,7 +490,7 @@ async def test_failed_idle_close_keeps_ownership_until_explicit_close_succeeds(t
     host = adapter(tmp_path, CaptureLLM())
     host._MAX_IDLE_SESSIONS = 1
     try:
-        first = await host.new_session(str(tmp_path), session_id="failed-close")
+        first = await host.new_session(str(tmp_path))
         store = host._sessions[first.session_id].agent.session_log
         handle = store._handle
         attempts = []
@@ -461,13 +506,13 @@ async def test_failed_idle_close_keeps_ownership_until_explicit_close_succeeds(t
                 handle.close()
 
         monkeypatch.setattr(store, "_handle", FailingClose())
-        await host.new_session(str(tmp_path), session_id="peer-one")
+        await host.new_session(str(tmp_path))
         results = await asyncio.gather(*tuple(host._retirements.values()), return_exceptions=True)
         assert any(isinstance(result, RequestError) for result in results)
         assert not store._handle.closed
         with pytest.raises(SessionLogInUseError):
-            SessionLog.open(store.path.parent.parent, session_id="failed-close", cwd=tmp_path)
-        peer = await host.new_session(str(tmp_path), session_id="peer-two")
+            SessionLog.open(store.path.parent.parent, session_id=first.session_id, cwd=tmp_path)
+        peer = await host.new_session(str(tmp_path))
         await asyncio.gather(*tuple(host._retirements.values()))
         assert len(attempts) == 1
         assert len(host._sessions) == 2
@@ -475,7 +520,7 @@ async def test_failed_idle_close_keeps_ownership_until_explicit_close_succeeds(t
         await host.close_session(first.session_id)
         assert len(attempts) == 2 and store._handle.closed
         assert first.session_id not in host._sessions
-        SessionLog.open(store.path.parent.parent, session_id="failed-close", cwd=tmp_path).close()
+        SessionLog.open(store.path.parent.parent, session_id=first.session_id, cwd=tmp_path).close()
     finally:
         await host.aclose()
 
@@ -485,7 +530,7 @@ async def test_prompt_error_confirms_writes_stopped_only_after_its_cleanup(tmp_p
     monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
     host = adapter(tmp_path, CaptureLLM())
     try:
-        session = await host.new_session(str(tmp_path), session_id="error-proof")
+        session = await host.new_session(str(tmp_path))
 
         async def rejected(*args):
             raise RequestError(-32099, "custom handler failure", {"code": "CUSTOM_FAILURE"})
@@ -494,7 +539,7 @@ async def test_prompt_error_confirms_writes_stopped_only_after_its_cleanup(tmp_p
         with pytest.raises(RequestError) as error:
             await host.prompt(**acp_params(request(session, "rejected", "error-turn")))
         assert error.value.code == -32099
-        assert error.value.data == {"code": "CUSTOM_FAILURE", "session_writes_stopped": True}
+        assert error.value.data == {"code": "CUSTOM_FAILURE", "sessionWritesStopped": True}
         assert not host._sessions[session.session_id]._prompt_in_progress
 
         entered, release = asyncio.Event(), asyncio.Event()
@@ -513,7 +558,7 @@ async def test_prompt_error_confirms_writes_stopped_only_after_its_cleanup(tmp_p
                     "target_turn_id": "active-turn", "expected_revision_id": "stale-revision",
                 })))
             assert conflict.value.data["code"] == "HISTORY_REVISION_CONFLICT"
-            assert "session_writes_stopped" not in conflict.value.data
+            assert "sessionWritesStopped" not in conflict.value.data
             assert not active.done()
         finally:
             release.set()
@@ -530,7 +575,7 @@ async def test_slow_idle_close_times_out_only_the_retiring_handle(tmp_path, monk
     entered, release = asyncio.Event(), asyncio.Event()
     pending = None
     try:
-        old = await host.new_session(str(tmp_path), session_id="slow-close", idle_session_resume=True)
+        old = await host.new_session(str(tmp_path), idleSessionResume=True)
         original = host._release_session
 
         async def slow_close(handle, state, **options):
@@ -540,7 +585,7 @@ async def test_slow_idle_close_times_out_only_the_retiring_handle(tmp_path, monk
             await original(handle, state, **options)
 
         monkeypatch.setattr(host, "_release_session", slow_close)
-        peer = await host.new_session(str(tmp_path), session_id="peer")
+        peer = await host.new_session(str(tmp_path))
         await asyncio.wait_for(entered.wait(), 5)
         pending = asyncio.create_task(host.prompt(**acp_params(request(old, "unsubmitted", "one"))))
         reply = await asyncio.wait_for(host.prompt(**acp_params(request(peer, "independent", "two"))), 3)
@@ -563,8 +608,8 @@ async def test_concurrent_history_loads_release_their_writers_after_replay(tmp_p
     host._MAX_IDLE_SESSIONS = 2
     try:
         handles = []
-        for i in range(12):
-            session = await host.new_session(str(tmp_path), session_id=f"old-{i}")
+        for _ in range(12):
+            session = await host.new_session(str(tmp_path))
             handles.append(session.session_id)
             await host.close_session(session.session_id)
         await asyncio.gather(*(host.load_session(str(tmp_path), handle) for handle in handles))
@@ -584,17 +629,17 @@ async def test_cancel_while_reopening_keeps_peer_responsive_and_connector_revoke
     entered, release = asyncio.Event(), asyncio.Event()
     pending = None
     try:
-        first = await host.new_session(str(tmp_path), session_id="first", idle_session_resume=True,
-                                       selected_connector_ids=["files"])
+        first = await host.new_session(str(tmp_path), idleSessionResume=True,
+                                       selectedConnectorIds=["files"])
         await host.prompt(**acp_params(request(first, "revoke access", "one")),
-                          selected_connector_ids=[], task_id="continued-task")
-        peer = await host.new_session(str(tmp_path), session_id="peer")
+                          selectedConnectorIds=[], taskId="continued-task")
+        peer = await host.new_session(str(tmp_path))
         await asyncio.gather(*tuple(host._retirements.values()))
         assert first.session_id in host._dormant
         original = host._new_session_with_binding
 
         async def gated_restore(params, **kwargs):
-            if kwargs.get("restored_id") == "first":
+            if kwargs.get("stored_id") == first.session_id:
                 entered.set()
                 await release.wait()
             return await original(params, **kwargs)
@@ -620,7 +665,10 @@ async def test_cancel_while_reopening_keeps_peer_responsive_and_connector_revoke
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["retiring", "dormant"])
 @pytest.mark.parametrize("target", ["old-turn", "new-turn"])
-async def test_targeted_cancel_only_stops_the_matching_reopening_turn(tmp_path, monkeypatch, phase, target):
+@pytest.mark.parametrize("cancel_path", ["user", "desktop", "cloud"])
+async def test_targeted_cancel_only_stops_the_matching_reopening_turn(tmp_path, monkeypatch, phase, target, cancel_path):
+    from unittest.mock import AsyncMock
+
     monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
     llm = CaptureLLM()
     host = adapter(tmp_path, llm)
@@ -629,7 +677,13 @@ async def test_targeted_cancel_only_stops_the_matching_reopening_turn(tmp_path, 
     waking, wake_release = asyncio.Event(), asyncio.Event()
     pending = None
     try:
-        first = await host.new_session(str(tmp_path), session_id="first")
+        if cancel_path == "desktop":
+            await host.initialize(1, deviceDelegationReceiver={"version": 1})
+        device = {}
+        if cancel_path == "cloud":
+            monkeypatch.setattr(host._conn, "ext_method", AsyncMock(), raising=False)
+            device = {"device": {"version": 1}}
+        first = await host.new_session(str(tmp_path), **device)
         await host.prompt(**acp_params(request(first, "initial input", "old-turn")))
         original_close = host._release_session
 
@@ -640,7 +694,7 @@ async def test_targeted_cancel_only_stops_the_matching_reopening_turn(tmp_path, 
             await original_close(handle, state, **kwargs)
 
         monkeypatch.setattr(host, "_release_session", gated_close)
-        peer = await host.new_session(str(tmp_path), session_id="peer")
+        peer = await host.new_session(str(tmp_path))
         await asyncio.wait_for(closing.wait(), 5)
         if phase == "dormant":
             close_release.set()
@@ -657,7 +711,12 @@ async def test_targeted_cancel_only_stops_the_matching_reopening_turn(tmp_path, 
         monkeypatch.setattr(host, "_bound_session", gated_bound)
         pending = asyncio.create_task(host.prompt(**acp_params(request(first, "new input", "new-turn"))))
         await asyncio.wait_for(waking.wait(), 5)
-        await host.cancel(first.session_id, cancelReason="user", turnId=target)
+        if cancel_path == "cloud":
+            result = await host.ext_method("device/cancel_turn", {"sessionId": first.session_id, "turnId": target})
+            assert result == {"accepted": target == "new-turn"}
+        else:
+            meta = {"cancelReason": "user"} if cancel_path == "user" else {}
+            await host.cancel(first.session_id, turnId=target, **meta)
         assert (await host.prompt(**acp_params(request(peer, "peer input", "peer-turn")))).stop_reason == "end_turn"
         close_release.set()
         wake_release.set()
@@ -711,8 +770,8 @@ async def test_explicit_close_stops_only_owned_kernels_and_can_retry(tmp_path, m
         return session
 
     try:
-        first = await host.new_session(str(tmp_path), session_id="kernels")
-        peer = await host.new_session(str(tmp_path), session_id="peer")
+        first = await host.new_session(str(tmp_path))
+        peer = await host.new_session(str(tmp_path))
         state = host._sessions[first.session_id]
         tool = JupyterSandboxTool(workspace_dir=str(tmp_path), process_owner_id="owned")
         state.agent.tools["execute_code"] = tool
@@ -757,8 +816,8 @@ async def test_slow_real_kernel_stop_leaves_another_conversation_responsive(tmp_
             assert release.wait(2), "another conversation did not finish during kernel shutdown"
 
     try:
-        first = await host.new_session(str(tmp_path), session_id="slow-kernel")
-        peer = await host.new_session(str(tmp_path), session_id="peer")
+        first = await host.new_session(str(tmp_path))
+        peer = await host.new_session(str(tmp_path))
         tool = JupyterSandboxTool(workspace_dir=str(tmp_path), process_owner_id="slow-kernel")
         session = (InProcessKernelSession("a", tmp_path) if implementation == "in-process"
                    else JupyterKernelSession("a", tmp_path, object()))
@@ -791,9 +850,9 @@ async def test_reopening_preserves_only_effective_user_source_facts(tmp_path, mo
     host = adapter(tmp_path, CaptureLLM())
     host._MAX_IDLE_SESSIONS = 1
     try:
-        first = await host.new_session(str(tmp_path), session_id="facts", idle_session_resume=host_restores)
+        first = await host.new_session(str(tmp_path), idleSessionResume=host_restores)
         await host.prompt(**acp_params(request(first, "host-rendered input", "first")),
-                          input_context={"schemaVersion": 1, "userRequest": "Annual revenue is 120 million."})
+                          inputContext={"schemaVersion": 1, "userRequest": "Annual revenue is 120 million."})
         await host.prompt(**acp_params(request(first, "Discarded revenue is 999 million.", "second")))
         if edited:
             await host.prompt(**acp_params(request(first, "Keep the original revenue.", "replacement",
@@ -804,11 +863,11 @@ async def test_reopening_preserves_only_effective_user_source_facts(tmp_path, mo
         state.agent.session_log.replace_surface(
             [Message(role="user", content="synthetic-summary")], turn=3, step=1,
         )
-        await host.new_session(str(tmp_path), session_id="peer", idle_session_resume=host_restores)
+        await host.new_session(str(tmp_path), idleSessionResume=host_restores)
         await asyncio.gather(*tuple(host._retirements.values()))
         assert first.session_id not in host._sessions
         if host_restores:
-            await host.resume_session(str(tmp_path), first.session_id, idle_session_resume=True)
+            await host.resume_session(str(tmp_path), first.session_id, idleSessionResume=True)
         await host.prompt(**acp_params(request(first, "Continue with the original figures.", "followup")))
         state = host._sessions[first.session_id]
         assert "Annual revenue is 120 million." in state.source_text
@@ -860,8 +919,8 @@ async def test_real_kernel_close_failure_keeps_writer_and_peer_usable_over_acp(t
     try:
         await client.send_request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         sessions = [await client.send_request("session/new", {
-            "cwd": str(tmp_path), "mcpServers": [], "_meta": {"session_id": name},
-        }) for name in ("kernel", "peer")]
+            "cwd": str(tmp_path), "mcpServers": [],
+        }) for _ in range(2)]
         first, peer = [response["sessionId"] for response in sessions]
         state = host._sessions[first]
         store = state.agent.session_log
@@ -878,7 +937,7 @@ async def test_real_kernel_close_failure_keeps_writer_and_peer_usable_over_acp(t
         assert host._sessions[first] is state and not store._handle.closed
         assert kernel._km is manager and manager.has_kernel and tool.has_live_kernel
         with pytest.raises(SessionLogInUseError):
-            SessionLog.open(store.path.parent.parent, session_id="kernel", cwd=tmp_path)
+            SessionLog.open(store.path.parent.parent, session_id=first, cwd=tmp_path)
         reply = await asyncio.wait_for(client.send_request("session/prompt", {
             "sessionId": peer, "prompt": [{"type": "text", "text": "peer continues"}],
         }), 3)
@@ -887,7 +946,7 @@ async def test_real_kernel_close_failure_keeps_writer_and_peer_usable_over_acp(t
         assert attempts == 2 and not manager.has_kernel
         assert kernel._km is None and not tool.has_live_kernel
         assert first not in host._sessions and store._handle.closed
-        SessionLog.open(store.path.parent.parent, session_id="kernel", cwd=tmp_path).close()
+        SessionLog.open(store.path.parent.parent, session_id=first, cwd=tmp_path).close()
     finally:
         shutdown()
         await host.aclose()
@@ -927,9 +986,9 @@ async def test_idle_retirement_keeps_stalled_prompt_and_peer_independent(tmp_pat
         pass
 
     client = Connection(updates, StdioTransport(cr, cw))
-    async def bind(name):
+    async def bind():
         result = await client.send_request("session/new", {"cwd": str(tmp_path), "mcpServers": [],
-                                           "_meta": {"session_id": name, "idle_session_resume": True}})
+                                           "_meta": {"idleSessionResume": True}})
         return result["sessionId"]
 
     async def prompt(handle, text):
@@ -939,14 +998,14 @@ async def test_idle_retirement_keeps_stalled_prompt_and_peer_independent(tmp_pat
     try:
         info = await client.send_request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         assert info["agentCapabilities"]["sessionCapabilities"]["close"] == {}
-        first = await bind("stalled")
+        first = await bind()
         held = asyncio.create_task(prompt(first, "hold open"))
         await asyncio.wait_for(entered.wait(), 5)
         with pytest.raises(RequestError) as busy:
             await client.send_request("session/close", {"sessionId": first})
         assert busy.value.data["code"] == "SESSION_BUSY"
-        old = await bind("idle")
-        peer = await bind("peer")
+        old = await bind()
+        peer = await bind()
         assert (await asyncio.wait_for(prompt(peer, "independent"), 5))["stopReason"] == "end_turn"
         assert not held.done()
         with pytest.raises(RequestError) as cold:
