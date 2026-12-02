@@ -75,16 +75,21 @@ class DemoExperience:
         "entities": ["demo"], "fact_ids": ["F-1"], "scenario": "演示。", "content": "请核对。",
         "status": "active",
     }
+    long_content = "先核对路径。" * 400
+    observations = [observation, {
+        **observation, "observation_id": "O-2", "revision": 2, "fact_ids": ["F-1", "F-2"], "content": long_content,
+    }]
 
     async def directory(self, kind, criteria):
         assert kind == "observations" and criteria["entities"] == ["demo"]
-        return [self.observation]
+        return self.observations
 
     async def get(self, kind, ids):
-        if kind == "observations" and ids == ["O-1"]:
-            return [self.observation]
-        assert kind == "facts" and ids == ["F-1"]
-        return [{"fact_id": "F-1", "source_qa_id": "qa-1", "status": "active"}]
+        if kind == "observations":
+            assert ids == ["O-1", "O-2"]
+            return self.observations
+        assert kind == "facts" and ids == ["F-1", "F-2"]
+        return [{"fact_id": fid, "source_qa_id": "qa-1", "status": "active"} for fid in ids]
 
     async def aclose(self):
         pass
@@ -123,19 +128,22 @@ async def test_skill_recall_and_delivery_across_pages(tmp_path, monkeypatch, mod
         log.close()
 
     assert len(provider.requests) == 3
-    assert [(row["tool_call_id"], row["observations"][0]["observation_id"]) for row in recalls] == [
-        ("read-first", "O-1"), ("read-last", "O-1"),
+    assert [(row["tool_call_id"], [obs["observation_id"] for obs in row["observations"]]) for row in recalls] == [
+        ("read-first", ["O-1", "O-2"]), ("read-last", ["O-1", "O-2"]),
     ]
-    section = "\n\n## 操作经验\n\n- 演示。请核对。"
+    section = "\n\n## 操作经验\n\n- 演示。" + DemoExperience.long_content + "\n- 演示。请核对。"
     first = next(message for message in provider.requests[1] if message.tool_call_id == "read-first")
     last = next(message for message in provider.requests[2] if message.tool_call_id == "read-last")
     assert first.role == last.role == "tool"
-    assert section not in first.content
+    assert "## 操作经验" not in first.content
     if mode == "assist":
         assert last.content.endswith(section)
         record, = delivered
         assert record["tool_call_id"] == "read-last"
+        assert record["observations"] == [
+            {"observation_id": "O-2", "revision": 2}, {"observation_id": "O-1", "revision": 1},
+        ]
         assert record["sha256"] == sha256(section.encode()).hexdigest()
     else:
-        assert section not in last.content
+        assert "## 操作经验" not in last.content
         assert delivered == []

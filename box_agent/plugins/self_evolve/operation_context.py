@@ -15,15 +15,13 @@ from .skill_usage import SKILL_TOOLS, SkillUsage, SkillUse
 
 
 def experience_section(rows: list[dict]) -> tuple[str, list[dict]]:
-    section = '\n\n## 操作经验\n\n'
+    items = []
     included = []
     for row in sorted(rows, key=lambda r: (-len(set(r['fact_ids'])), r['observation_id'])):
-        item = ('\n' if included else '') + f"- {row['scenario']}{row['content']}"
-        if len(section) + len(item) > 2000:
-            break
-        section += item
+        items.append(f"- {row['scenario']}{row['content']}")
         included.append({'observation_id': row['observation_id'], 'revision': row['revision']})
-    return (section if included else ''), included
+    section = '\n\n## 操作经验\n\n' + '\n'.join(items) if items else ''
+    return section, included
 
 
 class OperationContext:
