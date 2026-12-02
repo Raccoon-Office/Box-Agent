@@ -1123,6 +1123,13 @@ class _SessionBinding:
     done: asyncio.Event = field(default_factory=asyncio.Event)
 
 
+@dataclass(frozen=True)
+class _DormantSession:
+    params: NewSessionRequest
+    # None keeps device wakes disabled when reopening a replay-only session.
+    device_wake_orgs: dict[str, str] | None = None
+
+
 @dataclass
 class _SessionReplay:
     request_id: int | str | None
@@ -1599,7 +1606,7 @@ class BoxACPAgent:
         # Legacy callers can continue using an issued handle directly. Only the
         # original connection-scoped binding survives eviction, never the Agent,
         # log, tool instances or conversation history. Desktop owns its own binding.
-        self._dormant: dict[str, NewSessionRequest] = {}
+        self._dormant: dict[str, _DormantSession] = {}
         self._waking_prompts: dict[str, tuple[str, asyncio.Event]] = {}
         from .mcp_apps import McpAppsACP
         self._mcp_apps = McpAppsACP(self._sessions, self._notify_mcp_status_changed)
@@ -2161,6 +2168,7 @@ class BoxACPAgent:
             (handle, state) for handle, state in self._sessions.items()
             if handle not in self._retirements and not state._closing and not state._mcp_apps_closing
             and not self._session_in_use(handle, state)
+            and handle not in self._session_title_tasks
             and handle not in browser_sessions
             and not (state.agent.session_log and state.agent.session_log.failed)
             and not getattr(state.agent.tools.get("execute_code"), "has_live_kernel", False)
@@ -2200,9 +2208,11 @@ class BoxACPAgent:
             try:
                 await self._release_session(handle, state, close_browser=not idle)
                 # A late device receipt can arrive before the host resumes the session.
-                has_device_receipts = state.device_delegations is not None and bool(state.device_delegations.operations)
+                broker = state.device_delegations
+                has_device_receipts = broker is not None and bool(broker.operations)
                 if idle and (not state.host_can_resume or has_device_receipts) and state.resume_params is not None:
-                    self._dormant[handle] = state.resume_params
+                    wake_orgs = broker.idle_wake_orgs() if broker is not None and state.device_auto_wake_enabled else None
+                    self._dormant[handle] = _DormantSession(state.resume_params, wake_orgs)
             finally:
                 self._retirements.pop(handle, None)
 
@@ -2235,14 +2245,17 @@ class BoxACPAgent:
             await self._wait_for_retirement(handle)
         binding = self._dormant.get(handle)
         if binding is not None:
-            if not device_event and (binding.field_meta or {}).get("idle_session_resume") is True:
+            if not device_event and (binding.params.field_meta or {}).get("idle_session_resume") is True:
                 return None
             await self._new_session_with_binding(
-                binding, session_id=handle, stored_id=self._upstream_from_handle(handle),
+                binding.params, session_id=handle, stored_id=self._upstream_from_handle(handle),
             )
         state = self._sessions.get(handle)
         if state is not None and (state._closing or state._mcp_apps_closing):
             raise _session_busy_error(handle, rebinding=True)
+        if state is not None and binding is not None and binding.device_wake_orgs is not None:
+            state.device_auto_wake_enabled = True
+            self._enable_device_approvals(state)
         return state
 
     def _retain_failed_cancelled_cleanup(self, key: int, retry: Callable[[], Awaitable[None]]) -> None:
@@ -3465,10 +3478,13 @@ class BoxACPAgent:
         state.resume_params = params.model_copy(update={"field_meta": binding})
         state.host_can_resume = meta.get("idle_session_resume") is True
         state.last_used = perf_counter()
-        self._dormant.pop(session_id, None)
+        dormant = self._dormant.pop(session_id, None)
         # Load and resume both rebind an existing log. Neither may wake before
         # resume selects its org; load stays replay-only until an execution request.
         state.device_auto_wake_enabled = not load_existing
+        if dormant is not None and dormant.device_wake_orgs is not None and state.device_delegations is not None:
+            for turn, org in dormant.device_wake_orgs.items():
+                state.device_delegations.bind_turn_org(turn, org)
         self._sessions[session_id] = state
         if not load_existing:
             self._start_session_title(session_id, state)
@@ -5437,7 +5453,7 @@ class BoxACPAgent:
         binding = self._dormant.get(session_id)
         return (self._device_delegation_receiver
                 or (state is not None and state.device_delegations is not None)
-                or (binding is not None and _device_enabled(binding.field_meta)))
+                or (binding is not None and _device_enabled(binding.params.field_meta)))
 
     async def cancel(self, session_id: str, **meta: Any) -> None:
         meta = request_metadata(meta)
@@ -7705,6 +7721,7 @@ class BoxACPAgent:
             log.warn("session/title_failed", session_id=session_id, error=type(exc).__name__)
         finally:
             self._session_title_tasks.pop(session_id, None)
+            self._trim_idle_sessions()
 
     async def _send(self, session_id: str, turn_id: str, update: Any, *, best_effort: bool = False) -> bool:
         owner = _prompt_owner.get()
