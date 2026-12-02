@@ -43,7 +43,7 @@ from contextlib import AsyncExitStack, aclosing, contextmanager, nullcontext, su
 from contextvars import ContextVar
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from functools import wraps
+from functools import partial, wraps
 from hashlib import sha256
 from pathlib import Path
 from threading import Event, current_thread, main_thread
@@ -4231,6 +4231,36 @@ class BoxACPAgent:
             return reply.outcome.option_id
         return None if "options" in approval else "deny"
 
+    async def _ask_device_grant(self, session_id: str, language: str, device_id: str,
+                                device_name: str, permission: str) -> bool:
+        from acp.schema import AllowedOutcome, PermissionOption, ToolCallUpdate
+
+        execute = permission == "execute"
+        if language == "en":
+            action = "run tasks" if execute else "view sessions"
+            title = f'Allow the cloud agent to {action} on "{device_name}"?'
+            grant, decline = "Enable for this account and continue", "Not now"
+        elif language == "ja":
+            action = "タスクを実行" if execute else "セッションを閲覧"
+            title = f"クラウドから「{device_name}」で{action}することを許可しますか？"
+            grant, decline = "このアカウントで有効にして続ける", "今回は許可しない"
+        else:
+            action = "执行任务" if execute else "查看会话"
+            title = f"允许云端在「{device_name}」上{action}？"
+            grant, decline = "为此账号持续开启并继续", "这次不开启"
+        reply = await self._conn.request_permission(
+            session_id=session_id,
+            tool_call=ToolCallUpdate(
+                tool_call_id=f"device-grant-{uuid4().hex}", title=title,
+                raw_input={"action": "grant_device_permission", "deviceId": device_id, "permission": permission},
+            ),
+            options=[
+                PermissionOption(option_id="grant", kind="allow_always", name=grant),
+                PermissionOption(option_id="decline", kind="reject_once", name=decline),
+            ],
+        )
+        return isinstance(reply.outcome, AllowedOutcome) and reply.outcome.option_id == "grant"
+
     def _schedule_device_wake(self, session_id: str, state: SessionState) -> None:
         broker = state.device_delegations
         if broker is None or state.device_wake_task is not None:
@@ -4981,6 +5011,15 @@ class BoxACPAgent:
             or (input_kind == "device_delegation_continuation" and user_decision_response is not None
                 and user_decision_response["trigger"] == "timeout")
         )
+        if state.device_delegations is not None:
+            source_device = _meta_string(prompt_meta, "sourceDeviceId")
+            interactive = (not runtime_input and input_kind not in _DEVICE_INPUT_KINDS
+                           and not any(prompt_meta.get(k) for k in ("auto_recovery", "scheduleTaskId", "billing_resume")))
+            state.device_delegations.bind_grant_turn(
+                turn_id, source_device if interactive else "",
+                partial(self._ask_device_grant, session_id, ui_language) if interactive else None,
+                lookup_unlisted=bool(self._device_approval_relay or source_device),
+            )
         if device_wake:
             broker = state.device_delegations
             async with session_write_lock(broker.log):
