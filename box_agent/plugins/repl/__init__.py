@@ -1,6 +1,7 @@
 """Optional session-owned REPL with a lightweight run context binding."""
 from __future__ import annotations
 
+import os
 import sys
 
 from box_agent.plugins.builtins import AgentRunBindingPort
@@ -8,19 +9,46 @@ from box_agent.plugins.descriptors import PluginDescriptor, PluginScope
 from .config import ReplConfig
 
 
-def prepare_repl(resources, *, allow_full_access: bool, cua_service=None):
+def prepare_repl(resources, *, permission_mode: str | None, cua_service=None):
     config = ReplConfig.model_validate(resources.context.config.plugins.get("repl", {}))
-    if not allow_full_access or sys.platform != "darwin" or not config.trusted_local_code:
+    if sys.platform != "darwin" or not config.trusted_local_code:
         return
-    capabilities = ["browser"]
-    if cua_service is not None and cua_service.config.enabled:
-        capabilities.append("cua")
+    from .worker_sandbox import sandbox_available
     from .runtime import ReplRuntime, resolve_node
     from .tools import create_tools
 
-    runtime = ReplRuntime(node=resolve_node(config.node_path), workspace=resources.context.workspace,
-                          cua_service=cua_service)
+    try:
+        node = resolve_node(config.node_path)
+    except (ValueError, OSError) as exc:
+        resources.context.emit("repl.unavailable", reason="node_unavailable", detail=str(exc))
+        resources.state["repl_unavailable_notice"] = (
+            "Computer Use and Browser REPL tools are unavailable in this session because "
+            "a usable Node.js executable could not be found. Check the host's Node runtime configuration."
+        )
+        return
+
+    sandboxed = permission_mode != "full_access"
+    if sandboxed and not sandbox_available():
+        resources.context.emit("repl.unavailable", reason="sandbox_unavailable")
+        resources.state["repl_unavailable_notice"] = (
+            "GUI REPL tools are unavailable in this session because the macOS worker sandbox is missing."
+        )
+        return
+
+    capabilities = ["browser"]
+    cua_permitted = permission_mode in {"unrestricted_filesystem", "full_access"}
+    recovery_only = (cua_permitted and cua_service is not None and not cua_service.config.enabled
+                     and os.environ.get("BOX_AGENT_CUA_RECOVERY_AVAILABLE") == "1")
+    if cua_permitted and cua_service is not None and cua_service.config.enabled:
+        capabilities.append("cua")
+    else:
+        cua_service = None
+    runtime = ReplRuntime(node=node, workspace=resources.context.workspace,
+                          cua_service=cua_service, sandboxed=sandboxed)
     resources.tools.extend(create_tools(runtime, capabilities=capabilities))
+    if recovery_only:
+        from .tools import ReplTool
+        resources.tools.append(ReplTool(runtime, "cua"))
     resources.cleanup.push_async_callback(runtime.close)
 
 

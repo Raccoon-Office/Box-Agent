@@ -168,15 +168,17 @@ def has_human_browser_handoff_intent(user_text: str | None) -> bool:
     )
 
 
-def has_recent_successful_browser_context(messages: Sequence[Message]) -> bool:
-    """Return whether the prior turn successfully used the real-browser context."""
+def _previous_turn(messages: Sequence[Message]) -> Sequence[Message]:
     user_indices = [index for index, message in enumerate(messages)
                     if message.role == "user" and message.source == "user"]
-    if len(user_indices) < 2:
-        return False
+    return messages[user_indices[-2] + 1 : user_indices[-1]] if len(user_indices) >= 2 else ()
 
-    previous_turn = messages[user_indices[-2] + 1 : user_indices[-1]]
-    for message in reversed(previous_turn):
+
+def has_recent_successful_browser_context(messages: Sequence[Message]) -> bool:
+    """Honor successful legacy tool messages and host-attested REPL operations."""
+    for message in reversed(_previous_turn(messages)):
+        if message.role == "tool" and message.user_browser_tab:
+            return True
         if (
             message.role != "tool"
             or (message.name or "") not in _BROWSER_CONTEXT_TOOLS
@@ -210,6 +212,8 @@ class BrowserToolIntentPolicy:
     allow_current_page: bool
     human_handoff: bool
     managed_browser_click_requested: bool = False
+    implicit_continuation: bool = False
+    continued_tab: str | None = None
 
     @classmethod
     def for_turn(
@@ -220,18 +224,23 @@ class BrowserToolIntentPolicy:
     ) -> "BrowserToolIntentPolicy":
         user_text = current_turn_text if current_turn_text is not None else _latest_user_text(messages)
         human_handoff = has_human_browser_handoff_intent(user_text)
+        implicit = is_browser_continuation(user_text)
+        continued_tab = next((m.user_browser_tab for m in reversed(_previous_turn(messages))
+                              if m.role == "tool" and m.user_browser_tab), None) if implicit else None
         allow_current_page = (
             has_explicit_current_page_intent(user_text)
             or human_handoff
             or _CONNECTOR_CONTEXT_RE.search(user_text or "") is not None
             or (
-                is_browser_continuation(user_text)
+                implicit
                 and has_recent_successful_browser_context(messages)
             )
         )
         return cls(
             allow_current_page=allow_current_page,
             human_handoff=human_handoff,
+            implicit_continuation=implicit,
+            continued_tab=continued_tab,
             managed_browser_click_requested=any(
                 _CLICK_REQUEST_RE.search(clause) and not _CLICK_WITHHELD_RE.search(clause)
                 for clause in re.split(r"[\n，。！？；,;!?]|\.\s+", user_text or "")

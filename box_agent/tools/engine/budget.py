@@ -172,6 +172,25 @@ class ToolBudgetState:
             if is_visual_deliverable_path(path)
         )
 
+    def screenshot_budget_error(self, url: str | None) -> str | None:
+        page_key = local_browser_page_key(url)
+        if page_key and self.local_page_screenshot_counts.get(page_key, 0) >= LOCAL_PAGE_SCREENSHOT_HARD_LIMIT:
+            return local_page_screenshot_budget_message(page_key, LOCAL_PAGE_SCREENSHOT_HARD_LIMIT)
+        return None
+
+    def observe_browser_repl_operation(
+        self, name: str, url: str | None, result: Any, *, workspace_dir: str,
+    ) -> None:
+        """Account for the observed tab without changing the legacy direct-tool cursor."""
+        if not url or not is_local_url(url):
+            return
+        previous = self.browser_on_local_url, self.last_local_browser_url
+        self.browser_on_local_url, self.last_local_browser_url = True, url
+        try:
+            self.observe_completed_call(name, {"url": url}, result, workspace_dir=workspace_dir)
+        finally:
+            self.browser_on_local_url, self.last_local_browser_url = previous
+
     def reserve(
         self,
         tool_name: str,
@@ -184,15 +203,9 @@ class ToolBudgetState:
         visual_count = self.visual_deliverable_count()
         if visual_count > 0:
             if tool_name == "managed_browser_take_screenshot" and self.browser_on_local_url:
-                page_key = local_browser_page_key(self.last_local_browser_url)
-                if (
-                    page_key is not None
-                    and self.local_page_screenshot_counts.get(page_key, 0)
-                    >= LOCAL_PAGE_SCREENSHOT_HARD_LIMIT
-                ):
-                    return False, local_page_screenshot_budget_message(
-                        page_key, LOCAL_PAGE_SCREENSHOT_HARD_LIMIT
-                    )
+                error = self.screenshot_budget_error(self.last_local_browser_url)
+                if error:
+                    return False, error
             elif tool_name == "inspect_images" and arguments is not None:
                 non_input_paths = extract_non_input_inspect_paths(
                     arguments,

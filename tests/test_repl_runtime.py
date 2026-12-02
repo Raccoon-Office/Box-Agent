@@ -1,8 +1,11 @@
 """Real Node worker tests with recording backends; no GUI or Driver required."""
 import asyncio
 import json
+import os
 from pathlib import Path
 import shutil
+import socket
+import sys
 import subprocess
 import time
 from types import SimpleNamespace
@@ -33,14 +36,29 @@ def test_repl_uses_host_node_without_path_lookup(monkeypatch, tmp_path):
     from box_agent.plugins.repl.runtime import resolve_node
 
     host = tmp_path / "node"
-    host.touch()
+    host.touch(mode=0o700)
     monkeypatch.setenv("BOX_AGENT_NODE", str(host))
     monkeypatch.setattr(shutil, "which", lambda name: pytest.fail("Host Node must take precedence"))
     assert resolve_node(None) == str(host)
     configured = tmp_path / "configured-node"
-    configured.touch()
+    configured.touch(mode=0o700)
     assert resolve_node(str(configured)) == str(configured)
+    if os.name == "posix":
+        configured.chmod(0o600)
+        with pytest.raises(ValueError, match="not executable"):
+            resolve_node(str(configured))
     host.unlink()
+    with pytest.raises(ValueError, match="Node runtime missing"):
+        resolve_node(None)
+
+
+def test_repl_without_configured_managed_or_system_node_reports_missing(monkeypatch):
+    from box_agent.plugins.repl.runtime import resolve_node
+    from box_agent.tools.runtime import NodeRuntimeManager
+
+    monkeypatch.delenv("BOX_AGENT_NODE", raising=False)
+    monkeypatch.setattr(NodeRuntimeManager, "discover", lambda self: SimpleNamespace(available=False))
+    monkeypatch.setattr(shutil, "which", lambda name: None)
     with pytest.raises(ValueError, match="Node runtime missing"):
         resolve_node(None)
 
@@ -95,6 +113,64 @@ async def runtime(tmp_path):
 async def js(runtime, code, mode="managed", timeout_ms=3000, context=None):
     tool = create_tools(runtime)[2]
     return await tool.invoke({"mode": mode, "code": code, "timeout_ms": timeout_ms}, context=context)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires the macOS sandbox")
+@pytest.mark.asyncio
+async def test_confined_gui_worker_dispatches_browser_and_native_calls(runtime, monkeypatch):
+    from unittest.mock import AsyncMock
+    from box_agent._vendor.mac_cua.cua_adapter import cua_adapter
+    from tests.test_cua_adapter_port import FakeDriver
+
+    runtime.sandboxed = True
+    runtime.turn_text = "Read my current browser page."
+    for mode, content in (("managed", "button [ref=e1]"),
+                          ("user", '{"ok":true,"data":{"elements":[]}}')):
+        snapshot = RecordingTool(mode + "_browser_snapshot", content)
+        runtime.agent.tools[snapshot.name] = snapshot
+        result = await js(runtime, f"const b = await cua.getBrowser('{mode}'); await b.getTab('current')", mode=mode)
+        assert result.success, result.error
+        assert len(snapshot.calls) == 1
+
+    # The Driver stays in the parent. The isolated JS worker only sends RPC.
+    driver = FakeDriver()
+    monkeypatch.setattr(cua_adapter, "McpClient", lambda *args, **kwargs: driver)
+    runtime.cua_service = SimpleNamespace(prepare=AsyncMock(), driver_command=lambda: [])
+    result = await create_tools(runtime)[0].invoke({"code": "await cua.listApps()"})
+    assert result.success, result.error
+    assert any(name == "list_apps" for name, _ in driver.calls)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires the macOS sandbox")
+@pytest.mark.asyncio
+async def test_confined_worker_denies_direct_host_io_and_keeps_js_bindings(runtime, tmp_path):
+    runtime.sandboxed = True
+    marker = tmp_path / "marker"
+    marker.write_text("original")
+    path = json.dumps(str(marker))
+    for expression in (
+        f"require('node:fs').readFileSync({path})",
+        f"require('node:fs').writeFileSync({path}, 'changed')",
+        "require('node:child_process').execFileSync('/usr/bin/true')",
+    ):
+        denied = await js(runtime, expression)
+        assert not denied.success and any(code in denied.error for code in ("EPERM", "EACCES")), denied
+    assert marker.read_text() == "original"
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        denied = await js(runtime, f"""
+            await new Promise((resolve, reject) => {{
+                const sock = require('node:net').connect({port}, '127.0.0.1');
+                sock.once('connect', () => {{ sock.destroy(); resolve(); }});
+                sock.once('error', reject);
+            }})
+        """)
+        assert not denied.success and any(code in denied.error for code in ("EPERM", "EACCES")), denied
+    assert (await js(runtime, "const n = 23")).success
+    assert (await js(runtime, "nodeRepl.write(n * 7)")).content == "161"
 
 
 @pytest.mark.asyncio
@@ -1113,3 +1189,97 @@ def test_vendor_matches_its_source_and_patch_manifest():
     for patch in manifest["patches"]:
         assert hashlib.sha256((root / "scripts/mac_cua_patches" / patch["file"]).read_bytes()).hexdigest() == patch["sha256"]
     assert not (vendor / "cua_adapter/cua_browser.py").exists()
+
+
+@pytest.mark.asyncio
+async def test_cua_readiness_failure_has_host_receipt_before_worker_dispatch(runtime, monkeypatch):
+    from unittest.mock import AsyncMock
+    tool = create_tools(runtime)[0]
+    monkeypatch.setattr(runtime, "_service", lambda *args: pytest.fail("worker started"))
+    for service in (None, SimpleNamespace(prepare=AsyncMock(side_effect=RuntimeError("Driver offline")))):
+        runtime.cua_service = service
+        result = await tool.invoke({"code": "await cua.listApps()"})
+        assert not result.success
+        assert result.raw_output == {
+            "type": "runtime_component_required", "schema_version": 1,
+            "component_id": "computer-use", "code": "CUA_SETUP_REQUIRED",
+        }
+
+
+@pytest.mark.asyncio
+async def test_user_continuation_uses_only_previous_connector_tab(runtime):
+    from box_agent.schema import Message
+    from box_agent.tools.engine.results import ToolResultPipelineInput, process_tool_result
+    from box_agent.tool_result_storage import ToolResultStorage
+
+    identity = "dddddddd-aaaa-4444-9999-000000000001:17"
+    data = {"url": "https://example.test/", "content": "private body", "metadata": {"tabBinding": identity}}
+    envelope = json.dumps({"ok": True, "source": "browser_connector", "data": data})
+    opened = RecordingTool("user_browser_open_tab_and_read", envelope)
+    snapshot = RecordingTool("user_browser_snapshot", json.dumps({
+        "ok": True, "source": "browser_connector", "data": {"tabBinding": identity, "elements": []},
+    }))
+    snapshot.parameters = {"type": "object", "properties": {"expected_tab": {"type": "string"}}}
+    runtime.agent.tools = {t.name: t for t in (opened, snapshot)}
+    messages = runtime.agent.messages
+    messages.append(Message(role="user", content="Open https://example.test/ in my browser"))
+    first = await js(runtime, "var b = await cua.getBrowser('user'); await b.openAndRead('https://example.test/');", "user")
+    assert first.success and first._user_browser_tab == identity and identity not in first.content
+    history = process_tool_result(ToolResultPipelineInput(
+        messages=messages, tool_call_id="first", tool_name="browser_repl_js", arguments={"mode": "user"},
+        result=first, visible_content=first.content, visible_error=None,
+        result_storage=ToolResultStorage(runtime.workspace),
+    )).tool_message
+    messages.extend([Message.model_validate_json(history.model_dump_json()), Message(role="user", content="继续")])
+    query = "await b.getTab('current');"
+    assert (await js(runtime, query, "user")).success
+    assert snapshot.calls[-1][0] == {"expected_tab": identity}
+    snapshot.content = '{"ok":true,"source":"browser_connector","data":{"elements":["unrelated secret"]}}'
+    refused = await js(runtime, query, "user")
+    assert not refused.success and "unrelated secret" not in refused.error
+    snapshot.parameters = {"type": "object", "properties": {}}
+    assert not (await js(runtime, query, "user")).success
+    assert len(snapshot.calls) == 2  # no unguarded dispatch to older Gateway
+    messages[-2] = Message(role="tool", name="browser_repl_js", content=envelope)
+    assert not (await js(runtime, query, "user")).success
+    assert len(snapshot.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_managed_local_qa_counts_real_operations_in_a_failing_cell(runtime):
+    import base64
+    from io import BytesIO
+    from PIL import Image
+    from box_agent.tools.engine.budget import ToolBudgetState, LOCAL_PAGE_SCREENSHOT_HARD_LIMIT
+    from box_agent.tools.engine.convergence import local_browser_page_key
+    from box_agent.tools.base import ToolInvocationContext
+
+    image = BytesIO()
+    Image.new("RGB", (1, 1)).save(image, format="PNG")
+    class Screenshot(RecordingTool):
+        async def execute(self, **arguments):
+            self.calls.append(arguments)
+            return ToolResult(success=True, image_content=[{"data": base64.b64encode(image.getvalue()).decode(),
+                                                           "media_type": "image/png"}])
+
+    url = "http://localhost:8000/index.html"
+    tabs = RecordingTool("managed_browser_tabs", f"### Result\n- 0: (current) [Preview]({url})")
+    shot = Screenshot("managed_browser_take_screenshot")
+    snapshot = RecordingTool("managed_browser_snapshot", "Preview")
+    runtime.agent.tools = {t.name: t for t in (tabs, snapshot, shot)}
+    budget = ToolBudgetState({}, None, None, 3)
+    budget.deliverable_verified_since_write[str(runtime.workspace / "index.html")] = False
+    ctx = ToolInvocationContext(browser_qa_budget=budget)
+    output = await js(runtime, "var b = await cua.getBrowser('managed'); var t = await b.getTab('current'); "
+                      "await t.getScreenshot(); throw Error('later');", context=ctx)
+    assert not output.success and "later" in output.error
+    assert budget.post_deliverable_browser_qa_calls == 1
+    key = local_browser_page_key(url)
+    assert budget.local_page_screenshot_counts[key] == 1
+    budget.local_page_screenshot_counts[key] = LOCAL_PAGE_SCREENSHOT_HARD_LIMIT
+    assert not (await js(runtime, "await t.getScreenshot();", context=ctx)).success
+    assert len(shot.calls) == 1
+    tabs.content = "### Result\n- 0: (current) [Remote](https://example.com/)"
+    assert (await js(runtime, "await t.getState(); await t.getScreenshot();", context=ctx)).success
+    assert budget.post_deliverable_browser_qa_calls == 1
+    assert budget.local_page_screenshot_counts[key] == LOCAL_PAGE_SCREENSHOT_HARD_LIMIT

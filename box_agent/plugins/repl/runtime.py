@@ -14,13 +14,13 @@ import threading
 import time
 from typing import Any
 
-from anyio import fail_after
+from anyio import fail_after, move_on_after
 
 from box_agent.tools.base import ToolInvocationContext, ToolResult, check_tool_cancellation
 from box_agent.tools.browser_intent import BrowserToolIntentPolicy
 from box_agent.tools.browser_runtime_scope import current_browser_host_binding
 from box_agent.tools.engine.execution import invoke_tool_once
-from .browser import BrowserBackend
+from .browser import BrowserBackend, active_tab_url, managed_screenshot, user_tab_receipt
 
 
 def native_window_command() -> list[str]:
@@ -40,8 +40,9 @@ class Realm:
 
 
 class ReplRuntime:
-    def __init__(self, *, node: str, workspace: Path, cua_service=None):
+    def __init__(self, *, node: str, workspace: Path, cua_service=None, sandboxed: bool = False):
         self.node, self.workspace, self.cua_service = node, workspace, cua_service
+        self.sandboxed = sandboxed
         self.realms: dict[str, Realm] = {}
         self.agent = None
         self.turn_text = None
@@ -83,6 +84,17 @@ class ReplRuntime:
             self.uploads.enter_context(staging.pop_all())
         return staged
 
+    async def _managed_page_url(self, context, deadline):
+        """Optional accounting must leave time for the requested operation."""
+        try:
+            tool, _ = self._resolve("managed_browser_tabs")
+        except ValueError:
+            return None
+        with move_on_after(min(1.0, max(0.0, deadline - time.monotonic()) / 4)):
+            result = await invoke_tool_once(tool, {"action": "list"}, context)
+            return active_tab_url(result)
+        return None
+
     async def _invoke(self, realm, name, args, deadline, expected):
         cell = realm.cell
         async with self.operation_lock:
@@ -104,10 +116,38 @@ class ReplRuntime:
             issue = policy.tool_call_error(name, args)
             if issue:
                 raise ValueError(issue)
+            expected_tab = None
+            if name.startswith("user_browser_") and policy.implicit_continuation:
+                expected_tab = policy.continued_tab
+                if (not expected_tab or name == "user_browser_open_tab_and_read"
+                        or "expected_tab" not in tool.parameters.get("properties", {})):
+                    raise ValueError("CURRENT_PAGE_INTENT_REQUIRED: cannot bind this operation to the "
+                                     "previous tab. Ask the user to confirm the current page.")
+                args = {**args, "expected_tab": expected_tab}
             # No recursive call_tool, no raw MCP client: retain tool validation,
             # capability gates, leases, cancellation and private host binding.
             with fail_after(max(0.001, deadline - time.monotonic())):
+                budget = cell["context"].browser_qa_budget
+                track = (budget is not None and budget.deliverable_verified_since_write and name in {
+                    "managed_browser_snapshot", "managed_browser_evaluate",
+                    "managed_browser_navigate", "managed_browser_take_screenshot",
+                })
+                url = None
+                if track and name == "managed_browser_take_screenshot":
+                    url = await self._managed_page_url(cell["context"], deadline)
+                    if error := budget.screenshot_budget_error(url):
+                        raise ValueError(error)
                 result = await invoke_tool_once(tool, args, cell["context"])
+                if result.success and not result.permission_request:
+                    if name == "managed_browser_take_screenshot":
+                        result.image_content = [await asyncio.to_thread(managed_screenshot, result)]
+                    if track:
+                        if name != "managed_browser_take_screenshot":
+                            url = await self._managed_page_url(cell["context"], deadline)
+                        budget.observe_browser_repl_operation(name, url, result, workspace_dir=str(self.workspace))
+            if name.startswith("user_browser_") and result.success and not result.permission_request:
+                if binding := user_tab_receipt(result, name, expected_tab):
+                    cell["user_tab"] = binding
             cell["receipts"].append({"tool": name, "success": result.success})
             return result, generation
 
@@ -115,6 +155,7 @@ class ReplRuntime:
         from box_agent._vendor.mac_cua.cua_adapter import cua_adapter as native
         from box_agent._vendor.mac_cua.cua_adapter.cua_service import ReplService
         from .documentation import manual
+        from .worker_sandbox import sandbox_command
 
         def invoke(name, args, deadline, expected):
             cell = realm.cell
@@ -154,15 +195,18 @@ class ReplRuntime:
             if log_path is not None:
                 evidence_dir = Path(log_path).parent / "cua-evidence"
 
+        script = Path(native.__file__).with_name("cua_repl.mjs")
+        env_keys = ("LANG",) if self.sandboxed else ("PATH", "LANG", "TMPDIR")
         return ReplService(
-            driver, self.node, Path(native.__file__).with_name("cua_repl.mjs"),
+            driver, self.node, script,
+            worker_command=sandbox_command(self.node, script) if self.sandboxed else None,
             evidence_dir=evidence_dir,
             capability=capability, documentation=manual(capability, mode),
             browser_backend_factory=(lambda: BrowserBackend(
                 mode, invoke, workspace=self.workspace, stage_upload=self._stage_upload,
             )) if mode else None,
-            dispatch_check=check, worker_cwd=str(self.workspace),
-            worker_env={key: os.environ[key] for key in ("PATH", "LANG", "TMPDIR") if key in os.environ},
+            dispatch_check=check, worker_cwd="/" if self.sandboxed else str(self.workspace),
+            worker_env={key: os.environ[key] for key in env_keys if key in os.environ},
             adapter_factory=lambda *args, **kwargs: native.Adapter(
                 *args, native_command=native_window_command(), **kwargs),
             action_error=native.ActionError, result_data=native.data,
@@ -176,9 +220,16 @@ class ReplRuntime:
         realm = self.realms.setdefault(mode or capability, Realm())
         async with realm.lock:
             if capability == "cua":
-                if self.cua_service is None:
-                    return ToolResult(success=False, error="CUA runtime is not configured; prepare Desktop control first")
-                await self.cua_service.prepare()
+                try:
+                    if self.cua_service is None:
+                        raise RuntimeError("Desktop control is disabled or unavailable")
+                    await self.cua_service.prepare()
+                except (ValueError, RuntimeError, OSError, asyncio.TimeoutError) as exc:
+                    from box_agent.tools.runtime_components import runtime_component_required
+                    return runtime_component_required(
+                        "computer-use", code="CUA_SETUP_REQUIRED", message=str(exc),
+                        guidance="Check Desktop Control installation, permissions and service status before retrying.",
+                    )
             if realm.service is None:
                 realm.service = self._service(capability, mode, realm)
             realm.cell = {"loop": asyncio.get_running_loop(), "contextvars": contextvars.copy_context(),
@@ -193,6 +244,7 @@ class ReplRuntime:
                 success = not output.get("isError", False)
                 result = ToolResult(success=success, content=text, error=None if success else text,
                                     raw_output={"operations": realm.cell["receipts"]})
+                result._user_browser_tab = realm.cell.get("user_tab")
                 images = [part for part in parts if part.get("type") == "image"]
                 if images and capability == "cua":
                     from box_agent.plugins.cua.wiring import adapt_repl_screenshots
@@ -257,11 +309,13 @@ class ReplRuntime:
 def resolve_node(configured: str | None) -> str:
     configured = configured or os.environ.get("BOX_AGENT_NODE")
     if configured:
-        node = str(Path(configured).expanduser())
+        node = os.path.expanduser(configured)
     else:
         from box_agent.tools.runtime import NodeRuntimeManager
         runtime = NodeRuntimeManager().discover()
         node = runtime.executable_path if runtime.available else shutil.which("node")
     if not node or not Path(node).is_file():
         raise ValueError("Node runtime missing; configure plugins.repl.node_path (no automatic download)")
+    if not os.access(node, os.X_OK):
+        raise ValueError("Node runtime is not executable; check the configured executable's permissions")
     return str(node)

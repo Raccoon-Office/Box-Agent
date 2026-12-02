@@ -5,9 +5,17 @@ Models operate pages through `browser_repl_js`. Its `mode` selects `managed`
 internal. Discovery and execution enforce this boundary, including calls with
 previously issued tool references.
 
-Browser REPL requires macOS, full session access, and
-`plugins.repl.trusted_local_code: true`. Standard sessions can chat without
-browser actions. New configurations can omit the retired `plugins.repl.enabled`
+A short user-browser follow-up such as “继续” uses the tab identity returned by a
+successful connector operation in the immediately preceding turn. The extension
+checks the active tab before reading or acting. Switching to another tab, even
+one with the same URL, requires returning to the original tab or explicitly
+asking to use the current page. Older connectors can still handle explicit
+current-page requests but cannot authorize an implicit continuation.
+
+Browser REPL requires macOS and `plugins.repl.trusted_local_code: true`.
+Both browser modes work in standard, unrestricted-filesystem and full-access ACP
+sessions. Standard and unrestricted-filesystem sessions confine the Node worker
+with the macOS sandbox. Browser actions still go through the selected backend. New configurations can omit the retired `plugins.repl.enabled`
 key. When migrating a profile that explicitly set it to false, set
 `trusted_local_code: false` to preserve its opt-out before removing the key.
 

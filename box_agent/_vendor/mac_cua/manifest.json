@@ -35,7 +35,7 @@
       "source_sha256": "2b741784ffe7ec633906f6b46454273d87b578af46bb4a7d862f6829aeb2a947"
     },
     "cua_adapter/cua_service.py": {
-      "sha256": "40d1107e43bfd878b5eb285741efeef5f0aa6d22ffaf2a2ecc65f84920e42add",
+      "sha256": "57705f5fab59cb8e425033e9698092b5af4e73ee1a9f02245d6aadd4b70c3984",
       "source_sha256": "5c53f38a72cd54ae0031a1e6eaad371b96e285008fa3a8b982e0a4a3d5829dc8"
     },
     "cua_adapter/cua_windows.py": {
@@ -123,6 +123,10 @@
     {
       "file": "0018-tab-press-key-text-hint.patch",
       "sha256": "8810d64dbe5ca29733642418e8b0f29738d1ee248158c57e6ad3db09c5b140dd"
+    },
+    {
+      "file": "0019-host-confined-worker-command.patch",
+      "sha256": "e08aaa70e18706f01a68f88ed104458634acd868fbb3dccb58c81bd3888f9181"
     }
   ],
   "source_branch": "dev/codex_v2.0",

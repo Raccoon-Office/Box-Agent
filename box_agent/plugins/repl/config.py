@@ -1,4 +1,4 @@
-"""Explicit opt-in for a local-code runtime, not a JavaScript sandbox."""
+"""Host opt-in for GUI JavaScript. Session policy controls worker isolation."""
 from pydantic import BaseModel, ConfigDict, TypeAdapter, model_validator
 
 

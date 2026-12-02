@@ -87,6 +87,56 @@ def _action_inventory(header: str) -> tuple[tuple[str, ...], int] | None:
     return None
 
 
+def user_tab_receipt(result: ToolResult, operation: str, expected: str | None) -> str | None:
+    """Read the connector-owned field; page text and JS output never grant scope."""
+    try:
+        payload = json.loads(result.content)
+    except (TypeError, ValueError):
+        payload = None
+    binding = None
+    if isinstance(payload, dict) and payload.get("ok") is True and payload.get("source") == "browser_connector":
+        data = payload.get("data")
+        if isinstance(data, dict):
+            container = data.get("metadata") if operation in {
+                "user_browser_read_current_page", "user_browser_open_tab_and_read",
+            } else data
+            if isinstance(container, dict) and "tabBinding" in container:
+                candidate = container.pop("tabBinding")
+                if isinstance(candidate, str) and re.fullmatch(r"[0-9a-f-]{36}:[0-9]{1,12}", candidate):
+                    binding = candidate
+                # The JS facade needs the page data only.
+                result.content = json.dumps(payload, ensure_ascii=False)
+    if expected and binding != expected:
+        raise ValueError("CURRENT_PAGE_INTENT_REQUIRED: connector did not confirm the previous tab")
+    return binding
+
+
+def active_tab_url(result: ToolResult) -> str | None:
+    if result.success and not result.permission_request:
+        try:
+            return next((row["url"] for row in _tab_rows(_result_text(result.content)) if row["active"]), None)
+        except ValueError:
+            pass
+    return None
+
+
+def managed_screenshot(result: ToolResult) -> dict:
+    images = (result.raw_output or {}).get("mcp_inline_images", [])
+    if not images:
+        images = result.image_content or []
+    if not images:
+        raise ValueError("ScreenshotUnavailable: backend returned no inline image")
+    image = images[0]
+    from box_agent.plugins.cua.image_encoding import encode_canonical_cua_image
+    canonical = encode_canonical_cua_image(
+        image.get("data", ""), image.get("mime_type") or image.get("media_type") or "image/png",
+        preserve_geometry=True,
+    )
+    if not canonical:
+        raise ValueError("ScreenshotUnavailable: invalid backend image")
+    return canonical
+
+
 def _click_options(options: Any) -> dict:
     if not isinstance(options, dict) or options.keys() - {"button", "doubleClick", "modifiers"}:
         raise ValueError("InvalidClickOptions: use button, doubleClick or modifiers")
@@ -434,19 +484,7 @@ class BrowserBackend:
             state = self._observe(deadline, handle) if method.endswith("AndScreenshot") else {"state": {}}
             expected = self.generation if index is not None else None
             result, _ = self._call("take_screenshot", {"type": "png"}, deadline, expected=expected)
-            images = (result.raw_output or {}).get("mcp_inline_images", [])
-            if not images:
-                images = result.image_content or []
-            if not images:
-                raise ValueError("ScreenshotUnavailable: backend returned no inline image")
-            image = images[0]
-            from box_agent.plugins.cua.image_encoding import encode_canonical_cua_image
-            canonical = encode_canonical_cua_image(
-                image.get("data", ""), image.get("mime_type") or image.get("media_type") or "image/png",
-                preserve_geometry=True,
-            )
-            if not canonical:
-                raise ValueError("ScreenshotUnavailable: invalid backend image")
+            canonical = result.image_content[0]
             state["state"]["pixels"] = {"width": canonical["width"], "height": canonical["height"]}
             state["image"] = {"type": "image", "data": canonical["data"], "mimeType": canonical["media_type"]}
             return state
