@@ -174,14 +174,8 @@ class ConnectorDiscovery:
             connector_id = entry["id"]
             if connector_id != "seko" and not entry["configured"] and connector_id not in selected:
                 continue
-            status = entry["status"]
-            if (entry["configured"] and not entry["enabled"]
-                    and status != "unauthorized" and status not in _TRANSITIONAL):
-                status = "disabled"
-            if connector_id not in selected:
-                status += " (not selected)"
             name = escape(" ".join(entry["name"].splitlines()), quote=False)
-            rows.append((connector_id, name, status))
+            rows.append((connector_id, name, entry["status"]))
         return tuple(rows)
 
     def permitted(self, connector_id: str) -> bool:

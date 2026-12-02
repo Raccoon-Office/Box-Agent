@@ -137,11 +137,11 @@ async def test_acp_injects_picker_and_seko_states_and_supersedes_changed_snapsho
         await prompt(host, session.sessionId, "第一轮", metadata=metadata)
         content = user_content("第一轮")
         assert "<connector-status>" in content
-        assert "mubu 幕布: unauthorized (not selected)" in content
-        assert "dida 滴答清单: connected (not selected)" in content
-        assert "off 已关闭: disabled" in content
+        assert "mubu 幕布: unauthorized" in content.splitlines()
+        assert "dida 滴答清单: connected" in content.splitlines()
+        assert "off 已关闭: connected" in content.splitlines()
         assert "pending 正在连接: connecting" in content
-        assert "seko Seko 画布: disconnected (not selected)" in content.splitlines()
+        assert "seko Seko 画布: disconnected" in content.splitlines()
         assert "仅市场可见" not in content
         discovery = host._sessions[session.sessionId].agent.connector_discovery
         assert not discovery.permitted("dida")
