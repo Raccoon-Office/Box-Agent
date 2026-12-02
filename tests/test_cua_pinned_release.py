@@ -13,8 +13,8 @@ from box_agent.plugins.cua.ready_tool import CuaService, create_cua_service
 
 @pytest.fixture
 def package(tmp_path, monkeypatch):
-    monkeypatch.setattr(release.sys, "platform", "darwin")
-    monkeypatch.setattr(release.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr("sys.platform", "darwin")
+    monkeypatch.setattr("platform.machine", lambda: "arm64")
     root = tmp_path / "installed"
     monkeypatch.setenv("RACCOON_CUA_RESOURCE_DIR", str(root))
     driver = tmp_path / "payload/CuaDriver.app/Contents/MacOS/cua-driver"
@@ -268,8 +268,8 @@ def test_non_repl_platform_install_reports_standalone_scope(monkeypatch, capsys)
     from box_agent import cli
     from box_agent.tools import cua_install as installer
 
-    monkeypatch.setattr(release.sys, "platform", "linux")
-    monkeypatch.setattr(installer, "install_cua", lambda: Path("/installed/cua-driver"))
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr(installer, "install_cua", lambda **kwargs: Path("/installed/cua-driver"))
     monkeypatch.setattr("sys.argv", ["box-agent", "install-cua"])
     assert cli.main() == 0
     assert "standalone Driver" in capsys.readouterr().out

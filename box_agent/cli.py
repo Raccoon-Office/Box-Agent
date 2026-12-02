@@ -2927,17 +2927,11 @@ def main() -> int:
         from tarfile import TarError
         from zipfile import BadZipFile
 
-        from box_agent.plugins.cua.pinned_release import install_release, supports_pinned_release
-        from box_agent.tools.cua_install import install_cua
+        from box_agent.tools.cua_install import install_cua, supports_pinned_release
         try:
             print("Preparing CuaDriver (reuse verified installation or download)...", flush=True)
-            if args.archive or args.manifest or args.allow_development_signature:
-                if not (args.archive and args.manifest):
-                    raise ValueError("Supply both --archive and --manifest for a local Driver release")
-                driver = install_release(args.archive, args.manifest,
-                                         allow_development=args.allow_development_signature)
-            else:
-                driver = install_cua()
+            driver = install_cua(archive=args.archive, manifest=args.manifest,
+                                 allow_development=args.allow_development_signature)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, TarError, BadZipFile) as error:
             print(f"CUA installation failed: {error}")
             if isinstance(error, RuntimeError) and not args.archive:

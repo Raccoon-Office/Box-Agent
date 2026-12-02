@@ -205,7 +205,7 @@ def test_checksum_failure_does_not_publish_or_fall_back(isolated_root, monkeypat
 def test_cli_install_runs_without_agent_or_model_config(monkeypatch, capsys):
     from box_agent import cli
     monkeypatch.setattr("sys.argv", ["box-agent", "install-cua"])
-    monkeypatch.setattr(installer, "install_cua", lambda: Path("/fixture/cua-driver"))
+    monkeypatch.setattr(installer, "install_cua", lambda **kwargs: Path("/fixture/cua-driver"))
     assert cli.main() == 0
     assert "CuaDriver ready" in capsys.readouterr().out
 
@@ -213,7 +213,7 @@ def test_cli_install_runs_without_agent_or_model_config(monkeypatch, capsys):
 def test_cli_install_reports_failure(monkeypatch, capsys):
     from box_agent import cli
     monkeypatch.setattr("sys.argv", ["box-agent", "install-cua"])
-    def fail():
+    def fail(**kwargs):
         raise ValueError("SHA-256 mismatch")
     monkeypatch.setattr(installer, "install_cua", fail)
     assert cli.main() == 1
