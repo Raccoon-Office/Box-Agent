@@ -223,9 +223,10 @@ def install_fixture(acp, root):
 
     history_messages = SessionLog.history_messages
     replay_gate = root / "replay-gate"
+    replaying_history = ContextVar("desktop_test_replaying_history", default=False)
 
     def gated_history_messages(log, *, events=None, checkpoint=None):
-        if replay_gate.exists() and replay_gate.read_text() == log.header["id"]:
+        if replaying_history.get() and replay_gate.exists() and replay_gate.read_text() == log.header["id"]:
             (root / "replay-preparing").touch()
             while replay_gate.exists():
                 if checkpoint is not None:
@@ -317,6 +318,14 @@ def install_fixture(acp, root):
     class Adapter(original):
         def __init__(self, conn, *args, **kwargs):
             super().__init__(Connection(conn), *args, **kwargs)
+
+        async def load_session(self, *args, **kwargs):
+            # Stall only load/replay, not the source facts needed by a plain resume.
+            token = replaying_history.set(True)
+            try:
+                return await super().load_session(*args, **kwargs)
+            finally:
+                replaying_history.reset(token)
 
         def _llm_for_binding(self, binding):
             # Host bindings are retained on the session, but this opt-in test
