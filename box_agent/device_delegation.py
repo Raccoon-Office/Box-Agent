@@ -497,6 +497,15 @@ class DeviceDelegations:
         return (record["parentTurnId"] not in self.stopped_turns
                 and record["operationId"] not in self.discarded_operations)
 
+    def has_live_work(self) -> bool:
+        """Keep the event receiver available while device work is outstanding."""
+        return bool(self.pending) or any(
+            op not in self.discarded_operations
+            and (record["status"] not in TERMINAL | {"rejected"}
+                 or self._wakeable(op, record.get("readySeq", record["seq"])))
+            for op, record in self.operations.items()
+        )
+
     def next_wake(self) -> str | None:
         if self.closed:
             return None

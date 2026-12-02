@@ -557,6 +557,11 @@ def _with_request_org(method):
     return wrapped
 
 
+def _device_enabled(meta: dict[str, Any] | None) -> bool:
+    device = (meta or {}).get("device")
+    return isinstance(device, dict) and type(device.get("version")) is int and device["version"] == 1
+
+
 def _normalize_llm_binding(meta: Any) -> dict[str, Any] | None:
     """Parse the host-owned, session-scoped LLM binding extension."""
     if not isinstance(meta, dict):
@@ -2143,6 +2148,7 @@ class BoxACPAgent:
             or handle in self._session_replays
             or state.upstream_session_id in self._session_bindings_in_progress
             or handle in self._waking_prompts or self._mcp_apps.has_active_interaction(handle)
+            or state.device_wake_task is not None
             or (state.follow_up_suggestions_task and not state.follow_up_suggestions_task.done())
         )
 
@@ -2161,6 +2167,7 @@ class BoxACPAgent:
             and not (state.grant_store and state.grant_store.has_session_grants)
             and not state.connector_skill_grants and state.pending_llm_binding is None
             and not state.waiting_for_user_input and not state.pending_plan_approval
+            and not (state.device_delegations and state.device_delegations.has_live_work())
             and not state._history_restore_failed and state.inject_queue.empty()
         ]
         idle.sort(key=lambda item: item[1].last_used)
@@ -2192,7 +2199,9 @@ class BoxACPAgent:
         async def retire() -> None:
             try:
                 await self._release_session(handle, state, close_browser=not idle)
-                if idle and not state.host_can_resume and state.resume_params is not None:
+                # A late device receipt can arrive before the host resumes the session.
+                has_device_receipts = state.device_delegations is not None and bool(state.device_delegations.operations)
+                if idle and (not state.host_can_resume or has_device_receipts) and state.resume_params is not None:
                     self._dormant[handle] = state.resume_params
             finally:
                 self._retirements.pop(handle, None)
@@ -2213,7 +2222,7 @@ class BoxACPAgent:
             except asyncio.TimeoutError as exc:
                 raise _session_busy_error(handle, rebinding=True) from exc
 
-    async def _bound_session(self, handle: str) -> SessionState | None:
+    async def _bound_session(self, handle: str, *, device_event: bool = False) -> SessionState | None:
         await self._wait_for_retirement(handle)
         state = self._sessions.get(handle)
         control = state.run_handle._control if state is not None else None
@@ -2226,6 +2235,8 @@ class BoxACPAgent:
             await self._wait_for_retirement(handle)
         binding = self._dormant.get(handle)
         if binding is not None:
+            if not device_event and (binding.field_meta or {}).get("idle_session_resume") is True:
+                return None
             await self._new_session_with_binding(
                 binding, session_id=handle, stored_id=self._upstream_from_handle(handle),
             )
@@ -2563,7 +2574,7 @@ class BoxACPAgent:
         # No await between checking and reserving. Keep retired handles reserved
         # through close/open awaits too, so prompt cannot auto-create a session
         # while the original handle is temporarily absent from _sessions.
-        binding = _SessionBinding(existing)
+        binding = _SessionBinding(tuple(dict.fromkeys((*existing, session_id))))
         self._session_bindings_in_progress[upstream_session_id] = binding
         try:
             for handle in existing:
@@ -3276,12 +3287,7 @@ class BoxACPAgent:
                     _restored_user_source_text, session_log, replay.stop if replay is not None else None,
                 ))
             session_skill_loader = state.skill_loader
-            device_meta = meta.get("device") if isinstance(meta, dict) else None
-            if (
-                isinstance(device_meta, dict)
-                and type(device_meta.get("version")) is int
-                and device_meta["version"] == 1
-            ):
+            if _device_enabled(meta):
                 from box_agent.device_delegation import DeviceDelegations, DeviceTool, TOOL_NAMES
                 state.device_delegations = DeviceDelegations(
                     session_id, self._conn.ext_method,
@@ -3492,6 +3498,16 @@ class BoxACPAgent:
         except (ValueError, UnicodeError) as exc:
             raise RequestError(-32602, "UNKNOWN_SESSION_ID") from exc
         return upstream
+
+    @classmethod
+    def _is_session_handle(cls, session_id: str) -> bool:
+        if session_id.startswith("acp-v1-"):
+            return True
+        try:
+            cls._upstream_from_handle(session_id)
+        except RequestError:
+            return False
+        return True
 
     async def _restore_session(
         self, cwd: str, session_id: str, mcp_servers=None, additional_directories=None, **meta: Any,
@@ -3827,13 +3843,13 @@ class BoxACPAgent:
             state = self._sessions.get(session_id)
             if error.data is None or isinstance(error.data, dict):
                 data = dict(error.data or {})
-                data.pop("session_writes_stopped", None)
+                data.pop("sessionWritesStopped", None)
                 if state is not None and not (
                     self._session_in_use(session_id, state)
                     or state._closing or state._mcp_apps_closing
                     or session_id in self._retirements
                 ):
-                    data["session_writes_stopped"] = True
+                    data["sessionWritesStopped"] = True
                 if data or error.data is not None:
                     error.data = data
             raise
@@ -3918,7 +3934,7 @@ class BoxACPAgent:
         self._require_accepting_requests()
         if any(session_id in binding.handles for binding in self._session_bindings_in_progress.values()):
             raise _session_busy_error(session_id, rebinding=True)
-        if state is None and session_id.startswith("acp-v1-"):
+        if state is None and self._is_session_handle(session_id):
             raise RequestError(-32012, "SESSION_RESUME_REQUIRED", {"code": "SESSION_RESUME_REQUIRED"})
         if not state:
             if device_origin is not None and "continuationOfTurnId" in device_origin:
@@ -4250,6 +4266,7 @@ class BoxACPAgent:
                 log.error("device/wake_failed", session_id=session_id, error=str(exc))
             finally:
                 state.device_wake_task = None
+                self._trim_idle_sessions()
 
         state.device_wake_task = asyncio.create_task(run(), name=f"device-wake:{session_id}")
 
@@ -5415,29 +5432,35 @@ class BoxACPAgent:
             field_meta=response_metadata(response_meta),
         )
 
-    async def cancel(self, session_id: str, **meta: Any) -> None:
-        waking = self._waking_prompts.get(session_id)
-        if waking is not None:
-            turn_id, cancelled = waking
-            target_turn = _meta_string(meta, "turnId", "turn_id")
-            if meta.get("cancelReason") == "user" and target_turn and target_turn != turn_id:
-                return
-            cancelled.set()
-            return
+    def _device_cancel_enabled(self, session_id: str) -> bool:
         state = self._sessions.get(session_id)
-        if state is None:
-            return
-        targeted_cancel = state.device_delegations is not None or self._device_delegation_receiver
-        user_stop = meta.get("cancelReason") == "user"
+        binding = self._dormant.get(session_id)
+        return (self._device_delegation_receiver
+                or (state is not None and state.device_delegations is not None)
+                or (binding is not None and _device_enabled(binding.field_meta)))
+
+    async def cancel(self, session_id: str, **meta: Any) -> None:
         meta = request_metadata(meta)
+        targeted_cancel = self._device_cancel_enabled(session_id)
+        user_stop = meta.get("cancelReason") == "user"
         target = _meta_string(meta, "turn_id") if targeted_cancel or user_stop else ""
         if targeted_cancel and not target and "turn_id" in meta:
             return
-        await self._cancel_turn(state, session_id, target, targeted_cancel=targeted_cancel, user_stop=user_stop)
+        await self._cancel_turn(session_id, target, targeted_cancel=targeted_cancel, user_stop=user_stop)
 
     async def _cancel_turn(
-        self, state: SessionState, session_id: str, target: str, *, targeted_cancel: bool, user_stop: bool = False,
+        self, session_id: str, target: str, *, targeted_cancel: bool, user_stop: bool = False,
     ) -> bool:
+        waking = self._waking_prompts.get(session_id)
+        if waking is not None:
+            turn_id, cancelled = waking
+            if target and target != turn_id:
+                return False
+            cancelled.set()
+            return True
+        state = self._sessions.get(session_id)
+        if state is None:
+            return False
         active_turn = (state.prompt_target_turn or state._prompt_turn_id) if state._prompt_in_progress else ""
         if not active_turn and state.turn_active:
             active_turn = state.current_turn_id
@@ -5564,8 +5587,9 @@ class BoxACPAgent:
         if method == "mcp/apps/view" and isinstance(handle, str) and handle not in self._sessions:
             # Optional view cleanup must not wake a dormant/retired session.
             return {}
+        device_event = method == "device/event"
         session_method = method in {"goal", "inject", "cancel_inject", "request_wrap_up",
-                                    "memory_proposal_list", "memory_proposal_apply"} or mcp_app
+                                    "memory_proposal_list", "memory_proposal_apply"} or mcp_app or device_event
         if not session_method or not isinstance(handle, str):
             return await self._dispatch_ext_method(method, params)
         # Explicit rebinding revokes admission and settles MCP interaction receipts.
@@ -5573,9 +5597,9 @@ class BoxACPAgent:
         state = self._sessions.get(handle)
         if mcp_app and state is not None and state._mcp_apps_closing and handle not in self._retirements:
             return await self._dispatch_ext_method(method, params)
-        state = await self._bound_session(handle)
+        state = await self._bound_session(handle, device_event=device_event)
         if state is None:
-            if handle.startswith("acp-v1-"):
+            if not device_event and self._is_session_handle(handle):
                 raise RequestError(-32012, "SESSION_RESUME_REQUIRED", {"code": "SESSION_RESUME_REQUIRED"})
             return await self._dispatch_ext_method(method, params)
         if mcp_app:
@@ -5660,10 +5684,9 @@ class BoxACPAgent:
             sid, turn = params.get("sessionId"), params.get("turnId")
             if not isinstance(sid, str) or not isinstance(turn, str) or not turn.strip():
                 raise ValueError("sessionId and target turnId are required")
-            state = self._sessions.get(sid)
-            if state is None or (state.device_delegations is None and not self._device_delegation_receiver):
+            if not self._device_cancel_enabled(sid):
                 return {"accepted": False}
-            return {"accepted": await self._cancel_turn(state, sid, turn, targeted_cancel=True)}
+            return {"accepted": await self._cancel_turn(sid, turn, targeted_cancel=True)}
         if method == "device/event":
             sid = params.get("sessionId", "")
             if not isinstance(sid, str):
