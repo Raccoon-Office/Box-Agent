@@ -292,6 +292,70 @@ def test_required_modules_cover_officev3_provisioned_package_surface() -> None:
         assert required[module_name] == package_name
 
 
+@pytest.mark.asyncio
+async def test_host_packages_take_precedence_over_broken_shared_fallback(tmp_path, monkeypatch):
+    _clear_python_runtime_env(monkeypatch)
+    fallback = tmp_path / "runtime-packages"
+    fallback.mkdir()
+    (fallback / "json.py").write_text("raise ImportError('incompatible cached package')\n")
+    monkeypatch.setattr(jupyter_tool, "RUNTIME_PACKAGES_DIR", fallback)
+    monkeypatch.setattr(SandboxEnvironment, "_REQUIRED_MODULES", {"json": "json"})
+    env = SandboxEnvironment(
+        base_dir=tmp_path / "sandbox",
+        runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable},
+    )
+
+    assert await env._missing_required_packages(env._subprocess_env()) == []
+
+
+@pytest.mark.asyncio
+async def test_host_package_probe_can_still_use_a_missing_package_from_fallback(tmp_path, monkeypatch):
+    _clear_python_runtime_env(monkeypatch)
+    fallback = tmp_path / "runtime-packages"
+    fallback.mkdir()
+    (fallback / "sandbox_fallback_example.py").write_text("VALUE = 'fallback'\n")
+    monkeypatch.setattr(jupyter_tool, "RUNTIME_PACKAGES_DIR", fallback)
+    monkeypatch.setattr(
+        SandboxEnvironment, "_REQUIRED_MODULES", {"sandbox_fallback_example": "sandbox-fallback-example"},
+    )
+    env = SandboxEnvironment(
+        base_dir=tmp_path / "sandbox",
+        runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable},
+    )
+
+    assert await env._missing_required_packages(env._subprocess_env()) == []
+
+
+@pytest.mark.asyncio
+async def test_kernel_uses_host_packages_when_shared_fallback_is_incompatible(tmp_path, monkeypatch):
+    pytest.importorskip("numpy")
+    pytest.importorskip("matplotlib")
+    _clear_python_runtime_env(monkeypatch)
+    fallback = tmp_path / "runtime-packages"
+    fallback.mkdir()
+    (fallback / "numpy.py").write_text("raise ImportError('incompatible cached numpy')\n")
+    (fallback / "sandbox_fallback_example.py").write_text("VALUE = 'fallback'\n")
+    monkeypatch.setattr(jupyter_tool, "RUNTIME_PACKAGES_DIR", fallback)
+    env = SandboxEnvironment(
+        base_dir=tmp_path / "sandbox",
+        runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable},
+    )
+    session = JupyterKernelSession("host-packages", tmp_path, env)
+    try:
+        await session.start()
+        output, _, error = await asyncio.to_thread(
+            session.execute,
+            "import numpy, sandbox_fallback_example\n"
+            "assert numpy.arange(3).sum() == 3\n"
+            "print(sandbox_fallback_example.VALUE)",
+            30,
+        )
+        assert error is None
+        assert "fallback" in output
+    finally:
+        await session.stop()
+
+
 def test_local_sandbox_prefers_uv_for_package_install(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
