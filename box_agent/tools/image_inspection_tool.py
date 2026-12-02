@@ -20,7 +20,7 @@ from box_agent.llm.task_budgets import (
     cap_auxiliary_client, require_complete_response,
 )
 from box_agent.schema import Message
-from box_agent.tools.base import Tool, ToolInvocationContext, ToolResult
+from box_agent.tools.base import Tool, ToolInvocationContext, ToolResult, tool_cancellation_requested
 from box_agent.tools.model_tool_context import current_tool_llm
 from box_agent.tools.safety import validate_path_in_workspace
 
@@ -239,9 +239,16 @@ class ImageInspectionTool(Tool):
             )
 
         response = None
-        last_timeout: asyncio.TimeoutError | None = None
+        last_timeout: Exception | None = None
         candidate_images = images
         for attempt in range(_IMAGE_TIMEOUT_RETRIES + 1):
+            if tool_cancellation_requested():
+                return ToolResult(success=False, error="Image inspection cancelled.")
+            if last_timeout is not None:
+                try:
+                    candidate_images = self._load_images(image_paths, max_long_edge=_RETRY_LONG_EDGE_PX)
+                except ValueError:
+                    return self._provider_error(last_timeout)
             messages = [
                 Message(role="system", content=self._system_prompt()),
                 Message(
@@ -275,13 +282,6 @@ class ImageInspectionTool(Tool):
                 if attempt >= _IMAGE_TIMEOUT_RETRIES:
                     return self._provider_error(TimeoutError(
                         f"image inspection timed out after {_IMAGE_INSPECTION_TIMEOUT:.0f}s"))
-                try:
-                    candidate_images = self._load_images(
-                        image_paths,
-                        max_long_edge=_RETRY_LONG_EDGE_PX,
-                    )
-                except ValueError:
-                    return self._provider_error(exc)
             except RequestBodyTooLargeError as exc:
                 return ToolResult(success=False, error=str(exc),
                                   raw_output={"tool": self.name, **exc.details()})
@@ -290,13 +290,7 @@ class ImageInspectionTool(Tool):
 
                 details = structured_llm_error(exc)
                 if details.get("category") == "timeout" and attempt < _IMAGE_TIMEOUT_RETRIES:
-                    try:
-                        candidate_images = self._load_images(
-                            image_paths,
-                            max_long_edge=_RETRY_LONG_EDGE_PX,
-                        )
-                    except ValueError:
-                        return self._provider_error(exc)
+                    last_timeout = exc
                     continue
                 if self._is_unsupported_image_input_error(str(exc)):
                     self._unsupported_error = (

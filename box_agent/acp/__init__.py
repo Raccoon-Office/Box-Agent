@@ -2,7 +2,7 @@
 
 本模块是执行事件与客户端 ACP 协议之间的适配层。
 工作过程的身份跟踪交给 acp/message_display.py；本层透传元数据，
-并在自动续跑与清理结束后发布最终回执，不在每次模型调用结束时提前判定。
+并在本轮结果登记完成后发布最终回执；取消后的资源清理可继续受控执行。
 
 Consumes the shared ``AgentSession.run_events`` facade instead of maintaining its own
 agent loop or importing the core implementation.  This gives ACP access to
@@ -13,8 +13,8 @@ PoC Behavior Boundaries
 -----------------------
 **Cancellation**: ``cancel()`` signals the current run. A pending primary
 model stream read is interrupted without waiting for another HTTP chunk or
-heartbeat; stream cleanup completes before the cancelled turn response.
-Tool execution still uses its existing cooperative cancellation boundaries.
+heartbeat. The logical turn may return after a bounded cleanup grace, while
+owned resources continue cleaning up. Unconfirmed runtimes are replaced before reuse.
 The shared runtime and unrelated sessions are not killed.
 
 **Safety confirmation**: protocol-aware. Dangerous commands return a
@@ -39,6 +39,7 @@ import re
 import signal
 import sys
 from contextlib import AsyncExitStack, aclosing, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
@@ -64,7 +65,7 @@ from acp import (
 )
 from acp.agent.connection import AgentSideConnection
 from acp.schema import AgentCapabilities, Implementation, McpCapabilities, PromptCapabilities
-from acp.schema import LoadSessionResponse, UserMessageChunk
+from acp.schema import LoadSessionResponse, SessionInfoUpdate, UserMessageChunk
 from acp.schema import (
     CloseSessionResponse, ResumeSessionResponse, SessionCapabilities,
     SessionCloseCapabilities, SessionResumeCapabilities,
@@ -85,6 +86,8 @@ from box_agent.session_context import HostBindings, SessionOptions
 from box_agent.session_prompts import GENERAL_DIRECTORY_ORGANIZATION_PROMPT
 from box_agent.session_assembly import create_application_runtime
 from box_agent.agent_service import AgentService
+from box_agent.run_control import RunControl
+from box_agent.tools.base import bind_tool_cancellation
 from box_agent.agent_runtime import (
     build_agent,
     build_llm_client,
@@ -1107,6 +1110,11 @@ class SessionState(AgentSession):
     _history_cancel_requested: bool = field(default=False, init=False, repr=False)
     _user_stop_requested: bool = field(default=False, init=False, repr=False)
     _prompt_turn_id: str = field(default="", init=False, repr=False)
+    _last_prompt_turn_id: str = field(default="", init=False, repr=False)
+    _prompt_control: RunControl | None = field(default=None, init=False, repr=False)
+    _prompt_task: asyncio.Task[PromptResponse] | None = field(default=None, init=False, repr=False)
+    _retired_after_cancel: bool = field(default=False, init=False, repr=False)
+    _retirement_cleanup_gate: asyncio.Future[None] | None = field(default=None, init=False, repr=False)
     _history_restore_failed: bool = field(default=False, init=False, repr=False)
     _mcp_apps_closing: bool = field(default=False, init=False, repr=False)
     resume_params: NewSessionRequest | None = field(default=None, repr=False)
@@ -1142,6 +1150,19 @@ class SessionState(AgentSession):
             self.resume_params.field_meta["idle_session_resume"] = False
             self.host_can_resume = False
 
+    def request_cancel(self) -> None:
+        super().request_cancel()
+        control, task = self._prompt_control, self._prompt_task
+        if control is not None:
+            control.request_cancel()
+        if self._prompt_in_progress and task is not None and not task.done():
+            # Preparation and postprocessing also own work. This task excludes
+            # the SDK handler that writes the final protocol response.
+            if control is not None:
+                control.retain_cleanup_task(task)
+            if not self.run_handle.is_active and not task.cancelling():
+                task.cancel()
+
     async def aclose(self) -> None:
         task = self.follow_up_suggestions_task
         if task is not None:
@@ -1150,6 +1171,11 @@ class SessionState(AgentSession):
             await asyncio.gather(task, return_exceptions=True)
             self.follow_up_suggestions_task = None
         await super().aclose()
+
+
+_prompt_owner: ContextVar[tuple[str, SessionState, str] | None] = ContextVar(
+    "acp_prompt_owner", default=None,
+)
 
 
 _CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS = SMALL_TASK_MAX_OUTPUT_TOKENS
@@ -1442,6 +1468,9 @@ class BoxACPAgent:
         self._system_prompt = system_prompt
         self._sessions: dict[str, SessionState] = {}
         self._retirements: dict[str, asyncio.Task[None]] = {}
+        self._cancelled_session_cleanup: set[asyncio.Task[None]] = set()
+        self._cancelled_retired_turns: dict[str, str] = {}
+        self._failed_cancelled_cleanup: dict[int, Any] = {}
         # Legacy callers can continue using an issued handle directly. Only the
         # original connection-scoped binding survives eviction, never the Agent,
         # log, tool instances or conversation history. Desktop owns its own binding.
@@ -1493,6 +1522,18 @@ class BoxACPAgent:
                 self._mcp_status_notice.cancel()
                 await asyncio.gather(self._mcp_status_notice, return_exceptions=True)
             await asyncio.gather(*tuple(self._retirements.values()), return_exceptions=True)
+            # Retired runtimes are no longer in _sessions. Retry their failed
+            # cleanup independently; they must not become unowned on failure.
+            retrying = [asyncio.create_task(retry()) for retry in self._failed_cancelled_cleanup.values()]
+            if retrying:
+                await asyncio.wait(retrying, timeout=5)
+                for task in retrying:
+                    self._cancelled_session_cleanup.add(task)
+                    def finished_retry(done: asyncio.Task) -> None:
+                        self._cancelled_session_cleanup.discard(done)
+                        if not done.cancelled():
+                            done.exception()
+                    task.add_done_callback(finished_retry)
             self._dormant.clear()
             await self._history_imports.aclose()
             await self._mcp_apps.close()
@@ -1901,6 +1942,7 @@ class BoxACPAgent:
             "session_replay": {"protocol_version": 1},
             "history_import": {"protocol_version": 1},
             "history_import_control": {"protocol_version": 1},
+            "session_cancel_recovery": {"protocol_version": 1},
         }
         if skills is not None:
             # Pydantic alias: _meta ↔ field_meta
@@ -2015,6 +2057,15 @@ class BoxACPAgent:
 
     async def _bound_session(self, handle: str) -> SessionState | None:
         await self._wait_for_retirement(handle)
+        state = self._sessions.get(handle)
+        control = state.run_handle._control if state is not None else None
+        if state is not None and (state._retired_after_cancel or (
+                state.cancelled and not state._prompt_in_progress
+                and control is not None and control.needs_runtime_replacement)):
+            # A cancelled invocation can still own mutable tool instances. Load
+            # the saved history into a new runtime instead of reusing those tools.
+            self._start_cancelled_retirement(handle, state)
+            await self._wait_for_retirement(handle)
         binding = self._dormant.get(handle)
         if binding is not None:
             await self._new_session_with_binding(
@@ -2025,6 +2076,141 @@ class BoxACPAgent:
             raise _session_busy_error(handle, rebinding=True)
         return state
 
+    def _start_cancelled_retirement(self, handle: str, state: SessionState) -> None:
+        if handle in self._retirements:
+            return
+        state._retired_after_cancel = True
+        state.request_cancel()
+        turn_id = state._last_prompt_turn_id or state.current_turn_id
+        self._cancelled_retired_turns[handle] = turn_id
+        control = state.run_handle._control
+        cleanup_gate = getattr(state, "_retirement_cleanup_gate", None)
+        if cleanup_gate is None and control is not None:
+            cleanup_gate = asyncio.get_running_loop().create_future()
+            state._retirement_cleanup_gate = cleanup_gate
+
+            async def resources_finished() -> None:
+                await cleanup_gate
+            # Register before any await, so a just-finished tool cannot send a
+            # success proof while retirement-owned resources still need closing.
+            control.retain_cleanup_task(asyncio.create_task(resources_finished()))
+
+        async def finish_resources() -> None:
+            from box_agent.tools.jupyter_tool import JupyterSandboxTool
+
+            # Session-owned kernel processes can be killed independently of a
+            # coroutine that is slow to notice cancellation. Bash uses its own
+            # per-command owner; deliberately persistent Bash jobs survive.
+            cleanups = [tool.shutdown_owned_sessions() for tool in state.agent.tools.values()
+                        if isinstance(tool, JupyterSandboxTool)]
+            cleanups.append(state.aclose())
+            tasks = [asyncio.create_task(cleanup) for cleanup in cleanups]
+            if control is not None:
+                for task in tasks:
+                    control.retain_cleanup_task(task)
+            try:
+                outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+            except BaseException as error:
+                outcomes = [error]
+            errors = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
+            if errors and control is not None:
+                control.mark_cleanup_failed()
+            if cleanup_gate is not None and not cleanup_gate.done():
+                cleanup_gate.set_result(None)
+            if errors:
+                self._failed_cancelled_cleanup[id(state)] = finish_resources
+                for error in errors:
+                    log.warn("session/cancel_cleanup_failed", session_id=handle,
+                             error_type=type(error).__name__)
+                return
+            self._failed_cancelled_cleanup.pop(id(state), None)
+            if control is not None:
+                while not await control.wait_cleanup(timeout=5):
+                    pass
+                if not control.cleanup_confirmed:
+                    self._failed_cancelled_cleanup[id(state)] = finish_resources
+                    return
+            await self._conn.session_update(
+                session_id=handle,
+                update=SessionInfoUpdate(session_update="session_info_update", field_meta={
+                    "turn_id": turn_id, "cleanup_complete": True,
+                }),
+            )
+
+        async def retire() -> None:
+            try:
+                store = state.agent.session_log
+                if store is not None and not store._closed:
+                    def seal_history() -> None:
+                        # The writer lock serializes this barrier with accepted
+                        # writes. Closed stores reject every later old-run write.
+                        repaired = store.repair_interrupted_turn()
+                        if repaired and state._user_stop_requested:
+                            marker = Message(role="user", source="runtime", name="turn_aborted", content=(
+                                    "<turn_aborted>\nThe user stopped this turn. Background tasks configured "
+                                    "to continue across turns may still be running. Interrupted commands or "
+                                    "remote tool calls may have partially executed. Check their state before "
+                                    "retrying.\n</turn_aborted>"
+                                ))
+                            store.append("user/message", {
+                                **marker.model_dump(mode="json", exclude_none=True), "source": "runtime",
+                            }, surface_op="append")
+                        store.flush()
+                        store.close()
+
+                    await run_session_write(store, seal_history)
+                # Revoke handle-scoped UI/browser interaction before reusing
+                # the stable conversation ID. Do not run this after replacement.
+                await self._mcp_apps.close_session(handle)
+                await close_browser_session(handle)
+                if self._sessions.get(handle) is state:
+                    del self._sessions[handle]
+                if state.resume_params is not None:
+                    self._dormant[handle] = state.resume_params
+                cleanup = asyncio.create_task(finish_resources(), name="acp-cancelled-session-cleanup")
+                self._cancelled_session_cleanup.add(cleanup)
+
+                def finished(done: asyncio.Task[None]) -> None:
+                    self._cancelled_session_cleanup.discard(done)
+                    if not done.cancelled() and (error := done.exception()) is not None:
+                        log.warn("session/cancel_cleanup_failed", session_id=handle,
+                                 error_type=type(error).__name__)
+                cleanup.add_done_callback(finished)
+            except BaseException:
+                if control is not None:
+                    control.mark_cleanup_failed()
+                if cleanup_gate is not None and not cleanup_gate.done():
+                    cleanup_gate.set_result(None)
+                self._failed_cancelled_cleanup[id(state)] = finish_resources
+                raise
+            finally:
+                self._retirements.pop(handle, None)
+
+        task = self._retirements[handle] = asyncio.create_task(retire(), name="acp-cancelled-session-retire")
+        task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+
+    def _watch_cancelled_cleanup(self, handle: str, turn_id: str, control: Any) -> None:
+        async def notify_when_finished() -> None:
+            while not await control.wait_cleanup(timeout=5):
+                pass
+            if not control.cleanup_confirmed:
+                return
+            await self._conn.session_update(
+                session_id=handle,
+                update=SessionInfoUpdate(session_update="session_info_update", field_meta={
+                    "turn_id": turn_id, "cleanup_complete": True,
+                }),
+            )
+        task = asyncio.create_task(notify_when_finished(), name="acp-turn-cleanup-notice")
+        self._cancelled_session_cleanup.add(task)
+
+        def finished(done: asyncio.Task[None]) -> None:
+            self._cancelled_session_cleanup.discard(done)
+            if not done.cancelled() and (error := done.exception()) is not None:
+                log.warn("session/cancel_cleanup_notification_failed", session_id=handle,
+                         error_type=type(error).__name__)
+        task.add_done_callback(finished)
+
     async def close_session(self, session_id: str, **meta: Any) -> CloseSessionResponse:
         self._require_accepting_requests()
         if session_id.startswith("acp-v1-") and (
@@ -2034,6 +2220,20 @@ class BoxACPAgent:
         ):
             raise _session_busy_error(session_id, rebinding=True)
         state = self._sessions.get(session_id)
+        if meta.get("force") is True:
+            target = _meta_string(meta, "turn_id", "turnId")
+            if not target:
+                raise RequestError(-32602, "Forced cancellation recovery requires turn_id")
+            if state is not None:
+                if not state.cancelled or target != (state._last_prompt_turn_id or state.current_turn_id):
+                    raise _session_busy_error(session_id)
+                self._start_cancelled_retirement(session_id, state)
+            elif self._cancelled_retired_turns.get(session_id) != target:
+                raise RequestError(-32012, "UNKNOWN_CANCELLED_TURN", {"code": "UNKNOWN_CANCELLED_TURN"})
+            await self._wait_for_retirement(session_id)
+            # Keep the binding so legacy clients may issue the next prompt
+            # directly; clients supporting resume can use the same stable ID.
+            return CloseSessionResponse(field_meta={"turn_id": target, "cleanup_pending": True})
         if state is not None and session_id not in self._retirements:
             if self._session_in_use(session_id, state):
                 raise _session_busy_error(session_id)
@@ -2073,16 +2273,22 @@ class BoxACPAgent:
             handle for handle, state in self._sessions.items()
             if state.upstream_session_id == upstream_session_id or handle == stable_handle
         )
-        for handle in existing:
-            state = self._sessions[handle]
-            if (state._prompt_in_progress or state.turn_active or state.run_handle.is_active
-                    or state._history_edit_in_progress or state.extension_calls):
-                raise _session_busy_error(handle)
         # No await between checking and reserving. Keep retired handles reserved
         # through close/open awaits too, so prompt cannot auto-create a session
         # while the original handle is temporarily absent from _sessions.
         self._session_bindings_in_progress[upstream_session_id] = existing
         try:
+            for handle in existing:
+                state = self._sessions[handle]
+                control = state.run_handle._control
+                if state._retired_after_cancel or (state.cancelled and not state._prompt_in_progress
+                        and control is not None and control.needs_runtime_replacement):
+                    self._start_cancelled_retirement(handle, state)
+                    await self._wait_for_retirement(handle)
+                    continue
+                if (state._prompt_in_progress or state.turn_active or state.run_handle.is_active
+                        or state._history_edit_in_progress or state.extension_calls):
+                    raise _session_busy_error(handle)
             return await self._new_session(params, upstream_session_id, load_existing=load_existing)
         finally:
             del self._session_bindings_in_progress[upstream_session_id]
@@ -2838,6 +3044,7 @@ class BoxACPAgent:
         state.last_used = perf_counter()
         self._dormant.pop(session_id, None)
         self._sessions[session_id] = state
+        self._cancelled_retired_turns.pop(session_id, None)
         return response
 
     @staticmethod
@@ -3223,7 +3430,7 @@ class BoxACPAgent:
         context = prepared_input["context"]
         if edit is not None:
             try:
-                await self._revise_session_history(params, state, edit, context)
+                state = await self._revise_session_history(params, state, edit, context)
             except Exception as exc:
                 history = state.agent.session_log
                 raise RequestError(-32011, str(exc), {
@@ -3241,12 +3448,27 @@ class BoxACPAgent:
             raise _session_busy_error(session_id)
         state._prompt_in_progress = True
         state._prompt_turn_id = _meta_string(meta, "turn_id", "turnId")
+        state._last_prompt_turn_id = state._prompt_turn_id or f"{session_id}-turn-{state.turn_counter + 1}"
         state._user_stop_requested = False
         state.cancelled = False
+        control = state._prompt_control = RunControl()
+        # Recovery must see the current prompt's owner even before start() has
+        # replaced the legacy/previous run handle with a live kernel handle.
+        state.run_handle._control = control
         finished = asyncio.get_running_loop().create_future()
         state._prompt_finished = finished
         trace_token = None
         checkpoint_token = None
+        owner_token = _prompt_owner.set((session_id, state, state._last_prompt_turn_id))
+
+        def response_with_cleanup(response: PromptResponse) -> PromptResponse:
+            response.field_meta = {**(response.field_meta or {}), "turn_id": state._last_prompt_turn_id}
+            if response.stop_reason == "cancelled":
+                response.field_meta["cleanup_pending"] = control.needs_runtime_replacement
+                if control.has_pending_cleanup:
+                    self._watch_cancelled_cleanup(session_id, state._last_prompt_turn_id, control)
+            return response
+
         try:
             log_store = state.agent.session_log
             turn_id = state._prompt_turn_id
@@ -3288,10 +3510,43 @@ class BoxACPAgent:
                 )
             config = state.config or self._config
             with private_payload_scope(config.agent.memory_backend_type == "desktop"):
-                return await self._prompt_for_session(params, session_id, state, turn_id, context, prepared_input)
+                if control.cancelled:
+                    return response_with_cleanup(PromptResponse(stop_reason="cancelled"))
+
+                async def execute_prompt() -> PromptResponse:
+                    # Capture this immutable owner, not state.cancelled: the
+                    # next prompt may reset mutable session flags while an old
+                    # task is still unwinding.
+                    with bind_tool_cancellation(lambda: control.cancelled, control):
+                        try:
+                            return await self._prompt_for_session(
+                                params, session_id, state, turn_id, context, prepared_input,
+                            )
+                        except Exception:
+                            if state._retired_after_cancel:
+                                # A revoked runtime may reach a closed log while
+                                # unwinding. Resource cleanup has its own tracked
+                                # outcomes; this retired request ends cancelled.
+                                return PromptResponse(stop_reason="cancelled")
+                            raise
+
+                task = state._prompt_task = asyncio.create_task(execute_prompt(), name="acp-prompt-execution")
+                response = await asyncio.shield(task)
+                if control.cancelled:
+                    response.stop_reason = "cancelled"
+                return response_with_cleanup(response)
+        except asyncio.CancelledError:
+            if not state.cancelled:
+                state.request_cancel()
+                raise
+            return response_with_cleanup(PromptResponse(stop_reason="cancelled"))
         except SessionLogDurabilityError as exc:
             raise _session_storage_error(exc, "prompt") from exc
         except Exception as exc:
+            if state._retired_after_cancel:
+                return PromptResponse(stop_reason="cancelled", field_meta={
+                    "turn_id": state._last_prompt_turn_id, "cleanup_pending": True,
+                })
             if edit is not None:
                 history = state.agent.session_log
                 raise RequestError(-32011, str(exc), {
@@ -3300,6 +3555,7 @@ class BoxACPAgent:
                 }) from exc
             raise
         finally:
+            _prompt_owner.reset(owner_token)
             if checkpoint_token is not None:
                 reset_change_checkpoint(checkpoint_token)
             if trace_token is not None:
@@ -3307,6 +3563,8 @@ class BoxACPAgent:
             state._prompt_in_progress = False
             state._prompt_turn_id = ""
             self._mcp_apps.observations.end_turn(session_id)
+            if state._prompt_task is not None and state._prompt_task.done():
+                state._prompt_task = None
             state.last_used = perf_counter()
             self._trim_idle_sessions()
             if not finished.done():
@@ -3314,7 +3572,7 @@ class BoxACPAgent:
 
     async def _revise_session_history(
         self, params: PromptRequest, state: SessionState, edit: Any, context: dict[str, Any],
-    ) -> None:
+    ) -> SessionState:
         if not isinstance(edit, dict) or set(edit) != {"target_turn_id", "expected_revision_id"}:
             raise ValueError("INVALID_HISTORY_REVISION")
         log_store = state.agent.session_log
@@ -3344,6 +3602,14 @@ class BoxACPAgent:
                     raise ValueError("HISTORY_CANCEL_TIMEOUT") from exc
             if state.turn_active or state.run_handle.is_active:
                 raise ValueError("HISTORY_CANCEL_UNCONFIRMED")
+            control = state.run_handle._control
+            if control is not None and control.needs_runtime_replacement:
+                # Editing also starts a new run. Do not reset the old tools'
+                # cancellation flags while their cleanup is still executing.
+                replacement = await self._bound_session(params.session_id)
+                if replacement is None or replacement is state:
+                    raise ValueError("HISTORY_CANCEL_UNCONFIRMED")
+                return await self._revise_session_history(params, replacement, edit, context)
             if log_store.has_turn_binding(turn_id):
                 raise ValueError("TURN_ALREADY_ACCEPTED")
             suggestions = state.follow_up_suggestions_task
@@ -3373,6 +3639,7 @@ class BoxACPAgent:
             state.inject_queue.end_run()
             state.continuation_applied = True
             state._history_restore_failed = False
+            return state
         except BaseException:
             state._history_restore_failed = any(
                 event["type"] == "history/revise" and event["data"].get("turn_id") == turn_id
@@ -5945,9 +6212,7 @@ class BoxACPAgent:
         from box_agent.tools.billing import confirmation
         from box_agent.acp.billing import BillingConfirmation
         from box_agent.llm.request_context import scoped_request_context
-        from box_agent.run_control import RunControl
-
-        control = RunControl()
+        control = state._prompt_control or RunControl()
         billing_turn_id = turn_id or state.current_turn_id
         billing_token = confirmation.set(BillingConfirmation(
             self._conn, session_id, billing_turn_id,
@@ -6544,6 +6809,15 @@ class BoxACPAgent:
         return result.stop_reason
 
     async def _send(self, session_id: str, update: Any, *, best_effort: bool = False) -> bool:
+        owner = _prompt_owner.get()
+        if owner is not None and owner[0] == session_id:
+            _, state, turn_id = owner
+            if (state._retired_after_cancel or self._sessions.get(session_id) is not state
+                    or state._last_prompt_turn_id != turn_id):
+                return False
+            update = update.model_copy(update={
+                "field_meta": {**(getattr(update, "field_meta", None) or {}), "turn_id": turn_id},
+            })
         timeout = self._SESSION_UPDATE_TIMEOUT_SECONDS
         if best_effort:
             timeout = min(timeout, self._SESSION_PROGRESS_TIMEOUT_SECONDS)

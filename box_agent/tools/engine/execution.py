@@ -10,7 +10,10 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 from ...session_log import SessionLogDurabilityError, run_session_write
-from ..base import EventEmittingTool, Tool, ToolInvocationContext, ToolResult
+from ..base import (
+    EventEmittingTool, Tool, ToolInvocationContext, ToolResult,
+    current_tool_cancel_checker, tool_cancellation_requested,
+)
 from ..delegated_budget import current_budgets
 from ..schema_validation import validate_tool_arguments, ToolSchemaValidationError
 from ..chat_references import bind_chat_references
@@ -93,6 +96,9 @@ async def invoke_tool_once(
             return tool._invalid_arguments_result(issues)
         if not context.budget_charge.reserve(ledgers):
             return ToolResult(success=False, error="DELEGATED_BUDGET_EXHAUSTED: ancestor execution quota exhausted")
+    if tool_cancellation_requested():
+        context.budget_charge.release_unexecuted()
+        return ToolResult(success=False, error="Tool execution cancelled before invocation.")
     if admission_check is not None:
         error = admission_check()
         if error:
@@ -135,7 +141,7 @@ async def stream_tool_invocation(
     tool_name = getattr(tool, "name", type(tool).__name__)
     scheduler = ToolEngine(
         tools={tool_name: tool},
-        is_cancelled=is_cancelled if is_cancelled is not None else lambda: False,
+        is_cancelled=is_cancelled or current_tool_cancel_checker() or (lambda: False),
         activity_interval_seconds=15.0,
         event_poll_interval_seconds=0.1,
         cancel_grace_seconds=2.0,

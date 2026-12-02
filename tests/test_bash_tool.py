@@ -297,7 +297,7 @@ async def test_windows_spawn_logs_filter_command_before_the_preview_cut(tmp_path
     path_entry = "https://user:fixture-path-boundary"
     path = "bin;".ljust(200 - len(path_entry)) + path_entry + "@host.invalid"
     spawn = unittest.mock.AsyncMock()
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(bash_tool_module, "create_owned_windows_subprocess", spawn)
     with caplog.at_level(logging.INFO, logger=bash_tool_module.__name__):
         await tool._spawn_subprocess(command, environment={"PATH": path})
     assert command in spawn.call_args.args[-1]
@@ -319,7 +319,7 @@ async def test_windows_existing_tool_refreshes_shell_after_host_install(tmp_path
         "BOX_AGENT_BUNDLED_BASH": str(binary), "PATH": "",
     })
     spawn = unittest.mock.AsyncMock()
-    monkeypatch.setattr(bash_tool_module.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(bash_tool_module, "create_owned_windows_subprocess", spawn)
     await tool._create_subprocess("Write-Output OK")
     assert spawn.call_args.args[0].lower().endswith(r"\windowspowershell\v1.0\powershell.exe")
     assert bash_tool_module.ntpath.isabs(spawn.call_args.args[0])

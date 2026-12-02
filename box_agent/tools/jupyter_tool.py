@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from ._win_job import assign_pid_to_job
-from .base import Tool, ToolResult
+from .base import Tool, ToolResult, current_tool_run_control
 from .output_capture import CapturedOutput, OutputCapture, bound_output_text
 from .python_environment import probe_python
 from .skill_scratch import (
@@ -871,10 +871,10 @@ class SandboxEnvironment:
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
+            stdout, stderr = await _communicate_sandbox_process(proc, operation="pip install", timeout=120)
+        except RuntimeError as exc:
+            if not isinstance(exc.__cause__, asyncio.TimeoutError):
+                raise
             return False, f"pip install timed out (120s) for: {', '.join(packages)}"
         output = stdout.decode() + stderr.decode()
         if proc.returncode == 0:
@@ -910,10 +910,10 @@ class SandboxEnvironment:
             env=self._subprocess_env(),
         )
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
+            stdout, stderr = await _communicate_sandbox_process(proc, operation="pip install", timeout=120)
+        except RuntimeError as exc:
+            if not isinstance(exc.__cause__, asyncio.TimeoutError):
+                raise
             return False, f"pip install timed out (120s) for: {', '.join(packages)}"
         output = stdout.decode() + stderr.decode()
         if proc.returncode == 0:
@@ -933,12 +933,15 @@ class SandboxEnvironment:
 
         # Run synchronous pip in a thread to avoid blocking the event loop
         loop = asyncio.get_event_loop()
+        worker = loop.run_in_executor(None, self._frozen_pip_install_sync, packages)
         try:
-            return await asyncio.wait_for(
-                loop.run_in_executor(None, self._frozen_pip_install_sync, packages),
-                timeout=120,
-            )
+            return await asyncio.wait_for(asyncio.shield(worker), timeout=120)
+        except asyncio.CancelledError:
+            # In-process pip can still be writing after its caller is cancelled.
+            await asyncio.gather(worker, return_exceptions=True)
+            raise
         except asyncio.TimeoutError:
+            worker.cancel()
             return False, f"pip install timed out (120s) for: {', '.join(packages)}"
 
     @staticmethod
@@ -1495,6 +1498,9 @@ class JupyterSandboxTool(Tool):
     """
 
     _sessions: dict[str, "JupyterKernelSession | InProcessKernelSession"] = {}
+    # A discarded busy kernel must never return to the execution pool, even
+    # when closing it fails. Retain each instance and its trusted owner for retry.
+    _retired_sessions: dict[int, tuple[str, "JupyterKernelSession | InProcessKernelSession"]] = {}
     _sandbox_env: SandboxEnvironment | None = None
     _sandbox_env_key: str | None = None
 
@@ -1546,7 +1552,8 @@ class JupyterSandboxTool(Tool):
     def has_live_kernel(self) -> bool:
         if self.process_owner_id:
             prefix = f"{self.process_owner_id}::"
-            return any(key.startswith(prefix) for key in self._sessions)
+            return (any(key.startswith(prefix) for key in self._sessions)
+                    or any(key.startswith(prefix) for key, _ in self._retired_sessions.values()))
         return bool(self._session_id and self._session_key(self._session_id) in self._sessions)
 
     async def shutdown_owned_sessions(self) -> None:
@@ -1555,19 +1562,17 @@ class JupyterSandboxTool(Tool):
             raise ValueError("Kernel cleanup requires a trusted process owner.")
         prefix = f"{self.process_owner_id}::"
         errors = []
-        for key in list(self._sessions):
-            if not key.startswith(prefix):
-                continue
-            session = self._sessions[key]
+        owned = {id(session): (key, session) for key, session in (
+            *self._sessions.items(), *self._retired_sessions.values(),
+        ) if key.startswith(prefix)}
+        for key, session in owned.values():
             try:
-                await session.stop()
+                await self._stop_kernel(key, session)
             except Exception as error:
                 errors.append(error)
                 logging.getLogger(__name__).warning(
                     "Child kernel cleanup failed: %s", key, exc_info=True,
                 )
-            else:
-                self._sessions.pop(key, None)
         if errors:
             raise errors[0]
         self._session_id = None
@@ -1640,18 +1645,32 @@ class JupyterSandboxTool(Tool):
         be cancelled), leaving the kernel in a busy state. Reusing it on the
         next call interleaves IOPub messages and corrupts output. Stopping the
         kernel (``shutdown_kernel``) unblocks that worker, and removing the
-        session forces a fresh kernel to be built next time. Best-effort —
-        never raises.
+        session forces a fresh kernel to be built next time. Failed closes
+        remain owned outside the execution pool and can be retried at shutdown.
         """
-        session = self._sessions.pop(self._session_key(session_id), None)
+        key = self._session_key(session_id)
+        session = self._sessions.pop(key, None)
         if session is None:
             return
         try:
-            await session.stop()
+            await self._stop_kernel(key, session)
         except Exception:
-            # Cleanup is best-effort; the session is already removed from the
-            # map so it will be rebuilt regardless.
-            pass
+            logging.getLogger(__name__).warning("Discarded kernel cleanup failed: %s", key, exc_info=True)
+
+    @classmethod
+    async def _stop_kernel(cls, key: str, session: Any) -> None:
+        cls._retired_sessions[id(session)] = (key, session)
+        try:
+            await session.stop()
+        except BaseException:
+            control = current_tool_run_control()
+            if control is not None:
+                control.mark_cleanup_failed()
+            raise
+        else:
+            cls._retired_sessions.pop(id(session), None)
+            if cls._sessions.get(key) is session:
+                cls._sessions.pop(key, None)
 
     def _session_key(self, session_id: str) -> str:
         """Bind a model-facing kernel ID to this trusted host session."""
@@ -1686,7 +1705,7 @@ class JupyterSandboxTool(Tool):
             await asyncio.wait_for(session.start(), timeout=_KERNEL_START_TIMEOUT_SECONDS)
         except BaseException as exc:
             try:
-                await session.stop()
+                await self._stop_kernel(session_key, session)
             except Exception:
                 logging.getLogger(__name__).warning(
                     "Kernel cleanup after startup failure failed: %s", session_key, exc_info=True,
@@ -2221,13 +2240,14 @@ If the user forbids installation, do not install packages or trigger environment
     async def shutdown_all(cls):
         """Shutdown all kernel sessions."""
         errors = []
-        for key, session in list(cls._sessions.items()):
+        owned = {id(session): (key, session) for key, session in (
+            *cls._sessions.items(), *cls._retired_sessions.values(),
+        )}
+        for key, session in owned.values():
             try:
-                await session.stop()
+                await cls._stop_kernel(key, session)
             except Exception as error:
                 errors.append(error)
-            else:
-                cls._sessions.pop(key, None)
         if errors:
             raise errors[0]
 

@@ -1110,8 +1110,6 @@ async def test_direct_invocation_cancel_context_stops_approved_event_attempt():
     from box_agent.tools.base import EventEmittingTool, ToolInvocationContext
 
     class CancellableTool(EventEmittingTool, TwoGateTool):
-        cancel_on_agent_cancel = True
-
         def __init__(self):
             EventEmittingTool.__init__(self)
             TwoGateTool.__init__(self)

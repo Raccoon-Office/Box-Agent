@@ -72,6 +72,11 @@ class AgentService:
                 or getattr(session, "_active_run_task", None) is not None
                 or getattr(session, "_preparing_input", False)):
             raise RuntimeError("session already has an active run")
+        previous_control = getattr(current_handle, "_control", None)
+        if getattr(previous_control, "needs_runtime_replacement", False):
+            raise RuntimeError(
+                "session has unconfirmed run cleanup; restore a fresh session from saved history"
+            )
         if control is None:
             control = RunControl()
         if options is None:
@@ -92,6 +97,7 @@ class AgentService:
             permission_broker.bind_run(
                 run_id=request.run_id,
                 grant_store=getattr(session, "grant_store", None),
+                control=control,
             )
         elif permission_broker is not None:
             options = replace(options, permission_negotiator=CancellablePermissionNegotiator(

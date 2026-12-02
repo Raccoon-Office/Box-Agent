@@ -147,7 +147,6 @@ class SearchFilesTool(EventEmittingTool):
     """Search file names or text content without routing through a shell."""
 
     parallel_safe = True
-    cancel_on_agent_cancel = True
     max_result_size_chars = math.inf
 
     def __init__(
@@ -619,7 +618,7 @@ class SearchFilesTool(EventEmittingTool):
                     scan = await worker
             except asyncio.CancelledError:
                 stop_event.set()
-                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
                 raise
 
             selected = scan["selected"]

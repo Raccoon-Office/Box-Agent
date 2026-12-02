@@ -21,6 +21,7 @@ from .schema_validation import (
 )
 
 if TYPE_CHECKING:
+    from ..run_control import RunControl
     from .completion_checks import CompletionCheck, CompletionContext
     from .engine.budget import ToolBudgetState
 
@@ -83,15 +84,32 @@ _cancel_checker: ContextVar[Callable[[], bool] | None] = ContextVar(
 )
 
 
+_turn_control: ContextVar[RunControl | None] = ContextVar("tool_turn_control", default=None)
+
+
+def current_tool_run_control() -> RunControl | None:
+    return _turn_control.get()
+
+
 @contextmanager
-def bind_tool_cancellation(is_cancelled: Callable[[], bool]) -> Iterator[None]:
+def bind_tool_cancellation(
+    is_cancelled: Callable[[], bool], control: RunControl | None = None,
+) -> Iterator[None]:
     """Carry cancellation through ordinary and delegated invocation wrappers."""
     parent = _cancel_checker.get()
+    scope = _turn_control.set(control) if control is not None else None
     token = _cancel_checker.set(lambda: is_cancelled() or (parent is not None and parent()))
     try:
         yield
     finally:
         _cancel_checker.reset(token)
+        if scope is not None:
+            _turn_control.reset(scope)
+
+
+def current_tool_cancel_checker() -> Callable[[], bool] | None:
+    """Capture the owner before entering a delegated execution scope."""
+    return _cancel_checker.get()
 
 
 def tool_cancellation_requested() -> bool:

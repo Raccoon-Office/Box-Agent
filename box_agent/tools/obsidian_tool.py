@@ -159,9 +159,14 @@ async def _run_process(args: list[str], timeout: int = 60) -> tuple[int, str, st
     )
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        await proc.communicate()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         return 124, "", "Obsidian CLI 命令执行超时。"
     return (
         int(proc.returncode or 0),

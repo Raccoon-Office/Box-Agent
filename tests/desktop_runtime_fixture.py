@@ -55,6 +55,22 @@ class NestedTool(CountTool):
                                                           "executed": sum(r.success for r in results)}))
 
 
+class SlowCleanupTool(CountTool):
+    name = "fixture_slow_cleanup"
+
+    async def execute(self, n):
+        root = Path(os.environ["BOX_AGENT_DESKTOP_TEST_ROOT"])
+        (root / "tool-started").touch()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            (root / "tool-stopping").touch()
+            while not (root / "release-tool").exists():
+                await asyncio.sleep(0.02)
+            (root / "tool-exited").touch()
+            raise
+
+
 class PermissionTool(Tool):
     name = "fixture_permission"
     description = "Request host approval for a synthetic test operation."
@@ -150,6 +166,18 @@ class FixtureLLM:
                 yield StreamEvent(type="finish", finish_reason="tool_use",
                                   tool_calls=[call("fixture_count", {"n": 1}, 0)])
                 return
+        if mode == "stop_tree" and "fixture-leaf" in users:
+            root = Path(os.environ["BOX_AGENT_DESKTOP_TEST_ROOT"])
+            if "fixture-leaf 0" in users:
+                (root / "model-started").touch()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    (root / "model-exited").touch()
+            elif not has_results:
+                yield StreamEvent(type="finish", finish_reason="tool_use",
+                                  tool_calls=[call("fixture_slow_cleanup", {"n": 1}, 0)])
+            return
         if "fixture-leaf" in users and not has_results:
             name = "fixture_nested" if mode == "nested" else "fixture_count"
             leaf = int(re.search(r"fixture-leaf (\d+)", users)[1])
@@ -158,8 +186,8 @@ class FixtureLLM:
                 for index in range(1 if mode == "nested" else 4)
             ])
             return
-        if not has_results and mode in {"budget", "nested"}:
-            required = "fixture_nested" if mode == "nested" else "fixture_count"
+        if not has_results and mode in {"budget", "nested", "stop_tree"}:
+            required = {"nested": "fixture_nested", "stop_tree": "fixture_slow_cleanup"}.get(mode, "fixture_count")
             yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
                 call("sub_agent", {"task": f"fixture-leaf {index}", "required_tools": [required]}, index)
                 for index in range(2)
@@ -275,7 +303,7 @@ def install_fixture(acp, root):
 
         acp.stdio_streams_largebuf = windows_streams
 
-    for name in ("fixture_count", "fixture_nested"):
+    for name in ("fixture_count", "fixture_nested", "fixture_slow_cleanup"):
         BUILTIN_TOOL_CAPABILITIES[name] = ToolCapabilityMetadata(read=True)
 
     class Connection:
@@ -416,7 +444,7 @@ def install_fixture(acp, root):
                 executions.reset(calls_token)
 
     async def tools(*args, **kwargs):
-        return [CountTool(), NestedTool(), PermissionTool()], None, None, None
+        return [CountTool(), NestedTool(), SlowCleanupTool(), PermissionTool()], None, None, None
 
     acp.LLMClient = FixtureLLM
     acp.initialize_base_tools = tools

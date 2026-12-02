@@ -450,6 +450,68 @@ async def test_cancel_running_bash_reaps_child_and_preserves_both_acp_sessions(r
 
 
 @pytest.mark.asyncio
+async def test_stop_parallel_subagents_allows_both_sessions_before_child_cleanup_finishes():
+    from acp import spawn_agent_process, text_block
+
+    repository = Path(__file__).resolve().parents[1]
+    workspace = repository / "workspace"
+    workspace.mkdir(exist_ok=True)
+
+    class Client:
+        async def session_update(self, **kwargs):
+            pass
+
+    with TemporaryDirectory(dir=workspace) as directory:
+        root = Path(directory)
+        env = os.environ | {"BOX_AGENT_DESKTOP_TEST_ROOT": directory, "PYTHONUTF8": "1"}
+        async with spawn_agent_process(
+            Client(), sys.executable, "-m", "tests.desktop_runtime_fixture", cwd=repository, env=env,
+            transport_kwargs={"stderr": asyncio.subprocess.DEVNULL},
+        ) as (conn, process):
+            await conn.initialize(protocol_version=1)
+            a = (await conn.new_session(cwd=directory, mcp_servers=[])).session_id
+            b = (await conn.new_session(cwd=directory, mcp_servers=[])).session_id
+
+            async def prompt(session, mode):
+                return await conn.prompt(session_id=session, prompt=[text_block("fixture:" + mode)])
+
+            turn = asyncio.create_task(prompt(a, "stop_tree"))
+
+            async def markers(*names):
+                while not all((root / name).exists() for name in names):
+                    if turn.done():
+                        pytest.fail(f"Turn finished before {names}: {await turn}")
+                    await asyncio.sleep(0.02)
+
+            try:
+                await asyncio.wait_for(markers("model-started", "tool-started"), 20)
+                await conn.cancel(session_id=a, cancelReason="user")
+                await asyncio.wait_for(markers("model-exited", "tool-stopping"), 3)
+                await conn.cancel(session_id=a, cancelReason="user")
+                # The logical turn ends even though one child is still cleaning up.
+                response = await asyncio.wait_for(turn, 5)
+                assert response.stop_reason == "cancelled"
+                assert response.field_meta["cleanup_pending"] is True
+                assert (await asyncio.wait_for(prompt(b, "normal"), 6)).stop_reason == "end_turn"
+                assert not (root / "tool-exited").exists()
+                assert (await asyncio.wait_for(prompt(a, "normal"), 6)).stop_reason == "end_turn"
+                assert not (root / "tool-exited").exists()
+                (root / "release-tool").touch()
+                async def child_exited():
+                    while not (root / "tool-exited").exists():
+                        await asyncio.sleep(0.02)
+                await asyncio.wait_for(child_exited(), 5)
+                assert (root / "tool-exited").exists()
+                assert (await asyncio.wait_for(prompt(a, "normal"), 5)).stop_reason == "end_turn"
+                assert process.returncode is None
+            finally:
+                (root / "release-tool").touch()
+                if not turn.done():
+                    await conn.cancel(session_id=a)
+                await asyncio.wait_for(asyncio.gather(turn, return_exceptions=True), 5)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["idle", "permission", "stream_wait"])
 @pytest.mark.parametrize("shutdown", ["eof", "sigterm", "eof_and_sigterm"])
 async def test_desktop_fixture_closes_resources_when_host_disconnects(mode, shutdown):

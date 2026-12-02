@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import gc
+import weakref
 
 import pytest
 
 from box_agent.api import ControlCommand
 from box_agent.core import run_agent_loop
 from box_agent.events import DoneEvent, StopReason
+from box_agent.hooks import BaseHook
 from box_agent.run_control import PermissionBroker, RunControl
 from box_agent.schema import Message, StreamEvent
 from box_agent.tools.permissions import GrantStore
@@ -40,6 +43,143 @@ async def test_cancel_releases_a_paused_checkpoint() -> None:
 
     assert await checkpoint is False
     assert control.cancelled is True
+
+
+@pytest.mark.asyncio
+async def test_cancelled_host_operation_retains_cleanup_without_holding_its_result(caplog) -> None:
+    control = RunControl()
+    started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    cancellations = []
+
+    async def operation():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancellations.append("cancel")
+            cleaning.set()
+            await release.wait()
+            raise RuntimeError("late cleanup failure")
+
+    runner = asyncio.create_task(control.run_until_cancelled(operation, cancelled_result=False))
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        control.request_cancel()
+        assert await asyncio.wait_for(runner, 0.5) is False
+        await asyncio.wait_for(cleaning.wait(), 1)
+        assert control.has_pending_cleanup
+        assert not await control.wait_cleanup(timeout=0.01)
+        await asyncio.wait_for(control.finish_cancelled_turn(), 0.5)
+        assert control.has_pending_cleanup
+        control.request_cancel()
+        assert cancellations == ["cancel"]
+        release.set()
+        assert await control.wait_cleanup(timeout=1)
+        assert not control.has_pending_cleanup
+        assert "late cleanup failure" in caplog.text
+        assert control.cleanup_failed
+        assert not control.cleanup_confirmed
+        assert control.needs_runtime_replacement
+    finally:
+        release.set()
+        await asyncio.gather(runner, return_exceptions=True)
+        await control.wait_cleanup(timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_remains_owned_after_the_logical_run_is_discarded() -> None:
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def cleanup():
+        await release.wait()
+        finished.set()
+
+    control = RunControl()
+    task = asyncio.create_task(cleanup())
+    task_ref, control_ref = weakref.ref(task), weakref.ref(control)
+    control.retain_cleanup_task(task)
+    del task, control
+    gc.collect()
+    try:
+        assert task_ref() is not None
+        assert control_ref() is not None
+        release.set()
+        await asyncio.wait_for(finished.wait(), 1)
+        await asyncio.sleep(0)
+        gc.collect()
+        assert task_ref() is None
+        assert control_ref() is None
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_a_finished_operation_does_not_leave_pending_cleanup() -> None:
+    control = RunControl()
+
+    async def operation():
+        return "done"
+
+    assert await control.run_until_cancelled(operation, cancelled_result="stopped") == "done"
+    assert not control.has_pending_cleanup
+    assert await control.wait_cleanup(timeout=0)
+    assert control.cleanup_confirmed
+    assert not control.needs_runtime_replacement
+
+
+@pytest.mark.asyncio
+async def test_finished_cleanup_failure_never_briefly_reports_confirmation():
+    async def failure():
+        raise RuntimeError("cleanup failed before registration")
+
+    task = asyncio.create_task(failure())
+    await asyncio.wait((task,))
+    control = RunControl()
+    control.retain_cleanup_task(task)
+    assert not control.has_pending_cleanup
+    assert control.cleanup_failed
+    assert not control.cleanup_confirmed
+    assert control.needs_runtime_replacement
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result_only", [False, True])
+async def test_permission_cancel_returns_before_a_host_callback_finishes_cleanup(result_only):
+    started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    control = RunControl()
+    cancellations = []
+
+    async def on_request(_request):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancellations.append("cancel")
+            cleaning.set()
+            await release.wait()
+
+    broker = PermissionBroker(run_id="permission-run", on_request=on_request)
+    broker.bind_run(run_id="permission-run", grant_store=None, control=control)
+    if result_only:
+        broker.use_result_only()
+    task = asyncio.create_task(broker.negotiate({"scope": "safety"}))
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        broker.cancel()
+        assert await asyncio.wait_for(asyncio.shield(task), 0.5) is False
+        await asyncio.wait_for(broker.aclose(), 0.5)
+        assert cleaning.is_set()
+        assert cancellations == ["cancel"]
+        assert control.has_pending_cleanup
+        assert not control.cancelled
+        release.set()
+        assert await control.wait_cleanup(timeout=1)
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await broker.aclose()
+        await control.wait_cleanup(timeout=1)
 
 
 @pytest.mark.asyncio
@@ -114,6 +254,43 @@ async def test_cancel_interrupts_provider_wait_without_a_chunk_or_heartbeat(part
         assert len(done) == 1
         assert done[0].stop_reason == StopReason.CANCELLED
         assert closed.is_set()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_stop_interrupts_turn_preparation_before_the_first_model_request():
+    started, closed = asyncio.Event(), asyncio.Event()
+    control = RunControl()
+
+    class PendingHook(BaseHook):
+        async def on_agent_start(self, **kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+    class Model:
+        async def generate_stream(self, *args, **kwargs):
+            pytest.fail("stopped turn issued a model request")
+            yield
+
+    async def collect():
+        return [event async for event in run_agent_loop(
+            llm=Model(), tools={}, messages=[Message(role="user", content="go")],
+            hooks=[PendingHook()], run_control=control,
+        )]
+
+    task = asyncio.create_task(collect())
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        control.request_cancel()
+        control.request_cancel()
+        events = await asyncio.wait_for(task, 2)
+        assert closed.is_set()
+        assert [event.stop_reason for event in events if isinstance(event, DoneEvent)] == [StopReason.CANCELLED]
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

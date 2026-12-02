@@ -6,10 +6,13 @@ import asyncio
 import logging
 import traceback
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from contextlib import aclosing
-from dataclasses import dataclass, replace
+from contextlib import asynccontextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 from time import perf_counter
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ...run_control import RunControl
 
 from ..base import (
     EventEmittingTool,
@@ -20,6 +23,7 @@ from ..base import (
     bind_parallel_tool_window,
     bind_tool_cancellation,
     current_parallel_tool_window,
+    current_tool_run_control,
 )
 from ...session_log import SessionLogDurabilityError
 from .execution import invoke_tool_once
@@ -27,6 +31,7 @@ from .execution import invoke_tool_once
 
 _log = logging.getLogger("box_agent.core")
 MAX_BATCH_WRAPUP_SECONDS = 300.0
+_retained_tool_tasks: set[asyncio.Task[Any]] = set()
 
 
 @dataclass(slots=True)
@@ -36,6 +41,7 @@ class ToolExecutionState:
     last_activity_at: float
     timed_out: bool = False
     cancellation_observed: bool = False
+    cancellation_event: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +107,7 @@ class ToolEngine:
         *,
         tools: Mapping[str, Tool],
         is_cancelled: Callable[[], bool],
+        run_control: RunControl | None = None,
         activity_interval_seconds: float,
         event_poll_interval_seconds: float,
         cancel_grace_seconds: float,
@@ -112,6 +119,7 @@ class ToolEngine:
     ) -> None:
         self._tools = tools
         self._is_cancelled = is_cancelled
+        self._run_control = run_control or current_tool_run_control()
         self._activity_interval_seconds = activity_interval_seconds
         self._event_poll_interval_seconds = event_poll_interval_seconds
         self._cancel_grace_seconds = cancel_grace_seconds
@@ -125,12 +133,23 @@ class ToolEngine:
 
     @staticmethod
     def _consume_late_task(task: asyncio.Task[Any]) -> None:
+        _retained_tool_tasks.discard(task)
         try:
             task.result()
         except BaseException:
             pass
 
+    def _retain_cleanup_task(self, task: asyncio.Task[Any]) -> None:
+        if self._run_control is not None:
+            self._run_control.retain_cleanup_task(task)
+        else:
+            _retained_tool_tasks.add(task)
+            task.add_done_callback(self._consume_late_task)
+
     def _failed_result(self, exc: Exception) -> ToolResult:
+        task = asyncio.current_task()
+        if self._run_control is not None and task is not None and task.cancelling():
+            self._run_control.mark_cleanup_failed()
         if isinstance(exc, self._passthrough_exceptions):
             raise exc
         detail = f"{type(exc).__name__}: {exc!s}"
@@ -176,7 +195,7 @@ class ToolEngine:
                 parallel_window is not None and parallel_window.seconds_remaining() <= 0
             )
 
-        with bind_tool_cancellation(is_cancelled), bind_parallel_tool_window(parallel_window):
+        with bind_tool_cancellation(is_cancelled, self._run_control), bind_parallel_tool_window(parallel_window):
             return await invoke_tool_once(
                 tool, request.arguments, context=context,
                 approved_permission_request=request.approved_permission_request,
@@ -184,155 +203,117 @@ class ToolEngine:
                 admission_check=admission_check if parent_window is not None else request.admission_check,
             )
 
+    @asynccontextmanager
+    async def _own_invocations(self, tasks: Sequence[asyncio.Task], state: ToolExecutionState):
+        """Deliver one stop to every sibling and retain unfinished cleanup."""
+        interrupted = set()
+
+        def stop():
+            state.cancellation_observed = True
+            state.cancellation_event.set()
+            for task in tasks:
+                if not task.done() and task not in interrupted:
+                    interrupted.add(task)
+                    if not task.cancelling():
+                        task.cancel()
+
+        async def watch_legacy_checker():
+            while not self._is_cancelled():
+                await asyncio.sleep(self._event_poll_interval_seconds)
+            stop()
+
+        control = self._run_control
+        watcher = None if control is not None else asyncio.create_task(watch_legacy_checker())
+        cancelled = asyncio.create_task(state.cancellation_event.wait())
+        ownership = control.own_invocations(stop) if control is not None else nullcontext()
+        with ownership:
+            try:
+                yield interrupted, cancelled
+            finally:
+                cancelled.cancel()
+                await asyncio.gather(cancelled, return_exceptions=True)
+                if watcher is not None:
+                    watcher.cancel()
+                    await asyncio.gather(watcher, return_exceptions=True)
+                if state.cancellation_observed or self._is_cancelled():
+                    stop()
+                    for task in tasks:
+                        if task.done() and task not in interrupted:
+                            self._consume_late_task(task)
+                        else:
+                            self._retain_cleanup_task(task)
+                else:
+                    await self._cancel_tasks(tasks, wait=not state.timed_out)
+
+    async def _wait_for_progress(
+        self,
+        queue: asyncio.Queue[Any] | None,
+        tasks: Sequence[asyncio.Task],
+        cancelled: asyncio.Task,
+        timeout: float,
+    ) -> ToolEngineProgress | None:
+        """Wake on cancellation even when a tool emits no events or heartbeats."""
+        event = asyncio.create_task(queue.get()) if queue is not None else None
+        waiting = {task for task in tasks if not task.done()}
+        waiting.add(cancelled)
+        if event is not None:
+            waiting.add(event)
+        try:
+            await asyncio.wait(waiting, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            if event is not None and event.done():
+                return ToolEngineProgress(event=event.result())
+            return None
+        finally:
+            if event is not None:
+                if not event.done():
+                    event.cancel()
+                await asyncio.gather(event, return_exceptions=True)
+
     async def invoke_serial(
         self,
         request: ToolInvocationRequest,
     ) -> AsyncIterator[ToolEngineRecord]:
         """Invoke one request and yield progress before its completion record."""
         if request.immediate_result is not None:
-            yield ToolInvocationCompleted(
-                call_id=request.call_id,
-                index=0,
-                result=request.immediate_result,
-            )
+            yield ToolInvocationCompleted(request.call_id, 0, request.immediate_result)
             return
 
-        tool = self._tools[request.tool_name]
-        if isinstance(tool, EventEmittingTool):
-            async with aclosing(self._invoke_serial_event_tool(request)) as records:
-                async for record in records:
-                    yield record
-            return
-
-        exec_task: asyncio.Task[ToolResult] | None = None
-        interruptible = getattr(tool, "cancel_on_agent_cancel", False)
-        wait_interval = self._activity_interval_seconds
-        if interruptible:
-            wait_interval = min(wait_interval, self._event_poll_interval_seconds)
-        last_activity = perf_counter()
-        cancellation_sent = False
-        try:
-            exec_task = asyncio.create_task(
-                self._invoke_with_optional_events(request, None)
-            )
-            while True:
-                if interruptible and not cancellation_sent and self._is_cancelled() and not exec_task.done():
-                    cancellation_sent = exec_task.cancel()
-                    # Keep the invocation owned until its transport and local
-                    # cleanup finish, with the usual activity heartbeat.
-                    wait_interval = self._activity_interval_seconds
-                done, _ = await asyncio.wait(
-                    {exec_task},
-                    timeout=wait_interval,
-                )
-                if done:
-                    if cancellation_sent and exec_task.cancelled():
-                        result = self._cancelled_result(timed_out=False, timeout_seconds=None)
-                    else:
-                        result = exec_task.result()
-                    break
-                if perf_counter() - last_activity >= self._activity_interval_seconds:
-                    yield ToolEngineActivity(tool_name=request.tool_name)
-                    last_activity = perf_counter()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            result = self._failed_result(exc)
-        finally:
-            if exec_task is not None and not exec_task.done():
-                exec_task.cancel()
-                try:
-                    await exec_task
-                except BaseException:
-                    pass
-
-        yield ToolInvocationCompleted(
-            call_id=request.call_id,
-            index=0,
-            result=result,
-        )
-
-    async def _invoke_serial_event_tool(
-        self,
-        request: ToolInvocationRequest,
-    ) -> AsyncIterator[ToolEngineRecord]:
-        event_queue: asyncio.Queue[Any] = asyncio.Queue()
+        emits_events = isinstance(self._tools[request.tool_name], EventEmittingTool)
+        queue = asyncio.Queue() if emits_events else None
         state = ToolExecutionState(last_activity_at=perf_counter())
-
-        async def execute() -> ToolResult:
-            try:
-                return await self._invoke_with_optional_events(request, event_queue)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                return self._failed_result(exc)
-
-        exec_task = asyncio.create_task(execute())
-        late_task_detached = False
-        try:
-            while not exec_task.done() or not event_queue.empty():
-                if (
-                    getattr(self._tools[request.tool_name], "cancel_on_agent_cancel", False)
-                    and self._is_cancelled()
-                    and not exec_task.done()
-                ):
-                    state.cancellation_observed = True
-                    exec_task.cancel()
+        task = asyncio.create_task(self._invoke_with_optional_events(request, queue))
+        async with self._own_invocations((task,), state) as (interrupted, cancelled):
+            while not task.done() and not state.cancellation_observed:
+                progress = await self._wait_for_progress(
+                    queue, (task,), cancelled,
+                    self._event_poll_interval_seconds if queue is not None else self._activity_interval_seconds,
+                )
+                if state.cancellation_observed:
                     break
-                try:
-                    event = await asyncio.wait_for(
-                        event_queue.get(),
-                        timeout=self._event_poll_interval_seconds,
-                    )
-                    yield ToolEngineProgress(event=event)
+                if progress is not None:
+                    yield progress
                     state.last_activity_at = perf_counter()
-                except (asyncio.TimeoutError, TimeoutError):
-                    pass
-                now = perf_counter()
-                if (
-                    not exec_task.done()
-                    and now - state.last_activity_at
-                    >= self._activity_interval_seconds
-                ):
+                if not task.done() and perf_counter() - state.last_activity_at >= self._activity_interval_seconds:
                     yield ToolEngineActivity(tool_name=request.tool_name)
-                    state.last_activity_at = now
-
-            while not event_queue.empty():
-                yield ToolEngineProgress(event=event_queue.get_nowait())
-
-            if state.cancellation_observed:
-                done_tasks, pending_tasks = await asyncio.wait(
-                    (exec_task,),
-                    timeout=self._cancel_grace_seconds,
-                )
-                for task in done_tasks:
-                    try:
-                        task.result()
-                    except asyncio.CancelledError:
-                        pass
-                    except BaseException as exc:
-                        if isinstance(exc, self._passthrough_exceptions):
-                            raise
-                for task in pending_tasks:
-                    task.add_done_callback(self._consume_late_task)
-                    task.cancel()
-                    late_task_detached = True
-                result = ToolResult(
-                    success=False,
-                    content="",
-                    error="Tool execution cancelled before completion.",
-                )
+                    state.last_activity_at = perf_counter()
+            if state.cancellation_observed and not task.done():
+                await asyncio.wait((task,), timeout=self._cancel_grace_seconds)
+            while queue is not None and not queue.empty() and not state.cancellation_observed:
+                yield ToolEngineProgress(event=queue.get_nowait())
+            if not task.done():
+                result = self._cancelled_result(timed_out=False, timeout_seconds=None)
             else:
-                result = await exec_task
-        finally:
-            if not exec_task.done() and not late_task_detached:
-                await self._cancel_tasks((exec_task,))
-
-        yield ToolInvocationCompleted(
-            call_id=request.call_id,
-            index=0,
-            result=result,
-        )
+                try:
+                    result = task.result()
+                except asyncio.CancelledError:
+                    if task not in interrupted:
+                        raise
+                    result = self._cancelled_result(timed_out=False, timeout_seconds=None)
+                except Exception as exc:
+                    result = self._failed_result(exc)
+            if task in interrupted and result.success:
+                result = self._cancelled_result(timed_out=False, timeout_seconds=None)
+        yield ToolInvocationCompleted(request.call_id, 0, result)
 
     async def invoke_parallel(
         self,
@@ -343,7 +324,6 @@ class ToolEngine:
         parallel_semaphore = asyncio.Semaphore(max(1, self._max_parallel_tools))
         web_search_semaphore = asyncio.Semaphore(self._web_search_concurrency)
         state = ToolExecutionState(last_activity_at=perf_counter())
-        cleanup_wait_completed = False
 
         timeout_seconds = self._batch_timeout_seconds
         windows: dict[int, ParallelToolWindow] = {}
@@ -414,19 +394,16 @@ class ToolEngine:
             asyncio.create_task(run_one(index, request))
             for index, request in enumerate(requests)
         )
-        try:
+        async with self._own_invocations(tasks, state) as (interrupted, cancelled):
             while True:
+                if state.cancellation_observed:
+                    break
                 all_done = all(task.done() for task in tasks)
                 if all_done and event_queue.empty():
                     break
-                if self._is_cancelled():
-                    state.cancellation_observed = True
-                    for task in tasks:
-                        if not task.done():
-                            task.cancel()
-                    break
                 if (
-                    timeout_deadline is not None
+                    not state.cancellation_observed and not self._is_cancelled()
+                    and timeout_deadline is not None
                     and not all_done
                     and perf_counter() >= timeout_deadline
                 ):
@@ -446,15 +423,14 @@ class ToolEngine:
                 for index, window in windows.items():
                     if not tasks[index].done() and window.on_wrapup is not None and window.wrapping_up():
                         window.notify_wrapup()
-                try:
-                    event = await asyncio.wait_for(
-                        event_queue.get(),
-                        timeout=self._event_poll_interval_seconds,
-                    )
-                    yield ToolEngineProgress(event=event)
+                progress = await self._wait_for_progress(
+                    event_queue, tasks, cancelled, self._event_poll_interval_seconds,
+                )
+                if state.cancellation_observed:
+                    break
+                if progress is not None:
+                    yield progress
                     state.last_activity_at = perf_counter()
-                except (asyncio.TimeoutError, TimeoutError):
-                    pass
                 now = perf_counter()
                 if (
                     not all_done
@@ -464,19 +440,17 @@ class ToolEngine:
                     yield ToolEngineActivity(tool_name="parallel_tools")
                     state.last_activity_at = now
 
-            while not event_queue.empty():
+            while not event_queue.empty() and not state.cancellation_observed:
                 yield ToolEngineProgress(event=event_queue.get_nowait())
 
-            if state.timed_out or state.cancellation_observed:
+            if (state.timed_out or state.cancellation_observed) and tasks:
                 _done, pending_tasks = await asyncio.wait(
                     tasks,
                     timeout=self._cancel_grace_seconds,
                 )
-                cleanup_wait_completed = True
                 for task in pending_tasks:
-                    task.add_done_callback(self._consume_late_task)
-                    task.cancel()
-                while not event_queue.empty():
+                    self._retain_cleanup_task(task)
+                while not event_queue.empty() and not state.cancellation_observed:
                     yield ToolEngineProgress(event=event_queue.get_nowait())
 
             outcomes_by_id: dict[str, ToolInvocationCompleted] = {}
@@ -518,6 +492,8 @@ class ToolEngine:
                                 ),
                             ),
                         )
+                if task in interrupted and outcome.result.success:
+                    outcome = replace(outcome, result=self._cancelled_result(timed_out=False, timeout_seconds=None))
                 if index in timed_out_invocations:
                     timeout_result = windows[index].timeout_result
                     if timeout_result is not None:
@@ -548,8 +524,6 @@ class ToolEngine:
                 timed_out=state.timed_out,
                 cancelled=state.cancellation_observed,
             )
-        finally:
-            await self._cancel_tasks(tasks, wait=not cleanup_wait_completed)
 
     async def _cancel_tasks(
         self, tasks: Sequence[asyncio.Task], *, wait: bool = True,
@@ -560,7 +534,8 @@ class ToolEngine:
             if task.done():
                 self._consume_late_task(task)
             else:
-                task.cancel()
+                if not task.cancelling():
+                    task.cancel()
                 pending.append(task)
         if pending and wait:
             done, pending = await asyncio.wait(
@@ -569,8 +544,7 @@ class ToolEngine:
             for task in done:
                 self._consume_late_task(task)
         for task in pending:
-            task.add_done_callback(self._consume_late_task)
-            task.cancel()
+            self._retain_cleanup_task(task)
 
     @staticmethod
     def _cancelled_result(

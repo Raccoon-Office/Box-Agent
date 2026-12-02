@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from box_agent.schema import LLMResponse
+from box_agent.tools.engine.execution import stream_tool_invocation
 from box_agent.tools.image_inspection_tool import (
     _MAX_LONG_EDGE_PX,
     _MAX_MODEL_CONTEXT_CHARS,
@@ -710,6 +711,50 @@ async def test_inspect_images_caches_only_explicit_unsupported_image_input(
     assert first.raw_output["code"] == "IMAGE_INPUT_UNSUPPORTED"
     assert second.error == first.error
     assert llm.calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_during", ["first request", "between attempts", "second request"])
+async def test_stopping_proxy_inspection_cancels_the_request_without_retrying(tmp_path, stop_during):
+    (tmp_path / "poster.png").write_bytes(_ONE_PIXEL_PNG)
+    stop, started, interrupted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    class VisionModel:
+        async def generate(self, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1 and stop_during != "first request":
+                if stop_during == "between attempts":
+                    stop.set()
+                raise TimeoutError("vision request timed out")
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                interrupted.set()
+                raise
+
+    async def inspect():
+        records = [record async for record in stream_tool_invocation(
+            _tool(tmp_path, VisionModel()),
+            {"image_paths": ["poster.png"], "instruction": "Describe it.", "strategy": "proxy"},
+            is_cancelled=stop.is_set,
+        )]
+        return records[-1].result
+
+    task = asyncio.create_task(inspect())
+    try:
+        if stop_during != "between attempts":
+            await asyncio.wait_for(started.wait(), 2)
+            stop.set()
+        result = await asyncio.wait_for(asyncio.shield(task), 2)
+        assert not result.success and "cancelled" in result.error.lower()
+        assert calls == (2 if stop_during == "second request" else 1)
+        assert interrupted.is_set() == (stop_during != "between attempts")
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

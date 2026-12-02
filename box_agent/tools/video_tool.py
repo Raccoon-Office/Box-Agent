@@ -116,8 +116,6 @@ class _VideoSourceReader(ReadTool):
 class ReadVideoTool(EventEmittingTool):
     """Read sampled frames and speech while leaving the source video unchanged."""
 
-    cancel_on_agent_cancel = True
-
     def __init__(
         self, llm: Any = None, *, workspace_dir: str = ".", allow_full_access: bool = True,
         permission_engine: Any = None, relative_root_dir: str | None = None,

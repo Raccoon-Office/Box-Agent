@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .base import ToolInvocationContext, ToolInvocationRejected, ToolResult, check_tool_cancellation
+from ..session_log import run_session_io
 from ..user_paths import state_path
 
 MAX_CHECKPOINT_FILE_BYTES = 50 * 1024 * 1024
@@ -288,7 +289,7 @@ async def acapture_before_bytes(
     """Async wrapper keeping checkpoint file I/O off the shared event loop."""
     checkpoint = _ACTIVE_CHECKPOINT.get()
     if checkpoint is not None:
-        await asyncio.to_thread(_capture_before_bytes_sync, checkpoint, target, original)
+        await run_session_io(_capture_before_bytes_sync, checkpoint, target, original)
     if check_cancellation:
         check_tool_cancellation()
 
@@ -408,7 +409,7 @@ def before_write(target: Path) -> str | None | object:
 
 async def abefore_write(target: Path) -> str | None | object:
     """Async version of before_write that keeps hashing and checkpoint I/O off the event loop."""
-    before = await asyncio.to_thread(_before_write_sync, target, _ACTIVE_CHECKPOINT.get())
+    before = await run_session_io(_before_write_sync, target, _ACTIVE_CHECKPOINT.get())
     check_tool_cancellation()
     return before
 

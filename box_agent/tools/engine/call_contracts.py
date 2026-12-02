@@ -13,6 +13,7 @@ from ..delegated_budget import BudgetCharge
 
 if TYPE_CHECKING:
     from ...context_resources import ContextResourceLedger
+    from ...run_control import RunControl
     from ...correction import CorrectionNotice
     from ...events import ToolCallResult
     from ...kernel.ports import HookBusPort, HookDispatchPort
@@ -66,6 +67,7 @@ class ToolRunContext:
     session_log: Any = None
     completion_gates: dict[str, Any] = field(default_factory=dict)
     managed_browser_click_requested: bool = False
+    run_control: RunControl | None = None
 
 
 @dataclass(frozen=True, slots=True)
