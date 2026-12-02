@@ -1,12 +1,17 @@
-"""One evidence-based consolidation call, compiled into atomic MemSense writes."""
+"""Consolidate a closed QA in ordered Skill batches with atomic MemSense writes."""
+
+import asyncio
 
 from .attribution import fact_owner
 from .client import MemSenseError
 from .models import (
-    EXTRACTOR_VERSION, ConsolidationInput, EvidenceRejected, canonical, check_refs, digest, entity_key,
+    EXTRACTOR_VERSION, ConsolidationInput, EvidenceRejected, check_refs, digest, entity_key,
     valid_text,
 )
 from .prompts import OPERATION_CONSOLIDATION_PROMPT
+
+FACTS_PER_BATCH = 8
+MAX_CONCURRENT_SKILLS = 4
 
 
 def pick_record(row):
@@ -69,69 +74,33 @@ class ObservationConsolidator:
             pending = sorted(next_ids - found.keys())
         return list(found.values())
 
-    async def inputs(self, job, new_facts):
-        owners = {fact_owner(f) for f in new_facts}
-        entities = sorted(entity_key(name) for name in owners if name is not None)
-        progress = job['progress']
-        resuming = progress.get('consolidation_started', False)
-        related = {}
-        required = set()
-        if resuming:
-            # Previously saved guidance remains visible to avoid duplicate creates.
-            context = await self.active_targets([r['observation_id'] for r in progress.get('result_refs', [])])
-            required = {r['observation_id'] for r in context}
-            remaining = await self.active_targets([r['observation_id'] for r in progress['deferred_targets']])
-            related.update((r['observation_id'], r) for r in [*context, *remaining])
-        else:
-            for start in range(0, len(entities), 200):
-                rows = await self.remote.directory('observations', {
-                    'entities': entities[start:start + 200], 'status': 'active',
-                    'memory_type': 'operation_experience'})
-                related.update((r['observation_id'], r) for r in rows)
-        if not resuming:
-            # Entity listings are an index; always mutate freshly read targets.
-            related = {r['observation_id']: r for r in await self.active_targets(list(related))}
-        related = {oid: r for oid, r in related.items() if r['status'] == 'active'
-                   and not self.store.blocked('observation', oid)}
-        for row in related.values():
-            self.store.index_observation(row)
-        old_fids = sorted({f for row in related.values() for f in row['fact_ids']})
-        support_rows = await self.remote.get('facts', old_fids)
-        support = {f['fact_id']: f for f in support_rows if self.valid_fact(f)}
-        # Legacy Fact entities cannot reconstruct an owner's original failure boundary.
-        attributions = {fid: fact_owner(f) for fid, f in support.items()
-                        if f['extractor_version'] == EXTRACTOR_VERSION}
-        eligible = {}
-        for oid, row in related.items():
-            if not row['fact_ids'] or not all(fid in attributions for fid in row['fact_ids']):
-                continue
-            owner = attributions[row['fact_ids'][0]]
-            if (owner in owners and all(attributions[fid] == owner for fid in row['fact_ids'])
-                    and row['entities'] == ([owner] if owner is not None else [])):
-                eligible[oid] = {**row, 'skill': owner}
-        related = eligible
-        ordered = sorted(related.values(), key=lambda row: row['observation_id'])
-        return ordered, support, required & related.keys()
-
-    def fit(self, new_facts, related, support, required, budget) -> ConsolidationInput:
-        data = {'new_facts': [fact_input(f) for f in new_facts], 'related_observations': [],
-                'supporting_facts': [], 'unavailable_sources': []}
-        if len(canonical(data)) > budget:
-            raise EvidenceRejected('input_too_large')
-        for row in sorted(related, key=lambda r: r['observation_id'] not in required):
-            fids = {f['fact_id'] for f in data['supporting_facts']} | set(row['fact_ids'])
-            sources = [fact_input(support[f]) for f in sorted(fids) if f in support]
-            candidate = {**data, 'related_observations': [*data['related_observations'], row],
-                         'supporting_facts': sources,
-                         'unavailable_sources': sorted(fids - support.keys())}
-            if len(canonical(candidate)) <= budget:
-                data = candidate
-            elif row['observation_id'] in required:
-                raise EvidenceRejected('input_too_large')
-        selected = {r['observation_id'] for r in data['related_observations']}
-        if any(r['observation_id'] not in required for r in related) and not selected - required:
-            raise EvidenceRejected('input_too_large')
-        return data
+    async def inputs(
+        self, owner: str | None, new_facts: list[dict], previous_ids: set[str],
+    ) -> ConsolidationInput:
+        filters: dict[str, str | list[str]] = {'status': 'active', 'memory_type': 'operation_experience'}
+        entities = [owner] if owner is not None else []
+        if owner is not None:
+            filters['entities'] = [entity_key(owner)]
+        listed = await self.remote.directory('observations', filters)
+        ids = previous_ids | {row['observation_id'] for row in listed if row['entities'] == entities}
+        current = await self.active_targets(sorted(ids))
+        related = [row for row in current if row['entities'] == entities]
+        evidence_ids = sorted({fid for row in related for fid in row['fact_ids']})
+        evidence = await self.remote.get('facts', evidence_ids)
+        support = {f['fact_id']: f for f in evidence if f['extractor_version'] == EXTRACTOR_VERSION
+                   and fact_owner(f) == owner and self.valid_fact(f)}
+        eligible = sorted(
+            ({**row, 'skill': owner} for row in related
+             if row['fact_ids'] and all(fid in support for fid in row['fact_ids'])),
+            key=lambda row: row['observation_id'],
+        )
+        supporting_ids = sorted({fid for row in eligible for fid in row['fact_ids']})
+        return {
+            'new_facts': [fact_input(f) for f in new_facts],
+            'related_observations': eligible,
+            'supporting_facts': [fact_input(support[fid]) for fid in supporting_ids],
+            'unavailable_sources': [],
+        }
 
     @staticmethod
     def validate(proposal, data, fact_ids, observation_ids):
@@ -251,87 +220,140 @@ class ObservationConsolidator:
         self.emit('self_evolve.observation_readback', result_refs=verified)
         return result
 
-    async def process(self, job, new_facts):
+    async def process(self, job: dict, facts: list[dict]) -> list[dict]:
         progress = job['progress']
-        if not new_facts:
-            progress['withdrawn_targets'] = progress.pop('deferred_targets', [])
-            return progress.get('result_refs', [])
+        if 'observation_commit' in progress or progress.get('consolidation_started'):
+            await self._resume_legacy(job)
+
+        groups: dict[str | None, list[dict]] = {}
+        remaining = progress.get('remaining_consolidation_skills')
+        for fact in facts:
+            owner = fact_owner(fact)
+            if remaining is None or owner in remaining:
+                groups.setdefault(owner, []).append(fact)
+
+        completed = {r['batch_id']: r for r in progress.get('consolidation_batches', []) if 'batch_id' in r}
+        # Older receipts cover several Skills and are narrowed by owner when reading their targets.
+        legacy_ids = {r['observation_id'] for r in progress.get('result_refs', [])} if remaining is not None else set()
+        slots = asyncio.Semaphore(MAX_CONCURRENT_SKILLS)
+
+        async def run_skill(owner: str | None, group: list[dict]) -> None:
+            async with slots:
+                previous_ids = set(legacy_ids)
+                for start in range(0, len(group), FACTS_PER_BATCH):
+                    # Partition the frozen manifest before filtering withdrawn Facts.
+                    batch = group[start:start + FACTS_PER_BATCH]
+                    fact_ids = [fact['fact_id'] for fact in batch]
+                    batch_id = digest(owner, fact_ids)
+                    receipt = completed.get(batch_id)
+                    if receipt is None:
+                        usable = [fact for fact in batch if self.valid_fact(fact)]
+                        saved = await self._process_batch(job, batch_id, owner, usable, previous_ids)
+                        receipt = self._record_batch(progress, saved, batch_id=batch_id, skill=owner, fact_ids=fact_ids)
+                        progress['pending_observation_batches'].pop(batch_id, None)
+                        self.store.checkpoint(job['qa_id'], progress=progress, state='confirmed')
+                    previous_ids.update(r['observation_id'] for r in receipt['result_refs'])
+
+        # Finish sibling groups before releasing the QA's user lock, even on a partial failure.
+        outcomes = await asyncio.gather(*(run_skill(owner, group) for owner, group in groups.items()),
+                                        return_exceptions=True)
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
+        return progress.get('result_refs', [])
+
+    @staticmethod
+    def _record_batch(progress: dict, prepared: dict, **metadata) -> dict:
+        results = {r['observation_id']: r for r in progress.get('result_refs', [])}
+        results.update((r['observation_id'], r) for r in prepared['result_refs'])
+        progress['result_refs'] = list(results.values())
+        receipt = {k: prepared[k] for k in ('base_refs', 'result_refs', 'input_hash', 'decision_hash') if k in prepared}
+        receipt.update(metadata)
+        progress.setdefault('consolidation_batches', []).append(receipt)
+        return receipt
+
+    async def _resume_legacy(self, job: dict) -> None:
+        """Settle an outstanding QA-wide write with its original idempotency key."""
+        progress = job['progress']
+        prepared = progress.get('observation_commit')
+        if prepared is not None:
+            identity = job['qa_id'] + ':observations'
+            if self.store.operation_started('observations/save', identity, prepared['body']):
+                try:
+                    await self.commit(identity, prepared)
+                except MemSenseError as error:
+                    if not error.conflict:
+                        raise
+                    progress['deferred_targets'] = prepared['pending_targets']
+                else:
+                    self._record_batch(progress, prepared)
+                    progress['consolidation_started'] = True
+            elif progress.get('consolidation_started'):
+                progress['deferred_targets'] = prepared['pending_targets']
+            del progress['observation_commit']
+            self.store.checkpoint(job['qa_id'], progress=progress)
+
+        if progress.get('consolidation_started'):
+            deferred = await self.active_targets([r['observation_id'] for r in progress.get('deferred_targets', [])])
+            progress['remaining_consolidation_skills'] = list(dict.fromkeys(
+                row['entities'][0] if row['entities'] else None for row in deferred if len(row['entities']) <= 1
+            ))
+            del progress['consolidation_started']
+        progress.pop('deferred_targets', None)
+        self.store.checkpoint(job['qa_id'], progress=progress)
+
+    async def _process_batch(
+        self, job: dict, batch_id: str, owner: str | None, new_facts: list[dict], previous_ids: set[str],
+    ) -> dict:
+        progress = job['progress']
+        pending = progress.setdefault('pending_observation_batches', {})
+        identity = f"{job['qa_id']}:observations:{batch_id}"
         for _ in range(3):
-            prepared = progress.get('observation_commit')
+            prepared = pending.get(batch_id)
             if prepared is None:
-                related, support, required = await self.inputs(job, new_facts)
-                if progress.get('consolidation_started') and not any(
-                        r['observation_id'] not in required for r in related):
-                    progress['deferred_targets'] = []
-                    self.store.checkpoint(job['qa_id'], progress=progress)
-                    return progress.get('result_refs', [])
-                supplied: ConsolidationInput
-                model_input: ConsolidationInput
-                fact_ids: dict[str, str]
-                observation_ids: dict[str, str]
-
-                def payload(budget):
-                    nonlocal supplied, model_input, fact_ids, observation_ids
-                    supplied = self.fit(new_facts, related, support, required, budget)
-                    model_input, fact_ids, observation_ids = model_view(supplied)
-                    return model_input
-
+                if not new_facts:
+                    return {'result_refs': []}
+                supplied = await self.inputs(owner, new_facts, previous_ids)
+                payload, fact_ids, observation_ids = model_view(supplied)
                 proposal = await self.model.ask(OPERATION_CONSOLIDATION_PROMPT, payload, call_kind='experience_consolidate')
                 decisions = self.validate(proposal, supplied, fact_ids, observation_ids)
-                selected = {r['observation_id'] for r in supplied['related_observations']}
-                progress['deferred_targets'] = [{'observation_id': r['observation_id'], 'revision': r['revision'],
-                                                 'state': 'pending', 'reason': 'input_budget'}
-                                                for r in related if r['observation_id'] not in selected]
-                progress['base_refs'] = [{'observation_id': r['observation_id'], 'revision': r['revision']}
-                                         for r in supplied['related_observations']]
-                if not decisions:
-                    progress['observation_decision'] = {'operations': []}
-                    progress['consolidation_started'] = True
-                    self.store.checkpoint(job['qa_id'], progress=progress, state='confirmed')
-                    return progress.get('result_refs', [])
                 operations, merges = self.operations(job['qa_id'], decisions, supplied)
-                prepared = {'body': {'operations': operations}, 'merges': merges,
-                            'pending_targets': [{'observation_id': r['observation_id'], 'revision': r['revision']}
-                                                for r in related if r['observation_id'] not in required],
-                            'base_refs': [r for r in progress['base_refs']
-                                          if r['observation_id'] in {i for d in decisions for i in d['observation_ids']}],
-                            'input_hash': digest(model_input), 'decision_hash': digest(decisions)}
-                progress['observation_commit'] = prepared
+                targets = {oid for decision in decisions for oid in decision['observation_ids']}
+                prepared = {
+                    'body': {'operations': operations}, 'merges': merges,
+                    'base_refs': [{'observation_id': row['observation_id'], 'revision': row['revision']}
+                                  for row in supplied['related_observations'] if row['observation_id'] in targets],
+                    'input_hash': digest(payload), 'decision_hash': digest(decisions),
+                }
+                if not operations:
+                    return {**prepared, 'result_refs': []}
+                pending[batch_id] = prepared
                 self.store.checkpoint(job['qa_id'], progress=progress, state='operations_generated')
-            identity = job['qa_id'] + ':observations'
-            # Sent requests retain their payload/key. An unsent stale decision is discarded.
+
+            # A sent write must be retried with exactly the same body and key.
             if not self.store.operation_started('observations/save', identity, prepared['body']):
                 refs = prepared['base_refs']
                 current = await self.remote.get('observations', [r['observation_id'] for r in refs])
                 expected = {r['observation_id']: r['revision'] for r in refs}
                 if (len(current) != len(expected) or any(r['status'] != 'active'
                         or r['revision'] != expected[r['observation_id']] for r in current)):
-                    progress['deferred_targets'] = prepared['pending_targets']
-                    progress.pop('observation_commit')
+                    del pending[batch_id]
                     self.store.checkpoint(job['qa_id'], progress=progress)
                     continue
                 fids = sorted({f for op in prepared['body']['operations'] for f in op['record']['fact_ids']})
                 facts = await self.remote.get('facts', fids)
                 if len(facts) != len(fids) or not all(self.valid_fact(f) for f in facts):
+                    del pending[batch_id]
+                    self.store.checkpoint(job['qa_id'], progress=progress)
                     raise EvidenceRejected('evidence_changed_before_commit')
             try:
                 self.store.checkpoint(job['qa_id'], state='pending_commit')
-                result = await self.commit(identity, prepared)
+                await self.commit(identity, prepared)
             except MemSenseError as error:
                 if not error.conflict:
                     raise
-                progress['deferred_targets'] = prepared['pending_targets']
-                progress.pop('observation_commit')
+                del pending[batch_id]
                 self.store.checkpoint(job['qa_id'], progress=progress)
                 continue
-            results = {r['observation_id']: r for r in progress.get('result_refs', [])}
-            results.update((r['observation_id'], r) for r in prepared['result_refs'])
-            progress['result_refs'] = list(results.values())
-            progress.setdefault('consolidation_batches', []).append({
-                'base_refs': prepared['base_refs'], 'result_refs': prepared['result_refs'],
-                'input_hash': prepared['input_hash'], 'decision_hash': prepared['decision_hash']})
-            progress['consolidation_started'] = True
-            progress.pop('observation_commit')
-            self.store.checkpoint(job['qa_id'], progress=progress, state='confirmed')
-            return progress['result_refs']
+            return prepared
         raise EvidenceRejected('observation_concurrent_changes')
