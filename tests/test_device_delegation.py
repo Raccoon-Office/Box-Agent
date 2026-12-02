@@ -18,6 +18,135 @@ def bind_wait_targets(broker, *targets):
                      "status": "accepted", "seq": 0})
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome,expected", [
+    ("decline", "DEVICE_PERMISSION_DENIED"), ("uncommitted", "DEVICE_GRANT_NOT_APPLIED"),
+    ("execute_without_view", "DEVICE_GRANT_NOT_APPLIED"), ("offline", "DEVICE_OFFLINE"),
+    ("unsupported", "DEVICE_CAPABILITY_UNAVAILABLE"),
+])
+async def test_missing_device_grant_never_dispatches_or_reprompts_on_retry(outcome, expected):
+    calls, cards = [], []
+    row = {"deviceId": "d", "online": outcome != "offline",
+           "capabilities": [] if outcome == "unsupported" else ["session.execute"],
+           "authorization": {"execute": False, "view": False}}
+
+    async def request(method, payload):
+        calls.append(payload["operation"])
+        assert payload["operation"] == "list"
+        return {"devices": [row]}
+
+    async def approve(device, name, permission):
+        cards.append((device, permission))
+        if outcome == "execute_without_view":
+            row["authorization"]["execute"] = True
+        return outcome != "decline"
+
+    broker = DeviceDelegations("parent", request, lambda: "t")
+    broker.bind_grant_turn("t", "d", approve)
+    tool = DeviceTool(broker, "session.send")
+    args = {"deviceId": "d", "sessionId": "s", "instruction": "continue"}
+    result = await tool.invoke(args)
+    assert not result.success and expected in result.error
+    assert not (await tool.invoke(args)).success
+    assert cards == ([] if outcome in {"offline", "unsupported"} else [("d", "execute")])
+    assert set(calls) == {"list"}
+
+
+@pytest.mark.asyncio
+async def test_parallel_history_reads_share_one_view_grant_for_the_exact_paginated_device():
+    cards, reads = [], []
+    granted = False
+
+    async def request(method, payload):
+        if payload["operation"] == "list":
+            if "cursor" not in payload["args"]:
+                return {"devices": [], "nextCursor": "page2"}
+            return {"devices": [{"deviceId": "A", "deviceName": "Work", "online": True,
+                                 "authorization": {"view": granted, "execute": False},
+                                 "capabilities": ["session.history"]}]}
+        assert payload["deviceId"] == "A" and payload["operation"] == "session.read"
+        reads.append(payload["args"]["sessionId"])
+        return {"sessionId": payload["args"]["sessionId"], "messages": []}
+
+    async def approve(device, name, permission):
+        nonlocal granted
+        cards.append((device, name, permission))
+        await asyncio.sleep(0)
+        granted = True
+        return True
+
+    broker = DeviceDelegations("parent", request, lambda: "t")
+    broker.bind_grant_turn("t", "A", approve)
+    results = await asyncio.gather(*(DeviceTool(broker, "session.read").invoke(
+        {"deviceId": "A", "sessionId": session}) for session in ("s1", "s2")))
+    assert all(result.success for result in results)
+    assert cards == [("A", "Work", "view")] and reads == ["s1", "s2"]
+    granted = False
+    assert not (await DeviceTool(broker, "session.read").invoke({"deviceId": "A", "sessionId": "s3"})).success
+    assert len(cards) == 1 and len(reads) == 2
+
+
+@pytest.mark.asyncio
+async def test_stop_while_device_grant_pending_retires_card_without_dispatch():
+    shown = asyncio.Event()
+    closed = asyncio.Event()
+    async def request(method, payload):
+        assert payload["operation"] == "list"
+        return {"devices": [{"deviceId": "d", "online": True, "authorization": {"execute": False},
+                             "capabilities": ["session.execute"]}]}
+    async def approve(*args):
+        shown.set()
+        try:
+            await asyncio.Future()
+        finally:
+            closed.set()
+    broker = DeviceDelegations("parent", request, lambda: "t")
+    broker.bind_grant_turn("t", "", approve)
+    task = asyncio.create_task(broker.start("d", "go"))
+    await asyncio.wait_for(shown.wait(), 1)
+    broker.stop("t")
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 1)
+    assert closed.is_set() and list(broker.operations.values())[0]["status"] == "rejected"
+
+
+def test_revoked_terminal_receipt_closes_sequence_gap_without_exposing_child_output():
+    broker = DeviceDelegations("parent", None, lambda: "t")
+    bind_wait_targets(broker, target())
+    envelope = {"version": 1, "sessionId": "parent"}
+    event = {**target(), "operationId": "wait-fixture-1", "seq": 5, "status": "succeeded", "statusOnly": True}
+    for changes in ({"summary": "private"}, {"status": "running"}, {"turnId": "other"}):
+        with pytest.raises(ValueError):
+            broker.event({**envelope, "event": {**event, **changes}})
+    assert broker.event({**envelope, "event": event}) == {"recorded": True}
+    assert broker.event({**envelope, "event": event}) == {"recorded": True}
+    late = {key: value for key, value in event.items() if key != "statusOnly"}
+    broker.event({**envelope, "event": {**late, "seq": 6, "summary": "private"}})
+    state = broker.operations[event["operationId"]]
+    assert state["status"] == "succeeded" and state["seq"] == 5 and "summary" not in state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_id", [None, "existing-child"])
+async def test_stop_after_admission_before_wire_send_leaves_device_task_unstarted(session_id, monkeypatch):
+    sent = []
+
+    async def request(method, payload):
+        sent.append(payload["operation"])
+        return {**target("d", session_id or "new-child", "child-turn"), "status": "accepted"}
+
+    broker = DeviceDelegations("parent", request, lambda: "parent-turn")
+
+    async def admitted(*args, **kwargs):
+        asyncio.get_running_loop().call_soon(broker.stop, "parent-turn")
+
+    monkeypatch.setattr(broker, "check_grant", admitted)
+    with pytest.raises(RequestError, match="PARENT_TURN_INACTIVE"):
+        await broker.start("d", "work", session_id=session_id)
+    assert sent == []
+    assert list(broker.operations.values())[0]["status"] == "rejected"
+
+
 def approval():
     return {"approvalRequestId": "approval-1", "title": "Write a file",
             "expiresAt": "2031-01-01T00:00:00Z", "decisions": ["allow_once", "deny"]}
@@ -694,11 +823,13 @@ async def test_cancelled_parent_tool_still_processes_late_start_receipt():
     assert calls[-1]["args"]["turnId"] == "old"
 
 @pytest.mark.asyncio
-async def test_stdio_parent_emits_id_bearing_device_request_and_acknowledges_event(tmp_path):
+@pytest.mark.parametrize("selection", ["authorized", "current", "named"])
+async def test_stdio_parent_emits_id_bearing_device_request_and_acknowledges_event(tmp_path, selection):
     import json
     import sys
     from uuid import uuid4
     device_id = "StdioDesktop-" + uuid4().hex[:8]
+    requires_grant = selection != "authorized"
     proc = await asyncio.create_subprocess_exec(sys.executable, "-m", "examples.device_parent_demo", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     async def send(payload):
         proc.stdin.write((json.dumps({"jsonrpc": "2.0", **payload}) + "\n").encode())
@@ -717,14 +848,43 @@ async def test_stdio_parent_emits_id_bearing_device_request_and_acknowledges_eve
         await send({"id": 2, "method": "session/new", "params": {"cwd": str(tmp_path), "mcpServers": [], "_meta": {"device": {"version": 1}}}})
         response = await until(lambda m: m.get("id") == 2)
         sid = response["result"]["sessionId"]
-        await send({"id": 3, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": '{"instruction":"write"}'}]}})
+        instruction = {"instruction": "write"}
+        if selection == "named":
+            instruction["deviceName"] = "Work desktop"
+        await send({"id": 3, "method": "session/prompt", "params": {"sessionId": sid,
+                    **({"_meta": {"sourceDeviceId": device_id}} if selection == "current" else {}),
+                    "prompt": [{"type": "text", "text": json.dumps(instruction)}]}})
         discovery = await until(lambda m: m.get("method") == "_device/request")
         assert discovery["params"]["operation"] == "list"
         assert "deviceId" not in discovery["params"]
-        await send({"id": discovery["id"], "result": {"devices": [{
-            "deviceId": device_id, "online": True, "authorization": {"execute": True},
+        directory = {"devices": [{
+            "deviceId": device_id, "deviceName": "Work desktop", "online": True,
+            "authorization": {"execute": not requires_grant},
             "capabilities": ["session.execute"],
-        }]}})
+        }]}
+        await send({"id": discovery["id"], "result": directory})
+        if requires_grant:
+            preflight = await until(lambda m: m.get("method") == "_device/request")
+            assert preflight["params"]["operation"] == "list"
+            await send({"id": preflight["id"], "result": directory})
+            card = await until(lambda m: m.get("method") == "session/request_permission")
+            params = card["params"]
+            assert params["sessionId"] == sid and "_meta" not in params
+            assert params["toolCall"]["toolCallId"].startswith("device-grant-")
+            assert params["toolCall"]["rawInput"] == {
+                "action": "grant_device_permission", "deviceId": device_id, "permission": "execute",
+            }
+            assert [o["optionId"] for o in params["options"]] == ["grant", "decline"]
+            await send({"id": 51, "method": "session/new", "params": {"cwd": str(tmp_path), "mcpServers": []}})
+            other = (await until(lambda m: m.get("id") == 51))["result"]["sessionId"]
+            await send({"id": 52, "method": "session/prompt", "params": {"sessionId": other,
+                        "prompt": [{"type": "text", "text": "hello"}]}})
+            assert "result" in await until(lambda m: m.get("id") == 52)
+            await send({"id": card["id"], "result": {"outcome": {"outcome": "selected", "optionId": "grant"}}})
+            verified = await until(lambda m: m.get("method") == "_device/request")
+            assert verified["params"]["operation"] == "list"
+            directory["devices"][0]["authorization"] = {"execute": True, "view": True}
+            await send({"id": verified["id"], "result": directory})
         request = await until(lambda m: m.get("method") == "_device/request")
         assert "id" in request
         assert request["params"]["operation"] == "session.start"

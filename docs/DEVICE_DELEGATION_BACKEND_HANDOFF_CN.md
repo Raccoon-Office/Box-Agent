@@ -6,6 +6,16 @@
 
 本次审批与续跑修订在 Box-Agent `feat/device-subagent-main`、桌面 `bugfix/device-delegation-controls`（目标 `feat/cloud-computer`）和独立 mock 上验证。2c `release/cloud-agent-v3@11b4ab8c` 的 `internal/pkg/acp/relay_gateway.go` 会映射扩展报文顶层 `sessionId`。线上验收需确认 A 接收设备命令、B 接收审批与续跑状态，以及原 RPC 的应答归属。
 
+## 会话内开启设备授权
+
+用户要求操作设备时，云 Harness 对在线状态、能力和账号授权做预检。查看会话、查轮次和等待需要 `view`；启动、续发、上传需要 `execute`。设备列表只读。取消、后台唤醒、自动上传和子任务审批转交不触发开权卡。桌面可以在当前 `session/prompt` 的 `_meta.sourceDeviceId` 传入注册 ID，Harness 在本轮 `device_list` 中用 `isCurrent` 标记匹配项。
+
+云 Harness 在父会话发标准 `session/request_permission`。审批的 `toolCallId` 取 `device-grant-<uuid>`，`toolCall.rawInput` 包含 `{"action":"grant_device_permission","deviceId":"A","permission":"execute"}` 或 `permission:"view"`。按钮 ID 为 `grant`（`allow_always`）和 `decline`（`reject_once`）。客户端用原 JSON-RPC ID 回标准应答。
+
+2c 将有会话操作权的用户选择与原请求匹配。选择 `grant` 时，按登录账号和原请求的稳定设备 ID 落库，开启执行时同时开启查看；提交成功再把同意应答交还 Harness。重复应答只能消费同一次审批。写入失败、审批失效或无法关联原请求时返回失败。Harness 重查目录确认授权已生效，再继续等待中的原操作。桌面对实际操作逐次核验，撤权后拒绝新的执行。
+
+已接单的子轮在撤权后收尾，桌面可发 `_device/event`，其中 `event` 只包含已绑定的 `operationId/deviceId/sessionId/turnId`、`seq`、终态 `status` 和 `statusOnly:true`。该终态可以跨过撤权时被截断的进度序号。接收端幂等确认并结束等待，读取结果正文仍走需查看授权的设备操作。
+
 ## 本轮改动与生产接入清单
 
 | 负责方 | 本轮协议要求 | 验收点 |

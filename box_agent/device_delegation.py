@@ -43,6 +43,15 @@ TOOL_NAMES = {
     "artifact.upload": "device_artifact_upload",
 }
 CAPABILITY_GROUPS = {"session.history", "session.execute", "artifact.upload"}
+GRANT_REQUIREMENTS = {
+    "session.list": ("view", "session.history"),
+    "session.read": ("view", "session.history"),
+    "session.get_turn": ("view", "session.execute"),
+    "session.wait": ("view", "session.execute"),
+    "session.start": ("execute", "session.execute"),
+    "session.send": ("execute", "session.execute"),
+    "artifact.upload": ("execute", "artifact.upload"),
+}
 
 TERMINAL = {"succeeded", "failed", "cancelled", "interrupted"}
 READY = TERMINAL | {"waiting_approval", "waiting_input"}
@@ -296,6 +305,7 @@ def _matches_input_response(tool: Any, request: Any, response: dict[str, Any]) -
 _DEFINITE_REJECTIONS = {
     "SESSION_BUSY", "SESSION_NOT_AUTHORIZED", "SESSION_NOT_FOUND",
     "DEVICE_NOT_AUTHORIZED", "OPERATION_NOT_AUTHORIZED", "INVALID_ARGUMENTS",
+    "PARENT_TURN_INACTIVE",
 }
 
 
@@ -349,6 +359,14 @@ class DeviceDelegations:
         self.workspace_id = cloud_workspace_id(cwd)
         self.request = request
         self.ask_permission = ask_permission
+        self.grant_turn = ""
+        self.source_device_id = ""
+        self.ask_grant: Callable[[str, str, str], Awaitable[bool]] | None = None
+        self._grant_locks: dict[str, asyncio.Lock] = {}
+        self._grant_cards: dict[asyncio.Task, str] = {}
+        self._used_grants: set[tuple[str, str]] = set()
+        self._listed_grants: dict[str, dict[str, Any]] = {}
+        self._lookup_unlisted = False
         self._approval_tasks: dict[str, tuple[str, asyncio.Task]] = {}
         self.turn_id = turn_id
         self.log = session_log
@@ -755,6 +773,110 @@ class DeviceDelegations:
         if all(isinstance(value, str) and value for value in identity):
             self._turn_operations.setdefault(identity, op)
 
+    def bind_grant_turn(self, turn: str, source_device_id: str,
+                        ask: Callable[[str, str, str], Awaitable[bool]] | None, *,
+                        lookup_unlisted: bool = True) -> None:
+        self.grant_turn = turn
+        self.source_device_id = source_device_id
+        self.ask_grant = ask
+        self._used_grants.clear()
+        self._grant_locks.clear()
+        self._listed_grants.clear()
+        self._lookup_unlisted = lookup_unlisted
+
+    async def _grant_device(self, device_id: str, deadline: float) -> dict[str, Any]:
+        args: dict[str, Any] = {"limit": 100}
+        seen = set()
+        while True:
+            page = await self._request({
+                "version": 1, "sessionId": self.session_id, "operation": "list",
+                "operationId": uuid4().hex, "args": args,
+            }, deadline=deadline)
+            if not isinstance(page, dict) or not isinstance(page.get("devices"), list):
+                raise ValueError("DEVICE_AUTHORIZATION_UNAVAILABLE")
+            for row in page["devices"]:
+                if isinstance(row, dict) and row.get("deviceId") == device_id:
+                    return row
+            cursor = page.get("nextCursor")
+            if cursor is None:
+                raise ValueError("DEVICE_NOT_FOUND")
+            if not isinstance(cursor, str) or not cursor or cursor in seen:
+                raise ValueError("invalid device directory cursor")
+            seen.add(cursor)
+            args = {"limit": 100, "cursor": cursor}
+
+    async def check_grant(self, operation: str, device_id: str, *, upload: bool = False) -> None:
+        ask = self.ask_grant
+        if ask is None:
+            return
+        turn = self.grant_turn
+
+        def check_turn() -> None:
+            if self.closed or not turn or self.turn_id() != turn or turn in self.stopped_turns:
+                raise ValueError("device authorization no longer active")
+
+        permission, capability = GRANT_REQUIREMENTS[operation]
+        key = (device_id, permission)
+        listed = self._listed_grants.get(device_id)
+        # The desktop still verifies each operation. A fresh model discovery can supply preflight;
+        # older hosts may support direct dispatch without an authorization directory.
+        if listed is None and not self._lookup_unlisted and key not in self._used_grants:
+            return
+
+        def denied(message: str) -> RequestError:
+            return RequestError(-32003, message, {"deviceId": device_id, "permission": permission, "delivery": "not_sent"})
+
+        def inspect(row: dict[str, Any], *, confirm: bool = False) -> tuple[bool, str]:
+            check_turn()
+            if row.get("online") is False:
+                raise RequestError(-32004, "DEVICE_OFFLINE", {"deviceId": device_id, "delivery": "not_sent"})
+            if row.get("online") is not True:
+                raise ValueError("DEVICE_PRESENCE_UNKNOWN")
+            capabilities = row.get("capabilities")
+            if (not isinstance(capabilities, list) or capability not in capabilities
+                    or (upload and "artifact.upload" not in capabilities)):
+                raise ValueError("DEVICE_CAPABILITY_UNAVAILABLE")
+            grants = row.get("authorization")
+            if not isinstance(grants, dict) or type(grants.get(permission)) is not bool:
+                raise ValueError("DEVICE_AUTHORIZATION_UNAVAILABLE")
+            name = row.get("deviceName")
+            allowed = grants[permission]
+            if permission == "execute" and (confirm or "view" in grants):
+                allowed = allowed and grants.get("view") is True
+            return allowed, name if isinstance(name, str) and name.strip() else device_id
+
+        async def read(*, confirm: bool = False) -> tuple[bool, str]:
+            row = await self._grant_device(device_id, asyncio.get_running_loop().time() + RPC_TIMEOUT_SECONDS)
+            return inspect(row, confirm=confirm)
+
+        async with self._grant_locks.setdefault(device_id, asyncio.Lock()):
+            check_turn()
+            granted, name = (inspect(listed) if listed is not None and key not in self._used_grants
+                             else (False, device_id))
+            if not granted:
+                granted, name = await read()
+            if not granted:
+                if key in self._used_grants:
+                    raise denied("DEVICE_PERMISSION_DENIED")
+                self._used_grants.add(key)
+                card = asyncio.create_task(ask(device_id, name, permission))
+                self._grant_cards[card] = turn
+                self._track(card)
+                try:
+                    if not await asyncio.wait_for(card, timeout=120):
+                        raise denied("DEVICE_PERMISSION_DENIED")
+                except asyncio.TimeoutError as exc:
+                    raise ValueError("DEVICE_GRANT_TIMED_OUT") from exc
+                finally:
+                    self._grant_cards.pop(card, None)
+                check_turn()
+                granted, _ = await read(confirm=True)
+                if not granted:
+                    raise denied("DEVICE_GRANT_NOT_APPLIED")
+            self._used_grants.add(key)
+            if permission == "execute":
+                self._used_grants.add((device_id, "view"))
+
     async def start(self, device_id: str, instruction: str, *,
                     session_id: str | None = None, artifact_delivery: str | None = None,
                     device_name: str | None = None) -> dict[str, Any]:
@@ -762,10 +884,26 @@ class DeviceDelegations:
             raise ValueError("unsupported artifact delivery")
         if self.closed:
             raise RuntimeError("device delegations are closed")
-        # A cancelled parent must still consume a late acceptance and target it.
         turn = self.turn_id()
         self.bind_turn_org(turn, current_request_org() or "")
-        task = asyncio.create_task(self._start(device_id, instruction, turn, session_id, artifact_delivery, device_name))
+        async with session_write_lock(self.log):
+            payload, is_retry = self._prepare_start(device_id, instruction, turn, session_id, artifact_delivery, device_name)
+            op = payload["operationId"]
+            if payload.get("status") == "accepted":
+                self._returned_starts.add(op)
+                return payload
+            self._dispatching.add(op)
+        try:
+            await self.check_grant(payload["operation"], device_id, upload=artifact_delivery == "cloud")
+        except (Exception, asyncio.CancelledError) as exc:
+            try:
+                async with session_write_lock(self.log):
+                    self._settle_start_failure(op, exc, is_retry=is_retry, rejected=True)
+            finally:
+                self._dispatching.discard(op)
+            raise
+        # After dispatch, even a cancelled caller must consume a late acceptance.
+        task = asyncio.create_task(self._dispatch_start(payload, session_id, is_retry))
         self._track(task)
         result = await asyncio.shield(task)
         if result.get("status") == "accepted":
@@ -785,14 +923,21 @@ class DeviceDelegations:
     async def _request(
         self, payload: dict[str, Any], *, extra_timeout: float = 0, deadline: float | None = None,
     ) -> dict[str, Any]:
-        if self.closed:
-            raise RuntimeError("device delegations are closed")
         timeout = (RPC_TIMEOUT_SECONDS + extra_timeout if deadline is None
                    else deadline - asyncio.get_running_loop().time())
+
+        async def send() -> dict[str, Any]:
+            if payload["operation"] in {"session.start", "session.send"}:
+                turn = payload["parentTurnId"]
+                if self.closed or turn != self.turn_id() or turn in self.stopped_turns:
+                    raise RequestError(-32003, "PARENT_TURN_INACTIVE",
+                                       {"deviceId": payload["deviceId"], "delivery": "not_sent"})
+            if self.closed:
+                raise RuntimeError("device delegations are closed")
+            return await self.request("device/request", payload)
+
         try:
-            return await asyncio.wait_for(
-                self.request("device/request", payload), timeout=timeout,
-            )
+            return await asyncio.wait_for(send(), timeout=timeout)
         except (asyncio.TimeoutError, ConnectionError) as exc:
             data = {"delivery": "unknown"}
             if "deviceId" in payload:
@@ -901,15 +1046,8 @@ class DeviceDelegations:
             **({"workspaceId": record["workspaceId"]} if artifact_delivery else {}),
         }, is_retry
 
-    async def _start(self, device_id: str, instruction: str, turn: str,
-                     session_id: str | None = None, artifact_delivery: str | None = None,
-                     device_name: str | None = None) -> dict[str, Any]:
-        async with session_write_lock(self.log):
-            payload, is_retry = self._prepare_start(device_id, instruction, turn, session_id, artifact_delivery, device_name)
-            if payload.get("status") == "accepted":
-                return payload
-            op = payload["operationId"]
-            self._dispatching.add(op)
+    async def _dispatch_start(self, payload: dict, session_id: str | None, is_retry: bool) -> dict[str, Any]:
+        op = payload["operationId"]
         try:
             try:
                 result = await self._request(payload)
@@ -920,7 +1058,7 @@ class DeviceDelegations:
                         return receipt
                 raise
             async with session_write_lock(self.log):
-                return self._settle_start_receipt(op, result, device_id, session_id, is_retry=is_retry)
+                return self._settle_start_receipt(op, result, payload["deviceId"], session_id, is_retry=is_retry)
         finally:
             self._dispatching.discard(op)
 
@@ -1071,9 +1209,11 @@ class DeviceDelegations:
             raise ValueError("unknown or ambiguous artifactId in this parent session")
         record, name = matches[0]
         device_id = record["deviceId"]
+        workspace_id = self._upload_workspace_id()
+        await self.check_grant("artifact.upload", device_id)
         result = await self._request({
             "version": 1, "sessionId": self.session_id, "deviceId": device_id,
-            "operation": "artifact.upload", "operationId": uuid4().hex, "workspaceId": self._upload_workspace_id(),
+            "operation": "artifact.upload", "operationId": uuid4().hex, "workspaceId": workspace_id,
             "args": {"sessionId": record["sessionId"], "turnId": record["turnId"],
                      "artifactId": artifact_id, "destinationDir": directory},
         }, extra_timeout=120)
@@ -1139,6 +1279,9 @@ class DeviceDelegations:
                    "operation": operation, "operationId": uuid4().hex, "args": args}
         if device_id is not None:
             payload["deviceId"] = device_id
+            if operation in GRANT_REQUIREMENTS:
+                await self.check_grant(operation, device_id)
+        discovery_turn = self.turn_id() if operation == "list" else None
         result = await self._request(payload)
         if not isinstance(result, dict):
             raise ValueError("invalid device response")
@@ -1169,6 +1312,8 @@ class DeviceDelegations:
                     raise ValueError("invalid device capabilities")
                 groups = [group for group in capabilities if isinstance(group, str) and group in CAPABILITY_GROUPS]
                 row = {**device, "capabilities": groups}
+                if self.source_device_id and discovery_turn == self.grant_turn == self.turn_id():
+                    row["isCurrent"] = device["deviceId"] == self.source_device_id
                 name = row.pop("deviceName", None)
                 device_id = device["deviceId"]
                 if isinstance(name, str) and name.strip():
@@ -1178,13 +1323,16 @@ class DeviceDelegations:
                     names.pop(device_id, None)
                 devices.append(row)
             self.device_names = names
+            if self.ask_grant and discovery_turn == self.grant_turn == self.turn_id():
+                if not args.get("cursor"):
+                    self._listed_grants.clear()
+                self._listed_grants.update((row["deviceId"], row) for row in devices
+                                           if isinstance(row.get("authorization"), dict))
             return {**result, "devices": devices}
         return result
 
     async def _wait(self, targets: list[dict[str, str]], timeout_ms: int) -> dict[str, Any]:
         clock = asyncio.get_running_loop().time
-        business_deadline = clock() + timeout_ms / 1000
-        deadline = business_deadline + RPC_TIMEOUT_SECONDS
         turn = self.turn_id()
         if self.closed or not turn or turn in self.stopped_turns:
             raise RuntimeError("device wait cancelled")
@@ -1196,8 +1344,15 @@ class DeviceDelegations:
             raise ValueError("device wait target is not owned by this parent session")
         for target in targets:
             groups.setdefault(target["deviceId"], []).append(target)
+        start = clock()
 
         async def wait_group(device_id: str, group: list[dict[str, str]]) -> dict[str, Any]:
+            admitted = start
+            if self.ask_grant is not None:
+                await self.check_grant("session.wait", device_id)
+                admitted = clock()
+            business_deadline = admitted + timeout_ms / 1000
+            deadline = business_deadline + RPC_TIMEOUT_SECONDS
             remaining_ms = max(0, math.ceil((business_deadline - clock()) * 1000))
             result = await self._request({
                 "version": 1, "sessionId": self.session_id, "operation": "session.wait",
@@ -1377,6 +1532,9 @@ class DeviceDelegations:
             self._record("device/stop", {"parentTurnId": turn})
             self.stopped_turns.add(turn)
         self.interrupt_waits(turn)
+        for card, parent_turn in self._grant_cards.items():
+            if parent_turn == turn:
+                card.cancel()
         for op, record in self.operations.items():
             if record["parentTurnId"] == turn:
                 self._sync_approval(op)
@@ -1411,6 +1569,23 @@ class DeviceDelegations:
         status = canonical_status(event.get("status"))
         if type(seq) is not int or seq < 1 or not isinstance(status, str) or status not in READY | {"running"}:
             raise ValueError("invalid device event sequence or status")
+        if event.get("statusOnly") is True:
+            fields = {*IDENTITY_FIELDS, "operationId", "seq", "status", "statusOnly"}
+            if set(event) != fields or status not in TERMINAL:
+                raise ValueError("invalid status-only terminal receipt")
+            # Only an accepted, bound child may close a gap left by revoked progress frames.
+            if not self._known_receipt(record):
+                raise ValueError("status-only receipt requires a bound child")
+            if seq > record["seq"] and record["status"] not in TERMINAL:
+                private_fields = {"result", "error", "summary", "approval", "inputRequest", "permissionIssue",
+                                  "observedArtifacts", "observedAt", "deliveryStatus", "readySeq"}
+                closed = {key: value for key, value in record.items() if key not in private_fields}
+                self.save({**closed, "seq": seq, "status": status, "statusOnly": True,
+                           "buffered": {}, "complete": True})
+                self._sync_approval(record["operationId"])
+            return {"recorded": True}
+        if record.get("statusOnly"):
+            return {"recorded": True}
         if record["status"] in TERMINAL and seq > record["seq"]:
             # Each supplement is a cumulative manifest. A later copy can arrive
             # before its predecessor without postponing the original completion.
@@ -1506,15 +1681,17 @@ class DeviceTool(Tool):
         return {
             "list": (
                 "Discover registered device names, online state, capabilities and view/execute authorization. "
-                "Select by the exact deviceName. Older directories may return only deviceId. "
+                "Select by the exact deviceName. isCurrent marks the desktop that submitted this prompt. "
+                "Older directories may return only deviceId. "
                 "Follow nextCursor for more devices."
             ),
-            "session.list": "List authorized device session history with cursor pagination.",
+            "session.list": "List device session history with cursor pagination; the host can request view access.",
             "session.read": "Read one page of authorized device session messages; follow nextCursor for remaining history.",
             "session.start": (
                 "Start a task on a device and return acceptance immediately. First use device_list to discover "
-                "the target. Copy the returned device selector and check that it is online, allows execution, and "
-                "advertises session.execute. If multiple devices qualify and the user has not identified a "
+                "the target. For 'this computer' use the entry marked isCurrent. Copy the device selector. "
+                "If it is online and advertises session.execute, proceed with the user's requested task; "
+                "the host asks for missing authorization. If multiple devices qualify and the user has not identified a "
                 "target, ask which device to use. Completion arrives separately."
             ),
             "session.send": (
