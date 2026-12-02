@@ -173,7 +173,7 @@ B 在 ACP `initialize` 的 `params._meta.deviceApprovalRelay` 传 `true`。云 H
 
 ## 设备产物按需交付
 
-桌面打包时校验 runtime manifest 的 `acp_artifact_receipt_version: 1`。此版本的最终发布回执通过 `tool_call_update.rawOutput` 提供 `sessionId`、`turnId`、`absPath` 和 `sha256`。接收方按当前绑定的 Box 会话日志 ID 校验 `sessionId`。
+最终发布回执通过 `tool_call_update.rawOutput` 提供 `sessionId`、`turnId`、`absPath` 和 `sha256`。接收方按当前绑定的 Box 会话日志 ID 校验 `sessionId`。
 
 父会话创建或恢复时传 `_meta.device = {"version":1}` 即加载全部九个工具。云客户端沿用 ACP 的 `params.cwd` 指定工作目录。例如在 `/mnt/user/workspaces/cloud-work-42/inputs` 创建并恢复会话时，Box 给取件请求填写 `workspaceId:"cloud-work-42"`。恢复时必须使用创建时的完整目录。普通本地目录下的会话仍可委派并接收摘要。接入上传服务的桌面通过 `_device/register.params.capabilities` 声明 `artifact.upload`，可在父会话创建后上线。取件要求源桌面在线、具备上传能力，且当前账号对它有执行授权。
 
