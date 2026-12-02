@@ -6,22 +6,25 @@ import json
 import re
 import unicodedata
 from collections.abc import Callable, Iterable
+from html import escape
 from typing import Any
 
 
 VERSION = 1
 RESULT_BUDGET = 2400
 PROMPT = (
+    "Host <connector-status> is for connector tasks/status questions. Latest replaces older; "
+    "unavailable invalidates. Status is not selection or access; use fresh tool results. "
     "For videos, short videos or storyboard stories, suggest SEKO Canvas "
     "unless the user chose otherwise. "
-    "For SEKO, first use tool_search with only connector=\"seko\". If absent, offer an available route. "
+    "For SEKO, use tool_search(connector=\"seko\") first; if absent, offer another route. "
     "Load HyperFrames only on the chosen local route. "
-    "Find external connectors via tool_search. Candidates grant no access. For a needed unready connector, "
-    "call tool_search with only its exact connector ID, in a standalone call. The setup receipt pauses the task "
-    "for the user's choice. Only the user may connect, authorize or select it. Use fresh ready results. "
-    "Never set up connectors through other tools."
+    "Use tool_search(connector=<exact ID>) alone for unready connectors. "
+    "The setup receipt pauses the task for the user's choice. "
+    "Only users may connect, authorize or select; no setup via other tools."
 )
 _ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_TRANSITIONAL = {"configuring", "authorizing", "connecting", "cancelling", "disconnecting"}
 _STATES = frozenset({"disconnected", "configuring", "authorizing", "connecting", "connected",
                      "unauthorized", "error", "cancelling", "disconnecting", "disabled", "unknown"})
 _ENTRY_FIELDS = frozenset({"id", "name", "description", "kind", "auth_mode", "skills", "keywords",
@@ -155,12 +158,26 @@ class ConnectorDiscovery:
                 raise ValueError("Stale or conflicting connector discovery revision")
         except ValueError:
             self.available = False
-            raise
+            return
         self._snapshot = snapshot
         self.available = snapshot["available"]
         self.state_revision = snapshot["state_revision"]
         self.catalog_revision = snapshot["catalog_revision"]
         self.entries = {entry["id"]: entry for entry in snapshot["entries"]}
+
+    def prompt_statuses(self) -> tuple[tuple[str, str, str], ...]:
+        """Expose the chat picker's connectors and SEKO from this turn's host snapshot."""
+        if not self.available:
+            return ()
+        selected = self._selected()
+        rows = []
+        for entry in self.entries.values():
+            connector_id = entry["id"]
+            if connector_id != "seko" and not entry["configured"] and connector_id not in selected:
+                continue
+            name = escape(" ".join(entry["name"].splitlines()), quote=False)
+            rows.append((connector_id, name, entry["status"]))
+        return tuple(rows)
 
     def permitted(self, connector_id: str) -> bool:
         entry = self.entries.get(connector_id)
@@ -173,7 +190,7 @@ class ConnectorDiscovery:
         if (not self.available or entry["status"] == "unknown"
                 or entry.get("reason_code", "").upper().startswith("UNSUPPORTED")):
             return "recheck"
-        if entry["status"] in {"configuring", "authorizing", "connecting", "cancelling", "disconnecting"}:
+        if entry["status"] in _TRANSITIONAL:
             return "wait"
         if entry["status"] == "unauthorized":
             return "reauthorize"

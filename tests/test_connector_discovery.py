@@ -68,8 +68,8 @@ def test_discovery_snapshot_is_detached_and_revision_failures_invalidate_readine
     assert discovery.entries["tmeet"]["name"] == "腾讯会议"
     assert discovery.permitted("tmeet")
     for bad in [snapshot(revision=0), snapshot(revision=1), {"schema_version": 1}]:
-        with pytest.raises(ValueError):
-            discovery.update(bad)
+        discovery.update(bad)
+        assert not discovery.available and not discovery.prompt_statuses()
         assert not discovery.permitted("tmeet")
     discovery.update({**snapshot([entry(configured=True, enabled=True, status="connected",
                                        execution_ready=True)]), "state_revision": 2})
