@@ -695,11 +695,22 @@ class SandboxEnvironment:
             *packages,
         ]
 
+    def _runtime_packages_setup(self) -> str:
+        if not self._bundled_override or self._explicit_python:
+            return ""
+        # Shared fallback packages can belong to a different Python version.
+        # Keep the host's working packages ahead of that optional cache.
+        extra = repr(str(RUNTIME_PACKAGES_DIR))
+        return (
+            f"import sys; sys.path[:] = [p for p in sys.path if p != {extra}]; "
+            f"sys.path.append({extra}); "
+        )
+
     async def _missing_required_packages(self, env: dict[str, str] | None) -> list[str]:
         missing = []
         for module_name, pip_name in self._REQUIRED_MODULES.items():
             proc = await asyncio.create_subprocess_exec(
-                str(self.python_path), "-c", f"import {module_name}",
+                str(self.python_path), "-c", f"{self._runtime_packages_setup()}import {module_name}",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
@@ -810,11 +821,15 @@ class SandboxEnvironment:
             "display_name": "Box-Agent Sandbox",
             "language": "python",
         }
-        # In bundled-override mode the kernel subprocess won't inherit our
-        # patched sys.path, so expose RUNTIME_PACKAGES_DIR via PYTHONPATH on
-        # the kernel spec instead.
+        # Add the shared cache after the host's site-packages, matching the
+        # import probes instead of masking healthy host packages via PYTHONPATH.
         if self._bundled_override and not self._explicit_python and RUNTIME_PACKAGES_DIR.exists():
-            spec["env"] = {"PYTHONPATH": str(RUNTIME_PACKAGES_DIR)}
+            spec["argv"] = [
+                str(self.python_path), "-c",
+                self._runtime_packages_setup()
+                + "import runpy; runpy.run_module('ipykernel_launcher', run_name='__main__', alter_sys=True)",
+                "-f", "{connection_file}",
+            ]
         return spec
 
     def get_kernel_spec_dir(self) -> Path:
