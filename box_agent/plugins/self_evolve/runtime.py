@@ -226,14 +226,12 @@ class ExperienceRuntime:
                 self.store.check_publish(facts=new_facts)
                 self.store.associate_delivery_facts(job['qa_id'], [f['fact_id'] for f in new_facts])
                 result = await ObservationConsolidator(self.remote, self.model, self.store, self.config,
-                                                       self.context.emit).process(job, new_facts)
+                                                       self.context.emit).process(job, current)
                 progress.update(observation_ids=[r['observation_id'] for r in result], observations_saved=len(result),
                                 delivery_fact_ids=[f['fact_id'] for f in new_facts])
-                deferred = bool(progress.get('deferred_targets'))
-                self.store.checkpoint(job['qa_id'], state='pending' if deferred else 'completed', progress=progress,
-                                      error='consolidation_targets_deferred' if deferred else None)
-                self.context.emit('self_evolve.qa_deferred' if deferred else 'self_evolve.qa_completed', qa_id=job['qa_id'], facts=len(new_facts),
-                                  observation_operations=len(result), deferred_targets=progress.get('deferred_targets', []))
+                self.store.checkpoint(job['qa_id'], state='completed', progress=progress, error=None)
+                self.context.emit('self_evolve.qa_completed', qa_id=job['qa_id'], facts=len(new_facts),
+                                  observation_operations=len(result), deferred_targets=[])
             except asyncio.CancelledError:
                 self.store.checkpoint(job['qa_id'], state='pending', error='interrupted')
                 raise
@@ -324,7 +322,7 @@ class ExperienceRuntime:
                     value = sorted(value, key=lambda ref: ref['evidence_id'])
                 if received != value:
                     raise EvidenceRejected('fact_readback_mismatch')
-        return current
+        return [by_id[fact['fact_id']] for fact in expected]
 
     async def reextract_facts(self, source_qa_id: str, *, identity: str) -> list[dict]:
         """Explicitly re-extract an original QA; preserve its ownership and use new Fact IDs."""
