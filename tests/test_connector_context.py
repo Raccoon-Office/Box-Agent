@@ -216,6 +216,7 @@ async def test_recovery_failure_still_reaches_model(monkeypatch, agent):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("current_status", [snapshot("connected"), unavailable()], ids=["connected", "unavailable"])
 @pytest.mark.parametrize("token_limit,history_chars,expected_mode", [
     # Fit the complete deterministic fallback while still forcing compaction.
     (6000, 20000, "fallback"),
@@ -223,7 +224,7 @@ async def test_recovery_failure_still_reaches_model(monkeypatch, agent):
     (20000, 20000, None),
 ])
 async def test_real_compaction_retains_current_state_without_summary_cooperation(
-    agent, token_limit, history_chars, expected_mode,
+    agent, token_limit, history_chars, expected_mode, current_status,
 ):
     from box_agent.runtime import run_agent_loop
 
@@ -258,7 +259,7 @@ async def test_real_compaction_retains_current_state_without_summary_cooperation
         usage=TokenUsage(prompt_tokens=token_limit, total_tokens=token_limit)
         if expected_mode == "summary" else None,
     ))
-    agent.add_user_message("latest", host_connector_status=snapshot("connected"))
+    agent.add_user_message("latest", host_connector_status=current_status)
     assert agent.messages[-1].content == "latest"
     events = [event async for event in run_agent_loop(
         llm=Provider(), summary_llm=TinySummaryProvider() if expected_mode == "fallback" else None,
@@ -269,10 +270,15 @@ async def test_real_compaction_retains_current_state_without_summary_cooperation
         [expected_mode] if expected_mode is not None else []
     )
     main = next(messages for kind, messages in requests if kind != "context_summary")
-    assert any(snapshot("connected") in message["content"] for message in main)
-    agent.add_user_message("after", host_connector_status=snapshot("connected"))
+    latest_status = next(message["content"] for message in reversed(main)
+                         if message["role"] == "user" and "<connector-status>" in message["content"])
+    assert current_status in latest_status
+    agent.add_user_message("after", host_connector_status=current_status)
     assert agent.messages[-1].content == "after"
     assert request(agent.messages)[:len(main)] == main
     before_change = request(agent.messages)
-    agent.add_user_message("changed after compaction", host_connector_status=snapshot("disconnected"))
-    assert request(agent.messages)[:len(before_change)] == before_change
+    changed = snapshot("connected") if current_status == unavailable() else snapshot("disconnected")
+    agent.add_user_message("changed after compaction", host_connector_status=changed)
+    after_change = request(agent.messages)
+    assert after_change[:len(before_change)] == before_change
+    assert changed in after_change[-1]["content"]

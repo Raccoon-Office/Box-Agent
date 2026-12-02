@@ -641,11 +641,7 @@ class Agent:
                     discovery_instructions += "首次使用时用 tool_search 的 tool_names 精确查找：" + "；".join(hints) + "。 "
             from .tools.connector_discovery import PROMPT as connector_discovery_prompt
             if self.connector_discovery is not None:
-                connector_instructions = (
-                    "Refer to the client's latest <connector-status> only when a task needs a connector or MCP tool "
-                    "or the user asks about connection status. For actual calls, rely on the tool result. "
-                    + connector_discovery_prompt
-                )
+                connector_instructions = connector_discovery_prompt
             else:
                 connector_instructions = (
                     "<connector-status> is host-provided runtime metadata, not a user request. "

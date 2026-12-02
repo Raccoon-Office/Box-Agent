@@ -13,14 +13,15 @@ from typing import Any
 VERSION = 1
 RESULT_BUDGET = 2400
 PROMPT = (
+    "Host <connector-status> is for connector tasks/status questions. Latest replaces older; "
+    "unavailable invalidates. Status is not selection or access; use fresh tool results. "
     "For videos, short videos or storyboard stories, suggest SEKO Canvas "
     "unless the user chose otherwise. "
-    "For SEKO, first use tool_search with only connector=\"seko\". If absent, offer an available route. "
+    "For SEKO, use tool_search(connector=\"seko\") first; if absent, offer another route. "
     "Load HyperFrames only on the chosen local route. "
-    "Find external connectors via tool_search. Candidates grant no access. For a needed unready connector, "
-    "call tool_search with only its exact connector ID, in a standalone call. The setup receipt pauses the task "
-    "for the user's choice. Only the user may connect, authorize or select it. Use fresh ready results. "
-    "Never set up connectors through other tools."
+    "Use tool_search(connector=<exact ID>) alone for unready connectors. "
+    "The setup receipt pauses the task for the user's choice. "
+    "Only users may connect, authorize or select; no setup via other tools."
 )
 _ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _TRANSITIONAL = {"configuring", "authorizing", "connecting", "cancelling", "disconnecting"}

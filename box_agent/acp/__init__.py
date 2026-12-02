@@ -3503,18 +3503,23 @@ class BoxACPAgent:
         if hints and not state.utility_session:
             user_text = "\n\n".join([user_text.rstrip(), *hints])
         host_connector_status = None
-        if not state.utility_session and (discovery is None or discovery.available):
+        if not state.utility_session:
             try:
-                host_connector_status = _connector_status_context(
-                    state.selected_connector_ids,
-                    discovery.prompt_statuses() if discovery is not None else state.connector_statuses,
-                    discovery is None and state.connector_status_unavailable,
-                )
+                if discovery is None or discovery.available:
+                    host_connector_status = _connector_status_context(
+                        state.selected_connector_ids,
+                        discovery.prompt_statuses() if discovery is not None else state.connector_statuses,
+                        discovery is None and state.connector_status_unavailable,
+                    )
             except Exception as exc:
                 if discovery is None:
                     log.warn("connector/context_unavailable", session_id=session_id,
                              error_type=type(exc).__name__)
                     host_connector_status = _UNAVAILABLE_CONNECTOR_STATUS
+            if (discovery is not None and host_connector_status is None
+                    and any(message.role == "user" and message.host_connector_status
+                            for message in reversed(state.agent.messages))):
+                host_connector_status = _UNAVAILABLE_CONNECTOR_STATUS
         pending_llm = None
         requested_llm_binding = _normalize_llm_binding(prompt_meta) or state.pending_llm_binding
         if requested_llm_binding is not None and requested_llm_binding != state.llm_binding:
