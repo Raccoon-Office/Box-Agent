@@ -1,4 +1,4 @@
-"""Empty assistant compatibility at the OpenAI SDK HTTP boundary."""
+"""Empty message compatibility at the OpenAI SDK HTTP boundary."""
 
 import json
 
@@ -58,6 +58,34 @@ async def wire_client():
         yield client, requests, stream_replies
     finally:
         await client.client.close()
+
+
+@pytest.mark.asyncio
+async def test_file_reference_omits_empty_user_text_on_first_send_and_followup(wire_client):
+    client, requests, _ = wire_client
+    empty = {"type": "text", "text": ""}
+    reference = {"type": "text", "text": "[File reference] sample.pdf"}
+    whitespace = {"type": "text", "text": " \n"}
+    blocks = [empty, reference, whitespace, empty]
+    message = Message(role="user", content=blocks)
+
+    await client.generate([message])
+    _ = [event async for event in client.generate_stream([message, Message(role="user", content="continue")])]
+
+    assert [req["messages"][0]["content"] for req in requests] == [[reference, whitespace]] * 2
+    assert requests[1]["messages"][1]["content"] == "continue"
+    assert message.content == blocks
+
+
+@pytest.mark.parametrize(("role", "content"), [
+    ("user", ""),
+    ("user", []),
+    ("user", [{"type": "text", "text": ""}, {"type": "text", "text": ""}]),
+    ("assistant", [{"type": "text", "text": ""}, {"type": "text", "text": "answer"}]),
+    ("tool", [{"type": "text", "text": ""}, {"type": "text", "text": "result"}]),
+])
+def test_content_outside_mixed_user_blocks_keeps_its_representation(role, content):
+    assert Message(role=role, content=content).model_content() == content
 
 
 @pytest.mark.asyncio

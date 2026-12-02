@@ -94,6 +94,7 @@ async def test_anthropic_preflight_equals_wire_and_preserves_pixels(stream, thin
     captured = []
     client = await _client(100_000, captured)
     messages = _messages()
+    messages[-1].content.insert(0, {"type": "text", "text": ""})
     before = [message.model_dump() for message in messages]
     tools = [{"name": "probe", "description": "含完整工具描述", "input_schema": {"type": "object"}}]
     try:
@@ -111,6 +112,7 @@ async def test_anthropic_preflight_equals_wire_and_preserves_pixels(stream, thin
     # The full system prompt is kept, as one cache-marked block.
     assert body["system"] == [{"type": "text", "text": messages[0].content, "cache_control": {"type": "ephemeral"}}]
     assert len(body["messages"]) == 1  # Adjacent users merge without losing the image overlay.
+    assert all(block.get("text") != "" for block in body["messages"][0]["content"])
     image = body["messages"][0]["content"][-1]
     assert image["source"]["data"] == messages[-1].content[-1]["data"]
     assert image["source"]["media_type"] == "image/png"

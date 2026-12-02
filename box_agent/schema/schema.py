@@ -202,7 +202,15 @@ class Message(BaseModel):
         return False
 
     def model_content(self) -> str | list[dict[str, Any]]:
-        """Label host references without rewriting persisted message content."""
+        """Render model input while preserving the original message for replay."""
+        if self.role == "user" and isinstance(self.content, list):
+            # Attachment-only turns may include an empty composer text block.
+            blocks = [
+                block for block in self.content
+                if block.get("type") != "text" or block.get("text") != ""
+            ]
+            return blocks or self.content
+
         # The date record already has a durable name in the Session Log.
         runtime_kind = self.runtime_kind or ("current_date" if self.name == "current_date" else None)
         if (self.role == "user" and self.source == "runtime"
