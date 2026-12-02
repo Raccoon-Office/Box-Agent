@@ -10,6 +10,7 @@ from box_agent.agent_session import AgentSession
 from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
 from box_agent.env_context import EnvContext
 from box_agent.plugins.builtins import SessionResources
+from box_agent.plugins.cua.ready_tool import EnsureCuaReadyTool
 from box_agent.prompt_capabilities import render_web_access_policy
 from box_agent.mcp_servers.web_extract import WebExtractTool
 from box_agent.schema import StreamEvent
@@ -128,12 +129,22 @@ def test_routing_contract_prioritizes_explicit_targets_and_preserves_recovery_bo
 
 
 @pytest.mark.parametrize("profile", ["acp", "cli", "python"])
-async def test_routing_contract_reaches_model_requests_on_initial_and_follow_up_turns(tmp_path, profile):
+@pytest.mark.parametrize("desktop_tool_exposed", [False, True])
+@pytest.mark.parametrize("requests", [
+    ("总结 https://example.com/article 的正文", "继续核对刚才的文章"),
+    ("检查生成的本地 HTML 页面的布局和交互", "继续检查页面在手机宽度下的显示"),
+], ids=["article", "html-layout"])
+async def test_routing_contract_reaches_model_requests_on_initial_and_follow_up_turns(
+    tmp_path, profile, desktop_tool_exposed, requests,
+):
     captured = []
 
     class CaptureLLM:
         async def generate_stream(self, **kwargs):
-            captured.append(kwargs["messages"][0].content)
+            captured.append((
+                kwargs["messages"][0].content,
+                {tool.name for tool in kwargs.get("tools", [])},
+            ))
             yield StreamEvent(type="text", delta="No external request was made.")
             yield StreamEvent(type="finish", finish_reason="stop")
 
@@ -148,18 +159,25 @@ async def test_routing_contract_reaches_model_requests_on_initial_and_follow_up_
             enable_bash=False, enable_plan=False, enable_todo=False, enable_sub_agent=False,
         ),
     )
+    tools = [WebExtractTool(None)]
+    if desktop_tool_exposed:
+        tools.append(EnsureCuaReadyTool(None))
     session = await AgentSession.open(
         config=config,
         options=SessionOptions(profile=profile, workspace_dir=tmp_path, sandbox_mode=False),
-        host=HostBindings(llm_client=CaptureLLM(), tools=[WebExtractTool(None)]),
+        host=HostBindings(llm_client=CaptureLLM(), tools=tools),
     )
     try:
-        for request in ("总结 https://example.com/article 的正文", "继续核对刚才的文章"):
+        for request in requests:
             session.agent.add_user_message(request)
             await session.agent.run()
         assert len(captured) == 2
-        for prompt in captured:
+        for prompt, tool_names in captured:
+            assert ("ensure_cua_ready" in tool_names) is desktop_tool_exposed
             assert prompt.count("## Web Access Routing") == 1
+            assert "本地 HTML 页面的渲染、页面截图、布局和交互验收同样使用内置浏览器" in prompt
+            assert "无需先准备或检查桌面控制" in prompt
+            assert "只有确需操作原生桌面应用或浏览器外的系统界面时才准备桌面控制" in prompt
             assert "5. 已知公开 URL" in prompt
             assert "当前任务实际提供的工具清单" in prompt
             assert "验证页不算取得正文" in prompt

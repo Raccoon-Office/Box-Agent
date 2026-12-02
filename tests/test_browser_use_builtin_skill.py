@@ -95,6 +95,9 @@ def test_browser_intent_preloads_full_builtin_instructions() -> None:
     assert "Retry the blocked step once in headed mode" in rendered.system_prompt
     assert "Do not solve, outsource, or circumvent the verification" in rendered.system_prompt
     assert "Browser routing does not authorize external side effects" in rendered.system_prompt
+    assert "Browser tools do not require desktop computer-use or `ensure_cua_ready`" in rendered.system_prompt
+    assert 'tool_search(queries=["managed_browser_navigate", "managed_browser_snapshot"])' in rendered.system_prompt
+    assert "Do not prepare or request desktop control merely to validate a page" in rendered.system_prompt
     assert "Obtain consent before using the real browser" not in rendered.system_prompt
     assert "Ask for affirmative consent" not in rendered.system_prompt
 

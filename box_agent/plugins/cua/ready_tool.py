@@ -61,7 +61,15 @@ class CuaService:
 
 class EnsureCuaReadyTool(Tool):
     name = "ensure_cua_ready"
-    description = "Prepare desktop computer-use, then connect its MCP tools. Call before desktop actions; use tool_search to discover the returned tools. Never downloads drivers or grants OS permissions."
+    description = (
+        "Prepare native desktop computer-use and connect its MCP tools. "
+        "Only for native application UI, OS dialogs or desktop screenshots. "
+        "For independent HTML/page rendering, page screenshots, layout or interaction checks, "
+        "discover managed_browser_* with tool_search instead; follow Web Access Routing for explicit "
+        "browser targets and existing user tabs. Do not use this as a browser readiness check. "
+        "Before desktop actions, call this tool, then discover the returned tools. "
+        "Never downloads drivers or grants OS permissions."
+    )
     parameters = {"type": "object", "properties": {}, "additionalProperties": False}
 
     def __init__(self, service):
