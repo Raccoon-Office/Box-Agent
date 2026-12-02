@@ -46,6 +46,7 @@ IS_FROZEN = getattr(sys, "frozen", False)
 KERNEL_EXEC_TIMEOUT = "KERNEL_EXEC_TIMEOUT"
 _SANDBOX_PREPARE_TIMEOUT_SECONDS = 60.0
 _KERNEL_START_TIMEOUT_SECONDS = 60.0
+_KERNEL_STOP_TIMEOUT_SECONDS = 5.0
 
 # Environment bootstrap runs before a tool call can return anything to the
 # model or TUI, so every child process needs a hard upper bound. Pip also gets
@@ -998,6 +999,25 @@ class SandboxEnvironment:
         return None
 
 
+async def _wait_for_kernel_stop(session: Any, stop: Callable[[], Awaitable[None]]) -> None:
+    task = session._stop_task
+    if task is None:
+        task = session._stop_task = asyncio.create_task(stop(), name="jupyter-kernel-stop")
+
+        def report_failure(done: asyncio.Task[None]) -> None:
+            if not done.cancelled() and (error := done.exception()) is not None:
+                logging.getLogger(__name__).warning("Kernel shutdown failed: %s", type(error).__name__)
+
+        task.add_done_callback(report_failure)
+    try:
+        # A timeout cannot stop a synchronous shutdown worker. Retain the task
+        # so a retry joins that same operation rather than starting a second one.
+        await asyncio.wait_for(asyncio.shield(task), timeout=_KERNEL_STOP_TIMEOUT_SECONDS)
+    finally:
+        if task.done() and session._stop_task is task:
+            session._stop_task = None
+
+
 class JupyterKernelSession:
     """A persistent Jupyter kernel session with full state persistence.
 
@@ -1012,6 +1032,7 @@ class JupyterKernelSession:
         self.sandbox_env = sandbox_env
         self._context = None  # run_kernel context
         self._kc = None
+        self._stop_task: asyncio.Task[None] | None = None
         self._km = None
 
     async def start(self):
@@ -1224,21 +1245,18 @@ except ImportError:
 
     async def stop(self):
         """Stop the kernel."""
+        await _wait_for_kernel_stop(self, self._stop_kernel)
+
+    async def _stop_kernel(self):
         if self._kc:
-            try:
-                self._kc.stop_channels()
-            except Exception:
-                pass
+            await asyncio.to_thread(self._kc.stop_channels)
             self._kc = None
         if self._km:
-            try:
-                shutdown = getattr(self._km, "_async_shutdown_kernel", None)
-                if callable(shutdown):
-                    await asyncio.wait_for(shutdown(now=True), timeout=5)
-                else:
-                    await asyncio.wait_for(asyncio.to_thread(self._km.shutdown_kernel, now=True), timeout=5)
-            except Exception:
-                pass
+            shutdown = getattr(self._km, "_async_shutdown_kernel", None)
+            if callable(shutdown):
+                await shutdown(now=True)
+            else:
+                await asyncio.to_thread(self._km.shutdown_kernel, now=True)
             self._km = None
 
 
@@ -1259,6 +1277,7 @@ class InProcessKernelSession:
         self.workspace.mkdir(parents=True, exist_ok=True)
         self._km = None
         self._kc = None
+        self._stop_task: asyncio.Task[None] | None = None
 
     @classmethod
     def _log_diagnostics(cls):
@@ -1438,17 +1457,14 @@ except ImportError:
 
     async def stop(self):
         """Stop the in-process kernel."""
+        await _wait_for_kernel_stop(self, self._stop_kernel)
+
+    async def _stop_kernel(self):
         if self._kc:
-            try:
-                self._kc.stop_channels()
-            except Exception:
-                pass
+            await asyncio.to_thread(self._kc.stop_channels)
             self._kc = None
         if self._km:
-            try:
-                self._km.shutdown_kernel()
-            except Exception:
-                pass
+            await asyncio.to_thread(self._km.shutdown_kernel)
             self._km = None
 
 
@@ -2189,9 +2205,16 @@ If the user forbids installation, do not install packages or trigger environment
     @classmethod
     async def shutdown_all(cls):
         """Shutdown all kernel sessions."""
-        for session in list(cls._sessions.values()):
-            await session.stop()
-        cls._sessions.clear()
+        errors = []
+        for key, session in list(cls._sessions.items()):
+            try:
+                await session.stop()
+            except Exception as error:
+                errors.append(error)
+            else:
+                cls._sessions.pop(key, None)
+        if errors:
+            raise errors[0]
 
 
 class SandboxStatusTool(Tool):

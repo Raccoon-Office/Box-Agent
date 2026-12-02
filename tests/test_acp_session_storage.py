@@ -669,24 +669,40 @@ async def test_targeted_cancel_only_stops_the_matching_reopening_turn(tmp_path, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fail_once", [False, True])
-async def test_explicit_close_stops_only_owned_kernels_and_can_retry(tmp_path, monkeypatch, fail_once):
-    from box_agent.tools.jupyter_tool import JupyterSandboxTool
+@pytest.mark.parametrize("implementation", ["async", "sync", "in-process"])
+async def test_explicit_close_stops_only_owned_kernels_and_can_retry(tmp_path, monkeypatch, fail_once, implementation):
+    from box_agent.tools.jupyter_tool import JupyterKernelSession, JupyterSandboxTool, InProcessKernelSession
 
     monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
     monkeypatch.setattr(JupyterSandboxTool, "_sessions", {})
     host = adapter(tmp_path, CaptureLLM())
     stopped = []
 
-    class Kernel:
+    class Manager:
         def __init__(self, name):
             self.name = name
             self.attempts = 0
+            self.alive = True
 
-        async def stop(self):
+        def shutdown_kernel(self, now=True):
             self.attempts += 1
             if fail_once and self.name == "first" and self.attempts == 1:
                 raise OSError("kernel stop failed")
+            self.alive = False
             stopped.append(self.name)
+
+    class AsyncManager(Manager):
+        async def _async_shutdown_kernel(self, now=True):
+            self.shutdown_kernel(now)
+
+    managers = {}
+
+    def kernel(name):
+        session = (InProcessKernelSession(name, tmp_path) if implementation == "in-process"
+                   else JupyterKernelSession(name, tmp_path, object()))
+        manager = managers[name] = (AsyncManager(name) if implementation == "async" else Manager(name))
+        session._km = manager
+        return session
 
     try:
         first = await host.new_session(str(tmp_path), session_id="kernels")
@@ -695,22 +711,66 @@ async def test_explicit_close_stops_only_owned_kernels_and_can_retry(tmp_path, m
         tool = JupyterSandboxTool(workspace_dir=str(tmp_path), process_owner_id="owned")
         state.agent.tools["execute_code"] = tool
         kernels = JupyterSandboxTool._sessions
-        kernels.update({"owned::a": Kernel("first"), "owned::b": Kernel("second"),
-                        "other::a": Kernel("peer")})
+        kernels.update({"owned::a": kernel("first"), "owned::b": kernel("second"),
+                        "other::a": kernel("peer")})
+        first_kernel = kernels["owned::a"]
         store = state.agent.session_log
         if fail_once:
             with pytest.raises(OSError, match="kernel stop failed"):
                 await host.close_session(first.session_id)
             assert host._sessions[first.session_id] is state
             assert not store._handle.closed and "owned::a" in kernels
+            assert first_kernel._km is managers["first"] and managers["first"].alive
             assert (await host.prompt(**acp_params(request(peer, "still usable", "peer")))).stop_reason == "end_turn"
         await host.close_session(first.session_id)
         assert sorted(stopped) == ["first", "second"]
-        assert list(kernels) == ["other::a"] and kernels["other::a"].attempts == 0
+        assert list(kernels) == ["other::a"] and managers["peer"].attempts == 0
+        assert managers["peer"].alive and not managers["first"].alive
+        assert first_kernel._km is None
         assert store._handle.closed and first.session_id not in host._sessions
         await host.resume_session(str(tmp_path), first.session_id)
         assert not host._sessions[first.session_id].agent.tools.get("execute_code", tool).has_live_kernel
     finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("implementation", ["sync", "in-process"])
+async def test_slow_real_kernel_stop_leaves_another_conversation_responsive(tmp_path, monkeypatch, implementation):
+    from box_agent.tools.jupyter_tool import JupyterKernelSession, JupyterSandboxTool, InProcessKernelSession
+
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    monkeypatch.setattr(JupyterSandboxTool, "_sessions", {})
+    host = adapter(tmp_path, CaptureLLM())
+    entered, release = threading.Event(), threading.Event()
+    closing = None
+
+    class Manager:
+        def shutdown_kernel(self, now=True):
+            entered.set()
+            assert release.wait(2), "another conversation did not finish during kernel shutdown"
+
+    try:
+        first = await host.new_session(str(tmp_path), session_id="slow-kernel")
+        peer = await host.new_session(str(tmp_path), session_id="peer")
+        tool = JupyterSandboxTool(workspace_dir=str(tmp_path), process_owner_id="slow-kernel")
+        session = (InProcessKernelSession("a", tmp_path) if implementation == "in-process"
+                   else JupyterKernelSession("a", tmp_path, object()))
+        session._km = Manager()
+        tool._sessions["slow-kernel::a"] = session
+        host._sessions[first.session_id].agent.tools["execute_code"] = tool
+        closing = asyncio.create_task(host.close_session(first.session_id))
+        assert await asyncio.to_thread(entered.wait, 1)
+        assert not closing.done()
+        response = await asyncio.wait_for(host.prompt(**acp_params(request(peer, "peer reply", "peer"))), 1)
+        assert response.stop_reason == "end_turn" and not closing.done()
+        release.set()
+        await asyncio.wait_for(closing, 3)
+        assert not tool._sessions
+    finally:
+        release.set()
+        if closing is not None:
+            await asyncio.gather(closing, return_exceptions=True)
         await host.aclose()
 
 
@@ -755,6 +815,81 @@ async def test_reopening_preserves_only_effective_user_source_facts(tmp_path, mo
         assert base64.b64decode(bash._subprocess_env["BOX_AGENT_SOURCE_TEXT_B64"]).decode() == state.source_text
     finally:
         await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_real_kernel_close_failure_keeps_writer_and_peer_usable_over_acp(tmp_path, monkeypatch):
+    from acp.agent.connection import AgentSideConnection
+    from acp.connection import Connection
+    from ipykernel.inprocess.manager import InProcessKernelManager
+    from box_agent.acp.stdio_compat import StdioTransport
+    from box_agent.tools.jupyter_tool import InProcessKernelSession, JupyterSandboxTool
+
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    monkeypatch.setattr(JupyterSandboxTool, "_sessions", {})
+    host = adapter(tmp_path, CaptureLLM())
+    local, remote = socket.socketpair()
+    reader, writer = await asyncio.open_connection(sock=local)
+    server_reader, server_writer = await asyncio.open_connection(sock=remote)
+    server = AgentSideConnection(host, StdioTransport(server_reader, server_writer), use_unstable_protocol=True)
+    host._conn = server
+
+    async def update(*args):
+        pass
+
+    client = Connection(update, StdioTransport(reader, writer))
+    manager = InProcessKernelManager()
+    manager.start_kernel()
+    shutdown = manager.shutdown_kernel
+    attempts = 0
+
+    def fail_once():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("kernel stop failed")
+        shutdown()
+
+    monkeypatch.setattr(manager, "shutdown_kernel", fail_once)
+    try:
+        await client.send_request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sessions = [await client.send_request("session/new", {
+            "cwd": str(tmp_path), "mcpServers": [], "_meta": {"session_id": name},
+        }) for name in ("kernel", "peer")]
+        first, peer = [response["sessionId"] for response in sessions]
+        state = host._sessions[first]
+        store = state.agent.session_log
+        kernel = InProcessKernelSession("a", tmp_path)
+        kernel._km = manager
+        kernel._kc = manager.client()
+        kernel._kc.start_channels()
+        tool = JupyterSandboxTool(workspace_dir=str(tmp_path), process_owner_id="real-kernel")
+        tool._sessions["real-kernel::a"] = kernel
+        state.agent.tools["execute_code"] = tool
+        with pytest.raises(RequestError) as failure:
+            await client.send_request("session/close", {"sessionId": first})
+        assert failure.value.code == -32603
+        assert host._sessions[first] is state and not store._handle.closed
+        assert kernel._km is manager and manager.has_kernel and tool.has_live_kernel
+        with pytest.raises(SessionLogInUseError):
+            SessionLog.open(store.path.parent.parent, session_id="kernel", cwd=tmp_path)
+        reply = await asyncio.wait_for(client.send_request("session/prompt", {
+            "sessionId": peer, "prompt": [{"type": "text", "text": "peer continues"}],
+        }), 3)
+        assert reply["stopReason"] == "end_turn"
+        await client.send_request("session/close", {"sessionId": first})
+        assert attempts == 2 and not manager.has_kernel
+        assert kernel._km is None and not tool.has_live_kernel
+        assert first not in host._sessions and store._handle.closed
+        SessionLog.open(store.path.parent.parent, session_id="kernel", cwd=tmp_path).close()
+    finally:
+        shutdown()
+        await host.aclose()
+        await client.close()
+        await server.close()
+        writer.close()
+        server_writer.close()
+        await asyncio.gather(writer.wait_closed(), server_writer.wait_closed(), return_exceptions=True)
 
 
 @pytest.mark.asyncio
