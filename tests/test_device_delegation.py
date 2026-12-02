@@ -574,17 +574,19 @@ async def test_device_turn_keeps_parent_org_and_restores_without_reexecution(ope
 @pytest.mark.asyncio
 async def test_cancel_before_start_receipt_cancels_only_original_child_turn():
     gate = asyncio.Event()
+    request_started = asyncio.Event()
     calls = []
     turn = "parent-1"
     async def request(method, params):
         calls.append(params)
         if params["operation"] == "session.start":
+            request_started.set()
             await gate.wait()
         return {"deviceId": "FixtureDesktopA", "sessionId": "local-9", "turnId": "t1", "status": "accepted"}
     broker = DeviceDelegations("cloud-3", request, lambda: turn)
     pending = asyncio.create_task(broker.start("FixtureDesktopA", "wait"))
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
+    # Stop after dispatch, while its acceptance receipt is still blocked.
+    await asyncio.wait_for(request_started.wait(), 5)
     broker.stop("parent-1")
     turn = "parent-2"
     gate.set()
