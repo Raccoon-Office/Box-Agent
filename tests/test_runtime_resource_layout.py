@@ -94,6 +94,7 @@ def test_runtime_assembly_keeps_config_and_skills_beside_bin(tmp_path, monkeypat
     renderer_installs = []
 
     def fake_run(command, **kwargs):
+        assert command[:3] == [sys.executable, "-m", "PyInstaller"]
         captured.extend(command)
         output = Path(command[command.index("--distpath") + 1]) / "box-agent-acp"
         output.mkdir(parents=True)
@@ -105,6 +106,8 @@ def test_runtime_assembly_keeps_config_and_skills_beside_bin(tmp_path, monkeypat
 
     monkeypatch.setattr(build_runtime, "PROJECT_ROOT", project)
     monkeypatch.setattr(build_runtime, "require_supported_build_process", lambda *args: None)
+    monkeypatch.setattr(build_runtime, "check_node_environment", lambda root: {})
+    monkeypatch.setattr(build_runtime, "check_disk_space", lambda output: None)
     monkeypatch.setattr(build_runtime, "verify_entry_binary_arch", lambda *args, **kwargs: None)
     monkeypatch.setattr(build_runtime, "install_ppt_design_dependencies", lambda *args: renderer_installs.append(args))
     monkeypatch.setattr(build_runtime.subprocess, "run", fake_run)
