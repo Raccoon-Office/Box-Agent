@@ -741,6 +741,7 @@ class TestMCPToolExecution:
         assert result.error == "Query 不能为空。"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("turn_id", ["", "parent-turn"])
     @pytest.mark.parametrize(
         ("model", "max_output_tokens"),
         [
@@ -752,12 +753,16 @@ class TestMCPToolExecution:
         self,
         model: str,
         max_output_tokens: int,
+        turn_id: str,
     ):
         class FakeSession:
             arguments = None
 
             async def call_tool(self, name, arguments, meta=None):
-                assert meta == {"box_agent_session_id": "parent-session"}
+                expected_meta = {"box_agent_session_id": "parent-session"}
+                if turn_id:
+                    expected_meta["box_agent_turn_id"] = turn_id
+                assert meta == expected_meta
                 assert name == "web_extract"
                 self.arguments = arguments
                 return SimpleNamespace(content=[], isError=False)
@@ -774,6 +779,7 @@ class TestMCPToolExecution:
             model=model,
             max_output_tokens=max_output_tokens,
             session_id="parent-session",
+            turn_id=turn_id,
         )
         try:
             result = await tool.execute(
@@ -799,12 +805,14 @@ class TestMCPToolExecution:
             context = current_model_tool_context()
             assert context is not None
             assert context.model == "sn-glm-5-2"
+            assert context.turn_id == "parent-turn"
             yield "event"
 
         events = scoped_model_tool_context(
             source(),
             model="sn-glm-5-2",
             max_output_tokens=100_000,
+            turn_id="parent-turn",
         )
 
         assert await events.__anext__() == "event"

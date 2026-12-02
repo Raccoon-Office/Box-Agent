@@ -1313,6 +1313,11 @@ class MCPTool(Tool):
                     (is_web_extract and not self._server_url) or self._session_header_enabled
                 ):
                     call_options["meta"] = {"box_agent_session_id": model_context.session_id}
+                if (
+                    model_context and model_context.turn_id
+                    and is_web_extract and not self._server_url
+                ):
+                    call_options.setdefault("meta", {})["box_agent_turn_id"] = model_context.turn_id
                 org = current_request_org()
                 if org is not None and (
                     (is_web_extract and not self._server_url)
