@@ -25,8 +25,9 @@ SNAPSHOT = Path(__file__).parent / "fixtures" / "request_footprint.json"
 UPDATE = os.environ.get("BOX_AGENT_UPDATE_PROMPT_SNAPSHOTS") == "1"
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def report():
+    # Capture after the per-test user-state isolation in conftest.py is active.
     import asyncio
 
     return asyncio.run(fp.measure())

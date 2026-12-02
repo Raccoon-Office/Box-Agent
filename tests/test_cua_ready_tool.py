@@ -54,6 +54,17 @@ def test_readiness_tool_does_not_accept_model_selected_launch_configuration():
     assert EnsureCuaReadyTool(None).parameters["additionalProperties"] is False
 
 
+def test_readiness_description_separates_native_desktop_actions_from_page_validation():
+    description = EnsureCuaReadyTool(None).to_schema()["description"]
+    assert "Only for native application UI, OS dialogs or desktop screenshots" in description
+    assert "HTML/page rendering, page screenshots, layout or interaction checks" in description
+    assert "discover managed_browser_* with tool_search instead" in description
+    assert "explicit browser targets and existing user tabs" in description
+    assert "Do not use this as a browser readiness check" in description
+    assert "Before desktop actions, call this tool" in description
+    assert "Never downloads drivers or grants OS permissions" in description
+
+
 @pytest.mark.asyncio
 async def test_service_retains_pending_launch_and_directory_until_cleanup_retry_succeeds():
     from pathlib import Path
