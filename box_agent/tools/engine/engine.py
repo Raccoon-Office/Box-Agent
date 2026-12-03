@@ -113,11 +113,8 @@ class DefaultToolEngine:
         )
 
     async def aconfigure_run(self, context: ToolRunContext, options: ToolExecutionOptions) -> None:
-        # Rebuilding ChatReferences and workspace image baselines touches disk; keep off loop.
-        if context.session_log is None:
-            await asyncio.to_thread(self.configure_run, context, options)
-        else:
-            await run_session_write(context.session_log, self.configure_run, context, options)
+        # Rebuilding ChatReferences can persist legacy file references.
+        await run_session_write(context.session_log, self.configure_run, context, options)
 
     def configure_run(self, context: ToolRunContext, options: ToolExecutionOptions) -> None:
         """Bind run services once; keep every session-owned object borrowed."""
