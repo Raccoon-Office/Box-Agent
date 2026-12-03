@@ -189,7 +189,7 @@ from box_agent.goal_runtime import (
 from box_agent.mcp_runtime import MCPRuntimeController
 from box_agent.skill_runtime import SkillRuntime
 from box_agent.turn_runtime import sync_skill_cache_fingerprint_context
-from box_agent.client_info import ClientInfo, scoped_client_info
+from box_agent.client_info import ClientInfo, is_cloud_runtime, scoped_client_info
 from box_agent.llm import LLMClient, SessionBoundLLM
 from box_agent.llm.base import closing_llm_stream
 from box_agent.llm.model_routing import normalize_auto_routing, resolve_model_client
@@ -553,7 +553,10 @@ def _with_request_org(method):
 
 
 def _device_enabled(meta: dict[str, Any] | None) -> bool:
-    device = (meta or {}).get("device")
+    meta = meta or {}
+    if "device" not in meta:
+        return not meta.get("utility") and is_cloud_runtime()
+    device = meta["device"]
     return isinstance(device, dict) and type(device.get("version")) is int and device["version"] == 1
 
 
