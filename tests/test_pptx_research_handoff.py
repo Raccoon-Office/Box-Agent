@@ -195,8 +195,10 @@ def test_research_report_workflow_prepares_pptx_without_legacy_handoff(
     )
     (research_dir / "topic_final.md").write_text(
         "# Example Corp Overview\n\n"
-        "> Example Corp launched in August 2026 at CNY 1599 per user per year.\n\n"
-        "## Sources\n1. [Example Corp Launch](https://example.com/news/launch)\n",
+        "> Example Corp launched on 2026-08-25 at CNY 1599 per user per year.\n\n"
+        "## Sources\n"
+        "1. [Example Corp Launch](https://example.com/news/launch)\n"
+        "2. [Example Corp Team Pricing](https://example.com/pricing)\n",
         encoding="utf-8",
     )
 
@@ -271,6 +273,18 @@ def test_research_report_workflow_prepares_pptx_without_legacy_handoff(
     assert handoff_check["warnings"]
     prepared = json.loads((tmp_path / "design_input.json").read_text(encoding="utf-8"))
     assert "https://example.com/news/launch" in prepared["outline"]["slides"][0]["evidence"][0]
+
+    accept = run("design_plan.js", "accept", "design_input.json", cwd=tmp_path)
+    assert accept.returncode == 0, accept.stdout + accept.stderr
+    delivery = json.loads(
+        (tmp_path / "qa" / "design_delivery.json").read_text(encoding="utf-8")
+    )
+    recovery_deck = json.loads(Path(delivery["deck"]).read_text(encoding="utf-8"))
+    assert recovery_deck["truth_contract"]["research_facts"] == [
+        "Example Corp launched on 2026-08-25. | Example Corp | https://example.com/news/launch",
+        "Example Corp Team costs CNY 1599 per user per year. | Example Corp | https://example.com/pricing",
+    ]
+    assert any("without automated verification" in warning for warning in delivery["warnings"])
 
 
 def test_cited_urls_without_a_research_report_are_not_marked_verified(tmp_path, monkeypatch):

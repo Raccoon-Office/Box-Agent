@@ -17,12 +17,18 @@ function writeCorrection(file, value) {
   // One field per line retains valid JSON without expanding nested catalogs.
   fs.writeFileSync(file, `{\n${Object.entries(value).map(([key, item]) => `${JSON.stringify(key)}:${JSON.stringify(item)}`).join(",\n")}\n}\n`);
 }
+const hasHttpUrl = value => typeof value === "string" && /https?:\/\/\S+/i.test(value);
+const URL_CITED_RECOVERY_WARNING = "Recovery retained URL-cited slide evidence from outline.json without automated verification against a research report or cited pages.";
+
 function selectedResearchFacts(outline, checked) {
-  if (checked?.ok !== true || checked.repair_required || !checked.researchHandoff
+  if (checked?.ok !== true || checked.repair_required
     || String(outline.source_mode || "").trim() !== "public_authoritative_research"
     || core.runtimeSourceBinding().strict) return [];
-  return [...new Set(outline.slides.flatMap(slide => slide.evidence)
-    .filter(value => typeof value === "string" && value.trim()).map(value => value.trim()))];
+  const entries = [...new Set((outline.slides || [])
+    .flatMap(slide => Array.isArray(slide?.evidence) ? slide.evidence : [])
+    .filter(value => typeof value === "string" && value.trim())
+    .map(value => value.trim()))];
+  return checked.researchHandoff ? entries : entries.filter(hasHttpUrl);
 }
 function writeInput(file, input, root) {
   const requestDir = path.join(root, "qa", "design", input.input_hash);
@@ -124,8 +130,9 @@ function accept(inputPath, planPath) {
   let checked;
   try { checked = JSON.parse(fs.readFileSync(path.join(root, "qa", "outline_check.json"), "utf8")); } catch (_) {}
   if (checked?.outline === outlineFile && selectedResearchFacts(input.outline, checked).length) {
-    const result = spawnSync(process.execPath, [path.join(__dirname, "validate_outline.js"),
-      outlineFile, "--research-handoff", checked.researchHandoff], {
+    const checkArgs = [path.join(__dirname, "validate_outline.js"), outlineFile];
+    if (checked.researchHandoff) checkArgs.push("--research-handoff", checked.researchHandoff);
+    const result = spawnSync(process.execPath, checkArgs, {
       encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
     });
     // No --repair-flow or --report: this check cannot rewrite the outline or
@@ -134,8 +141,13 @@ function accept(inputPath, planPath) {
     try { current = JSON.parse(result.stdout); } catch (_) {}
     if (result.status === 0 && current?.ok === true && !current.evidence_resolved) {
       input.research_facts = selectedResearchFacts(input.outline, current);
+      if (!checked.researchHandoff && input.research_facts.length) {
+        input.recovery_warnings = [...(input.recovery_warnings || []), URL_CITED_RECOVERY_WARNING];
+      }
     } else {
-      input.recovery_warnings = ["The saved research handoff no longer validates the unchanged evidence selection; recovery omitted research citations. Inspect the handoff before presenting sourced claims."];
+      input.recovery_warnings = [checked.researchHandoff
+        ? "The saved research handoff no longer validates the unchanged evidence selection; recovery omitted research citations. Inspect the handoff before presenting sourced claims."
+        : "The saved outline no longer validates the unchanged evidence selection; recovery omitted research citations. Inspect the outline before presenting sourced claims."];
     }
   }
   const source = require("./design_response_source.js");
@@ -325,7 +337,12 @@ function main() {
       ? JSON.parse(fs.readFileSync(targetPath, "utf8")) : outline;
     const input = plans.makeInput(finalOutline, opts.title || finalOutline.deck_goal, core.runtimeSourceBinding().source_text);
     const researchFacts = selectedResearchFacts(finalOutline, checked);
-    if (researchFacts.length) input.research_facts = researchFacts;
+    if (researchFacts.length) {
+      input.research_facts = researchFacts;
+      if (!checked.researchHandoff) {
+        input.recovery_warnings = [...(input.recovery_warnings || []), URL_CITED_RECOVERY_WARNING];
+      }
+    }
     const out = core.resolveArtifactPath(opts.out || path.join(root, "design_input.json"));
     input.outline_file = path.relative(path.dirname(out), targetPath);
     writeInput(out, input, root);
@@ -356,15 +373,13 @@ function main() {
         correction_used: receipt.sources?.length > 1, warnings: [],
       });
     }
-    const hasUrlBackedEvidence = Array.isArray(outline.slides) && outline.slides.some(
-      slide => Array.isArray(slide && slide.evidence) && slide.evidence.some(
-        entry => typeof entry === "string" && /https?:\/\/\S+/i.test(entry)
-      )
+    const hasUrlBackedEvidence = Array.isArray(finalOutline.slides) && finalOutline.slides.some(
+      slide => Array.isArray(slide && slide.evidence) && slide.evidence.some(hasHttpUrl)
     );
     let researchStatus = "user_material";
     let researchAdvisory = false;
     let researchWarnings = [];
-    if (outline.source_mode === "public_authoritative_research") {
+    if (finalOutline.source_mode === "public_authoritative_research") {
       if (opts["research-handoff"]) {
         researchStatus = "handoff_validated";
       } else if (hasUrlBackedEvidence && !checked.auto_degraded) {
