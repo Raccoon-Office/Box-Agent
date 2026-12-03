@@ -7,9 +7,11 @@ import json
 import os
 import platform
 import re
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+from .permissions import local_permission_request
 from .base import Tool, ToolResult
 
 from box_agent.user_paths import state_path
@@ -30,7 +32,7 @@ def obsidian_config_path() -> Path:
 
 
 def _launch_permission_request(reason: str) -> dict[str, Any]:
-    return {
+    return local_permission_request({
         "type": "permission_request",
         "scope": OBSIDIAN_PERMISSION_SCOPE,
         "requested_scope": OBSIDIAN_LAUNCH_SCOPE,
@@ -39,7 +41,7 @@ def _launch_permission_request(reason: str) -> dict[str, Any]:
         "temporary_supported": True,
         "persistent_supported": False,
         "persistent_label": "",
-    }
+    })
 
 
 def _clean_optional_str(value: Any) -> str | None:
@@ -410,9 +412,12 @@ class ObsidianDailyNoteTool(_ObsidianToolBase):
         return result
 
 
+def obsidian_tool_registrations(env_context: Any = None) -> Iterator[tuple[str, Callable[[], Tool]]]:
+    """Declare the same tools for resource-free preflight and construction."""
+    yield "obsidian_create_note", lambda: ObsidianCreateNoteTool(env_context=env_context)
+    yield "obsidian_update_note", lambda: ObsidianUpdateNoteTool(env_context=env_context)
+    yield "obsidian_daily_note", lambda: ObsidianDailyNoteTool(env_context=env_context)
+
+
 def create_obsidian_tools(env_context: Any = None) -> list[Tool]:
-    return [
-        ObsidianCreateNoteTool(env_context=env_context),
-        ObsidianUpdateNoteTool(env_context=env_context),
-        ObsidianDailyNoteTool(env_context=env_context),
-    ]
+    return [create() for _, create in obsidian_tool_registrations(env_context)]

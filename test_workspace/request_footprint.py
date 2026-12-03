@@ -169,7 +169,7 @@ async def capture(scenario: Scenario, workspace: Path) -> dict:
             template = (CONFIG_DIR / "system_prompt.md").read_text(encoding="utf-8").replace("{SKILLS_METADATA}", "")
             adapter = BoxACPAgent(_Conn(), config, llm, tools, template, skill_loader=loader,
                                   mcp_task=mcp_task, skill_task=skill_task)
-            meta = {"session_mode": scenario.session_mode} if scenario.session_mode else {}
+            meta = {"sessionMode": scenario.session_mode} if scenario.session_mode else {}
             session = await adapter.new_session(str(workspace), **meta)
             await adapter.prompt(session.session_id, [{"type": "text", "text": scenario.text}])
     finally:

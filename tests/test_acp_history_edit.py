@@ -1,6 +1,6 @@
 """Edited branches must reach the model without any discarded future history."""
 
-from tests.acp_helpers import acp_params
+from tests.acp_helpers import acp_params, resume_created_session
 from acp.schema import PromptRequest, SessionNotification
 
 import asyncio
@@ -40,14 +40,14 @@ def adapter(tmp_path, llm):
 
 
 def request(session, text, turn_id, edit=None):
-    meta = {"turn_id": turn_id}
+    meta = {"turnId": turn_id}
     if edit is not None:
-        meta["history_edit"] = edit
+        meta["historyEdit"] = edit
     return PromptRequest(session_id=session.sessionId, prompt=[{"type": "text", "text": text}], field_meta=meta)
 
 
 def edit(target, revision="initial"):
-    return {"target_turn_id": target, "expected_revision_id": revision}
+    return {"targetTurnId": target, "expectedRevisionId": revision}
 
 
 @pytest.mark.asyncio
@@ -62,15 +62,15 @@ async def test_edit_keeps_session_and_jsonl_and_survives_restart(tmp_path):
         log = state.agent.session_log
         original = log.path.read_bytes()
         result = await host.prompt(**acp_params(request(session, "edited-question", "t3", edit("t2"))))
-        assert result.field_meta["history_revision_id"] == "t3"
+        assert result.field_meta["historyRevisionId"] == "t3"
         assert state.agent.session_log is log
         assert log.path.read_bytes().startswith(original)
-        assert log.header["id"] == "same-session"
+        assert log.header["id"] == session.sessionId
         assert len([e for e in log.events if e["type"] == "history/revise"]) == 1
         assert "kept-question" in str(llm.requests[-1])
         assert "discarded-question" not in str(llm.requests[-1])
-        resumed = await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={"session_id": "same-session"})))
-        assert resumed.field_meta["history_revision_id"] == "t3"
+        resumed = await resume_created_session(host, session.sessionId, cwd=str(tmp_path))
+        assert resumed.field_meta["historyRevisionId"] == "t3"
         await host.prompt(**acp_params(request(resumed, "follow-up", "t4")))
         assert "edited-question" in str(llm.requests[-1])
         assert "discarded-question" not in str(llm.requests[-1])
@@ -210,7 +210,7 @@ async def test_retry_after_revision_commit_and_restart_does_not_revise_twice(tmp
                                     turn_id="t2", expected_revision_id="initial",
                                     fingerprint=prompt_fingerprint(req.prompt))
         await revise_agent_history(state.agent, revision)
-        resumed = await host.new_session(**acp_params(SimpleNamespace(cwd=str(workspace), field_meta={"session_id": "retry"})))
+        resumed = await resume_created_session(host, session.sessionId, cwd=str(workspace))
         await host.prompt(**acp_params(request(resumed, "new", "t2", edit("t1"))))
         events = host._sessions[resumed.sessionId].agent.session_log.events
         assert sum(e["type"] == "history/revise" for e in events) == 1
@@ -232,7 +232,7 @@ async def test_edit_error_reports_authoritative_revision_without_losing_history(
         await host.prompt(**acp_params(request(session, "old", "t1")))
         with pytest.raises(RequestError) as caught:
             await host.prompt(**acp_params(request(session, "new", "t2", edit("missing"))))
-        assert caught.value.data["history_revision_id"] == "initial"
+        assert caught.value.data["historyRevisionId"] == "initial"
         await host.prompt(**acp_params(request(session, "follow-up", "t3")))
         assert "old" in str(llm.requests[-1])
     finally:
@@ -332,8 +332,8 @@ async def test_edited_branch_copies_session_images_and_preserves_inference_age(t
             host._sessions.pop(original.sessionId)
         branch = await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={"session_id": "image-branch"})))
         seed = {
-            "schema_version": "officev3-session-continuation/v1", "product_session_id": "image-branch",
-            "reason": "history_edit", "truncated": False, "source_session_id": "image-source",
+            "schema_version": "officev3-session-continuation/v1", "product_session_id": branch.sessionId,
+            "reason": "history_edit", "truncated": False, "source_session_id": original.sessionId,
             "messages": [{"role": "user", "content": prior_user.content,
                           "image_refs": [{"imageId": image_ref["imageId"]}]}],
         }
@@ -346,7 +346,7 @@ async def test_edited_branch_copies_session_images_and_preserves_inference_age(t
         copied = branch_log.replay().images[0]
         assert copied["createdRound"] == image_ref["createdRound"]
         assert (branch_log.path.parent / copied["contentRef"]).read_bytes()
-        assert encoded not in branch_log.path.read_text()
+        assert encoded not in branch_log.path.read_text(encoding="utf-8")
         assert any(isinstance(message.content, list) for message in llm.requests[-1])
         await host.prompt(**acp_params(request(branch, "Third inference.", "branch-2")))
         assert any(isinstance(message.content, list) and any(block.get("type") == "input_image" for block in message.content)
@@ -386,9 +386,7 @@ async def test_edit_restores_only_prefix_images_and_their_inference_age(tmp_path
         assert len([block for message in llm.requests[-1] if isinstance(message.content, list)
                     for block in message.content if block.get("type") == "input_image"]) == 1
         if restart:
-            session = await host.new_session(**acp_params(SimpleNamespace(
-                cwd=str(tmp_path), field_meta={"session_id": "image-revision"},
-            )))
+            await host.resume_session(str(tmp_path), session.sessionId)
         await host.prompt(**acp_params(request(session, "Third accepted inference.", "t4")))
         assert any(isinstance(message.content, list) for message in llm.requests[-1])
         await host.prompt(**acp_params(request(session, "Fourth accepted inference.", "t5")))

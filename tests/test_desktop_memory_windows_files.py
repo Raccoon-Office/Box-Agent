@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.private_files import native_fixture
+
 from box_agent.desktop_memory import transport
 from box_agent.desktop_memory import windows_files as module
 
@@ -267,60 +269,6 @@ def test_native_read_only_returns_the_reported_bounded_bytes(failure):
     else: assert api.read(20, 64) == b'{}'
 
 
-def native_fixture(tmp_path, body=b'{"synthetic":true}'):
-    """Create only owned Windows test files with explicit owner/protected DACL at creation."""
-    api = module.WindowsFileAPI()
-    user = api.user_sid()
-    user_text = "S-1-" + str(int.from_bytes(user[2:8], "big")) + "".join(
-        "-" + str(value) for value in struct.unpack("<" + "I" * user[1], user[8:]))
-    security = ctypes.WinDLL("advapi32", use_last_error=True)
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    convert = security.ConvertStringSecurityDescriptorToSecurityDescriptorW
-    convert.restype = ctypes.c_int32
-    convert.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
-    create_directory = kernel.CreateDirectoryW
-    create_directory.restype = ctypes.c_int32
-    create_directory.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p]
-    write = kernel.WriteFile
-    write.restype = ctypes.c_int32
-    write.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p]
-    set_security = security.SetFileSecurityW
-    set_security.restype = ctypes.c_int32
-    set_security.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_void_p]
-
-    class Attributes(ctypes.Structure):
-        _fields_ = [("length", ctypes.c_uint32), ("descriptor", ctypes.c_void_p), ("inherit", ctypes.c_int32)]
-
-    descriptor = ctypes.c_void_p()
-    sddl = f"O:{user_text}D:P(A;OICI;FA;;;{user_text})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
-    assert convert(sddl, 1, ctypes.byref(descriptor), None)
-    directory = tmp_path / "private-unicode-用户"
-    filename = directory / "bootstrap.json"
-    try:
-        attributes = Attributes(ctypes.sizeof(Attributes), descriptor.value, 0)
-        assert create_directory(str(directory), ctypes.byref(attributes))
-        handle = api._create(str(filename), 0x40000000, 1, ctypes.byref(attributes), 1, 0x80, None)
-        assert handle not in {None, 0, ctypes.c_void_p(-1).value}
-        try:
-            data, used = ctypes.create_string_buffer(body), ctypes.c_uint32()
-            assert write(handle, data, len(body), ctypes.byref(used), None)
-            assert used.value == len(body)
-        finally:
-            api.close(handle)
-    finally:
-        api._free(descriptor)
-
-    def grant_world(target):
-        descriptor = ctypes.c_void_p()
-        assert convert(f"O:{user_text}D:P(A;;FA;;;{user_text})(A;;FR;;;WD)", 1, ctypes.byref(descriptor), None)
-        try:
-            assert set_security(str(target), 0x80000004, descriptor)
-        finally:
-            api._free(descriptor)
-
-    return filename, api, grant_world
-
-
 @pytest.mark.skipif(os.name != "nt", reason="requires real Windows security descriptors and handles")
 def test_native_windows_private_unicode_file_is_read_through_verified_handles(tmp_path):
     path, api, _ = native_fixture(tmp_path)
@@ -335,6 +283,26 @@ def test_native_windows_everyone_read_grant_is_rejected_before_payload_read(tmp_
     api.read = lambda *_: pytest.fail("untrusted DACL must not expose payload")
     with pytest.raises((ValueError, OSError)):
         module.read_private_bootstrap(path, 65536, api=api)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires real Windows DACL enforcement")
+def test_diagnostic_create_is_private_and_preserves_exclusive_and_append_modes(tmp_path):
+    from box_agent.log_files import open_private_log
+
+    path = tmp_path / "diagnostic.log"
+    with open_private_log(path, "x") as stream:
+        stream.write("first\n")
+    with pytest.raises(FileExistsError):
+        open_private_log(path, "x")
+    with open_private_log(path, "a") as stream:
+        stream.write("second\n")
+    assert path.read_text(encoding="utf-8").splitlines() == ["first", "second"]
+    api = module.WindowsFileAPI()
+    handle = api.open(str(path), False)
+    try:
+        module.validate_private_acl(*api.security(handle), api.user_sid())
+    finally:
+        api.close(handle)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires real Windows DACL enforcement")

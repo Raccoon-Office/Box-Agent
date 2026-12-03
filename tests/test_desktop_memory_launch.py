@@ -74,7 +74,7 @@ async def test_yaml_desktop_selector_without_native_grant_is_advertised_disabled
     agent = BoxACPAgent(SimpleNamespace(), loaded, SimpleNamespace(), [], "base")
     agent._start_memory_bootstrap = lambda: None
     response = await agent.initialize(protocol_version=1)
-    assert response.field_meta["desktop_memory"]["enabled"] is False
+    assert response.field_meta["desktopMemory"]["enabled"] is False
 
 
 def test_shared_config_loader_applies_the_same_overlay_for_cli_and_acp(tmp_path, monkeypatch):
@@ -102,9 +102,9 @@ async def test_acp_initialize_advertises_adapter_without_private_launch_data(tmp
     config = Config(llm=LLMConfig(api_key="synthetic"), agent=settings, tools=ToolsConfig())
     agent = BoxACPAgent(SimpleNamespace(), config, SimpleNamespace(), [], "base")
     agent._start_memory_bootstrap = lambda: None
-    response = await agent.initialize(protocol_version=1, host_client_info={"name": "office-desktop"})
-    assert response.field_meta["desktop_memory"] == {
-        "protocol_version": 2, "backend": "desktop", "enabled": True, "attempt_log_v1": True,
+    response = await agent.initialize(protocol_version=1, hostClientInfo={"name": "office-desktop"})
+    assert response.field_meta["desktopMemory"] == {
+        "protocolVersion": 2, "backend": "desktop", "enabled": True, "attemptLogV1": True,
     }
     assert str(tmp_path) not in response.model_dump_json()
     assert settings.memory_desktop.identity_epoch not in response.model_dump_json()

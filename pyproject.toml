@@ -36,6 +36,7 @@ dependencies = [
     "ipykernel>=6.29.0",
     "pillow>=10.0.0",
     "websockets>=15.0.1,<16",
+    "uuid6>=2025.0.1 ; python_full_version < '3.14'",
 ]
 
 [project.scripts]
@@ -88,7 +89,7 @@ include-package-data = true
 
 [tool.setuptools.packages.find]
 include = ["box_agent*"]
-exclude = ["tests*"]
+exclude = ["tests*", "box_agent.experts*"]
 
 # Include skills directory (git submodule) as package data
 # After moving submodule to box_agent/skills
@@ -101,6 +102,8 @@ box_agent = [
     "skills/**/*.pyc",
     "skills/**/*.pyo",
     "skills/**/__pycache__/*",
+    "experts/*",
+    "experts/**/*",
     "trace_viewer/__pycache__/*",
     "trace_viewer/*.pyc",
     "trace_viewer/*.pyo",

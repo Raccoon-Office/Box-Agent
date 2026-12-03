@@ -1,0 +1,233 @@
+import asyncio
+import json
+import re
+import socket
+from pathlib import Path
+from unittest.mock import AsyncMock
+from uuid import UUID
+
+import pytest
+
+from acp import RequestError
+from acp.agent.connection import AgentSideConnection
+from acp.schema import AgentMessageChunk, TextContentBlock
+
+from box_agent.acp.wire_fields import permission_input, request_metadata, response_metadata
+from tests.test_acp_history_edit import CaptureLLM, adapter
+
+
+def test_expert_handoff_examples_use_canonical_metadata_and_returned_session_id():
+    document = Path(__file__).resolve().parents[1] / "docs/integration/expert-packages.md"
+    examples = [json.loads(block) for block in re.findall(r"```json\n(.*?)\n```", document.read_text(encoding="utf-8"), re.S)]
+    requests = [example for example in examples if "method" in example]
+    for request in requests:
+        meta = request["params"].get("_meta", {})
+        assert "session_id" not in meta and "sessionId" not in meta
+        decoded = request_metadata(meta)
+        if "expertTeam" in meta:
+            assert decoded["expert_team"] == meta["expertTeam"]
+
+    created = next(example["result"] for example in examples if "sessionId" in example.get("result", {}))
+    assert UUID(created["sessionId"]).version == 7
+    expert = next(request["params"]["_meta"]["expert"] for request in requests
+                  if request["method"] == "session/new" and "expert" in request["params"]["_meta"])
+    assert created["_meta"]["expertContext"]["expert"]["id"] == expert["id"]
+    followups = [request for request in requests if request["method"] in ("session/prompt", "session/resume")]
+    assert {request["method"] for request in followups} == {"session/prompt", "session/resume"}
+    assert all(request["params"]["sessionId"] == created["sessionId"] for request in followups)
+
+
+@pytest.mark.asyncio
+async def test_expert_wire_contract_rejects_old_team_field_without_disrupting_peer_session(tmp_path):
+    from acp.connection import Connection
+    from box_agent.acp.stdio_compat import StdioTransport
+
+    updates = []
+
+    async def on_message(method, params, notification):
+        if method == "session/update":
+            updates.append(params)
+
+    host = adapter(tmp_path, CaptureLLM())
+    local, remote = socket.socketpair()
+    client_reader, client_writer = await asyncio.open_connection(sock=local)
+    agent_reader, agent_writer = await asyncio.open_connection(sock=remote)
+    server = AgentSideConnection(host, StdioTransport(agent_reader, agent_writer), use_unstable_protocol=True)
+    host._conn = server
+    client = Connection(on_message, StdioTransport(client_reader, client_writer))
+
+    async def call(method, params):
+        return await asyncio.wait_for(client.send_request(method, params), 10)
+
+    try:
+        initialized = await call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        assert initialized["_meta"]["expertPackageDownload"] == 1
+        assert "expert_package_download" not in initialized["_meta"]
+        peer = await call("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+        original = host._sessions[peer["sessionId"]]
+        team = {"id": "review-team", "name": "Review team", "leader": {"id": "lead", "name": "Lead"}}
+        with pytest.raises(RequestError, match="Expected ACP field expertTeam") as error:
+            await call("session/new", {"cwd": str(tmp_path), "mcpServers": [], "_meta": {"expert_team": team}})
+        assert error.value.code == -32602
+        assert host._sessions[peer["sessionId"]] is original
+        reply = await call("session/prompt", {
+            "sessionId": peer["sessionId"], "prompt": [{"type": "text", "text": "continue"}],
+            "_meta": {"turnId": "peer-turn"},
+        })
+        assert reply["stopReason"] == "end_turn"
+        assert any(update["sessionId"] == peer["sessionId"] and
+                   update["update"]["sessionUpdate"] == "agent_message_chunk" for update in updates)
+
+        created = await call("session/new", {
+            "cwd": str(tmp_path), "mcpServers": [], "_meta": {"expertTeam": team, "hostCapabilities": {}},
+        })
+        assert UUID(created["sessionId"]).version == 7
+        assert created["_meta"]["expertContext"]["expertTeam"]["id"] == team["id"]
+        assert "expert_context" not in created["_meta"]
+        assert "expert_team" not in created["_meta"]["expertContext"]
+        resumed = await call("session/resume", {
+            "sessionId": created["sessionId"], "cwd": str(tmp_path), "mcpServers": [],
+            "_meta": {"expertTeam": team},
+        })
+        assert resumed["_meta"]["expertContext"]["expertTeam"]["id"] == team["id"]
+    finally:
+        await host.aclose()
+        await client.close()
+        await server.close()
+        client_writer.close()
+        agent_writer.close()
+        await asyncio.gather(client_writer.wait_closed(), agent_writer.wait_closed())
+
+
+@pytest.mark.asyncio
+async def test_session_update_serializes_matching_turn_ids_and_preserves_replay_metadata(tmp_path):
+    host = adapter(tmp_path, CaptureLLM())
+    connection = AgentSideConnection.__new__(AgentSideConnection)
+    transport = AsyncMock()
+    connection._conn = transport
+    host._conn = connection
+    update = AgentMessageChunk(
+        session_update="agent_message_chunk",
+        content=TextContentBlock(type="text", text="hello"),
+        field_meta={"replay": True, "eventId": "1:0"},
+    )
+
+    try:
+        assert await host._send("session", "caller-turn", update)
+        transport.send_notification.assert_awaited_once_with(
+            "session/update",
+            {
+                "sessionId": "session",
+                "_meta": {"turnId": "caller-turn"},
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "hello"},
+                    "_meta": {"replay": True, "eventId": "1:0", "turnId": "caller-turn"},
+                },
+            },
+        )
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_new_session_returns_distinct_uuid7_and_resumes_its_log_after_restart(tmp_path):
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        created = await host.new_session(str(tmp_path))
+        handle = created.session_id
+        assert UUID(handle).version == 7 and str(UUID(handle)) == handle
+        assert (await host.new_session(str(tmp_path))).session_id != handle
+        result = await host.prompt(handle, [{"type": "text", "text": "hello"}], turnId="caller-turn")
+        assert result.field_meta["turnId"] == "caller-turn"
+        assert result.field_meta["historyRevisionId"] == "initial"
+    finally:
+        await host.aclose()
+
+    host = adapter(tmp_path, CaptureLLM())
+    try:
+        await host.resume_session(str(tmp_path), handle)
+        assert host._sessions[handle].agent.session_log.header["id"] == handle
+    finally:
+        await host.aclose()
+
+
+def test_named_fields_do_not_rewrite_user_maps_or_tool_arguments():
+    options = {"custom_flag": {"turnId": "opaque", "file_name": "README.md"}}
+    meta = request_metadata({
+        "filesystemPolicy": {"sessionWorkspaceRoot": "/home", "allowedDirectories": []},
+        "connectorDiscovery": {"schemaVersion": 1, "entries": [{"executionReady": True}]},
+        "envContext": {"cli": {"my_tool": "/bin/tool"}},
+        "sessionContinuation": {"messages": [{"imageRefs": [{"mediaType": "image/png"}]}]},
+        "inputContext": {"userRequest": "use file_name"},
+        "vendor": options,
+    })
+    assert meta == {
+        "filesystem_policy": {"session_workspace_root": "/home", "allowed_directories": []},
+        "connector_discovery": {"schema_version": 1, "entries": [{"execution_ready": True}]},
+        "env_context": {"cli": {"my_tool": "/bin/tool"}},
+        "session_continuation": {"messages": [{"image_refs": [{"media_type": "image/png"}]}]},
+        "input_context": {"userRequest": "use file_name"},
+        "vendor": options,
+    }
+    assert response_metadata({"capabilities": {"history_revision_versions": [1]}, "vendor": options}) == {
+        "capabilities": {"historyRevisionVersions": [1]}, "vendor": options,
+    }
+    assert permission_input({
+        "grant_directory": "/home", "arguments": options, "chat_reference_delete": {"fingerprints": {}},
+        "skill_id": "sample", "requested_scope": "install:sample", "deviceApprovalTurnId": "t",
+        "prohibited": True,
+    }) == {
+        "grantDirectory": "/home", "requestedScope": "install:sample", "deviceApprovalTurnId": "t",
+        "prohibited": True,
+    }
+    with pytest.raises(RequestError, match="Expected ACP field targetTurnId"):
+        request_metadata({"historyEdit": {"targetTurnId": "a", "target_turn_id": "b"}})
+
+
+@pytest.mark.parametrize("raw", [
+    {"turn_id": "obsolete"},
+    {"turnId": "same", "turn_id": "same"},
+    {"historyEdit": {"target_turn_id": "old", "expectedRevisionId": "initial"}},
+    {"userDecision": {"decision_kind": "choice"}},
+])
+def test_declared_snake_case_request_fields_are_rejected(raw):
+    with pytest.raises(RequestError, match="Expected ACP field"):
+        request_metadata(raw)
+
+def test_plan_approval_decodes_only_canonical_plan_id():
+    assert request_metadata({"planApproval": {"planId": "p"}}) == {"plan_approval": {"plan_id": "p"}}
+    with pytest.raises(RequestError):
+        request_metadata({"planApproval": {"planId": "p", "plan_id": "stale"}})
+
+
+def test_receipt_translates_owned_keys_and_preserves_tool_payload():
+    from box_agent.acp import _tool_result_raw_output
+
+    vendor = {"turn_id": "opaque", "after_sha256": "vendor", "tool_calls": []}
+    raw = {"file_changes_version": 2, "file_changes": [{"before_sha256": None, "after_sha256": "h"}],
+           "vendor_key": vendor}
+    policy = {"type": "policy_decision", "tool_name": "write", "retry_count": 1, "requested_scope": "fs"}
+    assert _tool_result_raw_output(raw, "", policy, session_id="s", task_id="k", turn_id="t") == {
+        "fileChangesVersion": 2, "fileChanges": [{"beforeSha256": None, "afterSha256": "h"}],
+        "vendor_key": vendor, "sessionId": "s", "taskId": "k", "turnId": "t",
+        "policyDecision": {"type": "policy_decision", "toolName": "write", "retryCount": 1, "requestedScope": "fs"},
+    }
+
+    opaque = {"file_changes": [{"before_sha256": "vendor"}]}
+    assert _tool_result_raw_output(opaque, "", None, turn_id="t") == {**opaque, "turnId": "t"}
+    device_result = {"turnId": "child", "taskId": "child-task", "options": {"turn_id": "custom"}}
+    assert _tool_result_raw_output(device_result, "", None, task_id="parent-task", turn_id="parent") == device_result
+
+
+def test_plan_and_activity_use_canonical_fields_only_at_owned_paths():
+    from box_agent.acp.wire_fields import activity_output, plan_snapshot, tool_receipt
+
+    plan = {"type": "plan_snapshot", "approval": {"plan_id": "p", "request_id": "r"},
+            "plan": {"updated_at": "now", "extension": {"created_at": "opaque"}}}
+    expected = {"type": "plan_snapshot", "approval": {"planId": "p", "requestId": "r"},
+                "plan": {"updatedAt": "now", "extension": {"created_at": "opaque"}}}
+    assert plan_snapshot(plan) == tool_receipt(plan) == expected
+    assert activity_output({"tool_name": "write", "argument_chars": 2, "seconds_since_provider_chunk": 1}) == {
+        "toolName": "write", "argumentChars": 2, "secondsSinceProviderChunk": 1,
+    }

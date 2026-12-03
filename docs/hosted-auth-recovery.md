@@ -15,6 +15,15 @@ preserved across the authentication retry.
 This is runtime source behavior. Packaged hosts require a rebuilt and installed
 runtime, process restart, and a fresh live task before deployment is verified.
 
+## Cloud usage attribution
+
+Set `BOX_AGENT_RUNTIME_LOCATION=cloud` in the cloud launcher's process environment
+before starting Box-Agent. Matching ignores case and surrounding whitespace.
+Cloud requests to the Raccoon web v2 chat, Responses and image generation/edit
+endpoints and the desktop v1 chat endpoint carry `X-Raccoon-Client-Type: web`.
+This includes multipart image edits. Desktop launchers may omit the variable
+or set it to `local`. Only `cloud` activates the header.
+
 ## Private desktop deployments
 
 A host may opt in with `RACCOON_PRIVATE_DEPLOYMENT=true` and set

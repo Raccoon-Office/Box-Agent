@@ -17,6 +17,7 @@ SDK 0.12.1 与配套 Lab 的接口、生命周期约束和回归矩阵见
 | 协议                  | 方向        | 入口                                  | 文档                                                             | 用途                                                                              |
 | --------------------- | ----------- | ------------------------------------- | ---------------------------------------------------------------- | --------------------------------------------------------------------------------- |
 | **Structured Input** | 前端 → 后端 | `session/prompt._meta` + `_inject._meta` | [ACP SDK 0.12 对接](integration/acp-sdk-0.12.md#2a输入事实与-agent-职责) | 结构化输入事实、选区策略、数据库上下文及幂等边界 |
+| **Expert Packages** | 双向 | `initialize._meta` + `session/new/load/resume._meta` | [专家与专家团云端接入](integration/expert-packages.md) | 下载引用、能力协商、依赖错误处理和 runtime 发布验收 |
 | **Action Hint**       | 后端 → 前端 | 模型 markdown 围栏块                  | [ACTION_HINT_PROTOCOL.md](./ACTION_HINT_PROTOCOL.md)             | 模型在合适场景输出 `action_hint` 块，前端解析为可点击设置入口                     |
 | **Memory Match**      | 后端 → 前端 | `update_tool_call.rawOutput`          | [MEMORY_MATCH_PROTOCOL.md](./MEMORY_MATCH_PROTOCOL.md)           | 宿主展示本轮 `memory_search` 或后端自动匹配到的上下文记忆                         |
 | **Memory Proposal**   | 双向        | `session/memory_proposal` + extension methods | [MEMORY_PROPOSAL_PROTOCOL.md](./MEMORY_PROPOSAL_PROTOCOL.md) | 记忆晋升提案的 push、list、apply 流程 |
@@ -220,23 +221,19 @@ Agent 只允许加载真实 Skill loader 中属于该已选连接器且与快照
 回合清理会保留助手回复中引用的预览及其本地依赖，并清理可丢弃的临时文件。
 启用 Session Log 时，预览引用随会话持久化，文件保留在原路径。
 
-### 同一产品会话的并发请求
+### 创建与恢复产品会话
 
-`session/new._meta.session_id` 是宿主的稳定产品会话 ID，与返回的 ACP
-`sessionId` 句柄不同。使用相同产品 ID 重建会话时，旧请求必须已彻底结束，
-包括准备（如图片理解）、执行、取消清理和收尾阶段。
+PR #291 的配套桌面客户端为 [raccoon-lab `619d84e12`](https://gitlab.bj.sensetime.com/sensecode/raccoon-lab/-/tree/619d84e12/apps/office-desktop)。部署时将使用服务端会话句柄和 camelCase 请求字段的客户端与此版本 Box-Agent 配套升级。
 
-若仍有请求占用，`session/new` 与重复的 `session/prompt` 一样，立即返回
-JSON-RPC 错误 `code=-32010`、`data.code="SESSION_BUSY"`，
-`data.sessionId` 指向原 ACP 句柄。拒绝不会关闭原会话或清空其任务状态；
-宿主应等待原请求返回后再重建，发送 `session/cancel` 本身不代表取消已完成。
+新对话调用 `session/new`，将响应中的 UUIDv7 `sessionId`、工作区和产品会话 ID 一起保存。
+继续同一对话时，将保存的句柄放在 `params.sessionId`，用原工作区调用 `session/resume`；
+需要重建历史视图时调用 `session/load`。升级前保存的 `acp-v1-…` 句柄也按此方式恢复。
+普通建会话请求省略 `_meta.session_id`。恢复失败时保留原绑定，以便核对句柄和工作区。
 
-会话创建/重绑尚未返回期间，同一产品 ID 的另一个 `session/new`，以及发给
-正在被替换的旧句柄的 `session/prompt`，也会立即返回 `SESSION_BUSY`。
-首次创建尚无旧句柄时，错误中不包含 `data.sessionId`。服务端不会排队或自动重试；
-其他产品会话不受此限制。请求结束后可正常重建并恢复历史。
+恢复遇到 `SESSION_BUSY` 时，等待原请求及取消清理结束后重试。同一会话正在重绑期间，
+发给该句柄的执行请求也可能返回 `SESSION_BUSY`。
 
-`initialize._meta.session_replay.protocol_version=1` 表示支持按请求取消历史回放。
+`initialize._meta.sessionReplay.protocolVersion=1` 表示支持按请求取消历史回放。
 宿主在 `session/load._meta.replayRequestId` 中传入该 JSON-RPC 请求的数字 ID。
 此回放的每条更新都带相同的 `_meta.replayRequestId`。超时后，宿主可调用
 `_cancel_session_replay`，传入 `{sessionId, requestId}` 并等待 `{settled: true}`。

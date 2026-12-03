@@ -80,6 +80,7 @@ assert request["method"] == "initialize"
 send({"jsonrpc": "2.0", "id": request["id"], "result": {"protocolVersion": 1}})
 request = receive()
 assert request["method"] == "session/new"
+assert request["params"].get("_meta") == ({"sessionMode": "data_analysis"} if sys.argv[1] == "mode" else None)
 send({"jsonrpc": "2.0", "id": request["id"], "result": {"sessionId": "test-session"}})
 request = receive()
 assert request["method"] == "session/prompt"
@@ -98,13 +99,14 @@ sys.stdin.buffer.read()
 
     async def start_peer(*command, **kwargs):
         assert command == (sys.executable, "-m", "box_agent.acp.server")
-        proc = await create_process(sys.executable, "-u", "-c", peer, **kwargs)
+        proc = await create_process(sys.executable, "-u", "-c", peer, "mode" if completes else "default", **kwargs)
         processes.append(proc)
         return proc
 
     monkeypatch.setattr(client.asyncio, "create_subprocess_exec", start_peer)
     monkeypatch.setattr(
-        sys, "argv", [str(_SCRIPT), "--prompt", "hello", "--timeout", str(timeout)]
+        sys, "argv", [str(_SCRIPT), "--prompt", "hello", "--timeout", str(timeout),
+                      *(["--mode", "data_analysis"] if completes else [])]
     )
     monkeypatch.setattr(
         client, "TemporaryDirectory", lambda **kw: TemporaryDirectory(dir=tmp_path, **kw)

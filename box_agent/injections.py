@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Iterable
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum
@@ -21,6 +22,7 @@ from .session_log import run_session_write
 class InjectionKind(Enum):
     USER_SUPPLEMENT = "user_supplement"
     RUNTIME_STATE = "runtime_state"
+    REQUEST_INSTRUCTION = "request_instruction"
     PLAN = "plan"
     BUDGET = "budget"
     NO_PROGRESS = "no_progress"
@@ -41,6 +43,7 @@ def _self_contained(content: str) -> str:
 _PROMPT_FORMATTERS = {
     InjectionKind.USER_SUPPLEMENT: format_injected_message,
     InjectionKind.RUNTIME_STATE: format_runtime_context_update,
+    InjectionKind.REQUEST_INSTRUCTION: format_runtime_context_update,
     InjectionKind.PLAN: format_runtime_context_update,
     InjectionKind.BUDGET: format_runtime_context_update,
     InjectionKind.NO_PROGRESS: format_runtime_context_update,
@@ -64,6 +67,7 @@ class MessageInjection:
     input_context: dict[str, Any] | None = None
     input_facts: dict[str, Any] | None = None
     input_images: tuple[dict[str, Any], ...] = ()
+    message_name: str | None = None
 
     def __post_init__(self) -> None:
         expected = "user" if self.kind is InjectionKind.USER_SUPPLEMENT else "runtime"
@@ -71,13 +75,20 @@ class MessageInjection:
             raise ValueError("injection source does not match its type")
         object.__setattr__(self, "source", expected)
 
+    def model_content(self) -> str:
+        if self.input_facts is not None:
+            return self.content
+        return _PROMPT_FORMATTERS[self.kind](
+            project_input_context(self.content, self.input_context or {}),
+        )
+
     def apply(self, messages: list[Message]) -> InjectedMessageEvent:
         """Append the model message and return its matching host event."""
-        formatted = (self.content if self.input_facts is not None else
-                     _PROMPT_FORMATTERS[self.kind](project_input_context(self.content, self.input_context or {})))
+        formatted = self.model_content()
         from_user = self.kind is InjectionKind.USER_SUPPLEMENT
         messages.append(Message(
             role="user", source=self.source, content=formatted, input_facts=deepcopy(self.input_facts),
+            name=self.message_name,
         ))
         return InjectedMessageEvent(
             content=self.content,
@@ -174,6 +185,26 @@ class InjectionManager(asyncio.Queue[Any]):
         self._committing: set[str] = set()
         self._run_finished = False
         self.prepare_input = None
+        self.request_injections: Callable[[list[Message]], Iterable[MessageInjection]] | None = None
+        self.model_response_receipts: Callable[[list[Message]], dict[str, dict[str, int]]] | None = None
+        self.on_model_commit: Callable[[dict[str, dict[str, int]]], None] | None = None
+
+    def prepare_request_context(
+        self, history: list[Message],
+    ) -> tuple[list[Message], list[InjectedMessageEvent]]:
+        """Project trusted runtime injections into one model request, outside history."""
+        messages: list[Message] = []
+        events: list[InjectedMessageEvent] = []
+        if self.request_injections is not None:
+            for injection in self.request_injections(history):
+                if (injection.kind not in (InjectionKind.RUNTIME_STATE, InjectionKind.REQUEST_INSTRUCTION)
+                        or injection.user_visible):
+                    raise ValueError("request-only injection must be internal runtime state")
+                event = injection.apply(messages)
+                if injection.kind is not InjectionKind.REQUEST_INSTRUCTION:
+                    events.append(event)
+        return messages, events
+
 
     def status(self, injection_id: str) -> InjectionStatus | None:
         return self._statuses.get(injection_id)
@@ -193,6 +224,8 @@ class InjectionManager(asyncio.Queue[Any]):
         injection = parse_queued_injection(item)
         if injection is None:
             return False
+        if injection.kind is InjectionKind.REQUEST_INSTRUCTION:
+            raise ValueError("request instruction can only enter model request context")
         if injection.kind not in _PROMPT_FORMATTERS:
             raise ValueError("unknown injection type")
         if self._run_finished:

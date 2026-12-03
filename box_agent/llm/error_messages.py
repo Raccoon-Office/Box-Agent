@@ -20,14 +20,12 @@ from __future__ import annotations
 import json
 import re
 from typing import NamedTuple
-from urllib.parse import urlsplit
 
 from ..auth import (
     HostedAuthRefreshError,
     HostedAuthRequiredError,
-    is_private_service_url,
-    should_attach_auth_header,
 )
+from ..client_info import is_gateway_chat_url
 
 
 class FriendlyError(NamedTuple):
@@ -54,7 +52,6 @@ _REQUEST_BODY_LIMIT_TOKENS = (
 )
 _REQUEST_BODY_LIMIT_MESSAGE = "本次请求超过接口大小限制。请减少每次查看的图片，或缩小单张图片的查看范围。"
 _RATE_LIMIT_MESSAGE = "请求过于频繁，已触发服务限流（429）。请稍候片刻再重试。"
-_GATEWAY_CHAT_PATHS = ("/api/web/llm/v2/chat/completions", "/api/desktop/llm/v1/chat/completions")
 
 
 # Ordered list of (category, substring-tokens, friendly-message). First match wins,
@@ -323,20 +320,6 @@ def extract_llm_error_code(exc: BaseException) -> int | str | None:
         return _error_code_from_body(getattr(root, "body", None))
     except Exception:
         return None
-
-
-def is_gateway_chat_url(url: str) -> bool:
-    """Match the chat endpoint on the hosted gateway or its private deployment."""
-    try:
-        parsed = urlsplit(url)
-        if parsed.scheme not in {"http", "https"} or not should_attach_auth_header(url):
-            return False
-        path = parsed.path.rstrip("/")
-        return path in _GATEWAY_CHAT_PATHS or (
-            path.endswith(_GATEWAY_CHAT_PATHS) and is_private_service_url(url)
-        )
-    except ValueError:
-        return False
 
 
 def gateway_rate_limit(body: object) -> tuple[int, str | None] | None:

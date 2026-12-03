@@ -33,15 +33,15 @@ async def test_twenty_images_reach_model_and_twenty_one_are_rejected_before_hist
     llm.capabilities = {"image_input": True}
     host = adapter(tmp_path, llm)
     try:
-        session = await host.new_session(str(tmp_path), session_id=f"twenty-{kind}")
-        await host.prompt(session.session_id, images[:20], turn_id="accepted")
+        session = await host.new_session(str(tmp_path))
+        await host.prompt(session.session_id, images[:20], turnId="accepted")
         projected = [block for message in llm.requests[-1] if isinstance(message.content, list)
                      for block in message.content if block.get("type") == "input_image"]
         assert len(projected) == 20
         log = host._sessions[session.session_id].agent.session_log
         original, calls = log.path.read_bytes(), len(llm.requests)
         with pytest.raises(Exception, match="INVALID_INPUT_IMAGE_COUNT"):
-            await host.prompt(session.session_id, images, turn_id="rejected")
+            await host.prompt(session.session_id, images, turnId="rejected")
         assert len(llm.requests) == calls
         assert log.path.read_bytes() == original
     finally:
@@ -57,14 +57,14 @@ async def test_resource_image_preparation_result_is_durable_and_replayed_without
     llm = CaptureLLM()
     llm.capabilities = {"image_input": True}
     host = adapter(tmp_path, llm)
-    created = await host.new_session(str(tmp_path), session_id="image-result")
-    await host.prompt(created.session_id, [{**link(picture), "mimeType": "image/png"}], turn_id="image-turn")
+    created = await host.new_session(str(tmp_path))
+    await host.prompt(created.session_id, [{**link(picture), "mimeType": "image/png"}], turnId="image-turn")
     store = host._sessions[created.session_id].agent.session_log
     message = next(message for message in store.replay().messages if message.input_facts)
     result = message.input_facts["image_tool"]
     assert result["success"] is True
     assert result["arguments"]["image_paths"] == [str(picture)]
-    assert image_block()["data"] not in store.path.read_text()
+    assert image_block()["data"] not in store.path.read_text(encoding="utf-8")
     await host.aclose()
     picture.unlink()
     restored = adapter(tmp_path, llm)
@@ -92,8 +92,8 @@ async def test_file_only_prompt_replays_without_sending_or_rewriting_empty_text(
     llm = CaptureLLM()
     host = adapter(tmp_path, llm)
     try:
-        session = await host.new_session(str(tmp_path), session_id="file-only")
-        await host.prompt(session.session_id, blocks, turn_id="file")
+        session = await host.new_session(str(tmp_path))
+        await host.prompt(session.session_id, blocks, turnId="file")
         log = host._sessions[session.session_id].agent.session_log
         original = next(message.input_facts for message in log.replay().messages if message.input_facts)
         assert original["blocks"] == blocks
@@ -122,9 +122,9 @@ async def test_original_and_order_survive_restart_while_model_gets_projection(tm
     path.write_text("CEDAR-719")
     llm = CaptureLLM()
     host = adapter(tmp_path, llm)
-    response = await host.new_session(str(tmp_path), session_id="input-original")
+    response = await host.new_session(str(tmp_path))
     blocks = [{"type": "text", "text": "first"}, link(path), {"type": "text", "text": "last"}]
-    await host.prompt(response.session_id, blocks, turn_id="t1", ui_language="en")
+    await host.prompt(response.session_id, blocks, turnId="t1", uiLanguage="en")
     state = host._sessions[response.session_id]
     messages = state.agent.session_log.replay().messages
     user = next(message for message in messages if message.input_facts)
@@ -138,7 +138,8 @@ async def test_original_and_order_survive_restart_while_model_gets_projection(tm
     replay = adapter(tmp_path, llm)
     updates = []
     async def update(session_id, update, **meta):
-        updates.append(update)
+        if update.session_update != "session_info_update":
+            updates.append(update)
     replay._conn.session_update = update
     calls = len(llm.requests)
     await replay.load_session(str(tmp_path), response.session_id)
@@ -158,7 +159,7 @@ async def test_lost_injection_response_retry_reports_prior_receipt(tmp_path, mut
     path = tmp_path / "file.txt"
     path.write_text("one")
     host = adapter(tmp_path, CaptureLLM())
-    response = await host.new_session(str(tmp_path), session_id="receipt")
+    response = await host.new_session(str(tmp_path))
     state = host._sessions[response.session_id]
     state.turn_active = True
     params = {"sessionId": response.session_id, "injectionId": "i1", "prompt": [link(path)]}
@@ -201,7 +202,7 @@ async def test_direct_api_keeps_text_image_text_order_and_no_pixels_in_log(tmp_p
     await agent.run()
     projected = next(message for message in llm.requests[-1] if message.input_facts)
     assert [block["type"] for block in projected.content] == ["text", "input_image", "text"]
-    assert image["data"] not in log.path.read_text()
+    assert image["data"] not in log.path.read_text(encoding="utf-8")
     assert log.replay().messages[0].content == "before-image\nafter-image"
     log.close()
 
@@ -219,7 +220,7 @@ async def test_unknown_load_never_creates_a_new_log(tmp_path):
 async def test_corrupt_load_preserves_original_log_and_does_not_call_provider(tmp_path):
     llm = CaptureLLM()
     host = adapter(tmp_path, llm)
-    created = await host.new_session(str(tmp_path), session_id="corrupt-input")
+    created = await host.new_session(str(tmp_path))
     await host.prompt(created.session_id, [{"type": "text", "text": "saved"}])
     path = host._sessions[created.session_id].agent.session_log.path
     await host.aclose()
@@ -433,10 +434,10 @@ async def test_normal_prompt_retry_uses_original_identity_after_file_deletion(tm
     host = adapter(tmp_path, CaptureLLM())
     session = await host.new_session(str(tmp_path))
     blocks = [link(path)]
-    await host.prompt(session.session_id, blocks, turn_id='t')
+    await host.prompt(session.session_id, blocks, turnId='t')
     path.unlink()
     with pytest.raises(ValueError, match='TURN_ALREADY_ACCEPTED'):
-        await host.prompt(session.session_id, blocks, turn_id='t')
+        await host.prompt(session.session_id, blocks, turnId='t')
     await host.aclose()
 
 
@@ -513,10 +514,10 @@ async def test_failed_input_preparation_does_not_claim_the_turn_was_accepted(tmp
         raise ValueError('preparation failed')
     monkeypatch.setattr(agent, 'aadd_user_message', fail)
     with pytest.raises(ValueError, match='preparation failed'):
-        await host.prompt(session.session_id, [{'type': 'text', 'text': 'original'}], turn_id='retry')
+        await host.prompt(session.session_id, [{'type': 'text', 'text': 'original'}], turnId='retry')
     assert not agent.session_log.has_committed_input('retry')
     monkeypatch.setattr(agent, 'aadd_user_message', add)
-    result = await host.prompt(session.session_id, [{'type': 'text', 'text': 'original'}], turn_id='retry')
+    result = await host.prompt(session.session_id, [{'type': 'text', 'text': 'original'}], turnId='retry')
     assert result.stop_reason == 'end_turn'
     assert len([e for e in agent.session_log.events if e['type'] == 'turn/binding']) == 1
     await host.aclose()

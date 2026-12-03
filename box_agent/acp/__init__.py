@@ -38,14 +38,15 @@ import os
 import re
 import signal
 import sys
-from contextlib import AsyncExitStack, aclosing, suppress
+from contextlib import AsyncExitStack, aclosing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
+from functools import partial, wraps
 from hashlib import sha256
 from pathlib import Path
 from threading import Event, current_thread, main_thread
 from time import perf_counter
-from typing import Any
-from uuid import uuid4, uuid5
+from typing import TYPE_CHECKING, Any
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from acp import (
     PROTOCOL_VERSION,
@@ -64,17 +65,19 @@ from acp import (
 )
 from acp.agent.connection import AgentSideConnection
 from acp.schema import AgentCapabilities, Implementation, McpCapabilities, PromptCapabilities
-from acp.schema import LoadSessionResponse, UserMessageChunk
+from acp.schema import LoadSessionResponse, SessionInfoUpdate, UserMessageChunk
 from acp.schema import (
     CloseSessionResponse, ResumeSessionResponse, SessionCapabilities,
     SessionCloseCapabilities, SessionResumeCapabilities,
 )
 
 from box_agent import __version__
+from box_agent.auth import current_request_org, normalize_request_org, scoped_request_org
 from box_agent.artifacts import is_intermediate_artifact
 from box_agent.agent_session import AgentSession
 from box_agent.cloud_handoff import cloud_handoff_instruction, validate_cloud_handoff
 from box_agent.acp.message_display import MessageDisplay
+from box_agent.acp.session_title import SessionTitle, generate_session_title, restore_title, save_title
 from box_agent.injections import InjectionKind, InjectionManager, MessageInjection
 from box_agent.payload_privacy import (
     diagnostic_continuation_quote,
@@ -102,6 +105,7 @@ from box_agent.agent import (
     goal_autopilot_prompt,
     goal_autopilot_progress_signature,
     goal_payload,
+    resolve_agent_tool_availability,
     should_continue_goal_autopilot,
 )
 from box_agent.tools.setup import (
@@ -113,6 +117,7 @@ from box_agent.tools.setup import (
     build_sandbox_info_prompt,
     initialize_base_tools,
     render_system_prompt_template,
+    resolve_workspace_tool_availability,
     # Retained as module-level compatibility hooks; MCP reconciliation now
     # delegates through ``MCPRuntimeController`` below.
     sync_mcp_tool_list,
@@ -184,7 +189,7 @@ from box_agent.goal_runtime import (
 from box_agent.mcp_runtime import MCPRuntimeController
 from box_agent.skill_runtime import SkillRuntime
 from box_agent.turn_runtime import sync_skill_cache_fingerprint_context
-from box_agent.client_info import ClientInfo, scoped_client_info
+from box_agent.client_info import ClientInfo, is_cloud_runtime, scoped_client_info
 from box_agent.llm import LLMClient, SessionBoundLLM
 from box_agent.llm.base import closing_llm_stream
 from box_agent.llm.model_routing import normalize_auto_routing, resolve_model_client
@@ -204,14 +209,19 @@ from box_agent.tools.file_change_receipts import (
 from box_agent.session_log import (
     SessionLog, SessionLogCorrupted, SessionLogDurabilityError, SessionLogInUseError,
     SessionLogReplayError, SessionLogWorkspaceMismatch, TOOL_OUTCOME_UNKNOWN, run_session_io, run_session_write,
+    session_write_lock,
 )
 from box_agent.windows_session_lock import ERROR_ACCESS_DENIED
 from box_agent.api.input import UserInput
 from box_agent.input_preparation import prepare_user_input, resource_image_paths
 from box_agent.input_images import MAX_INPUT_IMAGES
-from box_agent.task_context import TaskContext, normalize_task_id
+from box_agent.acp.wire_fields import (
+    activity_output, artifact_output, expert_progress, llm_usage, permission_input, plan_snapshot,
+    request_metadata, response_metadata, tool_receipt,
+)
+from box_agent.task_context import TaskContext, new_turn_id, normalize_task_id, uuid7
 from box_agent.session_continuation import import_continuation_images, parse_session_continuation
-from box_agent.session_history import prompt_fingerprint, revision_request, revise_agent_history
+from box_agent.session_history import device_wake_turn_id, prompt_fingerprint, revision_request, revise_agent_history
 from box_agent.input_context import normalize_input_context, original_request, project_input_context
 from box_agent.input_resources import normalize_file_inputs
 from box_agent.task_registry import (
@@ -250,22 +260,33 @@ from box_agent.run_observer import (
     RunObserver,
     cleanup_turn_resources,
 )
-from box_agent.experts import ExpertSessionContext
+from box_agent.experts import ExpertSessionContext, ExpertTeamValidationError
+from box_agent.expert_dependencies import (
+    ExpertDependencyError, expert_dependency_market_bindings, expert_market_skill_bindings,
+    resolve_optional_market_conflicts,
+    validate_expert_dependencies,
+)
+from box_agent.expert_package_format import ExpertPackageError
+from box_agent.expert_packages import prepare_expert_meta
 from box_agent.llm.reasoning import (
     normalize_raccoon_thinking,
     parse_raccoon_thinking_level,
     parse_reasoning_effort,
 )
 from box_agent.execution_profile import (
-    FAST_OPTIONAL_SKILLS,
     ExecutionProfile,
+    blocked_skills_for_profile,
+    is_skill_blocked,
     normalize_execution_profile,
 )
 from box_agent.memory import MemoryManager, memory_identity, memory_user_turn, uses_local_memory
 from box_agent.retry import RetryConfig as RetryConfigBase
 from box_agent.retry import StreamInterrupted
 from box_agent.schema import LLMProvider, Message
-from box_agent.tools.permissions import CapabilityPolicy, GrantStore, PermissionEngine
+from box_agent.tools.permissions import (
+    CapabilityPolicy, GrantStore, PermissionEngine, approval_turn_id,
+    scoped_device_approval_turn,
+)
 from box_agent.skill_paths import managed_builtin_skills_dir
 from box_agent.tools.mcp_loader import get_mcp_connector_server_names, get_mcp_status
 from box_agent.tools.runtime import (
@@ -279,11 +300,14 @@ from box_agent.tools.skill_preload import (
     strip_auto_loaded_skills,
     web_search_total_limit_for_active_skills,
 )
-from box_agent.workspace_registry import WorkspaceRegistry, WorkspaceRegistryError
+from box_agent.workspace_registry import WorkspaceProfile, WorkspaceRegistry, WorkspaceRegistryError
 
 from .debug_logger import acp_logger as log
 
 from box_agent.user_paths import browser_cache_path, configured_box_agent_home, state_path
+
+if TYPE_CHECKING:
+    from box_agent.device_delegation import DeviceDelegations
 
 # Keep stdlib logger for backward compat with existing log calls
 logger = logging.getLogger(__name__)
@@ -323,21 +347,16 @@ def _artifact_envelope(
         payload["edit_mode"] = art.edit_mode
     if session_id:
         payload["session_id"] = session_id
-        payload["sessionId"] = session_id
     if task_id:
         payload["task_id"] = task_id
-        payload["taskId"] = task_id
     if turn_id:
         payload["turn_id"] = turn_id
-        payload["turnId"] = turn_id
     if lineage is not None:
         payload["artifact_id"] = lineage.artifact_id
-        payload["artifactId"] = lineage.artifact_id
         payload["artifact_revision_id"] = lineage.artifact_revision_id
-        payload["artifactRevisionId"] = lineage.artifact_revision_id
         payload["sha256"] = lineage.sha256
         payload["manifest_path"] = lineage.manifest_path
-    return payload
+    return artifact_output(payload)
 
 
 def _inject_item_text(item: Any) -> str:
@@ -479,6 +498,12 @@ def _meta_bool(meta: Any, *keys: str) -> bool:
     return any(bool(meta.get(key, False)) for key in keys)
 
 
+def _valid_replay_request_id(value: object) -> bool:
+    return (type(value) is int and value >= 1) or (
+        isinstance(value, str) and 0 < len(value) <= 256 and bool(value.strip())
+    )
+
+
 def _meta_string(meta: Any, *keys: str) -> str:
     if not isinstance(meta, dict):
         return ""
@@ -506,11 +531,40 @@ def _meta_string_list(meta: Any, *keys: str, limit: int = 8) -> list[str]:
     return []
 
 
+@contextmanager
+def _request_org_scope(meta: Any):
+    org = ""  # Missing org and explicit null both select personal billing.
+    if isinstance(meta, dict) and "org" in meta:
+        try:
+            org = normalize_request_org(meta["org"])
+        except ValueError as exc:
+            raise RequestError(-32602, "Invalid org", {"code": "INVALID_ORG", "detail": str(exc)}) from exc
+    with scoped_request_org(org):
+        yield
+
+
+def _with_request_org(method):
+    """Scope the SDK's expanded _meta before any work or child task starts."""
+    @wraps(method)
+    async def wrapped(self, *args, **meta):
+        with _request_org_scope(meta):
+            return await method(self, *args, **meta)
+    return wrapped
+
+
+def _device_enabled(meta: dict[str, Any] | None) -> bool:
+    meta = meta or {}
+    if "device" not in meta:
+        return not meta.get("utility") and is_cloud_runtime()
+    device = meta["device"]
+    return isinstance(device, dict) and type(device.get("version")) is int and device["version"] == 1
+
+
 def _normalize_llm_binding(meta: Any) -> dict[str, Any] | None:
     """Parse the host-owned, session-scoped LLM binding extension."""
     if not isinstance(meta, dict):
         return None
-    raw = meta.get("llm_binding") or meta.get("llmBinding")
+    raw = meta.get("llm_binding")
     if raw is None:
         return None
     if not isinstance(raw, dict):
@@ -589,12 +643,12 @@ def _normalize_llm_binding(meta: Any) -> dict[str, Any] | None:
 def _plan_approval_from_meta(meta: Any) -> dict[str, Any] | None:
     if not isinstance(meta, dict):
         return None
-    raw = meta.get("planApproval") or meta.get("plan_approval")
+    raw = meta.get("plan_approval")
     if isinstance(raw, dict):
         return dict(raw)
-    decision = meta.get("planApprovalDecision") or meta.get("plan_approval_decision")
+    decision = meta.get("plan_approval_decision")
     if isinstance(decision, str) and decision.strip():
-        request_id = meta.get("planApprovalRequestId") or meta.get("plan_approval_request_id")
+        request_id = meta.get("plan_approval_request_id")
         payload: dict[str, Any] = {"decision": decision.strip()}
         if isinstance(request_id, str) and request_id.strip():
             payload["request_id"] = request_id.strip()
@@ -606,21 +660,14 @@ def _user_decision_response_from_meta(meta: Any) -> dict[str, str] | None:
     """Normalize the host response to a public ``request_user_decision`` call."""
     if not isinstance(meta, dict):
         return None
-    raw = meta.get("userDecision") or meta.get("user_decision")
-    if not isinstance(raw, dict):
-        return None
+    from box_agent.tools.request_user_decision_tool import decision_response_fields
 
-    request_id = str(raw.get("request_id") or raw.get("requestId") or "").strip()
-    decision_kind = str(
-        raw.get("decision_kind") or raw.get("decisionKind") or ""
-    ).strip()
-    option_id = str(
-        raw.get("selected_option_id") or raw.get("selectedOptionId") or ""
-    ).strip()
-    option_label = str(
-        raw.get("selected_option_label") or raw.get("selectedOptionLabel") or ""
-    ).strip()
-    custom_text = str(raw.get("custom_text") or raw.get("customText") or "").strip()
+    raw = decision_response_fields(meta.get("user_decision"))
+    request_id = str(raw.get("request_id") or "").strip()
+    decision_kind = str(raw.get("decision_kind") or "").strip()
+    option_id = str(raw.get("selected_option_id") or "").strip()
+    option_label = str(raw.get("selected_option_label") or "").strip()
+    custom_text = str(raw.get("custom_text") or "").strip()
     trigger = str(raw.get("trigger") or "user").strip().lower()
     if not request_id or not decision_kind or not (option_id or custom_text):
         return None
@@ -868,7 +915,6 @@ def _deprecated_artifact_fields(meta: Any) -> list[str]:
     fields: list[str] = []
     for key in (
         "artifact_mode",
-        "artifactMode",
         "artifact_root",
         "artifactRoot",
         "artifact_root_dir",
@@ -878,7 +924,7 @@ def _deprecated_artifact_fields(meta: Any) -> list[str]:
     ):
         if key in meta:
             fields.append(key)
-    layout = meta.get("workspace_layout") or meta.get("workspaceLayout")
+    layout = meta.get("workspace_layout")
     if isinstance(layout, dict):
         for key in (
             "artifact_root",
@@ -891,6 +937,11 @@ def _deprecated_artifact_fields(meta: Any) -> list[str]:
             if key in layout:
                 fields.append(f"workspace_layout.{key}")
     return fields
+
+
+def _session_workspace_path(cwd: str) -> Path:
+    workspace = Path(cwd).expanduser()
+    return workspace if workspace.is_absolute() else workspace.resolve()
 
 
 def _normalize_workspace_layout(layout):
@@ -916,6 +967,10 @@ def _workspace_layout_prompt(**kwargs):
     return build(**kwargs)
 
 
+def _workspace_payload(profile: WorkspaceProfile) -> dict[str, str]:
+    return {"path": profile.path, "taskType": profile.task_type, "updatedAt": profile.updated_at}
+
+
 def _goal_payload(agent: Agent) -> dict[str, Any] | None:
     return goal_payload(agent.goal)
 
@@ -934,7 +989,7 @@ def _goal_request_from_meta(meta: Any) -> dict[str, Any] | None:
             request["action"] = "set"
         return request
 
-    raw_objective = meta.get("goal_objective") or meta.get("goalObjective")
+    raw_objective = meta.get("goal_objective")
     if isinstance(raw_objective, str) and raw_objective.strip():
         return {"action": "set", "objective": raw_objective.strip()}
     return None
@@ -970,26 +1025,35 @@ def _tool_result_raw_output(
                     continue
             if session_id:
                 payload.setdefault("session_id", session_id)
-                payload.setdefault("sessionId", session_id)
-        if session_id and payload.get("file_changes_version") in {1, 2}:
+        if session_id and payload.get("file_changes_version") in (1, 2):
             payload.setdefault("session_id", session_id)
-            payload.setdefault("sessionId", session_id)
+        is_artifact = payload.get("type") in ("artifact", "intermediate_asset")
+        if not is_artifact and payload.get("file_changes_version") not in (1, 2):
+            # A device tool can return the child turn's identity. The parent
+            # turn is already carried by the ACP update metadata.
+            if task_id:
+                payload.setdefault("taskId", task_id)
+            if turn_id:
+                payload.setdefault("turnId", turn_id)
+            if policy_decision is not None:
+                payload.update(tool_receipt({"policy_decision": policy_decision}))
+            return plan_snapshot(payload) if payload.get("type") == "plan_snapshot" else payload
         if task_id:
             payload.setdefault("task_id", task_id)
-            payload.setdefault("taskId", task_id)
         if turn_id:
             payload.setdefault("turn_id", turn_id)
-            payload.setdefault("turnId", turn_id)
         if policy_decision is not None:
             payload["policy_decision"] = policy_decision
-        return payload
+        if is_artifact:
+            return artifact_output(payload)
+        return tool_receipt(payload)
     if policy_decision is None:
         return result_text
-    return {
-        "type": "tool_result",
-        "text": result_text,
-        "policy_decision": policy_decision,
-    }
+    return tool_receipt({"type": "tool_result", "text": result_text, "policy_decision": policy_decision})
+
+
+_DEVICE_RUNTIME_INPUT_KINDS = {"device_delegation"}
+_DEVICE_INPUT_KINDS = _DEVICE_RUNTIME_INPUT_KINDS | {"device_delegation_continuation"}
 
 
 def _session_busy_error(session_id: str | None, *, rebinding: bool = False) -> RequestError:
@@ -1038,7 +1102,8 @@ _RECOVERY_PROMPT = (
 def _session_storage_root(session_id: str) -> Path:
     root = state_path("sessions")
     if not _RECOVERY_SESSION_ID.fullmatch(session_id):
-        return root
+        recovered = state_path("recovered-sessions")
+        return recovered if SessionLog.has_session_directory(recovered, session_id) else root
     # Older Agents stored these IDs in sessions. Keep their existing writer lock
     # and history there, including a directory whose first write is still active.
     try:
@@ -1051,8 +1116,21 @@ def _session_storage_root(session_id: str) -> Path:
 
 
 @dataclass
+class _SessionBinding:
+    handles: tuple[str, ...]
+    done: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+@dataclass(frozen=True)
+class _DormantSession:
+    params: NewSessionRequest
+    # None keeps device wakes disabled when reopening a replay-only session.
+    device_wake_orgs: dict[str, str] | None = None
+
+
+@dataclass
 class _SessionReplay:
-    request_id: int | None
+    request_id: int | str | None
     stop: Event
     task: asyncio.Task[LoadSessionResponse]
 
@@ -1106,7 +1184,6 @@ class SessionState(AgentSession):
     _history_edit_in_progress: bool = field(default=False, init=False, repr=False)
     _history_cancel_requested: bool = field(default=False, init=False, repr=False)
     _user_stop_requested: bool = field(default=False, init=False, repr=False)
-    _prompt_turn_id: str = field(default="", init=False, repr=False)
     _history_restore_failed: bool = field(default=False, init=False, repr=False)
     _mcp_apps_closing: bool = field(default=False, init=False, repr=False)
     resume_params: NewSessionRequest | None = field(default=None, repr=False)
@@ -1114,6 +1191,12 @@ class SessionState(AgentSession):
     last_used: float = field(default_factory=perf_counter, init=False)
     extension_calls: int = field(default=0, init=False)
     mcp_app_calls: int = field(default=0, init=False)
+    device_delegations: DeviceDelegations | None = None
+    device_wake_task: asyncio.Task[None] | None = None
+    device_wake_closed: bool = False
+    device_auto_wake_enabled: bool = True
+    prompt_target_turn: str = ""
+    prompt_stop_requested: bool = False
     trace_writer: SessionTraceWriter | None = None
     session_mode: str | None = None
     llm_binding: dict[str, Any] | None = None
@@ -1130,6 +1213,9 @@ class SessionState(AgentSession):
     current_task_id: str = ""
     task_registry_error: str = ""
     upstream_title: str = _DEFAULT_AGENT_TITLE
+    auto_title_pending: bool = False
+    session_title: SessionTitle | None = None
+    title_delivered: bool = False
     follow_up_suggestions_enabled: bool = False
     follow_up_suggestions_task: asyncio.Task[None] | None = None
     mcp_runtime_updates_requested: bool = False
@@ -1143,12 +1229,18 @@ class SessionState(AgentSession):
             self.host_can_resume = False
 
     async def aclose(self) -> None:
+        self.device_wake_closed = True
         task = self.follow_up_suggestions_task
         if task is not None:
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             self.follow_up_suggestions_task = None
+        if self.device_wake_task is not None:
+            self.device_wake_task.cancel()
+            await asyncio.gather(self.device_wake_task, return_exceptions=True)
+        if self.device_delegations is not None:
+            await self.device_delegations.aclose()
         await super().aclose()
 
 
@@ -1163,7 +1255,7 @@ def _connector_ids_from_meta(meta: Any) -> set[str] | None:
     """Read the host's per-conversation connector selection without guessing IDs."""
     if not isinstance(meta, dict):
         return None
-    marker = meta.get("selected_connector_ids", meta.get("selectedConnectorIds"))
+    marker = meta.get("selected_connector_ids")
     if marker is None:
         return None
     if not isinstance(marker, list):
@@ -1185,7 +1277,7 @@ def _connector_statuses_from_meta(
     """Read the host's complete connector catalog snapshot for one turn."""
     if not isinstance(meta, dict):
         return None
-    marker = meta.get("connector_statuses", meta.get("connectorStatuses"))
+    marker = meta.get("connector_statuses")
     if marker is None:
         return None
     if not isinstance(marker, list):
@@ -1226,9 +1318,7 @@ def _connector_status_unavailable_from_meta(meta: Any) -> bool | None:
     """Read the host signal that the connector snapshot could not be refreshed."""
     if not isinstance(meta, dict):
         return None
-    marker = meta.get(
-        "connector_status_unavailable", meta.get("connectorStatusUnavailable")
-    )
+    marker = meta.get("connector_status_unavailable")
     if marker is None:
         return None
     if not isinstance(marker, bool):
@@ -1445,18 +1535,21 @@ class BoxACPAgent:
         # Legacy callers can continue using an issued handle directly. Only the
         # original connection-scoped binding survives eviction, never the Agent,
         # log, tool instances or conversation history. Desktop owns its own binding.
-        self._dormant: dict[str, NewSessionRequest] = {}
+        self._dormant: dict[str, _DormantSession] = {}
         self._waking_prompts: dict[str, tuple[str, asyncio.Event]] = {}
         from .mcp_apps import McpAppsACP
         self._mcp_apps = McpAppsACP(self._sessions, self._notify_mcp_status_changed)
         # Background services belong to a product session within this adapter,
         # not its replaceable ACP handle. No per-session owner cache is needed.
         self._process_owner_namespace = uuid4()
-        self._session_bindings_in_progress: dict[str, tuple[str, ...]] = {}
+        self._session_bindings_in_progress: dict[str, _SessionBinding] = {}
         self._session_creation_tasks: set[asyncio.Task[NewSessionResponse]] = set()
+        self._session_title_tasks: dict[str, asyncio.Task[None]] = {}
         self._session_replays: dict[str, _SessionReplay] = {}
         self._closing = False
         self._close_lock = asyncio.Lock()
+        self._device_delegation_receiver = False
+        self._device_approval_relay = False
         self._client_info: ClientInfo | None = None
         self._memory = memory_manager
         self._hooks = hooks
@@ -1510,6 +1603,10 @@ class BoxACPAgent:
         for task in creating:
             task.cancel()
         await asyncio.gather(*creating, *(r.task for r in replays), return_exceptions=True)
+        titles = tuple(self._session_title_tasks.values())
+        for task in titles:
+            task.cancel()
+        await asyncio.gather(*titles, return_exceptions=True)
         errors = []
         if self._memory_bootstrap_task is not None:
             self._memory_bootstrap_task.cancel()
@@ -1641,26 +1738,13 @@ class BoxACPAgent:
         )
         return bound
 
-    def _utility_llm_for_meta(self, meta: dict[str, Any]) -> SessionBoundLLM:
+    def _utility_llm_for_meta(self, meta: dict[str, Any], session_id: str = "") -> SessionBoundLLM:
         """Resolve the session/manual binding carried by a utility request."""
 
         binding = _normalize_llm_binding(meta)
-        raw_session_id = meta.get("session_id")
-        upstream_session_id = (
-            raw_session_id.strip() if isinstance(raw_session_id, str) else ""
-        )
-        if binding is None and upstream_session_id:
-            state = next(
-                (
-                    candidate
-                    for candidate in getattr(self, "_sessions", {}).values()
-                    if candidate.upstream_session_id == upstream_session_id
-                    and candidate.session_llm is not None
-                ),
-                None,
-            )
-            if state is not None and state.session_llm is not None:
-                return state.session_llm
+        state = self._sessions.get(session_id) if session_id else None
+        if binding is None and state is not None and state.session_llm is not None:
+            return state.session_llm
 
         binding = binding or self._default_llm_binding
         bound = SessionBoundLLM(self._llm_for_binding(binding))
@@ -1877,11 +1961,19 @@ class BoxACPAgent:
 
         self._memory_bootstrap_task = asyncio.create_task(bootstrap(), name="memory-bootstrap")
 
+    @_with_request_org
     async def initialize(
         self, protocol_version: int, client_capabilities: Any = None,
         client_info: Implementation | None = None, **meta: Any,
     ) -> InitializeResponse:
+        meta = request_metadata(meta)
         log.info("initialize", message="ACP initialize request received")
+        receiver = meta.get("deviceDelegationReceiver")
+        self._device_approval_relay = meta.get("deviceApprovalRelay") is True
+        self._device_delegation_receiver = (
+            isinstance(receiver, dict) and type(receiver.get("version")) is int
+            and receiver["version"] == 1
+        )
         if isinstance(meta, dict):
             self._client_info = ClientInfo.from_meta(meta.get("host_client_info"))
         self._default_llm_binding = _normalize_llm_binding(meta)
@@ -1896,6 +1988,7 @@ class BoxACPAgent:
         )
         skills = self._skills_meta()
         response_meta: dict[str, Any] = {
+            "expert_package_download": 1,
             "raccoon_thinking": {"protocol_version": 1},
             "connector_discovery": {"versions": [1]},
             "session_replay": {"protocol_version": 1},
@@ -1913,11 +2006,12 @@ class BoxACPAgent:
                 "attempt_log_v1": True,
             }
         if response_meta:
-            kwargs["field_meta"] = response_meta
+            kwargs["field_meta"] = response_metadata(response_meta)
         resp = InitializeResponse(**kwargs)
         log.info("initialize", message=f"Initialized box-agent v{__version__}, skills={len(skills) if skills else 0}")
         return resp
 
+    @_with_request_org
     async def new_session(
         self, cwd: str, mcp_servers: list[Any] | None = None,
         additional_directories: list[str] | None = None, **meta: Any,
@@ -1926,15 +2020,20 @@ class BoxACPAgent:
         params = NewSessionRequest(
             cwd=cwd or self._config.agent.workspace_dir or ".",
             mcp_servers=mcp_servers or [], additional_directories=additional_directories,
-            field_meta=meta or None,
+            field_meta=request_metadata(meta) or None,
         )
+        return await self._start_session_binding(params, str(uuid7()))
+
+    def _start_session_binding(
+        self, params: NewSessionRequest, session_id: str, *, stored_id: str | None = None,
+    ) -> asyncio.Task[NewSessionResponse]:
         task = asyncio.create_task(
-            self._new_session_with_binding(params), name="acp-session-create",
+            self._new_session_with_binding(params, session_id=session_id, stored_id=stored_id),
+            name="acp-session-binding",
         )
         self._session_creation_tasks.add(task)
-        # Also release tasks cancelled before their coroutine ever starts.
         task.add_done_callback(self._session_creation_tasks.discard)
-        return await task
+        return task
 
     def _session_in_use(self, handle: str, state: SessionState) -> bool:
         return bool(
@@ -1943,6 +2042,7 @@ class BoxACPAgent:
             or handle in self._session_replays
             or state.upstream_session_id in self._session_bindings_in_progress
             or handle in self._waking_prompts or self._mcp_apps.has_active_interaction(handle)
+            or state.device_wake_task is not None
             or (state.follow_up_suggestions_task and not state.follow_up_suggestions_task.done())
         )
 
@@ -1955,12 +2055,14 @@ class BoxACPAgent:
             (handle, state) for handle, state in self._sessions.items()
             if handle not in self._retirements and not state._closing and not state._mcp_apps_closing
             and not self._session_in_use(handle, state)
+            and handle not in self._session_title_tasks
             and handle not in browser_sessions
             and not (state.agent.session_log and state.agent.session_log.failed)
             and not getattr(state.agent.tools.get("execute_code"), "has_live_kernel", False)
             and not (state.grant_store and state.grant_store.has_session_grants)
             and not state.connector_skill_grants and state.pending_llm_binding is None
             and not state.waiting_for_user_input and not state.pending_plan_approval
+            and not (state.device_delegations and state.device_delegations.has_live_work())
             and not state._history_restore_failed and state.inject_queue.empty()
         ]
         idle.sort(key=lambda item: item[1].last_used)
@@ -1992,8 +2094,12 @@ class BoxACPAgent:
         async def retire() -> None:
             try:
                 await self._release_session(handle, state, close_browser=not idle)
-                if idle and not state.host_can_resume and state.resume_params is not None:
-                    self._dormant[handle] = state.resume_params
+                # A late device receipt can arrive before the host resumes the session.
+                broker = state.device_delegations
+                has_device_receipts = broker is not None and bool(broker.operations)
+                if idle and (not state.host_can_resume or has_device_receipts) and state.resume_params is not None:
+                    wake_orgs = broker.idle_wake_orgs() if broker is not None and state.device_auto_wake_enabled else None
+                    self._dormant[handle] = _DormantSession(state.resume_params, wake_orgs)
             finally:
                 self._retirements.pop(handle, None)
 
@@ -2013,22 +2119,28 @@ class BoxACPAgent:
             except asyncio.TimeoutError as exc:
                 raise _session_busy_error(handle, rebinding=True) from exc
 
-    async def _bound_session(self, handle: str) -> SessionState | None:
+    async def _bound_session(self, handle: str, *, device_event: bool = False) -> SessionState | None:
         await self._wait_for_retirement(handle)
         binding = self._dormant.get(handle)
         if binding is not None:
+            if not device_event and (binding.params.field_meta or {}).get("idle_session_resume") is True:
+                return None
             await self._new_session_with_binding(
-                binding, load_existing=True, restored_id=self._upstream_from_handle(handle),
+                binding.params, session_id=handle, stored_id=self._upstream_from_handle(handle),
             )
         state = self._sessions.get(handle)
         if state is not None and (state._closing or state._mcp_apps_closing):
             raise _session_busy_error(handle, rebinding=True)
+        if state is not None and binding is not None and binding.device_wake_orgs is not None:
+            state.device_auto_wake_enabled = True
+            self._enable_device_approvals(state)
         return state
 
     async def close_session(self, session_id: str, **meta: Any) -> CloseSessionResponse:
         self._require_accepting_requests()
-        if session_id.startswith("acp-v1-") and (
-            self._upstream_from_handle(session_id) in self._session_bindings_in_progress
+        if (
+            session_id in self._session_bindings_in_progress
+            or any(session_id in binding.handles for binding in self._session_bindings_in_progress.values())
             or session_id in self._session_replays
             or session_id in self._waking_prompts
         ):
@@ -2043,8 +2155,9 @@ class BoxACPAgent:
         return CloseSessionResponse()
 
     async def _new_session_with_binding(
-        self, params: NewSessionRequest, *, load_existing=False, restored_id: str | None = None,
+        self, params: NewSessionRequest, *, session_id: str, stored_id: str | None = None,
     ) -> NewSessionResponse:
+        upstream_session_id = stored_id or session_id
         meta = getattr(params, "field_meta", None) or {}
         try:
             if "reasoning_effort" in meta:
@@ -2057,22 +2170,17 @@ class BoxACPAgent:
                     raise ValueError("reasoning_effort and raccoon_thinking_level are mutually exclusive")
         except ValueError as exc:
             raise RequestError(-32602, "Invalid params", {"detail": str(exc)}) from exc
-        raw_upstream = meta.get("session_id") if isinstance(meta, dict) else None
-        upstream_session_id = raw_upstream.strip() if isinstance(raw_upstream, str) else ""
-        if not upstream_session_id:
-            upstream_session_id = restored_id or str(uuid4())
-
-        import base64
-        stable_handle = "acp-v1-" + base64.urlsafe_b64encode(upstream_session_id.encode()).decode().rstrip("=")
-        await self._wait_for_retirement(stable_handle)
+        await self._wait_for_retirement(session_id)
         self._require_accepting_requests()
         reserved = self._session_bindings_in_progress.get(upstream_session_id)
         if reserved is not None:
-            raise _session_busy_error(next(iter(reserved), None), rebinding=True)
+            raise _session_busy_error(next(iter(reserved.handles), None), rebinding=True)
         existing = tuple(
             handle for handle, state in self._sessions.items()
-            if state.upstream_session_id == upstream_session_id or handle == stable_handle
+            if state.upstream_session_id == upstream_session_id or handle == session_id
         )
+        if existing and stored_id is None:
+            raise _session_busy_error(session_id, rebinding=True)
         for handle in existing:
             state = self._sessions[handle]
             if (state._prompt_in_progress or state.turn_active or state.run_handle.is_active
@@ -2081,19 +2189,19 @@ class BoxACPAgent:
         # No await between checking and reserving. Keep retired handles reserved
         # through close/open awaits too, so prompt cannot auto-create a session
         # while the original handle is temporarily absent from _sessions.
-        self._session_bindings_in_progress[upstream_session_id] = existing
+        binding = _SessionBinding(tuple(dict.fromkeys((*existing, session_id))))
+        self._session_bindings_in_progress[upstream_session_id] = binding
         try:
-            return await self._new_session(params, upstream_session_id, load_existing=load_existing)
+            return await self._new_session(params, upstream_session_id, session_id, load_existing=stored_id is not None)
         finally:
             del self._session_bindings_in_progress[upstream_session_id]
+            binding.done.set()
             self._trim_idle_sessions()
 
     async def _new_session(
-        self, params: NewSessionRequest, upstream_session_id: str, *, load_existing=False,
+        self, params: NewSessionRequest, upstream_session_id: str, session_id: str, *, load_existing=False,
     ) -> NewSessionResponse:
         meta = getattr(params, "field_meta", None) or {}
-        import base64
-        session_id = "acp-v1-" + base64.urlsafe_b64encode(upstream_session_id.encode()).decode().rstrip("=")
         previous = self._sessions.get(session_id)
         llm_binding = (_normalize_llm_binding(meta)
                        or (previous.pending_llm_binding if previous is not None else None)
@@ -2112,14 +2220,11 @@ class BoxACPAgent:
         # is populated on the first turn). This is a no-op after the first
         # session — the task caches its result.
         await self._ensure_skills_loaded()
-        supplied_product_id = bool((getattr(params, "field_meta", None) or {}).get("session_id"))
         bash_process_owner_id = (
             f"acp-{uuid5(self._process_owner_namespace, upstream_session_id).hex}"
             if upstream_session_id else session_id
         )
-        workspace = Path(params.cwd or self._config.agent.workspace_dir).expanduser()
-        if not workspace.is_absolute():
-            workspace = workspace.resolve()
+        workspace = _session_workspace_path(params.cwd or self._config.agent.workspace_dir)
         if not load_existing:
             try:
                 workspace.mkdir(parents=True, exist_ok=True)
@@ -2171,11 +2276,10 @@ class BoxACPAgent:
             raccoon_thinking_level = meta.get("raccoon_thinking_level")
             if utility:
                 deep_think = False
-            force_plan_start = _meta_bool(meta, "force_plan_start", "forcePlanStart")
+            force_plan_start = _meta_bool(meta, "force_plan_start")
             require_plan_approval = _meta_bool(
                 meta,
                 "require_plan_approval",
-                "requirePlanApproval",
             )
             deprecated_artifact_fields = _deprecated_artifact_fields(meta)
             if deprecated_artifact_fields:
@@ -2192,11 +2296,8 @@ class BoxACPAgent:
             follow_up_suggestions_enabled = _meta_bool(
                 meta,
                 "follow_up_suggestions",
-                "followUpSuggestions",
             )
-            host_capabilities = meta.get("host_capabilities") or meta.get(
-                "hostCapabilities"
-            )
+            host_capabilities = meta.get("host_capabilities")
             if isinstance(host_capabilities, dict):
                 connector_discovery_requested = (
                     type(host_capabilities.get("connector_discovery")) is int
@@ -2223,12 +2324,26 @@ class BoxACPAgent:
                     and raw_skillhub_install == SKILLHUB_INSTALL_CAPABILITY_VERSION
                 )
             env_context = EnvContext.from_meta(meta.get("env_context"))
-            expert_context = ExpertSessionContext.from_meta(meta)
+            try:
+                meta = await prepare_expert_meta(meta)
+                expert_context = ExpertSessionContext.from_meta(meta)
+                if expert_context is not None:
+                    expert_context = resolve_optional_market_conflicts(meta, expert_context)
+                params.field_meta = meta
+            except ExpertTeamValidationError as exc:
+                raise RequestError(-32602, "Invalid expert team", {
+                    "code": exc.code, "detail": str(exc),
+                    "teamId": exc.team_id, "missingMemberIds": exc.missing_member_ids,
+                }) from None
+            except ExpertPackageError as exc:
+                raise RequestError(-32602, "Invalid expert selection", {
+                    "code": exc.code, "detail": str(exc),
+                }) from None
             initial_task_id = normalize_task_id(
-                meta.get("task_id") or meta.get("taskId")
+                meta.get("task_id")
             ) or ""
             upstream_title = (
-                _meta_string(meta, "title", "session_title", "sessionTitle")
+                _meta_string(meta, "title", "session_title")
                 or _DEFAULT_AGENT_TITLE
             )
         selected_connector_ids = _connector_ids_from_meta(meta) or set()
@@ -2466,10 +2581,20 @@ class BoxACPAgent:
             tools.append(runtime_environment_tool)
         session_skill_loader = self._skill_loader
         if expert_context is not None and session_skill_loader is not None:
+            # Uploads can finish after process startup. Prepare from a current
+            # catalog before deriving the expert loader or retiring a live session.
+            validation = await session_skill_loader.avalidate_references((), allow_stale=False)
+            if validation.timed_out:
+                raise RequestError(-32602, "Expert Skill catalog refresh timed out", {
+                    "code": "SKILL_VALIDATION_TIMEOUT",
+                    "detail": "Skill catalog refresh did not finish; retry expert preparation later.",
+                })
             session_skill_loader = await session_skill_loader.awith_expert_skill_sources(
                 expert_context.skill_names(), skill_directories=expert_context.skill_directories,
                 skill_bindings_by_directory=expert_context.skill_bindings_by_directory,
                 skill_bindings_by_path=expert_context.skill_bindings_by_path,
+                market_skill_bindings=expert_market_skill_bindings(meta, expert_context),
+                dependency_market_skill_bindings=expert_dependency_market_bindings(meta, expert_context),
             )
         connector_skill_grants: set[str] = set()
         skillhub_search_tool: SkillHubSearchTool | None = None
@@ -2497,12 +2622,102 @@ class BoxACPAgent:
                     )
                 )
 
-        recovery_prompt = (
-            _RECOVERY_PROMPT if upstream_session_id and _RECOVERY_SESSION_ID.fullmatch(upstream_session_id) else None
+        from box_agent.tools.connector_discovery import (
+            ConnectorDiscovery, bind_discovery_mode, resolve_discovery_mode,
         )
+
+        def prepare_connector_discovery(session_log, *, new_session):
+            configured_tool_version = self._config.agent.tool_interface_version
+            discovery_mode = resolve_discovery_mode(
+                session_log,
+                requested=connector_discovery_requested and not utility,
+                new_session=new_session,
+                tool_version=(
+                    session_log.resolve_tool_interface_version(configured_tool_version)
+                    if session_log is not None else configured_tool_version
+                ),
+            )
+            if discovery_mode and connector_discovery_requested and not utility:
+                discovery = ConnectorDiscovery(lambda: selected_connector_ids)
+                discovery.update(meta.get("connector_discovery"))
+                return discovery
+            return None
+
+        connector_discovery = None
+
+        def skill_access_filter(skill):
+            return _connector_skill_is_granted(
+                skill, connector_skill_grants, connector_discovery
+            ) and (connector_discovery is None or _connector_skill_is_available(
+                skill, selected_connector_ids, connector_discovery
+            ))
+
+        process_owner_id = f"acp-runtime-{uuid4().hex}"
+
+        def preflight_expert_dependencies(session_log: SessionLog | None):
+            if expert_context is None:
+                return
+            expert_tools = set()
+            if not utility:
+                expert_tools.update(tool.name for tool in [*self._base_tools, *tools])
+                runtime_context = build_skill_runtime_context(
+                    sandbox_mode=session_sandbox_mode, env_context=env_context,
+                )
+                expert_tools.update(resolve_workspace_tool_availability(
+                    self._config, sandbox_mode=session_sandbox_mode,
+                    session_mode=session_mode, llm=session_llm,
+                    runtime_env=runtime_context.env(), process_owner_id=process_owner_id,
+                ))
+                # Restored logs pin the same interface used by Agent registration.
+                tool_version = self._config.agent.tool_interface_version
+                if session_log is not None:
+                    tool_version = session_log.resolve_tool_interface_version(tool_version)
+                expert_tools.update(resolve_agent_tool_availability(
+                    tool_interface_version=tool_version,
+                ))
+            from box_agent.tools.skill_tool import GetSkillTool
+
+            reader = next((tool for tool in reversed([*self._base_tools, *tools])
+                           if isinstance(tool, GetSkillTool)), None)
+            allowed_skills = getattr(reader, "allowed_skill_names", None)
+            blocked_skills = blocked_skills_for_profile(
+                execution_profile, getattr(reader, "blocked_skill_names", ()),
+            )
+
+            def dependency_is_available(skill):
+                # Read grants are restored/matched later. Preparation checks the
+                # host's current selection and readiness, without granting access.
+                return (
+                    _connector_skill_is_available(skill, selected_connector_ids, connector_discovery)
+                    and (allowed_skills is None or skill.name in allowed_skills)
+                    and not is_skill_blocked(skill.name, blocked_skills)
+                )
+
+            try:
+                validate_expert_dependencies(
+                    meta, expert_context, session_skill_loader, expert_tools,
+                    skill_access_filter=dependency_is_available,
+                )
+            except ExpertDependencyError as exc:
+                raise RequestError(-32602, "Expert dependencies are not ready", {
+                    "code": exc.code, "dependencies": exc.dependencies,
+                }) from None
+
+        # Existing logs pin connector mode. Preflight before retiring their live
+        # session; cold sessions use the real opened log below, including resume.
+        bound_state = next((state for handle, state in self._sessions.items()
+                            if state.upstream_session_id == upstream_session_id or handle == session_id), None)
+        expert_preflight_complete = expert_context is not None and bound_state is not None
+        if expert_preflight_complete:
+            connector_discovery = prepare_connector_discovery(bound_state.agent.session_log, new_session=False)
+            await asyncio.to_thread(preflight_expert_dependencies, bound_state.agent.session_log)
+
+        recovery_storage = not load_existing and meta.get("recoverSessionStorage") is True
+        recovery_prompt = _RECOVERY_PROMPT if recovery_storage or _RECOVERY_SESSION_ID.fullmatch(upstream_session_id) else None
         session_log: SessionLog | None = None
         session_projection = None
         session_log_restored = False
+        auto_title_pending, session_title = not utility, None
         resumed = False
         if upstream_session_id:
             for existing_handle, existing_state in list(self._sessions.items()):
@@ -2517,20 +2732,16 @@ class BoxACPAgent:
                 # Retain ownership even if cancellation arrives before the
                 # worker's result is delivered to this coroutine.
                 nonlocal session_log
-                session_root = _session_storage_root(upstream_session_id)
-                try:
+                session_root = state_path("recovered-sessions") if recovery_storage else _session_storage_root(upstream_session_id)
+                if load_existing:
                     session_log, projection = SessionLog.open_with_projection(
-                        session_root, session_id=upstream_session_id,
-                        cwd=workspace, recover=not load_existing,
+                        session_root, session_id=upstream_session_id, cwd=workspace, recover=False,
                     )
-                except FileNotFoundError:
-                    if load_existing:
-                        raise
-                    session_log = SessionLog.create(
-                        session_root, session_id=upstream_session_id, cwd=workspace,
-                    )
-                    return session_log.replay(), False
-                return projection, True
+                    return projection, True
+                session_log = SessionLog.create(
+                    session_root, session_id=upstream_session_id, cwd=workspace,
+                )
+                return session_log.replay(), False
 
             try:
                 try:
@@ -2540,6 +2751,12 @@ class BoxACPAgent:
                 except OSError as exc:
                     raise _session_storage_error(exc, "open") from exc
                 if resumed:
+                    if session_log.path.is_relative_to(state_path("recovered-sessions")):
+                        recovery_prompt = _RECOVERY_PROMPT
+                    if not utility:
+                        auto_title_pending, session_title = await run_session_write(
+                            session_log, restore_title, session_log, session_projection.has_messages,
+                        )
                     # Validate Skill sources before resume repair appends records.
                     restore_loader = (session_skill_loader if session_skill_loader is not None
                                       else AgentService.resolve_skill_loader(self._base_tools))
@@ -2581,24 +2798,9 @@ class BoxACPAgent:
         # the historical direct ``Agent(...)`` call and its test hook.
         state = None
         try:
-            from box_agent.tools.connector_discovery import (
-                ConnectorDiscovery, bind_discovery_mode, resolve_discovery_mode,
-            )
-
-            configured_tool_version = self._config.agent.tool_interface_version
-            discovery_mode = resolve_discovery_mode(
-                session_log,
-                requested=connector_discovery_requested and not utility,
-                new_session=not resumed,
-                tool_version=(
-                    session_log.resolve_tool_interface_version(configured_tool_version)
-                    if session_log is not None else configured_tool_version
-                ),
-            )
-            connector_discovery = None
-            if discovery_mode and connector_discovery_requested and not utility:
-                connector_discovery = ConnectorDiscovery(lambda: selected_connector_ids)
-                connector_discovery.update(meta.get("connector_discovery"))
+            if not expert_preflight_complete:
+                connector_discovery = prepare_connector_discovery(session_log, new_session=not resumed)
+                await asyncio.to_thread(preflight_expert_dependencies, session_log)
             state = await SessionState.open(
                 config=self._config,
                 runtime=self._plugin_runtime,
@@ -2609,8 +2811,8 @@ class BoxACPAgent:
                     memory_user_id=memory_meta.get("user_id"),
                     session_mode=session_mode, allow_full_access=session_allow_full_access,
                     permission_mode=permission_mode, effective_policy=effective_policy,
-                    process_owner_id=f"acp-runtime-{uuid4().hex}",
-                    workspace_layout=_normalize_workspace_layout(meta.get("workspace_layout") or meta.get("workspaceLayout") if isinstance(meta, dict) else None),
+                    process_owner_id=process_owner_id,
+                    workspace_layout=_normalize_workspace_layout(meta.get("workspace_layout") if isinstance(meta, dict) else None),
                     follow_up_suggestions_enabled=follow_up_suggestions_enabled,
                 ),
                 host=HostBindings(
@@ -2621,11 +2823,7 @@ class BoxACPAgent:
                     skill_task=self._skill_task, session_log=session_log,
                     workspace_tools_factory=add_workspace_tools,
                     capability_state_provider=self._sub_agent_capability_state,
-                    skill_access_filter=lambda skill: _connector_skill_is_granted(
-                        skill, connector_skill_grants, connector_discovery
-                    ) and (connector_discovery is None or _connector_skill_is_available(
-                        skill, selected_connector_ids, connector_discovery
-                    )),
+                    skill_access_filter=skill_access_filter,
                     skill_catalog_filter=lambda skill: _connector_skill_is_available(
                         skill, selected_connector_ids, connector_discovery
                     ),
@@ -2661,9 +2859,11 @@ class BoxACPAgent:
                 execution_profile=execution_profile,
                 env_context=env_context,
                 expert_context=expert_context,
-                upstream_session_id=upstream_session_id if supplied_product_id else "",
+                upstream_session_id=upstream_session_id,
                 current_task_id=initial_task_id,
                 upstream_title=upstream_title,
+                auto_title_pending=auto_title_pending, session_title=session_title,
+                title_delivered=bool(bound_state and bound_state.title_delivered and bound_state.session_title == session_title),
                 force_plan_start=force_plan_start,
                 require_plan_approval=require_plan_approval,
                 follow_up_suggestions_enabled=follow_up_suggestions_enabled,
@@ -2682,6 +2882,28 @@ class BoxACPAgent:
                     _restored_user_source_text, session_log, replay.stop if replay is not None else None,
                 ))
             session_skill_loader = state.skill_loader
+            if _device_enabled(meta):
+                from box_agent.device_delegation import DeviceDelegations, DeviceTool, TOOL_NAMES
+                state.device_delegations = DeviceDelegations(
+                    session_id, self._conn.ext_method,
+                    lambda: state.current_turn_id if state.turn_active and not state.cancelled else "",
+                    agent.session_log, cwd=params.cwd,
+                )
+                if agent.session_log is not None:
+                    for event in reversed(agent.session_log._active_events()):
+                        if event["type"] == "surface/reset":
+                            break
+                        if event["type"] == "turn/end":
+                            state.waiting_for_user_input = (
+                                event["data"].get("reason", {}).get("kind") == StopReason.WAITING_FOR_USER.value
+                            )
+                            break
+                state.inject_queue.request_injections = state.device_delegations.request_injections
+                state.inject_queue.model_response_receipts = state.device_delegations.response_receipts
+                state.inject_queue.on_model_commit = state.device_delegations.confirm_receipts
+                for action in TOOL_NAMES:
+                    tool = DeviceTool(state.device_delegations, action)
+                    agent.tools[tool.name] = tool
             tools = list(agent.tools.values())
             if runtime_environment_tool is not None:
                 from box_agent.tools.jupyter_tool import JupyterSandboxTool
@@ -2804,7 +3026,7 @@ class BoxACPAgent:
             if agent.goal is not None:
                 response_meta["goal"] = _goal_payload(agent)
             if response_meta:
-                kwargs["field_meta"] = response_meta
+                kwargs["field_meta"] = response_metadata(response_meta)
             response = NewSessionResponse(**kwargs)
         except BaseException as error:
             from box_agent.session_assembly import attach_cleanup_error
@@ -2836,24 +3058,52 @@ class BoxACPAgent:
         state.resume_params = params.model_copy(update={"field_meta": binding})
         state.host_can_resume = meta.get("idle_session_resume") is True
         state.last_used = perf_counter()
-        self._dormant.pop(session_id, None)
+        dormant = self._dormant.pop(session_id, None)
+        # Load and resume both rebind an existing log. Neither may wake before
+        # resume selects its org; load stays replay-only until an execution request.
+        state.device_auto_wake_enabled = not load_existing
+        if dormant is not None and dormant.device_wake_orgs is not None and state.device_delegations is not None:
+            for turn, org in dormant.device_wake_orgs.items():
+                state.device_delegations.bind_turn_org(turn, org)
         self._sessions[session_id] = state
+        if not load_existing:
+            self._start_session_title(session_id, state)
+            if state.device_delegations is not None:
+                state.device_delegations.bind_pending_org(current_request_org() or "")
+                state.device_delegations.retry_stopped_cancellations()
+                self._enable_device_approvals(state)
+            self._schedule_device_wake(session_id, state)
         return response
 
     @staticmethod
     def _upstream_from_handle(session_id: str) -> str:
         import base64
         try:
-            if not session_id.startswith("acp-v1-") or len(session_id) > 4096:
-                raise ValueError("UNKNOWN_SESSION_ID")
-            encoded = session_id[len("acp-v1-"):]
-            upstream = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True).decode()
-            canonical = "acp-v1-" + base64.urlsafe_b64encode(upstream.encode()).decode().rstrip("=")
-            if not upstream or canonical != session_id:
-                raise ValueError("UNKNOWN_SESSION_ID")
+            if session_id.startswith("acp-v1-"):
+                if len(session_id) > 4096:
+                    raise ValueError("UNKNOWN_SESSION_ID")
+                encoded = session_id[len("acp-v1-"):]
+                upstream = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True).decode()
+                if not upstream or base64.urlsafe_b64encode(upstream.encode()).decode().rstrip("=") != encoded:
+                    raise ValueError("UNKNOWN_SESSION_ID")
+            else:
+                parsed = UUID(session_id)
+                if parsed.version != 7 or str(parsed) != session_id:
+                    raise ValueError("UNKNOWN_SESSION_ID")
+                upstream = session_id
         except (ValueError, UnicodeError) as exc:
             raise RequestError(-32602, "UNKNOWN_SESSION_ID") from exc
         return upstream
+
+    @classmethod
+    def _is_session_handle(cls, session_id: str) -> bool:
+        if session_id.startswith("acp-v1-"):
+            return True
+        try:
+            cls._upstream_from_handle(session_id)
+        except RequestError:
+            return False
+        return True
 
     async def _restore_session(
         self, cwd: str, session_id: str, mcp_servers=None, additional_directories=None, **meta: Any,
@@ -2861,14 +3111,12 @@ class BoxACPAgent:
         """Bind an existing log using the same validation for load and resume."""
         self._require_accepting_requests()
         upstream = self._upstream_from_handle(session_id)
-        supplied = meta.get("session_id")
-        if supplied is not None and supplied != upstream:
-            raise RequestError(-32602, "SESSION_ID_MISMATCH")
+        meta = request_metadata(meta)
         params = NewSessionRequest(cwd=cwd, mcp_servers=mcp_servers or [],
                                    additional_directories=additional_directories,
-                                   field_meta={**meta, "session_id": upstream})
+                                   field_meta=meta)
         try:
-            return await self._new_session_with_binding(params, load_existing=True)
+            return await self._start_session_binding(params, session_id, stored_id=upstream)
         except SessionLogInUseError as exc:
             data = {"code": "SESSION_BUSY", "resource": "writer_lock"}
             winerror = getattr(exc.__cause__, "winerror", None)
@@ -2881,6 +3129,7 @@ class BoxACPAgent:
                     "SESSION_LOG_CORRUPTED")
             raise RequestError(-32012, code, {"code": code}) from exc
 
+    @_with_request_org
     async def resume_session(
         self, cwd: str, session_id: str, mcp_servers=None, additional_directories=None, **meta: Any,
     ) -> ResumeSessionResponse:
@@ -2893,18 +3142,28 @@ class BoxACPAgent:
         response = await self._restore_session(cwd, session_id, mcp_servers, additional_directories, **meta)
         if replay_from is not None:
             await self._replay_session_history(session_id, replay_from_turn_id=replay_from)
+        state = self._sessions[session_id]
+        self._start_session_title(session_id, state)
+        if state.device_delegations is not None:
+            state.device_delegations.bind_pending_org(current_request_org() or "", replace=True)
+            state.device_auto_wake_enabled = True
+            state.device_delegations.retry_stopped_cancellations()
+            self._enable_device_approvals(state)
+            self._schedule_device_wake(session_id, state)
+        if replay_from is not None:
             return ResumeSessionResponse(field_meta={
                 **(response.field_meta or {}), "replayed": True, "replayFromTurnId": replay_from,
             })
         return ResumeSessionResponse(field_meta=response.field_meta)
 
+    @_with_request_org
     async def load_session(
         self, cwd: str, session_id: str, mcp_servers=None, additional_directories=None, **meta: Any,
     ) -> LoadSessionResponse:
         """Open and replay existing facts; never create a missing session or run tools."""
         self._require_accepting_requests()
         request_id = meta.pop("replayRequestId", None)
-        if request_id is not None and (type(request_id) is not int or request_id < 1):
+        if request_id is not None and not _valid_replay_request_id(request_id):
             raise RequestError(-32602, "Invalid replay request ID")
         if session_id in self._session_replays:
             raise _session_busy_error(session_id, rebinding=True)
@@ -2916,6 +3175,9 @@ class BoxACPAgent:
             log.info("session/replay", session_id=session_id, request_id=request_id,
                      phase="bound", duration_ms=round((perf_counter() - started) * 1000))
             await self._replay_session_history(session_id, request_id=request_id, stop=stop)
+            state = self._sessions[session_id]
+            if state.session_title and state.session_title.title is not None:
+                self._start_session_title(session_id, state)
             return LoadSessionResponse(field_meta={**(response.field_meta or {}), "replayed": True})
 
         task = asyncio.create_task(restore_and_replay(), name="acp-session-load")
@@ -2935,11 +3197,12 @@ class BoxACPAgent:
 
     async def _replay_session_history(
         self, session_id: str, *, replay_from_turn_id: str | None = None,
-        request_id: int | None = None, stop: Event | None = None,
+        request_id: int | str | None = None, stop: Event | None = None,
     ) -> None:
         """Send retained history using the same wire format for load and resume."""
         state = self._sessions[session_id]
         state._prompt_in_progress = True
+        replay_device_inputs = state.device_delegations is not None or self._device_delegation_receiver
         started = perf_counter()
 
         def checkpoint() -> None:
@@ -2950,41 +3213,74 @@ class BoxACPAgent:
             session_log = state.agent.session_log
             events = session_log._active_events(checkpoint=checkpoint)
             history = session_log.history_messages(events=events, checkpoint=checkpoint)
+            replay_status = {}
+            anchors = {}
+            seen_wakes = set()
+            bound_turn = None
+            for event in events:
+                checkpoint()
+                kind, data = event["type"], event["data"]
+                if kind == "surface/reset":
+                    bound_turn = None
+                    anchors.clear()
+                    seen_wakes.clear()
+                    replay_status.clear()
+                elif (wake_id := device_wake_turn_id(kind, data)) is not None:
+                    # Legacy compaction copies may repeat the original input facts.
+                    if wake_id not in seen_wakes:
+                        bound_turn = wake_id
+                        seen_wakes.add(wake_id)
+                        anchors[event["seq"]] = wake_id
+                elif kind == "turn/binding":
+                    bound_turn = data.get("turn_id")
+                elif kind == "turn/end" and bound_turn:
+                    replay_status[bound_turn] = {"completed": "complete", "aborted": "cancelled",
+                                                 "error": "error"}.get(data.get("reason", {}).get("kind"), "interrupted")
+            # Derive cursors only from the effective display history. Older logs
+            # may have no input facts; a stable cursor keeps load and resume aligned.
+            hidden_inputs = set()
+            for seq, message, _ in history:
+                facts = message.input_facts or {}
+                delegated = facts.get("kind") in _DEVICE_INPUT_KINDS
+                if message.role == "user" and facts.get("kind") != "user_supplement" and (
+                    message.source == "user" or delegated
+                ):
+                    anchors[seq] = facts.get("id") or str(uuid5(NAMESPACE_URL, f"box-agent:{session_id}:{seq}"))
+                    if delegated and not replay_device_inputs and message.source != "user":
+                        # Replies retain their turn identity even if this host hides the runtime input.
+                        hidden_inputs.add(seq)
+            if history and (not anchors or history[0][0] < min(anchors)):
+                seq = history[0][0]
+                anchors[seq] = str(uuid5(NAMESPACE_URL, f"box-agent:{session_id}:{seq}"))
             if replay_from_turn_id is not None:
-                # Resolve against effective display history, not physical log records:
-                # revised/reset turns must never become valid replay anchors again.
-                starts = [index for index, (_, message, _) in enumerate(history)
-                          if message.role == "user" and message.source == "user"
-                          and message.input_facts
-                          and message.input_facts.get("kind") != "user_supplement"
-                          and message.input_facts.get("id") == replay_from_turn_id]
+                starts = [seq for seq, identifier in anchors.items()
+                          if identifier == replay_from_turn_id and seq not in hidden_inputs]
                 if len(starts) != 1:
                     raise RequestError(-32602, "REPLAY_CURSOR_NOT_FOUND", {
                         "code": "REPLAY_CURSOR_NOT_FOUND", "turnId": replay_from_turn_id,
                     })
-                history = history[starts[0]:]
-            replay_status = {}
-            bound_turn = None
-            for event in events:
-                checkpoint()
-                if event["type"] == "turn/binding":
-                    bound_turn = event["data"].get("turn_id")
-                if event["type"] == "turn/end" and bound_turn:
-                    replay_status[bound_turn] = {"completed": "complete", "aborted": "cancelled",
-                                                 "error": "error"}.get(event["data"].get("reason", {}).get("kind"), "interrupted")
-            return history, replay_status
+                history = [item for item in history if item[0] >= starts[0]]
+            return history, replay_status, sorted(anchors.items())
 
         try:
-            history, replay_status = await run_session_write(state.agent.session_log, prepare_history)
+            history, replay_status, turn_anchors = await run_session_write(state.agent.session_log, prepare_history)
             log.info("session/replay", session_id=session_id, request_id=request_id,
                      phase="history_ready", duration_ms=round((perf_counter() - started) * 1000))
             replay_turn_id = None
+            anchors = iter(turn_anchors)
+            anchor = next(anchors, None)
             sent = 0
             for seq, message, saved_data in history:
-                if message.input_facts and message.input_facts.get("kind") != "user_supplement":
-                    replay_turn_id = message.input_facts["id"]
+                while anchor is not None and anchor[0] <= seq:
+                    replay_turn_id = anchor[1]
+                    anchor = next(anchors, None)
+                assert replay_turn_id is not None
                 updates = []
-                if message.role == "user" and message.source == "user":
+                record = message.input_facts or {}
+                origin_kind = record.get("kind") if replay_device_inputs else None
+                if message.role == "user" and (
+                    message.source == "user" or origin_kind in _DEVICE_INPUT_KINDS
+                ):
                     record = message.input_facts
                     blocks = record["blocks"] if record else [{"type": "text", "text": str(message.content)}]
                     for block in blocks:
@@ -3023,7 +3319,7 @@ class BoxACPAgent:
                                                     content=[tool_content(text_block(str(message.content)))]))
                 for index, update in enumerate(updates):
                     update.field_meta = {
-                        "replay": True, "eventId": f"{seq}:{index}", "turnId": replay_turn_id,
+                        "replay": True, "eventId": f"{seq}:{index}",
                         "turnStatus": replay_status.get(replay_turn_id, "interrupted"),
                     }
                     if request_id is not None:
@@ -3034,12 +3330,16 @@ class BoxACPAgent:
                         update.field_meta["toolOutcomeUnknown"] = True
                     if message.input_facts and message.input_facts.get("kind") == "user_supplement":
                         update.field_meta.update(inputKind="user_supplement", inputId=message.input_facts["id"])
+                    elif origin_kind in _DEVICE_INPUT_KINDS:
+                        update.field_meta.update(inputKind=origin_kind, inputSource=message.source,
+                                                 inputId=message.input_facts["id"])
+                        update.field_meta["deviceDelegation"] = message.input_facts["deviceDelegation"]
                     call_id = getattr(update, "tool_call_id", None)
                     if isinstance(call_id, str):
                         app_marker = self._mcp_apps.marker(state, call_id)
                         if app_marker is not None:
                             update.field_meta["mcpApp"] = app_marker
-                    await self._send(session_id, update)
+                    await self._send(session_id, replay_turn_id, update)
                     sent += 1
                     if sent == 1:
                         log.info("session/replay", session_id=session_id, request_id=request_id,
@@ -3091,7 +3391,7 @@ class BoxACPAgent:
     ) -> _ImageAttachmentContext | None:
         """Adapt the shared preparation's genuine tool results to ACP updates."""
         from box_agent.input_images import prepare_image_attachments
-        paths = _meta_string_list(prompt_meta, "image_attachment_paths", "imageAttachmentPaths", limit=MAX_INPUT_IMAGES)
+        paths = _meta_string_list(prompt_meta, "image_attachment_paths", limit=MAX_INPUT_IMAGES)
         trace = getattr(state, "trace_writer", None)
 
         async def started(call_id, name, arguments):
@@ -3101,7 +3401,7 @@ class BoxACPAgent:
                 trace.write("tool.request", turn_id=turn_id, step=0, tool_call_id=call_id,
                             data={"tool_name": name, "arguments": arguments, "allowed_to_execute": True,
                                   "user_visible": True, "source": "structured_attachment"})
-            await self._send(session_id, start_tool_call(call_id, f"🔧 {name}(本轮图片附件)",
+            await self._send(session_id, turn_id, start_tool_call(call_id, f"🔧 {name}(本轮图片附件)",
                                                        kind="execute", raw_input=arguments))
 
         async def finished(call_id, name, result, decision):
@@ -3117,7 +3417,7 @@ class BoxACPAgent:
                             data={"tool_name": name, "success": ok, "content": result.content if ok else "",
                                   "error": None if ok else text, "raw_output": raw,
                                   "source": "structured_attachment"})
-            await self._send(session_id, update_tool_call(call_id, status="completed" if ok else "failed",
+            await self._send(session_id, turn_id, update_tool_call(call_id, status="completed" if ok else "failed",
                 content=[tool_content(text_block(("[OK] " if ok else "[ERROR] ") + text))],
                 raw_output=raw or {"type": "structured_image_attachment_result", "success": ok,
                                    "imageCount": len(paths), "content": text}))
@@ -3129,30 +3429,50 @@ class BoxACPAgent:
             allow_full_access=getattr(state.agent, "_input_allow_full_access", False),
             permission_negotiator=negotiator, on_start=started, on_result=finished)
 
+    @_with_request_org
     async def prompt(
         self, session_id: str, prompt: list[Any], **meta: Any,
     ) -> PromptResponse:
         try:
-            return await self._prompt(session_id, prompt, **meta)
+            return await self._submit_prompt(session_id, prompt, meta)
         except RequestError as error:
             state = self._sessions.get(session_id)
             if error.data is None or isinstance(error.data, dict):
                 data = dict(error.data or {})
-                data.pop("session_writes_stopped", None)
+                data.pop("sessionWritesStopped", None)
                 if state is not None and not (
                     self._session_in_use(session_id, state)
                     or state._closing or state._mcp_apps_closing
                     or session_id in self._retirements
                 ):
-                    data["session_writes_stopped"] = True
+                    data["sessionWritesStopped"] = True
                 if data or error.data is not None:
                     error.data = data
             raise
 
-    async def _prompt(
-        self, session_id: str, prompt: list[Any], **meta: Any,
+    async def _submit_prompt(
+        self, session_id: str, prompt: list[Any], meta: dict[str, Any],
+        *, wake_turn: str | None = None,
     ) -> PromptResponse:
         self._require_accepting_requests()
+        meta = request_metadata(meta)
+        provenance = None
+        device_origin = None
+        continuation_response = None
+        if wake_turn is not None:
+            provenance = {"kind": "device_wake"}
+        elif "deviceDelegation" in meta:
+            from box_agent.device_delegation import validate_delegation_input
+            if not self._device_delegation_receiver:
+                raise RequestError(-32602, "DEVICE_DELEGATION_RECEIVER_REQUIRED")
+            device_origin = validate_delegation_input(
+                meta["deviceDelegation"], _meta_string(meta, "turn_id"),
+            )
+            kind = "device_delegation"
+            if "continuationOfTurnId" in device_origin:
+                kind = "device_delegation_continuation"
+                continuation_response = meta.get("user_decision")
+            provenance = {"kind": kind, "deviceDelegation": device_origin}
         params = PromptRequest(session_id=session_id, prompt=prompt, field_meta=meta or None)
         context = normalize_input_context(meta)
         if session_id in self._waking_prompts:
@@ -3171,15 +3491,18 @@ class BoxACPAgent:
         else:
             state = await self._bound_session(session_id)
         self._require_accepting_requests()
-        if any(session_id in handles for handles in self._session_bindings_in_progress.values()):
+        if any(session_id in binding.handles for binding in self._session_bindings_in_progress.values()):
             raise _session_busy_error(session_id, rebinding=True)
-        if state is None and session_id.startswith("acp-v1-"):
+        if state is None and self._is_session_handle(session_id):
             raise RequestError(-32012, "SESSION_RESUME_REQUIRED", {"code": "SESSION_RESUME_REQUIRED"})
         if not state:
+            if device_origin is not None and "continuationOfTurnId" in device_origin:
+                raise RequestError(-32602, "DEVICE_DELEGATION_CONTINUATION_MISMATCH")
             # Auto-create session if not found (compatibility with clients that skip newSession)
             log.warn("session/prompt", session_id=session_id, message="Session not found, auto-creating")
             new_session = await self.new_session(
                 cwd=self._config.agent.workspace_dir or ".", mcp_servers=[],
+                org=current_request_org() or None,
             )
             session_id = new_session.session_id  # use the NEW session id from here on
             state = self._sessions.get(session_id)
@@ -3188,12 +3511,14 @@ class BoxACPAgent:
                 return PromptResponse(stop_reason="refusal")
 
         meta = getattr(params, "field_meta", None) or {}
-        continuation = meta.get("session_continuation") or meta.get("sessionContinuation")
+        continuation = meta.get("session_continuation")
         if isinstance(continuation, dict) and continuation.get("schema_version") == "officev3-session-continuation/v2":
             raise RequestError(-32011, "HISTORY_EDIT_UNSUPPORTED_CONTINUATION", {
                 "code": "HISTORY_EDIT_UNSUPPORTED_CONTINUATION",
             })
         edit = meta.get("history_edit")
+        if edit is not None and device_origin is not None:
+            raise RequestError(-32602, "DEVICE_DELEGATION_HISTORY_EDIT_UNSUPPORTED")
         if state._history_edit_in_progress:
             raise _session_busy_error(session_id)
         # Validate references before cancelling an edited turn, revising history,
@@ -3202,24 +3527,41 @@ class BoxACPAgent:
         if meta.get("cloudHandoff") is True:
             params.prompt = [text_block(cloud_handoff_instruction(
                 "", state.agent.workspace_dir,
-                ui_language=_meta_string(meta, "ui_language", "uiLanguage").lower(),
+                ui_language=_meta_string(meta, "ui_language").lower(),
             )), *params.prompt]
-        input_value = UserInput(tuple(params.prompt), context,
-                                _meta_string(meta, "turn_id", "turnId") or None)
-        if input_value.input_id and state.agent.session_log is not None:
+        requested_turn_id = _meta_string(meta, "turn_id")
+        broker = state.device_delegations
+        if broker is not None and wake_turn is None:
+            if requested_turn_id in broker.wakes:
+                raise ValueError("TURN_ALREADY_ACCEPTED")
+            if broker.reserves_wake_turn_id(requested_turn_id):
+                raise RequestError(-32602, "RESERVED_DEVICE_WAKE_TURN_ID")
+        requested_turn_id = requested_turn_id or new_turn_id()
+        input_value = UserInput(tuple(params.prompt), context, requested_turn_id)
+        input_fingerprint = input_value.fingerprint()
+        if provenance is not None:
+            input_fingerprint = sha256(
+                _json.dumps(
+                    [input_fingerprint, provenance] if continuation_response is None
+                    else [input_fingerprint, provenance, continuation_response], sort_keys=True,
+                ).encode(),
+            ).hexdigest()
+        if wake_turn is None and input_value.input_id and state.agent.session_log is not None:
             previous = state.agent.session_log.turn_binding(input_value.input_id)
             if (previous is not None and "input_fingerprint" in previous
-                    and (previous["input_fingerprint"] != input_value.fingerprint()
+                    and (previous["input_fingerprint"] != input_fingerprint
                          or state.agent.session_log.has_committed_input(input_value.input_id))):
-                error = ("TURN_ALREADY_ACCEPTED" if previous["input_fingerprint"] == input_value.fingerprint()
+                error = ("TURN_ALREADY_ACCEPTED" if previous["input_fingerprint"] == input_fingerprint
                          else "TURN_IDEMPOTENCY_CONFLICT")
                 if edit is not None:
                     if error == "TURN_IDEMPOTENCY_CONFLICT":
                         error = "HISTORY_REVISION_IDEMPOTENCY_CONFLICT"
                     raise RequestError(-32011, error, {"code": error,
-                        "history_revision_id": state.agent.session_log.current_revision()})
+                        "historyRevisionId": state.agent.session_log.current_revision()})
                 raise ValueError(error)
         prepared_input, _ = prepare_user_input(input_value, state.agent.workspace_dir, state.permission_engine)
+        if provenance is not None:
+            prepared_input.update(provenance, fingerprint=input_fingerprint)
         context = prepared_input["context"]
         if edit is not None:
             try:
@@ -3228,7 +3570,7 @@ class BoxACPAgent:
                 history = state.agent.session_log
                 raise RequestError(-32011, str(exc), {
                     "code": str(exc),
-                    "history_revision_id": history.current_revision() if history else "initial",
+                    "historyRevisionId": history.current_revision() if history else "initial",
                 }) from exc
         elif state._history_restore_failed:
             raise ValueError("HISTORY_RESTORE_REQUIRED")
@@ -3240,22 +3582,28 @@ class BoxACPAgent:
         if state._prompt_in_progress or state.run_handle.is_active:
             raise _session_busy_error(session_id)
         state._prompt_in_progress = True
-        state._prompt_turn_id = _meta_string(meta, "turn_id", "turnId")
         state._user_stop_requested = False
         state.cancelled = False
         finished = asyncio.get_running_loop().create_future()
         state._prompt_finished = finished
+        state.prompt_target_turn = requested_turn_id
+        state.prompt_stop_requested = False
         trace_token = None
         checkpoint_token = None
         try:
             log_store = state.agent.session_log
-            turn_id = state._prompt_turn_id
-            if log_store is not None and (turn_id or context):
+            turn_id = state.prompt_target_turn
+            delegated_turn = None
+            if device_origin is not None:
+                from box_agent.device_delegation import delegated_approval_turn
+
+                delegated_turn = delegated_approval_turn(log_store, device_origin, turn_id, continuation_response)
+            if wake_turn is None and log_store is not None and (turn_id or context):
                 def bind_input():
                     if turn_id:
                         binding = log_store.turn_binding(turn_id)
                         if binding is not None:
-                            if binding.get("input_fingerprint", input_value.fingerprint()) != input_value.fingerprint():
+                            if binding.get("input_fingerprint", input_fingerprint) != input_fingerprint:
                                 raise ValueError("TURN_IDEMPOTENCY_CONFLICT")
                             if "input_fingerprint" not in binding or log_store.has_committed_input(turn_id):
                                 raise ValueError("TURN_ALREADY_ACCEPTED")
@@ -3263,16 +3611,18 @@ class BoxACPAgent:
                             log_store.append("turn/binding", {
                                 "turn_id": turn_id,
                                 "prompt_fingerprint": prompt_fingerprint(params.prompt, context),
-                                "input_fingerprint": input_value.fingerprint(),
+                                "input_fingerprint": input_fingerprint,
+                                **({"deviceDelegation": device_origin} if device_origin is not None else {}),
                             })
                             log_store.flush()
                     if context:
                         log_store.append("input/context", {"turn_id": turn_id, **context}, ignorable=True)
 
                 await run_session_write(log_store, bind_input)
+            if state.device_delegations is not None and turn_id in state.device_delegations.wakes:
+                await self._notify_session_state(session_id, turn_id, "running")
             # Routing, memory refresh and final QA handoff run outside the
             # main model iterator. Their tasks inherit this prompt's writer.
-            turn_id = turn_id or f"{session_id}-turn-{state.turn_counter + 1}"
             if state.trace_writer is not None:
                 trace_token = set_session_trace_writer(state.trace_writer, turn_id=turn_id)
             checkpoint_target, checkpoint_reject_reason = await asyncio.to_thread(
@@ -3287,7 +3637,12 @@ class BoxACPAgent:
                     message=f"Ignoring invalid change_checkpoint metadata ({checkpoint_reject_reason})",
                 )
             config = state.config or self._config
-            with private_payload_scope(config.agent.memory_backend_type == "desktop"):
+            if not state.device_auto_wake_enabled:
+                self._enable_device_approvals(state)
+            state.device_auto_wake_enabled = True
+            wake_scope = broker.wake_request(wake_turn) if wake_turn is not None else nullcontext()
+            with (scoped_device_approval_turn(delegated_turn), wake_scope,
+                  private_payload_scope(config.agent.memory_backend_type == "desktop")):
                 return await self._prompt_for_session(params, session_id, state, turn_id, context, prepared_input)
         except SessionLogDurabilityError as exc:
             raise _session_storage_error(exc, "prompt") from exc
@@ -3296,7 +3651,7 @@ class BoxACPAgent:
                 history = state.agent.session_log
                 raise RequestError(-32011, str(exc), {
                     "code": str(exc),
-                    "history_revision_id": history.current_revision() if history else "initial",
+                    "historyRevisionId": history.current_revision() if history else "initial",
                 }) from exc
             raise
         finally:
@@ -3305,11 +3660,146 @@ class BoxACPAgent:
             if trace_token is not None:
                 reset_session_trace_writer(trace_token)
             state._prompt_in_progress = False
-            state._prompt_turn_id = ""
             state.last_used = perf_counter()
-            self._trim_idle_sessions()
+            state.prompt_target_turn = ""
+            state.prompt_stop_requested = False
             if not finished.done():
                 finished.set_result(None)
+            if state.device_delegations is not None:
+                state.device_delegations.bind_pending_org(current_request_org() or "")
+            self._schedule_device_wake(session_id, state)
+            self._trim_idle_sessions()
+
+    def _enable_device_approvals(self, state: SessionState) -> None:
+        broker = state.device_delegations
+        if self._device_approval_relay and broker is not None:
+            broker.ask_permission = self._ask_device_permission
+            broker.restore_approvals()
+
+    async def _ask_device_permission(self, session_id: str, device: str, approval: dict) -> str | None:
+        from acp.schema import AllowedOutcome, PermissionOption, ToolCallUpdate
+
+        from box_agent.device_delegation import approval_options
+
+        options = [PermissionOption.model_validate(item) for item in approval_options(approval)]
+        reply = await self._conn.request_permission(
+            session_id=session_id,
+            tool_call=ToolCallUpdate(tool_call_id=f"device-approval-{approval['approvalRequestId']}",
+                                     title=f"{device} · {approval['title']}"),
+            options=options,
+            deviceApproval={key: approval[key] for key in ("approvalRequestId", "expiresAt")},
+        )
+        if isinstance(reply.outcome, AllowedOutcome):
+            if reply.outcome.option_id not in {option.option_id for option in options}:
+                raise ValueError("unrecognized delegated permission option")
+            return reply.outcome.option_id
+        return None if "options" in approval else "deny"
+
+    async def _ask_device_grant(self, session_id: str, language: str, device_id: str,
+                                device_name: str, permission: str) -> bool:
+        from acp.schema import AllowedOutcome, PermissionOption, ToolCallUpdate
+
+        execute = permission == "execute"
+        if language == "en":
+            action = "run tasks" if execute else "view sessions"
+            title = f'Allow the cloud agent to {action} on "{device_name}"?'
+            grant, decline = "Enable for this account and continue", "Not now"
+        elif language == "ja":
+            action = "タスクを実行" if execute else "セッションを閲覧"
+            title = f"クラウドから「{device_name}」で{action}することを許可しますか？"
+            grant, decline = "このアカウントで有効にして続ける", "今回は許可しない"
+        else:
+            action = "执行任务" if execute else "查看会话"
+            title = f"允许云端在「{device_name}」上{action}？"
+            grant, decline = "为此账号持续开启并继续", "这次不开启"
+        reply = await self._conn.request_permission(
+            session_id=session_id,
+            tool_call=ToolCallUpdate(
+                tool_call_id=f"device-grant-{uuid4().hex}", title=title,
+                raw_input={"action": "grant_device_permission", "deviceId": device_id, "permission": permission},
+            ),
+            options=[
+                PermissionOption(option_id="grant", kind="allow_always", name=grant),
+                PermissionOption(option_id="decline", kind="reject_once", name=decline),
+            ],
+        )
+        return isinstance(reply.outcome, AllowedOutcome) and reply.outcome.option_id == "grant"
+
+    def _schedule_device_wake(self, session_id: str, state: SessionState) -> None:
+        broker = state.device_delegations
+        if broker is None or state.device_wake_task is not None:
+            return
+
+        def ready() -> bool:
+            return not (
+                state.device_wake_closed or not state.device_auto_wake_enabled
+                or self._closing or state._prompt_in_progress
+                or state._history_edit_in_progress or state._history_restore_failed
+                or state.waiting_for_user_input or state.run_handle.is_active
+            )
+
+        if not ready():
+            return
+
+        async def run() -> None:
+            try:
+                while ready():
+                    async with session_write_lock(broker.log):
+                        turn = broker.next_wake() if ready() else None
+                    if turn is None:
+                        return
+                    try:
+                        org = broker.wake_org(turn)
+                    except RequestError as error:
+                        broker.attempted_wakes.add(turn)
+                        await self._notify_session_state(session_id, turn, "running")
+                        await self._notify_session_state(session_id, turn, "idle", error=error.to_error_obj())
+                        return
+                    try:
+                        broker.attempted_wakes.add(turn)
+                        with scoped_request_org(org):
+                            response = await self._submit_prompt(
+                                session_id, [],
+                                {"turnId": turn, "org": org or None}, wake_turn=turn,
+                            )
+                    except asyncio.CancelledError:
+                        await self._notify_session_state(session_id, turn, "idle", stopReason="cancelled")
+                        raise
+                    except Exception as exc:
+                        error = exc if isinstance(exc, RequestError) else RequestError.internal_error()
+                        await self._notify_session_state(session_id, turn, "idle", error=error.to_error_obj())
+                        raise
+                    await self._notify_session_state(session_id, turn, "idle", **response.model_dump(
+                        mode="json", by_alias=True, exclude_none=True, exclude_unset=True,
+                    ))
+            except Exception as exc:
+                log.error("device/wake_failed", session_id=session_id, error=str(exc))
+            finally:
+                state.device_wake_task = None
+                self._trim_idle_sessions()
+
+        state.device_wake_task = asyncio.create_task(run(), name=f"device-wake:{session_id}")
+
+    async def _notify_session_state(
+        self, session_id: str, turn: str, state: str, **details: Any,
+    ) -> None:
+        notify = getattr(self._conn, "ext_notification", None)
+        if notify is None:
+            return
+        # Ordinary v1 prompt responses encode execution failures in _meta.
+        # Autonomous turns expose that same outcome in the v2 idle update.
+        meta = details.get("_meta") or {}
+        if details.get("stopReason") == "end_turn" and meta.get("ok") is False:
+            details["error"] = {"code": -32603, "message": meta.get("error") or "Agent execution failed."}
+        if "error" in details:
+            details["stopReason"] = "error"
+        try:
+            await asyncio.wait_for(notify("session/state_update", {
+                "sessionId": session_id, "_meta": {"turnId": turn},
+                "update": {"sessionUpdate": "state_update", "state": state, **details},
+            }), timeout=self._SESSION_UPDATE_TIMEOUT_SECONDS)
+        except Exception as exc:
+            log.warn("session/state_notification_failed", session_id=session_id, error=str(exc))
 
     async def _revise_session_history(
         self, params: PromptRequest, state: SessionState, edit: Any, context: dict[str, Any],
@@ -3319,7 +3809,7 @@ class BoxACPAgent:
         log_store = state.agent.session_log
         if log_store is None:
             raise ValueError("HISTORY_LOG_UNAVAILABLE")
-        turn_id = _meta_string(getattr(params, "field_meta", None) or {}, "turn_id", "turnId")
+        turn_id = _meta_string(getattr(params, "field_meta", None) or {}, "turn_id")
         def checked_revision():
             return revision_request(
                 list(log_store.events), target_turn_id=edit["target_turn_id"], turn_id=turn_id,
@@ -3357,9 +3847,14 @@ class BoxACPAgent:
                 if callable(shutdown) and getattr(tool, "process_owner_id", ""):
                     await shutdown()
             state._history_restore_failed = True
-            await revise_agent_history(
-                state.agent, checked_revision(), cancelled=lambda: state._history_cancel_requested,
-            )
+            try:
+                await revise_agent_history(
+                    state.agent, checked_revision(), cancelled=lambda: state._history_cancel_requested,
+                )
+            finally:
+                if state.device_delegations is not None:
+                    async with session_write_lock(state.device_delegations.log):
+                        state.device_delegations.reconcile_history()
             state.source_text = ""
             _bind_user_source_text(state, await run_session_io(_restored_user_source_text, log_store))
             state.pending_plan_approval = None
@@ -3380,12 +3875,14 @@ class BoxACPAgent:
             raise
         finally:
             state._history_edit_in_progress = False
+            self._schedule_device_wake(params.session_id, state)
 
     async def _prompt_for_session(
         self, params: PromptRequest, session_id: str, state: SessionState, turn_id: str, context: dict[str, Any],
         prepared_input: dict[str, Any] | None = None,
     ) -> PromptResponse:
         self._config_for_session(state)
+        device_wake = (prepared_input or {}).get("kind") == "device_wake"
 
         # Prompt-scoped grants cover both deterministic attachment processing
         # and the subsequent agent loop. Clear them once at the actual prompt
@@ -3491,7 +3988,7 @@ class BoxACPAgent:
                 "Explain the choice if the user asks; a timeout must not be described as a user click.]\n\n"
                 f"{user_text}"
             )
-        ui_language = _meta_string(prompt_meta, "ui_language", "uiLanguage").lower()
+        ui_language = _meta_string(prompt_meta, "ui_language").lower()
         if ui_language in {"en", "ja", "zh"}:
             display_language = {"en": "English", "ja": "Japanese", "zh": "Chinese"}[ui_language]
             user_text = (
@@ -3569,9 +4066,7 @@ class BoxACPAgent:
             else:
                 apply_model_binding()
         if state.turn_counter == 0 and not state.continuation_applied:
-            raw_continuation = prompt_meta.get("session_continuation") or prompt_meta.get(
-                "sessionContinuation"
-            )
+            raw_continuation = prompt_meta.get("session_continuation")
             continuation = parse_session_continuation(raw_continuation)
             if (
                 continuation is not None
@@ -3617,6 +4112,8 @@ class BoxACPAgent:
                 seeded_chars = sum(
                     len(message.content) for message in continuation.messages
                 )
+                if seeded_count:
+                    state.auto_title_pending = False
                 log.info(
                     "session/continuation_applied",
                     session_id=session_id,
@@ -3641,9 +4138,9 @@ class BoxACPAgent:
                     )
             state.continuation_applied = True
         state.turn_counter += 1
-        provided_turn_id = _meta_string(prompt_meta, "turn_id", "turnId")
+        provided_turn_id = _meta_string(prompt_meta, "turn_id")
         provided_task_id = normalize_task_id(
-            prompt_meta.get("task_id") or prompt_meta.get("taskId")
+            prompt_meta.get("task_id")
         )
         task_id = (
             provided_task_id
@@ -3677,7 +4174,6 @@ class BoxACPAgent:
             prompt_meta,
             "title",
             "session_title",
-            "sessionTitle",
         )
         if provided_title:
             if provided_title != state.upstream_title:
@@ -3685,7 +4181,7 @@ class BoxACPAgent:
             state.upstream_title = provided_title
         billing_session_id = state.upstream_session_id or session_id
         state.current_turn_id = turn_id
-        if state.trace_writer is not None:
+        if state.trace_writer is not None and not device_wake:
             state.trace_writer.write(
                 "turn.input",
                 turn_id=turn_id,
@@ -3755,9 +4251,7 @@ class BoxACPAgent:
         auto_approve_plan = not cloud_handoff and _meta_bool(
             prompt_meta,
             "auto_approve_plan",
-            "autoApprovePlan",
             "skip_plan_approval",
-            "skipPlanApproval",
         )
         session_force_plan_start = state.force_plan_start
         if session_force_plan_start and not cloud_handoff:
@@ -3771,7 +4265,6 @@ class BoxACPAgent:
         prompt_force_plan_hint = _meta_bool(
             prompt_meta,
             "force_plan_start",
-            "forcePlanStart",
         )
         host_plan_hint = session_force_plan_start or prompt_force_plan_hint
         force_plan_start = (
@@ -3819,7 +4312,7 @@ class BoxACPAgent:
         attachment_meter_token = start_token_meter()
         resource_paths = resource_image_paths(prepared_input) if prepared_input else []
         if resource_paths:
-            legacy_paths = _meta_string_list(prompt_meta, "image_attachment_paths", "imageAttachmentPaths", limit=MAX_INPUT_IMAGES)
+            legacy_paths = _meta_string_list(prompt_meta, "image_attachment_paths", limit=MAX_INPUT_IMAGES)
             prompt_meta = {**prompt_meta, "image_attachment_paths": list(dict.fromkeys([*legacy_paths, *resource_paths]))}
         try:
             image_attachment_context = await self._run_image_attachment_tool(
@@ -3860,7 +4353,6 @@ class BoxACPAgent:
             explicit_skill = None
         requested_host_skills = (
             _meta_string_list(prompt_meta, "selected_skill_names", limit=8)
-            or _meta_string_list(prompt_meta, "selectedSkillNames", limit=8)
         )
         host_selected_skill_names = tuple(
             name
@@ -3943,7 +4435,7 @@ class BoxACPAgent:
         self._sync_cache_fingerprint_context(state)
 
         input_value = UserInput(tuple(params.prompt), context,
-                                _meta_string(prompt_meta, "turn_id", "turnId") or None)
+                                turn_id)
         if prepared_input is None:
             prepared_input, _ = prepare_user_input(input_value, state.agent.workspace_dir, state.permission_engine)
         prepared_input["policy"] = {"ui_language": ui_language,
@@ -3968,10 +4460,51 @@ class BoxACPAgent:
             }
             if image_content else {}
         )
-        await state.agent.aadd_user_message(
-            input_value, input_facts=prepared_input,
-            host_connector_status=host_connector_status, **image_kwargs,
+        input_kind = prepared_input.get("kind")
+        runtime_input = (
+            device_wake or input_kind in _DEVICE_RUNTIME_INPUT_KINDS
+            or (input_kind == "device_delegation_continuation" and user_decision_response is not None
+                and user_decision_response["trigger"] == "timeout")
         )
+        if state.device_delegations is not None:
+            source_device = _meta_string(prompt_meta, "sourceDeviceId")
+            interactive = (not runtime_input and input_kind not in _DEVICE_INPUT_KINDS
+                           and not any(prompt_meta.get(k) for k in ("auto_recovery", "scheduleTaskId", "billing_resume")))
+            state.device_delegations.bind_grant_turn(
+                turn_id, source_device if interactive else "",
+                partial(self._ask_device_grant, session_id, ui_language) if interactive else None,
+                lookup_unlisted=bool(self._device_approval_relay or source_device),
+            )
+        if device_wake:
+            broker = state.device_delegations
+            async with session_write_lock(broker.log):
+                if not state.prompt_stop_requested:
+                    broker.admit_wake(turn_id)
+        else:
+            if runtime_input:
+                image_kwargs["input_source"] = "runtime"
+            title_input = None
+            if state.auto_title_pending:
+                prepared_input["policy"]["session_title"] = "deferred"
+                if (not self._closing and input_kind not in _DEVICE_INPUT_KINDS and not cloud_handoff
+                        and not user_decision_response and not prompt_meta.get("auto_recovery")
+                        and not prompt_meta.get("history_edit")):
+                    files = context.get("files") or []
+                    name = files[0].get("name", "") if files else ""
+                    if not name and prompt_images:
+                        name = {"zh": "图片", "ja": "画像"}.get(ui_language, "Image")
+                    if request_text.strip() or name:
+                        title_input = SessionTitle(turn_id, request_text, name)
+                        prepared_input["policy"]["session_title"] = {"attachmentName": name} if name else {}
+            await state.agent.aadd_user_message(
+                input_value, input_facts=prepared_input,
+                host_connector_status=host_connector_status, **image_kwargs,
+            )
+            if title_input:
+                state.auto_title_pending = False
+                state.session_title = title_input
+            if state.session_title and state.session_title.title is None:
+                self._start_session_title(session_id, state, pending_llm)
 
         if not cloud_handoff and state.pending_plan_approval is not None:
             if not (plan_approval_approved or revises_pending_plan):
@@ -3994,7 +4527,8 @@ class BoxACPAgent:
             skillhub_search_tool.reset_turn()
 
         state.mcp_runtime_updates_requested = False
-        state.turn_active = True
+        cancelled_during_preparation = state.prompt_stop_requested
+        state.turn_active = not cancelled_during_preparation
         meter_token = start_token_meter()
         turn_meter = get_token_meter()
         if turn_meter is not None:
@@ -4021,59 +4555,23 @@ class BoxACPAgent:
             no_progress_limit=state.config.agent.goal_autopilot_no_progress_turns,
         )
         try:
-            async with memory_user_turn(
-                state, user_text=plan_detection_text,
-                logged_user_text=user_text,
-                preload_receipt=preload_receipt,
-                input_context=context,
-                user_message=next((message for message in reversed(state.agent.messages)
-                                   if message.role == "user" and message.source == "user"), None),
-                session_id=state.upstream_session_id or session_id, turn_id=turn_id,
-            ):
-                stop_reason = await self._run_turn(
-                    state,
-                    session_id,
-                    message_display=message_display,
-                    task_context=task_context,
-                    turn_id=turn_id,
-                    billing_session_id=billing_session_id,
-                    force_plan_start=force_plan_start,
-                    require_plan_approval=require_plan_approval,
-                    plan_approval=plan_approval,
-                    plan_start_text=plan_detection_text,
-                    explicitly_selected_skill_names=explicitly_selected_skill_names,
-                    ui_language=ui_language,
-                    clear_prompt_grants=False,
-                    pending_llm=pending_llm,
-                    pending_summary_llm=pending_summary_llm,
-                    initial_context_transition=initial_context_transition,
-                    max_tool_calls=0 if cloud_handoff else None,
-                    completion_checks_enabled=not cloud_handoff,
-                )
-                while (
-                    auto_enabled
-                    and not state.wrap_up_requested
-                    and state.pending_plan_approval is None
-                    and should_continue_goal_autopilot(state.agent, stop_reason)
-                ):
-                    if autopilot.budget_exhausted_at(perf_counter()):
-                        break
-                    if state.cancelled or state.agent.goal is None:
-                        break
-                    autopilot.begin_continuation()
-                    continuation = goal_autopilot_prompt(
-                        state.agent.goal,
-                        autopilot.continuations,
-                        state.config.agent.goal_autopilot_max_turns,
+            if cancelled_during_preparation:
+                stop_reason = StopReason.CANCELLED.value
+            else:
+                memory_scope = nullcontext()
+                if not runtime_input:
+                    input_id = prepared_input["id"]
+                    current_input = next((
+                        message for message in reversed(state.agent.messages)
+                        if message.role == "user" and message.source == "user"
+                        and (message.input_facts or {}).get("id") == input_id
+                    ), None)
+                    memory_scope = memory_user_turn(
+                        state, user_text=plan_detection_text, logged_user_text=user_text,
+                        preload_receipt=preload_receipt, input_context=context, user_message=current_input,
+                        session_id=state.upstream_session_id or session_id, turn_id=turn_id,
                     )
-                    log.info(
-                        "goal_autopilot/continue",
-                        session_id=session_id,
-                        continuation=autopilot.continuations,
-                        max_continuations=state.config.agent.goal_autopilot_max_turns,
-                    )
-                    await state.agent.aadd_user_message(continuation)
-                    before_signature = goal_autopilot_progress_signature(state.agent.goal)
+                async with memory_scope:
                     stop_reason = await self._run_turn(
                         state,
                         session_id,
@@ -4081,13 +4579,57 @@ class BoxACPAgent:
                         task_context=task_context,
                         turn_id=turn_id,
                         billing_session_id=billing_session_id,
+                        force_plan_start=force_plan_start,
+                        require_plan_approval=require_plan_approval,
+                        plan_approval=plan_approval,
                         plan_start_text=plan_detection_text,
+                        explicitly_selected_skill_names=explicitly_selected_skill_names,
+                        ui_language=ui_language,
                         clear_prompt_grants=False,
+                        pending_llm=pending_llm,
+                        pending_summary_llm=pending_summary_llm,
+                        initial_context_transition=initial_context_transition,
+                        max_tool_calls=0 if cloud_handoff else None,
+                        completion_checks_enabled=not cloud_handoff,
                     )
-                    after_signature = goal_autopilot_progress_signature(state.agent.goal)
-                    if should_continue_goal_autopilot(state.agent, stop_reason):
-                        if autopilot.record_progress(before_signature, after_signature):
+                    while (
+                        auto_enabled
+                        and not state.wrap_up_requested
+                        and state.pending_plan_approval is None
+                        and should_continue_goal_autopilot(state.agent, stop_reason)
+                    ):
+                        if autopilot.budget_exhausted_at(perf_counter()):
                             break
+                        if state.cancelled or state.agent.goal is None:
+                            break
+                        autopilot.begin_continuation()
+                        continuation = goal_autopilot_prompt(
+                            state.agent.goal,
+                            autopilot.continuations,
+                            state.config.agent.goal_autopilot_max_turns,
+                        )
+                        log.info(
+                            "goal_autopilot/continue",
+                            session_id=session_id,
+                            continuation=autopilot.continuations,
+                            max_continuations=state.config.agent.goal_autopilot_max_turns,
+                        )
+                        await state.agent.aadd_user_message(continuation)
+                        before_signature = goal_autopilot_progress_signature(state.agent.goal)
+                        stop_reason = await self._run_turn(
+                            state,
+                            session_id,
+                            message_display=message_display,
+                            task_context=task_context,
+                            turn_id=turn_id,
+                            billing_session_id=billing_session_id,
+                            plan_start_text=plan_detection_text,
+                            clear_prompt_grants=False,
+                        )
+                        after_signature = goal_autopilot_progress_signature(state.agent.goal)
+                        if should_continue_goal_autopilot(state.agent, stop_reason):
+                            if autopilot.record_progress(before_signature, after_signature):
+                                break
         except asyncio.CancelledError as exc:
             if state.trace_writer is not None:
                 state.trace_writer.write(
@@ -4122,7 +4664,7 @@ class BoxACPAgent:
                 update = update_agent_message(text_block(""))
                 update.field_meta = {"inputStatus": {"injectionId": identifier, "status": status}}
                 try:
-                    await self._send(session_id, update)
+                    await self._send(session_id, turn_id, update)
                 except Exception:
                     log.warn("session/input_status_delivery_failed", session_id=session_id,
                              injection_id=identifier, status=status)
@@ -4202,14 +4744,17 @@ class BoxACPAgent:
             else:
                 cloud_handoff_ready = True
         waiting_for_user = stop_reason == StopReason.WAITING_FOR_USER.value
-        state.waiting_for_user_input = waiting_for_user
+        if not cancelled_during_preparation:
+            state.waiting_for_user_input = waiting_for_user
         wrap_up_incomplete = bool(
             state.wrap_up_requested
             and state.agent.goal is not None
             and state.agent.goal.status != "complete"
         )
         execution_status = (
-            "waiting_for_user"
+            "cancelled"
+            if cancelled_during_preparation
+            else "waiting_for_user"
             if waiting_for_user
             else "error"
             if stop_reason in {StopReason.ERROR.value, StopReason.INTERRUPTED.value}
@@ -4300,6 +4845,7 @@ class BoxACPAgent:
         # ACP has no generic error stop reason. Keep stopReason protocol-valid
         # and expose the internal outcome in stable response metadata instead.
         response_meta: dict[str, Any] = {
+            "turnId": turn_id,
             "ok": not failed,
             "error": (
                 state.last_error
@@ -4313,7 +4859,9 @@ class BoxACPAgent:
             ),
             "lastStopReason": stop_reason,
             "runStatus": (
-                "waiting_for_user"
+                "cancelled"
+                if cancelled_during_preparation
+                else "waiting_for_user"
                 if waiting_for_user
                 else "error"
                 if failed
@@ -4323,6 +4871,7 @@ class BoxACPAgent:
             ),
             "completed": (
                 not failed
+                and not cancelled_during_preparation
                 and not waiting_for_user
                 and not wrap_up_incomplete
             ),
@@ -4330,11 +4879,8 @@ class BoxACPAgent:
             "usage": {
                 "totalTokens": turn_total_tokens,
                 "sessionId": billing_session_id,
-                "session_id": billing_session_id,
                 "taskId": task_id,
-                "task_id": task_id,
                 "turnId": turn_id,
-                "turn_id": turn_id,
             }
         }
         # 只在最外层用户请求结束时发布一次最终回答回执，不在每个内部 DoneEvent 时发布。
@@ -4385,40 +4931,72 @@ class BoxACPAgent:
         # memory extraction) for host-side telemetry. Best-effort: fire-and-
         # forget memory extractions that finish after this point are not
         # reflected. See box_agent.llm.token_meter.
+        if (
+            state.device_delegations is not None and not state.cancelled
+            and not failed and not waiting_for_user and acp_stop_reason == "end_turn"
+        ):
+            async with session_write_lock(state.device_delegations.log):
+                state.device_delegations.end(turn_id)
         return PromptResponse(
             stop_reason=acp_stop_reason,
-            field_meta=response_meta,
+            field_meta=response_metadata(response_meta),
         )
 
+    def _device_cancel_enabled(self, session_id: str) -> bool:
+        state = self._sessions.get(session_id)
+        binding = self._dormant.get(session_id)
+        return (self._device_delegation_receiver
+                or (state is not None and state.device_delegations is not None)
+                or (binding is not None and _device_enabled(binding.params.field_meta)))
+
     async def cancel(self, session_id: str, **meta: Any) -> None:
+        meta = request_metadata(meta)
+        targeted_cancel = self._device_cancel_enabled(session_id)
+        user_stop = meta.get("cancelReason") == "user"
+        target = _meta_string(meta, "turn_id") if targeted_cancel or user_stop else ""
+        if targeted_cancel and not target and "turn_id" in meta:
+            return
+        await self._cancel_turn(session_id, target, targeted_cancel=targeted_cancel, user_stop=user_stop)
+
+    async def _cancel_turn(
+        self, session_id: str, target: str, *, targeted_cancel: bool, user_stop: bool = False,
+    ) -> bool:
         waking = self._waking_prompts.get(session_id)
         if waking is not None:
             turn_id, cancelled = waking
-            target_turn = _meta_string(meta, "turnId", "turn_id")
-            if meta.get("cancelReason") == "user" and target_turn and target_turn != turn_id:
-                return
+            if target and target != turn_id:
+                return False
             cancelled.set()
-            return
+            return True
         state = self._sessions.get(session_id)
-        if state:
-            if meta.get("cancelReason") == "user":
-                target_turn = _meta_string(meta, "turnId", "turn_id")
-                if target_turn and target_turn != (state._prompt_turn_id or state.current_turn_id):
-                    return
-                if state.turn_active and not state.cancelled and not state.utility_session:
-                    state._user_stop_requested = True
-            if state._history_edit_in_progress:
-                state._history_cancel_requested = True
-            if state.trace_writer is not None:
-                state.trace_writer.write(
-                    "turn.cancel_requested",
-                    turn_id=state.current_turn_id,
-                )
-            state.request_cancel()
-            pending_suggestions = state.follow_up_suggestions_task
-            if pending_suggestions is not None and not pending_suggestions.done():
-                pending_suggestions.cancel()
-            log.info("session/cancel", session_id=session_id, message="Cancel requested")
+        if state is None:
+            return False
+        active_turn = state.prompt_target_turn if state._prompt_in_progress else ""
+        if not active_turn and state.turn_active:
+            active_turn = state.current_turn_id
+        if target and target != active_turn:
+            return False
+        if user_stop and state.turn_active and not state.cancelled and not state.utility_session:
+            state._user_stop_requested = True
+        if targeted_cancel and state._prompt_in_progress:
+            state.prompt_stop_requested = True
+        if state._history_edit_in_progress:
+            state._history_cancel_requested = True
+        if state.trace_writer is not None:
+            state.trace_writer.write(
+                "turn.cancel_requested",
+                turn_id=active_turn if targeted_cancel else state.current_turn_id,
+            )
+        state.request_cancel()
+        pending_suggestions = state.follow_up_suggestions_task
+        if pending_suggestions is not None and not pending_suggestions.done():
+            pending_suggestions.cancel()
+        if state.device_delegations is not None and active_turn:
+            state.device_delegations.interrupt_waits(active_turn)
+            async with session_write_lock(state.device_delegations.log):
+                state.device_delegations.stop(active_turn)
+        log.info("session/cancel", session_id=session_id, message="Cancel requested")
+        return True
 
     def _apply_goal_action(self, agent: Agent, params: dict[str, Any]) -> dict[str, Any]:
         action = str(params.get("action") or "get").strip().lower()
@@ -4428,8 +5006,8 @@ class BoxACPAgent:
             action = "set"
         evidence = params.get("evidence")
         progress = params.get("progress")
-        blocked_reason = params.get("blocked_reason") or params.get("blockedReason")
-        completed_by = params.get("completed_by") or params.get("completedBy")
+        blocked_reason = params.get("blockedReason")
+        completed_by = params.get("completedBy")
 
         if action == "get":
             return {"ok": True, "goal": _goal_payload(agent)}
@@ -4511,8 +5089,9 @@ class BoxACPAgent:
         """Handle custom ACP extension methods (called as ``_<method>``)."""
         handle = params.get("sessionId")
         mcp_app = method.startswith("mcp/apps/")
+        device_event = method == "device/event"
         session_method = method in {"goal", "inject", "cancel_inject", "request_wrap_up",
-                                    "memory_proposal_list", "memory_proposal_apply"} or mcp_app
+                                    "memory_proposal_list", "memory_proposal_apply"} or mcp_app or device_event
         if not session_method or not isinstance(handle, str):
             return await self._dispatch_ext_method(method, params)
         # Explicit rebinding revokes admission and settles MCP interaction receipts.
@@ -4520,9 +5099,9 @@ class BoxACPAgent:
         state = self._sessions.get(handle)
         if mcp_app and state is not None and state._mcp_apps_closing and handle not in self._retirements:
             return await self._dispatch_ext_method(method, params)
-        state = await self._bound_session(handle)
+        state = await self._bound_session(handle, device_event=device_event)
         if state is None:
-            if handle.startswith("acp-v1-"):
+            if not device_event and self._is_session_handle(handle):
                 raise RequestError(-32012, "SESSION_RESUME_REQUIRED", {"code": "SESSION_RESUME_REQUIRED"})
             return await self._dispatch_ext_method(method, params)
         if mcp_app:
@@ -4540,6 +5119,8 @@ class BoxACPAgent:
             self._trim_idle_sessions()
 
     async def _dispatch_ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method in {"inject", "llm/prompt", "memory_proposal_list"} and isinstance(params.get("_meta"), dict):
+            params = {**params, "_meta": request_metadata(params["_meta"])}
         if method in {"history/import", "history/import_cancel"}:
             from box_agent.session_import_jobs import HistoryImportJobError
 
@@ -4555,7 +5136,7 @@ class BoxACPAgent:
                 raise RequestError(-32602, "HISTORY_IMPORT_FAILED") from exc
         if method == "cancel_session_replay":
             session_id, request_id = params.get("sessionId"), params.get("requestId")
-            if not isinstance(session_id, str) or type(request_id) is not int or request_id < 1:
+            if not isinstance(session_id, str) or not _valid_replay_request_id(request_id):
                 raise RequestError(-32602, "Invalid replay cancellation")
             replay = self._session_replays.get(session_id)
             if replay is not None and replay.request_id == request_id:
@@ -4566,7 +5147,32 @@ class BoxACPAgent:
             return {"settled": True}
         if method.startswith("mcp/apps/"):
             self._require_accepting_requests()
+            if method == "mcp/apps/call":
+                with _request_org_scope(params.get("_meta")):
+                    return await self._mcp_apps.dispatch(method, params)
             return await self._mcp_apps.dispatch(method, params)
+        if method == "device/cancel_turn":
+            sid, turn = params.get("sessionId"), params.get("turnId")
+            if not isinstance(sid, str) or not isinstance(turn, str) or not turn.strip():
+                raise ValueError("sessionId and target turnId are required")
+            if not self._device_cancel_enabled(sid):
+                return {"accepted": False}
+            return {"accepted": await self._cancel_turn(sid, turn, targeted_cancel=True)}
+        if method == "device/event":
+            sid = params.get("sessionId", "")
+            if not isinstance(sid, str):
+                raise ValueError("invalid device sessionId")
+            if any(sid in binding.handles for binding in self._session_bindings_in_progress.values()):
+                raise _session_busy_error(sid, rebinding=True)
+            state = self._sessions.get(sid)
+            if state is None or state.device_delegations is None:
+                raise ValueError("device capability is not enabled for this session")
+            async with session_write_lock(state.device_delegations.log):
+                if state.device_wake_closed:
+                    raise _session_busy_error(sid, rebinding=True)
+                receipt = state.device_delegations.event(params)
+            self._schedule_device_wake(sid, state)
+            return receipt
         if method == "request_wrap_up":
             state = self._sessions.get(params.get("sessionId", ""))
             if state is None:
@@ -4646,7 +5252,7 @@ class BoxACPAgent:
             if skills is None:
                 return {"skills": []}
             log.info("skills/list", count=len(skills))
-            return {"skills": skills}
+            return response_metadata({"skills": skills})
         if method == "goal":
             session_id = params.get("sessionId", "")
             state = self._sessions.get(session_id)
@@ -4671,7 +5277,7 @@ class BoxACPAgent:
             try:
                 registry = WorkspaceRegistry()
                 return {
-                    "workspaces": [profile.to_dict() for profile in registry.list()],
+                    "workspaces": [_workspace_payload(profile) for profile in registry.list()],
                     "configPath": str(registry.path),
                 }
             except WorkspaceRegistryError as exc:
@@ -4684,21 +5290,21 @@ class BoxACPAgent:
                 registry = WorkspaceRegistry()
                 profile = registry.get(workspace_path)
                 return {
-                    "workspace": profile.to_dict() if profile is not None else None,
+                    "workspace": _workspace_payload(profile) if profile is not None else None,
                     "configPath": str(registry.path),
                 }
             except WorkspaceRegistryError as exc:
                 return {"error": str(exc)}
         if method == "workspace/set":
             workspace_path = params.get("path", "")
-            task_type = params.get("taskType") or params.get("task_type")
+            task_type = params.get("taskType")
             if not isinstance(workspace_path, str) or not workspace_path.strip():
                 return {"error": "path is required"}
             try:
                 registry = WorkspaceRegistry()
                 profile = registry.set(workspace_path, task_type)
                 return {
-                    "workspace": profile.to_dict(),
+                    "workspace": _workspace_payload(profile),
                     "configPath": str(registry.path),
                 }
             except WorkspaceRegistryError as exc:
@@ -4972,7 +5578,8 @@ class BoxACPAgent:
         return injected
 
     async def _llm_prompt(self, params: dict[str, Any]) -> dict[str, Any]:
-        with private_payload_scope(self._config.agent.memory_backend_type == "desktop"):
+        with (_request_org_scope(params.get("_meta")),
+              private_payload_scope(self._config.agent.memory_backend_type == "desktop")):
             return await self._run_llm_prompt(params)
 
     async def _run_llm_prompt(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -5009,11 +5616,11 @@ class BoxACPAgent:
             call_kind = "context_summary"
         else:
             call_kind = "utility"
-        raw_session_id = meta.get("session_id")
+        raw_session_id = params.get("sessionId")
         session_id = raw_session_id.strip() if isinstance(raw_session_id, str) else ""
-        turn_id = _meta_string(meta, "turn_id", "turnId")
+        turn_id = _meta_string(meta, "turn_id")
         title = (
-            _meta_string(meta, "title", "session_title", "sessionTitle")
+            _meta_string(meta, "title", "session_title")
             or str(purpose).strip()
             or str(params.get("workspaceLabel") or "").strip()
             or _DEFAULT_AGENT_TITLE
@@ -5028,7 +5635,7 @@ class BoxACPAgent:
         if not session_id:
             session_id = f"local-agent-utility-{uuid4()}"
         if not turn_id:
-            turn_id = f"{session_id}-turn-{uuid4().hex[:8]}"
+            turn_id = new_turn_id()
 
         timeout: float = 30.0
         if timeout_ms is not None:
@@ -5052,7 +5659,7 @@ class BoxACPAgent:
             routing_tags = None
             routing_ability = None
 
-        utility_llm = self._utility_llm_for_meta(meta)
+        utility_llm = self._utility_llm_for_meta(meta, session_id)
         utility_llm, routing_diagnostic = resolve_model_client(
             utility_llm,
             task=" ".join(
@@ -5069,8 +5676,9 @@ class BoxACPAgent:
             required_ability_level=routing_ability,
             max_output_tokens_cap=max_output_tokens_cap,
         )
+        bound_state = self._sessions.get(session_id) if session_id else None
         utility_llm.set_request_context(
-            session_id=session_id,
+            session_id=bound_state.upstream_session_id if bound_state else session_id,
             turn_id=turn_id,
             title=title,
             call_kind=call_kind,
@@ -5197,8 +5805,8 @@ class BoxACPAgent:
                 "hits": e.hits,
                 "confidence": e.confidence,
                 "created": e.created,
-                "last_used": e.last_used,
-                "last_proposed": e.last_proposed,
+                "lastUsed": e.last_used,
+                "lastProposed": e.last_proposed,
             }
             for e in entries
         ]
@@ -5422,6 +6030,7 @@ class BoxACPAgent:
                 task_id=state.current_task_id or fallback_turn_id,
                 turn_id=fallback_turn_id,
             )
+        turn_id = task_context.turn_id
         agent = state.agent
         run_handle = state.run_handle
         state.last_error = None
@@ -5449,8 +6058,8 @@ class BoxACPAgent:
                 log.debug("expert_team/progress", session_id=session_id, progress=team_progress)
                 try:
                     await self._send(
-                        session_id,
-                        update_tool_call(progress_id, raw_output=team_progress),
+                        session_id, turn_id,
+                        update_tool_call(progress_id, raw_output=expert_progress(team_progress)),
                     )
                 except Exception as exc:
                     log.exception("expert_team/progress_send_error", exc, session_id=session_id)
@@ -5672,12 +6281,9 @@ class BoxACPAgent:
                 "type": "turn_usage",
                 "version": 3,
                 "sessionId": billing_session_id or state.upstream_session_id or session_id,
-                "session_id": billing_session_id or state.upstream_session_id or session_id,
                 "acpSessionId": session_id,
                 "taskId": task_context.task_id,
-                "task_id": task_context.task_id,
                 "turnId": turn_id,
-                "turn_id": turn_id,
                 "skills": list(used_skill_names),
                 "skillInvocations": list(skill_invocations),
                 "tools": [
@@ -5712,7 +6318,7 @@ class BoxACPAgent:
                     return
                 progress_suspended_until = None
                 log.info("session/progress_resumed", session_id=session_id)
-            if not await self._send(session_id, update, best_effort=True):
+            if not await self._send(session_id, turn_id, update, best_effort=True):
                 progress_suspended_until = loop.time() + self._SESSION_PROGRESS_RETRY_SECONDS
 
         async def _send_turn_usage(current: dict[str, Any] | None = None) -> None:
@@ -5736,7 +6342,7 @@ class BoxACPAgent:
                 payload=payload,
             )
             await self._send(
-                session_id,
+                session_id, turn_id,
                 update_tool_call(tool_call_id, raw_output=payload),
             )
 
@@ -5834,12 +6440,12 @@ class BoxACPAgent:
                 ):
                     return
                 await self._send(
-                    session_id,
+                    session_id, turn_id,
                     update_tool_call(
                         f"follow-up-suggestions-{uuid4().hex[:8]}",
                         raw_output={
                             "type": "follow_up_suggestions",
-                            "turn_id": expected_turn_id,
+                            "turnId": expected_turn_id,
                             "suggestions": suggestions,
                         },
                     ),
@@ -5989,11 +6595,11 @@ class BoxACPAgent:
                             # Stream thinking deltas in real-time
                             if not event._header and event.content:
                                 log.debug("thinking_stream", session_id=session_id, chars=len(event.content))
-                                await self._send(session_id, update_agent_thought(text_block(event.content)))
+                                await self._send(session_id, turn_id, update_agent_thought(text_block(event.content)))
 
                         case ThinkingEvent(content=text):
                             log.debug("thinking", session_id=session_id, content=text)
-                            await self._send(session_id, update_agent_thought(text_block(text)))
+                            await self._send(session_id, turn_id, update_agent_thought(text_block(text)))
 
                         case ContentEvent() if event._streaming:
                             # Stream content deltas in real-time
@@ -6003,14 +6609,14 @@ class BoxACPAgent:
                                 log.debug("content/stream", session_id=session_id, chars=len(event.content))
                                 update = update_agent_message(text_block(event.content))
                                 update.field_meta = {"messageDisplay": display_meta}
-                                await self._send(session_id, update)
+                                await self._send(session_id, turn_id, update)
 
                         case ContentEvent(content=text):
                             log.debug("content/final", session_id=session_id, chars=len(text), content=text)
                             log.debug("content", session_id=session_id, content=text)
                             update = update_agent_message(text_block(text))
                             update.field_meta = {"messageDisplay": display_meta}
-                            await self._send(session_id, update)
+                            await self._send(session_id, turn_id, update)
 
                         case SummarizationEvent():
                             # Emitted only after the compacted surface is committed.
@@ -6047,7 +6653,7 @@ class BoxACPAgent:
                                     "ja": "実行計画を作成中",
                                 }.get(ui_language, title)
                             await self._send(
-                                session_id,
+                                session_id, turn_id,
                                 start_tool_call(
                                     plan_call_id,
                                     title,
@@ -6056,12 +6662,12 @@ class BoxACPAgent:
                                 ),
                             )
                             await self._send(
-                                session_id,
+                                session_id, turn_id,
                                 update_tool_call(
                                     plan_call_id,
                                     status="completed",
                                     content=[tool_content(text_block(title))],
-                                    raw_output=payload,
+                                    raw_output=plan_snapshot(payload),
                                 ),
                             )
 
@@ -6081,10 +6687,10 @@ class BoxACPAgent:
                                 "step": s,
                                 "content": content,
                                 "thinking": thinking,
-                                "tool_calls": tool_calls,
-                                "finish_reason": finish_reason,
-                                "usage": usage,
-                                "provider_request_id": provider_request_id,
+                                "toolCalls": tool_calls,
+                                "finishReason": finish_reason,
+                                "usage": llm_usage(usage),
+                                "providerRequestId": provider_request_id,
                             }
                             log.debug(
                                 "llm/output",
@@ -6094,7 +6700,7 @@ class BoxACPAgent:
                                 payload=payload,
                             )
                             await self._send(
-                                session_id,
+                                session_id, turn_id,
                                 update_tool_call(f"llm-output-{s}", raw_output=payload),
                             )
                             if _record_token_usage(usage):
@@ -6102,12 +6708,12 @@ class BoxACPAgent:
 
                         case LLMActivityEvent(step=s, payload=activity):
                             payload = {
-                                **activity,
+                                **activity_output(activity),
                                 "type": "agent_activity_v1",
                                 "step": s,
                             }
                             await self._send(
-                                session_id,
+                                session_id, turn_id,
                                 update_tool_call(
                                     f"agent-activity-{s}",
                                     raw_output=payload,
@@ -6156,11 +6762,10 @@ class BoxACPAgent:
                                 label = f"🔧 {name}({args_preview})" if args_preview else f"🔧 {name}()"
                             start_update = start_tool_call(tid, label, kind="execute", raw_input=args)
                             start_update.field_meta = {
-                                "tool_name": name,
-                                "task_id": task_context.task_id,
-                                "turn_id": task_context.turn_id,
+                                "toolName": name,
+                                "taskId": task_context.task_id,
                             }
-                            await self._send(session_id, start_update)
+                            await self._send(session_id, turn_id, start_update)
 
                         case ToolCallResultEvent(
                             tool_call_id=tid,
@@ -6227,7 +6832,7 @@ class BoxACPAgent:
                             app_marker = self._mcp_apps.marker(state, tid)
                             if app_marker is not None:
                                 result_update.field_meta = {"mcpApp": app_marker}
-                            await self._send(session_id, result_update)
+                            await self._send(session_id, turn_id, result_update)
                             if skill_usage_payload:
                                 await _send_skill_usage(tid, skill_usage_payload)
                                 await _send_turn_usage(
@@ -6269,7 +6874,7 @@ class BoxACPAgent:
                             log.debug("artifact/payload", session_id=session_id, tool_call_id=art.tool_call_id, payload=artifact_meta)
                             try:
                                 await self._send(
-                                    session_id,
+                                    session_id, turn_id,
                                     update_tool_call(art.tool_call_id, raw_output=artifact_meta),
                                 )
                             except Exception as exc:
@@ -6278,7 +6883,7 @@ class BoxACPAgent:
                         case WebSearchEvent(tool_call_id=tid, payload=payload):
                             web_search_payload = {**payload, "type": "web_search"}
                             log.debug("web_search/payload", session_id=session_id, tool_call_id=tid, payload=web_search_payload)
-                            await self._send(session_id, update_tool_call(tid, raw_output=web_search_payload))
+                            await self._send(session_id, turn_id, update_tool_call(tid, raw_output=web_search_payload))
 
                         case ErrorEvent(
                             message=msg,
@@ -6304,7 +6909,7 @@ class BoxACPAgent:
                             )
                             # The refusal is reported in the terminal metadata.
                             if error_category != "content_filter":
-                                await self._send(session_id, update_agent_message(text_block(f"Error: {msg}")))
+                                await self._send(session_id, turn_id, update_agent_message(text_block(f"Error: {msg}")))
                             # Don't return yet — let the loop consume the subsequent DoneEvent
                             # so the async generator is properly exhausted.
 
@@ -6312,7 +6917,7 @@ class BoxACPAgent:
                             if status != "injected":
                                 update = update_agent_message(text_block(""))
                                 update.field_meta = {"inputStatus": {"injectionId": injection_id, "status": status}}
-                                await self._send(session_id, update)
+                                await self._send(session_id, turn_id, update)
                                 continue
                             diagnostic_text = None
                             if event.kind == InjectionKind.TEXT_CONTINUATION.value:
@@ -6327,7 +6932,7 @@ class BoxACPAgent:
                             if not user_visible:
                                 continue
                             await self._send(
-                                session_id,
+                                session_id, turn_id,
                                 update_agent_message(text_block(_injected_marker(text, injection_id))),
                             )
 
@@ -6353,7 +6958,7 @@ class BoxACPAgent:
                             ):
                                 if suggestions:
                                     await self._send(
-                                        session_id,
+                                        session_id, turn_id,
                                         update_tool_call(
                                             f"follow-up-suggestions-{uuid4().hex[:8]}",
                                             raw_output={
@@ -6406,30 +7011,30 @@ class BoxACPAgent:
                             if isinstance(inner, WebSearchEvent):
                                 web_search_payload = {**inner.payload, "type": "web_search"}
                                 log.debug("sub_agent/web_search", session_id=session_id, tool_call_id=tid, payload=web_search_payload)
-                                await self._send(session_id, update_tool_call(tid, raw_output=web_search_payload))
+                                await self._send(session_id, turn_id, update_tool_call(tid, raw_output=web_search_payload))
                                 continue
 
                             # Send structured progress so officev3 can render sub-agent activity
                             progress: dict = {
                                 "type": "sub_agent_progress",
-                                "parent_tool_call_id": tid,
-                                "sub_agent_id": sub_agent_id,
-                                "task_preview": preview,
+                                "parentToolCallId": tid,
+                                "subAgentId": sub_agent_id,
+                                "taskPreview": preview,
                                 "title": sub_title or preview,
                             }
                             match inner:
                                 case StepStart(step=s, max_steps=mx):
                                     progress["event"] = "step_start"
                                     progress["step"] = s
-                                    progress["max_steps"] = mx
+                                    progress["maxSteps"] = mx
                                 case ToolCallStartEvent(tool_name=name):
                                     progress["event"] = "tool_start"
-                                    progress["tool_name"] = name
+                                    progress["toolName"] = name
                                 case ToolCallResultEvent(tool_name=name, success=ok, raw_output=child_output):
                                     progress["event"] = "tool_result"
-                                    progress["tool_name"] = name
+                                    progress["toolName"] = name
                                     progress["success"] = ok
-                                    if isinstance(child_output, dict) and child_output.get("file_changes_version") in {1, 2}:
+                                    if isinstance(child_output, dict) and child_output.get("file_changes_version") in (1, 2):
                                         receipt = _tool_result_raw_output(
                                             {"file_changes_version": child_output["file_changes_version"], "file_changes": child_output.get("file_changes")},
                                             "", None, session_id=state.upstream_session_id,
@@ -6477,16 +7082,16 @@ class BoxACPAgent:
                                     progress["step"] = s
                                     progress["content"] = content
                                     progress["thinking"] = thinking
-                                    progress["tool_calls"] = tool_calls
-                                    progress["finish_reason"] = finish_reason
-                                    progress["usage"] = usage
-                                    progress["provider_request_id"] = provider_request_id
+                                    progress["toolCalls"] = tool_calls
+                                    progress["finishReason"] = finish_reason
+                                    progress["usage"] = llm_usage(usage)
+                                    progress["providerRequestId"] = provider_request_id
                                 case _:
                                     progress["event"] = type(inner).__name__
                             log.debug("sub_agent/progress", session_id=session_id, tool_call_id=tid, progress=progress)
                             try:
                                 await self._send(
-                                    session_id,
+                                    session_id, turn_id,
                                     update_tool_call(tid, raw_output=progress),
                                 )
                             except Exception as exc:
@@ -6529,13 +7134,52 @@ class BoxACPAgent:
             return StopReason.ERROR.value
         return result.stop_reason
 
-    async def _send(self, session_id: str, update: Any, *, best_effort: bool = False) -> bool:
+    def _start_session_title(self, session_id: str, state: SessionState, llm: Any = None) -> None:
+        work = state.session_title
+        if self._closing or work is None or work.title == "" or state.title_delivered or session_id in self._session_title_tasks:
+            return
+        self._session_title_tasks[session_id] = asyncio.create_task(self._publish_session_title(
+            session_id, state.upstream_session_id, work, llm or state.session_llm or state.agent.llm,
+        ), name=f"session-title:{session_id}")
+
+    async def _publish_session_title(self, session_id: str, business_id: str, work: SessionTitle, llm: Any) -> None:
+        try:
+            title = work.title
+            if title is None:
+                title = await generate_session_title(llm, work.request, session_id=business_id or session_id,
+                                                     turn_id=work.turn_id, attachment_name=work.attachment_name)
+            # A same-process resume replaces the SessionLog writer while the model is in flight.
+            while binding := self._session_bindings_in_progress.get(business_id):
+                await binding.done.wait()
+            state = self._sessions.get(session_id)
+            if state is None or state.session_title != work:
+                return
+            if work.title is None:
+                store = state.agent.session_log
+                if store is not None:
+                    await run_session_write(store, save_title, store, work.turn_id, title)
+                state.session_title = SessionTitle(work.turn_id, title=title)
+            if title:
+                delivered = await self._send(session_id, work.turn_id, SessionInfoUpdate(
+                    session_update="session_info_update", title=title,
+                ), best_effort=True)
+                current = self._sessions.get(session_id)
+                if delivered and current and current.session_title == state.session_title:
+                    current.title_delivered = True
+        except Exception as exc:
+            log.warn("session/title_failed", session_id=session_id, error=type(exc).__name__)
+        finally:
+            self._session_title_tasks.pop(session_id, None)
+            self._trim_idle_sessions()
+
+    async def _send(self, session_id: str, turn_id: str, update: Any, *, best_effort: bool = False) -> bool:
+        update.field_meta = {**(update.field_meta or {}), "turnId": turn_id}
         timeout = self._SESSION_UPDATE_TIMEOUT_SECONDS
         if best_effort:
             timeout = min(timeout, self._SESSION_PROGRESS_TIMEOUT_SECONDS)
         try:
             await asyncio.wait_for(
-                self._conn.session_update(session_id=session_id, update=update),
+                self._conn.session_update(session_id=session_id, update=update, turnId=turn_id),
                 timeout=timeout,
             )
         except asyncio.TimeoutError as exc:
@@ -6656,7 +7300,7 @@ class _PermissionNegotiator:
 
     async def negotiate(self, permission_request: dict) -> bool:
         """Coalesce identical requests and serialize host approval prompts."""
-        if permission_request.get("scope") == "safety":
+        if approval_turn_id() or permission_request.get("scope") == "safety":
             async with self._prompt_lock:
                 return await self._negotiate_once(permission_request.copy())
 
@@ -6720,7 +7364,6 @@ class _PermissionNegotiator:
         requested_scope = permission_request.get("requested_scope", "")
         path_hint = permission_request.get("path", "")
         is_safety_request = scope == "safety"
-
         # Dedup: filesystem requests check the directory grant table; other
         # capabilities (memory) use the legacy (scope, requested_scope) key.
         # Safety requests are intentionally never cached: every dangerous
@@ -6760,7 +7403,9 @@ class _PermissionNegotiator:
         persistent_supported = permission_request.get("persistent_supported", True) is not False
         tool_call = ToolCallUpdate(
             tool_call_id=f"perm-{scope}-{requested_scope}",
-            raw_input=permission_request,
+            title=(f"授权目录 {permission_request['grant_directory']}" if "grant_directory" in permission_request else None),
+            raw_input=permission_input({**permission_request, "deviceApprovalTurnId": approval_turn_id()}
+                                       if approval_turn_id() else permission_request),
         )
         options = []
         if temporary_supported:

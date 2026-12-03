@@ -113,7 +113,7 @@ async def test_acp_image_headers_match_the_chat_call_business_context(tmp_path, 
         )))
         assert len(image_headers) == 1
         assert text_headers[0] == LLMClientBase._agent_headers(
-            'business-session', 'business-turn', '帮我生成一个苹果的图片',
+            session.sessionId, 'business-turn', '帮我生成一个苹果的图片',
         )
         raw = {key.lower(): value for key, value in image_headers[0].raw}
         for key, value in text_headers[0].items():

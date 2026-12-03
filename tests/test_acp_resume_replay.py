@@ -2,6 +2,7 @@
 
 import asyncio
 from threading import Event
+from uuid import UUID
 
 import pytest
 
@@ -15,7 +16,7 @@ async def seeded(tmp_path):
     host = adapter(tmp_path, llm)
     session = await host.new_session(str(tmp_path))
     for turn in ("t1", "t2", "t3"):
-        await host.prompt(session.session_id, [{"type": "text", "text": turn}], turn_id=turn)
+        await host.prompt(session.session_id, [{"type": "text", "text": turn}], turnId=turn)
     updates = []
 
     async def collect(session_id, update, **meta):
@@ -45,7 +46,7 @@ async def test_resume_replays_exact_load_suffix_without_running_model(tmp_path, 
             updates.clear()
         await host.resume_session(str(tmp_path), session_id)
         assert not updates
-        await host.prompt(session_id, [{'type': 'text', 'text': 'next'}], turn_id='t4')
+        await host.prompt(session_id, [{'type': 'text', 'text': 'next'}], turnId='t4')
         assert len(llm.requests) == count + 1
         # Filtering the replay never truncates the restored model context.
         assert {'t1', 't2', 't3'} <= {
@@ -77,8 +78,8 @@ async def test_unavailable_cursor_never_sends_partial_history_and_allows_retry(t
     try:
         cursor = 'absent' if kind == 'unknown' else 't2'
         if kind == 'revised':
-            await host.prompt(session_id, [{'type': 'text', 'text': 'replacement'}], turn_id='t4',
-                              history_edit={'target_turn_id': 't2', 'expected_revision_id': 'initial'})
+            await host.prompt(session_id, [{'type': 'text', 'text': 'replacement'}], turnId='t4',
+                              historyEdit={'targetTurnId': 't2', 'expectedRevisionId': 'initial'})
         if kind == 'reset':
             host._sessions[session_id].agent.session_log.append('surface/reset', {})
             host._sessions[session_id].agent.session_log.flush()
@@ -158,7 +159,8 @@ async def test_interrupted_cursor_replay_can_be_retried(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_cancel_load_by_request_id_releases_writer_before_resume(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("request_id", "other_id"), [(42, "42"), ("42", 42), ("desktop:epoch:42", 42)])
+async def test_cancel_load_by_request_id_releases_writer_before_resume(tmp_path, monkeypatch, request_id, other_id):
     host, llm, session_id, updates = await seeded(tmp_path)
     log = host._sessions[session_id].agent.session_log
     upstream_id = log.header["id"]
@@ -177,11 +179,11 @@ async def test_cancel_load_by_request_id_releases_writer_before_resume(tmp_path,
         return history_messages(log, events=events, checkpoint=checkpoint)
 
     monkeypatch.setattr(SessionLog, "history_messages", wait_before_first_update)
-    replay = asyncio.create_task(host.load_session(str(tmp_path), session_id, replayRequestId=42))
+    replay = asyncio.create_task(host.load_session(str(tmp_path), session_id, replayRequestId=request_id))
     try:
         await asyncio.wait_for(entered.wait(), 5)
         assert await host.ext_method("cancel_session_replay", {
-            "sessionId": session_id, "requestId": 41,
+            "sessionId": session_id, "requestId": other_id,
         }) == {"settled": True}
         assert not replay.done()
         with pytest.raises(SessionLogInUseError):
@@ -189,7 +191,7 @@ async def test_cancel_load_by_request_id_releases_writer_before_resume(tmp_path,
         assert not updates
 
         receipt = await asyncio.wait_for(host.ext_method("cancel_session_replay", {
-            "sessionId": session_id, "requestId": 42,
+            "sessionId": session_id, "requestId": request_id, "_meta": {"org": ""},
         }), 5)
         assert receipt == {"settled": True}
         # Acquire the writer immediately after the cancellation receipt.
@@ -203,7 +205,7 @@ async def test_cancel_load_by_request_id_releases_writer_before_resume(tmp_path,
         # Unblock disk reads only after proving cancellation released the writer.
         release.set()
         await host.resume_session(str(tmp_path), session_id)
-        result = await host.prompt(session_id, [{"type": "text", "text": "follow-up"}], turn_id="t4")
+        result = await host.prompt(session_id, [{"type": "text", "text": "follow-up"}], turnId="t4")
         assert result.stop_reason == "end_turn"
         assert len(llm.requests) == 4
         assert {"t1", "t2", "t3"} <= {
@@ -212,4 +214,31 @@ async def test_cancel_load_by_request_id_releases_writer_before_resume(tmp_path,
     finally:
         release.set()
         await asyncio.gather(replay, return_exceptions=True)
+        await host.aclose()
+
+@pytest.mark.asyncio
+async def test_every_live_update_can_be_grouped_and_replayed_without_state_notifications(tmp_path):
+    host = adapter(tmp_path, CaptureLLM())
+    updates = []
+
+    async def collect(session_id, update, **kwargs):
+        updates.append(update.model_dump(by_alias=True, exclude_none=True))
+
+    host._conn.session_update = collect
+    try:
+        sid = (await host.new_session(str(tmp_path))).session_id
+        for meta in ({"turnId": "host-turn"}, {}):
+            updates.clear()
+            response = await host.prompt(sid, [{"type": "text", "text": "hello"}], **meta)
+            turn = response.field_meta["usage"]["turnId"]
+            if meta:
+                assert turn == "host-turn"
+            else:
+                assert UUID(turn).version == 7
+            assert any(u["sessionUpdate"] == "agent_message_chunk" for u in updates)
+            assert all(u["_meta"]["turnId"] == turn and "turn_id" not in u["_meta"] for u in updates)
+            updates.clear()
+            await host.resume_session(str(tmp_path), sid, replayFromTurnId=turn)
+            assert updates and all(u["_meta"]["replay"] and u["_meta"]["turnId"] == turn for u in updates)
+    finally:
         await host.aclose()

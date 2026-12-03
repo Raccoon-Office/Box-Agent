@@ -1,5 +1,7 @@
 # ACP 协议源码核对附录
 
+设备协作分支的增量约定见[按轮归档与字段命名](DEVICE_DELEGATION_BACKEND_HANDOFF_CN.md#按轮归档与字段命名)。实时和回放更新统一携带 `params.update._meta.turnId`。
+
 固定 PR #250 提交：`9f0db4746fd9fba08adbe5580811bab946b6f069`（不代表已合入 main）。与 [协议总表](ACP_PROTOCOL_CATALOG_MAIN_CN.md) 配套阅读。
 
 本附录由固定提交的 AST 枚举生成，不读取当前工作区的 Python 实现。结构示例中的 `<runtime: ...>` 表示运行时表达式，不是可直接发送的字面参数；条件字段及动态展开以链接实现为准。工具输出是开放合同，外部 MCP/插件可携带任意 JSON，静态种类不能限制动态数据。

@@ -1668,7 +1668,7 @@ async def test_sub_agent_forwards_web_search_reference_event():
     assert result.content == f"child summary [{model_reference}]"
 
 
-async def test_sub_agent_web_extract_uses_child_model_and_parent_session(monkeypatch):
+async def test_sub_agent_web_extract_uses_child_model_and_parent_turn(monkeypatch):
     """Child web extraction must not inherit the surrounding parent model."""
     from box_agent.schema import FunctionCall, ToolCall
 
@@ -1739,6 +1739,7 @@ async def test_sub_agent_web_extract_uses_child_model_and_parent_session(monkeyp
         model="parent-model",
         max_output_tokens=111,
         session_id="parent-session",
+        turn_id="parent-turn",
     )
     try:
         result = await tool.execute(
@@ -1750,11 +1751,15 @@ async def test_sub_agent_web_extract_uses_child_model_and_parent_session(monkeyp
         assert restored_context.model == "parent-model"
         assert restored_context.max_output_tokens == 111
         assert restored_context.session_id == "parent-session"
+        assert restored_context.turn_id == "parent-turn"
     finally:
         reset_model_tool_context(parent_token)
 
     assert result.success is True
-    assert session.meta == {"box_agent_session_id": "parent-session"}
+    assert session.meta == {
+        "box_agent_session_id": "parent-session",
+        "box_agent_turn_id": "parent-turn",
+    }
     assert session.arguments == {
         "url": "https://example.com",
         "model": "child-model",
