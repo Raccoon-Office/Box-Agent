@@ -3004,7 +3004,7 @@ _retired_cua_servers: set[str] = set()
 def get_retired_cua_server_names() -> frozenset[str]:
     """Share confirmed CUA identities with discovery and historical-ref guards."""
     names = set(_retired_cua_servers)
-    if _cua_service is not None:
+    if _cua_service is not None and not getattr(_cua_service, "uses_driver_tools", False):
         names.add(_cua_service.name)
     return frozenset(names)
 
@@ -3019,7 +3019,8 @@ def get_cua_service():
 def register_cua_service(service, config_path=None):
     global _cua_service
     if _cua_service is not None and _cua_service is not service:
-        if _cua_service.name == service.name and _cua_service.config == service.config:
+        if (_cua_service.name == service.name and _cua_service.config == service.config
+                and _cua_service.uses_driver_tools == service.uses_driver_tools):
             service.adapter.cleanup()
             return _cua_service
         raise RuntimeError("CUA runtime is already registered")
@@ -3100,6 +3101,14 @@ def _read_registered_servers(sources: tuple[McpConfigSource, ...]) -> dict[str, 
         _cua_service.mcp_disabled = bool(disable_aliases & resolved.explicit_disables) or any(
             servers[name].config.get("disabled") is True for name in disable_aliases if name in servers
         )
+        if _cua_service.uses_driver_tools:
+            name, config = _cua_service.name, _cua_service.driver_server_config
+            _retired_cua_servers.discard(name)
+            servers[name] = ResolvedMcpServer(
+                name=name, config=config, owner="system", config_id=name,
+                connector_id=None, connector_name=None, source_path="<runtime:cua>",
+                fingerprint=json.dumps(config, sort_keys=True),
+            )
     for name in get_retired_cua_server_names():
         servers.pop(name, None)
     return servers
@@ -3230,6 +3239,11 @@ async def load_mcp_tools_async(
                         server_name, "connecting",
                         definition=definition, awaiting_credential=True,
                     )
+                    continue
+
+                if (_cua_service is not None and _cua_service.uses_driver_tools
+                        and server_name == _cua_service.name):
+                    _record_status(server_name, "connecting", error="Call ensure_cua_ready to prepare CUA", definition=definition)
                     continue
 
                 conn_type = _effective_connection_type(server_name, server_config)
@@ -3663,6 +3677,15 @@ async def _reconcile_mcp_sources_locked(
         before = previous.get(name)
         after = current.get(name)
         before_in_scope, after_in_scope = in_scope(before), in_scope(after)
+        # Runtime CUA definitions depend on user/system disable aliases. A
+        # scoped policy refresh must revoke (or restore) that one derived
+        # transport even though its connection remains system-owned.
+        if (_cua_service is not None and _cua_service.uses_driver_tools
+                and name == _cua_service.name and before is not None and after is not None
+                and before.owner == after.owner == "system"
+                and before.source_path == after.source_path == "<runtime:cua>"
+                and bool(before.config.get("disabled")) != bool(after.config.get("disabled"))):
+            before_in_scope = after_in_scope = True
         if not before_in_scope and not after_in_scope:
             continue
         if not after_in_scope:
@@ -3717,6 +3740,16 @@ async def _reconnect_mcp_server_locked(name: str) -> dict:
         if retired is not None and not retired["success"]:
             return retired
         return {"success": False, "error": "Server is disabled", "configPath": definition.source_path}
+
+    if (_cua_service is not None and _cua_service.uses_driver_tools
+            and name == _cua_service.name):
+        try:
+            await _cua_service.prepare(require_pinned=False)
+        except (OSError, RuntimeError, ValueError) as error:
+            if obsolete():
+                return superseded
+            _record_status(name, "failed", error=str(error), definition=definition)
+            return {"success": False, "error": str(error)}
 
     if obsolete():
         return superseded

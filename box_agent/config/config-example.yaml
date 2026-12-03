@@ -36,8 +36,9 @@ agent:
 
 # ===== Browser and Computer Use (Optional) =====
 # Native macOS CUA REPL requires a matching pinned Driver.
-# Without a usable REPL, macOS CLI/ACP keep fixed native tools for authorized Drivers;
+# Without a usable REPL, macOS CLI/ACP/Python SDK keep fixed App tools for authorized Drivers;
 # this does not enable local JS or bypass CUA/MCP disable settings and OS permissions.
+# plugins.cua.tool_interface: driver keeps the raw Driver MCP interface on any platform.
 # macOS ACP: browser and native CUA are available in all three session permission modes.
 # Standard and extended modes run the GUI JS worker in the macOS sandbox.
 # Ordinary sessions can chat without GUI access. No CUA mcp.json entry is needed.

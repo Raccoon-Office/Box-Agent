@@ -490,7 +490,7 @@ async def initialize_base_tools(
     # 3. MCP tools (loaded with priority search, in background to avoid blocking startup)
     mcp_task: Optional[asyncio.Task] = None
     if config.tools.enable_mcp:
-        from box_agent.plugins.cua.ready_tool import create_cua_service
+        from box_agent.plugins.cua.ready_tool import create_cua_service, EnsureCuaReadyTool
         from box_agent.tools.mcp_loader import register_cua_service
 
         mcp_config = config.tools.mcp
@@ -546,7 +546,8 @@ async def initialize_base_tools(
                 if bootstrap.path.exists()
                 else Config.find_config_file(config.tools.mcp_config_path)
             )
-        register_cua_service(create_cua_service(config), mcp_config_path)
+        cua_service = register_cua_service(create_cua_service(config), mcp_config_path)
+        tools.append(EnsureCuaReadyTool(cua_service))
         if mcp_config_path:
             prepare_mcp_loading()
             tools.extend(create_web_tools(str(mcp_config_path)))

@@ -355,12 +355,11 @@ async def prepare_tools(resources: SessionResources) -> None:
             require_browser_repl=(options.profile == "acp"
                                   and os.environ.get("BOX_AGENT_REQUIRE_CONFIGURED_BROWSER_REPL") == "1"),
         )
-    if options.profile in {"cli", "acp"}:
-        from .plugins.cua.tools import prepare_native_tools
+    from .plugins.cua.tools import prepare_native_tools
 
-        prepare_native_tools(
-            resources, cua_service=get_cua_service() if config.tools.enable_mcp else None,
-        )
+    prepare_native_tools(
+        resources, cua_service=get_cua_service() if config.tools.enable_mcp else None,
+    )
     resources.state.update(
         permission_engine=permission_engine, grant_store=grant_store,
         skill_runtime_context=runtime_context, skill_loader=resources.skill_loader,

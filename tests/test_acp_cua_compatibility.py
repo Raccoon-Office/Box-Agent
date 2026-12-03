@@ -42,6 +42,7 @@ async def test_old_acp_host_keeps_authorized_native_entry_without_enabling_js(tm
     monkeypatch.setattr(mcp_loader, "_retired_cua_servers", set())
     monkeypatch.setattr("box_agent.plugins.repl.sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr("box_agent.plugins.cua.tools.sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr("box_agent.plugins.cua.config.sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(driver_module, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr("box_agent.plugins.repl.worker_sandbox.sandbox_available", lambda: True)
     config = Config(llm=LLMConfig(api_key="fixture-only", retry={"enabled": False}),

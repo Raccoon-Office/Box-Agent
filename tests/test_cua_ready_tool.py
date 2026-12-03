@@ -134,7 +134,8 @@ async def test_loader_excludes_retired_cua_sources_on_load_and_refresh(tmp_path,
     config = {"command": "/host/cua-driver", "args": ["mcp", "--embedded"], "disabled": disabled}
     file.write_text(json.dumps({"mcpServers": {"computer-use": config, "custom-desktop": config,
                                               "other": {"command": "other-mcp", "disabled": True}}}))
-    service = CuaService(CuaConfig(server_name="custom-desktop", runtime=CuaRuntimeConfig(enabled=True)))
+    service = CuaService(CuaConfig(server_name="custom-desktop", tool_interface="app",
+                                   runtime=CuaRuntimeConfig(enabled=True)))
     monkeypatch.setattr(loader, "_cua_service", service)
     service.prepare = AsyncMock()
     try:
@@ -164,7 +165,8 @@ def test_same_named_third_party_mcp_is_preserved(tmp_path, monkeypatch, service_
 
     file = tmp_path / "mcp.json"
     file.write_text(json.dumps({"mcpServers": {"computer-use": config}}))
-    service = SimpleNamespace(name=service_name, mcp_disabled=False) if service_name else None
+    service = SimpleNamespace(name=service_name, mcp_disabled=False,
+                              uses_driver_tools=False) if service_name else None
     monkeypatch.setattr(loader, "_cua_service", service)
     monkeypatch.setattr(loader, "_retired_cua_servers", set())
     monkeypatch.setattr(loader, "_mcp_source_overrides", {})
@@ -183,7 +185,8 @@ def test_same_named_third_party_mcp_is_preserved(tmp_path, monkeypatch, service_
     {"command": "C:\\host\\cua-driver.exe", "args": ["mcp"]},
     {"command": "/venv/python3.10", "args": ["-m", "box_agent.mcp_servers.cua_server"]},
     {"command": "/runtime/box-agent-acp", "args": ["--cua-mcp"]},
-], ids=["driver", "windows-driver", "python-wrapper", "frozen-wrapper"])
+    {"command": "/venv/box-agent-cua-mcp", "args": []},
+], ids=["driver", "windows-driver", "python-wrapper", "frozen-wrapper", "console-wrapper"])
 def test_retired_cua_identity_tracks_source_refresh(tmp_path, monkeypatch, name, transport, legacy):
     from box_agent.plugins.repl.policy import model_tool_filter
     from box_agent.tools.mcp_sources import McpConfigSource
@@ -223,7 +226,8 @@ async def test_legacy_disable_wins_over_host_at_registration_and_refresh(tmp_pat
         "enabled": True, "mode": "external", "endpoint": "/host/socket", "driver_path": "/trusted/driver",
     }))
     monkeypatch.setattr(loader, "_cua_service", None)
-    service = create_cua_service(SimpleNamespace(plugins={"cua": {"server_name": "custom-desktop"}}))
+    service = create_cua_service(SimpleNamespace(plugins={"cua": {
+        "server_name": "custom-desktop", "tool_interface": "app"}}))
     runtime = ReplRuntime(node="unused", workspace=tmp_path, cua_service=service)
     runtime.agent = SimpleNamespace()
     tool = ReplTool(runtime, "cua")
@@ -254,14 +258,15 @@ async def test_legacy_disable_wins_over_host_at_registration_and_refresh(tmp_pat
         await loader.cleanup_mcp_connections()
 
 
-def test_legacy_interface_choice_does_not_change_repl_service(monkeypatch):
+def test_sessions_cannot_silently_share_conflicting_native_interfaces(monkeypatch):
     runtime = CuaRuntimeConfig(enabled=True, mode='external',
                                driver_path='/host/driver', endpoint='/host/socket')
     first = CuaService(CuaConfig(tool_interface="driver", runtime=runtime))
     second = CuaService(CuaConfig(tool_interface='app', runtime=runtime))
     monkeypatch.setattr(loader, '_cua_service', first)
     try:
-        assert loader.register_cua_service(second) is first
+        with pytest.raises(RuntimeError, match="CUA runtime is already registered"):
+            loader.register_cua_service(second)
     finally:
         first.adapter.cleanup()
         second.adapter.cleanup()

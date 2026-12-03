@@ -49,7 +49,12 @@ what you verified and any remaining limitation.
 
 Choose the call format from the functions offered for this request.
 
-In macOS CLI or ACP sessions without a CUA REPL, discover `get_app`, `get_state` and the
+If the session uses the raw Driver interface, call the offered `ensure_cua_ready`,
+then discover the Driver actions. Follow their returned schemas and copy exact
+`window_id`, `snapshot_id` and `element_token` values from current observations.
+Do not translate App element IDs into Driver tokens or guess a missing ID.
+
+For fixed App tools in macOS sessions without a CUA REPL, discover `get_app`, `get_state` and the
 required action by exact name. These fixed native tools use the same Driver and
 observation rules without executing local JavaScript. Call `get_app` with the
 intended app, observe it with `get_state`, and use the current element ID for an

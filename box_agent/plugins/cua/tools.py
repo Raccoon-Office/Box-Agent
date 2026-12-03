@@ -88,6 +88,7 @@ def prepare_native_tools(resources: SessionResources, *, cua_service: CuaService
     from box_agent.plugins.repl.tools import ReplTool
 
     if (sys.platform != "darwin" or cua_service is None or not cua_service.config.enabled
+            or getattr(cua_service, "uses_driver_tools", False)
             or any(
                 isinstance(tool, ReplTool) and tool.capability == "cua" and not tool.reset
                 for tool in resources.tools

@@ -38,6 +38,8 @@ def prepare_repl(resources, *, permission_mode: str | None, cua_service=None, re
         return
 
     capabilities = ["browser"]
+    if getattr(cua_service, "uses_driver_tools", False):
+        cua_service = None
     recovery_only = (cua_service is not None and not cua_service.config.enabled
                      and os.environ.get("BOX_AGENT_CUA_RECOVERY_AVAILABLE") == "1")
     if cua_service is not None and cua_service.config.enabled:

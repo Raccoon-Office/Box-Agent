@@ -39,7 +39,7 @@ def model_tool_filter(
         server = getattr(tool, "server_name", "") or getattr(tool, "_server_name", "")
         return not (
             server in servers or server in get_retired_cua_server_names()
-            or tool.name == "ensure_cua_ready"
+            or (tool.name == "ensure_cua_ready" and native_repl_available)
             or (hide_browser and _is_browser_backend(tool))
         )
 

@@ -137,7 +137,7 @@ async def test_cli_keeps_native_entry_without_granting_local_javascript(
     monkeypatch.setattr(cli, "add_workspace_tools", lambda *args, **kwargs: None)
     monkeypatch.setattr(cli, "build_cli_env_context", lambda: None)
     monkeypatch.setattr(AgentSession, "run_events", tracked)
-    for module in ("repl", "cua.tools"):
+    for module in ("repl", "cua.tools", "cua.config"):
         monkeypatch.setattr(f"box_agent.plugins.{module}.sys", SimpleNamespace(platform="linux" if case == "linux" else "darwin"))
     monkeypatch.setattr("box_agent.plugins.repl.worker_sandbox.sandbox_available", lambda: case != "missing_sandbox")
     monkeypatch.setattr("box_agent.plugins.cua.pinned_release.installed_pinned_driver", lambda: None)
@@ -240,3 +240,50 @@ async def test_cli_native_sessions_do_not_share_app_references_or_close_each_oth
         await first.cleanup.aclose()
         await second.cleanup.aclose()
     assert all(value.closed for value in drivers)
+
+
+@pytest.mark.asyncio
+async def test_default_python_sdk_keeps_native_tools_without_enabling_javascript(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from box_agent.plugins.cua import pinned_release
+    from box_agent.session_context import HostBindings, SessionOptions
+
+    file = tmp_path / "mcp.json"
+    file.write_text('{"mcpServers":{}}')
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    monkeypatch.setenv("BOX_AGENT_MCP_CONFIG_PATH", str(file))
+    monkeypatch.setenv("BOX_AGENT_CUA_RUNTIME_CONFIG", json.dumps({
+        "enabled": True, "mode": "external", "driver_path": "/host/old-driver", "endpoint": "/host/socket"}))
+    for key in ("BOX_AGENT_USER_MCP_CONFIG_PATH", "BOX_AGENT_SYSTEM_MCP_CONFIG_PATH",
+                "BOX_AGENT_CONNECTOR_MCP_CONFIG_PATH"):
+        monkeypatch.delenv(key, raising=False)
+    for module in ("repl", "cua.tools", "cua.config"):
+        monkeypatch.setattr(f"box_agent.plugins.{module}.sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(mcp_loader, "_cua_service", None)
+    monkeypatch.setattr("box_agent.plugins.cua.driver.DriverAdapter.ready", AsyncMock(return_value=True))
+    pin = Mock(side_effect=RuntimeError("old Driver does not match REPL pin"))
+    monkeypatch.setattr(pinned_release, "verify_source", pin)
+    driver, llm = FakeDriver(), DesktopSteps()
+    monkeypatch.setattr("box_agent._vendor.mac_cua.cua_adapter.cua_adapter.McpClient", lambda *a, **k: driver)
+    config = Config(llm=LLMConfig(api_key="fixture-only", retry={"enabled": False}),
+        agent=AgentConfig(workspace_dir=str(tmp_path), max_steps=8, tool_interface_version=2,
+                          enable_memory=False, enable_memory_extraction=False,
+                          memory_maintainer_enabled=False, memory_promotion_proposal_enabled=False),
+        tools=ToolsConfig(enable_mcp=True, mcp_config_path=str(file), enable_skills=False,
+                          enable_bash=False, enable_file_tools=False, enable_todo=False,
+                          enable_plan=False, enable_sub_agent=False))
+    options = SessionOptions(workspace_dir=tmp_path)
+    assert options.profile == "python"
+    session = await AgentSession.open(config=config, host=HostBindings(llm_client=llm), options=options)
+    try:
+        assert "ensure_cua_ready" in session.agent.tools
+        assert "cua_repl_js" not in session.agent.tools
+        session.agent.add_user_message("查看 TextEdit，观察后点击 OK")
+        events = [event async for event in session.run_events()]
+        assert any(getattr(event, "final_content", None) == "done" for event in events)
+        assert sum(name == "click" for name, _ in driver.calls) == 1
+        pin.assert_not_called()
+    finally:
+        await session.aclose()
+        await mcp_loader.cleanup_mcp_connections()
+    assert driver.closed

@@ -15,13 +15,15 @@ DEFAULT_DRIVER = "/Applications/CuaDriver.app/Contents/MacOS/cua-driver"
 
 
 def is_legacy_cua_mcp(config: dict) -> bool:
-    """Recognize retired launchers by their command, never their server name."""
+    """Recognize legacy Agent registrations by command, never their server name."""
     command, args = config.get("command"), config.get("args", [])
     if not isinstance(command, str) or not isinstance(args, list):
         return False
     program = PureWindowsPath(command).name.lower()
     if program in {"cua-driver", "cua-driver.exe"}:
         return args[:1] == ["mcp"]
+    if program in {"box-agent-cua-mcp", "box-agent-cua-mcp.exe"}:
+        return args == []
     if program in {"box-agent", "box-agent.exe", "box-agent-acp", "box-agent-acp.exe"}:
         return args == ["--cua-mcp"]
     return program.startswith(("python", "pypy")) and args == ["-m", "box_agent.mcp_servers.cua_server"]
