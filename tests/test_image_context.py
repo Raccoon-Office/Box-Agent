@@ -686,6 +686,72 @@ def test_legacy_inspection_without_source_event_uses_an_unambiguous_call_id():
     assert projection.messages[-1].content == "Continue writing."
 
 
+@pytest.mark.parametrize("state", ["unlogged", "live", "restored"])
+@pytest.mark.parametrize("prepared_before_budget", [False, True])
+def test_budgeted_inspections_keep_their_steps_when_call_ids_repeat(tmp_path, state, prepared_before_budget):
+    from box_agent.kernel.tool_messages import ToolMessageCommitter, validate_tool_history
+    from box_agent.tool_result_storage import ToolResultStorage
+
+    session = SessionLog.create(tmp_path / "sessions", session_id="budget-images", cwd=tmp_path) if state != "unlogged" else None
+    with closing(session) if session is not None else nullcontext(None) as log:
+        context = ImageContext(log)
+        messages = [Message(role="user", content="Inspect both snapshots, then write.")]
+        storage = ToolResultStorage(tmp_path)
+        for step, color in enumerate(("red", "blue"), 1):
+            messages.extend(_inspection_history())
+            messages[-1].content = "x" * 60_000
+            public_message = messages[-1].model_dump()
+            context.register(messages[-1], [image_block(color)], source="image_inspect")
+            assert messages[-1].model_dump() == public_message
+            if log is not None:
+                log.append_unlogged_messages(messages, turn=1, step=step)
+            if prepared_before_budget:
+                context.prepare(messages, llm=RecordingLLM())
+            result = ToolMessageCommitter(messages, log, turn=1).apply_fresh_budget(
+                storage, tools={}, session_id="budget-images", step=step,
+            )
+            assert result.persisted_count == 1
+            assert len(messages[-1].content) < 50_000
+            context.prepare(messages, llm=RecordingLLM())
+        if state == "restored":
+            context = ImageContext(log)
+            messages = log.replay().messages
+        messages.append(Message(role="user", content="Keep writing."))
+        projection = context.prepare(messages, llm=RecordingLLM())
+
+        positions = [index for index, message in enumerate(projection.messages) if image_blocks([message])]
+        assert positions == [3, 6]
+        assert projection.messages[-1].content == "Keep writing."
+        assert [block["data"] for block in image_blocks(projection.messages)] == [
+            image_block(color)["data"] for color in ("red", "blue")
+        ]
+        validate_tool_history(projection.messages)
+
+
+def test_rewriting_the_surface_preserves_image_steps_and_occurrences_after_restore(tmp_path):
+    with closing(SessionLog.create(tmp_path / "sessions", session_id="image-rewrite", cwd=tmp_path)) as log:
+        context = ImageContext(log)
+        messages = [Message(role="user", content="Compare the snapshots.")]
+        for color in ("red", "blue"):
+            messages.extend(_inspection_history())
+            context.register(messages[-1], [image_block(color)], source="image_inspect")
+        log.append_unlogged_messages(messages, turn=1, step=1)
+        original_images = log.replay().images
+        copied = [message.model_copy() for message in messages]
+        log.replace_surface(copied, turn=2, step=1)
+        log.flush()
+        restored = log.replay()
+        assert restored.images == original_images
+        projection = ImageContext(log).prepare(restored.messages, llm=RecordingLLM())
+
+        positions = [index for index, message in enumerate(projection.messages) if image_blocks([message])]
+        assert positions == [3, 6]
+        assert [block["data"] for block in image_blocks(projection.messages)] == [
+            image_block(color)["data"] for color in ("red", "blue")
+        ]
+        assert "_image_ids" not in log.path.read_text()
+
+
 @pytest.mark.parametrize("tool_name", ["capture", "read_video"])
 def test_parallel_inspections_attach_all_images_after_the_complete_tool_batch(tool_name):
     from box_agent.kernel.tool_messages import validate_tool_history

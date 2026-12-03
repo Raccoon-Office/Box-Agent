@@ -192,6 +192,11 @@ class Message(BaseModel):
         return None
 
     @cached_property
+    def _image_ids(self) -> tuple[str, ...]:
+        """Image occurrences owned by this message, preserved across copies."""
+        return ()
+
+    @cached_property
     def _compacted_tail_length(self) -> int | None:
         """Number of retained nodes with obsolete usage before a plan is replayed."""
         return None
