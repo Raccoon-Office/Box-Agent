@@ -2975,10 +2975,12 @@ _cua_service = None  # Owned with the existing process-wide MCP registry; closed
 
 def get_cua_service():
     """Borrow the process-owned Driver service without activating MCP tools."""
+    if _cua_service is not None and _cua_service.mcp_disabled:
+        return None
     return _cua_service
 
 
-def register_cua_service(service):
+def register_cua_service(service, config_path=None):
     global _cua_service
     if _cua_service is not None and _cua_service is not service:
         if _cua_service.name == service.name and _cua_service.config == service.config:
@@ -2986,6 +2988,13 @@ def register_cua_service(service):
             return _cua_service
         raise RuntimeError("CUA runtime is already registered")
     _cua_service = service
+    if config_path and service is not None:
+        # Session assembly may finish before background MCP discovery starts.
+        service.mcp_disabled = True
+        try:
+            _resolve_registered_sources(str(config_path))
+        except (ValueError, OSError) as exc:
+            _warn(f"Desktop control disabled until MCP configuration can be read: {exc}")
     return service
 
 
@@ -3045,9 +3054,14 @@ def _read_registered_servers(sources: tuple[McpConfigSource, ...]) -> dict[str, 
             servers.pop(HOSTED_WEB_SEARCH_SERVER_NAME)
     # Desktop hosts may still publish the retired CUA server on every refresh.
     # The App adapter opens its own Driver connection outside this registry.
-    servers.pop("computer-use", None)
+    retired = {"computer-use"}
     if _cua_service is not None:
-        servers.pop(_cua_service.name, None)
+        retired.add(_cua_service.name)
+        _cua_service.mcp_disabled = bool(retired & resolved.explicit_disables) or any(
+            servers[name].config.get("disabled") is True for name in retired if name in servers
+        )
+    for name in retired:
+        servers.pop(name, None)
     return servers
 
 

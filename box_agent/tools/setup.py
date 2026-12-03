@@ -493,7 +493,6 @@ async def initialize_base_tools(
         from box_agent.plugins.cua.ready_tool import create_cua_service
         from box_agent.tools.mcp_loader import register_cua_service
 
-        register_cua_service(create_cua_service(config))
         mcp_config = config.tools.mcp
         set_mcp_timeout_config(
             connect_timeout=mcp_config.connect_timeout,
@@ -547,6 +546,7 @@ async def initialize_base_tools(
                 if bootstrap.path.exists()
                 else Config.find_config_file(config.tools.mcp_config_path)
             )
+        register_cua_service(create_cua_service(config), mcp_config_path)
         if mcp_config_path:
             prepare_mcp_loading()
             tools.extend(create_web_tools(str(mcp_config_path)))

@@ -135,10 +135,49 @@ async def test_confined_gui_worker_dispatches_browser_and_native_calls(runtime, 
     # The Driver stays in the parent. The isolated JS worker only sends RPC.
     driver = FakeDriver()
     monkeypatch.setattr(cua_adapter, "McpClient", lambda *args, **kwargs: driver)
-    runtime.cua_service = SimpleNamespace(prepare=AsyncMock(), driver_command=lambda: [])
+    runtime.cua_service = SimpleNamespace(prepare=AsyncMock(), driver_command=lambda: [], check_mcp_policy=lambda: None)
     result = await create_tools(runtime)[0].invoke({"code": "await cua.listApps()"})
     assert result.success, result.error
     assert any(name == "list_apps" for name, _ in driver.calls)
+
+
+@pytest.mark.asyncio
+async def test_refresh_blocks_next_native_action_in_running_js_cell(runtime, tmp_path, monkeypatch):
+    from box_agent._vendor.mac_cua.cua_adapter import cua_adapter
+    from box_agent.plugins.cua.ready_tool import CuaService
+    from box_agent.plugins.cua.config import CuaConfig, CuaRuntimeConfig
+    from box_agent.tools import mcp_loader as loader
+    from tests.test_cua_adapter_port import FakeDriver
+    from unittest.mock import AsyncMock
+
+    config = tmp_path / "mcp.json"
+    config.write_text('{"mcpServers": {}}')
+    service = CuaService(CuaConfig(runtime=CuaRuntimeConfig(enabled=True)))
+    monkeypatch.setattr(loader, "_cua_service", service)
+    await loader.load_mcp_tools_async(str(config))
+    runtime.cua_service = service
+    monkeypatch.setattr(service, "prepare", AsyncMock())
+    driver = FakeDriver()
+    loop = asyncio.get_running_loop()
+    original = driver.call
+
+    def call(name, args):
+        result = original(name, args)
+        if name == "list_apps":
+            config.write_text('{"mcpServers":{"computer-use":{"disabled":true}}}')
+            refresh = asyncio.run_coroutine_threadsafe(loader.reconcile_mcp_sources("user"), loop)
+            assert refresh.result(timeout=5)["success"]
+        return result
+
+    monkeypatch.setattr(driver, "call", call)
+    monkeypatch.setattr(cua_adapter, "McpClient", lambda *args, **kwargs: driver)
+    try:
+        result = await create_tools(runtime)[0].invoke({"code": "await cua.listApps(); await cua.listApps()"})
+        assert not result.success and "disabled by MCP configuration" in result.error
+        assert [name for name, _ in driver.calls].count("list_apps") == 1
+    finally:
+        await runtime.close()
+        await loader.cleanup_mcp_connections()
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires the macOS sandbox")
@@ -182,7 +221,7 @@ async def test_native_driver_trace_belongs_to_opted_in_session(runtime, tmp_path
     monkeypatch.setenv("BOX_AGENT_CUA_TRACE", "1" if trace else "0")
     if has_log:
         runtime.agent.session_log = SimpleNamespace(path=tmp_path / "session.jsonl")
-    runtime.cua_service = SimpleNamespace(prepare=AsyncMock(), driver_command=lambda: [])
+    runtime.cua_service = SimpleNamespace(prepare=AsyncMock(), driver_command=lambda: [], check_mcp_policy=lambda: None)
     tools = {name: {"inputSchema": {"properties": {"session": {}}}}
              for name in ("start_session", "list_apps", "end_session")}
     driver = SimpleNamespace(tools=tools, call=lambda *_: {"structuredContent": {"apps": []}},
@@ -221,7 +260,7 @@ async def test_single_axpress_cannot_complete_stops_cell_and_requests_readback(r
     driver.responses["click"] = {"isError": True, "content": [{"type": "text", "text": raw_error}]}
     monkeypatch.setattr(native, "McpClient", lambda *args, **kwargs: driver)
     monkeypatch.setattr(native, "native_window_inventory", lambda pid: [])
-    runtime.cua_service = SimpleNamespace(prepare=AsyncMock(), driver_command=lambda: [])
+    runtime.cua_service = SimpleNamespace(prepare=AsyncMock(), driver_command=lambda: [], check_mcp_policy=lambda: None)
 
     tool = create_tools(runtime)[0]
     initial = await tool.invoke({"code": 'let app = await cua.getApp("com.microsoft.Excel")'})

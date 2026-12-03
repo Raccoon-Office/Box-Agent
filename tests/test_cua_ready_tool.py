@@ -149,6 +149,53 @@ async def test_loader_excludes_retired_cua_sources_on_load_and_refresh(tmp_path,
         await loader.cleanup_mcp_connections()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["computer-use", "custom-desktop"])
+async def test_legacy_disable_wins_over_host_at_registration_and_refresh(tmp_path, monkeypatch, name):
+    from box_agent.plugins.repl.runtime import ReplRuntime
+    from box_agent.plugins.repl.tools import ReplTool
+
+    user = tmp_path / "user.json"
+    system = tmp_path / "system.json"
+    system.write_text(json.dumps({"mcpServers": {name: {"disabled": False}}}))
+    monkeypatch.setenv("BOX_AGENT_SYSTEM_MCP_CONFIG_PATH", str(system))
+    monkeypatch.setenv("BOX_AGENT_USER_MCP_CONFIG_PATH", str(user))
+    monkeypatch.setenv("BOX_AGENT_RESERVED_MCP_SERVER_NAMES", json.dumps([name]))
+    monkeypatch.setenv("BOX_AGENT_CUA_RUNTIME_CONFIG", json.dumps({
+        "enabled": True, "mode": "external", "endpoint": "/host/socket", "driver_path": "/trusted/driver",
+    }))
+    monkeypatch.setattr(loader, "_cua_service", None)
+    service = create_cua_service(SimpleNamespace(plugins={"cua": {"server_name": "custom-desktop"}}))
+    runtime = ReplRuntime(node="unused", workspace=tmp_path, cua_service=service)
+    runtime.agent = SimpleNamespace()
+    tool = ReplTool(runtime, "cua")
+    probe = AsyncMock()
+    monkeypatch.setattr(service.manager, "ensure_ready", probe)
+    monkeypatch.setattr(runtime, "_service", lambda *_: pytest.fail("worker started while disabled"))
+
+    async def assert_denied():
+        assert loader.get_cua_service() is None
+        result = await tool.invoke({"code": "await cua.listApps()"})
+        assert not result.success and "disabled by MCP configuration" in result.error
+        probe.assert_not_awaited()
+
+    try:
+        user.write_text(json.dumps({"mcpServers": {name: {"disabled": True}}}))
+        loader.register_cua_service(service, user)
+        await assert_denied()  # Before the background load.
+        assert await loader.load_mcp_tools_async(str(user)) == []
+        await assert_denied()
+        user.write_text('{"mcpServers": {}}')
+        assert (await loader.reconcile_mcp_sources("user"))["success"]
+        assert loader.get_cua_service() is service
+        user.write_text(json.dumps({"mcpServers": {name: {"disabled": True}}}))
+        assert (await loader.reconcile_mcp_sources("user"))["success"]
+        await assert_denied()  # A previously issued REPL reference is also denied.
+    finally:
+        await runtime.close()
+        await loader.cleanup_mcp_connections()
+
+
 def test_legacy_interface_choice_does_not_change_repl_service(monkeypatch):
     runtime = CuaRuntimeConfig(enabled=True, mode='external',
                                driver_path='/host/driver', endpoint='/host/socket')
