@@ -10,9 +10,9 @@ SDK 包版本与 ACP 线协议版本是两回事：`initialize.protocolVersion` 
   接收 SDK 展开的参数；反向调用使用 `session_update`、`request_permission`、`ext_method`。
 - 标准 JSON 字段仍为 `protocolVersion`、`sessionId`、`stopReason`、`toolCallId`、`optionId` 等。
   私有方法在 wire 上只有一个 `_` 前缀；传给 SDK `ext_method` 时不加此前缀。
-- 宿主身份扩展改为 `_meta.host_client_info`。标准 `clientInfo` 保持原义。
+- 宿主身份扩展改为 `_meta.hostClientInfo`。标准 `clientInfo` 保持原义。
   SDK 将 `_meta` 合并到方法参数，旧扩展名 `client_info` 会覆盖标准参数，因此两端同时改名。
-  每轮 `turn_id`、历史编辑、模型绑定、宿主能力和会话恢复等现有元数据继续传递。
+  Box 管理的请求字段按线上拼写发送，如 `turnId`、`historyEdit.targetTurnId` 和 `hostCapabilities`。工具参数和第三方数据按各自的 schema 传递。
 - 能力声明为 `loadSession: true`、`sessionCapabilities.resume: {}` 及图片输入。支持工作区内的 `resource_link`；
   不包含音频、云端上传或跨机器 URI 转换。
   当界面与 Agent 不在同一机器时，本地 `file://` 不会自动成为云电脑可读文件；
@@ -74,9 +74,9 @@ Lab 真实 SDK 子进程测试使用 9 个中文/空格/特殊字符同名文件
 
 `request/context.inputContext.phase=candidate` 表示准备候选；`PreparedContext.on_committed` 复核版本并写 `input/adopted`。有效响应前不静默换版本，必需图片超出预算或丢失时明确阻止模型调用。摘要压缩保留原始展示历史及资源引用，现有资源存储不因移出模型上下文而删除图片；此变更不新增垃圾回收。摘要计算成本为 O(文件总字节数)，按 1 MiB 流式读取；约束仅覆盖声明的输入资源，不快照整个工作区。
 
-稳定 ACP ID 为 `acp-v1-` 加产品会话 ID 的 base64url 编码。`session/load` 只打开既有日志，按原有效历史顺序回放 user/assistant/tool 更新，再返回成功；不调用模型、不执行工具、不重新上传附件。回放 `_meta` 包含 `replay`、`eventId`、`turnId`，补充带 `inputKind`/`inputId`，回放中断关闭 writer。
+新会话由 Agent 分配 UUIDv7，宿主保存成功响应中的 `sessionId`。升级前保存的 `acp-v1-…` 句柄继续用于恢复原日志。`session/load` 只打开既有日志，按原有效历史顺序回放 user/assistant/tool 更新，再返回成功；不调用模型、不执行工具、不重新上传附件。回放 `_meta` 包含 `replay`、`eventId`、`turnId`，补充带 `inputKind`/`inputId`，回放中断关闭 writer。
 
-`session/resume` 接受与 load 相同的会话参数，共用既有日志、身份、工作区及并发校验，但不发送历史 `session/update`。响应保留 `_meta.history_revision_id` 等会话元数据，下一次 prompt 使用原模型上下文。宿主按 `sessionCapabilities.resume` 和 `sessionCapabilities.close` 检查能力。SDK 0.12.1 的服务端连接须开启 `use_unstable_protocol` 才能路由这两个方法。
+`session/resume` 接受与 load 相同的会话参数，共用既有日志、身份、工作区及并发校验，但不发送历史 `session/update`。响应保留 `_meta.historyRevisionId` 等会话元数据，下一次 prompt 使用原模型上下文。宿主按 `sessionCapabilities.resume` 和 `sessionCapabilities.close` 检查能力。SDK 0.12.1 的服务端连接须开启 `use_unstable_protocol` 才能路由这两个方法。
 
 Agent 最多保留最近使用的 8 个可回收空闲会话，回收时释放日志和写锁，历史保存在原工作区绑定的日志中。正在运行、等待审批或持有临时授权等状态的会话继续驻留。支持恢复的宿主可在创建或恢复时传入 `_meta.idleSessionResume: true`。收到 `-32012` 且 `error.data.code` 为 `SESSION_RESUME_REQUIRED` 表示本次操作尚未执行，宿主可核对当前账户与会话归属，使用原 ID、工作区和授权恢复，然后发送该次操作。超时和断线没有这项保证。对于旧宿主或绑定在运行中已改变的会话，Agent 在当前连接保留恢复参数并按需打开既有日志。宿主可调用幂等的 `session/close` 释放空闲会话及恢复参数，忙碌会话返回 `SESSION_BUSY`。关闭失败时保留该会话的写入所有权，宿主可再次显式关闭以重试；回收或恢复失败不要求停止或重启 Agent。
 
@@ -101,20 +101,20 @@ Lab 原生 SQLite 保存 ACP ID、产品 ID 和工作区绑定。普通重开直
 以下 `/workspace` 表示已授权的会话工作区，文件须已由宿主准备。省略普通传输元数据。
 
 ```json
-{"method":"session/prompt","params":{"sessionId":"acp-v1-ZGVtbw","prompt":[{"type":"text","text":"核对表格"},{"type":"resource_link","uri":"file:///workspace/input.csv","name":"input.csv"}],"_meta":{"turn_id":"t1"}}}
-{"method":"session/prompt","params":{"sessionId":"acp-v1-ZGVtbw","prompt":[{"type":"resource_link","uri":"file:///workspace/input.csv","name":"input.csv"}],"_meta":{"turn_id":"t2"}}}
-{"method":"session/prompt","params":{"sessionId":"acp-v1-ZGVtbw","prompt":[{"type":"text","text":"读图"},{"type":"resource_link","uri":"file:///workspace/image.png","name":"image.png","mimeType":"image/png"}],"_meta":{"turn_id":"t3"}}}
+{"method":"session/prompt","params":{"sessionId":"acp-v1-ZGVtbw","prompt":[{"type":"text","text":"核对表格"},{"type":"resource_link","uri":"file:///workspace/input.csv","name":"input.csv"}],"_meta":{"turnId":"t1"}}}
+{"method":"session/prompt","params":{"sessionId":"acp-v1-ZGVtbw","prompt":[{"type":"resource_link","uri":"file:///workspace/input.csv","name":"input.csv"}],"_meta":{"turnId":"t2"}}}
+{"method":"session/prompt","params":{"sessionId":"acp-v1-ZGVtbw","prompt":[{"type":"text","text":"读图"},{"type":"resource_link","uri":"file:///workspace/image.png","name":"image.png","mimeType":"image/png"}],"_meta":{"turnId":"t3"}}}
 {"method":"_inject","params":{"sessionId":"acp-v1-ZGVtbw","injectionId":"supp-1","prompt":[{"type":"text","text":"也看这份"},{"type":"resource_link","uri":"file:///workspace/refund.csv","name":"refund.csv"}]}}
 {"result":{"ok":true,"injectionId":"supp-1","status":"pending"}}
-{"method":"session/prompt","params":{"sessionId":"acp-v1-ZGVtbw","prompt":[{"type":"text","text":"仅核对文字，移除原附件"}],"_meta":{"turn_id":"t4","history_edit":{"target_turn_id":"t3","expected_revision_id":"initial"}}}}
+{"method":"session/prompt","params":{"sessionId":"acp-v1-ZGVtbw","prompt":[{"type":"text","text":"仅核对文字，移除原附件"}],"_meta":{"turnId":"t4","historyEdit":{"targetTurnId":"t3","expectedRevisionId":"initial"}}}}
 {"method":"session/load","params":{"sessionId":"acp-v1-ZGVtbw","cwd":"/workspace","mcpServers":[]}}
 {"method":"session/update","params":{"sessionId":"acp-v1-ZGVtbw","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"核对表格"},"_meta":{"replay":true,"eventId":"7:0","turnId":"t1","turnStatus":"complete"}}}}
 {"result":{"_meta":{"replayed":true}}}
 {"method":"session/resume","params":{"sessionId":"acp-v1-ZGVtbw","cwd":"/workspace","mcpServers":[]}}
-{"result":{"_meta":{"history_revision_id":"initial"}}}
+{"result":{"_meta":{"historyRevisionId":"initial"}}}
 ```
 
-普通/仅附件/图片和编辑请求最终返回标准 `stopReason`，原字段与工具通知继续保留。load 的所有回放更新先于其成功响应；resume 无回放，示例响应省略其他会话元数据，实际 history_revision_id 使用当前日志版本。内联图片示例用标准 `{"type":"image","mimeType":"image/png","data":"<base64>"}` 替换图片 link；证据和诊断材料不得包含该正文。
+普通/仅附件/图片和编辑请求最终返回标准 `stopReason`，原字段与工具通知继续保留。load 的所有回放更新先于其成功响应；resume 无回放，示例响应省略其他会话元数据，实际 historyRevisionId 使用当前日志版本。内联图片示例用标准 `{"type":"image","mimeType":"image/png","data":"<base64>"}` 替换图片 link；证据和诊断材料不得包含该正文。
 
 新增回归入口：`test_user_input_contract.py`、`test_acp_input_restart_stdio.py`；后者在真实 stdio 重启后分别验证 load 回放、resume 无回放及下一轮保留原工具结果。Lab 的 manager、bridge、storage、eventProcessor、inputState 和 `client-supplements.test.mjs` 覆盖按需对账、失败发送阻断、回放事务及补充终态。真实 SDK 子进程测试与真实模型/本地 UI 验收分开记录，云端资源仍为待联调。
 
