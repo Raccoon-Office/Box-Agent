@@ -509,43 +509,46 @@ class ImageContext:
             messages = [self._anchor_legacy_upload(message) for message in messages]
         linked = {block["imageId"] for message in messages if isinstance(message.content, list)
                   for block in message.content if block.get("type") == "input_image_reference"}
-        visible_uploads = {ref["imageId"] for m in messages if m.input_facts
-                           for ref in m.input_facts.get("images", ())}
+        message_image_ids = linked | {ref["imageId"] for m in messages if m.input_facts
+                                      for ref in m.input_facts.get("images", ())}
         compacted = any(m.source == "runtime" and (_is_summary_marker(m) or m.compaction_node == "fallback_head"
                                                   or m.runtime_kind == "compaction_notice")
                         for m in messages)
         excluded: list[dict[str, Any]] = []
 
+        active_refs = [ref for ref in self.images
+                       if ref.get("active", True) and ref.get("eligible", True) and not ref.get("evicted")]
+        # Message-owned images keep the bytes captured at that point in history.
+        # Only inspections shown in the legacy request overlay track the current file.
+        overlay_inspections = {ref["imageId"] for ref in active_refs
+                               if ref.get("source") == "image_inspect" and not ref.get("anchored")
+                               and ref["imageId"] not in message_image_ids}
         latest_inspect_entry: dict[str, tuple[int, int, str]] = {}
-        for idx, ref in enumerate(self.images):
-            if not ref.get("active", True) or not ref.get("eligible", True) or ref.get("evicted"):
-                continue
-            target_key = self._inspect_target_key(ref)
-            if target_key is not None:
-                rank = (ref.get("createdRound", request_round), idx)
-                prev = latest_inspect_entry.get(target_key)
-                if prev is None or rank >= (prev[0], prev[1]):
-                    latest_inspect_entry[target_key] = (rank[0], rank[1], ref["imageId"])
+        if overlay_inspections:
+            for idx, ref in enumerate(active_refs):
+                target_key = self._inspect_target_key(ref)
+                if target_key is not None:
+                    rank = (ref.get("createdRound", request_round), idx)
+                    prev = latest_inspect_entry.get(target_key)
+                    if prev is None or rank >= (prev[0], prev[1]):
+                        latest_inspect_entry[target_key] = (rank[0], rank[1], ref["imageId"])
 
         candidates = []
         image_support = image_input_support(llm)
-        for ref in self.images:
-            if not ref.get("active", True) or not ref.get("eligible", True) or ref.get("evicted"):
-                continue
+        for ref in active_refs:
             if (ref.get("anchored") or (compacted and ref.get("source") == "user_upload")) and (
-                ref["imageId"] not in visible_uploads and ref["imageId"] not in linked
+                ref["imageId"] not in message_image_ids
             ):
                 continue
-            target_key = self._inspect_target_key(ref)
-            if (
-                target_key is not None
-                and latest_inspect_entry.get(target_key, (0, 0, ""))[2] != ref["imageId"]
-            ):
-                evict(ref, "superseded_by_newer_inspection", suppress_notice=True)
-                continue
-            if request_round > ref.get("createdRound", request_round) and self._source_file_was_modified(ref):
-                evict(ref, "source_file_modified")
-                continue
+            if ref["imageId"] in overlay_inspections:
+                target_key = self._inspect_target_key(ref)
+                latest = latest_inspect_entry.get(target_key) if target_key is not None else None
+                if latest is not None and latest[2] != ref["imageId"]:
+                    evict(ref, "superseded_by_newer_inspection", suppress_notice=True)
+                    continue
+                if request_round > ref.get("createdRound", request_round) and self._source_file_was_modified(ref):
+                    evict(ref, "source_file_modified")
+                    continue
             if image_support is True:
                 candidates.append(ref)
             elif purpose == "summary":

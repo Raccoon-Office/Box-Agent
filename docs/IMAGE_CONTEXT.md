@@ -50,14 +50,18 @@ corrupt image files never reset the conversation.
 A real user's image is attached to its original input. A native inspection
 produces an English tool receipt listing each absolute file path and a runtime
 user message with the inspection question and ordered images. For a batch of
-tool calls, all tool results precede the inspection messages. Legacy native inspection overlays also stay after their original complete tool
+tool calls, all tool results precede the inspection messages. Each inspection
+message retains the snapshot captured by that call, even if the source file
+is later overwritten. Reading the same path again creates a new message with
+its own question and snapshot. Both versions can appear together in a model
+request.
+
+Legacy native inspection overlays also stay after their original complete tool
 batch. Private occurrence IDs survive message copies, budget rewrites and
 Session Log replay. Reused call IDs cannot move an image to a newer step; an
 unavailable original step falls back to historical context before the request.
 Legacy inspection labels remain stable from first delivery. Unlinked uploads
 and other tool images, such as CUA screenshots, retain their tail overlay.
-A newer native inspection of the same file supersedes its older snapshot.
-The runtime also retires a snapshot when the source file has changed.
 
 When the complete request exceeds its byte budget, the runtime removes one
 occurrence at a time and measures the revised request. It starts with the

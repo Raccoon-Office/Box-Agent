@@ -254,6 +254,59 @@ async def test_native_eviction_edits_oldest_inspection_in_place_and_replays_iden
 
 
 @pytest.mark.asyncio
+async def test_rewriting_and_reinspecting_a_file_preserves_each_native_message_through_resume(tmp_path, provider):
+    path = tmp_path / "slide.png"
+    blue, red = _png("blue"), _png("red")
+    path.write_bytes(blue)
+    original_question = "What was the original background?"
+    new_question = "What is the updated background?"
+    provider.steps.extend([
+        _call("original", [path.name], original_question), "It was blue.",
+        "The original was blue.",
+        _call("updated", [path.name], new_question), "It is now red.",
+        "It changed from blue to red.",
+    ])
+    logs = tmp_path / "logs"
+    llm = _model(provider, vision=True)
+    try:
+        with closing(SessionLog.create(logs, session_id="versions", cwd=tmp_path)) as log:
+            agent = _agent(tmp_path, llm, log)
+            agent.add_user_message("Inspect the original slide.")
+            await _run(agent)
+            original_history = log.replay().messages
+
+            path.write_bytes(red)
+            agent.add_user_message("Recall the original without reopening it.")
+            await _run(agent)
+            agent.add_user_message("Inspect the updated slide.")
+            await _run(agent)
+            replay = log.replay()
+            assert replay.messages[:len(original_history)] == original_history
+            assert [m.tool_call_id for m in replay.messages if m.source == "runtime"
+                    and m.name == "inspect_images"] == ["original", "updated"]
+        with closing(SessionLog.open(logs, session_id="versions", cwd=tmp_path)) as restored:
+            assert restored.replay().messages == replay.messages
+            continued = _agent(tmp_path, llm, restored)
+            continued.add_user_message("Compare the two versions.")
+            await _run(continued)
+    finally:
+        await llm.aclose()
+
+    _, original, recall, before_reread, updated, resumed = [r["messages"] for r in provider.main]
+    first = next(i for i, m in enumerate(original) if m.get("tool_call_id") == "original") + 1
+    assert original[first]["role"] == "user" and _text(original[first]) == NATIVE_PROMPT + original_question
+    assert _urls([original[first]]) == [_wire_url(blue)]
+    for request in (recall, before_reread, updated, resumed):
+        assert request[:len(original)] == original
+    assert _urls(recall) == _urls(before_reread) == [_wire_url(blue)]
+    second = next(i for i, m in enumerate(updated) if m.get("tool_call_id") == "updated") + 1
+    assert updated[second]["role"] == "user" and _text(updated[second]) == NATIVE_PROMPT + new_question
+    assert _urls([updated[second]]) == [_wire_url(red)]
+    assert _urls(updated) == [_wire_url(blue), _wire_url(red)]
+    assert resumed[:len(updated)] == updated
+
+
+@pytest.mark.asyncio
 async def test_fully_evicted_seen_inspection_starts_with_question_and_keeps_absolute_path(tmp_path, provider):
     question = "What color is the chart?"
     path = tmp_path / "charts" / "sales.png"
