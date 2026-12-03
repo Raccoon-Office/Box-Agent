@@ -111,7 +111,7 @@ _PLAYWRIGHT_BLOCKED_TOOLS = frozenset({"managed_browser_file_upload"})
 def _is_disabled_gui_tool(name: str, tool: Tool) -> bool:
     """Shared user tabs, desktop input and parent-owned JS stay parent-only."""
     return (
-        name.startswith(("user_browser_", "browser_repl_", "cua_repl_"))
+        name.startswith(("user_browser_", "browser_repl_", "cua_repl_", "mcp__computer-use__"))
         or name == "ensure_cua_ready"
         or getattr(tool, "server_name", "") in _GUI_SERVERS
     )

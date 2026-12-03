@@ -1,6 +1,6 @@
 ---
 name: computer-use
-description: "Operate native macOS applications with cua_repl_js. Observe windows and controls through accessibility or screenshots, then use verified mouse and keyboard actions."
+description: "Operate native macOS applications with cua_repl_js or the CLI's fixed native tools. Observe windows and controls through accessibility or screenshots, then use verified mouse and keyboard actions."
 keywords:
   - 桌面控制
   - 打开计算器
@@ -21,7 +21,7 @@ or file edits, use file tools, shell commands, or an app's own CLI when they
 can produce and verify the requested result within the session's permissions.
 A file-only task may need no GUI actions.
 
-Use `cua_repl_js` when the task depends on the current window, a specified UI
+Use the available native desktop tools when the task depends on the current window, a specified UI
 action, or a visual check. Also use it when file tools and CLI cannot complete
 or verify a step.
 Reuse completed work when switching tools. If only an in-app check remains,
@@ -48,6 +48,16 @@ what you verified and any remaining limitation.
 ## Start a REPL session
 
 Choose the call format from the functions offered for this request.
+
+In macOS CLI sessions without a CUA REPL, discover `get_app`, `get_state` and the
+required action by exact name. These fixed native tools use the same Driver and
+observation rules without executing local JavaScript. Call `get_app` with the
+intended app, observe it with `get_state`, and use the current element ID for an
+action. Use `get_state(screenshot=true)` before addressing screenshot pixels.
+After an action or uncertain result, observe again before continuing. Use the
+schemas returned by discovery; do not convert these calls into REPL code.
+An explicit CUA or MCP disable also disables this path. A local JS opt-out stays
+in effect. The remaining API examples describe sessions offering `cua_repl_js`.
 
 - **Direct call.** If the target itself is listed as a callable function, pass its input object directly.
 - **Via `call_tool`.** If the route specifies `call_tool`, copy its current `tool_ref`.

@@ -24,7 +24,7 @@ def prepare_repl(resources, *, permission_mode: str | None, cua_service=None, re
     except (ValueError, OSError) as exc:
         resources.context.emit("repl.unavailable", reason="node_unavailable", detail=str(exc))
         resources.state["repl_unavailable_notice"] = (
-            "Computer Use and Browser REPL tools are unavailable in this session because "
+            "Computer Use REPL and Browser REPL tools are unavailable in this session because "
             "a usable Node.js executable could not be found. Check the host's Node runtime configuration."
         )
         return
