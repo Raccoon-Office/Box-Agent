@@ -5,108 +5,16 @@ import json
 import os
 import shutil
 import subprocess
-import sys
+from pathlib import Path
 
 import pytest
 
-from tests.test_research_synthesis import VALIDATOR, _write_focused_research
 
-
-SCRIPTS = VALIDATOR.parents[2] / "document-skills/pptx/scripts"
+SCRIPTS = (
+    Path(__file__).resolve().parents[1]
+    / "box_agent/skills/document-skills/pptx/scripts"
+)
 NODE = os.environ.get("BOX_AGENT_NODE") or shutil.which("node")
-
-
-def _research(tmp_path, claim, excerpt):
-    research = tmp_path / "research"
-    _write_focused_research(research, evidence=[{
-        "entity": "Example Corp", "claim": claim,
-        "source_url": "https://example.com/news/launch", "source_type": "first_party",
-        "evidence_excerpt": excerpt, "confidence": "high", "status": "verified",
-    }])
-    report = research / "qa/check.json"
-    result = subprocess.run([
-        sys.executable, str(VALIDATOR), "--research-dir", str(research),
-        "--topic", "topic", "--route", "B", "--min-dimensions", "3",
-        "--report", str(report),
-    ], capture_output=True, text=True, timeout=30)
-    return result, json.loads(report.read_text())
-
-
-@pytest.mark.parametrize(("claim_value", "excerpt_value", "accepted"), [
-    ("2026年8月25日", "2026/08/25", True),
-    ("1500", "1,500.00", True),
-    ("2026年8月25日", "2026/09/25", False),
-    ("8%", "0.08", False),
-])
-def test_research_matches_equivalent_numbers_without_changing_their_value(
-    tmp_path, claim_value, excerpt_value, accepted,
-):
-    result, report = _research(
-        tmp_path, f"Example Corp reported {claim_value} for the launch.",
-        f"Example Corp reported {excerpt_value} for the launch.",
-    )
-    facts = report["presentation_handoff"]["verified_facts"]
-    assert bool(facts) is accepted, result.stdout + result.stderr
-    if accepted:
-        assert claim_value in facts[0]["claim"]
-        assert "Example" in facts[0]["aliases"]
-        assert facts[0]["id"]
-    else:
-        assert any("missing claim number" in issue for issue in report["issues"])
-
-
-def test_research_fact_identity_survives_row_reordering(tmp_path):
-    _, first = _research(
-        tmp_path, "Example Corp supports 20 formats.",
-        "Example Corp supports 20 formats.",
-    )
-    ledger_path = tmp_path / "research/topic_evidence.json"
-    ledger = json.loads(ledger_path.read_text())
-    ledger["evidence"].insert(0, {
-        **ledger["evidence"][0], "claim": "Example Corp supports private deployment.",
-        "evidence_excerpt": "Example Corp supports private deployment.",
-    })
-    ledger_path.write_text(json.dumps(ledger))
-    report_path = tmp_path / "second.json"
-    subprocess.run([
-        sys.executable, str(VALIDATOR), "--research-dir", str(ledger_path.parent),
-        "--topic", "topic", "--route", "B", "--min-dimensions", "3",
-        "--report", str(report_path),
-    ], check=True, capture_output=True, text=True, timeout=30)
-    second = json.loads(report_path.read_text())["presentation_handoff"]["verified_facts"]
-    original = first["presentation_handoff"]["verified_facts"][0]
-    assert second[1]["id"] == original["id"]
-    assert second[0]["id"] != original["id"]
-
-
-@pytest.mark.parametrize("price,accepted", [("1599", True), ("15990", False)])
-def test_original_language_price_evidence_can_support_translated_page_without_value_drift(
-    tmp_path, price, accepted,
-):
-    _, research = _research(
-        tmp_path, f"Example Corp Team costs CNY {price} per user per year.",
-        "Example Corp Team costs CNY 1,599 per user per year, billed annually.",
-    )
-    facts = research["presentation_handoff"]["verified_facts"]
-    assert bool(facts) is accepted
-    if not accepted:
-        assert any("missing claim number" in issue for issue in research["issues"])
-        return
-    (tmp_path / "research.json").write_text(json.dumps(research))
-    (tmp_path / "outline.json").write_text(json.dumps({
-        "deck_goal": "介绍团队版采用条件", "audience": "企业买方",
-        "source_mode": "public_authoritative_research", "storyline": "任务价值到采用条件",
-        "slides": [{
-            "page": 1, "title": "Example Team 订阅条件", "message": "Example 团队版按年付费。",
-            "bullets": ["每位用户每年人民币 1599 元", "试点前确认席位与预算"],
-            "layout": "comparison", "visual": "订阅条件对照表", "evidence": [],
-            "evidence_ids": [facts[0]["id"]],
-        }],
-    }, ensure_ascii=False))
-    result, outline_check = _check(tmp_path, "--repair-flow")
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert not outline_check.get("repair_required") and not outline_check.get("auto_degraded")
-    assert json.loads((tmp_path / "outline.json").read_text())["slides"][0]["evidence"] == [facts[0]["canonical"]]
 
 
 @pytest.mark.parametrize("title,warns", [
@@ -269,3 +177,201 @@ def test_call_to_action_needs_no_fake_citation_but_numbers_still_need_evidence(h
     _, report = _check(root, "--repair-flow")
     assert report["repair_required"]
     assert any(item.get("token") == "9000" for item in report["repairable"])
+
+
+def test_research_report_workflow_prepares_pptx_without_legacy_handoff(
+    tmp_path, monkeypatch,
+):
+    from tests.test_pptx_design_plan import run
+
+    if not NODE:
+        pytest.skip("node is required")
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path / ".profile"))
+    research_dir = tmp_path / "research"
+    research_dir.mkdir()
+    (research_dir / "research_plan_topic.md").write_text(
+        "# Research Plan\n\n- Compare Example Corp launch milestones and pricing.\n",
+        encoding="utf-8",
+    )
+    (research_dir / "topic_final.md").write_text(
+        "# Example Corp Overview\n\n"
+        "> Example Corp launched in August 2026 at CNY 1599 per user per year.\n\n"
+        "## Sources\n1. [Example Corp Launch](https://example.com/news/launch)\n",
+        encoding="utf-8",
+    )
+
+    outline = {
+        "deck_goal": "Present Example Corp launch and team pricing",
+        "audience": "Enterprise buyers",
+        "source_mode": "public_authoritative_research",
+        "storyline": "Launch milestone to pricing to evaluation next steps",
+        "slides": [
+            {
+                "page": 1,
+                "title": "Example Corp Launch",
+                "message": "Example Corp launched on 2026-08-25.",
+                "bullets": ["General availability began 2026-08-25", "Public docs opened"],
+                "layout": "timeline",
+                "visual": "Launch milestone timeline",
+                "evidence": [
+                    "Example Corp launched on 2026-08-25. | Example Corp | https://example.com/news/launch"
+                ],
+                "notes": "",
+            },
+            {
+                "page": 2,
+                "title": "Team Plan Pricing",
+                "message": "Team plan is billed annually at CNY 1599 per user.",
+                "bullets": ["CNY 1599 per user per year", "Annual billing cycle"],
+                "layout": "comparison",
+                "visual": "Pricing comparison card",
+                "evidence": [
+                    "Example Corp Team costs CNY 1599 per user per year. | Example Corp | https://example.com/pricing"
+                ],
+                "notes": "",
+            },
+            {
+                "page": 3,
+                "title": "Evaluation Next Steps",
+                "message": "Start with a scoped pilot team.",
+                "bullets": ["Select one workflow", "Review pilot results"],
+                "layout": "closing",
+                "visual": "Next-step checklist",
+                "evidence": [],
+                "notes": "",
+            },
+        ],
+    }
+    (tmp_path / "outline.json").write_text(
+        json.dumps(outline, ensure_ascii=False), encoding="utf-8"
+    )
+
+    validate = subprocess.run(
+        [
+            NODE, str(SCRIPTS / "validate_outline.js"), "outline.json",
+            "--report", "qa/outline_check.json",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert validate.returncode == 0, validate.stdout + validate.stderr
+    assert json.loads(validate.stdout)["ok"] is True
+
+    prepare = run("design_plan.js", "prepare", "outline.json", cwd=tmp_path)
+    assert prepare.returncode == 0, prepare.stdout + prepare.stderr
+    payload = json.loads(prepare.stdout)
+    assert payload["research_status"] == "report_backed"
+    handoff_check = json.loads(
+        (tmp_path / "qa" / "research_handoff_check.json").read_text(encoding="utf-8")
+    )
+    assert handoff_check["status"] == "report_backed"
+    assert handoff_check["advisory"] is False
+    assert handoff_check["warnings"] == []
+    prepared = json.loads((tmp_path / "design_input.json").read_text(encoding="utf-8"))
+    assert "https://example.com/news/launch" in prepared["outline"]["slides"][0]["evidence"][0]
+
+
+def test_research_outline_without_handoff_keeps_numeric_checks_and_flags_missing_urls(
+    tmp_path, monkeypatch,
+):
+    from tests.test_pptx_design_plan import run
+
+    if not NODE:
+        pytest.skip("node is required")
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path / ".profile"))
+
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir()
+    bad_outline = {
+        "deck_goal": "Present Example Corp metrics",
+        "audience": "Buyers",
+        "source_mode": "public_authoritative_research",
+        "storyline": "Metrics to next steps",
+        "slides": [
+            {
+                "page": 1,
+                "title": "Growth",
+                "message": "Example Corp grew 9000%.",
+                "bullets": ["9000% growth reported"],
+                "layout": "cards",
+                "visual": "Metric card",
+                "evidence": [],
+                "notes": "",
+            },
+            {
+                "page": 2,
+                "title": "Scope",
+                "message": "Review public docs.",
+                "bullets": ["Check official page"],
+                "layout": "cards",
+                "visual": "Checklist",
+                "evidence": [],
+                "notes": "",
+            },
+            {
+                "page": 3,
+                "title": "Next",
+                "message": "Confirm pilot scope.",
+                "bullets": ["Align stakeholders"],
+                "layout": "closing",
+                "visual": "Action list",
+                "evidence": [],
+                "notes": "",
+            },
+        ],
+    }
+    (bad_dir / "outline.json").write_text(
+        json.dumps(bad_outline, ensure_ascii=False), encoding="utf-8"
+    )
+    validate = subprocess.run(
+        [NODE, str(SCRIPTS / "validate_outline.js"), "outline.json", "--repair-flow"],
+        cwd=bad_dir,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    payload = json.loads(validate.stdout)
+    assert payload["repair_required"] is True
+    assert any(item.get("token") == "9000%" for item in payload["repairable"])
+
+    framework_dir = tmp_path / "framework"
+    framework_dir.mkdir()
+    framework_outline = {
+        **bad_outline,
+        "slides": [
+            {
+                "page": 1,
+                "title": "Market Framework",
+                "message": "本轮核验：暂无可验证公开数据，保留结构框架。",
+                "bullets": ["核心指标待补充", "对比口径待确认"],
+                "layout": "cards",
+                "visual": "Framework card",
+                "evidence": [],
+                "notes": "",
+            },
+            {
+                "page": 2,
+                "title": "Agenda",
+                "message": "本轮核验：暂无可验证公开数据，先对齐分析维度。",
+                "bullets": ["市场规模维度", "竞争格局维度"],
+                "layout": "agenda",
+                "visual": "Agenda list",
+                "evidence": [],
+                "notes": "",
+            },
+            bad_outline["slides"][2],
+        ],
+    }
+    (framework_dir / "outline.json").write_text(
+        json.dumps(framework_outline, ensure_ascii=False), encoding="utf-8"
+    )
+    prepare = run("design_plan.js", "prepare", "outline.json", cwd=framework_dir)
+    assert prepare.returncode == 0, prepare.stdout + prepare.stderr
+    assert json.loads(prepare.stdout)["research_status"] == "handoff_unverified"
+    handoff_check = json.loads(
+        (framework_dir / "qa" / "research_handoff_check.json").read_text(encoding="utf-8")
+    )
+    assert handoff_check["advisory"] is True
+    assert handoff_check["warnings"]

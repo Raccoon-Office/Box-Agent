@@ -356,11 +356,28 @@ function main() {
         correction_used: receipt.sources?.length > 1, warnings: [],
       });
     }
-    const researchStatus = outline.source_mode === "public_authoritative_research"
-      ? (opts["research-handoff"] ? "handoff_validated" : "handoff_unverified") : "user_material";
+    const hasUrlBackedEvidence = Array.isArray(outline.slides) && outline.slides.some(
+      slide => Array.isArray(slide && slide.evidence) && slide.evidence.some(
+        entry => typeof entry === "string" && /https?:\/\/\S+/i.test(entry)
+      )
+    );
+    let researchStatus = "user_material";
+    let researchAdvisory = false;
+    let researchWarnings = [];
+    if (outline.source_mode === "public_authoritative_research") {
+      if (opts["research-handoff"]) {
+        researchStatus = "handoff_validated";
+      } else if (hasUrlBackedEvidence && !checked.auto_degraded) {
+        researchStatus = "report_backed";
+      } else {
+        researchStatus = "handoff_unverified";
+        researchAdvisory = true;
+        researchWarnings = ["No verified source URLs or research handoff were attached; research verification remains incomplete."];
+      }
+    }
     write(path.join(root, "qa", "research_handoff_check.json"), { ok: true,
-      advisory: researchStatus === "handoff_unverified", status: researchStatus, issues: [],
-      warnings: researchStatus === "handoff_unverified" ? ["Research handoff was not provided; research verification remains incomplete."] : [] });
+      advisory: researchAdvisory, status: researchStatus, issues: [],
+      warnings: researchWarnings });
     console.log(JSON.stringify({ ok: true, input: out, designer_brief: input.request_file,
       plan: planFile, reusable, research_status: researchStatus,
       ...(checked.auto_degraded ? { auto_degraded: true, degraded: checked.degraded, unverified_claims: checked.unverified_claims,

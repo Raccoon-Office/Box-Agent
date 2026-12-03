@@ -1,18 +1,18 @@
 # Independent content reviewer
 
 For the initial review, read the original request, audience/decision, current
-outline and `outline_check.json`; check that the framing matches the request.
-Choose the material questions to test from that copy and the unresolved question-map
-rows. Use `presentation_handoff.verified_facts` in the research check to locate the
-selected canonical facts and their capture paths, then read the relevant raw
-passages with adjacent qualifiers. Without a capture, use the fact's source
-URL/file and actual `context_files` to locate permitted supplied text; consult
-only the corresponding `verified_evidence` or ledger record when needed. If no
+outline, `outline_check.json`, the `research-synthesis` report
+(`{topic}_final.md`), and the research plan/notes; check that the framing
+matches the request. Choose the material questions to test from that copy and
+the open research questions. Use `{topic}_final.md`, its cited sources, and each
+slide's `evidence` entries to locate the supporting claims and source URLs/files,
+then inspect relevant source passages with adjacent qualifiers when available.
+(Only if an optional legacy `--research-handoff` JSON was explicitly supplied,
+use `presentation_handoff.verified_facts` to locate its canonical facts.) If no
 permitted raw text is available, state that limit and return a verification lead
 under the existing source restrictions. Do not bulk-read every source or auxiliary
-research file. Use the ledger, cross-verification, dimensions or insight only for
-a specific remaining conflict or coverage question after the central source
-checks; locate the actual filename when needed, not a guessed inventory.
+research file, and do not assume legacy ledger, cross-verification, dimension,
+or insight files exist.
 Your delegated task is complete when you return the audit and verdict, including
 any unresolved findings. The parent saves the report, obtains further evidence
 and revises or produces the deck; those actions are outside this review.

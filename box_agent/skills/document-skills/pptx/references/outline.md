@@ -68,7 +68,7 @@ Pass the selected questions and public-source boundaries to `research-synthesis`
 Use broad discovery to find relevant facets, then read sources for the missing
 claims. Product features and user totals alone do not answer case or outcome
 questions. Before stopping, check whether the central argument has support and
-record material gaps; do not inflate dimension files or repeat searches to
+record material gaps in the research plan or notes; do not repeat searches to
 reach a count. Keep the research workflow's selected budget and blocked-source
 stopping rules.
 
@@ -90,8 +90,8 @@ Review the candidate outline before design:
   that drops them has not improved. Respect supplied page order and count.
   For explanations, can the intended reader reconstruct how and why it works,
   including prerequisite concepts and intermediate causal steps? Topic labels
-  alone do not supply a mechanism. Recheck essential links against the accepted
-  evidence after research validation; a usable subset can still leave a core gap.
+  alone do not supply a mechanism. Recheck essential links against `{topic}_final.md`
+  and its cited sources; an incomplete subset can still leave a core gap.
   When recommending adoption or expansion, connect the promised benefit to an
   observable outcome and the decision criteria. Feasibility and acceptable cost
   alone do not demonstrate that benefit. State what would support proceeding,
@@ -106,15 +106,15 @@ Review the candidate outline before design:
   into the relevant page. Apply the edits before validation;
   a review that only lists repetitions leaves the problem unresolved.
 - **Source fidelity:** Compare central factual claims in titles, messages and
-  bullets with the returned source context, not just matching fact IDs. Keep
-  the actor/object, applicable scope, timing, units and qualifier strength
-  (approximation, bounds and conditions), including translated or summarized
-  wording. Combining two facts must not transfer
+  bullets with `{topic}_final.md` and the cited source context, not just matching
+  links. Keep the actor/object, applicable scope, timing, units and qualifier
+  strength (approximation, bounds and conditions), including translated or
+  summarized wording. Combining two facts must not transfer
   one system's result or policy to another. Carry known material conditions
   beside the claim; a generic "confirm later" note does not replace them.
   If a necessary condition is unknown, qualify or omit the assertion. Record
-  the check briefly in existing notes; correct the ledger and revalidate when
-  the factual claim itself needs repair. Review `visual` as part of this meaning:
+  the check briefly in existing notes; update the `evidence` entry and copy
+  from the actual source when a factual claim needs repair. Review `visual` as part of this meaning:
   arrow direction, branching, comparison and qualifiers must express the same
   supported relationship as the text. Parallel consequences are not a causal
   sequence; a risk factor is not automatically a necessary or sufficient condition.
@@ -198,21 +198,19 @@ research**. Pick the branch that fits:
    get_skill(skill_name="research-synthesis")
    ```
 
-   Follow the selected `research-synthesis` route's coarse-to-fine evidence
-   budget and persist its research artifacts. Do not replace that workflow with
+   Follow `research-synthesis` to produce
+   `{output_dir}/research/research_plan_{topic}.md` and
+   `{output_dir}/research/{topic}_final.md` with cited sources. Do not replace that workflow with
    a PPT-specific four-query scan: a one-line request for a sourced factual
    report still needs enough landscape, authority, and conflict coverage to
-   support the slide plan, while a concise proposal brief stays in branch 2. After
-   the route is complete, run its bundled artifact validator with
-   `--report research/qa/{topic}_research_check.json`; even a reduced sequential
-   run should preserve distinct dimensions, but the dimension target is a
-   quality goal rather than a delivery gate. The workflow converts a fresh
-   report into the generic `presentation_handoff` contract: `full` uses the
-   complete verified facts, `partial` uses only its verified subset, and `framework` creates
-   explicit unavailable-data placeholders. Cover, agenda, section-divider and
+   support the slide plan, while a concise proposal brief stays in branch 2.
+   Carry verified findings from `{topic}_final.md` and its cited sources into
+   each factual slide's `evidence` array as `claim | source | URL`, and use
+   explicit `本轮核验：暂无可验证公开数据` placeholders for unresolved required
+   fields. Cover, agenda, section-divider and
    nonnumeric call-to-action pages may keep `evidence: []`; framework data pages still
    need an explicit unavailable-data placeholder. Then omit or mark nonessential gaps instead of repeating the same
-   queries. If bounded research or its validator is unavailable or incomplete,
+   queries. If bounded research is unavailable or incomplete,
    continue with supported findings, omit optional claims, and use explicit
    placeholders for required facts; never delay `index.html`. Pass resulting
    factual statements to the scaffold with repeated `--research-fact`; reserve
@@ -221,7 +219,7 @@ research**. Pick the branch that fits:
    prefer a `site:`-constrained query; discard SEO-looking, mirror, or unrelated
    results. Prefer at least one `claim | source | URL` evidence item on a
    public-research page when a verified source is available. Missing evidence,
-   URL, or numeric traceability excludes that claim from the factual handoff,
+   URL, or numeric traceability excludes that claim from verified slide support,
    but never blocks outline or HTML delivery. Never label a source FIFA/IOC/official unless that returned
    URL belongs to the named institution, and never treat an unverified URL as
    verified evidence. If a `site:` query returns no matching host, never invent
@@ -243,8 +241,8 @@ research**. Pick the branch that fits:
    exact figure/date it supports; every number in the slide's title, message or
    bullets must have the same numeric value in that slide's evidence text. When
    `prepare` returns a `checklist`, fix each listed line before re-running it
-   (bind the matching verified fact ID, correct its source-backed claim and rerun
-   research validation, or source a missing fact); do not remove supported dates
+   (update the `evidence` entry from `{topic}_final.md` and its cited source,
+   or source a missing fact); do not remove supported dates
    or qualifiers to pass a formatting check. If those tools are unavailable or insufficient, omit optional claims
    and use explicit placeholders for required facts — never pause the deck or
    present unsourced content as fact. Keep the boundary clear: this skill turns
@@ -321,20 +319,14 @@ not supply it; reserve visible `待补充` for genuinely required missing fields
 Keep this as a planning artifact. Do not put CSS, HTML, or PowerPoint object
 details into `outline.json`.
 
-When a research handoff provides IDs, add `evidence_ids` to each factual slide
-with the exact IDs of its supporting `verified_facts`, and keep `evidence: []`.
-`design_plan.js prepare --research-handoff ...` resolves those references and
-writes canonical strings into `evidence` before the design handoff. A standalone
-`validate_outline.js --research-handoff ...` checks the same references without
-rewriting the file. The validator maintains `evidence_from_ids` to identify only
-the canonical entries it generated. Preserve this field during content edits;
-do not write it by hand. After correcting a research fact, update its ID and
-rerun preparation: only the old generated references are replaced. Explicit
-canonical references and older unmarked input still receive strict validation.
-Legacy canonical evidence remains supported. Unknown IDs,
-unverified claims and cross-entity citations remain errors; never repair them by
-dropping a citation while keeping its claim. Do not invent an ID or hand-edit the
-research report. Revalidate changed research and use the resulting IDs.
+Slide-level `evidence` (`claim | source | URL`) is the standard path for
+researched outlines sourced from `{topic}_final.md` and its cited sources.
+(`evidence_ids` + `--research-handoff` remains supported only as an optional
+legacy compatibility path when a structured handoff JSON is explicitly
+supplied; in that legacy mode `validate_outline.js --research-handoff ...` and
+`design_plan.js prepare --research-handoff ...` resolve `verified_facts` into
+`evidence`.) Keep `evidence` aligned with the cited source URLs, dates, units,
+and qualifying conditions; never drop a citation while keeping its claim.
 
 `design_requirements` is optional, but when the user explicitly names colors,
 palette roles, a visual geometry such as a pyramid, flow direction, or an exact

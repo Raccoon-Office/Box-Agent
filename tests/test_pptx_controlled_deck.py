@@ -10310,7 +10310,8 @@ def test_pptx_theme_selection_has_no_hard_html_templates_dependency() -> None:
     assert "BOX_AGENT_OUTPUT_DIR" not in text
     assert "absolute `<PRESENTATION_DIR>`" in text
     assert "scripts/apply_deck_patch.js" in text
-    assert "verified_facts[].canonical" in text
+    assert "{topic}_final.md" in text
+    assert "claim | source | URL" in text
 
 
 def test_pptx_skill_exposes_platform_specific_standalone_image_sync() -> None:
