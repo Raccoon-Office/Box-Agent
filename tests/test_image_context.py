@@ -1,7 +1,7 @@
 """Image lifetime is independent of source, tool execution and text history."""
 
 import base64
-from contextlib import closing
+from contextlib import closing, nullcontext
 from copy import deepcopy
 from datetime import date
 from io import BytesIO
@@ -521,7 +521,9 @@ def test_inspection_snapshot_stays_at_its_tool_step_when_work_continues():
 
 
 @pytest.mark.asyncio
-async def test_consecutive_inspections_keep_each_image_at_its_own_step(tmp_path):
+@pytest.mark.parametrize("logged", [False, True])
+@pytest.mark.parametrize("reuse_call_id", [False, True])
+async def test_consecutive_inspections_keep_each_image_at_its_own_step(tmp_path, logged, reuse_call_id):
     class ColorImages(ImageTool):
         parameters = {"type": "object", "properties": {"image_paths": {"type": "array", "items": {"type": "string"}}},
                       "required": ["image_paths"]}
@@ -543,20 +545,145 @@ async def test_consecutive_inspections_keep_each_image_at_its_own_step(tmp_path)
     inspections = [call("capture", index) for index in (1, 2)]
     for index, invocation in enumerate(inspections, 1):
         invocation.function.arguments = {"image_paths": [f"image-{index}.png"]}
-    llm = RecordingLLM([*inspections, call("other", 3), "Article written."])
-    tool = ColorImages("image_inspect")
-    agent = make_agent(tmp_path, llm, tools=[tool, OtherTool()])
-    agent.add_user_message("Inspect both images and finish the article.")
-    await run(agent)
+    if reuse_call_id:
+        inspections[1].id = inspections[0].id
+    session = SessionLog.create(tmp_path / "sessions", session_id="consecutive", cwd=tmp_path) if logged else None
+    with closing(session) if logged else nullcontext(None) as log:
+        llm = RecordingLLM([*inspections, call("other", 3), "Article written."], log)
+        tool = ColorImages("image_inspect")
+        agent = make_agent(tmp_path, llm, log, tools=[tool, OtherTool()])
+        agent.add_user_message("Inspect both images and finish the article.")
+        await run(agent)
 
     assert len(llm.requests) == 4 and tool.calls == 2
     assert [len(image_blocks(request)) for request in llm.requests] == [0, 1, 2, 2]
     last = llm.requests[-1]
     assert last[-1].role == "tool" and last[-1].name == "other"
     positions = [index for index, message in enumerate(last) if image_blocks([message])]
-    assert [last[index - 1].tool_call_id for index in positions] == ["call-1", "call-2"]
+    assert positions == [4, 7]
+    assert [last[index - 1].tool_call_id for index in positions] == [invocation.id for invocation in inspections]
     assert [block["data"] for block in image_blocks(last)] == [image_block("red")["data"], image_block("blue")["data"]]
     assert not image_blocks(agent.messages)
+
+
+@pytest.mark.parametrize("logged", [False, True])
+def test_live_multi_image_inspections_keep_their_steps_and_prefix_when_call_ids_repeat(tmp_path, logged):
+    from box_agent.kernel.tool_messages import validate_tool_history
+
+    session = SessionLog.create(tmp_path / "sessions", session_id="live-reused", cwd=tmp_path) if logged else None
+    with closing(session) if logged else nullcontext(None) as log:
+        context = ImageContext(log)
+        messages = [Message(role="user", content="Compare both snapshots.")]
+        projections = []
+        for step, colors in enumerate((("red",), ("blue", "green")), 1):
+            messages.extend(_inspection_history())
+            context.register(messages[-1], [image_block(color) for color in colors], source="image_inspect")
+            if log is not None:
+                log.append_unlogged_messages(messages, turn=1, step=step)
+                log.flush()
+            projections.append(context.prepare(messages, llm=RecordingLLM()))
+
+        first, second = projections
+        positions = [index for index, message in enumerate(second.messages) if image_blocks([message])]
+        assert positions == [3, 6]
+        assert second.messages[:len(first.messages)] == first.messages
+        assert [len(image_blocks([second.messages[index]])) for index in positions] == [1, 2]
+        assert [block["data"] for block in image_blocks(second.messages)] == [
+            image_block(color)["data"] for color in ("red", "blue", "green")
+        ]
+        validate_tool_history(second.messages)
+        if log is not None:
+            restored = ImageContext(log).prepare(log.replay().messages, llm=RecordingLLM())
+            assert restored.messages == second.messages
+
+
+def test_retaining_an_inspection_snapshot_does_not_keep_the_source_message_alive():
+    import gc
+    import weakref
+
+    context = ImageContext()
+    message = _inspection_history()[-1]
+    context.register(message, [image_block()], source="image_inspect")
+    source = weakref.ref(message)
+    del message
+    gc.collect()
+
+    assert source() is None
+    assert len(context.images) == 1
+
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_logged_inspection_positions_survive_copied_history_after_source_messages_are_released(tmp_path, preview):
+    import gc
+    import weakref
+
+    with closing(SessionLog.create(tmp_path / "sessions", session_id="copied-images", cwd=tmp_path)) as log:
+        context = ImageContext(log)
+        messages = [Message(role="user", content="Compare both snapshots.")]
+        sources = []
+        for color in ("red", "blue"):
+            messages.extend(_inspection_history())
+            context.register(messages[-1], [image_block(color)], source="image_inspect")
+            sources.append(weakref.ref(messages[-1]))
+        log.append_unlogged_messages(messages, turn=1, step=1)
+        original = deepcopy(context.images)
+        projection = (context.preview if preview else context.prepare)(messages, llm=RecordingLLM())
+        if preview:
+            assert context.images == original
+            projection.on_committed()
+        copied = deepcopy(messages)
+        del messages, projection
+        gc.collect()
+        assert all(source() is None for source in sources)
+
+        result = context.prepare(copied, llm=RecordingLLM())
+        positions = [index for index, message in enumerate(result.messages) if image_blocks([message])]
+        assert positions == [3, 6]
+        assert [block["data"] for block in image_blocks(result.messages)] == [
+            image_block(color)["data"] for color in ("red", "blue")
+        ]
+
+
+@pytest.mark.parametrize("state", ["live", "restored", "unlogged", "released"])
+def test_missing_known_source_does_not_attach_old_pixels_to_a_new_step_with_the_same_call_id(tmp_path, state):
+    session = SessionLog.create(tmp_path / "sessions", session_id="missing-source", cwd=tmp_path) if state in {"live", "restored"} else None
+    with closing(session) if session is not None else nullcontext(None) as log:
+        context = ImageContext(log)
+        messages = []
+        for step, color in enumerate(("red", "blue"), 1):
+            messages.append(Message(role="user", content=f"Inspect snapshot {step}."))
+            messages.extend(_inspection_history())
+            context.register(messages[-1], [image_block(color)], source="image_inspect")
+            if log is not None:
+                log.append_unlogged_messages(messages, turn=step, step=1)
+            context.prepare(messages, llm=RecordingLLM())
+        if state == "restored":
+            context = ImageContext(log)
+        visible = messages[3:]
+        if state == "released":
+            import gc
+
+            del messages
+            gc.collect()
+        projection = context.prepare(visible, llm=RecordingLLM())
+
+        positions = [index for index, message in enumerate(projection.messages) if image_blocks([message])]
+        assert positions == [0, 4]
+        assert image_blocks([projection.messages[0]])[0]["data"] == image_block("red")["data"]
+        assert projection.messages[1].content == "Inspect snapshot 2."
+        assert image_blocks([projection.messages[4]])[0]["data"] == image_block("blue")["data"]
+
+
+def test_legacy_inspection_without_source_event_uses_an_unambiguous_call_id():
+    context = ImageContext()
+    stored = context.store.persist_block(image_block())
+    context.add_references([{**stored, "imageId": "legacy", "source": "image_inspect", "toolCallId": "call-1"}])
+    messages = [Message(role="user", content="Continue the old task."), *_inspection_history(),
+                Message(role="assistant", content="Continue writing.")]
+    projection = context.prepare(messages, llm=RecordingLLM())
+
+    assert len(image_blocks([projection.messages[3]])) == 1
+    assert projection.messages[-1].content == "Continue writing."
 
 
 @pytest.mark.parametrize("tool_name", ["capture", "read_video"])

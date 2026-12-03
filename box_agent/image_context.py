@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import weakref
 from tempfile import TemporaryDirectory
 from typing import Any, Callable
 from uuid import uuid4
@@ -58,6 +59,7 @@ class ImageContext:
         self._notice_ids: list[str] = []
         self._notices: dict[str, str] = {}
         self._live_source_paths: dict[str, str] = {}
+        self._live_source_messages: dict[str, weakref.ReferenceType[Message]] = {}
         self._turn_compaction_baselines: dict[
             int | str, tuple[tuple[str, str, str], ...]
         ] = {}
@@ -97,6 +99,7 @@ class ImageContext:
         self._notice_ids.clear()
         self._notices.clear()
         self._live_source_paths.clear()
+        self._live_source_messages.clear()
         self._turn_compaction_baselines.clear()
 
     def register(self, message: Message, blocks: list[dict[str, Any]], *,
@@ -154,6 +157,9 @@ class ImageContext:
             elif callable(queue):
                 queue(message, refs)
             self.add_references(refs)
+            if source == "image_inspect":
+                for ref in refs:
+                    self._live_source_messages[ref["imageId"]] = weakref.ref(message)
         return refs
 
     @staticmethod
@@ -249,6 +255,7 @@ class ImageContext:
         staged.images = deepcopy(self.images)
         staged._notices = dict(self._notices)
         staged._live_source_paths = dict(self._live_source_paths)
+        staged._live_source_messages = dict(self._live_source_messages)
         staged._turn_compaction_baselines = dict(self._turn_compaction_baselines)
         projection = staged.prepare(messages, **options)
 
@@ -262,25 +269,30 @@ class ImageContext:
         return replace(projection, on_committed=commit)
 
     @staticmethod
-    def _inspection_boundaries(messages: list[Message]) -> tuple[dict[int, int], dict[str, int | None]]:
+    def _inspection_boundaries(
+        messages: list[Message],
+    ) -> tuple[dict[int, int], dict[str, int | None], dict[int, int]]:
         from .kernel.tool_messages import InvalidToolHistory, tool_message_groups
 
         sequences: dict[int, int] = {}
         calls: dict[str, int | None] = {}
+        identities: dict[int, int] = {}
         try:
             for group in tool_message_groups(messages):
                 for index in group:
                     message = messages[index]
-                    if message.role in {"user", "tool"} and type(message._surface_seq) is int:
-                        sequences[message._surface_seq] = group.stop
+                    if message.role in {"user", "tool"}:
+                        identities[id(message)] = group.stop
+                        if type(message._surface_seq) is int:
+                            sequences[message._surface_seq] = group.stop
                     if message.role == "tool" and message.tool_call_id:
                         call_id = message.tool_call_id
                         calls[call_id] = None if call_id in calls else group.stop
         except InvalidToolHistory:
             # Legacy or edited history may omit the source result. Keep its
             # snapshot as historical context without splitting an open batch.
-            return {}, {}
-        return sequences, calls
+            return {}, {}, {}
+        return sequences, calls, identities
 
     def prepare(self, messages: list[Message], *, llm: Any = None, tools: Any = None,
                 thinking_enabled: bool = False, purpose: str = "main") -> ImageProjection:
@@ -440,9 +452,9 @@ class ImageContext:
             total -= block["base64Bytes"]
             evict(ref, "encoded_byte_budget")
 
-        sequence_boundaries, call_boundaries = self._inspection_boundaries(messages) if any(
+        sequence_boundaries, call_boundaries, message_boundaries = self._inspection_boundaries(messages) if any(
             ref.get("source") == "image_inspect" for ref, _ in hydrated
-        ) else ({}, {})
+        ) else ({}, {}, {})
         historical_prefix = next((index for index, message in enumerate(messages)
                                   if message.role != "system"), len(messages))
 
@@ -463,10 +475,21 @@ class ImageContext:
                 if ref.get("sourceLabel"):
                     label += f" | {ref['sourceLabel']}"
                 if ref.get("source") == "image_inspect":
+                    source_ref = self._live_source_messages.get(ref["imageId"])
+                    source_message = source_ref() if source_ref is not None else None
+                    # Registration precedes the log commit that assigns the
+                    # event sequence. Retain that identity for later copies too.
+                    if source_message is not None and type(source_message._surface_seq) is int:
+                        ref["messageSeq"] = source_message._surface_seq
                     sequence = ref.get("messageSeq")
                     position = sequence_boundaries.get(sequence) if type(sequence) is int else None
+                    if position is None and source_message is not None:
+                        position = message_boundaries.get(id(source_message))
                     call_id = ref.get("toolCallId")
-                    if position is None and isinstance(call_id, str):
+                    # Reused IDs must not reattach a known, missing source to
+                    # a different step. Only legacy refs may fall back to IDs.
+                    if (position is None and source_ref is None and type(sequence) is not int
+                            and isinstance(call_id, str)):
                         position = call_boundaries.get(call_id)
                     if position is None:
                         position = historical_prefix
