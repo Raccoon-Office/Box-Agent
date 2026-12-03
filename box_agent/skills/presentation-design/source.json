@@ -1,5 +1,5 @@
 {
-  "version": "0.6.8",
+  "version": "0.6.9",
   "release_manifest_sha256": "f426e5deacf74abe69c64ef6501b09acaf22ea095c8f9c78fc17c2efa04a72c0",
   "integration_overrides": [
     "skills/sn-ppt-design-entry/requirements.txt",
@@ -7,10 +7,14 @@
     "skills/sn-ppt-design-tools/scripts/image_generate.py",
     "skills/sn-ppt-design-tools/scripts/image_search.py",
     "skills/sn-ppt-design-tools/scripts/web_search.py",
+    "skills/sn-ppt-dsl/SKILL.md",
+    "skills/sn-ppt-dsl/references/qa.md",
     "skills/sn-ppt-dsl/scripts/dsl.py",
     "skills/sn-ppt-dsl/scripts/render_scratch.py",
     "skills/sn-ppt-dsl/scripts/repair.py",
+    "skills/sn-ppt-dsl/scripts/review.py",
     "skills/sn-ppt-dsl/scripts/review_image.py",
+    "skills/sn-ppt-dsl/scripts/text_verification.py",
     "skills/sn-ppt-dsl/scripts/verify.py"
   ],
   "skill_names": {
@@ -27,6 +31,7 @@
     "standalone client entry and macOS dependencies (the built-in entry and target-specific packages are supplied by the runtime)",
     "standalone license copies (npm packages include their license files)"
   ],
-  "base_version": "0.6.7",
-  "base_release_manifest_sha256": "61a5871ab06f7c8cee657dfd4d12c466ea0a1640fe2f19a8511107dd564d8fe1"
+  "base_version": "0.6.8",
+  "base_release_manifest_sha256": "f426e5deacf74abe69c64ef6501b09acaf22ea095c8f9c78fc17c2efa04a72c0",
+  "upstream_version": "0.6.8"
 }

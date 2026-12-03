@@ -6,12 +6,16 @@
 
 `preview` 渲染真实 PPTX，按页比较原生文字与 PDF 文字，覆盖中文、英文、拼音、数字和单位。正常换行与 Unicode 等价编码不会视为缺字。缺字或数值变化会阻止预览交付，并在 `qa/rendered-text.json` 指出具体页码；抽取顺序变化只列为风险，需看原尺寸页确认，不能凭报告直接改版。
 
+文字检查失败时，回执仍保留本份 PPTX 的 PDF、页图和具体差异，`next_action=inspect_text_diagnostics`。直接使用回执路径核对相关原文和页图；真缺字、错数或裁切按 `review --status fix` 登记并修改。诊断图可用于定位问题，文字检查通过后再登记 `pass`。同份 PPTX 重复调用 preview 会复用已有证据。
+
 ## 看图与记录
 
 1. 用 `contact-sheet.png` 看整体风格、节奏与素材重复情况；它不能替代小字阅读。
 2. 按 `manifest.json.batches` 看清晰的 2～4 页审阅图，完成全页覆盖。关注图片是否完成页面任务、正文可读、实际换行、遮挡、裁切和图表标签。只有一页时审阅图包含该页。
 3. 对疑似问题及 `risk_pages` 看原尺寸 `slide_NN.jpg`，必要时用宿主图像能力查看局部。风险页登记结论时必须包含对应的单页图证据。`chart_rendering` 表示图表标签需目视检查，`text_flow` 表示抽取文本不连续；它们不是已确认的缺陷。
 4. 使用 preview 回执中的完整 inspect 路径打开图片。登记时原样传入打开的路径，记录页码和具体观察。不同稿可能各有一张同名的 review_batch_02.jpg。`contact-sheet.png` 仅供全局扫视，不能作为逐页通过证据；非风险页用至多四页的 `review_batch_NN.jpg` 或原尺寸 `slide_NN.jpg`，风险页必须用原尺寸单页图。每次 `review` 最多记录四页，`--evidence-image` 可重复传入，但每个页码须由对应图片覆盖；按批次分别写具体观察。不要因为程序通过、图片生成成功或哈希匹配就声称已做视觉检查。
+
+首轮先看完当前成品的全部批次并登记观察，把本轮发现的问题汇总后集中修改。紧凑卡片、标注邻近正文、数字公式和图表标签有疑点时，在这一轮看对应单页原图。已有可读页面的可选润色在当前稿结束。回执 `next_action=inspect_pending_pages` 时继续覆盖尚未看的页；`repair_recorded_issues` 时按已登记问题集中返修；`publish` 时发布 `delivery_path`。每次看图后的具体观察紧接着登记，形成对应版本的修订依据。
 
 ```bash
 python "<SKILL_ROOT>/scripts/dsl.py" review "<DECK_DIR>/presentation.pptx" --pages 1 2 --status pass --finding "标题正文清楚，无遮挡或裁切" --evidence-image "<实际打开的批图完整路径>"
@@ -69,9 +73,16 @@ python "<SKILL_ROOT>/scripts/dsl.py" review "<DECK_DIR>/presentation.pptx" --pag
 
 分批图、单页图、PPTX 哈希、页码覆盖和每页所看的证据图保存在 `preview/manifest.json` 和 `qa/visual_review.json`。预览重建会删除脚本管理的旧页图和旧分批图，保留目录内用户另放的文件；渲染失败保留上一次预览。
 
-预算用尽后，`repair_ledger.json` 保留未解决问题。保留当前可用 PPTX，说明页码、问题和已用次数；`visual_review` 和任务状态记为 `partial`。
+普通返修每页最多两轮。两轮后才发现、会误导读者或影响阅读的明确硬伤，可使用整册唯一一次集中硬伤纠错。先对当前预览登记具体问题，`--issue-kind` 取 `data_error`（数字或内容错误）、`missing_content`（缺字或内容缺失）、`text_overlap`（遮挡或裁切）、`relation_error`（图示关系错误）。`visual_polish` 表示可选润色，使用普通预算。
 
-首次预览使用 `preview/`；重建 PPTX 后，默认入口自动选择新的 `qa/previews/pptx-*` 目录，避免覆盖已看过的图片。当前 PPTX 和有效预览都未变化时，`preview` 复用现有文件，不再重复渲染。`review` 默认使用当前预览；若手动指定 `--output`，两个命令须使用同一路径。最终运行 `dsl.py verify`。当前 PPTX 的 `visual_review=passed` 且 `fix_pages`、`pending_pages` 均为空时，记 `complete` 并调用 `publish_artifact`。仍有待修、待审或审阅记录已过期的页时，记 `partial` 并列出页码。
+```bash
+python "<SKILL_ROOT>/scripts/dsl.py" review "<DECK_DIR>/presentation.pptx" --pages N --status fix --issue-kind data_error --finding "写明本页原文、证据及正确结果" --evidence-image "<本次实际查看的单页图路径>" --source-file slides/slide_NN.xml
+python "<SKILL_ROOT>/scripts/dsl.py" repair-start "<DECK_DIR>/presentation.pptx" --critical --pages N
+```
+
+集中纠错在开始时占用整册唯一机会，绑定本份 PPTX、问题和页集合。集中完成这些页的源文件修改，再构建、预览和复看。构建失败可以继续同一次绑定尝试；纠错机会的页集合保持固定。共享素材涉及其他页时，按回执先处理影响范围。`repair_ledger.json` 保存原普通返修记录和集中纠错记录。纠错后仍有缺陷时，说明页码、问题和已用次数，交付当前工作稿。
+
+首次预览使用 `preview/`；重建 PPTX 后，默认入口自动选择新的 `qa/previews/pptx-*` 目录，避免覆盖已看过的图片。当前 PPTX 和有效预览都未变化时，`preview` 复用现有文件。`review` 默认使用当前预览；若手动指定 `--output`，两个命令须使用同一路径。最后一批 review 返回 `next_action=publish` 和 `delivery_path` 后，直接调用 `publish_artifact`，沿用该路径写入回复。发布失败时只重试发布。仍有待修、待审、文字检查失败或审阅记录已过期时，列出具体页码与问题，交付当前工作稿。
 
 `qa/visual_review.json` 中的 `preview_directory` 按 PPTX 所在目录保存相对路径。`preview` 和 `review` 的相对 `--output` 也以 PPTX 所在目录为基准；移动整套任务目录后，仍按同一规则找到预览。运行时不写死某个用户的绝对目录。
 

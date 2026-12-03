@@ -47,22 +47,24 @@ python "<SKILL_ROOT>/scripts/dsl.py" preview "<DECK_DIR>/presentation.pptx"
 
 `build` 会重新检查整套 XML，验证本地导出支持的属性和素材，生成后检查实际 PPTX 页数、原生文字与对象，并核对原生图表的源数据、导出缓存与内嵌工作簿。成功后原子替换 `presentation.pptx` 并使旧视觉记录失效；失败保留之前的成品。
 
-`preview` 使用 LibreOffice 渲染实际 PPTX，逐页核对中文、英文、拼音、数字和单位的保真；缺失详情写入 `qa/rendered-text.json`。它输出 PDF、逐页原始 PNG、可直接看图并登记的 JPG、整册总览、清晰的分批审阅图和当前预览目录的 `manifest.json`。首次预览写入 `preview/`，PPTX 重建后默认使用新版本目录，不覆盖已看过的图片。按 [成品验收](references/qa.md) 看总览与分批图，只对风险页和可疑区域看原尺寸；实际看过后用 `dsl.py review ... --pages 1 2 --status pass --finding "标题正文清楚，无遮挡或裁切" --evidence-image "<实际打开的批图完整路径>"` 记录结论；风险页必须提供预览返回的对应单页 JPG。记录绑定当前 PPTX 与图片哈希，同一页的 PNG 与原看图证据可验证时可复用旧结论，即使同批其他页有变化。若渲染依赖不可用，保留可用 PPTX，状态记为 `partial`，说明未完成视觉验收，不伪造预览。
+`preview` 使用 LibreOffice 渲染实际 PPTX，逐页核对中文、英文、拼音、数字和单位的保真；缺失详情写入 `qa/rendered-text.json`。它输出 PDF、逐页原始 PNG、可直接看图并登记的 JPG、整册总览、清晰的分批审阅图和当前预览目录的 `manifest.json`。首次预览写入 `preview/`，PPTX 重建后默认使用新版本目录，不覆盖已看过的图片。按 [成品验收](references/qa.md) 看总览与分批图，只对风险页和可疑区域看原尺寸；实际看过后用 `dsl.py review ... --pages 1 2 --status pass --finding "标题正文清楚，无遮挡或裁切" --evidence-image "<实际打开的批图完整路径>"` 记录结论；风险页必须提供预览返回的对应单页 JPG。记录绑定当前 PPTX 与图片哈希，同一页的 PNG 与原看图证据可验证时可复用旧结论，即使同批其他页有变化。文字核对失败时，回执保留同版本 PDF、诊断图和差异；直接使用这些路径核对具体文字，诊断图的存在不代表检查通过。若渲染依赖不可用，保留可用 PPTX，状态记为 `partial`，说明未完成视觉验收。
 
 全页看图时，按 [成品验收](references/qa.md) 的“成品逻辑复核”核对实际结论与依据、图示关系及全册承接；已有大纲自审和程序通过不能替代这一步。逻辑疑点按同一返修流程记录、修复并复验，未解决时保留 `partial`。
 
 不自动启动浏览器、在线编辑器或工作台。直接用宿主文件/图像查看能力检查生成结果。
 
-最终 PPTX 由当前写稿 Agent 亲自逐页审阅。保留 preview 回执中的完整 inspect 路径（用脚本筛选输出时也打印路径）。将同一地址传给看图与登记。对预览返回的分批 JPG 和风险页原图调用 `inspect_images(..., strategy="native")`，在实际接收图像的作者回复中给出具体观察。缺图时只补相应页。在当前成品上用 `dsl.py review` 记录实际看过的页与具体观察。发现视觉问题，直接修改该页的 XML 或素材，对任务目录执行 `build`，成功后执行 `preview`，查看返回目录中的新图并登记。构建自动记录受影响页，包括共用素材的所有引用页。可先用 `review --status fix` 留下观察，既有 `repair-start` 命令仍可使用。每页最多两轮返修。构建失败时，上一次可用成品仍然保留；先处理构建错误，再审新版。预算耗尽且缺陷仍在，交付现有成品并注明具体页和问题。在已有 PPTX 上继续补审时，未导出的页面修改会单列；本次结论只属于该 PPTX。需要取回生成其中某页的 XML，可用 `dsl.py page-source presentation.pptx --pages N` 查看只读副本。要交付新修改就直接重建并看新版。
+最终 PPTX 由当前写稿 Agent 亲自逐页审阅。保留 preview 回执中的完整 inspect 路径（用脚本筛选输出时也打印路径）。将同一地址传给看图与登记。对预览返回的分批 JPG 和风险页原图调用 `inspect_images(..., strategy="native")`，在实际接收图像的作者回复中给出具体观察，并紧接着用 `dsl.py review` 登记。首轮先完成当前整册的分批看图和问题收集，再集中修改；紧凑卡片、标注与正文接近的区域先看原尺寸，优先定位数字错误、缺字、裁切和重叠。只补缺失或看不清的相应页。按回执的 `next_action` 继续：`inspect_pending_pages` 看剩余页，`repair_recorded_issues` 集中修改，`publish` 使用交付路径发布。每页普通返修最多两轮。两轮后才发现的明确硬伤，先按 [成品验收](references/qa.md) 绑定问题与证据，再开启整册唯一一次集中硬伤纠错。可读成品上的可选润色在当前稿收口。构建失败保留上一次可用成品；修好构建错误后审新版。问题仍未解决时交付工作稿并列出具体页和缺口。在已有 PPTX 上补审时，未导出的修改单列，本次观察绑定当前 PPTX。需要取回其页面 XML，可用 `dsl.py page-source presentation.pptx --pages N` 查看只读副本。
 
 ## 修改、恢复与交付
 
 - 用户指定几个文字或对象时，从目标页 XML 读取其唯一原文。用一次 Bash 将 JSON 数组 `[{"before":"原片段","after":"新片段"}]` 从标准输入交给 `dsl.py submit "<DECK_DIR>" --pages N --patch`，可同时替换多处。命令匹配原文、校验整页并保存。原文只要求突出数字或文字时，先在现有对象上改字重、字号和留白；只有现有框放不下才调整邻近对象。遇到 repair_limit 回执，继续审阅其中的 deliverable，交付本次已生效的修改。放大、加粗和配色由作者根据成品判断。
 - 改动后重新检查对应页面，再重建整份 PPTX。未改的 XML 不重写。最终预览必须对应最新 PPTX；旧图片不能作为新版本的验收依据。
 - 工作稿是 `presentation.pptx`。最后一批 review 或已有的 verify 返回 `delivery_path` 后，用这一完整路径发布并写入回复。两者字节一致，无需再次渲染或看图。重发直接使用上次的路径。另提供 XML 源目录、PDF/预览（存在时）。附带一句验证范围；不要声称 XML 校验等于 PowerPoint/WPS 全平台验收。
-- 交付时沿用当前 PPTX 的审阅结果。局部改稿优先看 preview 返回的 pages_to_inspect，跨页受影响的素材和母版会带入复查。用户要求已实现时直接登记成品，临时转换目录或备份由宿主管理。生成和逐页保真检查通过、`dsl.py verify` 返回 `visual_review=passed` 且没有待修页时，记 `complete` 并调用 `publish_artifact`。仍有待审或待修页时，记 `partial`，列出页码，明确标作工作稿；上次正式交付的链接继续有效。
+- 交付时沿用当前 PPTX 的审阅结果。局部改稿优先看 preview 返回的 pages_to_inspect，跨页受影响的素材和母版会带入复查。最后一批 review 返回 `next_action=publish` 与 `delivery_path` 后直接调用 `publish_artifact`；发布结果需要重试时复用同一路径。临时转换目录或备份由宿主管理。仍有待审或待修页时，列出页码，明确标作工作稿；上次正式交付的链接继续有效。
 - SN PPT 统一使用 XML → PPTX。历史任务只有旧页面或整页图片时，复用材料、大纲和局部素材，在原任务目录建立 XML 后继续；旧产物仅作参考，不调用其他生成流程。
 
 ## 运行环境
 
 桌面端使用宿主 Python、Node.js 和随包安装的锁定依赖。字体位于 `assets/fonts/`，默认使用 Noto Sans CJK SC。`dsl.py preview` 调用宿主提供的 LibreOffice 和 Poppler，从回渲 PDF 核对实际文字，再生成供看图的页面。PPTX 不嵌入字体；在其他电脑上编辑时可安装同一字体，或改用目标电脑已有字体后重新看图。
+
+文字抽取优先使用 `pdftotext -raw`；宿主仅提供图片转换器时，使用客户端已有的 `pdfplumber` 0.11.x 公共文字流接口，按文字方向分别读取，避免把不同对象的数字拼接。已验证 0.11.9、0.11.10；缺少该库时以 `pypdf` 严格抽取并在报告中记录实际抽取器和版本。库不在每题运行时安装，缺字与数值变化仍按原规则阻止通过。

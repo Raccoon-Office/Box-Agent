@@ -11,7 +11,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 import zipfile
 from chart_verification import verify_charts
-from text_verification import compare_rendered_pages, extract_pdf_pages, pptx_text_pages
+from text_verification import checker_fingerprint, compare_rendered_pages, extract_pdf_pages, pdf_text_extractor, pptx_text_pages
 from review import _manifest, file_hash, make_review_images, managed_preview_name, reconcile_review, save_json
 from render_scratch import office_scratch, staging_directory
 
@@ -84,6 +84,22 @@ def review_targets(output, manifest):
 
 
 def preview_result(path: Path, output: Path, manifest: dict, *, reused: bool) -> dict:
+    text_report = manifest["text_verification"]
+    if not text_report["ok"]:
+        review = reconcile_review(path, output, allow_diagnostic=True)
+        failed_pages = [page["page"] for page in text_report["pages"] if not page["ok"]]
+        return {"ok": False, "failure_code": "rendered_text_mismatch",
+                "error": f"第 {failed_pages} 页文字核对未通过，请对照差异和本次预览确认原因。",
+                "directory": str(output), "slides": manifest["slide_count"],
+                **review_targets(output, manifest), "manifest": str(output / "manifest.json"),
+                "pdf": str(output / "presentation.pdf"), "risk_pages": manifest["risk_pages"],
+                "source_sha256": manifest["source_sha256"], "visual_review": review["status"],
+                "failed_pages": failed_pages, "text_verification": text_report,
+                "pending_pages": review["pending_pages"], "reviewed_pages": review["reviewed_final_pages"],
+                "fix_pages": review["fix_pages"],
+                "pages_to_inspect": [{"page": p["page"], "inspect": str(output / p.get("view_file", p["file"]))}
+                                     for p in manifest["pages"] if p["page"] in failed_pages],
+                "reused": reused}
     review = reconcile_review(path, output)
     pending = set(review["pending_pages"]) | set(review["fix_pages"])
     todo = [page for page in manifest["pages"] if page["page"] in pending]
@@ -108,6 +124,32 @@ def install_new_preview(staged: Path, output: Path) -> None:
         shutil.copy2(staged / "manifest.json", output / "manifest.json")
 
 
+def rendered_text_report(path: Path, pdf: Path) -> dict:
+    extract = executable("pdftotext")
+    report = compare_rendered_pages(pptx_text_pages(path), extract_pdf_pages(extract, pdf))
+    report.update(source_sha256=file_hash(path), checker_sha256=checker_fingerprint(),
+                  extractor=pdf_text_extractor(extract))
+    return report
+
+
+def text_verification_current(report: dict) -> bool:
+    return (report.get("checker_sha256") == checker_fingerprint()
+            and report.get("extractor") == pdf_text_extractor(executable("pdftotext")))
+
+
+def refresh_text_verification(path: Path, output: Path, manifest: dict) -> dict:
+    report = manifest["text_verification"]
+    if text_verification_current(report):
+        return manifest
+    # The manifest has already validated the PPTX, PDF and image hashes. A
+    # checker update only needs another comparison against this existing PDF.
+    report = rendered_text_report(path, output / "presentation.pdf")
+    save_json(path.parent / "qa" / "rendered-text.json", report)
+    manifest["text_verification"] = report
+    save_json(output / "manifest.json", manifest)
+    return manifest
+
+
 def preview_pptx(path: Path, output: Path, batch_size: int = 4) -> dict:
     path = path.resolve()
     output = output.resolve()
@@ -115,10 +157,11 @@ def preview_pptx(path: Path, output: Path, batch_size: int = 4) -> dict:
         raise ValueError("预览须使用独立目录，不能包含输入 PPTX")
     if output.is_dir():
         try:
-            existing = _manifest(path, output)
+            existing = _manifest(path, output, require_text_verification=False)
         except (OSError, ValueError, KeyError, TypeError):
             pass
         else:
+            existing = refresh_text_verification(path, output, existing)
             return preview_result(path, output, existing, reused=True)
     elif not output.exists():
         # Older versions sometimes finished every file but left it in staging.
@@ -128,7 +171,7 @@ def preview_pptx(path: Path, output: Path, batch_size: int = 4) -> dict:
                 if not older.resolve().is_relative_to(path.parent.resolve()):
                     continue
                 try:
-                    _manifest(path, older)
+                    _manifest(path, older, require_text_verification=False)
                 except (OSError, ValueError, KeyError, TypeError):
                     continue
                 output.parent.mkdir(parents=True, exist_ok=True)
@@ -138,8 +181,9 @@ def preview_pptx(path: Path, output: Path, batch_size: int = 4) -> dict:
                     for item in older.iterdir():
                         if managed_preview_name(item.name) and item.is_file() and not item.is_symlink():
                             shutil.copy2(item, staged / item.name)
-                    recovered = _manifest(path, staged)
+                    recovered = _manifest(path, staged, require_text_verification=False)
                     install_new_preview(staged, output)
+                    recovered = refresh_text_verification(path, output, recovered)
                     return preview_result(path, output, recovered, reused=True)
     office = executable("soffice")
     if not office:
@@ -161,14 +205,12 @@ def preview_pptx(path: Path, output: Path, batch_size: int = 4) -> dict:
         if result.returncode or not pdf.is_file():
             raise ValueError(f"最终 PPTX 渲染失败：{result.stderr or result.stdout}")
         # 每页单独验收，数字和英文不能再绕过只统计中文的检查。
-        extract = executable("pdftotext")
-        text_report = compare_rendered_pages(pptx_text_pages(path), extract_pdf_pages(extract, pdf))
-        text_report["source_sha256"] = file_hash(path)
+        text_report = rendered_text_report(path, pdf)
         report_path = path.parent / "qa" / "rendered-text.json"
         save_json(report_path, text_report)
-        if not text_report["ok"]:
-            bad_pages = [page["page"] for page in text_report["pages"] if not page["ok"]]
-            raise ValueError(f"第 {bad_pages} 页实际渲染缺字或数值变化，详情：{report_path}")
+        # Preserve the PDF and page images even when text verification fails.
+        # The caller receives a failed result with the exact same-PPTX evidence;
+        # strict review/publication validation still rejects this manifest.
         subprocess.run([raster, "-png", "-r", "100", str(pdf), str(folder / "slide")], cwd=folder, check=True, capture_output=True, timeout=120)
         images = sorted(folder.glob("slide-*.png"), key=lambda item: int(item.stem.split("-")[-1]))
         if len(images) != structure["slides"]:
