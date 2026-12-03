@@ -66,13 +66,15 @@ async def test_legacy_custom_call_tool_keeps_its_original_arguments(with_exposur
 
 
 @pytest.mark.asyncio
-async def test_search_returns_complete_schema_and_next_snapshot_resolves():
+@pytest.mark.parametrize("decoded", [False, True], ids=["json-string", "decoded-object"])
+async def test_search_returns_complete_schema_and_next_snapshot_resolves(decoded):
     engine, search, target, _ = setup()
     before = engine.prepare_tools()
     result = await search.execute(tool_names=[target.name])
     entry = json.loads(result.content)["activated"][0]
     assert entry["input_schema"] == target.parameters
-    request = call(entry["tool_ref"], '{"value":"中文\\\\x"}')
+    arguments = {"value": "中文\\x"} if decoded else '{"value":"中文\\\\x"}'
+    request = call(entry["tool_ref"], arguments)
     assert before.resolve_call(request)[2]
     assert engine.prepare_tools().resolve_call(request)[2]
     acknowledge(engine, result)
@@ -82,8 +84,74 @@ async def test_search_returns_complete_schema_and_next_snapshot_resolves():
     assert resolved.function.name == "plan_write"
     assert resolved.function.arguments == {"value": "中文\\x"}
     assert request.function.name == "call_tool"
+    assert request.function.arguments["arguments_json"] == arguments
+    resolved.function.arguments["value"] = "execution copy changed"
+    assert request.function.arguments["arguments_json"] == arguments
     assert after.validate_call("plan_write") is not None
     assert [x.to_schema() for x in before.definitions] == [x.to_schema() for x in after.definitions]
+
+
+@pytest.mark.asyncio
+async def test_decoded_arguments_preserve_nested_json_values():
+    engine, search, target, _ = setup()
+    engine.prepare_tools()
+    result = await search.execute(tool_names=[target.name])
+    ref = json.loads(result.content)["activated"][0]["tool_ref"]
+    acknowledge(engine, result)
+    arguments = {"value": {"path": "C:\\工作区\\截图.png", "items": [None, True, 2, 0.5, {"label": "中文"}]}}
+    request = call(ref, arguments)
+    resolved, routed, error = engine.prepare_tools().resolve_call(request)
+    assert routed and error is None
+    assert resolved.function.arguments == arguments
+    resolved.function.arguments["value"]["items"].append("execution only")
+    assert request.function.arguments["arguments_json"] == arguments
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [
+    None, [], ["value"], True, 42, b'{"value":"ok"}', bytearray(b'{"value":"ok"}'),
+    {"value": float("nan")}, {"value": float("inf")},
+    {"value": {1: "not a JSON object key"}}, {"value": object()},
+])
+async def test_decoded_arguments_reject_non_json_objects(arguments):
+    engine, search, target, _ = setup()
+    engine.prepare_tools()
+    result = await search.execute(tool_names=[target.name])
+    ref = json.loads(result.content)["activated"][0]["tool_ref"]
+    acknowledge(engine, result)
+    _, routed, error = engine.prepare_tools().resolve_call(call(ref, arguments))
+    assert routed and error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [
+    {"tool_ref": None}, {"tool_ref": 42}, {"tool_ref": {}}, {"unexpected": "extra"},
+])
+async def test_object_compatibility_preserves_call_envelope_validation(change):
+    engine, search, target, _ = setup()
+    engine.prepare_tools()
+    result = await search.execute(tool_names=[target.name])
+    ref = json.loads(result.content)["activated"][0]["tool_ref"]
+    acknowledge(engine, result)
+    request = call(ref, {"value": "ok"})
+    request.function.arguments.update(change)
+    _, routed, error = engine.prepare_tools().resolve_call(request)
+    assert routed and error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decoded", [False, True], ids=["json-string", "decoded-object"])
+async def test_decoded_arguments_do_not_reauthorize_replaced_target(decoded):
+    engine, search, target, tools = setup()
+    engine.prepare_tools()
+    result = await search.execute(tool_names=[target.name])
+    ref = json.loads(result.content)["activated"][0]["tool_ref"]
+    acknowledge(engine, result)
+    prepared = engine.prepare_tools()
+    request = call(ref, {"value": "ok"} if decoded else '{"value":"ok"}')
+    tools[target.name] = Deferred()
+    assert prepared.resolve_call(request)[2]
+    assert engine.prepare_tools().resolve_call(request)[2]
 
 
 @pytest.mark.asyncio
@@ -102,7 +170,8 @@ async def test_ref_invalid_after_replacement_and_bad_json_is_rejected():
 
 
 @pytest.mark.asyncio
-async def test_real_engine_invokes_discovered_target_with_original_assistant_call():
+@pytest.mark.parametrize("decoded", [False, True], ids=["json-string", "decoded-object"])
+async def test_real_engine_invokes_discovered_target_with_original_assistant_call(decoded):
     from box_agent.events import ToolCallResult
     from box_agent.runtime import run_agent_loop
     from box_agent.schema import Message, StreamEvent
@@ -121,7 +190,7 @@ async def test_real_engine_invokes_discovered_target_with_original_assistant_cal
                 result = next(message for message in messages if message.tool_call_id == "search")
                 engine._tool_exposure.acknowledge_search_results(messages)
                 ref = json.loads(result.content)["activated"][0]["tool_ref"]
-                tool_call = call(ref, '{"value":"hello"}')
+                tool_call = call(ref, {"value": "hello"} if decoded else '{"value":"hello"}')
                 tool_call.id = f"route-{self.step}"
             else:
                 yield StreamEvent(type="text", delta="done")
@@ -137,6 +206,12 @@ async def test_real_engine_invokes_discovered_target_with_original_assistant_cal
     result = next(event for event in events if isinstance(event, ToolCallResult) and event.tool_call_id == "route-3")
     assert result.success and result.tool_name == "plan_write" and result.content == "hello"
     assert any(message.role == "assistant" and message.tool_calls and message.tool_calls[0].function.name == "call_tool" for message in messages)
+    routed_message = next(message for message in messages if message.role == "assistant"
+                          and message.tool_calls and message.tool_calls[0].id == "route-3")
+    assert routed_message.tool_calls[0].function.arguments["arguments_json"] == (
+        {"value": "hello"} if decoded else '{"value":"hello"}'
+    )
+    assert llm.step == 4
     assert llm.definitions[0] == llm.definitions[1] == llm.definitions[2] == llm.definitions[3]
 
 
@@ -203,7 +278,8 @@ class RoutedModel:
 
 
 @pytest.mark.asyncio
-async def test_routed_hook_sees_real_name_and_arguments_and_validation_after_change():
+@pytest.mark.parametrize("decoded", [False, True], ids=["json-string", "decoded-object"])
+async def test_routed_hook_sees_real_name_and_arguments_and_validation_after_change(decoded):
     from box_agent.events import ToolCallResult
     from box_agent.hooks import BaseHook
     from box_agent.runtime import run_agent_loop
@@ -219,7 +295,7 @@ async def test_routed_hook_sees_real_name_and_arguments_and_validation_after_cha
     target = Recording()
     manager, tools, ref = await prepared_runtime(target)
     events = [event async for event in run_agent_loop(
-        llm=RoutedModel([call(ref, '{"value":"valid"}')]), tools=tools,
+        llm=RoutedModel([call(ref, {"value": "valid"} if decoded else '{"value":"valid"}')]), tools=tools,
         tool_exposure_manager=manager, messages=[Message(role="user", content="go")],
         hooks=[Hook()], max_steps=2,
     )]
@@ -230,8 +306,30 @@ async def test_routed_hook_sees_real_name_and_arguments_and_validation_after_cha
 
 
 @pytest.mark.asyncio
+async def test_decoded_arguments_do_not_skip_target_schema_validation():
+    from box_agent.events import ToolCallResult
+    from box_agent.runtime import run_agent_loop
+    calls = []
+
+    class Recording(Deferred):
+        async def execute(self, value):
+            calls.append(value)
+            return ToolResult(success=True, content=value)
+
+    manager, tools, ref = await prepared_runtime(Recording())
+    events = [event async for event in run_agent_loop(
+        llm=RoutedModel([call(ref, {"value": 42})]), tools=tools,
+        tool_exposure_manager=manager, messages=[Message(role="user", content="go")], max_steps=2,
+    )]
+    result = next(event for event in events if isinstance(event, ToolCallResult))
+    assert not result.success and result.raw_output["code"] == "INVALID_TOOL_ARGUMENTS"
+    assert calls == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cancel", [False, True])
-async def test_routed_permission_retry_rechecks_revocation_and_cancellation(cancel):
+@pytest.mark.parametrize("decoded", [False, True], ids=["json-string", "decoded-object"])
+async def test_routed_permission_retry_rechecks_revocation_and_cancellation(cancel, decoded):
     from box_agent.events import ToolCallResult
     from box_agent.runtime import run_agent_loop
     state = {"cancelled": False, "attempts": 0, "effects": 0}
@@ -251,7 +349,7 @@ async def test_routed_permission_retry_rechecks_revocation_and_cancellation(canc
                 tools.pop("plan_write")
             return True
     events = [event async for event in run_agent_loop(
-        llm=RoutedModel([call(ref, '{"value":"ok"}')]), tools=tools,
+        llm=RoutedModel([call(ref, {"value": "ok"} if decoded else '{"value":"ok"}')]), tools=tools,
         tool_exposure_manager=manager, messages=[Message(role="user", content="go")],
         permission_negotiator=Approver(), is_cancelled=lambda: state["cancelled"], max_steps=2,
     )]
