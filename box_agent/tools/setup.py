@@ -16,7 +16,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Mapping, Optional
 
 from box_agent.config import Config, ToolLimitsConfig
-from box_agent.skill_paths import host_plugin_skills_dir, managed_builtin_skills_dir, resolve_builtin_skills_dir
+from box_agent.skill_paths import (
+    bundled_gui_skill_dirs,
+    host_plugin_skills_dir,
+    managed_builtin_skills_dir,
+    resolve_builtin_skills_dir,
+)
 from box_agent.llm.capabilities import image_input_support, model_candidate_has_tag
 from box_agent.llm.model_routing import ModelRoutingError, resolve_model_client
 from box_agent.llm.task_budgets import LONG_TASK_MAX_OUTPUT_TOKENS
@@ -425,6 +430,7 @@ async def initialize_base_tools(
             sources = [
                 (user_skills_dir, "user"),
                 (connector_skills_dir, "connector"),
+                *((directory, "builtin") for directory in bundled_gui_skill_dirs(builtin_dir)),
                 (builtin_dir, "builtin"),
             ]
             plugin_dir = host_plugin_skills_dir()
@@ -487,10 +493,6 @@ async def initialize_base_tools(
         from box_agent.plugins.cua.ready_tool import create_cua_service, EnsureCuaReadyTool
         from box_agent.tools.mcp_loader import register_cua_service
 
-        cua_service = create_cua_service(config)
-        if cua_service is not None:
-            cua_service = register_cua_service(cua_service)
-            tools.append(EnsureCuaReadyTool(cua_service))
         mcp_config = config.tools.mcp
         set_mcp_timeout_config(
             connect_timeout=mcp_config.connect_timeout,
@@ -544,6 +546,8 @@ async def initialize_base_tools(
                 if bootstrap.path.exists()
                 else Config.find_config_file(config.tools.mcp_config_path)
             )
+        cua_service = register_cua_service(create_cua_service(config), mcp_config_path)
+        tools.append(EnsureCuaReadyTool(cua_service))
         if mcp_config_path:
             prepare_mcp_loading()
             tools.extend(create_web_tools(str(mcp_config_path)))

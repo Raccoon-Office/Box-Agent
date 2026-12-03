@@ -1,0 +1,32 @@
+--- a/cua_adapter/cua_service.py
++++ b/cua_adapter/cua_service.py
+@@ -26,7 +26,7 @@
+ 
+     def __init__(self, driver_factory, node, script, evidence_dir=None, *, browser_config=None,
+                  browser_client_factory=None, documentation=None, browser_backend_factory=None,
+-                 capability="all", dispatch_check=None, worker_env=None, worker_cwd=None,
++                 capability="all", dispatch_check=None, worker_env=None, worker_cwd=None, worker_command=None,
+                  adapter_factory, action_error, result_data,
+                  evidence_contract, mcp_client, driver_timeout_seconds):
+         if capability not in {'all', 'cua', 'browser'}:
+@@ -34,6 +34,7 @@
+         self.capability = capability
+         self.browser_backend_factory = browser_backend_factory
+         self.dispatch_check = dispatch_check
++        self.worker_command = worker_command
+         self.worker_env, self.worker_cwd = worker_env, worker_cwd
+         self.cancelled = threading.Event()
+         self.factory, self.node, self.script = driver_factory, node, str(script)
+@@ -96,8 +97,10 @@
+         env['MAC_CUA_CAPABILITY'] = self.capability
+         env['MAC_CUA_REPL_FD'] = str(child.fileno())
+         try:
+-            self.worker = subprocess.Popen([self.node, self.script], pass_fds=(child.fileno(),),
+-                stdin=subprocess.DEVNULL, stdout=sys.stderr, stderr=sys.stderr, env=env, cwd=self.worker_cwd)
++            command = [self.node, self.script] if self.worker_command is None else self.worker_command
++            output = sys.stderr if self.worker_command is None else subprocess.DEVNULL
++            self.worker = subprocess.Popen(command, pass_fds=(child.fileno(),),
++                stdin=subprocess.DEVNULL, stdout=output, stderr=output, env=env, cwd=self.worker_cwd)
+         except BaseException:
+             parent.close()
+             raise

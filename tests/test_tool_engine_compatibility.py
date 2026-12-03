@@ -35,13 +35,9 @@ _ENSURE_CUA_READY_SCHEMA = {
     "schema": {
         "name": "ensure_cua_ready",
         "description": (
-            "Prepare native desktop computer-use and connect its MCP tools. "
-            "Only for native application UI, OS dialogs or desktop screenshots. "
-            "For independent HTML/page rendering, page screenshots, layout or interaction checks, "
-            "discover managed_browser_* with tool_search instead; follow Web Access Routing for explicit "
-            "browser targets and existing user tabs. Do not use this as a browser readiness check. "
-            "Before desktop actions, call this tool, then discover the returned tools. "
-            "Never downloads drivers or grants OS permissions."
+            "Prepare native desktop computer-use, then discover its actions with tool_search. "
+            "Only for native apps, OS dialogs and desktop screenshots; not browser readiness. "
+            "Never downloads drivers, grants OS permissions or enables local JavaScript."
         ),
         "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
@@ -143,6 +139,21 @@ _PPTX_ENTRY_SCHEMA_CHANGES = json.loads(
 _TOOL_HANDOFF_SCHEMA_CHANGES = json.loads(
     (Path(__file__).parent / "fixtures/tool_engine/tool_handoff_schema_changes.json").read_text()
 )
+_BROWSER_MODE_SCHEMA_CHANGES = {
+    "mcp_config": (
+        {
+            "path": ["input_schema", "properties", "mode", "description"],
+            "before": (
+                "Required for set_browser_mode. Switching resets this session's tabs, "
+                "login and form state; other sessions are unaffected."
+            ),
+            "after": (
+                "Session launch mode. A switch may discard tabs and unsaved form edits. "
+                "Embedded hosts control panel visibility and may retain profile cookies."
+            ),
+        },
+    ),
+}
 _IMAGE_CONTEXT_SCHEMA_CHANGES = {
     "inspect_images": (
         {
@@ -225,6 +236,9 @@ async def isolated_setup(tmp_path, monkeypatch):
     monkeypatch.delenv("BOX_AGENT_CUA_RUNTIME_CONFIG", raising=False)
     monkeypatch.setattr(cua_driver, "installed_driver", lambda: None)
     monkeypatch.setattr(mcp_loader, "_cua_service", None)
+    # The fixture loader does not own process-wide MCP startup state.
+    monkeypatch.setattr(mcp_loader, "_mcp_initial_connections_ready", None)
+    monkeypatch.setattr(mcp_loader, "_mcp_initial_connections", {})
     monkeypatch.setenv("BOX_AGENT_OBSIDIAN_CONFIG", str(profile / "obsidian.json"))
     monkeypatch.setattr(
         skill_loader_module, "SKILL_SETTINGS_PATH", profile / "skill-settings.json"
@@ -425,6 +439,7 @@ def _assert_schema_contract(tools, profile):
             *_CWD_SCHEMA_CHANGES.get(tool.name, ()),
             *_PPTX_ENTRY_SCHEMA_CHANGES.get(tool.name, ()),
             *_TOOL_HANDOFF_SCHEMA_CHANGES.get(tool.name, ()),
+            *_BROWSER_MODE_SCHEMA_CHANGES.get(tool.name, ()),
             *_IMAGE_CONTEXT_SCHEMA_CHANGES.get(tool.name, ()),
             *_IMAGE_LABEL_SCHEMA_CHANGES.get(tool.name, ()),
             *_BACKGROUND_OUTPUT_SCHEMA_CHANGES.get(tool.name, ()),

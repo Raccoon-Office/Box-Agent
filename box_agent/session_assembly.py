@@ -341,6 +341,25 @@ async def prepare_tools(resources: SessionResources) -> None:
         ) if options.profile == "acp" else {}),
     )
     resources.tools.extend(host.extra_tools)
+    from .plugins.repl import prepare_repl
+
+    from .tools.mcp_loader import get_cua_service
+
+    if options.profile in {"acp", "cli"} or allow_full_access:
+        # Older ACP hosts omit the mode. Their GUI capabilities use the standard tier.
+        mode = (options.permission_mode if options.profile == "acp"
+                else "full_access" if allow_full_access else "default")
+        prepare_repl(
+            resources, permission_mode=mode,
+            cua_service=get_cua_service() if config.tools.enable_mcp else None,
+            require_browser_repl=(options.profile == "acp"
+                                  and os.environ.get("BOX_AGENT_REQUIRE_CONFIGURED_BROWSER_REPL") == "1"),
+        )
+    from .plugins.cua.tools import prepare_native_tools
+
+    prepare_native_tools(
+        resources, cua_service=get_cua_service() if config.tools.enable_mcp else None,
+    )
     resources.state.update(
         permission_engine=permission_engine, grant_store=grant_store,
         skill_runtime_context=runtime_context, skill_loader=resources.skill_loader,
@@ -454,6 +473,12 @@ async def prepare_prompt(resources: SessionResources) -> None:
         available_tools=available_tools,
     )
 
+    repl_notice = resources.state.pop("repl_unavailable_notice", None)
+    if repl_notice and resources.state.get("require_browser_repl"):
+        repl_notice += " The host requires Browser REPL repair before browser actions can resume."
+    resources.system_prompt = append_prompt_segment(
+        resources.system_prompt, repl_notice,
+    )
     resources.state["child_system_prompt"] = compose_prompt_segments(
         child_segments[0], segments=child_segments[1:],
     )

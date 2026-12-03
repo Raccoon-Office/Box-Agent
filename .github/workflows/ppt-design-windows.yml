@@ -45,8 +45,13 @@ jobs:
       - name: Set up the Windows client's upstream preview tool versions
         shell: pwsh
         run: |
-          choco install libreoffice-fresh --version=26.8.1 -y --no-progress
-          if ($LASTEXITCODE -notin @(0, 3010)) { exit $LASTEXITCODE }
+          for ($attempt = 1; $attempt -le 2; $attempt++) {
+            choco install libreoffice-fresh --version=26.8.1 -y --no-progress 2>&1 | Tee-Object -Variable installLog
+            if ($LASTEXITCODE -in @(0, 3010)) { break }
+            if ($attempt -eq 2 -or -not ($installLog -match '\b504\b.*Gateway Timeout')) { exit $LASTEXITCODE }
+            Write-Warning 'Chocolatey returned HTTP 504. Retrying LibreOffice in 10 seconds.'
+            Start-Sleep -Seconds 10
+          }
           choco install poppler --version=26.9.0 -y --no-progress
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $office = Get-Item "$env:ProgramFiles/LibreOffice/program/soffice.com"

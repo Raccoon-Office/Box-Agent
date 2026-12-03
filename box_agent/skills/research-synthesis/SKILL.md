@@ -50,6 +50,8 @@ Use available internal integrations in read-only mode, checking their coverage f
 
 Use the runtime's shared **Web Access Routing** policy; this skill does not define another channel priority. When that policy selects an available browser, use its exposed tools and finish each navigation/page-read pair before navigating again. Navigation metadata alone is not a failed body read; inspect the returned page content before using it in the report.
 
+Follow `browser-use` for the selected channel. When available, use `browser_repl_js` in managed mode with `await tab.goto(url)` followed by `await tab.getState()`. Otherwise use the selected browser's available navigation and snapshot tools. Explicitly delegated managed tools run in child-owned contexts; do not share the parent's Browser REPL or user-browser session.
+
 ## Delegation
 
 When research can be divided into relatively independent directions, prefer parallel research with `sub_agent`. Handle simple queries, lightweight tasks, and work that cannot usefully be split directly. If delegation is not authorized or the tool is unavailable, conduct the research directly and parallelize tool calls where possible.

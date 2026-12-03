@@ -34,11 +34,19 @@ agent:
     keep_rounds: 3
     max_encoded_bytes: 10485760
 
-# ===== Computer Use (Optional) =====
-# With tools.enable_mcp enabled, CUA is registered by default. Install the
-# driver with `box-agent install-cua`; `ensure_cua_ready` starts it on demand.
-# No driver binary is bundled and no manual CUA mcp.json entry is needed.
+# ===== Browser and Computer Use (Optional) =====
+# Native macOS CUA REPL requires a matching pinned Driver.
+# Without a usable REPL, macOS CLI/ACP/Python SDK keep fixed App tools for authorized Drivers;
+# this does not enable local JS or bypass CUA/MCP disable settings and OS permissions.
+# plugins.cua.tool_interface: driver keeps the raw Driver MCP interface on any platform.
+# macOS ACP: browser and native CUA are available in all three session permission modes.
+# Standard and extended modes run the GUI JS worker in the macOS sandbox.
+# Ordinary sessions can chat without GUI access. No CUA mcp.json entry is needed.
 # plugins:
+#   repl:
+#     trusted_local_code: true
+#     # Remove the obsolete enabled key. To keep local JS disabled, set trusted_local_code: false.
+#     node_path: /absolute/path/to/node # Optional; no automatic runtime download.
 #   cua:
 #     server_name: computer-use
 #     feed_screenshots: true

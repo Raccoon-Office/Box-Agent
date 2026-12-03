@@ -9,6 +9,7 @@ from .resource_paths import bundled_resource_dir
 from .user_paths import configured_box_agent_home, state_path
 
 BUILTIN_SKILLS_ENV = "BOX_AGENT_BUILTIN_SKILLS_DIR"
+_BUNDLED_GUI_SKILLS = ("browser-use", "computer-use", "office-gui-basics")
 
 
 def host_plugin_skills_dir() -> Path | None:
@@ -66,6 +67,19 @@ def resolve_builtin_skills_dir(config: Config) -> Path:
         if not resolved.is_relative_to(bundled) and not resolved.is_relative_to(package):
             builtin = state_path("skills", resolved)
     return builtin
+
+
+def bundled_gui_skill_dirs(builtin_dir: Path) -> tuple[Path, ...]:
+    """Let an opted-in host use the GUI guides shipped with this runtime."""
+    if os.environ.get("BOX_AGENT_PREFER_BUNDLED_GUI_SKILLS") != "1":
+        return ()
+    bundled = bundled_resource_dir("skills", package_dir=Config.get_package_dir()).resolve()
+    if builtin_dir.resolve() == bundled:
+        return ()
+    return tuple(
+        bundled / name for name in _BUNDLED_GUI_SKILLS
+        if (bundled / name / "SKILL.md").is_file()
+    )
 
 
 def managed_builtin_skills_dir(config: Config) -> Path | None:

@@ -231,6 +231,70 @@ async def test_complete_skill_setup_reads_sibling_resources_with_all_sources(rel
     assert read.success and "RESOURCE_READ_OK" in read.content
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefer_bundled", [False, True])
+async def test_gui_skill_opt_in_uses_runtime_guides_and_preserves_host_catalog(
+    release, monkeypatch, prefer_bundled,
+):
+    from box_agent.tools.setup import await_skill_discovery, initialize_base_tools
+    from box_agent.tools.skill_catalog_tool import ListSkillsTool
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    runtime, _, profile = release
+    host = profile / "builtin-skills" / "test-service"
+    bundled = runtime / "skills"
+    for name in ("browser-use", "computer-use", "office-gui-basics", "host-only"):
+        if name != "host-only":
+            write_method(bundled, name, "GUI Skill from current runtime")
+        if name != "office-gui-basics":
+            write_method(host, name, "Skill from desktop catalog")
+    # The host catalog hides its older desktop Skill from unfiltered model discovery.
+    cached = host / "computer-use/SKILL.md"
+    cached.write_text(
+        cached.read_text(encoding="utf-8").replace(
+            "name: computer-use", "name: computer-use\nmetadata: {user_visible: false}"
+        ),
+        encoding="utf-8",
+    )
+    write_method(bundled, "unrelated-bundled-method")
+    write_method(host, "mac-cua", "Retired desktop method")
+    (host / "_manifest.json").write_text(json.dumps({
+        "desktopManaged": True,
+        "skills": [
+            {"name": name, "path": f"{name}/SKILL.md"}
+            for name in ("browser-use", "computer-use", "host-only", "mac-cua")
+        ],
+    }), encoding="utf-8")
+    monkeypatch.setenv(BUILTIN_SKILLS_ENV, str(host))
+    monkeypatch.setenv("BOX_AGENT_PREFER_BUNDLED_GUI_SKILLS", "1" if prefer_bundled else "0")
+
+    _, loader, _, task = await initialize_base_tools(
+        config_for(profile), output=lambda *_: None, defer_skills=True,
+    )
+    await await_skill_discovery(task)
+    assert loader is not None
+
+    listed = await ListSkillsTool(loader).execute()
+    assert listed.success, listed.error
+    names = {item["name"] for item in listed.raw_output["skills"]}
+    assert ("computer-use" in names) is prefer_bundled
+    assert "host-only" in names
+    assert "mac-cua" not in names
+    assert loader.get_skill("mac-cua") is None
+    tool = GetSkillTool(loader)
+    root = bundled if prefer_bundled else host
+    for name in ("browser-use", "computer-use"):
+        result = await tool.execute(skill_name=name)
+        assert result.success, result.error
+        assert result.raw_output["skill_reference"]["path"] == str(root / name / "SKILL.md")
+    office = await tool.execute(skill_name="office-gui-basics")
+    assert office.success is prefer_bundled
+    if prefer_bundled:
+        assert office.raw_output["skill_reference"]["path"] == str(bundled / "office-gui-basics/SKILL.md")
+    assert loader.get_skill("host-only").skill_path == host / "host-only/SKILL.md"
+    assert loader.get_skill("unrelated-bundled-method") is None
+
+
 @pytest.mark.parametrize("shell_style", ["posix", "powershell"])
 def test_pptx_sync_guard_trusts_relocated_builtin_and_rejects_stale_copies(release, shell_style):
     from box_agent.skill_paths import managed_builtin_skills_dir
@@ -392,3 +456,17 @@ def test_cjk_watermark_font_is_loaded_from_release_skills(release):
     assert isolated["_BUNDLED_FONT"] == font
     _, name = isolated["_resolve_font"](40)
     assert name == font.name
+
+
+def test_retired_desktop_skill_name_remains_available_from_user_source(tmp_path):
+    from box_agent.tools.skill_loader import SkillLoader
+
+    user, host = tmp_path / "user", tmp_path / "host"
+    write_method(host, "mac-cua")
+    write_method(user, "mac-cua", "User-authored method")
+    (host / "_manifest.json").write_text(json.dumps({
+        "desktopManaged": True, "skills": ["mac-cua"],
+    }))
+    loader = SkillLoader(sources=[(user, "user"), (host, "builtin")])
+    loader.discover_skills()
+    assert loader.get_skill("mac-cua").skill_path == user / "mac-cua/SKILL.md"

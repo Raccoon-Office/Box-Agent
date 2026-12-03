@@ -136,7 +136,7 @@ class Message(BaseModel):
     PROJECTION_METADATA: ClassVar[frozenset[str]] = frozenset({
         "host_connector_status", "earlier_user_messages", "skill_compaction_ranges",
         "compaction_node", "summary_body", "summary_visible_from", "summary_latest_full",
-        "fallback_user_count", "omitted_ranges",
+        "fallback_user_count", "omitted_ranges", "user_browser_tab",
     })
     role: str  # "system", "user", "assistant", "tool"
     source: Literal["user", "runtime"] = Field(default="user", exclude=True)
@@ -157,6 +157,8 @@ class Message(BaseModel):
     # but intentionally absent from the next durable request. Persist the
     # numeric adjustment so context estimation remains correct after resume.
     request_only_input_tokens: int = Field(default=0, ge=0)
+    # Connector-issued tab identity from a successful host-dispatched user Browser operation.
+    user_browser_tab: str | None = None
     # Current trusted host snapshot, even when unchanged and omitted from text.
     # Persist for change detection/recovery; never infer state from user XML.
     host_connector_status: str | None = None

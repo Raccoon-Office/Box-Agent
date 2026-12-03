@@ -115,7 +115,10 @@ def _browser_config_summary(config: Any) -> list[str]:
         for arg in args
     )
 
-    if isolated:
+    launcher_env = config.get("env")
+    if isinstance(launcher_env, dict) and launcher_env.get("RACCOON_BROWSER_HOST_FILE"):
+        profile = "host-managed"
+    elif isolated:
         profile = "ephemeral-isolated"
     elif has_user_data_dir or shared_context:
         profile = "persistent-or-shared"
@@ -234,7 +237,7 @@ class McpConfigTool(Tool):
                 "mode": {
                     "type": "string",
                     "enum": ["headed", "headless"],
-                    "description": "Required for set_browser_mode. Switching resets this session's tabs, login and form state; other sessions are unaffected.",
+                    "description": "Session launch mode. A switch may discard tabs and unsaved form edits. Embedded hosts control panel visibility and may retain profile cookies.",
                 },
                 "config": {
                     "type": "object",
@@ -361,7 +364,8 @@ class McpConfigTool(Tool):
             )
             lines.append(
                 "note=This is the current configured launch mode. It becomes effective "
-                "after the host reconnect succeeds; it is not proof of the running process."
+                "after the host reconnect succeeds; it is not proof of the running process. "
+                "The profile describes Playwright launch settings. An embedded host controls its storage and panel visibility."
             )
             return ToolResult(success=True, content="\n".join(lines))
 

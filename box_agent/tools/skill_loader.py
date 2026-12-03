@@ -1197,6 +1197,10 @@ class SkillLoader:
                 "Using the last valid manifest if available."
             )
         else:
+            if data.get("desktopManaged") is True:
+                # Old desktop catalogs may still advertise the retired direct-MCP guide.
+                raw_skills = [item for item in raw_skills
+                              if (item.get("name") if isinstance(item, dict) else item) != "mac-cua"]
             entry.manifest_entries = tuple(raw_skills)
 
         names: Set[str] = set()

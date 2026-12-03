@@ -1,12 +1,14 @@
 # macOS CUA App adaptor
 
+Box-Agent 内通过 `computer-use` Skill 使用 `cua_repl_js`，无可用 REPL 时 macOS CLI、ACP 和 Python SDK 保留固定原生工具。独立 MCP 客户端继续使用本文的三个启动入口，无需迁移配置。桌面通过 `BOX_AGENT_CUA_RUNTIME_CONFIG` 提供 Driver 和私有连接地址。
+
 macOS 上启用 CUA 后，`computer-use` 提供 App 级 MCP 工具：`list_apps`、`get_app`、`list_windows`、`get_state`、`click`、`drag`、`scroll`、`set_value`、`type_text`、`paste`、`press_key`。adaptor 连接现有 CuaDriver；原生 helper 补充部分 AX 和后台输入能力，Driver 安装包不变。
 
 ## 注册和连接
 
-`plugins.cua.tool_interface` 在 macOS 默认是 `app`，其他平台默认是 `driver`。原有 CUA 启用配置继续生效。`tool_interface: driver` 可显式使用 Driver 接口；切换后重启运行时。
+独立 MCP 服务固定提供上述 App 工具。Box-Agent 内 `plugins.cua.tool_interface: driver` 保留原始 Driver MCP 接口，非 macOS 默认使用该模式；它不同时注册 App REPL 或固定 App 工具。macOS 默认 `app` 模式。原有 CUA/MCP 禁用配置继续生效。无原生 REPL 时，`ensure_cua_ready` 继续准备所选接口；Driver MCP 延迟到该调用后连接。
 
-`ready_tool.CuaService` 仍通过 `CuaRuntimeManager` 准备 Driver。共享 MCP loader 用该服务的配置覆盖同名旧注册，因此宿主继续提供旧的 `computer-use` Driver 定义时，不会同时暴露两套工具。显式 `disabled: true` 继续生效，其他名字的 MCP 服务保持自己的配置。
+Agent 会话通过 `ready_tool.CuaService` 和 `CuaRuntimeManager` 准备 Driver。内部 MCP loader 识别并过滤旧 CUA 启动配置，避免同时暴露两套工具；这不影响独立客户端直接启动本文服务。显式 `disabled: true` 继续生效，无关第三方 MCP 服务按原配置加载。新 REPL 仍需匹配的 Driver；独立 MCP 继续提供固定 API，不执行本地 JavaScript。
 
 App wrapper 接收 `BOX_AGENT_CUA_RUNTIME_CONFIG` 中已解析的 `driver_path`、`endpoint` 和 `mode`。`external` 使用同一 socket 和 `--embedded`，不启动或关闭宿主 daemon。缺少宿主配置时，独立入口使用 `BOX_AGENT_CUA_DRIVER` 或默认 CuaDriver 安装路径。
 
@@ -56,6 +58,6 @@ helper 由捆绑 Swift 源码通过 `xcrun swiftc` 编译，按源码哈希和�
 
 ## 使用文档与验证
 
-模型的工具使用说明见 [mac-cua](../box_agent/skills/mac-cua/SKILL.md)，Office 打开、保存、选择及修改文本的流程见 [office-gui-basics](../box_agent/skills/office-gui-basics/SKILL.md)。
+模型的工具使用说明见 [computer-use](../box_agent/skills/computer-use/SKILL.md)，Office 打开、保存、选择及修改文本的流程见 [office-gui-basics](../box_agent/skills/office-gui-basics/SKILL.md)。
 
 回归测试使用 fake Driver、模拟 helper 和 MCP 内存传输，覆盖观察与 token 生命周期、附加窗口关系、后台路由、未知结果不重放、输入修饰键、同名注册覆盖、取消及资源关闭。Swift 编译和 Python 测试不能代替真实桌面结果。此次 PR 的后台编辑 C2C 由用户执行；PR 整理后的源码和注册变化需要重新构建运行包才会进入已安装客户端。

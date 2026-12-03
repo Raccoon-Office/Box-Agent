@@ -30,6 +30,9 @@ def test_research_instructions_use_shared_web_access_routing() -> None:
     assert "shared **Web Access Routing**" in skill
     assert "does not define another channel priority" in " ".join(skill.split())
     assert "Navigation metadata alone is not a failed body read" in skill
+    assert "`browser_repl_js` in managed mode" in skill
+    assert "`await tab.goto(url)` followed by `await tab.getState()`" in skill
+    assert "child-owned contexts" in skill
 
 
 def test_research_instructions_use_conversation_selected_absolute_directory() -> None:

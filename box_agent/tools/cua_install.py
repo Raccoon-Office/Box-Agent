@@ -130,13 +130,35 @@ def verify(driver: Path) -> None:
             subprocess.run(args, check=True, capture_output=True, timeout=20)
 
 
-def install_cua() -> Path:
+def supports_pinned_release() -> bool:
+    return sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}
+
+
+def install_cua(*, archive: Path | None = None, manifest: Path | None = None,
+                allow_development: bool = False) -> Path:
+    """Install an explicit receipted package or reuse/download the official release."""
+    from box_agent.plugins.cua import pinned_release
+
+    if archive is not None or manifest is not None or allow_development:
+        if archive is None or manifest is None:
+            raise ValueError("Supply both --archive and --manifest for a local Driver release")
+        return pinned_release.install_release(archive, manifest, allow_development=allow_development)
+
     url, expected = release(os.environ.get("RACCOON_CUA_DOWNLOAD_BASE_URL"))
-    existing = shared_driver()
+    # The macOS ARM64 REPL consumes source-pinned releases. Other platforms
+    # retain their existing standalone Driver installation contract.
+    mac_repl = supports_pinned_release()
+    if mac_repl:
+        installed = pinned_release.installed_pinned_driver()
+        existing = Path(installed) if installed else None
+    else:
+        existing = shared_driver()
     if existing:
         try:
             verify(existing)
-        except (OSError, ValueError, subprocess.SubprocessError):
+            if mac_repl:
+                pinned_release.verify_source(existing)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             pass  # Repair in a new directory; keep the old pointer until verified.
         else:
             return existing
@@ -173,6 +195,15 @@ def install_cua() -> Path:
         if sys.platform != "win32":
             driver.chmod(0o755)
         verify(driver)
+        if mac_repl:
+            pinned_release.verify_source(driver)
+            receipt = {
+                "schema_version": 1, "platform": "darwin-arm64", "version": VERSION,
+                "source_commit": pinned_release.source_pin(), "size_bytes": downloaded,
+                "archive_sha256": expected, "executable_sha256": pinned_release.digest(driver),
+                "signing": "official",
+            }
+            return pinned_release.publish_verified_release(payload, receipt, Path(task))
         arch = "arm64" if platform.machine().lower() in {"arm64", "aarch64"} else "x64"
         directory = f"{VERSION}-{sys.platform}-{arch}-{uuid4()}"
         destination = root / directory

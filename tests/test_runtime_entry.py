@@ -24,6 +24,26 @@ def test_runtime_entry_dispatches_history_import_without_starting_acp(monkeypatc
     assert called == [True]
 
 
+def test_native_helper_returns_only_json_without_starting_acp(monkeypatch, capsys):
+    from box_agent._vendor.mac_cua.cua_adapter import cua_native
+
+    monkeypatch.setattr(sys, "argv", ["box-agent-acp", "--cua-native", "--pid", "123"])
+    monkeypatch.setattr(cua_native, "window_context", lambda pid: {"pid": pid, "status": "ok"})
+    runtime_entry.main()
+    output = capsys.readouterr()
+    assert json.loads(output.out) == {"pid": 123, "status": "ok"}
+    assert output.err == ""
+
+
+@pytest.mark.parametrize("arguments", [[], ["--pid", "abc"], ["--pid", "1", "extra"]])
+def test_native_helper_rejects_invalid_arguments(monkeypatch, capsys, arguments):
+    monkeypatch.setattr(sys, "argv", ["box-agent-acp", "--cua-native", *arguments])
+    with pytest.raises(SystemExit) as error:
+        runtime_entry.main()
+    assert error.value.code == 2
+    assert capsys.readouterr().out == ""
+
+
 @pytest.mark.parametrize(
     ("platform", "frozen", "skip_docs"),
     [
@@ -144,12 +164,18 @@ def test_runtime_entry_bootstraps_managed_mcp_config(
     assert config_path.is_file()
 
 
-@pytest.mark.parametrize('service', ['web_extract', 'cua'])
+def test_unknown_switch_exits_before_starting_acp(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["box-agent-acp", "--unknown"])
+    with pytest.raises(SystemExit, match="Unsupported ACP runtime argument"):
+        runtime_entry.main()
+
+
+@pytest.mark.parametrize("service", ["web_extract", "cua"])
 def test_runtime_entry_dispatches_mcp_without_closing_protocol_stdout(monkeypatch, tmp_path, service) -> None:
     from box_agent.mcp_servers import cua_server
 
-    module = cua_server if service == 'cua' else web_extract_server
-    argument = '--cua-mcp' if service == 'cua' else '--web-extract-mcp'
+    module = cua_server if service == "cua" else web_extract_server
+    argument = "--cua-mcp" if service == "cua" else "--web-extract-mcp"
     called: list[bool] = []
     diagnostic_stderr = io.StringIO()
     with monkeypatch.context() as context:

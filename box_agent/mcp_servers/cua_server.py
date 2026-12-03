@@ -1,9 +1,4 @@
-"""Expose the native App adapter as a stdio MCP server for Box-Agent.
-
-mac-cua wraps the same adapter in a persistent JavaScript REPL. Box-Agent has
-no REPL tool, so each App method becomes one direct MCP tool keyed by the App
-reference name returned from ``get_app``.
-"""
+"""Fixed native tools shared by Agent sessions and standalone MCP clients."""
 
 from __future__ import annotations
 
@@ -21,7 +16,7 @@ from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, ImageContent, TextContent, Tool
 
 from box_agent.plugins.cua.runtime.coordinator import SerialCoordinator
-from box_agent.plugins.cua.runtime.connection import DEFAULT_DRIVER, DRIVER_ENV, DriverConnection
+from box_agent.plugins.cua.runtime.connection import DriverConnection
 from box_agent.plugins.cua.structured_result import cua_structured_payload
 
 from box_agent.mcp_servers.cua_adapter import (
@@ -33,7 +28,6 @@ from box_agent.mcp_servers.cua_adapter import (
     data,
 )
 
-# Optional directory for raw driver call/result evidence (one JSONL per server process).
 EVIDENCE_ENV = "BOX_AGENT_CUA_EVIDENCE_DIR"
 CALL_TIMEOUT_SECONDS = 120
 
@@ -439,6 +433,7 @@ def build_server(service: CuaService, coordinator: SerialCoordinator | None = No
 
 
 def main() -> None:
+    """Keep the public stdio MCP endpoint without registering it inside Agent."""
     connection = DriverConnection.from_environment(os.environ)
     evidence = None
     if os.environ.get(EVIDENCE_ENV):

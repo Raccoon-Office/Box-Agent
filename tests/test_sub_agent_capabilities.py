@@ -50,6 +50,41 @@ class NamedMcpTool(NamedTool):
         self.server_name = server_name
 
 
+@pytest.mark.parametrize("isolated", [False, True])
+def test_managed_browser_delegation_requires_an_isolated_live_mcp_tool(isolated):
+    tool = MCPTool("managed_browser_navigate", "navigate", {"type": "object"},
+                   SimpleNamespace(), server_name="playwright",
+                   session_lease=(lambda: None) if isolated else None)
+    spec = _parse(required_tools=[tool.name])
+    spec = replace(spec, constraints=replace(spec.constraints, network=True))
+    result = CapabilityResolver().resolve(spec, parent_tools={tool.name: tool})
+    if isolated:
+        assert isinstance(result, ResolvedCapabilityBundle)
+    else:
+        assert isinstance(result, CapabilityFailure)
+        assert result.details["denied_reason"] == "browser_isolation_unavailable"
+
+
+@pytest.mark.parametrize("name,server", [
+    ("user_browser_click", "browser-gateway"),
+    ("browser_repl_js", ""), ("browser_repl_reset", ""),
+    ("cua_repl_js", ""), ("cua_repl_reset", ""),
+    ("ensure_cua_ready", ""), ("get_app", "computer-use"),
+    ("mcp__computer-use__get_app", "desktop-custom"),
+    ("read_file", "computer-use"), ("read_file", "browser-gateway"),
+])
+def test_gui_tools_cannot_be_delegated_even_with_relaxed_constraints(name, server):
+    tool = NamedMcpTool(name, server)
+    spec = _parse(required_tools=[name])
+    assert isinstance(spec, DelegationSpec)
+    spec = replace(spec, constraints=replace(
+        spec.constraints, read_only=False, network=True, external_side_effect=True,
+    ))
+    result = CapabilityResolver().resolve(spec, parent_tools={name: tool})
+    assert isinstance(result, CapabilityFailure)
+    assert result.details["denied_reason"] == "gui_delegation_disabled"
+
+
 def _parse(**overrides) -> DelegationSpec | CapabilityFailure:
     values = {"task": "Inspect the repository"}
     values.update(overrides)
@@ -636,8 +671,8 @@ def test_playwright_named_run_code_is_delegable_like_navigate() -> None:
         parent_tools={"managed_browser_run_code": run_code},
     )
 
-    assert isinstance(navigate_result, ResolvedCapabilityBundle)
-    assert isinstance(run_code_result, ResolvedCapabilityBundle)
+    for result in (navigate_result, run_code_result):
+        assert isinstance(result, ResolvedCapabilityBundle)
     assert run_code_result.resolved_tool_names == ("managed_browser_run_code",)
 
 
@@ -668,10 +703,7 @@ def test_playwright_file_upload_remains_denied(tool_name: str) -> None:
     )
 
     assert isinstance(result, CapabilityFailure)
-    assert result.details["denied_reason"] in {
-        "network_disabled",
-        "external_side_effect_disabled",
-    }
+    assert result.details["denied_reason"] in {"network_disabled", "external_side_effect_disabled"}
 
 
 def test_playwright_interact_tools_are_not_default_child_tools() -> None:

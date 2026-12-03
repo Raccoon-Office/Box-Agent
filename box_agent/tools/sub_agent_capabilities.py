@@ -104,11 +104,17 @@ BUILTIN_TOOL_CAPABILITIES: dict[str, ToolCapabilityMetadata] = {
     "obsidian_daily_note": ToolCapabilityMetadata(write=True, external_side_effect=True),
 }
 
-_PLAYWRIGHT_BLOCKED_TOOLS = frozenset(
-    {
-        "managed_browser_file_upload",
-    }
-)
+_GUI_SERVERS = frozenset({"browser-gateway", "computer-use", "cua-repl"})
+_PLAYWRIGHT_BLOCKED_TOOLS = frozenset({"managed_browser_file_upload"})
+
+
+def _is_disabled_gui_tool(name: str, tool: Tool) -> bool:
+    """Shared user tabs, desktop input and parent-owned JS stay parent-only."""
+    return (
+        name.startswith(("user_browser_", "browser_repl_", "cua_repl_", "mcp__computer-use__"))
+        or name == "ensure_cua_ready"
+        or getattr(tool, "server_name", "") in _GUI_SERVERS
+    )
 
 
 def _is_managed_browser_tool(name: str) -> bool:
@@ -141,17 +147,11 @@ def _tool_capability_metadata(name: str, tool: Tool) -> ToolCapabilityMetadata |
     if metadata is not None:
         return metadata
 
-    # MCP tool names alone are not a trustworthy security boundary. The live
-    # wrapper also records the server that supplied them, so recognize the
-    # managed Playwright server explicitly. Managed-browser tools are
-    # delegable when named; file uploads stay external-side-effect.
+    # Keep the existing explicit managed-browser grant. The session pool gives
+    # each child its own pages; a tool name alone never grants MCP authority.
     if getattr(tool, "server_name", "") == "playwright":
         if name in _PLAYWRIGHT_BLOCKED_TOOLS:
-            return ToolCapabilityMetadata(
-                read=True,
-                network=True,
-                external_side_effect=True,
-            )
+            return ToolCapabilityMetadata(read=True, network=True, external_side_effect=True)
         return ToolCapabilityMetadata(read=True, network=True)
     return None
 
@@ -565,12 +565,19 @@ def _tool_denial_reason(
     strategy: str,
     constraints: DelegationConstraints,
 ) -> str | None:
+    if _is_disabled_gui_tool(name, tool):
+        return "gui_delegation_disabled"
     if strategy == "batch_files" and name not in _BATCH_FILES_ALLOWED_TOOLS:
         return "not_allowed_by_strategy"
 
     metadata = _tool_capability_metadata(name, tool)
     if metadata is None:
         return "unknown_capability_metadata"
+
+    from .mcp_loader import MCPTool
+    if (isinstance(tool, MCPTool) and tool.server_name == "playwright"
+            and not tool.supports_isolated_browser_context):
+        return "browser_isolation_unavailable"
 
     if metadata.process and name not in DELEGABLE_PROCESS_TOOL_NAMES:
         return "process_not_delegable"

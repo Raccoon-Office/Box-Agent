@@ -497,6 +497,7 @@ class Agent:
         session_projection: SessionProjection | None = None,
         tool_interface_version: int = 1,
         connector_discovery=None,
+        require_browser_repl: bool = False,
     ):
         if type(tool_interface_version) is not int or tool_interface_version not in (1, 2):
             raise ValueError("unsupported tool interface version")
@@ -508,12 +509,17 @@ class Agent:
         self.connector_discovery = connector_discovery if self.stable_prefix else None
         self._pending_skill_catalog: Message | None = None
         self._pending_tool_restore_notice = False
+        from .plugins.repl.policy import model_tool_filter
+
+        self.require_browser_repl = require_browser_repl
+        allowed = model_tool_filter(tools, require_browser_repl=require_browser_repl)
+
         self.llm = llm_client
         self.tools = {
             tool.name: tool
             for tool in tools
-            if not deferred_mcp_loading_enabled
-            or getattr(tool, "mcp_tool_id", None) is None
+            if (not deferred_mcp_loading_enabled or getattr(tool, "mcp_tool_id", None) is None)
+            and (enable_builtin_tools or allowed(tool))
         }
         self.max_steps = max_steps
         self.tool_limits = tool_limits or ToolLimitsConfig()
@@ -567,13 +573,15 @@ class Agent:
                     get_user_mcp_runtime_statuses if deferred_mcp_loading_enabled else None
                 ),
             )
+            self.mcp_tool_exposure.model_tool_filter = allowed
+            self.tools["tool_search"].model_tool_filter = allowed
             if self.stable_prefix:
                 from .tools.tool_call_tool import CallTool
                 self.tools["call_tool"] = CallTool()
                 self.mcp_tool_exposure.enable_stable_prefix(self.tools["tool_search"])
-                self.mcp_tool_exposure._live_candidates = lambda tools=self.tools: tools
             else:
                 self.mcp_tool_exposure.bind_search_tool(self.tools["tool_search"])
+            self.mcp_tool_exposure._live_candidates = lambda tools=self.tools: tools
         self.tool_result_storage = ToolResultStorage(
             state_path('sessions')
         )

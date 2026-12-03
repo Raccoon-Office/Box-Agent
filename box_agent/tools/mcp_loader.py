@@ -1061,6 +1061,10 @@ class MCPTool(Tool):
         return self._remote_name
 
     @property
+    def supports_isolated_browser_context(self) -> bool:
+        return self._server_name == "playwright" and callable(self._session_lease)
+
+    @property
     def mcp_legacy_names(self) -> tuple[str, ...]:
         """Compatibility lookup names, never advertised as additional tools."""
         return self._legacy_names
@@ -1214,6 +1218,25 @@ class MCPTool(Tool):
         *,
         context: ToolInvocationContext | None = None,
     ) -> ToolResult:
+        if self._server_name == "browser-gateway":
+            from .browser_intent import current_browser_intent, user_tab_receipt
+
+            policy = current_browser_intent()
+            expected_tab = None
+            try:
+                if policy is not None:
+                    arguments, expected_tab = policy.prepare_call(self.name, arguments, self.parameters)
+            except ValueError as exc:
+                result = ToolResult(success=False, error=str(exc))
+                result._invocation_rejected = True
+                return result
+            result = await super().invoke(arguments, context=context)
+            if result.success and not result.permission_request:
+                try:
+                    user_tab_receipt(result, self.name, expected_tab)
+                except ValueError as exc:
+                    return ToolResult(success=False, error=str(exc))
+            return result
         if not self._is_hosted_web_search:
             return await super().invoke(arguments, context=context)
         normalized, error = self._normalize_web_search_arguments(arguments)
@@ -1286,11 +1309,15 @@ class MCPTool(Tool):
                     meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
                     meta.pop("box_agent_browser_binding", None)
                     meta.pop("box_agent_screenshot_original", None)
+                    meta.pop("box_agent_expected_page", None)
                     if self._remote_name == "browser_take_screenshot":
                         meta["box_agent_screenshot_original"] = True
                     binding = current_browser_host_binding()
                     if binding is not None:
                         meta["box_agent_browser_binding"] = binding
+                    from .browser_runtime_scope import current_browser_page_identity
+                    if identity := current_browser_page_identity():
+                        meta["box_agent_expected_page"] = identity
                     if meta:
                         call_arguments["_meta"] = meta
                     else:
@@ -2971,17 +2998,40 @@ def _build_connection(definition: ResolvedMcpServer) -> "MCPServerConnection":
 
 
 _cua_service = None  # Owned with the existing process-wide MCP registry; closed below.
+_retired_cua_servers: set[str] = set()
 
 
-def register_cua_service(service):
+def get_retired_cua_server_names() -> frozenset[str]:
+    """Share confirmed CUA identities with discovery and historical-ref guards."""
+    names = set(_retired_cua_servers)
+    if _cua_service is not None and not getattr(_cua_service, "uses_driver_tools", False):
+        names.add(_cua_service.name)
+    return frozenset(names)
+
+
+def get_cua_service():
+    """Borrow the process-owned Driver service without activating MCP tools."""
+    if _cua_service is not None and _cua_service.mcp_disabled:
+        return None
+    return _cua_service
+
+
+def register_cua_service(service, config_path=None):
     global _cua_service
     if _cua_service is not None and _cua_service is not service:
         if (_cua_service.name == service.name and _cua_service.config == service.config
-                and _cua_service.settings.tool_interface == service.settings.tool_interface):
+                and _cua_service.uses_driver_tools == service.uses_driver_tools):
             service.adapter.cleanup()
             return _cua_service
         raise RuntimeError("CUA runtime is already registered")
     _cua_service = service
+    if config_path and service is not None:
+        # Session assembly may finish before background MCP discovery starts.
+        service.mcp_disabled = True
+        try:
+            _resolve_registered_sources(str(config_path))
+        except (ValueError, OSError) as exc:
+            _warn(f"Desktop control disabled until MCP configuration can be read: {exc}")
     return service
 
 
@@ -3039,21 +3089,28 @@ def _read_registered_servers(sources: tuple[McpConfigSource, ...]) -> dict[str, 
             and not is_private_service_url(search.config["url"])
         ):
             servers.pop(HOSTED_WEB_SEARCH_SERVER_NAME)
-    cua_service = _cua_service
-    if cua_service is not None:
-        name = cua_service.name
-        config = cua_service.server_config
-        existing = servers.get(name)
-        if existing and existing.config.get("disabled"):
-            return servers  # Explicit disable always wins, including host mode.
-        # The managed runtime owns this server name. Replace legacy direct-Driver
-        # registrations with the selected interface, using the host's resolved
-        # endpoint. Publishing a second server would expose two tool contracts.
-        servers[name] = ResolvedMcpServer(
-            name=name, config=config, owner="system", config_id=name,
-            connector_id=None, connector_name=None, source_path="<runtime:cua>",
-            fingerprint=json.dumps(config, sort_keys=True),
+    # Desktop hosts may still publish the retired CUA server on every refresh.
+    # The App adapter opens its own Driver connection outside this registry.
+    from box_agent.plugins.cua.runtime.connection import is_legacy_cua_mcp
+    _retired_cua_servers.clear()
+    _retired_cua_servers.update(name for name, server in servers.items()
+                                if _determine_connection_type(server.config) == "stdio"
+                                and is_legacy_cua_mcp(server.config))
+    if _cua_service is not None:
+        disable_aliases = {"computer-use", _cua_service.name}
+        _cua_service.mcp_disabled = bool(disable_aliases & resolved.explicit_disables) or any(
+            servers[name].config.get("disabled") is True for name in disable_aliases if name in servers
         )
+        if _cua_service.uses_driver_tools:
+            name, config = _cua_service.name, _cua_service.driver_server_config
+            _retired_cua_servers.discard(name)
+            servers[name] = ResolvedMcpServer(
+                name=name, config=config, owner="system", config_id=name,
+                connector_id=None, connector_name=None, source_path="<runtime:cua>",
+                fingerprint=json.dumps(config, sort_keys=True),
+            )
+    for name in get_retired_cua_server_names():
+        servers.pop(name, None)
     return servers
 
 
@@ -3184,7 +3241,8 @@ async def load_mcp_tools_async(
                     )
                     continue
 
-                if _cua_service is not None and server_name == _cua_service.name:
+                if (_cua_service is not None and _cua_service.uses_driver_tools
+                        and server_name == _cua_service.name):
                     _record_status(server_name, "connecting", error="Call ensure_cua_ready to prepare CUA", definition=definition)
                     continue
 
@@ -3317,6 +3375,7 @@ async def cleanup_mcp_connections():
     _mcp_reconnect_locks.clear()
     _mcp_server_definitions = {}
     _mcp_sources = ()
+    _retired_cua_servers.clear()
     _mcp_source_overrides.clear()
     _mcp_credential_targets.clear()
     _mcp_status.clear()
@@ -3618,6 +3677,15 @@ async def _reconcile_mcp_sources_locked(
         before = previous.get(name)
         after = current.get(name)
         before_in_scope, after_in_scope = in_scope(before), in_scope(after)
+        # Runtime CUA definitions depend on user/system disable aliases. A
+        # scoped policy refresh must revoke (or restore) that one derived
+        # transport even though its connection remains system-owned.
+        if (_cua_service is not None and _cua_service.uses_driver_tools
+                and name == _cua_service.name and before is not None and after is not None
+                and before.owner == after.owner == "system"
+                and before.source_path == after.source_path == "<runtime:cua>"
+                and bool(before.config.get("disabled")) != bool(after.config.get("disabled"))):
+            before_in_scope = after_in_scope = True
         if not before_in_scope and not after_in_scope:
             continue
         if not after_in_scope:
@@ -3673,10 +3741,11 @@ async def _reconnect_mcp_server_locked(name: str) -> dict:
             return retired
         return {"success": False, "error": "Server is disabled", "configPath": definition.source_path}
 
-    if _cua_service is not None and name == _cua_service.name:
+    if (_cua_service is not None and _cua_service.uses_driver_tools
+            and name == _cua_service.name):
         try:
-            await _cua_service.prepare()
-        except (OSError, RuntimeError) as error:
+            await _cua_service.prepare(require_pinned=False)
+        except (OSError, RuntimeError, ValueError) as error:
             if obsolete():
                 return superseded
             _record_status(name, "failed", error=str(error), definition=definition)
