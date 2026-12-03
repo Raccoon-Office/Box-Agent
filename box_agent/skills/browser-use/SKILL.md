@@ -48,7 +48,7 @@ Follow the shared **Web Access Routing** policy before selecting a tool. There a
 - Independent managed browser automation uses Playwright MCP.
 - The user's visible real browser uses the connector and the user's existing page, login, extensions and network access.
 
-For local HTML rendering, page screenshots, layout or interaction checks, use `browser_repl_js` in managed mode unless the user specifies another browser. Browser checks do not require desktop control. If the selected browser is unavailable, report the browser issue without requesting desktop setup.
+For local HTML rendering, page screenshots, layout or interaction checks, use the managed browser unless the user specifies another browser. Browser checks do not require desktop control. If the selected browser is unavailable, report the browser issue without requesting desktop setup.
 
 After a failure, check the outcome in the selected channel. Switch only as permitted by Web Access Routing, respecting explicit choices, state dependencies and access restrictions. Start with fresh tabs and refs in the new channel.
 Stop before the final action whenever the user owns it, in either namespace. Review or personal submission alone does not select the user's browser. Sending, purchasing, publishing, deleting and submitting retain their confirmation requirements.
@@ -73,8 +73,12 @@ The outer object has two fields. All Browser inputs, including an optional
 {"tool_ref":"<returned tool_ref>","arguments_json":"{\"mode\":\"managed\",\"code\":\"var browser = await cua.getBrowser('managed'); var tab;\",\"title\":\"Connect to the managed browser\"}"}
 ```
 
-Use the mode selected by Web Access Routing on every call. If discovery returns no
-Browser REPL, report that browser control is unavailable in this session.
+Use the mode selected by Web Access Routing on every call. If the host reports
+that the Browser REPL requires repair, stop and report the reason. If no REPL
+is offered after discovery, search for the selected browser's action on
+`playwright` (managed) or `browser-gateway` (user), and use its returned schema.
+If neither entrypoint is available, report that the selected browser is unavailable.
+After a REPL action fails, recover within that entrypoint.
 
 ### Work on a single page
 

@@ -257,7 +257,10 @@ async def test_default_session_keeps_policy_when_catalog_tools_arrive(tmp_path, 
         for prompt, names in llm.requests:
             assert "tool_search" in names
             assert prompt.count("## Web Access Routing") == 1
-        assert "managed_browser_navigate" not in llm.requests[-1][1]
+        # V1 exposes always-load MCP tools directly. V2 routes them via call_tool.
+        assert ("managed_browser_navigate" in llm.requests[-1][1]) is (version == 1)
+        if discovery == "between_turns":
+            assert "managed_browser_navigate" not in llm.requests[0][1]
         assert ("call_tool" in llm.requests[-1][1]) is (version == 2)
     finally:
         await session.aclose()

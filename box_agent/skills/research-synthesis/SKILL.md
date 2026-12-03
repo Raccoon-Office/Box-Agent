@@ -116,8 +116,9 @@ simple factual lookup, one-source Q&A, or ordinary code changes.
 - Select the page-reading channel with the runtime's shared **Web Access Routing**
   policy; this Skill adds evidence requirements, not another channel priority.
   When the selected channel is the managed browser, follow `browser-use` and
-  use `browser_repl_js` in managed mode. Reuse the bound tab to verify one URL
-  at a time with `await tab.goto(url)` followed by `await tab.getState()`.
+  reuse the same tab to navigate and read one URL at a time. With
+  `browser_repl_js` in managed mode use `await tab.goto(url)` followed by `await tab.getState()`.
+  In a session exposing browser actions directly, use its navigation and snapshot tools.
   Navigation metadata alone is not a failed body read; the snapshot body is the
   evidence content bound to that URL. A body-reading result is not proof that a
   visible browser was opened. Do not route between browser modes through a

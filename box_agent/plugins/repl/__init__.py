@@ -9,10 +9,12 @@ from box_agent.plugins.descriptors import PluginDescriptor, PluginScope
 from .config import ReplConfig
 
 
-def prepare_repl(resources, *, permission_mode: str | None, cua_service=None):
+def prepare_repl(resources, *, permission_mode: str | None, cua_service=None, require_browser_repl: bool = False):
     config = ReplConfig.model_validate(resources.context.config.plugins.get("repl", {}))
     if sys.platform != "darwin" or not config.trusted_local_code:
         return
+    if require_browser_repl:
+        resources.state["require_browser_repl"] = True
     from .worker_sandbox import sandbox_available
     from .runtime import ReplRuntime, resolve_node
     from .tools import create_tools
@@ -65,11 +67,13 @@ class RunBinding:
                 runtime = tool.runtime
                 runtime.agent, runtime.turn_text = agent, self.run.options.current_turn_text
                 self.runtimes.append(runtime)
-        # Install this policy even when the session has no JS worker. Previously
-        # prepared calls and restored refs must follow the current turn's policy.
+        # Prepared calls and restored refs must follow the current session's entrypoint.
         plugins = self.run.session.config.plugins
         server = (plugins.get("cua") or {}).get("server_name", "computer-use")
-        allowed = model_tool_filter(server)
+        allowed = model_tool_filter(
+            agent.tools.values(), cua_server=server,
+            require_browser_repl=getattr(agent, "require_browser_repl", False),
+        )
         exposure = getattr(agent, "mcp_tool_exposure", None)
         if exposure is not None:
             exposure.model_tool_filter = allowed

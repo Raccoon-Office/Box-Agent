@@ -1,16 +1,26 @@
-"""REPL-only model entrypoints; internal Browser resolution stays independent."""
+"""Select model entrypoints without changing internal Browser resolution."""
 from __future__ import annotations
+
+from collections.abc import Callable, Iterable
 
 from box_agent.tools.base import Tool
 from box_agent.tools.browser_tool_names import is_browser_tool_name
 
 
-def exclude_browser_backends(tool: Tool) -> bool:
+def _is_browser_backend(tool: Tool) -> bool:
     server = getattr(tool, "server_name", "") or getattr(tool, "_server_name", "")
-    return server not in {"playwright", "browser-gateway"} and not is_browser_tool_name(tool.name)
+    return server in {"playwright", "browser-gateway"} or is_browser_tool_name(tool.name)
 
 
-def model_tool_filter(cua_server: str = "computer-use"):
+def model_tool_filter(
+    tools: Iterable[Tool], *, require_browser_repl: bool = False, cua_server: str = "computer-use",
+) -> Callable[[Tool], bool]:
+    from .tools import ReplTool
+
+    hide_browser = require_browser_repl or any(
+        isinstance(tool, ReplTool) and tool.capability == "browser" and not tool.reset
+        for tool in tools
+    )
     servers = {"computer-use", cua_server}
 
     def allowed(tool: Tool) -> bool:
@@ -18,7 +28,7 @@ def model_tool_filter(cua_server: str = "computer-use"):
         return not (
             server in servers
             or tool.name == "ensure_cua_ready"
-            or not exclude_browser_backends(tool)
+            or (hide_browser and _is_browser_backend(tool))
         )
 
     return allowed

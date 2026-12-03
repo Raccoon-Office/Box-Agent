@@ -122,7 +122,9 @@ def test_browser_intent_preloads_full_builtin_instructions() -> None:
     assert "Do not solve, outsource, or circumvent the verification" in rendered.system_prompt
     assert "submitting retain their confirmation requirements" in rendered.system_prompt
     assert "Browser checks do not require desktop control" in rendered.system_prompt
-    assert "`browser_repl_js` in managed mode" in rendered.system_prompt
+    assert "use the managed browser unless the user specifies another browser" in rendered.system_prompt
+    assert "`playwright` (managed) or `browser-gateway` (user)" in rendered.system_prompt
+    assert "Browser REPL requires repair" in rendered.system_prompt
     assert "Obtain consent before using the real browser" not in rendered.system_prompt
     assert "Ask for affirmative consent" not in rendered.system_prompt
 
