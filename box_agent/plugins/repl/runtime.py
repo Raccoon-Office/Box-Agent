@@ -127,8 +127,6 @@ class ReplRuntime:
                 url = None
                 if track and name == "managed_browser_take_screenshot":
                     url = await self._managed_page_url(cell["context"], deadline)
-                    if error := budget.screenshot_budget_error(url):
-                        raise ValueError(error)
                 token = set_browser_page_identity(expected_page)
                 try:
                     result = await invoke_tool_once(tool, args, cell["context"])

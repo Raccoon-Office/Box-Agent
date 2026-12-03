@@ -1315,12 +1315,11 @@ async def test_user_continuation_uses_only_previous_connector_tab(runtime):
 
 
 @pytest.mark.asyncio
-async def test_managed_local_qa_counts_real_operations_in_a_failing_cell(runtime):
+async def test_managed_local_qa_keeps_completed_checks_without_file_count_caps(runtime):
     import base64
     from io import BytesIO
     from PIL import Image
-    from box_agent.tools.engine.budget import ToolBudgetState, LOCAL_PAGE_SCREENSHOT_HARD_LIMIT
-    from box_agent.tools.engine.convergence import local_browser_page_key
+    from box_agent.tools.engine.budget import ToolBudgetState
     from box_agent.tools.base import ToolInvocationContext
 
     image = BytesIO()
@@ -1337,18 +1336,19 @@ async def test_managed_local_qa_counts_real_operations_in_a_failing_cell(runtime
     snapshot = RecordingTool("managed_browser_snapshot", "Preview")
     runtime.agent.tools = {t.name: t for t in (tabs, snapshot, shot)}
     budget = ToolBudgetState({}, None, None, 3)
-    budget.deliverable_verified_since_write[str(runtime.workspace / "index.html")] = False
+    deliverable = str(runtime.workspace / "index.html")
+    budget.deliverable_verified_since_write[deliverable] = False
     ctx = ToolInvocationContext(browser_qa_budget=budget)
     output = await js(runtime, "var b = await cua.getBrowser('managed'); var t = await b.getTab('current'); "
                       "await t.getScreenshot(); throw Error('later');", context=ctx)
     assert not output.success and "later" in output.error
-    assert budget.post_deliverable_browser_qa_calls == 1
-    key = local_browser_page_key(url)
-    assert budget.local_page_screenshot_counts[key] == 1
-    budget.local_page_screenshot_counts[key] = LOCAL_PAGE_SCREENSHOT_HARD_LIMIT
-    assert not (await js(runtime, "await t.getScreenshot();", context=ctx)).success
-    assert len(shot.calls) == 1
+    assert budget.deliverable_verified_since_write[deliverable]
+    assert not budget.browser_on_local_url and budget.last_local_browser_url is None
+    for _ in range(5):
+        assert (await js(runtime, "await t.getScreenshot();", context=ctx)).success
+    assert len(shot.calls) == 6
     tabs.content = "### Result\n- 0: (current) [Remote](https://example.com/)"
     assert (await js(runtime, "await t.getState(); await t.getScreenshot();", context=ctx)).success
-    assert budget.post_deliverable_browser_qa_calls == 1
-    assert budget.local_page_screenshot_counts[key] == LOCAL_PAGE_SCREENSHOT_HARD_LIMIT
+    assert len(shot.calls) == 7
+    assert budget.deliverable_verified_since_write[deliverable]
+    assert not budget.browser_on_local_url and budget.last_local_browser_url is None
