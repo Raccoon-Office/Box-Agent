@@ -490,6 +490,211 @@ def test_image_token_overlay_is_counted_once_after_usage_from_previous_request()
     assert request_input_tokens(second.messages, ()) == request_input_tokens(third.messages, ())
 
 
+def _inspection_history(index=1):
+    invocation = call("capture", index)
+    return [
+        Message(role="assistant", content="Inspect the image.", tool_calls=[invocation]),
+        Message(role="tool", name="capture", tool_call_id=invocation.id, content="Image loaded."),
+    ]
+
+
+def test_inspection_snapshot_stays_at_its_tool_step_when_work_continues():
+    from box_agent.kernel.tool_messages import validate_tool_history
+
+    context = ImageContext()
+    messages = [Message(role="system", content="system"), Message(role="user", content="Write the article.")]
+    messages.extend(_inspection_history())
+    context.register(messages[-1], [image_block()], source="image_inspect")
+    first = context.prepare(messages, llm=RecordingLLM())
+    response = Message(role="assistant", content="Image checked; continue writing.")
+    context.mark_response(response)
+    messages.extend([response, Message(role="user", content="Finish the article.")])
+    original = deepcopy(messages)
+    second = context.prepare(messages, llm=RecordingLLM())
+
+    assert second.messages[:len(first.messages)] == first.messages
+    assert second.messages[-1].content == "Finish the article."
+    assert second.messages[4].role == "user" and second.messages[4].source == "runtime"
+    assert len(image_blocks(second.messages)) == 1
+    assert messages == original and not image_blocks(messages)
+    validate_tool_history(second.messages)
+
+
+@pytest.mark.asyncio
+async def test_consecutive_inspections_keep_each_image_at_its_own_step(tmp_path):
+    class ColorImages(ImageTool):
+        parameters = {"type": "object", "properties": {"image_paths": {"type": "array", "items": {"type": "string"}}},
+                      "required": ["image_paths"]}
+
+        async def execute(self, image_paths):
+            self.calls += 1
+            return ToolResult(success=True, content=f"Image {self.calls} loaded.",
+                              image_content=[image_block("red" if self.calls == 1 else "blue")],
+                              image_source="image_inspect")
+
+    class OtherTool(Tool):
+        name = "other"
+        description = "Continue non-image work."
+        parameters = {"type": "object", "properties": {}}
+
+        async def execute(self):
+            return ToolResult(success=True, content="Other work completed.")
+
+    inspections = [call("capture", index) for index in (1, 2)]
+    for index, invocation in enumerate(inspections, 1):
+        invocation.function.arguments = {"image_paths": [f"image-{index}.png"]}
+    llm = RecordingLLM([*inspections, call("other", 3), "Article written."])
+    tool = ColorImages("image_inspect")
+    agent = make_agent(tmp_path, llm, tools=[tool, OtherTool()])
+    agent.add_user_message("Inspect both images and finish the article.")
+    await run(agent)
+
+    assert len(llm.requests) == 4 and tool.calls == 2
+    assert [len(image_blocks(request)) for request in llm.requests] == [0, 1, 2, 2]
+    last = llm.requests[-1]
+    assert last[-1].role == "tool" and last[-1].name == "other"
+    positions = [index for index, message in enumerate(last) if image_blocks([message])]
+    assert [last[index - 1].tool_call_id for index in positions] == ["call-1", "call-2"]
+    assert [block["data"] for block in image_blocks(last)] == [image_block("red")["data"], image_block("blue")["data"]]
+    assert not image_blocks(agent.messages)
+
+
+@pytest.mark.parametrize("tool_name", ["capture", "read_video"])
+def test_parallel_inspections_attach_all_images_after_the_complete_tool_batch(tool_name):
+    from box_agent.kernel.tool_messages import validate_tool_history
+
+    context = ImageContext()
+    invocations = [call(tool_name, 1), call(tool_name, 2)]
+    messages = [Message(role="user", content="Compare the images."),
+                Message(role="assistant", content="", tool_calls=invocations)]
+    for index, color in enumerate(("red", "blue"), 1):
+        message = Message(role="tool", name=tool_name, tool_call_id=f"call-{index}", content=f"Batch {index} loaded.")
+        blocks = [image_block(color), image_block("green")] if index == 1 else [image_block(color)]
+        context.register(message, blocks, source="image_inspect")
+        messages.append(message)
+    messages.append(Message(role="assistant", content="Continue the comparison."))
+    original = deepcopy(messages)
+    projection = context.prepare(messages, llm=RecordingLLM())
+
+    assert projection.messages[:4] == messages[:4]
+    assert len(image_blocks([projection.messages[4]])) == 3
+    assert projection.messages[-1].content == "Continue the comparison."
+    labels = [block["text"] for block in projection.messages[4].content if block["type"] == "text"]
+    assert "toolCallId=call-1" in labels[0] and "index=1" in labels[0]
+    assert "toolCallId=call-1" in labels[1] and "index=2" in labels[1]
+    assert "toolCallId=call-2" in labels[2] and "index=1" in labels[2]
+    assert len(projection.manifest["selected"]) == 3 and messages == original
+    validate_tool_history(projection.messages)
+
+
+@pytest.mark.asyncio
+async def test_restored_inspection_keeps_image_position_bytes_and_written_findings(tmp_path):
+    sessions = tmp_path / "sessions"
+    log = SessionLog.create(sessions, session_id="placement", cwd=tmp_path)
+    llm = RecordingLLM([call("capture"), "Written findings remain."], log)
+    agent = make_agent(tmp_path, llm, log, tools=[ImageTool("image_inspect")])
+    agent.add_user_message("Inspect and continue.")
+    await run(agent)
+    history = log.replay().messages + [Message(role="user", content="Continue writing.")]
+    before = agent.image_context.prepare(history, llm=llm)
+    log.close()
+
+    with closing(SessionLog.open(sessions, session_id="placement", cwd=tmp_path)) as restored_log:
+        restored = ImageContext(restored_log)
+        original_bytes = restored_log.path.read_bytes()
+        after = restored.prepare(restored_log.replay().messages + [history[-1]], llm=RecordingLLM())
+        assert after.messages == before.messages
+        assert after.messages[-1].content == "Continue writing."
+        assert len(image_blocks(after.messages)) == 1
+        assert any(message.content == "Written findings remain." for message in after.messages)
+        image_index = next(index for index, message in enumerate(after.messages) if image_blocks([message]))
+        assert after.messages[image_index - 1].tool_call_id == "call-1"
+        assert restored_log.path.read_bytes() == original_bytes
+        actual_llm = RecordingLLM(log=restored_log)
+        restored_tool = ImageTool("image_inspect")
+        actual_agent = make_agent(tmp_path, actual_llm, restored_log, tools=[restored_tool])
+        for text in ("Continue writing.", "Continue editing.", "Finish remaining text."):
+            actual_agent.add_user_message(text)
+            await run(actual_agent)
+        assert [len(image_blocks(request)) for request in actual_llm.requests] == [1, 1, 0]
+        assert restored_tool.calls == 0
+        for request in actual_llm.requests[:2]:
+            position = next(index for index, message in enumerate(request) if image_blocks([message]))
+            assert request[position - 1].tool_call_id == "call-1"
+            assert any(message.role == "user" and message.content == "Continue writing."
+                       for message in request[position + 1:])
+
+
+@pytest.mark.parametrize("call_id", ["not-visible", None, {"legacy": "metadata"}])
+def test_missing_inspection_step_keeps_legacy_snapshot_before_the_current_request(call_id):
+    context = ImageContext()
+    source = Message(role="tool", tool_call_id="not-visible", name="capture", content="Old image.")
+    context.register(source, [image_block()], source="image_inspect")
+    context.images[0]["toolCallId"] = call_id
+    messages = [Message(role="system", content="system"), Message(role="user", content="Continue from the summary.")]
+    projection = context.prepare(messages, llm=RecordingLLM())
+
+    assert projection.messages[0] == messages[0]
+    assert len(image_blocks([projection.messages[1]])) == 1
+    assert projection.messages[-1] == messages[-1]
+    assert len(projection.manifest["selected"]) == 1
+    assert projection.manifest["evicted"] == []
+
+
+def test_restored_inspections_use_their_source_events_when_call_ids_repeat(tmp_path):
+    with closing(SessionLog.create(tmp_path / "sessions", session_id="reused-call", cwd=tmp_path)) as log:
+        context = ImageContext(log)
+        messages = [Message(role="user", content="Compare both snapshots.")]
+        for color in ("red", "blue"):
+            messages.extend(_inspection_history())
+            context.register(messages[-1], [image_block(color)], source="image_inspect")
+        messages.append(Message(role="assistant", content="Continue writing."))
+        log.append_unlogged_messages(messages, turn=1, step=1)
+        log.flush()
+        restored = ImageContext(log)
+        projection = restored.prepare(log.replay().messages, llm=RecordingLLM())
+
+        positions = [index for index, message in enumerate(projection.messages) if image_blocks([message])]
+        assert positions == [3, 6]
+        assert [block["data"] for block in image_blocks(projection.messages)] == [
+            image_block("red")["data"], image_block("blue")["data"],
+        ]
+        assert projection.messages[-1].content == "Continue writing."
+
+
+def test_multiple_inspection_attachments_are_not_charged_again_after_recorded_usage():
+    context = ImageContext()
+    messages = [Message(role="system", content="system"), Message(role="user", content="Compare images.")]
+    for index, color in enumerate(("red", "blue"), 1):
+        messages.extend(_inspection_history(index))
+        context.register(messages[-1], [image_block(color)], source="image_inspect")
+    engine = DefaultContextEngine(image_context=context, llm=RecordingLLM())
+    first = engine.prepare_request(messages, prepared_tools=prepare_tools([]), token_limit=20000)
+    tokens = request_input_tokens(first.messages, ())
+    response = Message(role="assistant", content="Both checked.",
+                       request_only_input_tokens=first.request_only_input_tokens,
+                       usage=TokenUsage(prompt_tokens=tokens, completion_tokens=1, total_tokens=tokens + 1))
+    context.mark_response(response)
+    messages.append(response)
+    second = engine.prepare_request(messages, prepared_tools=prepare_tools([]), token_limit=20000)
+    third = engine.prepare_request(messages, prepared_tools=prepare_tools([]), token_limit=20000)
+
+    assert first.request_only_input_tokens == second.request_only_input_tokens
+    assert second.request_only_input_tokens == third.request_only_input_tokens
+    assert len(image_blocks(second.messages)) == len(image_blocks(third.messages)) == 2
+    assert request_input_tokens(second.messages, ()) == request_input_tokens(third.messages, ())
+
+
+@pytest.mark.parametrize("source", ["user_upload", "cua"])
+def test_other_image_sources_keep_their_existing_tail_projection(source):
+    context = ImageContext()
+    messages = [Message(role="user", content="Current request.")]
+    context.register(messages[0], [image_block()], source=source)
+    projection = context.prepare(messages, llm=RecordingLLM())
+    assert projection.messages[0] == messages[0]
+    assert len(image_blocks([projection.messages[-1]])) == 1
+
+
 @pytest.mark.asyncio
 async def test_exhausted_empty_response_retries_do_not_commit_a_round_or_rewrite_history(tmp_path):
     log = SessionLog.create(tmp_path, session_id="empty", cwd=tmp_path)
