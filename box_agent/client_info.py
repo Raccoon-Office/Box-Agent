@@ -45,9 +45,13 @@ def is_gateway_chat_url(url: str) -> bool:
     return _matches_gateway_path(url, _GATEWAY_CHAT_PATHS)
 
 
+def is_cloud_runtime() -> bool:
+    return os.environ.get("BOX_AGENT_RUNTIME_LOCATION", "").strip().lower() == "cloud"
+
+
 async def apply_cloud_billing_header(request: httpx.Request) -> None:
     """Classify cloud inference at send time, including retries and redirects."""
-    if os.environ.get("BOX_AGENT_RUNTIME_LOCATION", "").strip().lower() != "cloud":
+    if not is_cloud_runtime():
         return
     if request.method == "POST" and _matches_gateway_path(str(request.url), _BILLING_PATHS):
         request.headers["X-Raccoon-Client-Type"] = "web"

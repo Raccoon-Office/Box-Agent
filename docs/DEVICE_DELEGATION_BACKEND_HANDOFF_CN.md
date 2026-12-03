@@ -53,7 +53,7 @@ sequenceDiagram
     C-->>B: recorded（已写父 Session Log）
 ```
 
-**启用条件**　云客户端在 `session/new` 和 `session/resume` 中传 `_meta.device = {"version":1}`。2c 透传 ACP 请求。Box 从已有的 `params.cwd` 读取工作区名，例如 `/mnt/user/workspaces/my-project/inputs` 对应 `my-project`。恢复时沿用创建时的完整 `cwd`。桌面设备在连接建立后单独注册。
+**启用条件**　云客户端在 `session/new` 和 `session/resume` 中传 `_meta.device = {"version":1}`。2c 透传 ACP 请求。Box-Agent 进程设置 `BOX_AGENT_RUNTIME_LOCATION=cloud` 时，普通会话省略 `_meta.device` 也会加载设备工具。Box 从已有的 `params.cwd` 读取工作区名，例如 `/mnt/user/workspaces/my-project/inputs` 对应 `my-project`。恢复时沿用创建时的完整 `cwd`。桌面设备在连接建立后单独注册。
 
 启用设备协作的父会话加载全部九个工具。设备可以在建会话后上线。收到 `artifact.upload` 或带 `artifactDelivery:"cloud"` 的 start/send 时，2c 按目标设备最近一次注册的能力和当前执行授权校验，再转给源桌面。
 
