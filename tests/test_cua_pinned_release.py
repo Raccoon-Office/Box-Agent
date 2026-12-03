@@ -183,6 +183,42 @@ async def test_legacy_installed_driver_is_available_only_to_fixed_native_tools(m
         await service.close()
 
 
+@pytest.mark.asyncio
+async def test_late_daemon_availability_cannot_skip_repl_identity(tmp_path, monkeypatch):
+    from box_agent.plugins.cua import driver as adapter_module
+
+    driver = tmp_path / "driver"
+    driver.write_bytes(b"driver")
+    service = CuaService(CuaConfig(runtime=CuaRuntimeConfig(
+        enabled=True, mode="external", driver_path=str(driver), endpoint="/host/socket")))
+    monkeypatch.setattr(release, "verify_source", Mock())
+    monkeypatch.setattr(adapter_module, "sys", SimpleNamespace(platform="darwin"))
+    calls = []
+
+    async def command(*args):
+        calls.append(args)
+        if args[1] == "status":
+            return (1, "not running") if len(calls) == 1 else (0, "running")
+        if args[2] == "health_report":
+            return 0, json.dumps({"build": {"version": "0.38.0", "git_sha": "a" * 40,
+                                           "exe_sha256": release.digest(driver)}})
+        assert args[2] == "check_permissions"
+        return 0, json.dumps({"accessibility": True, "screen_recording": True})
+
+    monkeypatch.setattr(adapter_module, "command", command)
+    service.manager._start = AsyncMock()
+    try:
+        with pytest.raises(RuntimeError, match="Host CUA daemon is unavailable"):
+            await service.prepare()
+        assert len(calls) == 1
+        with pytest.raises(RuntimeError, match="identity mismatch"):
+            await service.prepare()
+        assert not any("check_permissions" in row for row in calls)
+        service.manager._start.assert_not_awaited()
+    finally:
+        await service.close()
+
+
 def test_repl_uses_pinned_install_but_preserves_explicit_host_path(monkeypatch):
     monkeypatch.delenv("BOX_AGENT_CUA_RUNTIME_CONFIG", raising=False)
     monkeypatch.setattr(release, "installed_pinned_driver", lambda: "/pinned/driver")

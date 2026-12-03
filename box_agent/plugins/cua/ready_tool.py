@@ -39,6 +39,9 @@ class CuaService:
             if code:
                 raise RuntimeError("Cannot verify host Driver identity; restart with the pinned release")
             require_build(json.loads(output).get("build", {}), Path(self.adapter.driver))
+        else:
+            # A later availability check cannot replace identity verification.
+            return False
         return await self.adapter.ready(endpoint)
 
     @property
