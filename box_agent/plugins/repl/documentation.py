@@ -50,10 +50,11 @@ For example, to read an already bound App, the arguments to `call_tool` are:
 {"tool_ref":"<returned tool_ref>","arguments_json":"{\"code\":\"await app.getAXState();\",\"title\":\"Read window\"}"}
 ```
 
-Passing `"arguments_json":{"code":"await app.getAXState();","title":"Read window"}` gives
-`Invalid arguments_json`. Putting target fields at the outer level gives
-`unexpected outer fields` when both required fields are present. Both errors occur
-before JS runs. Keep the valid reference and correct the arguments as shown above.
+The public schema requests a JSON string. Decoded JSON objects are accepted for
+compatibility; other value types give `Invalid arguments_json`. Putting target
+fields at the outer level gives `unexpected outer fields` when both required
+fields are present. These errors occur before JS runs. Keep the valid reference
+and correct the arguments as shown above.
 
 For a direct call to `cua_repl_js`, pass the same input as an object:
 

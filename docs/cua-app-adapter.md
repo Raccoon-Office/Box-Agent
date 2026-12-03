@@ -58,6 +58,6 @@ helper 由捆绑 Swift 源码通过 `xcrun swiftc` 编译，按源码哈希和�
 
 ## 使用文档与验证
 
-模型的工具使用说明见 [mac-cua](../box_agent/skills/mac-cua/SKILL.md)，Office 打开、保存、选择及修改文本的流程见 [office-gui-basics](../box_agent/skills/office-gui-basics/SKILL.md)。
+模型的工具使用说明见 [computer-use](../box_agent/skills/computer-use/SKILL.md)，Office 打开、保存、选择及修改文本的流程见 [office-gui-basics](../box_agent/skills/office-gui-basics/SKILL.md)。
 
 回归测试使用 fake Driver、模拟 helper 和 MCP 内存传输，覆盖观察与 token 生命周期、附加窗口关系、后台路由、未知结果不重放、输入修饰键、同名注册覆盖、取消及资源关闭。Swift 编译和 Python 测试不能代替真实桌面结果。此次 PR 的后台编辑 C2C 由用户执行；PR 整理后的源码和注册变化需要重新构建运行包才会进入已安装客户端。

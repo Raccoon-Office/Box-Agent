@@ -107,6 +107,7 @@ def test_native_guides_show_decodable_call_envelope_and_distinct_recovery_paths(
         assert target["code"].startswith(("var targetApp =", "await app."))
         assert target["title"]
         assert "Invalid arguments_json" in guide
+        assert "Decoded JSON objects are accepted" in guide
         assert "app.typeText(newStem)" in guide
         menu = guide.split("TargetUnverified", 1)[1].split("\n|", 1)[0].split("\n-", 1)[0]
         assert "Down" in menu and "Up" in menu and "Return" in menu
