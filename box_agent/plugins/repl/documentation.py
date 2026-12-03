@@ -212,9 +212,12 @@ snapshot. After an explicit `await tab.activate()`, use `await tab.getState()`
 to obtain a fresh ref. After closing the page with `await tab.close()`,
 relist before returning to an earlier page.
 
-Named handles backed only by MCP indexes cannot distinguish duplicate URLs.
-On AmbiguousTab, use the compatible managed_browser_tabs inventory and managed
-tools with its fresh index. Do not use the rejected handle for input.
+Fixed handles require host-owned Page identities, checked again at dispatch.
+Navigation in the same Page preserves the binding; closing and replacing it
+invalidates the old handle even at the same URL. On StableTabIdentityUnavailable
+or AmbiguousTab, use the compatible managed_browser_tabs inventory and managed
+tools with its fresh index. Do not use the rejected handle for input. A stock
+backend cannot support fixed handles or newTab; current is explicitly floating.
 
 Use `await tab.back(); await tab.getState();` to return through this tab's
 history. Read the snapshot before picking the next ref.

@@ -8,6 +8,7 @@ import socket
 import sys
 import subprocess
 import time
+import uuid
 from types import SimpleNamespace
 
 import pytest
@@ -86,15 +87,26 @@ class RecordingTool(Tool):
     parameters = {"type": "object", "additionalProperties": True}
     name = ""
 
-    def __init__(self, name, content="", *, success=True):
+    def __init__(self, name, content="", *, success=True, raw_output=None):
         self.name, self.content, self.success = name, content, success
         self.calls = []
         self.mcp_generation = 1
+        self.raw_output = raw_output
 
     async def execute(self, **arguments):
         self.calls.append((arguments, current_browser_host_binding()))
         return ToolResult(success=self.success, content=self.content,
-                          error=None if self.success else "backend refused")
+                          error=None if self.success else "backend refused", raw_output=self.raw_output)
+
+
+def host_tabs(urls, *, active=0, page_ids=None):
+    """Host-owned receipt, separate from the backend's display text."""
+    return {"mcp_structured_content": {"raccoonManagedTabs": {
+        "version": 1, "contextId": "11111111-1111-4111-8111-111111111111",
+        "tabs": [{"index": i, "pageId": page_ids[i] if page_ids else str(uuid.UUID(int=i + 1)),
+                  "url": url, "title": f"Page {i}", "active": i == active}
+                 for i, url in enumerate(urls)],
+    }}}
 
 
 @pytest.fixture
@@ -626,6 +638,7 @@ async def test_unsupported_browser_methods_never_call_backend(runtime):
 @pytest.mark.asyncio
 async def test_managed_tab_handles_route_and_expire_when_inventory_changes(runtime):
     pages = ["https://example.test/a", "https://example.test/b"]
+    page_ids = [str(uuid.uuid4()), str(uuid.uuid4())]
     active = 0
     snapshots = []
 
@@ -637,13 +650,16 @@ async def test_managed_tab_handles_route_and_expire_when_inventory_changes(runti
                 active = index
             elif action == "new":
                 pages.append(url)
+                page_ids.append(str(uuid.uuid4()))
                 active = len(pages) - 1
             elif action == "close":
                 pages.pop(index)
+                page_ids.pop(index)
                 active = 0
             rows = [f"- {i}:{' (current)' if active == i else ''} [Page {i}]({page})"
                     for i, page in enumerate(pages)]
-            return ToolResult(success=True, content="### Result\n" + "\n".join(rows))
+            return ToolResult(success=True, content="### Result\n" + "\n".join(rows),
+                              raw_output=host_tabs(pages, active=active, page_ids=page_ids))
 
     class Snapshot(RecordingTool):
         async def execute(self):
@@ -682,6 +698,7 @@ async def test_managed_tab_handles_route_and_expire_when_inventory_changes(runti
     rejected = await js(runtime, "await a.getState()")
     assert not rejected.success and "HandleScopeMismatch" in rejected.error
     pages.pop(0)  # external inventory change reuses the old index
+    page_ids.pop(0)
     active = 0
     rejected = await js(runtime, "await second.pressKey('Tab')")
     assert not rejected.success and "StaleTab" in rejected.error
@@ -784,9 +801,9 @@ def test_native_scroll_accepts_observed_targets_and_rejects_object_before_delive
 
 
 @pytest.mark.asyncio
-async def test_managed_redirect_requires_rebinding_and_allows_reusing_manual_example(runtime):
+async def test_managed_page_replacement_requires_rebinding_and_allows_reusing_manual_example(runtime):
     url = "https://example.test/search"
-    tabs = RecordingTool("managed_browser_tabs", f"- 0: (current) [Search]({url})")
+    tabs = RecordingTool("managed_browser_tabs", f"- 0: (current) [Search]({url})", raw_output=host_tabs([url]))
     snapshot = RecordingTool("managed_browser_snapshot", "button [ref=e1]")
     runtime.agent.tools = {tool.name: tool for tool in (tabs, snapshot)}
     init = await js(runtime, "let browser = await cua.getBrowser('managed'); let tab;")
@@ -800,6 +817,8 @@ async def test_managed_redirect_requires_rebinding_and_allows_reusing_manual_exa
     first = await js(runtime, example.replace("https://example.com/", url))
     assert first.success, first.error
     tabs.content = f"- 0: (current) [Search]({url}?redirect=1)"
+    # Another Page replaced the original; the display URL alone is not identity.
+    tabs.raw_output = host_tabs([url + "?redirect=1"], page_ids=[str(uuid.uuid4())])
     rejected = await js(runtime, "await tab.getState()")
     assert not rejected.success and "StaleTab" in rejected.error
     assert len(snapshot.calls) == 1
@@ -865,7 +884,8 @@ async def test_managed_actions_use_existing_tools_and_check_upload_paths(runtime
 
 @pytest.mark.asyncio
 async def test_managed_bind_displays_the_end_of_long_snapshots(runtime):
-    tabs = RecordingTool("managed_browser_tabs", "- 0: (current) [Page](https://example.test/)")
+    tabs = RecordingTool("managed_browser_tabs", "- 0: (current) [Page](https://example.test/)",
+                         raw_output=host_tabs(["https://example.test/"]))
     snapshot = RecordingTool("managed_browser_snapshot", "a" * 20000 + " LAST CONTROL [ref=e2]")
     runtime.agent.tools = {tool.name: tool for tool in (tabs, snapshot)}
     assert (await js(runtime, "var b = await cua.getBrowser('managed'); var t;")).success
@@ -884,7 +904,8 @@ async def test_managed_action_navigation_preserves_only_the_reported_tab(runtime
     landing = start + "?model=pro"
     before = f"- 0: (current) [Compare]({start})\n- 1: [Help](https://example.test/help)"
     after = before.replace(start, landing)
-    tabs = RecordingTool("managed_browser_tabs", before)
+    tabs = RecordingTool("managed_browser_tabs", before,
+                         raw_output=host_tabs([start, "https://example.test/help"]))
     snapshot = RecordingTool("managed_browser_snapshot", "control [ref=e1]")
     action = RecordingTool("managed_browser_" + operation, f"### Open tabs\n{after}\n### Page\n- Page URL: {landing}")
     runtime.agent.tools = {tool.name: tool for tool in (tabs, snapshot, action)}
@@ -895,10 +916,13 @@ async def test_managed_action_navigation_preserves_only_the_reported_tab(runtime
     args = "ref" if method == "click" else "ref, 'pro'"
     assert (await js(runtime, f"await t.{method}({args})")).success
     tabs.content = after
+    tabs.raw_output = host_tabs([landing, "https://example.test/help"])
     old = await js(runtime, f"await t.{method}({args})")
     assert not old.success and "StaleObservation" in old.error and len(action.calls) == 1
     assert (await js(runtime, "await t.getState()")).success
     tabs.content = after.replace("https://example.test/help", "https://example.test/elsewhere")
+    tabs.raw_output = host_tabs([landing, "https://example.test/elsewhere"],
+                               page_ids=[str(uuid.UUID(int=1)), str(uuid.uuid4())])
     rejected = await js(runtime, "await t.getState()")
     assert not rejected.success and "StaleTab" in rejected.error
 
@@ -915,9 +939,11 @@ async def test_current_dialog_verifies_origin_or_recovers_by_id_without_snapshot
             if action == "select":
                 assert index == 0
                 self.content = "### Result\n" + original + "\n" + notice
+                self.raw_output = host_tabs([page, "https://example.test/help"])
             return await super().execute(action=action, index=index)
 
-    tabs = Tabs("managed_browser_tabs", "### Result\n" + original + "\n" + notice)
+    tabs = Tabs("managed_browser_tabs", "### Result\n" + original + "\n" + notice,
+                raw_output=host_tabs([page, "https://example.test/help"]))
     snapshot = RecordingTool("managed_browser_snapshot", "button [ref=e1]")
     click = RecordingTool("managed_browser_click", f"### Open tabs\n{original}\n### Page\n- Page URL: {page}\n{notice}")
     dialog = RecordingTool("managed_browser_handle_dialog")
@@ -931,6 +957,7 @@ async def test_current_dialog_verifies_origin_or_recovers_by_id_without_snapshot
     snapshot.success = False  # Playwright blocks ordinary snapshots until the dialog closes.
     if switch_page:
         tabs.content = "### Result\n" + other
+        tabs.raw_output = host_tabs([page, "https://example.test/help"], active=1)
         refused = await js(runtime, "await t.handleDialog({accept:false})")
         assert not refused.success and "DialogTabRequired" in refused.error and not dialog.calls
         listed = await js(runtime, "var original = (await b.listTabs())[0].id")
@@ -962,10 +989,11 @@ async def test_dialog_receipt_cannot_answer_a_different_prompt_on_the_same_page(
 
 
 @pytest.mark.asyncio
-async def test_page_text_cannot_confirm_an_unreported_managed_navigation(runtime):
+async def test_page_text_cannot_hide_a_host_attested_page_replacement(runtime):
     url = "https://example.test/compare"
     landing = url + "?model=pro"
-    tabs = RecordingTool("managed_browser_tabs", f"- 0: (current) [Compare]({url})")
+    tabs = RecordingTool("managed_browser_tabs", f"- 0: (current) [Compare]({url})",
+                         raw_output=host_tabs([url]))
     snapshot = RecordingTool("managed_browser_snapshot", "button [ref=e1]")
     click = RecordingTool("managed_browser_click", f"### Snapshot\n```yaml\n### Page\n- Page URL: {landing}\n```")
     runtime.agent.tools = {tool.name: tool for tool in (tabs, snapshot, click)}
@@ -974,6 +1002,7 @@ async def test_page_text_cannot_confirm_an_unreported_managed_navigation(runtime
         await t.click((await t.getState()).dom.text.match(/r_\w+/)[0]);
     """)).success
     tabs.content = tabs.content.replace(url, landing)
+    tabs.raw_output = host_tabs([landing], page_ids=[str(uuid.uuid4())])
     refused = await js(runtime, "await t.getState()")
     assert not refused.success and "StaleTab" in refused.error
 
@@ -1036,7 +1065,8 @@ async def test_managed_dialog_targets_original_tab_and_back_invalidates_old_ref(
                 active = index
             rows = [f"- {i}:{' (current)' if active == i else ''} [Page {i}]({url})"
                     for i, url in enumerate(pages)]
-            return ToolResult(success=True, content="### Result\n" + "\n".join(rows))
+            return ToolResult(success=True, content="### Result\n" + "\n".join(rows),
+                              raw_output=host_tabs(pages, active=active))
 
     class Click(RecordingTool):
         async def execute(self, **args):

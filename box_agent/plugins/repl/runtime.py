@@ -18,7 +18,9 @@ from anyio import fail_after, move_on_after
 
 from box_agent.tools.base import ToolInvocationContext, ToolResult, check_tool_cancellation
 from box_agent.tools.browser_intent import BrowserToolIntentPolicy, user_tab_receipt
-from box_agent.tools.browser_runtime_scope import current_browser_host_binding
+from box_agent.tools.browser_runtime_scope import (
+    current_browser_host_binding, set_browser_page_identity, reset_browser_page_identity,
+)
 from box_agent.tools.engine.execution import invoke_tool_once
 from .browser import BrowserBackend, active_tab_url, managed_screenshot
 
@@ -95,7 +97,7 @@ class ReplRuntime:
             return active_tab_url(result)
         return None
 
-    async def _invoke(self, realm, name, args, deadline, expected):
+    async def _invoke(self, realm, name, args, deadline, expected, *, expected_page=None):
         cell = realm.cell
         async with self.operation_lock:
             if cell is None or cell["cancelled"].is_set() or time.monotonic() >= deadline:
@@ -127,7 +129,11 @@ class ReplRuntime:
                     url = await self._managed_page_url(cell["context"], deadline)
                     if error := budget.screenshot_budget_error(url):
                         raise ValueError(error)
-                result = await invoke_tool_once(tool, args, cell["context"])
+                token = set_browser_page_identity(expected_page)
+                try:
+                    result = await invoke_tool_once(tool, args, cell["context"])
+                finally:
+                    reset_browser_page_identity(token)
                 if result.success and not result.permission_request:
                     if name == "managed_browser_take_screenshot":
                         result.image_content = [await asyncio.to_thread(managed_screenshot, result)]
@@ -147,7 +153,7 @@ class ReplRuntime:
         from .documentation import manual
         from .worker_sandbox import sandbox_command
 
-        def invoke(name, args, deadline, expected):
+        def invoke(name, args, deadline, expected, *, expected_page=None):
             cell = realm.cell
             if cell is None or cell["cancelled"].is_set():
                 raise ValueError("CellEnded: operation was not dispatched")
@@ -155,7 +161,7 @@ class ReplRuntime:
             # context from the first persistent REPL call.
             future = cell["contextvars"].copy().run(
                 asyncio.run_coroutine_threadsafe,
-                self._invoke(realm, name, args, deadline, expected), cell["loop"],
+                self._invoke(realm, name, args, deadline, expected, expected_page=expected_page), cell["loop"],
             )
             try:
                 return future.result(timeout=max(0.001, deadline - time.monotonic()))
