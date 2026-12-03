@@ -1197,6 +1197,68 @@ async def test_cancelled_cell_does_not_leave_running_worker(runtime):
 
 
 @pytest.mark.asyncio
+async def test_large_worker_reply_arrives_intact_and_keeps_reader_usable(runtime):
+    snapshot = RecordingTool("managed_browser_snapshot", "button [ref=e1]")
+    runtime.agent.tools = {snapshot.name: snapshot}
+    assert (await js(runtime, "var b = await cua.getBrowser('managed'); var t = await b.getTab('current');")).success
+    snapshot.content = "界" * (2 * 1024 * 1024)
+    result = await js(runtime, "nodeRepl.write((await t.getState()).dom.text.length);", timeout_ms=5000)
+    assert result.success and result.content.endswith(f"\n{len(snapshot.content)}")
+    assert result.content.count("界") == len(snapshot.content)
+    assert (await js(runtime, "nodeRepl.write(42)")).content == "42"
+    assert len(snapshot.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_externally", [False, True], ids=["deadline", "cancelled"])
+async def test_backpressured_worker_reply_releases_cell_and_allows_recovery(runtime, cancel_externally):
+    import threading
+
+    started = asyncio.Event()
+
+    class Snapshot(RecordingTool):
+        async def execute(self, **arguments):
+            started.set()
+            return await super().execute(**arguments)
+
+    snapshot = Snapshot("managed_browser_snapshot", "button [ref=e1]")
+    runtime.agent.tools = {snapshot.name: snapshot}
+    assert (await js(runtime, "var b = await cua.getBrowser('managed'); var t = await b.getTab('current');")).success
+    snapshot.content = "x" * (2 * 1024 * 1024)
+    started.clear()
+    rescued = threading.Event()
+
+    def rescue_blocked_test():
+        rescued.set()
+        service = runtime.realms["managed"].service
+        if service is not None and service.worker is not None:
+            service.worker.kill()
+
+    watchdog = threading.Timer(2, rescue_blocked_test)
+    watchdog.daemon = True
+    watchdog.start()
+    before = time.monotonic()
+    try:
+        task = asyncio.create_task(js(runtime, "t.getState(); while (true) {}",
+                                      timeout_ms=5000 if cancel_externally else 100))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        if cancel_externally:
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            result = await task
+            assert not result.success and "timed out" in result.error
+    finally:
+        watchdog.cancel()
+    assert not rescued.is_set(), "normal deadline/cancellation required forcibly killing the worker"
+    assert time.monotonic() - before < 1.5
+    assert (await js(runtime, "nodeRepl.write(42)")).content == "42"
+    assert len(snapshot.calls) == 2
+
+
+@pytest.mark.asyncio
 async def test_two_sessions_never_share_js_state(tmp_path, runtime):
     other = ReplRuntime(node=runtime.node, workspace=tmp_path)
     other.agent = SimpleNamespace(tools={}, messages=[])

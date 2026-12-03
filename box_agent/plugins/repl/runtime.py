@@ -5,9 +5,12 @@ import asyncio
 import contextvars
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+import json
 from pathlib import Path
 import os
 import shutil
+import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -193,7 +196,33 @@ class ReplRuntime:
 
         script = Path(native.__file__).with_name("cua_repl.mjs")
         env_keys = ("LANG",) if self.sandboxed else ("PATH", "LANG", "TMPDIR")
-        return ReplService(
+
+        class BoundedReplService(ReplService):
+            def send(self, value):
+                # Bound every worker frame by the owning cell, including replies
+                # to JS that dispatched a call and then stopped reading.
+                cell = realm.cell
+                pending = memoryview((json.dumps(value, ensure_ascii=False) + "\n").encode())
+                while pending:
+                    if cell is None or cell["cancelled"].is_set() or self.cancelled.is_set():
+                        raise RuntimeError("Cell cancelled; dispatched effects may be unknown. Observe before retrying.")
+                    remaining = cell["deadline"] - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("JS reply delivery timed out; already dispatched effects may be unknown. Session reset; do not replay.")
+                    try:
+                        # A kernel send timeout bounds even large AF_UNIX writes
+                        # without changing the reader's blocking makefile mode.
+                        micros = max(1, min(100_000, int(remaining * 1_000_000)))
+                        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO,
+                                                   struct.pack("ll", 0, micros))
+                        sent = self.connection.send(pending)
+                    except (BlockingIOError, InterruptedError):
+                        continue
+                    if not sent:
+                        raise EOFError("JS worker closed")
+                    pending = pending[sent:]
+
+        return BoundedReplService(
             driver, self.node, script,
             worker_command=sandbox_command(self.node, script) if self.sandboxed else None,
             evidence_dir=evidence_dir,
@@ -233,6 +262,7 @@ class ReplRuntime:
                 realm.service = self._service(capability, mode, realm)
             realm.cell = {"loop": asyncio.get_running_loop(), "contextvars": contextvars.copy_context(),
                           "context": context or ToolInvocationContext(), "cancelled": threading.Event(),
+                          "deadline": time.monotonic() + timeout_ms / 1000,
                           "receipts": []}
             task = asyncio.create_task(asyncio.to_thread(realm.service.execute, code, title, timeout_ms))
             try:
