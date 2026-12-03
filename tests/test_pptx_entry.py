@@ -155,13 +155,13 @@ def test_design_author_receives_native_review_and_figure_selection_instructions(
     assert 'strategy="native"' in author and "当前写稿 Agent" in author
 
 
-def test_design_delivery_uses_the_current_deck_review(loader):
+def test_design_delivery_follows_the_current_deck_publish_receipt(loader):
     skill = loader.get_skill("sn-ppt-dsl")
     qa = (skill.skill_path.parent / "references" / "qa.md").read_text(encoding="utf-8")
     delivery = skill.content.split("## 修改、恢复与交付", 1)[1].split("\n## ", 1)[0]
     for instructions in (delivery, qa.split("## 修改后复查", 1)[1]):
         assert "Harness" not in instructions
-        for term in ("visual_review=passed", "`complete`", "`partial`", "publish_artifact"):
+        for term in ("next_action=publish", "delivery_path", "publish_artifact", "工作稿"):
             assert term in instructions
 
 

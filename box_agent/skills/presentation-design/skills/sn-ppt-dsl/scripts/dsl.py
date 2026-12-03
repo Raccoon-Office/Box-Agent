@@ -345,7 +345,7 @@ def active_preview(pptx: Path) -> Path:
             data = json.loads(report.read_text(encoding="utf-8"))
             preview = preview_path(pptx, data["preview_directory"])
             if data.get("source_sha256") == file_hash(pptx) and preview.is_dir():
-                _manifest(pptx, preview)
+                _manifest(pptx, preview, require_text_verification=False)
                 return preview
         except (OSError, ValueError, KeyError, TypeError):
             pass
@@ -355,7 +355,7 @@ def active_preview(pptx: Path) -> Path:
     for candidate in [initial, *candidates]:
         if candidate.is_dir():
             try:
-                _manifest(pptx, candidate)
+                _manifest(pptx, candidate, require_text_verification=False)
                 return candidate
             except (OSError, ValueError, KeyError, TypeError):
                 pass
@@ -382,9 +382,16 @@ def main() -> int:
     parser.add_argument("--finding", default="")
     parser.add_argument("--evidence-image", action="append", default=[])
     parser.add_argument("--source-file", action="append", default=[])
+    parser.add_argument("--issue-kind", choices=["data_error", "missing_content", "text_overlap", "relation_error", "visual_polish"],
+                        help="review --status fix 的具体问题类型；硬伤纠错需绑定已登记问题")
+    parser.add_argument("--critical", action="store_true", help="repair-start：开启整册唯一一次集中硬伤纠错")
     args = parser.parse_args()
     source = args.input.expanduser().resolve()
     try:
+        if args.critical and args.command != "repair-start":
+            raise DeckError("--critical 只用于 repair-start")
+        if args.issue_kind and (args.command != "review" or args.status != "fix"):
+            raise DeckError("--issue-kind 只用于 review --status fix")
         if args.command == "submit":
             if not args.pages or len(args.pages) != 1:
                 raise DeckError("submit 用 --pages 指定一个页码；可在同一模型回复中批量提交")
@@ -415,7 +422,7 @@ def main() -> int:
             return 0
         if args.command == "repair-start":
             from repair import begin_repair
-            result = begin_repair(source, args.pages)
+            result = begin_repair(source, args.pages, critical=args.critical)
             print(json.dumps(result, ensure_ascii=False))
             return 0
         if args.command in {"verify", "preview", "review"}:
@@ -431,14 +438,20 @@ def main() -> int:
             if args.command == "preview":
                 preview = preview_path(source, args.output) if args.output else active_preview(source)
                 result["preview"] = preview_pptx(source, preview, args.batch_size)
+                if result["preview"].get("ok") is False:
+                    result.update(ok=False, code=result["preview"].get("failure_code", "preview_failed"),
+                                  visual_review="needs_text_verification", next_action="inspect_text_diagnostics")
+                    save_json(args.report or source.parent / "qa" / "preview.json", result)
+                    print(json.dumps(result, ensure_ascii=False), file=sys.stderr)
+                    return 1
             elif args.command == "review":
                 preview = preview_path(source, args.output) if args.output else active_preview(source)
                 result.update(record_review(source, preview, args.pages, args.status,
-                                            args.finding, args.evidence_image, args.source_file))
+                                            args.finding, args.evidence_image, args.source_file, issue_kind=args.issue_kind))
             result["visual_review"] = current_review_status(source)
             from repair import unresolved_issues
             result["repair_issues"] = unresolved_issues(source)
-            if args.command in {"verify", "review"} and result["visual_review"] == "passed" and not result["repair_issues"]:
+            if args.command in {"verify", "preview", "review"} and result["visual_review"] == "passed" and not result["repair_issues"]:
                 from delivery import keep_reviewed
                 report = json.loads((source.parent / "qa" / "visual_review.json").read_text(encoding="utf-8"))
                 if report["source_sha256"] != result["sha256"]:
@@ -450,6 +463,50 @@ def main() -> int:
                     result.update({key: review[key] for key in ("reviewed_final_pages", "fix_pages", "pending_pages")})
                 else:
                     result.update({"reviewed_final_pages": [], "fix_pages": [], "pending_pages": list(range(1, result["slides"] + 1))})
+            from repair import load_ledger
+            ledger = load_ledger(source)
+            result["repair_budget"] = {
+                "max_ordinary_attempts_per_page": ledger.get("max_attempts_per_page", 2),
+                "critical_repair_available": not bool(ledger.get("critical_repair")),
+                "critical_repair": ledger.get("critical_repair"),
+            }
+            if result.get("delivery_path") and not changed:
+                result["next_action"] = "publish"
+            elif result.get("text_verification_failed_pages"):
+                result["next_action"] = "repair_recorded_issues"
+            elif result["pending_pages"]:
+                result["next_action"] = "inspect_pending_pages"
+            elif any(issue["status"] == "exhausted" for issue in result["repair_issues"]):
+                result["next_action"] = "review_critical_eligibility" if not ledger.get("critical_repair") else "deliver_partial"
+            elif result["repair_issues"] or result.get("unbuilt_pages"):
+                result["next_action"] = "repair_recorded_issues"
+            else:
+                result["next_action"] = "deliver_partial"
+            if result["next_action"] == "inspect_pending_pages":
+                from review import _manifest
+                preview = preview_path(source, args.output) if args.output else active_preview(source)
+                if not (preview / "manifest.json").is_file():
+                    result["next_action"] = "preview"
+                else:
+                    manifest = _manifest(source, preview, require_text_verification=False)
+                    if not manifest["text_verification"]["ok"]:
+                        result["next_action"] = "inspect_text_diagnostics"
+                        result["preview"] = preview_pptx(source, preview, args.batch_size)
+                    else:
+                        from verify import text_verification_current
+                        if not text_verification_current(manifest["text_verification"]):
+                            result["next_action"] = "preview"
+                        else:
+                            pending = set(result["pending_pages"])
+                            result["pages_to_inspect"] = [
+                                {"page": page["page"], "inspect": str(preview / page.get("view_file", page["file"])),
+                                 "risks": page["risks"]}
+                                for page in manifest["pages"] if page["page"] in pending
+                            ]
+                            from verify import review_targets
+                            targets = review_targets(preview, manifest)
+                            result["batches"] = [batch for batch in targets["batches"] if pending.intersection(batch["pages"])]
+                            result["risk_images"] = [image for image in targets["risk_images"] if pending.intersection(image["pages"])]
             if args.command == "preview":
                 save_json(args.report or source.parent / "qa" / "preview.json", result)
             if args.report:
@@ -487,6 +544,7 @@ def main() -> int:
             record_build(output, repair_plan)
             result.pop("texts", None)
             result.update({"output": str(output), "source_sha256": payload["source_sha256"], "report": str(report_path)})
+            result["next_action"] = "preview"
             result["verification"]["file"] = str(output)
             result.setdefault("slide_source_sha256", {})
             if source.is_dir():
@@ -522,6 +580,8 @@ def main() -> int:
         return 0
     except (DeckError, ValueError, OSError, subprocess.SubprocessError) as exc:
         error = {"ok": False, "error": str(exc)}
+        if isinstance(getattr(exc, "details", None), dict):
+            error.update(exc.details)
         if args.command == "build":
             prior = (args.output or (source if source.is_dir() else source.parent) / "presentation.pptx").resolve()
             if prior.is_file():
