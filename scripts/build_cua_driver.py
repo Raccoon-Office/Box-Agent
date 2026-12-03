@@ -16,12 +16,20 @@ import shutil
 import subprocess
 import tarfile
 
+try:
+    import tomllib
+except ImportError:
+    import tomli as tomllib
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
     with path.open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def build(repo: Path, output: Path, *, identity: str, offline: bool, target_dir: Path | None = None) -> Path:
@@ -59,7 +67,6 @@ def build(repo: Path, output: Path, *, identity: str, offline: bool, target_dir:
     destination = app / "Contents/MacOS/cua-driver"
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(binary, destination)
-    import tomllib
     version = tomllib.loads((rust / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     plist_path = app / "Contents/Info.plist"
     info = plistlib.loads(plist_path.read_bytes())

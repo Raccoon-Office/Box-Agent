@@ -11,6 +11,19 @@ from box_agent.plugins.cua.config import CuaConfig, CuaRuntimeConfig
 from box_agent.plugins.cua.ready_tool import CuaService, create_cua_service
 
 
+def test_driver_builder_hash_and_toml_support_python310(tmp_path, monkeypatch):
+    import hashlib
+    import runpy
+
+    builder = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/build_cua_driver.py"))
+    monkeypatch.delattr(hashlib, "file_digest", raising=False)
+    source = tmp_path / "source"
+    source.write_bytes(b"driver-build-fixture")
+    assert builder["sha256"](source) == hashlib.sha256(source.read_bytes()).hexdigest()
+    version = builder["tomllib"].loads('[workspace.package]\nversion = "0.38.0"\n')
+    assert version["workspace"]["package"]["version"] == "0.38.0"
+
+
 @pytest.fixture
 def package(tmp_path, monkeypatch):
     monkeypatch.setattr("sys.platform", "darwin")
