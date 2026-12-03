@@ -12,7 +12,6 @@ import pytest
 
 from box_agent.tools import jupyter_tool
 from box_agent.tools.jupyter_tool import (
-    InProcessKernelSession,
     JupyterKernelSession,
     JupyterSandboxTool,
     SandboxEnvironment,
@@ -92,6 +91,9 @@ async def test_cancelled_sandbox_preparation_terminates_child() -> None:
 @pytest.mark.asyncio
 async def test_kernel_readiness_does_not_block_host_event_loop(tmp_path, monkeypatch):
     import jupyter_client
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from box_agent.tools import bash_windows_job
     from jupyter_client.kernelspec import KernelSpec
     heartbeat = threading.Event()
     class Client:
@@ -100,6 +102,7 @@ async def test_kernel_readiness_does_not_block_host_event_loop(tmp_path, monkeyp
         def wait_for_ready(self, timeout):
             assert heartbeat.wait(0.5), "host event loop was blocked by readiness wait"
     class Manager:
+        provisioner = SimpleNamespace(pid=123)
         async def _async_start_kernel(self, **kwargs):
             pass
         def client(self):
@@ -110,6 +113,10 @@ async def test_kernel_readiness_does_not_block_host_event_loop(tmp_path, monkeyp
         def _subprocess_env(self, **kwargs):
             return {}
     monkeypatch.setattr(jupyter_client, "KernelManager", Manager)
+    monkeypatch.setattr(bash_windows_job, "WindowsCommandJob", Mock())
+    monkeypatch.setattr(jupyter_tool, "assign_pid_to_job", lambda pid: None)
+    monkeypatch.setattr(jupyter_tool.os, "getpgid", lambda pid: pid, raising=False)
+    monkeypatch.setattr(jupyter_tool.os, "getpgrp", lambda: 999, raising=False)
     monkeypatch.setattr(KernelSpec, "from_resource_dir", lambda _: object())
     monkeypatch.setattr(JupyterKernelSession, "_patch_provisioner_factory", staticmethod(lambda: None))
     session = JupyterKernelSession("s", tmp_path, Environment())
@@ -585,7 +592,7 @@ async def test_execute_code_runs_silently_when_scratch_is_denied(tmp_path, monke
     assert not scratch.path.exists()
 
 
-def test_frozen_without_host_python_keeps_in_process_fallback(
+def test_frozen_without_host_python_requires_a_cancellable_runtime(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -594,6 +601,5 @@ def test_frozen_without_host_python_keeps_in_process_fallback(
     env = SandboxEnvironment(base_dir=tmp_path / "sandbox")
     tool = JupyterSandboxTool(workspace_dir=str(tmp_path / "workspace"))
 
-    session = tool._create_session("session", tmp_path / "workspace", env)
-
-    assert isinstance(session, InProcessKernelSession)
+    with pytest.raises(RuntimeError, match="ISOLATED_KERNEL_UNAVAILABLE"):
+        tool._create_session("session", tmp_path / "workspace", env)

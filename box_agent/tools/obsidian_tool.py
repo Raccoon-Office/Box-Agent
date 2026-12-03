@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .base import Tool, ToolResult
+from .process_cleanup import await_cleanup, start_cleanup
 
 from box_agent.user_paths import state_path
 
@@ -23,6 +24,7 @@ OBSIDIAN_APP_ENV = "BOX_AGENT_OBSIDIAN_APP"
 _DEFAULT_CONFIG_PATH = state_path('config/obsidian.json')
 _DEFAULT_CLI_NAME = "obsidian"
 _NOTE_TITLE_RE = re.compile(r"[^A-Za-z0-9\u4e00-\u9fff._ -]+")
+_PROCESS_CLEANUP_TIMEOUT = 5.0
 
 
 def obsidian_config_path() -> Path:
@@ -160,11 +162,16 @@ async def _run_process(args: list[str], timeout: int = 60) -> tuple[int, str, st
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-        await proc.communicate()
+        async def cleanup() -> None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.communicate()
+
+        await await_cleanup(start_cleanup(
+            cleanup(), name="obsidian-cli-cleanup", owner=("obsidian-cli", id(proc)),
+        ), timeout=_PROCESS_CLEANUP_TIMEOUT)
         if isinstance(exc, asyncio.CancelledError):
             raise
         return 124, "", "Obsidian CLI 命令执行超时。"

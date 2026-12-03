@@ -30,6 +30,7 @@ from ..config import ToolsConfig
 from ..payload_privacy import redact_diagnostic_text
 from .chat_references import bash_chat_mutation_error
 from .base import Tool, ToolResult, current_tool_run_control, tool_cancellation_requested
+from .process_cleanup import await_cleanup, start_cleanup
 from .bash_windows_job import create_owned_windows_subprocess
 from .argument_limits import MAX_BASH_COMMAND_CHARS
 from .pptx_safety import (
@@ -77,6 +78,7 @@ BASH_LIFETIME_RUNTIME = "runtime"
 _BASH_LIFETIMES = frozenset({BASH_LIFETIME_TURN, BASH_LIFETIME_RUNTIME})
 _FOREGROUND_PROCESS_TREE_MEMORY_LIMIT_BYTES = 2 * 1024 * 1024 * 1024
 _FOREGROUND_RESOURCE_POLL_SECONDS = 0.5
+_PROCESS_CLEANUP_TIMEOUT = 5.0
 
 
 def _truncate_bash_output(text: str, label: str, limit: int = MAX_BASH_OUTPUT_CHARS) -> tuple[str, int]:
@@ -884,6 +886,31 @@ class BackgroundShellManager:
         if not shell:
             raise ValueError(f"Shell not found: {bash_id}")
 
+        task = getattr(shell, "_termination_task", None)
+        if not hasattr(shell, "_cleanup_control"):
+            shell._cleanup_control = current_tool_run_control()
+        if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
+            task = shell._termination_task = start_cleanup(
+                cls._terminate_shell(shell, preserve_output=preserve_output),
+                name="bash-background-cleanup", owner=("bash", id(shell)),
+                control=shell._cleanup_control,
+            )
+        try:
+            await await_cleanup(task, timeout=_PROCESS_CLEANUP_TIMEOUT)
+        except BaseException:
+            if preserve_output:
+                # An interrupted bash_kill will never consume its final output.
+                def release_output(done: asyncio.Task) -> None:
+                    if not done.cancelled() and done.exception() is None:
+                        shell._output.close()
+                task.add_done_callback(release_output)
+            raise
+        return shell
+
+    @classmethod
+    async def _terminate_shell(cls, shell: BackgroundShell, *, preserve_output: bool) -> None:
+        bash_id = shell.bash_id
+
         # A stopped reader cannot drain a paused pipe. Close that pipe before
         # process.wait(), which can otherwise wait for pipe EOF after exit.
         reader = cls._monitor_tasks.get(bash_id)
@@ -914,8 +941,6 @@ class BackgroundShellManager:
             cls._remove(bash_id)
             raise
         cls._remove(bash_id, preserve_output=preserve_output)
-
-        return shell
 
     @classmethod
     async def terminate_owner(

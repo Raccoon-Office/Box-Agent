@@ -40,6 +40,7 @@ import signal
 import sys
 from contextlib import AsyncExitStack, aclosing, suppress
 from contextvars import ContextVar
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
@@ -1115,6 +1116,8 @@ class SessionState(AgentSession):
     _prompt_task: asyncio.Task[PromptResponse] | None = field(default=None, init=False, repr=False)
     _retired_after_cancel: bool = field(default=False, init=False, repr=False)
     _retirement_cleanup_gate: asyncio.Future[None] | None = field(default=None, init=False, repr=False)
+    _retirement_finish_resources: Callable[[], Awaitable[None]] | None = field(default=None, init=False, repr=False)
+    _retirement_history_failure: object = field(default_factory=object, init=False, repr=False)
     _history_restore_failed: bool = field(default=False, init=False, repr=False)
     _mcp_apps_closing: bool = field(default=False, init=False, repr=False)
     resume_params: NewSessionRequest | None = field(default=None, repr=False)
@@ -1183,6 +1186,7 @@ _TITLE_MAX_OUTPUT_TOKENS = TITLE_MAX_OUTPUT_TOKENS
 _CONNECTOR_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _CONNECTOR_STATUS_VALUES = frozenset({"connected", "disconnected"})
 _MAX_CONNECTOR_STATUSES = 256
+_CANCELLED_CLEANUP_RETRY_DELAYS = (1, 2, 4)
 
 
 def _connector_ids_from_meta(meta: Any) -> set[str] | None:
@@ -1471,6 +1475,7 @@ class BoxACPAgent:
         self._cancelled_session_cleanup: set[asyncio.Task[None]] = set()
         self._cancelled_retired_turns: dict[str, str] = {}
         self._failed_cancelled_cleanup: dict[int, Any] = {}
+        self._cancelled_cleanup_retries: dict[int, asyncio.Task[None]] = {}
         # Legacy callers can continue using an issued handle directly. Only the
         # original connection-scoped binding survives eviction, never the Agent,
         # log, tool instances or conversation history. Desktop owns its own binding.
@@ -1482,7 +1487,7 @@ class BoxACPAgent:
         # not its replaceable ACP handle. No per-session owner cache is needed.
         self._process_owner_namespace = uuid4()
         self._session_bindings_in_progress: dict[str, tuple[str, ...]] = {}
-        self._session_creation_tasks: set[asyncio.Task[NewSessionResponse]] = set()
+        self._session_creation_tasks: set[asyncio.Task[Any]] = set()
         self._session_replays: dict[str, _SessionReplay] = {}
         self._closing = False
         self._close_lock = asyncio.Lock()
@@ -1521,6 +1526,11 @@ class BoxACPAgent:
             if self._mcp_status_notice is not None:
                 self._mcp_status_notice.cancel()
                 await asyncio.gather(self._mcp_status_notice, return_exceptions=True)
+            retries = tuple(self._cancelled_cleanup_retries.values())
+            for task in retries:
+                task.cancel()
+            await asyncio.gather(*retries, return_exceptions=True)
+            self._cancelled_cleanup_retries.clear()
             await asyncio.gather(*tuple(self._retirements.values()), return_exceptions=True)
             # Retired runtimes are no longer in _sessions. Retry their failed
             # cleanup independently; they must not become unowned on failure.
@@ -2076,14 +2086,44 @@ class BoxACPAgent:
             raise _session_busy_error(handle, rebinding=True)
         return state
 
-    def _start_cancelled_retirement(self, handle: str, state: SessionState) -> None:
-        if handle in self._retirements:
+    def _retain_failed_cancelled_cleanup(self, key: int, retry: Callable[[], Awaitable[None]]) -> None:
+        self._failed_cancelled_cleanup[key] = retry
+        if self._closing or key in self._cancelled_cleanup_retries:
             return
-        state._retired_after_cancel = True
-        state.request_cancel()
-        turn_id = state._last_prompt_turn_id or state.current_turn_id
-        self._cancelled_retired_turns[handle] = turn_id
-        control = state.run_handle._control
+
+        async def retry_in_background() -> None:
+            for delay in _CANCELLED_CLEANUP_RETRY_DELAYS:
+                await asyncio.sleep(delay)
+                callback = self._failed_cancelled_cleanup.get(key)
+                if callback is None or self._closing:
+                    break
+                attempt = asyncio.create_task(callback(), name="acp-cancelled-cleanup-retry-attempt")
+                self._cancelled_session_cleanup.add(attempt)
+
+                def finished(done: asyncio.Task) -> None:
+                    self._cancelled_session_cleanup.discard(done)
+                    if not done.cancelled():
+                        done.exception()
+                attempt.add_done_callback(finished)
+                # Only this background retry loop waits. Dispatch never joins
+                # it; shutdown cancels the loop without cancelling the owned
+                # attempt. A slow failure still gets the remaining retries.
+                await asyncio.wait((attempt,))
+
+        task = self._cancelled_cleanup_retries[key] = asyncio.create_task(
+            retry_in_background(), name="acp-cancelled-cleanup-retries",
+        )
+
+        def finished_retries(done: asyncio.Task) -> None:
+            if key not in self._failed_cancelled_cleanup:
+                self._cancelled_cleanup_retries.pop(key, None)
+            if not done.cancelled():
+                done.exception()
+        task.add_done_callback(finished_retries)
+
+    def _prepare_cancelled_resource_cleanup(
+        self, handle: str, state: SessionState, turn_id: str, control: RunControl | None,
+    ) -> Callable[[], Awaitable[None]]:
         cleanup_gate = getattr(state, "_retirement_cleanup_gate", None)
         if cleanup_gate is None and control is not None:
             cleanup_gate = asyncio.get_running_loop().create_future()
@@ -2095,47 +2135,102 @@ class BoxACPAgent:
             # success proof while retirement-owned resources still need closing.
             control.retain_cleanup_task(asyncio.create_task(resources_finished()))
 
-        async def finish_resources() -> None:
-            from box_agent.tools.jupyter_tool import JupyterSandboxTool
+        from box_agent.tools.jupyter_tool import JupyterSandboxTool
+        from box_agent.tools.sub_agent_tool import SubAgentTool
 
-            # Session-owned kernel processes can be killed independently of a
-            # coroutine that is slow to notice cancellation. Bash uses its own
-            # per-command owner; deliberately persistent Bash jobs survive.
-            cleanups = [tool.shutdown_owned_sessions() for tool in state.agent.tools.values()
-                        if isinstance(tool, JupyterSandboxTool)]
-            cleanups.append(state.aclose())
-            tasks = [asyncio.create_task(cleanup) for cleanup in cleanups]
-            if control is not None:
-                for task in tasks:
-                    control.retain_cleanup_task(task)
-            try:
-                outcomes = await asyncio.gather(*tasks, return_exceptions=True)
-            except BaseException as error:
-                outcomes = [error]
-            errors = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
-            if errors and control is not None:
-                control.mark_cleanup_failed()
-            if cleanup_gate is not None and not cleanup_gate.done():
-                cleanup_gate.set_result(None)
-            if errors:
-                self._failed_cancelled_cleanup[id(state)] = finish_resources
-                for error in errors:
-                    log.warn("session/cancel_cleanup_failed", session_id=handle,
-                             error_type=type(error).__name__)
-                return
-            self._failed_cancelled_cleanup.pop(id(state), None)
+        # Capture resource instances before releasing the stable conversation ID.
+        # Slow old browser/App calls must never hold up a replacement or close it.
+        cleanups = {object(): state.aclose, object(): self._mcp_apps.detach_session(handle)}
+        pool = get_playwright_session_pool()
+        browser_cleanup = pool.detach(handle) if pool is not None else None
+        if browser_cleanup is not None:
+            cleanups[object()] = browser_cleanup
+        for tool in state.agent.tools.values():
+            if isinstance(tool, JupyterSandboxTool):
+                cleanups[object()] = tool.shutdown_owned_sessions
+            elif isinstance(tool, SubAgentTool):
+                cleanups[object()] = tool.shutdown_owned_resources
+        cleanup_lock = asyncio.Lock()
+        active_attempt: asyncio.Task[None] | None = None
+        notified = False
+
+        async def finish_resource_attempt() -> None:
+            nonlocal notified
+            async with cleanup_lock:
+                tasks = {owner: asyncio.create_task(cleanup()) for owner, cleanup in cleanups.items()}
+                if control is not None:
+                    for owner, task in tasks.items():
+                        control.retain_cleanup_task(task, owner=owner)
+                outcomes = await asyncio.gather(*tasks.values(), return_exceptions=True)
+                for owner, outcome in zip(tasks, outcomes):
+                    if isinstance(outcome, BaseException):
+                        if control is not None:
+                            control.mark_cleanup_failed(owner)
+                        log.warn("session/cancel_cleanup_failed", session_id=handle,
+                                 error_type=type(outcome).__name__)
+                    else:
+                        cleanups.pop(owner, None)
+                        if control is not None:
+                            control.clear_cleanup_failure(owner)
+                if cleanup_gate is not None and not cleanup_gate.done():
+                    cleanup_gate.set_result(None)
+                if cleanups:
+                    self._retain_failed_cancelled_cleanup(id(state), finish_resources)
+                    return
+                self._failed_cancelled_cleanup.pop(id(state), None)
             if control is not None:
                 while not await control.wait_cleanup(timeout=5):
                     pass
                 if not control.cleanup_confirmed:
-                    self._failed_cancelled_cleanup[id(state)] = finish_resources
                     return
+            if notified:
+                return
+            notified = True
             await self._conn.session_update(
                 session_id=handle,
                 update=SessionInfoUpdate(session_update="session_info_update", field_meta={
                     "turn_id": turn_id, "cleanup_complete": True,
                 }),
             )
+
+        async def finish_resources() -> None:
+            nonlocal active_attempt
+            # Cancelling a waiter must not cancel resource cleanup or strand its
+            # completion gate. The adapter owns the attempt until it settles.
+            if active_attempt is None or active_attempt.done():
+                active_attempt = asyncio.create_task(finish_resource_attempt(), name="acp-resource-cleanup-attempt")
+                self._cancelled_session_cleanup.add(active_attempt)
+
+                def finished_attempt(done: asyncio.Task) -> None:
+                    self._cancelled_session_cleanup.discard(done)
+                    if not done.cancelled() and (error := done.exception()) is not None:
+                        log.warn("session/cancel_cleanup_failed", session_id=handle,
+                                 error_type=type(error).__name__)
+                active_attempt.add_done_callback(finished_attempt)
+            await asyncio.shield(active_attempt)
+
+        return finish_resources
+
+    def _start_cancelled_retirement(self, handle: str, state: SessionState) -> None:
+        if handle in self._retirements:
+            return
+        state._retired_after_cancel = True
+        state.request_cancel()
+        turn_id = state._last_prompt_turn_id or state.current_turn_id
+        self._cancelled_retired_turns[handle] = turn_id
+        control = state.run_handle._control
+        if state._retirement_finish_resources is None:
+            # Detach exactly once, before returning cancelled. A failed history
+            # seal must reuse these original instances on every later retry.
+            state._retirement_finish_resources = self._prepare_cancelled_resource_cleanup(
+                handle, state, turn_id, control,
+            )
+        finish_resources = state._retirement_finish_resources
+
+        async def retry_retirement() -> None:
+            self._start_cancelled_retirement(handle, state)
+            await self._wait_for_retirement(handle)
+            await finish_resources()
 
         async def retire() -> None:
             try:
@@ -2159,14 +2254,13 @@ class BoxACPAgent:
                         store.close()
 
                     await run_session_write(store, seal_history)
-                # Revoke handle-scoped UI/browser interaction before reusing
-                # the stable conversation ID. Do not run this after replacement.
-                await self._mcp_apps.close_session(handle)
-                await close_browser_session(handle)
+                if control is not None:
+                    control.clear_cleanup_failure(state._retirement_history_failure)
                 if self._sessions.get(handle) is state:
                     del self._sessions[handle]
-                if state.resume_params is not None:
-                    self._dormant[handle] = state.resume_params
+                    if state.resume_params is not None:
+                        self._dormant[handle] = state.resume_params
+                self._failed_cancelled_cleanup.pop(id(state), None)
                 cleanup = asyncio.create_task(finish_resources(), name="acp-cancelled-session-cleanup")
                 self._cancelled_session_cleanup.add(cleanup)
 
@@ -2178,10 +2272,8 @@ class BoxACPAgent:
                 cleanup.add_done_callback(finished)
             except BaseException:
                 if control is not None:
-                    control.mark_cleanup_failed()
-                if cleanup_gate is not None and not cleanup_gate.done():
-                    cleanup_gate.set_result(None)
-                self._failed_cancelled_cleanup[id(state)] = finish_resources
+                    control.mark_cleanup_failed(state._retirement_history_failure)
+                self._retain_failed_cancelled_cleanup(id(state), retry_retirement)
                 raise
             finally:
                 self._retirements.pop(handle, None)
@@ -2350,6 +2442,7 @@ class BoxACPAgent:
         skillhub_search_enabled = False
         skillhub_install_enabled = False
         runtime_environment_enabled = False
+        host_operation_cancellation = False
         connector_discovery_requested = False
         # Lightweight one-shot utility session (e.g. host-side title/tag
         # generation). When set, the session carries no tools, skips memory
@@ -2404,6 +2497,10 @@ class BoxACPAgent:
                 "hostCapabilities"
             )
             if isinstance(host_capabilities, dict):
+                host_operation_cancellation = (
+                    type(host_capabilities.get("host_operation_cancellation")) is int
+                    and host_capabilities["host_operation_cancellation"] == 1
+                )
                 connector_discovery_requested = (
                     type(host_capabilities.get("connector_discovery")) is int
                     and host_capabilities["connector_discovery"] == 1
@@ -2663,10 +2760,10 @@ class BoxACPAgent:
             )
 
             async def _runtime_request(payload: dict[str, Any]) -> dict[str, Any]:
-                send_ext = getattr(self._conn, "ext_method", None)
-                if send_ext is None:
-                    return {"status": "unavailable"}
-                return await send_ext(RUNTIME_ENVIRONMENT_METHOD, {**payload, "sessionId": session_id})
+                return await self._request_host_tool(
+                    RUNTIME_ENVIRONMENT_METHOD, {**payload, "sessionId": session_id},
+                    cancellable=host_operation_cancellation,
+                )
 
             runtime_environment_tool = RuntimeEnvironmentTool(_runtime_request)
             tools.append(runtime_environment_tool)
@@ -2682,7 +2779,9 @@ class BoxACPAgent:
         if skillhub_search_enabled and not utility:
 
             async def _search_skillhub(payload: dict[str, Any]) -> dict[str, Any]:
-                return await self._request_skillhub_search(session_id, payload)
+                return await self._request_skillhub_search(
+                    session_id, payload, cancellable=host_operation_cancellation,
+                )
 
             skillhub_search_tool = SkillHubSearchTool(
                 _search_skillhub,
@@ -2692,7 +2791,9 @@ class BoxACPAgent:
             if skillhub_install_enabled:
 
                 async def _install_skillhub(payload: dict[str, Any]) -> dict[str, Any]:
-                    return await self._request_skillhub_install(session_id, payload)
+                    return await self._request_skillhub_install(
+                        session_id, payload, cancellable=host_operation_cancellation,
+                    )
 
                 tools.append(
                     SkillHubInstallTool(
@@ -2996,6 +3097,8 @@ class BoxACPAgent:
                 ]
             if runtime_environment_tool is not None:
                 response_meta["capabilities"]["runtime_environment_versions"] = [1]
+            if host_operation_cancellation:
+                response_meta["capabilities"]["host_operation_cancellation_versions"] = [1]
             if connector_discovery is not None:
                 response_meta["capabilities"]["connector_discovery_versions"] = [1]
             skills = (
@@ -3364,19 +3467,49 @@ class BoxACPAgent:
         context = normalize_input_context(meta)
         if session_id in self._waking_prompts:
             raise _session_busy_error(session_id, rebinding=True)
-        if session_id in self._retirements or session_id in self._dormant:
-            cancelled = asyncio.Event()
-            self._waking_prompts[session_id] = (_meta_string(meta, "turn_id", "turnId"), cancelled)
-            try:
-                state = await self._bound_session(session_id)
-                if cancelled.is_set():
-                    return PromptResponse(stop_reason="cancelled")
-            finally:
+        current = self._sessions.get(session_id)
+        if (current is not None and not current._retired_after_cancel
+                and session_id not in self._retirements
+                and (current._history_edit_in_progress or (meta.get("history_edit") is None
+                     and (current._prompt_in_progress or current.run_handle.is_active)))):
+            raise _session_busy_error(session_id)
+        # _bound_session can discover a cancelled runtime and start recovery
+        # itself. Register the new turn before that first await, regardless of
+        # whether a retirement was already visible at entry.
+        cancelled = asyncio.Event()
+        waking = (_meta_string(meta, "turn_id", "turnId"), cancelled)
+        self._waking_prompts[session_id] = waking
+        binding = asyncio.create_task(self._bound_session(session_id), name="acp-prompt-bind")
+        self._session_creation_tasks.add(binding)
+        binding.add_done_callback(self._session_creation_tasks.discard)
+        cancellation = asyncio.create_task(cancelled.wait())
+
+        def release_binding(done: asyncio.Task) -> None:
+            if self._waking_prompts.get(session_id) is waking:
                 self._waking_prompts.pop(session_id, None)
-                if cancelled.is_set():
-                    self._trim_idle_sessions()
-        else:
-            state = await self._bound_session(session_id)
+            if not done.cancelled():
+                done.exception()  # Observe failures after the prompt returned.
+            if cancelled.is_set():
+                self._trim_idle_sessions()
+
+        try:
+            await asyncio.wait({binding, cancellation}, return_when=asyncio.FIRST_COMPLETED)
+            if cancelled.is_set():
+                return PromptResponse(stop_reason="cancelled", field_meta={"turn_id": waking[0]})
+            state = binding.result()
+        finally:
+            cancellation.cancel()
+            try:
+                await asyncio.gather(cancellation, return_exceptions=True)
+            finally:
+                # Only this prompt's wait ends on cancel. Keep the initializer
+                # owned by the adapter and reserved until it actually finishes.
+                if binding.done():
+                    release_binding(binding)
+                else:
+                    binding.add_done_callback(release_binding)
+        if cancelled.is_set():
+            return PromptResponse(stop_reason="cancelled", field_meta={"turn_id": waking[0]})
         self._require_accepting_requests()
         if any(session_id in handles for handles in self._session_bindings_in_progress.values()):
             raise _session_busy_error(session_id, rebinding=True)
@@ -3464,9 +3597,9 @@ class BoxACPAgent:
         def response_with_cleanup(response: PromptResponse) -> PromptResponse:
             response.field_meta = {**(response.field_meta or {}), "turn_id": state._last_prompt_turn_id}
             if response.stop_reason == "cancelled":
+                if control.needs_runtime_replacement:
+                    self._start_cancelled_retirement(session_id, state)
                 response.field_meta["cleanup_pending"] = control.needs_runtime_replacement
-                if control.has_pending_cleanup:
-                    self._watch_cancelled_cleanup(session_id, state._last_prompt_turn_id, control)
             return response
 
         try:
@@ -6854,16 +6987,36 @@ class BoxACPAgent:
             return False
         return True
 
+    async def _request_host_tool(
+        self, method: str, request: dict[str, Any], *, cancellable: bool = False,
+    ) -> dict[str, Any]:
+        """Cancel one reverse RPC operation, without cancelling a shared host service."""
+        send_ext = getattr(self._conn, "ext_method", None)
+        if send_ext is None:
+            return {"status": "unavailable"}
+        operation_id = uuid4().hex if cancellable else None
+        if operation_id is not None:
+            request = {**request, "operationId": operation_id}
+        try:
+            return await send_ext(method, request)
+        except asyncio.CancelledError:
+            notify = getattr(self._conn, "ext_notification", None)
+            if operation_id is not None and notify is not None:
+                # Optional cleanup must neither swallow cancellation nor block another session.
+                with suppress(Exception, asyncio.CancelledError):
+                    await asyncio.wait_for(notify("session/host_operation_cancel", {
+                        "sessionId": request["sessionId"], "operationId": operation_id,
+                    }), timeout=1)
+            raise
+
     async def _request_skillhub_search(
         self,
         session_id: str,
         payload: dict[str, Any],
+        *, cancellable: bool = False,
     ) -> dict[str, Any]:
         """Search the host-owned Skill marketplace without exposing credentials."""
 
-        send_ext = getattr(self._conn, "ext_method", None)
-        if send_ext is None:
-            return {"status": "unavailable"}
         request = {
             "sessionId": session_id,
             "query": payload.get("query"),
@@ -6871,7 +7024,7 @@ class BoxACPAgent:
             "limit": payload.get("limit", 3),
         }
         try:
-            response = await send_ext(SKILLHUB_SEARCH_METHOD, request)
+            response = await self._request_host_tool(SKILLHUB_SEARCH_METHOD, request, cancellable=cancellable)
         except Exception as exc:
             log.warn(
                 "skillhub/search_error",
@@ -6886,12 +7039,10 @@ class BoxACPAgent:
         self,
         session_id: str,
         payload: dict[str, Any],
+        *, cancellable: bool = False,
     ) -> dict[str, Any]:
         """Ask the authenticated host to install one confirmed market candidate."""
 
-        send_ext = getattr(self._conn, "ext_method", None)
-        if send_ext is None:
-            return {"status": "unavailable"}
         request = {
             "sessionId": session_id,
             "skillId": payload.get("skillId"),
@@ -6901,7 +7052,7 @@ class BoxACPAgent:
             "version": payload.get("version"),
         }
         try:
-            response = await send_ext(SKILLHUB_INSTALL_METHOD, request)
+            response = await self._request_host_tool(SKILLHUB_INSTALL_METHOD, request, cancellable=cancellable)
         except Exception as exc:
             log.warn(
                 "skillhub/install_error",

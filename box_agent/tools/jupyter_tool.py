@@ -12,11 +12,13 @@ import logging
 import os
 import platform
 import re
+import signal
 import shutil
 import subprocess
 import sys
 import tempfile
 import uuid
+from functools import partial
 from time import monotonic
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -26,6 +28,7 @@ from ._win_job import assign_pid_to_job
 from .base import Tool, ToolResult, current_tool_run_control
 from .output_capture import CapturedOutput, OutputCapture, bound_output_text
 from .python_environment import probe_python
+from .process_cleanup import await_cleanup, start_cleanup
 from .skill_scratch import (
     SKILL_SCRATCH_ENV,
     SessionSkillScratch,
@@ -89,6 +92,50 @@ MAX_EXECUTE_CODE_CHARS_DISPLAY = f"{MAX_EXECUTE_CODE_CHARS:,}"
 RUNTIME_PACKAGES_DIR = state_path('runtime-packages')
 
 
+async def _close_sandbox_process(proc: asyncio.subprocess.Process) -> None:
+    if getattr(proc, "_box_agent_sandbox_owned", False):
+        from .bash_tool import BashTool
+
+        await BashTool._kill_process_tree(proc)
+    else:
+        # Compatibility for callers that supplied an existing process handle.
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    await proc.communicate()
+
+
+async def _create_sandbox_process(*args, **kwargs) -> asyncio.subprocess.Process:
+    """Own bootstrap descendants before any package/build code can execute."""
+    async def launch():
+        if sys.platform == "win32":
+            from .bash_windows_job import create_owned_windows_subprocess
+
+            kwargs["creationflags"] = kwargs.get("creationflags", 0) | subprocess.CREATE_NO_WINDOW
+            proc = await create_owned_windows_subprocess(*args, **kwargs)
+        else:
+            proc = await asyncio.create_subprocess_exec(*args, **kwargs, start_new_session=True)
+        proc._box_agent_sandbox_owned = True
+        return proc
+
+    launching = asyncio.create_task(launch())
+    try:
+        return await asyncio.shield(launching)
+    except asyncio.CancelledError:
+        async def close_spawned():
+            await _close_sandbox_process(await launching)
+
+        cleanup = start_cleanup(
+            close_spawned(), name="sandbox-process-launch-stop", owner=("sandbox-launch", id(launching)),
+        )
+        try:
+            await await_cleanup(cleanup, timeout=_KERNEL_STOP_TIMEOUT_SECONDS)
+        except TimeoutError:
+            pass
+        raise
+
+
 async def _communicate_sandbox_process(
     proc: asyncio.subprocess.Process,
     *,
@@ -97,18 +144,29 @@ async def _communicate_sandbox_process(
 ) -> tuple[bytes, bytes]:
     """Collect a sandbox bootstrap process without allowing an infinite wait."""
     try:
-        return await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        output = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except BaseException as exc:
+        cleanup = start_cleanup(
+            _close_sandbox_process(proc), name="sandbox-process-stop", owner=("sandbox-process", id(proc)),
+        )
         try:
-            proc.kill()
-        except ProcessLookupError:
+            await await_cleanup(cleanup, timeout=_KERNEL_STOP_TIMEOUT_SECONDS)
+        except TimeoutError:
+            # Cleanup remains owned; report the original operation's timeout.
             pass
-        await proc.communicate()
-        if isinstance(exc, asyncio.CancelledError):
-            raise
-        raise RuntimeError(
-            f"{operation} timed out after {timeout:g} seconds"
-        ) from exc
+        if isinstance(exc, asyncio.TimeoutError):
+            raise RuntimeError(
+                f"{operation} timed out after {timeout:g} seconds"
+            ) from exc
+        raise
+    if getattr(proc, "_box_agent_sandbox_owned", False):
+        # A successful build can leave detached workers after closing its pipes.
+        # Release the per-command Job only after its remaining members exit.
+        cleanup = start_cleanup(
+            _close_sandbox_process(proc), name="sandbox-process-finish", owner=("sandbox-process", id(proc)),
+        )
+        await await_cleanup(cleanup, timeout=_KERNEL_STOP_TIMEOUT_SECONDS)
+    return output
 
 
 async def _start_sandbox_kernel(
@@ -116,6 +174,7 @@ async def _start_sandbox_kernel(
     *,
     timeout: float = 30,
     env: Mapping[str, str] | None = None,
+    creationflags: int = 0,
 ) -> None:
     """Start a Jupyter kernel without blocking the host event loop forever."""
     async_start = getattr(kernel_manager, "_async_start_kernel", None)
@@ -123,7 +182,7 @@ async def _start_sandbox_kernel(
     if sys.platform == "win32":
         # Give the kernel its own hidden console so its console control events
         # never reach ACP. Jupyter interrupts through its own Win32 event.
-        start_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        start_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW | creationflags
     try:
         if callable(async_start):
             await asyncio.wait_for(async_start(**start_kwargs), timeout=timeout)
@@ -382,8 +441,8 @@ class SandboxEnvironment:
     async def ensure_ready(self, on_progress: Any = None) -> None:
         """Ensure the sandbox venv is created and has default packages.
 
-        In frozen (PyInstaller) mode, venv creation is skipped — packages are
-        bundled inside the binary and an in-process kernel is used instead.
+        Frozen (PyInstaller) execution requires a standalone managed Python;
+        kernel creation reports a missing runtime instead of running in-process.
 
         Args:
             on_progress: Optional callback(message: str) for progress updates.
@@ -453,7 +512,7 @@ class SandboxEnvironment:
 
         self.venv_dir.parent.mkdir(parents=True, exist_ok=True)
 
-        proc = await asyncio.create_subprocess_exec(
+        proc = await _create_sandbox_process(
             sys.executable,
             "-m",
             "venv",
@@ -483,7 +542,7 @@ class SandboxEnvironment:
         if on_progress:
             on_progress(f"Installing default packages: {', '.join(SANDBOX_DEFAULT_PACKAGES)}...")
 
-        proc = await asyncio.create_subprocess_exec(
+        proc = await _create_sandbox_process(
             *self._venv_install_command(SANDBOX_DEFAULT_PACKAGES),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -509,7 +568,7 @@ class SandboxEnvironment:
     async def _ensure_ipykernel(self, on_progress: Any = None) -> None:
         """Ensure ipykernel is installed in the sandbox venv."""
         # Check if already installed
-        proc = await asyncio.create_subprocess_exec(
+        proc = await _create_sandbox_process(
             str(self.python_path), "-c", "import ipykernel",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -527,7 +586,7 @@ class SandboxEnvironment:
 
         await self._ensure_pip_available(on_progress, None)
 
-        proc = await asyncio.create_subprocess_exec(
+        proc = await _create_sandbox_process(
             *self._venv_install_command(["ipykernel"]),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -628,7 +687,7 @@ class SandboxEnvironment:
         else:
             install_command = self._venv_install_command(missing)
 
-        proc = await asyncio.create_subprocess_exec(
+        proc = await _create_sandbox_process(
             *install_command,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -709,7 +768,7 @@ class SandboxEnvironment:
     async def _missing_required_packages(self, env: dict[str, str] | None) -> list[str]:
         missing = []
         for module_name, pip_name in self._REQUIRED_MODULES.items():
-            proc = await asyncio.create_subprocess_exec(
+            proc = await _create_sandbox_process(
                 str(self.python_path), "-c", f"{self._runtime_packages_setup()}import {module_name}",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -729,7 +788,7 @@ class SandboxEnvironment:
         on_progress: Any,
         env: dict[str, str] | None,
     ) -> None:
-        proc = await asyncio.create_subprocess_exec(
+        proc = await _create_sandbox_process(
             str(self.python_path),
             "-c",
             "import pip",
@@ -747,7 +806,7 @@ class SandboxEnvironment:
 
         if on_progress:
             on_progress("Sandbox Python: bootstrapping pip...")
-        proc = await asyncio.create_subprocess_exec(
+        proc = await _create_sandbox_process(
             str(self.python_path), "-m", "ensurepip", "--upgrade",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -768,7 +827,7 @@ class SandboxEnvironment:
                     "and uv is unavailable: "
                     f"{ensurepip_error}"
                 )
-            proc = await asyncio.create_subprocess_exec(
+            proc = await _create_sandbox_process(
                 uv_path,
                 "pip",
                 "install",
@@ -792,7 +851,7 @@ class SandboxEnvironment:
                     f"uv={uv_stderr.decode(errors='replace')[:500]}"
                 )
 
-        proc = await asyncio.create_subprocess_exec(
+        proc = await _create_sandbox_process(
             str(self.python_path), "-c", "import pip",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -844,9 +903,9 @@ class SandboxEnvironment:
     async def install_packages(self, packages: list[str]) -> tuple[bool, str]:
         """Install additional packages into the sandbox environment.
 
-        In frozen mode without a host python, installs to
-        ~/.box-agent/runtime-packages/ via bundled pip.  When a host python is
-        available, installs through that interpreter and exposes the target via
+        In frozen mode a standalone host Python is required, so installs can
+        be stopped without terminating the shared Agent. Installs through
+        that interpreter expose the target via
         PYTHONPATH.  Frozen-mode installs are whitelisted; others are rejected
         with PACKAGE_NOT_ALLOWED.
 
@@ -864,7 +923,7 @@ class SandboxEnvironment:
         if IS_FROZEN and not self._explicit_python:
             return await self._frozen_install(packages)
 
-        proc = await asyncio.create_subprocess_exec(
+        proc = await _create_sandbox_process(
             str(self.python_path), *(["-E"] if self._explicit_python else []), "-m", "pip", "install",
             *packages,
             stdout=asyncio.subprocess.PIPE,
@@ -894,7 +953,7 @@ class SandboxEnvironment:
                 return False, self._package_not_allowed_message(blocked)
 
         RUNTIME_PACKAGES_DIR.mkdir(parents=True, exist_ok=True)
-        proc = await asyncio.create_subprocess_exec(
+        proc = await _create_sandbox_process(
             str(self.python_path),
             "-m",
             "pip",
@@ -921,28 +980,16 @@ class SandboxEnvironment:
         return False, output
 
     async def _frozen_install(self, packages: list[str]) -> tuple[bool, str]:
-        """Install packages in frozen mode to the runtime-packages directory.
-
-        Checks packages against ALLOWED_RUNTIME_PACKAGES, then uses pip as a
-        library (no subprocess Python needed) to install into
-        ~/.box-agent/runtime-packages/.
-        """
+        """Never run an uninterruptible pip worker inside the shared Agent."""
         blocked = self._blocked_runtime_packages(packages)
         if blocked:
             return False, self._package_not_allowed_message(blocked)
 
-        # Run synchronous pip in a thread to avoid blocking the event loop
-        loop = asyncio.get_event_loop()
-        worker = loop.run_in_executor(None, self._frozen_pip_install_sync, packages)
-        try:
-            return await asyncio.wait_for(asyncio.shield(worker), timeout=120)
-        except asyncio.CancelledError:
-            # In-process pip can still be writing after its caller is cancelled.
-            await asyncio.gather(worker, return_exceptions=True)
-            raise
-        except asyncio.TimeoutError:
-            worker.cancel()
-            return False, f"pip install timed out (120s) for: {', '.join(packages)}"
+        return False, (
+            "ISOLATED_KERNEL_UNAVAILABLE: package installation requires a standalone "
+            "runtime Python (BOX_AGENT_SANDBOX_PYTHON). Prepare the managed Python "
+            "runtime, then retry the installation."
+        )
 
     @staticmethod
     def _frozen_pip_install_sync(packages: list[str]) -> tuple[bool, str]:
@@ -1017,6 +1064,34 @@ class SandboxEnvironment:
         return None
 
 
+async def _run_kernel_worker(operation: Callable[[], Any], timeout: float) -> Any:
+    # Logical cancellation cannot stop a thread talking to a kernel. Preserve
+    # its physical lifetime independently of the kernel shutdown operation.
+    worker = asyncio.create_task(asyncio.to_thread(operation))
+    try:
+        return await asyncio.wait_for(asyncio.shield(worker), timeout=timeout)
+    finally:
+        if not worker.done():
+            async def settle():
+                while not worker.done():
+                    try:
+                        await asyncio.shield(worker)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if worker.cancelled():
+                    # An unexpectedly cancelled asyncio wrapper proves nothing
+                    # about its underlying thread. Do not confirm cleanup.
+                    raise asyncio.CancelledError
+                # A completed business error has still released its thread.
+                worker.exception()
+
+            start_cleanup(settle(), name="jupyter-worker-settle", owner=("jupyter-worker", id(worker)))
+        elif not worker.cancelled():
+            worker.exception()
+
+
 async def _wait_for_kernel_stop(session: Any, stop: Callable[[], Awaitable[None]]) -> None:
     task = session._stop_task
     if task is None:
@@ -1052,6 +1127,9 @@ class JupyterKernelSession:
         self._kc = None
         self._stop_task: asyncio.Task[None] | None = None
         self._km = None
+        self._windows_job = None
+        self._process_group_id: int | None = None
+        self._cleanup_control = None
 
     async def start(self):
         """Start kernel using the sandbox venv's Python."""
@@ -1076,7 +1154,15 @@ class JupyterKernelSession:
         km = jupyter_client.KernelManager()
         km._kernel_spec = kernel_spec  # Override the kernel spec
         self._km = km
-        await _start_sandbox_kernel(km, env=self.sandbox_env._subprocess_env(for_kernel=True))
+        creationflags = 0
+        if sys.platform == "win32":
+            from .bash_windows_job import WindowsCommandJob
+            self._windows_job = WindowsCommandJob()
+            # Assign ownership before kernel startup scripts can spawn children.
+            creationflags = 0x00000004  # CREATE_SUSPENDED
+        await _start_sandbox_kernel(
+            km, env=self.sandbox_env._subprocess_env(for_kernel=True), creationflags=creationflags,
+        )
         # Register the kernel subprocess PID with the Windows kill-on-close Job
         # Object (no-op off-Windows). jupyter_client 8.x exposes the PID via
         # km.provisioner.pid (populated after start_kernel); older releases used
@@ -1088,10 +1174,23 @@ class JupyterKernelSession:
             _kernel_pid = getattr(_provisioner, "pid", 0) or 0
         if not _kernel_pid:
             _kernel_pid = getattr(km, "kernel_pid", 0) or 0
+        if self._windows_job is not None:
+            if not _kernel_pid:
+                raise RuntimeError("Sandbox kernel did not expose a process ID")
+            self._windows_job.assign(_kernel_pid)
+        elif _kernel_pid and hasattr(os, "getpgid"):
+            # jupyter_client starts a new POSIX session. Verify that ownership
+            # before retaining the group independently of the leader's life.
+            pgid = os.getpgid(_kernel_pid)
+            if pgid != _kernel_pid or pgid == os.getpgrp():
+                raise RuntimeError("Sandbox kernel did not create an isolated process group")
+            self._process_group_id = pgid
         assign_pid_to_job(_kernel_pid)
+        if self._windows_job is not None:
+            self._windows_job.resume(_kernel_pid)
         self._kc = km.client()
         self._kc.start_channels()
-        await asyncio.to_thread(self._kc.wait_for_ready, timeout=30)
+        await _run_kernel_worker(partial(self._kc.wait_for_ready, timeout=30), timeout=45)
 
         # Run setup code in the kernel
         setup_code = f"""
@@ -1108,7 +1207,7 @@ try:
 except ImportError:
     pass
 """
-        _, _, setup_error = await asyncio.to_thread(self.execute, setup_code, 30)
+        _, _, setup_error = await _run_kernel_worker(partial(self.execute, setup_code, 30), timeout=45)
         if setup_error:
             raise RuntimeError(f"KERNEL_SETUP_FAILED: {setup_error}")
 
@@ -1263,19 +1362,81 @@ except ImportError:
 
     async def stop(self):
         """Stop the kernel."""
+        if self._cleanup_control is None:
+            self._cleanup_control = current_tool_run_control()
         await _wait_for_kernel_stop(self, self._stop_kernel)
 
     async def _stop_kernel(self):
-        if self._kc:
-            await asyncio.to_thread(self._kc.stop_channels)
-            self._kc = None
-        if self._km:
-            shutdown = getattr(self._km, "_async_shutdown_kernel", None)
-            if callable(shutdown):
-                await shutdown(now=True)
+        if self._windows_job is not None:
+            # This handle still owns descendants after the kernel PID exits.
+            # Retain it on failure so a later stop can finish the same cleanup.
+            await self._windows_job.terminate()
+            self._windows_job.close()
+            self._windows_job = None
+        if self._process_group_id is not None:
+            try:
+                os.killpg(self._process_group_id, signal.SIGTERM)
+            except ProcessLookupError:
+                # Still run the observer so a successful retry clears the
+                # original owner's group failure, even if the group is gone.
+                pass
+        group_stop = None
+        if self._process_group_id is not None:
+            # Escalation must proceed even if channel/KM shutdown hangs or
+            # raises. Its original ownership and failure survive that path.
+            group_stop = start_cleanup(
+                self._stop_process_group(), name="jupyter-group-stop", owner=("jupyter-group", id(self)),
+                control=self._cleanup_control,
+            )
+        try:
+            if self._kc:
+                await asyncio.to_thread(self._kc.stop_channels)
+                self._kc = None
+            if self._km:
+                shutdown = getattr(self._km, "_async_shutdown_kernel", None)
+                if callable(shutdown):
+                    await shutdown(now=True)
+                else:
+                    await asyncio.to_thread(self._km.shutdown_kernel, now=True)
+                self._km = None
+        finally:
+            if group_stop is not None:
+                active_error = sys.exc_info()[1]
+                try:
+                    await asyncio.shield(group_stop)
+                except Exception:
+                    if active_error is None:
+                        raise
+                    logging.getLogger(__name__).warning("Kernel process-group cleanup also failed", exc_info=True)
+
+    async def _stop_process_group(self) -> None:
+        pgid = self._process_group_id
+
+        def alive() -> bool:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                return False
+            return True
+
+        # KernelManager may already have reaped the leader. Its descendants
+        # still belong to this verified group and must be observed separately.
+        for timeout, force in ((1.0, False), (2.0, True)):
+            if force:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    self._process_group_id = None
+                    return
+            deadline = monotonic() + timeout
+            while alive():
+                if monotonic() >= deadline:
+                    break
+                await asyncio.sleep(0.02)
             else:
-                await asyncio.to_thread(self._km.shutdown_kernel, now=True)
-            self._km = None
+                self._process_group_id = None
+                return
+        raise TimeoutError("Sandbox kernel process group did not finish termination")
 
 
 class InProcessKernelSession:
@@ -1551,7 +1712,8 @@ class JupyterSandboxTool(Tool):
     @property
     def has_live_kernel(self) -> bool:
         if self.process_owner_id:
-            prefix = f"{self.process_owner_id}::"
+            # Trusted child owners extend their parent's namespace with ':'.
+            prefix = f"{self.process_owner_id}:"
             return (any(key.startswith(prefix) for key in self._sessions)
                     or any(key.startswith(prefix) for key, _ in self._retired_sessions.values()))
         return bool(self._session_id and self._session_key(self._session_id) in self._sessions)
@@ -1560,7 +1722,7 @@ class JupyterSandboxTool(Tool):
         """Stop only kernels in this tool's trusted owner namespace."""
         if not self.process_owner_id:
             raise ValueError("Kernel cleanup requires a trusted process owner.")
-        prefix = f"{self.process_owner_id}::"
+        prefix = f"{self.process_owner_id}:"
         errors = []
         owned = {id(session): (key, session) for key, session in (
             *self._sessions.items(), *self._retired_sessions.values(),
@@ -1660,14 +1822,20 @@ class JupyterSandboxTool(Tool):
     @classmethod
     async def _stop_kernel(cls, key: str, session: Any) -> None:
         cls._retired_sessions[id(session)] = (key, session)
+        control = getattr(session, "_cleanup_control", None)
+        if control is None:
+            control = current_tool_run_control()
+            session._cleanup_control = control
+        owner = ("jupyter-kernel", id(session))
         try:
             await session.stop()
         except BaseException:
-            control = current_tool_run_control()
             if control is not None:
-                control.mark_cleanup_failed()
+                control.mark_cleanup_failed(owner)
             raise
         else:
+            if control is not None:
+                control.clear_cleanup_failure(owner)
             cls._retired_sessions.pop(id(session), None)
             if cls._sessions.get(key) is session:
                 cls._sessions.pop(key, None)
@@ -1689,13 +1857,16 @@ class JupyterSandboxTool(Tool):
         if env._bundled_override:
             return JupyterKernelSession(session_id, workspace, env)
         if IS_FROZEN:
-            if self._requires_subprocess:
-                raise RuntimeError(
-                    "ISOLATED_KERNEL_UNAVAILABLE: child Python execution requires "
-                    "a standalone runtime Python (BOX_AGENT_SANDBOX_PYTHON)."
-                )
-            return InProcessKernelSession(session_id, workspace)
+            raise RuntimeError(
+                "ISOLATED_KERNEL_UNAVAILABLE: Python execution requires a standalone "
+                "runtime Python (BOX_AGENT_SANDBOX_PYTHON). Prepare the managed Python "
+                "runtime, then retry; execution must remain separately cancellable."
+            )
         return JupyterKernelSession(session_id, workspace, env)
+
+    @staticmethod
+    async def _execute_owned_code(execute_code, session, code: str, timeout: int):
+        return await _run_kernel_worker(partial(execute_code, session, code, timeout), timeout=timeout + 15)
 
     async def _start_session(
         self, session_key: str, workspace: Path, env: SandboxEnvironment
@@ -1942,7 +2113,9 @@ If the user forbids installation, do not install packages or trigger environment
         existing_session = self._sessions.get(session_key)
         if existing_session and not existing_session.is_alive():
             old_session_id = self._session_id
-            del self._sessions[session_key]
+            # A dead kernel may still own living descendants. Retire its tree
+            # before replacing the execution slot; failed cleanup stays owned.
+            await self._discard_session(session_id)
             existing_session = None
             session_id = str(uuid.uuid4())[:8]
             self._session_id = session_id
@@ -1989,15 +2162,7 @@ If the user forbids installation, do not install packages or trigger environment
             from functools import partial
             execute_code = partial(execute_code, reference_policy=reference_policy)
         try:
-            stdout, images, error = await asyncio.wait_for(
-                asyncio.to_thread(
-                    execute_code,
-                    session,
-                    code,
-                    timeout,
-                ),
-                timeout=_EXEC_TIMEOUT,
-            )
+            stdout, images, error = await self._execute_owned_code(execute_code, session, code, timeout)
 
             # Auto-install missing modules and retry once
             if error and "ModuleNotFoundError" in error and not env._explicit_python:
@@ -2006,15 +2171,7 @@ If the user forbids installation, do not install packages or trigger environment
                     pip_name = self._MODULE_TO_PIP.get(pkg, pkg)
                     ok, _ = await env.install_packages([pip_name])
                     if ok:
-                        stdout, images, error = await asyncio.wait_for(
-                            asyncio.to_thread(
-                                execute_code,
-                                session,
-                                code,
-                                timeout,
-                            ),
-                            timeout=_EXEC_TIMEOUT,
-                        )
+                        stdout, images, error = await self._execute_owned_code(execute_code, session, code, timeout)
 
             # Hard kernel timeout: the session's IOPub idle never arrived within
             # the per-call timeout, so the kernel is still busy. Discard the

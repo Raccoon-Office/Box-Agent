@@ -9,7 +9,8 @@ import os
 from pathlib import Path
 from typing import Any
 
-from ..base import ToolResult
+from ..base import ToolInvocationRejected, ToolResult
+from ._read_worker import check_read_cancellation, run_read_worker
 from .read_tool import MAX_READ_CHARS, ReadTool
 
 
@@ -179,11 +180,13 @@ def _summarize_jsonl_record(record: Any) -> tuple[Any, bool]:
 
 def _read_bounded_jsonl_line(stream) -> tuple[bytes, bool]:
     """Read one record without ever retaining an unbounded physical line."""
+    check_read_cancellation()
     raw_line = stream.readline(MAX_JSONL_RECORD_BYTES + 1)
     if len(raw_line) <= MAX_JSONL_RECORD_BYTES:
         return raw_line, False
     preview = raw_line[:4_096]
     while raw_line and not raw_line.endswith(b"\n"):
+        check_read_cancellation()
         raw_line = stream.readline(MAX_JSONL_RECORD_BYTES + 1)
     return preview, True
 
@@ -293,6 +296,14 @@ class JsonlQueryTool(ReadTool):
         limit: int | None = None,
         scan_limit: int | None = None,
     ) -> ToolResult:
+        return await run_read_worker(
+            self._execute_query, path, fields, where, cursor, limit, scan_limit,
+        )
+
+    def _execute_query(
+        self, path: str, fields: list[str] | None, where: dict[str, Any] | None,
+        cursor: str | None, limit: int | None, scan_limit: int | None,
+    ) -> ToolResult:
         try:
             limit, scan_limit = _normalize_jsonl_pagination(limit, scan_limit)
             decoded_cursor = _decode_jsonl_cursor(cursor)
@@ -383,9 +394,11 @@ class JsonlQueryTool(ReadTool):
                 stream.seek(byte_offset)
 
                 while scanned_records < scan_limit and len(records) < limit:
+                    check_read_cancellation()
                     record_offset = stream.tell()
                     current_line_number = next_line_number
                     raw_line, oversized = _read_bounded_jsonl_line(stream)
+                    check_read_cancellation()
                     if not raw_line:
                         next_byte_offset = stream.tell()
                         break
@@ -511,5 +524,7 @@ class JsonlQueryTool(ReadTool):
                     "next_cursor": next_cursor,
                 },
             )
+        except ToolInvocationRejected:
+            raise
         except Exception as exc:
             return ToolResult(success=False, content="", error=str(exc))

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Hashable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any, TypeVar
 from uuid import uuid4
@@ -30,8 +30,9 @@ class RunControl:
         self._active_invocations: set[Callable[[], None]] = set()
         self._kernel_reader: asyncio.Task | None = None
         self._stop_before_next_read = False
-        self._cleanup_tasks: set[asyncio.Task[Any]] = set()
+        self._cleanup_tasks: dict[asyncio.Task[Any], Hashable | None] = {}
         self._cleanup_failed = False
+        self._cleanup_failures: set[Hashable] = set()
 
     @property
     def state(self) -> str:
@@ -98,25 +99,35 @@ class RunControl:
 
     @property
     def cleanup_failed(self) -> bool:
-        return self._cleanup_failed
+        return self._cleanup_failed or bool(self._cleanup_failures)
 
     @property
     def cleanup_confirmed(self) -> bool:
         """Whether owned local cleanup finished without a reported failure."""
-        return not self._cleanup_tasks and not self._cleanup_failed
+        return not self._cleanup_tasks and not self.cleanup_failed
 
     @property
     def needs_runtime_replacement(self) -> bool:
         return not self.cleanup_confirmed
 
-    def mark_cleanup_failed(self) -> None:
-        self._cleanup_failed = True
+    def mark_cleanup_failed(self, owner: Hashable | None = None) -> None:
+        """Record a resource failure, or an unowned failure that cannot be cleared."""
+        if owner is None:
+            self._cleanup_failed = True
+        else:
+            self._cleanup_failures.add(owner)
 
-    def retain_cleanup_task(self, task: asyncio.Task[Any]) -> None:
+    def clear_cleanup_failure(self, owner: Hashable) -> None:
+        """A caller that confirmed a resource's retry may clear only its failure."""
+        if owner is None:
+            raise ValueError("An explicit cleanup owner is required")
+        self._cleanup_failures.discard(owner)
+
+    def retain_cleanup_task(self, task: asyncio.Task[Any], *, owner: Hashable | None = None) -> None:
         """Keep cleanup alive after the logical turn, and observe its outcome."""
         if task in self._cleanup_tasks:
             return
-        self._cleanup_tasks.add(task)
+        self._cleanup_tasks[task] = owner
         _retained_cleanup_tasks.add(task)
         if task.done():
             self._cleanup_done(task)
@@ -124,13 +135,13 @@ class RunControl:
             task.add_done_callback(self._cleanup_done)
 
     def _cleanup_done(self, task: asyncio.Task[Any]) -> None:
-        self._cleanup_tasks.discard(task)
+        owner = self._cleanup_tasks.pop(task, None)
         _retained_cleanup_tasks.discard(task)
         if task.cancelled():
             return
         error = task.exception()
         if error is not None:
-            self.mark_cleanup_failed()
+            self.mark_cleanup_failed(owner)
             _log.warning("Retained run cleanup failed", exc_info=(type(error), error, error.__traceback__))
 
     async def wait_cleanup(self, timeout: float) -> bool:

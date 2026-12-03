@@ -143,6 +143,107 @@ async def test_finished_cleanup_failure_never_briefly_reports_confirmation():
     assert control.needs_runtime_replacement
 
 
+def test_cleanup_retry_clears_only_the_confirmed_resource_failure():
+    control = RunControl()
+    first, second = object(), object()
+    control.mark_cleanup_failed(first)
+    control.mark_cleanup_failed(second)
+    control.clear_cleanup_failure(object())
+    assert control.cleanup_failed
+    control.clear_cleanup_failure(first)
+    assert control.cleanup_failed
+    assert not control.cleanup_confirmed
+    control.clear_cleanup_failure(second)
+    assert not control.cleanup_failed
+    assert control.cleanup_confirmed
+    assert not control.needs_runtime_replacement
+
+
+def test_cleanup_retry_cannot_clear_an_unowned_failure():
+    control = RunControl()
+    owner = object()
+    control.mark_cleanup_failed()
+    control.mark_cleanup_failed(owner)
+    control.clear_cleanup_failure(owner)
+    assert control.cleanup_failed
+    assert not control.cleanup_confirmed
+    with pytest.raises(ValueError, match="explicit cleanup owner"):
+        control.clear_cleanup_failure(None)
+    assert control.cleanup_failed
+
+
+@pytest.mark.asyncio
+async def test_retained_cleanup_errors_belong_to_the_resource_being_retried():
+    control = RunControl()
+    first, second = object(), object()
+
+    async def fail():
+        raise OSError("resource close failed")
+
+    for owner in (first, second):
+        task = asyncio.create_task(fail())
+        control.retain_cleanup_task(task, owner=owner)
+    assert await control.wait_cleanup(timeout=1)
+    assert control.cleanup_failed
+    control.clear_cleanup_failure(first)
+    assert not control.cleanup_confirmed
+
+    release = asyncio.Event()
+    retry = asyncio.create_task(release.wait())
+    control.retain_cleanup_task(retry, owner=second)
+    # Clearing an already-known failure cannot hide an in-flight cleanup.
+    control.clear_cleanup_failure(second)
+    assert not control.cleanup_confirmed
+    release.set()
+    assert await control.wait_cleanup(timeout=1)
+    assert control.cleanup_confirmed
+
+
+@pytest.mark.asyncio
+async def test_successful_retry_can_confirm_a_previously_failed_retained_resource():
+    control = RunControl()
+    owner = object()
+
+    async def fail():
+        raise OSError("first close failed")
+
+    first = asyncio.create_task(fail())
+    await asyncio.wait((first,))
+    control.retain_cleanup_task(first, owner=owner)
+    assert control.cleanup_failed
+    retry = asyncio.create_task(asyncio.sleep(0))
+    control.retain_cleanup_task(retry, owner=owner)
+    assert await control.wait_cleanup(timeout=1)
+    # Completion alone is not evidence that a retry repaired the old failure.
+    assert control.cleanup_failed
+    control.clear_cleanup_failure(owner)
+    assert control.cleanup_confirmed
+    assert not control.needs_runtime_replacement
+
+
+@pytest.mark.asyncio
+async def test_late_failed_retry_restores_its_own_failure_record():
+    control = RunControl()
+    owner = object()
+    release = asyncio.Event()
+
+    async def fail_later():
+        await release.wait()
+        raise OSError("retry also failed")
+
+    control.mark_cleanup_failed(owner)
+    task = asyncio.create_task(fail_later())
+    control.retain_cleanup_task(task, owner=owner)
+    control.clear_cleanup_failure(owner)
+    assert not control.cleanup_confirmed
+    release.set()
+    assert await control.wait_cleanup(timeout=1)
+    assert control.cleanup_failed
+    assert not control.cleanup_confirmed
+    control.clear_cleanup_failure(owner)
+    assert control.cleanup_confirmed
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("result_only", [False, True])
 async def test_permission_cancel_returns_before_a_host_callback_finishes_cleanup(result_only):

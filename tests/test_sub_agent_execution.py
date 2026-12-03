@@ -17,7 +17,7 @@ from box_agent.tools import jupyter_tool
 from box_agent.tools.base import ToolResult
 from box_agent.tools.bash_tool import BashTool
 from box_agent.tools.jupyter_tool import (
-    InProcessKernelSession, JupyterKernelSession, JupyterSandboxTool,
+    JupyterKernelSession, JupyterSandboxTool,
     SandboxEnvironment, SandboxStatusTool,
 )
 from box_agent.tools.permissions import CapabilityPolicy, GrantStore, PermissionEngine
@@ -365,17 +365,19 @@ async def test_child_status_without_python_execution_cannot_enumerate_parent(
     assert (await child.execute(task="Inspect Python", required_tools=["sandbox_status"])).success
 
 
-def test_frozen_child_requires_subprocess_kernel_and_keeps_parent_fallback(
+def test_frozen_parent_and_child_require_subprocess_kernel(
     tmp_path, monkeypatch,
 ):
     monkeypatch.setattr(jupyter_tool, "IS_FROZEN", True)
     parent = JupyterSandboxTool(process_owner_id="parent")
     child = parent.fork_for_child("child")
     env = SimpleNamespace(_bundled_override=False)
-    assert isinstance(parent._create_session("parent", tmp_path, env), InProcessKernelSession)
+    with pytest.raises(RuntimeError, match="ISOLATED_KERNEL_UNAVAILABLE"):
+        parent._create_session("parent", tmp_path, env)
     with pytest.raises(RuntimeError, match="ISOLATED_KERNEL_UNAVAILABLE"):
         child._create_session("child", tmp_path, env)
     env._bundled_override = True
+    assert isinstance(parent._create_session("parent", tmp_path, env), JupyterKernelSession)
     assert isinstance(child._create_session("child", tmp_path, env), JupyterKernelSession)
 
 
