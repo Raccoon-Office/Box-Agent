@@ -55,10 +55,13 @@ with the macOS sandbox. Browser actions still go through the selected backend. N
 key. When migrating a profile that explicitly set it to false, set
 `trusted_local_code: false` to preserve its opt-out before removing the key.
 Restricted macOS CLI sessions also prepare a sandboxed REPL when trusted local
-code is enabled. Without a usable native REPL, CLI keeps the fixed native desktop
-tools backed by a session-owned adapter; this does not enable local JavaScript.
-Disabling CUA or MCP disables those tools as well. ACP and Python SDK do not gain
-this CLI compatibility entrypoint. Native desktop tools remain parent-only.
+code is enabled. Without a usable native REPL, macOS CLI and ACP keep fixed native
+desktop tools backed by a session-owned adapter; this does not enable local
+JavaScript. Fixed tools support older host Drivers after checking availability
+and OS permissions. A selected REPL still requires its matching pinned Driver
+and does not fall back after an identity mismatch. Disabling CUA or MCP disables
+the fixed tools as well. Python SDK does not gain this compatibility entrypoint.
+Native desktop tools remain parent-only.
 
 Deploy the matching desktop client, extension and bundled MCP adapter before
 Box-Agent. Older connectors support explicit current-page requests but cannot

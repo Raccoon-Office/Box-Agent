@@ -52,20 +52,20 @@ class CuaRuntimeManager:
         self._owned: OwnedDaemon | None = None
         self._closed = False
 
-    async def ensure_ready(self) -> CuaReadiness:
+    async def ensure_ready(self, *, probe: Callable[[str], Awaitable[bool]] | None = None) -> CuaReadiness:
         async with self._lock:
             if self._closed:
                 return CuaReadiness("closed")
             if not self.config.enabled:
                 return CuaReadiness("disabled")
             try:
-                return await asyncio.wait_for(self._ensure_ready(), self._timeout)
+                return await asyncio.wait_for(self._ensure_ready(probe or self._probe), self._timeout)
             except (OSError, RuntimeError, ValueError, TimeoutError, asyncio.TimeoutError) as error:
                 return CuaReadiness("unavailable", detail=str(error))
 
-    async def _ensure_ready(self) -> CuaReadiness:
+    async def _ensure_ready(self, probe: Callable[[str], Awaitable[bool]]) -> CuaReadiness:
         if self._owned is not None:
-            if await self._probe(self._owned.endpoint):
+            if await probe(self._owned.endpoint):
                 if self._closed:
                     return CuaReadiness("closed")
                 return CuaReadiness("ready", self._owned.endpoint, owned=True)
@@ -73,7 +73,7 @@ class CuaRuntimeManager:
             await self._owned.close()
             self._owned = None
 
-        if self.config.endpoint and await self._probe(self.config.endpoint):
+        if self.config.endpoint and await probe(self.config.endpoint):
             if self._closed:
                 return CuaReadiness("closed")
             return CuaReadiness("ready", self.config.endpoint)
@@ -88,7 +88,7 @@ class CuaRuntimeManager:
         # Retain ownership before the next await, including on cancellation.
         self._owned = daemon
         try:
-            if not await self._probe(daemon.endpoint):
+            if not await probe(daemon.endpoint):
                 raise RuntimeError("CUA daemon failed its readiness check")
             if self._closed:
                 raise RuntimeError("CUA runtime is closing")

@@ -175,7 +175,7 @@ async def test_cli_keeps_native_entry_without_granting_local_javascript(
 @pytest.mark.parametrize("disabled_by", ["mcp", "cua"])
 async def test_cli_native_entry_rechecks_revocation_before_driver_dispatch(tmp_path, monkeypatch, disabled_by):
     from box_agent.plugins.builtins import SessionCleanup
-    from box_agent.plugins.cua.tools import prepare_cli_native_tools
+    from box_agent.plugins.cua.tools import prepare_native_tools
 
     def check():
         if service.mcp_disabled:
@@ -188,7 +188,7 @@ async def test_cli_native_entry_rechecks_revocation_before_driver_dispatch(tmp_p
     monkeypatch.setattr("box_agent.plugins.cua.tools.sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr("box_agent._vendor.mac_cua.cua_adapter.cua_adapter.McpClient", lambda *a, **k: driver)
     resources = SimpleNamespace(tools=[], cleanup=SessionCleanup())
-    prepare_cli_native_tools(resources, cua_service=service)
+    prepare_native_tools(resources, cua_service=service)
     tools = {tool.aliases[0]: tool for tool in resources.tools}
     try:
         assert (await tools["get_app"].invoke({"app": "TextEdit"})).success
@@ -208,7 +208,7 @@ async def test_cli_native_entry_rechecks_revocation_before_driver_dispatch(tmp_p
 @pytest.mark.asyncio
 async def test_cli_native_sessions_do_not_share_app_references_or_close_each_other(monkeypatch):
     from box_agent.plugins.builtins import SessionCleanup
-    from box_agent.plugins.cua.tools import prepare_cli_native_tools
+    from box_agent.plugins.cua.tools import prepare_native_tools
 
     service = SimpleNamespace(config=SimpleNamespace(enabled=True), name="computer-use",
                               mcp_disabled=False, check_mcp_policy=lambda: None,
@@ -225,7 +225,7 @@ async def test_cli_native_sessions_do_not_share_app_references_or_close_each_oth
     first = SimpleNamespace(tools=[], cleanup=SessionCleanup())
     second = SimpleNamespace(tools=[], cleanup=SessionCleanup())
     for resources in (first, second):
-        prepare_cli_native_tools(resources, cua_service=service)
+        prepare_native_tools(resources, cua_service=service)
     a = {tool.aliases[0]: tool for tool in first.tools}
     b = {tool.aliases[0]: tool for tool in second.tools}
     try:

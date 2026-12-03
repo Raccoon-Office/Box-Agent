@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 from .config import CuaConfig, CuaRuntimeConfig
-from .driver import DriverAdapter
+from .driver import DriverAdapter, installed_driver
 from .lifecycle import CuaRuntimeManager
 from .runtime.connection import DriverConnection, HOST_RUNTIME_ENV
 
@@ -23,7 +23,7 @@ class CuaService:
         runtime = settings.runtime
         assert runtime is not None
         from .pinned_release import installed_pinned_driver
-        driver = runtime.driver_path or installed_pinned_driver()
+        driver = runtime.driver_path or installed_pinned_driver() or installed_driver()
         self.adapter = DriverAdapter(driver or "cua-driver", runtime.endpoint)
         self.config = runtime.model_copy(update={"driver_path": driver})
         self.manager = CuaRuntimeManager(self.config, probe=self._ready, start=self.adapter.start)
@@ -51,16 +51,21 @@ class CuaService:
         if self.mcp_disabled:
             raise CuaDisabledByMcp("Desktop control is disabled by MCP configuration")
 
-    async def prepare(self):
+    async def prepare(self, *, require_pinned: bool = True):
         self.check_mcp_policy()
-        if self.config.enabled:
+        if require_pinned and self.config.enabled:
             from .pinned_release import verify_source
             if not self.config.driver_path:
                 raise RuntimeError("Matching CUA Driver is not installed; run box-agent install-cua "
                                    "or configure the desktop host's matching Driver")
             await asyncio.to_thread(verify_source, Path(self.config.driver_path))
         self.check_mcp_policy()
-        result = await self.manager.ensure_ready()
+        if require_pinned:
+            result = await self.manager.ensure_ready()
+        else:
+            # Fixed native APIs also support older host Drivers. REPL callers
+            # retain source and daemon identity checks through the default path.
+            result = await self.manager.ensure_ready(probe=self.adapter.ready)
         if result.state != "ready":
             raise RuntimeError(result.detail or f"CUA runtime is {result.state}")
 

@@ -123,6 +123,7 @@ def test_doctor_identity_accepts_nonzero_permissions_result_without_fix(tmp_path
 @pytest.mark.asyncio
 async def test_missing_pinned_install_never_falls_back_or_starts_daemon(monkeypatch):
     monkeypatch.setattr(release, "installed_pinned_driver", lambda: None)
+    monkeypatch.setattr("box_agent.plugins.cua.ready_tool.installed_driver", lambda: None)
     service = CuaService(CuaConfig(runtime=CuaRuntimeConfig(enabled=True)))
     service.manager.ensure_ready = AsyncMock()
     try:
@@ -134,7 +135,10 @@ async def test_missing_pinned_install_never_falls_back_or_starts_daemon(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_host_daemon_mismatch_blocks_before_permission_checks_and_never_restarts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy_prepared", [False, True])
+async def test_host_daemon_mismatch_blocks_before_permission_checks_and_never_restarts(
+    tmp_path, monkeypatch, legacy_prepared,
+):
     from box_agent.plugins.cua import driver as adapter_module
     driver = tmp_path / "driver"
     driver.write_bytes(b"driver")
@@ -142,15 +146,39 @@ async def test_host_daemon_mismatch_blocks_before_permission_checks_and_never_re
         enabled=True, mode="external", driver_path=str(driver), endpoint="/host/socket")))
     monkeypatch.setattr(release, "verify_source", Mock())
     service.adapter.probe = AsyncMock(return_value=True)
-    service.adapter.ready = AsyncMock()
+    service.adapter.ready = AsyncMock(return_value=True)
     service.manager._start = AsyncMock()
     monkeypatch.setattr(adapter_module, "command", AsyncMock(return_value=(0, json.dumps({"build": {
         "version": "0.38.0", "git_sha": "a" * 40, "exe_sha256": release.digest(driver)}}))))
     try:
+        if legacy_prepared:
+            await service.prepare(require_pinned=False)
+            service.adapter.ready.assert_awaited_once_with("/host/socket")
+            service.adapter.ready.reset_mock()
         with pytest.raises(RuntimeError, match="identity mismatch"):
             await service.prepare()
         service.adapter.ready.assert_not_awaited()
         service.manager._start.assert_not_awaited()
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_installed_driver_is_available_only_to_fixed_native_tools(monkeypatch):
+    monkeypatch.setattr(release, "installed_pinned_driver", lambda: None)
+    monkeypatch.setattr("box_agent.plugins.cua.ready_tool.installed_driver", lambda: "/legacy/driver")
+    verify = Mock(side_effect=RuntimeError("legacy driver does not match REPL source pin"))
+    monkeypatch.setattr(release, "verify_source", verify)
+    service = CuaService(CuaConfig(runtime=CuaRuntimeConfig(
+        enabled=True, mode="external", endpoint="/host/socket")))
+    service.adapter.ready = AsyncMock(return_value=True)
+    try:
+        assert service.config.driver_path == "/legacy/driver"
+        await service.prepare(require_pinned=False)
+        verify.assert_not_called()
+        with pytest.raises(RuntimeError, match="does not match REPL"):
+            await service.prepare()
+        verify.assert_called_once_with(Path("/legacy/driver"))
     finally:
         await service.close()
 

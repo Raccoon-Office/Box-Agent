@@ -1,6 +1,6 @@
 ---
 name: computer-use
-description: "Operate native macOS applications with cua_repl_js or the CLI's fixed native tools. Observe windows and controls through accessibility or screenshots, then use verified mouse and keyboard actions."
+description: "Operate native macOS applications with cua_repl_js or fixed native tools. Observe windows and controls through accessibility or screenshots, then use verified mouse and keyboard actions."
 keywords:
   - 桌面控制
   - 打开计算器
@@ -49,7 +49,7 @@ what you verified and any remaining limitation.
 
 Choose the call format from the functions offered for this request.
 
-In macOS CLI sessions without a CUA REPL, discover `get_app`, `get_state` and the
+In macOS CLI or ACP sessions without a CUA REPL, discover `get_app`, `get_state` and the
 required action by exact name. These fixed native tools use the same Driver and
 observation rules without executing local JavaScript. Call `get_app` with the
 intended app, observe it with `get_state`, and use the current element ID for an

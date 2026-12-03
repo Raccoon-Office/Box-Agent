@@ -1,4 +1,4 @@
-"""Session-owned native tools for CLI profiles without a usable GUI REPL."""
+"""Session-owned fixed native tools when a usable GUI REPL is not selected."""
 from __future__ import annotations
 
 import copy
@@ -44,7 +44,7 @@ class _NativeSession:
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
         self._check_enabled()
-        await self.runtime.prepare()
+        await self.runtime.prepare(require_pinned=False)
         self._check_enabled()
         return await self.coordinator.call(name, arguments)
 
@@ -82,16 +82,16 @@ class NativeCuaTool(Tool):
         return await self._tool.invoke(arguments, context=context)
 
 
-def prepare_cli_native_tools(resources: SessionResources, *, cua_service: CuaService | None) -> None:
-    """Keep native CLI actions available without granting local JS execution."""
+def prepare_native_tools(resources: SessionResources, *, cua_service: CuaService | None) -> None:
+    """Keep authorized native actions available without granting local JS execution."""
     from box_agent.mcp_servers.cua_server import TOOLS
     from box_agent.plugins.repl.tools import ReplTool
 
     if (sys.platform != "darwin" or cua_service is None or not cua_service.config.enabled
-            or cua_service.mcp_disabled or any(
+            or any(
                 isinstance(tool, ReplTool) and tool.capability == "cua" and not tool.reset
                 for tool in resources.tools
-            )):
+            ) or cua_service.mcp_disabled):
         return
     session = _NativeSession(cua_service)
     resources.tools.extend(NativeCuaTool(definition, session) for definition in TOOLS)

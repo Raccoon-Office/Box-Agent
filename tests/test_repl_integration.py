@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -194,7 +195,9 @@ async def test_acp_gui_tools_and_worker_isolation_follow_session_mode(
     host._config.plugins["repl"] = {"trusted_local_code": True, "node_path": sys.executable}
     monkeypatch.setattr("box_agent.plugins.repl.sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr("box_agent.plugins.repl.worker_sandbox.sandbox_available", lambda: True)
-    service = SimpleNamespace(config=SimpleNamespace(enabled=True))
+    service = SimpleNamespace(config=SimpleNamespace(enabled=True), name="computer-use",
+                              mcp_disabled=False, check_mcp_policy=lambda: None,
+                              prepare=AsyncMock(), driver_command=lambda: [])
     monkeypatch.setattr("box_agent.tools.mcp_loader.get_cua_service", lambda: service)
     try:
         session = await host.new_session(str(tmp_path), **({"permission_mode": mode} if mode else {}))
@@ -232,7 +235,9 @@ async def test_acp_missing_gui_dependency_omits_repls_and_can_still_answer(
     monkeypatch.setenv("BOX_AGENT_SESSION_TRACE_ENABLED", "1")
     monkeypatch.setenv("BOX_AGENT_REQUIRE_CONFIGURED_BROWSER_REPL", "1")
     monkeypatch.setattr("box_agent.plugins.repl.sys", SimpleNamespace(platform="darwin"))
-    service = SimpleNamespace(config=SimpleNamespace(enabled=True))
+    service = SimpleNamespace(config=SimpleNamespace(enabled=True), name="computer-use",
+                              mcp_disabled=False, check_mcp_policy=lambda: None,
+                              prepare=AsyncMock(), driver_command=lambda: [])
     monkeypatch.setattr("box_agent.tools.mcp_loader.get_cua_service", lambda: service)
     try:
         session = await host.new_session(str(tmp_path), permission_mode=mode)
