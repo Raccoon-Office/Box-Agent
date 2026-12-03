@@ -52,7 +52,12 @@ For local HTML rendering, page screenshots, layout or interaction checks, use th
 
 After a failure, check the outcome in the selected channel. Switch only as permitted by Web Access Routing, respecting explicit choices, state dependencies and access restrictions. Start with fresh tabs and refs in the new channel.
 Stop before the final action whenever the user owns it, in either namespace. Review or personal submission alone does not select the user's browser. Sending, purchasing, publishing, deleting and submitting retain their confirmation requirements.
-Browser interaction belongs to the parent agent. Sub-agents cannot perform it through delegation or shell tools.
+The parent may explicitly delegate available `managed_browser_*` tools to a
+sub-agent. Each child owns a separate managed browser context, including cleanup
+on cancellation; its pages are not the parent's pages. Tools are not added to a
+child by default. A shared-context managed tool cannot be delegated; keep that
+work in the parent. User-browser tools, native CUA and both REPL interfaces stay
+with the parent. Do not bypass those limits through shell or code tools.
 
 ## Browser REPL
 
@@ -78,7 +83,15 @@ that the Browser REPL requires repair, stop and report the reason. If no REPL
 is offered after discovery, search for the selected browser's action on
 `playwright` (managed) or `browser-gateway` (user), and use its returned schema.
 If neither entrypoint is available, report that the selected browser is unavailable.
-After a REPL action fails, recover within that entrypoint.
+REPL adoption is incremental: the selected backend's existing tools remain
+available for capabilities absent from the REPL. Before starting such work,
+discover the exact tool and follow its schema. This includes
+`browser_read_section` for chunked articles, `browser_connector_submit` with
+explicit confirmation, and managed full-page screenshots, network inspection,
+dragging or `managed_browser_run_code`. Keep the same browser mode and session.
+Take fresh observations and refs when changing interfaces; REPL refs cannot be
+passed to legacy tools. After an uncertain action, observe its result first;
+changing interfaces does not make replay safe.
 
 ### Work on a single page
 
@@ -112,6 +125,13 @@ For a request such as “open the event page in my Chrome and click Registration
 
 A URL given as the expected current page is a check on page identity. For that request, compare the URL and title in the binding snapshot with the requested page before calling `await tab.readText();`. If they differ, stop and ask whether to open the target or let the user switch tabs. The current handle follows the active page, so verify the returned URL and title again before using the body. Report outline-only or partial coverage.
 
+For an outline/chunked result, retain its `session_id` and use
+`browser_read_section` for the returned section IDs in that same session.
+An implicit follow-up such as “继续” also requires the connector's attested tab
+identity. Switching tabs or reconnecting the extension invalidates that binding;
+return to the original tab or obtain explicit direction to use the current page.
+An older connector can still serve explicit current-page requests.
+
 ### Managed multi-tab workflow
 
 Opening or closing a tab expires previous managed IDs. An independent redirect
@@ -119,6 +139,9 @@ can also expire an ID while the tab count stays the same. On `StaleTab` or
 `HandleScopeMismatch`, use the managed manual's list-and-rebind example:
 inspect the latest URL, title and active status in `browser.listTabs()`, then assign
 `tab = await browser.getTab(id)` using its fresh ID. Inspect ambiguous matches.
+If named binding returns `AmbiguousTab` because several tabs share a URL, use
+the compatible `managed_browser_tabs` inventory and its current index with the
+managed tools. Do not guess or replay an action through the rejected handle.
 
 A managed `evaluate()` invalidates all element refs, including a read-only
 evaluation. For example, run these in order:

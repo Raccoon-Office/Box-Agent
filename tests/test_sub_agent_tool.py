@@ -316,8 +316,9 @@ def test_description_explains_flat_contract_and_derived_policy():
     assert "`web_extract`" in description
     assert "restricted to assigned Skills and dependencies" in description
     assert "fail-closed runtime policy" in description
-    assert "All Browser and CUA tools are parent-only" in description
-    assert "both REPL interfaces" in description
+    assert "managed_browser_* tools may be named explicitly" in description
+    assert "each child uses its own managed browser context" in description
+    assert "both REPL interfaces remain parent-only" in description
     assert "uploads" in description
     assert "run_code and file uploads cannot" not in (
         tool.parameters["properties"]["required_tools"]["description"]

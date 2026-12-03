@@ -119,6 +119,8 @@ simple factual lookup, one-source Q&A, or ordinary code changes.
   reuse the same tab to navigate and read one URL at a time. With
   `browser_repl_js` in managed mode use `await tab.goto(url)` followed by `await tab.getState()`.
   In a session exposing browser actions directly, use its navigation and snapshot tools.
+  Explicitly delegated managed browser tools remain available to isolated children;
+  do not share the parent's Browser REPL or user-browser session with them.
   Navigation metadata alone is not a failed body read; the snapshot body is the
   evidence content bound to that URL. A body-reading result is not proof that a
   visible browser was opened. Do not route between browser modes through a

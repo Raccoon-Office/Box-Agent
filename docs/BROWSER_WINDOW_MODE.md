@@ -2,9 +2,13 @@
 
 When a session registers `browser_repl_js`, models select `managed` (Playwright
 MCP) or `user` (the connected browser) through its `mode`. Both backends are
-internal in that session, including for previously issued tool references.
-Without a Browser REPL, a parent agent can discover and call the browser MCP
-tools its host already enabled and authorized. This includes ordinary CLI
+available alongside existing browser MCP tools. Previously authorized browser
+tool references remain valid. The REPL is an additional interface; unmapped
+capabilities such as chunked reads, confirmed submission, full-page screenshots
+and network inspection use the selected backend's existing tools. Reobserve
+before changing interfaces after an error; never replay uncertain input.
+A parent agent can discover and call the browser MCP tools its host already
+enabled and authorized, including without a Browser REPL. This includes ordinary CLI
 sessions and Windows and Linux hosts. A macOS ACP host that selects the trusted
 REPL can set `BOX_AGENT_REQUIRE_CONFIGURED_BROWSER_REPL=1` to require repair
 if Node or the required worker sandbox is unavailable. A browser action error
@@ -16,6 +20,22 @@ checks the active tab before reading or acting. Switching to another tab, even
 one with the same URL, requires returning to the original tab or explicitly
 asking to use the current page. Older connectors can still handle explicit
 current-page requests but cannot authorize an implicit continuation.
+This requires the matching Gateway, Electron daemon and extension protocol:
+the daemon creates an opaque connection/tab binding, and the extension checks
+the active Chrome tab ID before scripting. Extension reconnection invalidates
+old bindings. Page metadata cannot supply that identity. Long-read results keep
+their Gateway `session_id` for `browser_read_section`.
+
+Available managed browser tools can be explicitly delegated to child agents.
+Each child owns its context and closes only that context on completion or
+cancellation. A shared-context MCP tool is rejected for delegation before any
+browser work; the parent can still use it. User-browser tools, native CUA and both mutable REPL interfaces
+remain parent-only. No browser tools are delegated by default.
+
+The generic managed MCP backend exposes tab indexes and URLs, not stable tab
+identities. Named REPL handles reject duplicate-URL inventories with
+`AmbiguousTab`. Use a fresh legacy tab inventory and index for those pages;
+this does not promise stable handles across same-URL tab replacement.
 
 Browser REPL requires macOS and `plugins.repl.trusted_local_code: true`.
 Both browser modes work in standard, unrestricted-filesystem and full-access ACP

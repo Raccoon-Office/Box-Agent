@@ -1061,6 +1061,10 @@ class MCPTool(Tool):
         return self._remote_name
 
     @property
+    def supports_isolated_browser_context(self) -> bool:
+        return self._server_name == "playwright" and callable(self._session_lease)
+
+    @property
     def mcp_legacy_names(self) -> tuple[str, ...]:
         """Compatibility lookup names, never advertised as additional tools."""
         return self._legacy_names
@@ -1214,6 +1218,25 @@ class MCPTool(Tool):
         *,
         context: ToolInvocationContext | None = None,
     ) -> ToolResult:
+        if self._server_name == "browser-gateway":
+            from .browser_intent import current_browser_intent, user_tab_receipt
+
+            policy = current_browser_intent()
+            expected_tab = None
+            try:
+                if policy is not None:
+                    arguments, expected_tab = policy.prepare_call(self.name, arguments, self.parameters)
+            except ValueError as exc:
+                result = ToolResult(success=False, error=str(exc))
+                result._invocation_rejected = True
+                return result
+            result = await super().invoke(arguments, context=context)
+            if result.success and not result.permission_request:
+                try:
+                    user_tab_receipt(result, self.name, expected_tab)
+                except ValueError as exc:
+                    return ToolResult(success=False, error=str(exc))
+            return result
         if not self._is_hosted_web_search:
             return await super().invoke(arguments, context=context)
         normalized, error = self._normalize_web_search_arguments(arguments)

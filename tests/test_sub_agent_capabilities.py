@@ -50,8 +50,22 @@ class NamedMcpTool(NamedTool):
         self.server_name = server_name
 
 
+@pytest.mark.parametrize("isolated", [False, True])
+def test_managed_browser_delegation_requires_an_isolated_live_mcp_tool(isolated):
+    tool = MCPTool("managed_browser_navigate", "navigate", {"type": "object"},
+                   SimpleNamespace(), server_name="playwright",
+                   session_lease=(lambda: None) if isolated else None)
+    spec = _parse(required_tools=[tool.name])
+    spec = replace(spec, constraints=replace(spec.constraints, network=True))
+    result = CapabilityResolver().resolve(spec, parent_tools={tool.name: tool})
+    if isolated:
+        assert isinstance(result, ResolvedCapabilityBundle)
+    else:
+        assert isinstance(result, CapabilityFailure)
+        assert result.details["denied_reason"] == "browser_isolation_unavailable"
+
+
 @pytest.mark.parametrize("name,server", [
-    ("managed_browser_snapshot", "playwright"),
     ("user_browser_click", "browser-gateway"),
     ("browser_repl_js", ""), ("browser_repl_reset", ""),
     ("cua_repl_js", ""), ("cua_repl_reset", ""),
@@ -178,7 +192,7 @@ def test_eager_mcp_memory_name_collision_cannot_borrow_local_permissions(
     result = CapabilityResolver().resolve(spec, parent_tools=tools)
 
     assert isinstance(result, CapabilityFailure)
-    assert result.details["denied_reason"] == ("gui_delegation_disabled" if server_name == "playwright" else "unknown_capability_metadata")
+    assert result.details["denied_reason"] == "unknown_capability_metadata"
     session.call_tool.assert_not_called()
 
 
@@ -637,7 +651,7 @@ _PLAYWRIGHT_BLOCKED_MANAGED_TOOLS = (
 )
 
 
-def test_playwright_navigation_and_code_are_both_parent_only() -> None:
+def test_playwright_named_run_code_is_delegable_like_navigate() -> None:
     navigate = NamedMcpTool("managed_browser_navigate", "playwright")
     run_code = NamedMcpTool("managed_browser_run_code", "playwright")
     navigate_spec = _parse(required_tools=["managed_browser_navigate"])
@@ -657,12 +671,12 @@ def test_playwright_navigation_and_code_are_both_parent_only() -> None:
     )
 
     for result in (navigate_result, run_code_result):
-        assert isinstance(result, CapabilityFailure)
-        assert result.details["denied_reason"] == "gui_delegation_disabled"
+        assert isinstance(result, ResolvedCapabilityBundle)
+    assert run_code_result.resolved_tool_names == ("managed_browser_run_code",)
 
 
 @pytest.mark.parametrize("tool_name", _PLAYWRIGHT_DELEGABLE_MANAGED_TOOLS)
-def test_explicit_playwright_page_interact_tools_are_parent_only(tool_name: str) -> None:
+def test_explicit_playwright_page_interact_tools_are_delegable(tool_name: str) -> None:
     spec = _parse(required_tools=[tool_name])
     assert isinstance(spec, DelegationSpec)
     assert spec.constraints.network is True
@@ -673,8 +687,8 @@ def test_explicit_playwright_page_interact_tools_are_parent_only(tool_name: str)
         parent_tools={tool_name: NamedMcpTool(tool_name, "playwright")},
     )
 
-    assert isinstance(result, CapabilityFailure)
-    assert result.details["denied_reason"] == "gui_delegation_disabled"
+    assert isinstance(result, ResolvedCapabilityBundle)
+    assert result.resolved_tool_names == (tool_name,)
 
 
 @pytest.mark.parametrize("tool_name", _PLAYWRIGHT_BLOCKED_MANAGED_TOOLS)
@@ -688,7 +702,7 @@ def test_playwright_file_upload_remains_denied(tool_name: str) -> None:
     )
 
     assert isinstance(result, CapabilityFailure)
-    assert result.details["denied_reason"] == "gui_delegation_disabled"
+    assert result.details["denied_reason"] in {"network_disabled", "external_side_effect_disabled"}
 
 
 def test_playwright_interact_tools_are_not_default_child_tools() -> None:

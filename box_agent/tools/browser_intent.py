@@ -3,10 +3,57 @@
 from __future__ import annotations
 
 import re
+import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Sequence
 
 from box_agent.schema import Message
+from .base import ToolResult
+
+_active_browser_policy: ContextVar[BrowserToolIntentPolicy | None] = ContextVar(
+    "browser_intent_policy", default=None,
+)
+
+
+@contextmanager
+def bind_browser_intent(policy: BrowserToolIntentPolicy):
+    token = _active_browser_policy.set(policy)
+    try:
+        yield
+    finally:
+        _active_browser_policy.reset(token)
+
+
+def current_browser_intent() -> BrowserToolIntentPolicy | None:
+    return _active_browser_policy.get()
+
+
+def user_tab_receipt(result: ToolResult, operation: str, expected: str | None) -> str | None:
+    """Accept only connector-owned identity, never page text or JS output."""
+    binding = result._user_browser_tab
+    if binding is None:
+        try:
+            payload = json.loads(result.content)
+        except (TypeError, ValueError):
+            payload = None
+        if isinstance(payload, dict) and payload.get("ok") is True and payload.get("source") == "browser_connector":
+            data = payload.get("data")
+            if isinstance(data, dict):
+                container = data.get("metadata") if operation in {
+                    "user_browser_read_current_page", "user_browser_open_tab_and_read",
+                    "user_browser_read_page", "user_browser_read_article", "user_browser_session_call",
+                } else data
+                if isinstance(container, dict) and "tabBinding" in container:
+                    candidate = container.pop("tabBinding")
+                    if isinstance(candidate, str) and re.fullmatch(r"[0-9a-f-]{36}:(?:0|[1-9][0-9]{0,11})", candidate):
+                        binding = candidate
+                    result.content = json.dumps(payload, ensure_ascii=False)
+    if expected and binding != expected:
+        raise ValueError("CURRENT_PAGE_INTENT_REQUIRED: connector did not confirm the previous tab")
+    result._user_browser_tab = binding
+    return binding
 
 _CURRENT_PAGE_ONLY_TOOLS = frozenset(
     {
@@ -214,6 +261,30 @@ class BrowserToolIntentPolicy:
     managed_browser_click_requested: bool = False
     implicit_continuation: bool = False
     continued_tab: str | None = None
+
+    def prepare_call(self, tool_name: str, arguments: dict[str, Any], parameters: dict) -> tuple[dict, str | None]:
+        """Bind implicit current-page calls before either interface dispatches."""
+        if issue := self.tool_call_error(tool_name, arguments):
+            raise ValueError(issue)
+        if not self.implicit_continuation or not tool_name.startswith("user_browser_"):
+            return arguments, None
+        if tool_name in {"user_browser_read_section", "user_browser_session_start", "user_browser_session_end"}:
+            return arguments, None  # Cached sections never inspect the active tab.
+        nested = tool_name == "user_browser_session_call"
+        if nested and arguments.get("action") == "read_section":
+            return arguments, None
+        target = arguments.get("args", {}) if nested else arguments
+        action = arguments.get("action") if nested else None
+        current = (tool_name in _CURRENT_PAGE_ONLY_TOOLS
+                   or tool_name in _OPTIONAL_URL_CURRENT_PAGE_TOOLS
+                   or (nested and action in {"read_page", "read_article", "read_current_page"}))
+        properties = parameters.get("properties", {})
+        if (not current or not isinstance(target, dict) or target.get("url") or not self.continued_tab
+                or "expected_tab" not in properties):
+            raise ValueError("CURRENT_PAGE_INTENT_REQUIRED: cannot bind this operation to the previous tab. "
+                             "Ask the user to confirm the current page.")
+        guarded = {**target, "expected_tab": self.continued_tab}
+        return ({**arguments, "args": guarded} if nested else guarded), self.continued_tab
 
     @classmethod
     def for_turn(

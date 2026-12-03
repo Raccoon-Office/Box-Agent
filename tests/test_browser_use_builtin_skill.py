@@ -99,7 +99,8 @@ def test_browser_intent_preloads_full_builtin_instructions() -> None:
 
     assert rendered.loaded_names == ("browser-use",)
     assert "browser_repl_js" in rendered.system_prompt
-    assert "managed_browser_" not in rendered.system_prompt
+    assert "explicitly delegate available `managed_browser_*` tools" in rendered.system_prompt
+    assert "User-browser tools, native CUA and both REPL interfaces stay" in rendered.system_prompt
     assert "user_browser_" not in rendered.system_prompt
     assert "managed browser automation" in rendered.system_prompt
     assert "visible real browser" in rendered.system_prompt
