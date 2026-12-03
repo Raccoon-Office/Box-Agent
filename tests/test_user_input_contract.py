@@ -64,7 +64,7 @@ async def test_resource_image_preparation_result_is_durable_and_replayed_without
     result = message.input_facts["image_tool"]
     assert result["success"] is True
     assert result["arguments"]["image_paths"] == [str(picture)]
-    assert image_block()["data"] not in store.path.read_text()
+    assert image_block()["data"] not in store.path.read_text(encoding="utf-8")
     await host.aclose()
     picture.unlink()
     restored = adapter(tmp_path, llm)
@@ -92,8 +92,8 @@ async def test_file_only_prompt_replays_without_sending_or_rewriting_empty_text(
     llm = CaptureLLM()
     host = adapter(tmp_path, llm)
     try:
-        session = await host.new_session(str(tmp_path), session_id="file-only")
-        await host.prompt(session.session_id, blocks, turn_id="file")
+        session = await host.new_session(str(tmp_path))
+        await host.prompt(session.session_id, blocks, turnId="file")
         log = host._sessions[session.session_id].agent.session_log
         original = next(message.input_facts for message in log.replay().messages if message.input_facts)
         assert original["blocks"] == blocks
@@ -202,7 +202,7 @@ async def test_direct_api_keeps_text_image_text_order_and_no_pixels_in_log(tmp_p
     await agent.run()
     projected = next(message for message in llm.requests[-1] if message.input_facts)
     assert [block["type"] for block in projected.content] == ["text", "input_image", "text"]
-    assert image["data"] not in log.path.read_text()
+    assert image["data"] not in log.path.read_text(encoding="utf-8")
     assert log.replay().messages[0].content == "before-image\nafter-image"
     log.close()
 
