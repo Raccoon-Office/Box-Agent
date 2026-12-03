@@ -8,7 +8,7 @@ Work in this checkout. Use an environment installed from `pyproject.toml` and `u
 uv run python -m examples.device_parent_demo
 ```
 
-The endpoint uses standard NDJSON ACP stdio. Initialize with protocolVersion 1. Create a parent with `session/new`, `cwd` pointing to its task workspace, `mcpServers: []`, and `_meta: {"device":{"version":1}}`. Other sessions do not expose device tools.
+The endpoint uses standard NDJSON ACP stdio. Initialize with protocolVersion 1. Create a parent with `session/new`, `cwd` pointing to its task workspace, `mcpServers: []`, and `_meta: {"device":{"version":1}}`. When the launcher sets `BOX_AGENT_RUNTIME_LOCATION=cloud`, regular sessions also expose device tools when `session/new` or `session/resume` omits `_meta.device`.
 
 The table defines the target model tool names and the exact values of `_device/request.params.operation`. Switch Box-Agent, desktop and router/mock together. The [migration table](DEVICE_DELEGATION_BACKEND_HANDOFF_CN.md#本轮-acp-报文差异) lists the previous development wire names for comparison.
 

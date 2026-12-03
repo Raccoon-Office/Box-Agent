@@ -610,11 +610,16 @@ async def test_invalid_tool_arguments_and_wrong_event_identity_are_rejected():
         broker.event({"version": 1, "sessionId": "p", "event": {"operationId": result["operationId"], "deviceId": "other"}})
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cloud", [False, True])
-async def test_acp_device_collaboration_exposes_all_tools_before_discovery(tmp_path, monkeypatch, cloud):
+@pytest.mark.parametrize("cloud_workspace", [False, True])
+@pytest.mark.parametrize("runtime_location", ["local", "cloud"])
+async def test_acp_device_collaboration_exposes_all_tools_before_discovery(
+    tmp_path, monkeypatch, cloud_workspace, runtime_location,
+):
     from box_agent.acp import BoxACPAgent
     from box_agent.config import Config, ToolsConfig, LLMConfig, AgentConfig
     from examples.device_parent_demo import DeterministicLLM
+
+    monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", runtime_location)
 
     class Conn:
         async def ext_method(self, method, params):
@@ -623,13 +628,13 @@ async def test_acp_device_collaboration_exposes_all_tools_before_discovery(tmp_p
             pass
     adapter = BoxACPAgent(Conn(), Config(tools=ToolsConfig(), llm=LLMConfig(api_key="test"), agent=AgentConfig(workspace_dir=str(tmp_path))), DeterministicLLM(), [], "test")
     try:
-        cwd = "/mnt/user/workspaces/季度报告/inputs" if cloud else str(tmp_path)
-        if cloud:
+        cwd = "/mnt/user/workspaces/季度报告/inputs" if cloud_workspace else str(tmp_path)
+        if cloud_workspace:
             monkeypatch.setattr("box_agent.acp._session_workspace_path", lambda path: tmp_path / path.split("/")[-1])
         plain = await adapter.new_session(cwd, [])
         enabled = await adapter.new_session(cwd, [], device={"version": 1})
         state = adapter._sessions[enabled.session_id]
-        assert state.device_delegations.workspace_id == ("季度报告" if cloud else None)
+        assert state.device_delegations.workspace_id == ("季度报告" if cloud_workspace else None)
         expected = {"device_list", "session_list", "session_read", "session_start",
                     "session_send", "session_get_turn", "session_wait", "session_cancel", "device_artifact_upload"}
         assert expected == {name for name, tool in state.agent.tools.items() if isinstance(tool, DeviceTool)}
@@ -637,16 +642,27 @@ async def test_acp_device_collaboration_exposes_all_tools_before_discovery(tmp_p
             schema = state.agent.tools[name].parameters
             assert schema["properties"]["artifactDelivery"]["enum"] == ["cloud"]
             assert "artifactDelivery" not in schema["required"]
-        assert not expected.intersection(adapter._sessions[plain.session_id].agent.tools)
-        if cloud:
+        default_tools = expected if runtime_location == "cloud" else set()
+        assert expected.intersection(adapter._sessions[plain.session_id].agent.tools) == default_tools
+        await adapter.resume_session(cwd, plain.session_id, [])
+        assert expected.intersection(adapter._sessions[plain.session_id].agent.tools) == default_tools
+        if cloud_workspace:
             with pytest.raises(RequestError, match="SESSION_WORKSPACE_MISMATCH"):
                 await adapter.resume_session("/mnt/user/workspaces/季度报告/other", enabled.session_id, [])
         await adapter.resume_session(cwd, enabled.session_id, [], device={"version": 1, "workspaceId": "other"})
         restored = adapter._sessions[enabled.session_id]
-        assert restored.device_delegations.workspace_id == ("季度报告" if cloud else None)
+        assert restored.device_delegations.workspace_id == ("季度报告" if cloud_workspace else None)
         assert expected == {name for name, tool in restored.agent.tools.items() if isinstance(tool, DeviceTool)}
     finally:
         await adapter.aclose()
+
+
+@pytest.mark.parametrize("meta", [{"device": {"version": "1"}}, {"device": None}, {"utility": True}])
+def test_cloud_default_preserves_explicit_device_validation_and_tool_free_utility_sessions(monkeypatch, meta):
+    from box_agent.acp import _device_enabled
+
+    monkeypatch.setenv("BOX_AGENT_RUNTIME_LOCATION", "cloud")
+    assert not _device_enabled(meta)
 
 
 @pytest.mark.asyncio
