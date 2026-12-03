@@ -1,11 +1,16 @@
 # Managed browser window modes
 
-Models operate pages through `browser_repl_js`. Its `mode` selects `managed`
-(Playwright MCP) or `user` (the connected user browser). Both backends are
-internal. Discovery and execution enforce this boundary, including calls with
-previously issued tool references.
+When a session registers `browser_repl_js`, models select `managed` (Playwright
+MCP) or `user` (the connected browser) through its `mode`. Both backends are
+internal in that session, including for previously issued tool references.
+Without a Browser REPL, a parent agent can discover and call the browser MCP
+tools its host already enabled and authorized. This includes ordinary CLI
+sessions and Windows and Linux hosts. A macOS ACP host that selects the trusted
+REPL can set `BOX_AGENT_REQUIRE_CONFIGURED_BROWSER_REPL=1` to require repair
+if Node or the required worker sandbox is unavailable. A browser action error
+does not change the session's entrypoint.
 
-A short user-browser follow-up such as “继续” uses the tab identity returned by a
+In the Browser REPL, a user-browser follow-up such as “继续” uses the tab identity returned by a
 successful connector operation in the immediately preceding turn. The extension
 checks the active tab before reading or acting. Switching to another tab, even
 one with the same URL, requires returning to the original tab or explicitly

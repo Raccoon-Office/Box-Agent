@@ -49,6 +49,15 @@ def setup(tmp_path, *, stable=True, deferred=True):
 
 
 @pytest.mark.asyncio
+async def test_reset_or_native_repl_alone_does_not_hide_browser_actions(tmp_path):
+    _, _, search, gui, _, agent, _, binding = setup(tmp_path)
+    del agent.tools["browser_repl_js"]
+    binding.install_agent(agent)
+    result = await search.execute(tool_names=[gui[0].name, gui[1].name, "ensure_cua_ready"])
+    assert {t["name"] for t in json.loads(result.content)["activated"]} == {gui[0].name, gui[1].name}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stable", [True, False])
 @pytest.mark.parametrize("deferred", [True, False])
 async def test_repl_hides_legacy_exact_alias_keyword_server_and_eager_tools(tmp_path, stable, deferred):
@@ -118,9 +127,10 @@ async def test_hidden_browser_is_callable_internally_with_existing_policy(tmp_pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("gui_index", [0, 1, 2, 3])
-async def test_standard_session_rejects_historical_gui_refs_and_hides_backends(tmp_path, gui_index):
+@pytest.mark.parametrize(("gui_index", "strict"), [(0, True), (1, True), (2, False), (3, False)])
+async def test_retired_or_host_disabled_tools_reject_historical_refs_without_repl(tmp_path, gui_index, strict):
     _, manager, search, gui, _, agent, engine, binding = setup(tmp_path)
+    agent.require_browser_repl = strict
     binding.run.session.config.plugins.pop("repl")
     for name in list(agent.tools):
         if "_repl_" in name:
@@ -139,7 +149,8 @@ async def test_standard_session_rejects_historical_gui_refs_and_hides_backends(t
     assert engine.prepare_tools().resolve_call(request)[2] is not None
     assert manager.restore_compacted_descriptions([]) == []
     result = await search.execute(tool_names=[t.name for t in gui] + ["browser_repl_js"])
-    assert json.loads(result.content)["activated"] == []
+    expected = set() if strict else {t.name for t in gui if t.server_name in {"playwright", "browser-gateway"}}
+    assert {t["name"] for t in json.loads(result.content)["activated"]} == expected
 
     from box_agent.core import run_agent_loop
     from box_agent.events import ToolCallResult

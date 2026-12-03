@@ -157,6 +157,8 @@ class AgentSession:
 
         settings = config.agent
         capabilities = {}
+        if state.pop("require_browser_repl", False):
+            capabilities["require_browser_repl"] = True
         if skill_runtime is not _UNSET:
             capabilities["skill_runtime"] = skill_runtime
         if session_id is not None:

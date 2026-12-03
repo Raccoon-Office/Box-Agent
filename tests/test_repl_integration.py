@@ -15,6 +15,7 @@ from box_agent.plugins.repl.runtime import ReplRuntime
 from box_agent.plugins.repl.tools import create_tools
 from box_agent.plugins.builtins import SessionCleanup
 from box_agent.tools.base import ToolResult
+from box_agent.schema import FunctionCall, StreamEvent, ToolCall
 from box_agent.tools.local_tool_exposure import SKILL_TOOL_HINTS, DISCOVERABLE_LOCAL_NAMES
 
 
@@ -94,6 +95,86 @@ async def test_restricted_python_sdk_session_chats_with_repl_configured(tmp_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("platform", "profile", "trusted", "strict", "expected"), [
+    ("darwin", "acp", False, False, True),  # Default configuration
+    ("darwin", "cli", True, False, True),  # Ordinary CLI skips REPL provisioning
+    ("win32", "acp", True, False, True),
+    ("linux", "acp", True, False, True),
+    ("darwin", "acp", True, False, True),  # Missing Node, compatible host
+    ("darwin", "acp", True, True, False),  # Missing Node, REPL-only host
+    ("darwin", "acp", False, True, True),  # Host has not configured the REPL
+])
+async def test_without_repl_configured_browsers_remain_callable_except_for_strict_host(
+    tmp_path, monkeypatch, platform, profile, trusted, strict, expected,
+):
+    from box_agent.agent_session import AgentSession
+    from box_agent.session_context import HostBindings, SessionOptions
+    from box_agent.tools import mcp_tool_catalog
+    from tests.test_mcp_tool_search import FakeMCPTool
+    from tests.test_web_access_policy import session_config
+
+    managed = FakeMCPTool("managed_browser_navigate", "playwright")
+    user = FakeMCPTool("user_browser_snapshot", "browser-gateway")
+    catalog = mcp_tool_catalog.MCPToolCatalog()
+    for tool in (managed, user):
+        catalog.replace_server(tool.server_name, [tool])
+    monkeypatch.setattr(mcp_tool_catalog, "_CATALOG", catalog)
+    monkeypatch.setattr("box_agent.plugins.repl.sys", SimpleNamespace(platform=platform))
+    monkeypatch.setenv("BOX_AGENT_REQUIRE_CONFIGURED_BROWSER_REPL", "1" if strict else "0")
+    config = session_config(tmp_path)
+    config.agent.tool_interface_version = 2
+    if trusted:
+        config.plugins["repl"] = {"trusted_local_code": True, "node_path": str(tmp_path / "missing-node")}
+
+    class DiscoverAndCall:
+        found = None
+
+        async def generate_stream(self, messages, **kwargs):
+            start = max(i for i, m in enumerate(messages) if m.role == "user" and m.source == "user")
+            replies = {m.tool_call_id: m for m in messages[start + 1:] if m.role == "tool"}
+            if "find" not in replies:
+                name = "tool_search"
+                arguments = {"tool_names": [managed.name, user.name, "browser_repl_js"]}
+                call_id = "find"
+            else:
+                self.found = {t["name"]: t["tool_ref"] for t in json.loads(replies["find"].content)["activated"]}
+                pending = next((n for n in self.found if n not in replies), None)
+                if pending is None:
+                    yield StreamEvent(type="text", delta="done")
+                    yield StreamEvent(type="finish", finish_reason="stop")
+                    return
+                name = "call_tool"
+                arguments = {"tool_ref": self.found[pending], "arguments_json": "{}"}
+                call_id = pending
+            yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
+                ToolCall(id=call_id, type="function", function=FunctionCall(name=name, arguments=arguments)),
+            ])
+
+    model = DiscoverAndCall()
+    session = await AgentSession.open(
+        config=config, host=HostBindings(llm_client=model, base_tools=[], system_prompt="test"),
+        options=SessionOptions(profile=profile, workspace_dir=tmp_path, allow_full_access=False),
+    )
+    try:
+        assert "browser_repl_js" not in session.agent.tools
+        session.agent.add_user_message("打开内置浏览器，然后读取我真实浏览器的当前页面")
+        _ = [event async for event in session.run_events()]
+        assert model.found is not None
+        assert set(model.found) == ({managed.name, user.name} if expected else set())
+        assert (managed.calls, user.calls) == ((1, 1) if expected else (0, 0))
+        if expected:
+            model.found = None
+            session.agent.add_user_message("把一公里换算成米")
+            _ = [event async for event in session.run_events()]
+            assert model.found is not None and user.name not in model.found
+            assert user.calls == 1
+        else:
+            assert "Node" in session.agent.system_prompt and "repair" in session.agent.system_prompt
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("mode", "global_access", "cua", "sandboxed"), [
     ("full_access", False, True, False),
     ("unrestricted_filesystem", False, True, True),
@@ -146,6 +227,7 @@ async def test_acp_missing_gui_dependency_omits_repls_and_can_still_answer(
     host._config.plugins["repl"] = {"trusted_local_code": True, "node_path": node}
     monkeypatch.setattr("box_agent.plugins.repl.worker_sandbox.sandbox_available", lambda: False)
     monkeypatch.setenv("BOX_AGENT_SESSION_TRACE_ENABLED", "1")
+    monkeypatch.setenv("BOX_AGENT_REQUIRE_CONFIGURED_BROWSER_REPL", "1")
     monkeypatch.setattr("box_agent.plugins.repl.sys", SimpleNamespace(platform="darwin"))
     service = SimpleNamespace(config=SimpleNamespace(enabled=True))
     monkeypatch.setattr("box_agent.tools.mcp_loader.get_cua_service", lambda: service)
@@ -161,6 +243,7 @@ async def test_acp_missing_gui_dependency_omits_repls_and_can_still_answer(
         await host.prompt(**acp_params(request(session, "Hello", "t1")))
         assert ("sandbox" if node_present else "Node") in llm.requests[-1][0].content
         assert "REPL tools are unavailable" in llm.requests[-1][0].content
+        assert "requires Browser REPL repair" in llm.requests[-1][0].content
         assert any(m.role == "assistant" and m.content == "generated-answer" for m in agent.messages)
     finally:
         await host.aclose()

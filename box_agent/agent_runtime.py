@@ -108,6 +108,7 @@ def build_agent(
     deferred_mcp_loading_enabled: bool = True,
     tool_interface_version: int | object = _UNSET,
     connector_discovery=None,
+    require_browser_repl: bool = False,
     session_log: Any = _UNSET,
     session_projection: Any = _UNSET,
     enable_builtin_tools: bool | object = _UNSET,
@@ -150,6 +151,8 @@ def build_agent(
         kwargs["image_context"] = image_context
     if tool_interface_version is not _UNSET:
         kwargs["tool_interface_version"] = tool_interface_version
+    if require_browser_repl:
+        kwargs["require_browser_repl"] = True
     if connector_discovery is not None:
         kwargs["connector_discovery"] = connector_discovery
     if plugins is not _UNSET:
