@@ -16,7 +16,9 @@ def model_tool_filter(
     tools: Iterable[Tool], *, require_browser_repl: bool = False, cua_server: str = "computer-use",
 ) -> Callable[[Tool], bool]:
     from .tools import ReplTool
+    from box_agent.plugins.cua.tools import NativeCuaTool
 
+    tools = tuple(tools)
     browser_repl_available = any(
         isinstance(tool, ReplTool) and tool.capability == "browser" and not tool.reset
         for tool in tools
@@ -24,9 +26,15 @@ def model_tool_filter(
     # REPL adoption is additive. Existing tools retain capabilities that the
     # facade does not expose and supply explicitly delegated managed browsers.
     hide_browser = require_browser_repl and not browser_repl_available
+    native_repl_available = any(
+        isinstance(tool, ReplTool) and tool.capability == "cua" and not tool.reset
+        for tool in tools
+    )
     servers = {"computer-use", cua_server}
 
     def allowed(tool: Tool) -> bool:
+        if isinstance(tool, NativeCuaTool):
+            return not native_repl_available
         server = getattr(tool, "server_name", "") or getattr(tool, "_server_name", "")
         return not (
             server in servers

@@ -70,6 +70,7 @@ def test_managed_browser_delegation_requires_an_isolated_live_mcp_tool(isolated)
     ("browser_repl_js", ""), ("browser_repl_reset", ""),
     ("cua_repl_js", ""), ("cua_repl_reset", ""),
     ("ensure_cua_ready", ""), ("get_app", "computer-use"),
+    ("mcp__computer-use__get_app", "desktop-custom"),
     ("read_file", "computer-use"), ("read_file", "browser-gateway"),
 ])
 def test_gui_tools_cannot_be_delegated_even_with_relaxed_constraints(name, server):

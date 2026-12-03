@@ -1,4 +1,4 @@
-"""Legacy direct-tool definitions retained for adapter regression coverage."""
+"""Fixed native tool definitions shared by the CLI and adapter regressions."""
 
 from __future__ import annotations
 
