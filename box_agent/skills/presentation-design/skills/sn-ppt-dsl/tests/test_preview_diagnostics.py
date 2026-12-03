@@ -381,8 +381,13 @@ def test_standalone_dash_block_does_not_merge_into_negative_number():
     assert compare_rendered_pages([["-", "125", "项目"]], ["项目\n125\n-"])["ok"]
     assert compare_rendered_pages([["-", "125", "项目"]], ["-\n125\n项目"])["ok"]
     assert compare_rendered_pages([["项目A", "-", "125"]], ["项目 A - 125"])["ok"]
+    assert compare_rendered_pages([["2020 - 2025"]], ["2020 -\n2025"])["ok"]
+    assert compare_rendered_pages([["变化 - 5.23%"]], ["变化 -\n5.23%"])["ok"]
+    assert compare_rendered_pages([["5.23 %"]], ["5.23\n%"])["ok"]
     assert not compare_rendered_pages([["变化 125"]], ["变化 -125"])["ok"]
     assert not compare_rendered_pages([["变化 125"]], ["变化 - 125"])["ok"]
+    assert not compare_rendered_pages([["AI-driven", "变化 125"]], ["AI-driven\n变化 - 125"])["ok"]
+    assert not compare_rendered_pages([["-", "变化 125"]], ["-\n变化 -125"])["ok"]
     assert not compare_rendered_pages([["项目A", "-", "125"]], ["项目 A - 152"])["ok"]
     assert not compare_rendered_pages([["增长 ＋8.59%"]], ["增长 - 8.59%"])["ok"]
 

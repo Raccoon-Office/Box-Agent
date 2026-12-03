@@ -23,8 +23,8 @@ def normalized(value: str) -> str:
     return "".join(char for char in value if not char.isspace() and unicodedata.category(char) != "Cf")
 
 
-_NUMERIC_RE = re.compile(r"(?<![0-9.])(?:[-+][^\S\r\n]*)?\d+(?:[.,]\d+)*(?:[^\S\r\n]*[%‰])?")
-_SPACED_SIGN_NUMERIC_RE = re.compile(r"(?<![0-9.])([-+])[^\S\r\n]+(\d+(?:[.,]\d+)*(?:[^\S\r\n]*[%‰])?)")
+_NUMERIC_RE = re.compile(r"(?<![0-9.])(?:[-+]\s*)?\d+(?:[.,]\d+)*(?:\s*[%‰])?")
+_SPACED_SIGN_NUMERIC_RE = re.compile(r"(?<![0-9.])([-+])\s+(\d+(?:[.,]\d+)*(?:\s*[%‰])?)")
 
 
 def _normalize_numeric_source(value: str) -> str:
@@ -49,11 +49,9 @@ def _missing_numeric_tokens(blocks: list[str], rendered: str) -> Counter:
     # '-' table cell and an adjacent unsigned number on the same line with spaces.
     rendered_norm = _normalize_numeric_source(rendered)
     surplus_actual = actual_numbers - expected_numbers
-    source_chars = Counter(normalized("\n".join(blocks)))
-    standalone_signs = {
-        sign: source_chars[sign] - sum(count for tok, count in expected_numbers.items() if tok.startswith(sign))
-        for sign in ("+", "-")
-    }
+    standalone_signs = Counter(
+        token for block in blocks if (token := normalized(block)) in {"+", "-"}
+    )
     for sign, unsigned_raw in _SPACED_SIGN_NUMERIC_RE.findall(rendered_norm):
         unsigned = normalized(unsigned_raw)
         signed = sign + unsigned
