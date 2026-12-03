@@ -26,15 +26,9 @@ TOOL_CALL_CLOSEOUT_MIN_BUDGET: Final[int] = 100
 
 # Post-deliverable verification/repair convergence thresholds.
 # Keep 2 full QA -> repair cycles per deliverable file untouched for genuine bug
-# fixes; nudge on entering round 3+. Post-deliverable visual/browser QA uses
-# one-shot soft guidance only (8 + 4*N visual inspections; 12 + 6*N local
-# browser DOM calls) while overall tool ceilings remain enforced by
+# fixes; nudge on entering round 3+. Overall tool ceilings remain enforced by
 # max_tool_calls + TOOL_CALL_CLOSEOUT_RESERVE.
 DELIVERABLE_REPAIR_ROUND_LIMIT: Final[int] = 2
-POST_DELIVERABLE_QA_SOFT_BASE: Final[int] = 8
-POST_DELIVERABLE_QA_SOFT_PER_FILE: Final[int] = 4
-POST_DELIVERABLE_BROWSER_DOM_SOFT_BASE: Final[int] = 12
-POST_DELIVERABLE_BROWSER_DOM_SOFT_PER_FILE: Final[int] = 6
 
 # External anti-bot / 403 circuit breaker threshold per hostname.
 BLOCKED_DOMAIN_CONSECUTIVE_LIMIT: Final[int] = 3
@@ -749,16 +743,6 @@ def match_verified_deliverables(
     return [candidates[-1]]
 
 
-def post_deliverable_qa_soft_limits(visual_deliverable_count: int) -> tuple[int, int]:
-    """Return ``(visual_soft_limit, browser_dom_soft_limit)`` for one-shot QA nudges."""
-    n = max(0, visual_deliverable_count)
-    return (
-        POST_DELIVERABLE_QA_SOFT_BASE + n * POST_DELIVERABLE_QA_SOFT_PER_FILE,
-        POST_DELIVERABLE_BROWSER_DOM_SOFT_BASE
-        + n * POST_DELIVERABLE_BROWSER_DOM_SOFT_PER_FILE,
-    )
-
-
 def closeout_tool_reserve_guidance(
     remaining: int,
     limit: int,
@@ -794,25 +778,6 @@ def deliverable_repair_convergence_guidance(
         f"⚠️ 产物 `{display_path}` 已完成 {repair_rounds} 轮检验与修补。"
         "除非仍存在阻塞级硬伤（页面空白/报错崩溃、关键内容缺失、缺字乱码、文字严重裁切或重叠、核心交互失效），"
         "请停止继续做像素级或主观审美微调，" + closeout_action
-    )
-
-
-def visual_qa_budget_guidance(
-    qa_calls: int,
-    limit: int,
-    *,
-    has_publish_artifact: bool = True,
-) -> str:
-    """One-shot nudge when post-deliverable visual/browser QA calls accumulate."""
-    publish_phrase = (
-        "完成必要的最终导出与 `publish_artifact` 交付，"
-        if has_publish_artifact
-        else "完成必要的最终导出与结果交付，"
-    )
-    return (
-        f"⚠️ 产物生成后的视觉/浏览器质检调用已达 {qa_calls} 次（软阈值 {limit} 次）。"
-        "请基于当前已验证版本" + publish_phrase +
-        "不要再围绕细微排版、色差或字距反复截图重修；次要已知差异在回复中简要说明即可。"
     )
 
 

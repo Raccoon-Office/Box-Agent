@@ -77,10 +77,6 @@ class ToolBudgetState:
     last_touched_deliverable: str | None = None
     browser_on_local_url: bool = False
     last_local_browser_url: str | None = None
-    post_deliverable_qa_calls: int = 0
-    post_deliverable_browser_qa_calls: int = 0
-    visual_qa_guidance_injected: bool = False
-    browser_qa_guidance_injected: bool = False
     run_started_ns: int = field(default_factory=time.time_ns)
     _baseline_workspace: str | None = None
     preexisting_images: dict[str, tuple[int, int]] = field(default_factory=dict)
@@ -364,8 +360,6 @@ class ToolBudgetState:
             return
 
         if tool_name == "managed_browser_take_screenshot" and self.browser_on_local_url:
-            if self.visual_deliverable_count() > 0:
-                self.post_deliverable_browser_qa_calls += 1
             self._mark_deliverables_verified(
                 tool_name, arguments, workspace_dir=workspace_dir
             )
@@ -382,8 +376,6 @@ class ToolBudgetState:
                 run_started_ns=self.run_started_ns,
             )
             if non_input_paths:
-                if self.visual_deliverable_count() > 0:
-                    self.post_deliverable_qa_calls += 1
                 self._mark_deliverables_verified(
                     tool_name, arguments, workspace_dir=workspace_dir
                 )
@@ -401,8 +393,6 @@ class ToolBudgetState:
             run_started_ns=self.run_started_ns,
         )
         if qa_kind == "browser":
-            if self.visual_deliverable_count() > 0:
-                self.post_deliverable_browser_qa_calls += 1
             self._mark_deliverables_verified(
                 tool_name, arguments, workspace_dir=workspace_dir
             )

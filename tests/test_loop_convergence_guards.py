@@ -36,7 +36,6 @@ from box_agent.tools.engine.convergence import (
     deliverable_target_path,
     extract_blocked_external_domain,
     extract_non_input_inspect_paths,
-    post_deliverable_qa_soft_limits,
 )
 from box_agent.tools.file_tools import WriteTool
 from box_agent.tools.image_inspection_tool import ImageInspectionTool
@@ -268,7 +267,6 @@ def test_deliverable_repair_convergence_matches_specific_slides_and_batches_edit
         budget.observe_completed_call(
             "inspect_images", {"image_paths": ["inputs/scan_01.png"]}, ok, workspace_dir=ws
         )
-    assert budget.post_deliverable_qa_calls == 0
     assert budget.reserve("inspect_images", {"image_paths": ["shot.png"]}, workspace_dir=ws) == (
         True,
         None,
@@ -318,13 +316,9 @@ def test_deliverable_repair_convergence_matches_specific_slides_and_batches_edit
 
 
 @pytest.mark.asyncio
-async def test_run_agent_loop_nudges_visual_qa_without_hard_blocking_inspect_or_publish(
+async def test_run_agent_loop_allows_unrestricted_visual_qa_without_soft_or_hard_caps(
     tmp_path,
 ):
-    soft_limit, browser_dom_soft_limit = post_deliverable_qa_soft_limits(1)
-    assert (soft_limit, browser_dom_soft_limit) == (12, 18)
-    assert post_deliverable_qa_soft_limits(10) == (48, 72)
-
     async def _write_exec(**kwargs):
         out = tmp_path / kwargs.get("path", "index.html")
         out.write_text("<h1>ok</h1>", encoding="utf-8")
@@ -352,7 +346,7 @@ async def test_run_agent_loop_nudges_visual_qa_without_hard_blocking_inspect_or_
         )
     ]
     # 24 inspect_images calls on a single-file multi-slide deck (including revisiting the same path)
-    # emit one-shot soft guidance at 12 without ever hard-blocking visual inspection!
+    # neither emit file-count-based soft-threshold warnings nor hard-block visual inspection.
     for idx in range(total_qa_calls):
         target_img = "shot_repeat.png" if idx >= 20 else f"shot_{idx}.png"
         script.append(
@@ -400,7 +394,7 @@ async def test_run_agent_loop_nudges_visual_qa_without_hard_blocking_inspect_or_
     ]
 
     injected = [ev.content for ev in events if isinstance(ev, InjectedMessageEvent)]
-    assert sum("软阈值 12 次" in text for text in injected) == 1
+    assert not any("软阈值" in text for text in injected)
 
     results_by_id = {
         ev.tool_call_id: ev for ev in events if isinstance(ev, ToolCallResult)
@@ -412,7 +406,7 @@ async def test_run_agent_loop_nudges_visual_qa_without_hard_blocking_inspect_or_
 
 
 @pytest.mark.asyncio
-async def test_run_agent_loop_nudges_repeated_local_screenshots_without_hard_blocking(
+async def test_run_agent_loop_allows_repeated_local_screenshots_without_soft_or_hard_caps(
     tmp_path,
 ):
     async def _write_exec(**kwargs):
@@ -453,7 +447,7 @@ async def test_run_agent_loop_nudges_repeated_local_screenshots_without_hard_blo
         ),
     ]
     # Repeated screenshots on the same local page without re-navigating or DOM inspection
-    # emit one-shot browser QA soft guidance at 18 without ever hard-blocking screenshots.
+    # neither emit file-count-based soft-threshold warnings nor hard-block screenshots.
     for idx in range(total_screenshots):
         script.append(
             ToolCall(
@@ -491,7 +485,7 @@ async def test_run_agent_loop_nudges_repeated_local_screenshots_without_hard_blo
     ]
 
     injected = [ev.content for ev in events if isinstance(ev, InjectedMessageEvent)]
-    assert sum("软阈值 18 次" in text for text in injected) == 1
+    assert not any("软阈值" in text for text in injected)
 
     results_by_id = {
         ev.tool_call_id: ev for ev in events if isinstance(ev, ToolCallResult)
@@ -539,8 +533,8 @@ def test_visual_qa_budget_exempts_root_and_user_referenced_inputs_and_separates_
     )
     index_key = str((ws / "index.html").resolve(strict=False))
 
-    # Inspecting pre-existing root photo.png or external_ref.png does NOT consume visual QA
-    # counter and does NOT falsely mark index.html as verified!
+    # Inspecting pre-existing root photo.png or external_ref.png does NOT falsely mark
+    # index.html as verified!
     for img_arg in ("photo.png", str(external_ref)):
         assert budget.reserve(
             "inspect_images", {"image_paths": [img_arg]}, workspace_dir=str(ws)
@@ -548,11 +542,9 @@ def test_visual_qa_budget_exempts_root_and_user_referenced_inputs_and_separates_
         budget.observe_completed_call(
             "inspect_images", {"image_paths": [img_arg]}, ok, workspace_dir=str(ws)
         )
-    assert budget.post_deliverable_qa_calls == 0
     assert budget.deliverable_verified_since_write[index_key] is False
 
-    # 39 local browser navigate/snapshot/evaluate calls go to post_deliverable_browser_qa_calls
-    # without inflating inspect_images QA counter!
+    # Local browser navigate/snapshot/evaluate calls mark the deliverable verified.
     budget.observe_completed_call(
         "managed_browser_navigate",
         {"url": "http://127.0.0.1:8000/index.html"},
@@ -566,12 +558,10 @@ def test_visual_qa_budget_exempts_root_and_user_referenced_inputs_and_separates_
         budget.observe_completed_call(
             "managed_browser_evaluate", {"function": "() => 1"}, ok, workspace_dir=str(ws)
         )
-    assert budget.post_deliverable_browser_qa_calls == 39
-    assert budget.post_deliverable_qa_calls == 0
     assert budget.deliverable_verified_since_write[index_key] is True
 
     # Repeated local browser screenshots on the SAME URL (e.g. SPA / interactive deck slides)
-    # are never hard-blocked and do not inflate inspect_images QA counter.
+    # are never hard-blocked.
     for shot_idx in range(15):
         budget.observe_completed_call(
             "managed_browser_navigate",
@@ -585,8 +575,6 @@ def test_visual_qa_budget_exempts_root_and_user_referenced_inputs_and_separates_
         budget.observe_completed_call(
             "managed_browser_take_screenshot", {}, ok, workspace_dir=str(ws)
         )
-    assert budget.post_deliverable_browser_qa_calls == 69
-    assert budget.post_deliverable_qa_calls == 0
 
     # Newly user-referenced supplement_chart.png stays classified as an input asset,
     # whereas an overwritten pre-existing image is classified as a non-input render output.
