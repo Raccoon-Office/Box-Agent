@@ -123,6 +123,8 @@ def test_explicit_low_keeps_native_thinking_enabled(model, native_controls):
 @pytest.mark.parametrize("model,effort,expected", [
     ("kimi-k3", "medium", "high"), ("kimi-k3", "xhigh", "max"),
     ("deepseek-v4-pro", "medium", "high"), ("deepseek-v4-pro", "xhigh", "high"),
+    ("sensenova-flash-763b-v55-all-step1400-deepseek-v41-flash", "medium", "medium"),
+    ("sensenova-flash-763b-v55-all-step1400-deepseek-v41-flash", "xhigh", "xhigh"),
     ("glm-5.3", "medium", "high"), ("glm-5.3", "xhigh", "max"),
     ("kimi-k3.1-pro", "fast", "low"),
     ("gemini-2.5-pro", "xhigh", "high"), ("gpt-6-astra", "fast", "low"),
@@ -131,6 +133,8 @@ def test_known_dialects_keep_supported_values(model, effort, expected):
     body = {}
     _apply_thinking_params(body, model=model, thinking_enabled=True, reasoning_effort=effort)
     assert body["reasoning_effort"] == expected
+    if model.startswith("sensenova-"):
+        assert "extra_body" not in body
 
 
 @pytest.mark.parametrize("effort", [None, *EFFORTS[1:]])

@@ -233,7 +233,7 @@ class ImageInspectionTool(Tool):
                 "visual assessment; report any unavailable image without claiming to see it. "
                 f"Inspection instruction: {json.dumps(normalized_instruction, ensure_ascii=False)}"
             )
-            return ToolResult(
+            result = ToolResult(
                 success=True,
                 content=receipt,
                 model_context=receipt,
@@ -246,6 +246,13 @@ class ImageInspectionTool(Tool):
                 image_content=blocks,
                 image_source="image_inspect",
             )
+            result._inspected_source_signatures = {
+                image["resolved_exact_path"]: image["source_signature"]
+                for image in images
+                if isinstance(image.get("resolved_exact_path"), str)
+                and isinstance(image.get("source_signature"), tuple)
+            }
+            return result
 
         response = None
         last_timeout: asyncio.TimeoutError | None = None
@@ -330,7 +337,7 @@ class ImageInspectionTool(Tool):
             "instruction": normalized_instruction,
             "model_output": content,
         }
-        return ToolResult(
+        result = ToolResult(
             success=True,
             content=content,
             raw_output=raw_output,
@@ -339,6 +346,13 @@ class ImageInspectionTool(Tool):
             image_source="image_inspect",
             image_context_eligible=False,
         )
+        result._inspected_source_signatures = {
+            image["resolved_exact_path"]: image["source_signature"]
+            for image in candidate_images
+            if isinstance(image.get("resolved_exact_path"), str)
+            and isinstance(image.get("source_signature"), tuple)
+        }
+        return result
 
     def _default_native_input_supported(self) -> bool:
         if self._native_capability_llm is not None:
@@ -398,6 +412,7 @@ class ImageInspectionTool(Tool):
     ) -> dict[str, Any]:
         from .mcp_result_hooks import read_persisted_mcp_image
 
+        source_signature: tuple[int, int] | None = None
         file_path = self._resolve_from_active_root(path).absolute()
         raw = read_persisted_mcp_image(file_path)
         if raw is None:
@@ -407,7 +422,9 @@ class ImageInspectionTool(Tool):
             if not file_path.is_file():
                 raise ValueError(f"image path is not a file: {path}")
             try:
-                source_size = file_path.stat().st_size
+                st = file_path.stat()
+                source_size = st.st_size
+                source_signature = (st.st_size, st.st_mtime_ns)
                 if source_size > _MAX_IMAGE_BYTES:
                     raise ValueError(f"image is too large: {path}")
                 if source_size > remaining_bytes:
@@ -458,10 +475,13 @@ class ImageInspectionTool(Tool):
         except Exception:
             raise ValueError(f"invalid or unreadable image: {path}") from None
 
+        exact_resolved_path = str(file_path.resolve(strict=False))
         return {
             "index": index,
             "path": self._display_path(file_path),
-            "resolved_path": os.path.normcase(str(file_path.resolve(strict=False))),
+            "resolved_path": os.path.normcase(exact_resolved_path),
+            "resolved_exact_path": exact_resolved_path,
+            "source_signature": source_signature,
             "raw_sha256": sha256(raw).hexdigest(),
             "mime_type": mime_type,
             "data": base64.b64encode(encoded).decode("ascii"),
@@ -526,6 +546,100 @@ class ImageInspectionTool(Tool):
                     }
                 )
         return metadata
+
+    def resolve_argument_path(self, path: str) -> str | None:
+        """Resolve ``path`` using this tool's active-root and workspace fallback rules."""
+        if "\x00" in path:
+            return None
+        try:
+            candidate = self._resolve_from_active_root(path)
+            if not candidate.exists() and not Path(path).is_absolute():
+                ws_candidate = self.workspace_dir / path
+                if ws_candidate.exists():
+                    candidate = ws_candidate
+            return str(candidate.absolute().resolve(strict=False))
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+    def can_preprocess_arguments(self, arguments: Any) -> bool:
+        """Return whether ``arguments`` pass schema and pre-load checks without reading files."""
+        from .base import ToolSchemaValidationError, validate_tool_arguments
+
+        if not isinstance(arguments, dict):
+            return False
+        try:
+            if validate_tool_arguments(self.parameters, arguments):
+                return False
+        except ToolSchemaValidationError:
+            return False
+        image_paths = arguments.get("image_paths")
+        instruction = arguments.get("instruction")
+        strategy = arguments.get("strategy")
+        if (
+            not isinstance(image_paths, list)
+            or not (1 <= len(image_paths) <= _MAX_IMAGES)
+            or not isinstance(instruction, str)
+            or not instruction.strip()
+        ):
+            return False
+        normalized_strategy = (
+            ("native" if self._default_native_input_supported() else "proxy")
+            if strategy is None
+            else (strategy.strip().lower() if isinstance(strategy, str) else "")
+        )
+        if normalized_strategy not in {"proxy", "native"}:
+            return False
+        if normalized_strategy == "native" and not self._native_input_supported():
+            return False
+        if normalized_strategy == "proxy":
+            proxy_llm = (
+                self._proxy_llm_resolver()
+                if self._proxy_llm_resolver is not None
+                else self.llm
+            )
+            if proxy_llm is None:
+                return False
+            binding = (
+                str(getattr(proxy_llm, "model", "") or ""),
+                str(getattr(proxy_llm, "api_base", "") or ""),
+                image_input_support(proxy_llm),
+            )
+            if binding == self._proxy_binding and self._unsupported_error is not None:
+                return False
+        return True
+
+    def authorize_and_fingerprint_path(
+        self,
+        path: str,
+        *,
+        remaining_bytes: int = _MAX_TOTAL_IMAGE_BYTES,
+    ) -> tuple[str, str | None, tuple[int, int] | None, int] | None:
+        """Return ``(normcase_resolved_path, fingerprint, signature, size_bytes)`` if authorized."""
+        from .engine.convergence import file_signature, image_content_fingerprint
+        from .mcp_result_hooks import read_persisted_mcp_image
+
+        try:
+            file_path = self._resolve_from_active_root(path).absolute()
+            raw = read_persisted_mcp_image(file_path)
+        except (_PermissionRequired, ValueError, OSError, RuntimeError):
+            return None
+        if raw is not None:
+            if len(raw) > _MAX_IMAGE_BYTES or len(raw) > remaining_bytes:
+                return None
+            try:
+                resolved = os.path.normcase(str(file_path.resolve(strict=False)))
+            except (OSError, ValueError, RuntimeError):
+                return None
+            return resolved, sha256(raw).hexdigest(), None, len(raw)
+        try:
+            readable_path = self._resolve_readable_path(path)
+            sig = file_signature(readable_path)
+            if sig is None or sig[0] > _MAX_IMAGE_BYTES or sig[0] > remaining_bytes:
+                return None
+            resolved = os.path.normcase(str(readable_path.resolve(strict=False)))
+            return resolved, image_content_fingerprint(readable_path), sig, sig[0]
+        except (_PermissionRequired, ValueError, OSError, RuntimeError):
+            return None
 
     def _resolve_readable_path(self, path: str) -> Path:
         file_path = self._resolve_from_active_root(path)

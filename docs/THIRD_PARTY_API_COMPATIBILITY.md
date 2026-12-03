@@ -109,19 +109,25 @@ GPT-6 Sol 和 Luna 在 Chat Completions 中携带 function tools 时，必须显
 Kimi K3 始终开启思考，因此关闭开关表示降低思考强度，不表示完全关闭思考。
 此映射不适用于 Kimi K2.x；通过第三方网关调用时，仍需验证网关是否透传参数。
 
-## 已验证网关的历史思考回传
+## 已验证网关与模型族的历史思考回传
 
-以下组合将 assistant 的历史 `thinking` 文本原样写入 `reasoning_content`，
+以下情况会将 assistant 的历史 `thinking` 文本原样写入 `reasoning_content`，
 而不是重新包装为 `reasoning_details`。CLI 与 ACP 共用这一转换：
+
+- **SenseNova 与 DeepSeek 模型族**（除 OpenRouter 端点外）：模型名匹配 SenseNova 前缀
+  （`sensenova-`、`sn-sensenova-` 及 `BOX_AGENT_SENSENOVA_MODEL_PREFIXES`）或包含
+  `deepseek` 时，统一使用 `reasoning_content` 回传同轮推理链；当模型名同时以内置
+  SenseNova 前缀开头且携带 `-deepseek-` 等训练后缀时，请求思考控制参数优先遵循
+  SenseNova 顶层 `reasoning_effort` 协议。
+- **已验证托管网关组合**：
 
 | API Base | 模型 |
 | --- | --- |
 | `https://xiaohuanxiong.com/api/web/llm/v2` | `sn-sensenova-6-8-flash-lite`、`sn-glm-5-2`、`sn-glm-5-3-flash`、`sn-deepseek-v4-pro` |
 | `https://code-stage.xiaohuanxiong.com/api/web/llm/v2` | `sn-kimi-k3` |
 
-该名单基于真实工具续轮对照，按地址和模型精确匹配；其他组合保留现有回传行为。
-线上 `sn-glm-5-3` 尚未验证思考回传有效，不在名单中。DeepSeek V4 有部分历史样本
-未生效，因此字段修正不代表所有续轮场景均已验证。此转换不解决结构化思考块、签名
+其余未验证组合（以及 `openrouter.ai` 路由）保留现有 `reasoning_details` 回传行为。
+线上 `sn-glm-5-3` 尚未验证思考回传有效，不在名单中。此转换不解决结构化思考块、签名
 或加密内容的保留问题；这些需要独立的供应商协议适配。
 
 ## SenseNova OpenAI 兼容模式
