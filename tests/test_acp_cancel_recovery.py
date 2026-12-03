@@ -112,7 +112,8 @@ async def test_cancelled_tool_returns_before_cleanup_and_cannot_write_to_next_tu
 
 
 @pytest.mark.asyncio
-async def test_force_close_matches_cancelled_turn_and_recovers_only_that_runtime(tmp_path, monkeypatch):
+@pytest.mark.parametrize("recovery", ["close", "next_prompt", "agent_grace"])
+async def test_cancelled_turn_can_be_replaced_before_its_provider_exits(tmp_path, monkeypatch, recovery):
     monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
     entered, stopping, release = (asyncio.Event() for _ in range(3))
 
@@ -135,6 +136,8 @@ async def test_force_close_matches_cancelled_turn_and_recovers_only_that_runtime
             yield StreamEvent(type="finish", finish_reason="stop")
 
     host = adapter(tmp_path, LLM())
+    if recovery == "agent_grace":
+        host._CANCEL_REPLY_GRACE_SECONDS = 0.05
     running = None
     try:
         init = await host.initialize(protocol_version=1)
@@ -150,11 +153,24 @@ async def test_force_close_matches_cancelled_turn_and_recovers_only_that_runtime
             await host.close_session(a.session_id, force=True, turn_id="wrong-turn")
         assert host._sessions[a.session_id] is old
         assert (await prompt(host, b, "peer", "b-1")).stop_reason == "end_turn"
-        closed = await asyncio.wait_for(host.close_session(a.session_id, force=True, turn_id="a-old"), 3)
-        assert closed.field_meta["cleanup_pending"] is True
+        if recovery != "agent_grace":
+            assert not running.done()
+        if recovery == "close":
+            closed = await asyncio.wait_for(host.close_session(a.session_id, force=True, turn_id="a-old"), 3)
+            assert closed.field_meta["cleanup_pending"] is True
+            await host.resume_session(str(tmp_path), a.session_id)
+        elif recovery == "agent_grace":
+            result = await asyncio.wait_for(running, 1)
+            assert result.stop_reason == "cancelled"
+            assert result.field_meta["cleanup_pending"] is True
+        else:
+            # A transport fallback ended the client's wait, not the old provider.
+            # Retrying that same turn must not replace it or replay its input.
+            with pytest.raises(RequestError):
+                await prompt(host, a, "hang", "a-old")
+        assert (await asyncio.wait_for(prompt(host, a, "continue", "a-new"), 3)).stop_reason == "end_turn"
         assert old.agent.session_log._closed
-        await host.resume_session(str(tmp_path), a.session_id)
-        assert (await prompt(host, a, "continue", "a-new")).stop_reason == "end_turn"
+        assert not release.is_set()
         replacement = host._sessions[a.session_id]
         assert replacement is not old
         # A delayed close for the old turn cannot retire the replacement.

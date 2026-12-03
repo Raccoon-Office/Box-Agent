@@ -7,10 +7,8 @@ from email import policy
 from email.errors import HeaderParseError
 from email.header import decode_header
 from email.message import EmailMessage
-from email.parser import BytesFeedParser
+from email.parser import BytesParser
 from html.parser import HTMLParser
-
-from ._read_worker import check_read_cancellation
 
 MAX_EMAIL_BYTES = 50 * 1024 * 1024
 MAX_EMAIL_PARTS = 256
@@ -59,7 +57,6 @@ class _HtmlText(HTMLParser):
 
 def _decode(data: bytes, charset: str | None, warnings: list[str]) -> str:
     for encoding in dict.fromkeys([charset or "utf-8", "utf-8", "gb18030"]):
-        check_read_cancellation()
         try:
             decoded = data.decode(encoding)
             if charset and encoding != charset:
@@ -110,23 +107,16 @@ def parse_email(data: bytes) -> ParsedEmail:
 
     def message_factory(*args, **kwargs):
         nonlocal part_count
-        check_read_cancellation()
         part_count += 1
         if part_count > MAX_EMAIL_PARTS:
             raise ValueError("Email MIME part count exceeds the safety limit.")
         return EmailMessage(*args, **kwargs)
 
-    parser = BytesFeedParser(policy=policy.default.clone(message_factory=message_factory))
-    for offset in range(0, len(data), 64 * 1024):
-        check_read_cancellation()
-        parser.feed(data[offset:offset + 64 * 1024])
-    check_read_cancellation()
-    message = parser.close()
+    message = BytesParser(policy=policy.default.clone(message_factory=message_factory)).parsebytes(data)
     # Validate the complete tree, including attached messages and multipart
     # attachments, before body selection or attachment serialization.
     pending = [(message, 0)]
     while pending:
-        check_read_cancellation()
         part, depth = pending.pop()
         if depth > MAX_EMAIL_DEPTH:
             raise ValueError("Email MIME nesting exceeds the safety limit.")
@@ -137,7 +127,6 @@ def parse_email(data: bytes) -> ParsedEmail:
     headers: dict[str, str] = {}
     header_names = {"subject", "from", "to", "cc", "date", "message-id", "reply-to"}
     for key, value in message.raw_items():
-        check_read_cancellation()
         if key.lower() in header_names:
             decoded = _header(value, warnings)
             if len(decoded) > 2_000:
@@ -147,7 +136,6 @@ def parse_email(data: bytes) -> ParsedEmail:
         warnings.append("No common email headers found; the input may be malformed.")
     attachments: list[EmailAttachment] = []
     def visit(part: EmailMessage) -> tuple[str, str | None]:
-        check_read_cancellation()
         content_type = part.get_content_type()
         filename = part.get_filename()
         is_attachment = (
@@ -169,9 +157,7 @@ def parse_email(data: bytes) -> ParsedEmail:
             text = _decode(payload, part.get_content_charset(), warnings)
             if content_type == "text/html":
                 parser = _HtmlText()
-                for offset in range(0, len(text), 64 * 1024):
-                    check_read_cancellation()
-                    parser.feed(text[offset:offset + 64 * 1024])
+                parser.feed(text)
                 parser.close()
                 text = "".join(parser.chunks)
             warnings.extend(type(defect).__name__ for defect in part.defects)

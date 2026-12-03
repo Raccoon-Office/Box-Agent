@@ -15,7 +15,6 @@ from ..file_change_receipts import (
     file_change_result,
 )
 from ..safety import builtin_skill_write_error, validate_path_in_workspace
-from ._read_worker import check_read_cancellation, run_read_worker
 from .email_parser import MAX_EMAIL_BYTES, EmailAttachment, ParsedEmail, parse_email
 from .read_tool import ReadTool, _blocked_device_error
 
@@ -47,15 +46,7 @@ class _EmailFileTool(ReadTool):
         if source.stat().st_size > MAX_EMAIL_BYTES:
             raise ValueError(f"Email exceeds the {MAX_EMAIL_BYTES}-byte limit.")
         with source.open("rb") as stream:
-            data = bytearray()
-            while len(data) <= MAX_EMAIL_BYTES:
-                check_read_cancellation()
-                block = stream.read(min(64 * 1024, MAX_EMAIL_BYTES + 1 - len(data)))
-                if not block:
-                    break
-                data.extend(block)
-        check_read_cancellation()
-        data = bytes(data)
+            data = stream.read(MAX_EMAIL_BYTES + 1)
         digest = hashlib.sha256(data).hexdigest()
         if expected_sha256 is not None and digest != expected_sha256:
             raise ValueError("Email source changed; read it again before continuing or extracting attachments.")
@@ -100,7 +91,7 @@ class ReadEmailTool(_EmailFileTool):
         expected_sha256: str | None = None,
     ) -> ToolResult:
         try:
-            loaded = await run_read_worker(self._load_email, path, expected_sha256)
+            loaded = self._load_email(path, expected_sha256)
             if isinstance(loaded, ToolResult):
                 return loaded
             parsed, digest = loaded
@@ -169,8 +160,7 @@ class ExtractEmailAttachmentTool(_EmailFileTool):
         expected_sha256: str | None = None, *, context: ToolInvocationContext | None = None,
     ) -> ToolResult:
         try:
-            loaded = await run_read_worker(self._load_email, path, expected_sha256)
-            check_tool_cancellation()
+            loaded = self._load_email(path, expected_sha256)
             if isinstance(loaded, ToolResult):
                 return loaded
             parsed, digest = loaded

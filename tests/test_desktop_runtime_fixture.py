@@ -512,6 +512,73 @@ async def test_stop_parallel_subagents_allows_both_sessions_before_child_cleanup
 
 
 @pytest.mark.asyncio
+async def test_next_prompt_and_same_directory_peer_do_not_wait_for_cancelled_provider_exit():
+    from acp import spawn_agent_process, text_block
+
+    repository = Path(__file__).resolve().parents[1]
+    workspace = repository / "workspace"
+    workspace.mkdir(exist_ok=True)
+
+    class Client:
+        async def session_update(self, **kwargs):
+            pass
+
+    with TemporaryDirectory(dir=workspace) as directory:
+        root = Path(directory)
+        env = os.environ | {"BOX_AGENT_DESKTOP_TEST_ROOT": directory, "PYTHONUTF8": "1"}
+        async with spawn_agent_process(
+            Client(), sys.executable, "-m", "tests.desktop_runtime_fixture", cwd=repository, env=env,
+            transport_kwargs={"stderr": asyncio.subprocess.DEVNULL},
+        ) as (conn, process):
+            await conn.initialize(protocol_version=1)
+            a = (await conn.new_session(cwd=directory, mcp_servers=[])).session_id
+            b = (await conn.new_session(cwd=directory, mcp_servers=[])).session_id
+
+            async def prompt(session, mode, turn):
+                return await conn.prompt(session_id=session, prompt=[text_block("fixture:" + mode)],
+                                         turn_id=turn)
+
+            running = asyncio.create_task(prompt(a, "cancel_stuck_provider", "a-old"))
+
+            async def marker(name):
+                while not (root / name).exists():
+                    if running.done():
+                        pytest.fail(f"Old prompt finished before {name}: {await running}")
+                    await asyncio.sleep(0.02)
+
+            try:
+                await asyncio.wait_for(marker("provider-started"), 20)
+                started = asyncio.get_running_loop().time()
+                await conn.cancel(session_id=a, cancelReason="user", turnId="a-old")
+                await asyncio.wait_for(marker("provider-stopping"), 3)
+                assert not running.done()
+                assert (await asyncio.wait_for(prompt(b, "normal", "b-first"), 6)).stop_reason == "end_turn"
+                # The real ACP server returns the old prompt's cancelled result.
+                # No synthetic client reply, session/close or session/resume is used.
+                cancelled = await asyncio.wait_for(asyncio.shield(running), 7)
+                elapsed = asyncio.get_running_loop().time() - started
+                assert 4.8 <= elapsed < 7.5
+                assert cancelled.stop_reason == "cancelled"
+                assert cancelled.field_meta["cleanup_pending"] is True
+                assert (root / "prompt-result-held").exists()
+                assert (await asyncio.wait_for(prompt(a, "normal", "a-new"), 6)).stop_reason == "end_turn"
+                assert not (root / "provider-exited").exists()
+                (root / "release-provider").touch()
+                assert (await asyncio.wait_for(running, 5)).stop_reason == "cancelled"
+                assert (await asyncio.wait_for(prompt(a, "normal", "a-third"), 6)).stop_reason == "end_turn"
+                assert process.returncode is None
+                print({"old_provider_still_alive_during_next_prompt": True,
+                       "same_directory_peer_completed": True, "close_or_resume_sent": False,
+                       "agent_cancel_reply_seconds": round(elapsed, 3),
+                       "shared_agent_pid": process.pid})
+            finally:
+                (root / "release-provider").touch()
+                if not running.done():
+                    await conn.cancel(session_id=a, cancelReason="user", turnId="a-old")
+                await asyncio.wait_for(asyncio.gather(running, return_exceptions=True), 5)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["idle", "permission", "stream_wait"])
 @pytest.mark.parametrize("shutdown", ["eof", "sigterm", "eof_and_sigterm"])
 async def test_desktop_fixture_closes_resources_when_host_disconnects(mode, shutdown):

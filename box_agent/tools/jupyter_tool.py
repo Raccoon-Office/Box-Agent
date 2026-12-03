@@ -159,13 +159,10 @@ async def _communicate_sandbox_process(
                 f"{operation} timed out after {timeout:g} seconds"
             ) from exc
         raise
-    if getattr(proc, "_box_agent_sandbox_owned", False):
-        # A successful build can leave detached workers after closing its pipes.
-        # Release the per-command Job only after its remaining members exit.
-        cleanup = start_cleanup(
-            _close_sandbox_process(proc), name="sandbox-process-finish", owner=("sandbox-process", id(proc)),
-        )
-        await await_cleanup(cleanup, timeout=_KERNEL_STOP_TIMEOUT_SECONDS)
+    # The command has finished. Release its handle without waiting for stop cleanup.
+    job = getattr(proc, "_box_agent_windows_job", None)
+    if job is not None:
+        job.close()
     return output
 
 

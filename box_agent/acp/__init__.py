@@ -1436,6 +1436,7 @@ class BoxACPAgent:
     # Session updates are local ACP notifications. If the host stops draining
     # them, one stuck update must not freeze the agent loop forever.
     _SESSION_UPDATE_TIMEOUT_SECONDS: float = 15.0
+    _CANCEL_REPLY_GRACE_SECONDS: float = 5.0
     _SESSION_PROGRESS_TIMEOUT_SECONDS: float = 1.0
     # After a best-effort progress send times out, skip display-only progress
     # for this long, then probe again so one host hiccup does not silence the
@@ -3468,6 +3469,13 @@ class BoxACPAgent:
         if session_id in self._waking_prompts:
             raise _session_busy_error(session_id, rebinding=True)
         current = self._sessions.get(session_id)
+        next_turn = _meta_string(meta, "turn_id", "turnId")
+        if (current is not None and current.cancelled and next_turn
+                and next_turn != (current._last_prompt_turn_id or current.current_turn_id)
+                and (current._prompt_in_progress or current.run_handle.is_active)):
+            # The host may have completed the old RPC after its cancel grace.
+            # Replace that cancelled execution without joining its pending cleanup.
+            self._start_cancelled_retirement(session_id, current)
         if (current is not None and not current._retired_after_cancel
                 and session_id not in self._retirements
                 and (current._history_edit_in_progress or (meta.get("history_edit") is None
@@ -3664,7 +3672,24 @@ class BoxACPAgent:
                             raise
 
                 task = state._prompt_task = asyncio.create_task(execute_prompt(), name="acp-prompt-execution")
-                response = await asyncio.shield(task)
+                stop_waiter = asyncio.create_task(control.wait_cancelled())
+                try:
+                    await asyncio.wait((task, stop_waiter), return_when=asyncio.FIRST_COMPLETED)
+                    if control.cancelled and not task.done():
+                        done, _ = await asyncio.wait((task,), timeout=self._CANCEL_REPLY_GRACE_SECONDS)
+                        if not done:
+                            # End this ACP request without joining the old provider/tool.
+                            # Retirement revokes its session ownership before the reply.
+                            control.retain_cleanup_task(task)
+                            self._start_cancelled_retirement(session_id, state)
+                            log.warn("session/cancel_grace_expired", session_id=session_id,
+                                     turn_id=state._last_prompt_turn_id,
+                                     grace_seconds=self._CANCEL_REPLY_GRACE_SECONDS)
+                            return response_with_cleanup(PromptResponse(stop_reason="cancelled"))
+                    response = await asyncio.shield(task)
+                finally:
+                    stop_waiter.cancel()
+                    await asyncio.gather(stop_waiter, return_exceptions=True)
                 if control.cancelled:
                     response.stop_reason = "cancelled"
                 return response_with_cleanup(response)

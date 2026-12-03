@@ -119,6 +119,20 @@ class FixtureLLM:
         results = [message for message in messages if message.role == "tool"]
         has_results = bool(results)
         mode = scenario.get()
+        if mode == "cancel_stuck_provider":
+            root = Path(os.environ["BOX_AGENT_DESKTOP_TEST_ROOT"])
+            (root / "provider-started").touch()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                (root / "provider-stopping").touch()
+                while not (root / "release-provider").exists():
+                    try:
+                        await asyncio.sleep(0.02)
+                    except asyncio.CancelledError:
+                        pass
+                (root / "provider-exited").touch()
+            return
         if mode in {"shell_exit", "shell_wait"}:
             if not has_results:
                 command = "exit 23" if mode == "shell_exit" else 'python timer.py'
@@ -351,6 +365,19 @@ def install_fixture(acp, root):
             # Host bindings are retained on the session, but this opt-in test
             # process never loads credentials or contacts a real provider.
             return self._llm
+
+        async def _prompt_for_session(self, *args, **kwargs):
+            result = await super()._prompt_for_session(*args, **kwargs)
+            if scenario.get() == "cancel_stuck_provider":
+                # Fault injection: hold the original result after cancellation,
+                # so the ACP five-second fallback must finish the RPC itself.
+                (root / "prompt-result-held").touch()
+                while not (root / "release-provider").exists():
+                    try:
+                        await asyncio.sleep(0.02)
+                    except asyncio.CancelledError:
+                        pass
+            return result
 
         async def ext_method(self, method, params):
             if method == "fixture_console_interrupt" and os.name == "nt":

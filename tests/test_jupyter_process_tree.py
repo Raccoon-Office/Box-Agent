@@ -126,42 +126,6 @@ async def test_sandbox_prepare_stops_build_descendant_and_preserves_peer(tmp_pat
         await control.wait_cleanup(2)
 
 
-async def test_successful_sandbox_preparation_reaps_detached_build_worker(tmp_path):
-    pid_path, heartbeat = tmp_path / "build.pid", tmp_path / "build.writes"
-    writer = (
-        "import os,pathlib,time\n"
-        f"pathlib.Path({str(pid_path)!r}).write_text(str(os.getpid()))\n"
-        "while True:\n"
-        f" with pathlib.Path({str(heartbeat)!r}).open('a') as stream: stream.write('writing\\n')\n"
-        " time.sleep(.02)\n"
-    )
-    script = (
-        "import pathlib,subprocess,sys,time\n"
-        f"subprocess.Popen([sys.executable,'-u','-c',{writer!r}], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-        f"while not pathlib.Path({str(heartbeat)!r}).exists(): time.sleep(.01)\n"
-        "print('prepared', flush=True)\n"
-    )
-    proc = await jupyter_tool._create_sandbox_process(
-        sys.executable, "-c", script, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-    )
-    child = None
-    try:
-        await _until(lambda: heartbeat.exists())
-        child = _ChildIdentity(int(pid_path.read_text()))
-        output, errors = await jupyter_tool._communicate_sandbox_process(proc, operation="preparation", timeout=5)
-        assert output.strip() == b"prepared" and not errors
-        assert proc.returncode == 0
-        assert child.exited(), "successful preparation leaked a detached build worker"
-        if sys.platform == "win32":
-            assert proc._box_agent_windows_job.handle is None
-    finally:
-        if child is not None:
-            child.close()
-        if proc.returncode is None:
-            proc.kill()
-        await proc.communicate()
-
-
 async def test_cancelled_sandbox_spawn_keeps_original_owner_until_late_handle_is_reaped(monkeypatch):
     spawn = asyncio.create_subprocess_exec
     created, release = asyncio.Event(), asyncio.Event()

@@ -15,10 +15,9 @@ from ...context_resources import (
     ResourceDescriptor,
     classify_read_resource,
 )
-from ..base import Tool, ToolInvocationRejected, ToolResult
+from ..base import Tool, ToolResult
 from ..file_tools import _binary_file_error, _resolve_from_active_root
 from ..safety import validate_path_in_workspace
-from ._read_worker import check_read_cancellation, run_read_worker
 
 if TYPE_CHECKING:
     from ..permissions import PermissionEngine
@@ -76,10 +75,8 @@ def _scan_read_page(stream: BinaryIO, offset: int, limit: int) -> _ReadPage:
     replacement_seen = False
     last_bytes = b""
     selected_started = False
-    check_read_cancellation()
     raw = stream.readline(READ_BLOCK_BYTES)
     while raw:
-        check_read_cancellation()
         following = stream.readline(READ_BLOCK_BYTES)
         line_end = raw.endswith(b"\n") or not following
         text = pending_cr + decoder.decode(raw, final=line_end)
@@ -395,14 +392,6 @@ class ReadTool(Tool):
         byte_offset: int | None = None,
     ) -> ToolResult:
         """Execute read file."""
-        return await run_read_worker(
-            self._execute_read, path, offset, limit, refresh, byte_offset,
-        )
-
-    def _execute_read(
-        self, path: str, offset: int | None, limit: int | None,
-        refresh: bool, byte_offset: int | None,
-    ) -> ToolResult:
         try:
             offset, limit = _normalize_read_pagination(offset, limit)
             file_path = self._resolve_file_path(path)
@@ -478,7 +467,5 @@ class ReadTool(Tool):
                     CONTEXT_RESOURCE_RAW_KEY: descriptor.as_raw_output(),
                 },
             )
-        except ToolInvocationRejected:
-            raise
         except Exception as e:
             return ToolResult(success=False, content="", error=str(e))
