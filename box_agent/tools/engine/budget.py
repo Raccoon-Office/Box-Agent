@@ -19,9 +19,6 @@ from ...loop_guards import (
 from .convergence import (
     BLOCKED_DOMAIN_CONSECUTIVE_LIMIT,
     DELIVERABLE_REPAIR_ROUND_LIMIT,
-    LOCAL_PAGE_SCREENSHOT_HARD_LIMIT,
-    LOCAL_PAGE_SCREENSHOT_SOFT_LIMIT,
-    PER_IMAGE_INSPECT_LIMIT,
     blocked_external_domain_guidance,
     classify_post_deliverable_qa_call,
     deliverable_display_name,
@@ -35,14 +32,8 @@ from .convergence import (
     file_signature,
     is_local_url,
     is_visual_deliverable_path,
-    local_browser_page_key,
-    local_page_screenshot_budget_message,
-    local_page_screenshot_guidance,
     match_verified_deliverables,
-    per_image_inspect_budget_message,
-    post_deliverable_qa_limits,
     snapshot_preexisting_workspace_images,
-    visual_qa_budget_message,
 )
 
 _RENDER_CHECK_SNIPPETS: tuple[str, ...] = (
@@ -86,14 +77,6 @@ class ToolBudgetState:
     last_touched_deliverable: str | None = None
     browser_on_local_url: bool = False
     last_local_browser_url: str | None = None
-    post_deliverable_qa_calls: int = 0
-    post_deliverable_browser_qa_calls: int = 0
-    inspect_path_counts: dict[str, int] = field(default_factory=dict)
-    local_page_screenshot_counts: dict[str, int] = field(default_factory=dict)
-    local_page_screenshot_notified: set[str] = field(default_factory=set)
-    pending_local_page_guidance: list[str] = field(default_factory=list)
-    visual_qa_guidance_injected: bool = False
-    browser_qa_guidance_injected: bool = False
     run_started_ns: int = field(default_factory=time.time_ns)
     _baseline_workspace: str | None = None
     preexisting_images: dict[str, tuple[int, int]] = field(default_factory=dict)
@@ -180,39 +163,8 @@ class ToolBudgetState:
         workspace_dir: str | None = None,
     ) -> tuple[bool, str | None]:
         """Reserve one direct tool call without changing counters on rejection."""
+        del arguments
         self._ensure_workspace_baseline(workspace_dir)
-        visual_count = self.visual_deliverable_count()
-        if visual_count > 0:
-            if tool_name == "managed_browser_take_screenshot" and self.browser_on_local_url:
-                page_key = local_browser_page_key(self.last_local_browser_url)
-                if (
-                    page_key is not None
-                    and self.local_page_screenshot_counts.get(page_key, 0)
-                    >= LOCAL_PAGE_SCREENSHOT_HARD_LIMIT
-                ):
-                    return False, local_page_screenshot_budget_message(
-                        page_key, LOCAL_PAGE_SCREENSHOT_HARD_LIMIT
-                    )
-            elif tool_name == "inspect_images" and arguments is not None:
-                non_input_paths = extract_non_input_inspect_paths(
-                    arguments,
-                    workspace_dir=workspace_dir,
-                    known_input_paths=self.known_input_paths,
-                    input_file_signatures=self.input_file_signatures,
-                    preexisting_images=self.preexisting_images,
-                    generated_paths=self.generated_paths,
-                    run_started_ns=self.run_started_ns,
-                )
-                if non_input_paths:
-                    for norm_path in non_input_paths:
-                        if self.inspect_path_counts.get(norm_path, 0) >= PER_IMAGE_INSPECT_LIMIT:
-                            return False, per_image_inspect_budget_message(
-                                deliverable_display_name(norm_path, workspace_dir),
-                                PER_IMAGE_INSPECT_LIMIT,
-                            )
-                    _, hard_qa_limit = post_deliverable_qa_limits(visual_count)
-                    if self.post_deliverable_qa_calls >= hard_qa_limit:
-                        return False, visual_qa_budget_message(hard_qa_limit)
         if (
             tool_name == SEARCH_FILES_TOOL_NAME
             and self.search_files_consecutive_empty_results
@@ -408,24 +360,6 @@ class ToolBudgetState:
             return
 
         if tool_name == "managed_browser_take_screenshot" and self.browser_on_local_url:
-            if self.visual_deliverable_count() > 0:
-                page_key = local_browser_page_key(self.last_local_browser_url)
-                if page_key is not None:
-                    count = self.local_page_screenshot_counts.get(page_key, 0) + 1
-                    self.local_page_screenshot_counts[page_key] = count
-                    if (
-                        count >= LOCAL_PAGE_SCREENSHOT_SOFT_LIMIT
-                        and page_key not in self.local_page_screenshot_notified
-                    ):
-                        self.local_page_screenshot_notified.add(page_key)
-                        self.pending_local_page_guidance.append(
-                            local_page_screenshot_guidance(
-                                page_key,
-                                count,
-                                LOCAL_PAGE_SCREENSHOT_SOFT_LIMIT,
-                                has_publish_artifact=self.has_publish_artifact,
-                            )
-                        )
             self._mark_deliverables_verified(
                 tool_name, arguments, workspace_dir=workspace_dir
             )
@@ -442,12 +376,6 @@ class ToolBudgetState:
                 run_started_ns=self.run_started_ns,
             )
             if non_input_paths:
-                if self.visual_deliverable_count() > 0:
-                    self.post_deliverable_qa_calls += 1
-                    for norm_path in non_input_paths:
-                        self.inspect_path_counts[norm_path] = (
-                            self.inspect_path_counts.get(norm_path, 0) + 1
-                        )
                 self._mark_deliverables_verified(
                     tool_name, arguments, workspace_dir=workspace_dir
                 )
@@ -465,8 +393,6 @@ class ToolBudgetState:
             run_started_ns=self.run_started_ns,
         )
         if qa_kind == "browser":
-            if self.visual_deliverable_count() > 0:
-                self.post_deliverable_browser_qa_calls += 1
             self._mark_deliverables_verified(
                 tool_name, arguments, workspace_dir=workspace_dir
             )

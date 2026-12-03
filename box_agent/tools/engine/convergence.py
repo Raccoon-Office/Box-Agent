@@ -16,7 +16,7 @@ import re
 import stat
 import tempfile
 from typing import Any, Final, Literal
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 
 # Reserve this many tool calls on large runs (max_tool_calls >= 100) so multi-step
 # closeout actions (export + artifact publication) receive an advance warning
@@ -26,19 +26,9 @@ TOOL_CALL_CLOSEOUT_MIN_BUDGET: Final[int] = 100
 
 # Post-deliverable verification/repair convergence thresholds.
 # Keep 2 full QA -> repair cycles per deliverable file untouched for genuine bug
-# fixes; nudge on entering round 3+. Generated-image inspections use a tightened
-# linear pool (12 + 6*N, soft 8 + 4*N) plus a per-image-path cap (8) so one
-# slice cannot starve multi-page deliverables, while local browser screenshots
-# are capped independently per normalized (host:port, path) page URL (soft 6 /
-# hard 10) without blocking other pages or unrelated local services.
+# fixes; nudge on entering round 3+. Overall tool ceilings remain enforced by
+# max_tool_calls + TOOL_CALL_CLOSEOUT_RESERVE.
 DELIVERABLE_REPAIR_ROUND_LIMIT: Final[int] = 2
-POST_DELIVERABLE_QA_SOFT_BASE: Final[int] = 8
-POST_DELIVERABLE_QA_SOFT_PER_FILE: Final[int] = 4
-POST_DELIVERABLE_QA_HARD_BASE: Final[int] = 12
-POST_DELIVERABLE_QA_HARD_PER_FILE: Final[int] = 6
-PER_IMAGE_INSPECT_LIMIT: Final[int] = 8
-LOCAL_PAGE_SCREENSHOT_SOFT_LIMIT: Final[int] = 6
-LOCAL_PAGE_SCREENSHOT_HARD_LIMIT: Final[int] = 10
 
 # External anti-bot / 403 circuit breaker threshold per hostname.
 BLOCKED_DOMAIN_CONSECUTIVE_LIMIT: Final[int] = 3
@@ -114,9 +104,6 @@ _NON_VISUAL_DELIVERABLE_SUFFIXES: Final[frozenset[str]] = frozenset(
 )
 _DELIVERABLE_SUFFIXES: Final[frozenset[str]] = (
     _VISUAL_DELIVERABLE_SUFFIXES | _NON_VISUAL_DELIVERABLE_SUFFIXES
-)
-_HARD_CAPPED_VISUAL_QA_TOOLS: Final[frozenset[str]] = frozenset(
-    {"inspect_images", "managed_browser_take_screenshot"}
 )
 _IMAGE_FILE_SUFFIXES: Final[frozenset[str]] = frozenset(
     {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".svg"}
@@ -265,7 +252,7 @@ def deliverable_target_path(
     if suffix_lower not in _DELIVERABLE_SUFFIXES:
         return None
     if suffix_lower in {".js", ".mjs"} and (
-        "scripts" in rel_parts or "build" in rel_parts
+        set(rel_parts[:-1]) & {"scripts", "build", "src", "lib", "components", "modules"}
     ):
         return None
     return str(normalized)
@@ -295,31 +282,6 @@ def is_local_url(url: str) -> bool:
     if parsed.scheme not in {"http", "https"}:
         return False
     return _host_is_non_external(parsed.hostname or "")
-
-
-def local_browser_page_key(url: str | None) -> str | None:
-    """Normalize a local browser URL to ``(host:port, path)`` without query/hash."""
-    if not isinstance(url, str) or not url.strip():
-        return None
-    if not is_local_url(url):
-        return None
-    try:
-        parsed = urlparse(url.strip())
-    except ValueError:
-        return None
-    if parsed.scheme == "file":
-        norm_path = unquote(parsed.path or "")
-        if len(norm_path) > 1:
-            norm_path = norm_path.rstrip("/") or "/"
-        return f"file://{norm_path}"
-    host = (parsed.hostname or "").casefold().strip(".")
-    if host == "localhost":
-        host = "127.0.0.1"
-    netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
-    norm_path = unquote(parsed.path or "/") or "/"
-    if len(norm_path) > 1:
-        norm_path = norm_path.rstrip("/") or "/"
-    return f"{netloc}{norm_path}"
 
 
 def _resolve_candidate_path(raw_path: str, resolved_ws: Path | None) -> Path | None:
@@ -721,36 +683,6 @@ def is_post_deliverable_qa_call(
     )
 
 
-def is_hard_capped_visual_qa_tool(
-    tool_name: str,
-    arguments: Mapping[str, Any] | None = None,
-    *,
-    browser_on_local_url: bool = True,
-    workspace_dir: str | None = None,
-    known_input_paths: Set[str] = frozenset(),
-    input_file_signatures: Mapping[str, tuple[int, int]] | None = None,
-    preexisting_images: Mapping[str, tuple[int, int]] | None = None,
-    generated_paths: Set[str] = frozenset(),
-    run_started_ns: int | None = None,
-) -> bool:
-    """Only screenshot/vision inspection of built artifacts hits the hard QA cap."""
-    if tool_name not in _HARD_CAPPED_VISUAL_QA_TOOLS:
-        return False
-    if tool_name == "managed_browser_take_screenshot":
-        return browser_on_local_url
-    if arguments is not None and _inspect_targets_only_input_assets(
-        arguments,
-        workspace_dir=workspace_dir,
-        known_input_paths=known_input_paths,
-        input_file_signatures=input_file_signatures,
-        preexisting_images=preexisting_images,
-        generated_paths=generated_paths,
-        run_started_ns=run_started_ns,
-    ):
-        return False
-    return True
-
-
 def extract_qa_target_hints(
     tool_name: str,
     arguments: Mapping[str, Any],
@@ -811,15 +743,6 @@ def match_verified_deliverables(
     return [candidates[-1]]
 
 
-def post_deliverable_qa_limits(visual_deliverable_count: int) -> tuple[int, int]:
-    """Return ``(soft_limit, hard_limit)`` for generated-image inspections."""
-    n = max(0, visual_deliverable_count)
-    return (
-        POST_DELIVERABLE_QA_SOFT_BASE + n * POST_DELIVERABLE_QA_SOFT_PER_FILE,
-        POST_DELIVERABLE_QA_HARD_BASE + n * POST_DELIVERABLE_QA_HARD_PER_FILE,
-    )
-
-
 def closeout_tool_reserve_guidance(
     remaining: int,
     limit: int,
@@ -855,70 +778,6 @@ def deliverable_repair_convergence_guidance(
         f"⚠️ 产物 `{display_path}` 已完成 {repair_rounds} 轮检验与修补。"
         "除非仍存在阻塞级硬伤（页面空白/报错崩溃、关键内容缺失、缺字乱码、文字严重裁切或重叠、核心交互失效），"
         "请停止继续做像素级或主观审美微调，" + closeout_action
-    )
-
-
-def visual_qa_budget_guidance(
-    qa_calls: int,
-    limit: int,
-    *,
-    has_publish_artifact: bool = True,
-) -> str:
-    """One-shot nudge when post-deliverable visual/browser QA calls accumulate."""
-    publish_phrase = (
-        "完成必要的最终导出与 `publish_artifact` 交付，"
-        if has_publish_artifact
-        else "完成必要的最终导出与结果交付，"
-    )
-    return (
-        f"⚠️ 产物生成后的视觉/浏览器质检调用已达 {qa_calls} 次（软阈值 {limit} 次）。"
-        "请基于当前已验证版本" + publish_phrase +
-        "不要再围绕细微排版、色差或字距反复截图重修；次要已知差异在回复中简要说明即可。"
-    )
-
-
-def visual_qa_budget_message(limit: int) -> str:
-    """Synthetic error once runaway post-deliverable generated-image QA hits hard cap."""
-    return (
-        f"Post-deliverable visual QA budget reached ({limit} inspection calls). "
-        "Stop calling inspect_images on newly rendered outputs; file, export, and "
-        "publication tools remain available so you can finalize and deliver the current artifact now."
-    )
-
-
-def per_image_inspect_budget_message(display_path: str, limit: int) -> str:
-    """Synthetic error once one rendered image path is repeatedly inspected past its cap."""
-    return (
-        f"Visual inspection budget reached for '{display_path}' ({limit} calls on the same rendered image). "
-        "Stop re-inspecting this image; inspect other deliverables if needed or finalize and publish now."
-    )
-
-
-def local_page_screenshot_guidance(
-    page_key: str,
-    count: int,
-    limit: int,
-    *,
-    has_publish_artifact: bool = True,
-) -> str:
-    """One-shot nudge when one local browser URL accumulates repeated screenshots."""
-    publish_phrase = (
-        "完成必要的最终导出与 `publish_artifact` 交付，"
-        if has_publish_artifact
-        else "完成必要的最终导出与结果交付，"
-    )
-    return (
-        f"⚠️ 本地页面 `{page_key}` 已累计截图 {count} 次（软阈值 {limit} 次）。"
-        "请基于当前已验证版本" + publish_phrase +
-        "不要再对同一页面反复截图微调；若需验收其他页面请导航到目标页面。"
-    )
-
-
-def local_page_screenshot_budget_message(page_key: str, limit: int) -> str:
-    """Synthetic error once repeated screenshots on one local URL hit its per-page cap."""
-    return (
-        f"Local page screenshot budget reached for '{page_key}' ({limit} screenshots on this page URL). "
-        "Stop taking more screenshots of this page; navigate to another page if needed, or finalize and deliver now."
     )
 
 

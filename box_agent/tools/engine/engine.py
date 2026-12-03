@@ -28,8 +28,6 @@ from .convergence import (
     TOOL_CALL_CLOSEOUT_MIN_BUDGET,
     TOOL_CALL_CLOSEOUT_RESERVE,
     closeout_tool_reserve_guidance,
-    post_deliverable_qa_limits,
-    visual_qa_budget_guidance,
 )
 from ...schema import Message, ToolCall
 from ...session_log import SessionLogDurabilityError, run_session_write
@@ -208,7 +206,6 @@ class DefaultToolEngine:
         if tools_exhausted:
             budget.pending_blocked_domain_guidance.clear()
             budget.pending_deliverable_guidance.clear()
-            budget.pending_local_page_guidance.clear()
             return guidance
 
         large_budget_candidates: list[tuple[int, int]] = []
@@ -244,37 +241,6 @@ class DefaultToolEngine:
         if budget.pending_deliverable_guidance:
             guidance.extend(budget.pending_deliverable_guidance)
             budget.pending_deliverable_guidance.clear()
-        if budget.pending_local_page_guidance:
-            guidance.extend(budget.pending_local_page_guidance)
-            budget.pending_local_page_guidance.clear()
-        visual_count = budget.visual_deliverable_count()
-        if visual_count > 0:
-            soft_qa_limit, hard_qa_limit = post_deliverable_qa_limits(visual_count)
-            if (
-                not budget.visual_qa_guidance_injected
-                and budget.post_deliverable_qa_calls >= soft_qa_limit
-            ):
-                budget.visual_qa_guidance_injected = True
-                guidance.append(
-                    visual_qa_budget_guidance(
-                        budget.post_deliverable_qa_calls,
-                        soft_qa_limit,
-                        has_publish_artifact=has_publish,
-                    )
-                )
-            elif (
-                not budget.visual_qa_guidance_injected
-                and not budget.browser_qa_guidance_injected
-                and budget.post_deliverable_browser_qa_calls >= hard_qa_limit
-            ):
-                budget.browser_qa_guidance_injected = True
-                guidance.append(
-                    visual_qa_budget_guidance(
-                        budget.post_deliverable_browser_qa_calls,
-                        hard_qa_limit,
-                        has_publish_artifact=has_publish,
-                    )
-                )
         return guidance
 
     def _event(self, record: ToolEngineProgress | ToolEngineActivity, step: int) -> AgentEvent:

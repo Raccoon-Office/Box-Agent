@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextvars import ContextVar
 from time import monotonic
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from openai import AsyncOpenAI, BadRequestError, DefaultAsyncHttpxClient
@@ -157,6 +158,34 @@ def _is_sensenova_model(model: str | None) -> bool:
     )
 
 
+def _has_builtin_sensenova_prefix(model: str | None) -> bool:
+    """Return whether ``model`` explicitly starts with a built-in SenseNova prefix."""
+    return bool(
+        model and model.strip().casefold().startswith(_DEFAULT_SENSENOVA_MODEL_PREFIXES)
+    )
+
+
+def _is_openrouter_endpoint(api_base: str) -> bool:
+    """Return whether ``api_base`` points to OpenRouter (which expects reasoning_details)."""
+    try:
+        host = (urlparse(api_base.strip()).hostname or "").casefold().rstrip(".")
+    except ValueError:
+        return False
+    return host == "openrouter.ai" or host.endswith(".openrouter.ai")
+
+
+def _should_replay_reasoning_content(api_base: str, model: str | None) -> bool:
+    """Return whether assistant history should replay plain thinking via ``reasoning_content``."""
+    normalized_base = api_base.strip().rstrip("/")
+    normalized_model = (model or "").strip().casefold()
+    replay_models = _REASONING_CONTENT_REPLAY_MODELS.get(normalized_base, frozenset())
+    if normalized_model in replay_models:
+        return True
+    if _is_openrouter_endpoint(normalized_base):
+        return False
+    return _is_sensenova_model(model) or "deepseek" in normalized_model
+
+
 def _apply_legacy_thinking_params(
     params: dict[str, Any],
     *,
@@ -184,6 +213,13 @@ def _apply_legacy_thinking_params(
         return
     if any(marker in normalized_model for marker in _GLM_5_3_MODEL_MARKERS):
         params["reasoning_effort"] = deep_think_effort if thinking_enabled else "low"
+        return
+    if _has_builtin_sensenova_prefix(model):
+        if thinking_enabled:
+            params["reasoning_effort"] = deep_think_effort
+        else:
+            default_effort = "low" if normalized_model in _SENSENOVA_LOW_DEFAULT_MODELS else "none"
+            params["reasoning_effort"] = reasoning_effort_when_disabled or default_effort
         return
     if "deepseek" in normalized_model or "doubao" in normalized_model:
         params["extra_body"] = _litellm_extra_body(
@@ -241,6 +277,9 @@ def _apply_thinking_params(
         # These models cannot disable reasoning, even for a fast request.
         if "kimi-k3" in name or re.search(r"(?:^|/)gpt-(?:6-astra|6\.1-(?:sol|terra))(?:$|[-/:])", name):
             params["reasoning_effort"] = "low"
+        return
+    if _has_builtin_sensenova_prefix(model):
+        params["reasoning_effort"] = effort
         return
     if "qwen" in name or "doubao" in name:
         return  # These existing dialects expose an on/off switch only.
@@ -1007,10 +1046,7 @@ class OpenAIClient(LLMClientBase):
                     assistant_msg["tool_calls"] = tool_calls_list
 
                 if msg.thinking:
-                    replay_models = _REASONING_CONTENT_REPLAY_MODELS.get(
-                        self.api_base.strip().rstrip("/"), frozenset()
-                    )
-                    if (self.model or "").strip().casefold() in replay_models:
+                    if _should_replay_reasoning_content(self.api_base, self.model):
                         assistant_msg["reasoning_content"] = msg.thinking
                     else:
                         assistant_msg["reasoning_details"] = [{"text": msg.thinking}]

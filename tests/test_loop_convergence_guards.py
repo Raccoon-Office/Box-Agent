@@ -32,13 +32,10 @@ from box_agent.tools.delegated_budget import DelegatedBudget, bind_budgets
 from box_agent.tools.engine.budget import ToolBudgetState
 from box_agent.tools.engine.convergence import (
     DELIVERABLE_REPAIR_ROUND_LIMIT,
-    LOCAL_PAGE_SCREENSHOT_HARD_LIMIT,
-    LOCAL_PAGE_SCREENSHOT_SOFT_LIMIT,
-    PER_IMAGE_INSPECT_LIMIT,
     TOOL_CALL_CLOSEOUT_RESERVE,
     deliverable_target_path,
     extract_blocked_external_domain,
-    post_deliverable_qa_limits,
+    extract_non_input_inspect_paths,
 )
 from box_agent.tools.file_tools import WriteTool
 from box_agent.tools.image_inspection_tool import ImageInspectionTool
@@ -216,12 +213,20 @@ def test_deliverable_target_path_supports_tmp_workspaces_and_filters_scratch_sta
         )
         is None
     )
-    assert (
-        deliverable_target_path(
-            "write_file", {"path": "build/calc.js"}, ok_res, workspace_dir=ws
+    for module_js in (
+        "build/calc.js",
+        "scripts/export.mjs",
+        "src/c2.js",
+        "lib/helper.mjs",
+        "components/chart.js",
+        "modules/deck.js",
+    ):
+        assert (
+            deliverable_target_path(
+                "write_file", {"path": module_js}, ok_res, workspace_dir=ws
+            )
+            is None
         )
-        is None
-    )
 
     # Committed staged_file_write and publish_artifact register deliverables.
     expected = str((tmp_path / "report.html").resolve(strict=False))
@@ -262,7 +267,6 @@ def test_deliverable_repair_convergence_matches_specific_slides_and_batches_edit
         budget.observe_completed_call(
             "inspect_images", {"image_paths": ["inputs/scan_01.png"]}, ok, workspace_dir=ws
         )
-    assert budget.post_deliverable_qa_calls == 0
     assert budget.reserve("inspect_images", {"image_paths": ["shot.png"]}, workspace_dir=ws) == (
         True,
         None,
@@ -312,13 +316,9 @@ def test_deliverable_repair_convergence_matches_specific_slides_and_batches_edit
 
 
 @pytest.mark.asyncio
-async def test_run_agent_loop_caps_runaway_visual_qa_while_keeping_publish_and_input_images_open(
+async def test_run_agent_loop_allows_unrestricted_visual_qa_without_soft_or_hard_caps(
     tmp_path,
 ):
-    soft_limit, hard_limit = post_deliverable_qa_limits(1)
-    assert (soft_limit, hard_limit) == (12, 18)
-    assert post_deliverable_qa_limits(10) == (48, 72)
-
     async def _write_exec(**kwargs):
         out = tmp_path / kwargs.get("path", "index.html")
         out.write_text("<h1>ok</h1>", encoding="utf-8")
@@ -337,6 +337,7 @@ async def test_run_agent_loop_caps_runaway_visual_qa_while_keeping_publish_and_i
         "publish_artifact": _StubTool("publish_artifact", _ok_exec),
     }
 
+    total_qa_calls = 24
     script: list[ToolCall | str] = [
         ToolCall(
             id="w-0",
@@ -344,17 +345,19 @@ async def test_run_agent_loop_caps_runaway_visual_qa_while_keeping_publish_and_i
             function=FunctionCall(name="write_file", arguments={"path": "index.html"}),
         )
     ]
-    for idx in range(hard_limit + 1):
+    # 24 inspect_images calls on a single-file multi-slide deck (including revisiting the same path)
+    # neither emit file-count-based soft-threshold warnings nor hard-block visual inspection.
+    for idx in range(total_qa_calls):
+        target_img = "shot_repeat.png" if idx >= 20 else f"shot_{idx}.png"
         script.append(
             ToolCall(
                 id=f"qa-{idx}",
                 type="function",
                 function=FunctionCall(
-                    name="inspect_images", arguments={"image_paths": [f"shot_{idx}.png"]}
+                    name="inspect_images", arguments={"image_paths": [target_img]}
                 ),
             )
         )
-    # Input-asset inspection and publish_artifact must still be allowed after hard cap!
     script.append(
         ToolCall(
             id="input-img",
@@ -385,23 +388,111 @@ async def test_run_agent_loop_caps_runaway_visual_qa_while_keeping_publish_and_i
             tools=tools,
             messages=msgs,
             workspace_dir=str(tmp_path),
-            max_steps=hard_limit + 10,
+            max_steps=total_qa_calls + 10,
             max_tool_calls=200,
         )
     ]
 
     injected = [ev.content for ev in events if isinstance(ev, InjectedMessageEvent)]
-    assert sum("软阈值 12 次" in text for text in injected) == 1
+    assert not any("软阈值" in text for text in injected)
 
     results_by_id = {
         ev.tool_call_id: ev for ev in events if isinstance(ev, ToolCallResult)
     }
-    assert results_by_id[f"qa-{hard_limit - 1}"].success is True
-    assert results_by_id[f"qa-{hard_limit}"].success is False
-    assert "Post-deliverable visual QA budget reached" in (
-        results_by_id[f"qa-{hard_limit}"].error or ""
-    )
+    for idx in range(total_qa_calls):
+        assert results_by_id[f"qa-{idx}"].success is True
     assert results_by_id["input-img"].success is True
+    assert results_by_id["pub-final"].success is True
+
+
+@pytest.mark.asyncio
+async def test_run_agent_loop_allows_repeated_local_screenshots_without_soft_or_hard_caps(
+    tmp_path,
+):
+    async def _write_exec(**kwargs):
+        out = tmp_path / kwargs.get("path", "index.html")
+        out.write_text("<h1>ok</h1>", encoding="utf-8")
+        return ToolResult(
+            success=True,
+            content="written",
+            raw_output={"path": str(out), "transaction_state": "committed"},
+        )
+
+    async def _ok_exec(**kwargs):
+        return ToolResult(success=True, content="ok")
+
+    tools = {
+        "write_file": _StubTool("write_file", _write_exec),
+        "managed_browser_navigate": _StubTool("managed_browser_navigate", _ok_exec),
+        "managed_browser_take_screenshot": _StubTool(
+            "managed_browser_take_screenshot", _ok_exec
+        ),
+        "publish_artifact": _StubTool("publish_artifact", _ok_exec),
+    }
+
+    total_screenshots = 20
+    script: list[ToolCall | str] = [
+        ToolCall(
+            id="w-0",
+            type="function",
+            function=FunctionCall(name="write_file", arguments={"path": "index.html"}),
+        ),
+        ToolCall(
+            id="nav-0",
+            type="function",
+            function=FunctionCall(
+                name="managed_browser_navigate",
+                arguments={"url": "http://127.0.0.1:8000/index.html"},
+            ),
+        ),
+    ]
+    # Repeated screenshots on the same local page without re-navigating or DOM inspection
+    # neither emit file-count-based soft-threshold warnings nor hard-block screenshots.
+    for idx in range(total_screenshots):
+        script.append(
+            ToolCall(
+                id=f"shot-{idx}",
+                type="function",
+                function=FunctionCall(
+                    name="managed_browser_take_screenshot",
+                    arguments={"filename": f"shot_{idx}.png"},
+                ),
+            )
+        )
+    script.append(
+        ToolCall(
+            id="pub-final",
+            type="function",
+            function=FunctionCall(
+                name="publish_artifact", arguments={"path": "index.html"}
+            ),
+        )
+    )
+    script.append("Delivered after screenshot checks.")
+
+    llm = _ScriptedVisionLLM(script)
+    msgs = [Message(role="system", content="sys"), Message(role="user", content="build")]
+    events = [
+        ev
+        async for ev in run_agent_loop(
+            llm=llm,
+            tools=tools,
+            messages=msgs,
+            workspace_dir=str(tmp_path),
+            max_steps=total_screenshots + 10,
+            max_tool_calls=200,
+        )
+    ]
+
+    injected = [ev.content for ev in events if isinstance(ev, InjectedMessageEvent)]
+    assert not any("软阈值" in text for text in injected)
+
+    results_by_id = {
+        ev.tool_call_id: ev for ev in events if isinstance(ev, ToolCallResult)
+    }
+    assert results_by_id["nav-0"].success is True
+    for idx in range(total_screenshots):
+        assert results_by_id[f"shot-{idx}"].success is True
     assert results_by_id["pub-final"].success is True
 
 
@@ -441,11 +532,9 @@ def test_visual_qa_budget_exempts_root_and_user_referenced_inputs_and_separates_
         "write_file", {"path": "index.html"}, committed, workspace_dir=str(ws)
     )
     index_key = str((ws / "index.html").resolve(strict=False))
-    _, hard_limit = post_deliverable_qa_limits(1)
-    assert hard_limit == 18
 
-    # Inspecting pre-existing root photo.png or external_ref.png does NOT consume visual QA
-    # budget and does NOT falsely mark index.html as verified!
+    # Inspecting pre-existing root photo.png or external_ref.png does NOT falsely mark
+    # index.html as verified!
     for img_arg in ("photo.png", str(external_ref)):
         assert budget.reserve(
             "inspect_images", {"image_paths": [img_arg]}, workspace_dir=str(ws)
@@ -453,11 +542,9 @@ def test_visual_qa_budget_exempts_root_and_user_referenced_inputs_and_separates_
         budget.observe_completed_call(
             "inspect_images", {"image_paths": [img_arg]}, ok, workspace_dir=str(ws)
         )
-    assert budget.post_deliverable_qa_calls == 0
     assert budget.deliverable_verified_since_write[index_key] is False
 
-    # 39 local browser navigate/snapshot/evaluate calls go to post_deliverable_browser_qa_calls
-    # without exhausting browser screenshots or inspect_images!
+    # Local browser navigate/snapshot/evaluate calls mark the deliverable verified.
     budget.observe_completed_call(
         "managed_browser_navigate",
         {"url": "http://127.0.0.1:8000/index.html"},
@@ -471,13 +558,11 @@ def test_visual_qa_budget_exempts_root_and_user_referenced_inputs_and_separates_
         budget.observe_completed_call(
             "managed_browser_evaluate", {"function": "() => 1"}, ok, workspace_dir=str(ws)
         )
-    assert budget.post_deliverable_browser_qa_calls == 39
-    assert budget.post_deliverable_qa_calls == 0
     assert budget.deliverable_verified_since_write[index_key] is True
 
-    # Local browser screenshots are capped independently per normalized (host:port, path) at 10
-    # (collapsing ?r=cachebust query params and localhost/127.0.0.1), with soft nudge at 6.
-    for shot_idx in range(LOCAL_PAGE_SCREENSHOT_HARD_LIMIT):
+    # Repeated local browser screenshots on the SAME URL (e.g. SPA / interactive deck slides)
+    # are never hard-blocked.
+    for shot_idx in range(15):
         budget.observe_completed_call(
             "managed_browser_navigate",
             {"url": f"http://localhost:8000/index.html?r={shot_idx}"},
@@ -490,62 +575,9 @@ def test_visual_qa_budget_exempts_root_and_user_referenced_inputs_and_separates_
         budget.observe_completed_call(
             "managed_browser_take_screenshot", {}, ok, workspace_dir=str(ws)
         )
-    assert len(budget.pending_local_page_guidance) == 1
-    assert f"软阈值 {LOCAL_PAGE_SCREENSHOT_SOFT_LIMIT} 次" in budget.pending_local_page_guidance[0]
-    allowed_same_page, err_same_page = budget.reserve(
-        "managed_browser_take_screenshot", {}, workspace_dir=str(ws)
-    )
-    assert allowed_same_page is False and "Local page screenshot budget reached" in (
-        err_same_page or ""
-    )
 
-    # Navigating to another deliverable page (/about.html) OR an unrelated local service/page
-    # (:3000/dashboard, file:///.../existing.html) gets its own fresh per-URL screenshot bucket!
-    for other_local_url in (
-        "http://127.0.0.1:8000/about.html",
-        "http://localhost:3000/dashboard",
-        f"file://{(outside / 'existing.html').resolve(strict=False)}",
-    ):
-        budget.observe_completed_call(
-            "managed_browser_navigate", {"url": other_local_url}, ok, workspace_dir=str(ws)
-        )
-        assert budget.reserve(
-            "managed_browser_take_screenshot", {}, workspace_dir=str(ws)
-        ) == (True, None)
-
-    # Browser screenshots NEVER consumed the inspect_images budget (still 0/18).
-    assert budget.post_deliverable_qa_calls == 0
-
-    # Per-image-path cap (8) stops one slice from starving other deliverables, while other paths work.
-    for _ in range(PER_IMAGE_INSPECT_LIMIT):
-        assert budget.reserve(
-            "inspect_images", {"image_paths": ["renders/index.png"]}, workspace_dir=str(ws)
-        ) == (True, None)
-        budget.observe_completed_call(
-            "inspect_images", {"image_paths": ["renders/index.png"]}, ok, workspace_dir=str(ws)
-        )
-    allowed_repeat, err_repeat = budget.reserve(
-        "inspect_images", {"image_paths": ["renders/index.png"]}, workspace_dir=str(ws)
-    )
-    assert allowed_repeat is False and "Visual inspection budget reached" in (err_repeat or "")
-
-    # Remaining inspect_images calls on distinct render slices hit total cap 18.
-    for extra_idx in range(hard_limit - PER_IMAGE_INSPECT_LIMIT):
-        slice_path = f"renders/slice_{extra_idx}.png"
-        assert budget.reserve(
-            "inspect_images", {"image_paths": [slice_path]}, workspace_dir=str(ws)
-        ) == (True, None)
-        budget.observe_completed_call(
-            "inspect_images", {"image_paths": [slice_path]}, ok, workspace_dir=str(ws)
-        )
-    assert budget.post_deliverable_qa_calls == hard_limit
-    allowed_render, err_render = budget.reserve(
-        "inspect_images", {"image_paths": ["new_render.png"]}, workspace_dir=str(ws)
-    )
-    assert allowed_render is False and "visual QA budget reached" in (err_render or "")
-
-    # Even after inspect_images hits 18, untouched root photo.png, external_ref.png, and newly
-    # user-referenced supplement_chart.png remain allowed!
+    # Newly user-referenced supplement_chart.png stays classified as an input asset,
+    # whereas an overwritten pre-existing image is classified as a non-input render output.
     supplement_img = ws / "supplement_chart.png"
     supplement_img.write_bytes(_png_bytes(80, 60, "green"))
     budget.sync_user_messages(
@@ -553,46 +585,59 @@ def test_visual_qa_budget_exempts_root_and_user_referenced_inputs_and_separates_
         workspace_dir=str(ws),
     )
     for allowed_input in ("photo.png", str(external_ref), "supplement_chart.png"):
-        assert budget.reserve(
-            "inspect_images", {"image_paths": [allowed_input]}, workspace_dir=str(ws)
-        ) == (True, None)
+        assert (
+            extract_non_input_inspect_paths(
+                {"image_paths": [allowed_input]},
+                workspace_dir=str(ws),
+                known_input_paths=budget.known_input_paths,
+                input_file_signatures=budget.input_file_signatures,
+                preexisting_images=budget.preexisting_images,
+                generated_paths=budget.generated_paths,
+                run_started_ns=budget.run_started_ns,
+            )
+            == ()
+        )
 
-    # Conversely, if a pre-existing image was overwritten on disk during the run (e.g. render output),
-    # its changed file signature disqualifies input exemption and hits the cap!
     overwritten_target.write_bytes(_png_bytes(120, 90, "black"))
-    allowed_overwritten, _ = budget.reserve(
-        "inspect_images", {"image_paths": ["overwritten.png"]}, workspace_dir=str(ws)
+    assert (
+        len(
+            extract_non_input_inspect_paths(
+                {"image_paths": ["overwritten.png"]},
+                workspace_dir=str(ws),
+                known_input_paths=budget.known_input_paths,
+                input_file_signatures=budget.input_file_signatures,
+                preexisting_images=budget.preexisting_images,
+                generated_paths=budget.generated_paths,
+                run_started_ns=budget.run_started_ns,
+            )
+        )
+        == 1
     )
-    assert allowed_overwritten is False
-
-    # Writing a second deliverable (about.html) expands total inspect_images cap from 18 -> 24.
-    budget.observe_completed_call(
-        "write_file", {"path": "about.html"}, committed, workspace_dir=str(ws)
-    )
-    assert budget.reserve(
-        "inspect_images", {"image_paths": ["renders/about.png"]}, workspace_dir=str(ws)
-    ) == (True, None)
-    # Restore hard-cap state on N=2 to test external path exemptions below.
-    budget.post_deliverable_qa_calls = post_deliverable_qa_limits(2)[1]
 
     # Linux /tmp/pytest-of-runner/... path structure: leading /tmp mount component must not
     # be mistaken for a workspace "tmp/" scratch directory on sibling reference folders.
-    assert budget.reserve(
-        "inspect_images",
-        {"image_paths": ["/tmp/pytest-of-runner/pytest-0/case0/outside_refs/ref.png"]},
-        workspace_dir="/tmp/pytest-of-runner/pytest-0/case0/workspace",
-    ) == (True, None)
+    linux_ws = "/tmp/pytest-of-runner/pytest-0/case0/workspace"
     assert (
-        budget.reserve(
-            "inspect_images",
-            {"image_paths": ["/tmp/qa_shot.png"]},
-            workspace_dir="/tmp/pytest-of-runner/pytest-0/case0/workspace",
-        )[0]
-        is False
+        extract_non_input_inspect_paths(
+            {"image_paths": ["/tmp/pytest-of-runner/pytest-0/case0/outside_refs/ref.png"]},
+            workspace_dir=linux_ws,
+            run_started_ns=budget.run_started_ns,
+        )
+        == ()
+    )
+    assert (
+        len(
+            extract_non_input_inspect_paths(
+                {"image_paths": ["/tmp/qa_shot.png"]},
+                workspace_dir=linux_ws,
+                run_started_ns=budget.run_started_ns,
+            )
+        )
+        == 1
     )
 
     # Non-temp paths outside the workspace in ordinary user folders named qa/tmp/build/screenshots
-    # must remain classified as user input assets, while .box-agent* scratch folders are rejected.
+    # must remain classified as user input assets, while .box-agent* scratch folders are non-inputs.
     home_ws = "/Users/alice/project/workspace"
     for ext_user_img in (
         "/Users/alice/Pictures/photo.png",
@@ -601,21 +646,28 @@ def test_visual_qa_budget_exempts_root_and_user_referenced_inputs_and_separates_
         "/Users/alice/Documents/build/photo.png",
         "/Users/alice/Documents/screenshots/photo.png",
     ):
-        assert budget.reserve(
-            "inspect_images", {"image_paths": [ext_user_img]}, workspace_dir=home_ws
-        ) == (True, None)
+        assert (
+            extract_non_input_inspect_paths(
+                {"image_paths": [ext_user_img]},
+                workspace_dir=home_ws,
+                run_started_ns=budget.run_started_ns,
+            )
+            == ()
+        )
     for internal_scratch_img in (
         "/Users/alice/.box-agent-scratch/s1/photo.png",
         "/Users/alice/.box-agent/tool-results/photo.png",
         "/Users/alice/qa/qa_render.png",
     ):
         assert (
-            budget.reserve(
-                "inspect_images",
-                {"image_paths": [internal_scratch_img]},
-                workspace_dir=home_ws,
-            )[0]
-            is False
+            len(
+                extract_non_input_inspect_paths(
+                    {"image_paths": [internal_scratch_img]},
+                    workspace_dir=home_ws,
+                    run_started_ns=budget.run_started_ns,
+                )
+            )
+            == 1
         )
 
 
