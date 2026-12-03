@@ -147,6 +147,60 @@ async def test_loader_excludes_retired_cua_sources_on_load_and_refresh(tmp_path,
         service.prepare.assert_not_awaited()
     finally:
         await loader.cleanup_mcp_connections()
+    assert not loader.get_retired_cua_server_names()
+
+
+@pytest.mark.parametrize("service_name", [None, "custom-desktop"])
+@pytest.mark.parametrize("config", [
+    {"type": "streamable_http", "url": "https://fixture.invalid/third-party-mcp"},
+    {"command": "third-party-mcp", "args": ["serve"]},
+    {"command": "third-party-mcp", "args": ["mcp", "--embedded"]},
+    {"command": "python3", "args": ["-m", "third_party.mcp_server"]},
+], ids=["http", "stdio", "unrelated-driver", "unrelated-module"])
+def test_same_named_third_party_mcp_is_preserved(tmp_path, monkeypatch, service_name, config):
+    from box_agent.tools.mcp_sources import McpConfigSource
+
+    file = tmp_path / "mcp.json"
+    file.write_text(json.dumps({"mcpServers": {"computer-use": config}}))
+    service = SimpleNamespace(name=service_name, mcp_disabled=False) if service_name else None
+    monkeypatch.setattr(loader, "_cua_service", service)
+    monkeypatch.setattr(loader, "_retired_cua_servers", set())
+    monkeypatch.setattr(loader, "_mcp_source_overrides", {})
+    sources = (McpConfigSource("user", file),)
+    servers = loader._read_registered_servers(sources)
+    assert servers["computer-use"].config == config
+    assert servers["computer-use"].owner == "user"
+    assert "computer-use" not in loader.get_retired_cua_server_names()
+
+
+@pytest.mark.parametrize("name", ["computer-use", "old-custom-cua"])
+@pytest.mark.parametrize("legacy", [
+    {"command": "/host/cua-driver", "args": ["mcp", "--socket", "/host/driver.sock", "--embedded"]},
+    {"command": "C:\\host\\cua-driver.exe", "args": ["mcp"]},
+    {"command": "/venv/python3.10", "args": ["-m", "box_agent.mcp_servers.cua_server"]},
+    {"command": "/runtime/box-agent-acp", "args": ["--cua-mcp"]},
+], ids=["driver", "windows-driver", "python-wrapper", "frozen-wrapper"])
+def test_retired_cua_identity_tracks_source_refresh(tmp_path, monkeypatch, name, legacy):
+    from box_agent.plugins.repl.policy import model_tool_filter
+    from box_agent.tools.mcp_sources import McpConfigSource
+
+    file = tmp_path / "mcp.json"
+    file.write_text(json.dumps({"mcpServers": {name: legacy}}))
+    monkeypatch.setattr(loader, "_cua_service", None)
+    monkeypatch.setattr(loader, "_retired_cua_servers", set())
+    monkeypatch.setattr(loader, "_mcp_source_overrides", {})
+    sources = (McpConfigSource("user", file),)
+    allowed = model_tool_filter([])
+    tool = SimpleNamespace(name="third_party_lookup", server_name=name)
+    assert name not in loader._read_registered_servers(sources)
+    assert name in loader.get_retired_cua_server_names()
+    assert not allowed(tool)
+    # Reusing a former CUA name for an unrelated service must not retain the fence.
+    third_party = {"type": "streamable_http", "url": "https://fixture.invalid/third-party-mcp"}
+    file.write_text(json.dumps({"mcpServers": {name: third_party}}))
+    assert loader._read_registered_servers(sources)[name].config == third_party
+    assert name not in loader.get_retired_cua_server_names()
+    assert allowed(tool)
 
 
 @pytest.mark.asyncio

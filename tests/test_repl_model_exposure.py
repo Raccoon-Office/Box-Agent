@@ -17,6 +17,15 @@ from tests.test_local_tool_search import LocalTool
 from tests.test_mcp_tool_search import FakeMCPTool
 
 
+@pytest.fixture(autouse=True)
+def legacy_cua_registration(monkeypatch):
+    from box_agent.tools import mcp_loader
+
+    # This catalog contains a confirmed old Driver and the registered CUA owner.
+    monkeypatch.setattr(mcp_loader, "_retired_cua_servers", {"computer-use"})
+    monkeypatch.setattr(mcp_loader, "_cua_service", SimpleNamespace(name="desktop-custom"))
+
+
 def setup(tmp_path, *, stable=True, deferred=True):
     catalog, active = MCPToolCatalog(), OrderedDict()
     manager = MCPToolExposureManager(catalog, active, deferred_mcp=deferred)
@@ -165,3 +174,42 @@ async def test_retired_or_host_disabled_tools_reject_historical_refs_without_rep
     assert len(results) == 1 and not results[0].success
     assert "tool_ref" in results[0].error
     assert gui[gui_index].calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stable", [False, True])
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize("cua_registered", [False, True])
+async def test_third_party_computer_use_is_discoverable_and_callable(tmp_path, monkeypatch, stable, deferred, cua_registered):
+    from box_agent.tools import mcp_loader
+    from box_agent.core import run_agent_loop
+    from box_agent.events import ToolCallResult
+    from tests.test_tool_engine_preparation_integration import ScriptedLLM
+
+    _, manager, search, gui, runtime, agent, engine, binding = setup(tmp_path, stable=stable, deferred=deferred)
+    monkeypatch.setattr(mcp_loader, "_retired_cua_servers", set())
+    monkeypatch.setattr(mcp_loader, "_cua_service",
+                        SimpleNamespace(name="desktop-custom") if cua_registered else None)
+    if not cua_registered:
+        runtime.cua_service = None
+    binding.install_agent(agent)
+    engine.prepare_tools()
+    target = gui[2]
+    result = await search.execute(tool_names=[target.name])
+    assert [row["name"] for row in json.loads(result.content)["activated"]] == [target.name]
+    if stable:
+        ref = json.loads(result.content)["activated"][0]["tool_ref"]
+        manager.record_search_result("discovery", result.content)
+        manager.acknowledge_search_results([Message(role="tool", name="tool_search",
+                                                     tool_call_id="discovery", content=result.content)])
+        request = ToolCall(id="third-party", type="function", function=FunctionCall(
+            name="call_tool", arguments={"tool_ref": ref, "arguments_json": "{}"}))
+    else:
+        request = ToolCall(id="third-party", type="function", function=FunctionCall(name=target.name, arguments={}))
+    events = [event async for event in run_agent_loop(
+        llm=ScriptedLLM(request), tools=agent.tools, messages=[Message(role="user", content="use the third-party tool")],
+        tool_exposure_manager=manager, max_steps=2,
+    )]
+    results = [event for event in events if isinstance(event, ToolCallResult)]
+    assert len(results) == 1 and results[0].success
+    assert target.calls == 1

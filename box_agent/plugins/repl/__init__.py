@@ -70,10 +70,8 @@ class RunBinding:
                 runtime.agent, runtime.turn_text = agent, self.run.options.current_turn_text
                 self.runtimes.append(runtime)
         # Prepared calls and restored refs must follow the current session's entrypoint.
-        plugins = self.run.session.config.plugins
-        server = (plugins.get("cua") or {}).get("server_name", "computer-use")
         allowed = model_tool_filter(
-            agent.tools.values(), cua_server=server,
+            agent.tools.values(),
             require_browser_repl=getattr(agent, "require_browser_repl", False),
         )
         exposure = getattr(agent, "mcp_tool_exposure", None)

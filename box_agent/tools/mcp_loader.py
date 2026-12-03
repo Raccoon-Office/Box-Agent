@@ -2998,6 +2998,15 @@ def _build_connection(definition: ResolvedMcpServer) -> "MCPServerConnection":
 
 
 _cua_service = None  # Owned with the existing process-wide MCP registry; closed below.
+_retired_cua_servers: set[str] = set()
+
+
+def get_retired_cua_server_names() -> frozenset[str]:
+    """Share confirmed CUA identities with discovery and historical-ref guards."""
+    names = set(_retired_cua_servers)
+    if _cua_service is not None:
+        names.add(_cua_service.name)
+    return frozenset(names)
 
 
 def get_cua_service():
@@ -3081,13 +3090,16 @@ def _read_registered_servers(sources: tuple[McpConfigSource, ...]) -> dict[str, 
             servers.pop(HOSTED_WEB_SEARCH_SERVER_NAME)
     # Desktop hosts may still publish the retired CUA server on every refresh.
     # The App adapter opens its own Driver connection outside this registry.
-    retired = {"computer-use"}
+    from box_agent.plugins.cua.runtime.connection import is_legacy_cua_mcp
+    _retired_cua_servers.clear()
+    _retired_cua_servers.update(name for name, server in servers.items()
+                                if is_legacy_cua_mcp(server.config))
     if _cua_service is not None:
-        retired.add(_cua_service.name)
-        _cua_service.mcp_disabled = bool(retired & resolved.explicit_disables) or any(
-            servers[name].config.get("disabled") is True for name in retired if name in servers
+        disable_aliases = {"computer-use", _cua_service.name}
+        _cua_service.mcp_disabled = bool(disable_aliases & resolved.explicit_disables) or any(
+            servers[name].config.get("disabled") is True for name in disable_aliases if name in servers
         )
-    for name in retired:
+    for name in get_retired_cua_server_names():
         servers.pop(name, None)
     return servers
 
@@ -3348,6 +3360,7 @@ async def cleanup_mcp_connections():
     _mcp_reconnect_locks.clear()
     _mcp_server_definitions = {}
     _mcp_sources = ()
+    _retired_cua_servers.clear()
     _mcp_source_overrides.clear()
     _mcp_credential_targets.clear()
     _mcp_status.clear()
