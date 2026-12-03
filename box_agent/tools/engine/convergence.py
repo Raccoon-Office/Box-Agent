@@ -9,18 +9,14 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterable, Mapping, Set
-import base64
-import binascii
-import hashlib
 import ipaddress
-import json
 import os
 from pathlib import Path
 import re
 import stat
 import tempfile
 from typing import Any, Final, Literal
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 
 # Reserve this many tool calls on large runs (max_tool_calls >= 100) so multi-step
 # closeout actions (export + artifact publication) receive an advance warning
@@ -30,23 +26,15 @@ TOOL_CALL_CLOSEOUT_MIN_BUDGET: Final[int] = 100
 
 # Post-deliverable verification/repair convergence thresholds.
 # Keep 2 full QA -> repair cycles per deliverable file untouched for genuine bug
-# fixes; nudge on entering round 3+. Instead of hard-capping total visual-QA calls
-# or per-URL browser screenshots (which starves multi-page single-file decks and
-# interactive SPA verification), hard-block only unchanged image SHA256 re-reads
-# and consecutive identical browser screenshot frames.
+# fixes; nudge on entering round 3+. Post-deliverable visual/browser QA uses
+# one-shot soft guidance only (8 + 4*N visual inspections; 12 + 6*N local
+# browser DOM calls) while overall tool ceilings remain enforced by
+# max_tool_calls + TOOL_CALL_CLOSEOUT_RESERVE.
 DELIVERABLE_REPAIR_ROUND_LIMIT: Final[int] = 2
 POST_DELIVERABLE_QA_SOFT_BASE: Final[int] = 8
 POST_DELIVERABLE_QA_SOFT_PER_FILE: Final[int] = 4
 POST_DELIVERABLE_BROWSER_DOM_SOFT_BASE: Final[int] = 12
 POST_DELIVERABLE_BROWSER_DOM_SOFT_PER_FILE: Final[int] = 6
-INSPECT_IMAGE_HASH_LIMIT: Final[int] = 2
-INSPECT_GLOBAL_HASH_CALL_LIMIT: Final[int] = 4
-MAX_UNDELIVERED_NATIVE_REFUNDS: Final[int] = 3
-LOCAL_SCREENSHOT_STALE_HASH_LIMIT: Final[int] = 3
-LOCAL_SCREENSHOT_MAX_INTERACTION_PROBES: Final[int] = 2
-LOCAL_SCREENSHOT_MAX_RECOVERY_PROBES: Final[int] = 2
-# Match ImageInspectionTool._MAX_IMAGE_BYTES (20 MiB); larger files use stat fallback.
-_MAX_HASHED_IMAGE_BYTES: Final[int] = 20 * 1024 * 1024
 
 # External anti-bot / 403 circuit breaker threshold per hostname.
 BLOCKED_DOMAIN_CONSECUTIVE_LIMIT: Final[int] = 3
@@ -125,25 +113,6 @@ _DELIVERABLE_SUFFIXES: Final[frozenset[str]] = (
 )
 _IMAGE_FILE_SUFFIXES: Final[frozenset[str]] = frozenset(
     {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".svg"}
-)
-_STATE_CHANGING_MANAGED_BROWSER_TOOLS: Final[frozenset[str]] = frozenset(
-    {
-        "managed_browser_click",
-        "managed_browser_close",
-        "managed_browser_drag",
-        "managed_browser_drop",
-        "managed_browser_evaluate",
-        "managed_browser_file_upload",
-        "managed_browser_fill_form",
-        "managed_browser_handle_dialog",
-        "managed_browser_hover",
-        "managed_browser_navigate_back",
-        "managed_browser_press_key",
-        "managed_browser_resize",
-        "managed_browser_run_code",
-        "managed_browser_select_option",
-        "managed_browser_type",
-    }
 )
 _BASELINE_SKIP_DIRS: Final[frozenset[str]] = _SCRATCH_PATH_PARTS | frozenset(
     {
@@ -321,52 +290,19 @@ def is_local_url(url: str) -> bool:
     return _host_is_non_external(parsed.hostname or "")
 
 
-def local_browser_page_key(url: str | None) -> str | None:
-    """Normalize a local browser URL to ``(host:port, path)`` without query/hash."""
-    if not isinstance(url, str) or not url.strip():
-        return None
-    if not is_local_url(url):
-        return None
-    try:
-        parsed = urlparse(url.strip())
-    except ValueError:
-        return None
-    if parsed.scheme == "file":
-        norm_path = unquote(parsed.path or "")
-        if len(norm_path) > 1:
-            norm_path = norm_path.rstrip("/") or "/"
-        return f"file://{norm_path}"
-    host = (parsed.hostname or "").casefold().strip(".")
-    if host == "localhost":
-        host = "127.0.0.1"
-    netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
-    norm_path = unquote(parsed.path or "/") or "/"
-    if len(norm_path) > 1:
-        norm_path = norm_path.rstrip("/") or "/"
-    return f"{netloc}{norm_path}"
-
-
 def _resolve_candidate_path(raw_path: str, resolved_ws: Path | None) -> Path | None:
-    if "\x00" in raw_path:
-        return None
     stripped = raw_path.strip()
     if not stripped or stripped.startswith(("http://", "https://", "data:")):
         return None
     if stripped.startswith("file://"):
-        try:
-            parsed = urlparse(stripped)
-        except ValueError:
-            return None
+        parsed = urlparse(stripped)
         stripped = parsed.path or ""
         if not stripped:
             return None
-    try:
-        cand = Path(stripped).expanduser()
-        if not cand.is_absolute() and resolved_ws is not None:
-            cand = resolved_ws / cand
-        return cand.resolve(strict=False)
-    except (OSError, ValueError, RuntimeError):
-        return None
+    cand = Path(stripped).expanduser()
+    if not cand.is_absolute() and resolved_ws is not None:
+        cand = resolved_ws / cand
+    return cand.resolve(strict=False)
 
 
 def file_signature(path: Path) -> tuple[int, int] | None:
@@ -378,155 +314,6 @@ def file_signature(path: Path) -> tuple[int, int] | None:
     if not stat.S_ISREG(st.st_mode):
         return None
     return (st.st_size, st.st_mtime_ns)
-
-
-def file_sha256(path: Path) -> str | None:
-    """Return hex SHA256 for a bounded regular file (Python 3.10+ safe), or ``None``."""
-    try:
-        st = path.stat()
-    except OSError:
-        return None
-    if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_HASHED_IMAGE_BYTES:
-        return None
-    digest = hashlib.sha256()
-    try:
-        with path.open("rb") as handle:
-            while True:
-                chunk = handle.read(65536)
-                if not chunk:
-                    break
-                digest.update(chunk)
-    except OSError:
-        return None
-    return digest.hexdigest()
-
-
-def image_content_fingerprint(path: Path) -> str | None:
-    """Return content SHA256 (or stat fallback for >64 MiB regular files), or ``None``."""
-    sha = file_sha256(path)
-    if sha is not None:
-        return sha
-    sig = file_signature(path)
-    if sig is not None:
-        return f"stat:{sig[0]}:{sig[1]}"
-    return None
-
-
-def is_state_changing_managed_browser_call(
-    tool_name: str,
-    arguments: Mapping[str, Any] | None = None,
-) -> bool:
-    """Return whether a browser action may change visible DOM/tab/history state."""
-    if tool_name in _STATE_CHANGING_MANAGED_BROWSER_TOOLS:
-        return True
-    if tool_name == "managed_browser_tabs" and isinstance(arguments, Mapping):
-        return str(arguments.get("action") or "").casefold() in {
-            "select",
-            "new",
-            "close",
-        }
-    return False
-
-
-def extract_inspected_image_fingerprints(
-    result: Any,
-    execution_result: Any = None,
-    *,
-    workspace_dir: str | None = None,
-) -> tuple[dict[str, str], tuple[str, ...]]:
-    """Extract ``(by_normcase_path, ordered_sha256s)`` actually read by ``inspect_images``."""
-    resolved_ws = (
-        Path(workspace_dir).expanduser().resolve(strict=False)
-        if workspace_dir
-        else None
-    )
-    by_path: dict[str, str] = {}
-    ordered: list[str] = []
-    blocks = getattr(result, "image_content", None)
-    if not isinstance(blocks, list) or not blocks:
-        blocks = getattr(execution_result, "image_content", None)
-    if not isinstance(blocks, list):
-        return by_path, ()
-
-    for block in blocks:
-        if not isinstance(block, Mapping) or block.get("type") != "input_image":
-            continue
-        raw_sha = block.get("source_file_sha256")
-        if not isinstance(raw_sha, str) or len(raw_sha) != 64:
-            continue
-        ordered.append(raw_sha)
-        src_path = block.get("source_path")
-        if isinstance(src_path, str) and src_path.strip():
-            by_path[os.path.normcase(src_path.strip())] = raw_sha
-            cand = Path(src_path.strip()).expanduser()
-            if not cand.is_absolute() and resolved_ws is not None:
-                by_path[os.path.normcase(str(resolved_ws / cand))] = raw_sha
-    return by_path, tuple(ordered)
-
-
-def browser_screenshot_capture_key(
-    arguments: Mapping[str, Any] | None = None,
-) -> str:
-    """Canonical key for screenshot capture target/options, ignoring output filename."""
-    normalized: dict[str, Any] = {"fullPage": False}
-    if isinstance(arguments, Mapping):
-        for key, val in arguments.items():
-            if key == "filename" or val is None:
-                continue
-            if key == "fullPage":
-                normalized["fullPage"] = bool(val)
-            else:
-                normalized[str(key)] = val
-    return json.dumps(
-        normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str
-    )
-
-
-def extract_browser_screenshot_sha256(
-    result: Any,
-    *,
-    screenshot_target: Path | None = None,
-    arguments: Mapping[str, Any] | None = None,
-    workspace_dir: str | None = None,
-) -> str | None:
-    """Extract content SHA256 from a completed ``managed_browser_take_screenshot`` call."""
-    del screenshot_target, arguments
-    written_sha = getattr(result, "_written_file_sha256", None)
-    if isinstance(written_sha, str) and len(written_sha) == 64:
-        return written_sha
-
-    raw_output = getattr(result, "raw_output", None)
-    raw_dict = raw_output if isinstance(raw_output, Mapping) else {}
-    for inline_blocks in (
-        raw_dict.get("mcp_inline_images"),
-        getattr(result, "image_content", None),
-    ):
-        if isinstance(inline_blocks, list) and inline_blocks:
-            first = inline_blocks[0]
-            data = first.get("data") if isinstance(first, Mapping) else None
-            if isinstance(data, str) and data:
-                try:
-                    payload = base64.b64decode(data, validate=True)
-                except (binascii.Error, ValueError):
-                    payload = data.encode("utf-8")
-                return hashlib.sha256(payload).hexdigest()
-
-    # Fall back to disk only when persistence for THIS call was explicitly confirmed.
-    browser_shot = raw_dict.get("browser_screenshot")
-    confirmed_path = (
-        browser_shot.get("path") if isinstance(browser_shot, Mapping) else None
-    )
-    if isinstance(confirmed_path, str) and confirmed_path.strip():
-        resolved_ws = (
-            Path(workspace_dir).expanduser().resolve(strict=False)
-            if workspace_dir
-            else None
-        )
-        cand = _resolve_candidate_path(confirmed_path, resolved_ws)
-        if cand is not None:
-            return image_content_fingerprint(cand)
-
-    return None
 
 
 def snapshot_preexisting_workspace_images(
@@ -666,30 +453,18 @@ def extract_tool_generated_paths(
         if workspace_dir
         else None
     )
-    browser_shot = raw_dict.get("browser_screenshot")
-    confirmed_screenshot_path = (
-        browser_shot.get("path") if isinstance(browser_shot, Mapping) else None
-    )
-    if tool_name == "managed_browser_take_screenshot":
-        raw_values: tuple[Any, ...] = (
-            confirmed_screenshot_path,
-            raw_dict.get("path")
-            if getattr(result, "_written_file_sha256", None)
-            else None,
-        )
-    else:
-        raw_values = (
-            raw_dict.get("abs_path"),
-            raw_dict.get("absolute_path"),
-            raw_dict.get("output_path"),
-            raw_dict.get("saved_path"),
-            raw_dict.get("path"),
-            arguments.get("path"),
-            arguments.get("file_path"),
-            arguments.get("output_path"),
-        )
     candidates: list[str] = []
-    for raw_val in raw_values:
+    for raw_val in (
+        raw_dict.get("abs_path"),
+        raw_dict.get("absolute_path"),
+        raw_dict.get("output_path"),
+        raw_dict.get("saved_path"),
+        raw_dict.get("path"),
+        arguments.get("path"),
+        arguments.get("file_path"),
+        arguments.get("output_path"),
+        arguments.get("filename") if tool_name == "managed_browser_take_screenshot" else None,
+    ):
         if isinstance(raw_val, str) and raw_val.strip():
             cand = _resolve_candidate_path(raw_val, resolved_ws)
             if cand is not None:
@@ -1038,28 +813,6 @@ def visual_qa_budget_guidance(
         f"⚠️ 产物生成后的视觉/浏览器质检调用已达 {qa_calls} 次（软阈值 {limit} 次）。"
         "请基于当前已验证版本" + publish_phrase +
         "不要再围绕细微排版、色差或字距反复截图重修；次要已知差异在回复中简要说明即可。"
-    )
-
-
-def unchanged_image_inspect_budget_message(display_path: str, limit: int) -> str:
-    """Synthetic error once an unchanged rendered image SHA256 is re-inspected past its cap."""
-    return (
-        f"Unchanged visual inspection limit reached for '{display_path}' "
-        f"({limit} inspections of identical image content). "
-        "The rendered image bytes have not changed since earlier inspections; reuse your "
-        "prior visual findings, verify that your code/build step updated the rendered "
-        "output before inspecting again, or finalize and publish now."
-    )
-
-
-def local_screenshot_stale_budget_message(limit: int) -> str:
-    """Synthetic error once consecutive local browser screenshots produce identical bytes."""
-    return (
-        f"Local browser screenshot stagnation limit reached ({limit} consecutive "
-        "screenshots with identical image content). "
-        "The page visuals did not change; trigger a state-changing interaction, modify "
-        "the deliverable, or navigate to a different page before taking another "
-        "screenshot, or finalize and deliver now."
     )
 
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Callable, Mapping
@@ -57,7 +56,7 @@ from .artifact_results import (
     _snapshot_workspace_signatures, _detect_tool_artifacts,
     _detect_regex_artifacts, _detect_changed_files, _detect_file_artifacts, _detect_text_artifacts,
 )
-from .budget import PreparedInspectTargets, ToolBudgetState
+from .budget import ToolBudgetState
 from .call_contracts import (
     ToolCallRecord, ToolExecutionOptions, ToolRunContext, ToolStepControl, ToolStepSummary,
 )
@@ -154,7 +153,6 @@ class DefaultToolEngine:
         self._placeholder_repairs = 0
         self._framework_errors: dict[str, int] = {}
         self._empty_search_guidance = False
-        self._prepared_inspect_by_call_id: dict[str, PreparedInspectTargets] = {}
         self._execution_targets: dict[str, Tool] = {}
         self._scheduler = ToolEngine(
             tools=self._execution_targets, is_cancelled=context.is_cancelled,
@@ -173,16 +171,8 @@ class DefaultToolEngine:
             await self._active_calls.aclose()
             self._active_calls = None
 
-    def _active_image_context(self) -> Any:
-        context = self._context
-        if context is None:
-            return None
-        owner = getattr(context.commit_result, "__self__", None)
-        return getattr(owner, "image_context", None)
-
     def budget_guidance(self) -> list[str]:
         """Return original one-shot budget notices at the next request boundary."""
-        self._budget.reconcile_native_image_deliveries(self._active_image_context())
         budget, options = self._budget, self._options
         guidance = []
         for name, limit in options.tool_call_limits.items():
@@ -345,10 +335,6 @@ class DefaultToolEngine:
         if offer_error and intent_error:
             offer_error = f"{intent_error}\n{offer_error}"
         placeholder = _model_history_placeholder_argument(call.name, call.arguments)
-        has_before_hooks = bool(
-            context.hook_dispatch is not None or context.hooks.hooks
-        )
-        prepared_inspect: PreparedInspectTargets | None = None
         if summary.completed_turn_ending_tool is not None:
             call.rejection = (
                 f"Skipped because interactive tool '{summary.completed_turn_ending_tool}' "
@@ -365,21 +351,8 @@ class DefaultToolEngine:
         elif call.name == "web_search":
             call.allowed, call.rejection = self._search.reserve(call.arguments, search, self._budget)
         else:
-            if call.name == "inspect_images" and not has_before_hooks:
-                prepared_inspect = await asyncio.to_thread(
-                    self._budget.prepare_inspect_targets,
-                    call.arguments,
-                    workspace_dir=context.workspace_dir,
-                    target_tool=call.target,
-                )
             call.allowed, call.rejection = self._budget.reserve(
-                call.name,
-                call.arguments,
-                workspace_dir=context.workspace_dir,
-                prepared_inspect_targets=prepared_inspect,
-                defer_inspect_hash_check=(
-                    call.name == "inspect_images" and has_before_hooks
-                ),
+                call.name, call.arguments, workspace_dir=context.workspace_dir
             )
         call.user_visible = call.allowed or (
             placeholder is not None and self._placeholder_repairs >= _MODEL_HISTORY_PLACEHOLDER_REPAIR_LIMIT
@@ -413,29 +386,9 @@ class DefaultToolEngine:
                 final_path_error = self._prepare_paths(call)
                 final_error = ((prepared.validate_routed_call(call.name) if call.routed else prepared.admission_error(call.name))
                                or context.policy_error(call.name, call.arguments)
-                               or self._argument_error(call, summary)
-                               or final_path_error)
+                               or self._argument_error(call, summary) or final_path_error)
                 if final_error:
                     call.allowed, call.rejection = False, final_error
-                elif has_before_hooks:
-                    if call.name == "inspect_images":
-                        prepared_inspect = await asyncio.to_thread(
-                            self._budget.prepare_inspect_targets,
-                            call.arguments,
-                            workspace_dir=context.workspace_dir,
-                            target_tool=call.target,
-                        )
-                    final_visual_error = self._budget.visual_qa_admission_error(
-                        call.name,
-                        call.arguments,
-                        workspace_dir=context.workspace_dir,
-                        prepared_inspect_targets=prepared_inspect,
-                    )
-                    if final_visual_error:
-                        self._budget.unreserve(call.name)
-                        call.allowed, call.rejection = False, final_visual_error
-        if call.allowed and prepared_inspect is not None:
-            self._prepared_inspect_by_call_id[call.call_id] = prepared_inspect
         if call.allowed and call.target is not None:
             # Hooks can add interactive capabilities to an otherwise parallel call.
             # Reclassify before dispatch using the final, validated arguments.
@@ -574,30 +527,16 @@ class DefaultToolEngine:
             self._recovery, call.name, call.arguments, result,
         )
         self._budget.record_delegated_tool_budget(call.name, result.raw_output, call.call_id)
-        prepared_inspect = self._prepared_inspect_by_call_id.pop(call.call_id, None)
         if call.executed:
-            screenshot_persisted = bool(
-                getattr(result, "_written_file_sha256", None)
-                or (
-                    isinstance(result.raw_output, Mapping)
-                    and isinstance(result.raw_output.get("browser_screenshot"), Mapping)
+            if call.screenshot_target is not None and result.success:
+                self._budget.record_generated_path(
+                    str(call.screenshot_target.resolve(strict=False))
                 )
-            )
-            if (
-                call.screenshot_target is not None
-                and result.success
-                and screenshot_persisted
-            ):
-                self._budget.record_generated_path(str(call.screenshot_target))
             self._budget.observe_completed_call(
                 call.name,
                 call.arguments,
                 result,
                 workspace_dir=context.workspace_dir,
-                screenshot_target=call.screenshot_target,
-                execution_result=call.execution_result,
-                prepared_inspect_targets=prepared_inspect,
-                call_id=call.call_id,
             )
         if call.name == "search_files":
             if search_files_result_is_empty(result):
@@ -737,13 +676,9 @@ class DefaultToolEngine:
     async def _execute_calls(self, prepared: PreparedTools, calls: list[ToolCall],
                              control: ToolStepControl) -> AsyncIterator[AgentEvent | ToolStepSummary]:
         context = self._context
-        self._budget.reconcile_native_image_deliveries(self._active_image_context())
-        if self._budget.has_unseen_user_messages(context.messages):
-            await asyncio.to_thread(
-                self._budget.sync_user_messages,
-                context.messages,
-                workspace_dir=context.workspace_dir,
-            )
+        self._budget.sync_user_messages(
+            context.messages, workspace_dir=context.workspace_dir
+        )
         self._step_blocked_all_tools = (
             control.allowed_names is not None and len(control.allowed_names) == 0
         )

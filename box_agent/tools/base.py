@@ -32,9 +32,6 @@ class ToolResult(BaseModel):
     _invocation_rejected: bool = PrivateAttr(default=False)
     _written_file_sha256: str | None = PrivateAttr(default=None)
     _artifact_evidence_files: tuple[Path, ...] = PrivateAttr(default=())
-    _inspected_source_signatures: dict[str, tuple[int, int]] = PrivateAttr(
-        default_factory=dict
-    )
 
     success: bool
     content: str = ""
