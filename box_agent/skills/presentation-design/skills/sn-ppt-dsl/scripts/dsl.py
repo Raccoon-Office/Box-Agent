@@ -493,16 +493,20 @@ def main() -> int:
                         result["next_action"] = "inspect_text_diagnostics"
                         result["preview"] = preview_pptx(source, preview, args.batch_size)
                     else:
-                        pending = set(result["pending_pages"])
-                        result["pages_to_inspect"] = [
-                            {"page": page["page"], "inspect": str(preview / page.get("view_file", page["file"])),
-                             "risks": page["risks"]}
-                            for page in manifest["pages"] if page["page"] in pending
-                        ]
-                        from verify import review_targets
-                        targets = review_targets(preview, manifest)
-                        result["batches"] = [batch for batch in targets["batches"] if pending.intersection(batch["pages"])]
-                        result["risk_images"] = [image for image in targets["risk_images"] if pending.intersection(image["pages"])]
+                        from verify import text_verification_current
+                        if not text_verification_current(manifest["text_verification"]):
+                            result["next_action"] = "preview"
+                        else:
+                            pending = set(result["pending_pages"])
+                            result["pages_to_inspect"] = [
+                                {"page": page["page"], "inspect": str(preview / page.get("view_file", page["file"])),
+                                 "risks": page["risks"]}
+                                for page in manifest["pages"] if page["page"] in pending
+                            ]
+                            from verify import review_targets
+                            targets = review_targets(preview, manifest)
+                            result["batches"] = [batch for batch in targets["batches"] if pending.intersection(batch["pages"])]
+                            result["risk_images"] = [image for image in targets["risk_images"] if pending.intersection(image["pages"])]
             if args.command == "preview":
                 save_json(args.report or source.parent / "qa" / "preview.json", result)
             if args.report:

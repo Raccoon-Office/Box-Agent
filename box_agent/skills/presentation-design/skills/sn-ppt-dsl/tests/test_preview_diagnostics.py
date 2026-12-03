@@ -375,3 +375,106 @@ def test_preview_cli_returns_publish_when_all_pages_already_passed(tmp_path, mon
     edited = json.loads(capsys.readouterr().out)
     assert edited["unbuilt_pages"] == [1]
     assert edited["next_action"] == "repair_recorded_issues"
+
+
+def test_standalone_dash_block_does_not_merge_into_negative_number():
+    assert compare_rendered_pages([["-", "125", "项目"]], ["项目\n125\n-"])["ok"]
+    assert compare_rendered_pages([["-", "125", "项目"]], ["-\n125\n项目"])["ok"]
+    assert compare_rendered_pages([["项目A", "-", "125"]], ["项目 A - 125"])["ok"]
+    assert not compare_rendered_pages([["变化 125"]], ["变化 -125"])["ok"]
+    assert not compare_rendered_pages([["变化 125"]], ["变化 - 125"])["ok"]
+    assert not compare_rendered_pages([["项目A", "-", "125"]], ["项目 A - 152"])["ok"]
+    assert not compare_rendered_pages([["增长 ＋8.59%"]], ["增长 - 8.59%"])["ok"]
+
+
+def test_real_table_with_dash_cell_and_fullwidth_signs_passes_all_extractors(tmp_path, monkeypatch):
+    from pptx import Presentation
+    from pptx.util import Inches
+    from text_verification import pptx_text_pages
+
+    office = verify.executable("soffice") or "/Applications/LibreOffice.app/Contents/MacOS/soffice"
+    if not Path(office).is_file():
+        pytest.skip("LibreOffice not available")
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    slide.shapes.add_textbox(Inches(1), Inches(0.5), Inches(6), Inches(1)).text = "增长 ＋8.59% 下降 －5.23%"
+    tbl = slide.shapes.add_table(2, 3, Inches(1), Inches(2), Inches(6), Inches(1.5)).table
+    for c, val in enumerate(["指标", "去年", "今年"]):
+        tbl.cell(0, c).text = val
+    for c, val in enumerate(["项目A", "-", "125"]):
+        tbl.cell(1, c).text = val
+    pptx = tmp_path / "table.pptx"
+    prs.save(pptx)
+    subprocess.run([office, "--headless", "--convert-to", "pdf", "--outdir", str(tmp_path), str(pptx)],
+                   check=True, capture_output=True, timeout=120)
+    pdf = tmp_path / "table.pdf"
+    expected = pptx_text_pages(pptx)
+
+    pdftotext = verify.executable("pdftotext")
+    if pdftotext:
+        assert compare_rendered_pages(expected, extract_pdf_pages(pdftotext, pdf))["ok"]
+    assert compare_rendered_pages(expected, extract_pdf_pages(None, pdf))["ok"]
+    monkeypatch.setitem(sys.modules, "pdfplumber", None)
+    assert compare_rendered_pages(expected, extract_pdf_pages(None, pdf))["ok"]
+
+
+def test_stale_green_cache_blocks_review_and_verify_until_preview_refreshes(tmp_path, monkeypatch, capsys):
+    from pptx import Presentation
+    from pptx.util import Inches
+    import dsl
+    from review import current_review_status, record_review
+
+    pptx = tmp_path / "presentation.pptx"
+    presentation = Presentation()
+    slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+    slide.shapes.add_textbox(Inches(1), Inches(1), Inches(6), Inches(1)).text = "增长 + 8.59% 变化 - 5.23%"
+    presentation.save(pptx)
+    preview = tmp_path / "preview"
+    verify.preview_pptx(pptx, preview)
+    manifest = _manifest(pptx, preview)
+    image = str(preview / manifest["pages"][0]["view_file"])
+    record_review(pptx, preview, [1], "pass", "标题、数字清楚，页面完整。", [image])
+
+    manifest["text_verification"].pop("checker_sha256")
+    manifest["text_verification"].pop("extractor")
+    manifest["text_verification"]["ok"] = True
+    (preview / "manifest.json").write_text(json.dumps(manifest))
+
+    assert current_review_status(pptx) == "stale"
+    with pytest.raises(ValueError, match="版本已过期"):
+        record_review(pptx, preview, [1], "pass", "沿用旧缓存", [image])
+
+    monkeypatch.setattr(sys, "argv", ["dsl.py", "verify", str(pptx)])
+    assert dsl.main() == 0
+    verify_out = json.loads(capsys.readouterr().out)
+    assert verify_out["visual_review"] == "stale"
+    assert verify_out["next_action"] == "preview"
+    assert "delivery_path" not in verify_out
+
+    monkeypatch.setattr(sys, "argv", ["dsl.py", "review", str(pptx), "--pages", "1", "--status", "pass",
+                                    "--finding", "沿用旧缓存", "--evidence-image", image])
+    assert dsl.main() == 1
+    assert "版本已过期" in capsys.readouterr().err
+
+    monkeypatch.setattr(verify, "extract_pdf_pages", lambda *_: ["增长 - 8.59% 变化 + 5.23%"])
+    monkeypatch.setattr(sys, "argv", ["dsl.py", "preview", str(pptx)])
+    assert dsl.main() == 1
+    failed_out = json.loads(capsys.readouterr().err)
+    assert failed_out["next_action"] == "inspect_text_diagnostics"
+    assert failed_out["preview"]["failed_pages"] == [1]
+
+    monkeypatch.setattr(verify, "pdf_text_extractor", lambda *_: "new-extractor")
+    monkeypatch.setattr(verify, "extract_pdf_pages", lambda *_: ["增长 + 8.59% 变化 - 5.23%"])
+    monkeypatch.setattr(sys, "argv", ["dsl.py", "preview", str(pptx)])
+    assert dsl.main() == 0
+    refreshed_out = json.loads(capsys.readouterr().out)
+    assert refreshed_out["visual_review"] == "partial"
+    assert refreshed_out["next_action"] == "inspect_pending_pages"
+
+    monkeypatch.setattr(sys, "argv", ["dsl.py", "review", str(pptx), "--pages", "1", "--status", "pass",
+                                    "--finding", "文字复核通过，画面完整。", "--evidence-image", image])
+    assert dsl.main() == 0
+    passed_out = json.loads(capsys.readouterr().out)
+    assert passed_out["visual_review"] == "passed"
+    assert passed_out["next_action"] == "publish"
+    assert file_hash(Path(passed_out["delivery_path"])) == file_hash(pptx)

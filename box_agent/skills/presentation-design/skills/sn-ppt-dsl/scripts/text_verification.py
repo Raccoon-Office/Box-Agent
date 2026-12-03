@@ -23,13 +23,47 @@ def normalized(value: str) -> str:
     return "".join(char for char in value if not char.isspace() and unicodedata.category(char) != "Cf")
 
 
-def numeric_tokens(value: str) -> Counter:
+_NUMERIC_RE = re.compile(r"(?<![0-9.])(?:[-+][^\S\r\n]*)?\d+(?:[.,]\d+)*(?:[^\S\r\n]*[%‰])?")
+_SPACED_SIGN_NUMERIC_RE = re.compile(r"(?<![0-9.])([-+])[^\S\r\n]+(\d+(?:[.,]\d+)*(?:[^\S\r\n]*[%‰])?)")
+
+
+def _normalize_numeric_source(value: str) -> str:
     # Chinese sentence punctuation remains a boundary through NFKC. ASCII
     # commas retain their numeric role in decimal-comma and thousands formats.
     value = value.replace("，", "、")
-    value = unicodedata.normalize("NFKC", value).replace("\u2212", "-")
-    pattern = r"(?<![0-9.])(?:[-+]\s*)?\d+(?:[.,]\d+)*(?:\s*[%‰])?"
-    return Counter(normalized(item) for item in re.findall(pattern, value))
+    return unicodedata.normalize("NFKC", value).replace("\u2212", "-")
+
+
+def numeric_tokens(value: str) -> Counter:
+    value = _normalize_numeric_source(value)
+    return Counter(normalized(item) for item in _NUMERIC_RE.findall(value))
+
+
+def _missing_numeric_tokens(blocks: list[str], rendered: str) -> Counter:
+    expected_numbers = sum((numeric_tokens(block) for block in blocks), Counter())
+    actual_numbers = numeric_tokens(rendered)
+    missing = expected_numbers - actual_numbers
+    if not missing:
+        return missing
+    # PDF extractors (e.g. pdftotext -raw or pypdf-layout) can place a standalone
+    # '-' table cell and an adjacent unsigned number on the same line with spaces.
+    rendered_norm = _normalize_numeric_source(rendered)
+    surplus_actual = actual_numbers - expected_numbers
+    source_chars = Counter(normalized("\n".join(blocks)))
+    standalone_signs = {
+        sign: source_chars[sign] - sum(count for tok, count in expected_numbers.items() if tok.startswith(sign))
+        for sign in ("+", "-")
+    }
+    for sign, unsigned_raw in _SPACED_SIGN_NUMERIC_RE.findall(rendered_norm):
+        unsigned = normalized(unsigned_raw)
+        signed = sign + unsigned
+        if missing[unsigned] > 0 and surplus_actual[signed] > 0 and standalone_signs[sign] > 0:
+            missing[unsigned] -= 1
+            if missing[unsigned] == 0:
+                del missing[unsigned]
+            surplus_actual[signed] -= 1
+            standalone_signs[sign] -= 1
+    return missing
 
 
 def pptx_text_pages(path) -> list[list[str]]:
@@ -60,7 +94,7 @@ def compare_rendered_pages(expected: list[list[str]], actual: list[str]) -> dict
     for page, (blocks, rendered) in enumerate(zip(expected, actual), 1):
         source = "\n".join(blocks)
         missing = Counter(normalized(source)) - Counter(normalized(rendered))
-        missing_numbers = numeric_tokens(source) - numeric_tokens(rendered)
+        missing_numbers = _missing_numeric_tokens(blocks, rendered)
         fragments = [block[:100] for block in blocks if normalized(block) and normalized(block) not in normalized(rendered)]
         pages.append({
             "page": page, "ok": not missing and not missing_numbers,
@@ -86,6 +120,18 @@ def pdf_text_extractor(executable: str | None) -> str:
     return f"{name}/{module.__version__}"
 
 
+def _same_run(prev: dict, curr: dict, char_direction: str) -> bool:
+    if char_direction in ("ltr", "rtl"):
+        overlap = min(prev["bottom"], curr["bottom"]) - max(prev["top"], curr["top"])
+        thickness = max(prev["bottom"] - prev["top"], curr["bottom"] - curr["top"], 1.0)
+        gap = (curr["x0"] - prev["x1"]) if char_direction == "ltr" else (prev["x0"] - curr["x1"])
+    else:
+        overlap = min(prev["x1"], curr["x1"]) - max(prev["x0"], curr["x0"])
+        thickness = max(prev["x1"] - prev["x0"], curr["x1"] - curr["x0"], 1.0)
+        gap = (prev["top"] - curr["bottom"]) if char_direction == "btt" else (curr["top"] - prev["bottom"])
+    return overlap > 0 and -thickness * 0.25 <= gap <= thickness
+
+
 def _pdfplumber_text(page) -> str:
     # Geometry selects disjoint writing directions, never a result that best
     # matches the expected text. Words retain explicit spaces as boundaries;
@@ -105,7 +151,18 @@ def _pdfplumber_text(page) -> str:
         words = selected.extract_words(use_text_flow=True, char_dir=char_direction,
                                        line_dir=line_direction, char_dir_rotated=char_direction,
                                        line_dir_rotated=line_direction)
-        parts.extend(word["text"] for word in words)
+        if not words:
+            continue
+        run = words[0]["text"]
+        prev = words[0]
+        for word in words[1:]:
+            if _same_run(prev, word, char_direction):
+                run += " " + word["text"]
+            else:
+                parts.append(run)
+                run = word["text"]
+            prev = word
+        parts.append(run)
     return "\n".join(parts)
 
 

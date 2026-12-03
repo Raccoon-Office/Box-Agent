@@ -142,6 +142,9 @@ def begin_repair(pptx: Path, pages: list[int] | None, *, critical: bool = False)
     ledger = load_ledger(pptx)
     if critical:
         return _begin_critical(pptx, pages, ledger)
+    active_critical = ledger.get("critical_repair")
+    if active_critical and active_critical.get("status") == "repairing":
+        raise ValueError(f"正在进行第 {active_critical['pages']} 页集中硬伤纠错，先完成构建和复验后再开始普通返修")
     for page in pages:
         issue = ledger["issues"].get(str(page))
         if not issue or issue["status"] == "closed":

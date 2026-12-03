@@ -33,6 +33,9 @@ def exhausted_deck(folder):
 
 
 def refresh_evidence(pptx, *, record_fixes: bool = True):
+    from text_verification import checker_fingerprint, pdf_text_extractor
+    from verify import executable
+
     preview = pptx.parent / "preview"
     preview.mkdir(exist_ok=True)
     (preview / "presentation.pdf").write_bytes(b"%PDF-1.7\nsynthetic preview metadata fixture")
@@ -56,7 +59,9 @@ def refresh_evidence(pptx, *, record_fixes: bool = True):
                             "evidence_images": [{"file": image.name, "sha256": digest, "scale": "full"}]})
     save_json(preview / "manifest.json", {"source_sha256": file_hash(pptx), "pages": pages,
         "batches": [], "contact_sheet": {"file": cover.name, "sha256": file_hash(cover)},
-        "slide_count": 2, "risk_pages": [], "text_verification": {"ok": True}})
+        "slide_count": 2, "risk_pages": [],
+        "text_verification": {"ok": True, "checker_sha256": checker_fingerprint(),
+                              "extractor": pdf_text_extractor(executable("pdftotext"))}})
     save_json(pptx.parent / "qa/build.json", {"verification": {"sha256": file_hash(pptx)},
                                               "slide_source_sha256": sources})
     if record_fixes:
@@ -321,3 +326,23 @@ def test_failed_review_after_repair_cannot_pass_without_rebuild(tmp_path):
         record_review(critical_pptx, critical_pptx.parent / "preview", [1], "pass", "强行通过", [image])
     assert load_ledger(critical_pptx)["critical_repair"]["status"] == "awaiting_review"
     assert unresolved_status(critical_pptx) == "partial"
+
+
+def test_ordinary_repair_cannot_start_during_active_critical_repair(tmp_path):
+    pptx = exhausted_deck(tmp_path / "deck")
+    slide_3 = pptx.parent / "slides/slide_03.xml"
+    slide_3.write_text("original page 3")
+    change_json(pptx.parent / "qa/build.json",
+                lambda data: data["slide_source_sha256"].update({"slides/slide_03.xml": file_hash(slide_3)}))
+    record_issue(pptx, 3, "第3页需要普通返修", [str(slide_3)], "image-3")
+    begin_repair(pptx, [1], critical=True)
+    with pytest.raises(ValueError, match="集中硬伤纠错"):
+        begin_repair(pptx, [3])
+    assert load_ledger(pptx)["issues"]["3"]["status"] == "needs_fix"
+    assert load_ledger(pptx)["issues"]["3"]["attempts"] == []
+
+    (pptx.parent / "slides/slide_01.xml").write_text("critical corrected page 1")
+    plan = validate_build(pptx)
+    pptx.write_bytes(b"critical built pptx")
+    record_build(pptx, plan)
+    assert begin_repair(pptx, [3])["ok"]

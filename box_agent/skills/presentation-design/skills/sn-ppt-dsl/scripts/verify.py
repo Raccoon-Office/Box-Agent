@@ -132,10 +132,14 @@ def rendered_text_report(path: Path, pdf: Path) -> dict:
     return report
 
 
+def text_verification_current(report: dict) -> bool:
+    return (report.get("checker_sha256") == checker_fingerprint()
+            and report.get("extractor") == pdf_text_extractor(executable("pdftotext")))
+
+
 def refresh_text_verification(path: Path, output: Path, manifest: dict) -> dict:
     report = manifest["text_verification"]
-    if (report.get("checker_sha256") == checker_fingerprint()
-            and report.get("extractor") == pdf_text_extractor(executable("pdftotext"))):
+    if text_verification_current(report):
         return manifest
     # The manifest has already validated the PPTX, PDF and image hashes. A
     # checker update only needs another comparison against this existing PDF.

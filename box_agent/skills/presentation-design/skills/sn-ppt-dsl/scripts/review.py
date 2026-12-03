@@ -132,6 +132,10 @@ def manifest_for_digest(preview: Path, source_sha256: str, *, require_text_verif
         raise ValueError("PDF 和预览清单不一致，请重新 preview")
     if require_text_verification and not data.get("text_verification", {}).get("ok"):
         raise ValueError("当前预览未通过逐页文字保真检查")
+    if require_text_verification:
+        from verify import text_verification_current
+        if not text_verification_current(data["text_verification"]):
+            raise ValueError("当前预览的文字核对版本已过期，请先重新 preview")
     for page in data["pages"]:
         if file_hash(preview / page["file"]) != page["sha256"]:
             raise ValueError(f"第 {page['page']} 页预览图已改变，请重新 preview")
@@ -360,6 +364,9 @@ def current_review_status(pptx: Path) -> str:
         return "stale"
     if not manifest["text_verification"].get("ok"):
         return unresolved_status(pptx) or "partial"
+    from verify import text_verification_current
+    if not text_verification_current(manifest["text_verification"]):
+        return "stale"
     return unresolved_status(pptx) or report.get("status", "partial")
 
 
