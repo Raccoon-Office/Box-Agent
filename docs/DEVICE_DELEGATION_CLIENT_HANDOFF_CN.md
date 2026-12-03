@@ -118,7 +118,7 @@ B 在 ACP `initialize` 的 `params._meta.deviceApprovalRelay` 传 `true`。云 H
 
 2c 校验身份与归属并路由至 A。A 核对当前子会话、子轮、审批 ID、有效期和可选值，回填原 ACP 请求并返回 `{"applied":true}`。本机 Box 按原策略应用决定。标准模式下，允许访问目录可在本轮或当前子会话内生效，取决于所选项。原策略直接允许或禁止的操作均维持其结果。计费有独立确认流程。父轮自然结束后仍可应答待办审批。
 
-同一会话重新 `session/resume` 时，B 移除上一次绑定的审批卡。恢复成功后，同一 `approvalRequestId` 可以对应新的 JSON-RPC ID，B 仅向当前请求应答。已记录选择且仍待交付时，Harness 沿用原选择。使用稳定 ID 的 `session/new` 重开时也恢复待办；只读 `session/load` 期间仅记录审批事件，直到会话进入执行状态。
+同一会话重新 `session/resume` 时，B 移除上一次绑定的审批卡。恢复成功后，同一 `approvalRequestId` 可以对应新的 JSON-RPC ID，B 仅向当前请求应答。已记录选择且仍待交付时，Harness 沿用原选择。使用已保存的 ACP 句柄恢复待办。只读 `session/load` 期间仅记录审批事件，直到会话进入执行状态。
 
 独立 mock 用 `--desktop-running`、`--desktop-ended` 对照标准档下普通会话和委派会话访问桌面的行为，用 `--desktop-extended` 和 `--desktop-full` 验证另两档。用 `--approval-running`、`--approval-running-denied`、`--approval`、`--approval-denied` 验证父轮运行中与自然结束后的允许、拒绝，并与 A 的普通本地审批对照。`--approval-resume` 验证旧卡未点即恢复。
 
