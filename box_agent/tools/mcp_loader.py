@@ -3093,7 +3093,8 @@ def _read_registered_servers(sources: tuple[McpConfigSource, ...]) -> dict[str, 
     from box_agent.plugins.cua.runtime.connection import is_legacy_cua_mcp
     _retired_cua_servers.clear()
     _retired_cua_servers.update(name for name, server in servers.items()
-                                if is_legacy_cua_mcp(server.config))
+                                if _determine_connection_type(server.config) == "stdio"
+                                and is_legacy_cua_mcp(server.config))
     if _cua_service is not None:
         disable_aliases = {"computer-use", _cua_service.name}
         _cua_service.mcp_disabled = bool(disable_aliases & resolved.explicit_disables) or any(

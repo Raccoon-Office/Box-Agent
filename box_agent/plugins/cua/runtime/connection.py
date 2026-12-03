@@ -16,8 +16,6 @@ DEFAULT_DRIVER = "/Applications/CuaDriver.app/Contents/MacOS/cua-driver"
 
 def is_legacy_cua_mcp(config: dict) -> bool:
     """Recognize retired launchers by their command, never their server name."""
-    if (config.get("type") or "stdio") != "stdio" or config.get("url"):
-        return False
     command, args = config.get("command"), config.get("args", [])
     if not isinstance(command, str) or not isinstance(args, list):
         return False
