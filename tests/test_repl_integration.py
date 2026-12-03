@@ -178,9 +178,11 @@ async def test_without_repl_configured_browsers_remain_callable_except_for_stric
 @pytest.mark.parametrize(("mode", "global_access", "cua", "sandboxed"), [
     ("full_access", False, True, False),
     ("unrestricted_filesystem", False, True, True),
-    ("default", True, False, True),
-    (None, True, False, True),
-    ("unknown", True, False, True),
+    ("default", False, True, True),
+    ("default", True, True, True),
+    (None, False, True, True),
+    (None, True, True, True),
+    ("unknown", True, True, True),
 ])
 async def test_acp_gui_tools_and_worker_isolation_follow_session_mode(
     tmp_path, monkeypatch, mode, global_access, cua, sandboxed,
@@ -213,6 +215,7 @@ async def test_acp_gui_tools_and_worker_isolation_follow_session_mode(
 @pytest.mark.parametrize(("mode", "node_present", "reason"), [
     ("full_access", False, "node_unavailable"),
     ("default", False, "node_unavailable"),
+    ("default", True, "sandbox_unavailable"),
     ("unrestricted_filesystem", True, "sandbox_unavailable"),
 ])
 async def test_acp_missing_gui_dependency_omits_repls_and_can_still_answer(
@@ -432,10 +435,10 @@ async def test_real_worker_emits_actual_browser_image(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("mode", "has_service", "offers_recovery"), [
-    ("default", True, False), ("unrestricted_filesystem", True, True),
+    ("default", True, True), ("default", False, False), ("unrestricted_filesystem", True, True),
     ("full_access", True, True), ("full_access", False, False),
 ])
-async def test_disabled_desktop_can_offer_setup_only_in_cua_permission_modes(
+async def test_disabled_desktop_can_offer_setup_without_driver_access(
     tmp_path, monkeypatch, mode, has_service, offers_recovery,
 ):
     monkeypatch.setenv("BOX_AGENT_CUA_RECOVERY_AVAILABLE", "1")

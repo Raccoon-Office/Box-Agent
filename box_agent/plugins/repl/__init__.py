@@ -38,10 +38,9 @@ def prepare_repl(resources, *, permission_mode: str | None, cua_service=None, re
         return
 
     capabilities = ["browser"]
-    cua_permitted = permission_mode in {"unrestricted_filesystem", "full_access"}
-    recovery_only = (cua_permitted and cua_service is not None and not cua_service.config.enabled
+    recovery_only = (cua_service is not None and not cua_service.config.enabled
                      and os.environ.get("BOX_AGENT_CUA_RECOVERY_AVAILABLE") == "1")
-    if cua_permitted and cua_service is not None and cua_service.config.enabled:
+    if cua_service is not None and cua_service.config.enabled:
         capabilities.append("cua")
     else:
         cua_service = None
