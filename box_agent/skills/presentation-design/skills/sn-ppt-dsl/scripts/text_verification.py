@@ -43,8 +43,8 @@ def _missing_numeric_tokens(blocks: list[str], rendered: str) -> Counter:
     expected_numbers = sum((numeric_tokens(block) for block in blocks), Counter())
     actual_numbers = numeric_tokens(rendered)
     missing = expected_numbers - actual_numbers
-    if not missing:
-        return missing
+    if not missing or not (numeric_tokens("\n".join(blocks)) - actual_numbers):
+        return Counter()
     # PDF extractors (e.g. pdftotext -raw or pypdf-layout) can place a standalone
     # '-' table cell and an adjacent unsigned number on the same line with spaces.
     rendered_norm = _normalize_numeric_source(rendered)
