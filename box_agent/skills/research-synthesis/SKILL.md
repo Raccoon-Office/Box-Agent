@@ -6,7 +6,7 @@ keywords: [
   deep-research, research, synthesis, summary, summarization, report, market, industry, competitor,
   policy, company, evidence, sources, cross-verification, source-backed, market-research,
   industry-analysis, competitive-research, policy-analysis, company-research, risk-assessment, technical-research,
-  parallel-research, 深度总结, 总结, 研究, 行业研究, 行业分析, 市场研究, 竞品分析,
+  file-analysis, parallel-research, 深度总结, 总结, 研究, 行业研究, 行业分析, 市场研究, 竞品分析,
   政策分析, 公司研究, 资料综述, 报告, 证据, 来源, 交叉验证,
   并行研究, 深度调研
 ]
@@ -109,7 +109,7 @@ Write in the user's language. Choose an organizing principle that helps the read
 
 Give each section a distinct role in developing the central idea. Open with the point the reader needs at that stage, then use evidence, comparisons, and concrete examples to develop it. Use headings that make the progression clear.
 
-Check important numbers, dates, names, and differing accounts. Explain patterns, implications, and uncertainties, distinguish facts from interpretation, and never invent facts, quotations, or sources.
+Check important numbers, dates, names, and differing accounts. Explain patterns, implications, and uncertainties, distinguish facts from interpretation, and never invent facts, quotations, or sources. When user-supplied material conflicts with an external source, preserve the user's claim, state the conflict explicitly, and do not silently overwrite one side with the other.
 
 Avoid unnecessary background, repetition, excessive formatting, formulaic closing summaries, and emojis.
 

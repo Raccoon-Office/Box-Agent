@@ -125,8 +125,9 @@ or clearly labeled growth rates derived from the supplied values.
   research-backed story's evidence handoff. First frame the audience, intended
   action and claims that need
   evidence using `references/outline.md`; let missing support guide the research.
-  Follow its selected research budget and use only the validated
-  `presentation_handoff.verified_facts[].canonical` as researched facts. Do not
+  Consume the `research-synthesis` report (`{output_dir}/research/{topic}_final.md`
+  and its cited sources/notes) and record sourced facts as `claim | source | URL`
+  entries in each factual slide's `evidence` array in `outline.json`. Do not
   ask again for permission to use public sources already authorized by the task.
 - Preserve strict/private source boundaries. Omit optional unsupported claims;
   disclose required public gaps as `本轮核验：暂无可验证公开数据`: this run did
@@ -149,14 +150,15 @@ Removing numbers or rewriting a claim as qualitative prose does not verify it.
 For framework research pages, keep the literal marker `暂无可验证公开数据` inside
 the scoped wording above in `message` or `bullets`.
 
-For a research-backed outline, put the selected `verified_facts[].id` values in
-each slide's `evidence_ids` and leave `evidence: []`. Preparation resolves IDs
-to exact canonical evidence; legacy handoffs without IDs still use canonical
-strings. Read the facts before selecting IDs. Never implement a substring matcher
-or discard unmatched citations: a missing reference is a handoff error to fix,
-not proof that the source lacks the fact. Keep verified dates, units and conditions.
-Use only entity aliases declared by the research handoff. Complete the narrative
-check in `references/outline.md` before entering design.
+For a research-backed outline, record sourced `claim | source | URL` entries
+directly in each factual slide's `evidence` array based on `{topic}_final.md` and
+its cited sources. (`evidence_ids` with `--research-handoff` remains supported
+only as an optional legacy compatibility path when a structured handoff JSON is
+explicitly supplied.) Read the report and cited sources before selecting claims.
+Never implement a substring matcher or discard unmatched citations: a missing
+reference is a handoff error to fix, not proof that the source lacks the fact.
+Keep verified dates, units and conditions. Complete the narrative check in
+`references/outline.md` before entering design.
 
 Write `outline.json`. Preserve explicit theme selections in
 `design_requirements.theme_id`, and exact palette/style/geometry wording in the
@@ -167,9 +169,10 @@ for the designer, and changing only those hints does not reset the design budget
 These constraints must be updated when the user changes
 them. Do not add unrelated history or synthetic continuation text as user facts.
 
-Before preparation, read the actual outline against the research check. Every
-fact-backed page must name its subject or a declared alias in visible narrative,
-including problem/mechanism pages using entity-bound evidence. Put case attribution
+Before preparation, read the actual outline against the `research-synthesis`
+report (`{topic}_final.md`) and cited sources. Every fact-backed page must name
+its subject or a declared alias in visible narrative, including
+problem/mechanism pages using entity-bound evidence. Put case attribution
 (vendor report, anonymous customer or pilot) and material conditions in `message`
 or `bullets`; `notes` and `visual` alone do not reach every rendering path. Keep
 the claim and its essential qualifiers together in near-final copy so a layout
@@ -182,38 +185,36 @@ an access destination or an owner/channel, put the observed or supplied entry in
 `message` or `bullets`; a link only in `notes` does not reach the audience. Keep
 local research/audit paths in working files or delivery metadata unless the
 requested audience needs those paths. Source appendices should offer usable
-citations, not author-only file locations. If an excerpt and a claim use different
-languages, preserve a faithful claim in the excerpt's language
-and its exact supporting text with entity context in the research ledger; translate
-the page copy afterwards. Do not invent translated quotations, pad excerpts with
-the claim to pass token matching, or discard supported adoption facts because of
-a language mismatch. Revalidate corrected records and bind their returned IDs.
+citations, not author-only file locations. When translating source excerpts or
+report findings, preserve exact numbers, dates, units, and qualifying conditions
+in both `evidence` and visible slide copy. Do not invent translated quotations or
+discard supported adoption facts because of a language mismatch.
 
 #### Validate the current copy before content review
 
-Run the existing standalone check before the initial review, adding the research
-handoff when applicable:
+Run the existing standalone check before the initial review (also for
+researched outlines):
 
 ```bash
 "$BOX_AGENT_NODE" scripts/validate_outline.js outline.json --report qa/outline_check.json
 ```
 
-For researched content, add `--research-handoff research/qa/<topic>_research_check.json`.
-Use the presentation directory and expanded script path. This check creates no
+Only if a legacy structured handoff JSON is explicitly supplied, pass
+`--research-handoff <path>`. Use the presentation directory and expanded script
+path. This check creates no
 pages and also applies to outline-only tasks. Read `issues`, `repairable` and
 `claim_strength_review`, not just the exit code. The last list locates wording
 for semantic review, not proven errors; do not remove legitimate requirements
 or promises merely to clear it. Correct mechanical gaps together and recheck;
 do not expand this into an open-ended repair loop or reset saved repair limits.
-After any research revision, check every page against the newly generated
-handoff: changed or excluded facts can affect pages outside the intended edit.
-Resolve all unknown IDs from their actual source claim; never type a remembered
-hash, guess a replacement or discard a citation while retaining its claim.
-Complete this same check on reviewer-driven changes before the focused recheck,
-so the review sees the current validated copy. Page production still requires
-design preparation and final QA. Outline-only tasks stop after their applicable
-validation and content review; do not run page preparation or export for them.
-Mechanical success does not establish semantic correctness.
+After any research revision, check every page against the updated report and
+citations: changed or excluded facts can affect pages outside the intended edit.
+Never guess a replacement citation or discard a citation while retaining its
+claim. Complete this same check on reviewer-driven changes before the focused
+recheck, so the review sees the current validated copy. Page production still
+requires design preparation and final QA. Outline-only tasks stop after their
+applicable validation and content review; do not run page preparation or export
+for them. Mechanical success does not establish semantic correctness.
 
 #### Independent content review
 
@@ -230,14 +231,12 @@ tool-capable loop. This leaves room for Box-Agent's default ten-step wrap-up
 reserve without stopping the review at its third step. The tool-call and external
 verification caps remain unchanged; finish when the material checks are complete.
 Give the exact role path, original request, current outline, `qa/outline_check.json`,
-and validated research check. Its `presentation_handoff.verified_facts` supplies
-the selected IDs, canonical claims, provenance and capture paths. Resolve those
-capture paths against the actual research directory. For facts without a capture,
-retain their source URL/file and the report's actual context-file locators; these
-are optional source locations, not another required inventory. Pass the
-audience/decision and unresolved question-map rows as planning context to check, not an intended
-verdict. Do not append a default inventory of dimension, insight, ledger or
-cross-verification files; they remain available for a specific conflict or gap.
+the `research-synthesis` report (`{topic}_final.md`), and the research plan/notes
+(or optional legacy research check if explicitly supplied). The report's inline
+citations, source list, and optional notes supply the claims, provenance, and
+source URLs/files; do not append a synthetic inventory of ledger or
+cross-verification files. Pass the audience/decision and open research questions
+as planning context to check, not an intended verdict.
 Include the report's claim-strength items in the existing support audit and save
 their dispositions in `qa/content_review.md`; this adds no review round or repair
 budget.
@@ -245,7 +244,7 @@ Call the native tool named `sub_agent` with an argument object, for example:
 
 ```json
 {
-  "task": "Your sole task is to return an independent content audit and a usable/revise verdict. Returning that report, including unresolved findings, completes this delegation; the parent saves it and owns all revisions and deck delivery. Read <absolute role path>. Original user request, for context only: <request>. Planning context to check: <selected audience/decision and unresolved question-map rows>. Review <outline path> using <outline_check report, research check and actual research directory/source-capture paths>.",
+  "task": "Your sole task is to return an independent content audit and a usable/revise verdict. Returning that report, including unresolved findings, completes this delegation; the parent saves it and owns all revisions and deck delivery. Read <absolute role path>. Original user request, for context only: <request>. Planning context to check: <selected audience/decision and open questions>. Review <outline path> using <outline_check report, research final report path, and research plan/notes paths>.",
   "required_tools": ["read_file", "search_files"],
   "budget": {"max_steps": 24, "max_tool_calls": 18}
 }
@@ -275,29 +274,29 @@ source before adopting added dates, scope, units or computed values. Keep deduct
 new evidence. Record the tool-call title/reference and
 child-session ID when exposed; do not invent an unavailable ID. Resolve material
 findings before preparation:
-use the research workflow's reserved verification reads for named gaps, correct
-the ledger/copy, or remove an optional unsupported claim. Include unresolved
-central questions from the coverage map even if the reviewer omitted them. While
-budget and an authorized source remain available, attempt the highest-impact
-missing premise or adoption condition before settling for a partial answer;
-adding a disclaimer alone does not use the available verification opportunity.
-Prefer this over chasing a removable metric's precision. Keep a required missing
-premise explicit; moving a condition into notes does not resolve it. Append
-the author's resolutions with source/fact references, then rerun changed research
-and outline validation. Preserve unresolved findings in delivery; do not rename
+perform targeted verification reads for named gaps, update the outline `evidence`
+and copy from verified sources, or remove an optional unsupported claim. Include
+unresolved central questions from the research plan even if the reviewer omitted
+them. While budget and an authorized source remain available, attempt the
+highest-impact missing premise or adoption condition before settling for a
+partial answer; adding a disclaimer alone does not use the available
+verification opportunity. Prefer this over chasing a removable metric's precision.
+Keep a required missing premise explicit; moving a condition into notes does not
+resolve it. Append the author's resolutions with source references, then rerun
+outline validation. Preserve unresolved findings in delivery; do not rename
 them as an independent pass or restart the whole research/design workflow. If
 only a review summary was saved, label it as a summary and preserve the actual
 tool reference; never label rewritten text as the review's original wording.
 If verification adds material evidence or changes the central argument after that
-review, first finish the updated research and outline checks above, then make one
+review, first finish the updated outline checks above, then make one
 focused recheck before design or outline-only delivery. Use the
 same role with no external tools and `budget: {"max_steps": 24, "max_tool_calls": 18}`.
 This is a ceiling for the focused task, not a target; return as soon as its
 material checks are complete. Leave room after the last read to produce the report.
 Keep the same completion boundary: the child returns its review, and the parent
 owns saving and revisions. Give it the original request, prior findings, updated
-outline and outline check, plus only the changed facts, their source-context
-paths, affected research-summary passages and author resolutions. For claim-strength items, recheck unresolved or
+outline and outline check, plus only the changed facts, their source URLs/paths,
+affected research-report passages and author resolutions. For claim-strength items, recheck unresolved or
 changed entries; do not repeat resolved unchanged ones. Ask it to check whether
 the findings are resolved and whether the revisions introduced a new material
 error or omission; do not ask it to approve an intended verdict. Do not repeat
@@ -330,7 +329,8 @@ is absent in an unmanaged environment, use the known executable `node` or
 "$BOX_AGENT_NODE" scripts/design_plan.js prepare outline.json --out design_input.json
 ```
 
-For a research-backed outline, add `--research-handoff research/qa/<topic>_research_check.json`.
+Only if a legacy structured handoff JSON is explicitly supplied, pass
+`--research-handoff <path>`.
 This command runs the outline validator and writes `qa/outline_check.json`. A
 failure returns the named issues for a content correction; do not bypass it.
 An optional `--title` sets the deck title. It writes the complete designer input
@@ -742,23 +742,27 @@ this session (fast mode), call the search tools yourself — open with general
 queries without `site:`, then `web_extract` the specific pages you will cite.
 Writing `outline.json` for such a deck before any search or page read is a
 process error. Use `source_mode=public_authoritative_research` only for facts
-retrieved in this task with their actual provenance. When research provides a
-handoff, bind its current verified IDs; do not replace canonical references with
-handwritten quotations. Otherwise keep exact source URLs and supporting text
-beside the claims. If nothing was searched, use only supplied facts and disclose
-required gaps without claiming public research.
+retrieved in this task with their actual provenance. Keep exact source URLs
+and supporting text beside the claims in `outline.json` `evidence` (sourced from
+`{topic}_final.md` and its cited sources, or bound from an optional legacy
+`--research-handoff` if explicitly supplied). If nothing was searched, use only
+supplied facts and disclose required gaps without claiming public research.
 If `prepare` answers `repair_required: true`, design has not started. It allows
 one reference correction and one content correction, each at most once. In the
-`references` round, resolve the reported IDs and fix the independent issues already
-listed; support checks on unresolved pages are deferred, not failed. In the
+`references` round, fix any legacy reference issues listed; support checks on
+unresolved pages are deferred, not failed. In the
 content round, fix every `issues` and `checklist` item together. Correct a
-source-backed ledger claim and revalidate it when needed, then bind its current
-ID; use only the remaining research budget for a genuine evidence gap. Omit an
+source-backed claim and its `evidence` entry from the actual source; use only
+the remaining research budget for a genuine evidence gap. Omit an
 optional unsupported assertion or disclose a required gap. Re-run the same
 `prepare` command after editing; do not delete its report or repeat an unchanged
 failure to reset the bounded repair. If a later `prepare` reports
-`auto_degraded` or `unverified_claims`, name those items in the final reply. `prepare` records `research_status`; if it is
-`handoff_unverified`, do not claim verified research or hide this limitation.
+`auto_degraded` or `unverified_claims`, name those items in the final reply. `prepare` records `research_status`: `url_cited_unverified` when slide evidence
+cites URLs but nothing checked them against the report or sources,
+`handoff_validated` when a legacy handoff JSON is supplied, or
+`handoff_unverified` when neither is attached. For either `*_unverified` status,
+do not present `prepare` as having verified the research; disclose that its
+automated checks did not confirm the claims against their sources.
 Use only supported facts, omit optional claims or disclose required gaps, and
 continue production without treating research gaps as a rendering failure.
 

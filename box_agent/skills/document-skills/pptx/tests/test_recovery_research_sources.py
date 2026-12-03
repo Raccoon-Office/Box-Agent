@@ -160,16 +160,22 @@ def test_prevalidation_and_failed_validation_do_not_promote_raw_evidence(case, i
     assert not (root / "design_input.json").exists()
 
 
-@pytest.mark.parametrize("boundary", ["no_handoff", "file_only", "strict"])
+@pytest.mark.parametrize("boundary", ["no_urls", "file_only", "strict"])
 def test_unverified_or_source_limited_input_does_not_gain_public_research(case, monkeypatch, boundary):
     root, outline, facts = case
+    if boundary == "no_urls":
+        for label, slide in zip(["概览", "指标", "评估"], outline["slides"]):
+            slide["message"] = f"本轮核验：暂无可验证公开数据，保留{label}框架。"
+            slide["bullets"] = ["核心指标待补充", "对比口径待确认"]
+            slide["evidence"] = []
+        write(root / "outline.json", outline)
     if boundary == "file_only":
         outline["source_mode"] = "user_provided"
         write(root / "outline.json", outline)
     if boundary == "strict":
         text = "Only use the provided facts. Example Lab publishes a public guide and provides a checklist."
         monkeypatch.setenv("BOX_AGENT_SOURCE_TEXT_B64", base64.b64encode(text.encode()).decode())
-    data = prepare(root, handoff=boundary != "no_handoff")
+    data = prepare(root, handoff=boundary != "no_urls")
     assert sources(recovery(root)[1]) == []
     if boundary == "strict":
         # readInput supports later CLI calls using the hash-bound saved request.
@@ -180,6 +186,44 @@ def test_unverified_or_source_limited_input_does_not_gain_public_research(case, 
     write(root / "design_input.json", data)
     output(run(root, "accept", "design_input.json"))
     assert sources(recovery(root)[1]) == []
+
+
+def test_report_workflow_without_handoff_preserves_url_cited_sources_in_recovery(case):
+    root, _, facts = case
+    data = prepare(root, handoff=False)
+    handoff_check = json.loads((root / "qa/research_handoff_check.json").read_text())
+    assert handoff_check["status"] == "url_cited_unverified"
+    assert handoff_check["advisory"] is True
+    assert handoff_check["warnings"]
+
+    expected = [fact["canonical"] for fact in facts[:2]]
+    report, deck = recovery(root)
+    assert sources(deck) == expected
+    assert facts[2]["source_url"] not in json.dumps(deck)
+    assert any("without automated verification" in warning for warning in report["warnings"])
+
+    data["research_facts"] = [facts[2]["canonical"], "RAW_UNVERIFIED_INPUT"]
+    data["research_handoff"] = str(root / "research.json")
+    write(root / "design_input.json", data)
+    output(run(root, "accept", "design_input.json"))
+    report, deck = recovery(root)
+    assert sources(deck) == expected
+    assert any("without automated verification" in warning for warning in report["warnings"])
+
+    pptx = root / "recovery.pptx"
+    exported = subprocess.run([
+        str(NODE), str(SKILL / "scripts/html_to_editable_pptx.js"),
+        report["primary_artifact"], str(pptx),
+    ], cwd=root, capture_output=True, text=True, timeout=120, check=False)
+    assert exported.returncode == 0, exported.stdout + exported.stderr
+    with zipfile.ZipFile(pptx) as archive:
+        page_notes = {int(re.search(r"notesSlide(\d+)", name).group(1)):
+                      "".join(ET.fromstring(archive.read(name)).itertext())
+                      for name in archive.namelist()
+                      if re.fullmatch(r"ppt/notesSlides/notesSlide\d+\.xml", name)}
+    assert all(fact in page_notes[1] for fact in expected)
+    notes = "\n".join(page_notes.values())
+    assert facts[2]["source_url"] not in notes and "RAW_UNVERIFIED_INPUT" not in notes
 
 
 def test_modified_metadata_and_extra_handoff_rows_cannot_expand_selected_sources(case):
