@@ -45,6 +45,8 @@ async def invoke_tool_once(
 ) -> ToolResult:
     """Invoke the validated tool interface once, preserving legacy overrides."""
     context = context or ToolInvocationContext()
+    if isinstance(tool, Tool):
+        arguments = tool.normalize_arguments(arguments)
     for gate in context.capability_gates:
         check = getattr(gate, "check_invocation", None)
         if check is None:

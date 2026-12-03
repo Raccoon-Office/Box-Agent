@@ -19,8 +19,7 @@ from ..tools.argument_limits import (
     streamed_argument_limit,
 )
 from .base import LLMClientBase
-from ..client_info import should_attach_client_headers
-from .image_payload import HOSTED_MAX_REQUEST_BODY_BYTES, inspect_image_request, validate_image_request
+from .image_payload import MAX_IMAGE_CONTEXT_BODY_BYTES, inspect_image_request, validate_image_request
 from .error_messages import is_retryable_llm_error
 from .debug_logging import (
     log_llm_error_meta,
@@ -145,8 +144,8 @@ class AnthropicClient(LLMClientBase):
             auth_token: Optional in-memory product login token.
             auth_file: Optional auth.json path read before every request.
             timeout: Wall-clock cap (seconds) for each request to the API.
-            max_request_body_bytes: Optional complete JSON body limit with 5%
-                headroom; defaults to the hosted gateway limit when applicable.
+            max_request_body_bytes: Optional lower endpoint limit. The complete request
+                defaults to a maximum of 30 MB.
         """
         super().__init__(
             api_key, api_base, model, retry_config,
@@ -155,9 +154,8 @@ class AnthropicClient(LLMClientBase):
         self.max_output_tokens = max_output_tokens
         if max_request_body_bytes is not None and (type(max_request_body_bytes) is not int or max_request_body_bytes <= 0):
             raise ValueError("max_request_body_bytes must be a positive integer or null")
-        self.max_request_body_bytes = (max_request_body_bytes if max_request_body_bytes is not None
-                                       else HOSTED_MAX_REQUEST_BODY_BYTES if should_attach_client_headers(api_base)
-                                       else None)
+        self.max_request_body_bytes = min(max_request_body_bytes or MAX_IMAGE_CONTEXT_BODY_BYTES,
+                                          MAX_IMAGE_CONTEXT_BODY_BYTES)
 
         # Initialize Anthropic async client
         self.client = anthropic.AsyncAnthropic(

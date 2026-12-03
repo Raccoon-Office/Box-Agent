@@ -72,6 +72,7 @@ class PreparedContext:
     total_input_tokens: int | None = None
     history_updates: tuple[Message, ...] = ()
     on_dispatch: Callable[[], Callable[[], None] | None] | None = None
+    history_edits: tuple[tuple[int, Message], ...] = ()
 
 
 class ModelInputGuard(ABC):
@@ -604,6 +605,7 @@ class DefaultContextEngine:
             on_response = None
         provider_messages = [*context_messages, *request_tail] if request_tail else context_messages
         image_projection = None
+        history_edits = ()
         if self.image_context is not None:
             prepare_images = self.image_context.preview if defer_image_changes else self.image_context.prepare
             image_projection = prepare_images(
@@ -611,6 +613,13 @@ class DefaultContextEngine:
                 thinking_enabled=self.thinking_enabled,
             )
             provider_messages = image_projection.messages
+            if image_projection.removals:
+                replace_removed = self.image_context.replace_removed_images
+                history_edits = tuple(
+                    (index, updated) for index, message in enumerate(messages)
+                    if (updated := replace_removed(message, image_projection.removals)) is not message
+                )
+                context_messages = [replace_removed(m, image_projection.removals) for m in context_messages]
             total_input_tokens = max(total_input_tokens, request_input_tokens(
                 provider_messages, prepared_tools.definitions, llm=self.llm, calibration=self.token_calibration,
             ) + self._transient_reserve_tokens)
@@ -639,6 +648,11 @@ class DefaultContextEngine:
         if input_records:
             from .input_resources import verify_input_versions
             pending = [record for record in input_records if record["id"] not in self._input_settled]
+            budget_removals = {ref["imageId"] for ref in getattr(self.image_context, "images", ())
+                               if ref.get("evictionReason") == "provider_body_limit"}
+            if image_projection is not None:
+                budget_removals.update(ref["imageId"] for ref in image_projection.manifest.get("evicted", ())
+                                       if ref["reason"] == "provider_body_limit")
             input_manifest = {"phase": "candidate", "inputs": [
                 {"id": record["id"], "fingerprint": record["fingerprint"],
                  "files": record["context"].get("files", [])} for record in input_records
@@ -649,6 +663,7 @@ class DefaultContextEngine:
                     selected_images = {item["imageId"] for item in
                                        (image_projection.manifest.get("selected", []) if image_projection else [])}
                     if any(ref.get("eligible", True) and ref["imageId"] not in selected_images
+                           and ref["imageId"] not in budget_removals
                            for ref in record.get("images", [])):
                         raise ValueError("INPUT_IMAGE_NOT_ADOPTED:required_image_unavailable_or_over_budget")
             except ValueError as exc:
@@ -694,6 +709,7 @@ class DefaultContextEngine:
             required_reference_tokens, input_manifest, materialized_skill_messages,
             total_input_tokens=total_input_tokens,
             history_updates=history_updates,
+            history_edits=history_edits,
         )
         if self._input_guard is not None:
             return run_on_session_loop(self._input_guard.prepare_context, projection)

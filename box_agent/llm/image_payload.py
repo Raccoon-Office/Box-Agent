@@ -15,7 +15,7 @@ from typing import Any
 
 JPEG_VIEW_QUALITY = 90
 MIN_VIEW_LONG_EDGE = 1024
-HOSTED_MAX_REQUEST_BODY_BYTES = 10_000_000
+MAX_IMAGE_CONTEXT_BODY_BYTES = 30_000_000
 _MAX_DECODE_BYTES = 20 * 1024 * 1024
 _MAX_DECODE_PIXELS = 40_000_000
 _JPEG_SAFE_MODES = {"1", "L", "LA", "P", "PA", "RGB", "RGBA"}
@@ -90,6 +90,13 @@ def _images(params: dict[str, Any]) -> list[dict[str, Any]]:
             and isinstance(block.get("image_url"), dict)]
 
 
+def request_body_budget(limit: int) -> int:
+    """Keep existing headroom for explicitly configured smaller gateways."""
+    if limit < MAX_IMAGE_CONTEXT_BODY_BYTES:
+        return limit * 95 // 100
+    return MAX_IMAGE_CONTEXT_BODY_BYTES
+
+
 def inspect_image_request(params: dict[str, Any], max_body_bytes: int | None) -> dict[str, Any]:
     """Measure the exact wire body without transforming any image or input."""
     size = request_body_bytes(params)
@@ -105,7 +112,7 @@ def inspect_image_request(params: dict[str, Any], max_body_bytes: int | None) ->
                     and isinstance(block.get("source"), dict) and block["source"].get("type") == "base64"):
                 image_count += 1
                 block["source"]["data"] = ""
-    budget = max_body_bytes * 95 // 100 if max_body_bytes is not None else None
+    budget = request_body_budget(max_body_bytes) if max_body_bytes is not None else None
     return {
         "original_body_bytes": size, "body_bytes": size,
         "max_body_bytes": max_body_bytes, "budget_bytes": budget,
@@ -153,7 +160,7 @@ def _has_transparency(image: Any) -> bool:
 
 def prepare_image_request(params: dict[str, Any], max_body_bytes: int) -> tuple[dict[str, Any], dict[str, Any]]:
     """Return a sendable copy, or a rejection for the caller to recover explicitly."""
-    budget = max_body_bytes * 95 // 100
+    budget = request_body_budget(max_body_bytes)
     original_size = request_body_bytes(params)
     stats: dict[str, Any] = {"original_body_bytes": original_size, "body_bytes": original_size,
                              "max_body_bytes": max_body_bytes, "budget_bytes": budget,

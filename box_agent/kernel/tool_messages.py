@@ -27,6 +27,7 @@ class ToolMessageCommitter:
         self.session_log = session_log
         self.turn = turn
         self._parallel_calls_pending = False
+        self._image_followups_pending = False
         self.image_context = image_context
 
     def record_call(self, call: ToolCallRecord, step: int) -> None:
@@ -94,10 +95,25 @@ class ToolMessageCommitter:
 
     def commit_result(self, message: Message, event: ToolCallResult, step: int) -> None:
         if self.image_context is not None and event.image_content:
-            self.image_context.register(message, event.image_content,
-                                        source=event.image_source or "tool",
-                                        eligible=event.image_context_eligible)
+            native = (event.tool_name == "inspect_images" and event.image_context_eligible
+                      and event.image_source == "image_inspect")
+            refs = self.image_context.register(message, event.image_content,
+                                               source=event.image_source or "tool",
+                                               eligible=event.image_context_eligible, anchored=native)
+            if native and refs:
+                message.image_followup = [
+                    *(block for block in event.image_content if block.get("type") == "text"),
+                    *({"type": "input_image_reference", "imageId": ref["imageId"]} for ref in refs),
+                ]
+                self._image_followups_pending = True
         self.messages.append(message)
+        if self._image_followups_pending:
+            start = len(self.messages) - 1
+            while start > 0 and self.messages[start - 1].role == "tool":
+                start -= 1
+            if start and len(self.messages[start - 1].tool_calls or ()) == len(self.messages) - start:
+                _restore_image_followups(self.messages, start, len(self.messages))
+                self._image_followups_pending = False
         if self.session_log is None or self.turn is None:
             return
         metadata = {
@@ -136,6 +152,10 @@ def valid_tool_call_ids(calls: Sequence[ToolCall]) -> bool:
     return len(ids) == len(calls) and all(call_id.strip() for call_id in ids)
 
 
+def _is_inspection_followup(message: Message) -> bool:
+    return message.role == "user" and message.source == "runtime" and message.name == "inspect_images"
+
+
 def tool_message_groups(messages: Sequence[Message], start: int = 0) -> Iterator[range]:
     """Yield atomic history groups, requiring one contiguous result per call."""
     index = start
@@ -157,6 +177,10 @@ def tool_message_groups(messages: Sequence[Message], start: int = 0) -> Iterator
                 end += 1
             if pending:
                 raise InvalidToolHistory(f"Missing tool results for message {index}")
+            # A compaction cut must keep an inspection's question and pixels
+            # with the batch that produced them.
+            while end < len(messages) and _is_inspection_followup(messages[end]):
+                end += 1
         yield range(index, end)
         index = end
 
@@ -177,6 +201,21 @@ def _legacy_correction_notice(message: Message) -> bool:
 
 def is_interrupted_tool_reply(message: Message) -> bool:
     return message.role == "tool" and message.content in (_INTERRUPTED_TOOL_STUB, _LEGACY_INTERRUPTED_TOOL_STUB)
+
+
+def _restore_image_followups(messages: list[Message], start: int, end: int) -> None:
+    """Close the entire tool batch before inserting its durable image messages."""
+    insert = end
+    recorded = set()
+    while insert < len(messages) and _is_inspection_followup(messages[insert]):
+        recorded.add(messages[insert].tool_call_id)
+        insert += 1
+    missing = [
+        Message(role="user", source="runtime", name="inspect_images", tool_call_id=reply.tool_call_id,
+                content=reply.image_followup)
+        for reply in messages[start:end] if reply.image_followup and reply.tool_call_id not in recorded
+    ]
+    messages[insert:insert] = missing
 
 
 def _repair_tool_batch(messages: list[Message], index: int, *, fill_missing: bool) -> tuple[int, int]:
@@ -212,6 +251,8 @@ def _repair_tool_batch(messages: list[Message], index: int, *, fill_missing: boo
             for call in calls if call.id not in results
         )
     messages[index + 1:end] = replies
+    if len(replies) == len(calls):
+        _restore_image_followups(messages, index + 1, index + 1 + len(replies))
     return index + 1 + len(replies), len(replies) - len(results)
 
 

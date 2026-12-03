@@ -1,6 +1,6 @@
 """Regression tests for post-deliverable loop convergence, anti-bot domain
 breakers, closeout tool reserves, ImageContext stale-snapshot eviction /
-deep-upload pinning, and explicit write_file transaction cancellation.
+upload retention, and explicit write_file transaction cancellation.
 """
 
 from __future__ import annotations
@@ -820,7 +820,7 @@ async def test_closeout_tool_reserve_guidance_respects_ancestor_budget_and_exhau
     assert "publish_artifact" not in sub_reserve[0]
 
 
-# ── 3. ImageContext stale-snapshot eviction, restore, same-round & deep pin ──
+# ── 3. ImageContext stale-snapshot eviction, restore, same-round & upload retention ──
 
 
 @pytest.mark.asyncio
@@ -837,7 +837,7 @@ async def test_image_context_evicts_modified_file_across_followup_and_session_lo
 
     llm = _ScriptedVisionLLM([])
     tool = ImageInspectionTool(
-        llm, workspace_dir=str(ws), native_supported=True, native_capability_llm=llm
+        llm, workspace_dir=str(ws), native_capability_llm=llm
     )
 
     log1 = SessionLog.create(tmp_path / "sessions", session_id="s-img-restore", cwd=ws)
@@ -845,7 +845,7 @@ async def test_image_context_evicts_modified_file_across_followup_and_session_lo
         ctx1 = ImageContext(session_log=log1)
         user_msg = Message(role="user", content="check slide")
         res = await tool.execute(
-            image_paths=["slide.png"], instruction="Inspect slide", strategy="native"
+            image_paths=["slide.png"], question="Inspect slide"
         )
         tool_msg = Message(
             role="tool",
@@ -857,6 +857,7 @@ async def test_image_context_evicts_modified_file_across_followup_and_session_lo
         log1.append_unlogged_messages([user_msg, tool_msg], turn=1, step=1)
         proj1 = ctx1.prepare([user_msg, tool_msg], llm=llm)
         assert len(_extract_image_blocks(proj1.messages)) == 1
+        log1.append("request/context", {"turn": 1, "step": 1, "imageContext": proj1.manifest})
         asst_msg = Message(role="assistant", content="Checked.")
         ctx1.mark_response(asst_msg)
         log1.append_unlogged_messages([user_msg, tool_msg, asst_msg], turn=1, step=1)
@@ -874,6 +875,8 @@ async def test_image_context_evicts_modified_file_across_followup_and_session_lo
     try:
         ctx2 = ImageContext(session_log=log2)
         assert ctx2._live_source_paths == {}
+        assert ctx2.images[0]["delivered"]
+        assert ctx2.images[0]["sourceLabel"] == str(slide_path)
         history = [user_msg, tool_msg, asst_msg]
 
         # Untouched on disk: retained with historical_snapshot label.
@@ -905,20 +908,20 @@ async def test_image_context_same_round_and_dot_segment_superseding_emits_no_err
 
     llm = _ScriptedVisionLLM([])
     tool = ImageInspectionTool(
-        llm, workspace_dir=str(tmp_path), native_supported=True, native_capability_llm=llm
+        llm, workspace_dir=str(tmp_path), native_capability_llm=llm
     )
     ctx = ImageContext()
 
     # Two inspections in the SAME model_round, using "sub/../render.png" then "render.png".
     res1 = await tool.execute(
-        image_paths=["sub/../render.png"], instruction="First", strategy="native"
+        image_paths=["sub/../render.png"], question="First"
     )
     msg1 = Message(role="tool", tool_call_id="i-1", name="inspect_images", content=res1.content)
     refs1 = ctx.register(msg1, res1.image_content, source="image_inspect")
 
     render_path.write_bytes(_png_bytes(120, 90, "purple"))
     res2 = await tool.execute(
-        image_paths=["render.png"], instruction="Second", strategy="native"
+        image_paths=["render.png"], question="Second"
     )
     msg2 = Message(role="tool", tool_call_id="i-2", name="inspect_images", content=res2.content)
     refs2 = ctx.register(msg2, res2.image_content, source="image_inspect")
@@ -936,7 +939,7 @@ async def test_image_context_same_round_and_dot_segment_superseding_emits_no_err
 
 
 @pytest.mark.asyncio
-async def test_deep_session_keeps_pinned_upload_across_user_supplement_and_unpins_on_plain_next_turn(
+async def test_deep_session_keeps_upload_across_supplement_and_later_turn_when_body_fits(
     tmp_path,
 ):
     async def _step_exec(**kwargs):
@@ -987,7 +990,7 @@ async def test_deep_session_keeps_pinned_upload_across_user_supplement_and_unpin
         execution_profile="standard",
     )
     agent = session.agent
-    # Even when options are prebuilt before toggling execution_profile, run_events syncs it.
+    # Prebuilt options and later profile changes use the same image retention policy.
     prebuilt_opts = session.build_run_options(logger=None)
     session.execution_profile = "deep"
 
@@ -1002,7 +1005,7 @@ async def test_deep_session_keeps_pinned_upload_across_user_supplement_and_unpin
     assert len(llm.requests) == 6
     assert [len(_extract_image_blocks(req)) for req in llm.requests] == [1, 1, 1, 1, 1, 1]
 
-    # Turn 2: plain user message with input_facts=None must unpin Turn 1's image!
+    # The original upload is still visible on subsequent plain-text turns.
     agent.messages.append(Message(role="user", content="Now summarize in plain text"))
     _ = [
         ev
@@ -1011,11 +1014,12 @@ async def test_deep_session_keeps_pinned_upload_across_user_supplement_and_unpin
         )
     ]
     first_ref = next(r for r in agent.image_context.images if r["imageId"] == turn1_img_id)
-    assert first_ref["evicted"] is True
-    assert first_ref["evictionReason"] == "round_limit"
+    assert first_ref["active"] and first_ref["delivered"]
+    assert len(llm.requests) == 11
+    assert all(len(_extract_image_blocks(req)) == 1 for req in llm.requests[6:])
 
 
-def test_deep_upload_pinning_ignores_prior_turn_compaction_and_unpins_on_active_turn_compaction():
+def test_compaction_keeps_visible_uploads_and_omits_uploads_outside_the_retained_history():
     llm = _ScriptedVisionLLM([])
 
     def _new_upload_msg(ctx: ImageContext, text: str, color: str) -> tuple[Message, str]:
@@ -1032,9 +1036,7 @@ def test_deep_upload_pinning_ignores_prior_turn_compaction_and_unpins_on_active_
         return msg, refs[0]["imageId"]
 
     # Case A: Prior turn already compacted (summary_head + compaction_notice before Turn 2).
-    # Turn 2 uploads a new small image -> stays pinned across 5 rounds (> keep_rounds=3),
-    # including across non-compaction runtime appends (e.g. tool_descriptions), and only
-    # unpins once active-turn compaction appends a compaction_notice!
+    # Only Turn 2's upload is still represented in the compacted history.
     ctx_a = ImageContext(pin_small_turn_uploads=True)
     _, old_turn1_img_id = _new_upload_msg(ctx_a, "Turn 1 omitted upload", "gray")
     prior_summary = Message(
@@ -1061,7 +1063,7 @@ def test_deep_upload_pinning_ignores_prior_turn_compaction_and_unpins_on_active_
     ]
     for step_idx in range(5):
         if step_idx == 2:
-            # Post-compaction non-compaction runtime updates must NOT break pinning.
+            # A schema update can also be appended between image requests.
             history_a.append(
                 Message(
                     role="user",
@@ -1081,7 +1083,7 @@ def test_deep_upload_pinning_ignores_prior_turn_compaction_and_unpins_on_active_
         ctx_a.mark_response(asst)
         history_a.append(asst)
 
-    # Active-turn fallback compaction appends a new compaction_notice after turn2_user -> unpins!
+    # Fallback compaction can append a notice while retaining the owning input.
     history_a.append(
         Message(
             role="user",
@@ -1092,14 +1094,10 @@ def test_deep_upload_pinning_ignores_prior_turn_compaction_and_unpins_on_active_
         )
     )
     proj_after_compact = ctx_a.prepare(history_a, llm=llm)
-    assert _extract_image_blocks(proj_after_compact.messages) == []
-    assert any(
-        ev["imageId"] == turn2_img_id and ev["reason"] == "round_limit"
-        for ev in proj_after_compact.manifest["evicted"]
-    )
+    assert [ref["imageId"] for ref in proj_after_compact.manifest["selected"]] == [turn2_img_id]
+    assert len(_extract_image_blocks(proj_after_compact.messages)) == 1
 
-    # Case B: Mid-turn summary compaction rewrites messages[1] (summary_head before turn_start)
-    # without appending any message after turn_start -> also detected and unpinned!
+    # Case B: Mid-turn summary compaction rewrites the summary before the upload.
     ctx_b = ImageContext(pin_small_turn_uploads=True)
     turn2_b, img_b = _new_upload_msg(ctx_b, "Turn 2 B", "purple")
     history_b: list[Message] = [
@@ -1122,11 +1120,14 @@ def test_deep_upload_pinning_ignores_prior_turn_compaction_and_unpins_on_active_
         content="[Earlier conversation summary]\nUpdated mid-turn summary.",
     )
     proj_b_compacted = ctx_b.prepare(history_b, llm=llm)
-    assert _extract_image_blocks(proj_b_compacted.messages) == []
-    assert any(
-        ev["imageId"] == img_b and ev["reason"] == "round_limit"
-        for ev in proj_b_compacted.manifest["evicted"]
-    )
+    assert [ref["imageId"] for ref in proj_b_compacted.manifest["selected"]] == [img_b]
+    assert len(_extract_image_blocks(proj_b_compacted.messages)) == 1
+
+    # Once compaction drops the owning upload, its archived pixels stay out of the request.
+    history_b.remove(turn2_b)
+    without_owner = ctx_b.prepare(history_b, llm=llm)
+    assert without_owner.manifest["selected"] == []
+    assert _extract_image_blocks(without_owner.messages) == []
 
 
 # ── 4. write_file chunk threshold, multi-file completion gate & explicit cancel ──

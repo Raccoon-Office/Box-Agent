@@ -307,11 +307,13 @@ async def test_anthropic_summary_instruction_matches_each_wire_output_budget(mod
 async def test_truncated_proxy_vision_is_rejected_and_native_mode_has_no_auxiliary_call(tmp_path):
     (tmp_path / "image.png").write_bytes(_ONE_PIXEL_PNG)
     llm = BudgetLLM("partial findings", "length")
-    tool = ImageInspectionTool(llm, workspace_dir=str(tmp_path), native_supported=True)
-    result = await tool.execute(["image.png"], "inspect", strategy="native")
+    llm.capabilities = {"image_input": True}
+    tool = ImageInspectionTool(llm, workspace_dir=str(tmp_path), native_capability_llm=llm)
+    result = await tool.execute(["image.png"], "inspect")
     assert result.success
     assert llm.calls == []
-    result = await tool.execute(["image.png"], "inspect", strategy="proxy")
+    llm.capabilities = {"image_input": False}
+    result = await tool.execute(["image.png"], "inspect")
     assert not result.success
     assert llm.calls[-1]["max_tokens"] == 8_192
     assert llm.max_output_tokens == 100_000

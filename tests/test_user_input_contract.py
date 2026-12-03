@@ -406,23 +406,21 @@ async def test_load_rejects_wrong_workspace_active_and_interrupted_replay(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_required_image_budget_failure_never_calls_provider(tmp_path):
-    from box_agent.config import ImageContextConfig
+async def test_over_budget_upload_preserves_input_and_reports_omission_to_provider(tmp_path):
     llm = CaptureLLM()
     llm.capabilities = {'image_input': True}
     log = SessionLog.create(tmp_path / 'sessions', session_id='budget', cwd=tmp_path)
     agent = Agent(llm_client=llm, system_prompt='system', tools=[], workspace_dir=str(tmp_path), session_log=log)
-    agent.image_context.config = ImageContextConfig(max_encoded_bytes=1)
+    llm.preflight_image_request = lambda messages, *args, **kwargs: {"fits": not any(
+        b.get("type") == "input_image" for m in messages if isinstance(m.content, list) for b in m.content
+    )}
     block = image_block()
     await agent.aadd_user_input(UserInput(({'type': 'image', 'mimeType': block['media_type'], 'data': block['data']},)))
     events = [event async for event in agent.run_events()]
-    assert not llm.requests
-    from box_agent.events import ErrorEvent
-    error = next(event for event in events if isinstance(event, ErrorEvent))
-    assert error.error_code == 'INPUT_IMAGE_NOT_ADOPTED'
-    assert error.message == 'INPUT_IMAGE_NOT_ADOPTED:required_image_unavailable_or_over_budget'
-    assert error.error_details == {'reason': error.message}
-    assert not any(event['type'] == 'input/adopted' for event in log.events)
+    assert llm.requests and "was not delivered" in str(llm.requests[-1])
+    assert any(getattr(e, "error_code", None) == "IMAGE_NOT_DELIVERED" for e in events)
+    assert any(event['type'] == 'input/adopted' for event in log.events)
+    assert log.replay().messages == agent.messages[1:]
     log.close()
 
 
@@ -523,14 +521,16 @@ async def test_failed_input_preparation_does_not_claim_the_turn_was_accepted(tmp
 
 
 @pytest.mark.asyncio
-async def test_required_image_failure_returns_stable_acp_code_and_original_diagnostics(tmp_path):
-    from box_agent.config import ImageContextConfig
+async def test_required_image_failure_returns_stable_acp_code_and_original_diagnostics(tmp_path, monkeypatch):
     llm = CaptureLLM()
     llm.capabilities = {'image_input': True}
     host = adapter(tmp_path, llm)
     try:
         session = await host.new_session(str(tmp_path))
-        host._sessions[session.session_id].agent.image_context.config = ImageContextConfig(max_encoded_bytes=1)
+        def missing_snapshot(ref):
+            raise ValueError("image snapshot unavailable")
+        store = host._sessions[session.session_id].agent.image_context.store
+        monkeypatch.setattr(store, "load_block", missing_snapshot)
         block = image_block()
         result = await host.prompt(session.session_id, [
             {'type': 'image', 'mimeType': block['media_type'], 'data': block['data']},

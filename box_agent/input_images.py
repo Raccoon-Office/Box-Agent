@@ -5,6 +5,10 @@ from typing import Any
 from uuid import uuid4
 
 MAX_INPUT_IMAGES = 20
+NATIVE_IMAGE_PROMPT = (
+    "Image loaded into your context — you can see it natively now. "
+    "Use your built-in vision to answer the user."
+)
 
 @dataclass(frozen=True)
 class ImageAttachmentContext:
@@ -60,6 +64,10 @@ def attachment_context(result):
             "model is configured, so its contents have not been seen or analyzed."
         )
     elif result.image_content and result.image_context_eligible:
+        if isinstance(result.raw_output, dict) and result.raw_output.get("type") == "image_inspection_native":
+            paths = [item["path"] for item in result.raw_output.get("images", [])
+                     if isinstance(item, dict) and isinstance(item.get("path"), str)]
+            model_text = "Image files supplied with this user message: " + ", ".join(paths)
         attachment_guidance = (
             "The current-turn image attachment is prepared for native inspection, "
             "subject to the session image-context limits. Only images present in the "

@@ -1,4 +1,4 @@
-"""Image lifetime is independent of source, tool execution and text history."""
+"""Image retention across model requests and durable history changes."""
 
 import base64
 from contextlib import closing, nullcontext
@@ -66,6 +66,18 @@ class RecordingLLM:
             yield StreamEvent(type="finish", finish_reason="stop")
 
 
+class SizedLLM(RecordingLLM):
+    """A provider whose non-image body leaves a known number of bytes for pixels."""
+
+    def __init__(self, image_room):
+        super().__init__()
+        self.non_image_bytes = 30_000_000 - image_room
+
+    def preflight_image_request(self, messages, tools=None, **kwargs):
+        size = self.non_image_bytes + sum(len(block["data"]) for block in image_blocks(messages))
+        return {"body_bytes": size, "fits": True}
+
+
 def call(name, index=1):
     return ToolCall(id=f"call-{index}", type="function", function=FunctionCall(name=name, arguments={}))
 
@@ -108,7 +120,7 @@ def test_nested_yaml_image_settings_and_defaults(tmp_path):
     path = tmp_path / "config.yaml"
     path.write_text("api_key: test\nagent:\n  image_context:\n    keep_rounds: 5\n    max_encoded_bytes: 128\n")
     assert Config.from_yaml(path).agent.image_context == ImageContextConfig(keep_rounds=5, max_encoded_bytes=128)
-    assert ImageContextConfig().model_dump() == {"keep_rounds": 3, "max_encoded_bytes": 10485760}
+    assert ImageContextConfig().model_dump() == {"keep_rounds": None, "max_encoded_bytes": None}
 
 
 @pytest.mark.parametrize("kind", ["async_method", "returned_coroutine", "non_mapping"])
@@ -132,7 +144,7 @@ def test_optional_preflight_cannot_put_awaitables_or_mocks_in_session_metadata(k
 
 
 @pytest.mark.asyncio
-async def test_upload_last_three_committed_rounds_survives_restore_and_never_revives(tmp_path):
+async def test_upload_survives_more_than_three_committed_rounds_and_restore(tmp_path):
     log = SessionLog.create(tmp_path / "sessions", session_id="upload", cwd=tmp_path)
     llm = RecordingLLM(log=log)
     agent = make_agent(tmp_path, llm, log)
@@ -150,9 +162,9 @@ async def test_upload_last_three_committed_rounds_survives_restore_and_never_rev
     await run(restored)
     restored.add_user_message("continue")
     await run(restored)
-    assert [len(image_blocks(request)) for request in restored_llm.requests] == [1, 0]
+    assert [len(image_blocks(request)) for request in restored_llm.requests] == [1, 1]
     assert log.replay().model_round == 4
-    assert log.replay().images[0]["evictionReason"] == "round_limit"
+    assert log.replay().images[0]["active"]
     assert not image_blocks(restored.messages)
     assert log.header["version"] == 1
     assert list((log.path.parent / "images").glob("*.png"))
@@ -161,7 +173,7 @@ async def test_upload_last_three_committed_rounds_survives_restore_and_never_rev
     bigger = make_agent(tmp_path, RecordingLLM(), log, image_context=ImageContextConfig(keep_rounds=30))
     bigger.add_user_message("continue")
     await run(bigger)
-    assert not image_blocks(bigger.llm.requests[0])
+    assert len(image_blocks(bigger.llm.requests[0])) == 1
     log.close()
 
 
@@ -177,7 +189,7 @@ async def test_tool_images_share_retention_and_remain_only_in_event_metadata(tmp
     for _ in range(3):
         agent.add_user_message("continue")
         await run(agent)
-    assert [len(image_blocks(request)) for request in llm.requests] == [0, 1, 1, 1, 0]
+    assert [len(image_blocks(request)) for request in llm.requests] == [0, 1, 1, 1, 1]
     assert tool.calls == 1
     event = next(e for e in log.events if e["type"] == "tool/result")
     assert event["data"]["images"][0]["source"] == source
@@ -271,8 +283,8 @@ async def test_glm_image_failures_after_model_switch_leave_task_running(tmp_path
             raise RuntimeError("messages.content.type 参数非法，取值范围 ['text']")
 
         async def generate_stream(self, *, messages, **kwargs):
-            if self.model == "sn-glm-5-3" and image_blocks(messages):
-                raise RuntimeError("messages.content.type=image_url 当前纯文本模型不支持")
+            if self.model == "sn-glm-5-3":
+                assert all(isinstance(m.content, str) for m in messages if m.role == "user")
             async for event in super().generate_stream(messages=messages, **kwargs):
                 yield event
 
@@ -292,7 +304,7 @@ async def test_glm_image_failures_after_model_switch_leave_task_running(tmp_path
 
         results = [event for event in events if isinstance(event, ToolCallResult)]
         assert [result.raw_output["code"] for result in results] == [
-            "IMAGE_INPUT_UNSUPPORTED", "IMAGE_NATIVE_UNSUPPORTED",
+            "IMAGE_INPUT_UNSUPPORTED", "IMAGE_INPUT_UNSUPPORTED",
         ]
         assert all(not result.success and result.image_content is None for result in results)
         assert llm.proxy_calls == 1
@@ -324,6 +336,7 @@ def test_upload_without_confirmed_image_support_keeps_text_and_reports_unseen_im
     assert request.messages[0].content == user.content
     assert request.notices
     assert "Do not assume its contents were seen" in str(request.messages)
+    assert all(isinstance(m.content, str) for m in request.messages)
 
 
 @pytest.mark.asyncio
@@ -346,17 +359,17 @@ async def test_discarded_requests_and_retries_do_not_consume_image_round(tmp_pat
 def test_occurrences_share_file_but_are_independently_charged_oldest_first(tmp_path, source):
     block = image_block()
     log = SessionLog.create(tmp_path, session_id=source, cwd=tmp_path)
-    context = ImageContext(log, ImageContextConfig(max_encoded_bytes=len(block["data"])))
+    context = ImageContext(log)
     user = Message(role="user", content="same image twice")
     refs = context.register(user, [block, block], source=source)
     log.append_unlogged_messages([user], turn=1, step=1)
     log.flush()
-    request = context.prepare([user], llm=RecordingLLM())
+    request = context.prepare([user], llm=SizedLLM(len(block["data"])))
     assert len(list(context.store.directory.glob("*.png"))) == 1
     assert refs[0]["imageId"] != refs[1]["imageId"]
     assert request.manifest["selected"][0]["imageId"] == refs[1]["imageId"]
     assert request.manifest["evicted"] == [{"imageId": refs[0]["imageId"],
-                                           "reason": "encoded_byte_budget", "neverDelivered": True}]
+                                           "reason": "provider_body_limit", "neverDelivered": True}]
     assert request.manifest["encodedBytes"] == len(block["data"])
     assert "was not delivered" in str(request.messages[-1].content)
     assert not log.replay().images[0]["active"]
@@ -365,12 +378,12 @@ def test_occurrences_share_file_but_are_independently_charged_oldest_first(tmp_p
 
 def test_reordered_history_still_evicts_the_older_inference_round():
     block = image_block()
-    context = ImageContext(config=ImageContextConfig(max_encoded_bytes=len(block["data"])))
+    context = ImageContext()
     old = context.register(Message(role="user", content="old"), [block], source="user_upload")[0]
     context.model_round = 1
-    new = context.register(Message(role="user", content="new"), [block], source="cua")[0]
+    new = context.register(Message(role="user", content="new"), [block], source="user_upload")[0]
     context.images.reverse()
-    request = context.prepare([Message(role="user", content="reordered history")], llm=RecordingLLM())
+    request = context.prepare([Message(role="user", content="reordered history")], llm=SizedLLM(len(block["data"])))
     assert [ref["imageId"] for ref in request.manifest["selected"]] == [new["imageId"]]
     assert request.manifest["evicted"][0]["imageId"] == old["imageId"]
 
@@ -388,8 +401,8 @@ def test_restored_branch_orders_imported_images_before_later_local_images():
 
 @pytest.mark.asyncio
 async def test_oversized_new_image_has_no_first_delivery_exemption(tmp_path):
-    llm = RecordingLLM()
-    agent = make_agent(tmp_path, llm, image_context=ImageContextConfig(max_encoded_bytes=1))
+    llm = SizedLLM(0)
+    agent = make_agent(tmp_path, llm)
     agent.add_user_message("look", image_content=[image_block()])
     events = await run(agent)
     assert not image_blocks(llm.requests[0])
@@ -905,7 +918,7 @@ async def test_exhausted_empty_response_retries_do_not_commit_a_round_or_rewrite
 @pytest.mark.asyncio
 async def test_eviction_before_send_survives_crash_with_an_undelivered_notice(tmp_path):
     log = SessionLog.create(tmp_path, session_id="notice", cwd=tmp_path)
-    agent = make_agent(tmp_path, RecordingLLM(), log, image_context=ImageContextConfig(max_encoded_bytes=1))
+    agent = make_agent(tmp_path, SizedLLM(0), log)
     agent.add_user_message("look", image_content=[image_block()])
     request = agent.image_context.prepare(agent.messages, llm=agent.llm)
     assert request.notices
@@ -939,7 +952,7 @@ def test_small_summary_request_limit_does_not_retire_main_model_images():
 
 
 @pytest.mark.asyncio
-async def test_tool_inference_rounds_within_one_user_turn_age_the_same_uploaded_image(tmp_path):
+async def test_tool_inference_rounds_keep_the_same_uploaded_image_while_the_request_fits(tmp_path):
     class Ping(Tool):
         name = "ping"
         description = "Read a status."
@@ -954,7 +967,7 @@ async def test_tool_inference_rounds_within_one_user_turn_age_the_same_uploaded_
     agent = make_agent(tmp_path, llm, tools=[Ping()])
     agent.add_user_message("look and check status", image_content=[image_block()])
     await run(agent)
-    assert [len(image_blocks(request)) for request in llm.requests] == [1, 1, 1, 0]
+    assert [len(image_blocks(request)) for request in llm.requests] == [1, 1, 1, 1]
     assert agent.image_context.model_round == 4
     assert len([message for message in agent.messages if message.role == "user" and message.source == "user"]) == 1
 
@@ -965,13 +978,12 @@ def test_rereading_identical_bytes_creates_a_new_age_without_reviving_old_occurr
     original = context.register(user, [image_block()], source="user_upload")[0]
     context.prepare([user], llm=RecordingLLM())
     context.mark_response(Message(role="assistant", content="done"))
-    second = context.register(user, [image_block()], source="cua")[0]
-    for _ in range(2):
-        context.prepare([user], llm=RecordingLLM())
-        context.mark_response(Message(role="assistant", content="done"))
+    over_budget = context.prepare([user], llm=SizedLLM(0))
+    assert over_budget.manifest["evicted"][0]["imageId"] == original["imageId"]
+    second = context.register(user, [image_block()], source="user_upload")[0]
     request = context.prepare([user], llm=RecordingLLM())
     assert [ref["imageId"] for ref in request.manifest["selected"]] == [second["imageId"]]
-    assert request.manifest["evicted"][0]["imageId"] == original["imageId"]
+    assert not request.manifest["evicted"]
     assert len(list(context.store.directory.glob("*.png"))) == 1
 
 
@@ -988,4 +1000,139 @@ def test_seeded_excluded_image_keeps_its_pending_not_delivered_notice(tmp_path):
     assert prepared.notices
     assert prepared.manifest["noticeImageIds"] == ["excluded"]
     assert not image_blocks(prepared.messages)
+    assert str([m.content for m in prepared.messages]).count("was not delivered") == 1
+    restored = ImageContext(log).prepare(log.replay().messages, llm=agent.llm)
+    assert str([m.content for m in restored.messages]).count("was not delivered") == 1
     log.close()
+
+
+def test_more_than_five_images_remain_visible_across_rounds_with_legacy_limits():
+    context = ImageContext(config=ImageContextConfig(keep_rounds=1, max_encoded_bytes=1))
+    message = Message(role="user", content="Compare these six images")
+    refs = context.register(message, [image_block()] * 6, source="user_upload")
+    for _ in range(4):
+        request = context.prepare([message], llm=SizedLLM(sum(ref["base64Bytes"] for ref in refs)))
+        assert len(image_blocks(request.messages)) == 6
+        assert request.manifest["evicted"] == []
+        context.mark_response(Message(role="assistant", content="Comparison"))
+
+
+def test_budget_removes_oldest_inspections_before_uploads_and_keeps_notices_in_place():
+    context = ImageContext()
+    source_order = ["user_upload", "image_inspect", "user_upload", "image_inspect"]
+    messages = []
+    refs = []
+    for index, source in enumerate(source_order):
+        block = {**image_block(), "source_label": f"img{index}.png"}
+        message = Message(role="user", source="runtime" if source == "image_inspect" else "user",
+                          content=[{"type": "text", "text": f"Question {index}"}])
+        ref = context.register(message, [block], source=source, anchored=True)[0]
+        message.content.append({"type": "input_image_reference", "imageId": ref["imageId"]})
+        refs.append(ref)
+        messages.append(message)
+        context.prepare(messages, llm=RecordingLLM())
+        context.mark_response(Message(role="assistant", content="I saw the image."))
+    # Exactly one byte over the new budget forces eviction of one occurrence.
+    llm = SizedLLM(sum(ref["base64Bytes"] for ref in refs) - 1)
+    request = context.prepare(messages, llm=llm)
+    assert [item["imageId"] for item in request.manifest["evicted"]] == [refs[1]["imageId"]]
+    assert not request.notices
+    assert len(request.messages) == len(messages)
+    assert [len(image_blocks([msg])) for msg in request.messages] == [1, 0, 1, 1]
+    # Old occurrences stored labels relative to an unrecorded active directory.
+    # The session archive still identifies the exact file.
+    archived = [context.store.directory.parent / ref["contentRef"] for ref in refs]
+    assert f"already seen this image: {archived[1]}" in request.messages[1].content[0]["text"]
+    replaced = [context.replace_removed_images(msg, request.removals) for msg in messages]
+    assert replaced[0] is messages[0] and replaced[1] is not messages[1]
+    assert context.replace_removed_images(replaced[1], request.removals) is replaced[1]
+    assert context.prepare(replaced, llm=llm).messages == request.messages
+
+    one_left = context.prepare(replaced, llm=SizedLLM(refs[2]["base64Bytes"]))
+    assert [item["imageId"] for item in one_left.manifest["evicted"]] == [
+        refs[3]["imageId"], refs[0]["imageId"],
+    ]
+    assert [len(image_blocks([msg])) for msg in one_left.messages] == [0, 0, 1, 0]
+    assert f"already seen this image: upload #1 ({archived[0]})" in one_left.messages[0].content[0]["text"]
+    assert f"already seen this image: {archived[3]}" in one_left.messages[3].content[0]["text"]
+
+
+def test_native_inspections_are_removed_before_older_video_frames_and_uploads():
+    context = ImageContext()
+    block = image_block()
+    user = Message(role="user", content="upload")
+    video = Message(role="tool", name="read_video", content="video")
+    inspect = Message(role="tool", name="inspect_images", content="inspection")
+    upload_id = context.register(user, [block], source="user_upload")[0]["imageId"]
+    frame_id = context.register(video, [block], source="image_inspect")[0]["imageId"]
+    inspect_id = context.register(inspect, [block], source="image_inspect")[0]["imageId"]
+    legacy_id = context.register(Message(role="tool", content="legacy inspection"),
+                                 [block], source="image_inspect")[0]["imageId"]
+
+    request = context.prepare([user, video, inspect], llm=SizedLLM(len(block["data"])))
+    assert [ref["imageId"] for ref in request.manifest["evicted"]] == [inspect_id, legacy_id, frame_id]
+    assert [ref["imageId"] for ref in request.manifest["selected"]] == [upload_id]
+
+
+def test_one_request_images_are_omitted_when_they_exceed_the_body_limit():
+    block = image_block()
+    message = Message(role="user", source="runtime", content=[{"type": "text", "text": "Screenshots"}, block, block])
+    context = ImageContext()
+    request = context.prepare([message], llm=SizedLLM(len(block["data"])))
+    assert len(image_blocks(request.messages)) == 1
+    assert "Delivery of this image is unconfirmed" in request.messages[0].content[0]["text"]
+    assert not request.removals
+    assert len(image_blocks([message])) == 2
+
+
+@pytest.mark.parametrize("source, older_raw", [("runtime", False), ("user", True), ("user", False)])
+def test_inline_images_respect_source_priority_and_user_message_order(source, older_raw):
+    context = ImageContext()
+    block = image_block()
+    upload = Message(role="user", content="real upload")
+    ref = context.register(upload, [block], source="user_upload", anchored=True)[0]
+    upload.content = [{"type": "text", "text": "real upload"},
+                      {"type": "input_image_reference", "imageId": ref["imageId"]}]
+    inline = Message(role="user", source=source, content=[{"type": "text", "text": "inline"}, block])
+    messages = [inline, upload] if older_raw else [upload, inline]
+    projection = context.prepare(messages, llm=SizedLLM(len(block["data"])))
+    removed_raw = source == "runtime" or older_raw
+    assert bool(projection.removals) != removed_raw
+    raw_position = 0 if older_raw else 1
+    assert bool(image_blocks([projection.messages[raw_position]])) != removed_raw
+    assert len(image_blocks(projection.messages)) == 1
+
+
+def test_legacy_upload_replacement_keeps_other_pixels_and_unseen_notices_in_place_after_restart(tmp_path):
+    sessions = tmp_path / "sessions"
+    block = image_block()
+    with closing(SessionLog.create(sessions, session_id="legacy", cwd=tmp_path)) as log:
+        original = Message(role="user", content="Compare these")
+        refs = ImageContext(log).register(original, [block, block], source="user_upload")
+        log.append_unlogged_messages([original], turn=1, step=1)
+        log.flush()
+
+    for expected_count in (1, 0):
+        with closing(SessionLog.open(sessions, session_id="legacy", cwd=tmp_path)) as log:
+            context = ImageContext(log)
+            messages = log.replay().messages
+            request = context.prepare(messages, llm=SizedLLM(expected_count * len(block["data"])))
+            assert len(request.messages) == 1
+            assert len(image_blocks(request.messages)) == expected_count
+            assert request.messages[0].content[0]["text"].count("was not delivered") == 2 - expected_count
+            updated = context.replace_removed_images(messages[0], request.removals)
+            active_ids = [part["imageId"] for part in updated.content if part["type"] == "input_image_reference"]
+            assert active_ids == ([refs[1]["imageId"]] if expected_count else [])
+            assert updated.removed_image_ids == tuple(ref["imageId"] for ref in refs[:2 - expected_count])
+            log.replace_surface_message(0, updated, turn=1, step=2, edit={"reason": "image_retention"})
+            log.flush()
+    with closing(SessionLog.open(sessions, session_id="legacy", cwd=tmp_path)) as log:
+        context = ImageContext(log)
+        messages = log.replay().messages
+        request = context.prepare(messages, llm=RecordingLLM())
+        assert len(request.messages) == 1
+        assert not image_blocks(request.messages)
+        assert request.messages[0].content[0]["text"].count("was not delivered") == 2
+        assert context.replace_removed_images(messages[0], request.removals) is messages[0]
+        text_request = context.prepare(messages, llm=SimpleNamespace(capabilities={"image_input": False}))
+        assert isinstance(text_request.messages[0].content, str)

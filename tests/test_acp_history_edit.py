@@ -4,9 +4,12 @@ from tests.acp_helpers import acp_params
 from acp.schema import PromptRequest, SessionNotification
 
 import asyncio
+import base64
+import io
 from copy import deepcopy
 from types import SimpleNamespace
 
+from PIL import Image
 import pytest
 
 from box_agent.acp import BoxACPAgent, RequestError
@@ -308,13 +311,38 @@ async def test_duplicate_edit_does_not_cancel_its_already_running_turn(tmp_path)
         await host.aclose()
 
 
+@pytest.fixture
+def upload_images():
+    encoded = []
+    for color in ("blue", "orange"):
+        output = io.BytesIO()
+        Image.new("RGB", (512, 512), color).save(output, format="PNG", compress_level=0)
+        encoded.append(base64.b64encode(output.getvalue()).decode("ascii"))
+    return encoded
+
+
+def request_image_data(messages):
+    return [block["data"] for message in messages if isinstance(message.content, list)
+            for block in message.content if block.get("type") == "input_image"]
+
+
+async def upload_over_budget(host, session, encoded, monkeypatch):
+    # Preserve enough space for the complete ACP prompt and either image.
+    # The two encoded PNGs together exceed this request budget.
+    monkeypatch.setattr("box_agent.image_context.MAX_IMAGE_CONTEXT_BODY_BYTES", len(encoded) * 3 // 2)
+    await host.prompt(session_id=session.sessionId, turn_id="overflow", prompt=[
+        {"type": "text", "text": "Compare with this new image."},
+        {"type": "image", "data": encoded, "mimeType": "image/png"},
+    ])
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("close_source", [False, True])
-async def test_edited_branch_copies_session_images_and_preserves_inference_age(tmp_path, close_source):
+async def test_edited_branch_retains_copied_image_until_body_limit(tmp_path, close_source, upload_images, monkeypatch):
     llm = CaptureLLM()
     llm.capabilities = {"image_input": True}
     host = adapter(tmp_path, llm)
-    encoded = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    encoded, new_upload = upload_images
     try:
         original = await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={"session_id": "image-source"})))
         await host.prompt(**acp_params(SimpleNamespace(sessionId=original.sessionId, field_meta={}, prompt=[
@@ -352,20 +380,24 @@ async def test_edited_branch_copies_session_images_and_preserves_inference_age(t
         assert any(isinstance(message.content, list) and any(block.get("type") == "input_image" for block in message.content)
                    for message in llm.requests[-1])
         await host.prompt(**acp_params(request(branch, "Fourth inference.", "branch-3")))
-        assert not any(isinstance(message.content, list) and any(block.get("type") == "input_image" for block in message.content)
-                       for message in llm.requests[-1])
-        assert branch_log.replay().images[0]["evictionReason"] == "round_limit"
+        assert request_image_data(llm.requests[-1]) == [encoded]
+        await upload_over_budget(host, branch, new_upload, monkeypatch)
+        assert request_image_data(llm.requests[-1]) == [new_upload]
+        old, new = branch_log.replay().images
+        assert old["imageId"] == copied["imageId"] and old["evictionReason"] == "provider_body_limit"
+        assert new["active"] and new["delivered"]
+        assert "already seen" in str(llm.requests[-1])
     finally:
         await host.aclose()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("restart", [False, True])
-async def test_edit_restores_only_prefix_images_and_their_inference_age(tmp_path, restart):
+async def test_edit_retains_only_prefix_image_until_body_limit(tmp_path, restart, upload_images, monkeypatch):
     llm = CaptureLLM()
     llm.capabilities = {"image_input": True}
     host = adapter(tmp_path, llm)
-    encoded = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    encoded, new_upload = upload_images
     try:
         session = await host.new_session(**acp_params(SimpleNamespace(
             cwd=str(tmp_path), field_meta={"session_id": "image-revision"},
@@ -392,7 +424,11 @@ async def test_edit_restores_only_prefix_images_and_their_inference_age(tmp_path
         await host.prompt(**acp_params(request(session, "Third accepted inference.", "t4")))
         assert any(isinstance(message.content, list) for message in llm.requests[-1])
         await host.prompt(**acp_params(request(session, "Fourth accepted inference.", "t5")))
-        assert not any(isinstance(message.content, list) and any(block.get("type") == "input_image" for block in message.content)
-                       for message in llm.requests[-1])
+        assert request_image_data(llm.requests[-1]) == [encoded]
+        await upload_over_budget(host, session, new_upload, monkeypatch)
+        assert request_image_data(llm.requests[-1]) == [new_upload]
+        old, new = host._sessions[session.sessionId].agent.session_log.replay().images
+        assert old["imageId"] == original_images[0]["imageId"] and old["evictionReason"] == "provider_body_limit"
+        assert new["imageId"] != original_images[1]["imageId"] and new["delivered"]
     finally:
         await host.aclose()

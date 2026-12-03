@@ -45,7 +45,7 @@
             "native",
             "proxy"
           ],
-          "description": "Same as inspect_images; omit for automatic selection"
+          "description": "Native delivers video frames to a vision-capable main model; proxy returns text. Omit for automatic selection."
         }
       },
       "required": [

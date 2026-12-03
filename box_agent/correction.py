@@ -178,7 +178,7 @@ def _operation_key(subject: CorrectionSubject, arguments: dict, workspace: str =
         if not isinstance(paths, list) or not paths or not all(isinstance(path, str) for path in paths):
             return None
         targets["image_paths"] = tuple(normalize(path) for path in paths)
-        targets["instruction"] = arguments.get("instruction", "")
+        targets["instruction"] = arguments.get("question", arguments.get("instruction", ""))
     if subject.name == "search_files":
         pattern = arguments.get("pattern")
         if not isinstance(pattern, str) or not pattern:

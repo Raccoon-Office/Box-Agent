@@ -1091,6 +1091,27 @@ async def _run_agent_loop_impl(
         )
         session_log.flush()
 
+    def publish_history_edits(edits) -> None:
+        """Publish retention edits even if the remaining text alone exceeds the budget."""
+        changes = [(index, updated) for index, updated in edits if messages[index] != updated]
+        if not changes:
+            return
+        if session_log is not None and session_turn is not None:
+            replace_one = getattr(session_log, "replace_surface_message", None)
+            if callable(replace_one):
+                offset = int(messages[0].role == "system")
+                for index, updated in changes:
+                    replace_one(index - offset, updated, turn=session_turn, step=step + 1,
+                                edit={"reason": "image_context_eviction"})
+            else:
+                revised = list(messages)
+                for index, updated in changes:
+                    revised[index] = updated
+                session_log.replace_surface(session_log_messages(revised), turn=session_turn, step=step + 1)
+            session_log.flush()
+        for index, updated in changes:
+            messages[index] = updated
+
     def commit_model_response(message: Message) -> None:
         if not (message.content or message.thinking or message.tool_calls):
             return
@@ -1660,7 +1681,10 @@ async def _run_agent_loop_impl(
                     transient_message=transient_message,
                     transient_tokens=pending_transient_followup_tokens,
                 )
-                return await projection if inspect.isawaitable(projection) else projection
+                projection = await projection if inspect.isawaitable(projection) else projection
+                if initial_context_transition is None and (edits := getattr(projection, "history_edits", ())):
+                    await run_session_write(session_log, publish_history_edits, edits)
+                return projection
 
             def projected_input_tokens(projection):
                 measured = getattr(projection, "total_input_tokens", None)
@@ -1852,6 +1876,7 @@ async def _run_agent_loop_impl(
             on_request_committed = None
             on_response_received = None
             materialized_messages = ()
+            history_edits = ()
             if context_engine is not None:
                 request_messages = projection.context_messages
                 provider_request_messages = projection.messages
@@ -1859,6 +1884,8 @@ async def _run_agent_loop_impl(
                 request_overlay_tokens = projection.request_only_input_tokens
                 on_request_committed = getattr(projection, "on_committed", None)
                 on_response_received = getattr(projection, "on_response", None)
+                if initial_context_transition is not None:
+                    history_edits = getattr(projection, "history_edits", ())
                 materialized_messages = (
                     *getattr(projection, "history_updates", ()),
                     *getattr(projection, "materialized_skill_messages", ()),
@@ -1978,6 +2005,8 @@ async def _run_agent_loop_impl(
                     session_log.flush()
 
                 await run_session_write(session_log, record_request_context)
+            if history_edits:
+                await run_session_write(session_log, publish_history_edits, history_edits)
             mark_submitted_tool_results(reversed(messages))
 
             cache_fingerprint = build_cache_fingerprint(

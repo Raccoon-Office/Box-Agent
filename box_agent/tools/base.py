@@ -222,6 +222,10 @@ class Tool:
         """Execute the tool with arbitrary arguments."""
         raise NotImplementedError
 
+    def normalize_arguments(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Map compatible historical call arguments to the current schema."""
+        return arguments
+
     async def invoke(
         self,
         arguments: dict[str, Any],
@@ -230,6 +234,7 @@ class Tool:
     ) -> ToolResult:
         """Validate an invocation and execute the tool implementation."""
 
+        arguments = self.normalize_arguments(arguments)
         try:
             issues = validate_tool_arguments(self.parameters, arguments)
         except ToolSchemaValidationError:
