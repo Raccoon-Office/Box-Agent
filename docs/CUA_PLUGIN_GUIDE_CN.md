@@ -20,7 +20,7 @@ CLI 与 REPL 通过用户资源目录中的 `current-repl.json` 找到安装。�
 
 ## 工具调用
 
-配置示例见 [CUA 插件配置与启动边界](CUA_PLUGIN.md#配置与装配)。独立 CLI 使用 `tools.allow_full_access`，ACP 使用宿主选择的扩展或完整权限。两者均需要启用 MCP、可信 REPL 并能解析 Node。桌面端还需要开启桌面控制。
+配置示例见 [CUA 插件配置与启动边界](CUA_PLUGIN.md#配置与装配)。独立 CLI 使用 `tools.allow_full_access`，macOS ACP 的标准、扩展及完整权限均可使用 CUA；标准和扩展权限需要可用的 worker 沙箱。两者均需要启用 MCP、可信 REPL 并能解析 Node。桌面端还需要开启桌面控制。
 
 旧 MCP 配置里，`computer-use` 或 `plugins.cua.server_name` 对应条目的 `disabled: true` 仍然优先，即使桌面宿主开启了 CUA。刷新配置后，已有 REPL 的下一次桌面操作也会被拒绝。移除禁用设置并刷新后，新会话按插件、宿主和会话权限决定是否开放 CUA。
 

@@ -36,7 +36,7 @@ agent:
 
 # ===== Browser and Computer Use (Optional) =====
 # Native macOS CUA uses only the JS REPL and a matching pinned Driver.
-# macOS ACP: browser in all permission modes, CUA in extended/full access.
+# macOS ACP: browser and native CUA are available in all three session permission modes.
 # Standard and extended modes run the GUI JS worker in the macOS sandbox.
 # Ordinary sessions can chat without GUI access. No CUA mcp.json entry is needed.
 # plugins:

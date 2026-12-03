@@ -31,7 +31,7 @@ plugins:
       mode: standalone
 ```
 
-`initialize_base_tools` 准备内部 CUA 服务。`prepare_repl` 检查 macOS、Node、可信代码设置和会话权限后注册模型工具。ACP 的扩展权限和完整权限可用 CUA；扩展权限还需要可用的 worker 沙箱。桌面宿主的连接参数由内部服务持有。迁移时可移除原先为 CUA 添加的手工 MCP 配置。
+`initialize_base_tools` 准备内部 CUA 服务。`prepare_repl` 检查 macOS、Node、可信代码设置和会话权限后注册模型工具。ACP 的标准、扩展和完整权限均可用 CUA。标准和扩展权限使用受 macOS 沙箱限制的 worker。桌面宿主的连接参数由内部服务持有。迁移时可移除原先为 CUA 添加的手工 MCP 配置。
 
 ## 一次调用如何执行
 
