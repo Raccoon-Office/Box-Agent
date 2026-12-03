@@ -4135,6 +4135,7 @@ async def call_mcp_app_tool(
     allowed_connector_ids: frozenset[str] | Callable[[], frozenset[str]],
     invocation_context: ToolInvocationContext | None = None,
     is_cancelled: Callable[[], bool] | None = None,
+    actor: str = "app",
 ) -> dict[str, Any]:
     """Dispatch once through the shared invocation guards, without an LLM turn."""
     from .base import bind_tool_cancellation
@@ -4143,7 +4144,7 @@ async def call_mcp_app_tool(
     def resolve() -> MCPTool:
         return resolve_mcp_app_tool(
             server_name, remote_name, server_identity=server_identity,
-            generation=generation, allowed_connector_ids=allowed_connector_ids,
+            generation=generation, allowed_connector_ids=allowed_connector_ids, actor=actor,
         )
 
     tool = resolve()

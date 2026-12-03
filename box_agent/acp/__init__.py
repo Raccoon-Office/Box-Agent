@@ -2448,6 +2448,8 @@ class BoxACPAgent:
 
         # RPC tools are host bindings; session tools and prompt are prepared by plugins.
         tools: list = []
+        if not utility:
+            tools.append(self._mcp_apps.followup_tool(session_id))
         runtime_environment_tool = None
         if runtime_environment_enabled and not utility:
             from box_agent.tools.runtime_environment_tool import (
@@ -3304,6 +3306,7 @@ class BoxACPAgent:
                 reset_session_trace_writer(trace_token)
             state._prompt_in_progress = False
             state._prompt_turn_id = ""
+            self._mcp_apps.observations.end_turn(session_id)
             state.last_used = perf_counter()
             self._trim_idle_sessions()
             if not finished.done():
@@ -4413,6 +4416,9 @@ class BoxACPAgent:
                     turn_id=state.current_turn_id,
                 )
             state.request_cancel()
+            for watch in self._mcp_apps.observations.watches.values():
+                if watch.session_id == session_id:
+                    self._mcp_apps.observations.stop(watch, "cancelled")
             pending_suggestions = state.follow_up_suggestions_task
             if pending_suggestions is not None and not pending_suggestions.done():
                 pending_suggestions.cancel()
@@ -4509,6 +4515,9 @@ class BoxACPAgent:
         """Handle custom ACP extension methods (called as ``_<method>``)."""
         handle = params.get("sessionId")
         mcp_app = method.startswith("mcp/apps/")
+        if method == "mcp/apps/view" and isinstance(handle, str) and handle not in self._sessions:
+            # Optional view cleanup must not wake a dormant/retired session.
+            return {}
         session_method = method in {"goal", "inject", "cancel_inject", "request_wrap_up",
                                     "memory_proposal_list", "memory_proposal_apply"} or mcp_app
         if not session_method or not isinstance(handle, str):
@@ -6152,7 +6161,9 @@ class BoxACPAgent:
                                     if isinstance(args, dict) else ""
                                 )
                                 label = f"🔧 {name}({args_preview})" if args_preview else f"🔧 {name}()"
-                            start_update = start_tool_call(tid, label, kind="execute", raw_input=args)
+                            start_update = start_tool_call(
+                                tid, label, kind="other" if name == "mcp_app_followup" else "execute", raw_input=args,
+                            )
                             start_update.field_meta = {
                                 "tool_name": name,
                                 "task_id": task_context.task_id,
@@ -6225,6 +6236,11 @@ class BoxACPAgent:
                             app_marker = self._mcp_apps.marker(state, tid)
                             if app_marker is not None:
                                 result_update.field_meta = {"mcpApp": app_marker}
+                            if (tname == "mcp_app_followup" and ok and isinstance(raw_output, dict)
+                                    and raw_output.get("type") == "mcp_app_followup"):
+                                result_update.field_meta = {
+                                    **(result_update.field_meta or {}), "mcpAppFollowup": raw_output,
+                                }
                             await self._send(session_id, result_update)
                             if skill_usage_payload:
                                 await _send_skill_usage(tid, skill_usage_payload)
