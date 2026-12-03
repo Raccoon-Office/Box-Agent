@@ -41,10 +41,11 @@ def user_tab_receipt(result: ToolResult, operation: str, expected: str | None) -
         if isinstance(payload, dict) and payload.get("ok") is True and payload.get("source") == "browser_connector":
             data = payload.get("data")
             if isinstance(data, dict):
-                container = data.get("metadata") if operation in {
+                metadata_read = operation in {
                     "user_browser_read_current_page", "user_browser_open_tab_and_read",
-                    "user_browser_read_page", "user_browser_read_article", "user_browser_session_call",
-                } else data
+                    "user_browser_read_page", "user_browser_read_article", "user_browser_extract_structured_data",
+                } or (operation == "user_browser_session_call" and payload.get("action") != "read_section")
+                container = data.get("metadata") if metadata_read else data
                 if isinstance(container, dict) and "tabBinding" in container:
                     candidate = container.pop("tabBinding")
                     if isinstance(candidate, str) and re.fullmatch(r"[0-9a-f-]{36}:(?:0|[1-9][0-9]{0,11})", candidate):
@@ -179,6 +180,11 @@ _HUMAN_FINAL_ACTION_REQUIRED_ERROR = (
 )
 
 
+def _has_url(arguments: dict[str, Any]) -> bool:
+    url = arguments.get("url")
+    return isinstance(url, str) and bool(url.strip())
+
+
 def has_explicit_current_page_intent(user_text: str | None) -> bool:
     """Return whether the user explicitly refers to their current browser page."""
     if not user_text or not user_text.strip():
@@ -268,18 +274,19 @@ class BrowserToolIntentPolicy:
             raise ValueError(issue)
         if not self.implicit_continuation or not tool_name.startswith("user_browser_"):
             return arguments, None
-        if tool_name in {"user_browser_read_section", "user_browser_session_start", "user_browser_session_end"}:
-            return arguments, None  # Cached sections never inspect the active tab.
         nested = tool_name == "user_browser_session_call"
-        if nested and arguments.get("action") == "read_section":
-            return arguments, None
         target = arguments.get("args", {}) if nested else arguments
         action = arguments.get("action") if nested else None
         current = (tool_name in _CURRENT_PAGE_ONLY_TOOLS
-                   or tool_name in _OPTIONAL_URL_CURRENT_PAGE_TOOLS
-                   or (nested and action in {"read_page", "read_article", "read_current_page"}))
+                   or (tool_name in _OPTIONAL_URL_CURRENT_PAGE_TOOLS and not _has_url(arguments))
+                   or (nested and action in {"read_page", "read_article", "read_current_page"}
+                       and (not isinstance(target, dict) or not _has_url(target))))
+        if not current:
+            return arguments, None  # URL work and cached sections do not inspect the current page.
         properties = parameters.get("properties", {})
-        if (not current or not isinstance(target, dict) or target.get("url") or not self.continued_tab
+        if nested:
+            properties = properties.get("args", {}).get("properties", {})
+        if (not isinstance(target, dict) or not self.continued_tab
                 or "expected_tab" not in properties):
             raise ValueError("CURRENT_PAGE_INTENT_REQUIRED: cannot bind this operation to the previous tab. "
                              "Ask the user to confirm the current page.")
@@ -338,7 +345,7 @@ class BrowserToolIntentPolicy:
             return None
         if tool_name in _CURRENT_PAGE_ONLY_TOOLS:
             return _CURRENT_PAGE_INTENT_ERROR
-        if tool_name in _OPTIONAL_URL_CURRENT_PAGE_TOOLS and not arguments.get("url"):
+        if tool_name in _OPTIONAL_URL_CURRENT_PAGE_TOOLS and not _has_url(arguments):
             return _CURRENT_PAGE_INTENT_ERROR
         if tool_name == "user_browser_session_call":
             action = str(arguments.get("action") or "")
@@ -351,7 +358,7 @@ class BrowserToolIntentPolicy:
             if (
                 action in {"read_page", "read_article"}
                 and isinstance(nested_args, dict)
-                and not nested_args.get("url")
+                and not _has_url(nested_args)
             ):
                 return _CURRENT_PAGE_INTENT_ERROR
         return None

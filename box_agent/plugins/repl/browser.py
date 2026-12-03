@@ -135,8 +135,10 @@ class BrowserBackend:
         self.handle = uuid.uuid4().hex
         self.workspace = workspace
         self.stage_upload = stage_upload
-        self.tab_inventory: tuple[str, ...] | None = None
+        self.tab_inventory: tuple | None = None
         self.tab_handles: dict[str, int] = {}
+        self.tab_pages: dict[str, dict[str, str]] = {}
+        self.stable_context: str | None = None
         self.ref_handle: str | None = None
         self.refs: dict[str, tuple[str, str]] = {}
         self.generation: tuple | None = None
@@ -151,15 +153,29 @@ class BrowserBackend:
         self.invalidate()
         self.handle = uuid.uuid4().hex
         self.tab_handles.clear()
+        self.tab_pages.clear()
+        self.stable_context = None
         self.tab_inventory = None
         self.current_dialog = None
 
-    def _call(self, operation, args, deadline, *, expected=None):
-        result, generation = self.invoke(f"{self.mode}_browser_{operation}", args, deadline, expected)
+    def _page_identity(self, handle):
+        if handle is None or handle == self.handle:
+            return None
+        if handle not in self.tab_pages:
+            raise ValueError("StableTabIdentityUnavailable: this backend cannot verify a fixed page. "
+                             "Use the compatible managed browser tools with a fresh inventory.")
+        return dict(self.tab_pages[handle])
+
+    def _call(self, operation, args, deadline, *, expected=None, handle=None):
+        identity = self._page_identity(handle)
+        kwargs = {"expected_page": identity} if identity is not None else {}
+        result, generation = self.invoke(f"{self.mode}_browser_{operation}", args, deadline, expected, **kwargs)
         if self.generation is not None and generation != self.generation:
             self.invalidate()
             self.tab_inventory = None
             self.tab_handles.clear()
+            self.tab_pages.clear()
+            self.stable_context = None
             self.current_dialog = None
         self.generation = generation
         if not result.success or result.permission_request:
@@ -190,7 +206,7 @@ class BrowserBackend:
 
     def _observe(self, deadline, handle=None):
         expected = self.generation if handle in self.tab_handles else None
-        result, payload = self._call("snapshot", {}, deadline, expected=expected)
+        result, payload = self._call("snapshot", {}, deadline, expected=expected, handle=handle)
         self.invalidate()
         self.ref_handle = handle or self.handle
         observation = uuid.uuid4().hex
@@ -222,22 +238,47 @@ class BrowserBackend:
                                   "baseId": None, "scope": "backend snapshot",
                                   "complete": False, "text": text}}}
 
-    def _tabs(self, action, deadline, **args):
+    def _tabs(self, action, deadline, *, handle=None, **args):
         result, _ = self._call("tabs", {"action": action, **args}, deadline,
-                               expected=self.generation if action in {"select", "close"} else None)
+                               expected=self.generation if action in {"select", "close"} else None,
+                               handle=handle)
+        structured = (result.raw_output or {}).get("mcp_structured_content")
+        receipt = structured.get("raccoonManagedTabs") if isinstance(structured, dict) else None
+        self.stable_context = None
+        if receipt is not None:
+            if (not isinstance(receipt, dict) or receipt.get("version") != 1
+                    or not isinstance(receipt.get("contextId"), str)
+                    or not re.fullmatch(r"[0-9a-f-]{36}", receipt["contextId"])
+                    or not isinstance(receipt.get("tabs"), list)):
+                raise ValueError("InvalidTabInventory: invalid host page identity receipt")
+            tabs = receipt["tabs"]
+            page_ids = set()
+            for index, tab in enumerate(tabs):
+                if (not isinstance(tab, dict) or type(tab.get("index")) is not int or tab["index"] != index
+                        or not isinstance(tab.get("pageId"), str)
+                        or not re.fullmatch(r"[0-9a-f-]{36}", tab["pageId"])
+                        or tab["pageId"] in page_ids or type(tab.get("active")) is not bool
+                        or not isinstance(tab.get("url"), str) or not isinstance(tab.get("title"), str)):
+                    raise ValueError("InvalidTabInventory: host did not identify each page uniquely")
+                page_ids.add(tab["pageId"])
+            if tabs and sum(tab["active"] for tab in tabs) != 1:
+                raise ValueError("InvalidTabInventory: host did not identify the current page")
+            self.stable_context = receipt["contextId"]
+            return tabs, _modal_notice(_response_header(result.content))
         body = _result_text(result.content)
         # Playwright's tabs tool can report the selected tab's modal even when
         # browser_snapshot is blocked. Keep that notice with this exact inventory.
         return _tab_rows(body), _modal_notice(_response_header(result.content))
 
     def _record_tabs(self, tabs, *, topology_changed=False, navigated_index=None):
-        inventory = tuple(tab["url"] for tab in tabs)
+        inventory = tuple((self.stable_context, tab["pageId"]) for tab in tabs) if self.stable_context else tuple(tab["url"] for tab in tabs)
         previous = self.tab_inventory
-        if navigated_index is not None and previous is not None and len(inventory) == len(previous):
+        if not self.stable_context and navigated_index is not None and previous is not None and len(inventory) == len(previous):
             # Keep the selected handle on a navigation we just dispatched.
             previous = tuple(url if i != navigated_index else inventory[i] for i, url in enumerate(previous))
         if topology_changed or inventory != previous:
             self.tab_handles.clear()
+            self.tab_pages.clear()
             self.invalidate()
         self.tab_inventory = inventory
         return tabs
@@ -248,6 +289,9 @@ class BrowserBackend:
                 return handle
         handle = "tab_" + uuid.uuid4().hex
         self.tab_handles[handle] = index
+        if self.stable_context:
+            context, page = self.tab_inventory[index]
+            self.tab_pages[handle] = {"contextId": context, "pageId": page}
         return handle
 
     def _select(self, handle, deadline):
@@ -256,17 +300,19 @@ class BrowserBackend:
         if handle not in self.tab_handles:
             raise ValueError("StaleTab: list tabs again and acquire a fresh handle")
         index = self.tab_handles[handle]
-        if sum(tab["url"] == tabs[index]["url"] for tab in tabs) != 1:
+        if not self.stable_context and sum(tab["url"] == tabs[index]["url"] for tab in tabs) != 1:
             self.tab_handles.clear()
+            self.tab_pages.clear()
             self.invalidate()
             raise ValueError(
                 "AmbiguousTab: this backend reports only tab indexes and URLs. "
                 "Use the managed_browser_tabs and snapshot tools with a fresh inventory "
                 "for pages sharing a URL; do not reuse this Tab handle."
             )
+        self._page_identity(handle)
         if not tabs[index]["active"]:
             self.invalidate()
-            tabs, notice = self._tabs("select", deadline, index=index)
+            tabs, notice = self._tabs("select", deadline, index=index, handle=handle)
             self._record_tabs(tabs)
             if handle not in self.tab_handles or not tabs[index]["active"]:
                 raise ValueError("StaleTab: Playwright did not select the requested tab")
@@ -278,7 +324,7 @@ class BrowserBackend:
         identity = _action_inventory(header) if may_navigate or notice else None
         if handle == self.handle:
             self.current_dialog = (identity, notice, self.generation) if identity and notice else None
-        elif may_navigate and identity and self.tab_inventory is not None:
+        elif may_navigate and identity and self.tab_inventory is not None and not self.stable_context:
             urls, index = identity
             previous = self.tab_inventory
             if (self.tab_handles.get(handle) == index and len(previous) == len(urls)
@@ -325,7 +371,7 @@ class BrowserBackend:
                        for value in coordinates.values()):
                     raise ValueError("InvalidScroll: supply both finite x and y coordinates")
                 self.invalidate()
-                self._call("mouse_move_xy", coordinates, deadline, expected=self.generation)
+                self._call("mouse_move_xy", coordinates, deadline, expected=self.generation, handle=handle)
             operation, params = "mouse_wheel", deltas
         elif method == "browser.pressKey":
             key = args.get("key")
@@ -366,7 +412,7 @@ class BrowserBackend:
                 paths = self.stage_upload(paths)
             if target is not None:
                 self.invalidate()
-                self._call("click", {"target": ref, "element": description}, deadline, expected=self.generation)
+                self._call("click", {"target": ref, "element": description}, deadline, expected=self.generation, handle=handle)
             operation, params = "file_upload", {"paths": paths}
         else:
             expression = args.get("expression")
@@ -375,7 +421,7 @@ class BrowserBackend:
             operation, params = "evaluate", {"function": expression}
 
         self.invalidate()
-        result, _ = self._call(operation, params, deadline, expected=self.generation)
+        result, _ = self._call(operation, params, deadline, expected=self.generation, handle=handle)
         if operation == "evaluate":
             value = _result_text(result.content)
             try:
@@ -425,8 +471,14 @@ class BrowserBackend:
             if method == "browser.listTabs":
                 tabs, _ = self._tabs("list", deadline)
                 self._record_tabs(tabs)
-                return [{**tab, "id": self._tab_handle(tab["index"])} for tab in tabs]
+                return [{key: value for key, value in {**tab, "id": self._tab_handle(tab["index"])}.items()
+                         if key != "pageId"} for tab in tabs]
             if method == "browser.newTab":
+                tabs, _ = self._tabs("list", deadline)
+                self._record_tabs(tabs)
+                if not self.stable_context:
+                    raise ValueError("StableTabIdentityUnavailable: newTab requires a host with stable page IDs. "
+                                     "Use the compatible managed browser tools to open the page.")
                 tabs, notice = self._tabs("new", deadline, url=args.get("url") or "about:blank")
                 self._record_tabs(tabs, topology_changed=True)
                 if not tabs:
@@ -453,7 +505,7 @@ class BrowserBackend:
             return None
         if self.mode == "managed" and method == "browser.close":
             args = {} if index is None else {"index": index}
-            tabs, _ = self._tabs("close", deadline, **args)
+            tabs, _ = self._tabs("close", deadline, handle=handle, **args)
             self._record_tabs(tabs, topology_changed=True)
             return None
         if self.mode == "managed" and method in {
@@ -472,7 +524,7 @@ class BrowserBackend:
                 raise ValueError("UnsupportedCapability: user screenshots are not exposed by Gateway")
             state = self._observe(deadline, handle) if method.endswith("AndScreenshot") else {"state": {}}
             expected = self.generation if index is not None else None
-            result, _ = self._call("take_screenshot", {"type": "png"}, deadline, expected=expected)
+            result, _ = self._call("take_screenshot", {"type": "png"}, deadline, expected=expected, handle=handle)
             canonical = result.image_content[0]
             state["state"]["pixels"] = {"width": canonical["width"], "height": canonical["height"]}
             state["image"] = {"type": "image", "data": canonical["data"], "mimeType": canonical["media_type"]}
@@ -487,7 +539,7 @@ class BrowserBackend:
                 operation = "navigate"
             self.invalidate()
             result, _ = self._call(operation, params, deadline,
-                                   expected=self.generation if index is not None else None)
+                                   expected=self.generation if index is not None else None, handle=handle)
             if index is not None:
                 tabs, _ = self._tabs("list", deadline)
                 self._record_tabs(tabs, navigated_index=index)
@@ -515,7 +567,7 @@ class BrowserBackend:
                     operation = "fill"
             else:
                 operation = "click"
-            result, _ = self._call(operation, params, deadline, expected=self.generation)
+            result, _ = self._call(operation, params, deadline, expected=self.generation, handle=handle)
             if self.mode == "managed":
                 return self._managed_result(handle, result.content, may_navigate=operation == "click")
             return None

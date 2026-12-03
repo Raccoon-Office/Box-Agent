@@ -1309,11 +1309,15 @@ class MCPTool(Tool):
                     meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
                     meta.pop("box_agent_browser_binding", None)
                     meta.pop("box_agent_screenshot_original", None)
+                    meta.pop("box_agent_expected_page", None)
                     if self._remote_name == "browser_take_screenshot":
                         meta["box_agent_screenshot_original"] = True
                     binding = current_browser_host_binding()
                     if binding is not None:
                         meta["box_agent_browser_binding"] = binding
+                    from .browser_runtime_scope import current_browser_page_identity
+                    if identity := current_browser_page_identity():
+                        meta["box_agent_expected_page"] = identity
                     if meta:
                         call_arguments["_meta"] = meta
                     else:

@@ -14,7 +14,7 @@ REPL can set `BOX_AGENT_REQUIRE_CONFIGURED_BROWSER_REPL=1` to require repair
 if Node or the required worker sandbox is unavailable. A browser action error
 does not change the session's entrypoint.
 
-In the Browser REPL, a user-browser follow-up such as “继续” uses the tab identity returned by a
+Across both browser interfaces, a current-page user-browser follow-up such as “继续” uses the tab identity returned by a
 successful connector operation in the immediately preceding turn. The extension
 checks the active tab before reading or acting. Switching to another tab, even
 one with the same URL, requires returning to the original tab or explicitly
@@ -24,7 +24,13 @@ This requires the matching Gateway, Electron daemon and extension protocol:
 the daemon creates an opaque connection/tab binding, and the extension checks
 the active Chrome tab ID before scripting. Extension reconnection invalidates
 old bindings. Page metadata cannot supply that identity. Long-read results keep
-their Gateway `session_id` for `browser_read_section`.
+their Gateway `session_id` for `browser_read_section`. Cached sections retain the
+attested identity of the page they came from, so a section-only turn can continue
+that binding. This does not claim that the cached page is still active. URL-based
+reads/open operations do not require a previous-page binding. `session_call`
+declares and receives `expected_tab` inside `args`, alongside its read parameters.
+Connection loss or replacement after dispatch reports `connector_interrupted`
+with outcome unknown; observe before continuing and do not replay input.
 
 Available managed browser tools can be explicitly delegated to child agents.
 Each child owns its context and closes only that context on completion or
@@ -32,10 +38,15 @@ cancellation. A shared-context MCP tool is rejected for delegation before any
 browser work; the parent can still use it. User-browser tools, native CUA and both mutable REPL interfaces
 remain parent-only. No browser tools are delegated by default.
 
-The generic managed MCP backend exposes tab indexes and URLs, not stable tab
-identities. Named REPL handles reject duplicate-URL inventories with
-`AmbiguousTab`. Use a fresh legacy tab inventory and index for those pages;
-this does not promise stable handles across same-URL tab replacement.
+The paired desktop MCP adapter attaches a host-owned context and Page identity
+to each managed tab. Fixed REPL handles carry that identity through selection
+and every read/input call. The adapter checks the actual captured Playwright Tab
+before dispatch. Closing a page and opening the same URL in its old slot cannot
+reuse the binding; navigation within the same Page keeps it. Page text cannot
+create a receipt. Other MCP backends that expose only indexes and URLs cannot
+support fixed REPL handles or `newTab`; they fail before input with
+`StableTabIdentityUnavailable`. Existing managed MCP tools and the explicitly
+floating `getTab('current')` remain available on those backends.
 
 Browser REPL requires macOS and `plugins.repl.trusted_local_code: true`.
 Both browser modes work in standard, unrestricted-filesystem and full-access ACP
@@ -43,6 +54,11 @@ sessions. Standard and unrestricted-filesystem sessions confine the Node worker
 with the macOS sandbox. Browser actions still go through the selected backend. New configurations can omit the retired `plugins.repl.enabled`
 key. When migrating a profile that explicitly set it to false, set
 `trusted_local_code: false` to preserve its opt-out before removing the key.
+
+Deploy the matching desktop client, extension and bundled MCP adapter before
+Box-Agent. Older connectors support explicit current-page requests but cannot
+attest implicit continuations; stock managed MCP cannot attest fixed handles.
+Source tests and component builds alone do not verify an installed host or GUI.
 
 `mcp_config(action="inspect_browser")` reports the connected runtime's current
 session mode before consulting the user MCP config file. A runtime response uses
