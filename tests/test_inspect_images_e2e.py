@@ -493,7 +493,7 @@ async def test_same_batch_inspections_identify_unseen_images_on_their_own_runtim
 
 
 @pytest.mark.asyncio
-async def test_acp_v2_inspect_images_reaches_native_vision(tmp_path, provider):
+async def test_acp_v2_calls_inspect_images_directly_on_the_first_request(tmp_path, provider):
     from box_agent.acp import BoxACPAgent
     from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
     from tests.test_acp import DummyConn
@@ -502,22 +502,8 @@ async def test_acp_v2_inspect_images_reaches_native_vision(tmp_path, provider):
     (tmp_path / "badge.png").write_bytes(raw)
     question = "What color is the badge?"
 
-    def inspect_with_discovered_tool(request):
-        receipt = next(message for message in request["messages"]
-                       if message.get("tool_call_id") == "find-inspector")
-        descriptor = next(item for item in json.loads(receipt["content"])["activated"]
-                          if item["name"] == "inspect_images")
-        return _tool_call("read-badge", descriptor["callable_function"], {
-            "tool_ref": descriptor["tool_ref"],
-            "arguments_json": json.dumps({"image_paths": ["badge.png"], "question": question}),
-        })
-
-    provider.steps.extend([
-        _tool_call("find-inspector", "tool_search", {"tool_names": ["inspect_images"]}),
-        inspect_with_discovered_tool,
-        "The badge is orange.",
-    ])
-    config = Config(llm=LLMConfig(api_key="test"), agent=AgentConfig(max_steps=4),
+    provider.steps.extend([_call("read-badge", ["badge.png"], question), "The badge is orange."])
+    config = Config(llm=LLMConfig(api_key="test"), agent=AgentConfig(max_steps=2),
                     tools=ToolsConfig(enable_sub_agent=False, enable_mcp=False, enable_skills=False))
     model = _model(provider, vision=True)
     model.capabilities = {"image_input": True}
@@ -536,7 +522,11 @@ async def test_acp_v2_inspect_images_reaches_native_vision(tmp_path, provider):
         await model.aclose()
 
     assert not provider.proxy
-    rendered = provider.main[-1]["messages"]
+    first, second = provider.main
+    inspector, = [tool["function"] for tool in first["tools"] if tool["function"]["name"] == "inspect_images"]
+    assert set(inspector["parameters"]["required"]) == {"image_paths", "question"}
+    assert second["tools"] == first["tools"]
+    rendered = second["messages"]
     index = next(i for i, m in enumerate(rendered) if m.get("tool_call_id") == "read-badge")
     assert rendered[index + 1]["content"][0] == {"type": "text", "text": NATIVE_PROMPT + question}
     assert _urls(rendered) == [_wire_url(raw)]

@@ -627,8 +627,8 @@ class Agent:
         if self.mcp_tool_exposure is not None:
             discovery_instructions = (
                 "Search results contain complete input_schema and tool_ref descriptions. "
-                "Use tool_search for query_jsonl, sub_agent, create_scheduled_task, read_video, "
-                "inspect_images, read_email and extract_email_attachment when needed. "
+                "Use tool_search for query_jsonl, create_scheduled_task, read_video, "
+                "read_email and extract_email_attachment when needed. "
                 "Call discovered tools through `call_tool` with that tool_ref and an "
                 "arguments_json string containing an object matching input_schema. "
                 "Do not call discovered names directly. Tool definitions remain fixed; "

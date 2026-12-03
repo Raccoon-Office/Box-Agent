@@ -301,23 +301,50 @@ def test_host_required_local_tool_descriptions_follow_plan_and_goal_without_sche
 
 
 @pytest.mark.asyncio
-async def test_desktop_capabilities_are_searchable_without_changing_direct_web_and_cua_tools(tmp_path):
+@pytest.mark.parametrize("registered", [True, False], ids=["registered", "unavailable"])
+async def test_image_and_subagent_tools_are_direct_only_when_registered(tmp_path, registered):
+    from box_agent.tools.image_generation_tool import GenerateImageTool
+    from box_agent.tools.image_inspection_tool import ImageInspectionTool
+    from box_agent.tools.sub_agent_tool import SubAgentTool
+
+    _, manager, search, engine = make()
+    tools = [
+        GenerateImageTool(workspace_dir=str(tmp_path)),
+        ImageInspectionTool(llm=None, workspace_dir=str(tmp_path)),
+        SubAgentTool(llm=None, parent_tools={}, workspace_dir=str(tmp_path)),
+    ]
+    if registered:
+        engine._tools.update({tool.name: tool for tool in tools})
+    initial = engine.prepare_tools()
+    schemas = [definition.to_schema() for definition in initial.definitions]
+    for tool in tools:
+        assert (tool.to_schema() in schemas) is registered
+        assert (initial.validate_call(tool.name) is None) is registered
+        if registered:
+            assert initial.targets[tool.name] is tool
+
+    result = await search.execute(tool_names=[tool.name for tool in tools])
+    assert json.loads(result.content)["activated"] == []
+    assert not manager.pending_bootstrap_descriptions()
+    assert [definition.to_schema() for definition in engine.prepare_tools().definitions] == schemas
+
+
+@pytest.mark.asyncio
+async def test_desktop_capabilities_are_searchable_without_changing_direct_web_and_cua_tools():
     from box_agent.desktop_memory.tools import create_desktop_memory_tools
     from box_agent.plugins.cua.ready_tool import EnsureCuaReadyTool
-    from box_agent.tools.image_generation_tool import GenerateImageTool
     from box_agent.tools.runtime_environment_tool import RuntimeEnvironmentTool
     from box_agent.tools.web_tools import FirstPartyWebTool
 
     _, manager, search, engine = make()
     queries = {
-        "generate_image": ("生成图片", "图片生成", "改图"),
         "local_environment": ("检查本地环境",),
         "memory_read": ("日期摘要", "每日摘要", "按日期读取摘要"),
         "memory_managed_read": ("按引用读取记忆",),
         "memory_experience_search": ("检索历史经验",),
     }
     tools = [
-        GenerateImageTool(workspace_dir=str(tmp_path)), RuntimeEnvironmentTool(None),
+        RuntimeEnvironmentTool(None),
         *create_desktop_memory_tools(None), EnsureCuaReadyTool(None),
         FirstPartyWebTool("web_search"), FirstPartyWebTool("web_extract"),
     ]
