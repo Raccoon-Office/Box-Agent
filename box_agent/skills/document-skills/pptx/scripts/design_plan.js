@@ -368,7 +368,11 @@ function main() {
       if (opts["research-handoff"]) {
         researchStatus = "handoff_validated";
       } else if (hasUrlBackedEvidence && !checked.auto_degraded) {
-        researchStatus = "report_backed";
+        // A URL in self-authored evidence is a citation, not proof that the
+        // research report or its source supports the claim.
+        researchStatus = "url_cited_unverified";
+        researchAdvisory = true;
+        researchWarnings = ["Slide evidence cites source URLs, but prepare did not check the claims against a research report or the cited pages."];
       } else {
         researchStatus = "handoff_unverified";
         researchAdvisory = true;

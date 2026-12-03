@@ -262,15 +262,59 @@ def test_research_report_workflow_prepares_pptx_without_legacy_handoff(
     prepare = run("design_plan.js", "prepare", "outline.json", cwd=tmp_path)
     assert prepare.returncode == 0, prepare.stdout + prepare.stderr
     payload = json.loads(prepare.stdout)
-    assert payload["research_status"] == "report_backed"
+    assert payload["research_status"] == "url_cited_unverified"
     handoff_check = json.loads(
         (tmp_path / "qa" / "research_handoff_check.json").read_text(encoding="utf-8")
     )
-    assert handoff_check["status"] == "report_backed"
-    assert handoff_check["advisory"] is False
-    assert handoff_check["warnings"] == []
+    assert handoff_check["status"] == "url_cited_unverified"
+    assert handoff_check["advisory"] is True
+    assert handoff_check["warnings"]
     prepared = json.loads((tmp_path / "design_input.json").read_text(encoding="utf-8"))
     assert "https://example.com/news/launch" in prepared["outline"]["slides"][0]["evidence"][0]
+
+
+def test_cited_urls_without_a_research_report_are_not_marked_verified(tmp_path, monkeypatch):
+    from tests.test_pptx_design_plan import run
+
+    if not NODE:
+        pytest.skip("node is required")
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path / ".profile"))
+    claims = ["The moon is made of cheese.", "Example Corp bought Contoso.",
+              "Example Corp leads the market."]
+    outline = {
+        "deck_goal": "Present unsupported claims",
+        "audience": "Buyers",
+        "source_mode": "public_authoritative_research",
+        "storyline": "Claim to claim",
+        "slides": [
+            {
+                "page": page,
+                "title": title,
+                "message": claim,
+                "bullets": ["Announced on 2031-02-30", "Revenue reached CNY 999 billion"],
+                "layout": "cards",
+                "visual": "KPI cards",
+                "evidence": [
+                    f"{claim} Announced on 2031-02-30. Revenue reached CNY 999 billion. "
+                    f"| Nobody | https://invalid.example/{page}"
+                ],
+                "notes": "",
+            }
+            for page, (title, claim) in enumerate(
+                zip(["Cheese", "Merger", "Lead"], claims), start=1
+            )
+        ],
+    }
+    (tmp_path / "outline.json").write_text(json.dumps(outline), encoding="utf-8")
+    prepare = run("design_plan.js", "prepare", "outline.json", cwd=tmp_path)
+    assert prepare.returncode == 0, prepare.stdout + prepare.stderr
+    assert json.loads(prepare.stdout)["research_status"] == "url_cited_unverified"
+    check = json.loads(
+        (tmp_path / "qa" / "research_handoff_check.json").read_text(encoding="utf-8")
+    )
+    assert check["status"] == "url_cited_unverified"
+    assert check["advisory"] is True
+    assert check["warnings"]
 
 
 def test_research_outline_without_handoff_keeps_numeric_checks_and_flags_missing_urls(

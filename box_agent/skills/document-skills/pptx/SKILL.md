@@ -757,8 +757,12 @@ the remaining research budget for a genuine evidence gap. Omit an
 optional unsupported assertion or disclose a required gap. Re-run the same
 `prepare` command after editing; do not delete its report or repeat an unchanged
 failure to reset the bounded repair. If a later `prepare` reports
-`auto_degraded` or `unverified_claims`, name those items in the final reply. `prepare` records `research_status` (`report_backed` when URL-backed slide evidence passes validation, `handoff_validated` when a legacy handoff JSON is supplied, or `handoff_unverified` when no URL-backed evidence/handoff is attached); if it is
-`handoff_unverified`, do not claim verified research or hide this limitation.
+`auto_degraded` or `unverified_claims`, name those items in the final reply. `prepare` records `research_status`: `url_cited_unverified` when slide evidence
+cites URLs but nothing checked them against the report or sources,
+`handoff_validated` when a legacy handoff JSON is supplied, or
+`handoff_unverified` when neither is attached. For either `*_unverified` status,
+do not present `prepare` as having verified the research; disclose that its
+automated checks did not confirm the claims against their sources.
 Use only supported facts, omit optional claims or disclose required gaps, and
 continue production without treating research gaps as a rendering failure.
 
