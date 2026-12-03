@@ -110,11 +110,11 @@ def invalidate_review(pptx: Path) -> None:
             save_json(report_path, report)
 
 
-def _manifest(pptx: Path, preview: Path):
-    return manifest_for_digest(preview, file_hash(pptx))
+def _manifest(pptx: Path, preview: Path, *, require_text_verification: bool = True):
+    return manifest_for_digest(preview, file_hash(pptx), require_text_verification=require_text_verification)
 
 
-def manifest_for_digest(preview: Path, source_sha256: str):
+def manifest_for_digest(preview: Path, source_sha256: str, *, require_text_verification: bool = True):
     path = preview / "manifest.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     if not {"pages", "batches", "contact_sheet", "slide_count", "text_verification"}.issubset(data):
@@ -130,7 +130,7 @@ def manifest_for_digest(preview: Path, source_sha256: str):
             raise ValueError("成品预览 PDF 不完整，请重新 preview")
     if "pdf_sha256" in data and file_hash(pdf) != data["pdf_sha256"]:
         raise ValueError("PDF 和预览清单不一致，请重新 preview")
-    if not data.get("text_verification", {}).get("ok"):
+    if require_text_verification and not data.get("text_verification", {}).get("ok"):
         raise ValueError("当前预览未通过逐页文字保真检查")
     for page in data["pages"]:
         if file_hash(preview / page["file"]) != page["sha256"]:
@@ -191,9 +191,13 @@ def valid_prior_view(item, current, pptx, origin, cache):
             directory = preview_path(pptx, key[0])
             cache[key] = None
             if directory.is_relative_to(pptx.parent.resolve()) and file_hash(directory / "manifest.json") == key[1]:
-                cache[key] = manifest_for_digest(directory, key[2])
+                cache[key] = manifest_for_digest(directory, key[2], require_text_verification=False)
         older = cache[key]
         if not older or not _valid_page_evidence(item, older):
+            return False
+        text_report = older["text_verification"]
+        if not text_report.get("ok") and not any(
+                page.get("page") == item["page"] and page.get("ok") for page in text_report.get("pages", [])):
             return False
         index = item["page"] - 1
         before, after = older["pages"][index], current["pages"][index]
@@ -211,18 +215,22 @@ def _write_review(pptx: Path, preview: Path, manifest: dict, results: dict) -> d
     pending = sorted(set(range(1, manifest["slide_count"] + 1)) - set(passed) - set(fixes))
     repair_status = unresolved_status(pptx)
     status = "partial" if repair_status == "partial" else "needs_fix" if fixes or repair_status else "partial" if pending else "passed"
+    text_failures = [page["page"] for page in manifest["text_verification"].get("pages", []) if not page["ok"]]
+    if not manifest["text_verification"].get("ok"):
+        status = "needs_fix" if fixes else "partial"
     report = {"schema_version": "ppt_visual_review_v2", "status": status, "source_file": str(pptx),
               "source_sha256": manifest["source_sha256"], "preview_directory": preview_reference(pptx, preview),
               "manifest_sha256": file_hash(preview / "manifest.json"), "updated_at": _now(),
               "reviewed_final_pages": passed, "fix_pages": fixes, "pending_pages": pending,
+              "text_verification_failed_pages": text_failures,
               "page_results": [results[page] for page in sorted(results)]}
     save_json(pptx.parent / "qa" / "visual_review.json", report)
     pack_path = pptx.parent / "task_pack.json"
     if pack_path.exists():
         pack = json.loads(pack_path.read_text(encoding="utf-8"))
         state = pack.setdefault("state", {})
-        state.update({"status": "partial" if status == "partial" and repair_status else "needs_fix" if status == "needs_fix" else "preview_ready",
-                      "current_stage": "visual_review", "updated_at": _now()})
+        state.update({"status": "reviewed" if status == "passed" else status,
+                      "current_stage": "delivery" if status == "passed" else "visual_review", "updated_at": _now()})
         state.setdefault("artifacts", {}).update({"preview_manifest": str(preview / "manifest.json"),
                                                   "visual_review": str(pptx.parent / "qa" / "visual_review.json"),
                                                   "preview": str(preview), "pdf": str(preview / "presentation.pdf")})
@@ -230,9 +238,9 @@ def _write_review(pptx: Path, preview: Path, manifest: dict, results: dict) -> d
     return report
 
 
-def reconcile_review(pptx: Path, preview: Path) -> dict:
+def reconcile_review(pptx: Path, preview: Path, *, allow_diagnostic: bool = False) -> dict:
     preview = preview_path(pptx, preview)
-    manifest = _manifest(pptx, preview)
+    manifest = _manifest(pptx, preview, require_text_verification=not allow_diagnostic)
     report_path = pptx.parent / "qa" / "visual_review.json"
     old = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else {}
     hashes = {page["page"]: page["sha256"] for page in manifest["pages"]}
@@ -240,9 +248,14 @@ def reconcile_review(pptx: Path, preview: Path) -> dict:
     from repair import unresolved_issues
     issues = {row["page"]: row["status"] for row in unresolved_issues(pptx)}
     previous = {key: old.get(key) for key in ("preview_directory", "manifest_sha256", "source_sha256")}
+    text_report = manifest["text_verification"]
+    failed_text_pages = {page["page"] for page in text_report.get("pages", []) if not page.get("ok")}
     results, cache = {}, {}
     for item in old.get("page_results", []):
         page, status = item.get("page"), item.get("status")
+        if (not text_report["ok"] and status == "pass"
+                and (page in failed_text_pages or not text_report.get("pages"))):
+            continue
         if status not in {"pass", "fix"} or item.get("image_sha256") != hashes.get(page):
             continue
         if page in issues and (status == "pass" or issues[page] == "awaiting_review"):
@@ -256,10 +269,11 @@ def reconcile_review(pptx: Path, preview: Path) -> dict:
 
 
 def record_review(pptx: Path, preview: Path, pages: list[int], status: str, finding: str = "",
-                  evidence_images: list[str] | None = None, source_files: list[str] | None = None) -> dict:
+                  evidence_images: list[str] | None = None, source_files: list[str] | None = None,
+                  issue_kind: str | None = None) -> dict:
     from repair import close_issue, record_issue, validate_pass
     preview = preview_path(pptx, preview)
-    manifest = _manifest(pptx, preview)
+    manifest = _manifest(pptx, preview, require_text_verification=status != "fix")
     if not pages or status not in {"pass", "fix"} or any(page < 1 or page > manifest["slide_count"] for page in pages):
         raise ValueError("review 需要有效页码和 --status pass 或 fix")
     if len(set(pages)) > 4:
@@ -268,6 +282,8 @@ def record_review(pptx: Path, preview: Path, pages: list[int], status: str, find
         raise ValueError("review 须用 --finding 记录具体观察；pass 也不能留空")
     if status == "fix" and len(set(pages)) != 1:
         raise ValueError("fix 一次只记录一页，以便绑定页码与源文件")
+    if issue_kind is not None and status != "fix":
+        raise ValueError("--issue-kind 只用于记录具体待修问题")
     names = []
     def wrong_preview(image):
         members = [*manifest["pages"], *manifest["batches"], manifest["contact_sheet"]]
@@ -304,11 +320,12 @@ def record_review(pptx: Path, preview: Path, pages: list[int], status: str, find
             validate_pass(pptx, page)
         elif not source_files:
             raise ValueError("fix 须用 --source-file 绑定页面源文件")
-    report = reconcile_review(pptx, preview)
+    report = reconcile_review(pptx, preview, allow_diagnostic=status == "fix")
     results = {item["page"]: item for item in report["page_results"]}
     for page, evidence in evidence_by_page.items():
         if status == "fix":
-            record_issue(pptx, page, finding, source_files, manifest["pages"][page - 1]["sha256"])
+            record_issue(pptx, page, finding, source_files, manifest["pages"][page - 1]["sha256"],
+                         issue_kind=issue_kind)
         else:
             close_issue(pptx, page)
         results[page] = {"page": page, "status": status, "image_sha256": manifest["pages"][page - 1]["sha256"],
@@ -326,7 +343,7 @@ def current_review_status(pptx: Path) -> str:
         return "stale"
     try:
         preview = preview_path(pptx, report["preview_directory"])
-        manifest = _manifest(pptx, preview)
+        manifest = _manifest(pptx, preview, require_text_verification=False)
         if report.get("manifest_sha256") != file_hash(preview / "manifest.json"):
             return "stale"
         hashes = {page["page"]: page["sha256"] for page in manifest["pages"]}
@@ -341,6 +358,8 @@ def current_review_status(pptx: Path) -> str:
             return "partial"
     except (OSError, ValueError, KeyError):
         return "stale"
+    if not manifest["text_verification"].get("ok"):
+        return unresolved_status(pptx) or "partial"
     return unresolved_status(pptx) or report.get("status", "partial")
 
 

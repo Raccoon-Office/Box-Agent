@@ -18,7 +18,7 @@ def test_bundled_files_match_the_release_except_for_declared_changes():
     manifest = (REPO / "tests/fixtures/ppt_design_0_6_8_release.json").read_bytes()
     assert sha256(manifest).hexdigest() == source["release_manifest_sha256"]
     release = json.loads(manifest)
-    assert release["version"] == source["version"]
+    assert release["version"] == source.get("upstream_version", source["version"])
     aliases = source["skill_names"]
     assert preview.NAMES == {builtin: upstream for upstream, builtin in aliases.items()}
     omitted = set(source["omitted_upstream_files"])

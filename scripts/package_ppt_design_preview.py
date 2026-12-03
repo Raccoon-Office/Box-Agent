@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -69,23 +70,27 @@ def build(runtime: Path, esbuild: Path, output: Path) -> None:
     source = runtime / "skills/presentation-design"
     if not source.is_dir():
         source = runtime / "bin/_internal/box_agent/skills/presentation-design"
-    if json.loads((source / "source.json").read_text())["version"] != "0.6.8":
-        raise ValueError("Expected the 0.6.8 presentation release")
+    version = json.loads((source / "source.json").read_text())["version"]
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise ValueError("Expected a semantic presentation release version")
+    suffix = version.replace(".", "")
+    names = {builtin: alias.replace("068", suffix) for builtin, alias in NAMES.items()}
+    entry = ENTRY.replace("0.6.8", version).replace("068", suffix)
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
-        (root / "SKILL.md").write_text(ENTRY)
-        for builtin, alias in NAMES.items():
+        (root / "SKILL.md").write_text(entry)
+        for builtin, alias in names.items():
             src = source / "skills" / builtin
             dst = root / "modules" / alias
             shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules", "__pycache__", "*.pyc", "tests"))
             for file in (p for p in dst.rglob("*") if p.is_file() and p.suffix in {".md", ".py", ".txt", ".json"}):
                 original = file.read_text()
                 text = original
-                for standard, portable in NAMES.items():
+                for standard, portable in names.items():
                     text = text.replace(standard, portable)
                 if text != original:
                     file.write_text(text)
-        add_renderer(source / "skills/sn-ppt-dsl", root / "modules/ppt068-dsl", esbuild)
+        add_renderer(source / "skills/sn-ppt-dsl", root / "modules" / names["sn-ppt-dsl"], esbuild)
         output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=output.parent) as staging:
             candidate = Path(staging) / output.name
