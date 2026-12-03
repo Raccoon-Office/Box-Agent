@@ -576,7 +576,7 @@ async def test_correction_notice_follows_the_full_tool_batch_and_stays_out_of_hi
 
     log = SessionLog.create(tmp_path / "sessions", session_id="correction-batch", cwd=tmp_path)
     llm = FixtureLLM()
-    agent = Agent(llm_client=llm, system_prompt="system", tools=[FixtureTool()],
+    agent = Agent(llm_client=llm, system_prompt="system", tools=[FixtureTool(), MemoryWriteCorrectionTool(mgr)],
                   workspace_dir=str(tmp_path), session_log=log, deferred_mcp_loading_enabled=False)
     options = replace(agent.default_run_options(), memory_manager=mgr, artifact_detection_enabled=False)
     try:

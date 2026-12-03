@@ -224,7 +224,8 @@ def test_skill_recall_requires_selected_source_revision(manager, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_real_kernel_failure_repair_mints_evidence_but_does_not_invent_lesson(manager, tmp_path):
+@pytest.mark.parametrize("with_writer", [True, False], ids=["explicit-writer", "no-writer"])
+async def test_real_kernel_repair_mints_evidence_only_with_an_explicit_writer(manager, tmp_path, with_writer):
     captures = []
     class LLM:
         model = "test"
@@ -240,12 +241,16 @@ async def test_real_kernel_failure_repair_mints_evidence_but_does_not_invent_les
             else:
                 yield StreamEvent(type="text", delta="done")
                 yield StreamEvent(type="finish", finish_reason="stop")
-    _ = [event async for event in run_agent_loop(llm=LLM(), tools={"export_probe": ProbeTool()},
+    tools = {"export_probe": ProbeTool()}
+    if with_writer:
+        tools["memory_write_correction"] = MemoryWriteCorrectionTool(manager)
+    _ = [event async for event in run_agent_loop(llm=LLM(), tools=tools,
         messages=[Message(role="system", content="system"), Message(role="user", content="export")],
         memory_manager=manager, workspace_dir=str(tmp_path), max_steps=30)]
-    assert "verification_id" in captures[-1]
+    assert len(captures) >= 4
+    assert ("verification_id" in captures[-1]) is with_writer
     assert manager.list_corrections(include_inactive=True) == []
-    assert len(manager.correction_curator._verifications) == 1
+    assert len(manager.correction_curator._verifications) == int(with_writer)
 
 
 def test_success_in_another_run_or_same_arguments_cannot_verify_a_repair(manager):

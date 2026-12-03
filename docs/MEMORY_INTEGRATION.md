@@ -70,8 +70,9 @@ MemSense 的 `memory_read`、`memory_write`、`memory_edit` 都要求必填 `pat
 等存储属性；自动注入和显式读取使用同一视图转换。
 当前 MemSense 服务将 `qa_chunk` 搜索类型兼容映射到事实记忆；原始 QA 仍通过
 save 保存，搜索结果保留服务实际返回的类型和资源路径。
-`enable_memory_extraction` 和维护、晋升配置只作用于 local。纠错工具仍保存到
-同身份的本地存储，不修改远端文件。
+`enable_memory_extraction` 和维护、晋升配置只作用于 local。四个纠错工具只在
+local 注册。直连 MemSense 和通用外部后端已有的本地纠错记录仍可按工具及 Skill
+版本匹配召回。
 
 子代理按实际工具实例检查权限：外部 `memory_read/search` 要求网络权限，
 MemSense `memory_write/edit` 还要求外部副作用权限。现有公开委派协议不授予
@@ -509,6 +510,10 @@ mgr.write_all("- 用户偏好中文")
 
 Correction memory learns concrete repairs and supplies relevant guidance **before**
 the model selects its next operation. It is separate from always-injected core memory.
+Only the `local` backend registers `memory_list_corrections`, `memory_write_correction`,
+`memory_supersede_correction`, and `memory_delete_correction`. `memory-guide` exposes
+these tools only when they are registered for the current session. The runtime offers
+to save a verified repair only when the correction writer is available.
 
 ```mermaid
 flowchart LR
@@ -576,7 +581,7 @@ next prepared request. Custom Context implementations may opt into `bind_memory`
 existing contracts remain unchanged.
 
 General user-text auto-match excludes corrections so it cannot bypass subject/version
-checks. Explicit `memory_search` still finds verified active corrections, including their
+checks. Local `memory_search` still finds verified active corrections, including their
 error fingerprint even when `symptom` was omitted. No vector database or full correction
 file injection into the system prompt is introduced.
 

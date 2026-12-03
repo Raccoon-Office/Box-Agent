@@ -1117,6 +1117,10 @@ async def _run_agent_loop_impl(
         return accepted, blocks, tokens
 
     from uuid import uuid4
+    from box_agent.tools.memory_tool import MemoryWriteCorrectionTool
+
+    # 只有显式提供纠错写入工具时，才生成引导模型保存修复经验的证据。
+    correction_writer = tools.get("memory_write_correction")
     correction_scope = uuid4().hex
 
     def _correction_observer(tool_name, result, visible_error, call_id, arguments, executed):
@@ -1156,7 +1160,11 @@ async def _run_agent_loop_impl(
         permission_negotiator=permission_negotiator, logger=logger,
         resource_ledger=resource_ledger, activate_skill=active_skill_activator,
         skill_reader=context_engine.tool_reader if context_engine is not None else None,
-        correction_observer=_correction_observer if memory_lookup else None,
+        correction_observer=(
+            _correction_observer
+            if memory_lookup and isinstance(correction_writer, MemoryWriteCorrectionTool)
+            else None
+        ),
     )
     configure = getattr(tool_engine, "aconfigure_run", tool_engine.configure_run)
     configured = configure(

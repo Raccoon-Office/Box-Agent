@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import uuid
+from collections import OrderedDict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +26,9 @@ from box_agent.memory import (
 )
 from box_agent.session_context import HostBindings, SessionOptions
 from box_agent.schema import FunctionCall, Message, StreamEvent, TokenUsage, ToolCall
+from box_agent.tools.local_tool_exposure import LocalToolExposurePolicy, SKILL_TOOL_HINTS
+from box_agent.tools.mcp_tool_catalog import MCPToolCatalog
+from box_agent.tools.mcp_tool_search import ToolSearchTool
 from box_agent.tools.memory_tool import create_memory_tools
 from tests.test_agent_session import session_config
 from tests.test_session_plugins import RecordingLLM
@@ -155,11 +159,49 @@ def test_yaml_loads_backend_configuration_and_defaults_empty_identity(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("backend_type", "expected_tools"), [
+    ("local", {"memory_read", "memory_write", "memory_search"}),
+    ("memsense", {"memory_read", "memory_write", "memory_edit", "memory_search"}),
+    ("generic", {"memory_read", "memory_search"}),
+    ("mem0", {"memory_read", "memory_search"}),
+    ("memu", {"memory_read", "memory_search"}),
+    ("desktop", {"memory_read", "memory_write", "memory_edit", "memory_search",
+                 "memory_managed_read", "memory_experience_search"}),
+])
+async def test_memory_guide_and_tool_search_offer_correction_tools_only_for_local(tmp_path, backend_type, expected_tools):
+    settings = AgentConfig(
+        memory_dir=str(tmp_path / "memory"), memory_backend_type=backend_type,
+        memory_external=ExternalMemoryConfig(
+            base_url="http://memory.test", read=MemoryHttpOperation(path="/read"),
+            search=MemoryHttpOperation(path="/search"),
+        ),
+    )
+    backend = create_memory_backend(settings)
+    tools = {tool.name: tool for tool in create_memory_tools(backend)}
+    corrections = {"memory_list_corrections", "memory_write_correction",
+                   "memory_supersede_correction", "memory_delete_correction"}
+    enabled_corrections = corrections if backend_type == "local" else set()
+    assert tools.keys() == expected_tools | enabled_corrections
+
+    hints = SKILL_TOOL_HINTS["memory-guide"]
+    active_skills = []
+    policy = LocalToolExposurePolicy(
+        lambda: tools, goal_provider=lambda: None, active_skills_provider=lambda: active_skills,
+    )
+    deferred_before = policy.deferred_names()
+    active_skills.append("memory-guide")
+    assert deferred_before - policy.deferred_names() == (hints & expected_tools) | enabled_corrections
+    search = ToolSearchTool(MCPToolCatalog(), OrderedDict(), local_tools_provider=policy.candidate_tools)
+    result = json.loads((await search.execute(tool_names=sorted(corrections))).content)
+    assert {item["name"] for item in result["activated"]} == enabled_corrections
+    assert set(result["missing"]) == corrections - enabled_corrections
+
+
+@pytest.mark.asyncio
 async def test_memsense_read_search_and_save_use_distinct_protocols(tmp_path, memory_http):
     backend = create_memory_backend(backend_settings(tmp_path, memory_tenant_id="tenant", memory_user_id="user"))
     tools = {tool.name: tool for tool in create_memory_tools(backend)}
     assert "memory_write" in tools and "memory_edit" in tools
-    assert "memory_write_correction" in tools
     assert (await tools["memory_read"].execute(path="user.md")).success
     assert (await tools["memory_search"].execute(query="历史项目", limit=4)).success
     session_id = "674d479c-940f-47f5-b314-5eecb8495d17"
