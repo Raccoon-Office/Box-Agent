@@ -411,6 +411,97 @@ async def test_run_agent_loop_nudges_visual_qa_without_hard_blocking_inspect_or_
     assert results_by_id["pub-final"].success is True
 
 
+@pytest.mark.asyncio
+async def test_run_agent_loop_nudges_repeated_local_screenshots_without_hard_blocking(
+    tmp_path,
+):
+    async def _write_exec(**kwargs):
+        out = tmp_path / kwargs.get("path", "index.html")
+        out.write_text("<h1>ok</h1>", encoding="utf-8")
+        return ToolResult(
+            success=True,
+            content="written",
+            raw_output={"path": str(out), "transaction_state": "committed"},
+        )
+
+    async def _ok_exec(**kwargs):
+        return ToolResult(success=True, content="ok")
+
+    tools = {
+        "write_file": _StubTool("write_file", _write_exec),
+        "managed_browser_navigate": _StubTool("managed_browser_navigate", _ok_exec),
+        "managed_browser_take_screenshot": _StubTool(
+            "managed_browser_take_screenshot", _ok_exec
+        ),
+        "publish_artifact": _StubTool("publish_artifact", _ok_exec),
+    }
+
+    total_screenshots = 20
+    script: list[ToolCall | str] = [
+        ToolCall(
+            id="w-0",
+            type="function",
+            function=FunctionCall(name="write_file", arguments={"path": "index.html"}),
+        ),
+        ToolCall(
+            id="nav-0",
+            type="function",
+            function=FunctionCall(
+                name="managed_browser_navigate",
+                arguments={"url": "http://127.0.0.1:8000/index.html"},
+            ),
+        ),
+    ]
+    # Repeated screenshots on the same local page without re-navigating or DOM inspection
+    # emit one-shot browser QA soft guidance at 18 without ever hard-blocking screenshots.
+    for idx in range(total_screenshots):
+        script.append(
+            ToolCall(
+                id=f"shot-{idx}",
+                type="function",
+                function=FunctionCall(
+                    name="managed_browser_take_screenshot",
+                    arguments={"filename": f"shot_{idx}.png"},
+                ),
+            )
+        )
+    script.append(
+        ToolCall(
+            id="pub-final",
+            type="function",
+            function=FunctionCall(
+                name="publish_artifact", arguments={"path": "index.html"}
+            ),
+        )
+    )
+    script.append("Delivered after screenshot checks.")
+
+    llm = _ScriptedVisionLLM(script)
+    msgs = [Message(role="system", content="sys"), Message(role="user", content="build")]
+    events = [
+        ev
+        async for ev in run_agent_loop(
+            llm=llm,
+            tools=tools,
+            messages=msgs,
+            workspace_dir=str(tmp_path),
+            max_steps=total_screenshots + 10,
+            max_tool_calls=200,
+        )
+    ]
+
+    injected = [ev.content for ev in events if isinstance(ev, InjectedMessageEvent)]
+    assert sum("软阈值 18 次" in text for text in injected) == 1
+
+    results_by_id = {
+        ev.tool_call_id: ev for ev in events if isinstance(ev, ToolCallResult)
+    }
+    assert results_by_id["nav-0"].success is True
+    for idx in range(total_screenshots):
+        assert results_by_id[f"shot-{idx}"].success is True
+    assert results_by_id["pub-final"].success is True
+
+
 def test_visual_qa_budget_exempts_root_and_user_referenced_inputs_and_separates_browser_dom_budget(
     tmp_path,
 ):
@@ -494,6 +585,7 @@ def test_visual_qa_budget_exempts_root_and_user_referenced_inputs_and_separates_
         budget.observe_completed_call(
             "managed_browser_take_screenshot", {}, ok, workspace_dir=str(ws)
         )
+    assert budget.post_deliverable_browser_qa_calls == 69
     assert budget.post_deliverable_qa_calls == 0
 
     # Newly user-referenced supplement_chart.png stays classified as an input asset,

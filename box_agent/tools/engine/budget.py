@@ -364,6 +364,8 @@ class ToolBudgetState:
             return
 
         if tool_name == "managed_browser_take_screenshot" and self.browser_on_local_url:
+            if self.visual_deliverable_count() > 0:
+                self.post_deliverable_browser_qa_calls += 1
             self._mark_deliverables_verified(
                 tool_name, arguments, workspace_dir=workspace_dir
             )
