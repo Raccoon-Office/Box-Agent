@@ -334,3 +334,44 @@ def test_stale_green_cache_still_rejects_text_missing_from_actual_pdf(tmp_path, 
     assert refreshed["text_verification"]["pages"][0]["missing_numeric_tokens"] == {"125": 1}
     assert refreshed["reviewed_pages"] == []
     assert all((preview / name).read_bytes() == content for name, content in images.items())
+
+
+def test_preview_cli_returns_publish_when_all_pages_already_passed(tmp_path, monkeypatch, capsys):
+    from pptx import Presentation
+    from pptx.util import Inches
+    import dsl
+    from review import record_review, save_json
+
+    deck = tmp_path / "project"
+    (deck / "slides").mkdir(parents=True)
+    source = deck / "slides/slide_01.xml"
+    source.write_text("original slide 1")
+    pptx = deck / "presentation.pptx"
+    presentation = Presentation()
+    slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+    slide.shapes.add_textbox(Inches(1), Inches(1), Inches(6), Inches(1)).text = "Revenue 125"
+    presentation.save(pptx)
+    digest = file_hash(pptx)
+    preview = deck / "preview"
+    verify.preview_pptx(pptx, preview)
+    manifest = _manifest(pptx, preview)
+    record_review(pptx, preview, [1], "pass", "标题、数字清楚，页面完整。",
+                  [str(preview / manifest["pages"][0]["view_file"])])
+
+    monkeypatch.setattr(sys, "argv", ["dsl.py", "preview", str(pptx)])
+    assert dsl.main() == 0
+    repreview = json.loads(capsys.readouterr().out)
+    assert repreview["visual_review"] == "passed"
+    assert repreview["next_action"] == "publish"
+    assert file_hash(Path(repreview["delivery_path"])) == digest
+
+    save_json(deck / "qa/build.json", {
+        "verification": {"sha256": digest},
+        "slide_source_sha256": {"slides/slide_01.xml": file_hash(source)},
+    })
+    source.write_text("edited slide 1")
+    monkeypatch.setattr(sys, "argv", ["dsl.py", "preview", str(pptx)])
+    assert dsl.main() == 0
+    edited = json.loads(capsys.readouterr().out)
+    assert edited["unbuilt_pages"] == [1]
+    assert edited["next_action"] == "repair_recorded_issues"

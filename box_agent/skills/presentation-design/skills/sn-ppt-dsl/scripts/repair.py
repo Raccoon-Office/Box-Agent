@@ -363,7 +363,7 @@ def validate_pass(pptx: Path, page: int) -> None:
     if not issue or issue["status"] == "closed":
         return
     attempt = _active_attempt(issue) if issue["attempts"] or issue.get("critical_attempt") else None
-    if (not attempt or attempt["status"] != "built"
+    if (issue["status"] != "awaiting_review" or not attempt or attempt["status"] != "built"
             or attempt.get("review_pptx_sha256", attempt["pptx_sha256"]) != file_hash(pptx)):
         raise ValueError(f"第 {page} 页仍有待修问题；须修改源文件、重建 PPTX 并预览后才能记 pass")
 

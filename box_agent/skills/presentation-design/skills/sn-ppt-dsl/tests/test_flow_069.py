@@ -44,6 +44,10 @@ def test_last_review_publishes_and_remaining_pages_have_direct_paths(tmp_path):
     assert result["next_action"] == "publish"
     assert result["pending_pages"] == result["fix_pages"] == []
     assert file_hash(Path(result["delivery_path"])) == digest
+    repreview = cli("preview", pptx)
+    assert repreview["visual_review"] == "passed"
+    assert repreview["next_action"] == "publish"
+    assert file_hash(Path(repreview["delivery_path"])) == digest
     state = json.loads((deck / "task_pack.json").read_text())["state"]
     assert state["status"] == "reviewed" and state["current_stage"] == "delivery"
 

@@ -451,7 +451,7 @@ def main() -> int:
             result["visual_review"] = current_review_status(source)
             from repair import unresolved_issues
             result["repair_issues"] = unresolved_issues(source)
-            if args.command in {"verify", "review"} and result["visual_review"] == "passed" and not result["repair_issues"]:
+            if args.command in {"verify", "preview", "review"} and result["visual_review"] == "passed" and not result["repair_issues"]:
                 from delivery import keep_reviewed
                 report = json.loads((source.parent / "qa" / "visual_review.json").read_text(encoding="utf-8"))
                 if report["source_sha256"] != result["sha256"]:

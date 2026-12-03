@@ -32,7 +32,7 @@ def exhausted_deck(folder):
     return pptx
 
 
-def refresh_evidence(pptx):
+def refresh_evidence(pptx, *, record_fixes: bool = True):
     preview = pptx.parent / "preview"
     preview.mkdir(exist_ok=True)
     (preview / "presentation.pdf").write_bytes(b"%PDF-1.7\nsynthetic preview metadata fixture")
@@ -48,18 +48,20 @@ def refresh_evidence(pptx):
         image.write_bytes(f"synthetic page {page}".encode())
         digest = file_hash(image)
         pages.append({"page": page, "file": image.name, "sha256": digest, "risks": []})
-        issue = record_issue(pptx, page, "标题仍遮住第二行正文", [str(source)], digest,
-                             issue_kind="text_overlap")
-        records.append({"page": page, "status": "fix", "finding": issue["finding"],
-                        "image_sha256": digest,
-                        "evidence_images": [{"file": image.name, "sha256": digest, "scale": "full"}]})
+        if record_fixes:
+            issue = record_issue(pptx, page, "标题仍遮住第二行正文", [str(source)], digest,
+                                 issue_kind="text_overlap")
+            records.append({"page": page, "status": "fix", "finding": issue["finding"],
+                            "image_sha256": digest,
+                            "evidence_images": [{"file": image.name, "sha256": digest, "scale": "full"}]})
     save_json(preview / "manifest.json", {"source_sha256": file_hash(pptx), "pages": pages,
         "batches": [], "contact_sheet": {"file": cover.name, "sha256": file_hash(cover)},
         "slide_count": 2, "risk_pages": [], "text_verification": {"ok": True}})
     save_json(pptx.parent / "qa/build.json", {"verification": {"sha256": file_hash(pptx)},
                                               "slide_source_sha256": sources})
-    save_json(pptx.parent / "qa/visual_review.json", {"source_sha256": file_hash(pptx),
-                                                     "preview_directory": "preview", "page_results": records})
+    if record_fixes:
+        save_json(pptx.parent / "qa/visual_review.json", {"source_sha256": file_hash(pptx),
+                                                         "preview_directory": "preview", "page_results": records})
 
 
 def change_json(path, mutate):
@@ -210,7 +212,7 @@ def test_missing_text_evidence_can_start_correction_but_cannot_mark_pass(tmp_pat
     assert load_ledger(pptx)["issues"]["1"]["status"] == "awaiting_review"
     assert unresolved_status(pptx) == "partial"  # Page 2 remains independently exhausted.
     # Supply metadata for the newly rendered, text-verified presentation.
-    refresh_evidence(pptx)
+    refresh_evidence(pptx, record_fixes=False)
     result = record_review(pptx, pptx.parent / "preview", [1], "pass", "关键数字完整可见",
                            [str(pptx.parent / "preview/slide_01.png")])
     assert result["reviewed_final_pages"] == [1]
@@ -241,7 +243,7 @@ def test_review_current_pptx_after_edit_can_start_critical_without_reverting_sou
     plan = validate_build(pptx)
     pptx.write_bytes(b"now includes the approved existing working-source correction")
     record_build(pptx, plan)
-    refresh_evidence(pptx)
+    refresh_evidence(pptx, record_fixes=False)
     result = record_review(pptx, pptx.parent / "preview", [1], "pass", "新稿标题与正文已分开",
                            [str(pptx.parent / "preview/slide_01.png")])
     assert result["reviewed_final_pages"] == [1]
@@ -279,3 +281,43 @@ def test_legacy_issue_defaults_to_unspecified_and_rejects_unknown_kind(tmp_path)
     with pytest.raises(ValueError, match="未知问题类型"):
         record_issue(pptx, 1, "正文重叠", [str(source)], "image", issue_kind="fake-pass")
     assert begin_repair(pptx, [1])["remaining_attempts"] == {"1": 1}
+
+
+def test_failed_review_after_repair_cannot_pass_without_rebuild(tmp_path):
+    from review import record_review
+
+    folder = tmp_path / "deck"
+    (folder / "slides").mkdir(parents=True)
+    source = folder / "slides/slide_01.xml"
+    source.write_text("original")
+    pptx = folder / "presentation.pptx"
+    pptx.write_bytes(b"original pptx")
+    record_issue(pptx, 1, "正文重叠", [str(source)], "image")
+    begin_repair(pptx, [1])
+    source.write_text("ordinary fix 1")
+    plan = validate_build(pptx)
+    pptx.write_bytes(b"ordinary built 1")
+    record_build(pptx, plan)
+    record_issue(pptx, 1, "仍然重叠", [str(source)], "image-after-1")
+    assert load_ledger(pptx)["issues"]["1"]["status"] == "needs_fix"
+    with pytest.raises(ValueError, match="须修改源文件"):
+        validate_pass(pptx, 1)
+
+    critical_pptx = exhausted_deck(tmp_path / "critical-deck")
+    begin_repair(critical_pptx, [1], critical=True)
+    critical_source = critical_pptx.parent / "slides/slide_01.xml"
+    critical_source.write_text("critical attempt")
+    plan = validate_build(critical_pptx)
+    critical_pptx.write_bytes(b"critical built pptx")
+    record_build(critical_pptx, plan)
+    refresh_evidence(critical_pptx, record_fixes=False)
+    image = str(critical_pptx.parent / "preview/slide_01.png")
+    record_review(critical_pptx, critical_pptx.parent / "preview", [1], "fix", "正文依然被遮挡",
+                  [image], [str(critical_source)], issue_kind="text_overlap")
+    assert load_ledger(critical_pptx)["issues"]["1"]["status"] == "exhausted"
+    with pytest.raises(ValueError, match="须修改源文件"):
+        validate_pass(critical_pptx, 1)
+    with pytest.raises(ValueError, match="须修改源文件"):
+        record_review(critical_pptx, critical_pptx.parent / "preview", [1], "pass", "强行通过", [image])
+    assert load_ledger(critical_pptx)["critical_repair"]["status"] == "awaiting_review"
+    assert unresolved_status(critical_pptx) == "partial"
