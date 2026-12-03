@@ -267,7 +267,7 @@ async def test_latest_user_before_cut_keeps_whitespace_and_attachments_after_reo
     reader = ImageInspectionTool(llm=RecordingLLM(), workspace_dir=str(workspace), native_supported=True,
         allow_full_access=False, permission_engine=PermissionEngine(CapabilityPolicy(session_workspace_root=str(workspace)), workspace))
     for path in (workspace_image, inline_path):
-        read = await reader.execute(image_paths=[str(path)], instruction="inspect the synthetic image", strategy="native")
+        read = await reader.execute(image_paths=[str(path)], question="inspect the synthetic image")
         assert read.success, read.error
         pixels = next(b for b in read.image_content if b["type"] == "input_image")
         with Image.open(BytesIO(base64.b64decode(pixels["data"]))) as actual, Image.open(path) as expected:

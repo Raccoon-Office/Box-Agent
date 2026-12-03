@@ -258,10 +258,9 @@ async def test_runtime_date_updates_only_on_change_across_tool_rounds_and_restar
 @pytest.mark.parametrize("retained_image", [False, True])
 async def test_glm_image_failures_after_model_switch_leave_task_running(tmp_path, retained_image):
     (tmp_path / "slide.png").write_bytes(base64.b64decode(image_block()["data"]))
-    arguments = {"image_paths": ["slide.png"], "instruction": "Describe it."}
-    calls = [ToolCall(id=f"inspect-{strategy}", type="function", function=FunctionCall(
-        name="inspect_images", arguments={**arguments, "strategy": strategy},
-    )) for strategy in ("proxy", "native")]
+    calls = [ToolCall(id=f"inspect-{attempt}", type="function", function=FunctionCall(
+        name="inspect_images", arguments={"image_paths": ["slide.png"], "question": "Describe it."},
+    )) for attempt in (1, 2)]
 
     class SwitchingLLM(RecordingLLM):
         model = "sn-kimi-k3"

@@ -313,8 +313,7 @@ async def test_inspect_images_native_capability_tracks_rebound_main_model(tmp_pa
     supported = await tool.invoke(
         {
             "image_paths": ["slide.png"],
-            "instruction": "Describe it.",
-            "strategy": "native",
+            "question": "Describe it.",
         }
     )
 
@@ -996,7 +995,7 @@ async def test_proxy_provider_error_is_actionable_without_raw_payload(tmp_path, 
     (tmp_path / 'slide.png').write_bytes(_ONE_PIXEL_PNG)
     provider = FailingProvider()
     tool = _tool(tmp_path, provider)
-    result = await tool.execute(image_paths=['slide.png'], instruction='Inspect', strategy='proxy')
+    result = await tool.execute(image_paths=['slide.png'], question='Inspect')
     assert not result.success
     assert result.raw_output['code'] == 'IMAGE_REQUEST_FAILED'
     details = result.raw_output['provider_error']
@@ -1006,7 +1005,7 @@ async def test_proxy_provider_error_is_actionable_without_raw_payload(tmp_path, 
     assert details['requestId'] == 'req-safe-123'
     assert secret not in str(result) and payload not in str(result)
     assert category in result.error and str(status) in result.error
-    again = await tool.execute(image_paths=['slide.png'], instruction='Inspect', strategy='proxy')
+    again = await tool.execute(image_paths=['slide.png'], question='Inspect')
     assert again.raw_output['code'] == 'IMAGE_REQUEST_FAILED'
     assert provider.calls == 2
 
@@ -1025,7 +1024,7 @@ async def test_inspect_own_cua_screenshot_outside_workspace_without_granting_fil
         "media_type": "image/png", "data": base64.b64encode(_ONE_PIXEL_PNG).decode(),
     })
     tool = _tool(workspace, native_supported=True)
-    args = {"image_paths": [reference["path"]], "instruction": "Read screenshot.", "strategy": "native"}
+    args = {"image_paths": [reference["path"]], "question": "Read screenshot."}
     assert not (await tool.invoke(args)).success
     with bind_mcp_result_adapter(binding):
         result = await tool.invoke(args)
@@ -1070,7 +1069,7 @@ async def test_cua_screenshot_read_rejects_changed_or_redirected_bytes(tmp_path,
         binding.sidecar.directory.symlink_to(moved, target_is_directory=True)
     with bind_mcp_result_adapter(binding):
         result = await _tool(workspace, native_supported=True).invoke({
-            "image_paths": [str(image)], "instruction": "Read screenshot.", "strategy": "native",
+            "image_paths": [str(image)], "question": "Read screenshot.",
         })
     assert not result.success
     assert result.image_content is None

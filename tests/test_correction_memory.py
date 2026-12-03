@@ -504,12 +504,12 @@ def test_tool_pipeline_offers_evidence_only_after_a_successful_changed_retry(mgr
 
 
 @pytest.mark.parametrize(("name", "original", "other", "change"), [
-    ("inspect_images", {"image_paths": ["a.png"], "instruction": "check layout", "strategy": "proxy"},
-     {"image_paths": ["b.png"], "instruction": "check layout", "strategy": "native"},
-     {"strategy": "native"}),
-    ("inspect_images", {"image_paths": ["a.png"], "instruction": "check layout", "strategy": "proxy"},
-     {"image_paths": ["a.png"], "instruction": "read caption", "strategy": "native"},
-     {"strategy": "native"}),
+    ("inspect_images", {"image_paths": ["a.png"], "question": "check layout"},
+     {"image_paths": ["b.png"], "question": "check layout"},
+     {"image_paths": ["./a.png"]}),
+    ("inspect_images", {"image_paths": ["a.png"], "question": "check layout"},
+     {"image_paths": ["a.png"], "question": "read caption"},
+     {"image_paths": ["./a.png"]}),
     ("search_files", {"path": ".", "pattern": "contract"}, {"path": ".", "pattern": "invoice"},
      {"limit": 10}),
 ])

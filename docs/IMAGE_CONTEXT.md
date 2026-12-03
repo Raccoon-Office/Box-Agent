@@ -1,6 +1,6 @@
 # Image context and SessionLog persistence
 
-Uploads, `inspect_images(strategy="native")`, and CUA screenshots share one
+Uploads, images delivered by `inspect_images`, and CUA screenshots share one
 session-owned retention policy. CLI, ACP and Python Agent sessions use the
 same configuration:
 
@@ -109,10 +109,9 @@ leaving the source file intact. Animated WebP is inspected using its first
 frame.
 
 `inspect_images` checks the current main-model capability on every invocation:
-omitting strategy selects native only for declared image support; otherwise it
-uses the configured proxy route. Explicit proxy results remain text input to
-the main model; their optional archive is ineligible for automatic injection.
-Explicit `strategy="native"` also requires confirmed image support. A model
+the caller supplies `image_paths` and `question`. The runtime selects direct
+image delivery or the configured vision proxy. Proxy analysis is an ordinary
+text tool result. A model
 switch to an unsupported or unknown binding retires retained images from live
 context while preserving their archived files and the text history. An unseen
 image produces a not-delivered notice. Unsupported inspection returns a tool
@@ -149,8 +148,7 @@ CLI, ACP, image inspection and CUA share `image_input_support()` in
    containment: `sn-kimi-k3`, `openai/gpt-6.1-sol` and dated/provider-specific
    variants match their registered model name. Broad vendor names alone do not.
 4. Otherwise the result is unknown (`None`). Unknown models do not enable
-   automatic CUA screenshot injection, retained image input, or native inspection
-   (including explicit `strategy="native"`). A custom vision model must declare
+   automatic CUA screenshot injection, retained image input, or native inspection. A custom vision model must declare
    image support through the configuration or catalog before using those paths.
    Proxy inspection can still probe an unknown binding; explicit image-support
    rejections are cached for that proxy binding and returned as tool failures.
