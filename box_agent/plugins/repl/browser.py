@@ -87,30 +87,6 @@ def _action_inventory(header: str) -> tuple[tuple[str, ...], int] | None:
     return None
 
 
-def user_tab_receipt(result: ToolResult, operation: str, expected: str | None) -> str | None:
-    """Read the connector-owned field; page text and JS output never grant scope."""
-    try:
-        payload = json.loads(result.content)
-    except (TypeError, ValueError):
-        payload = None
-    binding = None
-    if isinstance(payload, dict) and payload.get("ok") is True and payload.get("source") == "browser_connector":
-        data = payload.get("data")
-        if isinstance(data, dict):
-            container = data.get("metadata") if operation in {
-                "user_browser_read_current_page", "user_browser_open_tab_and_read",
-            } else data
-            if isinstance(container, dict) and "tabBinding" in container:
-                candidate = container.pop("tabBinding")
-                if isinstance(candidate, str) and re.fullmatch(r"[0-9a-f-]{36}:[0-9]{1,12}", candidate):
-                    binding = candidate
-                # The JS facade needs the page data only.
-                result.content = json.dumps(payload, ensure_ascii=False)
-    if expected and binding != expected:
-        raise ValueError("CURRENT_PAGE_INTENT_REQUIRED: connector did not confirm the previous tab")
-    return binding
-
-
 def active_tab_url(result: ToolResult) -> str | None:
     if result.success and not result.permission_request:
         try:
@@ -205,7 +181,12 @@ class BrowserBackend:
                 or payload.get("source") != "browser_connector"
                 or not isinstance(payload.get("data"), dict)):
             raise ValueError("InvalidPageText: expected a user browser connector result")
-        return payload["data"]
+        data = dict(payload["data"])
+        # A chunked response contains only an outline. Preserve the Gateway's
+        # cache identity so its existing read_section tool can retrieve content.
+        if data.get("mode") == "chunked" and isinstance(payload.get("session_id"), str):
+            data["session_id"] = payload["session_id"]
+        return data
 
     def _observe(self, deadline, handle=None):
         expected = self.generation if handle in self.tab_handles else None
@@ -275,6 +256,14 @@ class BrowserBackend:
         if handle not in self.tab_handles:
             raise ValueError("StaleTab: list tabs again and acquire a fresh handle")
         index = self.tab_handles[handle]
+        if sum(tab["url"] == tabs[index]["url"] for tab in tabs) != 1:
+            self.tab_handles.clear()
+            self.invalidate()
+            raise ValueError(
+                "AmbiguousTab: this backend reports only tab indexes and URLs. "
+                "Use the managed_browser_tabs and snapshot tools with a fresh inventory "
+                "for pages sharing a URL; do not reuse this Tab handle."
+            )
         if not tabs[index]["active"]:
             self.invalidate()
             tabs, notice = self._tabs("select", deadline, index=index)

@@ -448,9 +448,10 @@ class SubAgentTool(EventEmittingTool):
             "edit_file, and append_file, restricted to those outputs; pass an explicit "
             "minimal list for other work or an empty list for a tool-free task. Explicit tools "
             "still pass a fail-closed runtime policy: unknown MCP tools and file uploads "
-            "are not delegated. All Browser and CUA tools are parent-only, including "
-            "managed/user browsers, legacy MCP tools and both REPL interfaces. "
-            "Do not delegate GUI work or bypass this restriction through shell/code tools. Image tools require explicit "
+            "are not delegated. Available managed_browser_* tools may be named explicitly; "
+            "each child uses its own managed browser context. User-browser tools, native CUA "
+            "and both REPL interfaces remain parent-only. Do not bypass these restrictions "
+            "through shell/code tools. Image tools require explicit "
             "selection. "
             "`bash` and `execute_code` may be named explicitly when the parent has them. "
             "Bash uses the parent's existing permissions and approval rules; Python "
@@ -513,8 +514,9 @@ class SubAgentTool(EventEmittingTool):
                         "A non-empty "
                         "write_scope also supplies available write_file, edit_file, and "
                         "append_file within that scope. Explicit lists, including [], "
-                        "are never expanded. Browser and CUA tools are parent-only "
-                        "and cannot be delegated, including legacy MCP and REPL tools."
+                        "are never expanded. Available managed_browser_* tools may be named "
+                        "explicitly and run in a child-owned browser context. User-browser "
+                        "tools, native CUA and both REPL interfaces remain parent-only."
                     ),
                     "items": {"type": "string"},
                     "uniqueItems": True,

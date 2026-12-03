@@ -212,6 +212,10 @@ snapshot. After an explicit `await tab.activate()`, use `await tab.getState()`
 to obtain a fresh ref. After closing the page with `await tab.close()`,
 relist before returning to an earlier page.
 
+Named handles backed only by MCP indexes cannot distinguish duplicate URLs.
+On AmbiguousTab, use the compatible managed_browser_tabs inventory and managed
+tools with its fresh index. Do not use the rejected handle for input.
+
 Use `await tab.back(); await tab.getState();` to return through this tab's
 history. Read the snapshot before picking the next ref.
 
@@ -329,6 +333,13 @@ pick the next ref from the new snapshot. The 'current' handle follows the active
 Click and fill take only observed opaque r_ refs as targets. Click/fill return undefined.
 App APIs and dedicated submit are unavailable.
 Do not use click to bypass a required submit authorization.
+Existing tools on the same backend remain available for capabilities absent
+from this REPL. Before starting such work, discover the exact schema: user
+browser_read_section can consume an outline result's session_id and section IDs;
+browser_connector_submit requires confirmed=true and explicit authorization;
+managed tools provide full-page screenshots, network inspection, dragging and
+run_code. Preserve the selected mode/session and take fresh observations/refs
+when changing interfaces. Never replay an uncertain input through another tool.
 Two modes have separate variables and observations. User cookies remain in the
 real browser; managed does not inherit them. After an error verify the outcome in
 the selected channel. Follow Web Access Routing for any route change, respecting

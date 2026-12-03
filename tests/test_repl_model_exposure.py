@@ -1,4 +1,4 @@
-"""REPL-only discovery does not revoke the internal Browser backend."""
+"""Browser REPL discovery preserves compatible tools and retired CUA fences."""
 import json
 from collections import OrderedDict
 from types import SimpleNamespace
@@ -60,12 +60,12 @@ async def test_reset_or_native_repl_alone_does_not_hide_browser_actions(tmp_path
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stable", [True, False])
 @pytest.mark.parametrize("deferred", [True, False])
-async def test_repl_hides_legacy_exact_alias_keyword_server_and_eager_tools(tmp_path, stable, deferred):
+async def test_repl_preserves_browser_tools_and_hides_retired_cua_tools(tmp_path, stable, deferred):
     catalog, manager, search, gui, runtime, agent, engine, binding = setup(tmp_path, stable=stable, deferred=deferred)
     gui[0].aliases = ("old_browser_click",)
     binding.install_agent(agent)
     prepared = engine.prepare_tools()
-    blocked = {t.name for t in gui} | {"ensure_cua_ready"}
+    blocked = {gui[2].name, gui[3].name, "ensure_cua_ready"}
     assert not blocked & {d.name for d in prepared.definitions}
     for query in [dict(tool_names=list(blocked) + ["old_browser_click"]), dict(query="click GUI"),
                   dict(server_name="playwright"), dict(server_name="browser-gateway"),
@@ -75,18 +75,18 @@ async def test_repl_hides_legacy_exact_alias_keyword_server_and_eager_tools(tmp_
     result = json.loads((await search.execute(tool_names=["cua_repl_js", "browser_repl_js", "crm_lookup"])).content)
     assert {t["name"] for t in result["activated"]} == {"cua_repl_js", "browser_repl_js", "crm_lookup"}
     assert not blocked & {json.loads(x)["name"] for x in manager.pending_bootstrap_descriptions()}
-    # A late MCP reconnect must not restore model visibility.
+    # Reconnecting a browser keeps it discoverable under its new generation.
     replacement = FakeMCPTool("managed_browser_click", "playwright", always_load=True)
     catalog.replace_server("playwright", [replacement])
-    assert not json.loads((await search.execute(tool_names=[replacement.name])).content)["activated"]
+    assert json.loads((await search.execute(tool_names=[replacement.name])).content)["activated"]
     assert manager.is_current_target(replacement.name, replacement)
-    assert manager.validate_call(replacement.name, replacement.mcp_generation, replacement)
+    assert manager.validate_call(replacement.name, replacement.mcp_generation, replacement) is None
     binding.close()
-    assert manager.validate_call(replacement.name, replacement.mcp_generation, replacement)
+    assert manager.validate_call(replacement.name, replacement.mcp_generation, replacement) is None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("index", [0, -1])
+@pytest.mark.parametrize("index", [2, 3])
 async def test_previous_refs_and_direct_readiness_are_rejected_after_repl_binding(tmp_path, index):
     _, manager, search, gui, _, agent, engine, binding = setup(tmp_path)
     engine.prepare_tools()

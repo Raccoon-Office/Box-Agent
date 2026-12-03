@@ -17,10 +17,10 @@ from typing import Any
 from anyio import fail_after, move_on_after
 
 from box_agent.tools.base import ToolInvocationContext, ToolResult, check_tool_cancellation
-from box_agent.tools.browser_intent import BrowserToolIntentPolicy
+from box_agent.tools.browser_intent import BrowserToolIntentPolicy, user_tab_receipt
 from box_agent.tools.browser_runtime_scope import current_browser_host_binding
 from box_agent.tools.engine.execution import invoke_tool_once
-from .browser import BrowserBackend, active_tab_url, managed_screenshot, user_tab_receipt
+from .browser import BrowserBackend, active_tab_url, managed_screenshot
 
 
 def native_window_command() -> list[str]:
@@ -113,17 +113,7 @@ class ReplRuntime:
             policy = BrowserToolIntentPolicy.for_turn(
                 current_turn_text=self.turn_text, messages=self.agent.messages,
             )
-            issue = policy.tool_call_error(name, args)
-            if issue:
-                raise ValueError(issue)
-            expected_tab = None
-            if name.startswith("user_browser_") and policy.implicit_continuation:
-                expected_tab = policy.continued_tab
-                if (not expected_tab or name == "user_browser_open_tab_and_read"
-                        or "expected_tab" not in tool.parameters.get("properties", {})):
-                    raise ValueError("CURRENT_PAGE_INTENT_REQUIRED: cannot bind this operation to the "
-                                     "previous tab. Ask the user to confirm the current page.")
-                args = {**args, "expected_tab": expected_tab}
+            args, expected_tab = policy.prepare_call(name, args, tool.parameters)
             # No recursive call_tool, no raw MCP client: retain tool validation,
             # capability gates, leases, cancellation and private host binding.
             with fail_after(max(0.001, deadline - time.monotonic())):

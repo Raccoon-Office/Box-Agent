@@ -17,10 +17,13 @@ def model_tool_filter(
 ) -> Callable[[Tool], bool]:
     from .tools import ReplTool
 
-    hide_browser = require_browser_repl or any(
+    browser_repl_available = any(
         isinstance(tool, ReplTool) and tool.capability == "browser" and not tool.reset
         for tool in tools
     )
+    # REPL adoption is additive. Existing tools retain capabilities that the
+    # facade does not expose and supply explicitly delegated managed browsers.
+    hide_browser = require_browser_repl and not browser_repl_available
     servers = {"computer-use", cua_server}
 
     def allowed(tool: Tool) -> bool:
