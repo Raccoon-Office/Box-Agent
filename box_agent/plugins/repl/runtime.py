@@ -182,6 +182,8 @@ class ReplRuntime:
             cell = realm.cell
             if cell is None or cell["cancelled"].is_set() or self.agent is None:
                 raise ValueError("CellEnded: operation was not dispatched")
+            if capability == "cua":
+                self.cua_service.check_mcp_policy()
             try:
                 check_tool_cancellation()
             except RuntimeError as exc:
@@ -220,10 +222,13 @@ class ReplRuntime:
         realm = self.realms.setdefault(mode or capability, Realm())
         async with realm.lock:
             if capability == "cua":
+                from box_agent.plugins.cua.ready_tool import CuaDisabledByMcp
                 try:
                     if self.cua_service is None:
                         raise RuntimeError("Desktop control is disabled or unavailable")
                     await self.cua_service.prepare()
+                except CuaDisabledByMcp as exc:
+                    return ToolResult(success=False, error=str(exc))
                 except (ValueError, RuntimeError, OSError, asyncio.TimeoutError) as exc:
                     from box_agent.tools.runtime_components import runtime_component_required
                     return runtime_component_required(

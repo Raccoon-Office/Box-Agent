@@ -12,9 +12,14 @@ from .lifecycle import CuaRuntimeManager
 from .runtime.connection import DriverConnection, HOST_RUNTIME_ENV
 
 
+class CuaDisabledByMcp(ValueError):
+    """The user or administrator disabled the legacy desktop control service."""
+
+
 class CuaService:
     def __init__(self, settings: CuaConfig):
         self.settings = settings
+        self.mcp_disabled = False
         runtime = settings.runtime
         assert runtime is not None
         from .pinned_release import installed_pinned_driver
@@ -42,13 +47,19 @@ class CuaService:
         return DriverConnection(self.config.driver_path or "cua-driver", self.adapter.endpoint,
                                 self.config.mode == "external").command()
 
+    def check_mcp_policy(self):
+        if self.mcp_disabled:
+            raise CuaDisabledByMcp("Desktop control is disabled by MCP configuration")
+
     async def prepare(self):
+        self.check_mcp_policy()
         if self.config.enabled:
             from .pinned_release import verify_source
             if not self.config.driver_path:
                 raise RuntimeError("Matching CUA Driver is not installed; run box-agent install-cua "
                                    "or configure the desktop host's matching Driver")
             await asyncio.to_thread(verify_source, Path(self.config.driver_path))
+        self.check_mcp_policy()
         result = await self.manager.ensure_ready()
         if result.state != "ready":
             raise RuntimeError(result.detail or f"CUA runtime is {result.state}")

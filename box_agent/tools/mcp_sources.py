@@ -47,6 +47,7 @@ class ResolvedMcpSources:
     sources: tuple[McpConfigSource, ...]
     servers: dict[str, ResolvedMcpServer]
     conflicts: tuple[str, ...]
+    explicit_disables: frozenset[str] = frozenset()
 
 
 def configured_mcp_sources(primary_path: str) -> tuple[McpConfigSource, ...]:
@@ -178,6 +179,7 @@ def resolve_mcp_sources(
     reserved_names = reserved_names or set()
     resolved: dict[str, ResolvedMcpServer] = {}
     conflicts: list[str] = []
+    explicit_disables: set[str] = set()
     for source in sources:
         managed_defaults: set[str] = set()
         if source_server_overrides is not None and source.owner in source_server_overrides:
@@ -188,6 +190,9 @@ def resolve_mcp_sources(
         else:
             servers, managed_defaults = _read_servers(source)
         for name, config in servers.items():
+            # Preserve user/system opt-outs even when a protected definition wins the name.
+            if source.owner in {"user", "system"} and config.get("disabled") is True:
+                explicit_disables.add(name)
             if source.owner == "user" and name in reserved_names:
                 conflicts.append(f"user:{name} uses a protected server name")
                 continue
@@ -218,4 +223,4 @@ def resolve_mcp_sources(
                 fingerprint=_fingerprint(source, config_id, config, credential_version),
                 managed_default=name in managed_defaults,
             )
-    return ResolvedMcpSources(sources=sources, servers=resolved, conflicts=tuple(conflicts))
+    return ResolvedMcpSources(sources, resolved, tuple(conflicts), frozenset(explicit_disables))

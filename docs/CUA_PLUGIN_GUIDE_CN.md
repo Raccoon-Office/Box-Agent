@@ -22,6 +22,8 @@ CLI 与 REPL 通过用户资源目录中的 `current-repl.json` 找到安装。�
 
 配置示例见 [CUA 插件配置与启动边界](CUA_PLUGIN.md#配置与装配)。独立 CLI 使用 `tools.allow_full_access`，ACP 使用宿主选择的扩展或完整权限。两者均需要启用 MCP、可信 REPL 并能解析 Node。桌面端还需要开启桌面控制。
 
+旧 MCP 配置里，`computer-use` 或 `plugins.cua.server_name` 对应条目的 `disabled: true` 仍然优先，即使桌面宿主开启了 CUA。刷新配置后，已有 REPL 的下一次桌面操作也会被拒绝。移除禁用设置并刷新后，新会话按插件、宿主和会话权限决定是否开放 CUA。
+
 1. 读取 `computer-use` Skill。本次工具列表直接提供 `cua_repl_js` 时，按 schema 传入参数；已有当前 `tool_ref` 时，通过 `call_tool` 调用，把目标参数序列化一次放进字符串 `arguments_json`。缺少入口或引用失效时，先用 `tool_search` 搜索 `cua_repl_js`。
 2. 新会话的第一格可以用 `var app = await cua.getApp("Calculator");` 绑定计算器。每次执行 CUA JS 前都会先检查 Driver 与 daemon。CLI 管理自己的 daemon，external 模式连接桌面宿主的 daemon。
 3. 读取返回的手册和初始窗口状态。下一格可用 `await app.getAXState();` 观察当前窗口。界面改变后用新观察里的元素 ID；坐标操作使用手册指定的截图及坐标空间。
