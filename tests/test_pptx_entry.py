@@ -41,7 +41,7 @@ async def test_entry_exposes_current_modes_without_retired_aliases(loader):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["pptx", "sn-ppt-entry"])
+@pytest.mark.parametrize("name", ["pptx"])
 async def test_mode_entry_progress_does_not_repeat_the_confirmed_choice(loader, name):
     result = await GetSkillTool(loader).invoke({"skill_name": name})
     assert result.success, result.error
@@ -104,8 +104,8 @@ async def test_one_public_presentation_entry_and_exact_hidden_backend_reads(load
     data = catalog.raw_output or json.loads(catalog.content)
     names = {skill["name"] for skill in data["skills"]}
     assert "pptx" in names
-    assert not names.intersection({"ppt-fast", "ppt-router", "sn-ppt-entry", "sn-ppt-standard", "sn-ppt-dazzle", "sn-ppt-design-entry", "sn-ppt-design-story", "sn-ppt-design-tools", "sn-ppt-design-doctor", "sn-ppt-dsl"})
-    for name in ("pptx", "ppt-fast", "sn-ppt-entry", "sn-ppt-standard", "sn-ppt-dazzle", "sn-ppt-design-entry", "sn-ppt-design-story", "sn-ppt-design-tools", "sn-ppt-design-doctor", "sn-ppt-dsl"):
+    assert not names.intersection({"ppt-fast", "ppt-router", "sn-ppt-dazzle", "sn-ppt-design-entry", "sn-ppt-design-story", "sn-ppt-design-tools", "sn-ppt-design-doctor", "sn-ppt-dsl"})
+    for name in ("pptx", "ppt-fast", "sn-ppt-dazzle", "sn-ppt-design-entry", "sn-ppt-design-story", "sn-ppt-design-tools", "sn-ppt-design-doctor", "sn-ppt-dsl"):
         skill = loader.get_skill(name)
         assert skill is not None
         assert skill.allow_override is False
@@ -119,7 +119,7 @@ async def test_disabled_fast_backend_does_not_disable_the_entry_or_other_mode(lo
     (tmp_path / "settings.json").write_text('{"disabledSkillNames":["ppt-fast"]}')
     loader.discover_skills()
     assert (await GetSkillTool(loader).invoke({"skill_name": "pptx"})).success
-    assert (await GetSkillTool(loader).invoke({"skill_name": "sn-ppt-entry"})).success
+    assert (await GetSkillTool(loader).invoke({"skill_name": "sn-ppt-design-entry"})).success
     denied = await GetSkillTool(loader).invoke({"skill_name": "ppt-fast"})
     assert not denied.success
     assert "disabled" in denied.error
@@ -139,10 +139,15 @@ def test_design_pptx_and_html_have_distinct_destinations(loader):
     assert len(destinations) == 3
     assert "ppt-fast" in next(value for key, value in destinations.items() if "`fast`" in key)
     assert "sn-ppt-design-entry" in next(value for key, value in destinations.items() if "新建 PPT/PPTX" in key)
-    assert 'skill_name="sn-ppt-entry"' in next(value for key, value in destinations.items() if "HTML" in key)
+    assert 'skill_name="sn-ppt-design-entry"' in next(value for key, value in destinations.items() if "dazzle" in key)
     design = loader.get_skill("sn-ppt-design-entry").content
-    assert all(f'get_skill(skill_name="{name}")' in design for name in ("sn-ppt-design-story", "sn-ppt-dsl"))
+    assert all(f'get_skill(skill_name="{name}")' in design for name in ("sn-ppt-design-story", "sn-ppt-dsl", "sn-ppt-dazzle"))
     assert "outline_confirmation" in design and "最终 PPTX" in design
+    for contract_term in ("static_html", "html_and_pptx", "present.html", "legacy-html"):
+        assert contract_term in entry
+        assert contract_term in design
+    legacy_ref = (loader.get_skill("sn-ppt-design-entry").skill_path.parent / "references" / "legacy-entry.md").read_text(encoding="utf-8")
+    assert "legacy-html" in legacy_ref and "present.html" in legacy_ref and "static_postprocess" in legacy_ref
 
 
 def test_design_author_receives_native_review_and_figure_selection_instructions(loader):

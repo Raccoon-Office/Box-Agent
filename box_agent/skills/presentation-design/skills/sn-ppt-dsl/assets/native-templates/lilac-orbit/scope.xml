@@ -1,0 +1,111 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="lilac-orbit-scope">
+  <style>
+    <fill>
+      <fillColor color="rgb(252,248,255)" />
+    </fill>
+  </style>
+  <data>
+    <shape id="title" type="text" topLeftX="57" topLeftY="37" width="846" height="58">
+      <content fontFamily="Noto Sans SC" fontSize="42" color="rgb(48,25,77)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <shape id="decision-band" type="rect" topLeftX="57" topLeftY="128" width="846" height="101">
+      <fill>
+        <fillColor color="rgb(63,32,106)" />
+      </fill>
+    </shape>
+    <shape id="decision-edge" type="rect" topLeftX="57" topLeftY="128" width="5" height="101">
+      <fill>
+        <fillColor color="rgb(189,147,239)" />
+      </fill>
+    </shape>
+    <shape id="objective" type="text" topLeftX="80" topLeftY="140" width="765" height="46">
+      <content fontFamily="Noto Sans SC" fontSize="33" color="rgb(252,248,255)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{objective}}</p>
+      </content>
+    </shape>
+    <shape id="scope-limit" type="text" topLeftX="81" topLeftY="192" width="765" height="25">
+      <content fontFamily="Noto Sans SC" fontSize="18" color="rgb(250,240,255)" bold="false" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{scope_limit}}</p>
+      </content>
+    </shape>
+    <shape id="data-heading" type="text" topLeftX="57" topLeftY="264" width="385" height="38">
+      <content fontFamily="Noto Sans SC" fontSize="23" color="rgb(48,25,77)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{data_heading}}</p>
+      </content>
+    </shape>
+    <shape id="evidence-kind" type="text" topLeftX="57" topLeftY="312" width="410" height="30">
+      <content fontFamily="Noto Sans SC" fontSize="21" color="rgb(103,57,160)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{evidence_kind}}</p>
+      </content>
+    </shape>
+    <shape id="sampling-rule" type="text" topLeftX="57" topLeftY="355" width="370" height="48">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(98,77,116)" bold="false" textAlign="left" wrap="true" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{sampling_rule}}</p>
+      </content>
+    </shape>
+    <shape id="known-limit" type="text" topLeftX="57" topLeftY="425" width="409" height="29">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(98,77,116)" bold="false" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{known_limit}}</p>
+      </content>
+    </shape>
+    <line id="scope-divider" startX="478" startY="269" endX="478" endY="480">
+      <border color="rgb(200,176,224)" width="1" dashArray="solid" />
+    </line>
+    <shape id="strategy-heading" type="text" topLeftX="505" topLeftY="264" width="398" height="38">
+      <content fontFamily="Noto Sans SC" fontSize="23" color="rgb(48,25,77)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{strategy_heading}}</p>
+      </content>
+    </shape>
+    <shape id="strategy-swatch-1" type="rect" topLeftX="505" topLeftY="312" width="38" height="37">
+      <fill>
+        <fillColor color="rgb(237,222,250)" />
+      </fill>
+    </shape>
+    <shape id="strategy-1-code" type="text" topLeftX="509" topLeftY="314" width="30" height="32">
+      <content fontFamily="Bahnschrift" fontSize="23" color="rgb(103,57,160)" bold="true" textAlign="center" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{strategy_1_code}}</p>
+      </content>
+    </shape>
+    <shape id="strategy-1-label" type="text" topLeftX="557" topLeftY="312" width="346" height="37">
+      <content fontFamily="Noto Sans SC" fontSize="20" color="rgb(48,25,77)" bold="false" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{strategy_1_label}}</p>
+      </content>
+    </shape>
+    <shape id="strategy-swatch-2" type="rect" topLeftX="505" topLeftY="368" width="38" height="37">
+      <fill>
+        <fillColor color="rgb(237,222,250)" />
+      </fill>
+    </shape>
+    <shape id="strategy-2-code" type="text" topLeftX="509" topLeftY="370" width="30" height="32">
+      <content fontFamily="Bahnschrift" fontSize="23" color="rgb(103,57,160)" bold="true" textAlign="center" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{strategy_2_code}}</p>
+      </content>
+    </shape>
+    <shape id="strategy-2-label" type="text" topLeftX="557" topLeftY="368" width="346" height="37">
+      <content fontFamily="Noto Sans SC" fontSize="20" color="rgb(48,25,77)" bold="false" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{strategy_2_label}}</p>
+      </content>
+    </shape>
+    <shape id="strategy-swatch-3" type="rect" topLeftX="505" topLeftY="424" width="38" height="37">
+      <fill>
+        <fillColor color="rgb(237,222,250)" />
+      </fill>
+    </shape>
+    <shape id="strategy-3-code" type="text" topLeftX="509" topLeftY="426" width="30" height="32">
+      <content fontFamily="Bahnschrift" fontSize="23" color="rgb(103,57,160)" bold="true" textAlign="center" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{strategy_3_code}}</p>
+      </content>
+    </shape>
+    <shape id="strategy-3-label" type="text" topLeftX="557" topLeftY="424" width="346" height="37">
+      <content fontFamily="Noto Sans SC" fontSize="20" color="rgb(48,25,77)" bold="false" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{strategy_3_label}}</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content />
+  </note>
+</slide>

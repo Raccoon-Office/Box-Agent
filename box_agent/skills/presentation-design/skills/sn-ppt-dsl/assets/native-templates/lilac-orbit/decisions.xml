@@ -1,0 +1,131 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="lilac-orbit-decisions">
+  <style>
+    <fill>
+      <fillColor color="rgb(252,248,255)" />
+    </fill>
+  </style>
+  <data>
+    <shape id="title" type="text" topLeftX="57" topLeftY="37" width="846" height="58">
+      <content fontFamily="Noto Sans SC" fontSize="42" color="rgb(48,25,77)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <shape id="pilot-code-tab" type="rect" topLeftX="57" topLeftY="143" width="92" height="112">
+      <fill>
+        <fillColor color="rgb(237,222,250)" />
+      </fill>
+    </shape>
+    <shape id="fallback-code-tab" type="rect" topLeftX="57" topLeftY="279" width="92" height="112">
+      <fill>
+        <fillColor color="rgb(247,239,254)" />
+      </fill>
+    </shape>
+    <shape id="pilot-code" type="text" topLeftX="65" topLeftY="150" width="76" height="95">
+      <content fontFamily="Bahnschrift" fontSize="65" color="rgb(63,32,106)" bold="false" textAlign="center" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{pilot_code}}</p>
+      </content>
+    </shape>
+    <shape id="fallback-code" type="text" topLeftX="65" topLeftY="286" width="76" height="95">
+      <content fontFamily="Bahnschrift" fontSize="65" color="rgb(103,57,160)" bold="false" textAlign="center" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{fallback_code}}</p>
+      </content>
+    </shape>
+    <shape id="pilot-scope" type="text" topLeftX="168" topLeftY="144" width="376" height="27">
+      <content fontFamily="Noto Sans SC" fontSize="18" color="rgb(103,57,160)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{pilot_scope}}</p>
+      </content>
+    </shape>
+    <shape id="pilot-action" type="text" topLeftX="168" topLeftY="174" width="389" height="45">
+      <content fontFamily="Noto Sans SC" fontSize="31" color="rgb(48,25,77)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{pilot_action}}</p>
+      </content>
+    </shape>
+    <shape id="pilot-detail" type="text" topLeftX="169" topLeftY="225" width="389" height="26">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(98,77,116)" bold="false" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{pilot_detail}}</p>
+      </content>
+    </shape>
+    <shape id="fallback-scope" type="text" topLeftX="168" topLeftY="280" width="376" height="27">
+      <content fontFamily="Noto Sans SC" fontSize="18" color="rgb(103,57,160)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{fallback_scope}}</p>
+      </content>
+    </shape>
+    <shape id="fallback-action" type="text" topLeftX="168" topLeftY="310" width="389" height="45">
+      <content fontFamily="Noto Sans SC" fontSize="31" color="rgb(48,25,77)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{fallback_action}}</p>
+      </content>
+    </shape>
+    <shape id="fallback-detail" type="text" topLeftX="169" topLeftY="361" width="389" height="26">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(98,77,116)" bold="false" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{fallback_detail}}</p>
+      </content>
+    </shape>
+    <line id="decision-separator" startX="57" startY="268" endX="554" endY="268">
+      <border color="rgb(200,176,224)" width="1" dashArray="solid" />
+    </line>
+    <shape id="verification-field" type="rect" topLeftX="584" topLeftY="127" width="319" height="303">
+      <fill>
+        <fillColor color="rgb(63,32,106)" />
+      </fill>
+    </shape>
+    <shape id="verification-heading" type="text" topLeftX="609" topLeftY="150" width="249" height="38">
+      <content fontFamily="Noto Sans SC" fontSize="24" color="rgb(252,248,255)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{verification_heading}}</p>
+      </content>
+    </shape>
+    <shape id="check-mark-1" type="rect" topLeftX="609" topLeftY="214" width="14" height="14">
+      <fill>
+        <fillColor color="rgb(63,32,106)" />
+      </fill>
+      <border color="rgb(225,206,247)" width="2" />
+    </shape>
+    <shape id="verification-1" type="text" topLeftX="640" topLeftY="205" width="235" height="35">
+      <content fontFamily="Noto Sans SC" fontSize="22" color="rgb(250,240,255)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{verification_1}}</p>
+      </content>
+    </shape>
+    <line id="check-rule-1" startX="608" startY="250" endX="874" endY="250">
+      <border color="rgb(127,90,168)" width="1" dashArray="solid" />
+    </line>
+    <shape id="check-mark-2" type="rect" topLeftX="609" topLeftY="282" width="14" height="14">
+      <fill>
+        <fillColor color="rgb(63,32,106)" />
+      </fill>
+      <border color="rgb(225,206,247)" width="2" />
+    </shape>
+    <shape id="verification-2" type="text" topLeftX="640" topLeftY="273" width="235" height="35">
+      <content fontFamily="Noto Sans SC" fontSize="22" color="rgb(250,240,255)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{verification_2}}</p>
+      </content>
+    </shape>
+    <line id="check-rule-2" startX="608" startY="318" endX="874" endY="318">
+      <border color="rgb(127,90,168)" width="1" dashArray="solid" />
+    </line>
+    <shape id="check-mark-3" type="rect" topLeftX="609" topLeftY="350" width="14" height="14">
+      <fill>
+        <fillColor color="rgb(63,32,106)" />
+      </fill>
+      <border color="rgb(225,206,247)" width="2" />
+    </shape>
+    <shape id="verification-3" type="text" topLeftX="640" topLeftY="341" width="235" height="35">
+      <content fontFamily="Noto Sans SC" fontSize="22" color="rgb(250,240,255)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{verification_3}}</p>
+      </content>
+    </shape>
+    <line id="check-rule-3" startX="608" startY="386" endX="874" endY="386">
+      <border color="rgb(127,90,168)" width="1" dashArray="solid" />
+    </line>
+    <line id="boundary-rule" startX="57" startY="463" endX="903" endY="463">
+      <border color="rgb(200,176,224)" width="1" dashArray="solid" />
+    </line>
+    <shape id="pilot-boundary" type="text" topLeftX="57" topLeftY="471" width="846" height="29">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(98,77,116)" bold="false" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{pilot_boundary}}</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content />
+  </note>
+</slide>

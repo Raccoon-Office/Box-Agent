@@ -1,0 +1,103 @@
+{
+  "schema": "ppt_native_template_slots_v1",
+  "template_id": "wine-editorial.threshold-example",
+  "slots": {
+    "threshold_rule": {
+      "type": "text",
+      "max_chars": 46,
+      "max_lines": 1
+    },
+    "case_label": {
+      "type": "text",
+      "max_chars": 14,
+      "max_lines": 1
+    },
+    "version_label": {
+      "type": "text",
+      "max_chars": 10,
+      "max_lines": 1
+    },
+    "comparison_arrow": {
+      "type": "text",
+      "max_chars": 1,
+      "max_lines": 1
+    },
+    "case_status": {
+      "type": "text",
+      "max_chars": 23,
+      "max_lines": 1
+    },
+    "case_action": {
+      "type": "text",
+      "max_chars": 16,
+      "max_lines": 1
+    },
+    "rollup_label": {
+      "type": "text",
+      "max_chars": 18,
+      "max_lines": 1
+    },
+    "net_label": {
+      "type": "text",
+      "max_chars": 12,
+      "max_lines": 1
+    },
+    "rollup_boundary": {
+      "type": "text",
+      "max_chars": 13,
+      "max_lines": 1
+    },
+    "guardrail_label": {
+      "type": "text",
+      "max_chars": 6,
+      "max_lines": 1
+    },
+    "guardrail": {
+      "type": "text",
+      "max_chars": 40,
+      "max_lines": 1
+    },
+    "source": {
+      "type": "text",
+      "max_chars": 61,
+      "max_lines": 1
+    }
+  },
+  "notes": {
+    "type": "notes",
+    "max_paragraphs": 10,
+    "max_chars": 4000
+  },
+  "chart": {
+    "type": "native_chart",
+    "categories": 3,
+    "input_series": 2,
+    "mode": "paired",
+    "series_order": [
+      "before",
+      "after"
+    ],
+    "value_range": [
+      0,
+      999
+    ],
+    "max_category_chars": 7,
+    "max_series_chars": 10,
+    "generated_content": [
+      "categories",
+      "before and after totals",
+      "net and category deltas"
+    ],
+    "input_scope": "同一月份三个产品的旧版与新版数，待判断单品列第一",
+    "delta_colors": {
+      "negative": "rgb(116,38,60)",
+      "positive": "rgb(48,89,82)",
+      "zero": "rgb(106,81,77)"
+    }
+  },
+  "title": {
+    "type": "text",
+    "max_chars": 20,
+    "max_lines": 1
+  }
+}

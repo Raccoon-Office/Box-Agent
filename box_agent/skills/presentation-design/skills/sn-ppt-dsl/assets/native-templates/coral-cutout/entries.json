@@ -1,0 +1,64 @@
+{
+  "entries": [
+    {
+      "status": "native_template",
+      "roles": [
+        "process",
+        "rules"
+      ],
+      "scenarios": [
+        "engineering",
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_path": "coral-cutout/fallback.jpg",
+      "tags": [
+        "原生",
+        "可编辑"
+      ],
+      "id": "coral-cutout",
+      "kind": "family",
+      "title": "珊瑚剪纸行动",
+      "description": "暖色斜切纸片合流，接入双色执行区与特定工况示例",
+      "preview_quality": "family_preview"
+    },
+    {
+      "status": "native_template",
+      "roles": [
+        "process",
+        "rules"
+      ],
+      "scenarios": [
+        "engineering",
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_path": "coral-cutout/fallback.jpg",
+      "tags": [
+        "原生",
+        "可编辑"
+      ],
+      "id": "coral-cutout.fallback",
+      "kind": "layout",
+      "family_id": "coral-cutout",
+      "title": "珊瑚剪纸行动 · 越界触发",
+      "description": "暖色斜切纸片合流，接入双色执行区与特定工况示例",
+      "preview_quality": "exact_preview",
+      "source_path": "coral-cutout/fallback.xml",
+      "slot_schema_path": "coral-cutout/fallback.slots.json",
+      "capability": {
+        "template_id": "coral-cutout.fallback"
+      }
+    }
+  ]
+}

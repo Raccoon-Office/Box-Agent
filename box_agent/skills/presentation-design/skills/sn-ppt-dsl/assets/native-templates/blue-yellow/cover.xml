@@ -1,0 +1,323 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="cover">
+  <style>
+    <fill>
+      <fillColor color="linear-gradient(117deg,rgba(24,63,209,1) 0%,rgba(12,34,84,1) 100%)" />
+    </fill>
+  </style>
+  <data>
+    <line startX="47" startY="26" endX="926" endY="26" id="cover-00">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="34" startY="513" endX="913" endY="513" id="cover-01">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="34" startY="39" endX="34" endY="47" id="cover-02">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="926" startY="26" endX="926" endY="47" id="cover-03">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="34" startY="492" endX="34" endY="513" id="cover-04">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="926" startY="492" endX="926" endY="500" id="cover-05">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="58" startY="26" endX="58" endY="35" id="cover-06">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="92" startY="26" endX="92" endY="30" id="cover-07">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="126" startY="26" endX="126" endY="30" id="cover-08">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="160" startY="26" endX="160" endY="35" id="cover-09">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="194" startY="26" endX="194" endY="30" id="cover-10">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="228" startY="26" endX="228" endY="30" id="cover-11">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="262" startY="26" endX="262" endY="35" id="cover-12">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="296" startY="26" endX="296" endY="30" id="cover-13">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="330" startY="26" endX="330" endY="30" id="cover-14">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="364" startY="26" endX="364" endY="35" id="cover-15">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="639" startY="504" endX="639" endY="513" id="cover-16">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="668" startY="504" endX="668" endY="508" id="cover-17">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="697" startY="504" endX="697" endY="508" id="cover-18">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="726" startY="504" endX="726" endY="513" id="cover-19">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="755" startY="504" endX="755" endY="508" id="cover-20">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="784" startY="504" endX="784" endY="508" id="cover-21">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="813" startY="504" endX="813" endY="513" id="cover-22">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="842" startY="504" endX="842" endY="508" id="cover-23">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="871" startY="504" endX="871" endY="508" id="cover-24">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="900" startY="504" endX="900" endY="513" id="cover-25">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <shape type="rect" topLeftX="34" topLeftY="26" width="10" height="10" id="cover-26">
+      <fill>
+        <fillColor color="rgb(255,218,41)" />
+      </fill>
+    </shape>
+    <shape type="rect" topLeftX="916" topLeftY="503" width="10" height="10" id="cover-27">
+      <fill>
+        <fillColor color="rgb(255,218,41)" />
+      </fill>
+    </shape>
+    <line startX="537" startY="58" endX="537" endY="482" id="cover-28">
+      <border color="rgb(84,114,217)" width="1" />
+    </line>
+    <line startX="570" startY="61" endX="570" endY="69" id="cover-29">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="592" startY="61" endX="592" endY="65" id="cover-30">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="614" startY="61" endX="614" endY="65" id="cover-31">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="636" startY="61" endX="636" endY="69" id="cover-32">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="658" startY="61" endX="658" endY="65" id="cover-33">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="680" startY="61" endX="680" endY="65" id="cover-34">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="702" startY="61" endX="702" endY="69" id="cover-35">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="724" startY="61" endX="724" endY="65" id="cover-36">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="746" startY="61" endX="746" endY="65" id="cover-37">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="768" startY="61" endX="768" endY="69" id="cover-38">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="790" startY="61" endX="790" endY="65" id="cover-39">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="812" startY="61" endX="812" endY="65" id="cover-40">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="834" startY="61" endX="834" endY="69" id="cover-41">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="856" startY="61" endX="856" endY="65" id="cover-42">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="878" startY="61" endX="878" endY="65" id="cover-43">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <line startX="900" startY="61" endX="900" endY="69" id="cover-44">
+      <border color="rgb(94,122,200)" width="1" />
+    </line>
+    <shape type="rect" topLeftX="60" topLeftY="117" width="72" height="4" id="cover-45">
+      <fill>
+        <fillColor color="rgb(255,218,41)" />
+      </fill>
+    </shape>
+    <shape type="rect" topLeftX="136" topLeftY="117" width="46" height="4" id="cover-46">
+      <fill>
+        <fillColor color="rgb(135,215,255)" />
+      </fill>
+    </shape>
+    <shape type="rect" topLeftX="186" topLeftY="117" width="16" height="4" id="cover-47">
+      <fill>
+        <fillColor color="rgb(255,255,255)" />
+      </fill>
+    </shape>
+    <shape type="text" topLeftX="55" topLeftY="150" width="460" height="79" id="cover-48">
+      <content fontFamily="Microsoft YaHei" fontSize="53" color="rgb(255,255,255)" bold="true" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="59" topLeftY="238" width="389" height="51" id="cover-49">
+      <content fontFamily="Noto Sans CJK SC" fontSize="28" color="rgb(201,225,255)" bold="false" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{subtitle}}</p>
+      </content>
+    </shape>
+    <line startX="61" startY="327" endX="501" endY="327" id="cover-50">
+      <border color="rgb(126,157,238)" width="1" />
+    </line>
+    <shape type="rect" topLeftX="61" topLeftY="347" width="174" height="70" id="cover-51">
+      <fill>
+        <fillColor color="rgb(18,47,128)" />
+      </fill>
+    </shape>
+    <shape type="rect" topLeftX="61" topLeftY="347" width="174" height="3" id="cover-52">
+      <fill>
+        <fillColor color="rgb(135,215,255)" />
+      </fill>
+    </shape>
+    <shape type="text" topLeftX="74" topLeftY="357" width="143" height="21" id="cover-53">
+      <content fontFamily="Noto Sans CJK SC" fontSize="12" color="rgb(212,231,255)" bold="true" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{before_label}}</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="74" topLeftY="378" width="148" height="30" id="cover-54">
+      <content fontFamily="Aptos" fontSize="21" color="rgb(255,255,255)" bold="true" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{before_value}}</p>
+      </content>
+    </shape>
+    <shape type="rect" topLeftX="276" topLeftY="347" width="174" height="70" id="cover-55">
+      <fill>
+        <fillColor color="rgb(35,78,204)" />
+      </fill>
+    </shape>
+    <shape type="rect" topLeftX="276" topLeftY="347" width="174" height="3" id="cover-56">
+      <fill>
+        <fillColor color="rgb(255,218,41)" />
+      </fill>
+    </shape>
+    <shape type="text" topLeftX="289" topLeftY="357" width="143" height="21" id="cover-57">
+      <content fontFamily="Noto Sans CJK SC" fontSize="12" color="rgb(212,231,255)" bold="true" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{after_label}}</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="289" topLeftY="378" width="148" height="30" id="cover-58">
+      <content fontFamily="Aptos" fontSize="21" color="rgb(255,255,255)" bold="true" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{after_value}}</p>
+      </content>
+    </shape>
+    <line startX="61" startY="456" endX="501" endY="456" id="cover-59">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="61" startY="468" endX="501" endY="468" id="cover-60">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="61" startY="480" endX="501" endY="480" id="cover-61">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="61" startY="492" endX="501" endY="492" id="cover-62">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="61" startY="456" endX="61" endY="492" id="cover-63">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="83" startY="456" endX="83" endY="492" id="cover-64">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="105" startY="456" endX="105" endY="492" id="cover-65">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="127" startY="456" endX="127" endY="492" id="cover-66">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="149" startY="456" endX="149" endY="492" id="cover-67">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="171" startY="456" endX="171" endY="492" id="cover-68">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="193" startY="456" endX="193" endY="492" id="cover-69">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="215" startY="456" endX="215" endY="492" id="cover-70">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="237" startY="456" endX="237" endY="492" id="cover-71">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="259" startY="456" endX="259" endY="492" id="cover-72">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="281" startY="456" endX="281" endY="492" id="cover-73">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="303" startY="456" endX="303" endY="492" id="cover-74">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="325" startY="456" endX="325" endY="492" id="cover-75">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="347" startY="456" endX="347" endY="492" id="cover-76">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="369" startY="456" endX="369" endY="492" id="cover-77">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="391" startY="456" endX="391" endY="492" id="cover-78">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="413" startY="456" endX="413" endY="492" id="cover-79">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="435" startY="456" endX="435" endY="492" id="cover-80">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="457" startY="456" endX="457" endY="492" id="cover-81">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="479" startY="456" endX="479" endY="492" id="cover-82">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <line startX="501" startY="456" endX="501" endY="492" id="cover-83">
+      <border color="rgb(85,113,190)" width="1" />
+    </line>
+    <shape type="rect" topLeftX="906" topLeftY="104" width="18" height="333" id="cover-84">
+      <fill>
+        <fillColor color="rgb(255,218,41)" />
+      </fill>
+    </shape>
+    <shape type="rect" topLeftX="570" topLeftY="433" width="336" height="5" id="cover-85">
+      <fill>
+        <fillColor color="rgb(135,215,255)" />
+      </fill>
+    </shape>
+    <shape type="rect" topLeftX="570" topLeftY="88" width="19" height="4" id="cover-86">
+      <fill>
+        <fillColor color="rgb(255,218,41)" />
+      </fill>
+    </shape>
+    <shape type="rect" topLeftX="570" topLeftY="92" width="4" height="17" id="cover-87">
+      <fill>
+        <fillColor color="rgb(255,218,41)" />
+      </fill>
+    </shape>
+    <img topLeftX="578" topLeftY="96" width="322" height="331" src="{{media_src}}" id="cover-88">
+      <crop type="rect" />
+    </img>
+    <shape type="text" topLeftX="578" topLeftY="448" width="322" height="22" id="cover-89">
+      <content fontFamily="Noto Sans CJK SC" fontSize="12" color="rgb(201,225,255)" bold="false" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{media_caption}}</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content />
+  </note>
+</slide>

@@ -1,0 +1,130 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="lilac-orbit-thresholds">
+  <style>
+    <fill>
+      <fillColor color="linear-gradient(128deg,rgba(251,247,255,1) 0%,rgba(245,235,255,1) 54%,rgba(229,214,249,1) 100%)" />
+    </fill>
+  </style>
+  <data>
+    <shape id="title" type="text" topLeftX="57" topLeftY="39" width="841" height="58">
+      <content fontFamily="Noto Sans SC" fontSize="42" color="rgb(48,25,77)" bold="true" textAlign="left" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <shape id="peak-orbit" type="ellipse" topLeftX="154" topLeftY="156" width="180" height="180">
+      <fill>
+        <fillColor color="rgb(255,252,255)" />
+      </fill>
+      <border color="rgb(103,57,160)" width="5" />
+    </shape>
+    <shape id="temperature-orbit" type="ellipse" topLeftX="626" topLeftY="156" width="180" height="180">
+      <fill>
+        <fillColor color="rgb(255,252,255)" />
+      </fill>
+      <border color="rgb(103,57,160)" width="5" />
+    </shape>
+    <shape id="peak-name" type="text" topLeftX="98" topLeftY="114" width="292" height="34">
+      <content fontFamily="Noto Sans SC" fontSize="23" color="rgb(48,25,77)" bold="true" textAlign="center" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{peak_name}}</p>
+      </content>
+    </shape>
+    <shape id="temperature-name" type="text" topLeftX="570" topLeftY="114" width="292" height="34">
+      <content fontFamily="Noto Sans SC" fontSize="23" color="rgb(48,25,77)" bold="true" textAlign="center" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{temperature_name}}</p>
+      </content>
+    </shape>
+    <shape id="peak-limit" type="text" topLeftX="162" topLeftY="182" width="164" height="78">
+      <content fontFamily="Bahnschrift" fontSize="63" color="rgb(103,57,160)" bold="false" textAlign="center" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{peak_limit}}</p>
+      </content>
+    </shape>
+    <shape id="temperature-limit" type="text" topLeftX="633" topLeftY="184" width="166" height="75">
+      <content fontFamily="Bahnschrift" fontSize="56" color="rgb(103,57,160)" bold="false" textAlign="center" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{temperature_limit}}</p>
+      </content>
+    </shape>
+    <shape id="peak-unit" type="text" topLeftX="181" topLeftY="263" width="126" height="34">
+      <content fontFamily="Bahnschrift" fontSize="25" color="rgb(91,68,109)" bold="false" textAlign="center" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{peak_unit}}</p>
+      </content>
+    </shape>
+    <shape id="temperature-unit" type="text" topLeftX="653" topLeftY="263" width="126" height="34">
+      <content fontFamily="Bahnschrift" fontSize="25" color="rgb(91,68,109)" bold="false" textAlign="center" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{temperature_unit}}</p>
+      </content>
+    </shape>
+    <shape id="peak-passed" type="text" topLeftX="158" topLeftY="298" width="172" height="26">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(103,57,160)" bold="true" textAlign="center" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{peak_passed}}</p>
+      </content>
+    </shape>
+    <shape id="temperature-passed" type="text" topLeftX="630" topLeftY="298" width="172" height="26">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(103,57,160)" bold="true" textAlign="center" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{temperature_passed}}</p>
+      </content>
+    </shape>
+    <shape id="peak-definition" type="text" topLeftX="58" topLeftY="351" width="372" height="27">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(91,68,109)" bold="false" textAlign="center" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{peak_definition}}</p>
+      </content>
+    </shape>
+    <shape id="temperature-definition" type="text" topLeftX="530" topLeftY="351" width="372" height="27">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(91,68,109)" bold="false" textAlign="center" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{temperature_definition}}</p>
+      </content>
+    </shape>
+    <shape id="peak-failed" type="text" topLeftX="108" topLeftY="381" width="272" height="25">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(115,77,107)" bold="false" textAlign="center" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{peak_failed}}</p>
+      </content>
+    </shape>
+    <shape id="temperature-failed" type="text" topLeftX="580" topLeftY="381" width="272" height="25">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(115,77,107)" bold="false" textAlign="center" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{temperature_failed}}</p>
+      </content>
+    </shape>
+    <line id="peak-lead" startX="335" startY="245" endX="385" endY="245">
+      <border color="rgb(103,57,160)" width="2" dashArray="solid" />
+    </line>
+    <line id="temperature-lead" startX="625" startY="245" endX="575" endY="245">
+      <border color="rgb(103,57,160)" width="2" dashArray="solid" />
+    </line>
+    <line id="peak-convergence" startX="385" startY="245" endX="480" endY="411">
+      <border color="rgb(103,57,160)" width="2" dashArray="solid" />
+    </line>
+    <line id="temperature-convergence" startX="575" startY="245" endX="480" endY="411">
+      <border color="rgb(103,57,160)" width="2" dashArray="solid" />
+    </line>
+    <line id="junction-output" startX="480" startY="414" endX="480" endY="433">
+      <border color="rgb(103,57,160)" width="2" dashArray="solid" />
+    </line>
+    <shape id="junction" type="ellipse" topLeftX="474" topLeftY="405" width="12" height="12">
+      <fill>
+        <fillColor color="rgb(103,57,160)" />
+      </fill>
+    </shape>
+    <shape id="admission" type="round-rect" topLeftX="323" topLeftY="433" width="314" height="57" presetHandlers="23">
+      <fill>
+        <fillColor color="rgb(103,57,160)" />
+      </fill>
+    </shape>
+    <shape id="admission-divider" type="rect" topLeftX="453" topLeftY="449" width="1" height="26">
+      <fill>
+        <fillColor color="rgb(166,134,212)" />
+      </fill>
+    </shape>
+    <shape id="gate" type="text" topLeftX="339" topLeftY="445" width="103" height="33">
+      <content fontFamily="Noto Sans SC" fontSize="19" color="rgb(255,252,255)" bold="true" textAlign="center" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{gate}}</p>
+      </content>
+    </shape>
+    <shape id="outcome" type="text" topLeftX="466" topLeftY="441" width="154" height="41">
+      <content fontFamily="Noto Sans SC" fontSize="28" color="rgb(255,252,255)" bold="true" textAlign="center" wrap="false" lineSpacing="multiple:1.08" verticalAlign="middle">
+        <p>{{outcome}}</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content />
+  </note>
+</slide>

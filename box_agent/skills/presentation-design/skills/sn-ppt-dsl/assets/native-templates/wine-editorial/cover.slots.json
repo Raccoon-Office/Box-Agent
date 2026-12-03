@@ -1,0 +1,87 @@
+{
+  "schema": "ppt_native_template_slots_v1",
+  "template_id": "wine-editorial.cover",
+  "slots": {
+    "kicker": {
+      "type": "text",
+      "max_chars": 22,
+      "max_lines": 1
+    },
+    "version_line": {
+      "type": "text",
+      "max_chars": 38,
+      "max_lines": 1
+    },
+    "alert_action": {
+      "type": "text",
+      "max_chars": 11,
+      "max_lines": 1
+    },
+    "alert_value": {
+      "type": "text",
+      "max_chars": 6,
+      "max_lines": 1
+    },
+    "net_label": {
+      "type": "text",
+      "max_chars": 10,
+      "max_lines": 1
+    },
+    "net_value": {
+      "type": "text",
+      "max_chars": 7,
+      "max_lines": 1
+    },
+    "net_context": {
+      "type": "text",
+      "max_chars": 13,
+      "max_lines": 1
+    },
+    "alert_one": {
+      "type": "text",
+      "max_chars": 14,
+      "max_lines": 1
+    },
+    "alert_two": {
+      "type": "text",
+      "max_chars": 14,
+      "max_lines": 1
+    },
+    "alert_support": {
+      "type": "text",
+      "max_chars": 23,
+      "max_lines": 1
+    },
+    "source": {
+      "type": "text",
+      "max_chars": 48,
+      "max_lines": 1
+    }
+  },
+  "notes": {
+    "type": "notes",
+    "max_paragraphs": 10,
+    "max_chars": 4000
+  },
+  "title": {
+    "type": "text",
+    "max_chars": 10,
+    "max_lines": 1
+  },
+  "media": {
+    "type": "media",
+    "required": true,
+    "width": 872,
+    "height": 270,
+    "crop": "cover",
+    "roles": [
+      "fact_photo",
+      "scene_illustration"
+    ],
+    "caption": {
+      "type": "text",
+      "max_chars": 22,
+      "max_lines": 1
+    }
+  }
+}

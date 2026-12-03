@@ -1,0 +1,236 @@
+{
+  "entries": [
+    {
+      "status": "native_template",
+      "roles": [
+        "comparison",
+        "cover",
+        "criteria",
+        "decision",
+        "evidence",
+        "process",
+        "rules",
+        "summary",
+        "table"
+      ],
+      "scenarios": [
+        "engineering",
+        "business"
+      ],
+      "image_use": [
+        "image",
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_path": "lilac-orbit/thresholds.jpg",
+      "tags": [
+        "原生",
+        "可编辑"
+      ],
+      "id": "lilac-orbit",
+      "kind": "family",
+      "title": "薰衣草环形判定",
+      "description": "薰衣草工程评审版式，含长题封面、证据、门槛、流程与关键决定",
+      "preview_quality": "family_preview"
+    },
+    {
+      "status": "native_template",
+      "roles": [
+        "criteria",
+        "comparison"
+      ],
+      "scenarios": [
+        "engineering",
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_path": "lilac-orbit/thresholds.jpg",
+      "tags": [
+        "原生",
+        "可编辑"
+      ],
+      "id": "lilac-orbit.thresholds",
+      "kind": "layout",
+      "family_id": "lilac-orbit",
+      "title": "薰衣草环形判定 · 双门槛准入",
+      "description": "浅紫渐变下的两枚独立阈值环，汇合到同时满足的准入结果",
+      "preview_quality": "exact_preview",
+      "source_path": "lilac-orbit/thresholds.xml",
+      "slot_schema_path": "lilac-orbit/thresholds.slots.json",
+      "capability": {
+        "template_id": "lilac-orbit.thresholds"
+      }
+    },
+    {
+      "status": "native_template",
+      "roles": [
+        "cover"
+      ],
+      "scenarios": [
+        "engineering",
+        "business"
+      ],
+      "image_use": [
+        "image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_path": "lilac-orbit/cover.jpg",
+      "tags": [
+        "原生",
+        "可编辑"
+      ],
+      "id": "lilac-orbit.cover",
+      "kind": "layout",
+      "family_id": "lilac-orbit",
+      "title": "长标题工程封面",
+      "description": "保留完整长题，原生右图与合成来源",
+      "preview_quality": "exact_preview",
+      "source_path": "lilac-orbit/cover.xml",
+      "slot_schema_path": "lilac-orbit/cover.slots.json",
+      "capability": {
+        "template_id": "lilac-orbit.cover"
+      }
+    },
+    {
+      "status": "native_template",
+      "roles": [
+        "evidence",
+        "comparison"
+      ],
+      "scenarios": [
+        "engineering",
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_path": "lilac-orbit/scope.jpg",
+      "tags": [
+        "原生",
+        "可编辑"
+      ],
+      "id": "lilac-orbit.scope",
+      "kind": "layout",
+      "family_id": "lilac-orbit",
+      "title": "试行边界与策略分组",
+      "description": "先立决策边界，再区分证据范围和策略身份",
+      "preview_quality": "exact_preview",
+      "source_path": "lilac-orbit/scope.xml",
+      "slot_schema_path": "lilac-orbit/scope.slots.json",
+      "capability": {
+        "template_id": "lilac-orbit.scope"
+      }
+    },
+    {
+      "status": "native_template",
+      "roles": [
+        "table",
+        "criteria"
+      ],
+      "scenarios": [
+        "engineering",
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_path": "lilac-orbit/evidence-matrix.jpg",
+      "tags": [
+        "原生",
+        "可编辑"
+      ],
+      "id": "lilac-orbit.evidence-matrix",
+      "kind": "layout",
+      "family_id": "lilac-orbit",
+      "title": "三工况判定证据",
+      "description": "三组九行原生状态表和可替换双指标证据",
+      "preview_quality": "exact_preview",
+      "source_path": "lilac-orbit/evidence-matrix.xml",
+      "slot_schema_path": "lilac-orbit/evidence-matrix.slots.json",
+      "capability": {
+        "template_id": "lilac-orbit.evidence-matrix"
+      }
+    },
+    {
+      "status": "native_template",
+      "roles": [
+        "process",
+        "rules"
+      ],
+      "scenarios": [
+        "engineering",
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_path": "lilac-orbit/fallback.jpg",
+      "tags": [
+        "原生",
+        "可编辑"
+      ],
+      "id": "lilac-orbit.fallback",
+      "kind": "layout",
+      "family_id": "lilac-orbit",
+      "title": "双路触发与保守回退",
+      "description": "任一触发先停止，再切换同工况合格方案",
+      "preview_quality": "exact_preview",
+      "source_path": "lilac-orbit/fallback.xml",
+      "slot_schema_path": "lilac-orbit/fallback.slots.json",
+      "capability": {
+        "template_id": "lilac-orbit.fallback"
+      }
+    },
+    {
+      "status": "native_template",
+      "roles": [
+        "summary",
+        "decision"
+      ],
+      "scenarios": [
+        "engineering",
+        "business"
+      ],
+      "image_use": [
+        "no_image"
+      ],
+      "density": [
+        "medium"
+      ],
+      "preview_path": "lilac-orbit/decisions.jpg",
+      "tags": [
+        "原生",
+        "可编辑"
+      ],
+      "id": "lilac-orbit.decisions",
+      "kind": "layout",
+      "family_id": "lilac-orbit",
+      "title": "特定工况选择与验证",
+      "description": "两项工况建议对照，并列验证清单",
+      "preview_quality": "exact_preview",
+      "source_path": "lilac-orbit/decisions.xml",
+      "slot_schema_path": "lilac-orbit/decisions.slots.json",
+      "capability": {
+        "template_id": "lilac-orbit.decisions"
+      }
+    }
+  ]
+}

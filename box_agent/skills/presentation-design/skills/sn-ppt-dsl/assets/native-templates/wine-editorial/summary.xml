@@ -1,0 +1,97 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="summary">
+  <style>
+    <fill>
+      <fillColor color="rgb(253,248,240)" />
+    </fill>
+  </style>
+  <data>
+    <line id="masthead-rule" startX="46" startY="43" endX="72" endY="43">
+      <border color="rgb(116,38,60)" width="2" dashArray="solid" />
+    </line>
+    <shape id="kicker" topLeftX="84" topLeftY="30" width="817" height="25" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="15" color="rgb(116,38,60)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{kicker}}</p>
+      </content>
+    </shape>
+    <shape id="title" topLeftX="45" topLeftY="63" width="870" height="61" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="40" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <shape id="subtitle" topLeftX="46" topLeftY="125" width="869" height="30" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{subtitle}}</p>
+      </content>
+    </shape>
+    <line id="primary-rule" startX="46" startY="178" endX="588" endY="178">
+      <border color="rgb(116,38,60)" width="2" dashArray="solid" />
+    </line>
+    <shape id="primary-label" topLeftX="46" topLeftY="188" width="541" height="30" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(116,38,60)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{primary_label}}</p>
+      </content>
+    </shape>
+    <shape id="primary-action" topLeftX="44" topLeftY="218" width="543" height="78" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="30" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="true">
+        <p>{{primary_action}}</p>
+      </content>
+    </shape>
+    <shape id="first-evidence" topLeftX="46" topLeftY="316" width="250" height="35" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="24" color="rgb(116,38,60)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{first_evidence}}</p>
+      </content>
+    </shape>
+    <shape id="second-evidence" topLeftX="310" topLeftY="316" width="276" height="35" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="24" color="rgb(116,38,60)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{second_evidence}}</p>
+      </content>
+    </shape>
+    <line id="primary-close" startX="46" startY="380" endX="587" endY="380">
+      <border color="rgb(220,201,197)" width="1" dashArray="solid" />
+    </line>
+    <shape id="secondary-paper" topLeftX="622" topLeftY="177" width="293" height="204" type="rect">
+      <fill>
+        <fillColor color="rgb(116,38,60)" />
+      </fill>
+    </shape>
+    <shape id="secondary-label" topLeftX="640" topLeftY="193" width="257" height="28" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(252,231,232)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{secondary_label}}</p>
+      </content>
+    </shape>
+    <shape id="secondary-action" topLeftX="639" topLeftY="231" width="253" height="77" type="text">
+      <content fontFamily="Noto Serif SC" fontSize="30" color="rgb(255,255,255)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="true">
+        <p>{{secondary_action}}</p>
+      </content>
+    </shape>
+    <shape id="secondary-detail" topLeftX="641" topLeftY="312" width="252" height="52" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(252,231,232)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="true">
+        <p>{{secondary_detail}}</p>
+      </content>
+    </shape>
+    <shape id="approval-paper" topLeftX="46" topLeftY="421" width="869" height="65" type="rect">
+      <fill>
+        <fillColor color="rgb(246,228,225)" />
+      </fill>
+    </shape>
+    <shape id="approval-label" topLeftX="61" topLeftY="438" width="137" height="32" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="19" color="rgb(116,38,60)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{approval_label}}</p>
+      </content>
+    </shape>
+    <shape id="approval-action" topLeftX="205" topLeftY="427" width="695" height="52" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="18" color="rgb(64,38,40)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="true">
+        <p>{{approval_action}}</p>
+      </content>
+    </shape>
+    <shape id="source" topLeftX="46" topLeftY="509" width="869" height="24" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="12" color="rgb(106,81,77)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{source}}</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content />
+  </note>
+</slide>

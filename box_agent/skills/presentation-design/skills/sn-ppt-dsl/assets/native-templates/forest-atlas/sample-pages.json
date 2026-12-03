@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "pages": [
+    {
+      "page": 1,
+      "id": "forest-atlas-decisions",
+      "recipe": "template",
+      "template_id": "forest-atlas.decisions",
+      "title": "下一轮验证\n与试行建议",
+      "slots": {
+        "verification_heading": "下一轮验证",
+        "multiple_days": "多日变化",
+        "collection_window": "采集窗口",
+        "fallback_execution": "回退执行",
+        "pilot_code": "B",
+        "pilot_scope": "常态与高温",
+        "pilot_action": "小范围试行",
+        "pilot_strategy": "自适应规则",
+        "fallback_code": "C",
+        "fallback_scope": "受限工况",
+        "fallback_action": "候选保守方案",
+        "fallback_detail": "作为该工况回退",
+        "pilot_boundary": "单次合成模拟 · 本轮限定工况小范围验证"
+      },
+      "notes": [
+        "建议落在两条：常态和高温小范围试行B，受限工况用保守方案C并作为回退。",
+        "下一轮要复核多日变化、采集窗口和回退能不能真正执行这三件事。",
+        "再次强调数据是合成的单次模拟，所以这一轮只批限定工况的小范围试行，尚未批准全工况推广。"
+      ]
+    }
+  ]
+}

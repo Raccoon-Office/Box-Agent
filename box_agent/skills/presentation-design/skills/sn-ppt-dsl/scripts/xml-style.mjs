@@ -2,6 +2,34 @@
 export const child = (node, tag) => node?.children?.find(n => n.tag === tag);
 export const children = (node, tag) => (node?.children || []).filter(n => n.tag === tag);
 export const plain = node => (node?.text || '') + (node?.children || []).map(n => plain(n) + (n.tail || '')).join('');
+
+function noteText(node) {
+  if (node.tag === 'br') return '\v';
+  return (node.text || '') + (node.children || []).map(part => noteText(part) + (part.tail || '')).join('');
+}
+
+function noteBlocks(node) {
+  if (node.tag === 'p') return [noteText(node)];
+  const blocks = [];
+  let inline = node.text || '';
+  for (const part of node.children || []) {
+    if (['content', 'p', 'ul', 'ol', 'li'].includes(part.tag)) {
+      blocks.push(inline, ...noteBlocks(part));
+      inline = part.tail || '';
+    } else {
+      inline += noteText(part) + (part.tail || '');
+    }
+  }
+  return [...blocks, inline];
+}
+
+export function noteParagraphs(note) {
+  // A newline embedded in legacy note text also separates natural paragraphs.
+  return noteBlocks(note)
+    .flatMap(paragraph => paragraph.split(/\r\n?|\n/))
+    .filter(paragraph => paragraph.trim());
+}
+
 export const num = (value, fallback = 0) => value === undefined ? fallback : Number(value);
 export const bool = (value, fallback = false) => value === undefined ? fallback : ['true', '1'].includes(String(value));
 export const fail = (node, message) => { throw new Error(`${node.path}：${message}`); };
@@ -16,7 +44,7 @@ export function color(value = 'rgb(0,0,0)') {
 
 export function frame(node) {
   const a = node.attrs;
-  return { x: num(a.topLeftX) / 72, y: num(a.topLeftY) / 72, w: num(a.width) / 72, h: num(a.height) / 72, rotate: num(a.rotation), objectName: node.path };
+  return { x: num(a.topLeftX) / 72, y: num(a.topLeftY) / 72, w: num(a.width) / 72, h: num(a.height) / 72, rotate: num(a.rotation), objectName: a.id || node.path };
 }
 
 export function border(node) {
@@ -40,16 +68,29 @@ export function textStyle(attrs, inherited = {}) {
   return options;
 }
 
+export function normalizeTypography(text) {
+  if (!text) return text;
+  return text
+    // Tighten accidental spaces after unary +/-/minus signs (e.g., "受限工况 − 18 kW" -> "−18 kW", preserving binary "100 - 20" and ranges "2025年 - 2026年")
+    .replace(/(^|[\r\n\t([（【:：,，;；=≈<>≤≥/]|[\u4e00-\u9fff](?<![年月日周天时分秒页章节期档轮人件元条项次])[ \u00A0]*)([+−-]) +(\d)/g, '$1$2$3')
+    // Keep degree symbol and C/F glued to the preceding number ("2.5 °C" -> "2.5\u00A0°\ufeffC")
+    .replace(/(\d)[ \u00A0]*°[ \u00A0]*([CF])(?![A-Za-z])/g, '$1\u00A0°\ufeff$2')
+    // Keep numbers and adjacent measurement/business units on the same line
+    .replace(/(\d) +(℃|℉|%|％|‰|kWh|MWh|GWh|kW|MW|GW|KB|MB|GB|TB|bps|pp|ms|min|hrs?|h|d|s|倍|件|千件|万件|人|人次|万人|元|万元|亿元|单|席|条|页|项|类|轮|档|组|周|天|月|年|小时|分钟|秒|个百分点|百分点)(?![A-Za-z])/g, '$1\u00A0$2')
+    // Keep short "vs 2.0" comparators glued
+    .replace(/\b(vs\.?|VS\.?) +([+−-]?\d)/g, '$1\u00A0$2');
+}
+
 function inlineRuns(node, inherited) {
   let style = textStyle(node.attrs, inherited);
   const flags = { strong: 'bold', em: 'italic', u: 'underline', del: 'strike' };
   if (flags[node.tag]) style = { ...style, [flags[node.tag]]: true };
   if (node.tag === 'a') style = { ...style, hyperlink: { url: node.attrs.href } };
   if (node.tag === 'br') return [{ text: '\n', options: style }];
-  const runs = node.text ? [{ text: node.text, options: style }] : [];
+  const runs = node.text ? [{ text: normalizeTypography(node.text), options: style }] : [];
   for (const part of node.children || []) {
     runs.push(...inlineRuns(part, style));
-    if (part.tail) runs.push({ text: part.tail, options: style });
+    if (part.tail) runs.push({ text: normalizeTypography(part.tail), options: style });
   }
   return runs;
 }

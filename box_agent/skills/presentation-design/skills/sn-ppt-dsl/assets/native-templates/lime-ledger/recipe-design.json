@@ -1,0 +1,46 @@
+{
+  "theme": "editorial",
+  "design": {
+    "body_font": "Noto Sans SC",
+    "display_font": "Noto Sans SC",
+    "numeral_font": "Bahnschrift",
+    "title_bold": true,
+    "composition": "panels",
+    "motif": "split_banner",
+    "cover_tone": "dark",
+    "show_icons": true,
+    "accent_gradient": [
+      "rgb(22,26,21)",
+      "rgb(44,104,68)"
+    ],
+    "palette": {
+      "background": "rgb(249,251,245)",
+      "surface": "rgb(238,243,230)",
+      "surface_dark": "rgb(22,26,21)",
+      "on_surface_dark": "rgb(250,251,245)",
+      "border": "rgb(208,216,196)",
+      "ink": "rgb(22,26,21)",
+      "muted": "rgb(88,100,82)",
+      "accent": "rgb(36,96,58)",
+      "highlight": "rgb(184,224,36)",
+      "positive": "rgb(36,128,72)",
+      "warning": "rgb(214,148,28)",
+      "danger": "rgb(196,54,62)",
+      "rule": "rgb(208,216,198)",
+      "chart_grid": "rgb(222,228,212)",
+      "table_highlight": "rgb(239,248,204)",
+      "header": "rgb(22,26,21)",
+      "on_header": "rgb(250,251,245)",
+      "statement": "rgb(22,26,21)",
+      "statement_ink": "rgb(250,251,245)",
+      "statement_muted": "rgb(214,222,206)",
+      "statement_accent": "rgb(211,244,62)",
+      "series": [
+        "rgb(28,34,26)",
+        "rgb(162,208,28)",
+        "rgb(38,136,112)",
+        "rgb(204,72,66)"
+      ]
+    }
+  }
+}

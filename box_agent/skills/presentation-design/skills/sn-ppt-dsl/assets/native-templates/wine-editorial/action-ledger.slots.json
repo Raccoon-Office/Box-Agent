@@ -1,0 +1,146 @@
+{
+  "schema": "ppt_native_template_slots_v1",
+  "template_id": "wine-editorial.action-ledger",
+  "slots": {
+    "kicker": {
+      "type": "text",
+      "max_chars": 25,
+      "max_lines": 1
+    },
+    "subtitle": {
+      "type": "text",
+      "max_chars": 47,
+      "max_lines": 1
+    },
+    "entity_label": {
+      "type": "text",
+      "max_chars": 10,
+      "max_lines": 1
+    },
+    "before_label": {
+      "type": "text",
+      "max_chars": 9,
+      "max_lines": 1
+    },
+    "after_label": {
+      "type": "text",
+      "max_chars": 9,
+      "max_lines": 1
+    },
+    "delta_label": {
+      "type": "text",
+      "max_chars": 9,
+      "max_lines": 1
+    },
+    "action_label": {
+      "type": "text",
+      "max_chars": 17,
+      "max_lines": 1
+    },
+    "primary_name": {
+      "type": "text",
+      "max_chars": 5,
+      "max_lines": 1
+    },
+    "primary_status": {
+      "type": "text",
+      "max_chars": 9,
+      "max_lines": 1
+    },
+    "primary_before": {
+      "type": "text",
+      "max_chars": 6,
+      "max_lines": 1
+    },
+    "primary_after": {
+      "type": "text",
+      "max_chars": 6,
+      "max_lines": 1
+    },
+    "primary_delta": {
+      "type": "text",
+      "max_chars": 5,
+      "max_lines": 1
+    },
+    "primary_meaning": {
+      "type": "text",
+      "max_chars": 30,
+      "max_lines": 2
+    },
+    "secondary_name": {
+      "type": "text",
+      "max_chars": 7,
+      "max_lines": 1
+    },
+    "secondary_before": {
+      "type": "text",
+      "max_chars": 6,
+      "max_lines": 1
+    },
+    "secondary_after": {
+      "type": "text",
+      "max_chars": 6,
+      "max_lines": 1
+    },
+    "secondary_delta": {
+      "type": "text",
+      "max_chars": 5,
+      "max_lines": 1
+    },
+    "secondary_meaning": {
+      "type": "text",
+      "max_chars": 16,
+      "max_lines": 1
+    },
+    "tertiary_name": {
+      "type": "text",
+      "max_chars": 7,
+      "max_lines": 1
+    },
+    "tertiary_before": {
+      "type": "text",
+      "max_chars": 6,
+      "max_lines": 1
+    },
+    "tertiary_after": {
+      "type": "text",
+      "max_chars": 6,
+      "max_lines": 1
+    },
+    "tertiary_delta": {
+      "type": "text",
+      "max_chars": 5,
+      "max_lines": 1
+    },
+    "tertiary_meaning": {
+      "type": "text",
+      "max_chars": 16,
+      "max_lines": 1
+    },
+    "context": {
+      "type": "text",
+      "max_chars": 46,
+      "max_lines": 1
+    },
+    "caution": {
+      "type": "text",
+      "max_chars": 48,
+      "max_lines": 1
+    },
+    "source": {
+      "type": "text",
+      "max_chars": 58,
+      "max_lines": 1
+    }
+  },
+  "notes": {
+    "type": "notes",
+    "max_paragraphs": 10,
+    "max_chars": 4000
+  },
+  "title": {
+    "type": "text",
+    "max_chars": 20,
+    "max_lines": 1
+  }
+}

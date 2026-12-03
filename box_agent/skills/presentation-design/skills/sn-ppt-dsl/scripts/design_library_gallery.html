@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>演示设计库</title>
+<style>
+:root { color-scheme:light; --ink:#131f37; --muted:#57647a; --rule:#dbe1ea;
+  font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif; }
+*,*::before,*::after { box-sizing:border-box; }
+body { margin:0; background:#f4f6fa; color:var(--ink); }
+header { padding:36px max(24px,calc((100% - 1280px)/2)); color:white; background:linear-gradient(115deg,#112654,#203888 65%,#3745a4); }
+h1 { margin:0 0 7px; font-size:clamp(29px,3.4vw,43px); }
+header p { margin:0; color:#e4eaff; font-size:15px; }
+main { max-width:1328px; margin:0 auto; padding:22px 24px 42px; }
+.controls { display:flex; flex-wrap:wrap; gap:8px; align-items:end; padding-bottom:14px; border-bottom:1px solid var(--rule); }
+label { display:grid; gap:3px; font-size:12px; font-weight:600; color:var(--muted); }
+label:first-child { flex:2 1 253px; }
+input,select,button { min-height:38px; padding:8px 10px; color:var(--ink); background:white; border:1px solid var(--rule); border-radius:6px; font:inherit; font-size:14px; }
+input:focus,select:focus,button:focus,a:focus-visible { outline:2px solid #244bc7; outline-offset:2px; }
+.results { display:flex; align-items:center; justify-content:space-between; gap:9px; margin:15px 0; }
+#tally { margin:0; color:var(--muted); font-size:13px; }
+nav { display:flex; align-items:center; gap:6px; }
+nav span { min-width:58px; text-align:center; color:var(--muted); font-size:13px; }
+button { cursor:pointer; }
+button:disabled { opacity:.44; cursor:default; }
+#grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(255px,1fr)); gap:13px; }
+article { min-width:0; background:white; border:1px solid var(--rule); border-radius:8px; overflow:hidden; }
+figure { position:relative; display:grid; place-items:center; min-height:142px; aspect-ratio:16/9; margin:0; overflow:hidden; background:#e9edf5; color:var(--muted); font-size:13px; }
+figure a { position:absolute; inset:0; display:block; overflow:hidden; }
+figure img { display:block; width:100%; height:100%; }
+figure img { object-fit:contain; }
+.content { padding:12px; }
+h2 { margin:7px 0 5px; font-size:17px; line-height:1.4; overflow-wrap:anywhere; }
+article p { margin:0; color:var(--muted); font-size:12px; line-height:1.55; overflow-wrap:anywhere; }
+.description { min-height:37px; margin-top:6px; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
+.adaptation { margin-top:6px; padding-left:7px; border-left:2px solid #6e8ce3; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
+.pill { display:inline-block; margin:0 5px 2px 0; padding:2px 6px; border-radius:3px; font-size:11px; background:#eef0f5; color:#35425d; }
+.native { background:#e0ebff; color:#1741aa; }
+.none { background:#f2e9e4; color:#683e2a; }
+code { display:block; margin-top:7px; color:#4a5980; font-size:11px; overflow-wrap:anywhere; }
+details { margin-top:7px; color:var(--muted); font-size:11px; }
+summary { cursor:pointer; }
+@media (max-width:640px) {
+  header { padding:25px 16px; }
+  main { padding:14px 12px 25px; }
+  label,label:first-child { flex:1 0 40%; }
+  label:first-child { flex-basis:100%; }
+}
+</style>
+</head>
+<body>
+<header><h1>演示设计库</h1><p id="summary"></p></header>
+<main>
+  <div class="controls" aria-label="筛选设计">
+    <label>搜索<input type="search" id="search" placeholder="如工程、对照、自然、蓝格图纪"></label>
+    <label>来源<select id="source"><option value="">全部来源</option></select></label>
+    <label>条目类型<select id="kind"><option value="">全部类型</option></select></label>
+    <label>使用能力<select id="status"><option value="">全部能力</option></select></label>
+    <label>页角色<select id="role"><option value="">全部角色</option></select></label>
+    <label>预览<select id="preview"><option value="">全部预览</option></select></label>
+  </div>
+  <div class="results">
+    <p id="tally" aria-live="polite"></p>
+    <nav aria-label="翻页"><button id="prev" type="button">上一页</button><span id="page"></span><button id="next" type="button">下一页</button></nav>
+  </div>
+  <div id="grid"></div>
+</main>
+<script id="library-data" type="application/json">/* INDEX_PAYLOAD */null</script>
+<script>
+"use strict";
+const library = JSON.parse(document.getElementById("library-data").textContent);
+const get = id => document.getElementById(id);
+const kindLabels = {family:"设计风格",layout:"页面版式",theme:"主题变体",reference:"外部参考"};
+const statusLabels = {reference_only:"参考重建",native_template:"原生模板",native_recipe:"原生配方"};
+const previewLabels = {exact_preview:"本条目预览",family_preview:"同风格代表图",none:"暂无预览"};
+const roleLabels = {cover:"封面",agenda:"目录",divider:"过渡",data:"数据",comparison:"对照",process:"关系",image:"图文",summary:"总结",body:"内容",blank:"空白"};
+const kindOrder = {family:0,reference:1,theme:2,layout:3};
+const previewOrder = {exact_preview:0,family_preview:1,none:2};
+const entriesPerPage = 24;
+let currentPage = 1;
+
+function addOptions(id, items) {
+  for (const [value,label] of items) get(id).add(new Option(label,value));
+}
+
+addOptions("kind",Object.entries(kindLabels));
+addOptions("status",Object.entries(statusLabels));
+addOptions("preview",Object.entries(previewLabels));
+addOptions("source",new Map(library.entries.map(row => [row.source_id,row.source_name])));
+addOptions("role",[...new Set(library.entries.flatMap(row => row.roles))].sort().map(role => [role,roleLabels[role] || role]));
+const counts = library.counts;
+get("summary").textContent = [
+  counts.entries + " 条登记",
+  Object.keys(counts.by_source).length + " 个来源",
+  (counts.callable_native_templates ?? library.entries.filter(row => row.kind === "layout" && row.status === "native_template").length)
+    + " 个可调用原生布局",
+].join(" · ");
+const ordered = [...library.entries].sort((a,b) =>
+  kindOrder[a.kind] - kindOrder[b.kind] ||
+  (a.status === "reference_only") - (b.status === "reference_only") ||
+  previewOrder[a.preview_quality] - previewOrder[b.preview_quality] ||
+  a.title.localeCompare(b.title,"zh-CN"));
+
+function text(tag,value,className) {
+  const node = document.createElement(tag);
+  node.textContent = value;
+  if (className) node.className = className;
+  return node;
+}
+
+function card(row) {
+  const item = document.createElement("article");
+  const area = document.createElement("figure");
+  if (row.preview_url) {
+    const link = document.createElement("a");
+    link.href = row.preview_url;
+    link.target = "_blank";
+    link.rel = "noopener";
+    const image = new Image();
+    image.alt = row.title + " · " + previewLabels[row.preview_quality];
+    image.loading = "lazy";
+    image.onerror = () => area.replaceChildren(text("span","预览文件不可用"));
+    image.src = row.preview_url;
+    link.append(image);
+    area.append(link);
+  } else {
+    area.append(text("span","暂无可核对预览"));
+  }
+  const content = document.createElement("div");
+  content.className = "content";
+  const provenance = document.createElement("details");
+  provenance.append(text("summary","版本与许可"),text("p",row.source_version),text("p",row.license));
+  content.append(
+    text("span",kindLabels[row.kind],"pill"),
+    text("span",statusLabels[row.status],"pill" + (row.status === "reference_only" ? "" : " native")),
+    text("span",previewLabels[row.preview_quality],"pill" + (row.preview_quality === "none" ? " none" : "")),
+    text("h2",row.title),
+    text("p",[row.source_name,...row.roles.map(role => roleLabels[role] || role)].join(" · ")),
+    text("p",row.description,"description")
+  );
+  if (row.adaptation) content.append(text("p",row.adaptation,"adaptation"));
+  content.append(text("code",row.id),provenance);
+  item.append(area,content);
+  return item;
+}
+
+function matches(row) {
+  const search = get("search").value.trim().toLocaleLowerCase();
+  const words = [row.id,row.title,row.description,row.source_name,...row.roles,...row.scenarios,
+    ...row.image_use,...row.density,...row.tags].join(" ").toLocaleLowerCase();
+  return (!search || search.split(/\s+/).every(word => words.includes(word))) &&
+    (!get("source").value || row.source_id === get("source").value) &&
+    (!get("kind").value || row.kind === get("kind").value) &&
+    (!get("status").value || row.status === get("status").value) &&
+    (!get("role").value || row.roles.includes(get("role").value)) &&
+    (!get("preview").value || row.preview_quality === get("preview").value);
+}
+
+function render() {
+  const filtered = ordered.filter(matches);
+  const pages = Math.max(1,Math.ceil(filtered.length / entriesPerPage));
+  currentPage = Math.min(currentPage,pages);
+  const start = (currentPage - 1) * entriesPerPage;
+  get("grid").replaceChildren(...filtered.slice(start,start + entriesPerPage).map(card));
+  get("tally").textContent = filtered.length ? filtered.length + " 项结果" : "没有符合条件的条目";
+  get("page").textContent = currentPage + " / " + pages;
+  get("prev").disabled = currentPage === 1;
+  get("next").disabled = currentPage === pages;
+}
+for (const id of ["search","source","kind","status","role","preview"]) {
+  get(id).addEventListener("input",() => { currentPage = 1; render(); });
+}
+get("prev").onclick = () => { currentPage -= 1; render(); };
+get("next").onclick = () => { currentPage += 1; render(); };
+render();
+</script>
+</body>
+</html>

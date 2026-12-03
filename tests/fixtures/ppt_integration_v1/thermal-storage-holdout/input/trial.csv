@@ -1,0 +1,10 @@
+condition,strategy,peak_reduction_kw,temperature_deviation_c
+常态,A,84,1.0
+高温,A,128,1.4
+受限,A,-12,0.7
+常态,B,106,1.2
+高温,B,155,1.8
+受限,B,-18,2.5
+常态,C,92,0.6
+高温,C,116,0.9
+受限,C,8,1.0

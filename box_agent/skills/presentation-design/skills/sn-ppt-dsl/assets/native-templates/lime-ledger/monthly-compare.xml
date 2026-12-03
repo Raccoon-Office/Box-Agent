@@ -1,0 +1,149 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="monthly-compare">
+  <style>
+    <fill>
+      <fillColor color="rgb(250,251,245)" />
+    </fill>
+  </style>
+  <data>
+    <shape id="headline-field" type="rect" topLeftX="0" topLeftY="0" width="960" height="188">
+      <fill>
+        <fillColor color="rgb(22,26,21)" />
+      </fill>
+    </shape>
+    <shape id="net_label" type="text" topLeftX="45" topLeftY="10" width="257" height="27">
+      <content fontFamily="Noto Sans SC" fontSize="15" color="rgb(211,244,62)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{net_label}}</p>
+      </content>
+    </shape>
+    <shape id="net_change" type="text" topLeftX="42" topLeftY="38" width="245" height="100">
+      <content fontFamily="Bahnschrift" fontSize="74" color="rgb(211,244,62)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{net_change}}</p>
+      </content>
+    </shape>
+    <shape id="total_comparison" type="text" topLeftX="183" topLeftY="139" width="143" height="34">
+      <content fontFamily="Bahnschrift" fontSize="22" color="rgb(250,251,245)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{total_comparison}}</p>
+      </content>
+    </shape>
+    <shape id="title" type="text" topLeftX="337" topLeftY="23" width="570" height="106">
+      <content fontFamily="Noto Sans SC" fontSize="38" color="rgb(250,251,245)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <shape id="subtitle" type="text" topLeftX="339" topLeftY="140" width="566" height="28">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(211,244,62)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{subtitle}}</p>
+      </content>
+    </shape>
+    <shape id="total_label" type="text" topLeftX="45" topLeftY="142" width="132" height="27">
+      <content fontFamily="Noto Sans SC" fontSize="12" color="rgb(250,251,245)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{total_label}}</p>
+      </content>
+    </shape>
+    <shape id="legend-before" type="rect" topLeftX="570" topLeftY="202" width="10" height="10">
+      <fill>
+        <fillColor color="rgb(22,26,21)" />
+      </fill>
+    </shape>
+    <shape id="series_1" type="text" topLeftX="588" topLeftY="193" width="140" height="28">
+      <content fontFamily="Noto Sans SC" fontSize="14" color="rgb(22,26,21)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{series_1}}</p>
+      </content>
+    </shape>
+    <shape id="legend-after" type="rect" topLeftX="741" topLeftY="202" width="10" height="10">
+      <fill>
+        <fillColor color="rgb(211,244,62)" />
+      </fill>
+    </shape>
+    <shape id="series_2" type="text" topLeftX="759" topLeftY="193" width="150" height="28">
+      <content fontFamily="Noto Sans SC" fontSize="14" color="rgb(22,26,21)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{series_2}}</p>
+      </content>
+    </shape>
+    <shape id="units" type="text" topLeftX="482" topLeftY="196" width="50" height="23">
+      <content fontFamily="Noto Sans SC" fontSize="13" color="rgb(22,26,21)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="right" wrap="false">
+        <p>{{units}}</p>
+      </content>
+    </shape>
+    <chart id="full-width-chart" topLeftX="40" topLeftY="230" width="878" height="215">
+      <chartPlotArea>
+        <chartPlot type="column">
+          <chartLabels value="true" position="top" fontSize="15" color="rgb(22,26,21)" format="0" />
+        </chartPlot>
+        <chartAxes>
+          <chartAxis type="x">
+            <chartLabel fontSize="16" color="rgb(22,26,21)" />
+          </chartAxis>
+          <chartAxis type="y" min="{{axis_min}}" max="{{axis_max}}">
+            <chartLabel fontSize="11" color="rgb(90,103,84)" />
+            <chartGridLine color="rgb(222,228,212)" width="1" />
+          </chartAxis>
+        </chartAxes>
+      </chartPlotArea>
+      <chartData>
+        <dim1>
+          <chartField name="{{category_label}}" valueType="string">{{category_csv}}</chartField>
+        </dim1>
+        <dim2>
+          <chartField name="{{series_1}}" valueType="number">{{before_csv}}</chartField>
+          <chartField name="{{series_2}}" valueType="number">{{after_csv}}</chartField>
+        </dim2>
+      </chartData>
+      <chartStyle>
+        <chartColorTheme>
+          <color value="rgb(22,26,21)" />
+          <color value="rgb(211,244,62)" />
+        </chartColorTheme>
+      </chartStyle>
+    </chart>
+    <shape id="delta_label" type="text" topLeftX="44" topLeftY="449" width="190" height="25">
+      <content fontFamily="Noto Sans SC" fontSize="14" color="rgb(22,26,21)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{delta_label}}</p>
+      </content>
+    </shape>
+    <shape id="category_1" type="text" topLeftX="264" topLeftY="448" width="64" height="27">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(22,26,21)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{category_1}}</p>
+      </content>
+    </shape>
+    <shape id="change_1" type="text" topLeftX="328" topLeftY="444" width="95" height="34">
+      <content fontFamily="Bahnschrift" fontSize="25" color="{{change_1_color}}" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{change_1}}</p>
+      </content>
+    </shape>
+    <shape id="category_2" type="text" topLeftX="485" topLeftY="448" width="64" height="27">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(22,26,21)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{category_2}}</p>
+      </content>
+    </shape>
+    <shape id="change_2" type="text" topLeftX="549" topLeftY="444" width="95" height="34">
+      <content fontFamily="Bahnschrift" fontSize="25" color="{{change_2_color}}" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{change_2}}</p>
+      </content>
+    </shape>
+    <shape id="category_3" type="text" topLeftX="706" topLeftY="448" width="64" height="27">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(22,26,21)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{category_3}}</p>
+      </content>
+    </shape>
+    <shape id="change_3" type="text" topLeftX="770" topLeftY="444" width="95" height="34">
+      <content fontFamily="Bahnschrift" fontSize="25" color="{{change_3_color}}" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{change_3}}</p>
+      </content>
+    </shape>
+    <shape id="caution" type="text" topLeftX="44" topLeftY="483" width="865" height="25">
+      <content fontFamily="Noto Sans SC" fontSize="14" color="rgb(22,26,21)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{caution}}</p>
+      </content>
+    </shape>
+    <shape id="source" type="text" topLeftX="44" topLeftY="512" width="865" height="19">
+      <content fontFamily="Noto Sans SC" fontSize="11" color="rgb(90,103,84)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{source}}</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content />
+  </note>
+</slide>

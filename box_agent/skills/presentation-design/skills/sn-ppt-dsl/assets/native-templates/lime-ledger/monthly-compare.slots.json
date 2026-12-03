@@ -1,0 +1,85 @@
+{
+  "schema": "ppt_native_template_slots_v1",
+  "template_id": "lime-ledger.monthly-compare",
+  "title": {
+    "type": "text",
+    "max_chars": 24,
+    "max_lines": 2
+  },
+  "slots": {
+    "net_label": {
+      "type": "text",
+      "max_chars": 14,
+      "max_lines": 1
+    },
+    "subtitle": {
+      "type": "text",
+      "max_chars": 31,
+      "max_lines": 1
+    },
+    "total_label": {
+      "type": "text",
+      "max_chars": 13,
+      "max_lines": 1
+    },
+    "units": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "category_label": {
+      "type": "text",
+      "max_chars": 6,
+      "max_lines": 1
+    },
+    "delta_label": {
+      "type": "text",
+      "max_chars": 13,
+      "max_lines": 1
+    },
+    "caution": {
+      "type": "text",
+      "max_chars": 27,
+      "max_lines": 1
+    },
+    "source": {
+      "type": "text",
+      "max_chars": 40,
+      "max_lines": 1
+    }
+  },
+  "notes": {
+    "type": "notes",
+    "max_paragraphs": 10,
+    "max_chars": 4000
+  },
+  "chart": {
+    "type": "native_chart",
+    "categories": 3,
+    "input_series": 2,
+    "series_order": [
+      "before",
+      "after"
+    ],
+    "mode": "paired",
+    "value_range": [
+      0,
+      999
+    ],
+    "max_category_chars": 7,
+    "max_series_chars": 9,
+    "generated_content": [
+      "series labels",
+      "category labels",
+      "after minus before",
+      "net change",
+      "before and after totals",
+      "sign-based delta colors"
+    ],
+    "delta_colors": {
+      "negative": "rgb(175,48,69)",
+      "positive": "rgb(22,26,21)",
+      "zero": "rgb(90,103,84)"
+    }
+  }
+}

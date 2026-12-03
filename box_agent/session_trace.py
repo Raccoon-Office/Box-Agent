@@ -346,6 +346,26 @@ def reset_session_trace_writer(token: Token[tuple[SessionTraceWriter, str] | Non
     _TRACE_CONTEXT.reset(token)
 
 
+def active_session_trace_env() -> dict[str, str]:
+    """Return host session-trace env vars for child tools when an ACP trace is active."""
+
+    context = _TRACE_CONTEXT.get()
+    if context is None:
+        return {}
+    writer, _turn_id = context
+    if (
+        not writer.enabled
+        or not writer.acp_session_id
+        or writer.trace_dir is None
+        or writer.file_path is None
+    ):
+        return {}
+    return {
+        "BOX_AGENT_SESSION_TRACE_DIR": str(writer.trace_dir),
+        "BOX_AGENT_SESSION_TRACE_FILE": str(writer.file_path),
+    }
+
+
 @dataclass
 class SessionTraceTurn:
     """The observed result of a host-owned turn, not execution policy."""

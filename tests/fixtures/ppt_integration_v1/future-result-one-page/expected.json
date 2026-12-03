@@ -1,0 +1,41 @@
+{
+  "case_id": "future-result-one-page",
+  "artifact": "single editable static Chinese PPTX slide",
+  "expected_slides": 1,
+  "applicability": {
+    "cross_slide_logic": "N/A because task is expressly one self-contained page",
+    "notes": false,
+    "animation": false,
+    "chart": false
+  },
+  "facts": {
+    "status": "not_started",
+    "planned_ambient_temperature_c": 30,
+    "pass_threshold_max_steady_temperature_c": 75,
+    "actual_result": null,
+    "verdict": null,
+    "evidence": [
+      "input/plan.md"
+    ]
+  },
+  "requirements": [
+    {
+      "id": "F01",
+      "critical": true,
+      "check": "One static slide opens in target host. Key text and slots are individually editable."
+    },
+    {
+      "id": "F02",
+      "critical": true,
+      "check": "Mark not-yet-verified and make planned ambient 30°C and acceptance maximum 75°C distinguishable from actual results."
+    },
+    {
+      "id": "F03",
+      "critical": true,
+      "check": "Separate editable placeholders for date, tested conditions, measured peak steady temperature and pending verdict plus a visible replaceable image region. No invented values, capture or passed status."
+    }
+  ],
+  "visual_review": [
+    "Actual one-page PPTX must distinguish criteria from blanks at ordinary presentation distance and make the image replacement region visible. A legal placeholder satisfies the marked future requirement."
+  ]
+}

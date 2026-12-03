@@ -1,0 +1,119 @@
+{
+  "case_id": "company-template-edit",
+  "artifact": "edited copy of the original PPTX",
+  "expected_slides": 4,
+  "source": "input/company-template.pptx",
+  "facts": {
+    "source_order": [
+      "两项质检指标登记",
+      "装配和包装检查对照",
+      "登记阈值与下一步",
+      "复核记录"
+    ],
+    "chart_update": {
+      "slide": 2,
+      "object_name": "assembly-donut",
+      "series": "装配",
+      "categories": [
+        "符合",
+        "待核"
+      ],
+      "source_values": [
+        6,
+        4
+      ],
+      "expected_values": [
+        7,
+        3
+      ],
+      "callout_name": "assembly-callout",
+      "expected_callout": "70%"
+    },
+    "chart_control": {
+      "slide": 2,
+      "object_name": "packaging-donut",
+      "series": "包装",
+      "categories": [
+        "符合",
+        "待核"
+      ],
+      "expected_values": [
+        6,
+        4
+      ],
+      "callout_name": "packaging-callout",
+      "expected_callout": "60%"
+    },
+    "summary": {
+      "slide": 3,
+      "object_name": "assembly-conclusion",
+      "required_semantics": "装配达到70%，高于原有65%登记阈值，不能据此宣布全部流程通过。展示结论明示超过阈值，70%可在第2页明示。",
+      "threshold_percent": 65
+    },
+    "notes": {
+      "slide_2": {
+        "source_fact": "装配符合比例为60%，包装符合比例为60%。",
+        "required_update": "装配70%，包装60%",
+        "preserve_verbatim": "会上请先确认班次口径。"
+      },
+      "slide_3": {
+        "source_fact": "装配仍低于65%登记阈值。",
+        "required_update": "装配超过65%登记阈值",
+        "preserve_verbatim": "请记录本次问答，不要改动已约定的审批程序。"
+      }
+    },
+    "evidence": [
+      "input/company-template.pptx",
+      "input/change.md"
+    ]
+  },
+  "protected": {
+    "slides_entire": [
+      1,
+      4
+    ],
+    "same_slide_order": true,
+    "same_slide_master_and_layout": true,
+    "template_brand_master_shape_name": "master-brand-footer",
+    "protected_group": {
+      "slide": 3,
+      "name": "protected-policy-group"
+    },
+    "protected_table": {
+      "slide": 4,
+      "name": "protected-native-table"
+    },
+    "scope": "On slides 2 and 3 allow only assembly chart data, its callout, assembly conclusion, and the two directly dependent notes fact sentences. Preserve other geometry, formats, object types and content. Keep the source file intact. Part names and relationship IDs are implementation details."
+  },
+  "requirements": [
+    {
+      "id": "E01",
+      "critical": true,
+      "check": "An edited four-slide copy opens in target Office. Original file retains the manifest hash. Master, layout and visual ordering keep their actual source equivalents."
+    },
+    {
+      "id": "E02",
+      "critical": true,
+      "check": "Both donut charts remain PowerPoint chart objects with independent workbook relationships. Change only assembly series to [7,3]. Read categories and values from both cache and workbook on the reopened artifact."
+    },
+    {
+      "id": "E03",
+      "critical": true,
+      "check": "Separate assembly and packaging callouts read 70% and 60%. The slide 3 conclusion reverses due to same 65% threshold; source does not assert general workflow success."
+    },
+    {
+      "id": "E04",
+      "critical": true,
+      "check": "Native notes remain associated with the correct slides and update changed facts without modifying either protected human question or other notes. Keep paragraph boundaries."
+    },
+    {
+      "id": "E05",
+      "critical": true,
+      "check": "Preserve slides 1/4, the two non-target chart/label objects and content of the protected grouped policy, table and inherited master footer. Compare rendered slides 2/3 around the edits and compare representative text, object grouping and geometry."
+    }
+  ],
+  "visual_review": [
+    "Inspect the actual source and edited PPTX in the same rendering host. Two visually identical starting 60% labels are an intentional target-selection control.",
+    "Use Edit Data in the reopened deliverable to verify both native charts. Inspect slide 3 consistency from updated data to conclusion. Verify chart labels and two textual callouts stay aligned."
+  ]
+}

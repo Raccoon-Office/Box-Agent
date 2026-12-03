@@ -3,12 +3,9 @@ name: PPT platform compatibility
 on:
   pull_request:
     paths:
-      - 'box_agent/skills/presentation-suite/**'
-      - 'box_agent/skills/presentation-design/skills/sn-ppt-design-tools/**'
-      - 'scripts/presentation_suite_overlays/**'
-      - 'scripts/sync_presentation_suite.py'
-      - 'tests/test_presentation_*.py'
-      - 'tests/test_ppt_design_tools.py'
+      - 'box_agent/skills/presentation-design/**'
+      - 'tests/test_ppt_design_*.py'
+      - 'tests/test_pptx_entry.py'
       - '.github/workflows/ppt-platform.yml'
   workflow_dispatch:
 
@@ -16,6 +13,38 @@ permissions:
   contents: read
 
 jobs:
+  dsl-render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+      - name: Install locked Python dependencies
+        run: uv sync --frozen --all-extras
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install Node DSL render dependencies
+        run: npm --prefix box_agent/skills/presentation-design/skills/sn-ppt-dsl ci
+      - name: Run native DSL rendering tests (pptxgenjs)
+        run: >-
+          uv run pytest -q --tb=short
+          box_agent/skills/presentation-design/skills/sn-ppt-dsl/tests/test_ppt_recipe_authoring.py
+          box_agent/skills/presentation-design/skills/sn-ppt-dsl/tests/test_ppt_outline_binding.py
+          box_agent/skills/presentation-design/skills/sn-ppt-dsl/tests/test_ppt_native_direct_charts.py
+          box_agent/skills/presentation-design/skills/sn-ppt-dsl/tests/test_ppt_design_study_assets.py
+          box_agent/skills/presentation-design/skills/sn-ppt-dsl/tests/test_ppt_native_text_runs.py
+          box_agent/skills/presentation-design/skills/sn-ppt-dsl/tests/test_ppt_sml_object_identity.py
+          box_agent/skills/presentation-design/skills/sn-ppt-dsl/tests/test_dsl.py
+          box_agent/skills/presentation-design/skills/sn-ppt-dsl/tests/test_review_file.py
+
   render:
     strategy:
       fail-fast: false
@@ -39,7 +68,4 @@ jobs:
       - name: Test shipped Skill on native operating system
         run: >-
           python -m pytest -q --tb=short
-          tests/test_presentation_platform.py
-          tests/test_presentation_windows_runtime.py
-          tests/test_presentation_platform_browser.py
           tests/test_ppt_design_tools.py

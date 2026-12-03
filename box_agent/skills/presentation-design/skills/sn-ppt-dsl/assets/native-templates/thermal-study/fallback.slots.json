@@ -1,0 +1,71 @@
+{
+  "schema": "ppt_native_template_slots_v1",
+  "template_id": "thermal-study.fallback",
+  "title": {
+    "type": "text",
+    "max_chars": 18,
+    "max_lines": 1
+  },
+  "slots": {
+    "peak_name": {
+      "type": "text",
+      "max_chars": 9,
+      "max_lines": 1
+    },
+    "peak_trigger": {
+      "type": "text",
+      "max_chars": 10,
+      "max_lines": 1
+    },
+    "temperature_name": {
+      "type": "text",
+      "max_chars": 9,
+      "max_lines": 1
+    },
+    "temperature_trigger": {
+      "type": "text",
+      "max_chars": 10,
+      "max_lines": 1
+    },
+    "trigger_logic": {
+      "type": "text",
+      "max_chars": 6,
+      "max_lines": 1
+    },
+    "stop_action": {
+      "type": "text",
+      "max_chars": 7,
+      "max_lines": 1
+    },
+    "switch_action": {
+      "type": "text",
+      "max_chars": 20,
+      "max_lines": 2
+    },
+    "restricted_scope": {
+      "type": "text",
+      "max_chars": 7,
+      "max_lines": 1
+    },
+    "restricted_example": {
+      "type": "text",
+      "max_chars": 8,
+      "max_lines": 1
+    },
+    "restricted_peak": {
+      "type": "text",
+      "max_chars": 12,
+      "max_lines": 1
+    },
+    "restricted_temperature": {
+      "type": "text",
+      "max_chars": 16,
+      "max_lines": 1
+    }
+  },
+  "notes": {
+    "type": "notes",
+    "max_paragraphs": 10,
+    "max_chars": 4000
+  }
+}

@@ -1,0 +1,215 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="peak-analysis">
+  <style>
+    <fill>
+      <fillColor color="rgb(252,248,255)" />
+    </fill>
+  </style>
+  <data>
+    <line id="page-rule" startX="52" startY="32" endX="908" endY="32">
+      <border color="rgb(200,176,224)" width="1" dashArray="solid" />
+    </line>
+    <shape id="title" topLeftX="52" topLeftY="43" width="856" height="51" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="36" color="rgb(48,25,77)" wrap="false" bold="true" textAlign="left" verticalAlign="middle" lineSpacing="multiple:1.08">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <shape id="metric-label" topLeftX="52" topLeftY="110" width="287" height="34" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="21" color="rgb(48,25,77)" wrap="false" bold="true" textAlign="left" verticalAlign="middle" lineSpacing="multiple:1.08">
+        <p>{{metric_label}}</p>
+      </content>
+    </shape>
+    <shape id="peak-gate" topLeftX="344" topLeftY="111" width="205" height="33" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(98,77,116)" wrap="false" bold="false" textAlign="left" verticalAlign="middle" lineSpacing="multiple:1.08">
+        <p>{{peak_gate}}</p>
+      </content>
+    </shape>
+    <chart id="native-evidence" topLeftX="52" topLeftY="153" width="489" height="228">
+      <chartPlotArea>
+        <chartPlot type="column">
+          <chartLabels value="true" fontSize="13" color="rgb(48,25,77)" format="0" position="top" />
+        </chartPlot>
+        <chartAxes>
+          <chartAxis type="x">
+            <chartLabel color="rgb(98,77,116)" fontSize="14" />
+            <chartAxisLine />
+          </chartAxis>
+          <chartAxis type="y" min="{{axis_min}}" max="{{axis_max}}">
+            <chartLabel color="rgb(98,77,116)" fontSize="12" />
+            <chartGridLine color="rgb(222,205,240)" />
+          </chartAxis>
+        </chartAxes>
+      </chartPlotArea>
+      <chartData>
+        <dim1>
+          <chartField name="{{category_label}}" valueType="string">{{category_csv}}</chartField>
+        </dim1>
+        <dim2>
+          <chartField name="{{series_1}}" valueType="number">{{series_1_csv}}</chartField>
+        </dim2>
+      </chartData>
+      <chartStyle>
+        <chartColorTheme>
+          <color value="rgb(103,57,160)" />
+        </chartColorTheme>
+      </chartStyle>
+    </chart>
+    <shape id="metric-definition" topLeftX="52" topLeftY="389" width="498" height="34" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="15" color="rgb(98,77,116)" wrap="false" bold="false" textAlign="left" verticalAlign="middle" lineSpacing="multiple:1.08">
+        <p>{{metric_definition}}</p>
+      </content>
+    </shape>
+    <line id="analysis-column-divider" startX="553" startY="128" endX="553" endY="409">
+      <border color="rgb(200,176,224)" width="1" dashArray="solid" />
+    </line>
+    <shape id="analysis-heading" topLeftX="571" topLeftY="119" width="337" height="38" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="24" color="rgb(63,32,106)" wrap="false" bold="true" textAlign="left" verticalAlign="middle" lineSpacing="multiple:1.08">
+        <p>{{analysis_heading}}</p>
+      </content>
+    </shape>
+    <table id="dual-threshold-verdicts" topLeftX="571" topLeftY="174" width="337" height="169">
+      <colgroup>
+        <col width="62" />
+        <col width="86" />
+        <col width="189" />
+      </colgroup>
+      <tr height="34">
+        <td>
+          <fill>
+            <fillColor color="rgb(63,32,106)" />
+          </fill>
+          <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(252,248,255)" wrap="false" bold="true" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.08">
+            <p>{{scenario_heading}}</p>
+          </content>
+        </td>
+        <td>
+          <fill>
+            <fillColor color="rgb(63,32,106)" />
+          </fill>
+          <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(252,248,255)" wrap="false" bold="true" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.08">
+            <p>{{temperature_heading}}</p>
+          </content>
+        </td>
+        <td>
+          <fill>
+            <fillColor color="rgb(63,32,106)" />
+          </fill>
+          <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(252,248,255)" wrap="false" bold="true" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.08">
+            <p>{{verdict_heading}}</p>
+          </content>
+        </td>
+      </tr>
+      <tr height="45">
+        <td>
+          <fill>
+            <fillColor color="{{row_fill_1}}" />
+          </fill>
+          <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(48,25,77)" wrap="false" bold="false" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.08">
+            <p>{{category_1}}</p>
+          </content>
+        </td>
+        <td>
+          <fill>
+            <fillColor color="{{row_fill_1}}" />
+          </fill>
+          <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(48,25,77)" wrap="false" bold="false" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.08">
+            <p>{{temperature_1}}</p>
+          </content>
+        </td>
+        <td>
+          <fill>
+            <fillColor color="{{row_fill_1}}" />
+          </fill>
+          <content fontFamily="Noto Sans SC" fontSize="16" color="{{verdict_color_1}}" wrap="false" bold="true" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.08">
+            <p>{{verdict_1}}</p>
+          </content>
+        </td>
+      </tr>
+      <tr height="45">
+        <td>
+          <fill>
+            <fillColor color="{{row_fill_2}}" />
+          </fill>
+          <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(48,25,77)" wrap="false" bold="false" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.08">
+            <p>{{category_2}}</p>
+          </content>
+        </td>
+        <td>
+          <fill>
+            <fillColor color="{{row_fill_2}}" />
+          </fill>
+          <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(48,25,77)" wrap="false" bold="false" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.08">
+            <p>{{temperature_2}}</p>
+          </content>
+        </td>
+        <td>
+          <fill>
+            <fillColor color="{{row_fill_2}}" />
+          </fill>
+          <content fontFamily="Noto Sans SC" fontSize="16" color="{{verdict_color_2}}" wrap="false" bold="true" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.08">
+            <p>{{verdict_2}}</p>
+          </content>
+        </td>
+      </tr>
+      <tr height="45">
+        <td>
+          <fill>
+            <fillColor color="{{row_fill_3}}" />
+          </fill>
+          <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(48,25,77)" wrap="false" bold="false" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.08">
+            <p>{{category_3}}</p>
+          </content>
+        </td>
+        <td>
+          <fill>
+            <fillColor color="{{row_fill_3}}" />
+          </fill>
+          <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(48,25,77)" wrap="false" bold="false" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.08">
+            <p>{{temperature_3}}</p>
+          </content>
+        </td>
+        <td>
+          <fill>
+            <fillColor color="{{row_fill_3}}" />
+          </fill>
+          <content fontFamily="Noto Sans SC" fontSize="16" color="{{verdict_color_3}}" wrap="false" bold="true" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.08">
+            <p>{{verdict_3}}</p>
+          </content>
+        </td>
+      </tr>
+    </table>
+    <shape id="fallback-candidate" topLeftX="571" topLeftY="362" width="337" height="34" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(133,53,93)" wrap="false" bold="true" textAlign="left" verticalAlign="middle" lineSpacing="multiple:1.08">
+        <p>{{fallback_candidate}}</p>
+      </content>
+    </shape>
+    <shape id="fallback-bar" topLeftX="52" topLeftY="441" width="856" height="46" type="rect">
+      <fill>
+        <fillColor color="rgb(247,239,254)" />
+      </fill>
+    </shape>
+    <shape id="fallback-bar-mark" topLeftX="52" topLeftY="441" width="4" height="46" type="rect">
+      <fill>
+        <fillColor color="rgb(103,57,160)" />
+      </fill>
+    </shape>
+    <shape id="fallback-label" topLeftX="70" topLeftY="449" width="121" height="31" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(103,57,160)" wrap="false" bold="true" textAlign="left" verticalAlign="middle" lineSpacing="multiple:1.08">
+        <p>{{fallback_label}}</p>
+      </content>
+    </shape>
+    <shape id="fallback-rule" topLeftX="192" topLeftY="448" width="697" height="31" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="18" color="rgb(48,25,77)" wrap="false" bold="true" textAlign="left" verticalAlign="middle" lineSpacing="multiple:1.08">
+        <p>{{fallback_rule}}</p>
+      </content>
+    </shape>
+    <shape id="source" topLeftX="52" topLeftY="505" width="856" height="24" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="13" color="rgb(98,77,116)" wrap="false" bold="false" textAlign="left" verticalAlign="middle" lineSpacing="multiple:1.08">
+        <p>{{source}}</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content />
+  </note>
+</slide>

@@ -1,0 +1,272 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="rules">
+  <style>
+    <fill>
+      <fillColor color="rgb(237,244,255)" />
+    </fill>
+  </style>
+  <data>
+    <line startX="47" startY="26" endX="926" endY="26" id="rules-00">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="34" startY="513" endX="913" endY="513" id="rules-01">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="34" startY="39" endX="34" endY="47" id="rules-02">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="926" startY="26" endX="926" endY="47" id="rules-03">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="34" startY="492" endX="34" endY="513" id="rules-04">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="926" startY="492" endX="926" endY="500" id="rules-05">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="58" startY="26" endX="58" endY="35" id="rules-06">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="92" startY="26" endX="92" endY="30" id="rules-07">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="126" startY="26" endX="126" endY="30" id="rules-08">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="160" startY="26" endX="160" endY="35" id="rules-09">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="194" startY="26" endX="194" endY="30" id="rules-10">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="228" startY="26" endX="228" endY="30" id="rules-11">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="262" startY="26" endX="262" endY="35" id="rules-12">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="296" startY="26" endX="296" endY="30" id="rules-13">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="330" startY="26" endX="330" endY="30" id="rules-14">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="364" startY="26" endX="364" endY="35" id="rules-15">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="639" startY="504" endX="639" endY="513" id="rules-16">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="668" startY="504" endX="668" endY="508" id="rules-17">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="697" startY="504" endX="697" endY="508" id="rules-18">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="726" startY="504" endX="726" endY="513" id="rules-19">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="755" startY="504" endX="755" endY="508" id="rules-20">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="784" startY="504" endX="784" endY="508" id="rules-21">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="813" startY="504" endX="813" endY="513" id="rules-22">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="842" startY="504" endX="842" endY="508" id="rules-23">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="871" startY="504" endX="871" endY="508" id="rules-24">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <line startX="900" startY="504" endX="900" endY="513" id="rules-25">
+      <border color="rgb(170,190,223)" width="1" />
+    </line>
+    <shape type="rect" topLeftX="34" topLeftY="26" width="10" height="10" id="rules-26">
+      <fill>
+        <fillColor color="rgb(37,89,243)" />
+      </fill>
+    </shape>
+    <shape type="rect" topLeftX="916" topLeftY="503" width="10" height="10" id="rules-27">
+      <fill>
+        <fillColor color="rgb(37,89,243)" />
+      </fill>
+    </shape>
+    <shape type="text" topLeftX="49" topLeftY="46" width="520" height="63" id="rules-28">
+      <content fontFamily="Microsoft YaHei" fontSize="39" color="rgb(16,35,76)" bold="true" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <shape type="rect" topLeftX="52" topLeftY="116" width="69" height="4" id="rules-29">
+      <fill>
+        <fillColor color="rgb(37,89,243)" />
+      </fill>
+    </shape>
+    <shape type="rect" topLeftX="125" topLeftY="116" width="33" height="4" id="rules-30">
+      <fill>
+        <fillColor color="rgb(255,218,41)" />
+      </fill>
+    </shape>
+    <shape type="rect" topLeftX="162" topLeftY="116" width="16" height="4" id="rules-31">
+      <fill>
+        <fillColor color="rgb(135,215,255)" />
+      </fill>
+    </shape>
+    <shape type="text" topLeftX="550" topLeftY="91" width="362" height="35" id="rules-32">
+      <content fontFamily="Noto Sans CJK SC" fontSize="19" color="rgb(23,70,214)" bold="true" textAlign="right" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{subtitle}}</p>
+      </content>
+    </shape>
+    <shape type="rect" topLeftX="49" topLeftY="148" width="365" height="309" id="rules-33">
+      <fill>
+        <fillColor color="linear-gradient(111deg,rgba(32,86,240,1) 0%,rgba(21,50,132,1) 100%)" />
+      </fill>
+    </shape>
+    <shape type="rect" topLeftX="432" topLeftY="148" width="481" height="139" id="rules-34">
+      <fill>
+        <fillColor color="rgb(255,218,41)" />
+      </fill>
+    </shape>
+    <shape type="rect" topLeftX="432" topLeftY="302" width="481" height="155" id="rules-35">
+      <fill>
+        <fillColor color="rgb(12,34,84)" />
+      </fill>
+    </shape>
+    <shape type="rect" topLeftX="432" topLeftY="302" width="7" height="155" id="rules-36">
+      <fill>
+        <fillColor color="rgb(135,215,255)" />
+      </fill>
+    </shape>
+    <line startX="67" startY="153" endX="67" endY="164" id="rules-37">
+      <border color="rgb(109,145,252)" width="1" />
+    </line>
+    <line startX="97" startY="153" endX="97" endY="164" id="rules-38">
+      <border color="rgb(109,145,252)" width="1" />
+    </line>
+    <line startX="127" startY="153" endX="127" endY="164" id="rules-39">
+      <border color="rgb(109,145,252)" width="1" />
+    </line>
+    <line startX="157" startY="153" endX="157" endY="164" id="rules-40">
+      <border color="rgb(109,145,252)" width="1" />
+    </line>
+    <line startX="187" startY="153" endX="187" endY="164" id="rules-41">
+      <border color="rgb(109,145,252)" width="1" />
+    </line>
+    <line startX="217" startY="153" endX="217" endY="164" id="rules-42">
+      <border color="rgb(109,145,252)" width="1" />
+    </line>
+    <line startX="247" startY="153" endX="247" endY="164" id="rules-43">
+      <border color="rgb(109,145,252)" width="1" />
+    </line>
+    <line startX="277" startY="153" endX="277" endY="164" id="rules-44">
+      <border color="rgb(109,145,252)" width="1" />
+    </line>
+    <line startX="307" startY="153" endX="307" endY="164" id="rules-45">
+      <border color="rgb(109,145,252)" width="1" />
+    </line>
+    <line startX="337" startY="153" endX="337" endY="164" id="rules-46">
+      <border color="rgb(109,145,252)" width="1" />
+    </line>
+    <line startX="367" startY="153" endX="367" endY="164" id="rules-47">
+      <border color="rgb(109,145,252)" width="1" />
+    </line>
+    <line startX="838" startY="152" endX="838" endY="161" id="rules-48">
+      <border color="rgb(169,132,8)" width="1" />
+    </line>
+    <line startX="856" startY="152" endX="856" endY="161" id="rules-49">
+      <border color="rgb(169,132,8)" width="1" />
+    </line>
+    <line startX="874" startY="152" endX="874" endY="161" id="rules-50">
+      <border color="rgb(169,132,8)" width="1" />
+    </line>
+    <line startX="892" startY="152" endX="892" endY="161" id="rules-51">
+      <border color="rgb(169,132,8)" width="1" />
+    </line>
+    <line startX="838" startY="307" endX="838" endY="316" id="rules-52">
+      <border color="rgb(101,144,226)" width="1" />
+    </line>
+    <line startX="856" startY="307" endX="856" endY="316" id="rules-53">
+      <border color="rgb(101,144,226)" width="1" />
+    </line>
+    <line startX="874" startY="307" endX="874" endY="316" id="rules-54">
+      <border color="rgb(101,144,226)" width="1" />
+    </line>
+    <line startX="892" startY="307" endX="892" endY="316" id="rules-55">
+      <border color="rgb(101,144,226)" width="1" />
+    </line>
+    <shape type="text" topLeftX="72" topLeftY="182" width="295" height="28" id="rules-56">
+      <content fontFamily="Noto Sans CJK SC" fontSize="20" color="rgb(219,233,255)" bold="true" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{baseline_label}}</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="73" topLeftY="269" width="49" height="42" id="rules-57">
+      <content fontFamily="Noto Sans CJK SC" fontSize="21" color="rgb(219,233,255)" bold="true" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{window_prefix}}</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="121" topLeftY="211" width="70" height="113" id="rules-58">
+      <content fontFamily="Aptos" fontSize="86" color="rgb(255,255,255)" bold="true" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{window_value}}</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="178" topLeftY="264" width="85" height="44" id="rules-59">
+      <content fontFamily="Noto Sans CJK SC" fontSize="30" color="rgb(255,255,255)" bold="true" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{window_unit}}</p>
+      </content>
+    </shape>
+    <line startX="74" startY="339" endX="384" endY="339" id="rules-60">
+      <border color="rgb(160,189,255)" width="1" />
+    </line>
+    <shape type="text" topLeftX="71" topLeftY="363" width="315" height="69" id="rules-61">
+      <content fontFamily="Microsoft YaHei" fontSize="35" color="rgb(255,255,255)" bold="true" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{baseline_statement}}</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="457" topLeftY="173" width="431" height="34" id="rules-62">
+      <content fontFamily="Noto Sans CJK SC" fontSize="21" color="rgb(16,35,76)" bold="true" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{condition_one}}</p>
+      </content>
+    </shape>
+    <line startX="457" startY="212" endX="883" endY="212" id="rules-63">
+      <border color="rgb(185,154,37)" width="1" />
+    </line>
+    <shape type="text" topLeftX="457" topLeftY="224" width="422" height="50" id="rules-64">
+      <content fontFamily="Microsoft YaHei" fontSize="32" color="rgb(16,35,76)" bold="true" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{action_one}}</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="455" topLeftY="326" width="427" height="38" id="rules-65">
+      <content fontFamily="Noto Sans CJK SC" fontSize="21" color="rgb(213,230,255)" bold="true" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{condition_two}}</p>
+      </content>
+    </shape>
+    <line startX="457" startY="369" endX="883" endY="369" id="rules-66">
+      <border color="rgb(69,108,179)" width="1" />
+    </line>
+    <shape type="text" topLeftX="456" topLeftY="384" width="428" height="53" id="rules-67">
+      <content fontFamily="Microsoft YaHei" fontSize="32" color="rgb(255,255,255)" bold="true" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{action_two}}</p>
+      </content>
+    </shape>
+    <shape type="rect" topLeftX="49" topLeftY="477" width="365" height="4" id="rules-68">
+      <fill>
+        <fillColor color="rgb(23,70,214)" />
+      </fill>
+    </shape>
+    <shape type="rect" topLeftX="432" topLeftY="477" width="293" height="4" id="rules-69">
+      <fill>
+        <fillColor color="rgb(255,218,41)" />
+      </fill>
+    </shape>
+    <shape type="rect" topLeftX="725" topLeftY="477" width="188" height="4" id="rules-70">
+      <fill>
+        <fillColor color="rgb(135,215,255)" />
+      </fill>
+    </shape>
+  </data>
+  <note>
+    <content />
+  </note>
+</slide>

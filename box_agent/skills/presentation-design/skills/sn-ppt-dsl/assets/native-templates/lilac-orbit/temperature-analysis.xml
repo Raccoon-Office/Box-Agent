@@ -1,0 +1,103 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="temperature-analysis">
+  <style>
+    <fill>
+      <fillColor color="rgb(252,248,255)" />
+    </fill>
+  </style>
+  <data>
+    <line id="page-rule" startX="52" startY="32" endX="908" endY="32">
+      <border color="rgb(200,176,224)" width="1" dashArray="solid" />
+    </line>
+    <shape id="title" topLeftX="52" topLeftY="43" width="856" height="51" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="36" color="rgb(48,25,77)" wrap="false" bold="true" textAlign="left" verticalAlign="middle" lineSpacing="multiple:1.08">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <shape id="metric-label" topLeftX="52" topLeftY="110" width="518" height="33" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="20" color="rgb(98,77,116)" wrap="false" bold="false" textAlign="left" verticalAlign="middle" lineSpacing="multiple:1.08">
+        <p>{{metric_label}}</p>
+      </content>
+    </shape>
+    <chart id="native-evidence" topLeftX="52" topLeftY="150" width="518" height="304">
+      <chartPlotArea>
+        <chartPlot type="column">
+          <chartLabels value="true" fontSize="13" color="rgb(48,25,77)" format="0.0" position="top" />
+        </chartPlot>
+        <chartAxes>
+          <chartAxis type="x">
+            <chartLabel color="rgb(98,77,116)" fontSize="14" />
+          </chartAxis>
+          <chartAxis type="y" min="{{axis_min}}" max="{{axis_max}}">
+            <chartLabel color="rgb(98,77,116)" fontSize="12" />
+            <chartGridLine color="rgb(222,205,240)" />
+          </chartAxis>
+        </chartAxes>
+      </chartPlotArea>
+      <chartData>
+        <dim1>
+          <chartField name="{{category_label}}" valueType="string">{{category_csv}}</chartField>
+        </dim1>
+        <dim2>
+          <chartField name="{{series_1}}" valueType="number">{{series_1_csv}}</chartField>
+          <chartField name="{{series_2}}" valueType="number">{{series_2_csv}}</chartField>
+          <chartField name="{{series_3}}" valueType="number">{{series_3_csv}}</chartField>
+        </dim2>
+      </chartData>
+      <chartStyle>
+        <chartColorTheme>
+          <color value="rgb(103,57,160)" />
+          <color value="rgb(163,71,114)" />
+          <color value="rgb(106,104,167)" />
+        </chartColorTheme>
+      </chartStyle>
+      <chartLegend position="bottom" fontSize="14" color="rgb(48,25,77)" />
+    </chart>
+    <line id="analysis-column-divider" startX="595" startY="139" endX="595" endY="449">
+      <border color="rgb(200,176,224)" width="1" dashArray="solid" />
+    </line>
+    <shape id="focused-exceedance" topLeftX="618" topLeftY="137" width="290" height="182" type="rect">
+      <fill>
+        <fillColor color="rgb(63,32,106)" />
+      </fill>
+    </shape>
+    <shape id="focus-label" topLeftX="639" topLeftY="149" width="248" height="32" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="20" color="rgb(252,248,255)" wrap="false" bold="true" textAlign="left" verticalAlign="middle" lineSpacing="multiple:1.08">
+        <p>{{focus_label}}</p>
+      </content>
+    </shape>
+    <shape id="value-2-3" topLeftX="637" topLeftY="187" width="132" height="81" type="text">
+      <content fontFamily="Bahnschrift" fontSize="65" color="rgb(252,248,255)" wrap="false" bold="true" textAlign="left" verticalAlign="middle" lineSpacing="multiple:1.08">
+        <p>{{value_2_3}}</p>
+      </content>
+    </shape>
+    <shape id="focus-units" topLeftX="773" topLeftY="221" width="104" height="42" type="text">
+      <content fontFamily="Bahnschrift" fontSize="27" color="rgb(252,248,255)" wrap="false" bold="false" textAlign="left" verticalAlign="middle" lineSpacing="multiple:1.08">
+        <p>{{focus_units}}</p>
+      </content>
+    </shape>
+    <shape id="focus-comparison" topLeftX="639" topLeftY="276" width="244" height="29" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="18" color="rgb(255,188,217)" wrap="false" bold="true" textAlign="left" verticalAlign="middle" lineSpacing="multiple:1.08">
+        <p>{{focus_comparison}}</p>
+      </content>
+    </shape>
+    <shape id="threshold" topLeftX="618" topLeftY="337" width="290" height="36" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="23" color="rgb(63,32,106)" wrap="false" bold="true" textAlign="left" verticalAlign="middle" lineSpacing="multiple:1.08">
+        <p>{{threshold}}</p>
+      </content>
+    </shape>
+    <shape id="other-status" topLeftX="618" topLeftY="387" width="290" height="38" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="18" color="rgb(98,77,116)" wrap="false" bold="false" textAlign="left" verticalAlign="middle" lineSpacing="multiple:1.08">
+        <p>{{other_status}}</p>
+      </content>
+    </shape>
+    <shape id="source" topLeftX="52" topLeftY="505" width="856" height="24" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="13" color="rgb(98,77,116)" wrap="false" bold="false" textAlign="left" verticalAlign="middle" lineSpacing="multiple:1.08">
+        <p>{{source}}</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content />
+  </note>
+</slide>

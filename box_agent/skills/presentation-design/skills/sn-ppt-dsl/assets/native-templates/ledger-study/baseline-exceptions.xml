@@ -1,0 +1,136 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="baseline-exceptions">
+  <style>
+    <fill>
+      <fillColor color="rgb(248,245,238)" />
+    </fill>
+  </style>
+  <data>
+    <line id="heading-mark" startX="48" startY="45" endX="77" endY="45">
+      <border color="rgb(157,67,39)" width="3" dashArray="solid" />
+    </line>
+    <shape id="kicker" topLeftX="90" topLeftY="32" width="822" height="26" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="15" color="rgb(157,67,39)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{kicker}}</p>
+      </content>
+    </shape>
+    <shape id="title" topLeftX="47" topLeftY="61" width="865" height="57" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="41" color="rgb(27,31,31)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <shape id="subtitle" topLeftX="49" topLeftY="119" width="863" height="28" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(82,92,93)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{subtitle}}</p>
+      </content>
+    </shape>
+    <shape id="baseline-band" topLeftX="48" topLeftY="161" width="864" height="101" type="rect">
+      <fill>
+        <fillColor color="rgb(27,31,31)" />
+      </fill>
+    </shape>
+    <shape id="baseline-label" topLeftX="68" topLeftY="171" width="226" height="26" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="15" color="rgb(242,160,112)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{baseline_label}}</p>
+      </content>
+    </shape>
+    <shape id="baseline-window" topLeftX="66" topLeftY="198" width="230" height="49" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="34" color="rgb(248,245,238)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{baseline_window}}</p>
+      </content>
+    </shape>
+    <line id="baseline-divider" startX="315" startY="179" endX="315" endY="244">
+      <border color="rgb(82,86,82)" width="1" dashArray="solid" />
+    </line>
+    <shape id="baseline-subject" topLeftX="339" topLeftY="190" width="303" height="45" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="23" color="rgb(213,210,201)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{baseline_subject}}</p>
+      </content>
+    </shape>
+    <shape id="baseline-action" topLeftX="654" topLeftY="184" width="234" height="57" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="32" color="rgb(248,245,238)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="right" wrap="false">
+        <p>{{baseline_action}}</p>
+      </content>
+    </shape>
+    <shape id="exceptions-label" topLeftX="48" topLeftY="276" width="864" height="25" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="15" color="rgb(82,92,93)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{exceptions_label}}</p>
+      </content>
+    </shape>
+    <line id="exceptions-top" startX="48" startY="307" endX="912" endY="307">
+      <border color="rgb(210,205,194)" width="1" dashArray="solid" />
+    </line>
+    <shape id="threshold-scope" topLeftX="48" topLeftY="312" width="235" height="32" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="20" color="rgb(27,31,31)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{threshold_scope}}</p>
+      </content>
+    </shape>
+    <shape id="threshold" topLeftX="291" topLeftY="308" width="233" height="42" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="29" color="rgb(157,67,39)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{threshold}}</p>
+      </content>
+    </shape>
+    <shape id="threshold-case" topLeftX="48" topLeftY="345" width="470" height="24" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(82,92,93)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{threshold_case}}</p>
+      </content>
+    </shape>
+    <line id="threshold-to-review" startX="553" startY="340" endX="622" endY="340">
+      <border color="rgb(157,67,39)" width="2" dashArray="solid" />
+      <endArrow type="solid-triangle" />
+    </line>
+    <shape id="action-one" topLeftX="645" topLeftY="318" width="267" height="44" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="24" color="rgb(27,31,31)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{action_one}}</p>
+      </content>
+    </shape>
+    <line id="exception-divider" startX="48" startY="371" endX="912" endY="371">
+      <border color="rgb(210,205,194)" width="1" dashArray="solid" />
+    </line>
+    <shape id="condition-two" topLeftX="48" topLeftY="381" width="476" height="47" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="21" color="rgb(27,31,31)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{condition_two}}</p>
+      </content>
+    </shape>
+    <line id="exception-to-approval" startX="553" startY="406" endX="622" endY="406">
+      <border color="rgb(82,92,93)" width="2" dashArray="solid" />
+      <endArrow type="solid-triangle" />
+    </line>
+    <shape id="action-two" topLeftX="645" topLeftY="383" width="267" height="44" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="24" color="rgb(27,31,31)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{action_two}}</p>
+      </content>
+    </shape>
+    <line id="exceptions-bottom" startX="48" startY="441" endX="912" endY="441">
+      <border color="rgb(210,205,194)" width="1" dashArray="solid" />
+    </line>
+    <shape id="constraint-band" topLeftX="48" topLeftY="457" width="864" height="41" type="rect">
+      <fill>
+        <fillColor color="rgb(240,234,222)" />
+      </fill>
+    </shape>
+    <shape id="constraint-mark" topLeftX="48" topLeftY="457" width="3" height="41" type="rect">
+      <fill>
+        <fillColor color="rgb(157,67,39)" />
+      </fill>
+    </shape>
+    <shape id="constraint-label" topLeftX="64" topLeftY="464" width="101" height="27" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="16" color="rgb(157,67,39)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{constraint_label}}</p>
+      </content>
+    </shape>
+    <shape id="constraint" topLeftX="175" topLeftY="462" width="717" height="31" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(27,31,31)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{constraint}}</p>
+      </content>
+    </shape>
+    <shape id="source" topLeftX="48" topLeftY="504" width="864" height="22" type="text">
+      <content fontFamily="Noto Sans SC" fontSize="13" color="rgb(82,92,93)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{source}}</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content />
+  </note>
+</slide>

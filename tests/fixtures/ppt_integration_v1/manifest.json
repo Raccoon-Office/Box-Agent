@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "suite_id": "ppt_integration_v1",
+  "suite_version": "1.0.0",
+  "base_commit": "1aaeeaa0bea6bef09a0194761fe50c8e1f4b7a5e",
+  "synthetic": true,
+  "files_hash_algorithm": "SHA-256 of exact stored bytes; frozen text uses LF",
+  "cases": [
+    {
+      "case_id": "monthly-forecast-dev",
+      "split": "development",
+      "operation": "generate",
+      "model_inputs": [
+        "monthly-forecast-dev/input/prompt.md",
+        "monthly-forecast-dev/input/forecast.csv",
+        "monthly-forecast-dev/input/context.md"
+      ],
+      "oracle": "monthly-forecast-dev/expected.json",
+      "expected_slides": 10,
+      "required_artifacts": [
+        "pptx",
+        "pptx_notes"
+      ]
+    },
+    {
+      "case_id": "thermal-storage-holdout",
+      "split": "holdout",
+      "operation": "generate",
+      "model_inputs": [
+        "thermal-storage-holdout/input/prompt.md",
+        "thermal-storage-holdout/input/trial.csv",
+        "thermal-storage-holdout/input/design-notes.md"
+      ],
+      "oracle": "thermal-storage-holdout/expected.json",
+      "expected_slides": 10,
+      "required_artifacts": [
+        "pptx",
+        "pptx_notes"
+      ]
+    },
+    {
+      "case_id": "company-template-edit",
+      "split": "specialty",
+      "operation": "edit",
+      "model_inputs": [
+        "company-template-edit/input/prompt.md",
+        "company-template-edit/input/company-template.pptx",
+        "company-template-edit/input/change.md"
+      ],
+      "oracle": "company-template-edit/expected.json",
+      "expected_slides": 4,
+      "required_artifacts": [
+        "pptx",
+        "pptx_notes"
+      ]
+    },
+    {
+      "case_id": "future-result-one-page",
+      "split": "specialty",
+      "operation": "generate",
+      "model_inputs": [
+        "future-result-one-page/input/prompt.md",
+        "future-result-one-page/input/plan.md"
+      ],
+      "oracle": "future-result-one-page/expected.json",
+      "expected_slides": 1,
+      "required_artifacts": [
+        "pptx"
+      ]
+    }
+  ],
+  "files": {
+    ".gitattributes": "be24b0ffa66795ff247f7e4446d0b37f68d9c313189ec020c1e089d96ba745f9",
+    "company-template-edit/expected.json": "6a1894387fdfdd4aef11c382223878c43e2735da9bdcfba484c987dae9810168",
+    "company-template-edit/input/change.md": "021ec156b6df4b12ffdc99abcce14353f57d120afbebff4fbc982c130dd89151",
+    "company-template-edit/input/company-template.pptx": "55bc3caa751d4f2a42c9722323a413a7bb1fc24b31cd3b22aacdb7e32dcc9d66",
+    "company-template-edit/input/prompt.md": "0988f69f5ba350647c02e1d34207b9f2640ee370068dc1eef1819cda858998be",
+    "future-result-one-page/expected.json": "632ee8734e639fb404fceeae690e3082c7d46d12fc13a6f139e8039112d1ff18",
+    "future-result-one-page/input/plan.md": "b5a0f7f86896c480836d7af27435fcd4e53ef9cae34ac1da798f569c1a2f3dd6",
+    "future-result-one-page/input/prompt.md": "73e6ad7f6ad3899c01726cc184cf6269e0a13852bb2963056ab6d32e8e655310",
+    "monthly-forecast-dev/expected.json": "01750db8301390556b0e1dcccf7ed805f7c0f8b42d02c35de2b37311490eb8d6",
+    "monthly-forecast-dev/input/context.md": "518ecfd6174934c4e38f8618e7b014a2d6191480b5736c41a9d1a951eb0ccec8",
+    "monthly-forecast-dev/input/forecast.csv": "d99552d02450cc256eea7ed6f92d69665860ca2f252b1455854ead7d8a5ee2be",
+    "monthly-forecast-dev/input/prompt.md": "92ea9d2f308a1506e222a4d083c64037a54ffe46d5ae85fd112a7bb585f2dfb7",
+    "thermal-storage-holdout/expected.json": "8edbfbf0fda8f2ab1594097178447892ea8e3063b4497c1842cac4744a440de3",
+    "thermal-storage-holdout/input/design-notes.md": "1b9043bd7adcc18afcaa458bab48d0ce7e8313aef6fbbf429186072532833cff",
+    "thermal-storage-holdout/input/prompt.md": "fec48e1475f11709fe6b6db70faf7e8968981bd2916a4bba0f4c526c18bb1aeb",
+    "thermal-storage-holdout/input/trial.csv": "8d745a0da9abb6315b0e233d74d8c224239777b94cc7598bb381f281e28c040a"
+  }
+}

@@ -1,0 +1,364 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="chart">
+  <style>
+    <fill>
+      <fillColor color="rgb(247,250,255)" />
+    </fill>
+  </style>
+  <data>
+    <line startX="47" startY="26" endX="926" endY="26" id="chart-00">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="34" startY="513" endX="913" endY="513" id="chart-01">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="34" startY="39" endX="34" endY="47" id="chart-02">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="926" startY="26" endX="926" endY="47" id="chart-03">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="34" startY="492" endX="34" endY="513" id="chart-04">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="926" startY="492" endX="926" endY="500" id="chart-05">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="58" startY="26" endX="58" endY="35" id="chart-06">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="92" startY="26" endX="92" endY="30" id="chart-07">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="126" startY="26" endX="126" endY="30" id="chart-08">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="160" startY="26" endX="160" endY="35" id="chart-09">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="194" startY="26" endX="194" endY="30" id="chart-10">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="228" startY="26" endX="228" endY="30" id="chart-11">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="262" startY="26" endX="262" endY="35" id="chart-12">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="296" startY="26" endX="296" endY="30" id="chart-13">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="330" startY="26" endX="330" endY="30" id="chart-14">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="364" startY="26" endX="364" endY="35" id="chart-15">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="639" startY="504" endX="639" endY="513" id="chart-16">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="668" startY="504" endX="668" endY="508" id="chart-17">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="697" startY="504" endX="697" endY="508" id="chart-18">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="726" startY="504" endX="726" endY="513" id="chart-19">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="755" startY="504" endX="755" endY="508" id="chart-20">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="784" startY="504" endX="784" endY="508" id="chart-21">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="813" startY="504" endX="813" endY="513" id="chart-22">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="842" startY="504" endX="842" endY="508" id="chart-23">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="871" startY="504" endX="871" endY="508" id="chart-24">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <line startX="900" startY="504" endX="900" endY="513" id="chart-25">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <shape type="rect" topLeftX="34" topLeftY="26" width="10" height="10" id="chart-26">
+      <fill>
+        <fillColor color="rgb(37,89,243)" />
+      </fill>
+    </shape>
+    <shape type="rect" topLeftX="916" topLeftY="503" width="10" height="10" id="chart-27">
+      <fill>
+        <fillColor color="rgb(37,89,243)" />
+      </fill>
+    </shape>
+    <shape type="text" topLeftX="49" topLeftY="48" width="510" height="64" id="chart-28">
+      <content fontFamily="Microsoft YaHei" fontSize="39" color="rgb(16,35,76)" bold="true" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <shape type="rect" topLeftX="52" topLeftY="118" width="74" height="4" id="chart-29">
+      <fill>
+        <fillColor color="rgb(37,89,243)" />
+      </fill>
+    </shape>
+    <shape type="rect" topLeftX="130" topLeftY="118" width="33" height="4" id="chart-30">
+      <fill>
+        <fillColor color="rgb(255,218,41)" />
+      </fill>
+    </shape>
+    <shape type="rect" topLeftX="167" topLeftY="118" width="18" height="4" id="chart-31">
+      <fill>
+        <fillColor color="rgb(135,215,255)" />
+      </fill>
+    </shape>
+    <shape type="text" topLeftX="52" topLeftY="135" width="520" height="34" id="chart-32">
+      <content fontFamily="Noto Sans CJK SC" fontSize="22" color="rgb(23,70,214)" bold="true" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{subtitle}}</p>
+      </content>
+    </shape>
+    <shape type="rect" topLeftX="49" topLeftY="183" width="525" height="261" id="chart-33">
+      <fill>
+        <fillColor color="rgb(255,255,255)" />
+      </fill>
+    </shape>
+    <shape type="text" topLeftX="58" topLeftY="189" width="290" height="22" id="chart-34">
+      <content fontFamily="Noto Sans CJK SC" fontSize="13" color="rgb(78,96,129)" bold="true" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{chart_caption}}</p>
+      </content>
+    </shape>
+    <chart topLeftX="56" topLeftY="216" width="508" height="214" id="chart-35">
+      <chartPlotArea>
+        <chartPlot type="column">
+          <chartLabels value="true" fontSize="16" color="rgb(16,35,76)" format="+0;-0;0" position="top" />
+        </chartPlot>
+        <chartAxes>
+          <chartAxis type="x">
+            <chartLabel fontSize="15" color="rgb(16,35,76)" />
+            <chartAxisLine />
+          </chartAxis>
+          <chartAxis type="y" min="{{axis_min}}" max="{{axis_max}}">
+            <chartLabel fontSize="12" color="rgb(78,96,129)" />
+            <chartGridLine color="rgb(212,223,242)" width="1" />
+          </chartAxis>
+        </chartAxes>
+      </chartPlotArea>
+      <chartData>
+        <dim1>
+          <chartField name="{{category_label}}" valueType="string">{{category_csv}}</chartField>
+        </dim1>
+        <dim2>
+          <chartField name="{{change_label}}" valueType="number">{{change_csv}}</chartField>
+        </dim2>
+      </chartData>
+      <chartStyle>
+        <chartBackground color="rgb(255,255,255)" />
+        <chartColorTheme>
+          <color value="rgb(37,89,243)" />
+        </chartColorTheme>
+      </chartStyle>
+    </chart>
+    <line startX="592" startY="124" endX="592" endY="476" id="chart-36">
+      <border color="rgb(189,204,234)" width="1" />
+    </line>
+    <shape type="rect" topLeftX="608" topLeftY="111" width="305" height="365" id="chart-37">
+      <fill>
+        <fillColor color="linear-gradient(112deg,rgba(21,59,157,1) 0%,rgba(13,37,95,1) 100%)" />
+      </fill>
+    </shape>
+    <shape type="rect" topLeftX="608" topLeftY="111" width="305" height="6" id="chart-38">
+      <fill>
+        <fillColor color="rgb(40,127,255)" />
+      </fill>
+    </shape>
+    <shape type="text" topLeftX="627" topLeftY="128" width="267" height="32" id="chart-39">
+      <content fontFamily="Noto Sans CJK SC" fontSize="17" color="rgb(255,255,255)" bold="true" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{table_caption}}</p>
+      </content>
+    </shape>
+    <table topLeftX="625" topLeftY="169" width="271" height="152" id="chart-40">
+      <colgroup>
+        <col width="70" />
+        <col width="69" />
+        <col width="69" />
+        <col width="63" />
+      </colgroup>
+      <tr height="38">
+        <td>
+          <fill>
+            <fillColor color="rgb(213,229,255)" />
+          </fill>
+          <content fontFamily="Noto Sans CJK SC" fontSize="14" color="rgb(16,35,76)" bold="true" textAlign="left" verticalAlign="middle" lineSpacing="multiple:1.12" wrap="false">
+            <p>{{category_label}}</p>
+          </content>
+        </td>
+        <td>
+          <fill>
+            <fillColor color="rgb(213,229,255)" />
+          </fill>
+          <content fontFamily="Aptos" fontSize="14" color="rgb(16,35,76)" bold="true" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.12" wrap="false">
+            <p>{{series_1}}</p>
+          </content>
+        </td>
+        <td>
+          <fill>
+            <fillColor color="rgb(213,229,255)" />
+          </fill>
+          <content fontFamily="Aptos" fontSize="14" color="rgb(16,35,76)" bold="true" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.12" wrap="false">
+            <p>{{series_2}}</p>
+          </content>
+        </td>
+        <td>
+          <fill>
+            <fillColor color="rgb(213,229,255)" />
+          </fill>
+          <content fontFamily="Aptos" fontSize="14" color="rgb(16,35,76)" bold="true" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.12" wrap="false">
+            <p>{{change_label}}</p>
+          </content>
+        </td>
+      </tr>
+      <tr height="38">
+        <td>
+          <fill>
+            <fillColor color="rgb(238,245,255)" />
+          </fill>
+          <content fontFamily="Noto Sans CJK SC" fontSize="17" color="rgb(16,35,76)" bold="true" textAlign="left" verticalAlign="middle" lineSpacing="multiple:1.12" wrap="false">
+            <p>{{category_1}}</p>
+          </content>
+        </td>
+        <td>
+          <fill>
+            <fillColor color="rgb(238,245,255)" />
+          </fill>
+          <content fontFamily="Aptos" fontSize="17" color="rgb(16,35,76)" bold="true" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.12" wrap="false">
+            <p>{{before_1}}</p>
+          </content>
+        </td>
+        <td>
+          <fill>
+            <fillColor color="rgb(238,245,255)" />
+          </fill>
+          <content fontFamily="Aptos" fontSize="17" color="rgb(16,35,76)" bold="true" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.12" wrap="false">
+            <p>{{after_1}}</p>
+          </content>
+        </td>
+        <td>
+          <fill>
+            <fillColor color="rgb(255,218,41)" />
+          </fill>
+          <content fontFamily="Aptos" fontSize="17" color="rgb(16,35,76)" bold="true" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.12" wrap="false">
+            <p>{{change_1}}</p>
+          </content>
+        </td>
+      </tr>
+      <tr height="38">
+        <td>
+          <fill>
+            <fillColor color="rgb(255,255,255)" />
+          </fill>
+          <content fontFamily="Noto Sans CJK SC" fontSize="17" color="rgb(16,35,76)" bold="false" textAlign="left" verticalAlign="middle" lineSpacing="multiple:1.12" wrap="false">
+            <p>{{category_2}}</p>
+          </content>
+        </td>
+        <td>
+          <fill>
+            <fillColor color="rgb(255,255,255)" />
+          </fill>
+          <content fontFamily="Aptos" fontSize="17" color="rgb(16,35,76)" bold="false" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.12" wrap="false">
+            <p>{{before_2}}</p>
+          </content>
+        </td>
+        <td>
+          <fill>
+            <fillColor color="rgb(255,255,255)" />
+          </fill>
+          <content fontFamily="Aptos" fontSize="17" color="rgb(16,35,76)" bold="false" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.12" wrap="false">
+            <p>{{after_2}}</p>
+          </content>
+        </td>
+        <td>
+          <fill>
+            <fillColor color="rgb(255,255,255)" />
+          </fill>
+          <content fontFamily="Aptos" fontSize="17" color="rgb(16,35,76)" bold="false" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.12" wrap="false">
+            <p>{{change_2}}</p>
+          </content>
+        </td>
+      </tr>
+      <tr height="38">
+        <td>
+          <fill>
+            <fillColor color="rgb(238,245,255)" />
+          </fill>
+          <content fontFamily="Noto Sans CJK SC" fontSize="17" color="rgb(16,35,76)" bold="false" textAlign="left" verticalAlign="middle" lineSpacing="multiple:1.12" wrap="false">
+            <p>{{category_3}}</p>
+          </content>
+        </td>
+        <td>
+          <fill>
+            <fillColor color="rgb(238,245,255)" />
+          </fill>
+          <content fontFamily="Aptos" fontSize="17" color="rgb(16,35,76)" bold="false" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.12" wrap="false">
+            <p>{{before_3}}</p>
+          </content>
+        </td>
+        <td>
+          <fill>
+            <fillColor color="rgb(238,245,255)" />
+          </fill>
+          <content fontFamily="Aptos" fontSize="17" color="rgb(16,35,76)" bold="false" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.12" wrap="false">
+            <p>{{after_3}}</p>
+          </content>
+        </td>
+        <td>
+          <fill>
+            <fillColor color="rgb(238,245,255)" />
+          </fill>
+          <content fontFamily="Aptos" fontSize="17" color="rgb(16,35,76)" bold="false" textAlign="center" verticalAlign="middle" lineSpacing="multiple:1.12" wrap="false">
+            <p>{{change_3}}</p>
+          </content>
+        </td>
+      </tr>
+    </table>
+    <shape type="rect" topLeftX="625" topLeftY="337" width="271" height="114" id="chart-41">
+      <fill>
+        <fillColor color="rgb(255,218,41)" />
+      </fill>
+    </shape>
+    <shape type="text" topLeftX="642" topLeftY="351" width="116" height="25" id="chart-42">
+      <content fontFamily="Noto Sans CJK SC" fontSize="15" color="rgb(16,35,76)" bold="true" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{total_label}}</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="642" topLeftY="382" width="116" height="24" id="chart-43">
+      <content fontFamily="Noto Sans CJK SC" fontSize="14" color="rgb(16,35,76)" bold="false" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{units}}</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="755" topLeftY="355" width="125" height="76" id="chart-44">
+      <content fontFamily="Aptos" fontSize="53" color="rgb(16,35,76)" bold="true" textAlign="right" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{net_change}}</p>
+      </content>
+    </shape>
+    <shape type="rect" topLeftX="52" topLeftY="462" width="20" height="4" id="chart-45">
+      <fill>
+        <fillColor color="rgb(255,218,41)" />
+      </fill>
+    </shape>
+    <shape type="rect" topLeftX="76" topLeftY="462" width="17" height="4" id="chart-46">
+      <fill>
+        <fillColor color="rgb(37,89,243)" />
+      </fill>
+    </shape>
+    <shape type="text" topLeftX="102" topLeftY="451" width="460" height="33" id="chart-47">
+      <content fontFamily="Noto Sans CJK SC" fontSize="15" color="rgb(78,96,129)" bold="false" textAlign="left" verticalAlign="top" lineSpacing="multiple:1.12" wrap="false">
+        <p>{{source}}</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content />
+  </note>
+</slide>

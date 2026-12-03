@@ -1,0 +1,256 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="thresholds">
+  <style>
+    <fill>
+      <fillColor color="rgb(11,22,31)" />
+    </fill>
+  </style>
+  <data>
+    <shape id="title" type="text" topLeftX="52" topLeftY="38" width="856" height="58">
+      <content fontFamily="Noto Sans SC" fontSize="42" color="rgb(241,247,249)" bold="true" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <line id="header-rule" startX="52" startY="119" endX="908" endY="119">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <shape id="header-mark" type="rect" topLeftX="52" topLeftY="117" width="56" height="4">
+      <fill>
+        <fillColor color="rgb(75,230,219)" />
+      </fill>
+    </shape>
+    <line id="measure-divider" startX="480" startY="146" endX="480" endY="386">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <shape id="peak-name" type="text" topLeftX="52" topLeftY="148" width="380" height="35">
+      <content fontFamily="Noto Sans SC" fontSize="23" color="rgb(241,247,249)" bold="true" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{peak_name}}</p>
+      </content>
+    </shape>
+    <shape id="temperature-name" type="text" topLeftX="518" topLeftY="148" width="390" height="35">
+      <content fontFamily="Noto Sans SC" fontSize="23" color="rgb(241,247,249)" bold="true" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{temperature_name}}</p>
+      </content>
+    </shape>
+    <shape id="peak-limit" type="text" topLeftX="52" topLeftY="179" width="130" height="93">
+      <content fontFamily="Bahnschrift" fontSize="74" color="rgb(75,230,219)" bold="false" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{peak_limit}}</p>
+      </content>
+    </shape>
+    <shape id="peak-unit" type="text" topLeftX="186" topLeftY="222" width="103" height="36">
+      <content fontFamily="Bahnschrift" fontSize="27" color="rgb(165,186,198)" bold="false" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{peak_unit}}</p>
+      </content>
+    </shape>
+    <shape id="temperature-limit" type="text" topLeftX="518" topLeftY="179" width="190" height="93">
+      <content fontFamily="Bahnschrift" fontSize="74" color="rgb(75,230,219)" bold="false" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{temperature_limit}}</p>
+      </content>
+    </shape>
+    <shape id="temperature-unit" type="text" topLeftX="713" topLeftY="222" width="92" height="36">
+      <content fontFamily="Bahnschrift" fontSize="27" color="rgb(165,186,198)" bold="false" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{temperature_unit}}</p>
+      </content>
+    </shape>
+    <shape id="peak-rail-left" type="rect" topLeftX="52" topLeftY="287" width="166" height="12">
+      <fill>
+        <fillColor color="rgb(94,52,53)" />
+      </fill>
+    </shape>
+    <shape id="peak-rail-right" type="rect" topLeftX="218" topLeftY="287" width="224" height="12">
+      <fill>
+        <fillColor color="rgb(24,86,86)" />
+      </fill>
+    </shape>
+    <line id="peak-passing" startX="218" startY="287" endX="442" endY="287">
+      <border color="rgb(75,230,219)" width="3" dashArray="solid" />
+    </line>
+    <line id="peak-exceeded" startX="52" startY="287" endX="218" endY="287">
+      <border color="rgb(255,151,135)" width="1" dashArray="solid" />
+    </line>
+    <line id="peak-tick-0" startX="52" startY="301" endX="52" endY="309">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <line id="peak-tick-1" startX="91" startY="301" endX="91" endY="305">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <line id="peak-tick-2" startX="130" startY="301" endX="130" endY="305">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <line id="peak-tick-3" startX="169" startY="301" endX="169" endY="305">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <line id="peak-tick-4" startX="208" startY="301" endX="208" endY="305">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <line id="peak-tick-5" startX="247" startY="301" endX="247" endY="309">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <line id="peak-tick-6" startX="286" startY="301" endX="286" endY="305">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <line id="peak-tick-7" startX="325" startY="301" endX="325" endY="305">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <line id="peak-tick-8" startX="364" startY="301" endX="364" endY="305">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <line id="peak-tick-9" startX="403" startY="301" endX="403" endY="305">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <line id="peak-tick-10" startX="442" startY="301" endX="442" endY="309">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <line id="peak-boundary-top" startX="218" startY="273" endX="218" endY="283">
+      <border color="rgb(241,247,249)" width="2" dashArray="solid" />
+    </line>
+    <line id="peak-boundary-bottom" startX="218" startY="302" endX="218" endY="311">
+      <border color="rgb(241,247,249)" width="2" dashArray="solid" />
+    </line>
+    <shape id="peak-inclusive" type="ellipse" topLeftX="214" topLeftY="283" width="8" height="8">
+      <fill>
+        <fillColor color="rgb(75,230,219)" />
+      </fill>
+    </shape>
+    <shape id="temperature-rail-left" type="rect" topLeftX="518" topLeftY="287" width="238" height="12">
+      <fill>
+        <fillColor color="rgb(24,86,86)" />
+      </fill>
+    </shape>
+    <shape id="temperature-rail-right" type="rect" topLeftX="756" topLeftY="287" width="152" height="12">
+      <fill>
+        <fillColor color="rgb(94,52,53)" />
+      </fill>
+    </shape>
+    <line id="temperature-passing" startX="518" startY="287" endX="756" endY="287">
+      <border color="rgb(75,230,219)" width="3" dashArray="solid" />
+    </line>
+    <line id="temperature-exceeded" startX="756" startY="287" endX="908" endY="287">
+      <border color="rgb(255,151,135)" width="1" dashArray="solid" />
+    </line>
+    <line id="temperature-tick-0" startX="518" startY="301" endX="518" endY="309">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <line id="temperature-tick-1" startX="557" startY="301" endX="557" endY="305">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <line id="temperature-tick-2" startX="596" startY="301" endX="596" endY="305">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <line id="temperature-tick-3" startX="635" startY="301" endX="635" endY="305">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <line id="temperature-tick-4" startX="674" startY="301" endX="674" endY="305">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <line id="temperature-tick-5" startX="713" startY="301" endX="713" endY="309">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <line id="temperature-tick-7" startX="791" startY="301" endX="791" endY="305">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <line id="temperature-tick-8" startX="830" startY="301" endX="830" endY="305">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <line id="temperature-tick-9" startX="869" startY="301" endX="869" endY="305">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <line id="temperature-tick-10" startX="908" startY="301" endX="908" endY="309">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <line id="temperature-boundary-top" startX="756" startY="273" endX="756" endY="283">
+      <border color="rgb(241,247,249)" width="2" dashArray="solid" />
+    </line>
+    <line id="temperature-boundary-bottom" startX="756" startY="302" endX="756" endY="311">
+      <border color="rgb(241,247,249)" width="2" dashArray="solid" />
+    </line>
+    <shape id="temperature-inclusive" type="ellipse" topLeftX="752" topLeftY="283" width="8" height="8">
+      <fill>
+        <fillColor color="rgb(75,230,219)" />
+      </fill>
+    </shape>
+    <shape id="peak-failed" type="text" topLeftX="52" topLeftY="318" width="154" height="27">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(255,151,135)" bold="false" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{peak_failed}}</p>
+      </content>
+    </shape>
+    <shape id="peak-passed" type="text" topLeftX="231" topLeftY="318" width="211" height="27">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(75,230,219)" bold="false" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="right" wrap="false">
+        <p>{{peak_passed}}</p>
+      </content>
+    </shape>
+    <shape id="temperature-passed" type="text" topLeftX="518" topLeftY="318" width="225" height="27">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(75,230,219)" bold="false" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{temperature_passed}}</p>
+      </content>
+    </shape>
+    <shape id="temperature-failed" type="text" topLeftX="767" topLeftY="318" width="141" height="27">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(255,151,135)" bold="false" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="right" wrap="false">
+        <p>{{temperature_failed}}</p>
+      </content>
+    </shape>
+    <shape id="peak-definition" type="text" topLeftX="52" topLeftY="352" width="380" height="28">
+      <content fontFamily="Noto Sans SC" fontSize="19" color="rgb(165,186,198)" bold="false" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{peak_definition}}</p>
+      </content>
+    </shape>
+    <shape id="temperature-definition" type="text" topLeftX="518" topLeftY="352" width="390" height="28">
+      <content fontFamily="Noto Sans SC" fontSize="19" color="rgb(165,186,198)" bold="false" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{temperature_definition}}</p>
+      </content>
+    </shape>
+    <line id="peak-trace" startX="326" startY="398" endX="326" endY="419">
+      <border color="rgb(75,230,219)" width="2" dashArray="solid" />
+    </line>
+    <line id="temperature-trace" startX="638" startY="398" endX="638" endY="419">
+      <border color="rgb(75,230,219)" width="2" dashArray="solid" />
+    </line>
+    <line id="pass-merge" startX="326" startY="419" endX="638" endY="419">
+      <border color="rgb(75,230,219)" width="2" dashArray="solid" />
+    </line>
+    <line id="pass-output" startX="480" startY="419" endX="480" endY="445">
+      <border color="rgb(75,230,219)" width="2" dashArray="solid" />
+    </line>
+    <shape id="peak-terminal" type="ellipse" topLeftX="323" topLeftY="395" width="6" height="6">
+      <fill>
+        <fillColor color="rgb(75,230,219)" />
+      </fill>
+    </shape>
+    <shape id="temperature-terminal" type="ellipse" topLeftX="635" topLeftY="395" width="6" height="6">
+      <fill>
+        <fillColor color="rgb(75,230,219)" />
+      </fill>
+    </shape>
+    <shape id="pass-junction" type="ellipse" topLeftX="476" topLeftY="415" width="8" height="8">
+      <fill>
+        <fillColor color="rgb(75,230,219)" />
+      </fill>
+    </shape>
+    <shape id="admission-band" type="rect" topLeftX="302" topLeftY="445" width="356" height="55">
+      <fill>
+        <fillColor color="rgb(23,56,62)" />
+      </fill>
+    </shape>
+    <shape id="admission-mark" type="rect" topLeftX="302" topLeftY="445" width="4" height="55">
+      <fill>
+        <fillColor color="rgb(75,230,219)" />
+      </fill>
+    </shape>
+    <line id="admission-separator" startX="446" startY="458" endX="446" endY="486">
+      <border color="rgb(61,122,123)" width="1" dashArray="solid" />
+    </line>
+    <shape id="gate" type="text" topLeftX="320" topLeftY="456" width="107" height="33">
+      <content fontFamily="Noto Sans SC" fontSize="20" color="rgb(75,230,219)" bold="true" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{gate}}</p>
+      </content>
+    </shape>
+    <shape id="outcome" type="text" topLeftX="466" topLeftY="451" width="172" height="41">
+      <content fontFamily="Noto Sans SC" fontSize="29" color="rgb(241,247,249)" bold="true" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{outcome}}</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content />
+  </note>
+</slide>

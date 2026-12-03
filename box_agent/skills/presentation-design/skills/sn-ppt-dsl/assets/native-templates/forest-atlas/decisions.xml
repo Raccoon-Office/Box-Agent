@@ -1,0 +1,113 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="decisions">
+  <style>
+    <fill>
+      <fillColor color="rgb(244,247,235)" />
+    </fill>
+  </style>
+  <data>
+    <shape id="offset-leaf" type="ellipse" topLeftX="407" topLeftY="49" width="466" height="260" rotation="352">
+      <fill>
+        <fillColor color="rgb(222,233,208)" />
+      </fill>
+    </shape>
+    <shape id="main-leaf" type="ellipse" topLeftX="402" topLeftY="78" width="466" height="260" rotation="352">
+      <fill>
+        <fillColor color="rgb(31,73,52)" />
+      </fill>
+    </shape>
+    <shape id="fallback-leaf" type="ellipse" topLeftX="600" topLeftY="350" width="305" height="130" rotation="352">
+      <fill>
+        <fillColor color="rgb(210,226,170)" />
+      </fill>
+    </shape>
+    <shape id="title" type="text" topLeftX="44" topLeftY="52" width="330" height="120">
+      <content fontFamily="Noto Serif SC" fontSize="38" color="rgb(31,73,52)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <shape id="verification_heading" type="text" topLeftX="46" topLeftY="239" width="278" height="30">
+      <content fontFamily="Noto Sans SC" fontSize="18" color="rgb(31,73,52)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{verification_heading}}</p>
+      </content>
+    </shape>
+    <shape id="seed-multiple_days" type="ellipse" topLeftX="47" topLeftY="297" width="10" height="10">
+      <fill>
+        <fillColor color="rgb(118,145,78)" />
+      </fill>
+    </shape>
+    <shape id="multiple_days" type="text" topLeftX="72" topLeftY="288" width="245" height="32">
+      <content fontFamily="Noto Sans SC" fontSize="24" color="rgb(31,73,52)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{multiple_days}}</p>
+      </content>
+    </shape>
+    <shape id="seed-collection_window" type="ellipse" topLeftX="47" topLeftY="349" width="10" height="10">
+      <fill>
+        <fillColor color="rgb(118,145,78)" />
+      </fill>
+    </shape>
+    <shape id="collection_window" type="text" topLeftX="72" topLeftY="340" width="245" height="32">
+      <content fontFamily="Noto Sans SC" fontSize="24" color="rgb(31,73,52)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{collection_window}}</p>
+      </content>
+    </shape>
+    <shape id="seed-fallback_execution" type="ellipse" topLeftX="47" topLeftY="401" width="10" height="10">
+      <fill>
+        <fillColor color="rgb(118,145,78)" />
+      </fill>
+    </shape>
+    <shape id="fallback_execution" type="text" topLeftX="72" topLeftY="392" width="245" height="32">
+      <content fontFamily="Noto Sans SC" fontSize="24" color="rgb(31,73,52)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{fallback_execution}}</p>
+      </content>
+    </shape>
+    <shape id="pilot_code" type="text" topLeftX="470" topLeftY="124" width="110" height="125">
+      <content fontFamily="Bahnschrift" fontSize="102" color="rgb(244,247,235)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{pilot_code}}</p>
+      </content>
+    </shape>
+    <shape id="pilot_scope" type="text" topLeftX="589" topLeftY="135" width="218" height="32">
+      <content fontFamily="Noto Sans SC" fontSize="21" color="rgb(210,226,170)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{pilot_scope}}</p>
+      </content>
+    </shape>
+    <shape id="pilot_action" type="text" topLeftX="588" topLeftY="178" width="224" height="45">
+      <content fontFamily="Noto Sans SC" fontSize="34" color="rgb(244,247,235)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{pilot_action}}</p>
+      </content>
+    </shape>
+    <shape id="pilot_strategy" type="text" topLeftX="589" topLeftY="237" width="214" height="30">
+      <content fontFamily="Noto Sans SC" fontSize="18" color="rgb(210,226,170)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{pilot_strategy}}</p>
+      </content>
+    </shape>
+    <shape id="fallback_code" type="text" topLeftX="640" topLeftY="365" width="80" height="90">
+      <content fontFamily="Bahnschrift" fontSize="70" color="rgb(31,73,52)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{fallback_code}}</p>
+      </content>
+    </shape>
+    <shape id="fallback_scope" type="text" topLeftX="724" topLeftY="366" width="157" height="26">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(31,73,52)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{fallback_scope}}</p>
+      </content>
+    </shape>
+    <shape id="fallback_action" type="text" topLeftX="724" topLeftY="399" width="157" height="32">
+      <content fontFamily="Noto Sans SC" fontSize="22" color="rgb(31,73,52)" bold="true" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{fallback_action}}</p>
+      </content>
+    </shape>
+    <shape id="fallback_detail" type="text" topLeftX="724" topLeftY="435" width="151" height="24">
+      <content fontFamily="Noto Sans SC" fontSize="15" color="rgb(31,73,52)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{fallback_detail}}</p>
+      </content>
+    </shape>
+    <shape id="pilot_boundary" type="text" topLeftX="46" topLeftY="509" width="866" height="21">
+      <content fontFamily="Noto Sans SC" fontSize="13" color="rgb(76,95,65)" bold="false" lineSpacing="multiple:1.10" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{pilot_boundary}}</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content />
+  </note>
+</slide>

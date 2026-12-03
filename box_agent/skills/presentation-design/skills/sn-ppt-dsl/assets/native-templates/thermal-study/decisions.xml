@@ -1,0 +1,147 @@
+<?xml version='1.0' encoding='utf-8'?>
+<slide xmlns="https://www.larkoffice.com/sml/2.0" id="decisions">
+  <style>
+    <fill>
+      <fillColor color="rgb(11,22,31)" />
+    </fill>
+  </style>
+  <data>
+    <shape id="title" type="text" topLeftX="52" topLeftY="38" width="856" height="58">
+      <content fontFamily="Noto Sans SC" fontSize="42" color="rgb(241,247,249)" bold="true" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{title}}</p>
+      </content>
+    </shape>
+    <line id="header-rule" startX="52" startY="119" endX="908" endY="119">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <shape id="header-mark" type="rect" topLeftX="52" topLeftY="117" width="56" height="4">
+      <fill>
+        <fillColor color="rgb(75,230,219)" />
+      </fill>
+    </shape>
+    <shape id="pilot-field" type="rect" topLeftX="52" topLeftY="149" width="505" height="179">
+      <fill>
+        <fillColor color="rgb(21,49,57)" />
+      </fill>
+    </shape>
+    <shape id="fallback-field" type="rect" topLeftX="581" topLeftY="149" width="327" height="179">
+      <fill>
+        <fillColor color="rgb(35,38,43)" />
+      </fill>
+    </shape>
+    <shape id="pilot-rule" type="rect" topLeftX="52" topLeftY="149" width="505" height="3">
+      <fill>
+        <fillColor color="rgb(75,230,219)" />
+      </fill>
+    </shape>
+    <shape id="fallback-rule" type="rect" topLeftX="581" topLeftY="149" width="327" height="3">
+      <fill>
+        <fillColor color="rgb(255,203,119)" />
+      </fill>
+    </shape>
+    <line id="pilot-detail-divider" startX="198" startY="176" endX="198" endY="303">
+      <border color="rgb(56,94,99)" width="1" dashArray="solid" />
+    </line>
+    <line id="fallback-detail-divider" startX="690" startY="176" endX="690" endY="303">
+      <border color="rgb(71,67,63)" width="1" dashArray="solid" />
+    </line>
+    <shape id="pilot-code" type="text" topLeftX="68" topLeftY="156" width="117" height="157">
+      <content fontFamily="Bahnschrift" fontSize="123" color="rgb(75,230,219)" bold="false" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="center" wrap="false">
+        <p>{{pilot_code}}</p>
+      </content>
+    </shape>
+    <shape id="pilot-scope" type="text" topLeftX="223" topLeftY="176" width="309" height="34">
+      <content fontFamily="Noto Sans SC" fontSize="22" color="rgb(75,230,219)" bold="true" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{pilot_scope}}</p>
+      </content>
+    </shape>
+    <shape id="pilot-action" type="text" topLeftX="223" topLeftY="214" width="309" height="53">
+      <content fontFamily="Noto Sans SC" fontSize="37" color="rgb(241,247,249)" bold="true" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{pilot_action}}</p>
+      </content>
+    </shape>
+    <shape id="pilot-strategy" type="text" topLeftX="223" topLeftY="273" width="309" height="28">
+      <content fontFamily="Noto Sans SC" fontSize="18" color="rgb(165,186,198)" bold="false" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{pilot_strategy}}</p>
+      </content>
+    </shape>
+    <shape id="fallback-code" type="text" topLeftX="593" topLeftY="169" width="87" height="137">
+      <content fontFamily="Bahnschrift" fontSize="104" color="rgb(255,203,119)" bold="false" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="center" wrap="false">
+        <p>{{fallback_code}}</p>
+      </content>
+    </shape>
+    <shape id="fallback-scope" type="text" topLeftX="707" topLeftY="176" width="181" height="34">
+      <content fontFamily="Noto Sans SC" fontSize="22" color="rgb(255,203,119)" bold="true" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{fallback_scope}}</p>
+      </content>
+    </shape>
+    <shape id="fallback-action" type="text" topLeftX="707" topLeftY="214" width="187" height="52">
+      <content fontFamily="Noto Sans SC" fontSize="28" color="rgb(241,247,249)" bold="true" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{fallback_action}}</p>
+      </content>
+    </shape>
+    <shape id="fallback-detail" type="text" topLeftX="707" topLeftY="273" width="187" height="28">
+      <content fontFamily="Noto Sans SC" fontSize="18" color="rgb(165,186,198)" bold="false" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{fallback_detail}}</p>
+      </content>
+    </shape>
+    <shape id="verification-heading" type="text" topLeftX="52" topLeftY="359" width="179" height="31">
+      <content fontFamily="Noto Sans SC" fontSize="20" color="rgb(165,186,198)" bold="true" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{verification_heading}}</p>
+      </content>
+    </shape>
+    <line id="verification-divider" startX="238" startY="375" endX="908" endY="375">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <line id="multiple-days-baseline" startX="52" startY="470" endX="316" endY="470">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <shape id="multiple-days-marker" type="ellipse" topLeftX="52" topLeftY="420" width="14" height="14">
+      <fill>
+        <fillColor color="rgb(11,22,31)" />
+      </fill>
+      <border color="rgb(75,230,219)" width="2" />
+    </shape>
+    <shape id="multiple-days" type="text" topLeftX="82" topLeftY="408" width="234" height="39">
+      <content fontFamily="Noto Sans SC" fontSize="27" color="rgb(241,247,249)" bold="true" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{multiple_days}}</p>
+      </content>
+    </shape>
+    <line id="collection-window-baseline" startX="348" startY="470" endX="612" endY="470">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <shape id="collection-window-marker" type="ellipse" topLeftX="348" topLeftY="420" width="14" height="14">
+      <fill>
+        <fillColor color="rgb(11,22,31)" />
+      </fill>
+      <border color="rgb(75,230,219)" width="2" />
+    </shape>
+    <shape id="collection-window" type="text" topLeftX="378" topLeftY="408" width="234" height="39">
+      <content fontFamily="Noto Sans SC" fontSize="27" color="rgb(241,247,249)" bold="true" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{collection_window}}</p>
+      </content>
+    </shape>
+    <line id="fallback-execution-baseline" startX="644" startY="470" endX="908" endY="470">
+      <border color="rgb(49,72,85)" width="1" dashArray="solid" />
+    </line>
+    <shape id="fallback-execution-marker" type="ellipse" topLeftX="644" topLeftY="420" width="14" height="14">
+      <fill>
+        <fillColor color="rgb(11,22,31)" />
+      </fill>
+      <border color="rgb(75,230,219)" width="2" />
+    </shape>
+    <shape id="fallback-execution" type="text" topLeftX="674" topLeftY="408" width="234" height="39">
+      <content fontFamily="Noto Sans SC" fontSize="27" color="rgb(241,247,249)" bold="true" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{fallback_execution}}</p>
+      </content>
+    </shape>
+    <shape id="pilot-boundary" type="text" topLeftX="52" topLeftY="486" width="856" height="27">
+      <content fontFamily="Noto Sans SC" fontSize="17" color="rgb(165,186,198)" bold="false" lineSpacing="multiple:1.08" verticalAlign="middle" textAlign="left" wrap="false">
+        <p>{{pilot_boundary}}</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content />
+  </note>
+</slide>

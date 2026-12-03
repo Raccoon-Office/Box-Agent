@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "pages": [
+    {
+      "page": 9,
+      "id": "coral-cutout-fallback",
+      "recipe": "template",
+      "template_id": "coral-cutout.fallback",
+      "title": "回退触发条件",
+      "slots": {
+        "peak_name": "削峰量",
+        "peak_trigger": "< 0 kW",
+        "temperature_name": "温度偏离",
+        "temperature_trigger": "> 2.0 °C",
+        "trigger_logic": "任一触发",
+        "stop_action": "立即终止试行",
+        "switch_action": "切到本工况已通过\n双门槛的保守方案",
+        "restricted_scope": "受限工况示例",
+        "restricted_example": "回退至候选 C",
+        "restricted_peak": "削峰 8 kW",
+        "restricted_temperature": "温度偏离 1.0 °C"
+      },
+      "notes": [
+        "回退规则是任一指标越界就停，两个条件满足其一即触发。",
+        "削峰量低于0千瓦，或者温度偏离超过2.0度，都立即终止这一轮验证。",
+        "停下来以后切到该工况已经通过双门槛的保守方案；本工况双门槛合格才回退，受限工况就用C。"
+      ]
+    }
+  ]
+}

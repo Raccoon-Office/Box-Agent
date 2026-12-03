@@ -1,0 +1,82 @@
+{
+  "schema": "ppt_native_template_slots_v1",
+  "template_id": "lilac-orbit.temperature-analysis",
+  "title": {
+    "type": "text",
+    "max_chars": 18,
+    "max_lines": 1
+  },
+  "slots": {
+    "metric_label": {
+      "type": "text",
+      "max_chars": 20,
+      "max_lines": 1
+    },
+    "category_label": {
+      "type": "text",
+      "max_chars": 6,
+      "max_lines": 1
+    },
+    "focus_label": {
+      "type": "text",
+      "max_chars": 19,
+      "max_lines": 1
+    },
+    "focus_units": {
+      "type": "text",
+      "max_chars": 5,
+      "max_lines": 1
+    },
+    "focus_comparison": {
+      "type": "text",
+      "max_chars": 21,
+      "max_lines": 1
+    },
+    "threshold": {
+      "type": "text",
+      "max_chars": 19,
+      "max_lines": 1
+    },
+    "other_status": {
+      "type": "text",
+      "max_chars": 19,
+      "max_lines": 1
+    },
+    "source": {
+      "type": "text",
+      "max_chars": 64,
+      "max_lines": 1
+    }
+  },
+  "chart": {
+    "type": "native_chart",
+    "mode": "direct",
+    "categories": 3,
+    "input_series": 3,
+    "value_range": [
+      0,
+      3
+    ],
+    "max_category_chars": 5,
+    "max_series_chars": 12,
+    "series_order": [
+      "A",
+      "B",
+      "C"
+    ],
+    "focus_order": {
+      "series_index": 2,
+      "category_index": 3
+    },
+    "category_order": [
+      "常态",
+      "高温",
+      "受限"
+    ]
+  },
+  "notes": {
+    "type": "notes",
+    "max_paragraphs": 10,
+    "max_chars": 4000
+  }
+}
