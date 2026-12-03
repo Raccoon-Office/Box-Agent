@@ -1196,6 +1196,53 @@ async def test_cancelled_cell_does_not_leave_running_worker(runtime):
     assert (await js(runtime, "nodeRepl.write('new cell')")).content == "new cell"
 
 
+@pytest.mark.parametrize("delay,owner_budget,backend_budget,outcome", [
+    (0.01, 1, 1, "ready"), (0.6, 1, 1, "closed"),
+    (1.2, 1, 2, "expired"), (0.01, -1, 1, "expired"),
+], ids=["within-budget", "cumulative-timeout", "late-handshake", "already-expired"])
+def test_native_driver_setup_shares_one_cell_deadline(tmp_path, delay, owner_budget, backend_budget, outcome):
+    import threading
+
+    server = """
+import json, sys, time
+for line in sys.stdin:
+    request = json.loads(line)
+    if 'id' not in request:
+        continue
+    method = request['method']
+    if method == 'initialize':
+        time.sleep(DELAY)
+        result = {'protocolVersion': '2024-11-05', 'capabilities': {},
+                  'serverInfo': {'name': 'fixture', 'version': '1'}}
+    elif method == 'tools/list':
+        result = {'tools': [{'name': 'get_config',
+                            'inputSchema': {'type': 'object', 'properties': {}}}]}
+    else:
+        time.sleep(DELAY)
+        result = {'structuredContent': {'version': 'fixture'}}
+    print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)
+""".replace("DELAY", str(delay))
+    runtime = ReplRuntime(node="unused", workspace=tmp_path, cua_service=SimpleNamespace(
+        driver_command=lambda: [sys.executable, "-u", "-c", server],
+    ))
+    realm = Realm(cell={"deadline": float("inf"), "cancelled": threading.Event()})
+    service = runtime._service("cua", None, realm)
+    started = time.monotonic()
+    deadline = started + owner_budget
+    realm.cell["deadline"] = deadline
+    try:
+        if outcome == "expired":
+            with pytest.raises(TimeoutError):
+                service.backend(started + backend_budget)
+        else:
+            backend = service.backend(started + backend_budget)
+            assert backend.driver.version == ("fixture" if outcome == "ready" else None)
+            assert (backend.driver.client.process.poll() is not None) is (outcome == "closed")
+        assert time.monotonic() < max(deadline, started) + 0.5
+    finally:
+        service.close()
+
+
 @pytest.mark.asyncio
 async def test_large_worker_reply_arrives_intact_and_keeps_reader_usable(runtime):
     snapshot = RecordingTool("managed_browser_snapshot", "button [ref=e1]")

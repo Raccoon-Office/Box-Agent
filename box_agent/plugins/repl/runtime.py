@@ -173,7 +173,14 @@ class ReplRuntime:
         def driver(timeout):
             if self.cua_service is None:
                 raise ValueError("CUA runtime is not configured")
-            return native.McpClient(self.cua_service.driver_command(), timeout=timeout)
+            deadline = realm.cell["deadline"]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("JS timed out before Driver setup; session reset; do not replay.")
+            client = native.McpClient(self.cua_service.driver_command(), timeout=min(timeout, remaining))
+            # Handshake and Adapter construction share the owning cell budget.
+            client.deadline = deadline
+            return client
 
         def check(method, handle, args):
             cell = realm.cell
