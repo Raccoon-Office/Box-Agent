@@ -9,6 +9,8 @@ import json
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
+from ...kernel.hook_types import copy_data, freeze_data
+
 if TYPE_CHECKING:
     from ...schema import ToolCall
     from ..base import Tool
@@ -143,8 +145,10 @@ class PreparedTools:
                 or not getattr(self._tool_exposure, "stable_prefix", False)):
             return result, False, None
         args = result.function.arguments
-        if not isinstance(args, dict) or set(args) != {"tool_ref", "arguments_json"} or not all(isinstance(args[k], str) for k in args):
-            return result, True, "Invalid call_tool arguments: expected tool_ref and arguments_json strings."
+        if (not isinstance(args, dict) or set(args) != {"tool_ref", "arguments_json"}
+                or not isinstance(args["tool_ref"], str)
+                or not isinstance(args["arguments_json"], (str, dict))):
+            return result, True, "Invalid call_tool arguments: expected tool_ref string and arguments_json string or object."
         name = self.route_refs.get(args["tool_ref"])
         if name is None:
             return result, True, "Unknown or expired tool_ref; search again on a later model step."
@@ -156,8 +160,11 @@ class PreparedTools:
                 output[key] = value
             return output
         try:
-            arguments = json.loads(args["arguments_json"], object_pairs_hook=unique_pairs,
-                                   parse_constant=lambda _: (_ for _ in ()).throw(ValueError("invalid constant")))
+            if isinstance(args["arguments_json"], dict):
+                arguments = copy_data(freeze_data(args["arguments_json"]))
+            else:
+                arguments = json.loads(args["arguments_json"], object_pairs_hook=unique_pairs,
+                                       parse_constant=lambda _: (_ for _ in ()).throw(ValueError("invalid constant")))
         except (ValueError, TypeError, RecursionError):
             return result, True, "Invalid arguments_json: expected a valid JSON object."
         if not isinstance(arguments, dict):

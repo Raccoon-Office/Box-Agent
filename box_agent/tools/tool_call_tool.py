@@ -20,7 +20,7 @@ class CallTool(Tool):
             "type": "object",
             "properties": {
                 "tool_ref": {"type": "string", "description": "Copy the tool_ref returned by discovery."},
-                "arguments_json": {"type": "string", "description": "A JSON object matching the tool's input_schema."},
+                "arguments_json": {"type": "string", "description": "A JSON-encoded object string matching the tool's input_schema."},
             },
             "required": ["tool_ref", "arguments_json"],
             "additionalProperties": False,

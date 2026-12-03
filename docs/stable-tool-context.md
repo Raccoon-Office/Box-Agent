@@ -6,6 +6,13 @@ Version 2 keeps the system prompt and provider-facing tool definitions stable du
 
 `tool_search` returns a tool's description, input schema and versioned `tool_ref`. Call discovered tools using `call_tool` with that reference and JSON arguments. The reference identifies the current definition and connection generation; it does not grant permission. Authorization and validation still apply at execution time. If a connection or definition changes, rediscover the tool. References from an earlier process must also be rediscovered after session restoration.
 
+The advertised `arguments_json` input is a JSON-encoded object string. The runtime
+also accepts an already-decoded JSON object from a model that omits the second
+encoding step. Both forms use the same reference, target-schema and permission
+checks. Object inputs must contain valid JSON values; strings retain strict JSON
+parsing. Normalization changes only the execution copy, preserving the original
+assistant call in model history.
+
 Configured first-party `web_search` and `web_extract` have local, stable schemas and are included in the basic tool set before MCP connections are ready. An ordinary message can reach the model immediately. Only an actual web invocation waits for its backing server, then delegates to the current MCP tool with the existing argument validation, authentication and result handling. Each invocation resolves the current backend, so reconnecting it does not replace the model-facing tool definition.
 
 In version 2, use `tool_search` to discover `query_jsonl`, `sub_agent`, `create_scheduled_task`, `read_video`, `inspect_images`, `read_email`, and `extract_email_attachment` when the session provides them. The same discovery path applies to the configured image service, host runtime inspection, managed memory reads, and experience search. Their schemas arrive in search results. Enabled `bash` and `execute_code` remain directly callable from the first request. Once a background command starts, the next request carries session-scoped descriptions and callable references for `bash_output` and `bash_kill`. The direct tool array stays fixed.
