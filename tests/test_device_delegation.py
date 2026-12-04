@@ -1289,6 +1289,148 @@ async def test_send_tracks_new_child_turn_and_get_carries_exact_local_identity()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("discovery", ["session.list", "session.read"])
+async def test_new_parent_can_send_to_discovered_session_and_controls_only_its_new_turn(discovery):
+    calls = []
+    previous = target("d", "shared-child", "old-turn")
+    current = target("d", "shared-child", "new-turn")
+
+    async def request(method, payload):
+        calls.append(payload)
+        assert payload["sessionId"] == "cloud-b"
+        operation = payload["operation"]
+        if operation == "session.list":
+            return {"sessions": [{"sessionId": "shared-child", "status": "idle"}]}
+        if operation == "session.read":
+            return {"sessionId": "shared-child", "messages": [{"text": "old result"}]}
+        if operation == "session.send":
+            return {**current, "status": "accepted"}
+        if operation == "session.cancel":
+            return {**current, "accepted": True}
+        snapshot = {**current, "status": "running", "seq": 1, "source": "device"}
+        if operation == "session.wait":
+            return {"timedOut": True, "results": [], "states": [snapshot]}
+        assert operation == "session.get_turn"
+        return snapshot
+
+    original = DeviceDelegations("cloud-a", request, lambda: "parent-a")
+    original.save({**previous, "operationId": "old-operation", "parentTurnId": "parent-a",
+                   "status": "succeeded", "seq": 1, "summary": "old result"})
+    before = deepcopy(original.operations)
+    broker = DeviceDelegations("cloud-b", request, lambda: "parent-b")
+    args = {"deviceId": "d"}
+    if discovery == "session.read":
+        args["sessionId"] = "shared-child"
+    assert (await DeviceTool(broker, discovery).invoke(args)).success
+    assert broker.operations == {}
+
+    sent = await DeviceTool(broker, "session.send").invoke({
+        "deviceId": "d", "sessionId": "shared-child", "instruction": "new work",
+    })
+    assert sent.success and sent.raw_output["turnId"] == "new-turn"
+    dispatch = calls[-1]
+    assert dispatch["parentTurnId"] == "parent-b"
+    assert dispatch["args"] == {"sessionId": "shared-child", "instruction": "new work"}
+    operation = dispatch["operationId"]
+    assert operation != "old-operation"
+    assert broker.operations[operation]["parentTurnId"] == "parent-b"
+
+    event = {**current, "operationId": operation, "seq": 1, "status": "running"}
+    assert broker.event({"version": 1, "sessionId": "cloud-b", "event": event}) == {"recorded": True}
+    with pytest.raises(ValueError, match="unknown device operation"):
+        original.event({"version": 1, "sessionId": "cloud-a", "event": event})
+    assert (await DeviceTool(broker, "session.get_turn").invoke(current)).success
+    assert (await DeviceTool(broker, "session.wait").invoke({"targets": [current]})).success
+    assert (await DeviceTool(broker, "session.cancel").invoke(current)).success
+    assert calls[-1]["args"] == {"sessionId": "shared-child", "turnId": "new-turn"}
+    sent_count = len(calls)
+    for parent, foreign in ((original, current), (broker, previous)):
+        assert not (await DeviceTool(parent, "session.wait").invoke({"targets": [foreign]})).success
+        assert not (await DeviceTool(parent, "session.cancel").invoke(foreign)).success
+    assert len(calls) == sent_count
+    assert original.operations == before
+    await broker.aclose()
+    await original.aclose()
+
+
+@pytest.mark.asyncio
+async def test_discovered_session_approval_is_relayed_by_the_parent_that_sent_the_new_turn():
+    calls, cards = [], []
+    child = target("d", "shared-child", "new-turn")
+
+    async def request(method, payload):
+        calls.append(payload)
+        assert payload["sessionId"] == "cloud-b"
+        if payload["operation"] == "session.send":
+            return {**child, "status": "accepted"}
+        assert payload["operation"] == "permission.apply_decision"
+        return {"applied": True}
+
+    async def ask(session_id, device_id, card):
+        cards.append((session_id, device_id, card["approvalRequestId"]))
+        return "allow_once"
+
+    broker = DeviceDelegations("cloud-b", request, lambda: "parent-b", Log(), ask_permission=ask)
+    try:
+        receipt = await broker.start("d", "new work", session_id="shared-child")
+        broker.event({"version": 1, "sessionId": "cloud-b", "event": {
+            **child, "operationId": receipt["operationId"], "seq": 1,
+            "status": "waiting_approval", "approval": approval(),
+        }})
+        await asyncio.wait_for(asyncio.gather(*broker.pending), 1)
+        assert cards == [("cloud-b", "d", "approval-1")]
+        assert calls[-1]["args"] == {
+            "sessionId": "shared-child", "turnId": "new-turn", "approvalRequestId": "approval-1",
+            "outcome": {"outcome": "selected", "optionId": "allow_once"},
+        }
+    finally:
+        await broker.aclose()
+
+
+@pytest.mark.asyncio
+async def test_discovered_session_artifacts_stay_with_the_new_parent_after_reopen():
+    calls = []
+    log = Log()
+    child = target("d", "shared-child", "new-turn")
+    artifact = {"deviceId": "d", "artifactId": "new-artifact", "name": "report.csv"}
+
+    async def request(method, payload):
+        calls.append(payload)
+        assert payload["sessionId"] == "cloud-b"
+        if payload["operation"] == "session.send":
+            return {**child, "status": "accepted"}
+        if payload["operation"] == "session.get_turn":
+            return {**child, "source": "device", "seq": 1, "status": "succeeded", "complete": True,
+                    "result": {"artifactRefs": [artifact]}}
+        assert payload["operation"] == "artifact.upload"
+        return {**child, **artifact, "destinationDir": "reports",
+                "cloudFileRef": "file:///sandbox/cloud-b/reports/report.csv"}
+
+    broker = DeviceDelegations("cloud-b", request, lambda: "parent-b", log,
+                               cwd="/mnt/user/workspaces/cloud-b/inputs")
+    await broker.start("d", "new work", session_id="shared-child")
+    assert (await DeviceTool(broker, "session.get_turn").invoke(child)).success
+    await broker.aclose()
+    restored = DeviceDelegations("cloud-b", request, lambda: "later-b", log,
+                                 cwd="/mnt/user/workspaces/cloud-b/inputs")
+    try:
+        uploaded = await DeviceTool(restored, "artifact.upload").invoke({
+            "artifactId": "new-artifact", "destinationDir": "reports",
+        })
+        assert uploaded.success
+        assert calls[-1]["workspaceId"] == "cloud-b"
+        assert calls[-1]["args"] == {"sessionId": "shared-child", "turnId": "new-turn",
+                                      "artifactId": "new-artifact", "destinationDir": "reports"}
+        sent_count = len(calls)
+        assert not (await DeviceTool(restored, "artifact.upload").invoke({
+            "artifactId": "old-parent-artifact", "destinationDir": "reports",
+        })).success
+        assert len(calls) == sent_count
+    finally:
+        await restored.aclose()
+
+
+@pytest.mark.asyncio
 async def test_discovery_ignores_unknown_capability_groups():
     async def request(*args):
         return {"devices": [{"deviceId": "d", "capabilities": [
@@ -3247,6 +3389,9 @@ async def test_device_send_schema_uses_receipt_session_without_a_turn_id():
     assert set(schema["properties"]) == {"deviceName", "deviceId", "sessionId", "instruction", "artifactDelivery"}
     assert "receipt" in schema["properties"]["deviceName"]["description"]
     assert "previous accepted start/send receipt" in schema["properties"]["sessionId"]["description"]
+    assert "authorized session_list/session_read" in schema["properties"]["sessionId"]["description"]
+    assert "authorized session_list/session_read" in tool.description
+    assert "new turn belongs to the current cloud session" in tool.description
     assert "report it directly" in tool.description
     assert not (await tool.invoke({"deviceId": "d", "instruction": "continue"})).success
     assert not (await tool.invoke({"deviceId": "d", "sessionId": "s", "instruction": "continue",
