@@ -19,6 +19,192 @@ def bind_wait_targets(broker, *targets):
 
 
 @pytest.mark.asyncio
+async def test_expert_selection_reaches_only_the_first_device_turn():
+    requests = []
+
+    async def request(method, payload):
+        requests.append(payload)
+        return {**target(), "status": "accepted"}
+
+    broker = DeviceDelegations("parent", request, lambda: "parent-turn")
+    await broker.start("d", "find suppliers", expert_id="official-1688")
+    await broker.start("d", "compare prices", session_id="s")
+    assert requests[0]["args"] == {"instruction": "find suppliers", "expertId": "official-1688"}
+    assert requests[1]["args"] == {"instruction": "compare prices", "sessionId": "s"}
+
+
+@pytest.mark.asyncio
+async def test_cloud_expert_turn_uses_current_device_and_reuses_child_session(tmp_path):
+    from acp import text_block
+    from box_agent.acp import BoxACPAgent
+    from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
+    from examples.device_parent_demo import DeterministicLLM
+
+    requests = []
+    updates = []
+
+    class Conn:
+        async def ext_method(self, method, payload):
+            requests.append((method, payload))
+            if payload["operation"] == "list":
+                return {"devices": [{"deviceId": "current-device", "online": True,
+                         "authorization": {"execute": True, "view": True},
+                         "capabilities": ["session.execute", "session.history"]}]}
+            assert payload["deviceId"] == "current-device"
+            if payload["operation"] == "session.wait":
+                child = payload["args"]["targets"][0]
+                return {"timedOut": False, "results": [{**child, "source": "device", "seq": 1,
+                        "status": "succeeded", "complete": True,
+                        "summary": f"result {len([item for _, item in requests if item['operation'] == 'session.wait'])}"}]}
+            return {"deviceId": "current-device", "sessionId": "local-expert-session",
+                    "turnId": f"child-{len([item for _, item in requests if item['operation'] in ('session.start', 'session.send')])}", "status": "accepted"}
+
+        async def session_update(self, *args, **kwargs):
+            updates.append(kwargs["update"])
+
+    adapter = BoxACPAgent(
+        Conn(), Config(agent=AgentConfig(workspace_dir=str(tmp_path)),
+                       tools=ToolsConfig(), llm=LLMConfig(api_key="test")),
+        DeterministicLLM(), [], "test",
+    )
+    try:
+        created = await adapter.new_session(
+            str(tmp_path), [], device={"version": 1},
+            deviceExpert={"id": "official-1688"},
+        )
+        sid = created.session_id
+        for turn, instruction in (("first", "找两家供应商"), ("second", "比较报价")):
+            response = await adapter.prompt(
+                sid, [text_block(instruction)], turnId=turn,
+                sourceDeviceId="current-device",
+            )
+            assert response.field_meta["completed"] is True
+        work = [item for _, item in requests if item["operation"] != "list"]
+        assert [item["operation"] for item in work] == [
+            "session.start", "session.wait", "session.send", "session.wait"]
+        assert work[0]["args"] == {"instruction": "找两家供应商", "expertId": "official-1688"}
+        assert work[2]["args"] == {"instruction": "比较报价", "sessionId": "local-expert-session"}
+        assert [update.content.text for update in updates if update.session_update == "agent_message_chunk"] == [
+            "result 1", "result 2"]
+        state = adapter._sessions[sid]
+        state.device_delegations.next_wake = lambda: "first"
+        adapter._schedule_device_wake(sid, state)
+        assert state.device_wake_task is None
+    finally:
+        await adapter.aclose()
+    reopened = BoxACPAgent(
+        Conn(), Config(agent=AgentConfig(workspace_dir=str(tmp_path)),
+                       tools=ToolsConfig(), llm=LLMConfig(api_key="test")),
+        DeterministicLLM(), [], "test",
+    )
+    try:
+        restored = await reopened.resume_session(str(tmp_path), sid, device={"version": 1})
+        assert restored.field_meta["deviceExpert"] == {"id": "official-1688"}
+        with pytest.raises(RequestError, match="DEVICE_EXPERT_DEVICE_MISMATCH"):
+            await reopened.prompt(sid, [text_block("另一台设备继续")], turnId="wrong-device",
+                                  sourceDeviceId="different-device")
+        response = await reopened.prompt(sid, [text_block("继续比较")], turnId="third",
+                                         sourceDeviceId="current-device")
+        assert response.field_meta["completed"] is True
+        work = [item for _, item in requests if item["operation"] in ("session.start", "session.send")]
+        assert len(work) == 3
+        assert work[-1]["operation"] == "session.send"
+        assert work[-1]["args"] == {"instruction": "继续比较", "sessionId": "local-expert-session"}
+    finally:
+        await reopened.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cloud_expert_requires_a_current_device_before_dispatch(tmp_path):
+    from acp import text_block
+    from box_agent.acp import BoxACPAgent
+    from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
+    from examples.device_parent_demo import DeterministicLLM
+
+    class Conn:
+        async def ext_method(self, *args):
+            pytest.fail("must not dispatch without a current device")
+
+        async def session_update(self, *args, **kwargs):
+            pass
+
+    adapter = BoxACPAgent(
+        Conn(), Config(agent=AgentConfig(workspace_dir=str(tmp_path)),
+                       tools=ToolsConfig(), llm=LLMConfig(api_key="test")),
+        DeterministicLLM(), [], "test",
+    )
+    try:
+        created = await adapter.new_session(str(tmp_path), [], device={"version": 1},
+                                            deviceExpert={"id": "official-1688"})
+        with pytest.raises(RequestError, match="DEVICE_NOT_SELECTED"):
+            await adapter.prompt(created.session_id, [text_block("找供应商")], turnId="first")
+    finally:
+        await adapter.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["succeeded", "failed"])
+async def test_cloud_expert_waits_for_local_terminal_result(tmp_path, status):
+    from acp import text_block
+    from box_agent.acp import BoxACPAgent
+    from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
+    from examples.device_parent_demo import DeterministicLLM
+
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+    updates = []
+    operations = []
+
+    class Conn:
+        async def ext_method(self, method, payload):
+            if payload["operation"] == "list":
+                return {"devices": [{"deviceId": "d", "online": True,
+                         "authorization": {"execute": True, "view": True},
+                         "capabilities": ["session.execute", "session.history"]}]}
+            if payload["operation"] == "session.wait":
+                waiting.set()
+                await release.wait()
+                return {"timedOut": False, "results": [{"deviceId": "d", "sessionId": "local",
+                         "turnId": "child", "source": "device", "seq": 1, "status": status,
+                         "complete": True, "summary": "完成结果", "error": "本地任务失败"}]}
+            operations.append(payload["operation"])
+            return {"deviceId": "d", "sessionId": "local", "turnId": "child", "status": "accepted"}
+
+        async def session_update(self, *args, **kwargs):
+            updates.append(kwargs["update"])
+
+    adapter = BoxACPAgent(
+        Conn(), Config(agent=AgentConfig(workspace_dir=str(tmp_path)),
+                       tools=ToolsConfig(), llm=LLMConfig(api_key="test")),
+        DeterministicLLM(), [], "test",
+    )
+    try:
+        created = await adapter.new_session(str(tmp_path), [], device={"version": 1},
+                                            deviceExpert={"id": "official-1688"})
+        pending = asyncio.create_task(adapter.prompt(created.session_id, [text_block("找供应商")],
+                                                     turnId="first", sourceDeviceId="d"))
+        await asyncio.wait_for(waiting.wait(), 5)
+        assert not pending.done()
+        assert not any(update.session_update == "agent_message_chunk" for update in updates)
+        release.set()
+        if status == "failed":
+            with pytest.raises(RequestError, match="DEVICE_EXPERT_TASK_FAILED"):
+                await pending
+            assert not any(update.session_update == "agent_message_chunk" for update in updates)
+            with pytest.raises(RequestError, match="DEVICE_EXPERT_TASK_FAILED"):
+                await adapter.prompt(created.session_id, [text_block("继续")], turnId="second",
+                                     sourceDeviceId="d")
+            assert operations == ["session.start", "session.send"]
+        else:
+            assert (await pending).field_meta["completed"] is True
+            assert [update.content.text for update in updates if update.session_update == "agent_message_chunk"] == [
+                "完成结果"]
+    finally:
+        release.set()
+        await adapter.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome,expected", [
     ("decline", "DEVICE_PERMISSION_DENIED"), ("uncommitted", "DEVICE_GRANT_NOT_APPLIED"),
     ("execute_without_view", "DEVICE_GRANT_NOT_APPLIED"), ("offline", "DEVICE_OFFLINE"),

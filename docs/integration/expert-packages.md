@@ -24,6 +24,12 @@
 
 新 runtime 继续接受完整专家对象。完整对象中的规则、`skillBindings`、`packageSnapshot` 等仍按原协议处理；其中资源路径必须在运行 Box-Agent 的机器上可用，桌面本地路径不能直接作为云端资源路径。没有专家选择的普通会话保持原行为。
 
+### 云端会话委派本机专家
+
+需要在云电脑页面保留会话、但由当前本机运行官方专家时，`session/new` 发送 `_meta.device: {"version": 1}` 和 `_meta.deviceExpert: {"id": "官方专家 ID"}`，不要同时发送 `_meta.expert` 或 `expertTeam`。云端 Box-Agent 不下载该专家包；新建和恢复响应会回显 `_meta.deviceExpert`，宿主必须核对 ID，防止旧 runtime 忽略此扩展后误当普通会话使用。
+
+后续普通 `session/prompt` 只发送一段文字，并在 `_meta.sourceDeviceId` 指定已注册的当前设备。首次调用通过现有设备协议的 `session.start` 把 `expertId` 交给本机；追问使用同一个本机会话的 `session.send`。本机宿主沿用原专家包准备、鉴权和 ACP 启动流程。云端仅在本机任务结束后返回结果，不上传本机专家包、授权信息或产物。当前入口不支持附件、会话历史编辑和云端切换设备。
+
 ## 2. 新建会话
 
 以下为 JSON-RPC 请求。示例中的 URL、摘要、大小、ID 和工作目录均为占位数据，接入时必须替换。`digest` 和 `size` 必须来自同一份实际 ZIP；示例不包含真实下载签名。

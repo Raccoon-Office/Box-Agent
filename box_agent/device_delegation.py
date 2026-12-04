@@ -879,15 +879,19 @@ class DeviceDelegations:
 
     async def start(self, device_id: str, instruction: str, *,
                     session_id: str | None = None, artifact_delivery: str | None = None,
-                    device_name: str | None = None) -> dict[str, Any]:
+                    device_name: str | None = None, expert_id: str | None = None) -> dict[str, Any]:
         if artifact_delivery not in (None, "cloud"):
             raise ValueError("unsupported artifact delivery")
+        if expert_id is not None and (session_id is not None or not isinstance(expert_id, str)
+                                      or not expert_id.strip() or len(expert_id) > 200):
+            raise ValueError("expert selection is only valid for a new device session")
         if self.closed:
             raise RuntimeError("device delegations are closed")
         turn = self.turn_id()
         self.bind_turn_org(turn, current_request_org() or "")
         async with session_write_lock(self.log):
-            payload, is_retry = self._prepare_start(device_id, instruction, turn, session_id, artifact_delivery, device_name)
+            payload, is_retry = self._prepare_start(device_id, instruction, turn, session_id, artifact_delivery,
+                                                     device_name, expert_id)
             op = payload["operationId"]
             if payload.get("status") == "accepted":
                 self._returned_starts.add(op)
@@ -989,12 +993,12 @@ class DeviceDelegations:
             self.retry_stopped_cancellation(op)
 
     def _unreturned_starts(self, turn: str, instruction: str, session_id: str | None,
-                           artifact_delivery: str | None) -> Iterator[dict[str, Any]]:
+                           artifact_delivery: str | None, expert_id: str | None = None) -> Iterator[dict[str, Any]]:
         return (item for op, item in self.operations.items()
                 if op not in self._returned_starts and op not in self.discarded_operations
                 and item["parentTurnId"] == turn and item["status"] != "rejected"
                 and item.get("instruction") == instruction and item.get("artifactDelivery") == artifact_delivery
-                and item.get("requestedSessionId") == session_id)
+                and item.get("requestedSessionId") == session_id and item.get("expertId") == expert_id)
 
     @staticmethod
     def _known_receipt(record: dict[str, Any]) -> dict[str, Any] | None:
@@ -1005,6 +1009,7 @@ class DeviceDelegations:
     def _prepare_start(
         self, device_id: str, instruction: str, turn: str,
         session_id: str | None, artifact_delivery: str | None, device_name: str | None = None,
+        expert_id: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         if self.closed or not turn or turn != self.turn_id() or turn in self.stopped_turns:
             raise ValueError("parent turn is not active")
@@ -1013,7 +1018,9 @@ class DeviceDelegations:
             args["artifactDelivery"] = artifact_delivery
         if session_id is not None:
             args["sessionId"] = session_id
-        matching = [item for item in self._unreturned_starts(turn, instruction, session_id, artifact_delivery)
+        if expert_id is not None:
+            args["expertId"] = expert_id
+        matching = [item for item in self._unreturned_starts(turn, instruction, session_id, artifact_delivery, expert_id)
                     if item["deviceId"] == device_id or (device_name and device_name == item.get("deviceName"))]
         if any(item["deviceId"] != device_id for item in matching):
             raise ValueError("deviceName changed ownership while delivery to the original device was unconfirmed")
@@ -1029,6 +1036,8 @@ class DeviceDelegations:
             record = {"operationId": uuid4().hex, "deviceId": device_id,
                       "parentTurnId": turn, "instruction": instruction,
                       "requestedSessionId": session_id, "seq": 0}
+            if expert_id is not None:
+                record["expertId"] = expert_id
             if device_name:
                 record["deviceName"] = device_name
         if artifact_delivery:
