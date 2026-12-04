@@ -330,7 +330,7 @@ async def upload_over_budget(host, session, encoded, monkeypatch):
     # Preserve enough space for the complete ACP prompt and either image.
     # The two encoded PNGs together exceed this request budget.
     monkeypatch.setattr("box_agent.image_context.MAX_IMAGE_CONTEXT_BODY_BYTES", len(encoded) * 3 // 2)
-    await host.prompt(session_id=session.sessionId, turn_id="overflow", prompt=[
+    await host.prompt(session_id=session.sessionId, turnId="overflow", prompt=[
         {"type": "text", "text": "Compare with this new image."},
         {"type": "image", "data": encoded, "mimeType": "image/png"},
     ])

@@ -2309,7 +2309,7 @@ class BoxACPAgent:
                  status="complete" if complete else "failed")
         if self._closing:
             return
-        meta = {"turn_id": turn_id, **({"cleanup_complete": True} if complete else {
+        meta = {"turnId": turn_id, **({"cleanup_complete": True} if complete else {
             "cleanup_failed": True, "cleanup_retryable": True,
             "cleanup_error_code": "RESOURCE_CLEANUP_UNCONFIRMED",
         })}
@@ -2480,7 +2480,10 @@ class BoxACPAgent:
                 if self._sessions.get(handle) is state:
                     del self._sessions[handle]
                     if state.resume_params is not None:
-                        self._dormant[handle] = state.resume_params
+                        broker = state.device_delegations
+                        wake_orgs = (broker.idle_wake_orgs()
+                                     if broker is not None and state.device_auto_wake_enabled else None)
+                        self._dormant[handle] = _DormantSession(state.resume_params, wake_orgs)
                 record.retired = True
                 self._failed_cancelled_cleanup.pop(id(state), None)
                 cleanup = asyncio.create_task(finish_resources(), name="acp-cancelled-session-cleanup")
@@ -2514,7 +2517,7 @@ class BoxACPAgent:
             await self._conn.session_update(
                 session_id=handle,
                 update=SessionInfoUpdate(session_update="session_info_update", field_meta={
-                    "turn_id": turn_id, "cleanup_complete": True,
+                    "turnId": turn_id, "cleanup_complete": True,
                 }),
             )
         task = asyncio.create_task(notify_when_finished(), name="acp-turn-cleanup-notice")
@@ -3909,6 +3912,12 @@ class BoxACPAgent:
             raise _session_busy_error(session_id, rebinding=True)
         current = self._sessions.get(session_id)
         next_turn = _meta_string(meta, "turn_id", "turnId")
+        broker = current.device_delegations if current is not None else None
+        if broker is not None and wake_turn is None:
+            if next_turn in broker.wakes:
+                raise ValueError("TURN_ALREADY_ACCEPTED")
+            if broker.reserves_wake_turn_id(next_turn):
+                raise RequestError(-32602, "RESERVED_DEVICE_WAKE_TURN_ID")
         if (current is not None and current.cancelled and next_turn
                 and next_turn != (current._last_prompt_turn_id or current.current_turn_id)
                 and (current._prompt_in_progress or current.run_handle.is_active)):
@@ -3942,7 +3951,7 @@ class BoxACPAgent:
         try:
             await asyncio.wait({binding, cancellation}, return_when=asyncio.FIRST_COMPLETED)
             if cancelled.is_set():
-                return PromptResponse(stop_reason="cancelled", field_meta={"turn_id": waking[0]})
+                return PromptResponse(stop_reason="cancelled", field_meta={"turnId": waking[0]})
             state = binding.result()
         finally:
             cancellation.cancel()
@@ -3956,7 +3965,7 @@ class BoxACPAgent:
                 else:
                     binding.add_done_callback(release_binding)
         if cancelled.is_set():
-            return PromptResponse(stop_reason="cancelled", field_meta={"turn_id": waking[0]})
+            return PromptResponse(stop_reason="cancelled", field_meta={"turnId": waking[0]})
         self._require_accepting_requests()
         if any(session_id in binding.handles for binding in self._session_bindings_in_progress.values()):
             raise _session_busy_error(session_id, rebinding=True)
@@ -4049,8 +4058,8 @@ class BoxACPAgent:
         if state._prompt_in_progress or state.run_handle.is_active:
             raise _session_busy_error(session_id)
         state._prompt_in_progress = True
-        state._prompt_turn_id = _meta_string(meta, "turn_id", "turnId")
-        state._last_prompt_turn_id = state._prompt_turn_id or f"{session_id}-turn-{state.turn_counter + 1}"
+        state._prompt_turn_id = requested_turn_id
+        state._last_prompt_turn_id = requested_turn_id
         state._user_stop_requested = False
         state.cancelled = False
         control = state._prompt_control = RunControl()
@@ -4066,7 +4075,7 @@ class BoxACPAgent:
         owner_token = _prompt_owner.set((session_id, state, state._last_prompt_turn_id))
 
         def response_with_cleanup(response: PromptResponse) -> PromptResponse:
-            response.field_meta = {**(response.field_meta or {}), "turn_id": state._last_prompt_turn_id}
+            response.field_meta = {**(response.field_meta or {}), "turnId": state._last_prompt_turn_id}
             if response.stop_reason == "cancelled":
                 if control.needs_runtime_replacement:
                     self._start_cancelled_retirement(session_id, state)
@@ -4126,9 +4135,6 @@ class BoxACPAgent:
             wake_scope = broker.wake_request(wake_turn) if wake_turn is not None else nullcontext()
             with (scoped_device_approval_turn(delegated_turn), wake_scope,
                   private_payload_scope(config.agent.memory_backend_type == "desktop")):
-                if control.cancelled:
-                    return response_with_cleanup(PromptResponse(stop_reason="cancelled"))
-
                 async def execute_prompt() -> PromptResponse:
                     # Capture this immutable owner, not state.cancelled: the
                     # next prompt may reset mutable session flags while an old
@@ -4186,7 +4192,7 @@ class BoxACPAgent:
         except Exception as exc:
             if state._retired_after_cancel:
                 return PromptResponse(stop_reason="cancelled", field_meta={
-                    "turn_id": state._last_prompt_turn_id, "cleanup_pending": True,
+                    "turnId": state._last_prompt_turn_id, "cleanup_pending": True,
                 })
             if edit is not None:
                 history = state.agent.session_log
@@ -4279,6 +4285,7 @@ class BoxACPAgent:
         def ready() -> bool:
             return not (
                 state.device_wake_closed or not state.device_auto_wake_enabled
+                or session_id in self._waking_prompts
                 or self._closing or state._prompt_in_progress
                 or state._history_edit_in_progress or state._history_restore_failed
                 or state.waiting_for_user_input or state.run_handle.is_active
@@ -4879,14 +4886,27 @@ class BoxACPAgent:
         finally:
             reset_token_meter(attachment_meter_token)
 
-        # Ensure background-loaded MCP tools are available before running the turn
-        await self._ensure_mcp_loaded()
-
-        # Skills should already be ready (newSession awaited them), but
-        # short-circuit any edge case where a session was created before
-        # the task finished (e.g. host called newSession within the same
-        # event-loop iteration as run_acp_server's setup).
-        await self._ensure_skills_loaded()
+        # Preparation can be cancelled before the run's normal finalizer owns
+        # the task registry. Settle that record before returning the reply.
+        try:
+            await self._ensure_mcp_loaded()
+            await self._ensure_skills_loaded()
+        except asyncio.CancelledError:
+            if not state.cancelled:
+                raise
+            try:
+                await run_session_io(
+                    finish_task, state.agent.workspace_dir, task_context,
+                    execution_status="cancelled",
+                )
+            except Exception as exc:
+                state.task_registry_error = str(exc)
+                log.warn("task_registry/finish_failed", session_id=session_id,
+                         task_id=task_id, error=str(exc))
+            return PromptResponse(stop_reason="cancelled", field_meta=response_metadata({
+                "turnId": turn_id, "ok": not bool(state.task_registry_error),
+                "lastStopReason": "cancelled", "runStatus": "cancelled", "completed": False,
+            }))
 
         # Refresh skills so officev3-authored skills are available mid-session
         if state.skill_loader:
@@ -7718,9 +7738,13 @@ class BoxACPAgent:
         work = state.session_title
         if self._closing or work is None or work.title == "" or state.title_delivered or session_id in self._session_title_tasks:
             return
-        self._session_title_tasks[session_id] = asyncio.create_task(self._publish_session_title(
-            session_id, state.upstream_session_id, work, llm or state.session_llm or state.agent.llm,
-        ), name=f"session-title:{session_id}")
+        owner_token = _prompt_owner.set(None)
+        try:
+            self._session_title_tasks[session_id] = asyncio.create_task(self._publish_session_title(
+                session_id, state.upstream_session_id, work, llm or state.session_llm or state.agent.llm,
+            ), name=f"session-title:{session_id}")
+        finally:
+            _prompt_owner.reset(owner_token)
 
     async def _publish_session_title(self, session_id: str, business_id: str, work: SessionTitle, llm: Any) -> None:
         try:
@@ -7762,9 +7786,9 @@ class BoxACPAgent:
             wake_turn = (state.device_delegations.current_wake_turn()
                          if state.device_delegations is not None else None)
             turn_id = wake_turn or owner_turn_id
-        update = update.model_copy(update={
-            "field_meta": {**(getattr(update, "field_meta", None) or {}), "turnId": turn_id},
-        })
+        metadata = dict(getattr(update, "field_meta", None) or {})
+        metadata.pop("turn_id", None)
+        update = update.model_copy(update={"field_meta": {**metadata, "turnId": turn_id}})
         timeout = self._SESSION_UPDATE_TIMEOUT_SECONDS
         if best_effort:
             timeout = min(timeout, self._SESSION_PROGRESS_TIMEOUT_SECONDS)

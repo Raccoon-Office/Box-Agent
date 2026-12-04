@@ -13,7 +13,7 @@ from tests.test_acp_history_edit import CaptureLLM, adapter
 
 
 async def _prompt(host, session, text, turn, **meta):
-    return await host.prompt(session.session_id, [{"type": "text", "text": text}], turn_id=turn, **meta)
+    return await host.prompt(session.session_id, [{"type": "text", "text": text}], turnId=turn, **meta)
 
 
 @pytest.mark.asyncio
@@ -54,7 +54,7 @@ async def test_stopping_preparatory_image_http_closes_request_and_keeps_both_cha
         b = await host.new_session(str(tmp_path), session_id="b")
         state = host._sessions[a.session_id]
         state.agent.tools["inspect_images"] = ImageInspectionTool(Vision(), workspace_dir=str(tmp_path))
-        running = asyncio.create_task(_prompt(host, a, "read image", "a-old", image_attachment_paths=[str(image)]))
+        running = asyncio.create_task(_prompt(host, a, "read image", "a-old", imageAttachmentPaths=[str(image)]))
         await asyncio.wait_for(entered.wait(), 5)
         assert not state.run_handle.is_active, "The HTTP request is before the model/tool loop"
         control = state._prompt_control
@@ -112,7 +112,7 @@ async def test_stopping_preparatory_permission_wait_dismisses_only_that_prompt(t
         b = await host.new_session(str(tmp_path), session_id="permission-b")
         state = host._sessions[a.session_id]
         state.agent.tools["inspect_images"] = NeedsPermission()
-        running = asyncio.create_task(_prompt(host, a, "read image", "a-old", image_attachment_paths=["image.png"]))
+        running = asyncio.create_task(_prompt(host, a, "read image", "a-old", imageAttachmentPaths=["image.png"]))
         await asyncio.wait_for(entered.wait(), 5)
         assert not state.run_handle.is_active
         await host.cancel(a.session_id, cancelReason="user", turnId="a-old")
