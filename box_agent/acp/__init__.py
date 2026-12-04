@@ -4305,6 +4305,8 @@ class BoxACPAgent:
                     result = results[0]
                     if result.get("status") in {"succeeded", "failed", "cancelled"}:
                         break
+                # Local input and approval waits return immediately; avoid a tight poll.
+                await asyncio.sleep(1)
             if result["status"] != "succeeded":
                 raise RequestError(-32003, "DEVICE_EXPERT_TASK_FAILED", {
                     "detail": result.get("error") or result["status"],
