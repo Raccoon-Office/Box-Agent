@@ -4226,6 +4226,9 @@ class BoxACPAgent:
             wake_scope = broker.wake_request(wake_turn) if wake_turn is not None else nullcontext()
             with (scoped_device_approval_turn(delegated_turn), wake_scope,
                   private_payload_scope(config.agent.memory_backend_type == "desktop")):
+                if control.cancelled and state.device_expert_id and wake_turn is None:
+                    return response_with_cleanup(PromptResponse(stop_reason="cancelled"))
+
                 async def execute_prompt() -> PromptResponse:
                     # Capture this immutable owner, not state.cancelled: the
                     # next prompt may reset mutable session flags while an old
@@ -7706,10 +7709,10 @@ class BoxACPAgent:
                             )
                             if not user_visible:
                                 continue
-                            await self._send(
-                                session_id, turn_id,
-                                update_agent_message(text_block(_injected_marker(text, injection_id))),
-                            )
+                            update = update_agent_message(text_block(_injected_marker(text, injection_id)))
+                            if injection_id:
+                                update.field_meta = {"inputStatus": {"injectionId": injection_id, "status": "injected"}}
+                            await self._send(session_id, turn_id, update)
 
                         case StepEnd(step=s, elapsed_seconds=el, total_elapsed_seconds=tot):
                             log.debug("step/end", session_id=session_id, step=s, duration_ms=int(el * 1000), total_ms=int(tot * 1000))
