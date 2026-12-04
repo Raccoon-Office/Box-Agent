@@ -1208,6 +1208,9 @@ class SessionState(AgentSession):
     extension_calls: int = field(default=0, init=False)
     mcp_app_calls: int = field(default=0, init=False)
     device_delegations: DeviceDelegations | None = None
+    device_expert_id: str | None = None
+    device_expert_session_id: str | None = None
+    device_expert_device_id: str | None = None
     device_wake_task: asyncio.Task[None] | None = None
     device_wake_closed: bool = False
     device_auto_wake_enabled: bool = True
@@ -2617,6 +2620,13 @@ class BoxACPAgent:
         self, params: NewSessionRequest, upstream_session_id: str, session_id: str, *, load_existing=False,
     ) -> NewSessionResponse:
         meta = getattr(params, "field_meta", None) or {}
+        device_expert = meta.get("deviceExpert")
+        if device_expert is not None:
+            if (not isinstance(device_expert, dict) or set(device_expert) != {"id"}
+                    or not isinstance(device_expert["id"], str)
+                    or not device_expert["id"].strip() or len(device_expert["id"]) > 200
+                    or not _device_enabled(meta) or "expert" in meta or "expertTeam" in meta):
+                raise RequestError(-32602, "INVALID_DEVICE_EXPERT")
         previous = self._sessions.get(session_id)
         llm_binding = (_normalize_llm_binding(meta)
                        or (previous.pending_llm_binding if previous is not None else None)
@@ -3300,6 +3310,22 @@ class BoxACPAgent:
                     tool_version=state.agent.tool_interface_version,
                 )
             agent = state.agent
+            selections = list(agent.session_log.events_of_type("device/expert-selection")) if agent.session_log else []
+            selected_id = selections[-1]["data"].get("id") if selections else None
+            if device_expert is not None:
+                if selected_id is not None and selected_id != device_expert["id"]:
+                    raise RequestError(-32602, "DEVICE_EXPERT_MISMATCH")
+                selected_id = device_expert["id"]
+                if not selections and agent.session_log is not None:
+                    def save_selection():
+                        agent.session_log.append("device/expert-selection", {"id": selected_id}, ignorable=True)
+                        agent.session_log.flush()
+                    await run_session_write(agent.session_log, save_selection)
+            state.device_expert_id = selected_id
+            sessions = list(agent.session_log.events_of_type("device/expert-session")) if agent.session_log else []
+            if sessions:
+                state.device_expert_session_id = sessions[-1]["data"].get("sessionId")
+                state.device_expert_device_id = sessions[-1]["data"].get("deviceId")
             if resumed:
                 replay = self._session_replays.get(session_id)
                 _bind_user_source_text(state, await run_session_io(
@@ -3449,6 +3475,8 @@ class BoxACPAgent:
                 response_meta["skills"] = skills
             if expert_context is not None:
                 response_meta["expert_context"] = expert_context.to_metadata()
+            if state.device_expert_id is not None:
+                response_meta["deviceExpert"] = {"id": state.device_expert_id}
             if agent.goal is not None:
                 response_meta["goal"] = _goal_payload(agent)
             if response_meta:
@@ -3980,6 +4008,8 @@ class BoxACPAgent:
                 return PromptResponse(stop_reason="refusal")
 
         meta = getattr(params, "field_meta", None) or {}
+        if state.device_expert_id and wake_turn is None and not _meta_string(meta, "sourceDeviceId"):
+            raise RequestError(-32602, "DEVICE_NOT_SELECTED")
         continuation = meta.get("session_continuation")
         if isinstance(continuation, dict) and continuation.get("schema_version") == "officev3-session-continuation/v2":
             raise RequestError(-32011, "HISTORY_EDIT_UNSUPPORTED_CONTINUATION", {
@@ -4134,6 +4164,10 @@ class BoxACPAgent:
                     # task is still unwinding.
                     with bind_tool_cancellation(lambda: control.cancelled, control):
                         try:
+                            if state.device_expert_id and wake_turn is None:
+                                return await self._prompt_for_device_expert(
+                                    params, session_id, state, turn_id, prepared_input,
+                                )
                             return await self._prompt_for_session(
                                 params, session_id, state, turn_id, context, prepared_input,
                             )
@@ -4215,6 +4249,83 @@ class BoxACPAgent:
             self._schedule_device_wake(session_id, state)
             self._trim_idle_sessions()
 
+    async def _prompt_for_device_expert(
+        self, params: PromptRequest, session_id: str, state: SessionState,
+        turn_id: str, prepared_input: dict[str, Any],
+    ) -> PromptResponse:
+        """Run the selected expert on the current device and expose only its final reply."""
+        broker = state.device_delegations
+        if broker is None:
+            raise RequestError(-32602, "DEVICE_UNAVAILABLE")
+        meta = params.field_meta or {}
+        device_id = _meta_string(meta, "sourceDeviceId")
+        if state.device_expert_device_id and state.device_expert_device_id != device_id:
+            raise RequestError(-32602, "DEVICE_EXPERT_DEVICE_MISMATCH")
+        blocks = list(params.prompt)
+        if (len(blocks) != 1 or getattr(blocks[0], "type", None) != "text"
+                or not getattr(blocks[0], "text", "").strip()):
+            raise RequestError(-32602, "DEVICE_EXPERT_TEXT_ONLY")
+        instruction = blocks[0].text
+        state.current_turn_id = turn_id
+        state.turn_active = True
+        broker.bind_grant_turn(
+            turn_id, device_id, partial(self._ask_device_grant, session_id, "zh"),
+            lookup_unlisted=True,
+        )
+        try:
+            await state.agent.aadd_user_message(
+                UserInput(tuple(params.prompt), prepared_input["context"], turn_id),
+                input_facts=prepared_input,
+            )
+            dispatched = await broker.start(
+                device_id, instruction, session_id=state.device_expert_session_id,
+                expert_id=None if state.device_expert_session_id else state.device_expert_id,
+            )
+            if "error" in dispatched:
+                raise RequestError(-32003, "DEVICE_EXPERT_START_FAILED", {"detail": dispatched["error"]})
+            target = {key: dispatched[key] for key in ("deviceId", "sessionId", "turnId")}
+            if state.device_expert_session_id is None:
+                state.device_expert_session_id = target["sessionId"]
+                state.device_expert_device_id = device_id
+                if state.agent.session_log is not None:
+                    def save_session():
+                        state.agent.session_log.append("device/expert-session", {
+                            "sessionId": target["sessionId"], "deviceId": device_id,
+                        }, ignorable=True)
+                        state.agent.session_log.flush()
+                    await run_session_write(state.agent.session_log, save_session)
+            while True:
+                if state.cancelled or state.prompt_stop_requested:
+                    return PromptResponse(stop_reason="cancelled")
+                waiting = await broker.query("session.wait", {"targets": [target], "timeoutMs": 30_000})
+                if "error" in waiting:
+                    raise RequestError(-32003, "DEVICE_EXPERT_WAIT_FAILED", {"detail": waiting["error"]})
+                results = waiting.get("results") or []
+                if results:
+                    result = results[0]
+                    if result.get("status") in {"succeeded", "failed", "cancelled"}:
+                        break
+            if result["status"] != "succeeded":
+                raise RequestError(-32003, "DEVICE_EXPERT_TASK_FAILED", {
+                    "detail": result.get("error") or result["status"],
+                })
+            body = result.get("result")
+            response_text = result.get("summary") or (body.get("text", "") if isinstance(body, dict) else body)
+            if not isinstance(response_text, str) or not response_text.strip():
+                response_text = "本地任务已完成，请在本地会话查看详情。"
+            await self._send(session_id, turn_id, update_agent_message(text_block(response_text)))
+            def save_reply():
+                state.agent.messages.append(Message(role="assistant", content=response_text))
+                state.agent._persist_unlogged_messages(turn=state.agent._next_session_turn(), step=0)
+                state.agent.session_log.flush()
+            if state.agent.session_log is not None:
+                await run_session_write(state.agent.session_log, save_reply)
+            return PromptResponse(stop_reason="end_turn", field_meta={
+                "ok": True, "completed": True, "runStatus": "completed",
+            })
+        finally:
+            state.turn_active = False
+
     def _enable_device_approvals(self, state: SessionState) -> None:
         broker = state.device_delegations
         if self._device_approval_relay and broker is not None:
@@ -4272,7 +4383,7 @@ class BoxACPAgent:
 
     def _schedule_device_wake(self, session_id: str, state: SessionState) -> None:
         broker = state.device_delegations
-        if broker is None or state.device_wake_task is not None:
+        if broker is None or state.device_expert_id or state.device_wake_task is not None:
             return
 
         def ready() -> bool:
