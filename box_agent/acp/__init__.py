@@ -6528,13 +6528,14 @@ class BoxACPAgent:
             control=control,
         ))
         from box_agent.tools.mcp_apps import set_mcp_app_capture, reset_mcp_app_capture
+        from box_agent.tools.mcp_loader import bind_mcp_recovery_notifications
         app_capture_token = set_mcp_app_capture(self._mcp_apps.capture(state), state.agent.session_log)
         try:
             with scoped_request_context(
                 session_id=billing_session_id or state.upstream_session_id or session_id,
                 turn_id=billing_turn_id,
                 title=state.upstream_title,
-            ):
+            ), bind_mcp_recovery_notifications(self._notify_mcp_status_changed):
                 protocol_handle = await AgentService().start(
                     RunRequest(
                         run_id=turn_id or state.current_turn_id or f"acp-run-{uuid4().hex}",

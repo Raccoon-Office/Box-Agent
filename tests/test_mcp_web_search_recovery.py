@@ -88,10 +88,12 @@ async def test_completed_deadline_restores_task_cancellation_and_disarms_timer()
 
 
 @pytest.fixture
-async def search_server(monkeypatch):
+async def search_server(monkeypatch, request):
+    generic = getattr(request, "param", "hosted") == "generic"
     state = SimpleNamespace(
         initialized=0, expired=set(), calls=[], fail_initialize=False,
         reject_calls=False, tool_error=False, waiting=0, barrier=None, stall_initialize=None,
+        executed=[], hold_accepted=None, release_accepted=None, fail_after_execution=False,
     )
 
     async def handle(request):
@@ -117,8 +119,8 @@ async def search_server(monkeypatch):
         if method.startswith("notifications/"):
             return httpx.Response(202)
         if method == "tools/list":
-            result = {"tools": [{"name": "web_search", "description": "Search", "inputSchema": {
-                "type": "object", "properties": {"Query": {"type": "string"}},
+            result = {"tools": [{"name": "write_record" if generic else "web_search", "description": "Fixture tool", "inputSchema": {
+                "type": "object", "properties": {"value" if generic else "Query": {"type": "string"}},
             }}]}
         else:
             assert method == "tools/call"
@@ -130,6 +132,13 @@ async def search_server(monkeypatch):
                         state.barrier.set()
                     await state.barrier.wait()
                 return httpx.Response(404)
+            state.executed.append(message["params"])
+            if state.hold_accepted is not None and message["params"]["arguments"].get("value") == "held":
+                state.hold_accepted.set()
+                await state.release_accepted.wait()
+            if state.fail_after_execution:
+                state.fail_after_execution = False
+                raise httpx.ReadError("Reply lost after execution", request=request)
             result = {"content": [{"type": "text", "text": "search result"}], "isError": state.tool_error}
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
 
@@ -140,6 +149,7 @@ async def search_server(monkeypatch):
 
     monkeypatch.setattr(mcp_loader, "_mcp_http_client_options", lambda url: {"httpx_client_factory": client_factory})
     monkeypatch.setattr(mcp_loader, "_mcp_reconnect_locks", {})
+    monkeypatch.setattr(mcp_loader, "_mcp_recovery_jobs", set())
     monkeypatch.setattr(mcp_loader, "_mcp_connection_epochs", {})
     monkeypatch.setattr(mcp_loader, "_mcp_connections", [])
     monkeypatch.setattr(mcp_loader, "_mcp_status", {})
@@ -149,7 +159,7 @@ async def search_server(monkeypatch):
     monkeypatch.setattr(mcp_loader, "_mcp_auth_token", "")
     catalog = MCPToolCatalog()
     monkeypatch.setattr(mcp_loader, "get_mcp_tool_catalog", lambda: catalog)
-    name = mcp_loader.HOSTED_WEB_SEARCH_SERVER_NAME
+    name = "ordinary-fixture" if generic else mcp_loader.HOSTED_WEB_SEARCH_SERVER_NAME
     config = {"url": "https://xiaohuanxiong.com/api/web/mcp/web_search/v1/mcp", "type": "streamable_http"}
     definition = ResolvedMcpServer(name, config, "system", "search", None, None, "test.json", "test")
     monkeypatch.setattr(mcp_loader, "_mcp_server_definitions", {name: definition})
@@ -162,6 +172,10 @@ async def search_server(monkeypatch):
     try:
         yield state
     finally:
+        jobs = tuple(mcp_loader._mcp_recovery_jobs)
+        for job in jobs:
+            job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
         for current in list(mcp_loader._mcp_connections):
             await current.disconnect()
 
@@ -236,8 +250,8 @@ async def test_other_mcp_tools_are_not_replayed(search_server):
     state.expired.add("1")
     result = await state.tool.execute(value="one")
     assert not result.success
-    assert "Session terminated" in result.error
-    assert state.initialized == 1
+    assert "reinitialized" in result.error
+    assert state.initialized == 2
     assert len(state.calls) == 1
 
 
@@ -269,8 +283,8 @@ async def test_cancelled_search_releases_recovery_waiters(search_server):
     with pytest.raises(asyncio.CancelledError):
         await call
     connection = mcp_loader._mcp_connections[0]
-    assert connection._active_search_calls == 0
-    assert connection._search_calls_drained.is_set()
+    assert connection._active_tool_calls == 0
+    assert connection._tool_calls_drained.is_set()
     state.barrier.set()
     result = await asyncio.wait_for(state.tool.execute(query="after cancellation"), 5)
     assert result.success, result.error
@@ -345,7 +359,7 @@ async def test_cancelled_recovery_cleans_up_and_reports_failed_status(search_ser
 async def test_revocation_while_recovery_waits_does_not_reconnect(search_server):
     state = search_server
     connection = mcp_loader._mcp_connections[0]
-    connection._search_calls_drained.clear()
+    connection._tool_calls_drained.clear()
     lock = mcp_loader._mcp_reconnect_locks.setdefault(state.tool.server_name, asyncio.Lock())
     recovery = asyncio.create_task(mcp_loader.reconnect_mcp_server(
         state.tool.server_name, expected_session=connection.session,
@@ -353,7 +367,7 @@ async def test_revocation_while_recovery_waits_does_not_reconnect(search_server)
     while not lock.locked():
         await asyncio.sleep(0)
     await mcp_loader.disconnect_mcp_server(state.tool.server_name)
-    connection._search_calls_drained.set()
+    connection._tool_calls_drained.set()
     result = await asyncio.wait_for(recovery, 2)
     assert not result["success"]
     assert state.initialized == 1

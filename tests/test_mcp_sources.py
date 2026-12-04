@@ -407,7 +407,10 @@ async def test_explicit_app_recovery_and_source_reconciliation_preserve_config_b
     try:
         if change in {"interrupted", "different-source"}:
             expired = True
-            assert not (await original.tools[0].execute()).success
+            # Exercise the App-bound failure; ordinary model calls now recover automatically.
+            with mcp_apps.capture_raw_app_result(lambda result: None):
+                with pytest.raises(mcp_apps.McpAppError, match="APP_SERVER_UNAVAILABLE"):
+                    await original.tools[0].execute()
             await asyncio.wait_for(asyncio.shield(original._connection_task), 2)
             assert mcp_loader._mcp_status[name].state == "failed"
             if host != "fixture.test":
