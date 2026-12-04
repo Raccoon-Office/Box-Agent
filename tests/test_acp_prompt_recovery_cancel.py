@@ -12,7 +12,7 @@ from tests.test_acp_history_edit import CaptureLLM, adapter
 
 
 async def prompt(host, session, text, turn):
-    return await host.prompt(session.session_id, [{"type": "text", "text": text}], turn_id=turn)
+    return await host.prompt(session.session_id, [{"type": "text", "text": text}], turnId=turn)
 
 
 @pytest.mark.asyncio
@@ -56,7 +56,7 @@ async def test_cancel_during_runtime_recovery_returns_without_waiting_or_sending
         assert running in done, "Stopping the new prompt must not wait for the old history writer"
         response = running.result()
         assert response.stop_reason == "cancelled"
-        assert response.field_meta["turn_id"] == "new-turn"
+        assert response.field_meta["turnId"] == "new-turn"
         assert len(llm.requests) == 1
         assert not close_release.is_set()
         # The adapter owns the ongoing restore; a duplicate cannot start a

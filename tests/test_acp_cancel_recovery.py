@@ -150,7 +150,7 @@ async def test_cancelled_tool_returns_before_cleanup_and_cannot_write_to_next_tu
             except asyncio.CancelledError:
                 stopping.set()
                 await release.wait()
-                assert not await host._send(a.session_id, update_agent_message(text_block("old late output")))
+                assert not await host._send(a.session_id, "a-old", update_agent_message(text_block("old late output")))
                 old.agent.messages.append(Message(role="assistant", content="old late history"))
                 try:
                     old.agent.session_log.append("session/end-seed", {})
@@ -204,7 +204,7 @@ async def test_cancelled_tool_returns_before_cleanup_and_cannot_write_to_next_tu
         assert "old late" not in replacement.agent.session_log.path.read_text(encoding="utf-8")
         assert "old late" not in str(updates)
         assert any(sid == a.session_id and data.get("_meta", {}).get("cleanup_complete")
-                   and data["_meta"]["turn_id"] == "a-old" for sid, data in updates)
+                   and data["_meta"]["turnId"] == "a-old" for sid, data in updates)
         assert (await prompt(host, a, "still usable", "a-third")).stop_reason == "end_turn"
     finally:
         release.set()
@@ -337,7 +337,7 @@ async def test_recovery_reserves_session_before_awaiting_its_history_writer(tmp_
         monkeypatch.setattr(old.agent.session_log, "close", gated_close)
         opening = asyncio.create_task(host.resume_session(str(tmp_path), session.session_id))
         assert await asyncio.to_thread(entered.wait, 2)
-        assert "a" in host._session_bindings_in_progress
+        assert session.session_id in host._session_bindings_in_progress
         # Close and prompt cannot take ownership from the in-progress restore.
         with pytest.raises(RequestError):
             await host.close_session(session.session_id)
