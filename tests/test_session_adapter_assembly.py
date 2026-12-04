@@ -604,3 +604,17 @@ async def test_shared_assembly_wires_unattended_decision_resolution(tmp_path, au
         assert decision._auto_resolve_defaults is auto_resolve
     finally:
         await session.aclose()
+
+
+def test_session_options_keep_legacy_positional_order():
+    from box_agent.session_context import SessionOptions
+
+    options = SessionOptions(
+        "/tmp/work", None, False, "python", False, True, "code_agent", False, "default",
+    )
+    assert options.session_mode == "code_agent"
+    assert options.allow_full_access is False
+    assert options.permission_mode == "default"
+    assert options.sandbox_mode is False
+    assert options.non_interactive is True
+    assert options.auto_resolve_decisions is False

@@ -29,7 +29,8 @@ class SessionOptions:
     non_interactive: bool = True
     # No host renders decision cards (CLI ``--task``): submit policy-allowed
     # timeout defaults immediately instead of ending the run unanswered.
-    auto_resolve_decisions: bool = False
+    # Keyword-only so existing positional callers keep their argument order.
+    auto_resolve_decisions: bool = field(default=False, kw_only=True)
     session_mode: str | None = None
     allow_full_access: bool | None = None
     permission_mode: str | None = None
