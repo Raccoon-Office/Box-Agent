@@ -6672,6 +6672,11 @@ async def test_acp_marks_injected_message_at_step_boundary(tmp_path):
     assert stop_reason == "end_turn"
     rendered = "\n".join(str(update) for update in conn.updates)
     assert "[Injected:inj-1] 生成10页就可以了" in rendered
+    assert any(
+        getattr(update.update, "field_meta", {}).get("inputStatus")
+        == {"injectionId": "inj-1", "status": "injected"}
+        for update in conn.updates
+    )
     assert "done" in rendered
 
 

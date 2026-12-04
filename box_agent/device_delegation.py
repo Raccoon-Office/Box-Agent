@@ -50,6 +50,7 @@ GRANT_REQUIREMENTS = {
     "session.wait": ("view", "session.execute"),
     "session.start": ("execute", "session.execute"),
     "session.send": ("execute", "session.execute"),
+    "session.cancel": ("execute", "session.execute"),
     "artifact.upload": ("execute", "artifact.upload"),
 }
 
@@ -610,7 +611,21 @@ class DeviceDelegations:
     async def cancel_target(self, target: dict[str, Any]) -> dict[str, Any]:
         operation = self._operation_for(target)
         if operation is None:
-            raise ValueError("child turn is not owned by this parent session")
+            device_id = target["deviceId"]
+            await self.check_grant("session.cancel", device_id)
+            cancel_id = "cross-cancel-" + sha256(json.dumps([
+                self.session_id, self.turn_id(), target,
+            ], sort_keys=True).encode()).hexdigest()
+            result = await self._request({
+                "version": 1, "sessionId": self.session_id, "deviceId": device_id,
+                "operation": "session.cancel", "operationId": cancel_id,
+                "args": {"sessionId": target["sessionId"], "turnId": target["turnId"]},
+            })
+            if not isinstance(result, dict) or any(
+                key in result and result[key] != target[key] for key in IDENTITY_FIELDS
+            ):
+                raise ValueError("device cancel receipt identity mismatch")
+            return result
         return await self.cancel(operation, explicit=True)
 
     def _wakeable(self, op: str, seq: int) -> bool:
@@ -1704,13 +1719,16 @@ class DeviceTool(Tool):
                 "target, ask which device to use. Completion arrives separately."
             ),
             "session.send": (
-                "Append genuinely new work to an authorized idle device session in its original directory. "
+                "Append work to an authorized device session in its original directory. An idle session "
+                "starts a new turn; a running session queues a supplement into its current turn and returns "
+                "a separate receipt for that supplement. The supplement succeeds when it is injected, not "
+                "when the original task finishes. Cloud artifact delivery is unavailable for supplements. "
                 "Copy the device selector and sessionId from the previous accepted start/send receipt or "
                 "authorized session_list/session_read. The device must belong to the same account and have "
                 "execute authorization. The new turn belongs to the current cloud session; previous turns keep their "
                 "original parents. Do not pass turnId. "
                 "If a ready result already has the final summary, report it directly. A routine send or history "
-                "lookup is unnecessary. Busy sessions return SESSION_BUSY."
+                "lookup is unnecessary. Sessions outside an active run may still return SESSION_BUSY."
             ),
             "session.get_turn": (
                 "Read the current state and result of one exact device turn. Use the device selector, sessionId and turnId "
@@ -1727,7 +1745,11 @@ class DeviceTool(Tool):
                 "Fetch a published child artifact into a directory in this cloud workspace. "
                 "Copy the artifactId from the child result. Returns the cloud file URI."
             ),
-            "session.cancel": "Request cancellation using the device, sessionId and turnId from the receipt.",
+            "session.cancel": (
+                "Request cancellation of an exact device turn using its device, sessionId and turnId. "
+                "A currently authorized cloud session may cancel another cloud session's turn on the same "
+                "account's device; cancellation does not transfer its result or event ownership."
+            ),
         }[self.operation]
 
     @property
