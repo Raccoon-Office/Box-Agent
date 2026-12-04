@@ -36,13 +36,12 @@ def package(tmp_path, monkeypatch):
     archive = tmp_path / "driver.tar.gz"
     with tarfile.open(archive, "w:gz") as contents:
         contents.add(driver.parents[2], arcname="CuaDriver.app")
-    receipt = dict(schema_version=1, source_commit=release.source_pin(), version="0.38.0",
+    receipt = dict(schema_version=1, source_commit="80bcb2048fb81e9be88cd5fd79050bc59d92b553", version="0.38.0",
                    platform="darwin-arm64", signing="adhoc-development",
                    executable_sha256=release.digest(driver), archive_sha256=release.digest(archive),
                    size_bytes=archive.stat().st_size)
     manifest = tmp_path / "driver-release.json"
     manifest.write_text(json.dumps(receipt))
-    monkeypatch.setattr(release, "verify_source", Mock())
     monkeypatch.setattr(release.subprocess, "run", Mock())
     return archive, manifest, root
 
@@ -55,13 +54,59 @@ def test_local_install_has_separate_pointer_and_detects_corruption(package):
     driver = release.install_release(archive, manifest, allow_development=True)
     assert release.installed_pinned_driver() == str(driver)
     assert json.loads(old.read_text())["directory"] == "old-official"
-    release.verify_source.assert_called_once()
+    release.subprocess.run.assert_called_once()
     driver.write_bytes(b"corrupted")
     assert release.installed_pinned_driver() is None
 
 
+@pytest.mark.parametrize("source_commit", [None, "85e2b1318bd77ccf3cfa88ccdf875a4bb7eaed19"])
+@pytest.mark.parametrize("version", ["0.28.2", "0.38.0", "1.0.0"])
+def test_local_release_does_not_bind_source_or_receipt_version(package, source_commit, version):
+    archive, manifest, root = package
+    receipt = json.loads(manifest.read_text())
+    receipt.pop("source_commit")
+    receipt["version"] = version
+    if source_commit is not None:
+        receipt["source_commit"] = source_commit
+    manifest.write_text(json.dumps(receipt))
+    driver = release.install_release(archive, manifest, allow_development=True)
+    assert release.installed_pinned_driver() == str(driver)
+    stored = json.loads((driver.parents[3] / "driver-release.json").read_text())
+    assert stored.get("source_commit") == source_commit
+    assert stored["version"] == version
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("require_pinned", [None, False, True])
+async def test_repl_readiness_needs_no_source_version_or_binary_metadata(monkeypatch, require_pinned):
+    from box_agent.plugins.cua import driver as adapter_module
+
+    service = CuaService(CuaConfig(runtime=CuaRuntimeConfig(
+        enabled=True, mode="external", driver_path="/host/old-driver", endpoint="/host/socket")))
+    monkeypatch.setattr(adapter_module, "sys", SimpleNamespace(platform="darwin"))
+    commands = []
+
+    async def command(*args):
+        commands.append(args)
+        if args[1] == "status":
+            return 0, "running"
+        assert args[1:3] == ("call", "check_permissions")
+        assert json.loads(args[3]) == {"prompt": False}
+        return 0, json.dumps({"accessibility": True, "screen_recording": True})
+
+    monkeypatch.setattr(adapter_module, "command", command)
+    service.manager._start = AsyncMock()
+    try:
+        await service.prepare(**({} if require_pinned is None else {"require_pinned": require_pinned}))
+        assert [args[1] for args in commands] == ["status", "call"]
+        assert all(args[-1] == "/host/socket" for args in commands)
+        service.manager._start.assert_not_awaited()
+    finally:
+        await service.close()
+
+
 @pytest.mark.parametrize("field,value,error", [
-    ("source_commit", "a" * 40, "source pin"),
+    ("schema_version", 2, "Unsupported Driver release manifest"),
     ("archive_sha256", "0" * 64, "archive SHA-256"),
     ("executable_sha256", "0" * 64, "executable SHA-256"),
     ("platform", "linux-arm64", "macOS ARM64"),
@@ -99,63 +144,15 @@ def test_nondevelopment_release_retains_gatekeeper_verification(package, monkeyp
     assert not (root / "current-repl.json").exists()
 
 
-@pytest.mark.parametrize("mutation", [{"git_sha": "a" * 40}, {"exe_sha256": "b" * 64}, {"version": "0.28.2"}])
-def test_same_semver_is_not_enough_to_accept_driver_identity(tmp_path, mutation):
-    driver = tmp_path / "driver"
-    driver.write_bytes(b"driver")
-    build = dict(git_sha=release.source_pin(), version="0.38.0", exe_sha256=release.digest(driver))
-    release.require_build(build, driver)
-    with pytest.raises(RuntimeError, match="identity mismatch"):
-        release.require_build({**build, **mutation}, driver)
-
-
-def test_doctor_identity_accepts_nonzero_permissions_result_without_fix(tmp_path, monkeypatch):
-    driver = tmp_path / "driver"
-    driver.write_bytes(b"driver")
-    result = SimpleNamespace(returncode=1, stdout=json.dumps({"build": {
-        "git_sha": release.source_pin(), "version": "0.38.0", "exe_sha256": release.digest(driver)}}))
-    run = Mock(return_value=result)
-    monkeypatch.setattr(release.subprocess, "run", run)
-    release.verify_source(driver)
-    assert run.call_args.args[0] == [str(driver), "doctor", "--json"]
-
-
 @pytest.mark.asyncio
-async def test_missing_pinned_install_never_falls_back_or_starts_daemon(monkeypatch):
+async def test_missing_install_returns_guidance_without_starting_daemon(monkeypatch):
     monkeypatch.setattr(release, "installed_pinned_driver", lambda: None)
     monkeypatch.setattr("box_agent.plugins.cua.ready_tool.installed_driver", lambda: None)
     service = CuaService(CuaConfig(runtime=CuaRuntimeConfig(enabled=True)))
-    service.manager.ensure_ready = AsyncMock()
-    try:
-        with pytest.raises(RuntimeError, match="not installed"):
-            await service.prepare()
-        service.manager.ensure_ready.assert_not_awaited()
-    finally:
-        await service.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("legacy_prepared", [False, True])
-async def test_host_daemon_mismatch_blocks_before_permission_checks_and_never_restarts(
-    tmp_path, monkeypatch, legacy_prepared,
-):
-    from box_agent.plugins.cua import driver as adapter_module
-    driver = tmp_path / "driver"
-    driver.write_bytes(b"driver")
-    service = CuaService(CuaConfig(runtime=CuaRuntimeConfig(
-        enabled=True, mode="external", driver_path=str(driver), endpoint="/host/socket")))
-    monkeypatch.setattr(release, "verify_source", Mock())
-    service.adapter.probe = AsyncMock(return_value=True)
-    service.adapter.ready = AsyncMock(return_value=True)
+    service.adapter.ready = AsyncMock()
     service.manager._start = AsyncMock()
-    monkeypatch.setattr(adapter_module, "command", AsyncMock(return_value=(0, json.dumps({"build": {
-        "version": "0.38.0", "git_sha": "a" * 40, "exe_sha256": release.digest(driver)}}))))
     try:
-        if legacy_prepared:
-            await service.prepare(require_pinned=False)
-            service.adapter.ready.assert_awaited_once_with("/host/socket")
-            service.adapter.ready.reset_mock()
-        with pytest.raises(RuntimeError, match="identity mismatch"):
+        with pytest.raises(RuntimeError, match="Install and configure"):
             await service.prepare()
         service.adapter.ready.assert_not_awaited()
         service.manager._start.assert_not_awaited()
@@ -164,34 +161,54 @@ async def test_host_daemon_mismatch_blocks_before_permission_checks_and_never_re
 
 
 @pytest.mark.asyncio
-async def test_legacy_installed_driver_is_available_only_to_fixed_native_tools(monkeypatch):
+@pytest.mark.parametrize("missing", ["accessibility", "screen_recording"])
+async def test_repl_still_reports_missing_system_permissions(monkeypatch, missing):
+    from box_agent.plugins.cua import driver as adapter_module
+
+    service = CuaService(CuaConfig(runtime=CuaRuntimeConfig(
+        enabled=True, mode="external", driver_path="/host/old-driver", endpoint="/host/socket")))
+    monkeypatch.setattr(adapter_module, "sys", SimpleNamespace(platform="darwin"))
+
+    async def command(*args):
+        if args[1] == "status":
+            return 0, "running"
+        assert args[1:3] == ("call", "check_permissions")
+        permissions = {"accessibility": True, "screen_recording": True}
+        permissions[missing] = False
+        return 0, json.dumps(permissions)
+
+    monkeypatch.setattr(adapter_module, "command", command)
+    service.manager._start = AsyncMock()
+    try:
+        with pytest.raises(RuntimeError, match="Accessibility and Screen Recording"):
+            await service.prepare()
+        service.manager._start.assert_not_awaited()
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_driver_is_available_to_native_tools_and_repl(monkeypatch):
     monkeypatch.setattr(release, "installed_pinned_driver", lambda: None)
     monkeypatch.setattr("box_agent.plugins.cua.ready_tool.installed_driver", lambda: "/legacy/driver")
-    verify = Mock(side_effect=RuntimeError("legacy driver does not match REPL source pin"))
-    monkeypatch.setattr(release, "verify_source", verify)
     service = CuaService(CuaConfig(runtime=CuaRuntimeConfig(
         enabled=True, mode="external", endpoint="/host/socket")))
     service.adapter.ready = AsyncMock(return_value=True)
     try:
         assert service.config.driver_path == "/legacy/driver"
         await service.prepare(require_pinned=False)
-        verify.assert_not_called()
-        with pytest.raises(RuntimeError, match="does not match REPL"):
-            await service.prepare()
-        verify.assert_called_once_with(Path("/legacy/driver"))
+        await service.prepare()
+        assert service.adapter.ready.await_count == 2
     finally:
         await service.close()
 
 
 @pytest.mark.asyncio
-async def test_late_daemon_availability_cannot_skip_repl_identity(tmp_path, monkeypatch):
+async def test_recovered_daemon_retries_normal_readiness_without_build_metadata(monkeypatch):
     from box_agent.plugins.cua import driver as adapter_module
 
-    driver = tmp_path / "driver"
-    driver.write_bytes(b"driver")
     service = CuaService(CuaConfig(runtime=CuaRuntimeConfig(
-        enabled=True, mode="external", driver_path=str(driver), endpoint="/host/socket")))
-    monkeypatch.setattr(release, "verify_source", Mock())
+        enabled=True, mode="external", driver_path="/host/old-driver", endpoint="/host/socket")))
     monkeypatch.setattr(adapter_module, "sys", SimpleNamespace(platform="darwin"))
     calls = []
 
@@ -199,10 +216,7 @@ async def test_late_daemon_availability_cannot_skip_repl_identity(tmp_path, monk
         calls.append(args)
         if args[1] == "status":
             return (1, "not running") if len(calls) == 1 else (0, "running")
-        if args[2] == "health_report":
-            return 0, json.dumps({"build": {"version": "0.38.0", "git_sha": "a" * 40,
-                                           "exe_sha256": release.digest(driver)}})
-        assert args[2] == "check_permissions"
+        assert args[1:3] == ("call", "check_permissions")
         return 0, json.dumps({"accessibility": True, "screen_recording": True})
 
     monkeypatch.setattr(adapter_module, "command", command)
@@ -211,9 +225,8 @@ async def test_late_daemon_availability_cannot_skip_repl_identity(tmp_path, monk
         with pytest.raises(RuntimeError, match="Host CUA daemon is unavailable"):
             await service.prepare()
         assert len(calls) == 1
-        with pytest.raises(RuntimeError, match="identity mismatch"):
-            await service.prepare()
-        assert not any("check_permissions" in row for row in calls)
+        await service.prepare()
+        assert len(calls) == 3
         service.manager._start.assert_not_awaited()
     finally:
         await service.close()
@@ -281,11 +294,11 @@ async def test_cli_download_is_discovered_and_checked_by_repl(package, monkeypat
     receipt = json.loads((root / active["directory"] / "driver-release.json").read_text())
     assert receipt["archive_sha256"] == release.digest(archive)
     assert receipt["executable_sha256"] == release.digest(driver)
-    assert receipt["source_commit"] == release.source_pin()
-    assert signature.call_count == release.verify_source.call_count == 1
+    assert "source_commit" not in receipt
+    assert signature.call_count == 1
     assert installer.install_cua() == driver
     download.assert_called_once()
-    assert signature.call_count == release.verify_source.call_count == 2
+    assert signature.call_count == 2
     if old_cli_install:
         assert old_driver.read_bytes() == b"old standalone driver"
     service = CuaService(CuaConfig(runtime=CuaRuntimeConfig(enabled=True)))
@@ -293,13 +306,12 @@ async def test_cli_download_is_discovered_and_checked_by_repl(package, monkeypat
     try:
         assert service.config.driver_path == str(driver)
         await service.prepare()
-        release.verify_source.assert_called_with(driver)
         service.manager.ensure_ready.assert_awaited_once()
     finally:
         await service.close()
 
 
-def test_download_with_wrong_source_preserves_active_release(package, monkeypatch, capsys):
+def test_download_with_invalid_signature_preserves_active_release(package, monkeypatch, capsys):
     from box_agent import cli
     from box_agent.tools import cua_install as installer
 
@@ -307,12 +319,11 @@ def test_download_with_wrong_source_preserves_active_release(package, monkeypatc
     driver = release.install_release(archive, manifest, allow_development=True)
     previous = (root / "current-repl.json").read_bytes()
     stub_download(archive, monkeypatch)
-    monkeypatch.setattr(installer, "verify", Mock())
-    release.verify_source.side_effect = RuntimeError("CUA Driver identity mismatch")
+    monkeypatch.setattr(installer, "verify", Mock(side_effect=ValueError("signature invalid")))
     monkeypatch.setattr("sys.argv", ["box-agent", "install-cua"])
     assert cli.main() == 1
     output = capsys.readouterr().out
-    assert "identity mismatch" in output and "--archive" in output
+    assert "signature invalid" in output
     assert (root / "current-repl.json").read_bytes() == previous
     assert release.installed_pinned_driver() == str(driver)
 

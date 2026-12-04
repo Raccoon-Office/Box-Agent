@@ -145,7 +145,7 @@ def install_cua(*, archive: Path | None = None, manifest: Path | None = None,
         return pinned_release.install_release(archive, manifest, allow_development=allow_development)
 
     url, expected = release(os.environ.get("RACCOON_CUA_DOWNLOAD_BASE_URL"))
-    # The macOS ARM64 REPL consumes source-pinned releases. Other platforms
+    # The macOS ARM64 REPL shares verified installation receipts. Other platforms
     # retain their existing standalone Driver installation contract.
     mac_repl = supports_pinned_release()
     if mac_repl:
@@ -156,8 +156,6 @@ def install_cua(*, archive: Path | None = None, manifest: Path | None = None,
     if existing:
         try:
             verify(existing)
-            if mac_repl:
-                pinned_release.verify_source(existing)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             pass  # Repair in a new directory; keep the old pointer until verified.
         else:
@@ -196,10 +194,9 @@ def install_cua(*, archive: Path | None = None, manifest: Path | None = None,
             driver.chmod(0o755)
         verify(driver)
         if mac_repl:
-            pinned_release.verify_source(driver)
             receipt = {
                 "schema_version": 1, "platform": "darwin-arm64", "version": VERSION,
-                "source_commit": pinned_release.source_pin(), "size_bytes": downloaded,
+                "size_bytes": downloaded,
                 "archive_sha256": expected, "executable_sha256": pinned_release.digest(driver),
                 "signing": "official",
             }

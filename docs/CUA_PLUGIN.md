@@ -9,7 +9,7 @@ Box-Agent 的原生 macOS 应用入口是 `cua_repl_js`。安装命令、模型�
 | 独立 CLI（macOS ARM64） | `box-agent install-cua` 将通过校验的版本发布到用户资源目录。REPL 从 `current-repl.json` 定位安装，并核对收据与可执行文件哈希。 | CLI 按需启动并清理自己持有的 daemon。 |
 | 小浣熊桌面端 | 宿主通过 `BOX_AGENT_CUA_RUNTIME_CONFIG` 提供启用状态、Driver 绝对路径和私有 endpoint。显式路径优先。 | 桌面端管理安装、系统权限和 embedded daemon。Box-Agent 在 external 模式连接该 endpoint。 |
 
-版本号、锁定的 Driver 提交和可执行文件 SHA-256 都参与身份校验。服务还会用 daemon 的 `health_report` 核对所连接的实例。桌面端有独立的资源清单，更新 Box-Agent 源码后，已安装的客户端仍使用其随包 runtime 和配置。
+REPL 和原有固定工具共用 Driver 的连接与系统权限检查，不额外绑定源码提交、版本或后台程序哈希。Driver 不需要提供 `doctor` 或 `health_report` 构建信息。安装器原有的下载归档、版本、签名和 Gatekeeper 校验保持不变。桌面端有独立的资源清单，更新 Box-Agent 源码后，已安装的客户端仍使用其随包 runtime 和配置。
 
 ## 配置与装配
 

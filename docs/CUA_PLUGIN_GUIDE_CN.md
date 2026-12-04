@@ -12,9 +12,9 @@ RACCOON_CUA_DOWNLOAD_BASE_URL=https://cdn.example.com/computer-use/ box-agent in
 box-agent install-cua --archive /path/to/driver.tar.gz --manifest /path/to/driver-release.json
 ```
 
-默认下载会验证包的 SHA-256、版本、签名、Gatekeeper 和二进制报告的源码身份。即使同为 0.38.0，也必须匹配本分支锁定的 Driver 提交。本地包还会比对收据中的平台、大小和可执行文件哈希。测试用 ad-hoc 包须在本地包命令末尾显式加 `--allow-development-signature`，并通过代码签名和身份校验。
+默认安装器沿用已选发行包的版本、SHA-256、签名和 Gatekeeper 校验，当前默认下载 0.38.0。REPL 不再额外绑定 Driver 的源码提交、版本或后台程序哈希，也不要求提供 `doctor` 或 `health_report` 构建信息；运行时只检查原有的启用状态、连接和系统权限。本地包仍比对收据中的平台、大小和可执行文件哈希。测试用 ad-hoc 包须在本地包命令末尾显式加 `--allow-development-signature`，并通过代码签名校验。
 
-CLI 与 REPL 通过用户资源目录中的 `current-repl.json` 找到安装。默认目录是 `~/.box-agent/resources/cua-driver/`，可用绝对路径 `RACCOON_CUA_RESOURCE_DIR` 覆盖。旧安装若只有 `current.json`，请重新运行安装命令，以便验证归档并建立收据。默认下载若与源码身份不符，改用匹配的本地包与收据。校验通过后才会原子切换记录。其他平台保留通用 Driver 下载方式。
+CLI 与 REPL 通过用户资源目录中的 `current-repl.json` 找到安装。默认目录是 `~/.box-agent/resources/cua-driver/`，可用绝对路径 `RACCOON_CUA_RESOURCE_DIR` 覆盖。旧安装若只有 `current.json`，请重新运行安装命令，以便验证归档并建立收据。校验通过后才会原子切换记录。其他平台保留通用 Driver 下载方式。
 
 按 CLI 输出的路径执行 `"<驱动绝对路径>" permissions grant`，完成授权后重启 CLI。小浣熊桌面端使用「桌面控制」设置安装与授权，由客户端提供 Driver 路径和 endpoint，重启消费该 runtime 的宿主后在新会话验收。
 

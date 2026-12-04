@@ -13,8 +13,7 @@ from box_agent.tools import mcp_loader as loader
 async def test_external_readiness_never_launches_or_stops_host(monkeypatch):
     service = CuaService(CuaConfig(runtime=CuaRuntimeConfig(
         enabled=True, mode="external", driver_path="/trusted/driver", endpoint="/host/socket")))
-    monkeypatch.setattr("box_agent.plugins.cua.pinned_release.verify_source", Mock())
-    service.manager._probe = AsyncMock(return_value=False)
+    service.adapter.ready = AsyncMock(return_value=False)
     service.manager._start = AsyncMock()
     with pytest.raises(RuntimeError, match="Host CUA daemon"):
         await service.prepare()

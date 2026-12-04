@@ -1360,7 +1360,7 @@ Examples:
     )
 
     cua_install = subparsers.add_parser("install-cua", help="Install the CuaDriver runtime for desktop control")
-    cua_install.add_argument("--archive", type=Path, help="Local pinned macOS ARM64 Driver archive")
+    cua_install.add_argument("--archive", type=Path, help="Local verified macOS ARM64 Driver archive")
     cua_install.add_argument("--manifest", type=Path, help="Matching Driver build receipt (driver-release.json)")
     cua_install.add_argument("--allow-development-signature", action="store_true",
                              help="Allow an explicitly supplied ad-hoc development release")
@@ -2935,7 +2935,7 @@ def main() -> int:
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, TarError, BadZipFile) as error:
             print(f"CUA installation failed: {error}")
             if isinstance(error, RuntimeError) and not args.archive:
-                print("For a source-pinned build, use install-cua --archive <package> --manifest <receipt>.")
+                print("For a verified local package, use install-cua --archive <package> --manifest <receipt>.")
             return 1
         print(f"CuaDriver ready: {driver}")
         if sys.platform == "darwin":
@@ -2943,7 +2943,7 @@ def main() -> int:
         if supports_pinned_release():
             print("Restart Box-Agent to discover the installed driver.")
         else:
-            print("Installed the standalone Driver. The pinned Box-Agent CUA release requires macOS ARM64.")
+            print("Installed the standalone Driver. Restart Box-Agent to use it.")
         return 0
 
     workspace_dir = _workspace_from_args(args)
