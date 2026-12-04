@@ -934,6 +934,36 @@ async def test_eviction_before_send_survives_crash_with_an_undelivered_notice(tm
     log.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["image_inspect", "cua"])
+async def test_seen_legacy_tool_image_keeps_budget_notice_after_restart(tmp_path, source):
+    sessions = tmp_path / "sessions"
+    with closing(SessionLog.create(sessions, session_id="legacy-notice", cwd=tmp_path)) as log:
+        llm = RecordingLLM([call("capture"), "Written findings."], log)
+        agent = make_agent(tmp_path, llm, log, tools=[ImageTool(source)])
+        agent.add_user_message("Inspect and continue.")
+        await run(agent)
+        ref = log.replay().images[0]
+        assert ref["delivered"] and not ref.get("anchored")
+        snapshot = agent.image_context.store.path_for(ref)
+        projection = agent.image_context.prepare(agent.messages, llm=SizedLLM(0))
+        assert not image_blocks(projection.messages)
+        assert "already seen this image" in str([message.content for message in projection.messages])
+        assert str(snapshot) in str([message.content for message in projection.messages])
+
+    with closing(SessionLog.open(sessions, session_id="legacy-notice", cwd=tmp_path)) as log:
+        llm = RecordingLLM(log=log)
+        agent = make_agent(tmp_path, llm, log)
+        agent.add_user_message("Continue writing.")
+        await run(agent)
+        text = str([message.content for message in llm.requests[0]])
+        assert text.count("already seen this image") == 1
+        assert str(snapshot) in text and "Written findings." in text
+        assert not image_blocks(llm.requests[0])
+        assert log.replay().images[0]["noticeDelivered"]
+        assert not ImageContext(log).prepare(agent.messages, llm=llm).notices
+
+
 def test_small_summary_request_limit_does_not_retire_main_model_images():
     context = ImageContext()
     user = Message(role="user", content="look")

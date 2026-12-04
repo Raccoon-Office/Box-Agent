@@ -232,7 +232,9 @@ class ImageContext:
                 self._legacy_uploads.setdefault(seq, []).append(ref["imageId"])
             if (
                 ref.get("evicted")
-                and not ref.get("delivered")
+                and (not ref.get("delivered") or (
+                    ref.get("evictionReason") == "provider_body_limit" and not ref.get("anchored")
+                ))
                 and not ref.get("noticeDelivered")
                 and ref.get("evictionReason") != "superseded_by_newer_inspection"
             ):
@@ -502,7 +504,11 @@ class ImageContext:
                 ref["noticeDelivered"] = True
             evicted.append({"imageId": ref["imageId"], "reason": reason,
                             "neverDelivered": not ref.get("delivered", False)})
-            if not ref.get("delivered", False) and not suppress_notice:
+            unowned_budget_notice = (
+                reason == "provider_body_limit" and not ref.get("anchored")
+                and ref["imageId"] not in message_image_ids
+            )
+            if not suppress_notice and (not ref.get("delivered", False) or unowned_budget_notice):
                 self._notices[ref["imageId"]] = self._notice(ref, reason)
 
         if self._legacy_uploads:
@@ -643,7 +649,7 @@ class ImageContext:
                 positions.setdefault(position, []).extend(({"type": "text", "text": label}, block))
             return {position: Message(role="user", source="runtime",
                                       content=("\n".join(block["text"] for block in blocks)
-                                               if image_support is not True else blocks),
+                                               if all(block.get("type") == "text" for block in blocks) else blocks),
                                       trace_redact_content=True)
                     for position, blocks in positions.items()}
 
