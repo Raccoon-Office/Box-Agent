@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from box_agent.acp import BoxACPAgent
+from box_agent.acp import BoxACPAgent, _RetiredCleanup
 from box_agent.run_control import RunControl
 from box_agent.tools.base import ToolResult, bind_tool_cancellation
 from box_agent.tools.sub_agent_tool import SubAgentTool
@@ -50,9 +50,13 @@ async def test_acp_retirement_retries_failed_child_cleanup_and_reports_confirmat
     host._conn = SimpleNamespace(session_update=AsyncMock())
     host._mcp_apps = SimpleNamespace(detach_session=lambda _: AsyncMock())
     host._cancelled_session_cleanup = set()
+    host._cancelled_resource_tasks = set()
+    host._cancelled_cleanup_retries = {}
+    host._closing = False
     host._failed_cancelled_cleanup = {}
     host._retain_failed_cancelled_cleanup = lambda key, callback: host._failed_cancelled_cleanup.update({key: callback})
     state = SimpleNamespace(aclose=AsyncMock(), agent=SimpleNamespace(tools={"sub_agent": child}))
+    host._retired_cleanups = {("old-session", "old-turn"): _RetiredCleanup(state, ("tenant", "user"))}
     finish = host._prepare_cancelled_resource_cleanup("old-session", state, "old-turn", control)
     await asyncio.wait_for(finish(), 1)
     assert close.await_count == 2

@@ -758,7 +758,7 @@ async def test_desktop_fixture_exits_after_transport_failure(mode, shutdown):
                     await asyncio.sleep(0.01)
 
             await asyncio.wait_for(wait_for_exit(), 5)
-            assert process.returncode == 0
+            assert process.returncode == 0, probe.stderr_text
             records = [json.loads(line) for line in (root / "lifecycle.jsonl").read_text().splitlines()]
             assert [r for r in records if r["event"] == "adapter_closed"] == [{
                 "event": "adapter_closed", "remaining_sessions": 0,

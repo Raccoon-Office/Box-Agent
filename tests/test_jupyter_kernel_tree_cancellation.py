@@ -86,7 +86,11 @@ async def test_stopping_real_kernel_stops_its_child_and_preserves_peer(tmp_path,
         if parent_exited:
             process = first._km.provisioner.process
             process.kill()
-            await asyncio.to_thread(process.wait, 5)
+            if sys.platform != "win32":
+                await _until(lambda: not first.is_alive())
+                assert process.returncode is None, "liveness probing reaped the group leader"
+            else:
+                await asyncio.to_thread(process.wait, 5)
         await first.stop()
         output, _, error = await asyncio.to_thread(peer.execute, "print(peer_counter + 1)", 10)
         print({"parent_exited_before_stop": parent_exited, "child_exited": child.exited(),
@@ -136,6 +140,58 @@ async def test_kernel_stop_signals_owned_group_after_leader_already_exited(tmp_p
         await session.stop()
     assert calls == [(31337, signal.SIGTERM), (31337, 0), (31337, 9), (31337, 0)]
     assert session._process_group_id is None
+
+
+@pytest.mark.parametrize("live_child", [False, True])
+async def test_kernel_reaps_zombie_only_after_owned_group_signals(tmp_path, monkeypatch, live_child):
+    from box_agent.tools import jupyter_tool
+    from types import SimpleNamespace
+
+    session = JupyterKernelSession("zombie", tmp_path, object())
+    session._process_group_id = 31337
+    signals, reaped = [], False
+
+    def killpg(pgid, signum):
+        nonlocal live_child
+        assert pgid == 31337
+        if reaped:
+            assert signum == 0, "a recycled PGID must never receive a late signal"
+            raise ProcessLookupError
+        if signum:
+            signals.append(signum)
+            if signum == signal.SIGKILL:
+                live_child = False
+        elif not live_child:
+            raise PermissionError("unreaped zombie leader")
+
+    async def shutdown(now):
+        nonlocal reaped
+        assert not live_child, "KernelManager reaped before the owned child stopped"
+        reaped = True
+
+    session._km = SimpleNamespace(_async_shutdown_kernel=shutdown)
+    monkeypatch.setattr(jupyter_tool.os, "killpg", killpg, raising=False)
+    ticks = iter(range(100))
+    monkeypatch.setattr(jupyter_tool, "monotonic", lambda: next(ticks))
+    await session.stop()
+    assert reaped and signals[0] == signal.SIGTERM
+    assert session._process_group_id is None
+
+
+async def test_kernel_never_signals_a_group_after_external_reaping(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from box_agent.tools import jupyter_tool
+
+    session = JupyterKernelSession("reaped", tmp_path, object())
+    session._process_group_id = 31337
+    session._km = SimpleNamespace(provisioner=SimpleNamespace(process=SimpleNamespace(returncode=0)))
+    signals = []
+    monkeypatch.setattr(jupyter_tool.os, "killpg", lambda *args: signals.append(args), raising=False)
+    with pytest.raises(RuntimeError, match="already reaped"):
+        await session.stop()
+    assert not signals
+    assert session._process_group_id == 31337
+    assert session._km is not None
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows suspended startup ownership")

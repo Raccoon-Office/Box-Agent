@@ -232,11 +232,13 @@ async def test_real_stop_keeps_failed_channels_and_manager_for_retry(tmp_path, s
     with pytest.raises(OSError, match="channel stop failed"):
         await session.stop()
     assert session._kc is channels and session._km is manager
-    assert manager.attempts == 0
+    # Out-of-process shutdown still reaps a signalled leader when channels fail.
+    assert manager.attempts == (1 if session_class is JupyterKernelSession else 0)
     await session.stop()
     await session.stop()
     assert session._kc is None and session._km is None
-    assert channels.attempts == 2 and manager.attempts == 1
+    assert channels.attempts == 2
+    assert manager.attempts == (2 if session_class is JupyterKernelSession else 1)
 
 
 @pytest.mark.asyncio

@@ -141,7 +141,8 @@ async def test_cancelled_turn_can_be_replaced_before_its_provider_exits(tmp_path
     running = None
     try:
         init = await host.initialize(protocol_version=1)
-        assert "session_cancel_recovery" not in init.field_meta
+        assert init.field_meta["session_cancel_recovery"]["protocol_version"] == 1
+        assert init.field_meta["session_cancel_recovery"]["retry_cleanup"] == 1
         a = await host.new_session(str(tmp_path), session_id="a")
         b = await host.new_session(str(tmp_path), session_id="b")
         old = host._sessions[a.session_id]
@@ -288,7 +289,8 @@ async def test_retirement_cleanup_failure_never_sends_an_early_success_proof(tmp
         await asyncio.wait_for(asyncio.gather(*tuple(host._cancelled_session_cleanup)), 3)
         assert control.cleanup_failed
         assert id(old) in host._failed_cancelled_cleanup
-        assert updates == []
+        assert not any(item["update"].field_meta.get("cleanup_complete") for item in updates)
+        assert any(item["update"].field_meta.get("cleanup_failed") for item in updates)
     finally:
         invocation_release.set()
         close_release.set()

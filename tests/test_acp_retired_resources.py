@@ -47,7 +47,8 @@ async def test_successful_retirement_retry_clears_only_its_resource_failure(
         await asyncio.wait_for(asyncio.gather(*tuple(host._cancelled_session_cleanup)), 2)
         assert control.cleanup_failed
         assert id(old) in host._failed_cancelled_cleanup
-        assert updates == []
+        assert not any(item["update"].field_meta.get("cleanup_complete") for item in updates)
+        assert any(item["update"].field_meta.get("cleanup_failed") for item in updates)
         await asyncio.wait_for(host._failed_cancelled_cleanup[id(old)](), 2)
         assert attempts == 2
         assert control.cleanup_failed is unrelated_failure

@@ -1108,6 +1108,42 @@ async def _wait_for_kernel_stop(session: Any, stop: Callable[[], Awaitable[None]
             session._stop_task = None
 
 
+def _poll_kernel_leader(process: Any) -> int | None:
+    """Read a child exit status without releasing its PID/process-group identity."""
+    if process.returncode is not None:
+        return process.returncode
+    waitid = getattr(os, "waitid", None)
+    options = os.WEXITED | os.WNOHANG | os.WNOWAIT
+    if callable(waitid):
+        status = waitid(os.P_PID, process.pid, options)
+    elif sys.platform == "darwin":
+        # CPython exposes WNOWAIT on macOS but not os.waitid. Use Darwin's
+        # siginfo_t layout from sys/signal.h; both supported macOS ABIs are 64-bit.
+        import ctypes
+
+        class SigInfo(ctypes.Structure):
+            _fields_ = [
+                ("si_signo", ctypes.c_int), ("si_errno", ctypes.c_int),
+                ("si_code", ctypes.c_int), ("si_pid", ctypes.c_int),
+                ("si_uid", ctypes.c_uint), ("si_status", ctypes.c_int),
+                ("si_addr", ctypes.c_void_p), ("si_value", ctypes.c_void_p),
+                ("si_band", ctypes.c_long), ("padding", ctypes.c_ulong * 7),
+            ]
+
+        status = SigInfo()
+        native = ctypes.CDLL(None, use_errno=True).waitid
+        native.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.POINTER(SigInfo), ctypes.c_int]
+        native.restype = ctypes.c_int
+        if native(os.P_PID, process.pid, ctypes.byref(status), options) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+    else:
+        raise RuntimeError("Non-reaping kernel liveness probe is unavailable")
+    if status is None or status.si_pid == 0:
+        return None
+    return status.si_status if status.si_code == os.CLD_EXITED else -status.si_status
+
+
 class JupyterKernelSession:
     """A persistent Jupyter kernel session with full state persistence.
 
@@ -1126,6 +1162,7 @@ class JupyterKernelSession:
         self._km = None
         self._windows_job = None
         self._process_group_id: int | None = None
+        self._process_group_signals_finished = False
         self._cleanup_control = None
 
     async def start(self):
@@ -1182,6 +1219,19 @@ class JupyterKernelSession:
             if pgid != _kernel_pid or pgid == os.getpgrp():
                 raise RuntimeError("Sandbox kernel did not create an isolated process group")
             self._process_group_id = pgid
+            self._process_group_signals_finished = False
+            process = getattr(_provisioner, "process", None)
+            if process is not None:
+                original_poll = process.poll
+
+                def poll_owned_leader():
+                    if self._process_group_signals_finished:
+                        return original_poll()
+                    return _poll_kernel_leader(process)
+
+                # KernelClient/KernelManager liveness calls also use this
+                # provisioner process. They must not reap ahead of group stop.
+                process.poll = poll_owned_leader
         assign_pid_to_job(_kernel_pid)
         if self._windows_job is not None:
             self._windows_job.resume(_kernel_pid)
@@ -1265,9 +1315,16 @@ except ImportError:
 
     def is_alive(self) -> bool:
         """Check if kernel is alive."""
-        if self._km is None:
+        if self._km is None or self._stop_task is not None:
             return False
         try:
+            process = getattr(getattr(self._km, "provisioner", None), "process", None)
+            if self._process_group_id is not None and process is not None:
+                # Popen.poll()/KernelManager.is_alive() would reap an exited
+                # leader. Keep its PID reserved until group signals finish.
+                if process.returncode is not None:
+                    return False
+                return _poll_kernel_leader(process) is None
             return self._km.is_alive()
         except Exception:
             return False
@@ -1370,54 +1427,71 @@ except ImportError:
             await self._windows_job.terminate()
             self._windows_job.close()
             self._windows_job = None
-        if self._process_group_id is not None:
-            try:
-                os.killpg(self._process_group_id, signal.SIGTERM)
-            except ProcessLookupError:
-                # Still run the observer so a successful retry clears the
-                # original owner's group failure, even if the group is gone.
-                pass
-        group_stop = None
-        if self._process_group_id is not None:
-            # Escalation must proceed even if channel/KM shutdown hangs or
-            # raises. Its original ownership and failure survive that path.
+        if self._km is not None:
+            stop_restarter = getattr(self._km, "stop_restarter", None)
+            if callable(stop_restarter):
+                stop_restarter()
+        if self._process_group_id is not None and not self._process_group_signals_finished:
+            # Keep the leader unreaped while signalling its group. A late
+            # KernelManager shutdown must not signal a recycled numeric PGID.
             group_stop = start_cleanup(
                 self._stop_process_group(), name="jupyter-group-stop", owner=("jupyter-group", id(self)),
                 control=self._cleanup_control,
             )
+            await asyncio.shield(group_stop)
+            self._process_group_signals_finished = True
         try:
             if self._kc:
                 await asyncio.to_thread(self._kc.stop_channels)
                 self._kc = None
-            if self._km:
-                shutdown = getattr(self._km, "_async_shutdown_kernel", None)
-                if callable(shutdown):
-                    await shutdown(now=True)
-                else:
-                    await asyncio.to_thread(self._km.shutdown_kernel, now=True)
-                self._km = None
         finally:
-            if group_stop is not None:
-                active_error = sys.exc_info()[1]
-                try:
-                    await asyncio.shield(group_stop)
-                except Exception:
+            active_error = sys.exc_info()[1]
+            try:
+                if self._km:
+                    provisioner = getattr(self._km, "provisioner", None)
+                    if provisioner is not None and getattr(provisioner, "pgid", None) == self._process_group_id:
+                        # The group already received its final signals. Let the
+                        # provisioner reap only its retained process object.
+                        provisioner.pgid = None
+                    shutdown = getattr(self._km, "_async_shutdown_kernel", None)
+                    if callable(shutdown):
+                        await shutdown(now=True)
+                    else:
+                        await asyncio.to_thread(self._km.shutdown_kernel, now=True)
                     if active_error is None:
-                        raise
-                    logging.getLogger(__name__).warning("Kernel process-group cleanup also failed", exc_info=True)
+                        self._km = None
+                await self._confirm_process_group_exit()
+            except Exception:
+                if active_error is None:
+                    raise
+                logging.getLogger(__name__).warning("Kernel manager cleanup also failed", exc_info=True)
 
     async def _stop_process_group(self) -> None:
         pgid = self._process_group_id
 
-        def alive() -> bool:
+        def alive() -> bool | None:
             try:
                 os.killpg(pgid, 0)
             except ProcessLookupError:
                 return False
+            except PermissionError:
+                # macOS can report EPERM for an unreaped zombie leader. Reap
+                # it before checking again; EPERM is not an exit confirmation.
+                return None
             return True
 
-        # KernelManager may already have reaped the leader. Its descendants
-        # still belong to this verified group and must be observed separately.
+        process = getattr(getattr(self._km, "provisioner", None), "process", None)
+        if process is not None and process.returncode is not None:
+            raise RuntimeError("Kernel group ownership is unconfirmed: leader was already reaped")
+        if process is not None:
+            _poll_kernel_leader(process)  # ECHILD also rejects an externally reaped leader.
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            self._process_group_id = None
+            return
+        except PermissionError:
+            return
         for timeout, force in ((1.0, False), (2.0, True)):
             if force:
                 try:
@@ -1425,15 +1499,35 @@ except ImportError:
                 except ProcessLookupError:
                     self._process_group_id = None
                     return
+                except PermissionError:
+                    return
             deadline = monotonic() + timeout
-            while alive():
+            while True:
+                status = alive()
+                if status is not True:
+                    if status is False:
+                        self._process_group_id = None
+                    return
                 if monotonic() >= deadline:
                     break
                 await asyncio.sleep(0.02)
-            else:
+        # A zombie leader still reserves the PID. KernelManager reaps it next.
+
+    async def _confirm_process_group_exit(self) -> None:
+        if self._process_group_id is None:
+            return
+        deadline = monotonic() + 1.0
+        while True:
+            try:
+                os.killpg(self._process_group_id, 0)
+            except ProcessLookupError:
                 self._process_group_id = None
                 return
-        raise TimeoutError("Sandbox kernel process group did not finish termination")
+            except PermissionError:
+                pass
+            if monotonic() >= deadline:
+                raise TimeoutError("Sandbox kernel process group exit is not confirmed")
+            await asyncio.sleep(0.02)
 
 
 class InProcessKernelSession:

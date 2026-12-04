@@ -156,8 +156,9 @@ async def test_acp_cancel_wakes_producer_while_host_send_is_blocked(tmp_path, mo
         result = await asyncio.wait_for(handle.result(), 1)
         assert result.status == "cancelled"
         release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, 5)
+        response = await asyncio.wait_for(task, 5)
+        assert response.stop_reason == "cancelled"
+        assert not handle.is_active
     finally:
         release.set()
         task.cancel()
