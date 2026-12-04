@@ -199,7 +199,7 @@ async def test_cloud_expert_requires_a_current_device_before_dispatch(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["succeeded", "failed"])
+@pytest.mark.parametrize("status", ["succeeded", "failed", "interrupted"])
 async def test_cloud_expert_waits_for_local_terminal_result(tmp_path, status):
     from acp import text_block
     from box_agent.acp import BoxACPAgent
@@ -210,6 +210,7 @@ async def test_cloud_expert_waits_for_local_terminal_result(tmp_path, status):
     release = asyncio.Event()
     updates = []
     operations = []
+    waits = []
 
     class Conn:
         async def ext_method(self, method, payload):
@@ -218,6 +219,7 @@ async def test_cloud_expert_waits_for_local_terminal_result(tmp_path, status):
                          "authorization": {"execute": True, "view": True},
                          "capabilities": ["session.execute", "session.history"]}]}
             if payload["operation"] == "session.wait":
+                waits.append(payload)
                 waiting.set()
                 await release.wait()
                 return {"timedOut": False, "results": [{"deviceId": "d", "sessionId": "local",
@@ -243,13 +245,16 @@ async def test_cloud_expert_waits_for_local_terminal_result(tmp_path, status):
         assert not pending.done()
         assert not any(update.session_update == "agent_message_chunk" for update in updates)
         release.set()
-        if status == "failed":
+        if status != "succeeded":
             with pytest.raises(RequestError, match="DEVICE_EXPERT_TASK_FAILED"):
-                await pending
+                await asyncio.wait_for(pending, 2.5)
+            assert len(waits) == 1
             assert not any(update.session_update == "agent_message_chunk" for update in updates)
             with pytest.raises(RequestError, match="DEVICE_EXPERT_TASK_FAILED"):
-                await adapter.prompt(created.session_id, [text_block("继续")], turnId="second",
-                                     sourceDeviceId="d")
+                await asyncio.wait_for(adapter.prompt(
+                    created.session_id, [text_block("继续")], turnId="second", sourceDeviceId="d",
+                ), 2.5)
+            assert len(waits) == 2
             assert operations == ["session.start", "session.send"]
         else:
             assert (await pending).field_meta["completed"] is True
