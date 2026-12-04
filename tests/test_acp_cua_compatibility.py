@@ -4,13 +4,13 @@ import json
 import socket
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 
 from box_agent.acp import BoxACPAgent
 from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
-from box_agent.plugins.cua import driver as driver_module, pinned_release
+from box_agent.plugins.cua import driver as driver_module
+from box_agent.schema import StreamEvent
 from box_agent.tools import mcp_loader, setup as tool_setup
 from tests.test_cua_adapter_port import FakeDriver, no_native_input_in_fake_driver_tests
 from tests.test_cua_cli_entry import DesktopSteps
@@ -18,7 +18,7 @@ from tests.test_cua_cli_entry import DesktopSteps
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["legacy-host", "missing-node", "mcp-off", "legacy-mcp-off", "cua-off",
-                                  "permissions", "offline", "strict-repl"])
+                                  "permissions", "offline", "repl-permissions"])
 async def test_old_acp_host_keeps_authorized_native_entry_without_enabling_js(tmp_path, monkeypatch, case):
     from acp.agent.connection import AgentSideConnection
     from acp.connection import Connection
@@ -54,13 +54,11 @@ async def test_old_acp_host_keeps_authorized_native_entry_without_enabling_js(tm
                           enable_todo=False, enable_plan=False, enable_sub_agent=False))
     if case == "cua-off":
         config.plugins["cua"] = {"runtime": {"enabled": False}}
-    if case in {"missing-node", "strict-repl"}:
+    if case in {"missing-node", "repl-permissions"}:
         config.plugins["repl"] = {"trusted_local_code": True,
             "node_path": str(tmp_path / "missing-node") if case == "missing-node" else sys.executable}
     commands, transports = [], []
     recovered = False
-    pin = Mock(side_effect=RuntimeError("legacy-driver-source-pin-mismatch"))
-    monkeypatch.setattr(pinned_release, "verify_source", pin)
 
     async def command(*args):
         commands.append(args)
@@ -69,7 +67,7 @@ async def test_old_acp_host_keeps_authorized_native_entry_without_enabling_js(tm
         assert args[1:3] == ("call", "check_permissions")
         assert json.loads(args[3]) == {"prompt": False}
         return 0, json.dumps({"accessibility": True,
-                              "screen_recording": case != "permissions" or recovered})
+                              "screen_recording": case not in {"permissions", "repl-permissions"} or recovered})
 
     def transport(command, **kwargs):
         assert command == ["/host/old-driver", "mcp", "--socket", "/host/driver.sock", "--embedded"]
@@ -90,7 +88,10 @@ async def test_old_acp_host_keeps_authorized_native_entry_without_enabling_js(tm
     server = AgentSideConnection(host, StdioTransport(server_reader, server_writer))
     host._conn = server
 
+    updates = []
+
     async def update(method, params, notification):
+        updates.append((method, params))
         return None
 
     client = Connection(update, StdioTransport(reader, writer))
@@ -99,9 +100,9 @@ async def test_old_acp_host_keeps_authorized_native_entry_without_enabling_js(tm
         response = await client.send_request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
         session_id = response["sessionId"]
         active = host._sessions[session_id].agent.tools
-        expected_native = case not in {"mcp-off", "legacy-mcp-off", "cua-off", "strict-repl"}
+        expected_native = case not in {"mcp-off", "legacy-mcp-off", "cua-off", "repl-permissions"}
         assert sum(isinstance(tool, NativeCuaTool) for tool in active.values()) == (11 if expected_native else 0)
-        assert ("cua_repl_js" in active) is (case == "strict-repl")
+        assert ("cua_repl_js" in active) is (case == "repl-permissions")
         result = await asyncio.wait_for(client.send_request("session/prompt", {
             "sessionId": session_id, "prompt": [{"type": "text", "text": "查看 TextEdit，观察后点击 OK"}],
         }), 15)
@@ -109,14 +110,23 @@ async def test_old_acp_host_keeps_authorized_native_entry_without_enabling_js(tm
         if case in {"legacy-host", "missing-node"}:
             assert any(name == "click" for driver in transports for name, _ in driver.calls)
             assert '0 button "OK"' in llm.results["bind"].content
-            pin.assert_not_called()
-        elif case == "strict-repl":
-            pin.assert_called_once()
-            assert "legacy-driver-source-pin-mismatch" in llm.results["repl"].content
+        elif case == "repl-permissions":
+            assert "Accessibility and Screen Recording" in llm.results["repl"].content
             assert not transports
+            # Missing desktop permissions affect this operation, not the ACP connection.
+            async def healthy_reply(*args, **kwargs):
+                yield StreamEvent(type="text", delta="second-session-ok")
+                yield StreamEvent(type="finish", finish_reason="stop")
+
+            monkeypatch.setattr(llm, "generate_stream", healthy_reply)
+            retry = await client.send_request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+            retried = await asyncio.wait_for(client.send_request("session/prompt", {
+                "sessionId": retry["sessionId"], "prompt": [{"type": "text", "text": "继续普通对话"}],
+            }), 15)
+            assert retried["stopReason"] == "end_turn"
+            assert any("second-session-ok" in json.dumps(params) for _, params in updates)
         else:
             assert not any(driver.calls for driver in transports)
-            pin.assert_not_called()
         if case in {"offline", "permissions"}:
             detail = "Accessibility and Screen Recording" if case == "permissions" else "Host CUA daemon is unavailable"
             assert detail in llm.results["bind"].content
@@ -128,7 +138,6 @@ async def test_old_acp_host_keeps_authorized_native_entry_without_enabling_js(tm
             }), 15)
             assert retried["stopReason"] == "end_turn"
             assert any(name == "click" for driver in transports for name, _ in driver.calls)
-            pin.assert_not_called()
         assert not any("start" in row for row in commands)
     finally:
         await host.aclose()

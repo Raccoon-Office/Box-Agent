@@ -1,4 +1,4 @@
-"""Explicit local release installation and source identity for the imported REPL.
+"""Verified local release installation for the imported REPL.
 
 The release manifest is a user-supplied local build receipt, not a signature or
 download trust root. Official install-cua verification remains unchanged.
@@ -8,7 +8,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -16,14 +15,6 @@ import tempfile
 from uuid import uuid4
 
 from box_agent.tools.cua_install import executable, extract, shared_root, supports_pinned_release, verify
-
-PINNED_VERSION = "0.38.0"
-
-
-def source_pin() -> str:
-    from box_agent._vendor import mac_cua
-    return json.loads((Path(mac_cua.__file__).parent / "manifest.json").read_text())["driver_commit"]
-
 
 def digest(path: Path) -> str:
     result = hashlib.sha256()
@@ -34,35 +25,13 @@ def digest(path: Path) -> str:
 
 
 def validate_receipt(receipt: dict) -> None:
-    if (not isinstance(receipt, dict) or receipt.get("schema_version") != 1
-            or receipt.get("source_commit") != source_pin()):
-        raise ValueError("Driver release does not match the imported mac-cua source pin")
+    if not isinstance(receipt, dict) or receipt.get("schema_version") != 1:
+        raise ValueError("Unsupported Driver release manifest")
     if not supports_pinned_release() or receipt.get("platform") != "darwin-arm64":
         raise ValueError("This Driver release requires macOS ARM64")
-    if receipt.get("version") != PINNED_VERSION:
-        raise ValueError("Unsupported pinned Driver version")
     for key in ("archive_sha256", "executable_sha256"):
         if not isinstance(receipt.get(key), str) or not re.fullmatch(r"[a-f0-9]{64}", receipt[key]):
             raise ValueError(f"Invalid {key}")
-
-
-def require_build(build: dict, driver: Path) -> None:
-    if (not isinstance(build, dict) or build.get("git_sha") != source_pin() or build.get("version") != PINNED_VERSION
-            or build.get("exe_sha256") != digest(driver)):
-        raise RuntimeError("CUA Driver identity mismatch: install the pinned release and restart the host/daemon")
-
-
-def verify_source(driver: Path) -> None:
-    # doctor is read-only without --fix; a permissions failure may return nonzero
-    # while still returning the binary identity. Do not request OS permissions.
-    result = subprocess.run([str(driver), "doctor", "--json"], capture_output=True,
-                            text=True, timeout=30,
-                            env={**os.environ, "CUA_TELEMETRY": "0", "DO_NOT_TRACK": "1"})
-    try:
-        build = json.loads(result.stdout)["build"]
-        require_build(build, driver)
-    except (ValueError, KeyError, TypeError) as error:
-        raise RuntimeError("Cannot establish pinned CUA Driver identity; rebuild/install the matching release") from error
 
 
 def installed_pinned_driver() -> str | None:
@@ -86,7 +55,7 @@ def publish_verified_release(payload: Path, receipt: dict, staging: Path) -> Pat
     """Activate a verified payload in the resource root containing its staging directory."""
     root = staging.parent
     (payload / "driver-release.json").write_text(json.dumps(receipt, indent=2) + "\n")
-    directory = f"repl-{source_pin()}-{uuid4().hex}"
+    directory = f"repl-{receipt['archive_sha256'][:40]}-{uuid4().hex}"
     payload.rename(root / directory)
     pointer = staging / "current-repl.json"
     pointer.write_text(json.dumps({"directory": directory}) + "\n")
@@ -117,7 +86,6 @@ def install_release(archive: Path, manifest: Path, *, allow_development: bool = 
                             str(driver.parents[2])], check=True, capture_output=True, timeout=20)
         else:
             verify(driver)  # Retain Gatekeeper verification for non-development packages.
-        verify_source(driver)
         return publish_verified_release(stage, receipt, Path(task))
 
 

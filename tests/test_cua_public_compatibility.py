@@ -3,7 +3,7 @@ from dataclasses import replace
 import json
 import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -91,8 +91,6 @@ async def test_raw_driver_choice_keeps_lazy_readiness_discovery_and_revocation(
     monkeypatch.delenv("BOX_AGENT_CUA_RUNTIME_CONFIG", raising=False)
     monkeypatch.setenv("BOX_AGENT_MCP_CONFIG_PATH", str(file))
     monkeypatch.setattr("box_agent.plugins.cua.driver.DriverAdapter.ready", AsyncMock(return_value=True))
-    pin = Mock(side_effect=RuntimeError("old Driver has no REPL pin"))
-    monkeypatch.setattr("box_agent.plugins.cua.pinned_release.verify_source", pin)
     original, attempts = mcp_loader._build_connection, []
 
     def build(definition):
@@ -149,7 +147,6 @@ async def test_raw_driver_choice_keeps_lazy_readiness_discovery_and_revocation(
         assert (await ready.execute()).success
         current = mcp_loader._mcp_connections[0].tools[0]
         assert (await current.invoke({"pid": 42})).success
-        pin.assert_not_called()
     finally:
         await resources.cleanup.aclose()
         await session.aclose()
@@ -157,22 +154,20 @@ async def test_raw_driver_choice_keeps_lazy_readiness_discovery_and_revocation(
 
 
 @pytest.mark.asyncio
-async def test_legacy_app_readiness_cannot_weaken_repl_identity_or_mcp_disable(monkeypatch):
+async def test_native_and_repl_share_readiness_and_honor_mcp_disable():
     service = CuaService(CuaConfig(tool_interface="app", runtime=CuaRuntimeConfig(
         enabled=True, mode="external", driver_path="/host/old-driver", endpoint="/host/private.sock")))
     ready = EnsureCuaReadyTool(service)
     service.adapter.ready = AsyncMock(return_value=True)
     service.manager._start = AsyncMock()
-    pin = Mock(side_effect=RuntimeError("REPL source pin mismatch"))
-    monkeypatch.setattr("box_agent.plugins.cua.pinned_release.verify_source", pin)
     try:
         assert (await ready.execute()).success
-        pin.assert_not_called()
-        with pytest.raises(RuntimeError, match="REPL source pin mismatch"):
-            await service.prepare()
+        await service.prepare()
         service.mcp_disabled = True
         assert not (await ready.execute()).success
-        service.adapter.ready.assert_awaited_once_with("/host/private.sock")
+        with pytest.raises(ValueError, match="disabled by MCP configuration"):
+            await service.prepare()
+        assert service.adapter.ready.await_count == 2
         service.manager._start.assert_not_awaited()
     finally:
         await service.close()

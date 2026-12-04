@@ -244,8 +244,6 @@ async def test_cli_native_sessions_do_not_share_app_references_or_close_each_oth
 
 @pytest.mark.asyncio
 async def test_default_python_sdk_keeps_native_tools_without_enabling_javascript(tmp_path, monkeypatch):
-    from unittest.mock import Mock
-    from box_agent.plugins.cua import pinned_release
     from box_agent.session_context import HostBindings, SessionOptions
 
     file = tmp_path / "mcp.json"
@@ -261,8 +259,6 @@ async def test_default_python_sdk_keeps_native_tools_without_enabling_javascript
         monkeypatch.setattr(f"box_agent.plugins.{module}.sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(mcp_loader, "_cua_service", None)
     monkeypatch.setattr("box_agent.plugins.cua.driver.DriverAdapter.ready", AsyncMock(return_value=True))
-    pin = Mock(side_effect=RuntimeError("old Driver does not match REPL pin"))
-    monkeypatch.setattr(pinned_release, "verify_source", pin)
     driver, llm = FakeDriver(), DesktopSteps()
     monkeypatch.setattr("box_agent._vendor.mac_cua.cua_adapter.cua_adapter.McpClient", lambda *a, **k: driver)
     config = Config(llm=LLMConfig(api_key="fixture-only", retry={"enabled": False}),
@@ -282,7 +278,6 @@ async def test_default_python_sdk_keeps_native_tools_without_enabling_javascript
         events = [event async for event in session.run_events()]
         assert any(getattr(event, "final_content", None) == "done" for event in events)
         assert sum(name == "click" for name, _ in driver.calls) == 1
-        pin.assert_not_called()
     finally:
         await session.aclose()
         await mcp_loader.cleanup_mcp_connections()
