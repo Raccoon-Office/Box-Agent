@@ -128,7 +128,7 @@ def _removal_order(
 
 def _render_images(
     messages: list[Message], hydrated: dict, removals: dict[str, str], raw_removed: set,
-    *, text_only: bool, overlay: Message | None,
+    *, text_only: bool,
 ) -> tuple[list[Message], set[str]]:
     rendered = set()
     result = []
@@ -159,7 +159,7 @@ def _render_images(
                 blocks = _append_notices(blocks, raw_notices)
             content = blocks
             has_image_context = (
-                message is overlay or bool((message.input_facts or {}).get("images"))
+                bool((message.input_facts or {}).get("images"))
                 or _is_native_inspection(message)
                 or any(block.get("type") in _IMAGE_BLOCK_TYPES or block.get("type") == "input_image_reference"
                        for block in message.content)
@@ -641,7 +641,10 @@ class ImageContext:
                     # relabel the same bytes and invalidate the retained prefix.
                     label += " | status=historical_snapshot (captured at its original tool step; not a new user request)"
                 positions.setdefault(position, []).extend(({"type": "text", "text": label}, block))
-            return {position: Message(role="user", source="runtime", content=blocks, trace_redact_content=True)
+            return {position: Message(role="user", source="runtime",
+                                      content=("\n".join(block["text"] for block in blocks)
+                                               if image_support is not True else blocks),
+                                      trace_redact_content=True)
                     for position, blocks in positions.items()}
 
         preflight = getattr(llm, "preflight_image_request", None)
@@ -651,7 +654,7 @@ class ImageContext:
             image_messages = overlays()
             rendered_history, rendered_images = _render_images(
                 messages, hydrated, removals, raw_removed,
-                text_only=image_support is not True, overlay=None,
+                text_only=image_support is not True,
             )
             provider_messages = []
             for index, message in enumerate(rendered_history):

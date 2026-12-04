@@ -821,9 +821,9 @@ async def test_restored_inspection_keeps_image_position_bytes_and_written_findin
         for text in ("Continue writing.", "Continue editing.", "Finish remaining text."):
             actual_agent.add_user_message(text)
             await run(actual_agent)
-        assert [len(image_blocks(request)) for request in actual_llm.requests] == [1, 1, 0]
+        assert [len(image_blocks(request)) for request in actual_llm.requests] == [1, 1, 1]
         assert restored_tool.calls == 0
-        for request in actual_llm.requests[:2]:
+        for request in actual_llm.requests:
             position = next(index for index, message in enumerate(request) if image_blocks([message]))
             assert request[position - 1].tool_call_id == "call-1"
             assert any(message.role == "user" and message.content == "Continue writing."

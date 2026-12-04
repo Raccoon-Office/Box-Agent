@@ -124,7 +124,7 @@ async def test_session_bound_wrapper_exposes_preflight_and_token_fallback_reserv
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_retained_inspection_keeps_wire_prefix_until_image_expiration(stream):
+async def test_retained_inspection_keeps_wire_prefix_until_request_budget_evicts_image(stream):
     captured = []
     client = await _client(100_000, captured)
     client.capabilities = {"image_input": True}
@@ -154,20 +154,29 @@ async def test_retained_inspection_keeps_wire_prefix_until_image_expiration(stre
         response = Message(role="assistant", content="More text written.")
         context.mark_response(response)
         messages.extend([response, Message(role="user", content="Finish with text.")])
-        expired = context.prepare(messages, llm=client)
-        await send(expired)
+        third = context.prepare(messages, llm=client)
+        await send(third)
+        # The former two-round limit is ignored. A lower request budget still
+        # removes the image while keeping the history before its source intact.
+        required = third.manifest["requestSize"]["required_body_bytes"]
+        client.max_request_body_bytes = required * 100 // 95 - 1
+        evicted = context.prepare(messages, llm=client)
+        assert evicted.blocked_reason is None
+        await send(evicted)
     finally:
         await client.client.close()
 
-    first_body, second_body, expired_body = [body for _, body in captured]
+    first_body, second_body, third_body, evicted_body = [body for _, body in captured]
     assert second_body["messages"][:len(first_body["messages"])] == first_body["messages"]
-    assert first_body["messages"][0] == second_body["messages"][0] == expired_body["messages"][0]
+    assert third_body["messages"][:len(second_body["messages"])] == second_body["messages"]
+    assert first_body["messages"][0] == second_body["messages"][0] == evicted_body["messages"][0]
     image_index = next(index for index, message in enumerate(first_body["messages"])
                        if isinstance(message["content"], list))
     first_image = first_body["messages"][image_index]["content"][1]["image_url"]
     assert first_image == second_body["messages"][image_index]["content"][1]["image_url"]
-    assert expired_body["messages"][:image_index] == first_body["messages"][:image_index]
-    assert all(isinstance(message["content"], str) for message in expired_body["messages"])
-    assert expired.manifest["evicted"][0]["reason"] == "round_limit"
-    assert first.manifest["encodedBytes"] == second.manifest["encodedBytes"]
-    assert len(captured) == 3
+    assert first_image == third_body["messages"][image_index]["content"][1]["image_url"]
+    assert evicted_body["messages"][:image_index] == first_body["messages"][:image_index]
+    assert all(isinstance(message["content"], str) for message in evicted_body["messages"])
+    assert evicted.manifest["evicted"][0]["reason"] == "provider_body_limit"
+    assert first.manifest["encodedBytes"] == second.manifest["encodedBytes"] == third.manifest["encodedBytes"]
+    assert len(captured) == 4
