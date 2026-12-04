@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 from uuid import uuid4
@@ -35,9 +36,20 @@ class RequestUserDecisionTool(Tool):
 
     ends_turn_on_success = True
 
+    def __init__(self, *, auto_resolve_defaults: bool = False) -> None:
+        super().__init__()
+        # Unattended entry points (CLI ``--task``) have no host to render the
+        # card or run its countdown. There, a decision whose timeout default the
+        # policy already allows is resolved immediately instead of ending the run.
+        self._auto_resolve_defaults = auto_resolve_defaults
+
     @property
     def name(self) -> str:
         return "request_user_decision"
+
+    def ends_turn_after_success(self, result: ToolResult) -> bool:
+        raw = result.raw_output if isinstance(result.raw_output, dict) else {}
+        return raw.get("status") != "auto_submitted"
 
     @property
     def description(self) -> str:
@@ -287,6 +299,9 @@ class RequestUserDecisionTool(Tool):
         if normalized_default:
             payload["defaultOptionId"] = normalized_default
 
+        if self._auto_resolve_defaults and auto_submit.get("allowed") is True:
+            return self._auto_resolved_result(payload, normalized_options, normalized_default)
+
         fallback_lines = [f"Decision required: {normalized_question}"]
         fallback_lines.extend(
             f"- {option['id']}: {option['label']}"
@@ -304,6 +319,47 @@ class RequestUserDecisionTool(Tool):
                 "The host received a structured user decision request. End the turn now "
                 "without repeating the question or options in prose. Preserve all existing "
                 "artifacts and continue this same task after the host returns the selection."
+            ),
+        )
+
+    @staticmethod
+    def _auto_resolved_result(
+        payload: dict[str, Any],
+        options: list[dict[str, str]],
+        default_option_id: str,
+    ) -> ToolResult:
+        label = next(option["label"] for option in options if option["id"] == default_option_id)
+        response = {
+            "request_id": payload["requestId"],
+            "decision_kind": payload["decisionKind"],
+            "selected_option_id": default_option_id,
+            "selected_option_label": label,
+            "custom_text": "",
+            "trigger": "timeout",
+        }
+        resolved = {
+            **payload,
+            "status": "auto_submitted",
+            "resumeBehavior": "continue_in_turn",
+            "selectedOptionId": default_option_id,
+            "trigger": "timeout",
+        }
+        return ToolResult(
+            success=True,
+            content=(
+                f"Decision auto-submitted (no interactive user): {payload['question']}\n"
+                f"- selected: {default_option_id}: {label}"
+            ),
+            raw_output=resolved,
+            model_context=(
+                "This run is unattended, so no user can answer the decision. The runtime "
+                "submitted the default option under the timeout policy:\n"
+                "[HOST_USER_DECISION_RESPONSE]\n"
+                f"{json.dumps(response, ensure_ascii=False)}\n"
+                "[/HOST_USER_DECISION_RESPONSE]\n"
+                "Continue the same task now with the next concrete action. Do not call "
+                "request_user_decision again for this decision, and do not describe the "
+                "timeout default as a user choice."
             ),
         )
 

@@ -207,3 +207,86 @@ async def test_explicit_freeform_preference_is_preserved(allow_freeform):
 
     assert result.success is True
     assert result.raw_output["allowFreeform"] is allow_freeform
+
+
+def _mode_arguments(**overrides):
+    arguments = dict(
+        question="请选择制作模式。",
+        decision_kind="presentation_mode",
+        options=[
+            {"id": "design", "label": "设计模式"},
+            {"id": "fast", "label": "快速模式"},
+        ],
+        default_option_id="design",
+        requested_auto_submit_seconds=30,
+        risk_level="low",
+        reversible=True,
+        preserves_user_intent=True,
+    )
+    arguments.update(overrides)
+    return arguments
+
+
+@pytest.mark.asyncio
+async def test_unattended_run_submits_allowed_default_and_continues_turn():
+    import json
+
+    tool = RequestUserDecisionTool(auto_resolve_defaults=True)
+    result = await tool.invoke(_mode_arguments())
+
+    assert result.success is True
+    assert result.raw_output["status"] == "auto_submitted"
+    assert result.raw_output["selectedOptionId"] == "design"
+    assert result.raw_output["trigger"] == "timeout"
+    assert result.raw_output["resumeBehavior"] == "continue_in_turn"
+    assert result.raw_output["autoSubmit"]["allowed"] is True
+    assert tool.ends_turn_after_success(result) is False
+    assert "selected: design: 设计模式" in result.content
+
+    context = result.model_context
+    block = context.split("[HOST_USER_DECISION_RESPONSE]\n", 1)[1].split("\n[/HOST_USER_DECISION_RESPONSE]", 1)[0]
+    response = json.loads(block)
+    assert response == {
+        "request_id": result.raw_output["requestId"],
+        "decision_kind": "presentation_mode",
+        "selected_option_id": "design",
+        "selected_option_label": "设计模式",
+        "custom_text": "",
+        "trigger": "timeout",
+    }
+    assert "Continue the same task now" in context
+    assert "End the turn" not in context
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"requested_auto_submit_seconds": None, "risk_level": None,
+         "reversible": None, "preserves_user_intent": None},
+        {"risk_level": "medium"},
+        {"reversible": False},
+        {"preserves_user_intent": False},
+        {"decision_kind": "publish"},
+    ],
+)
+async def test_unattended_run_still_waits_when_policy_denies_auto_submit(overrides):
+    tool = RequestUserDecisionTool(auto_resolve_defaults=True)
+    arguments = {key: value for key, value in _mode_arguments(**overrides).items() if value is not None}
+    result = await tool.invoke(arguments)
+
+    assert result.success is True
+    assert result.raw_output["status"] == "waiting"
+    assert result.raw_output["autoSubmit"]["allowed"] is False
+    assert tool.ends_turn_after_success(result) is True
+    assert "End the turn now" in result.model_context
+
+
+@pytest.mark.asyncio
+async def test_hosted_sessions_keep_the_card_even_when_auto_submit_is_allowed():
+    tool = RequestUserDecisionTool()
+    result = await tool.invoke(_mode_arguments())
+
+    assert result.raw_output["status"] == "waiting"
+    assert result.raw_output["autoSubmit"]["allowed"] is True
+    assert tool.ends_turn_after_success(result) is True
