@@ -709,6 +709,16 @@ class TestDetectScopeEscape:
             detect_scope_escape("sed -i 's|/old/path|/new/path|g' file.txt") is None
         )
 
+    def test_long_backslash_run_in_sed_body_stays_linear(self):
+        """A numeric flag fails the trailing lookahead; the body must not
+        backtrack exponentially over long backslash runs."""
+        import time
+
+        cmd = "sed 's/" + "\\" * 34 + "a/b/2' /tmp/in.txt"
+        started = time.perf_counter()
+        detect_scope_escape(cmd)
+        assert time.perf_counter() - started < 0.5
+
     def test_path_with_s_directory_is_not_stripped_as_sed(self, tmp_path):
         """A `/s/` directory segment is part of the path, not a sed expression:
         an outside path containing it must still be caught, and the same path

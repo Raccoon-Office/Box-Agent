@@ -652,6 +652,22 @@ class TestExtractAbsolutePaths:
         cmd = "sed -e 's/a/b/;s#/c/d#/e/f#g' /tmp/in.txt"
         assert extract_absolute_paths(cmd) == ["/tmp/in.txt"]
 
+    def test_sed_numeric_occurrence_flag_not_extracted(self):
+        cmd = "sed 's#/etc/x#/y#2' /tmp/in.txt"
+        assert extract_absolute_paths(cmd) == ["/tmp/in.txt"]
+
+    def test_long_backslash_run_in_sed_body_stays_linear(self):
+        """Ambiguous body alternation made this exponential (~1s at 32)."""
+        import time
+
+        for cmd in (
+            "sed 's/" + "\\" * 34 + "a/b/2' /tmp/in.txt",
+            "sed 's/" + "\\" * 34 + "a/b/g>/tmp/out' /tmp/in.txt",
+        ):
+            started = time.perf_counter()
+            extract_absolute_paths(cmd)
+            assert time.perf_counter() - started < 0.5
+
     def test_quoted_variable_glob_not_extracted_as_path(self):
         """`"$SRC"/slide-*.png` must not yield a phantom `/slide-*.png` path.
 

@@ -501,11 +501,15 @@ _SED_SUBST_RE = re.compile(
     (?<![^\s'"`;{(|&=])         # start, or after whitespace/quote/separator
     s
     ([/|#,@!:%])                # the chosen delimiter (group 1)
-    (?:\\.|(?!\1).)*            # pattern body: escaped char or non-delim
+    # Bodies: an escape pair, or any other char that is neither the delimiter
+    # nor a backslash. A lone `\\` must only match through the escape branch;
+    # letting `.` also take it made the split ambiguous and backtracking
+    # exponential on long backslash runs once the trailing lookahead failed.
+    (?:\\.|(?!\1)[^\\\n])*      # pattern body
     \1
-    (?:\\.|(?!\1).)*            # replacement body
+    (?:\\.|(?!\1)[^\\\n])*      # replacement body
     \1
-    [a-zA-Z]*                   # optional flags (g, i, m, ...)
+    [a-zA-Z0-9]*                # optional flags (g, i, m, numeric occurrence, ...)
     (?=$|[\s'"`;})|&])          # must end the argument / script command
     """,
     re.VERBOSE,
