@@ -116,6 +116,8 @@ def host(tmp_path, monkeypatch):
             data = {"job": None}
         elif operation == "search":
             data = {"results": [{"excerpt": "hit", "entry_ref": "ref-1", "version": "file-v1"}]}
+        elif operation == "search/original":
+            data = {"results": [{"snippet": "咖啡机退款下周一到账"}]}
         elif operation == "managed/read":
             data = {"content": "page", "version": payload["version"], "next_offset": 4, "has_more": False}
         elif operation == "experience/search":
@@ -2162,3 +2164,48 @@ async def test_pinned_prefix_reaches_provider_before_late_turn_grant(tmp_path, h
         await session.aclose()
         await process.aclose()
         log.close()
+
+async def test_desktop_search_uses_general_first_and_allows_explicit_original_evidence(host):
+    manager = backend(host)
+    try:
+        await start_turn(manager)
+        tool = next(tool for tool in create_memory_tools(manager) if tool.name == "memory_search")
+        assert tool.parameters["properties"]["mode"]["default"] == "general"
+
+        premature = await tool.execute(query="咖啡机退款", mode="original")
+        assert not premature.success and "general" in premature.error
+        assert not any(op.startswith("search") for op, _ in host.calls)
+
+        async def cancel_search(operation, payload):
+            if operation == "search":
+                raise asyncio.CancelledError()
+        host.before = cancel_search
+        with pytest.raises(asyncio.CancelledError):
+            await manager.search_memory("咖啡机退款")
+        with pytest.raises(MemoryProxyError, match="GENERAL_SEARCH_REQUIRED"):
+            await manager.search_memory("咖啡机退款", mode="original")
+
+        async def refund_candidates(operation, payload):
+            if operation == "search":
+                return httpx.Response(200, json={"protocol": 2, "identity_epoch": host.bootstrap["identity_epoch"],
+                                                 "ok": True, "data": {"results": [{"snippet": "耳机退款周三到账"}]}})
+        host.before = refund_candidates
+        first = await tool.execute(query="咖啡机退款什么时候到账")
+        assert "耳机" in first.content
+        assert not any(op == "search/original" for op, _ in host.calls)
+        original = await tool.execute(query="咖啡机退款", mode="original")
+        assert "下周一" in original.content
+        assert [op for op, _ in host.calls if op.startswith("search")] == ["search", "search", "search/original"]
+
+        with pytest.raises(MemoryProxyError, match="INVALID_ARGUMENT"):
+            await manager.search_memory("退款", mode="typo")
+        await manager.load_context(query="退款", session_id="session-1", turn_id="turn-2")
+        with pytest.raises(MemoryProxyError, match="GENERAL_SEARCH_REQUIRED"):
+            await manager.search_memory("退款", mode="original")
+        host.source = "legacy_read_only"
+        await manager.load_context(query="退款", session_id="session-1", turn_id="turn-legacy")
+        with pytest.raises(MemoryProxyError, match="MEMORY_READ_ONLY"):
+            await manager.search_memory("退款", mode="original")
+        assert sum(op == "search/original" for op, _ in host.calls) == 1
+    finally:
+        await manager.aclose()

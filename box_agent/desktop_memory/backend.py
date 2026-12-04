@@ -93,6 +93,7 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
         )
         self.context_task: asyncio.Task | None = None
         self.current_scope: TurnScope | None = None
+        self._general_search_scope: TurnScope | None = None
         self._sections: dict[str, Any] = {}
         self._serial = 0
         self._watch: asyncio.Task | None = None
@@ -413,11 +414,24 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
                 self._visibility(read, False, "")
                 self._records.pop(read.read_id, None)
 
-    async def search_memory(self, query: str, *, limit: int = 6) -> list[Any]:
-        scope = self._binding()
+    async def search_memory(self, query: str, *, limit: int = 6, mode: str = "general") -> list[Any]:
+        if mode not in ("general", "original"):
+            raise MemoryProxyError("INVALID_ARGUMENT")
+        scope = self._binding(cloud=mode == "original")
         if not isinstance(query, str) or not query.strip() or type(limit) is not int or not 1 <= limit <= 20:
             raise MemoryProxyError("INVALID_ARGUMENT")
-        data = await self.transport.request("search", {"binding": dict(scope.binding), "query": query, "limit": limit})
+        if mode == "original" and self._general_search_scope is not scope:
+            raise MemoryProxyError("GENERAL_SEARCH_REQUIRED")
+        operation = "search/original" if mode == "original" else "search"
+        try:
+            data = await self.transport.request(operation, {"binding": dict(scope.binding), "query": query, "limit": limit})
+        except MemoryProxyError:
+            # A failed lookup yields no evidence. Cancellation must not unlock fallback.
+            if mode == "general" and self.current_scope is scope:
+                self._general_search_scope = scope
+            raise
+        if mode == "general" and self.current_scope is scope:
+            self._general_search_scope = scope
         if self.current_scope is not scope or not isinstance(data.get("results"), list):
             raise MemoryProxyError("MEMORY_PROXY_INVALID_RESPONSE")
         return data["results"]
@@ -480,6 +494,7 @@ class DesktopMemoryBackend(MemsenseMemoryBackend):
         self.model_input_guard.reset()
         self._records.clear()
         self.current_scope = None
+        self._general_search_scope = None
         self._sections = {}
         self.memory_history.set_scope(None, prompt_type="session")
         self._serial += 1
