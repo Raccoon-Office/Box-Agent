@@ -47,6 +47,17 @@ def test_builtin_manifest_contains_exactly_the_core_skill_allowlist(tmp_path, mo
     assert set(loader.list_skills()) == set(EXPECTED_BUILTIN_SKILLS)
 
 
+def test_builtin_document_catalog_uses_neutral_assistant_descriptions():
+    loader = SkillLoader(SKILLS_DIR)
+    loader.discover_skills()
+    for name in ("docx", "pdf", "xlsx"):
+        skill = loader.get_skill(name)
+        assert skill is not None
+        assert "Claude" not in skill.description
+        assert "Use this skill to" in skill.description
+    assert "When Claude needs to" not in loader.get_skills_metadata_prompt()
+
+
 def test_builtin_memory_guide_shows_core_memory_append_and_forget_workflows():
     loader = SkillLoader(SKILLS_DIR)
     loader.discover_skills()

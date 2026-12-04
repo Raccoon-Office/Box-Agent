@@ -1,6 +1,6 @@
 ---
 name: pdf
-description: Comprehensive PDF manipulation toolkit for extracting text and tables, creating new PDFs, merging/splitting documents, and handling forms. When Claude needs to fill in a PDF form or programmatically process, generate, or analyze PDF documents at scale.
+description: Comprehensive PDF manipulation toolkit for extracting text and tables, creating new PDFs, merging/splitting documents, and handling forms. Use this skill to fill in a PDF form or programmatically process, generate, or analyze PDF documents at scale.
 keywords: [pdf, form, 表单, 合并pdf, 拆分pdf, 转pdf, pdf转换, pdf提取, pdf解析, 抽取表格]
 license: Proprietary. LICENSE.txt has complete terms
 ---
