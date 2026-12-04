@@ -17,6 +17,25 @@ from acp_eval.batch_runner import load_dataset, run_batch
 from acp_eval.cli import main
 
 
+@pytest.fixture(autouse=True)
+def stable_runtime_timeout_policy(monkeypatch):
+    # Fake ACP batches do not need the developer's runtime configuration. Keep
+    # budget calculation and other probes real; policy-change tests override
+    # this command boundary explicitly.
+    command_value = batch_runner_module._command_value
+    policy = json.dumps({
+        "provider_stale_seconds": 0.1, "max_provider_stale_recoveries": 3,
+    })
+
+    def probe(command, cwd):
+        if (len(command) == 3 and command[1] == "-c"
+                and "_resolve_provider_stale_seconds" in command[2]):
+            return policy
+        return command_value(command, cwd)
+
+    monkeypatch.setattr(batch_runner_module, "_command_value", probe)
+
+
 @pytest.mark.parametrize("platform_name,parts", [
     ("win32", ("Scripts", "python.exe")), ("linux", ("bin", "python")),
 ])
