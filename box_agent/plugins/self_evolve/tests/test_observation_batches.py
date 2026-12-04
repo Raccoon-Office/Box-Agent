@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from copy import copy
 from types import SimpleNamespace
 
 import httpx
@@ -300,12 +301,19 @@ async def test_closed_qa_resumes_after_second_batch_write_without_relearning(mem
     finally:
         log.close()
 
+    output_limits = []
+
     class LearningProvider(Provider):
-        extractions = 0
+        max_output_tokens = 65_536
+
+        def for_model(self, model, *, max_output_tokens):
+            client = copy(self)
+            client.max_output_tokens = max_output_tokens
+            return client
 
         async def generate(self, messages, *, call_kind):
+            output_limits.append((call_kind, self.max_output_tokens))
             if call_kind == "experience_extract":
-                self.extractions += 1
                 ref = json.loads(messages[1].content)["failed_round"][0]["evidence_id"]
                 facts = [{"content": f"fact-{i}", "evidence_ids": [ref], "entities": []} for i in range(9)]
                 return LLMResponse(content=json.dumps({"facts": facts}), finish_reason="stop")
@@ -335,6 +343,10 @@ async def test_closed_qa_resumes_after_second_batch_write_without_relearning(mem
         assert (job["state"], job["progress"]["observations_saved"]) == ("completed", 2)
     finally:
         await restarted.aclose()
-    assert provider.extractions == 1
+    assert output_limits == [
+        ("experience_extract", 32_768),
+        ("experience_consolidate", 32_768),
+        ("experience_consolidate", 32_768),
+    ]
     assert [len(payload["new_facts"]) for payload in provider.requests] == [8, 1]
     assert all(len(versions) == 1 for versions in memory.observations.values())
