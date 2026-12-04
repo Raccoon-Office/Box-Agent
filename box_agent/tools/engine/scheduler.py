@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import traceback
+import weakref
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
@@ -130,6 +131,15 @@ class ToolEngine:
         self._passthrough_exceptions = (
             SessionLogDurabilityError, *passthrough_exceptions,
         )
+        self._cancelled_invocations: weakref.WeakSet[asyncio.Task] = weakref.WeakSet()
+
+    def _cancel_invocation(self, task: asyncio.Task) -> None:
+        if not task.done() and task not in self._cancelled_invocations:
+            self._cancelled_invocations.add(task)
+            if self._run_control is not None:
+                self._run_control.cancel_task(task)
+            else:
+                task.cancel()
 
     @staticmethod
     def _consume_late_task(task: asyncio.Task[Any]) -> None:
@@ -148,7 +158,7 @@ class ToolEngine:
 
     def _failed_result(self, exc: Exception) -> ToolResult:
         task = asyncio.current_task()
-        if self._run_control is not None and task is not None and task.cancelling():
+        if self._run_control is not None and task in self._cancelled_invocations:
             self._run_control.mark_cleanup_failed()
         if isinstance(exc, self._passthrough_exceptions):
             raise exc
@@ -214,8 +224,7 @@ class ToolEngine:
             for task in tasks:
                 if not task.done() and task not in interrupted:
                     interrupted.add(task)
-                    if not task.cancelling():
-                        task.cancel()
+                    self._cancel_invocation(task)
 
         async def watch_legacy_checker():
             while not self._is_cancelled():
@@ -418,7 +427,7 @@ class ToolEngine:
                             window = windows.get(index)
                             if window is not None and window.timeout_result is not None:
                                 timed_out_invocations.add(index)
-                            task.cancel()
+                            self._cancel_invocation(task)
                     break
                 for index, window in windows.items():
                     if not tasks[index].done() and window.on_wrapup is not None and window.wrapping_up():
@@ -534,8 +543,7 @@ class ToolEngine:
             if task.done():
                 self._consume_late_task(task)
             else:
-                if not task.cancelling():
-                    task.cancel()
+                self._cancel_invocation(task)
                 pending.append(task)
         if pending and wait:
             done, pending = await asyncio.wait(

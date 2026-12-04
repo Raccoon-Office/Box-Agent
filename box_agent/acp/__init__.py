@@ -38,6 +38,7 @@ import os
 import re
 import signal
 import sys
+import weakref
 from contextlib import AsyncExitStack, aclosing, suppress
 from contextvars import ContextVar
 from collections.abc import Awaitable, Callable
@@ -1114,6 +1115,9 @@ class SessionState(AgentSession):
     _last_prompt_turn_id: str = field(default="", init=False, repr=False)
     _prompt_control: RunControl | None = field(default=None, init=False, repr=False)
     _prompt_task: asyncio.Task[PromptResponse] | None = field(default=None, init=False, repr=False)
+    _cancelled_prompt_tasks: weakref.WeakSet[asyncio.Task] = field(
+        default_factory=weakref.WeakSet, init=False, repr=False,
+    )
     _retired_after_cancel: bool = field(default=False, init=False, repr=False)
     _retirement_cleanup_gate: asyncio.Future[None] | None = field(default=None, init=False, repr=False)
     _retirement_finish_resources: Callable[[], Awaitable[None]] | None = field(default=None, init=False, repr=False)
@@ -1163,7 +1167,15 @@ class SessionState(AgentSession):
             # the SDK handler that writes the final protocol response.
             if control is not None:
                 control.retain_cleanup_task(task)
-            if not self.run_handle.is_active and not task.cancelling():
+            if not self.run_handle.is_active:
+                self._cancel_prompt_task(task)
+
+    def _cancel_prompt_task(self, task: asyncio.Task) -> None:
+        if not task.done() and task not in self._cancelled_prompt_tasks:
+            self._cancelled_prompt_tasks.add(task)
+            if self._prompt_control is not None:
+                self._prompt_control.cancel_task(task)
+            else:
                 task.cancel()
 
     async def aclose(self) -> None:
@@ -1171,7 +1183,7 @@ class SessionState(AgentSession):
         if prompt is not None and prompt is not asyncio.current_task():
             if not prompt.done():
                 self.request_cancel()
-                prompt.cancel()
+                self._cancel_prompt_task(prompt)
                 done, _ = await asyncio.wait((prompt,), timeout=5)
                 if not done:
                     raise TimeoutError("ACP prompt execution has not stopped")
@@ -3785,7 +3797,17 @@ class BoxACPAgent:
                                      turn_id=state._last_prompt_turn_id,
                                      grace_seconds=self._CANCEL_REPLY_GRACE_SECONDS)
                             return response_with_cleanup(PromptResponse(stop_reason="cancelled"))
-                    response = await asyncio.shield(task)
+                    if not task.done():
+                        await asyncio.wait((task,))
+                    try:
+                        response = task.result()
+                    except asyncio.CancelledError:
+                        # Only this read reports this child's cancellation.
+                        # Other CancelledErrors, including caller cancellation,
+                        # must pass through the outer handler.
+                        if not state.cancelled:
+                            raise
+                        response = PromptResponse(stop_reason="cancelled")
                 finally:
                     stop_waiter.cancel()
                     await asyncio.gather(stop_waiter, return_exceptions=True)
@@ -3793,11 +3815,8 @@ class BoxACPAgent:
                     response.stop_reason = "cancelled"
                 return response_with_cleanup(response)
         except asyncio.CancelledError:
-            cancellation_requested = state.cancelled
             state.request_cancel()
-            if asyncio.current_task().cancelling() or not cancellation_requested:
-                raise
-            return response_with_cleanup(PromptResponse(stop_reason="cancelled"))
+            raise
         except SessionLogDurabilityError as exc:
             raise _session_storage_error(exc, "prompt") from exc
         except Exception as exc:

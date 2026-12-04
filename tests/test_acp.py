@@ -2713,7 +2713,14 @@ async def test_overlapping_request_preserves_original_task_state(
     async def attachment(**kwargs):
         if phase == "preparation" and not started.is_set():
             started.set()
-            await release.wait()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                # The test asserts this execution is still active after the
+                # busy rejection. Hold its cleanup explicitly: Stop may finish
+                # cooperative preparation before the rejection is delivered.
+                await release.wait()
+                raise
         return await original_attachment(**kwargs)
 
     monkeypatch.setattr(agent, "_run_image_attachment_tool", attachment)

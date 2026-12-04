@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Hashable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any, TypeVar
@@ -33,6 +34,17 @@ class RunControl:
         self._cleanup_tasks: dict[asyncio.Task[Any], Hashable | None] = {}
         self._cleanup_failed = False
         self._cleanup_failures: set[Hashable] = set()
+        self._cancelled_tasks: weakref.WeakSet[asyncio.Task] = weakref.WeakSet()
+
+    def cancel_task(self, task: asyncio.Task, message: Any = None) -> None:
+        """Send one owned cancellation without interrupting its cleanup again."""
+        if task.done() or task in self._cancelled_tasks:
+            return
+        self._cancelled_tasks.add(task)
+        if message is None:
+            task.cancel()
+        else:
+            task.cancel(message)
 
     @property
     def state(self) -> str:
@@ -64,7 +76,7 @@ class RunControl:
             for stop in tuple(self._active_invocations):
                 stop()
         elif self._kernel_reader is not None and self._kernel_reader is not asyncio.current_task():
-            self._kernel_reader.cancel(self)
+            self.cancel_task(self._kernel_reader, self)
         else:
             self._stop_before_next_read = True
 
@@ -179,7 +191,7 @@ class RunControl:
         finally:
             for task in (pending, cancelled):
                 if not task.done():
-                    task.cancel()
+                    self.cancel_task(task)
             if self.cancelled or not pending.done():
                 self.retain_cleanup_task(pending)
             await asyncio.gather(cancelled, return_exceptions=True)
@@ -276,8 +288,7 @@ class PermissionBroker:
 
     def _retire_notification(self, task: asyncio.Task) -> None:
         if not task.done():
-            if not task.cancelling():
-                task.cancel()
+            self._cleanup_control.cancel_task(task)
             self._cleanup_control.retain_cleanup_task(task)
         elif not task.cancelled():
             if self._cancelled:

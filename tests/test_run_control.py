@@ -485,3 +485,42 @@ async def test_permission_response_cannot_select_an_unoffered_option(option, fla
     finally:
         broker.cancel()
         assert await pending is False
+
+
+@pytest.mark.asyncio
+async def test_owned_cancellation_is_sent_once_while_cleanup_is_pending():
+    control = RunControl()
+    started, cleaning, release = (asyncio.Event() for _ in range(3))
+    cancellations = []
+
+    async def operation():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancellations.append("first")
+            cleaning.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancellations.append("duplicate")
+                raise
+
+    task = asyncio.create_task(operation())
+    try:
+        await started.wait()
+        control.cancel_task(task)
+        await cleaning.wait()
+        control.cancel_task(task)
+        control.retain_cleanup_task(task)
+        await asyncio.sleep(0)
+        assert cancellations == ["first"]
+        assert not task.done()
+        assert not control.cleanup_confirmed
+        release.set()
+        await task
+        assert await control.wait_cleanup(1)
+        assert control.cleanup_confirmed
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)

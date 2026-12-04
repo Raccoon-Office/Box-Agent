@@ -17,6 +17,110 @@ async def prompt(host, session, text, turn):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["preparation", "running"])
+@pytest.mark.parametrize("protocol_stopped", [False, True])
+@pytest.mark.parametrize("message", [None, "caller stop"])
+@pytest.mark.parametrize("use_saved_cancel", [False, True])
+async def test_outer_prompt_cancellation_is_never_a_protocol_reply(
+    tmp_path, monkeypatch, phase, protocol_stopped, message, use_saved_cancel,
+):
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class LLM(CaptureLLM):
+        async def generate_stream(self, *args, **kwargs):
+            if phase == "running" and not started.is_set():
+                started.set()
+                await release.wait()
+            async for event in super().generate_stream(*args, **kwargs):
+                yield event
+
+    host = adapter(tmp_path, LLM())
+    attachment = host._run_image_attachment_tool
+
+    async def prepare(**kwargs):
+        if phase == "preparation" and not started.is_set():
+            started.set()
+            await release.wait()
+        return await attachment(**kwargs)
+
+    monkeypatch.setattr(host, "_run_image_attachment_tool", prepare)
+    running = None
+    try:
+        session = await host.new_session(str(tmp_path), session_id="outer-cancel")
+        running = asyncio.create_task(prompt(host, session, "work", "old-turn"))
+        saved_cancel = running.cancel
+        await asyncio.wait_for(started.wait(), 5)
+        if protocol_stopped:
+            host._sessions[session.session_id].request_cancel()
+        cancel = saved_cancel if use_saved_cancel else running.cancel
+        if message is None:
+            cancel()
+        else:
+            cancel(message)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(running, 2)
+        peer = await host.new_session(str(tmp_path), session_id="unaffected-peer")
+        assert (await prompt(host, peer, "continue", "peer-turn")).stop_reason == "end_turn"
+    finally:
+        release.set()
+        if running is not None:
+            await asyncio.gather(running, return_exceptions=True)
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_owner", ["preparation", "kernel"])
+async def test_prompt_close_does_not_cancel_pending_cleanup_twice(tmp_path, monkeypatch, first_owner):
+    from box_agent.run_control import RunControl
+
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    started, cleaning, release = (asyncio.Event() for _ in range(3))
+    cancellations = []
+
+    async def execute():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancellations.append("first")
+            cleaning.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancellations.append("duplicate")
+                raise
+
+    host = adapter(tmp_path, CaptureLLM())
+    task = closing = None
+    try:
+        session = await host.new_session(str(tmp_path), session_id="single-cancel")
+        state = host._sessions[session.session_id]
+        control = state._prompt_control = RunControl()
+        task = state._prompt_task = asyncio.create_task(execute())
+        state._prompt_in_progress = True
+        await started.wait()
+        if first_owner == "kernel":
+            control._kernel_reader = task
+            control.request_cancel()
+        else:
+            state.request_cancel()
+        await cleaning.wait()
+        state.request_cancel()
+        closing = asyncio.create_task(state.aclose())
+        await asyncio.sleep(0)
+        assert cancellations == ["first"]
+        assert not task.done() and not closing.done()
+        release.set()
+        await asyncio.wait_for(closing, 2)
+        assert cancellations == ["first"]
+    finally:
+        release.set()
+        await asyncio.gather(*(item for item in (task, closing) if item is not None), return_exceptions=True)
+        await host.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("edit_active", [False, True])
 async def test_cancelled_tool_returns_before_cleanup_and_cannot_write_to_next_turn(tmp_path, monkeypatch, edit_active):
     monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
