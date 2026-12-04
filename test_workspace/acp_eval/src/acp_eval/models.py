@@ -181,10 +181,11 @@ class RunResult:
         default_factory=lambda: {"error": 0, "timeout": 0, "warning": 0}
     )
     completeness_status: str = "incomplete"
+    infrastructure_error: Mapping[str, Any] | None = None
     schema_version: str = field(default=SCHEMA_VERSION, init=False)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "schema_version": SCHEMA_VERSION,
             "run_id": self.run_id,
             "case_id": self.case_id,
@@ -196,3 +197,6 @@ class RunResult:
             "stderr_counts": dict(self.stderr_counts),
             "completeness_status": self.completeness_status,
         }
+        if self.infrastructure_error is not None:
+            result["infrastructure_error"] = dict(self.infrastructure_error)
+        return result

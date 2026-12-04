@@ -1,8 +1,11 @@
 import hashlib
+import errno
 import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
+
+import pytest
 
 from acp_eval.ids import new_attempt_id, new_run_id
 from acp_eval import SCHEMA_VERSION
@@ -74,3 +77,24 @@ def test_append_raw_preserves_bytes_and_sha256_matches_hashlib(
     expected = data + b"tail"
     assert path.read_bytes() == expected
     assert sha256_file(path) == hashlib.sha256(expected).hexdigest()
+
+
+def test_atomic_json_failure_keeps_previous_document_and_removes_own_partial_file(
+    tmp_path, monkeypatch,
+):
+    target = tmp_path / "manifest.json"
+    target.write_text('{"status":"running"}\n')
+    original = Path.write_text
+
+    def fail_after_partial_write(self, data, *args, **kwargs):
+        if self.name.endswith(".tmp"):
+            original(self, "partial", *args, **kwargs)
+            raise OSError(errno.ENOSPC, "disk full")
+        return original(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", fail_after_partial_write)
+    with pytest.raises(OSError) as caught:
+        atomic_write_json(target, {"status": "finished"})
+    assert caught.value.errno == errno.ENOSPC
+    assert json.loads(target.read_text()) == {"status": "running"}
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["manifest.json"]

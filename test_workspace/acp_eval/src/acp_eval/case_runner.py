@@ -24,6 +24,10 @@ from acp_eval.ids import new_attempt_id
 from acp_eval.lifecycle import ProcessRecorder, drain_stream, stop_process
 from acp_eval.models import AttemptManifest, CaseMetadata, FollowUpTurn, RunResult, WorkspaceSetup
 from acp_eval.protocol import ACPAccumulator, ProtocolRecorder
+from acp_eval.resources import (
+    DEFAULT_MIN_FREE_DISK_BYTES, METADATA_RESERVE_BYTES, MetadataReserve,
+    io_error_details, is_storage_exhaustion, require_disk_space,
+)
 from acp_eval.snapshots import build_artifact_inventory, write_snapshot
 from acp_eval.stderr_scan import scan_stderr, summarize_stderr
 from acp_eval.storage import atomic_write_json, sha256_file
@@ -55,6 +59,7 @@ class CaseConfig:
     model_max_tokens: int | None = None
     model_binding: dict[str, Any] | None = None
     timeout_budget: dict[str, Any] | None = None
+    min_free_disk_bytes: int = DEFAULT_MIN_FREE_DISK_BYTES
 
 
 @dataclass
@@ -72,6 +77,18 @@ class _AttemptState:
     timeout_details: dict[str, Any] | None = None
     prompt_turn_id: str | None = None
     turns: list[dict[str, Any]] = field(default_factory=list)
+    infrastructure_error: dict[str, Any] | None = None
+
+
+def _capture_io_error(state: _AttemptState, operation: str, error: OSError) -> None:
+    state.collection_error = True
+    details = io_error_details(error, operation)
+    if state.infrastructure_error is None or (
+        is_storage_exhaustion(details) and not is_storage_exhaustion(state.infrastructure_error)
+    ):
+        state.infrastructure_error = details
+    if state.error is None:
+        state.error = f"{type(error).__name__}: {error}"
 
 
 def _iso_now() -> str:
@@ -324,6 +341,8 @@ async def _drain_stdout(
     except Exception as error:
         recorder.write("stream.error", stream="stdout", error=str(error))
         state.collection_error = True
+        if isinstance(error, OSError):
+            _capture_io_error(state, "stdout_capture", error)
         raise
     recorder.write("stream.eof", stream="stdout")
     state.stdout_terminal = True
@@ -540,6 +559,9 @@ async def _finish_stream_tasks(
     outcomes = await asyncio.gather(*tasks, return_exceptions=True)
     if any(isinstance(outcome, BaseException) for outcome in outcomes):
         state.collection_error = True
+    for outcome in outcomes:
+        if isinstance(outcome, OSError):
+            _capture_io_error(state, "stream_capture", outcome)
 
 
 def _trace_directory(attempt_dir: Path, environment: Mapping[str, str]) -> Path:
@@ -653,6 +675,8 @@ async def _run_process(
         except Exception as error:
             state.acp_status = "error"
             state.error = f"{type(error).__name__}: {error}"
+            if isinstance(error, OSError):
+                _capture_io_error(state, "acp_exchange", error)
             process_recorder.write("attempt.error", error=state.error, terminal=False)
         finally:
             if not state.stdout_terminal:
@@ -674,6 +698,8 @@ async def _run_process(
     except Exception as error:
         state.acp_status = "error"
         state.error = f"{type(error).__name__}: {error}"
+        if isinstance(error, OSError):
+            _capture_io_error(state, "acp_process", error)
         process_recorder.write("attempt.error", error=state.error, terminal=True)
     finally:
         tasks = [task for task in (stdout_task, stderr_task) if task is not None]
@@ -1137,6 +1163,7 @@ def _run_payload(
     accumulator: ACPAccumulator,
     state: _AttemptState,
 ) -> dict[str, Any]:
+    result.infrastructure_error = state.infrastructure_error
     payload = result.to_dict()
     metadata = accumulator.final_response_metadata or {}
     usage = metadata.get("usage")
@@ -1173,10 +1200,15 @@ def _record_finalization_error(
     recorder: ProcessRecorder,
     state: _AttemptState,
 ) -> None:
+    if isinstance(error, OSError):
+        _capture_io_error(state, stage, error)
     if stage not in state.finalization_errors:
         state.finalization_errors.append(stage)
     detail = f"{type(error).__name__}: {error}"
-    state.error = detail if state.error is None else f"{state.error}; {detail}"
+    if state.error is None:
+        state.error = detail
+    elif detail not in state.error:
+        state.error = f"{state.error}; {detail}"
     recorder.write(
         "attempt.error",
         stage=stage,
@@ -1243,6 +1275,16 @@ def run_case(record: Mapping[str, Any], config: CaseConfig) -> RunResult:
     case_id = _case_id(record)
     query = _query(record)
     metadata = CaseMetadata.from_record(record)
+    require_disk_space(evaluation_dir, config.min_free_disk_bytes, reserve_bytes=METADATA_RESERVE_BYTES)
+    with MetadataReserve(evaluation_dir) as reserve:
+        return _capture_attempt(record, config, reserve, run_id, case_id, query, metadata)
+
+
+def _capture_attempt(
+    record: Mapping[str, Any], config: CaseConfig, reserve: MetadataReserve,
+    run_id: str, case_id: str, query: str, metadata: CaseMetadata,
+) -> RunResult:
+    evaluation_dir = Path(config.evaluation_dir)
     case_dir = evaluation_dir / "cases" / case_id
     case_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_json(case_dir / "input.json", dict(record))
@@ -1263,7 +1305,11 @@ def run_case(record: Mapping[str, Any], config: CaseConfig) -> RunResult:
         status="starting",
     )
     atomic_write_json(attempt_dir / "manifest.json", manifest.to_dict())
-    process_recorder = ProcessRecorder(attempt_dir / "process.jsonl")
+    state = _AttemptState(timeout_budget=config.timeout_budget)
+    process_recorder = ProcessRecorder(
+        attempt_dir / "process.jsonl",
+        on_write_error=lambda event, error: _capture_io_error(state, f"process_event:{event}", error),
+    )
     process_recorder.write(
         "attempt.started",
         run_id=run_id,
@@ -1276,9 +1322,11 @@ def run_case(record: Mapping[str, Any], config: CaseConfig) -> RunResult:
         monotonic_ns=monotonic_ns,
     )
     accumulator = ACPAccumulator()
-    state = _AttemptState(timeout_budget=config.timeout_budget)
 
     try:
+        if process_recorder.write_error is not None:
+            error = process_recorder.write_error
+            raise OSError(error["errno"], error["error"])
         _prepare_workspace(Path(config.dataset_root), workspace, WorkspaceSetup.from_record(record))
         input_files = _copy_inputs(Path(config.dataset_root), workspace, _input_paths(record))
         write_snapshot(workspace, attempt_dir / "files-before.json")
@@ -1300,6 +1348,8 @@ def run_case(record: Mapping[str, Any], config: CaseConfig) -> RunResult:
     except Exception as error:
         state.acp_status = "error"
         state.error = f"{type(error).__name__}: {error}"
+        if isinstance(error, OSError):
+            _capture_io_error(state, "attempt", error)
         process_recorder.write("attempt.error", error=state.error, terminal=True)
 
     _try_finalize(
@@ -1341,6 +1391,9 @@ def run_case(record: Mapping[str, Any], config: CaseConfig) -> RunResult:
     )
     stderr_counts = summarize_stderr(findings)
     finished_at = _iso_now()
+    # Do not spend the emergency space on traces/snapshots. Those operations
+    # have finished (or failed); reserve the released blocks for terminal JSON.
+    reserve.release()
 
     base_completeness = _try_finalize(
         "base-completeness-validation",
@@ -1373,6 +1426,7 @@ def run_case(record: Mapping[str, Any], config: CaseConfig) -> RunResult:
         process_exit_code=state.process_exit_code,
         stderr_counts=stderr_counts,
         completeness_status=candidate_status,
+        infrastructure_error=state.infrastructure_error,
     )
     errors_before_run = len(state.finalization_errors)
     _try_finalize(

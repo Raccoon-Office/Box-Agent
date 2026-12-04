@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import json
 import signal
 import sys
@@ -6,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import acp_eval.lifecycle as lifecycle_module
 from acp_eval.lifecycle import ProcessRecorder, drain_stream, stop_process
 
 
@@ -176,3 +178,52 @@ async def test_stop_process_waits_for_exit_after_terminate_race_and_records_not_
     assert events[0]["reason"] == "natural-exit-timeout"
     assert events[0]["process_already_exited"] is True
     assert events[-1]["returncode"] == 23
+
+
+@pytest.mark.asyncio
+async def test_log_write_failure_does_not_prevent_killing_a_term_ignoring_process(
+    tmp_path, monkeypatch,
+):
+    process = await start_process(
+        "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "sys.stderr.write('ready\\n'); sys.stderr.flush(); time.sleep(60)"
+    )
+    assert process.stderr is not None
+    assert await asyncio.wait_for(process.stderr.readline(), 2) == b"ready\n"
+
+    def disk_full(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "event storage full")
+
+    monkeypatch.setattr(lifecycle_module, "append_jsonl", disk_full)
+    recorder = ProcessRecorder(tmp_path / "process.jsonl")
+    try:
+        code = await stop_process(process, recorder, natural_exit_seconds=0.02, term_seconds=0.02)
+        assert code == -signal.SIGKILL
+        assert recorder.write_error["errno"] == errno.ENOSPC
+        assert recorder.dropped_events == 3
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+
+@pytest.mark.asyncio
+async def test_stderr_failure_preserves_original_error_when_event_log_also_fails(
+    tmp_path, monkeypatch,
+):
+    def raw_full(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "raw storage full")
+
+    def events_denied(*args, **kwargs):
+        raise OSError(errno.EACCES, "events not writable")
+
+    monkeypatch.setattr(lifecycle_module, "append_raw", raw_full)
+    monkeypatch.setattr(lifecycle_module, "append_jsonl", events_denied)
+    stream = asyncio.StreamReader()
+    stream.feed_data(b"last output")
+    stream.feed_eof()
+    recorder = ProcessRecorder(tmp_path / "process.jsonl")
+    with pytest.raises(OSError) as caught:
+        await drain_stream(stream, tmp_path / "stderr.log", recorder, "stderr")
+    assert caught.value.errno == errno.ENOSPC
+    assert recorder.write_error["errno"] == errno.EACCES

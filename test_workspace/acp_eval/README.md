@@ -4,6 +4,34 @@
 code. Each selected dataset case is captured as a self-contained
 `box-agent-acp-eval/v1` evidence package for post-run diagnosis.
 
+### Disk admission and storage failures
+
+The standard `test_workspace/run_acp_eval.py` entry checks for 2 GiB of free disk
+space before refreshing authentication, creating outputs or starting an Agent.
+Each attempt checks again on the output filesystem before copying inputs or
+starting ACP. Both entries accept `--min-free-disk-mb` (MiB, default 2048).
+Use a lower value only for controlled small runs; 2 GiB is an admission floor,
+not an estimate that every task will fit.
+
+A rejected attempt has disposition `resource_blocked` and a structured
+`infrastructure_error`; it does not increment `acp_failed`. An ENOSPC/EDQUOT
+capture or indexing failure stops queued work in the same batch. In-flight
+attempts finish cleanup and preserve their existing evidence. Summary counts
+include `infrastructure_errors` and `resource_blocked` when present. These are
+execution/capture failures, not task-quality scores.
+
+The storage stop interrupts rate-limit cooldown waits and is checked again
+before an attempt starts. Storage exhaustion takes precedence over an earlier
+diagnostic I/O error, so a failed error-log write cannot hide ENOSPC/EDQUOT.
+
+Process-event logging is best effort after its first I/O error so a full disk
+cannot prevent TERM/KILL and process reaping. The error still marks capture
+incomplete. Each active attempt and batch holds 1 MiB of real temporary disk
+blocks, released before writing final status JSON. Atomic JSON failures remove
+their own temporary file while preserving the previous document. This improves
+failure reporting but cannot guarantee writes if another process consumes the
+released space. Agent Session Log persistence remains required and unchanged.
+
 ## Setup and commands
 
 Prepare both the Box-Agent runtime and this standalone runner from the repository

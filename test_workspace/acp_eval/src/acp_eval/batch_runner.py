@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from time import monotonic, sleep
 from typing import Any, Mapping, Sequence
 
@@ -21,6 +21,10 @@ from acp_eval import SCHEMA_VERSION
 from acp_eval.case_runner import CaseConfig, run_case
 from acp_eval.ids import new_run_id
 from acp_eval.models import CaseMetadata, RunResult, WorkspaceSetup
+from acp_eval.resources import (
+    DEFAULT_MIN_FREE_DISK_BYTES, METADATA_RESERVE_BYTES, InsufficientDiskSpace,
+    MetadataReserve, io_error_details, is_storage_exhaustion,
+)
 from acp_eval.storage import atomic_write_json, sha256_file
 
 
@@ -491,7 +495,7 @@ def _case_summary(result: Mapping[str, Any], disposition: str) -> dict[str, Any]
     case_id = result.get("case_id")
     attempt_id = result.get("attempt_id")
     stderr_counts = result.get("stderr_counts")
-    return {
+    summary = {
         "case_id": case_id,
         "disposition": disposition,
         "attempt_id": attempt_id,
@@ -505,6 +509,9 @@ def _case_summary(result: Mapping[str, Any], disposition: str) -> dict[str, Any]
         "case_fingerprint": result.get("case_fingerprint"),
         "runtime": result.get("runtime"),
     }
+    if result.get("infrastructure_error"):
+        summary["infrastructure_error"] = result["infrastructure_error"]
+    return summary
 
 
 def _counts(cases: Sequence[Mapping[str, Any]], selected: int) -> dict[str, int]:
@@ -521,11 +528,15 @@ def _counts(cases: Sequence[Mapping[str, Any]], selected: int) -> dict[str, int]
     }
     for case in cases:
         disposition = case.get("disposition")
+        if case.get("infrastructure_error"):
+            counts["infrastructure_errors"] = counts.get("infrastructure_errors", 0) + 1
         if disposition == "skipped_terminal":
             counts["skipped_terminal"] += 1
         elif disposition in {"executed", "indexing_error"}:
             counts["executed"] += 1
-        if case.get("acp_status") == "completed":
+        if disposition == "resource_blocked":
+            counts["resource_blocked"] = counts.get("resource_blocked", 0) + 1
+        elif case.get("acp_status") == "completed":
             counts["acp_completed"] += 1
         else:
             counts["acp_failed"] += 1
@@ -537,7 +548,8 @@ def _counts(cases: Sequence[Mapping[str, Any]], selected: int) -> dict[str, int]
 
 def _successful(case: Mapping[str, Any]) -> bool:
     return (
-        case.get("disposition") in {"executed", "skipped_terminal"}
+        not case.get("infrastructure_error")
+        and case.get("disposition") in {"executed", "skipped_terminal"}
         and case.get("acp_status") == "completed"
         and case.get("completeness_status")
         in {"complete", "complete_with_warnings"}
@@ -662,7 +674,7 @@ def _copied_case_fingerprint(
 def _batch_error(
     case_id: str, disposition: str, error: BaseException
 ) -> dict[str, Any]:
-    return {
+    summary = {
         "case_id": case_id,
         "disposition": disposition,
         "attempt_id": None,
@@ -675,6 +687,11 @@ def _batch_error(
         "runtime": None,
         "error": f"{type(error).__name__}: {error}",
     }
+    if isinstance(error, InsufficientDiskSpace):
+        summary["infrastructure_error"] = error.details
+    elif isinstance(error, OSError):
+        summary["infrastructure_error"] = io_error_details(error, "batch_metadata")
+    return summary
 
 
 class _RateLimitCooldown:
@@ -698,10 +715,12 @@ class _RateLimitCooldown:
         with self.lock:
             self.stopped = True
 
-    def wait(self, deadline: float) -> tuple[float, str | None]:
+    def wait(self, deadline: float, *, stop_event: Event | None = None) -> tuple[float, str | None]:
         started = monotonic()
         waited = False
         while True:
+            if stop_event is not None and stop_event.is_set():
+                return (monotonic() - started if waited else 0.0), "storage_circuit_open"
             with self.lock:
                 now = monotonic()
                 reason = 'circuit_open' if self.stopped else None
@@ -710,7 +729,10 @@ class _RateLimitCooldown:
                 return (now - started if waited else 0.0), reason or 'evaluation_deadline'
             if not delay:
                 return (now - started if waited else 0.0), None
-            sleep(min(delay, 1.0))
+            if stop_event is None:
+                sleep(min(delay, 1.0))
+            else:
+                stop_event.wait(min(delay, 1.0))
             waited = True
 
 
@@ -784,6 +806,7 @@ def run_batch(
     model_binding: Mapping[str, Any] | None = None,
     rate_limit_retries: int = 2,
     rate_limit_backoff_seconds: float = 120.0,
+    min_free_disk_bytes: int = DEFAULT_MIN_FREE_DISK_BYTES,
 ) -> int:
     """Run selected cases, atomically index attempts, and return a process code."""
 
@@ -791,6 +814,8 @@ def run_batch(
         raise ValueError("timeout_seconds must be finite and greater than zero")
     if parallelism < 1:
         raise ValueError("parallelism must be at least one")
+    if type(min_free_disk_bytes) is not int or min_free_disk_bytes < 0:
+        raise ValueError("minimum free disk bytes must be a non-negative integer")
     if type(rate_limit_retries) is not int or not 0 <= rate_limit_retries <= 5:
         raise ValueError('rate_limit_retries must be an integer between 0 and 5')
     if not math.isfinite(rate_limit_backoff_seconds) or not 0 < rate_limit_backoff_seconds <= 600:
@@ -845,201 +870,243 @@ def run_batch(
     selected_ids = [record["id"] for record in records]
     selected_records = {record["id"]: record for record in records}
     output_dir.mkdir(parents=True, exist_ok=True)
-    manifest = {
-        "schema_version": SCHEMA_VERSION,
-        "run_id": run_id,
-        "status": "running",
-        "dataset": str(dataset),
-        "repo_root": str(repo_root),
-        "selected_case_ids": selected_ids,
-        "timeout_seconds": timeout_seconds,
-        "timeout_budget": timeout_budget,
-        "parallelism": parallelism,
-        "retry_terminal": retry_terminal,
-        "rate_limit_retry_policy": {"max_retries": rate_limit_retries, "base_seconds": rate_limit_backoff_seconds,
-                                    "max_delay_seconds": 600, "budget_scope": "case_including_backoff"},
-        "dataset_fingerprint": dataset_fingerprint,
-        "runtime": runtime,
-        "model_config_sha256": model_config_sha256,
-        "started_at": started_at,
-        "finished_at": None,
-    }
-    atomic_write_json(output_dir / "manifest.json", manifest)
+    metadata_reserve = MetadataReserve(output_dir)
+    try:
+        manifest = {
+            "schema_version": SCHEMA_VERSION,
+            "run_id": run_id,
+            "status": "running",
+            "dataset": str(dataset),
+            "repo_root": str(repo_root),
+            "selected_case_ids": selected_ids,
+            "timeout_seconds": timeout_seconds,
+            "timeout_budget": timeout_budget,
+            "parallelism": parallelism,
+            "resource_policy": {"min_free_disk_bytes": min_free_disk_bytes,
+                                "metadata_reserve_bytes": METADATA_RESERVE_BYTES},
+            "retry_terminal": retry_terminal,
+            "rate_limit_retry_policy": {"max_retries": rate_limit_retries, "base_seconds": rate_limit_backoff_seconds,
+                                        "max_delay_seconds": 600, "budget_scope": "case_including_backoff"},
+            "dataset_fingerprint": dataset_fingerprint,
+            "runtime": runtime,
+            "model_config_sha256": model_config_sha256,
+            "started_at": started_at,
+            "finished_at": None,
+        }
+        atomic_write_json(output_dir / "manifest.json", manifest)
 
-    summaries: dict[str, dict[str, Any]] = {}
-    pending: list[dict[str, Any]] = []
-    for record in records:
-        try:
-            _validate_case_storage(output_dir, record["id"])
-            prior = None
-            if not retry_terminal:
-                prior = _terminal_attempt(
+        summaries: dict[str, dict[str, Any]] = {}
+        pending: list[dict[str, Any]] = []
+        for record in records:
+            try:
+                _validate_case_storage(output_dir, record["id"])
+                prior = None
+                if not retry_terminal:
+                    prior = _terminal_attempt(
+                        output_dir,
+                        run_id,
+                        record["id"],
+                        case_fingerprints[record["id"]],
+                        runtime,
+                        model_config_sha256,
+                        timeout_budget,
+                    )
+            except LatestIndexError as error:
+                summaries[record["id"]] = _batch_error(
+                    record["id"], "resume_index_error", error
+                )
+                continue
+            if prior is None:
+                pending.append(record)
+            else:
+                summaries[record["id"]] = prior
+
+        config = CaseConfig(
+            repo_root=repo_root,
+            evaluation_dir=output_dir,
+            dataset_root=dataset.parent,
+            timeout_seconds=timeout_seconds,
+            timeout_budget=timeout_budget,
+            python_executable=python_executable,
+            effect_eval_url=effect_eval_url,
+            effect_eval_timeout_seconds=effect_eval_timeout_seconds,
+            model=model,
+            model_max_tokens=model_max_tokens,
+            model_binding=dict(model_binding) if model_binding is not None else None,
+            min_free_disk_bytes=min_free_disk_bytes,
+        )
+        cooldown = _RateLimitCooldown(rate_limit_backoff_seconds)
+        resource_stop = Event()
+
+        def stop_on_storage_error(summary: Mapping[str, Any]) -> None:
+            if is_storage_exhaustion(summary.get("infrastructure_error")):
+                resource_stop.set()
+
+        def write_retry_history(record: dict[str, Any], payload: dict[str, Any], current: dict[str, Any]) -> None:
+            try:
+                atomic_write_json(output_dir / "cases" / record["id"] / "retry-history.json", payload)
+            except OSError as error:
+                current["infrastructure_error"] = io_error_details(error, "retry_history")
+                current["error"] = f"{type(error).__name__}: {error}"
+                if current["disposition"] != "resource_blocked":
+                    current["disposition"] = "indexing_error"
+                stop_on_storage_error(current)
+
+        def execute_attempt(record: dict[str, Any], attempt_config: CaseConfig) -> dict[str, Any]:
+            case_id = record['id']
+            try:
+                result = run_case(record, attempt_config)
+            except InsufficientDiskSpace as error:
+                resource_stop.set()
+                return _batch_error(case_id, "resource_blocked", error)
+            except Exception as error:
+                failed = _batch_error(case_id, 'batch_error', error)
+                stop_on_storage_error(failed)
+                return failed
+            result_payload = result.to_dict()
+            stop_on_storage_error(result_payload)
+            try:
+                copied_fingerprint = _copied_case_fingerprint(
                     output_dir,
-                    run_id,
-                    record["id"],
-                    case_fingerprints[record["id"]],
+                    record=selected_records[case_id],
+                    result=result,
+                )
+            except Exception as error:
+                case_summary = _case_summary(result_payload, "indexing_error")
+                case_summary["error"] = f"{type(error).__name__}: {error}"
+                if isinstance(error, OSError):
+                    case_summary["infrastructure_error"] = io_error_details(error, "input_fingerprint")
+                    stop_on_storage_error(case_summary)
+                return case_summary
+            result_payload["case_fingerprint"] = copied_fingerprint
+            result_payload["runtime"] = runtime
+            mismatch = copied_fingerprint != case_fingerprints[case_id]
+            if mismatch:
+                result_payload["completeness_status"] = "corrupt"
+            case_summary = _case_summary(result_payload, "executed")
+            try:
+                _write_attempt_batch_metadata(
+                    output_dir,
+                    result,
+                    copied_fingerprint,
+                    case_fingerprints[case_id],
                     runtime,
                     model_config_sha256,
                     timeout_budget,
                 )
-        except LatestIndexError as error:
-            summaries[record["id"]] = _batch_error(
-                record["id"], "resume_index_error", error
-            )
-            continue
-        if prior is None:
-            pending.append(record)
-        else:
-            summaries[record["id"]] = prior
-
-    config = CaseConfig(
-        repo_root=repo_root,
-        evaluation_dir=output_dir,
-        dataset_root=dataset.parent,
-        timeout_seconds=timeout_seconds,
-        timeout_budget=timeout_budget,
-        python_executable=python_executable,
-        effect_eval_url=effect_eval_url,
-        effect_eval_timeout_seconds=effect_eval_timeout_seconds,
-        model=model,
-        model_max_tokens=model_max_tokens,
-        model_binding=dict(model_binding) if model_binding is not None else None,
-    )
-    cooldown = _RateLimitCooldown(rate_limit_backoff_seconds)
-
-    def execute_attempt(record: dict[str, Any], attempt_config: CaseConfig) -> dict[str, Any]:
-        case_id = record['id']
-        try:
-            result = run_case(record, attempt_config)
-        except Exception as error:
-            return _batch_error(case_id, 'batch_error', error)
-        result_payload = result.to_dict()
-        try:
-            copied_fingerprint = _copied_case_fingerprint(
-                output_dir,
-                record=selected_records[case_id],
-                result=result,
-            )
-        except Exception as error:
-            case_summary = _case_summary(result_payload, "indexing_error")
-            case_summary["error"] = f"{type(error).__name__}: {error}"
-            return case_summary
-        result_payload["case_fingerprint"] = copied_fingerprint
-        result_payload["runtime"] = runtime
-        mismatch = copied_fingerprint != case_fingerprints[case_id]
-        if mismatch:
-            result_payload["completeness_status"] = "corrupt"
-        case_summary = _case_summary(result_payload, "executed")
-        try:
-            _write_attempt_batch_metadata(
-                output_dir,
-                result,
-                copied_fingerprint,
-                case_fingerprints[case_id],
-                runtime,
-                model_config_sha256,
-                timeout_budget,
-            )
-            if mismatch:
-                raise InputFingerprintMismatch(
-                    "input fingerprint mismatch between source and copied workspace"
+                if mismatch:
+                    raise InputFingerprintMismatch(
+                        "input fingerprint mismatch between source and copied workspace"
+                    )
+                atomic_write_json(
+                    output_dir / "cases" / case_id / "latest.json",
+                    {
+                        "attempt_id": result.attempt_id,
+                        "path": f"attempts/{result.attempt_id}",
+                    },
                 )
-            atomic_write_json(
-                output_dir / "cases" / case_id / "latest.json",
-                {
-                    "attempt_id": result.attempt_id,
-                    "path": f"attempts/{result.attempt_id}",
-                },
-            )
-        except Exception as error:
-            case_summary["disposition"] = "indexing_error"
-            case_summary["error"] = f"{type(error).__name__}: {error}"
-        return case_summary
+            except Exception as error:
+                case_summary["disposition"] = "indexing_error"
+                case_summary["error"] = f"{type(error).__name__}: {error}"
+                if isinstance(error, OSError):
+                    case_summary["infrastructure_error"] = io_error_details(error, "attempt_index")
+                    stop_on_storage_error(case_summary)
+            return case_summary
 
-    def execute_case(record: dict[str, Any]) -> dict[str, Any]:
-        started = monotonic()
-        deadline = started + timeout_seconds
-        attempts: list[dict[str, Any]] = []
-        wait_seconds = 0.0
-        stop_reason = None
-        while True:
-            waited, stop_reason = cooldown.wait(deadline)
-            wait_seconds += waited
-            if stop_reason:
-                break
-            remaining = deadline - monotonic() if attempts or waited else timeout_seconds
-            if remaining <= 0:
-                stop_reason = 'evaluation_deadline'
-                break
-            attempt_budget = {**timeout_budget, 'effective_task_seconds': remaining}
-            if timeout_budget['minimum_task_seconds'] is not None and remaining < timeout_budget['minimum_task_seconds']:
-                attempt_budget['status'] = 'constrained'
-            current = execute_attempt(record, replace(config, timeout_seconds=remaining, timeout_budget=attempt_budget))
-            attempts.append(current)
-            # Persist each attempt before waiting or retrying. Raw attempt files
-            # and first-attempt failures remain available to scoring/billing.
-            atomic_write_json(output_dir / 'cases' / record['id'] / 'retry-history.json', {
-                'attempts': attempts, 'initial_timeout_budget': timeout_budget,
-                'retry_wait_seconds': wait_seconds,
-            })
-            if (current['disposition'] != 'executed'
-                    or not _rate_limit_before_tools(output_dir / current['attempt_path'])):
-                stop_reason = 'not_retryable' if current['acp_status'] == 'error' else 'finished'
-                if current.get('attempt_path') and _provider_rate_limit(
-                        _read_mapping(output_dir / current['attempt_path'] / 'run.json') or {}):
-                    # An unsafe-to-replay 429 still signals that queued work
-                    # must stop; do not start fresh cases against that limit.
+        def execute_case(record: dict[str, Any]) -> dict[str, Any]:
+            started = monotonic()
+            deadline = started + timeout_seconds
+            attempts: list[dict[str, Any]] = []
+            wait_seconds = 0.0
+            stop_reason = None
+            while True:
+                if resource_stop.is_set():
+                    stop_reason = "storage_circuit_open"
+                    break
+                waited, stop_reason = cooldown.wait(deadline, stop_event=resource_stop)
+                wait_seconds += waited
+                if resource_stop.is_set():
+                    stop_reason = "storage_circuit_open"
+                if stop_reason:
+                    break
+                remaining = deadline - monotonic() if attempts or waited else timeout_seconds
+                if remaining <= 0:
+                    stop_reason = 'evaluation_deadline'
+                    break
+                attempt_budget = {**timeout_budget, 'effective_task_seconds': remaining}
+                if timeout_budget['minimum_task_seconds'] is not None and remaining < timeout_budget['minimum_task_seconds']:
+                    attempt_budget['status'] = 'constrained'
+                current = execute_attempt(record, replace(config, timeout_seconds=remaining, timeout_budget=attempt_budget))
+                attempts.append(current)
+                # Persist each attempt before waiting or retrying. Raw attempt files
+                # and first-attempt failures remain available to scoring/billing.
+                write_retry_history(record, {
+                    'attempts': attempts, 'initial_timeout_budget': timeout_budget,
+                    'retry_wait_seconds': wait_seconds,
+                }, current)
+                if (current.get('infrastructure_error') or current['disposition'] != 'executed'
+                        or not _rate_limit_before_tools(output_dir / current['attempt_path'])):
+                    stop_reason = 'not_retryable' if current['acp_status'] == 'error' else 'finished'
+                    if current.get('attempt_path') and _provider_rate_limit(
+                            _read_mapping(output_dir / current['attempt_path'] / 'run.json') or {}):
+                        # An unsafe-to-replay 429 still signals that queued work
+                        # must stop; do not start fresh cases against that limit.
+                        cooldown.stop()
+                    break
+                if len(attempts) > rate_limit_retries:
+                    stop_reason = 'retry_limit'
                     cooldown.stop()
-                break
-            if len(attempts) > rate_limit_retries:
-                stop_reason = 'retry_limit'
-                cooldown.stop()
-                break
-            cooldown.defer()
-        final = dict(attempts[-1]) if attempts else _batch_error(
-            record['id'], 'deferred_rate_limit', RuntimeError(stop_reason))
-        final.update(attempts=attempts, retry_wait_seconds=wait_seconds,
-                     evaluation_elapsed_seconds=monotonic() - started, retry_stop_reason=stop_reason)
-        atomic_write_json(output_dir / 'cases' / record['id'] / 'retry-history.json', {
-            'attempts': attempts, 'initial_timeout_budget': timeout_budget,
-            'retry_wait_seconds': wait_seconds, 'evaluation_elapsed_seconds': final['evaluation_elapsed_seconds'],
-            'stop_reason': stop_reason,
-        })
-        return final
+                    break
+                cooldown.defer()
+            final = dict(attempts[-1]) if attempts else _batch_error(
+                record['id'], 'resource_blocked' if resource_stop.is_set() else 'deferred_rate_limit', RuntimeError(stop_reason))
+            if not attempts and resource_stop.is_set():
+                final["infrastructure_error"] = {"kind": "batch_storage_stopped", "message": stop_reason}
+            final.update(attempts=attempts, retry_wait_seconds=wait_seconds,
+                         evaluation_elapsed_seconds=monotonic() - started, retry_stop_reason=stop_reason)
+            write_retry_history(record, {
+                'attempts': attempts, 'initial_timeout_budget': timeout_budget,
+                'retry_wait_seconds': wait_seconds, 'evaluation_elapsed_seconds': final['evaluation_elapsed_seconds'],
+                'stop_reason': stop_reason,
+            }, final)
+            return final
 
-    if pending:
-        with ThreadPoolExecutor(max_workers=min(parallelism, len(pending))) as executor:
-            futures = {executor.submit(execute_case, record): record['id'] for record in pending}
-            for future in as_completed(futures):
-                case_id = futures[future]
-                try:
-                    summaries[case_id] = future.result()
-                except Exception as error:
-                    summaries[case_id] = _batch_error(case_id, 'batch_error', error)
+        if pending:
+            with ThreadPoolExecutor(max_workers=min(parallelism, len(pending))) as executor:
+                futures = {executor.submit(execute_case, record): record['id'] for record in pending}
+                for future in as_completed(futures):
+                    case_id = futures[future]
+                    try:
+                        summaries[case_id] = future.result()
+                    except Exception as error:
+                        summaries[case_id] = _batch_error(case_id, 'batch_error', error)
 
-    ordered = [summaries[case_id] for case_id in selected_ids]
-    counts = _counts(ordered, len(records))
-    success = all(_successful(case) for case in ordered)
-    finished_at = _iso_now()
-    status = "completed" if success else "completed_with_failures"
-    summary = {
-        "schema_version": SCHEMA_VERSION,
-        "run_id": run_id,
-        "status": status,
-        "timeout_budget": timeout_budget,
-        "started_at": started_at,
-        "finished_at": finished_at,
-        "dataset_fingerprint": dataset_fingerprint,
-        "runtime": runtime,
-        "model_config_sha256": model_config_sha256,
-        "counts": counts,
-        "attempt_counts": _counts([a for case in ordered for a in case.get('attempts', [])], len(records)),
-        "initial_attempt_counts": _counts([case['attempts'][0] for case in ordered if case.get('attempts')], len(records)),
-        "rate_limit_retry_policy": manifest['rate_limit_retry_policy'],
-        "cases": ordered,
-    }
-    atomic_write_json(output_dir / "summary.json", summary)
-    manifest["status"] = status
-    manifest["finished_at"] = finished_at
-    atomic_write_json(output_dir / "manifest.json", manifest)
-    return 0 if success else 1
+        metadata_reserve.release()
+        ordered = [summaries[case_id] for case_id in selected_ids]
+        counts = _counts(ordered, len(records))
+        success = all(_successful(case) for case in ordered)
+        finished_at = _iso_now()
+        status = "completed" if success else "completed_with_failures"
+        summary = {
+            "schema_version": SCHEMA_VERSION,
+            "run_id": run_id,
+            "status": status,
+            "timeout_budget": timeout_budget,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "dataset_fingerprint": dataset_fingerprint,
+            "runtime": runtime,
+            "model_config_sha256": model_config_sha256,
+            "counts": counts,
+            "attempt_counts": _counts([a for case in ordered for a in case.get('attempts', [])], len(records)),
+            "initial_attempt_counts": _counts([case['attempts'][0] for case in ordered if case.get('attempts')], len(records)),
+            "rate_limit_retry_policy": manifest['rate_limit_retry_policy'],
+            "cases": ordered,
+        }
+        atomic_write_json(output_dir / "summary.json", summary)
+        manifest["status"] = status
+        manifest["finished_at"] = finished_at
+        atomic_write_json(output_dir / "manifest.json", manifest)
+        return 0 if success else 1
+    finally:
+        metadata_reserve.release()
