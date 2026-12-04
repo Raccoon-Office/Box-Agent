@@ -68,7 +68,7 @@ class UtilityModel:
             model, diagnostic = resolve_model_client(
                 self.llm, task="Contextual experience learning", strategy="utility",
                 task_tags=("summary", "analysis"), required_ability_level=1,
-                estimated_input_tokens=estimated, max_output_tokens_cap=8192,
+                estimated_input_tokens=estimated, max_output_tokens_cap=32_768,
             )
             window = self._window(model, diagnostic)
             output = diagnostic.get("max_output_tokens", 4096)
