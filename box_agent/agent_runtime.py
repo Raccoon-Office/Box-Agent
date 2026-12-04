@@ -42,6 +42,7 @@ def build_llm_client(
     max_request_body_bytes: int | None = None,
     reasoning_effort_when_disabled: str | None = None,
     image_input: bool | None = None,
+    context_window: int | None = None,
     client_factory: LLMClientFactory = LLMClient,
     retry_callback: RetryCallback | None = None,
 ) -> LLMClient:
@@ -72,6 +73,7 @@ def build_llm_client(
             else {}
         ),
         **({"image_input": image_input} if image_input is not None else {}),
+        **({"context_window": context_window} if context_window is not None else {}),
     )
     if retry_callback is not None:
         client.retry_callback = retry_callback
@@ -104,6 +106,9 @@ def build_agent(
     image_context: Any = None,
     allowed_connector_ids_provider: Callable[[], frozenset[str]] | None = None,
     deferred_mcp_loading_enabled: bool = True,
+    tool_interface_version: int | object = _UNSET,
+    connector_discovery=None,
+    require_browser_repl: bool = False,
     session_log: Any = _UNSET,
     session_projection: Any = _UNSET,
     enable_builtin_tools: bool | object = _UNSET,
@@ -144,6 +149,12 @@ def build_agent(
     }
     if image_context is not None:
         kwargs["image_context"] = image_context
+    if tool_interface_version is not _UNSET:
+        kwargs["tool_interface_version"] = tool_interface_version
+    if require_browser_repl:
+        kwargs["require_browser_repl"] = True
+    if connector_discovery is not None:
+        kwargs["connector_discovery"] = connector_discovery
     if plugins is not _UNSET:
         kwargs["plugins"] = plugins
     if hooks is not _UNSET:

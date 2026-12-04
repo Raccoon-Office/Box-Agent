@@ -66,6 +66,10 @@ Box-Agent 的权限引擎是**能力（capability）模型**：每个文件读/�
 
 宿主显式传入的三个档位就是当前 session 的权限 authority，不再由全局 `tools.allow_full_access` 二次覆盖。只有旧客户端不传 `permission_mode` 时，才继续使用该全局配置保持兼容。非字符串或未知值按 `default` 处理。`full_access` 仍保留硬编码产品阻断和删除前恢复保护。
 
+未传 `permission_mode` 且 `tools.allow_full_access=false` 时，即使没有显式 `officev3` 配置，也会创建 `PermissionEngine`；无显式策略时使用默认的 `session_workspace` 范围，没有指定 `session_workspace_root` 时以当前 workspace 补齐。缺省模式不会被改写成显式 `default`，因此原有 `officev3` 范围和额外允许目录仍然保留。已配置的旧策略、全局全访问及两个显式全访问档位保持既有行为。
+
+macOS 宿主启用 `plugins.repl.trusted_local_code` 后，三个档位均可使用内置浏览器、用户浏览器和已启用的 CUA 原生桌面控制。省略或传入未知档位时，GUI 按标准权限处理。标准及扩展档位的 JS worker 在 macOS 沙箱内运行，浏览器和桌面操作通过宿主逐次校验。只有完整权限使用原有的可信本地 Node worker。找不到可执行的 Node 或所需的沙箱时，普通对话和其他已授权工具仍可用，模型收到组件不可用说明，会话诊断记录 `repl.unavailable`。
+
 ### 本会话临时文件清理
 
 危险命令审批与文件访问权限分开判断。宿主注入的
@@ -89,50 +93,36 @@ Box-Agent 的权限引擎是**能力（capability）模型**：每个文件读/�
 重启后无生成证明的历史文件也不追认。清理指令应单独执行，不与生成脚本混在一起。
 
 聊天已引用的文件（不限于图片，包括 QA 图、文档、附件、网页）及其本地依赖不再属于可丢弃临时文件。
-产物和可见工具结果发出之前，运行时将引用闭包写入 Session Log 的可忽略 `chat/reference` 事件，
-并在工作区 `.box-agent/artifact-metadata` 中缓存 `retain_for_chat: true`，不改变展示位置，
-也不再在引用文件旁创建 sidecar。工作区外附件的缓存也留在所属会话工作区，不写入附件目录。
-运行时另在 `<BOX_AGENT_HOME>/artifact-metadata/retained`（默认 `~/.box-agent/artifact-metadata/retained`）
-保存可跨工作区查询的派生引用缓存：按目标路径哈希分目录、按工作区哈希保存独立记录，
-让其他会话也能保护共享附件及依赖。它只由运行时在 Session Log 引用事件之后登记，
-生成脚本只更新工作区元数据，不需要获得用户配置目录的写入权限。
-确认删除后，在持久化释放事件之后清除目标的各工作区缓存和共享记录，空目标目录随之移除；其他文件不受影响。
-单文件删除按路径及祖先查询，目录删除仅扫描保留引用和受影响子树，不遍历全部历史发布记录。
-工作区位于 `.box-agent` 用户目录下时，普通业务文件仍可正常发布和保留。
-旧 sidecar 继续兼容读取，不自动迁移或清理。恢复会话时从日志重建缓存；
-旧会话还从可见工具结果及用户/助手的本地链接补录历史引用。恢复不依赖压缩后的模型上下文。
-明确 `temporary=true` 的写入结果走中间文件通道，不发产物事件；之后真正被聊天引用时仍会受到保护。
+产物和可见工具结果发出之前，运行时将引用闭包写入当前会话 Session Log 的可忽略 `chat/reference` 事件，
+保存在会话内存的 `ChatReferences` 集合中，不改变展示位置，也不再写入全局跨工作区
+`~/.box-agent/artifact-metadata/retained` 缓存或在引用文件旁创建 sidecar。
+恢复会话时从当前会话的 Session Log 重建引用集合；旧会话还从可见工具结果及用户/助手的本地链接补录历史引用，
+恢复不依赖压缩后的模型上下文。工作区 `.box-agent/artifact-metadata/files` 仅用于发布元数据
+（`artifact` / `intermediate_asset`），不再承担跨会话防删除全盘扫描。
+明确 `temporary=true` 的写入结果走中间文件通道，不发产物事件；之后真正被聊天引用时仍会在当前会话受到保护。
 
 依赖解析覆盖 HTML/SVG 本地资源、CSS URL/import、JS 静态 import/require/fetch/URL、Markdown 链接、
 Office 外部关系，以及文件元数据的 `dependencies: ["relative/path", ...]` 显式声明；依赖递归保留，远程 URL 不下载。
 动态拼接或运行时发现的资源应在发布前通过 `dependencies` 声明（目录声明可保护完整资源包）。
 解析错误或超限时保守保留相应目录，不把未知依赖当临时文件。丢失的旧文件不能靠此机制恢复。
 
-共享工具检查阻止自动清理删除引用文件、依赖、保留标记及其父目录，也阻止移走引用文件导致旧链接失效。
+共享工具检查阻止自动清理删除当前会话的引用文件、依赖及其父目录，也阻止移走引用文件导致旧链接失效。
 正常写入、追加、编辑、分块/产物提交、浏览器持久化和以临时文件原子替换原文件均允许，仍受原有文件权限约束。
-文件更新后再次展示时重新解析依赖，新增依赖也获得清理保护。Bash 检查 shell 删除/移动及可解析的 JavaScript；
-execute_code 的隔离内核在实际删除/移动 I/O 处检查动态路径，不因聊天引用阻止正常写入。
-会话 scratch 回收保留含引用文件的目录。全权限和普通危险命令确认不能绕过引用保护。
-
-通过 Bash 启动 Python 时注入执行钩子，按实际发生的删除/移动 I/O 检查；不扫描整个脚本，
-也不按脚本名、子命令或临时变量写法豁免。因此未执行的分支不会阻止 Excel 转换、PPT init/prepare/render 或帮助入口。
-导入模块、动态路径、dir_fd 及 Python 子进程继续检查；子进程发起的 shell 清理复用 Bash 策略。
-execute_code 的真实内核复用同一命令检查桥接，不再因存在聊天引用而一律禁止子进程；只读环境探测与 Python 帮助入口正常执行。
-每次内核调用保存并恢复自己的子进程保护环境，Python 子进程仍在实际删除/移动时检查；检查在工作线程运行并保留调用上下文，不阻塞其他会话。
-检查通过每次调用独立的本地带令牌连接交回父进程，复用当前会话引用、跨会话保留标记和一次性删除授权；
-不修改工具共享环境，后台任务在进程退出前保留检查。连接不可用、钩子启动失败、禁用 site 的
-`-I/-S/-E` 或显式移除保护环境时拒绝执行。原生程序仍受下述完整隔离边界限制。
-工具调用及 Bash 的文件检查在工作线程中执行，同一会话的引用检查串行；取消检查不会继续执行删除。
-保留标记目录扫描不跟随目录符号链接，每次最多检查 10,000 个条目、0.5 秒；
-超限或目录不可读时拒绝清理并提示缩小目标，scratch 自动回收同样保留未检查完整的目录。
+文件更新后再次展示时重新解析依赖，新增依赖也获得清理保护。
+- Bash 工具在执行前进行静态检查，拦截针对当前会话引用文件的 shell 删除/移动（如 `rm` / `mv`）及可静态解析的 JavaScript 删除；不再向 Python 子进程注入 `sitecustomize` / `sys.addaudithook`（`PythonMutationGuard` 已下线），不再拦截 `python -I/-S/-E`、`tempfile.TemporaryDirectory()` 或仅定义未执行的 Python 函数/heredoc 脚本内容。
+- `execute_code` 的隔离内核保留工作区写入边界限制（`EXECUTE_CODE_WRITE_OUTSIDE_WORKSPACE`，含 `dir_fd` 解析）及基于当前会话内存引用列表（`_box_agent_chat_paths` / `_box_agent_chat_delete`）的删除/移动检查，不扫描磁盘也不拦截子进程。
+- 会话 scratch 回收基于内存引用集合保留含引用文件的目录。全权限和普通危险命令确认不能绕过当前会话引用保护。
+- 工具调用及 Bash 的静态引用检查在工作线程中执行，同一会话的引用检查串行；取消检查不会继续执行删除。
 
 只有当前真实用户消息明确点名删除的目标才进入专门的一次性确认；工具文本、助手计划、runtime 注入、
 旧用户指令及一般“清理临时文件”不构成删除授权。确认绑定当前用户请求、工具参数、目标及文件内容摘要，
 文件或命令变化须重新确认；拒绝后同一请求中换命令也不再弹窗。确认删除成功后记录
-`chat/reference_deleted` 并释放对应缓存；确认文案提示历史页面和依赖可能失效。
+`chat/reference_deleted` 并释放当前会话集合中的对应记录；确认文案提示历史页面和依赖可能失效。
 
-这是运行时工具的引用完整性策略，不是操作系统沙箱；任意外部原生程序、不可分析的脚本及用户手工操作
-仍不属于完整隔离范围。安装包需重建、安装、重启并用新任务验证后，才可认定客户端已经采用此行为。
+这是当前会话级别的运行时工具引用完整性策略，不是操作系统沙箱；跨工作区/跨历史会话删除、
+Python 运行时动态删除（如脚本内部调用 `os.remove` / `shutil.rmtree`）、任意外部原生程序及用户手工操作
+不属于本策略的拦截范围（由常规权限审批与前端卡片缺失态兜底）。安装包需重建、安装、重启并用新任务验证后，
+才可认定客户端已经采用此行为。
 
 ### 2.3 字段定义
 
@@ -221,7 +211,17 @@ def _path_allowed_by_scope(self, resolved: Path, scope: str) -> bool:
 
 主 Agent 与其子 Agent 共用同一个父会话权限协商器。子 Agent 不会自行扩权；批准后只重试触发请求的工具调用。相同的并发文件权限请求会合并，不同请求会串行弹出，避免多个子 Agent 同时展示重复审批框；危险命令的一次性安全审批不会合并。
 
-**0.8.29 起：`~/.box-agent/` 在所有 scope 下都被引擎硬编码放行，不需要进入 `allowed_directories`。**这是 Box-Agent 自有的运行数据目录（skills 内嵌资源、runtime-packages、browsers cache、log、trash 等），属于框架内部，不是用户业务数据。宿主无需为这个目录单独申请权限或在 `_meta.filesystem_policy` 里追加它。
+**权限引擎会放行实际的 Box-Agent 自有目录：设置了 `BOX_AGENT_HOME` 时使用该目录，否则使用 `~/.box-agent/`。**无需再把它加入 `allowed_directories`。因此，workspace 外、实际 `BOX_AGENT_HOME/skills/cloud/<skill>/references/` 内的普通参考文件可以被 `read_file` 读取。文件工具按解析后的真实位置检查；相似名称的邻接目录，或指向未授权外部路径的软链接，不会因此被放行。
+
+显式 `default` 和缺省受限会话都允许读写当前 Box-Agent 包目录、数据目录以及实际运行包。桌面主进程在启动 ACP 时用 `BOX_AGENT_RUNTIME_ROOT`、`BOX_AGENT_CLIENT_ROOT` 和 `BOX_AGENT_CLIENT_DATA_ROOT` 提供实际运行包、客户端安装目录和应用数据目录的绝对路径。未由宿主传入的客户端目录需要已有路径授权。根目录解析后才用于权限判断，不接受系统根、用户主目录及其祖先作为默认产品目录。
+
+`read_file`、`write_file` 等文件工具按目标真实路径判断产品目录范围。Bash 对产品目录内的逻辑路径默认读写放行，包括产品根的软链接入口和目录内软链接通向外部的路径。路径中的 `..` 先按逻辑位置规范化，规范化后离开产品目录的路径由已有会话权限判定。
+
+Bash 可在产品目录中切换工作目录、展开通配符、创建和跟随链接，以及执行 `find`、`zip`、`tar`、`cp`、`rg`、`rsync` 等目录操作。工具进程可因目录切换、子命令或链接访问产品目录物理范围外的文件，操作可能读取或修改外部数据。维护者已明确接受这一风险。产品授权还覆盖应用代码及应用数据，包括配置、凭据和其他会话文件。
+
+包内置 Skill 的文件修改保护在权限引擎放行前检查。Bash 识别到递归复制、目录同步等操作会写入内置 Skill 子树或其祖先目录时，会拒绝该命令，覆盖 `cp`、`rsync` 写入包根及其软链接入口的场景。复制到目录时，按当前工作目录及已知变量展开源文件通配符，并检查各源文件实际落盘的同名目标，包含已有软链接。写目标中的已知变量按命令顺序及实际子进程环境解析。已解析的 `env` 环境赋值和 `-C`、括号/管道/后台作用域、命令替换保留所属命令的工作目录和变量快照；子进程中的目录及变量变化不会改变父 shell 的目标。重定向按其执行时的上下文检查，命令替换不采用后续命令的状态。检查时无法确认目录切换是否可用，或已识别的前序目录修改可能使目标失效时，同时检查原目录与目标目录，涵盖前序命令创建/移动目录及失败 `cd`；相对写入的目录组合过多时返回错误，明确的绝对输出路径仍可使用。同条命令稍后创建复制源时，目标目录中匹配源通配符的受保护同名入口也会先拦截。读取产品根和写入具体的普通产品文件按产品授权执行。危险命令审批及操作系统、安装包的写权限参与最终操作判定。
+
+原生长工具结果默认保存在实际 Box-Agent 自有目录的 `sessions/<sessionId>/tool-results/` 下，回执会给出供后续读取的绝对路径。该目录通常在 workspace 外，也依赖同一内部目录规则。文件是否属于当前会话本身不会额外授予文件权限；自定义落盘目录仍需位于已有授权范围内。
 
 ---
 
@@ -303,13 +303,13 @@ PermissionEngine.check FILESYSTEM_WRITE → allowed=False, escalation=user_home
 
 | 场景 | 行为 |
 |---|---|
-| 宿主不传 `_meta.filesystem_policy` | 完全沿用 `config.yaml` —— 0.8.26 及之前的行为 |
+| 宿主不传 `_meta.filesystem_policy` | 沿用配置中的权限策略；受限会话的工作区根为空时补为当前 workspace |
 | 宿主传空对象 `{}` | 等价于不传 |
 | 宿主只传 `session_workspace_root` | 仅覆盖该字段，`allowed_directories` 与 `filesystem_scope` 沿用配置 |
-| `permission_mode=default` | workspace + 本 session policy；全局 allowed directories 不继承；无 policy 时仅 workspace |
+| `permission_mode=default` | workspace + 产品目录 + 本 session policy；全局 allowed directories 不继承 |
 | `permission_mode=unrestricted_filesystem` | 完全文件范围；危险命令仍逐次审批；Jupyter kernel 按 ACP session 隔离 |
 | `permission_mode=full_access` | 完全文件范围；危险命令无需应用层确认；仍保留硬阻断、删除备份和 Jupyter session 隔离 |
-| 未传 `permission_mode` | 兼容旧客户端，沿用 `tools.allow_full_access` 和原有 officev3 policy |
+| 未传 `permission_mode` | 沿用 `tools.allow_full_access` 和原有 officev3 policy；未配置全访问时也会创建权限引擎，统一应用内部目录和文件权限规则 |
 | 宿主同时还传 deprecated `officev3_permissions_override` | 旧字段会被 WARNING 但忽略；新字段照常生效 |
 
 受限 session 不再暴露 `execute_code`，这是为关闭真实 Python 进程绕过文件权限所必需的安全收紧。

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+
+
 import asyncio
 from typing import Any
 
@@ -203,14 +205,16 @@ async def test_lightweight_cancellation_propagates():
 
 
 # ---------------------------------------------------------------------------
-# ACP extMethod integration
+# ACP ext_method integration
 # ---------------------------------------------------------------------------
 
 
 class _StubAgent:
-    """Bare BoxACPAgent surface for exercising extMethod without ACP wiring."""
+    """Bare BoxACPAgent surface for exercising ext_method without ACP wiring."""
 
     def __init__(self, llm: _FakeLLM):
+        from box_agent.config import Config, LLMConfig, AgentConfig, ToolsConfig
+        self._config = Config(llm=LLMConfig(api_key="synthetic"), agent=AgentConfig(), tools=ToolsConfig())
         self._llm = llm
         self._default_llm_binding = None
         self._lite_llm = llm
@@ -218,8 +222,10 @@ class _StubAgent:
     # Bind the real implementation as if it were a method on this stub.
     from box_agent.acp import BoxACPAgent
 
-    extMethod = BoxACPAgent.extMethod
+    ext_method = BoxACPAgent.ext_method
+    _dispatch_ext_method = BoxACPAgent._dispatch_ext_method
     _llm_prompt = BoxACPAgent._llm_prompt
+    _run_llm_prompt = BoxACPAgent._run_llm_prompt
     _llm_for_binding = BoxACPAgent._llm_for_binding
     _utility_llm_for_meta = BoxACPAgent._utility_llm_for_meta
 
@@ -232,7 +238,7 @@ async def test_extmethod_llm_prompt_success():
     )
     agent = _StubAgent(llm)
 
-    resp = await agent.extMethod(
+    resp = await agent.ext_method(
         "llm/prompt",
         {
             "prompt": "give me a title",
@@ -269,7 +275,7 @@ async def test_extmethod_title_prompt_caps_output_at_eight_thousand_tokens(monke
         fake_resolve_model_client,
     )
 
-    resp = await agent.extMethod(
+    resp = await agent.ext_method(
         "llm/prompt",
         {
             "prompt": "give me a title",
@@ -284,7 +290,7 @@ async def test_extmethod_title_prompt_caps_output_at_eight_thousand_tokens(monke
 @pytest.mark.asyncio
 async def test_extmethod_llm_prompt_empty_returns_error():
     agent = _StubAgent(_FakeLLM())
-    resp = await agent.extMethod("llm/prompt", {"prompt": ""})
+    resp = await agent.ext_method("llm/prompt", {"prompt": ""})
 
     assert "error" in resp
     assert resp["error"]["code"] == "invalid_args"
@@ -293,7 +299,7 @@ async def test_extmethod_llm_prompt_empty_returns_error():
 @pytest.mark.asyncio
 async def test_extmethod_llm_prompt_bad_timeout_returns_error():
     agent = _StubAgent(_FakeLLM())
-    resp = await agent.extMethod(
+    resp = await agent.ext_method(
         "llm/prompt", {"prompt": "hi", "timeoutMs": "not-a-number"}
     )
 
@@ -303,7 +309,7 @@ async def test_extmethod_llm_prompt_bad_timeout_returns_error():
 @pytest.mark.asyncio
 async def test_extmethod_llm_prompt_timeout_returns_error():
     agent = _StubAgent(_FakeLLM(delay=0.2))
-    resp = await agent.extMethod("llm/prompt", {"prompt": "hi", "timeoutMs": 10})
+    resp = await agent.ext_method("llm/prompt", {"prompt": "hi", "timeoutMs": 10})
 
     assert resp["error"]["code"] == "timeout"
 
@@ -314,7 +320,7 @@ async def test_extmethod_llm_prompt_content_filter_returns_code():
     can fall back to a neutral default (e.g. a generic title)."""
     blob = "Error code: 400 - {'error': {'code': 'content_filter', 'message': 'x'}}"
     agent = _StubAgent(_FakeLLM(raises=RuntimeError(blob)))
-    resp = await agent.extMethod(
+    resp = await agent.ext_method(
         "llm/prompt",
         {"prompt": "习明泽 怎么了", "_meta": {"purpose": "local_agent_title"}},
     )
@@ -332,6 +338,48 @@ async def test_extmethod_llm_prompt_does_not_create_session():
     agent = _StubAgent(llm)
     # _sessions isn't even attached to the stub — if the impl reached for it,
     # we'd get an AttributeError.
-    resp = await agent.extMethod("llm/prompt", {"prompt": "hi"})
+    resp = await agent.ext_method("llm/prompt", {"prompt": "hi"})
     assert resp.get("text") == "ok"
     assert not hasattr(agent, "_sessions")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failed', [False, True])
+async def test_desktop_title_diagnostics_keep_qa_and_scrub_credentials_without_changing_model_input(
+    tmp_path, monkeypatch, capsys, failed,
+):
+    from box_agent.acp.debug_logger import ACPDebugLogger
+    from box_agent.llm.debug_logging import log_llm_request
+    import box_agent.acp as acp_module
+    canary = 'ordinary title QA api_key=fixture-title-secret'
+    monkeypatch.setenv('BOX_AGENT_LOG_LEVEL', 'debug')
+    monkeypatch.setenv('BOX_AGENT_LOG_FULL_PAYLOAD', '1')
+    monkeypatch.setenv('BOX_AGENT_LLM_DEBUG', '1')
+    monkeypatch.setenv('BOX_AGENT_LOG_FILE', str(tmp_path / 'title.log'))
+    logger = ACPDebugLogger()
+    monkeypatch.setattr(acp_module, 'log', logger)
+
+    class DiagnosticLLM(_FakeLLM):
+        async def generate(self, messages, tools=None, **kwargs):
+            assert any(canary in str(m.content) for m in messages)
+            log_llm_request(provider='openai', mode='utility', api_base='https://model.invalid',
+                            params={'messages': [m.model_dump() for m in messages]})
+            return await super().generate(messages, tools, **kwargs)
+
+    llm = DiagnosticLLM(content=canary, raises=RuntimeError(canary) if failed else None)
+    agent = _StubAgent(llm)
+    agent._config.agent.memory_backend_type = 'desktop'
+    try:
+        result = await agent.ext_method('llm/prompt', {'prompt':canary, '_meta':{'purpose':'local_agent_title'}})
+        if failed:
+            assert 'error' in result
+        else:
+            assert result['text'] == canary
+        stderr = capsys.readouterr().err
+        log = (tmp_path / 'title.log').read_text()
+        assert 'ordinary title QA' not in stderr
+        assert 'ordinary title QA' in log
+        assert 'fixture-title-secret' not in stderr + log
+        assert 'payload_redacted' not in log
+    finally:
+        logger.close()

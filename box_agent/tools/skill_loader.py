@@ -12,7 +12,6 @@ Supports:
 """
 
 import asyncio
-import copy
 import json
 import logging
 from collections.abc import Collection, Mapping
@@ -25,6 +24,7 @@ import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from stat import S_ISREG
 from time import perf_counter
 from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple
 
@@ -39,7 +39,7 @@ import yaml
 from box_agent.execution_profile import is_skill_blocked
 from box_agent.user_paths import state_path
 
-SkillSource = Literal["builtin", "connector", "user", "expert"]
+SkillSource = Literal["builtin", "connector", "plugin", "user", "expert"]
 
 SKILL_USAGE_GUIDANCE = (
     "When the user names a Skill or the task clearly matches an available Skill, read its "
@@ -56,6 +56,7 @@ SKILL_USAGE_GUIDANCE = (
 )
 
 MANIFEST_FILENAME = "_manifest.json"
+_MANIFEST_IO_RETRY_SECONDS = 5.0
 RESERVED_BUILTIN_SKILL_NAMES = frozenset({"roadmap", "zhihu"})
 _METADATA_PROMPT_BYTES = 12_000
 _METADATA_ENTRY_BYTES = 2_048
@@ -174,7 +175,7 @@ def _read_disabled_skill_names(settings_path: Optional[Path]) -> Set[str]:
 
     try:
         data = json.loads(settings_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return set()
 
     raw_names = data.get("disabledSkillNames") if isinstance(data, dict) else None
@@ -298,11 +299,14 @@ class _SourceEntry:
     last_mtime: float = 0.0
     signature: Tuple[Tuple[str, int, int], ...] = field(default_factory=tuple)
     # Optional whitelist of skill names. None means "no manifest, accept all".
-    # Empty set means "manifest present but lists zero skills" → load nothing.
+    # Empty set restricts the source to zero skills.
     manifest_names: Optional[Set[str]] = None
     # Optional manifest-listed SKILL.md paths. None means "scan with rglob".
     manifest_paths: Optional[Tuple[Path, ...]] = None
-    manifest_loaded: bool = False
+    # Keep the last valid entries to recheck availability during an I/O fault.
+    # None means no valid manifest has been observed. An empty tuple is a valid allowlist.
+    manifest_entries: tuple[object, ...] | None = None
+    manifest_retry_at: float | None = None
     unavailable_skills: Dict[str, Dict[str, object]] = field(default_factory=dict)
     # 专家技能固定真实根目录，发现和刷新时都不能通过链接读取目录外正文。
     containment_root: Optional[Path] = None
@@ -616,6 +620,33 @@ class SkillLoader:
                 continue
         return None
 
+    def get_trusted_skill_resource(self, name: str, relative_path: str) -> Optional[Path]:
+        """Resolve the current official or explicitly bound expert resource.
+
+        Resolve on every use so a host manifest update cannot leave a trusted
+        command pointing at an earlier snapshot. User Skills never grant this trust.
+        """
+        self.maybe_reload()
+        skill = self.get_skill(name)
+        if skill is None or skill.broken or skill.skill_path is None:
+            return None
+        if skill.source == "expert":
+            return self.get_bound_expert_resource(name, relative_path)
+        if skill.source != "builtin":
+            return None
+        for entry in self._sources:
+            if entry.source != "builtin":
+                continue
+            try:
+                root = skill.skill_path.parent.resolve(strict=True)
+                resource = (root / relative_path).resolve(strict=True)
+                if (root.is_relative_to(entry.directory.resolve())
+                        and resource.is_relative_to(root) and resource.is_file()):
+                    return resource
+            except (OSError, RuntimeError):
+                continue
+        return None
+
     def with_expert_skill_sources(
         self, skill_names: List[str], *, skill_directories: Optional[List[Path]] = None,
         skill_bindings_by_directory: Mapping[Path, Collection[str]] | None = None,
@@ -671,7 +702,7 @@ class SkillLoader:
                     continue
                 candidate = entry.directory / name
                 skill_path = candidate / "SKILL.md"
-                if not skill_path.is_file():
+                if not self._is_skill_file(skill_path):
                     continue
                 skill = self.load_skill(skill_path, source="builtin")
                 if skill is not None and skill.name == name:
@@ -708,6 +739,10 @@ class SkillLoader:
             entry.containment_root = original.containment_root
             entry.bound_skill_names = original.bound_skill_names
             entry.bound_skill_paths = dict(original.bound_skill_paths)
+            # Use known paths for the signature and keep the last valid manifest for recovery.
+            entry.manifest_names = original.manifest_names
+            entry.manifest_paths = original.manifest_paths
+            entry.manifest_entries = original.manifest_entries
         loader.discover_skills()
         return loader
 
@@ -936,7 +971,10 @@ class SkillLoader:
     def _discover_skills(self) -> List[Skill]:
         loaded: Dict[str, Skill] = {}
         all_skills: Dict[str, Skill] = {}
-        sources = copy.deepcopy(self._sources)
+        sources = [
+            replace(entry, bound_skill_paths=dict(entry.bound_skill_paths), unavailable_skills={})
+            for entry in self._sources
+        ]
         previous_by_path = {skill.skill_path: skill for skill in self._all_skills.values()}
         selected_bound_names: set[str] = set()
         orphan_count = 0
@@ -949,8 +987,7 @@ class SkillLoader:
         # Reverse order: load lower-priority sources first, then higher-priority
         # ones overwrite by dict assignment.
         for entry in reversed(sources):
-            entry.unavailable_skills.clear()
-            if not entry.directory.exists() and not entry.bound_skill_paths:
+            if not entry.bound_skill_paths and not self._source_exists(entry.directory):
                 entry.signature = ()
                 entry.last_mtime = 0
                 continue
@@ -1090,14 +1127,35 @@ class SkillLoader:
             and entry.manifest_names is not None
             and entry.manifest_paths is not None
         ):
-            return [path for path in entry.manifest_paths if path.is_file()]
+            return [path for path in entry.manifest_paths if self._is_skill_file(path)]
 
         if entry.containment_root is not None:
             _, error = self._expert_path_state(entry.directory, entry.containment_root)
             if error:
                 # 根目录本身被替换时不递归扫描外部目录，保留入口用于不可用诊断。
                 return [entry.directory / "SKILL.md"]
-        return list(entry.directory.rglob("SKILL.md"))
+        paths: list[Path] = []
+        try:
+            paths.extend(entry.directory.rglob("SKILL.md"))
+        except OSError as exc:
+            _warn(f"⚠️  Could not finish scanning skill source {entry.directory}: {exc}.")
+        return paths
+
+    @staticmethod
+    def _is_skill_file(path: Path) -> bool:
+        try:
+            return path.is_file()
+        except OSError as exc:
+            _log.debug("Could not inspect Skill file %s: %s", path, exc)
+            return False
+
+    @staticmethod
+    def _source_exists(directory: Path) -> bool:
+        try:
+            return directory.exists()
+        except OSError as exc:
+            _log.debug("Could not inspect Skill source %s: %s", directory, exc)
+            return False
 
     @staticmethod
     def _expert_path_state(path: Path, root: Path) -> Tuple[str, Optional[str]]:
@@ -1109,55 +1167,52 @@ class SkillLoader:
         return str(resolved), error
 
     def _load_manifest(self, entry: _SourceEntry) -> None:
-        """Populate ``entry.manifest_names`` from ``_manifest.json`` if present.
-
-        Missing manifest → ``manifest_names`` stays ``None`` (no filtering),
-        preserving backward compatibility with builtin skills directories that
-        pre-date the manifest (dev trees, third-party bundles, etc.).
-        """
-
-        entry.unavailable_skills.clear()
+        """Apply the current manifest or keep the last valid policy on failure."""
         manifest_path = entry.directory / MANIFEST_FILENAME
-        if not manifest_path.is_file():
-            entry.manifest_names = None
-            entry.manifest_paths = None
-            entry.manifest_loaded = True
-            return
-
+        entry.manifest_retry_at = None
         try:
+            try:
+                mode = manifest_path.stat().st_mode
+            except FileNotFoundError:
+                if entry.manifest_entries is None and not manifest_path.is_symlink():
+                    # Legacy builtin directories support discovery without a manifest.
+                    entry.manifest_names = None
+                    entry.manifest_paths = None
+                    return
+                raise
+            if not S_ISREG(mode):
+                raise ValueError("expected a regular file")
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            raw_skills = data.get("skills") if isinstance(data, dict) else None
+            if not isinstance(raw_skills, list):
+                raise ValueError("missing 'skills' list")
+        except (OSError, ValueError, RecursionError) as exc:
+            if isinstance(exc, OSError):
+                # Read access can recover without changing the file signature.
+                entry.manifest_retry_at = perf_counter() + _MANIFEST_IO_RETRY_SECONDS
             _warn(
                 f"⚠️  Failed to read builtin skills manifest at {manifest_path}: {exc}. "
-                f"Falling back to unfiltered discovery."
+                "Using the last valid manifest if available."
             )
-            entry.manifest_names = None
-            entry.manifest_paths = None
-            entry.manifest_loaded = True
-            return
-
-        raw_skills = data.get("skills") if isinstance(data, dict) else None
-        if not isinstance(raw_skills, list):
-            _warn(
-                f"⚠️  Builtin skills manifest {manifest_path} is malformed "
-                f"(missing 'skills' list); falling back to unfiltered discovery."
-            )
-            entry.manifest_names = None
-            entry.manifest_paths = None
-            entry.manifest_loaded = True
-            return
+        else:
+            if data.get("desktopManaged") is True:
+                # Old desktop catalogs may still advertise the retired direct-MCP guide.
+                raw_skills = [item for item in raw_skills
+                              if (item.get("name") if isinstance(item, dict) else item) != "mac-cua"]
+            entry.manifest_entries = tuple(raw_skills)
 
         names: Set[str] = set()
         paths: list[Path] = []
         all_paths_known = True
-        for item in raw_skills:
+        for item in entry.manifest_entries or ():
             if isinstance(item, dict) and isinstance(item.get("name"), str):
                 unavailable_reason = self._manifest_item_unavailable_reason(item)
                 if unavailable_reason is not None:
                     raw_path = item.get("path")
+                    description = item.get("description")
                     entry.unavailable_skills[item["name"]] = {
                         "name": item["name"],
-                        "description": item.get("description", ""),
+                        "description": description if isinstance(description, str) else "",
                         "source": entry.source,
                         "path": str(entry.directory / raw_path)
                         if isinstance(raw_path, str) and raw_path.strip() else None,
@@ -1176,7 +1231,6 @@ class SkillLoader:
                 all_paths_known = False
         entry.manifest_names = names
         entry.manifest_paths = tuple(paths) if all_paths_known else None
-        entry.manifest_loaded = True
 
     @staticmethod
     def _manifest_item_is_available(item: dict[str, object]) -> bool:
@@ -1210,7 +1264,11 @@ class SkillLoader:
                 return "Invalid required environment paths in the builtin manifest."
             for name in required_env_paths:
                 value = os.environ.get(name, "").strip()
-                if not value or not Path(value).expanduser().exists():
+                try:
+                    available = bool(value) and Path(value).expanduser().exists()
+                except (OSError, RuntimeError):
+                    available = False
+                if not available:
                     return f"Required environment path {name!r} is not available."
 
         if platforms is None and required_env_paths is None:
@@ -1221,7 +1279,7 @@ class SkillLoader:
     def _stat_signature(path: Path, root: Path) -> tuple[str, int, int] | None:
         try:
             stat = path.stat()
-        except OSError:
+        except (OSError, ValueError):
             return None
         try:
             rel = str(path.relative_to(root))
@@ -1248,13 +1306,10 @@ class SkillLoader:
             self._record_time("source_scan", started)
 
     def _scan_source_signature(self, entry: _SourceEntry) -> Tuple[Tuple[str, int, int], ...]:
-        if not entry.directory.exists():
+        if not entry.bound_skill_paths and not self._source_exists(entry.directory):
             return ()
 
-        candidates: list[Path] = []
-        manifest = entry.directory / MANIFEST_FILENAME
-        if manifest.is_file():
-            candidates.append(manifest)
+        candidates = [entry.directory / MANIFEST_FILENAME]
 
         if (
             entry.source == "builtin"
@@ -1265,8 +1320,9 @@ class SkillLoader:
         else:
             candidates.extend(self._iter_skill_files(entry))
 
+        candidates.extend(entry.bound_skill_paths)
         signatures = []
-        for path in candidates:
+        for path in dict.fromkeys(candidates):
             if entry.containment_root is not None:
                 resolved, error = self._expert_path_state(path, entry.containment_root)
                 # 目标身份也参与刷新，不能只依赖可能相同的文件大小和修改时间。
@@ -1328,7 +1384,9 @@ class SkillLoader:
         for entry in self._sources:
             current = self._source_signature(entry)
             scanned[(entry.directory, entry.source)] = current
-            if current != entry.signature:
+            if current != entry.signature or (
+                entry.manifest_retry_at is not None and perf_counter() >= entry.manifest_retry_at
+            ):
                 changed = True
 
         if changed:
@@ -1650,6 +1708,32 @@ class SkillSelector:
         """
         if self._prefix is None or self._suffix is None:
             return None
+        previous = self._last_metadata
+        skills_md = self.render_catalog(user_input, refresh=refresh)
+        if skills_md == previous:
+            return None
+        return self._prefix + skills_md + self._suffix
+
+    def catalog_scope_version(self) -> str:
+        """Digest visible metadata, including entries outside the bounded preview."""
+        rows = []
+        for skill in self._loader._skill_pool(include_disabled=self._include_disabled).values():
+            if not skill.user_visible or is_skill_blocked(
+                skill.name, self._blocked_skill_names, self._explicitly_allowed_skill_names
+            ):
+                continue
+            if (skill.name not in self._sticky_skill_names and self._skill_filter is not None
+                    and not self._skill_filter(skill)):
+                continue
+            rows.append({key: getattr(skill, key, None) for key in (
+                "name", "source", "description", "broken", "allowed_tools",
+                "required_skills", "related_skills", "capabilities",
+            )})
+        rows.sort(key=lambda row: row["name"])
+        return sha256(json.dumps(rows, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
+
+    def render_catalog(self, user_input: str, *, refresh: bool = True) -> str:
+        """Render the same bounded recommendation independently of system text."""
         if refresh:
             self._loader.maybe_reload()
         if user_input and user_input.strip():
@@ -1684,7 +1768,5 @@ class SkillSelector:
             else:
                 skills_md = ""
         self._last_matched_names = matched_names
-        if skills_md == self._last_metadata:
-            return None
         self._last_metadata = skills_md
-        return self._prefix + skills_md + self._suffix
+        return skills_md

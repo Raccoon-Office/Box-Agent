@@ -15,7 +15,11 @@ Both values must be positive integers. The byte limit counts the base64 bytes
 actually sent, independently for each occurrence, even when occurrences share
 one file. Provider full-request limits also include text, tools and JSON
 framing. A 10 MiB image budget does not guarantee that a provider accepts 10 MiB
-of images. No source has priority or a first-delivery exemption.
+of images. No source has a first-delivery byte-budget exemption; in non-utility
+`deep` execution-profile sessions, up to two small user-uploaded images (`<= 2 MiB`
+total base64) in the active user turn are exempt from `keep_rounds` aging during
+that turn (unless compaction runs within that active turn) while remaining
+subject to `max_encoded_bytes` and provider body-size preflight.
 
 ## Files and version-one event metadata
 
@@ -37,7 +41,9 @@ rewritten. Optional fields extend existing events:
 
 Each `ImageRef` has a unique occurrence `imageId`, source, hash, session-relative
 `contentRef`, MIME, dimensions, file bytes, `base64Bytes`, `createdRound` and
-message/tool-call association. Metadata contains no image base64. Failed
+message/tool-call association (plus optional `sourceFileSha256` for native
+`image_inspect` snapshots, without persisting raw host filesystem paths).
+Metadata contains no image base64. Failed
 snapshots retain an unavailable occurrence and explicit text instead of a
 broken image reference. `Message.content` remains ordinary history, so image
 metadata does not participate in surface equality or trigger history rewriting.
@@ -50,12 +56,32 @@ corrupt image files never reset the conversation.
 
 ## Requests and lifetime
 
-At request preparation, the shared `ImageContext` first removes over-age
-occurrences, then removes the oldest occurrences to satisfy the encoded-byte
-budget, then checks the complete provider request. Each selected image and
-its label are appended in one request-only multimodal overlay. The label
-identifies the occurrence, source, tool call, image index and dimensions (and
-filename when available). The overlay is never logged as a new user message.
+At request preparation, the shared `ImageContext` first retires stale
+`image_inspect` occurrences whose target path has a newer active inspection
+(`superseded_by_newer_inspection`) or whose workspace source file changed after
+delivery (`source_file_modified`), removes over-age occurrences, then removes
+the oldest occurrences to satisfy the encoded-byte budget, then checks the
+complete provider request. Each selected image is attached once in a
+request-only projection. Native `image_inspect` snapshots follow their original
+complete tool batch; later work follows the snapshots. Parallel tool calls and
+their results remain together. If a known source step is absent, its snapshot
+stays in historical context before the actual request, without matching a newer
+same-ID call. Explicit inline image references retain their positions; unlinked
+uploads and CUA screenshots retain their existing tail-overlay behavior.
+
+Labels identify the occurrence, source, tool call, image index, dimensions and
+filename when available. Native inspection labels include the same
+`status=historical_snapshot` text from first delivery onward: this denotes a
+tool-step snapshot rather than a new user request, not delivery or age. These
+request-only image messages are never logged as new user messages.
+
+Private occurrence IDs stay with a message across copies and budget rewrites;
+SessionLog restores them from existing image metadata and carries those
+references when writing derived copies. This adds no public or provider message
+field and does not retain old message objects. Existing occurrence IDs in image
+labels remain unchanged. Retained snapshots can preserve the request prefix;
+expiry, replacement or budget changes can invalidate it earlier. See
+[request budgets and cache effects](image-request-budget.md#看图快照的位置与缓存影响).
 
 An image available for request R can participate in R, R+1 and R+2. Only an
 accepted, committed main-model response advances the counter. Empty or
@@ -76,6 +102,11 @@ version is the sent version. CUA coordinate dimensions remain unchanged.
 If the body is still too large after all images are removed, preparation fails
 explicitly. A persistence or transmission failure never reexecutes a completed
 CUA operation.
+
+`inspect_images` reads local PNG, JPEG, and WebP files. It decodes WebP as PNG
+in memory for both native and proxy inspection, preserving transparency and
+leaving the source file intact. Animated WebP is inspected using its first
+frame.
 
 `inspect_images` checks the current main-model capability on every invocation:
 omitting strategy selects native only for declared image support; otherwise it

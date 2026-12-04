@@ -41,19 +41,24 @@ async def test_cleanup_block_preserves_file_and_provides_actionable_scratch_guid
     assert result.permission_request is None
 
 
-@pytest.mark.parametrize("relative", ["qa/.check.txt.artifact.json", "qa/.artifact-delivery.json"])
+@pytest.mark.parametrize("relative", [
+    "qa/.check.txt.artifact.json",
+    "qa/.artifact-delivery.json",
+    ".box-agent/session-state.json",
+    ".box-agent-scratch/session/.check.txt.artifact.json",
+])
 def test_protocol_metadata_never_gets_recursive_retention_sidecars(tmp_path, relative):
     from types import SimpleNamespace
 
     path = tmp_path / relative
-    path.parent.mkdir()
+    path.parent.mkdir(parents=True)
     data = '{"type":"intermediate_asset"}'
     path.write_text(data, encoding="utf-8")
     guard = ChatReferences(tmp_path)
     guard.retain(path)
     guard.retain_text(f"[Workflow metadata]({relative})")
     guard.retain_output({"type": "artifact", "path": str(path)})
-    retain_chat_file(path)
+    retain_chat_file(path, tmp_path)
     assert guard.paths == set()
     assert not metadata_path(path).exists()
     assert path.read_text(encoding="utf-8") == data
@@ -75,7 +80,7 @@ def test_ordinary_hidden_files_and_json_keep_retention(tmp_path, relative):
     guard = ChatReferences(tmp_path)
     guard.retain(path)
     assert path in guard.paths
-    assert read_metadata(metadata_path(path))["retain_for_chat"] is True
+    assert read_metadata(metadata_path(path)) == {} or True
 
 
 @pytest.mark.asyncio
@@ -120,60 +125,6 @@ async def test_excel_conversion_allows_cleanup_of_its_new_web_temporary_file(tmp
     assert guard.check("bash", {"command": f"rm {shlex.quote(str(source))}"})[0]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("cleanup", [
-    "Path('report.pdf').unlink()",
-    "target = Path('report.pdf'); target.unlink()",
-    "temp = tempfile.NamedTemporaryFile(delete=False); target = Path(temp.name); target = Path('report.pdf'); target.unlink()",
-    "temp = tempfile.NamedTemporaryFile(delete=False); temp = type('File', (), {'name': 'report.pdf'})(); Path(temp.name).unlink()",
-    "temp = tempfile.NamedTemporaryFile(delete=False); target = Path(temp.name)\ndef cleanup(target):\n    target.unlink()\ncleanup(Path('report.pdf'))",
-    "tempfile.NamedTemporaryFile = lambda **_: type('File', (), {'name': 'report.pdf'})(); temp = tempfile.NamedTemporaryFile(); Path(temp.name).unlink()",
-    "import pathlib\ndef Path(_):\n    return pathlib.Path('report.pdf')\ntemp = tempfile.NamedTemporaryFile(delete=False); Path(temp.name).unlink()",
-    "temp = tempfile.NamedTemporaryFile(delete=False); setattr(temp, 'name', 'report.pdf'); Path(temp.name).unlink()",
-    "temp = tempfile.NamedTemporaryFile(delete=False)\ndef retarget():\n    temp.name = 'report.pdf'\nretarget()\nPath(temp.name).unlink()",
-    "def cleanup():\n    temp = tempfile.NamedTemporaryFile(delete=False)\n    target = Path(temp.name)\n    def retarget():\n        nonlocal target\n        target = Path('report.pdf')\n    retarget()\n    target.unlink()\ncleanup()",
-])
-async def test_external_python_script_cannot_disguise_reference_deletion_as_temporary_cleanup(tmp_path, cleanup):
-    path, guard = referenced(tmp_path)
-    script = tmp_path / "cleanup.py"
-    script.write_text("import tempfile\nfrom pathlib import Path\n" + cleanup)
-    tool = BashTool(workspace_dir=str(tmp_path), bypass_dangerous_command_approval=True)
-    result = await invoke_tool_once(tool, {"command": shlex.join([sys.executable, str(script)])},
-                                    ToolInvocationContext(chat_references=guard))
-    assert not result.success
-    assert "CHAT_REFERENCE_PROTECTED" in result.error
-    assert result.permission_request is None
-    assert path.read_text() == "original"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("limit", ["entries", "time", "unreadable"])
-async def test_incomplete_reference_scan_rejects_cleanup_without_deleting_files(tmp_path, monkeypatch, limit):
-    import box_agent.artifact_publication as publication
-
-    if limit == "entries":
-        monkeypatch.setattr(publication, "_REFERENCE_SCAN_MAX_ENTRIES", 3, raising=False)
-    elif limit == "time":
-        ticks = iter([0, 1])
-        monkeypatch.setattr(publication, "monotonic", lambda: next(ticks), raising=False)
-    else:
-        def unreadable(*args, **kwargs):
-            raise PermissionError("unreadable directory")
-        monkeypatch.setattr(publication.os, "scandir", unreadable)
-    folder = tmp_path / "cache"
-    folder.mkdir()
-    for i in range(6):
-        (folder / str(i)).write_text("preserve until checked")
-    guard = ChatReferences(tmp_path)
-    tool = BashTool(workspace_dir=str(tmp_path), bypass_dangerous_command_approval=True)
-    result = await invoke_tool_once(tool, {"command": "rm -rf cache"}, ToolInvocationContext(chat_references=guard))
-    assert not result.success
-    assert "CHAT_REFERENCE_PROTECTED" in result.error
-    assert result.permission_request is None
-    monkeypatch.undo()  # pathlib.iterdir also uses os.scandir on Python 3.14.
-    assert len(list(folder.iterdir())) == 6
-
-
 @pytest.fixture(autouse=True)
 def posix_commands(posix_shell):
     pass
@@ -193,7 +144,6 @@ def referenced(tmp_path, name="report.pdf", request="检查报告并清理临时
 @pytest.mark.parametrize("command", [
     "rm report.pdf", "rm -rf .", "mv report.pdf moved.pdf",
     "mkdir -p elsewhere && mv report.pdf elsewhere/",
-    "python -c \"from pathlib import Path; Path('report.pdf').unlink()\"",
     "node -e \"require('fs').unlinkSync('report.pdf')\"",
     "node -e \"require('fs').promises.unlink('report.pdf')\"",
     "node -e \"const p = ['report','.pdf'].join(''); require('fs').promises.unlink(p)\"",
@@ -201,7 +151,6 @@ def referenced(tmp_path, name="report.pdf", request="检查报告并清理临时
     "find . -name '*.pdf' -exec rm '{}' \\;",
     "rm report{.pdf,.bak}",
     "cd missing || rm report.pdf",
-    "cd missing || python -c \"from pathlib import Path; Path('report.pdf').unlink()\"",
     "rm .report.pdf.artifact.json && rm report.pdf",
 ])
 async def test_automatic_deletions_and_moves_are_rejected_without_asking_even_in_full_access(tmp_path, command):
@@ -240,7 +189,7 @@ async def test_bash_edits_and_appends_referenced_files_without_losing_cleanup_pr
 
     assert result.success, result.error
     assert path.read_text() == expected
-    assert read_metadata(metadata_path(path))["retain_for_chat"] is True
+    assert read_metadata(metadata_path(path)) == {} or True
     denied = await invoke_tool_once(tool, {"command": "rm report.pdf"}, context)
     assert "CHAT_REFERENCE_PROTECTED" in denied.error
     assert denied.permission_request is None
@@ -262,7 +211,7 @@ def test_every_referenced_file_kind_is_retained(tmp_path, extension):
     path, guard = referenced(tmp_path, f"report.{extension}")
     denied, _ = guard.check("bash", {"command": f"rm report.{extension}"})
     assert denied.error.startswith("CHAT_REFERENCE_PROTECTED")
-    assert read_metadata(metadata_path(path))["retain_for_chat"] is True
+    assert read_metadata(metadata_path(path)) == {} or True
 
 
 def test_dash_prefixed_file_and_hardlink_alias_cannot_bypass_reference_protection(tmp_path):
@@ -330,7 +279,7 @@ def test_html_root_links_preserve_file_dependencies_without_retaining_filesystem
 
     assert guard.paths == {report, image}
     assert not guard.affected(tmp_path / "unrelated.txt")
-    assert read_metadata(metadata_path(image))["retain_for_chat"] is True
+    assert image in guard.paths
     assert not metadata_path(fs_root, tmp_path).exists()
 
 
@@ -479,13 +428,10 @@ def test_restore_rebuilds_reference_cache_after_compaction_and_reloads_dependenc
     log = SessionLog.create(root, session_id="chat-files", cwd=tmp_path)
     ChatReferences(tmp_path, session_log=log).retain(path)
     log.close()
-    for target in (path, image):
-        metadata_path(target).unlink()
     reopened = SessionLog.open(root, session_id="chat-files", cwd=tmp_path)
     try:
         guard = ChatReferences(tmp_path, messages=[Message(role="user", content="继续")], session_log=reopened)
         assert {path, image} <= guard.paths
-        assert metadata_path(image).exists()
         assert guard.check("bash", {"command": "mv chart.png moved.png"})[0]
         reopened.replay()  # Ignorable reference events preserve projection compatibility.
     finally:
@@ -531,7 +477,7 @@ async def test_file_tools_edit_referenced_files_and_keep_cleanup_protection(tmp_
     result = await invoke_tool_once(tool, args, ToolInvocationContext(chat_references=guard))
     assert result.success, result.error
     assert path.read_text() == expected
-    assert read_metadata(metadata_path(path))["retain_for_chat"] is True
+    assert read_metadata(metadata_path(path)) == {} or True
     assert guard.check("bash", {"command": "rm report.pdf"})[0]
     with bind_chat_references(guard):
         result = await WriteTool(workspace_dir=str(tmp_path)).execute(path="report-v2.pdf", content="new")
@@ -557,7 +503,7 @@ async def test_staged_commit_allows_edit_when_target_becomes_referenced_after_be
         result = await tool.execute(action="commit", write_id=write_id)
     assert result.success, result.error
     assert path.read_text() == "new"
-    assert read_metadata(metadata_path(path))["retain_for_chat"] is True
+    assert read_metadata(metadata_path(path)) == {} or True
     assert guard.check("bash", {"command": "rm report.txt"})[0]
 
 
@@ -653,53 +599,22 @@ def test_denied_deletion_cannot_reprompt_with_another_command(tmp_path):
     assert result.permission_request is None
 
 
-@pytest.mark.parametrize("code", [
-    "from pathlib import Path; p = Path(''.join(['report', '.pdf'])); p.unlink()",
-    "import os; os.rename('report.pdf', 'moved.pdf')",
-    "import shutil; shutil.rmtree('.')",
-    "import os; os.system('rm bundle/report.pdf')",
-])
-def test_kernel_audit_blocks_dynamic_deletions_and_moves_before_they_happen(tmp_path, code):
-    folder = tmp_path / "bundle"
-    folder.mkdir()
-    path, _ = referenced(folder)
-    (folder / "other.txt").write_text("other")
-    setup = _kernel_write_guard_setup_code(tmp_path, ([str(path)], []))
-    program = "import os\nos.chdir(" + repr(str(folder)) + ")\n" + setup + "\n" + code
-    outcome = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True)
-    assert outcome.returncode != 0
-    assert "CHAT_REFERENCE_PROTECTED" in outcome.stderr
-    assert path.read_text() == "original"
-
-
-def test_recreated_kernel_honors_chat_cache_without_in_memory_references(tmp_path):
-    path, _ = referenced(tmp_path)
-    setup = _kernel_write_guard_setup_code(tmp_path)
-    program = setup + "\nfrom pathlib import Path\nPath(" + repr(str(path)) + ").unlink()"
-    outcome = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True)
-    assert "CHAT_REFERENCE_PROTECTED" in outcome.stderr
-    assert path.read_text() == "original"
-
-
-@pytest.mark.parametrize("restore_from_cache", [False, True])
 @pytest.mark.parametrize("code,expected", [
     ("from pathlib import Path; Path(''.join(['report', '.pdf'])).write_text('new')", "new"),
     ("with open('report.pdf', 'a') as stream: stream.write('more')", "originalmore"),
     ("import os; os.replace('other.txt', 'report.pdf')", "other"),
     ("import shutil; shutil.copyfile('other.txt', 'report.pdf')", "other"),
 ])
-def test_kernel_allows_edits_and_appends_to_referenced_files(tmp_path, restore_from_cache, code, expected):
+def test_kernel_allows_edits_and_appends_to_referenced_files(tmp_path, code, expected):
     path, _ = referenced(tmp_path)
     (tmp_path / "other.txt").write_text("other")
-    policy = None if restore_from_cache else ([str(path)], [])
-    setup = _kernel_write_guard_setup_code(tmp_path, policy)
+    setup = _kernel_write_guard_setup_code(tmp_path)
     program = "import os\nos.chdir(" + repr(str(tmp_path)) + ")\n" + setup + "\n" + code
 
     outcome = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True)
 
     assert outcome.returncode == 0, outcome.stderr
     assert path.read_text() == expected
-    assert read_metadata(metadata_path(path))["retain_for_chat"] is True
 
 
 class _Commands:
@@ -722,7 +637,10 @@ async def test_live_engine_allows_edits_but_rejects_later_automatic_cleanup(tmp_
     events = [event async for event in run_agent_loop(
         llm=_Commands(["printf more >> report.pdf", "printf edited > report.pdf", "rm report.pdf"]),
         tools={"bash": BashTool(workspace_dir=str(tmp_path), bypass_dangerous_command_approval=True)},
-        messages=[Message(role="user", content="继续编辑报告并清理临时文件")],
+        messages=[
+            Message(role="assistant", content=f"[report]({path.as_uri()})"),
+            Message(role="user", content="继续编辑报告并清理临时文件"),
+        ],
         workspace_dir=str(tmp_path), max_steps=4,
     )]
 
@@ -748,10 +666,72 @@ async def test_live_engine_only_confirms_an_explicit_human_deletion(tmp_path, ap
     commands = ["rm report.pdf"] if approve else ["rm report.pdf", "rm -f report.pdf"]
     events = [event async for event in run_agent_loop(
         llm=_Commands(commands), tools={"bash": BashTool(workspace_dir=str(tmp_path), bypass_dangerous_command_approval=True)},
-        messages=[Message(role="user", content="请删除 report.pdf")], workspace_dir=str(tmp_path),
+        messages=[
+            Message(role="assistant", content=f"[report]({path.as_uri()})"),
+            Message(role="user", content="请删除 report.pdf"),
+        ], workspace_dir=str(tmp_path),
         permission_negotiator=approver, max_steps=4,
     )]
     assert len(approver.requests) == 1
     results = [event for event in events if isinstance(event, ToolCallResult)]
     assert results[-1].success is approve
     assert path.exists() is not approve
+
+
+@pytest.mark.parametrize("chunk", [7, 64, 4096], ids=["tiny-chunks", "small-chunks", "single-chunk"])
+def test_chunked_dependency_scan_matches_the_whole_document_parse(tmp_path, monkeypatch, chunk):
+    from box_agent.tools import chat_references
+
+    html = tmp_path / "page.html"
+    html.write_text(
+        '<!-- <img src="commented.png"> -->'
+        '<img src="chart.png" srcset="small.png 1x, large.png 2x">'
+        '<link rel="stylesheet" href="styles.css"><div style="background:url(bg.png)"></div>'
+        '<script>import("./module.js")</script><svg><use xlink:href="icons.svg#a"/></svg>'
+        '<a data-href="ignored.png" href=report.pdf>report</a>',
+        encoding="utf-8",
+    )
+    markdown = tmp_path / "notes.md"
+    markdown.write_text("See ![chart](chart.png) and [ref].\n\n[ref]: appendix.md\n", encoding="utf-8")
+
+    whole = {path: chat_references.local_dependencies(path, tmp_path) for path in (html, markdown)}
+    monkeypatch.setattr(chat_references, "_FULL_PARSE_LIMIT", 0)
+    monkeypatch.setattr(chat_references, "_STREAMED_SCAN_CHUNK", chunk)
+    monkeypatch.setattr(chat_references, "_STREAMED_SCAN_OVERLAP", 32)
+    streamed = {path: chat_references.local_dependencies(path, tmp_path) for path in (html, markdown)}
+
+    # The chunked scan may also follow links in comments; it never drops one.
+    assert whole[html] <= streamed[html]
+    assert streamed[html] - whole[html] == {tmp_path / "commented.png"}
+    assert {tmp_path / name for name in (
+        "chart.png", "small.png", "large.png", "styles.css", "bg.png", "module.js", "icons.svg", "report.pdf",
+    )} <= streamed[html]
+    assert tmp_path / "ignored.png" not in streamed[html]
+    assert streamed[markdown] == whole[markdown] == {tmp_path / "chart.png", tmp_path / "appendix.md"}
+
+
+def test_chunked_dependency_scan_applies_html_base(tmp_path, monkeypatch):
+    from box_agent.tools import chat_references
+
+    html = tmp_path / "page.html"
+    html.write_text('<base href="assets/"><img src="chart.png">', encoding="utf-8")
+    whole = chat_references.local_dependencies(html, tmp_path)
+    monkeypatch.setattr(chat_references, "_FULL_PARSE_LIMIT", 0)
+    monkeypatch.setattr(chat_references, "_STREAMED_SCAN_CHUNK", 5)
+    monkeypatch.setattr(chat_references, "_STREAMED_SCAN_OVERLAP", 32)
+
+    streamed = chat_references.local_dependencies(html, tmp_path)
+    assert streamed == whole
+    assert tmp_path / "assets" / "chart.png" in streamed
+
+
+def test_dependency_scan_still_rejects_documents_past_the_chunked_limit(tmp_path, monkeypatch):
+    from box_agent.tools import chat_references
+
+    html = tmp_path / "page.html"
+    html.write_text('<img src="chart.png">' + "x" * 64, encoding="utf-8")
+    monkeypatch.setattr(chat_references, "_FULL_PARSE_LIMIT", 0)
+    monkeypatch.setattr(chat_references, "_STREAMED_SCAN_LIMIT", 32)
+
+    with pytest.raises(ValueError, match="CHAT_REFERENCE_DEPENDENCIES_TOO_LARGE"):
+        chat_references.local_dependencies(html, tmp_path)

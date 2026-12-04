@@ -11,16 +11,23 @@ if TYPE_CHECKING:
     from .agent import Agent
 
 
-def prompt_fingerprint(prompt: Any) -> str:
+def prompt_fingerprint(prompt: Any, context: dict[str, Any] | None = None) -> str:
     value = [block if isinstance(block, dict) else block.model_dump(mode="json")
              for block in prompt]
+    # Keep the exact old hash for old/no-context requests and persisted revisions.
+    if context:
+        value = {"prompt": value, "input_context_v1": context}
     return sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-def effective_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def effective_events(
+    events: list[dict[str, Any]], *, checkpoint: Callable[[], None] | None = None,
+) -> list[dict[str, Any]]:
     """Resolve rewinds without importing events from a discarded future."""
     active: list[dict[str, Any]] = []
     for event in events:
+        if checkpoint is not None:
+            checkpoint()
         if event["type"] == "history/revise":
             if not all(isinstance(event["data"].get(key), str) and event["data"][key]
                        for key in ("revision_id", "previous_revision_id", "turn_id")):
@@ -83,32 +90,46 @@ async def revise_agent_history(
     agent: Agent, revision: dict[str, Any], *, cancelled: Callable[[], bool] | None = None,
 ) -> None:
     """Commit a checked prefix and restore the same live Agent from that prefix."""
+    from .kernel.tool_messages import (
+        InvalidToolHistory, _sanitize_dangling_tool_calls, validate_tool_history,
+    )
+    from .session_log import run_session_write
+    from .session_projection import SessionProjection
     from .skill_runtime import SkillRuntime
 
     log = agent.session_log
     if log is None:
         raise ValueError("HISTORY_LOG_UNAVAILABLE")
-    projection = log.replay(through_seq=revision["restore_through_seq"])
-    pending: set[str] = set()
-    for message in projection.messages:
-        for call in message.tool_calls or []:
-            pending.add(call.id)
-        if message.role == "tool":
-            if message.tool_call_id not in pending:
-                raise ValueError("HISTORY_TOOL_PAIR_INVALID")
-            pending.remove(message.tool_call_id)
-    if pending:
-        raise ValueError("HISTORY_TOOL_PAIR_INVALID")
+    projection = await run_session_write(log, log.replay, through_seq=revision["restore_through_seq"])
+    original = projection.messages
+    repaired = list(original)
+    _sanitize_dangling_tool_calls(repaired, fill_missing=False)
+    try:
+        validate_tool_history(repaired)
+    except InvalidToolHistory as exc:
+        raise ValueError("HISTORY_TOOL_PAIR_INVALID") from exc
     # Validate references before changing the durable or live session.
     candidate = SkillRuntime(agent.skill_runtime.loader, session_log=log)
     await candidate.arestore_records(projection.skills)
-    if cancelled is not None and cancelled():
-        raise ValueError("HISTORY_CANCELLED")
-    existing = any(event["type"] == "history/revise"
-                   and event["data"].get("turn_id") == revision["turn_id"]
-                   for event in log.events)
-    if not existing:
-        log.append("history/revise", revision)
-        log.flush()
-    agent.skill_runtime.clear_references()
-    agent.restore_session_projection(projection)
+
+    def commit_revision():
+        if cancelled is not None and cancelled():
+            raise ValueError("HISTORY_CANCELLED")
+        existing = any(event["type"] == "history/revise"
+                       and event["data"].get("turn_id") == revision["turn_id"]
+                       for event in log.events)
+        if not existing:
+            log.append("history/revise", revision)
+            if repaired != original:
+                log.replace_surface(repaired, turn=log.next_turn_number(), step=0)
+            log.flush()
+        restored = projection
+        if repaired != original:
+            restored = SessionProjection(
+                repaired, projection.goal, projection.plan, projection.todos,
+                projection.skills, projection.images, projection.model_round,
+            )
+        agent.skill_runtime.clear_references()
+        agent.restore_session_projection(restored)
+
+    await run_session_write(log, commit_revision)

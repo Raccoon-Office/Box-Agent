@@ -74,14 +74,11 @@ from box_agent.llm.model_routing import resolve_model_client
 from box_agent.llm.task_budgets import SMALL_TASK_MAX_OUTPUT_TOKENS
 from box_agent.schema import LLMProvider, Message
 from box_agent.session_trace import SessionTraceWriter, traced_session_turn
+from box_agent.payload_privacy import DiagnosticFormatter, private_payload_scope
 from box_agent.tools.base import Tool
 from box_agent.tools.browser_runtime_scope import set_browser_session_key
 from box_agent.tools.jupyter_tool import JupyterSandboxTool, SandboxStatusTool
-from box_agent.tools.mcp_loader import (
-    cleanup_mcp_connections,
-    get_all_mcp_tools,
-    reconnect_auth_failed_mcp_servers_if_token_changed,
-)
+from box_agent.tools.mcp_loader import cleanup_mcp_connections
 from box_agent.tools.skill_preload import (
     resolve_explicit_skill_invocation,
 )
@@ -107,7 +104,7 @@ from box_agent.tools.skill_execution_env import (
     bind_user_source_text,
     build_skill_execution_env,
 )
-from box_agent.tools.skill_scratch import cleanup_skill_scratch_dir
+from box_agent.tools.skill_scratch import acleanup_skill_scratch_dir
 from box_agent.trace_viewer import launch_trace_viewer
 from box_agent.utils import calculate_display_width
 from box_agent.project_context import (
@@ -119,7 +116,7 @@ from box_agent.project_context import (
 from box_agent.workspace_registry import WorkspaceRegistry, WorkspaceRegistryError
 from box_agent.session_log import SessionLog, default_session_root
 
-from box_agent.user_paths import state_path
+from box_agent.user_paths import box_agent_home, state_path
 
 
 _CLI_PROBE_MAX_OUTPUT_TOKENS = SMALL_TASK_MAX_OUTPUT_TOKENS
@@ -262,7 +259,16 @@ def _config_display_value(value: Any, parts: list[str]) -> Any:
     normalized = parts[1:] if parts[:1] == ["agent"] else parts
     if normalized[:2] == ["memory_external", "headers"]:
         return "****" if value else value
+    if normalized[:1] == ["memory_desktop"]:
+        return "****" if value else value
     return _mask_secret(value) if _is_secret_path(parts) else value
+
+
+@contextmanager
+def _cli_traced_turn(writer: SessionTraceWriter, *, content: str, desktop: bool):
+    """Use private diagnostic streams for desktop turns."""
+    with private_payload_scope(desktop), traced_session_turn(writer, content=content) as turn:
+        yield turn
 
 
 def _config_error_details(error: Exception) -> str:
@@ -539,37 +545,74 @@ class _QuietMemoryLogHandler(RotatingFileHandler):
 
 
 @contextmanager
-def _memory_file_logging() -> Iterator[None]:
-    """由 CLI 接管记忆日志，直到后台保存清理完成后恢复原有设置。"""
-    memory_logger = logging.getLogger("box_agent.memory")
-    previous = memory_logger.handlers, memory_logger.level, memory_logger.propagate
+def _cli_stderr_logging() -> Iterator[None]:
+    """Filter standalone stderr, including the root handler set up by provider SDKs."""
+    handlers = [
+        handler for handler in logging.root.handlers
+        if type(handler) is logging.StreamHandler and handler.stream is sys.stderr
+    ]
+    if logging.lastResort is not None and logging.lastResort.formatter is None:
+        handlers.append(logging.lastResort)
+    installed = []
+    try:
+        for handler in handlers:
+            previous = handler.formatter
+            formatter = DiagnosticFormatter(delegate=previous)
+            handler.setFormatter(formatter)
+            installed.append((handler, previous, formatter))
+        yield
+    finally:
+        for handler, previous, formatter in installed:
+            if handler.formatter is formatter:
+                handler.setFormatter(previous)
+
+
+@contextmanager
+def _quiet_file_logging(logger_name: str, file_prefix: str) -> Iterator[None]:
+    """把可选能力的诊断日志只写入文件，结束后恢复原有设置。"""
+    target_logger = logging.getLogger(logger_name)
+    previous = target_logger.handlers, target_logger.level, target_logger.propagate
     handler: logging.Handler = logging.NullHandler()
     try:
         # 按进程分文件，避免多个 CLI 同时轮转同一个文件。
-        log_path = state_path(f"log/memory_{os.getpid()}.log")
+        log_path = state_path(f"log/{file_prefix}_{os.getpid()}.log")
         log_path.parent.mkdir(parents=True, exist_ok=True)
         handler = _QuietMemoryLogHandler(
             log_path, maxBytes=5 * 1024 * 1024, backupCount=3,
             encoding="utf-8", delay=True,
         )
-        handler.setFormatter(logging.Formatter(
+        handler.setFormatter(DiagnosticFormatter(
             "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         ))
     except OSError:
-        # 无法创建日志目录时保持静默，不能因可选记忆能力阻断主任务。
+        # 无法创建日志目录时保持静默，不能因可选能力阻断主任务。
         pass
-    memory_logger.handlers = [handler]
-    memory_logger.setLevel(logging.INFO)
-    memory_logger.propagate = False
+    target_logger.handlers = [handler]
+    target_logger.setLevel(logging.INFO)
+    target_logger.propagate = False
     try:
         yield
     finally:
-        memory_logger.handlers, previous_level, memory_logger.propagate = previous
-        memory_logger.setLevel(previous_level)
+        target_logger.handlers, previous_level, target_logger.propagate = previous
+        target_logger.setLevel(previous_level)
         try:
             handler.close()
         except OSError:
             pass
+
+
+@contextmanager
+def _memory_file_logging() -> Iterator[None]:
+    """由 CLI 接管记忆日志，直到后台保存清理完成后恢复原有设置。"""
+    with _quiet_file_logging("box_agent.memory", "memory"):
+        yield
+
+
+@contextmanager
+def _skill_scratch_file_logging() -> Iterator[None]:
+    """临时目录不可用是非致命问题：CLI 只写诊断文件，不在终端提示。"""
+    with _quiet_file_logging("box_agent.tools.skill_scratch", "skill_scratch"):
+        yield
 
 
 def show_log_directory(open_file_manager: bool = True) -> None:
@@ -1316,7 +1359,11 @@ Examples:
         help="Open the offline developer viewer for session trace JSONL files",
     )
 
-    subparsers.add_parser("install-cua", help="Install the shared CuaDriver runtime for desktop control")
+    cua_install = subparsers.add_parser("install-cua", help="Install the CuaDriver runtime for desktop control")
+    cua_install.add_argument("--archive", type=Path, help="Local pinned macOS ARM64 Driver archive")
+    cua_install.add_argument("--manifest", type=Path, help="Matching Driver build receipt (driver-release.json)")
+    cua_install.add_argument("--allow-development-signature", action="store_true",
+                             help="Allow an explicitly supplied ad-hoc development release")
 
     # install-node subcommand
     node_parser = subparsers.add_parser(
@@ -1693,7 +1740,7 @@ async def cmd_doctor(json_output: bool = False) -> int:
 
 def _default_browsers_path() -> Path:
     """Default Chromium cache directory shared by CLI install and ACP runtime."""
-    return state_path('browsers')
+    return box_agent_home() / "browsers"
 
 
 def _playwright_env() -> dict[str, str]:
@@ -1778,8 +1825,9 @@ async def cmd_install_browser() -> None:
         print(f"{Colors.DIM}Install Node.js ≥ 18 first: https://nodejs.org/{Colors.RESET}")
         sys.exit(1)
 
-    browsers_path = Path(execution_env["PLAYWRIGHT_BROWSERS_PATH"])
-    browsers_path.mkdir(parents=True, exist_ok=True)
+    browsers_path = execution_env["PLAYWRIGHT_BROWSERS_PATH"]
+    if browsers_path != "0":
+        Path(browsers_path).mkdir(parents=True, exist_ok=True)
 
     print(f"{Colors.DIM}Target: {browsers_path}{Colors.RESET}")
     print(f"{Colors.DIM}Running: npx -y playwright install chromium (~200MB){Colors.RESET}\n")
@@ -1842,7 +1890,7 @@ def _ensure_user_mcp_config() -> Path:
     if target.exists():
         return target
 
-    example = Config.get_package_dir() / "config" / "mcp-example.json"
+    example = Config.get_bundled_config_dir() / "mcp-example.json"
     if example.exists():
         shutil.copy2(example, target)
     else:
@@ -1858,7 +1906,7 @@ def _enable_playwright_in_mcp(mcp_path: Path) -> None:
     servers = data.setdefault("mcpServers", {})
     entry = servers.get("playwright")
     if entry is None:
-        example_path = Config.get_package_dir() / "config" / "mcp-example.json"
+        example_path = Config.get_bundled_config_dir() / "mcp-example.json"
         example = json.loads(example_path.read_text(encoding="utf-8"))
         entry = example.get("mcpServers", {}).get("playwright")
         if entry is None:
@@ -2038,11 +2086,13 @@ async def run_agent(
     memory_log_scope = ExitStack()
 
     def _new_client(**kwargs):
+        kwargs.setdefault("context_window", config.llm.context_window)
         client = build_llm_client(**kwargs)
         owned_clients.append(client)
         return client
 
     try:
+        memory_log_scope.enter_context(_skill_scratch_file_logging())
         if config.agent.enable_memory:
             memory_log_scope.enter_context(_memory_file_logging())
         llm_client = _new_client(
@@ -2256,9 +2306,13 @@ async def run_agent(
                 if agent_session.skill_selector is None:
                     _sync_cli_cache_fingerprint_context()
                     return ()
-                new_prompt = agent_session.skill_selector.update(user_input, refresh=False)
-                if new_prompt is not None:
-                    _set_agent_system_prompt(new_prompt)
+                update_catalog = getattr(agent, "update_skill_catalog", None)
+                if callable(update_catalog):
+                    update_catalog(agent_session.skill_selector, user_input, refresh=False)
+                else:
+                    new_prompt = agent_session.skill_selector.update(user_input, refresh=False)
+                    if new_prompt is not None:
+                        _set_agent_system_prompt(new_prompt)
                 _sync_cli_cache_fingerprint_context()
                 return agent_session.skill_selector.matched_skill_names
 
@@ -2272,25 +2326,6 @@ async def run_agent(
                 if agent.skill_runtime is not None:
                     agent.skill_runtime.select((explicit.name,) if explicit else ())
                 _sync_cli_cache_fingerprint_context()
-
-            async def _refresh_mcp_after_auth_change() -> None:
-                results = await reconnect_auth_failed_mcp_servers_if_token_changed()
-                if not results:
-                    return
-                if not agent_session.config.tools.mcp.deferred_loading_enabled:
-                    register_mcp_tools(agent.tools, get_all_mcp_tools())
-                for result in results:
-                    name = result["name"]
-                    if result.get("success"):
-                        print(
-                            f"{Colors.GREEN}✅ Reconnected MCP server '{name}' "
-                            f"after login token refresh{Colors.RESET}"
-                        )
-                    else:
-                        print(
-                            f"{Colors.YELLOW}⚠️  MCP reconnect failed for '{name}': "
-                            f"{result.get('error') or 'unknown error'}{Colors.RESET}"
-                        )
 
             # Diagnostics and kernel runs use the same logical Session identity.
             trace_session_id = logical_session_id
@@ -2330,7 +2365,6 @@ async def run_agent(
                 loaded_mcp_tools = await await_mcp_tools(mcp_task)
                 if not agent_session.config.tools.mcp.deferred_loading_enabled:
                     register_mcp_tools(agent.tools, loaded_mcp_tools)
-                await _refresh_mcp_after_auth_change()
                 await _select_cli_skills(task)
                 _apply_skill_filter(task)
                 agent_session.source_text = bind_user_source_text(
@@ -2352,7 +2386,10 @@ async def run_agent(
                     no_progress_limit=agent_session.config.agent.goal_autopilot_no_progress_turns,
                 )
                 try:
-                    with traced_session_turn(trace_writer, content=task) as traced_turn:
+                    with _cli_traced_turn(
+                        trace_writer, content=task,
+                        desktop=agent_session.config.agent.memory_backend_type == "desktop",
+                    ) as traced_turn:
                         async with memory_user_turn(
                             agent_session, user_text=task, session_id=logical_session_id,
                             turn_id=traced_turn.turn_id,
@@ -2414,7 +2451,7 @@ async def run_agent(
                     _save_cli_goal()
                     if agent_session.skill_scratch_dir is not None:
                         try:
-                            cleanup_skill_scratch_dir(agent_session.skill_scratch_dir)
+                            await acleanup_skill_scratch_dir(agent_session.skill_scratch_dir)
                         except Exception as cleanup_error:
                             print(
                                 f"{Colors.YELLOW}⚠️  Failed to clean Skill scratch: "
@@ -2679,7 +2716,6 @@ async def run_agent(
                     loaded_mcp_tools = await await_mcp_tools(mcp_task)
                     if not agent_session.config.tools.mcp.deferred_loading_enabled:
                         register_mcp_tools(agent.tools, loaded_mcp_tools)
-                    await _refresh_mcp_after_auth_change()
                     mcp_task = None  # clear so we don't re-await the cached result each turn
 
                     print(
@@ -2744,7 +2780,10 @@ async def run_agent(
                     esc_thread.start()
 
                     try:
-                        with traced_session_turn(trace_writer, content=user_input) as traced_turn:
+                        with _cli_traced_turn(
+                            trace_writer, content=user_input,
+                            desktop=agent_session.config.agent.memory_backend_type == "desktop",
+                        ) as traced_turn:
                             agent_task = asyncio.create_task(
                                 _run_session_turn(
                                     agent_session,
@@ -2781,7 +2820,7 @@ async def run_agent(
                         _save_cli_goal()
                         if agent_session.skill_scratch_dir is not None:
                             try:
-                                cleanup_skill_scratch_dir(agent_session.skill_scratch_dir)
+                                await acleanup_skill_scratch_dir(agent_session.skill_scratch_dir)
                             except Exception as cleanup_error:
                                 print(
                                     f"{Colors.YELLOW}⚠️  Failed to clean Skill scratch: "
@@ -2834,6 +2873,7 @@ async def run_agent(
                 memory_log_scope.close()
 
 
+@_cli_stderr_logging()
 def main() -> int:
     """Main entry point for CLI"""
     # Parse command line arguments
@@ -2884,17 +2924,26 @@ def main() -> int:
         return 0
 
     if args.command == "install-cua":
-        from box_agent.tools.cua_install import install_cua
+        from tarfile import TarError
+        from zipfile import BadZipFile
+
+        from box_agent.tools.cua_install import install_cua, supports_pinned_release
         try:
             print("Preparing CuaDriver (reuse verified installation or download)...", flush=True)
-            driver = install_cua()
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            driver = install_cua(archive=args.archive, manifest=args.manifest,
+                                 allow_development=args.allow_development_signature)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, TarError, BadZipFile) as error:
             print(f"CUA installation failed: {error}")
+            if isinstance(error, RuntimeError) and not args.archive:
+                print("For a source-pinned build, use install-cua --archive <package> --manifest <receipt>.")
             return 1
         print(f"CuaDriver ready: {driver}")
         if sys.platform == "darwin":
             print(f'Grant system permissions before use: "{driver}" permissions grant')
-        print("Restart Box-Agent to discover the installed driver.")
+        if supports_pinned_release():
+            print("Restart Box-Agent to discover the installed driver.")
+        else:
+            print("Installed the standalone Driver. The pinned Box-Agent CUA release requires macOS ARM64.")
         return 0
 
     workspace_dir = _workspace_from_args(args)

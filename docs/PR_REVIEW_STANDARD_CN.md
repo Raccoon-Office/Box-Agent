@@ -33,10 +33,13 @@ Preflight 在 detached 临时 worktree 中校验准确的 PR Head SHA，默认�
 ```bash
 uv sync --frozen --all-extras
 uv run python -m compileall -q box_agent
-uv run pytest tests/ -q --tb=short \
-  --deselect tests/test_mcp.py::test_connection_timeout_on_unreachable_server
+bash general_review/ci/test.sh
 uv build
 ```
+
+测试入口与 GitHub CI 共用，按文件分配至最多 4 个 worker，输出最慢的 20 个阶段；
+测试范围和既有超时用例排除不变。需要串行排查时设置
+`PYTEST_XDIST_AUTO_NUM_WORKERS=0`；局部迭代仍直接运行相关 pytest 文件。
 
 首个失败步骤阻止后续步骤和 Review Agent。代码失败或超时写入 GitHub
 `failure`；基础设施故障写入 `error` 并按策略重试。同一仓库、PR、Head SHA
@@ -87,6 +90,14 @@ Review Agent 必须按以下顺序工作：
 
 Review Agent 默认只读。除非任务明确要求修复，否则不得提交代码、推送分支、
 修改 PR 或改变 GitHub 状态。
+
+### 4.1 G2 投票模式（可选）
+
+`general_review/vote/review.py` 以“多个视角并行找问题 + 独立验证代理逐条投票”的方式
+执行 G2。只有确认票达到请求验证者数量三分之二（Standard 2/3，Deep 4/5）的 finding
+才会发出；有确认票但未达阈值的 P0/P1，以及没有任何有效验证票的 P0–P2，列入“存疑·需人工复核”，不阻塞。计票、严重级别、
+Pre-existing 标签和 Verdict 均由代码确定，沿用第 8 节格式与第 9 节规则；任一代理失败、Proof 未经
+proof 视角核验、或有已确认的 P0–P2 被标为 Pre-existing 时，结论不会是 `APPROVE`。审查代理只读，该工具不随包发布。详见 `general_review/vote/README.md`。
 
 ## 5. Ownership 与架构边界
 
@@ -218,8 +229,7 @@ git diff --check
 uv run python -m compileall -q box_agent
 
 # 完整 Preflight 测试命令
-uv run pytest tests/ -q --tb=short \
-  --deselect tests/test_mcp.py::test_connection_timeout_on_unreachable_server
+bash general_review/ci/test.sh
 
 # 常见聚焦测试
 uv run pytest tests/test_core.py -q

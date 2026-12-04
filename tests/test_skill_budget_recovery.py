@@ -3,13 +3,18 @@
 from dataclasses import replace
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from box_agent.context_input import DefaultContextEngine
+from box_agent.desktop_memory.visibility import DesktopInputGuard
 from box_agent.events import DoneEvent, ErrorEvent, StepStart, StopReason, SummarizationEvent
 from box_agent.hooks import BaseHook
-from box_agent.kernel.context_engine import _fallback_context_estimate, skill_reference_budget_chars
+from box_agent.kernel.context_engine import (
+    _fallback_context_estimate, request_input_tokens, skill_reference_budget_chars,
+)
+from box_agent.memory import MemoryHistory
 from box_agent.runtime import run_agent_loop
 from box_agent.schema import FunctionCall, LLMResponse, Message, StreamEvent, ToolCall, TokenUsage
 from box_agent.session_log import SessionLog
@@ -17,7 +22,7 @@ from box_agent.skill_context import SkillReferenceContext
 from box_agent.skill_runtime import SkillRuntime
 from box_agent.tools.engine.preparation import prepare_tools
 from box_agent.tools.engine.engine import DefaultToolEngine
-from box_agent.tools.base import Tool
+from box_agent.tools.base import Tool, ToolInvocationContext
 from box_agent.tools.skill_loader import SkillLoader
 from box_agent.tools.skill_tool import GetSkillTool
 
@@ -79,6 +84,77 @@ def test_host_and_paged_tool_share_the_safe_input_budget(runtime):
     assert page.raw_output["skill_reference"]["has_more"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_followup", [False, True])
+async def test_skill_read_uses_guarded_history_and_reserves_late_followup(runtime, late_followup):
+    preload = "P" * 15400
+    memory = MemoryHistory("desktop", ("authorized",))
+    guard = DesktopInputGuard(lambda *_: None, lambda size: preload[:size], history=memory)
+    engine = DefaultContextEngine()
+    engine.configure_run(skill_engine=runtime)
+    engine.bind_memory(SimpleNamespace(model_input_guard=guard, memory_history=memory))
+    tool = GetSkillTool(runtime.loader)
+    prepared_tools = prepare_tools([tool])
+    history = [
+        Message(role="system", content="BASE"),
+        Message(role="user", content="X" * 93500),
+        memory.message(preload),
+    ]
+    request = engine.prepare_request(history, prepared_tools=prepared_tools, token_limit=90000)
+
+    assert request.blocked_reason is None
+    assert request_input_tokens(history, prepared_tools.definitions) > 90000
+    assert request_input_tokens(request.messages, prepared_tools.definitions) + 1024 < 90000
+    assert preload not in str(request.messages)
+    history.append(Message(role="assistant", content="", tool_calls=[ToolCall(
+        id="read-demo", type="function",
+        function=FunctionCall(name="get_skill", arguments={"skill_name": "demo"}),
+    )]))
+    if late_followup:
+        engine.reserve_followup([{"type": "text", "text": "late input " * 2000}])
+
+    result = await tool.invoke(
+        {"skill_name": "demo"}, context=ToolInvocationContext(skill_reader=engine.tool_reader),
+    )
+
+    if late_followup:
+        assert not result.success
+        assert result.raw_output["code"] == "SKILL_CONTEXT_BUDGET"
+        assert runtime.turn_deliveries == {}
+    else:
+        assert result.success, result.error
+        assert "EXACT_METHOD_BODY" in result.model_context
+        history.append(Message(
+            role="tool", name="get_skill", tool_call_id="read-demo", content=result.model_context,
+        ))
+        next_request = engine.prepare_request(history, prepared_tools=prepared_tools, token_limit=90000)
+        assert next_request.blocked_reason is None
+        assert request_input_tokens(next_request.messages, prepared_tools.definitions) <= 90000
+    # Optional input projection must not rewrite durable history.
+    assert preload in history[2].content
+
+
+def test_near_limit_selected_skill_pages_without_blocking_final_request(runtime):
+    llm = SimpleNamespace(estimate_text_tokens=lambda text: len(text.encode("utf-8")))
+    engine = DefaultContextEngine(llm=llm)
+    engine.configure_run(skill_engine=runtime)
+    tool = GetSkillTool(runtime.loader)
+    prepared_tools = prepare_tools([tool])
+    history = [Message(role="user", content="请继续处理任务。 " * 1000)]
+    base_input = request_input_tokens(history, prepared_tools.definitions, llm=llm)
+    runtime.select(["demo"])
+
+    blocked = engine.prepare_request(history, prepared_tools=prepared_tools, token_limit=base_input + 1024)
+    assert blocked.budget_blocked and blocked.required_reference_tokens > 0
+    limit = base_input + 1024 + blocked.required_reference_tokens
+    request = engine.prepare_request(history, prepared_tools=prepared_tools, token_limit=limit)
+
+    assert request.blocked_reason is None
+    assert "Selected Skills need paged reading" in str(request.messages)
+    assert "EXACT_METHOD_BODY" not in str(request.messages)
+    assert request_input_tokens(request.messages, prepared_tools.definitions, llm=llm) <= limit
+
+
 def test_declared_transient_cost_is_reserved_for_projection_and_batch_reads(runtime):
     engine = DefaultContextEngine()
     engine.configure_run(skill_engine=runtime)
@@ -111,7 +187,7 @@ def test_consecutive_skill_pages_charge_schemas_images_overlays_and_pending_enve
     transient = Message(role="user", content=[{
         "type":"input_image", "media_type":"image/png", "data":"aGVsbG8=", "width":1, "height":1,
     }])
-    engine.prepare_request(history, prepared_tools=prepare_tools([tool]), token_limit=7000, output_tokens=64000,
+    engine.prepare_request(history, prepared_tools=prepare_tools([tool]), token_limit=9500, output_tokens=64000,
         extra_messages=(extra,), transient_message=transient, transient_tokens=2500)
     calls = [ToolCall(id=f"read-{index}", type="function", function=FunctionCall(
         name="get_skill", arguments={"skill_name":"demo", "offset":index * 20})) for index in range(3)]
@@ -125,11 +201,14 @@ def test_consecutive_skill_pages_charge_schemas_images_overlays_and_pending_enve
     assert page.raw_output["skill_reference"]["has_more"]
     actual = _fallback_context_estimate([*history, extra, transient, Message(role="user", content=followup)], {tool.name:tool})
     declared_reserve = 2500 - _fallback_context_estimate([transient], {})
-    assert actual + declared_reserve + 1024 <= 7000
+    assert actual + declared_reserve + 1024 <= 9500
 
 
 class Provider:
     max_output_tokens = 64000
+
+    def estimate_text_tokens(self, text):
+        return len(text.encode("utf-8")) // 3
 
     def __init__(self, *, summary_available=True):
         self.requests = []
@@ -137,8 +216,6 @@ class Provider:
         self.summary_available = summary_available
 
     async def generate(self, messages, **kwargs):
-        if kwargs.get("call_kind") == "turn_continuation_judge":
-            return LLMResponse(content='{"continue":false}', finish_reason="stop")
         assert kwargs.get("call_kind") == "context_summary"
         self.summary_calls += 1
         if not self.summary_available:
@@ -161,7 +238,7 @@ class StepHook(BaseHook):
     async def on_step_start(self, *, step, max_steps): self.steps.append(step)
 
 
-def crowded_history(runtime, *, prior_read=False):
+def crowded_history(runtime, *, prior_read=False, summary_fits=False):
     history = [Message(role="system", content="BASE"), Message(role="user", content="old task")]
     if prior_read:
         context = SkillReferenceContext(runtime)
@@ -172,7 +249,11 @@ def crowded_history(runtime, *, prior_read=False):
                 function=FunctionCall(name="get_skill", arguments={"skill_name":"demo"}))]),
             Message(role="tool", name="get_skill", tool_call_id="old-read", content=read.model_context),
         ])
-    history.append(Message(role="assistant", content="old execution " * 18000))
+    history.append(Message(
+        role="assistant", content="old execution " * (3000 if summary_fits else 18000),
+        # Most of the measured context is the removable assistant output.
+        usage=TokenUsage(prompt_tokens=6000, completion_tokens=18000, total_tokens=24000) if summary_fits else None,
+    ))
     history.extend(Message(role="assistant", content=f"recent result {index}") for index in range(6))
     history.append(Message(role="user", content="continue the current task"))
     runtime.begin_turn()
@@ -180,7 +261,12 @@ def crowded_history(runtime, *, prior_read=False):
 
 
 @pytest.mark.asyncio
-async def test_loop_compacts_once_and_reprojects_without_trusting_old_read_facts(runtime, monkeypatch):
+async def test_loop_compacts_once_and_reuses_restored_skill_text(runtime, monkeypatch):
+    from box_agent.kernel import context_engine
+
+    # Force the summary instruction over budget regardless of the current tool schemas.
+    monkeypatch.setattr(context_engine, "_SUMMARY_REQUEST",
+                        context_engine._SUMMARY_REQUEST + "\n" + "summary instruction " * 512)
     history = crowded_history(runtime, prior_read=True)
     runtime.select(["demo"])
     tool = GetSkillTool(runtime.loader)
@@ -203,34 +289,39 @@ async def test_loop_compacts_once_and_reprojects_without_trusting_old_read_facts
         skill_engine=runtime, token_limit=limit, max_steps=1, hooks=[hook])]
     assert len(provider.requests) == 1
     assert projections[0].blocked_reason
-    assert projections[-1].references and not projections[-1].blocked_reason
+    assert not projections[-1].references and not projections[-1].blocked_reason
     assert not failed_commits
-    assert len([event for event in events if isinstance(event, SummarizationEvent)]) == 1
-    # Adding the summary instruction would exceed the safe input budget;
-    # the bounded fallback must recover without sending that request.
-    assert provider.summary_calls == 0
+    compaction, = [event for event in events if isinstance(event, SummarizationEvent)]
+    # The oversized first candidate is trimmed before the sole summary call.
+    assert compaction.head_truncated and provider.summary_calls == 1
     assert len([event for event in events if isinstance(event, StepStart)]) == 1 and hook.steps == [1]
     assert not any(isinstance(event, ErrorEvent) for event in events)
     assert "EXACT_METHOD_BODY" in str(provider.requests[0])
     assert not any(message.tool_call_id == "old-read" for message in provider.requests[0])
     assert _fallback_context_estimate(provider.requests[0], {tool.name:tool}) + 1024 <= limit
-    assert runtime.turn_deliveries["demo"]["complete"]
+    assert not runtime.turn_deliveries  # The restored body is not another invocation.
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("summary_available", [True, False])
-async def test_loop_selected_body_recovers_with_summary_or_unavailable_summary_fallback(runtime, summary_available):
+async def test_selected_skill_is_delivered_only_after_successful_summary_service(runtime, summary_available):
     runtime.loader.get_skill("demo").skill_path.write_text(
         "---\nname: demo\ndescription: example\n---\nEXACT_METHOD_BODY\n" + "method line\n" * 2500)
     runtime.select(["demo"])
-    history = crowded_history(runtime)
+    history = crowded_history(runtime, summary_fits=True)
     provider = Provider(summary_available=summary_available)
     events = [event async for event in run_agent_loop(llm=provider, messages=history, tools={},
         skill_engine=runtime, token_limit=24000, max_steps=1)]
-    assert provider.summary_calls == 1 and len(provider.requests) == 1
+    assert provider.summary_calls == 1
     compactions = [event for event in events if isinstance(event, SummarizationEvent)]
-    assert len(compactions) == 1
-    assert compactions[0].mode == ("summary" if summary_available else "fallback")
+    if not summary_available:
+        error, = [event for event in events if isinstance(event, ErrorEvent)]
+        assert "summary channel unavailable" in error.message
+        assert events[-1].stop_reason == StopReason.ERROR
+        assert not compactions and not provider.requests and not runtime.turn_deliveries
+        return
+    assert len(provider.requests) == len(compactions) == 1
+    assert compactions[0].mode == "summary"
     assert "EXACT_METHOD_BODY" in str(provider.requests[0])
     assert _fallback_context_estimate(provider.requests[0], {}) + 1024 <= 24000
     assert runtime.turn_deliveries["demo"]["complete"]
@@ -264,7 +355,7 @@ async def test_loop_budget_recovery_preserves_summary_cancellation(runtime):
     runtime.loader.get_skill("demo").skill_path.write_text(
         "---\nname: demo\ndescription: example\n---\n" + "method line\n" * 2500)
     runtime.select(["demo"])
-    history = crowded_history(runtime)
+    history = crowded_history(runtime, summary_fits=True)
 
     class CancelledSummary(Provider):
         async def generate(self, messages, **kwargs):
@@ -280,13 +371,13 @@ async def test_loop_budget_recovery_preserves_summary_cancellation(runtime):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_at,history_lines,skill_lines", [
-    ("summary_return", 18000, 2500),
-    ("summarization_event", 18000, 2500),
+    ("summary_return", 3000, 2500),
+    ("summarization_event", 3000, 2500),
     ("step_hook", 1, 2500),
     ("step_hook", 4000, 2500),
     ("step_event", 4000, 2500),
-    ("summary_return", 18000, 30000),
-    ("summarization_event", 18000, 30000),
+    ("summary_return", 3000, 30000),
+    ("summarization_event", 3000, 30000),
 ])
 async def test_loop_cancellation_before_request_commit_never_delivers(
     runtime, tmp_path, cancel_at, history_lines, skill_lines,
@@ -294,7 +385,7 @@ async def test_loop_cancellation_before_request_commit_never_delivers(
     runtime.loader.get_skill("demo").skill_path.write_text(
         "---\nname: demo\ndescription: example\n---\nEXACT_METHOD_BODY\n" + "method line\n" * skill_lines)
     runtime.select(["demo"])
-    history = crowded_history(runtime)
+    history = crowded_history(runtime, summary_fits=cancel_at in {"summary_return", "summarization_event"})
     history[2].content = "old execution " * history_lines
     cancelled = False
 
@@ -399,7 +490,7 @@ async def test_loop_unrecoverable_selection_compacts_at_most_once_and_never_deli
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["compaction/summary", "compaction/flush", "request/context", "request/flush"])
+@pytest.mark.parametrize("failure", ["compaction/end", "compaction/flush", "request/context", "request/flush"])
 async def test_loop_recovery_write_failure_propagates_without_skill_delivery(runtime, tmp_path, failure):
     history = crowded_history(runtime)
     runtime.select(["demo"])

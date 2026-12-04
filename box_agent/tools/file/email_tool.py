@@ -8,7 +8,12 @@ from email.errors import MessageError
 from typing import Any
 
 from ..base import ToolInvocationContext, ToolResult, check_tool_cancellation
-from ..file_change_receipts import FileWriteInvocationContext, destination_lock, file_change_result
+from ..file_change_receipts import (
+    FileWriteInvocationContext,
+    acapture_before_bytes,
+    destination_lock,
+    file_change_result,
+)
 from ..safety import builtin_skill_write_error, validate_path_in_workspace
 from .email_parser import MAX_EMAIL_BYTES, EmailAttachment, ParsedEmail, parse_email
 from .read_tool import ReadTool, _blocked_device_error
@@ -169,7 +174,7 @@ class ExtractEmailAttachmentTool(_EmailFileTool):
             async with destination_lock(target):
                 if self._resolve_file_path(output_path).resolve() != target:
                     raise ValueError("Attachment output path changed; retry with a stable path.")
-                for error in (_blocked_device_error(target), builtin_skill_write_error(target)):
+                for error in (_blocked_device_error(target), builtin_skill_write_error(target, self._builtin_skills_dir)):
                     if error:
                         return ToolResult(success=False, error=error)
                 if isinstance(context, FileWriteInvocationContext) and context.validate_write_target:
@@ -187,6 +192,7 @@ class ExtractEmailAttachmentTool(_EmailFileTool):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with target.open("xb") as stream:
                     stream.write(item.data)
+                await acapture_before_bytes(target, None, check_cancellation=False)
                 result = {"source_sha256": digest, "extracted_path": str(target),
                           "attachment": _attachment_metadata(attachment_index, item)}
                 return file_change_result(

@@ -1,7 +1,10 @@
+import json
+from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Literal
+from functools import cached_property
+from typing import Any, ClassVar, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 
 class LLMProvider(str, Enum):
@@ -65,6 +68,18 @@ class ToolCall(BaseModel):
     function: FunctionCall
 
 
+@dataclass(frozen=True, slots=True)
+class RequestUsageSnapshot:
+    """Measured-request fingerprints, private to runtime and Session Log replay."""
+
+    route: str
+    history: tuple[str, ...]
+    tools: dict[str, str]
+    request_only: tuple[str, ...] = ()
+    local_input_tokens: int | None = None
+    local_reply_tokens: int | None = None
+
+
 class TokenUsage(BaseModel):
     """Token usage statistics from one real provider response."""
 
@@ -80,6 +95,10 @@ class TokenUsage(BaseModel):
     cache_creation_input_tokens: int = Field(default=0, exclude=True)
     cache_read_input_tokens: int = Field(default=0, exclude=True)
     cache_read_input_tokens_reported: bool = Field(default=False, exclude=True)
+    # OpenAI-compatible routes supply one authoritative total for both metering and context.
+    _prefer_reported_total: bool = PrivateAttr(default=False)
+    _request_snapshot: RequestUsageSnapshot | None = PrivateAttr(default=None)
+    _request_route_unverified: bool = PrivateAttr(default=False)
 
     def reported_usage(self) -> dict[str, int]:
         """Return provider totals with cache reads when the provider reported them."""
@@ -95,6 +114,8 @@ class TokenUsage(BaseModel):
     def context_tokens(self) -> int:
         """Return the complete context size represented by this response."""
 
+        if self._prefer_reported_total:
+            return self.total_tokens
         explicit = (
             self.input_tokens
             + self.cache_creation_input_tokens
@@ -110,22 +131,107 @@ class TokenUsage(BaseModel):
 class Message(BaseModel):
     """Chat message."""
 
+    # Request traces and byte estimates consume the rendered content.
+    # Session Log writes retain the additional material used to reconstruct it.
+    PROJECTION_METADATA: ClassVar[frozenset[str]] = frozenset({
+        "host_connector_status", "earlier_user_messages", "skill_compaction_ranges",
+        "compaction_node", "summary_body", "summary_visible_from", "summary_latest_full",
+        "fallback_user_count", "omitted_ranges", "user_browser_tab",
+    })
     role: str  # "system", "user", "assistant", "tool"
     source: Literal["user", "runtime"] = Field(default="user", exclude=True)
+    runtime_kind: Literal["skill_catalog", "tool_descriptions", "compaction_notice"] | None = None
     content: str | list[dict[str, Any]]  # Can be string or list of content blocks
     thinking: str | None = None  # Extended thinking content for assistant messages
     tool_calls: list[ToolCall] | None = None
     tool_call_id: str | None = None
     name: str | None = None  # For tool role
     usage: TokenUsage | None = None
+    # Semantic tool projections and delivery diagnostics have already been
+    # bounded. Preserve their first-send budget decision across Session Log replay.
+    tool_result_budget_exempt: bool | None = None
+    # Reconstructed from the main request/header sequence on replay. A provider
+    # may have received this result even when no assistant reply was committed.
+    _tool_result_submitted: bool = PrivateAttr(default=False)
     # Estimated request-only input included in this response's provider usage
     # but intentionally absent from the next durable request. Persist the
     # numeric adjustment so context estimation remains correct after resume.
     request_only_input_tokens: int = Field(default=0, ge=0)
+    # Connector-issued tab identity from a successful host-dispatched user Browser operation.
+    user_browser_tab: str | None = None
+    # Current trusted host snapshot, even when unchanged and omitted from text.
+    # Persist for change detection/recovery; never infer state from user XML.
+    host_connector_status: str | None = None
+    # Durable original input and resource associations; only ContextEngine
+    # derives the provider view. Older messages have no such record.
+    input_facts: dict[str, Any] | None = None
+    # Original user texts carried across compaction boundaries by the Session Log.
+    # Only the bounded rendering in content is sent to the model.
+    earlier_user_messages: list[str] | None = None
+    # Durable compaction structure. Only the rendering in content is sent to the model.
+    compaction_node: Literal["summary_head", "fallback_head", "appended"] | None = None
+    summary_body: str | None = None
+    # Archive entries before this index are hidden. A latest user original
+    # can be rendered in full even when earlier entries are bounded.
+    summary_visible_from: int | None = None
+    summary_latest_full: bool | None = None
+    # Last N entries in a mixed fallback head are separate user anchors.
+    fallback_user_count: int | None = None
+    omitted_ranges: list[tuple[int, int]] | None = None
+    # Verified source identity and line/text spans in an [Invoked Skills]
+    # runtime message. Persist for coverage checks after Session Log replay.
+    skill_compaction_ranges: tuple[dict[str, Any], ...] | None = None
     # Request-only multimodal overlays may carry raw image bytes to a provider
     # without persisting them in durable traces. Excluded from serialization so
     # this remains an internal observability directive.
     trace_redact_content: bool = Field(default=False, exclude=True)
+
+    # Store these projection positions in __dict__ so they survive copies
+    # without affecting Pydantic message equality or serialized model fields.
+    @cached_property
+    def _surface_seq(self) -> int | None:
+        """Sequence of the log event that currently occupies this position."""
+        return None
+
+    @cached_property
+    def _image_ids(self) -> tuple[str, ...]:
+        """Image occurrences owned by this message, preserved across copies."""
+        return ()
+
+    @cached_property
+    def _compacted_tail_length(self) -> int | None:
+        """Number of retained nodes with obsolete usage before a plan is replayed."""
+        return None
+
+    @cached_property
+    def _legacy_compaction_append(self) -> bool:
+        """A pre-format-2 writer restored this runtime message during compaction."""
+        return False
+
+    def model_content(self) -> str | list[dict[str, Any]]:
+        """Render model input while preserving the original message for replay."""
+        if self.role == "user" and isinstance(self.content, list):
+            # Attachment-only turns may include an empty composer text block.
+            blocks = [
+                block for block in self.content
+                if block.get("type") != "text" or block.get("text") != ""
+            ]
+            return blocks or self.content
+
+        # The date record already has a durable name in the Session Log.
+        runtime_kind = self.runtime_kind or ("current_date" if self.name == "current_date" else None)
+        if (self.role == "user" and self.source == "runtime"
+                and runtime_kind is not None and isinstance(self.content, str)):
+            if runtime_kind == "tool_descriptions":
+                try:
+                    descriptor = json.loads(self.content)
+                except json.JSONDecodeError:
+                    descriptor = None
+                if isinstance(descriptor, dict):
+                    descriptor.update(source=self.source, runtime_kind=runtime_kind)
+                    return json.dumps(descriptor, ensure_ascii=False)
+            return f"[Host runtime reference source=runtime kind={runtime_kind}]\n{self.content}"
+        return self.content
 
 
 class LLMResponse(BaseModel):

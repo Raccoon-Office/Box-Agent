@@ -14,6 +14,8 @@ import tempfile
 from pathlib import Path
 from typing import BinaryIO
 
+from scripts.mac_build_preflight import check_node_environment, check_disk_space, assert_ppt_native_packages
+
 ARCHES = ("arm64", "x64")
 MACH_O_MAGICS = {
     b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",
@@ -165,6 +167,7 @@ def validate_runtime(work_dir: Path, version: str, arch: str) -> dict[str, objec
         raise ValueError(f"Runtime manifest does not match {version}/darwin-{arch}/ACP-only")
     if (runtime / "VERSION").read_text(encoding="utf-8").strip() != version:
         raise ValueError("Runtime VERSION mismatch")
+    assert_ppt_native_packages(runtime / "skills/presentation-design/skills/sn-ppt-dsl", arch)
     if any((runtime / name).exists() for name in ("runtime", "runtimes")):
         raise ValueError("ACP-only macOS runtime must not bundle stable Python/Node runtimes")
     native_files = []
@@ -224,6 +227,8 @@ def build_macos_runtimes(
     project_root = project_root.resolve()
     output_dir = output_dir.resolve()
     assert_new_output(output_dir, version)
+    print("[mac-preflight] " + json.dumps(check_node_environment(project_root)), flush=True)
+    check_disk_space(output_dir)
     # Do not resolve Python symlinks: doing so would bypass pyvenv.cfg and lose its dependencies.
     pythons = {
         "arm64": Path(arm_python or project_root / ".venv/bin/python").expanduser().absolute(),
@@ -261,6 +266,7 @@ def build_macos_runtimes(
         source_hash = snapshot_source(project_root, source)
         records, staged = [], []
         for arch in ARCHES:
+            check_disk_space(output_dir)
             work_dir = stage / arch
             work_dir.mkdir()
             subprocess.run(

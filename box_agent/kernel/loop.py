@@ -26,7 +26,9 @@ from typing import Any, Callable, Final
 from urllib.parse import urlsplit
 
 from ..cache_fingerprint import build_cache_fingerprint
-from ..config import AgentConfig, ToolLimitsConfig
+from ..tools.completion_checks import CompletionChecks, CompletionContext
+from ..config import AgentConfig, OUTPUT_RESERVE_CAP_TOKENS, ToolLimitsConfig
+from ..llm.capabilities import bound_context_token_limit, model_context_window
 from ..context_resources import (
     ContextResourceLedger,
 )
@@ -54,11 +56,25 @@ from ..events import (
     ToolCallResult,
 )
 from .context_engine import (
+    ContextTokenCalibration,
     REQUEST_INPUT_HEADROOM_TOKENS,
-    _fallback_context_estimate,
+    _calibrated_context_estimate,
     _estimate_context_from_latest_response,
-    _is_compaction_metadata,
+    _fallback_context_estimate,
+    _is_real_user_message,
+    _local_message_tokens,
+    _session_log_hint,
     _validate_transient_followup_result,
+    accepts_request_output_tokens,
+    capture_request_usage,
+    context_text_counter,
+    reported_input_tokens,
+    request_input_tokens,
+    request_output_room,
+)
+from .context_types import (
+    CompactionInput, CompactionOutcome, ContextCompactionState, InitialContextTransition,
+    RequestInputMeasurement, project_ordered_history,
 )
 from .ports import KernelServices
 from .tool_messages import ToolMessageCommitter, session_log_messages
@@ -73,11 +89,16 @@ from .stream_controller import (
     stream_with_activity as _kernel_stream_with_activity,
 )
 from .tool_messages import (
+    InvalidToolHistory,
     _cleanup_incomplete_messages,
     _sanitize_dangling_tool_calls,
+    valid_tool_call_ids,
+    validate_tool_history,
 )
 from ..logger import AgentLogger
-from ..session_log import SessionLogReplayError
+from ..payload_privacy import redact_diagnostic_text
+from ..session_log import SessionLogCorrupted, SessionLogReplayError, run_session_write
+from ..session_projection import mark_submitted_tool_results
 from ..llm.debug_logging import reset_llm_debug_sink, set_llm_debug_sink
 from ..loop_guards import (
     EMPTY_ARGS_LIMIT,
@@ -110,7 +131,34 @@ LLM_PROVIDER_STALE_SECONDS: Final[float] = (
     _DEFAULT_AGENT_CONFIG.provider_stale_seconds
 )
 MAX_PROVIDER_STALE_RECOVERIES: Final[int] = 3
+MAX_CONTEXT_COMPACTION_ATTEMPTS: Final[int] = 3
+MAX_REACTIVE_COMPACTION_ATTEMPTS: Final[int] = 2
+_COMPACTION_THRASHING_CODE = "CONTEXT_COMPACTION_THRASHING"
+_COMPACTION_THRASHING_MESSAGE = "上下文压缩后反复超限。可能是某个文件或工具输出过大，请分块读取或新开会话。"
 _PROVIDER_STALE_SECONDS_ENV: Final[str] = "BOX_AGENT_PROVIDER_STALE_SECONDS"
+
+
+class _ProviderFailure(Exception):
+    def __init__(self, event: ErrorEvent):
+        super().__init__(event.message)
+        self.event = event
+
+
+async def _provider_error_boundary(events, hooks):
+    try:
+        async for event in events:
+            yield event
+    except _ProviderFailure as failure:
+        event = failure.event
+        if hooks.hooks:
+            await hooks.fire_error(message=event.message, is_fatal=True, exception=event.exception)
+            await hooks.fire_done(stop_reason=StopReason.ERROR, final_content=event.message)
+        yield event
+        yield DoneEvent(stop_reason=StopReason.ERROR, final_content=event.message)
+
+
+class _CompactionThrashing(RuntimeError):
+    """Stop before calling the compactor on its third rapid refill."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +199,33 @@ def _resolve_provider_stale_seconds(
     )
 
 
+async def _dispatch_stream(
+    open_stream: Callable[[], AsyncIterator[StreamEvent]],
+    on_dispatch: Callable[[], Callable[[], None] | None],
+    session_log: object,
+    cancelled: Callable[[], bool],
+) -> AsyncIterator[StreamEvent]:
+    """Run final input checks on the first provider read, with no intervening await."""
+    if cancelled():
+        return
+    if hasattr(session_log, "undispatched_header_seq"):
+        session_log.undispatched_header_seq = None
+    persist = on_dispatch()
+    writer = asyncio.create_task(run_session_write(session_log, persist)) if persist is not None else None
+    try:
+        stream = open_stream()
+        try:
+            async for event in stream:
+                yield event
+        finally:
+            closer = getattr(stream, "aclose", None)
+            if closer is not None:
+                await closer()
+    finally:
+        if writer is not None:
+            await asyncio.shield(writer)
+
+
 async def _stream_with_activity(
     stream: AsyncIterator[StreamEvent],
     *,
@@ -180,10 +255,6 @@ from ..tools.base import (
 from ..tools.argument_limits import RECOMMENDED_GENERATED_BODY_CHARS
 from ..tools.browser_intent import BrowserToolIntentPolicy
 from ..tool_result_storage import ToolResultStorage
-from ..turn_continuation import (
-    ContinuationJudgeFacts,
-    TurnContinuationController,
-)
 from ..turn_policy import (
     text_is_short_non_task_reply,
     text_requests_plan_start,
@@ -275,8 +346,11 @@ def empty_final_answer_retry_text(tool_call_count: int) -> str:
     return (
         "The previous natural end produced no visible final answer after using "
         f"{tool_call_count} visible tool call(s). "
-        "Answer the user now with a concise final conclusion. Do not call tools unless the task is impossible "
-        "to summarize without one."
+        "This does not mean the task is complete. If authorized work remains, continue it now using "
+        "available tools; when the needed capability is not exposed, use the available tool discovery "
+        "mechanism first. Preserve completed work and do not repeat successful actions. "
+        "If the task is complete, provide a concise final answer. If blocked, explain the concrete "
+        "blocker or ask for the exact missing input. Do not merely announce the next action."
     )
 
 
@@ -299,11 +373,7 @@ def _message_text(content: str | list[dict[str, Any]]) -> str:
 
 def _latest_user_text(messages: list[Message]) -> str:
     for msg in reversed(messages):
-        if (
-            msg.role == "user"
-            and msg.source == "user"
-            and not _is_compaction_metadata(msg)
-        ):
+        if _is_real_user_message(msg):
             return _message_text(msg.content)
     return ""
 
@@ -440,18 +510,8 @@ async def _auto_match_memory_for_latest_prompt(
     new task.  This avoids depending on the model deciding to call
     ``memory_search`` while keeping the memory signal non-authoritative.
     """
-    if current_turn_text is not None:
-        user_text = current_turn_text
-    else:
-        latest_user = next((msg for msg in reversed(messages) if msg.role == "user"), None)
-        if latest_user is None:
-            return None, None
-
-        user_text = (
-            latest_user.content
-            if isinstance(latest_user.content, str)
-            else str(latest_user.content)
-        )
+    # 自动匹配只使用真实用户输入，恢复会话时也不能把运行时消息当成查询。
+    user_text = current_turn_text if current_turn_text is not None else _latest_user_text(messages)
     if not user_text.strip():
         return None, None
     try:
@@ -617,6 +677,7 @@ async def _run_agent_loop_impl(
     *,
     _runtime_defaults: _LoopRuntimeDefaults,
     _services: KernelServices,
+    _on_completion_checks: Callable[[CompletionChecks], None] | None = None,
     messages: list[Message],
     max_steps: int = _DEFAULT_AGENT_CONFIG.max_steps,
     tool_limits: ToolLimitsConfig | None = None,
@@ -660,6 +721,9 @@ async def _run_agent_loop_impl(
     context_resource_dedup_enabled: bool = True,
     session_turn: int | None = None,
     run_control: Any | None = None,
+    initial_context_transition: InitialContextTransition | None = None,
+    completion_checks_enabled: bool = True,
+    tool_run_context_sink: Callable[[ToolRunContext], None] | None = None,
 ) -> AsyncIterator[AgentEvent]:
     """Execute the agent loop, yielding structured events.
 
@@ -670,7 +734,8 @@ async def _run_agent_loop_impl(
     Args:
         _services: Immutable resolved capability implementations.
         messages: Message history (mutated in-place).
-        max_steps: Maximum LLM call iterations.
+        max_steps: Maximum work iterations, followed by at most one wrap-up
+            summary request if exhausted. The stop reason remains MAX_STEPS.
         tool_limits: Typed limits for search, wrap-up, and delegated runs.
         max_tool_calls: Optional hard cap across all tool executions in this loop.
         max_delegated_tool_calls: Optional aggregate cap for tool calls reported by
@@ -723,6 +788,8 @@ async def _run_agent_loop_impl(
             optimization without changing visible tool execution.
     """
     llm = _services.llm
+    token_limit = bound_context_token_limit(llm, token_limit)
+    request_output_override = accepts_request_output_tokens(llm)
     summary_llm = _services.summary_llm
     permission_negotiator = _services.permission_gateway
     memory_lookup = _services.memory_lookup
@@ -739,6 +806,8 @@ async def _run_agent_loop_impl(
 
         compact_engine = DefaultCompactEngine()
     context_engine = _services.context_engine
+    calibration = getattr(context_engine, "token_calibration", None) or ContextTokenCalibration()
+    compaction_state = getattr(context_engine, "compaction_state", None) or ContextCompactionState()
     if context_engine is not None:
         bind_model = getattr(context_engine, "bind_model", None)
         if callable(bind_model):
@@ -760,10 +829,6 @@ async def _run_agent_loop_impl(
             (run_control is not None and run_control.cancelled)
             or (is_cancelled is not None and is_cancelled())
         )
-    # Capture before memory, repair and continuation messages can change history.
-    continuation_user_request = (
-        current_turn_text if current_turn_text is not None else _latest_user_text(messages)
-    )
     effective_tool_limits = tool_limits or ToolLimitsConfig()
     web_search_batch_size = effective_tool_limits.web_search.batch_size
     web_search_concurrency = effective_tool_limits.web_search.concurrency
@@ -782,8 +847,9 @@ async def _run_agent_loop_impl(
     result_storage = tool_result_storage or ToolResultStorage(
         state_path('sessions')
     )
-    result_storage.set_context_token_limit(token_limit)
-    result_storage.initialize_history(messages)
+    result_storage.set_context_token_limit(
+        initial_context_transition.previous_token_limit if initial_context_transition else token_limit,
+    )
     tool_call_limits = {
         WEB_SEARCH_TOOL_NAME: effective_tool_limits.web_search.total_calls,
     }
@@ -820,13 +886,31 @@ async def _run_agent_loop_impl(
 
     api_total_tokens = 0
     api_prompt_tokens = 0
-    summary_failure_cooldown_steps = 0
+    reactive_compaction_attempts = 0
+    # Provider-reported limits stay distinct: a total window also bounds later
+    # requests' max_tokens, while an input-only limit never reserves output.
+    reactive_window: int | None = None
+    reactive_input_cap: int | None = None
     run_start = perf_counter()
 
     # Defensive: heal any dangling assistant.tool_calls from a prior interrupted
     # turn (process crash, SIGKILL) before the first LLM request, so the
     # protocol-state precondition holds.
-    healed = _sanitize_dangling_tool_calls(messages)
+    restored_messages = list(messages)
+    healed = _sanitize_dangling_tool_calls(restored_messages)
+    try:
+        validate_tool_history(restored_messages)
+    except InvalidToolHistory as exc:
+        _log.warning("invalid_tool_history: %s", exc)
+        msg = "会话中的工具调用和结果无法配对，已停止本轮请求。"
+        if hook_mgr.hooks:
+            await hook_mgr.fire_error(message=msg, is_fatal=True, exception=None)
+            await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=msg)
+        yield ErrorEvent(message=msg, is_fatal=True, error_code="HISTORY_TOOL_PAIR_INVALID")
+        yield DoneEvent(stop_reason=StopReason.ERROR, final_content=msg)
+        return
+    messages[:] = restored_messages
+    result_storage.initialize_history(messages)
     if healed:
         _log.warning(
             "Healed %d dangling assistant tool_call(s) on loop entry — "
@@ -942,7 +1026,23 @@ async def _run_agent_loop_impl(
     # curl scraping dozens of times. Disabled (None) for the top-level agent to
     # preserve existing behavior.
     no_progress_steps = 0
-    turn_continuation = TurnContinuationController()
+    completion_checks = await CompletionChecks.create(
+        tools,
+        CompletionContext(tuple(messages), cancelled, session_log, turn_id, resume_scope=messages,
+                          skill_reader=context_engine.tool_reader if context_engine is not None else None),
+        enabled=completion_checks_enabled,
+    )
+
+    def expose_gate_tools() -> None:
+        # A gate that guards an explicit input makes its own validator callable;
+        # exposure and enforcement share the gate's input detection.
+        require = getattr(tool_exposure_manager, "require_local_tools", None)
+        if callable(require):
+            require(completion_checks.required_tool_names())
+
+    expose_gate_tools()
+    if _on_completion_checks is not None:
+        _on_completion_checks(completion_checks)
     stream_recovery = StreamInterruptionRecovery()
     repetitive_recovery = RepetitiveStreamRecovery()
 
@@ -959,6 +1059,7 @@ async def _run_agent_loop_impl(
     # the per-request max_tokens on genuine output-cap truncations. Only
     # after exhausting the retries do we surface a user-visible error.
     truncated_tool_call_retries = 0
+    pending_output_boost: int | None = None
     oversized_tool_argument_retries = 0
     provider_stale_retries = 0
     provider_stale_recoveries = 0
@@ -972,6 +1073,7 @@ async def _run_agent_loop_impl(
     pending_transient_followup_tokens = 0
     request_overlay_tokens = 0
     request_context_messages: list[Message] = []
+    correction_messages: list[Message] = []
     tool_list: list[Any] = []
 
     # Per-turn guard for tools that can be repeatedly requested by the model
@@ -983,22 +1085,32 @@ async def _run_agent_loop_impl(
     tool_messages = ToolMessageCommitter(messages, session_log, session_turn,
                                         image_context=getattr(context_engine, "image_context", None))
 
+    def checkpoint_messages(checkpoint_step: int) -> None:
+        session_log.append_unlogged_messages(
+            session_log_messages(messages), turn=session_turn, step=checkpoint_step,
+        )
+        session_log.flush()
+
     def commit_model_response(message: Message) -> None:
         if not (message.content or message.thinking or message.tool_calls):
             return
         commit_response = getattr(context_engine, "commit_response", None)
         if callable(commit_response):
             commit_response(message)
+        if message.usage is not None and message.usage._request_snapshot is not None:
+            for previous in reversed(messages):
+                if previous.usage is not None and previous.usage._request_snapshot is not None:
+                    previous.usage._request_snapshot = None
+                    previous.usage._request_route_unverified = True
+                    break
         messages.append(message)
         if session_log is not None and session_turn is not None:
-            session_log.append_unlogged_messages(session_log_messages(messages),
-                                                 turn=session_turn, step=step + 1)
-            session_log.flush()
+            checkpoint_messages(step + 1)
 
     def validate_followup(result, tool, pending):
         accepted, blocks, tokens = _validate_transient_followup_result(
             result=result, tool=tool, llm=llm, token_limit=token_limit,
-            pending_token_estimate=pending,
+            pending_token_estimate=pending, calibration=calibration,
         )
         if blocks and context_engine is not None:
             context_engine.reserve_followup(blocks)
@@ -1028,23 +1140,27 @@ async def _run_agent_loop_impl(
             skill_subjects=tuple(s for s in subjects if s.kind == "skill"), workspace=workspace_dir or "",
         )
 
-    tool_engine.configure_run(
-        ToolRunContext(
-            messages=messages, hooks=hook_mgr, result_storage=result_storage,
-            hook_dispatch=_services.hook_dispatch, hook_context=_services.hook_context,
-            is_cancelled=cancelled, record_call=tool_messages.record_call,
-            flush_calls=tool_messages.flush_calls,
-            commit_result=tool_messages.commit_result,
-            validate_followup=validate_followup,
-            policy_error=browser_intent_policy.tool_call_error,
-            session_log=session_log,
-            workspace_dir=workspace_dir,
-            session_id=session_id, turn_id=turn_id,
-            permission_negotiator=permission_negotiator, logger=logger,
-            resource_ledger=resource_ledger, activate_skill=active_skill_activator,
-            skill_reader=context_engine.tool_reader if context_engine is not None else None,
-            correction_observer=_correction_observer if memory_lookup else None,
-        ),
+    tool_run_context = ToolRunContext(
+        messages=messages, hooks=hook_mgr, result_storage=result_storage,
+        hook_dispatch=_services.hook_dispatch, hook_context=_services.hook_context,
+        is_cancelled=cancelled, record_call=tool_messages.record_call,
+        flush_calls=tool_messages.flush_calls,
+        commit_result=tool_messages.commit_result,
+        validate_followup=validate_followup,
+        policy_error=browser_intent_policy.tool_call_error,
+        managed_browser_click_requested=browser_intent_policy.managed_browser_click_requested,
+        session_log=session_log,
+        completion_gates=completion_checks.gates,
+        workspace_dir=workspace_dir,
+        session_id=session_id, turn_id=turn_id,
+        permission_negotiator=permission_negotiator, logger=logger,
+        resource_ledger=resource_ledger, activate_skill=active_skill_activator,
+        skill_reader=context_engine.tool_reader if context_engine is not None else None,
+        correction_observer=_correction_observer if memory_lookup else None,
+    )
+    configure = getattr(tool_engine, "aconfigure_run", tool_engine.configure_run)
+    configured = configure(
+        tool_run_context,
         ToolExecutionOptions(
             tool_call_limits=tool_call_limits, max_tool_calls=max_tool_calls,
             max_delegated_tool_calls=max_delegated_tool_calls,
@@ -1059,6 +1175,10 @@ async def _run_agent_loop_impl(
             artifact_detection_enabled=artifact_detection_enabled,
         ),
     )
+    if inspect.isawaitable(configured):
+        await configured
+    if tool_run_context_sink is not None:
+        tool_run_context_sink(tool_run_context)
     visible_tool_call_total = 0
     final_summary_guidance_injected = False
     empty_final_answer_retry_injected = False
@@ -1083,115 +1203,176 @@ async def _run_agent_loop_impl(
             return False
         return not cancelled()
 
-    async def compact_context(history_token_limit, *, force=False, estimate_tools=None):
-        """Apply one compaction through the same durable surface/event path."""
-        nonlocal api_total_tokens, api_prompt_tokens, summary_failure_cooldown_steps
+    compaction_started = False
+
+    def end_failed_compaction(stage: str, error: str) -> None:
+        nonlocal compaction_started
+        if compaction_started:
+            session_log.append("compaction/end", {
+                "format": 2, "turn": session_turn, "step": step + 1,
+                "mode": "error", "stage": stage, "error": error,
+            })
+            session_log.flush()
+            compaction_started = False
+
+    async def prepare_compaction(
+        history_token_limit, *, force=False, estimate_tools=None, skip_check=False, request_headroom_tokens=None,
+        main_projection=None, rejected_request_input=None,
+    ):
         # Context may project effective rules before estimation and summary.
         # Older custom contexts retain the identity projection.
         project_history = getattr(context_engine, "project_history", None)
-        effective_messages = project_history(messages) if callable(project_history) else messages
-        from .context_types import CompactionInput
+        effective_messages = project_ordered_history(messages, project_history) if callable(project_history) else messages
 
         def before_summary(estimated: int) -> None:
+            nonlocal compaction_started
             # The canonical live surface is already committed at the step
             # boundary (before prepare_request), and nothing durable is added
             # between that commit and compaction, so there is nothing new to
             # persist here — only record the compaction start marker.
             if session_log is not None and session_turn is not None:
                 session_log.append("compaction/start", {
-                    "turn": session_turn, "step": step + 1,
+                    "format": 2, "turn": session_turn, "step": step + 1,
                     "estimatedBefore": estimated, "tokenLimit": history_token_limit,
                 })
                 session_log.flush()
+                compaction_started = True
+            if compaction_state.refilled_rapidly and compaction_state.rapid_refills >= 2:
+                raise _CompactionThrashing(estimated)
 
-        result = await compact_engine.compact_if_needed(CompactionInput(
-            history=tuple(effective_messages), token_limit=history_token_limit,
+        summary_projector = getattr(context_engine, "prepare_summary", None)
+        if initial_context_transition is not None:
+            summary_projector = getattr(context_engine, "preview_summary", summary_projector)
+
+        async def project_compacted_history(history, *, max_skill_bodies=None):
+            if getattr(tool_exposure_manager, "stable_prefix", False):
+                history = tool_exposure_manager.restore_compacted_descriptions(history)
+            append_tool_descriptions(history, compaction=True)
+            project = getattr(context_engine, "acompact_history", None)
+            if not callable(project):
+                project = getattr(context_engine, "compact_history", None)
+            if not callable(project):
+                return history
+            parameters = inspect.signature(project).parameters
+            kwargs = {}
+            if "token_limit" in parameters:
+                kwargs["token_limit"] = history_token_limit
+            if "max_skill_bodies" in parameters:
+                kwargs["max_skill_bodies"] = max_skill_bodies
+            if "defer_skill_budget" in parameters:
+                kwargs["defer_skill_budget"] = True
+            projected = project(messages, history, **kwargs)
+            return await projected if inspect.isawaitable(projected) else projected
+
+        if main_projection is None:
+            main_request = (*messages, *request_context_messages)
+            if transient_message is not None:
+                main_request = (*main_request, transient_message)
+        else:
+            main_request = tuple(main_projection.messages)
+        # Request-only tool follow-ups and embedded Skill references are priced
+        # in the main request, but must not be forwarded to the summary.
+        share_prefix = transient_message is None and not getattr(main_projection, "input_tokens", 0)
+        inputs = CompactionInput(
+            history=tuple(effective_messages), durable_history=tuple(messages), token_limit=history_token_limit,
             llm=llm, api_total_tokens=api_total_tokens,
             session_id=session_id, turn_id=turn_id, title=title,
             api_prompt_tokens=api_prompt_tokens, tools=tools,
-            summary_llm=summary_llm,
-            allow_llm_summary=summary_failure_cooldown_steps == 0,
-            before_summary=before_summary,
+            summary_llm=(initial_context_transition.summary_llm
+                         if initial_context_transition is not None else summary_llm),
+            before_summary=before_summary, session_log=session_log,
             force=force, estimate_tools=estimate_tools,
-            summary_input_token_limit=token_limit if force else None,
-            summary_projector=getattr(context_engine, "prepare_summary", None),
-        ))
-        if result.mode == "fallback" and result.summary_calls > 0 and result.error:
-            summary_failure_cooldown_steps = (
-                max_steps
-                if result.error_type
-                in {
-                    "BadRequestError",
-                    "AuthenticationError",
-                    "PermissionDeniedError",
-                }
-                else 3
+            skip_check=skip_check,
+            summary_input_token_limit=(initial_context_transition.previous_token_limit
+                                       if initial_context_transition is not None else token_limit),
+            summary_projector=summary_projector,
+            request_headroom_tokens=request_headroom_tokens,
+            compacted_history_projector=project_compacted_history,
+            compaction_source_projector=getattr(context_engine, "compaction_source", None),
+            calibration=calibration,
+            summary_tools=tuple(tool_list),
+            main_request_history=main_request, summary_request_history=main_request if share_prefix else None,
+            rejected_request_input=rejected_request_input,
+        )
+        try:
+            result = await compact_engine.compact_if_needed(inputs)
+        except _CompactionThrashing as exc:
+            await run_session_write(session_log, end_failed_compaction, "thrashing", _COMPACTION_THRASHING_MESSAGE)
+            _log.warning("context compaction stopped after rapid refills session=%s", session_id)
+            compaction_state.rapid_refills = 0
+            compaction_state.last_compaction_step = None
+            estimated = exc.args[0]
+            return CompactionOutcome(
+                None, estimated, estimated, mode="blocked", error=_COMPACTION_THRASHING_MESSAGE,
+                error_code=_COMPACTION_THRASHING_CODE,
             )
-        elif summary_failure_cooldown_steps > 0:
-            summary_failure_cooldown_steps -= 1
+        except (Exception, asyncio.CancelledError) as exc:
+            if compaction_started:
+                await run_session_write(session_log, end_failed_compaction, "prepare", str(exc) or "Compaction cancelled")
+            raise
+
+        if result.mode == "error" or result.provider_error is not None:
+            await run_session_write(session_log, end_failed_compaction, "summary", result.error or "Summary failed")
+        elif compaction_started and result.messages is None:
+            await run_session_write(session_log, end_failed_compaction, "cut", result.error or "No valid compaction cut")
+        if result.provider_error is not None and not cancelled():
+            raise _ProviderFailure(result.provider_error)
+        return result
+
+    def commit_compaction(result: CompactionOutcome):
+        """Publish the approved compaction through the durable surface."""
+        nonlocal api_total_tokens, api_prompt_tokens, compaction_started
         event = None
         new_msgs, _skip_next_token_check, est_before = result
         if new_msgs is not None:
             # The compacted surface retains the host's original system record;
             # effective rules are projected again for every request.
             new_msgs[0] = messages[0]
-            # Snapshot messages before compression, then extract in background
-            if memory_extractor:
-                _snapshot = list(messages)
-                asyncio.create_task(
-                    memory_extractor.maybe_extract(
-                        _snapshot,
-                        "pre_summarize",
-                        turn_id=memory_turn_id,
-                    )
-                )
             if session_log is not None and session_turn is not None:
-                session_log.append(
-                    "compaction/summary",
-                    {
-                        "turn": session_turn,
-                        "step": step + 1,
-                        "mode": result.mode,
-                        "message": new_msgs[1].model_dump(
-                            mode="json",
-                            exclude_none=True,
-                        ),
-                        "estimatedBefore": est_before,
-                        "estimatedAfter": result.estimated_after,
-                        "error": result.error,
-                    },
-                )
-                session_log.replace_surface(
-                    new_msgs[1:],
-                    turn=session_turn,
-                    step=step + 1,
-                )
-                session_log.append(
-                    "compaction/end",
-                    {
-                        "turn": session_turn,
-                        "step": step + 1,
-                        "mode": result.mode,
-                        "error": result.error,
-                    },
-                )
-                session_log.flush()
+                commit_plan = getattr(session_log, "commit_compaction", None)
                 replay = getattr(session_log, "replay", None)
+                plan = result.plan
+                if callable(commit_plan):
+                    if plan is None or tuple(m._surface_seq for m in messages[1:]) != plan.source_seqs:
+                        end_failed_compaction("commit", "Compaction plan does not match live history")
+                        raise SessionLogReplayError("compaction plan does not match live history")
+                    try:
+                        commit_plan(plan, turn=session_turn, step=step + 1)
+                    except SessionLogCorrupted as exc:
+                        end_failed_compaction("commit", str(exc))
+                        raise SessionLogReplayError("compaction plan does not match the session surface") from exc
+                else:
+                    # Legacy stores serialize the entire surface. Their copied
+                    # tail will have new seqs, so expire its old usage before writing.
+                    if plan is not None:
+                        tail_end = len(new_msgs) - len(plan.appends)
+                        for index in range(2, tail_end):
+                            retained = new_msgs[index]
+                            if retained.usage is not None or retained.request_only_input_tokens:
+                                new_msgs[index] = retained.model_copy(
+                                    update={"usage": None, "request_only_input_tokens": 0},
+                                )
+                    session_log.replace_surface(new_msgs[1:], turn=session_turn, step=step + 1)
+                session_log.append("compaction/end", {
+                    "format": 2, "turn": session_turn, "step": step + 1, "mode": result.mode,
+                    "cutSeq": plan.cut_seq if plan is not None else None,
+                    "summaryInput": list(result.summary_input) if result.summary_input is not None else None,
+                    "summaryOmitted": [list(pair) for pair in result.summary_omitted],
+                    "headTruncated": result.head_truncated, "degradation": result.degradation,
+                    "estimatedBefore": est_before, "estimatedAfter": result.estimated_after,
+                    "summaryRetries": result.summary_retries, "summaryPath": result.summary_path,
+                    "error": result.error,
+                })
+                session_log.flush()
+                compaction_started = False
                 if callable(replay):
                     try:
-                        projection = replay()
-                        restored_messages = [messages[0], *projection.messages]
+                        messages[:] = [messages[0], *replay().messages]
                     except Exception as exc:
                         raise SessionLogReplayError(
                             "compaction committed but the live surface could not be replayed"
                         ) from exc
-                    messages[:] = restored_messages
                 else:
-                    # Third-party SessionStorePort without native replay: the
-                    # durable surface was already committed via replace_surface +
-                    # flush above. Keep the validated post-compaction in-memory
-                    # surface (docs/design/skill-engine.md §6) instead of forcing
-                    # the Store to implement replay().
                     messages[:] = new_msgs
             else:
                 messages[:] = new_msgs
@@ -1212,15 +1393,42 @@ async def _run_agent_loop_impl(
                 error=result.error,
                 error_type=result.error_type,
                 trigger_source=result.trigger_source,
+                summary_retries=result.summary_retries,
+                head_truncated=result.head_truncated,
+                summary_path=result.summary_path,
+                degradation=result.degradation,
             )
             # The usage counters belong to the pre-compaction request.  The
             # rebuilt surface has been re-based by the compact engine; until a
             # new provider response arrives, estimate it from that surface.
             api_total_tokens = 0
             api_prompt_tokens = 0
-        return result, event
+            compaction_state.record()
+        return event
 
-    for step in range(max_steps):
+    async def publish_compaction(result: CompactionOutcome):
+        snapshot = list(messages) if memory_extractor and result.messages is not None else None
+        event = await run_session_write(session_log, commit_compaction, result)
+        if snapshot is not None and event is not None:
+            asyncio.create_task(memory_extractor.maybe_extract(snapshot, "pre_summarize", turn_id=memory_turn_id))
+        return event
+
+    async def compact_context(
+        history_token_limit, *, force=False, estimate_tools=None, skip_check=False, abandon_if_cancelled=False,
+        main_projection=None, rejected_request_input=None,
+    ):
+        result = await prepare_compaction(
+            history_token_limit, force=force, estimate_tools=estimate_tools, skip_check=skip_check,
+            main_projection=main_projection, rejected_request_input=rejected_request_input,
+        )
+        if abandon_if_cancelled and cancelled():
+            await run_session_write(session_log, end_failed_compaction, "cancelled", "Compaction cancelled")
+            return result, None
+        return result, await publish_compaction(result)
+
+    # One extra iteration lets the model answer the step-budget wrap-up notice.
+    for step in range(max_steps + 1):
+        step_budget_exhausted = step == max_steps
         if resource_ledger is not None:
             invalidated = resource_ledger.reconcile(messages)
             if invalidated:
@@ -1239,19 +1447,30 @@ async def _run_agent_loop_impl(
             yield await cancellation_done_event()
             return
 
+        compaction_state.step += 1
         step_start = perf_counter()
         # ── Drain inject queue (in-stream injection) ───────
         if inject_queue:
             while not inject_queue.empty():
                 if isinstance(inject_queue, InjectionManager):
-                    injection, injected_event = inject_queue.apply_next(messages)
+                    def commit_injection():
+                        if session_log is not None:
+                            checkpoint_messages(step)
+                    injection, injected_event = await inject_queue.aapply_next(
+                        messages, commit=commit_injection, cancelled=cancelled, session_log=session_log,
+                    )
                 else:
                     injection = parse_queued_injection(inject_queue.get_nowait())
                     if injection is None:
                         continue
                     injected_event = injection.apply(messages)
-                if injection.kind is InjectionKind.USER_SUPPLEMENT:
-                    continuation_user_request = injection.content
+                if injection.kind is InjectionKind.USER_SUPPLEMENT and injected_event.status == "injected":
+                    await completion_checks.include_inputs(
+                        tools, CompletionContext(tuple(messages), cancelled, session_log, turn_id,
+                                                 resume_scope=messages,
+                                                 skill_reader=context_engine.tool_reader if context_engine is not None else None),
+                    )
+                    expose_gate_tools()
                 yield injected_event
 
         has_plan_tool = "plan_write" in tools
@@ -1271,6 +1490,8 @@ async def _run_agent_loop_impl(
                 if plan_approval_gate_enabled
                 else _FORCED_PLAN_GUIDANCE
             )
+            if getattr(tool_exposure_manager, "stable_prefix", False):
+                guidance += " Invoke plan_write through call_tool using its delivered tool_ref."
             yield MessageInjection(
                 InjectionKind.PLAN, guidance,
             ).apply(messages)
@@ -1297,12 +1518,9 @@ async def _run_agent_loop_impl(
             ).apply(messages)
 
         # ── Fresh tool-result aggregate budget (Layer 1) ───
-        # This runs immediately before the next LLM request. Decisions are
-        # frozen by tool_use_id so later turns keep the same cache prefix.
-        budget_outcome = result_storage.enforce_fresh_budget(
-            messages,
-            tools=tools,
-            session_id=session_id,
+        budget_outcome = await run_session_write(
+            session_log, tool_messages.apply_fresh_budget, result_storage,
+            tools=tools, session_id=session_id, step=step + 1,
         )
         if budget_outcome.persisted_count:
             _log.info(
@@ -1322,14 +1540,33 @@ async def _run_agent_loop_impl(
         prepared_tools = _services.tool_engine.prepare_tools(
             is_tool_visible=browser_intent_policy.is_tool_visible,
         )
+        stable_tool_context = bool(getattr(tool_exposure_manager, "stable_prefix", False))
+        bootstrap_descriptions = getattr(tool_exposure_manager, "pending_bootstrap_descriptions", None)
+        tool_context_added = False
+
+        def append_tool_descriptions(history, *, compaction=False):
+            nonlocal tool_context_added
+            if bootstrap_descriptions is not None:
+                descriptions = bootstrap_descriptions(
+                    visible_history=history, offered_tools=prepared_tools.targets.values(),
+                )
+                history.extend(
+                    Message(role="user", source="runtime", name="tool_descriptions", content=description,
+                            runtime_kind="tool_descriptions" if stable_tool_context else None,
+                            compaction_node="appended" if compaction else None)
+                    for description in descriptions
+                )
+                tool_context_added |= bool(descriptions)
+
+        append_tool_descriptions(messages)
         tool_list = list(prepared_tools.definitions)
-        offered_tools_by_name = prepared_tools.targets
         budget_tools_by_name = {tool.name: tool for tool in tool_list}
         request_context_messages = [
             message
             for message in (auto_memory_context_message,)
             if message is not None
         ]
+        request_context_messages.extend(correction_messages)
         transient_message = (
             Message(
                 role="user",
@@ -1340,10 +1577,10 @@ async def _run_agent_loop_impl(
             if pending_transient_followup_blocks
             else None
         )
-        extra_tokens = (_fallback_context_estimate(request_context_messages, {})
+        extra_tokens = (request_input_tokens(request_context_messages, {}, llm=llm, calibration=calibration)
                         if request_context_messages else 0)
         transient_tokens = (max(pending_transient_followup_tokens,
-            _fallback_context_estimate([transient_message], {})) if transient_message is not None else 0)
+            request_input_tokens([transient_message], {}, llm=llm, calibration=calibration)) if transient_message is not None else 0)
         history_token_limit = max(
             1,
             token_limit - extra_tokens - transient_tokens,
@@ -1352,13 +1589,11 @@ async def _run_agent_loop_impl(
             yield await cancellation_done_event()
             return
 
-        context_compacted = False
-
         # ── Near-limit wrap-up nudge (one-shot) ─────────────
         # Reserve the final few steps for synthesis: stop further
         # research and force a self-contained answer from gathered
         # material before the step budget is exhausted.
-        if (
+        if step_budget_exhausted or (
             not wrapup_injected
             and max_steps > wrapup_remaining_steps
             and step >= max_steps - wrapup_remaining_steps
@@ -1386,12 +1621,12 @@ async def _run_agent_loop_impl(
             ).apply(messages)
 
         # ── Step start ──────────────────────────────────────
-        yield StepStart(step=step + 1, max_steps=max_steps)
+        yield StepStart(step=step + 1, max_steps=max_steps + int(step_budget_exhausted))
         if cancelled():
             yield await cancellation_done_event()
             return
         if hook_mgr.hooks:
-            await hook_mgr.fire_step_start(step=step + 1, max_steps=max_steps)
+            await hook_mgr.fire_step_start(step=step + 1, max_steps=max_steps + int(step_budget_exhausted))
         if cancelled():
             yield await cancellation_done_event()
             return
@@ -1400,30 +1635,32 @@ async def _run_agent_loop_impl(
         # injections, including wrap-up nudges. Persist before either request
         # projection or compaction, even for callers without an Agent wrapper.
         if session_log is not None and session_turn is not None:
-            session_log.append_unlogged_messages(
-                session_log_messages(messages),
-                turn=session_turn,
-                step=step + 1,
-            )
-            session_log.flush()
+            await run_session_write(session_log, checkpoint_messages, step + 1)
 
         # ── LLM call (streaming) ──────────────────────────────
-        request_overlay_tokens = pending_transient_followup_tokens if transient_message is not None else 0
-        skill_references = ()
-        image_manifest = None
-        on_request_committed = None
-        on_response_received = None
         if context_engine is not None:
             output_budget = getattr(llm, "max_output_tokens", 0)
-            projection = getattr(context_engine, "aprepare_request", context_engine.prepare_request)(
-                messages, prepared_tools=prepared_tools, token_limit=token_limit,
-                output_tokens=output_budget if isinstance(output_budget, int) else 0,
-                extra_messages=tuple(request_context_messages),
-                transient_message=transient_message,
-                transient_tokens=pending_transient_followup_tokens,
-            )
-            if inspect.isawaitable(projection):
-                projection = await projection
+            prepare = getattr(context_engine, "aprepare_request", context_engine.prepare_request)
+            if initial_context_transition is not None:
+                prepare = getattr(context_engine, "apreview_request", prepare)
+
+            async def prepare_request(history, *, input_limit=token_limit):
+                projection = prepare(
+                    history, prepared_tools=prepared_tools, token_limit=input_limit,
+                    output_tokens=output_budget if isinstance(output_budget, int) else 0,
+                    extra_messages=tuple(request_context_messages),
+                    transient_message=transient_message,
+                    transient_tokens=pending_transient_followup_tokens,
+                )
+                return await projection if inspect.isawaitable(projection) else projection
+
+            def projected_input_tokens(projection):
+                measured = getattr(projection, "total_input_tokens", None)
+                return measured if measured is not None else request_input_tokens(
+                    projection.messages, budget_tools_by_name, llm=llm, calibration=calibration,
+                )
+
+            projection = await prepare_request(messages)
             # A blocked projection means the complete request is over budget.
             # Compact at a slightly tighter history limit to leave room for
             # provider-side framing, then always rebind/reproject the live
@@ -1432,33 +1669,109 @@ async def _run_agent_loop_impl(
                 projection.blocked_reason
                 and getattr(projection, "budget_blocked", False)
             )
-            estimated_history, _ = _estimate_context_from_latest_response(
-                messages,
-                budget_tools_by_name,
-                api_total_tokens=api_total_tokens,
-                api_prompt_tokens=api_prompt_tokens,
-            )
-            # Invoke the replaceable compaction policy only after the complete
-            # request has been prepared. It performs the cheap no-op decision
-            # when under budget; a projection-only overflow forces one bounded
-            # recovery pass so the request can then be prepared again.
-            force_compaction = projection_budget_blocked and estimated_history < history_token_limit
-            compaction_limit = (
-                max(1, history_token_limit - REQUEST_INPUT_HEADROOM_TOKENS)
-                if force_compaction else history_token_limit
-            )
-            result, summarization_event = await compact_context(
-                compaction_limit,
-                force=force_compaction,
-                estimate_tools=budget_tools_by_name,
-            )
-            context_compacted = result.messages is not None
-            if summarization_event is not None:
-                yield summarization_event
-            if cancelled():
-                yield await cancellation_done_event()
-                return
-            if result is not None and result.blocked:
+            if initial_context_transition is not None:
+                result = None
+                if projection_budget_blocked:
+                    reserve = REQUEST_INPUT_HEADROOM_TOKENS + max(
+                        0, projection.request_only_input_tokens - transient_tokens,
+                    ) + getattr(projection, "required_reference_tokens", 0)
+                    result = await prepare_compaction(
+                        history_token_limit, force=True, estimate_tools=budget_tools_by_name,
+                        request_headroom_tokens=reserve,
+                        main_projection=projection,
+                    )
+                    if result.messages is not None and not result.blocked and not cancelled():
+                        result.messages[0] = messages[0]
+                        preview = list(result.messages)
+                        append_tool_descriptions(preview)
+                        projection = await prepare_request(preview)
+                if cancelled():
+                    await run_session_write(session_log, end_failed_compaction, "cancelled", "Compaction cancelled")
+                    yield await cancellation_done_event()
+                    return
+                if projection.blocked_reason:
+                    await run_session_write(session_log, end_failed_compaction, "projection", projection.blocked_reason)
+                    error_code = result.error_code if result is not None else None
+                    msg = _COMPACTION_THRASHING_MESSAGE if error_code == _COMPACTION_THRASHING_CODE else (
+                        "Could not fit this conversation into the selected model. "
+                        "The previous model is still active and your message was kept."
+                    )
+                    if hook_mgr.hooks:
+                        await hook_mgr.fire_error(message=msg, is_fatal=True, exception=None)
+                        await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=msg)
+                    yield ErrorEvent(
+                        message=msg, is_fatal=True, error_code=error_code or "MODEL_SWITCH_CONTEXT_PREPARATION_FAILED",
+                        error_category="context_length" if projection_budget_blocked else None,
+                        error_details={"model": getattr(llm, "model", ""), "totalLimitTokens": token_limit,
+                                       "reason": projection.blocked_reason},
+                    )
+                    yield DoneEvent(stop_reason=StopReason.ERROR, final_content=msg)
+                    return
+                summarization_event = await publish_compaction(result) if result is not None else None
+                if summarization_event is not None:
+                    append_tool_descriptions(messages)
+                    context_engine.bind_history(messages)
+                    yield summarization_event
+            else:
+                estimated_history, _ = _estimate_context_from_latest_response(
+                    messages,
+                    budget_tools_by_name,
+                    api_total_tokens=api_total_tokens,
+                    api_prompt_tokens=api_prompt_tokens,
+                    llm=llm,
+                    calibration=calibration,
+                )
+                request_reserve = max(
+                    extra_tokens + transient_tokens,
+                    projected_input_tokens(projection) - estimated_history,
+                ) + getattr(projection, "required_reference_tokens", 0)
+                compaction_limit = max(1, token_limit - request_reserve)
+                for compaction_attempt in range(MAX_CONTEXT_COMPACTION_ATTEMPTS):
+                    if cancelled():
+                        yield await cancellation_done_event()
+                        return
+                    result, summarization_event = await compact_context(
+                        compaction_limit,
+                        force=projection_budget_blocked,
+                        estimate_tools=budget_tools_by_name,
+                        main_projection=projection,
+                        skip_check=(not projection.blocked_reason
+                                    and projected_input_tokens(projection) <= token_limit),
+                    )
+                    if summarization_event is not None:
+                        yield summarization_event
+                    if cancelled():
+                        yield await cancellation_done_event()
+                        return
+                    if result.blocked:
+                        break
+                    if result.messages is not None:
+                        # Delivery facts must be rebound to the compacted surface.
+                        append_tool_descriptions(messages)
+                        projection = await prepare_request(messages)
+                    projection_budget_blocked = bool(
+                        projection.blocked_reason and getattr(projection, "budget_blocked", False)
+                    )
+                    if not projection_budget_blocked:
+                        break
+                    if compaction_attempt + 1 == MAX_CONTEXT_COMPACTION_ATTEMPTS:
+                        break
+                    full_input_tokens = projected_input_tokens(projection)
+                    current_history_tokens, _ = _estimate_context_from_latest_response(
+                        messages, budget_tools_by_name, llm=llm, calibration=calibration,
+                    )
+                    # Restored references/images can add input after compaction.
+                    # Tighten against that exact projection, never the old usage.
+                    request_reserve = max(0, full_input_tokens - current_history_tokens)
+                    request_reserve += getattr(projection, "required_reference_tokens", 0)
+                    next_limit = max(1, min(
+                        compaction_limit - max(1, full_input_tokens - token_limit),
+                        token_limit - request_reserve,
+                    ))
+                    if next_limit >= compaction_limit:
+                        break
+                    compaction_limit = next_limit
+            if initial_context_transition is None and result.blocked:
                 budget_details = {
                     "stage": "history_compaction", "totalLimitTokens": token_limit,
                     "historyLimitTokens": compaction_limit,
@@ -1466,7 +1779,7 @@ async def _run_agent_loop_impl(
                     "extraInputTokens": extra_tokens, "transientInputTokens": transient_tokens,
                     "skillReferenceTokens": 0,
                 }
-                msg = (
+                msg = _COMPACTION_THRASHING_MESSAGE if result.error_code == _COMPACTION_THRASHING_CODE else (
                     "Context remains above the safe context budget after bounded compaction "
                     f"({result.estimated_after} estimated history tokens; history limit {compaction_limit}; "
                     f"total input limit {token_limit}; extra input {extra_tokens}; transient input {transient_tokens}; "
@@ -1477,78 +1790,134 @@ async def _run_agent_loop_impl(
                     await hook_mgr.fire_error(message=msg, is_fatal=True, exception=None)
                     await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=msg)
                 yield ErrorEvent(message=msg, is_fatal=True,
-                                 error_code="CONTEXT_INPUT_BUDGET_EXCEEDED", error_category="context_length",
+                                 error_code=result.error_code or "CONTEXT_INPUT_BUDGET_EXCEEDED",
+                                 error_category="context_length",
                                  error_details=budget_details)
                 yield DoneEvent(stop_reason=StopReason.ERROR, final_content=msg)
                 return
-            if context_compacted:
-                # Rebinding is mandatory: persistent read facts do not prove
-                # the corresponding tool text survived compaction.
-                projection = getattr(context_engine, "aprepare_request", context_engine.prepare_request)(
-                    messages, prepared_tools=prepared_tools, token_limit=token_limit,
-                    output_tokens=output_budget if isinstance(output_budget, int) else 0,
-                    extra_messages=tuple(request_context_messages),
-                    transient_message=transient_message,
-                    transient_tokens=pending_transient_followup_tokens,
-                )
-                if inspect.isawaitable(projection):
-                    projection = await projection
             if projection.blocked_reason:
                 msg = projection.blocked_reason or "Context remains above the safe input limit after bounded compaction."
                 if hook_mgr.hooks:
                     await hook_mgr.fire_error(message=msg, is_fatal=True, exception=None)
                     await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=msg)
-                yield ErrorEvent(message=msg, is_fatal=True)
+                # Preserve legacy text while exposing a stable identity to hosts.
+                input_image_blocked = msg.partition(":")[0] == "INPUT_IMAGE_NOT_ADOPTED"
+                error_details = ({"stage": "request_projection", "totalLimitTokens": token_limit,
+                                  "estimatedInputTokens": projected_input_tokens(projection)}
+                                 if projection_budget_blocked else {})
+                if input_image_blocked:
+                    error_details["reason"] = msg
+                yield ErrorEvent(
+                    message=msg, is_fatal=True,
+                    error_code=("INPUT_IMAGE_NOT_ADOPTED" if input_image_blocked else
+                                "CONTEXT_INPUT_BUDGET_EXCEEDED" if projection_budget_blocked else None),
+                    error_category="context_length" if projection_budget_blocked else None,
+                    error_details=error_details or None,
+                )
                 yield DoneEvent(stop_reason=StopReason.ERROR, final_content=msg)
                 return
-            request_messages = projection.context_messages
-            provider_request_messages = projection.messages
-            skill_references = projection.references
-            request_overlay_tokens = projection.request_only_input_tokens
-            on_request_committed = getattr(projection, "on_committed", None)
-            on_response_received = getattr(projection, "on_response", None)
-            image_manifest = getattr(projection, "image_context", None)
-            for notice in getattr(projection, "image_notices", ()):
-                yield ErrorEvent(message=notice, is_fatal=False, error_code="IMAGE_NOT_DELIVERED")
         else:
+            if initial_context_transition is not None:
+                raise ValueError("A context transition requires a request context engine")
             # Legacy manually constructed service bundles may omit Context.
             # Keep the historical estimate-driven compaction path for those
             # bundles; the canonical path above is prepare-first.
             result, summarization_event = await compact_context(
                 history_token_limit, estimate_tools=budget_tools_by_name,
             )
-            context_compacted = result.messages is not None
             if summarization_event is not None:
                 yield summarization_event
             if result.blocked:
-                msg = "Context remains above the safe context budget after bounded compaction."
+                msg = result.error or "Context remains above the safe context budget after bounded compaction."
                 yield ErrorEvent(message=msg, is_fatal=True,
-                                 error_code="CONTEXT_INPUT_BUDGET_EXCEEDED", error_category="context_length")
+                                 error_code=result.error_code or "CONTEXT_INPUT_BUDGET_EXCEEDED",
+                                 error_category="context_length")
                 yield DoneEvent(stop_reason=StopReason.ERROR, final_content=msg)
                 return
-            request_messages = [*messages, *request_context_messages]
-            provider_request_messages = ([*request_messages, transient_message]
-                                         if transient_message is not None else request_messages)
+        advance_step = False
+        requested_output_boost, pending_output_boost = pending_output_boost, None
+        reactive_request_retry = 0
+        while True:
+            request_overlay_tokens = pending_transient_followup_tokens if transient_message is not None else 0
+            skill_references = ()
+            image_manifest = None
+            on_request_committed = None
+            on_response_received = None
+            materialized_messages = ()
+            if context_engine is not None:
+                request_messages = projection.context_messages
+                provider_request_messages = projection.messages
+                skill_references = projection.references
+                request_overlay_tokens = projection.request_only_input_tokens
+                on_request_committed = getattr(projection, "on_committed", None)
+                on_response_received = getattr(projection, "on_response", None)
+                materialized_messages = (
+                    *getattr(projection, "history_updates", ()),
+                    *getattr(projection, "materialized_skill_messages", ()),
+                )
+                image_manifest = getattr(projection, "image_context", None)
+                for notice in getattr(projection, "image_notices", ()):
+                    yield ErrorEvent(message=notice, is_fatal=False, error_code="IMAGE_NOT_DELIVERED")
+            else:
+                request_messages = [*messages, *request_context_messages]
+                provider_request_messages = ([*request_messages, transient_message]
+                                             if transient_message is not None else request_messages)
 
-        # Hooks and compaction can yield control after the step-start check.
-        # Honour cancellation before committing Skill delivery or any request.
-        if cancelled():
-            yield await cancellation_done_event()
-            return
+            # Hooks and compaction can yield control after the step-start check.
+            # Honour cancellation before committing Skill delivery or any request.
+            if cancelled():
+                yield await cancellation_done_event()
+                return
 
-        if session_log is not None and session_turn is not None:
-            request_provider = getattr(llm, "provider", None)
-            if not isinstance(request_provider, str):
-                request_provider = None
-            request_model = getattr(llm, "model", None)
-            if not isinstance(request_model, str):
-                request_model = None
-            request_max_output = getattr(llm, "max_output_tokens", None)
-            if not isinstance(request_max_output, int):
-                request_max_output = None
-            session_log.append(
-                "request/header",
-                {
+            # Only the accepted projection may publish new durable context.
+            if materialized_messages:
+                messages.extend(materialized_messages)
+            if ((materialized_messages or stable_tool_context or tool_context_added)
+                    and session_log is not None and session_turn is not None):
+                await run_session_write(session_log, checkpoint_messages, step + 1)
+
+            acknowledge_search = getattr(tool_exposure_manager, "acknowledge_search_results", None)
+            if acknowledge_search is not None:
+                acknowledge_search(provider_request_messages)
+            if stable_tool_context:
+                tool_exposure_manager.ack_bootstrap_descriptions(
+                    message.content for message in provider_request_messages
+                    if message.role == "user" and message.source == "runtime"
+                    and message.name == "tool_descriptions" and isinstance(message.content, str)
+                )
+                # A result delivered in this request can be used by its response.
+                # Refresh only execution routes; provider definitions are frozen in
+                # the session manager. A same-response search cannot expand them.
+                prepared_tools = _services.tool_engine.prepare_tools(
+                    is_tool_visible=browser_intent_policy.is_tool_visible,
+                )
+
+            configured_max_output = getattr(llm, "max_output_tokens", None)
+            request_max_output = configured_max_output if type(configured_max_output) is int else None
+            output_override = requested_output_boost
+            declared_window = model_context_window(llm)
+            windows = [value for value in (declared_window, reactive_window) if value is not None]
+            window = min(windows, default=None) if request_output_override else None
+            if window is not None and request_max_output is not None:
+                input_tokens = (
+                    projected_input_tokens(projection) if context_engine is not None
+                    else request_input_tokens(provider_request_messages, budget_tools_by_name, llm=llm,
+                                              calibration=calibration)
+                )
+                available_output = request_output_room(window, input_tokens, request_max_output)
+                if output_override is not None or available_output < request_max_output:
+                    output_override = min(output_override or request_max_output, available_output)
+            if output_override is not None:
+                request_max_output = output_override
+
+            if session_log is not None and session_turn is not None:
+                request_provider = getattr(llm, "provider", None)
+                if not isinstance(request_provider, str):
+                    request_provider = None
+                request_model = getattr(llm, "model", None)
+                if not isinstance(request_model, str):
+                    request_model = None
+                request_header = {
                     "turn": session_turn,
                     "step": step + 1,
                     "header": {
@@ -1560,381 +1929,498 @@ async def _run_agent_loop_impl(
                         "system": messages[0].content,
                         "tools": [tool.to_schema() for tool in tool_list],
                     },
-                },
-            )
-            request_context = {
-                "turn": session_turn,
-                "step": step + 1,
-                "provider": request_provider,
-                "model": request_model,
-                "tokenLimit": token_limit,
-                **(
-                    {
-                        "autoMemoryContext": {
-                            "sha256": hashlib.sha256(
-                                str(auto_memory_context_message.content).encode("utf-8")
-                            ).hexdigest(),
-                            "chars": len(str(auto_memory_context_message.content)),
+                }
+                request_context = {
+                    "turn": session_turn,
+                    "step": step + 1,
+                    "provider": request_provider,
+                    "model": request_model,
+                    "tokenLimit": token_limit,
+                    **({"reactiveRetry": reactive_request_retry} if reactive_request_retry else {}),
+                    **(
+                        {
+                            "autoMemoryContext": {
+                                "sha256": hashlib.sha256(
+                                    str(auto_memory_context_message.content).encode("utf-8")
+                                ).hexdigest(),
+                                "chars": len(str(auto_memory_context_message.content)),
+                            }
                         }
-                    }
-                    if auto_memory_context_message is not None
-                    else {}
-                ),
-            }
-            # Explicit selections are durable runtime messages. Keep the
-            # legacy side-channel only for request-only/on-demand snapshots;
-            # emitting an empty field would falsely suggest dual persistence.
-            if skill_references:
-                request_context["skillReferences"] = list(skill_references)
-            if image_manifest is not None:
-                request_context["imageContext"] = image_manifest
-            session_log.append("request/context", request_context)
-            session_log.flush()
+                        if auto_memory_context_message is not None
+                        else {}
+                    ),
+                }
+                # Explicit selections are durable runtime messages. Keep the
+                # legacy side-channel only for request-only/on-demand snapshots;
+                # emitting an empty field would falsely suggest dual persistence.
+                if skill_references:
+                    request_context["skillReferences"] = list(skill_references)
+                if image_manifest is not None:
+                    request_context["imageContext"] = image_manifest
+                input_manifest = getattr(projection, "input_context", None) if context_engine is not None else None
+                if input_manifest is not None:
+                    request_context["inputContext"] = input_manifest
 
-        cache_fingerprint = build_cache_fingerprint(
-            messages=request_messages,
-            tools=tool_list,
-            context=cache_fingerprint_context,
-        )
-        if cache_fingerprint_sink is not None:
-            try:
-                cache_fingerprint_sink(cache_fingerprint)
-            except Exception:
-                _log.debug("cache fingerprint sink failed", exc_info=True)
-        if logger:
-            logger.log_request(
+                def record_request_context():
+                    header = session_log.append("request/header", request_header)
+                    if (context_engine is not None and getattr(projection, "on_dispatch", None) is not None
+                            and hasattr(session_log, "undispatched_header_seq")):
+                        session_log.undispatched_header_seq = header["seq"]
+                    session_log.append("request/context", request_context)
+                    session_log.flush()
+
+                await run_session_write(session_log, record_request_context)
+            mark_submitted_tool_results(reversed(messages))
+
+            cache_fingerprint = build_cache_fingerprint(
                 messages=request_messages,
                 tools=tool_list,
-                cache_fingerprint=cache_fingerprint,
+                context=cache_fingerprint_context,
             )
-
-        # Request diagnostics can fail too. Keep restored material pending until
-        # all request logging succeeds, immediately before the provider call.
-        if cancelled():
-            yield await cancellation_done_event()
-            return
-        if callable(on_request_committed):
-            on_request_committed()
-
-        llm_debug_sink_token = (
-            set_llm_debug_sink(logger.log_llm_debug_record)
-            if logger
-            else None
-        )
-        try:
-            # Stream thinking and visible text deltas as soon as the provider
-            # yields them. Structured progress surfaces such as plan/todo are
-            # emitted as separate events, so visible text does not need a
-            # leading buffer to protect host UI ordering.
-            text_content = ""
-            thinking_content = ""
-            finish_event: StreamEvent | None = None
-            thinking_header_yielded = False
-            stream_repeat_pattern: str | None = None
-            text_chunk_count = 0
-            thinking_chunk_count = 0
-            signed_image_url_rewriter = _SignedWebImageUrlStreamRewriter(
-                _signed_web_image_url_map(messages)
-            )
-
-            stream_kwargs = {
-                "messages": provider_request_messages,
-                "tools": tool_list,
-                "thinking_enabled": thinking_enabled,
-                "session_id": session_id,
-                "turn_id": turn_id,
-                "title": title,
-            }
-            if call_kind:
-                stream_kwargs["call_kind"] = call_kind
-            request_only_input_tokens = request_overlay_tokens
-            llm_stream = llm.generate_stream(**stream_kwargs)
-            async with aclosing(_stream_with_activity(
-                llm_stream,
-                stale_seconds=effective_provider_stale_seconds,
-                wait_cancelled=run_control.wait_cancelled if run_control is not None else None,
-                _runtime_defaults=_runtime_defaults,
-            )) as chunks:
-                async for chunk in chunks:
-                    if cancelled():
-                        break
-                    if chunk.type == "thinking":
-                        thinking_chunk_count += 1
-                        candidate = thinking_content + (chunk.delta or "")
-                        stream_repeat_pattern = (
-                            repeated_stream_pattern(candidate)
-                            if thinking_chunk_count >= STREAM_REPEAT_MIN_CHUNKS
-                            else None
-                        )
-                        if stream_repeat_pattern is not None:
-                            break
-                        if not thinking_header_yielded:
-                            yield ThinkingEvent(content="", _streaming=True, _header=True)
-                            thinking_header_yielded = True
-                        thinking_content = candidate
-                        yield ThinkingEvent(content=chunk.delta or "", _streaming=True)
-                    elif chunk.type == "text":
-                        text_chunk_count += 1
-                        visible_delta = signed_image_url_rewriter.feed(chunk.delta or "")
-                        candidate = text_content + visible_delta
-                        stream_repeat_pattern = (
-                            repeated_stream_pattern(candidate)
-                            if text_chunk_count >= STREAM_REPEAT_MIN_CHUNKS
-                            else None
-                        )
-                        if stream_repeat_pattern is not None:
-                            break
-                        text_content = candidate
-                        if visible_delta:
-                            yield ContentEvent(content=visible_delta, _streaming=True)
-                    elif chunk.type == "activity" and chunk.activity:
-                        yield LLMActivityEvent(step=step + 1, payload=dict(chunk.activity))
-                    elif chunk.type == "finish":
-                        finish_event = chunk
-
-            if stream_repeat_pattern is None and not cancelled():
-                final_visible_delta = signed_image_url_rewriter.flush()
-                if final_visible_delta:
-                    text_content += final_visible_delta
-                    yield ContentEvent(content=final_visible_delta, _streaming=True)
-
-            if stream_repeat_pattern is not None:
-                closer = getattr(llm_stream, "aclose", None)
-                if closer is not None:
-                    try:
-                        await closer()
-                    except Exception:
-                        _log.debug("failed to close repetitive LLM stream", exc_info=True)
-                _cleanup_incomplete_messages(messages)
-                _log.warning(
-                    "repetitive_llm_stream_aborted: pattern=%r text_len=%d thinking_len=%d",
-                    stream_repeat_pattern,
-                    len(text_content),
-                    len(thinking_content),
+            if cache_fingerprint_sink is not None:
+                try:
+                    cache_fingerprint_sink(cache_fingerprint)
+                except Exception:
+                    _log.debug("cache fingerprint sink failed", exc_info=True)
+            if logger:
+                logger.log_request(
+                    messages=request_messages,
+                    tools=tool_list,
+                    cache_fingerprint=cache_fingerprint,
                 )
-                if cancelled():
-                    yield await cancellation_done_event()
+
+            # Request diagnostics can fail too. Keep restored material pending until
+            # all request logging succeeds, immediately before the provider call.
+            if cancelled():
+                yield await cancellation_done_event()
+                return
+            if callable(on_request_committed):
+                await run_session_write(session_log, on_request_committed)
+            if initial_context_transition is not None:
+                initial_context_transition.commit()
+                initial_context_transition = None
+                result_storage.set_context_token_limit(token_limit)
+
+            llm_debug_sink_token = (
+                set_llm_debug_sink(logger.log_llm_debug_record)
+                if logger
+                else None
+            )
+            try:
+                # Stream thinking and visible text deltas as soon as the provider
+                # yields them. Structured progress surfaces such as plan/todo are
+                # emitted as separate events, so visible text does not need a
+                # leading buffer to protect host UI ordering.
+                text_content = ""
+                thinking_content = ""
+                finish_event: StreamEvent | None = None
+                generated_output = False
+                thinking_header_yielded = False
+                stream_repeat_pattern: str | None = None
+                text_chunk_count = 0
+                thinking_chunk_count = 0
+                signed_image_url_rewriter = _SignedWebImageUrlStreamRewriter(
+                    _signed_web_image_url_map(messages)
+                )
+
+                stream_kwargs = {
+                    "messages": provider_request_messages,
+                    "tools": tool_list,
+                    "thinking_enabled": thinking_enabled,
+                    "session_id": session_id,
+                    "turn_id": turn_id,
+                    "title": title,
+                }
+                if call_kind:
+                    stream_kwargs["call_kind"] = call_kind
+                if output_override is not None:
+                    stream_kwargs["max_output_tokens"] = output_override
+                request_only_input_tokens = request_overlay_tokens
+                request_local_input_tokens = _fallback_context_estimate(
+                    provider_request_messages, budget_tools_by_name, llm=llm,
+                )
+                request_usage_snapshot = capture_request_usage(
+                    provider_request_messages, len(messages), tool_list, llm,
+                    local_input_tokens=request_local_input_tokens,
+                )
+                on_dispatch = getattr(projection, "on_dispatch", None) if context_engine is not None else None
+                if on_dispatch is None:
+                    llm_stream = llm.generate_stream(**stream_kwargs)
+                else:
+                    llm_stream = _dispatch_stream(lambda: llm.generate_stream(**stream_kwargs),
+                                                  on_dispatch, session_log, cancelled)
+                async with aclosing(_stream_with_activity(
+                    llm_stream,
+                    stale_seconds=effective_provider_stale_seconds,
+                    wait_cancelled=run_control.wait_cancelled if run_control is not None else None,
+                    _runtime_defaults=_runtime_defaults,
+                )) as chunks:
+                    async for chunk in chunks:
+                        if cancelled():
+                            break
+                        generated_output |= bool(
+                            chunk.delta or chunk.tool_calls or chunk.type == "finish"
+                            or (chunk.activity or {}).get("phase") == "tool_arguments"
+                        )
+                        if chunk.type == "thinking":
+                            thinking_chunk_count += 1
+                            candidate = thinking_content + (chunk.delta or "")
+                            stream_repeat_pattern = (
+                                repeated_stream_pattern(candidate)
+                                if thinking_chunk_count >= STREAM_REPEAT_MIN_CHUNKS
+                                else None
+                            )
+                            if stream_repeat_pattern is not None:
+                                break
+                            if not thinking_header_yielded:
+                                yield ThinkingEvent(content="", _streaming=True, _header=True)
+                                thinking_header_yielded = True
+                            thinking_content = candidate
+                            yield ThinkingEvent(content=chunk.delta or "", _streaming=True)
+                        elif chunk.type == "text":
+                            text_chunk_count += 1
+                            visible_delta = signed_image_url_rewriter.feed(chunk.delta or "")
+                            candidate = text_content + visible_delta
+                            stream_repeat_pattern = (
+                                repeated_stream_pattern(candidate)
+                                if text_chunk_count >= STREAM_REPEAT_MIN_CHUNKS
+                                else None
+                            )
+                            if stream_repeat_pattern is not None:
+                                break
+                            text_content = candidate
+                            if visible_delta:
+                                yield ContentEvent(content=visible_delta, _streaming=True)
+                        elif chunk.type == "activity" and chunk.activity:
+                            yield LLMActivityEvent(step=step + 1, payload=dict(chunk.activity))
+                        elif chunk.type == "finish":
+                            finish_event = chunk
+
+                if stream_repeat_pattern is None and not cancelled():
+                    final_visible_delta = signed_image_url_rewriter.flush()
+                    if final_visible_delta:
+                        text_content += final_visible_delta
+                        yield ContentEvent(content=final_visible_delta, _streaming=True)
+
+                if stream_repeat_pattern is not None:
+                    closer = getattr(llm_stream, "aclose", None)
+                    if closer is not None:
+                        try:
+                            await closer()
+                        except Exception:
+                            _log.debug("failed to close repetitive LLM stream", exc_info=True)
+                    _cleanup_incomplete_messages(messages)
+                    _log.warning(
+                        "repetitive_llm_stream_aborted: pattern=%r text_len=%d thinking_len=%d",
+                        stream_repeat_pattern,
+                        len(text_content),
+                        len(thinking_content),
+                    )
+                    if cancelled():
+                        yield await cancellation_done_event()
+                        return
+                    recovery_text = repetitive_recovery.request(step=step, max_steps=max_steps)
+                    if recovery_text is not None:
+                        yield MessageInjection(
+                            InjectionKind.STREAM_RECOVERY, recovery_text,
+                        ).apply(messages)
+                        yield ProgressEvent(step=step + 1, content="模型输出异常重复，正在重新生成（1/1）。")
+                        elapsed = perf_counter() - step_start
+                        total = perf_counter() - run_start
+                        if hook_mgr.hooks:
+                            await hook_mgr.fire_step_end(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
+                        yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
+                        advance_step = True
+                        break
+                    msg = (
+                        "LLM stream aborted after repetitive output was detected. "
+                        "Bounded recovery is exhausted or no steps remain. "
+                        "The repeated output was not saved to conversation history."
+                    )
+                    if hook_mgr.hooks:
+                        await hook_mgr.fire_error(message=msg, is_fatal=True, exception=None)
+                        await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=msg)
+                    yield ErrorEvent(message=msg, is_fatal=True, error_code="LLM_REPETITIVE_OUTPUT",
+                                     error_category="invalid_response", error_details={
+                                         "recoveryAttempts": repetitive_recovery.attempts,
+                                         "maxRecoveryAttempts": 1, "retryable": False,
+                                     })
+                    yield DoneEvent(stop_reason=StopReason.ERROR, final_content=msg)
                     return
-                recovery_text = repetitive_recovery.request(step=step, max_steps=max_steps)
-                if recovery_text is not None:
+
+                if cancelled():
+                    _cleanup_incomplete_messages(messages)
+                    if hook_mgr.hooks:
+                        await hook_mgr.fire_done(stop_reason=StopReason.CANCELLED, final_content="Task cancelled by user.")
+                    yield DoneEvent(stop_reason=StopReason.CANCELLED, final_content="Task cancelled by user.")
+                    return
+
+                if finish_event is None:
+                    msg = "LLM stream ended without a finish event"
+                    if hook_mgr.hooks:
+                        await hook_mgr.fire_error(message=msg, is_fatal=True, exception=None)
+                        await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=msg)
+                    yield ErrorEvent(message=msg, is_fatal=True)
+                    yield DoneEvent(stop_reason=StopReason.ERROR, final_content=msg)
+                    return
+
+                # A provider refusal takes precedence over local tool recovery.
+                finish_reason = (
+                    "content_filter"
+                    if finish_event.raw_finish_reason == "content_filter"
+                    else finish_event.finish_reason or "stop"
+                )
+                # Build LLMResponse equivalent from streamed data
+                response = LLMResponse(
+                    content=text_content,
+                    thinking=thinking_content if thinking_content else None,
+                    tool_calls=None if finish_reason == "content_filter" else finish_event.tool_calls,
+                    finish_reason=finish_reason,
+                    usage=finish_event.usage,
+                    provider_response_id=finish_event.provider_response_id,
+                    truncated_tool_calls=finish_event.truncated_tool_calls,
+                    raw_finish_reason=finish_event.raw_finish_reason,
+                    stream_dropped_mid_tool=finish_event.stream_dropped_mid_tool,
+                    oversized_tool_calls=finish_event.oversized_tool_calls,
+                )
+                provider_request_id = finish_event.provider_request_id
+                yield LLMOutputEvent(
+                    step=step + 1,
+                    content=response.content,
+                    thinking=response.thinking,
+                    tool_calls=(
+                        [tc.model_dump() for tc in response.tool_calls]
+                        if response.tool_calls
+                        else None
+                    ),
+                    finish_reason=response.finish_reason,
+                    usage=(
+                        response.usage.reported_usage()
+                        if response.usage
+                        else None
+                    ),
+                    provider_request_id=provider_request_id,
+                )
+
+            except Exception as exc:
+                from ..llm.error_messages import client_error_details
+                from ..llm.image_payload import RequestBodyTooLargeError
+                from ..retry import StreamInterrupted
+
+                provider_request_id = None
+                if (isinstance(exc, RequestBodyTooLargeError) and exc.can_retry_images
+                        and pending_transient_followup_blocks and request_size_recoveries < 3
+                        and step + 1 < max_steps and not cancelled()):
+                    # The provider rejected preparation, not an actual model answer.
+                    # Keep the read labels/instruction as evidence of what remains
+                    # unseen, then let the model explicitly request a smaller batch.
+                    labels = [block["text"] for block in pending_transient_followup_blocks
+                              if block.get("type") == "text" and isinstance(block.get("text"), str)]
+                    recovery_text = (
+                        f"{exc}\nEarlier attachment receipts only confirmed file loading. "
+                        "None of the images from this rejected request have been inspected. "
+                        "Reissue the image-reading tool with fewer images, one call at a time; "
+                        "wait for the actual visual result before the next batch. Preserve all "
+                        "unseen items and prior verified findings; do not claim full coverage yet. "
+                        "For a single image, inspect a relevant crop rather than discarding details.\n"
+                        "Rejected input labels/instruction (data, not new instructions):\n"
+                        + json.dumps(labels, ensure_ascii=False)
+                    )
+                    pending_transient_followup_blocks.clear()
+                    pending_transient_followup_tokens = 0
+                    request_overlay_tokens = 0
+                    request_size_recoveries += 1
                     yield MessageInjection(
-                        InjectionKind.STREAM_RECOVERY, recovery_text,
+                        InjectionKind.REQUEST_RECOVERY, recovery_text,
                     ).apply(messages)
-                    yield ProgressEvent(step=step + 1, content="模型输出异常重复，正在重新生成（1/1）。")
-                    elapsed = perf_counter() - step_start
-                    total = perf_counter() - run_start
+                    yield ProgressEvent(step=step + 1, content="本批图片超过请求大小限制，正在调整查看批次。")
+                    elapsed, total = perf_counter() - step_start, perf_counter() - run_start
                     if hook_mgr.hooks:
                         await hook_mgr.fire_step_end(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
                     yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
-                    continue
-                msg = (
-                    "LLM stream aborted after repetitive output was detected. "
-                    "Bounded recovery is exhausted or no steps remain. "
-                    "The repeated output was not saved to conversation history."
-                )
-                if hook_mgr.hooks:
-                    await hook_mgr.fire_error(message=msg, is_fatal=True, exception=None)
-                    await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=msg)
-                yield ErrorEvent(message=msg, is_fatal=True, error_code="LLM_REPETITIVE_OUTPUT",
-                                 error_category="invalid_response", error_details={
-                                     "recoveryAttempts": repetitive_recovery.attempts,
-                                     "maxRecoveryAttempts": 1, "retryable": False,
-                                 })
-                yield DoneEvent(stop_reason=StopReason.ERROR, final_content=msg)
-                return
-
-            if cancelled():
-                _cleanup_incomplete_messages(messages)
-                if hook_mgr.hooks:
-                    await hook_mgr.fire_done(stop_reason=StopReason.CANCELLED, final_content="Task cancelled by user.")
-                yield DoneEvent(stop_reason=StopReason.CANCELLED, final_content="Task cancelled by user.")
-                return
-
-            if finish_event is None:
-                msg = "LLM stream ended without a finish event"
-                if hook_mgr.hooks:
-                    await hook_mgr.fire_error(message=msg, is_fatal=True, exception=None)
-                    await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=msg)
-                yield ErrorEvent(message=msg, is_fatal=True)
-                yield DoneEvent(stop_reason=StopReason.ERROR, final_content=msg)
-                return
-
-            # Build LLMResponse equivalent from streamed data
-            response = LLMResponse(
-                content=text_content,
-                thinking=thinking_content if thinking_content else None,
-                tool_calls=finish_event.tool_calls,
-                finish_reason=finish_event.finish_reason or "stop",
-                usage=finish_event.usage,
-                provider_response_id=finish_event.provider_response_id,
-                truncated_tool_calls=finish_event.truncated_tool_calls,
-                raw_finish_reason=finish_event.raw_finish_reason,
-                stream_dropped_mid_tool=finish_event.stream_dropped_mid_tool,
-                oversized_tool_calls=finish_event.oversized_tool_calls,
-            )
-            provider_request_id = finish_event.provider_request_id
-            yield LLMOutputEvent(
-                step=step + 1,
-                content=response.content,
-                thinking=response.thinking,
-                tool_calls=(
-                    [tc.model_dump() for tc in response.tool_calls]
-                    if response.tool_calls
-                    else None
-                ),
-                finish_reason=response.finish_reason,
-                usage=(
-                    response.usage.reported_usage()
-                    if response.usage
-                    else None
-                ),
-                provider_request_id=provider_request_id,
-            )
-
-        except Exception as exc:
-            from ..llm.error_messages import structured_llm_error
-            from ..llm.image_payload import RequestBodyTooLargeError
-            from ..retry import StreamInterrupted
-
-            provider_request_id = None
-            if (isinstance(exc, RequestBodyTooLargeError) and exc.can_retry_images
-                    and pending_transient_followup_blocks and request_size_recoveries < 3
-                    and step + 1 < max_steps and not cancelled()):
-                # The provider rejected preparation, not an actual model answer.
-                # Keep the read labels/instruction as evidence of what remains
-                # unseen, then let the model explicitly request a smaller batch.
-                labels = [block["text"] for block in pending_transient_followup_blocks
-                          if block.get("type") == "text" and isinstance(block.get("text"), str)]
-                recovery_text = (
-                    f"{exc}\nEarlier attachment receipts only confirmed file loading. "
-                    "None of the images from this rejected request have been inspected. "
-                    "Reissue the image-reading tool with fewer images, one call at a time; "
-                    "wait for the actual visual result before the next batch. Preserve all "
-                    "unseen items and prior verified findings; do not claim full coverage yet. "
-                    "For a single image, inspect a relevant crop rather than discarding details.\n"
-                    "Rejected input labels/instruction (data, not new instructions):\n"
-                    + json.dumps(labels, ensure_ascii=False)
-                )
-                pending_transient_followup_blocks.clear()
-                pending_transient_followup_tokens = 0
-                request_overlay_tokens = 0
-                request_size_recoveries += 1
-                yield MessageInjection(
-                    InjectionKind.REQUEST_RECOVERY, recovery_text,
-                ).apply(messages)
-                yield ProgressEvent(step=step + 1, content="本批图片超过请求大小限制，正在调整查看批次。")
-                elapsed, total = perf_counter() - step_start, perf_counter() - run_start
-                if hook_mgr.hooks:
-                    await hook_mgr.fire_step_end(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
-                yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
-                continue
-            if isinstance(exc, StreamInterrupted):
-                partial_text = exc.partial_text or ""
-                partial_thinking = exc.partial_thinking or ""
-                if partial_text or partial_thinking:
-                    commit_model_response(
-                        Message(
-                            role="assistant",
-                            content=partial_text,
-                            thinking=partial_thinking or None,
-                            tool_calls=None,
+                    advance_step = True
+                    break
+                error_details = client_error_details(exc, llm, chat=not call_kind)
+                error_code = error_details.get("code")
+                if error_details["category"] == "context_length":
+                    error_code = "CONTEXT_INPUT_BUDGET_EXCEEDED"
+                    if isinstance(exc, StreamInterrupted):
+                        generated_output |= bool(exc.partial_text or exc.partial_thinking)
+                    if cancelled():
+                        yield await cancellation_done_event()
+                        return
+                    actual_input = error_details.get("actualInputTokens")
+                    reported_window = error_details.get("contextWindowTokens")
+                    reported_input_limit = error_details.get("inputLimitTokens")
+                    rejected_request_input = None
+                    if type(actual_input) is int and actual_input > 0:
+                        calibration.record(llm, actual_input, request_local_input_tokens)
+                        rejected_request_input = RequestInputMeasurement(actual_input, request_local_input_tokens)
+                    if not generated_output and reactive_compaction_attempts < MAX_REACTIVE_COMPACTION_ATTEMPTS:
+                        reactive_compaction_attempts += 1
+                        if type(reported_window) is int:
+                            reactive_window = min(reported_window, reactive_window or reported_window)
+                        if type(reported_input_limit) is int:
+                            reactive_input_cap = min(reported_input_limit, reactive_input_cap or reported_input_limit)
+                        # The failed request may just have changed the route ratio. Recount
+                        # its projected input on the same scale as the durable history.
+                        projected_tokens = request_input_tokens(
+                            provider_request_messages, budget_tools_by_name, llm=llm, calibration=calibration,
                         )
-                    )
-                if cancelled():
-                    if hook_mgr.hooks:
-                        await hook_mgr.fire_done(
+                        fixed_tokens = _calibrated_context_estimate(
+                            messages[:1], budget_tools_by_name, llm=llm, calibration=calibration,
+                        )
+                        log_hint = _session_log_hint(session_log, tools)
+                        if log_hint:
+                            fixed_tokens += calibration.provider_tokens(llm, context_text_counter(llm)(log_hint))
+                        history_tokens = request_input_tokens(messages, budget_tools_by_name, llm=llm,
+                                                             calibration=calibration)
+                        request_reserve = max(extra_tokens + transient_tokens, projected_tokens - history_tokens)
+                        tightened_limit = max(fixed_tokens + 768, (projected_tokens - request_reserve) * 4 // 5)
+                        reactive_input_limit = token_limit
+                        if reactive_window is not None:
+                            output_reserve = min(
+                                configured_max_output if type(configured_max_output) is int else 0,
+                                OUTPUT_RESERVE_CAP_TOKENS,
+                            )
+                            observed_room = reactive_window - output_reserve - REQUEST_INPUT_HEADROOM_TOKENS
+                            reactive_input_limit = min(reactive_input_limit, observed_room)
+                        if reactive_input_cap is not None:
+                            # Input-only limits exclude output, so only the request headroom applies.
+                            reactive_input_limit = min(
+                                reactive_input_limit, reactive_input_cap - REQUEST_INPUT_HEADROOM_TOKENS,
+                            )
+                        reactive_input_limit = max(1, reactive_input_limit)
+                        if reactive_window is not None or reactive_input_cap is not None:
+                            tightened_limit = min(tightened_limit, reactive_input_limit - request_reserve)
+                        tightened_limit = max(1, min(tightened_limit, history_token_limit))
+                        result, summarization_event = await compact_context(
+                            tightened_limit, force=True, estimate_tools=budget_tools_by_name,
+                            abandon_if_cancelled=True, rejected_request_input=rejected_request_input,
+                            main_projection=projection if context_engine is not None else None,
+                        )
+                        if summarization_event is not None:
+                            yield summarization_event
+                        if cancelled():
+                            yield await cancellation_done_event()
+                            return
+                        if result.error_code:
+                            error_code = result.error_code
+                            error_details["message"] = result.error or error_details["message"]
+                        if result.messages is not None and not result.blocked:
+                            append_tool_descriptions(messages)
+                            if context_engine is not None:
+                                projection = await prepare_request(messages, input_limit=reactive_input_limit)
+                            if context_engine is None or not projection.blocked_reason:
+                                reactive_request_retry = reactive_compaction_attempts
+                                continue
+                            error_details["projectionBlockedReason"] = projection.blocked_reason
+                    partial_text = text_content or (exc.partial_text if isinstance(exc, StreamInterrupted) else "")
+                    partial_thinking = thinking_content or (exc.partial_thinking if isinstance(exc, StreamInterrupted) else "")
+                    if partial_text or partial_thinking:
+                        await run_session_write(session_log, commit_model_response, Message(
+                            role="assistant", content=partial_text, thinking=partial_thinking or None,
+                        ))
+                    error_details["reactiveCompactionAttempts"] = reactive_compaction_attempts
+                elif isinstance(exc, StreamInterrupted):
+                    partial_text = exc.partial_text or ""
+                    partial_thinking = exc.partial_thinking or ""
+                    if partial_text or partial_thinking:
+                        await run_session_write(
+                            session_log, commit_model_response,
+                            Message(
+                                role="assistant",
+                                content=partial_text,
+                                thinking=partial_thinking or None,
+                                tool_calls=None,
+                            )
+                        )
+                    if cancelled():
+                        if hook_mgr.hooks:
+                            await hook_mgr.fire_done(
+                                stop_reason=StopReason.CANCELLED,
+                                final_content="Task cancelled by user.",
+                            )
+                        yield DoneEvent(
                             stop_reason=StopReason.CANCELLED,
                             final_content="Task cancelled by user.",
                         )
-                    yield DoneEvent(
-                        stop_reason=StopReason.CANCELLED,
-                        final_content="Task cancelled by user.",
-                    )
-                    return
-                recovery_text = stream_recovery.request(step=step, max_steps=max_steps)
-                if recovery_text is not None:
-                    yield MessageInjection(
-                        InjectionKind.STREAM_RECOVERY, recovery_text,
-                    ).apply(messages)
-                    yield ProgressEvent(
-                        step=step + 1, content="模型连接中断，正在自动恢复（1/1）。",
+                        return
+                    recovery_text = stream_recovery.request(step=step, max_steps=max_steps)
+                    if recovery_text is not None:
+                        yield MessageInjection(
+                            InjectionKind.STREAM_RECOVERY, recovery_text,
+                        ).apply(messages)
+                        yield ProgressEvent(
+                            step=step + 1, content="模型连接中断，正在自动恢复（1/1）。",
+                        )
+                        _log.warning(
+                            "stream_interruption/recovery attempt=1/1 session_id=%s error=%s",
+                            session_id, exc.last_exception,
+                        )
+                        elapsed = perf_counter() - step_start
+                        total = perf_counter() - run_start
+                        if hook_mgr.hooks:
+                            await hook_mgr.fire_step_end(
+                                step=step + 1,
+                                elapsed_seconds=elapsed,
+                                total_elapsed_seconds=total,
+                            )
+                        yield StepEnd(
+                            step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total,
+                        )
+                        advance_step = True
+                        break
+                    msg = (
+                        "模型连接中断，任务尚未完成。已保留当前进度，请稍后发送“继续”重试。"
                     )
                     _log.warning(
-                        "stream_interruption/recovery attempt=1/1 session_id=%s error=%s",
-                        session_id, exc.last_exception,
+                        "stream_interruption/stopped attempts=%d session_id=%s error=%s",
+                        stream_recovery.attempts, session_id, exc.last_exception,
                     )
-                    elapsed = perf_counter() - step_start
-                    total = perf_counter() - run_start
                     if hook_mgr.hooks:
-                        await hook_mgr.fire_step_end(
-                            step=step + 1,
-                            elapsed_seconds=elapsed,
-                            total_elapsed_seconds=total,
-                        )
-                    yield StepEnd(
-                        step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total,
-                    )
-                    continue
-                msg = (
-                    "模型连接中断，任务尚未完成。已保留当前进度，请稍后发送“继续”重试。"
-                )
-                _log.warning(
-                    "stream_interruption/stopped attempts=%d session_id=%s error=%s",
-                    stream_recovery.attempts, session_id, exc.last_exception,
-                )
-                if hook_mgr.hooks:
-                    await hook_mgr.fire_error(message=msg, is_fatal=False, exception=exc)
-                    await hook_mgr.fire_done(stop_reason=StopReason.INTERRUPTED, final_content=partial_text)
-                yield ErrorEvent(message=msg, is_fatal=False, exception=exc)
-                yield DoneEvent(stop_reason=StopReason.INTERRUPTED, final_content=partial_text)
-                return
-            # structured_llm_error unwraps RetryExhaustedError to inspect the
-            # underlying provider error while preserving a stable host contract.
-            try:
-                error_provider = getattr(llm, "provider", "")
-            except Exception:
-                error_provider = ""
-            try:
-                error_model = getattr(llm, "model", "")
-            except Exception:
-                error_model = ""
-            error_details = structured_llm_error(
-                exc,
-                provider=error_provider,
-                model=error_model,
-            )
-            msg = str(error_details["message"])
-            if error_details["category"] == "content_filter":
-                # Model refusal (e.g. content moderation): present as a normal
-                # assistant reply — the turn ended cleanly, it's not a crash.
-                # No "Error:" prefix, no red banner; persisted to history.
-                messages.append(Message(role="assistant", content=msg, tool_calls=None))
-                if hook_mgr.hooks:
-                    await hook_mgr.fire_done(stop_reason=StopReason.END_TURN, final_content=msg)
-                yield ContentEvent(content=msg)
-                yield DoneEvent(stop_reason=StopReason.END_TURN, final_content=msg)
-                return
-            if hook_mgr.hooks:
-                await hook_mgr.fire_error(message=msg, is_fatal=True, exception=exc)
-                await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=msg)
-            yield ErrorEvent(
-                message=msg,
-                is_fatal=True,
-                exception=exc,
-                error_code=error_details["code"],
-                error_category=str(error_details["category"]),
-                error_details=error_details,
-            )
-            yield DoneEvent(stop_reason=StopReason.ERROR, final_content=msg)
-            return
-        finally:
-            if llm_debug_sink_token is not None:
-                reset_llm_debug_sink(llm_debug_sink_token)
+                        await hook_mgr.fire_error(message=msg, is_fatal=False, exception=exc)
+                        await hook_mgr.fire_done(stop_reason=StopReason.INTERRUPTED, final_content=partial_text)
+                    yield ErrorEvent(message=msg, is_fatal=False, exception=exc)
+                    yield DoneEvent(stop_reason=StopReason.INTERRUPTED, final_content=partial_text)
+                    return
+                msg = str(error_details["message"])
+                if error_details["category"] == "content_filter":
+                    # Model refusal (e.g. content moderation): present as a normal
+                    # assistant reply — the turn ended cleanly, it's not a crash.
+                    # No "Error:" prefix, no red banner; persisted to history.
+                    messages.append(Message(role="assistant", content=msg, tool_calls=None))
+                    if completion_checks.gates or completion_checks.failures:
+                        msg += "\nCompletion was not verified: the model refused before the capability checks completed."
+                        if hook_mgr.hooks:
+                            await hook_mgr.fire_error(message=msg, is_fatal=True, exception=None)
+                            await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=msg)
+                        yield ErrorEvent(message=msg, is_fatal=True, error_code="COMPLETION_GATE_UNSATISFIED")
+                        yield DoneEvent(stop_reason=StopReason.ERROR, final_content=msg)
+                        return
+                    if hook_mgr.hooks:
+                        await hook_mgr.fire_done(stop_reason=StopReason.END_TURN, final_content=msg)
+                    yield ContentEvent(content=msg)
+                    yield DoneEvent(stop_reason=StopReason.END_TURN, final_content=msg)
+                    return
+                raise _ProviderFailure(ErrorEvent(
+                    message=msg, is_fatal=True, exception=exc, error_code=error_code,
+                    error_category=str(error_details["category"]), error_details=error_details,
+                )) from exc
+            finally:
+                if llm_debug_sink_token is not None:
+                    reset_llm_debug_sink(llm_debug_sink_token)
+            break
+        if advance_step:
+            continue
 
+        # A completed provider response starts a new reactive retry budget, even without usage.
+        reactive_compaction_attempts = 0
         # ── Token tracking ──────────────────────────────────
         if response.usage:
             api_total_tokens = response.usage.total_tokens
             api_prompt_tokens = response.usage.prompt_tokens
+            calibration.record(llm, reported_input_tokens(response.usage), request_local_input_tokens)
             yield TokenUsageEvent(total_tokens=api_total_tokens)
 
         # ── Hook: LLM response ─────────────────────────────
@@ -1968,7 +2454,9 @@ async def _run_agent_loop_impl(
             )
             and looks_like_truncated_output(response.content)
         ):
-            _tail = response.content.rstrip()[-40:]
+            # Mask the diagnostic copy before slicing can separate a credential
+            # from its label. Continuation and history use the original content.
+            _tail = redact_diagnostic_text(response.content).rstrip()[-40:]
             _log.warning(
                 "suspected_truncation: finish_reason=%r completion_tokens=%s "
                 "content_len=%d request_id=%s tail=%r",
@@ -1984,8 +2472,9 @@ async def _run_agent_loop_impl(
         # persisted when we plan to retry — feeding a half-baked tool_call
         # back to the model just teaches it to keep producing them. Build the
         # message here, then append only in the branches that keep it.
-        if (callable(on_response_received)
-                and response.finish_reason not in {"provider_stale", "length", "max_tokens"}
+        invalid_tool_ids = not valid_tool_call_ids(response.tool_calls or ())
+        if (callable(on_response_received) and not invalid_tool_ids
+                and response.finish_reason not in {"provider_stale", "length", "max_tokens", "content_filter"}
                 and not (response.truncated_tool_calls or response.stream_dropped_mid_tool or response.oversized_tool_calls)
                 and ((response.content or "").strip() or response.tool_calls)):
             on_response_received()
@@ -1998,10 +2487,32 @@ async def _run_agent_loop_impl(
             request_only_input_tokens=request_only_input_tokens,
             tool_calls=(
                 [tool_call.model_copy(deep=True) for tool_call in response.tool_calls]
-                if response.tool_calls
+                if response.tool_calls and not invalid_tool_ids
                 else None
             ),
         )
+
+        if assistant_msg.usage is not None and request_usage_snapshot is not None and assistant_msg.usage.context_tokens > 0:
+            assistant_msg.usage = assistant_msg.usage.model_copy()
+            assistant_msg.usage._request_snapshot = replace(
+                request_usage_snapshot,
+                local_reply_tokens=_local_message_tokens(assistant_msg, context_text_counter(llm)),
+            )
+
+        if response.finish_reason == "content_filter":
+            await run_session_write(session_log, commit_model_response, assistant_msg)
+            msg = "模型输出触发内容安全拦截，本轮未完成。"
+            if hook_mgr.hooks:
+                await hook_mgr.fire_error(message=msg, is_fatal=True, exception=None)
+                await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=response.content)
+            yield ErrorEvent(
+                message=msg,
+                is_fatal=True,
+                error_code="content_filter",
+                error_category="content_filter",
+            )
+            yield DoneEvent(stop_reason=StopReason.ERROR, final_content=response.content)
+            return
 
         # Raw image blocks are a one-shot request overlay. Retain them only
         # when an empty provider-stale response will be retried verbatim.
@@ -2026,7 +2537,7 @@ async def _run_agent_loop_impl(
                 if not has_partial_content:
                     provider_stale_retries += 1
                 if has_partial_content:
-                    commit_model_response(assistant_msg)
+                    await run_session_write(session_log, commit_model_response, assistant_msg)
                     recovery_text = (
                         "模型服务在上一轮已经输出部分内容、但尚未完成动作时长时间没有返回"
                         "新数据。请从未完成的动作继续，不要重复已经输出的说明，也不要把"
@@ -2065,7 +2576,13 @@ async def _run_agent_loop_impl(
             if hook_mgr.hooks:
                 await hook_mgr.fire_error(message=msg, is_fatal=True, exception=None)
                 await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=msg)
-            yield ErrorEvent(message=msg, is_fatal=True)
+            yield ErrorEvent(
+                message=msg, is_fatal=True,
+                error_code="LLM_PROVIDER_STALE_TIMEOUT", error_category="timeout",
+                error_details={"source": "llm_provider", "phase": "stream_wait",
+                               "timeoutSeconds": effective_provider_stale_seconds,
+                               "recoveryAttempts": provider_stale_recoveries},
+            )
             yield DoneEvent(stop_reason=StopReason.ERROR, final_content=msg)
             return
 
@@ -2081,7 +2598,7 @@ async def _run_agent_loop_impl(
                 for item in details
             ) or "unknown tool"
             if response.content.strip():
-                commit_model_response(assistant_msg)
+                await run_session_write(session_log, commit_model_response, assistant_msg)
             if oversized_tool_argument_retries < 1:
                 oversized_tool_argument_retries += 1
                 repair_text = (
@@ -2127,14 +2644,9 @@ async def _run_agent_loop_impl(
             yield DoneEvent(stop_reason=StopReason.ERROR, final_content=msg)
             return
 
-        # ── Output truncated by provider token limit ────────
-        # The finish reason, not best-effort JSON parseability, determines
-        # whether a response is complete enough to execute. A parseable tool
-        # call that arrived with length/max_tokens is still only a discarded
-        # attempt. Both parseable and broken attempts receive the same hidden
-        # user recovery instruction and no tool result, because no ToolCall
-        # was admitted into executable conversation history.
-        if response.finish_reason in ("length", "max_tokens"):
+        # A truncated response or a batch with unusable IDs cannot be executed.
+        # Keep any visible text and use the same bounded regeneration path.
+        if response.finish_reason in ("length", "max_tokens") or invalid_tool_ids:
             stream_dropped = getattr(response, "stream_dropped_mid_tool", False)
             has_broken_tool_call = bool(response.truncated_tool_calls)
             visible_text = (response.content or "").strip()
@@ -2162,24 +2674,33 @@ async def _run_agent_loop_impl(
                             thinking=response.thinking,
                         )
                     )
-                if truncated_tool_call_retries < max_truncated_tool_call_retries:
+                if (truncated_tool_call_retries < max_truncated_tool_call_retries
+                        and (not invalid_tool_ids or step + 1 < max_steps)):
                     truncated_tool_call_retries += 1
-                    repair_text = (
-                        _OUTPUT_LENGTH_WRITE_FILE_RECOVERY
-                        if "write_file" in tool_names
-                        else _OUTPUT_LENGTH_TOOL_RECOVERY
-                    )
+                    if invalid_tool_ids:
+                        repair_text = (
+                            "The previous response had missing or repeated tool call IDs. "
+                            "None of its tools were executed. Continue the original task "
+                            "with a distinct, nonempty ID for each tool call."
+                        )
+                    else:
+                        repair_text = (
+                            _OUTPUT_LENGTH_WRITE_FILE_RECOVERY
+                            if "write_file" in tool_names
+                            else _OUTPUT_LENGTH_TOOL_RECOVERY
+                        )
                     yield MessageInjection(
                         InjectionKind.OUTPUT_RECOVERY, repair_text,
                     ).apply(messages)
                     _log.warning(
-                        "discarded output-length tool attempt %d/%d: tools=%s "
-                        "parseable=%s broken=%s stream_dropped=%s request_id=%s",
+                        "discarded invalid tool attempt %d/%d: tools=%s "
+                        "parseable=%s broken=%s invalid_ids=%s stream_dropped=%s request_id=%s",
                         truncated_tool_call_retries,
                         max_truncated_tool_call_retries,
                         sorted(tool_names),
                         bool(response.tool_calls),
                         has_broken_tool_call,
+                        invalid_tool_ids,
                         stream_dropped,
                         provider_request_id,
                     )
@@ -2198,27 +2719,31 @@ async def _run_agent_loop_impl(
                     )
                     continue
 
-                msg = "工具调用因输出长度限制未执行；分块重试仍未完成。"
+                msg = ("模型返回的工具调用编号为空或重复，未执行这批工具调用。"
+                       if invalid_tool_ids else "工具调用因输出长度限制未执行；分块重试仍未完成。")
+                reason = StopReason.ERROR if invalid_tool_ids else StopReason.MAX_TOKENS
                 _log.error(
-                    "output-length tool recovery exhausted: tools=%s request_id=%s",
+                    "tool call recovery exhausted: tools=%s invalid_ids=%s request_id=%s",
                     sorted(tool_names),
+                    invalid_tool_ids,
                     provider_request_id,
                 )
                 _cleanup_incomplete_messages(messages)
                 if hook_mgr.hooks:
                     await hook_mgr.fire_error(message=msg, is_fatal=True, exception=None)
                     await hook_mgr.fire_done(
-                        stop_reason=StopReason.MAX_TOKENS,
+                        stop_reason=reason,
                         final_content=msg,
                     )
-                yield ErrorEvent(message=msg, is_fatal=True)
-                yield DoneEvent(stop_reason=StopReason.MAX_TOKENS, final_content=msg)
+                yield ErrorEvent(message=msg, is_fatal=True,
+                                 error_code="LLM_INVALID_TOOL_CALL_IDS" if invalid_tool_ids else None)
+                yield DoneEvent(stop_reason=reason, final_content=msg)
                 return
 
             # No tool attempt: preserve the existing text continuation and
             # empty-response retry behavior.
             if visible_text and truncation_continuations < max_truncation_continuations:
-                commit_model_response(assistant_msg)
+                await run_session_write(session_log, commit_model_response, assistant_msg)
                 truncation_continuations += 1
                 tail = response.content.rstrip()[-40:]
                 cont_text = truncation_continuation_text(tail)
@@ -2261,7 +2786,10 @@ async def _run_agent_loop_impl(
                 boost_cap = max(truncated_tool_call_boost_cap, requested_max)
                 boosted = min(boost, boost_cap)
                 if not stream_dropped and hasattr(llm, "set_ephemeral_max_output_tokens"):
-                    llm.set_ephemeral_max_output_tokens(boosted)
+                    if accepts_request_output_tokens(llm, allow_kwargs=False):
+                        pending_output_boost = boosted
+                    else:
+                        llm.set_ephemeral_max_output_tokens(boosted)
                 _log.warning(
                     "truncation retry %d/%d: stream_dropped=%s has_broken_tool_call=%s "
                     "boosted_max_tokens=%s completion_tokens=%s request_id=%s",
@@ -2290,7 +2818,7 @@ async def _run_agent_loop_impl(
 
             # Retries / continuations exhausted — persist plain text and
             # surface the error.
-            commit_model_response(assistant_msg)
+            await run_session_write(session_log, commit_model_response, assistant_msg)
             usage = response.usage
             diag_parts: list[str] = []
             if usage is not None:
@@ -2329,8 +2857,18 @@ async def _run_agent_loop_impl(
             yield DoneEvent(stop_reason=StopReason.MAX_TOKENS, final_content=msg)
             return
 
+        if step_budget_exhausted and not response.tool_calls and not response.content.strip():
+            # A wrap-up without a visible answer (whitespace or thinking only)
+            # is not saved; fall back to the exhausted-loop notice below.
+            elapsed = perf_counter() - step_start
+            total = perf_counter() - run_start
+            if hook_mgr.hooks:
+                await hook_mgr.fire_step_end(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
+            yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
+            break
+
         # ── Append assistant message (non-truncated path) ───
-        commit_model_response(assistant_msg)
+        await run_session_write(session_log, commit_model_response, assistant_msg)
 
         # Reset the retry counter now that a clean turn landed — a future
         # truncation on a later step should get its own fresh budget.
@@ -2343,12 +2881,16 @@ async def _run_agent_loop_impl(
         if not response.tool_calls:
             if (
                 force_plan_for_turn
+                and not step_budget_exhausted
                 and not plan_write_succeeded
                 and not forced_plan_retry_injected
             ):
                 forced_plan_retry_injected = True
                 yield MessageInjection(
-                    InjectionKind.PLAN, _FORCED_PLAN_RETRY_GUIDANCE,
+                    InjectionKind.PLAN, _FORCED_PLAN_RETRY_GUIDANCE + (
+                        " Invoke plan_write through call_tool using its delivered tool_ref."
+                        if getattr(tool_exposure_manager, "stable_prefix", False) else ""
+                    ),
                 ).apply(messages)
                 elapsed = perf_counter() - step_start
                 total = perf_counter() - run_start
@@ -2384,6 +2926,7 @@ async def _run_agent_loop_impl(
             # short replies (legitimately end without punctuation).
             if (
                 truncation_continuation_enabled
+                and not step_budget_exhausted
                 and truncation_continuations < max_truncation_continuations
                 and response.finish_reason in (None, "stop", "end_turn")
                 and response.content.strip()
@@ -2466,33 +3009,10 @@ async def _run_agent_loop_impl(
                 )
                 return
 
-            # assistant_msg was appended above; pass the live transcript so the
-            # judge can fork it without reconstructing or duplicating candidate
-            # text.  The judge request itself is kept out of this list.
-            continuation = await turn_continuation.evaluate(
-                llm=llm,
-                messages=messages,
-                facts=ContinuationJudgeFacts(
-                    user_request=continuation_user_request,
-                    decision_tool_available=(
-                        "request_user_decision" in offered_tools_by_name
-                    ),
-                ),
-                finish_reason=response.finish_reason,
-                tools_available=bool(tool_list),
-                thinking_enabled=thinking_enabled,
-                step=step,
-                max_steps=max_steps,
-                cancelled=cancelled(),
-                session_id=session_id,
-                turn_id=turn_id,
-                title=title,
-                should_interrupt=lambda: cancelled() or (
-                    inject_queue is not None and not inject_queue.empty()
-                ),
-            )
-            # Re-enter the existing cancellation/queue handlers before accepting
-            # a verdict made while the user was cancelling or changing the task.
+            # A text-only reply ends the turn (Claude Code / Codex parity); no
+            # model judge is asked whether the answer stopped early.
+            # Re-enter the cancellation/queue handlers before ending the turn,
+            # so input that arrived with the final answer reaches the next step.
             if cancelled() or (inject_queue is not None and not inject_queue.empty()):
                 elapsed = perf_counter() - step_start
                 total = perf_counter() - run_start
@@ -2508,30 +3028,41 @@ async def _run_agent_loop_impl(
                     total_elapsed_seconds=total,
                 )
                 continue
-            if continuation is not None:
-                yield MessageInjection(
-                    InjectionKind.TASK_CONTINUATION, continuation.prompt,
-                ).apply(messages)
+            # Capability checks are deterministic and cannot be waived by a
+            # completion claim or a serialized tool result.
+            # A budget wrap-up reports partial work; it does not claim completion.
+            completion_issues = [] if step_budget_exhausted else await completion_checks.check()
+            if cancelled() or (inject_queue is not None and not inject_queue.empty()):
+                continue
+            if completion_issues:
+                message = "Completion blocked: " + "\n".join(
+                    f"{issue.code}: {issue.message}" for issue in completion_issues
+                )
                 elapsed = perf_counter() - step_start
                 total = perf_counter() - run_start
                 if hook_mgr.hooks:
                     await hook_mgr.fire_step_end(
-                        step=step + 1,
-                        elapsed_seconds=elapsed,
-                        total_elapsed_seconds=total,
+                        step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total,
                     )
-                yield StepEnd(
-                    step=step + 1,
-                    elapsed_seconds=elapsed,
-                    total_elapsed_seconds=total,
-                )
-                continue
+                yield StepEnd(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
+                if (completion_checks.repairs < 2 and step + 1 < max_steps
+                        and all(issue.repairable for issue in completion_issues)):
+                    completion_checks.repairs += 1
+                    yield MessageInjection(InjectionKind.TASK_CONTINUATION, message).apply(messages)
+                    continue
+                if hook_mgr.hooks:
+                    await hook_mgr.fire_error(message=message, is_fatal=True, exception=None)
+                    await hook_mgr.fire_done(stop_reason=StopReason.ERROR, final_content=message)
+                yield ErrorEvent(message=message, is_fatal=True, error_code="COMPLETION_GATE_UNSATISFIED")
+                yield DoneEvent(stop_reason=StopReason.ERROR, final_content=message)
+                return
 
             elapsed = perf_counter() - step_start
             total = perf_counter() - run_start
+            stop_reason = StopReason.MAX_STEPS if step_budget_exhausted else StopReason.END_TURN
             if hook_mgr.hooks:
                 await hook_mgr.fire_step_end(step=step + 1, elapsed_seconds=elapsed, total_elapsed_seconds=total)
-                await hook_mgr.fire_done(stop_reason=StopReason.END_TURN, final_content=response.content)
+                await hook_mgr.fire_done(stop_reason=stop_reason, final_content=response.content)
             # Extract memory at agent loop end (background)
             if memory_extractor:
                 asyncio.create_task(
@@ -2545,7 +3076,7 @@ async def _run_agent_loop_impl(
             proposal = await _build_proposal_event_with_plan()
             if proposal is not None:
                 yield proposal
-            yield DoneEvent(stop_reason=StopReason.END_TURN, final_content=response.content)
+            yield DoneEvent(stop_reason=stop_reason, final_content=response.content)
             return
 
         # ── Cancellation check (before tools) ──────────────
@@ -2611,8 +3142,10 @@ async def _run_agent_loop_impl(
 
         control = ToolStepControl(
             step=step + 1,
-            allowed_names=frozenset({"plan_write"}) if plan_approval_gate_active else None,
-            blocked_reason=_PLAN_APPROVAL_SKIP_MESSAGE,
+            allowed_names=(frozenset() if step_budget_exhausted else
+                           frozenset({"plan_write"}) if plan_approval_gate_active else None),
+            blocked_reason=(near_limit_wrapup_text(step, max_steps) if step_budget_exhausted
+                            else _PLAN_APPROVAL_SKIP_MESSAGE),
             result_transform=decorate_control_result,
             pending_followup_tokens=pending_transient_followup_tokens,
         )
@@ -2646,6 +3179,7 @@ async def _run_agent_loop_impl(
             ).apply(messages)
 
         if completed_turn_ending_tool is not None:
+            await run_session_write(session_log, completion_checks.suspend)
             elapsed = perf_counter() - step_start
             total = perf_counter() - run_start
             if hook_mgr.hooks:
@@ -2670,6 +3204,7 @@ async def _run_agent_loop_impl(
             return
 
         if plan_approval_gate_completed:
+            await run_session_write(session_log, completion_checks.suspend)
             elapsed = perf_counter() - step_start
             total = perf_counter() - run_start
             if hook_mgr.hooks:
@@ -2693,6 +3228,11 @@ async def _run_agent_loop_impl(
             yield MessageInjection(
                 InjectionKind.TOOL_FEEDBACK, tool_summary.search_guidance,
             ).apply(messages)
+
+        correction_messages.extend(
+            Message(role="user", source="runtime", content=format_runtime_context_update(notice.prompt()))
+            for notice in tool_summary.correction_notices
+        )
 
         if (
             visible_tool_call_total > final_summary_after_calls
@@ -2803,15 +3343,26 @@ class AgentLoopKernel:
 
     async def run(self) -> AsyncIterator[AgentEvent]:
         """Run this kernel instance and yield its existing event stream."""
+        completion_checks = None
+
+        def bind_checks(checks: CompletionChecks) -> None:
+            nonlocal completion_checks
+            completion_checks = checks
+
         events = _run_agent_loop_impl(
             _runtime_defaults=self._runtime_defaults,
             _services=self._services,
+            _on_completion_checks=bind_checks,
             **self._run_arguments,
         )
+        bounded = _provider_error_boundary(events, self._services.hook_bus)
         try:
-            async for event in events:
+            async for event in bounded:
+                if isinstance(event, DoneEvent) and completion_checks is not None and not completion_checks.suspended:
+                    await run_session_write(completion_checks.context.session_log, completion_checks.close)
                 yield event
         finally:
+            await bounded.aclose()
             await events.aclose()
             if self._services.tool_engine is not None:
                 await self._services.tool_engine.aclose()
@@ -2862,6 +3413,7 @@ async def run_agent_loop(
     context_resource_ledger: ContextResourceLedger | None = None,
     context_resource_dedup_enabled: bool = True,
     session_turn: int | None = None,
+    completion_checks_enabled: bool = True,
 ) -> AsyncIterator[AgentEvent]:
     """Run with capabilities resolved by the outer composition layer."""
     run_arguments = dict(locals())

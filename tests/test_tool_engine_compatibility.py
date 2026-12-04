@@ -34,7 +34,11 @@ _ENSURE_CUA_READY_SCHEMA = {
     "aliases": [],
     "schema": {
         "name": "ensure_cua_ready",
-        "description": "Prepare desktop computer-use, then connect its MCP tools. Call before desktop actions; use tool_search to discover the returned tools. Never downloads drivers or grants OS permissions.",
+        "description": (
+            "Prepare native desktop computer-use, then discover its actions with tool_search. "
+            "Only for native apps, OS dialogs and desktop screenshots; not browser readiness. "
+            "Never downloads drivers, grants OS permissions or enables local JavaScript."
+        ),
         "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
 }
@@ -63,10 +67,10 @@ _LIST_SKILLS_SCHEMA = {
 _ALWAYS_WORKSPACE = {
     "request_user_input", "request_user_decision", "report_execution_result",
     "obsidian_create_note", "obsidian_update_note", "obsidian_daily_note",
-    "publish_artifact",
+    "publish_artifact", "read_video",
 }
 _FILES = {
-    "read_file", "query_jsonl", "search_files", "write_file", "append_file", "edit_file",
+    "read_file", "query_jsonl", "validate_table", "search_files", "write_file", "append_file", "edit_file",
     "read_email", "extract_email_attachment",
 }
 _BASH = {"bash", "bash_output", "bash_kill"}
@@ -84,6 +88,9 @@ _FLAGS_OFF = {
     "enable_skills": False,
     "enable_mcp": False,
 }
+_IMAGE_LABEL_SCHEMA_CHANGES = json.loads(
+    (Path(__file__).parent / "fixtures/tool_engine/image_label_schema_changes.json").read_text(encoding="utf-8")
+)
 _SCHEMA_FIXTURE = Path(__file__).parent / "fixtures/tool_engine/c1_schemas.json"
 _PUBLISH_ARTIFACT_SCHEMA = {
     "aliases": [],
@@ -104,10 +111,12 @@ _PUBLISH_ARTIFACT_SCHEMA = {
         "input_schema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Final file path inside the session workspace."},
+                "path": {"type": "string",
+                         "description": "Required for publish/begin: final file path inside the session workspace."},
                 "action": {"type": "string", "enum": ["publish", "begin", "commit", "abort"],
                            "default": "publish"},
-                "write_id": {"type": "string", "description": "Exact transaction ID from begin."},
+                "write_id": {"type": "string",
+                             "description": "Required for commit/abort: exact transaction ID from begin."},
             },
             "additionalProperties": False,
         },
@@ -120,18 +129,46 @@ _C5_SCHEMA_CHANGES = json.loads(
 _CWD_SCHEMA_CHANGES = json.loads(
     (Path(__file__).parent / "fixtures/tool_engine/session_cwd_schema_changes.json").read_text()
 )
+_CWD_SCHEMA_CHANGES["write_file"][0]["after"] = (
+    "Prefer a path relative to the active file root (the configured working root). "
+    "Absolute paths are used exactly as supplied."
+)
 _PPTX_ENTRY_SCHEMA_CHANGES = json.loads(
     (Path(__file__).parent / "fixtures/tool_engine/pptx_entry_schema_changes.json").read_text()
 )
 _TOOL_HANDOFF_SCHEMA_CHANGES = json.loads(
     (Path(__file__).parent / "fixtures/tool_engine/tool_handoff_schema_changes.json").read_text()
 )
+_BROWSER_MODE_SCHEMA_CHANGES = {
+    "mcp_config": (
+        {
+            "path": ["input_schema", "properties", "mode", "description"],
+            "before": (
+                "Required for set_browser_mode. Switching resets this session's tabs, "
+                "login and form state; other sessions are unaffected."
+            ),
+            "after": (
+                "Session launch mode. A switch may discard tabs and unsaved form edits. "
+                "Embedded hosts control panel visibility and may retain profile cookies."
+            ),
+        },
+    ),
+}
 _IMAGE_CONTEXT_SCHEMA_CHANGES = {
     "inspect_images": (
         {
             "path": ["description"],
             "before": "Inspect 1-6 local PNG/JPEG images. proxy returns a vision model's written analysis; native shows image pixels to you in your next request, so you must record your findings before reading another batch. Never modifies files.",
-            "after": "Inspect 1-6 local PNG/JPEG images. proxy returns a vision model's written analysis; native shows image pixels to you under the session's image-context retention policy. Omit strategy to use native when the active main model declares image support, otherwise proxy. Never modifies files.",
+            "after": "Inspect 1-20 local PNG, JPEG, or WebP images (first frame for animated WebP). proxy returns a vision model's written analysis; native shows image pixels to you under the session's image-context retention policy. Omit strategy to use native when the active main model declares image support, otherwise proxy. Never modifies files.",
+        },
+        {
+            "path": ["input_schema", "properties", "image_paths", "maxItems"],
+            "before": 6, "after": 20,
+        },
+        {
+            "path": ["input_schema", "properties", "image_paths", "description"],
+            "before": "Local PNG/JPEG paths. Relative paths resolve from the active session cwd.",
+            "after": "Local PNG, JPEG, or WebP paths. Relative paths resolve from the active session cwd.",
         },
         {
             "path": ["input_schema", "properties", "strategy", "default"],
@@ -161,60 +198,28 @@ _CONNECTOR_SEARCH_SCHEMA = json.loads(
 _EMAIL_SCHEMAS = json.loads(
     (Path(__file__).parent / "fixtures/tool_engine/email_schemas.json").read_text(encoding="utf-8")
 )
-_MANAGED_RUNTIME_DESCRIPTION_CHANGES = {
-    "bash": (
-        (
-            "Execute bash commands in foreground or background.\n\n",
-            "Execute bash commands in foreground or background.\n\n"
-            'Use only application-managed Python, Node and Git. If missing, use local_environment(action="ensure") '
-            "for that capability when available; join any active installation. Do not use or install alternate "
-            "runtimes or ask the user to switch environments. On failure, report the returned cause or retry "
-            "the managed installer.\n\n",
-        ),
-        (
-            '  - Run the injected Python runtime as "$BOX_AGENT_PYTHON"; do not write "$BOX_AGENT_PYTHON:-python3"\n',
-            '  - If BOX_AGENT_PYTHON points to a working managed interpreter, run it as "$BOX_AGENT_PYTHON"; '
-            "otherwise prepare the managed Python through local_environment when available. "
-            'Do not write "$BOX_AGENT_PYTHON:-python3" (invalid variable syntax).\n',
-        ),
-    ),
-    "execute_code": (
-        (
-            "This tool runs Python code in a **real Jupyter kernel** with its own isolated environment:\n",
-            "This tool runs Python code in a **real Jupyter kernel**:\n"
-            "- Use only application-managed Python, normally the default host-prepared sandbox.\n"
-            '  If it is not ready, use local_environment(action="ensure", capability="python") when available\n'
-            "  to install or wait for the managed environment. Do not duplicate an active installation.\n"
-            "  Do not use or install alternate runtimes or ask the user to switch environments.\n"
-            "- Omit python_path unless specifying a verified application-managed interpreter with working\n"
-            "  ipykernel. Its path is retained for the kernel session. A path change requires a new\n"
-            "  session_id; variables cannot migrate.\n",
-        ),
-        (
-            "- Pre-installed packages:",
-            "- The default managed environment prepares:",
-        ),
-        (
-            "- Do NOT %pip install any pre-installed package — it just wastes time and can hit the timeout\n"
-            "- Only %pip install when you hit an actual ModuleNotFoundError for a non-listed package\n",
-            "- Check actual imports before installing missing packages into the managed interpreter.\n"
-            "  For missing Python/ipykernel, use the managed installer via local_environment when available.\n"
-            "  If preparation fails, use returned diagnostics to retry or report the cause, not switch runtimes.\n",
-        ),
-        (
-            "- Never use the bash tool's `pip install` for sandbox packages — bash runs against the\n"
-            "  host Python and the sandbox kernel will not see those packages\n",
-            "- Install missing task packages only into the managed interpreter that executes the code.\n"
-            "  When using a shell, use that interpreter's `-m pip`; do not modify it while the managed installer is running.\n",
-        ),
-    ),
-}
+_VIDEO_SCHEMA = json.loads(
+    (Path(__file__).parent / "fixtures/tool_engine/video_schema.json").read_text(encoding="utf-8")
+)
+_BASH_LIFETIME_PARAMETER = (
+    "Optional background-process lifetime. 'turn' (default) is for the agent's own checks, such as "
+    "previewing a page it built: bash_kill it as soon as the check is done; anything left is reclaimed "
+    "when the turn ends. Use 'runtime' only when the user explicitly wants to use the service or command "
+    "after the final response (e.g. 'start it so I can look'): after validating, close only the automation "
+    "browser and keep the shell running; the final response gives the URL and bash_id and says it runs "
+    "until bash_kill, a Box-Agent restart or client exit. Fully consumed, completed shell history is "
+    "limited to the most recent 128 records per runtime."
+)
+_COMPACT_EXECUTOR_DESCRIPTIONS = json.loads(
+    (Path(__file__).parent / "fixtures/tool_engine/compact_executor_descriptions.json").read_text(encoding="utf-8")
+)
 _C5_DISCOVERABLE = {
-    "append_file", "query_jsonl", "bash_output", "bash_kill", "sandbox_status",
+    "append_file", "query_jsonl", "sandbox_status",
     "mcp_config", "report_execution_result",
     "plan_read", "plan_write", "todo_read", "todo_write", "goal_read", "goal_write",
     "memory_read", "memory_search", "memory_write", "memory_list_corrections", "memory_write_correction", "memory_supersede_correction", "memory_delete_correction", "obsidian_create_note",
     "obsidian_update_note", "obsidian_daily_note", "search_skillhub", "install_skillhub_skill",
+    "validate_table",
 }
 
 
@@ -231,6 +236,9 @@ async def isolated_setup(tmp_path, monkeypatch):
     monkeypatch.delenv("BOX_AGENT_CUA_RUNTIME_CONFIG", raising=False)
     monkeypatch.setattr(cua_driver, "installed_driver", lambda: None)
     monkeypatch.setattr(mcp_loader, "_cua_service", None)
+    # The fixture loader does not own process-wide MCP startup state.
+    monkeypatch.setattr(mcp_loader, "_mcp_initial_connections_ready", None)
+    monkeypatch.setattr(mcp_loader, "_mcp_initial_connections", {})
     monkeypatch.setenv("BOX_AGENT_OBSIDIAN_CONFIG", str(profile / "obsidian.json"))
     monkeypatch.setattr(
         skill_loader_module, "SKILL_SETTINGS_PATH", profile / "skill-settings.json"
@@ -382,11 +390,24 @@ def _assert_schema_contract(tools, profile):
     expected["create_scheduled_task"]["schema"] = _apply_schedule_schema_changes(
         expected["create_scheduled_task"]["schema"],
     )
+    plan_schema = expected["plan_write"]["schema"]
+    plan_schema["description"] = plan_schema["description"].replace(
+        "when the user asks for a plan/proposal, when the approach needs to be shown before "
+        "substantial work, or when the host UI should render a plan card. This is not an "
+        "execution progress tracker; use todo_write",
+        "when the user explicitly asks to plan first or to revise the current execution plan, "
+        "or when the host requires a plan card. For ordinary requests, proceed with the task "
+        "and use todo_write",
+    )
     # Preserve the old fixture and enumerate the Skill Engine's public additions.
     expected["list_skills"] = deepcopy(_LIST_SKILLS_SCHEMA)
     expected["publish_artifact"] = deepcopy(_PUBLISH_ARTIFACT_SCHEMA)
     expected["ensure_cua_ready"] = deepcopy(_ENSURE_CUA_READY_SCHEMA)
     expected.update(deepcopy(_EMAIL_SCHEMAS))
+    expected["read_video"] = deepcopy(_VIDEO_SCHEMA)
+    expected.update(json.loads(
+        (Path(__file__).parent / "fixtures/tool_engine/table_validation_schema.json").read_text(encoding="utf-8")
+    ))
     expected["get_skill"]["schema"]["description"] = (
         "Read a Skill's method and resource paths. Follow next_offset with the returned revision "
         "when paged. Read required_skills before their steps; related_skills are optional. "
@@ -418,7 +439,9 @@ def _assert_schema_contract(tools, profile):
             *_CWD_SCHEMA_CHANGES.get(tool.name, ()),
             *_PPTX_ENTRY_SCHEMA_CHANGES.get(tool.name, ()),
             *_TOOL_HANDOFF_SCHEMA_CHANGES.get(tool.name, ()),
+            *_BROWSER_MODE_SCHEMA_CHANGES.get(tool.name, ()),
             *_IMAGE_CONTEXT_SCHEMA_CHANGES.get(tool.name, ()),
+            *_IMAGE_LABEL_SCHEMA_CHANGES.get(tool.name, ()),
             *_BACKGROUND_OUTPUT_SCHEMA_CHANGES.get(tool.name, ()),
             *_JSONL_DESCRIPTION_CHANGES.get(tool.name, ()),
         ):
@@ -433,13 +456,76 @@ def _assert_schema_contract(tools, profile):
                 target[field] = change["after"]
         if tool.name == "tool_search":
             entry["schema"] = _CONNECTOR_SEARCH_SCHEMA
+        if tool.name == "get_skill":
+            anchor = "Use list_skills for names and availability. "
+            entry["schema"]["description"] = entry["schema"]["description"].replace(anchor, anchor + (
+                "After compaction, reread a missing method before resuming its work; a summary is insufficient. "
+                "Only for an unrelated method, set not_needed_reason to explicitly defer it for this turn. "
+                "Track every required deliverable in the method and verify each once, including separate audit "
+                "receipts and sidecar files; values embedded in another report do not replace required files. "
+                "Reuse successful checks for unchanged inputs and files only when they cover the same requirements; "
+                "confirm the delivery checklist before finishing without repeating those checks. "
+            ))
+            entry["schema"]["input_schema"]["properties"]["not_needed_reason"] = {
+                "type": "string", "minLength": 1,
+                "description": "Only when a previously read method is missing after compaction AND unrelated to this turn: explain why it is not needed instead of reading it. Do not use this for a method the user asks to resume.",
+            }
+        if tool.name == "query_jsonl":
+            items = entry["schema"]["input_schema"]["properties"]["fields"]["items"]
+            assert items.pop("pattern") == "^/"
+            before = (
+                "If a one-line read exceeds that limit, use another permitted file-copy "
+                "method without printing the record, or report the limit; do not reserialize query "
+                "data as the original text. "
+            )
+            assert entry["schema"]["description"].count(before) == 1
+            entry["schema"]["description"] = entry["schema"]["description"].replace(before, (
+                "Larger source lines return bounded fragments: follow read_file's "
+                "next_byte_offset as byte_offset with the same path to read toward EOF. "
+                "Do not reserialize query data as the original text. "
+            ))
         if tool.name == "read_file":
+            anchor = "Read a text file with line numbers and bounded pagination. "
+            assert entry["schema"]["description"].count(anchor) == 1
+            entry["schema"]["description"] = entry["schema"]["description"].replace(
+                anchor,
+                anchor + "For Word .docx files, use an available Python execution tool (prefer execute_code) "
+                "with python-docx (from docx import Document) to read paragraphs and tables directly; "
+                "do not try read_file first. ",
+            )
+            anchor = "For JSONL logs, especially those with large records, use query_jsonl to filter "
+            assert entry["schema"]["description"].count(anchor) == 1
+            entry["schema"]["description"] = entry["schema"]["description"].replace(
+                anchor,
+                "For CSV/TSV calculations, start with a small header/sample page (e.g. limit=10), "
+                "then use available execution tools for full-file processing and validation "
+                "instead of dumping large raw pages into the conversation. A preview does not "
+                "prove full processing; explicit full-text or semantic-review requests still "
+                "require all relevant records. " + anchor,
+            )
             anchor = "Binary and structured document files are rejected with an actionable error. "
             assert entry["schema"]["description"].count(anchor) == 1
             entry["schema"]["description"] = entry["schema"]["description"].replace(
                 anchor,
                 "For .eml emails use read_email to decode MIME bodies and attachments. " + anchor,
             )
+            entry["schema"]["description"] += (
+                " For large text or long lines, set byte_offset (zero-based) to read up to 16 KiB "
+                "without line numbering. Continue with next_byte_offset until it is null. "
+                "Byte mode overrides offset/limit and reads toward EOF. Oversized line pages "
+                "automatically return the first byte chunk from their starting line. "
+                "Numbered output normalizes line endings; EOF newline metadata identifies "
+                "the original final terminator. Use byte_offset=0 to preserve original "
+                "line endings when copying text."
+            )
+            entry["schema"]["input_schema"]["properties"]["byte_offset"] = {
+                "type": "integer", "minimum": 0,
+                "description": (
+                    "Starting byte (zero-based) for a text chunk of up to 16 KiB. "
+                    "Use the returned next_byte_offset to continue, including mid-line. "
+                    "Overrides offset/limit."
+                ),
+            }
         if tool.name == "sub_agent":
             read_tools = "read/search tools (`read_file`, `query_jsonl`, "
             assert entry["schema"]["description"].count(read_tools) == 1
@@ -459,52 +545,66 @@ def _assert_schema_contract(tools, profile):
                 "uses a child-isolated kernel with the parent's runtime and workspace. "
                 "`sandbox_status` reports only this child's kernels. ",
             )
+            entry["schema"]["description"] += (
+                " For long multi-item work, supply distinct `work_items` so the child can checkpoint "
+                "finished items. Reuse the completed results in a timeout handoff. "
+                "If it supplies `resume_from`, pass that value with `task: 'Continue pending items'` "
+                "to resume only the checkpoint's pending items, once."
+            )
+            entry["schema"]["input_schema"]["properties"].update({
+                "work_items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 12,
+                    "description": (
+                        "Independently verifiable items for long multi-item work. Give each item a stable, distinct ID "
+                        "and a self-contained brief so the child can checkpoint it and only pending items can be resumed."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string", "minLength": 1, "maxLength": 64},
+                            "task": {"type": "string", "minLength": 1, "maxLength": 800},
+                        },
+                        "required": ["id", "task"],
+                        "additionalProperties": False,
+                    },
+                },
+                "resume_from": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "description": (
+                        "One-use reference from a sub-agent handoff. Pass this with a task placeholder; "
+                        "the original permissions and pending work items are restored by the runtime."
+                    ),
+                },
+            })
         if tool.name == "bash":
-            anchor = (
-                '  - Put disposable intermediate files under "$BOX_AGENT_SCRATCH_DIR"; the session cleans this reserved directory safely, so do not remove it with rm\n'
-                '  - Keep retained QA reports, requested previews, and delivery dependencies in the task directory. Do not recursively delete QA/task directories as delivery housekeeping; leave undeclared files in place.\n'
-            )
-            entry["schema"]["description"] = entry["schema"]["description"].replace(
-                anchor,
-                anchor + '  - For temporary script outputs elsewhere, declare temporary_files before creation. Paths must be new and parent directories must exist. Clean unchanged, unpublished files with exact rm targets in a separate command, optionally `cd ... && rm ... && ls`.\n',
-            )
-            # Git safety: no unrequested-commit example, explicit read-only git guidance.
-            git_anchor = "Reserve bash for that directory view, git, builds, tests, package managers, processes, scripts, and system commands.\n"
-            description = entry["schema"]["description"]
-            assert description.count(git_anchor) == 1
-            entry["schema"]["description"] = description.replace(
-                git_anchor,
-                git_anchor + "Git: read-only commands (status, diff, log, show) are fine. Do not commit, push, amend, rebase, stash, reset --hard, clean, checkout/restore over uncommitted changes, use --force/--no-verify, or change git config unless the user explicitly asks; the working tree may contain the user's own uncommitted work.\n",
-            ).replace(
-                '  - Chain dependent commands with &&: git add . && git commit -m "msg"\n',
-                "  - Chain dependent commands with &&: npm install && npm test\n",
-            ).replace(
-                "  - For temporary script outputs elsewhere,",
-                "  - Files referenced by chat and their local dependencies must remain available. "
-                "Never delete or move them as cleanup. Normal edits and appends are allowed. Only a current explicit user deletion request may enter the dedicated confirmation flow.\n"
-                "  - For temporary script outputs elsewhere,",
-            )
-            scratch_anchor = '  - Put disposable intermediate files under "$BOX_AGENT_SCRATCH_DIR"; the session cleans this reserved directory safely, so do not remove it with rm\n'
-            assert entry["schema"]["description"].count(scratch_anchor) == 1
-            entry["schema"]["description"] = entry["schema"]["description"].replace(
-                scratch_anchor,
-                '  - Put disposable patch/check scripts and other intermediate files under "$BOX_AGENT_SCRATCH_DIR"; the session cleans this reserved directory safely, so do not remove it with rm or publish/link temporary scripts as deliverables\n'
-                '  - If cleanup returns CHAT_REFERENCE_PROTECTED, leave those files in place and continue the task. Do not retry via another command/tool or ask for automatic-cleanup approval\n'
-                '  - Prefer the grep tool for searches (no matches is a normal empty result). Shell grep/rg exit 1 means no matches; diff exit 1 means differences. Use separate calls for queries: compound commands and pipelines retain native failure/short-circuit semantics. Do not mask errors with blanket `|| true`\n',
-            )
-            entry["schema"]["input_schema"]["properties"]["temporary_files"] = {
+            properties = entry["schema"]["input_schema"]["properties"]
+            properties["temporary_files"] = {
                 "type": "array", "items": {"type": "string"}, "maxItems": 64,
                 "description": "New disposable output files this foreground command will create, relative to the workspace (not inline cd). Parents must exist. Runtime reserves absent paths; existing files cannot be adopted. Write reserved files in place. Later exact rm is approval-free only while unchanged and unpublished.",
             }
+            properties["command"]["description"] = (
+                "Command in the active shell's syntax. "
+                "Quote file paths with spaces using double quotes."
+            )
         if tool.name == "write_file":
             entry["schema"]["input_schema"]["properties"]["temporary"] = {
                 "type": "boolean", "default": False,
                 "description": "On the final chunk, explicitly mark a new disposable file for later approval-free exact rm. Does not grant cleanup rights over existing files or published deliverables.",
             }
-        for before, after in _MANAGED_RUNTIME_DESCRIPTION_CHANGES.get(tool.name, ()):
-            description = entry["schema"]["description"]
-            assert description.count(before) == 1, (tool.name, before)
-            entry["schema"]["description"] = description.replace(before, after)
+            entry["schema"]["input_schema"]["properties"]["cancel"] = {
+                "type": "boolean", "default": False,
+                "description": (
+                    "Discard an uncommitted transaction for path when that target "
+                    "was intentionally abandoned; pass content=''."
+                ),
+            }
+        if tool.name == "bash":
+            lifetime = entry["schema"]["input_schema"]["properties"]["lifetime"]
+            assert lifetime["description"].startswith("Optional background-process lifetime. 'turn' (default) is automatically")
+            lifetime["description"] = _BASH_LIFETIME_PARAMETER
         if tool.name == "execute_code":
             properties = entry["schema"]["input_schema"]["properties"]
             assert "python_path" not in properties
@@ -517,6 +617,32 @@ def _assert_schema_contract(tools, profile):
                     "this kernel session; a path change requires a new session_id."
                 ),
             }
+        if tool.name in _COMPACT_EXECUTOR_DESCRIPTIONS:
+            entry["schema"]["description"] = _COMPACT_EXECUTOR_DESCRIPTIONS[tool.name]
+        if tool.name == "request_user_decision":
+            anchor = "yourself. Do not use it for missing facts; use request_user_input instead. "
+            assert entry["schema"]["description"].count(anchor) == 1
+            entry["schema"]["description"] = entry["schema"]["description"].replace(
+                anchor, anchor +
+                "Do not use this tool for command-execution or image-generation/editing authorization; "
+                "call the operation tool and let its runtime handle approval. "
+                "Clarify unresolved content, targets, or scope only. ",
+            )
+        if tool.name == "generate_image":
+            anchor = "Standard Box-Agent image tool shared by CLI and ACP. "
+            assert entry["schema"]["description"].count(anchor) == 1
+            entry["schema"]["description"] = entry["schema"]["description"].replace(
+                anchor, anchor +
+                "This is the default image tool; use it unless the user explicitly selects another image service "
+                "for the current image task, including that task's follow-up edits. ",
+            )
+            anchor = "`generate`. "
+            assert entry["schema"]["description"].count(anchor) == 1
+            entry["schema"]["description"] = entry["schema"]["description"].replace(
+                anchor, anchor +
+                "When this service is selected and the image request is clear, including an explicit request to continue, "
+                "call this tool directly; the runtime handles billing confirmation. Do not ask separately for authorization. ",
+            )
         assert list(tool.aliases) == entry["aliases"], tool.name
         assert _normalized_schema(tool.to_schema(), profile) == entry["schema"], tool.name
         schema = entry["schema"]

@@ -7,7 +7,8 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, PrivateAttr
 
@@ -19,6 +20,10 @@ from .schema_validation import (
     validate_tool_arguments,
 )
 
+if TYPE_CHECKING:
+    from .completion_checks import CompletionCheck, CompletionContext
+    from .engine.budget import ToolBudgetState
+
 
 class ToolResult(BaseModel):
     """Tool execution result."""
@@ -26,13 +31,20 @@ class ToolResult(BaseModel):
     # Trusted invocation state, never inferred from tool-supplied raw output or
     # serialized into protocol/session-log payloads.
     _invocation_rejected: bool = PrivateAttr(default=False)
+    _user_browser_tab: str | None = PrivateAttr(default=None)
     _written_file_sha256: str | None = PrivateAttr(default=None)
+    _artifact_evidence_files: tuple[Path, ...] = PrivateAttr(default=())
 
     success: bool
     content: str = ""
     error: str | None = None
     permission_request: dict | None = None  # capability request payload
     raw_output: dict | None = None  # optional structured payload for host UIs
+    # Tool-owned host projection, used only when the full raw output is saved.
+    # Never serialize this private handoff or treat it as the complete result.
+    raw_output_preview: dict | None = Field(default=None, exclude=True, repr=False)
+    # A tool that verifies its model reply verbatim can keep storage notices in the event only.
+    raw_output_notice_in_model: bool = Field(default=True, exclude=True, repr=False)
     model_context: str | None = None  # optional compact content for future LLM turns
     # Complete persistable text when ``content`` is intentionally bounded by
     # the tool. The shared result-storage seam consumes it before the
@@ -82,10 +94,51 @@ def bind_tool_cancellation(is_cancelled: Callable[[], bool]) -> Iterator[None]:
         _cancel_checker.reset(token)
 
 
-def check_tool_cancellation() -> None:
+def tool_cancellation_requested() -> bool:
     checker = _cancel_checker.get()
-    if checker is not None and checker():
+    return checker is not None and checker()
+
+
+def check_tool_cancellation() -> None:
+    if tool_cancellation_requested():
         raise ToolInvocationRejected("TOOL_EXECUTION_CANCELLED", "Tool execution cancelled before writing.")
+
+
+@dataclass(slots=True)
+class ParallelToolWindow:
+    """Timing and handoff callbacks for one invocation in a timed batch."""
+
+    seconds_remaining: Callable[[], float]
+    wrapup_seconds: float
+    timeout_seconds: float
+    on_wrapup: Callable[[], None] | None = None
+    timeout_result: Callable[[bool], ToolResult] | None = None
+
+    def wrapping_up(self) -> bool:
+        return self.seconds_remaining() <= self.wrapup_seconds
+
+    def notify_wrapup(self) -> None:
+        notify, self.on_wrapup = self.on_wrapup, None
+        if notify is not None:
+            notify()
+
+
+_parallel_tool_window: ContextVar[ParallelToolWindow | None] = ContextVar(
+    "parallel_tool_window", default=None,
+)
+
+
+@contextmanager
+def bind_parallel_tool_window(window: ParallelToolWindow | None) -> Iterator[None]:
+    token = _parallel_tool_window.set(window or _parallel_tool_window.get())
+    try:
+        yield
+    finally:
+        _parallel_tool_window.reset(token)
+
+
+def current_parallel_tool_window() -> ParallelToolWindow | None:
+    return _parallel_tool_window.get()
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +151,13 @@ class ToolInvocationContext:
     child_budgets: tuple[DelegatedBudget, ...] = ()
     budget_charge: BudgetCharge = field(default_factory=BudgetCharge)
     chat_references: Any = None
+    completion_gate: Any = None
+    # Capability-owned optional check_invocation(name, arguments) callbacks.
+    # Kept off the public model schema and evaluated before tool side effects.
+    capability_gates: tuple[Any, ...] = ()
+    parallel_window: ParallelToolWindow | None = None
+    managed_browser_click_requested: bool = False
+    browser_qa_budget: ToolBudgetState | None = None
 
 
 class Tool:
@@ -105,6 +165,8 @@ class Tool:
 
     aliases: tuple[str, ...] = ()
     parallel_safe: bool = False
+    supports_parallel_handoff: bool = False
+    allowed_during_wrapup: bool = False
     # Trusted opt-in: identical calls in one model response may share an
     # execution and its outcome (including failure). This also skips per-call
     # execution hooks for duplicates. Read-only or idempotent is not enough.
@@ -112,6 +174,8 @@ class Tool:
     # Trusted interactive tools may stop the current Agent turn after a
     # successful invocation. Dynamic/MCP and ordinary tools inherit False.
     ends_turn_on_success: bool = False
+    # In-call host approval waits must stay outside timed parallel batches.
+    may_require_user_input: bool = False
     # Explicit opt-in for the transient Tool -> next-model-request seam. MCP and
     # ordinary tools remain unable to inject request-only user content.
     transient_followup_allowed: bool = False
@@ -122,9 +186,21 @@ class Tool:
     # ``ToolResult.persistence_content``.
     max_result_size_chars: float | None = None
 
+    def invocation_may_require_user_input(self, arguments: dict[str, Any]) -> bool:
+        """Classify an invocation before scheduling a potentially interactive batch."""
+        return self.may_require_user_input
+
+    def ends_turn_after_success(self, result: ToolResult) -> bool:
+        """Whether a trusted successful result requires a user response before continuing."""
+        return self.ends_turn_on_success
+
     def compaction_state(self) -> tuple[str, str] | None:
         """Return trusted read-only runtime state for history compaction."""
 
+        return None
+
+    async def create_completion_gate(self, context: CompletionContext) -> CompletionCheck | None:
+        """Optionally create a trusted capability-owned gate for this run."""
         return None
 
     @property
@@ -240,8 +316,12 @@ def build_tool_name_index(tools: Iterable[Tool]) -> dict[str, Tool]:
 
     offered_tools = list(tools)
     index: dict[str, Tool] = {}
+    implicit_mcp_aliases: dict[str, list[Tool]] = {}
 
     for tool in offered_tools:
+        existing = index.get(tool.name)
+        if existing is not None and existing is not tool:
+            raise ValueError(f"Tool name '{tool.name}' conflicts with another tool")
         index[tool.name] = tool
 
     for tool in offered_tools:
@@ -254,6 +334,12 @@ def build_tool_name_index(tools: Iterable[Tool]) -> dict[str, Tool]:
             seen_aliases.add(alias)
 
         for declared_name in (tool.name, *tool.aliases):
+            if declared_name == tool.name and getattr(tool, "mcp_tool_id", None) is not None:
+                # MCP identifiers are exact. A synthesized hyphen alias must not
+                # make distinct server/tool names collide or shadow native aliases.
+                for call_name in tool_call_name_variants(declared_name)[1:]:
+                    implicit_mcp_aliases.setdefault(call_name, []).append(tool)
+                continue
             for call_name in tool_call_name_variants(declared_name):
                 existing = index.get(call_name)
                 if existing is not None and existing is not tool:
@@ -263,6 +349,9 @@ def build_tool_name_index(tools: Iterable[Tool]) -> dict[str, Tool]:
                     )
                 index[call_name] = tool
 
+    for name, targets in implicit_mcp_aliases.items():
+        if len(targets) == 1 and name not in index:
+            index[name] = targets[0]
     return index
 
 

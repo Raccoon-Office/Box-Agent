@@ -115,7 +115,10 @@ def _browser_config_summary(config: Any) -> list[str]:
         for arg in args
     )
 
-    if isolated:
+    launcher_env = config.get("env")
+    if isinstance(launcher_env, dict) and launcher_env.get("RACCOON_BROWSER_HOST_FILE"):
+        profile = "host-managed"
+    elif isolated:
         profile = "ephemeral-isolated"
     elif has_user_data_dir or shared_context:
         profile = "persistent-or-shared"
@@ -234,7 +237,7 @@ class McpConfigTool(Tool):
                 "mode": {
                     "type": "string",
                     "enum": ["headed", "headless"],
-                    "description": "Required for set_browser_mode. Switching resets this session's tabs, login and form state; other sessions are unaffected.",
+                    "description": "Session launch mode. A switch may discard tabs and unsaved form edits. Embedded hosts control panel visibility and may retain profile cookies.",
                 },
                 "config": {
                     "type": "object",
@@ -298,9 +301,17 @@ class McpConfigTool(Tool):
                         "capability discovery."
                     ),
                 )
+            from .mcp_loader import get_user_mcp_runtime_statuses
+
+            runtime_by_name = {
+                str(item["name"]): item
+                for item in get_user_mcp_runtime_statuses()
+                if isinstance(item, dict) and item.get("name")
+            }
             lines = [
                 f"MCP config: {target}",
                 "note=Configuration entries only; not proof of connection and not a tool inventory.",
+                "note=Runtime status reflects the latest live snapshot and may lag behind recent config edits until reload.",
                 "note=Use tool_search to discover connected MCP capabilities.",
                 "",
             ]
@@ -314,7 +325,23 @@ class McpConfigTool(Tool):
                     if scfg.get("command")
                     else "unknown"
                 )
-                lines.append(f"  {sname} [{status}] transport={transport}")
+                runtime_suffix = ""
+                runtime = runtime_by_name.get(sname)
+                if runtime is not None:
+                    rstate = str(runtime.get("state") or "unknown").lower()
+                    rauth = runtime.get("auth_status")
+                    rtools = runtime.get("tool_count", 0)
+                    if rstate == "connected":
+                        runtime_suffix = f" runtime=connected({rtools} tools)"
+                    elif rstate == "connecting" and runtime.get("awaiting_credential"):
+                        runtime_suffix = " runtime=authorizing"
+                    elif rstate == "failed" and rauth in {401, 403}:
+                        runtime_suffix = " runtime=unauthorized"
+                    elif rstate == "failed":
+                        runtime_suffix = " runtime=error"
+                    else:
+                        runtime_suffix = f" runtime={rstate}"
+                lines.append(f"  {sname} [{status}] transport={transport}{runtime_suffix}")
             return ToolResult(success=True, content="\n".join(lines))
 
         if action == "inspect_browser":
@@ -337,7 +364,8 @@ class McpConfigTool(Tool):
             )
             lines.append(
                 "note=This is the current configured launch mode. It becomes effective "
-                "after the host reconnect succeeds; it is not proof of the running process."
+                "after the host reconnect succeeds; it is not proof of the running process. "
+                "The profile describes Playwright launch settings. An embedded host controls its storage and panel visibility."
             )
             return ToolResult(success=True, content="\n".join(lines))
 

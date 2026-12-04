@@ -217,7 +217,7 @@ def _sanitize_hyperframes(raw: Any) -> dict[str, Any]:
         return {}
 
     cleaned: dict[str, Any] = {}
-    for field_name in ("installed", "available", "template", "ffmpeg", "ffprobe"):
+    for field_name in ("installed", "available", "template", "ffmpeg", "ffprobe", "setup_supported"):
         value = raw.get(field_name)
         if isinstance(value, bool):
             cleaned[field_name] = value
@@ -288,6 +288,7 @@ class HyperFramesState(BaseModel):
     template: bool | None = None
     ffmpeg: bool | None = None
     ffprobe: bool | None = None
+    setup_supported: bool = False
 
 
 class HostRuntime(BaseModel):
@@ -413,7 +414,7 @@ def _format_cli_section(cli: dict[str, str | None]) -> list[str]:
                 "`--as user`，不要使用 `--as bot`、`config bind --identity bot-only` 或 "
                 "`config strict-mode`。OAuth 命令不接受 `--as user`；需要用户授权且用户已同意时，"
                 "使用 `lark-cli auth login --no-wait --json`（按需附加 `--recommend` 或 `--scope`）"
-                "取得 CLI 返回的 `verification_url`，再调用可用的 `user_browser_open_tab_and_read` "
+                "取得 CLI 返回的 `verification_url`，再按 browser-use Skill 用可用的 `browser_repl_js`（user 模式）"
                 "打开该地址。只有浏览器工具成功后才能声称已打开；工具不可用时必须把地址明确交给用户。"
             )
         if cli.get("dws"):
@@ -501,11 +502,11 @@ def _format_hyperframes(state: HyperFramesState) -> list[str]:
     lines = [f"- 视频生成（HyperFrames）状态：{', '.join(parts)}"]
     if state.available is True:
         lines.append(
-            "  - 用户要求生成视频、动画、MP4/GIF、motion graphics、短片或可渲染 HTML 动画时，"
-            "不要否认视频工具；优先加载 `hyperframes-video` skill。"
+            "  - 当视频、动画、MP4/GIF、motion graphics、短片或可渲染 HTML 动画已选用本地 HyperFrames 方案时，"
+            "先加载 `hyperframes-video` skill，并遵循其工作流。"
         )
         lines.append(
-            "  - 用户要求把现有 HTML、网页、页面或站点转成视频时，优先保真录制原页面的真实渲染结果；"
+            "  - 用本地方案把现有 HTML、网页、页面或站点转成视频时，优先保真录制原页面的真实渲染结果；"
             "不要重写文案、重做布局或生成相似页面。若 HyperFrames wrapper/iframe 抽帧为空白或内容不一致，"
             "改用托管 Chromium/Playwright 直接采集原 HTML 帧并用 ffmpeg 编码。"
         )
@@ -529,13 +530,19 @@ def _format_hyperframes(state: HyperFramesState) -> list[str]:
             "生成 contact sheet 时不要用 `rm -rf` 清理帧目录，改用新的子目录或覆盖固定帧文件，避免触发危险命令确认。"
             "不要复制 `[Full tool-call argument omitted from model history]` 这类历史占位文本。"
         )
-    elif state.installed is True:
+    elif state.setup_supported:
         lines.append(
-            "  - HyperFrames 已安装但当前不可用：先检查模板、浏览器、ffmpeg/ffprobe 状态；"
-            "不要承诺已完成视频渲染。"
+            "  - 本地视频插件尚未就绪。用户明确选择本地 HyperFrames 或要求安装，且本次未跳过设置时，"
+            "调用 get_skill('hyperframes-video') 取得宿主的安装/修复入口并等待用户操作。"
+            "跳过连接或安装后，使用已就绪的工具完成能够交付的部分。"
+            "不要自行安装依赖、下载替代技能或承诺已完成渲染。"
         )
+    elif state.installed is True:
+        lines.append("  - HyperFrames 已安装但当前不可用：先检查模板、浏览器、ffmpeg/ffprobe 状态；不要承诺已完成视频渲染。")
     else:
-        lines.append("- HyperFrames 不可用：不要计划调用视频渲染链路，除非用户先启用/安装相关运行时。")
+        lines.append(
+            "- HyperFrames 不可用：不要计划调用视频渲染链路，除非用户先启用/安装相关运行时。"
+        )
     return lines
 
 

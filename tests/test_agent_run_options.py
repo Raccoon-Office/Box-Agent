@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 import box_agent.agent as agent_module
-from box_agent.agent import Agent, AgentRunOptions
+from box_agent.agent import Agent, AgentRunOptions, InitialContextTransition
 from box_agent.config import ToolLimitsConfig
 from box_agent.context_resources import ResourceClass, ResourceDescriptor
 from box_agent.events import ContentEvent, DoneEvent, StopReason, SummarizationEvent
@@ -21,6 +21,9 @@ class DummyLLM:
 
 
 class ReferenceCapturingLLM:
+    def estimate_text_tokens(self, text):
+        return len(text.encode("utf-8")) // 3
+
     model = "test-model"
     max_output_tokens = 1024
 
@@ -114,6 +117,13 @@ async def test_agent_run_events_forwards_host_run_options(
     def fingerprint_sink(_payload: dict) -> None:
         pass
 
+    def commit_transition() -> None:
+        pytest.fail("A host transition must commit at the request boundary")
+
+    transition = InitialContextTransition(
+        token_limit=24_000, previous_token_limit=agent.token_limit,
+        summary_llm=summary_llm, commit=commit_transition,
+    )
     options = replace(
         agent.default_run_options(),
         llm=host_llm,
@@ -143,6 +153,8 @@ async def test_agent_run_events_forwards_host_run_options(
         cache_fingerprint_context=fingerprint_context,
         cache_fingerprint_sink=fingerprint_sink,
         current_turn_text="host current turn",
+        initial_context_transition=transition,
+        user_stop_requested=lambda: False,
     )
 
     events = [event async for event in agent.run_events(options=options)]
@@ -169,6 +181,14 @@ async def test_agent_run_events_forwards_host_run_options(
         if option_field.name == "kernel_services" and options.kernel_services is None:
             assert "kernel_services" not in captured
             continue
+        if option_field.name == "initial_context_transition":
+            assert captured["context_engine"].initial_context_transition is transition
+            assert captured["token_limit"] == transition.token_limit
+            continue
+        if option_field.name == "user_stop_requested":
+            # The Agent consumes this after the kernel's terminal event.
+            assert option_field.name not in captured
+            continue
         actual = captured[option_field.name]
         expected = getattr(options, option_field.name)
         if option_field.name in identity_fields:
@@ -178,6 +198,45 @@ async def test_agent_run_events_forwards_host_run_options(
     assert "workflow_policy" not in captured
     assert {"_services", "services", "registry", "plugin_host"}.isdisjoint(captured)
     assert captured["context_resource_ledger"] is agent.context_resource_ledger
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stop_reason", "user_stop", "marker_count"),
+    [
+        (StopReason.CANCELLED, True, 1),
+        (StopReason.CANCELLED, False, 0),
+        (StopReason.END_TURN, True, 0),
+    ],
+)
+async def test_agent_records_user_stop_only_after_cancelled_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stop_reason: StopReason,
+    user_stop: bool,
+    marker_count: int,
+) -> None:
+    async def fake_run_agent_loop(**kwargs):
+        assert "user_stop_requested" not in kwargs
+        yield DoneEvent(stop_reason=stop_reason, final_content="")
+
+    monkeypatch.setattr(agent_module, "run_agent_loop", fake_run_agent_loop)
+    agent = Agent(
+        llm_client=DummyLLM(),
+        system_prompt="system",
+        tools=[],
+        workspace_dir=str(tmp_path),
+    )
+    options = replace(agent.default_run_options(), user_stop_requested=lambda: user_stop)
+
+    events = [event async for event in agent.run_events(options=options)]
+
+    assert events[-1].stop_reason is stop_reason
+    markers = [message for message in agent.messages if message.name == "turn_aborted"]
+    assert len(markers) == marker_count
+    if markers:
+        assert markers[0].source == "runtime"
+        assert "The user stopped this turn." in markers[0].content
 
 
 @pytest.mark.asyncio

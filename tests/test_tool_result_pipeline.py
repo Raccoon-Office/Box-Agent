@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -14,9 +15,70 @@ from box_agent.kernel.tool_result_pipeline import (
 )
 from box_agent.runtime import run_agent_loop
 from box_agent.schema import FunctionCall, LLMResponse, Message, StreamEvent, ToolCall
-from box_agent.tool_result_storage import ToolResultStorage
+from box_agent.tool_result_storage import MAX_RAW_OUTPUT_BYTES, MAX_TOOL_RESULT_BYTES, ToolResultStorage
 from box_agent.tools.base import Tool, ToolResult
 from box_agent.tools.engine import artifact_results
+
+
+_AUTO_SNAPSHOT = "- [Snapshot](.playwright-mcp/page-2026-11-19T18-06-05-997Z.yml)"
+_CONSOLE_EVENT = "- New console entries: .playwright-mcp/console-2026-11-19T18-06-05-970Z.log#L1"
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "content", "expected_model_content"),
+    [
+        ("cua_repl_js", "", "(cua_repl_js completed with no output)"),
+        ("cua_repl_js", " \n", "(cua_repl_js completed with no output)"),
+        ("execute_code", '<!--PLOT_DATA:{"type":"bar"}-->', "图表已生成"),
+        ("execute_code", '<!--PLOT_DATA:{"type":"bar"}-->\nSaved chart.png', "Saved chart.png"),
+    ],
+)
+def test_tool_result_reports_chart_only_when_plot_marker_is_the_only_output(
+    tmp_path, tool_name, content, expected_model_content,
+):
+    messages = []
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=messages, tool_call_id="call-1", tool_name=tool_name,
+        arguments={}, result=ToolResult(success=True, content=content),
+        visible_content=content, visible_error=None, result_storage=ToolResultStorage(tmp_path),
+    ))
+
+    assert outcome.visible_content == content
+    assert messages[-1].content == outcome.model_content == expected_model_content
+
+
+@pytest.mark.parametrize("server_name, explicit_filename", [
+    ("playwright", False), ("playwright", True), ("test-mcp", False),
+])
+def test_browser_tool_receipt_uses_inline_snapshot_instead_of_private_cache(tmp_path, server_name, explicit_filename):
+    content = f"### Snapshot\n{_AUTO_SNAPSHOT}\n### Events\n{_CONSOLE_EVENT}\n- Downloaded file notes.txt"
+    old = Message(role="tool", tool_call_id="older-call", name="managed_browser_navigate", content=content)
+    result = process_tool_result(ToolResultPipelineInput(
+        messages=[old], tool_call_id="new-call", tool_name="managed_browser_navigate",
+        arguments={"filename": "workspace-snapshot.yml"} if explicit_filename else {},
+        result=ToolResult(success=True, content=content), visible_content=content,
+        visible_error=None, result_storage=ToolResultStorage(tmp_path), server_name=server_name,
+    ))
+
+    assert old.content == content
+    assert result.visible_content == content
+    assert "- Downloaded file notes.txt" in result.model_content
+    assert (_CONSOLE_EVENT in result.model_content) is (server_name != "playwright")
+    assert (_AUTO_SNAPSHOT in result.model_content) is (server_name != "playwright" or explicit_filename)
+    if server_name == "playwright" and not explicit_filename:
+        assert "Use managed_browser_snapshot" in result.model_content
+
+
+def test_browser_tool_receipt_preserves_inline_page_text(tmp_path):
+    snapshot = f"### Snapshot\n```yaml\n### Events\n{_CONSOLE_EVENT}\n```\n"
+    content = snapshot + f"### Events\n{_CONSOLE_EVENT}"
+    result = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="snapshot", tool_name="managed_browser_snapshot",
+        arguments={}, result=ToolResult(success=True, content=content), visible_content=content,
+        visible_error=None, result_storage=ToolResultStorage(tmp_path), server_name="playwright",
+    ))
+    assert result.model_content == snapshot
+    assert result.visible_content == content
 
 
 @pytest.mark.parametrize("code", ["CHAT_REFERENCE_PROTECTED", "CHAT_REFERENCE_DELETE_DENIED", "BROAD_HOME_SEARCH_BLOCKED"])
@@ -42,8 +104,7 @@ def test_repeated_policy_blocks_across_tools_keep_first_guidance_and_stop_retry_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("second_command", ["rm other.txt", "python -I -c 'print(1)'"])
-async def test_policy_blocks_preserve_new_targets_and_repair_guidance(tmp_path, second_command):
+async def test_policy_blocks_preserve_new_targets_and_repair_guidance(tmp_path):
     from box_agent.tools.base import ToolInvocationContext
     from box_agent.tools.bash_tool import BashTool
     from box_agent.tools.chat_references import ChatReferences
@@ -57,7 +118,7 @@ async def test_policy_blocks_preserve_new_targets_and_repair_guidance(tmp_path, 
     tool = BashTool(workspace_dir=str(tmp_path), non_interactive=True)
     messages = []
     counts = {}
-    for index, command in enumerate(["rm keep.txt", second_command]):
+    for index, command in enumerate(["rm keep.txt", "rm other.txt"]):
         arguments = {"command": command}
         result = await invoke_tool_once(
             tool, arguments, ToolInvocationContext(chat_references=references),
@@ -72,10 +133,7 @@ async def test_policy_blocks_preserve_new_targets_and_repair_guidance(tmp_path, 
         ))
         assert result.error in outcome.model_content
         assert "REPEATED_FRAMEWORK_FAILURE" not in outcome.model_content
-    if second_command.startswith("python"):
-        assert "use normal Python startup" in outcome.model_content
-    else:
-        assert str(tmp_path / "other.txt") in outcome.model_content
+    assert str(tmp_path / "other.txt") in outcome.model_content
     assert (tmp_path / "keep.txt").read_text() == "keep"
     assert (tmp_path / "other.txt").read_text() == "keep"
 
@@ -743,6 +801,46 @@ def test_search_citations_match_model_and_events_across_repeated_local_ranks(tmp
     assert tags[0] != tags[1]
     assert tags[0] == tags[2]
     assert all(tag.startswith("ref_web_") for tag in tags)
+
+
+@pytest.mark.parametrize("passage_size", [64, MAX_TOOL_RESULT_BYTES], ids=["inline-refs", "compact-refs"])
+def test_search_refs_survive_structured_result_externalization(tmp_path, passage_size):
+    from box_agent.events import WebSearchEvent
+
+    urls = ["https://example.com/first", "https://example.com/second"]
+    structured = {
+        "SearchStatus": "ok",
+        "Result": {"WebResults": [
+            {"Title": url, "Url": url, "Snippet": "p" * passage_size} for url in urls
+        ]},
+        "ProviderTrace": "x" * MAX_RAW_OUTPUT_BYTES,
+    }
+    content = json.dumps(structured)
+    raw_output = {"mcp_structured_content": structured}
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="large-search", tool_name="web_search", arguments={},
+        result=ToolResult(
+            success=True, content=content, raw_output=raw_output, model_context="Search summary",
+        ),
+        visible_content=content, visible_error=None, result_storage=ToolResultStorage(tmp_path),
+    ))
+
+    tool_event = outcome.events[0]
+    assert isinstance(tool_event, ToolCallResult)
+    receipt = tool_event.raw_output["_persisted_output"]
+    assert receipt["file_complete"]
+    assert json.loads(Path(receipt["path"]).read_text(encoding="utf-8")) == raw_output
+    assert "Structured output externalized." in tool_event.content
+    search_events = [event for event in outcome.events if isinstance(event, WebSearchEvent)]
+    assert len(search_events) == 1
+    assert search_events[0].tool_call_id == tool_event.tool_call_id
+    expected = {"ref_web_" + sha256(url.encode()).hexdigest()[:24]: url for url in urls}
+    refs = search_events[0].payload["refs"]
+    assert {ref["reference_tag"]: ref["url"] for ref in refs} == expected
+    assert len(json.dumps(search_events[0].payload).encode()) <= MAX_TOOL_RESULT_BYTES
+    if passage_size < MAX_TOOL_RESULT_BYTES:
+        assert all(ref["passage"] == "p" * passage_size for ref in refs)
+        assert all(tag in outcome.model_content for tag in expected)
 
 
 @pytest.mark.parametrize("result_key", ["Documents", "ProviderRows"])

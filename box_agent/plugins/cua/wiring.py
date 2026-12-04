@@ -10,7 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from box_agent.llm.capabilities import image_input_support
-from box_agent.tools.mcp_result_hooks import bind_mcp_result_adapter
+from box_agent.tools.base import ToolResult
+from box_agent.tools.mcp_result_hooks import (
+    adapt_mcp_image_context, adapt_mcp_inline_images, bind_mcp_result_adapter,
+    mcp_result_processing_cache, mcp_result_processing_scope, persist_mcp_image_references,
+)
 
 from .config import CuaConfig
 from .image_encoding import encode_canonical_cua_image
@@ -31,6 +35,36 @@ _OBSERVATION_GUIDANCE = (
     "before another action. Successful dispatch or effect=unverifiable does not prove the "
     "requested outcome: inspect fresh state before retrying or reporting completion."
 )
+
+
+def _canonical_image(data: str, mime_type: str) -> dict[str, Any] | None:
+    cache = mcp_result_processing_cache(_canonical_image)
+    key = (data, mime_type)
+    if cache is None:
+        return encode_canonical_cua_image(data, mime_type, preserve_geometry=True)
+    if key not in cache:
+        cache[key] = encode_canonical_cua_image(data, mime_type, preserve_geometry=True)
+    block = cache[key]
+    # Canonical blocks contain scalars only; callers must not mutate the memo.
+    return dict(block) if block is not None else None
+
+
+def adapt_repl_screenshots(result: ToolResult, server_name: str, images: list[dict]) -> None:
+    """Apply this run's CUA archive, model-vision and single-request settings."""
+    capture = dict(server_name=server_name, remote_name="cua_repl_js", inline_images=[
+        {"data": image["data"], "mime_type": image["mimeType"]} for image in images
+    ])
+    with mcp_result_processing_scope():
+        refs = persist_mcp_image_references(**capture)
+        if refs:
+            result.raw_output["mcp_image_references"] = refs
+            paths = [ref.get("path") or ref["contentRef"] for ref in refs]
+            result.content = "\n".join([result.content, *paths]).strip()
+        if result.success:
+            result.image_content, result.image_source = adapt_mcp_image_context(
+                **capture, arguments={}, structured_content=None,
+            )
+            result.transient_followup_content = adapt_mcp_inline_images(**capture)
 
 
 def cua_vision_enabled(config: CuaConfig) -> bool:
@@ -82,10 +116,7 @@ class CuaBindings:
             return None
         blocks = []
         for entry in inline_images:
-            block = encode_canonical_cua_image(
-                entry.get("data", ""), entry.get("mime_type", ""),
-                preserve_geometry=True,
-            )
+            block = _canonical_image(entry.get("data", ""), entry.get("mime_type", ""))
             if block is None:
                 continue
             blocks.append(block)
@@ -144,11 +175,11 @@ class CuaBindings:
             return None
         if structured_content is None:
             return None
-        from .structured_result import cua_structured_payload
+        from .structured_result import cua_model_payload
 
         context = "CUA structured result: " + json.dumps({
             "server": server_name, "tool": remote_name,
-            "arguments": arguments, "structuredContent": cua_structured_payload(structured_content),
+            "arguments": arguments, "structuredContent": cua_model_payload(structured_content),
         }, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         if isinstance(structured_content.get("elements"), list):
             context += "\n" + _OBSERVATION_GUIDANCE
@@ -165,10 +196,7 @@ class CuaBindings:
             return None
         references = []
         for entry in inline_images:
-            block = encode_canonical_cua_image(
-                entry.get("data", ""), entry.get("mime_type", ""),
-                preserve_geometry=True,
-            )
+            block = _canonical_image(entry.get("data", ""), entry.get("mime_type", ""))
             if block is None:
                 continue
             reference = self.sidecar.persist_block(block)
@@ -185,6 +213,30 @@ class CuaBindings:
             return events
         return _ScopedCuaEvents(events, self)
 
+    def read_persisted_image(self, path: Path) -> bytes | None:
+        """Read only a content-addressed screenshot owned by this session.
+
+        This is an image capability, not a filesystem permission grant. Keep
+        the store's no-symlink, content-hash and image-type checks on the actual
+        bytes returned to the reader (never validate then reopen the path).
+        """
+        if not self.mcp_active or not self.config.persist_images or self.sidecar is None:
+            return None
+        import base64
+        import re
+
+        path = Path(path)
+        if path.parent != self.sidecar.directory.absolute():
+            return None
+        match = re.fullmatch(r"([0-9a-f]{64})\.(png|jpg)", path.name)
+        if match is None:
+            return None
+        block = self.sidecar.load_block({
+            "sha256": match[1], "contentRef": "images/" + path.name,
+            "media_type": "image/png" if match[2] == "png" else "image/jpeg",
+        })
+        return base64.b64decode(block["data"], validate=True)
+
     def install_agent(self, agent: Any) -> None:
         """Bind this adapter through the generic run activation capability."""
         if not self.mcp_active or self._agent is not None:
@@ -192,27 +244,11 @@ class CuaBindings:
         original = agent.run_events
         self._original_instance_method = vars(agent).get("run_events", _MISSING)
         self._agent = agent
-        self._activate_server_tools()
 
         def bound_run_events(*args: Any, **kwargs: Any):
             return self.bind_run(original(*args, **kwargs))
 
         agent.run_events = bound_run_events
-
-    def _activate_server_tools(self) -> None:
-        """Expose the configured MCP server through the existing session map."""
-        if not self.mcp_active or self._agent is None:
-            return
-        exposure = getattr(self._agent, "mcp_tool_exposure", None)
-        activate = getattr(exposure, "activate_server", None)
-        if callable(activate):
-            try:
-                activate(self.config.server_name)
-            except Exception:
-                # A late/failed MCP catalog publication must not make the
-                # ordinary Agent run fail; the normal tool-search path can
-                # still discover the server when it becomes ready.
-                return
 
     def close(self) -> None:
         """Restore the instance exactly as it was before activation."""
@@ -238,7 +274,6 @@ class _ScopedCuaEvents:
 
     async def __anext__(self) -> Any:
         with bind_mcp_result_adapter(self._bindings):
-            self._bindings._activate_server_tools()
             return await self._events.__anext__()
 
     async def aclose(self) -> None:

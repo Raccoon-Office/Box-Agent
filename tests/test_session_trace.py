@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from tests.acp_helpers import acp_params
+
 import asyncio
 import json
 import os
+import stat
 import time
 from types import SimpleNamespace
 
@@ -56,6 +59,51 @@ class EchoTool(Tool):
         return ToolResult(success=True, content=f"echo:{text}")
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX permission bits")
+def test_trace_keeps_error_details_in_private_files_only(tmp_path):
+    trace_dir = tmp_path / "logs"
+    trace_dir.mkdir()
+    trace_dir.chmod(0o755)
+    private = SessionTraceWriter(session_id="private", acp_session_id="", trace_dir=trace_dir, enabled=True)
+    legacy = SessionTraceWriter(session_id="legacy", acp_session_id="", trace_dir=trace_dir, enabled=True)
+    old_body = '{"event":"session.start"}\n'
+    legacy.file_path.write_text(old_body, encoding="utf-8")
+    legacy.file_path.chmod(0o644)
+
+    with legacy.file_path.open(encoding="utf-8") as older_reader:
+        for writer in (private, legacy):
+            writer.write("llm.error", data={"error": "synthetic model failure"})
+            writer.write("tool.response", data={
+                "tool_name": "mcp__seko", "success": False, "error": "synthetic video failure",
+            })
+        assert older_reader.read() == old_body
+
+    assert stat.S_IMODE(trace_dir.stat().st_mode) == 0o755
+    assert stat.S_IMODE(private.file_path.stat().st_mode) == 0o600
+    assert [row["data"]["error"] for row in _records(private)] == [
+        "synthetic model failure",
+        "synthetic video failure",
+    ]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows file handles")
+@pytest.mark.parametrize("existing", [False, True])
+def test_windows_trace_creates_and_appends_without_identity_lookup(tmp_path, monkeypatch, existing):
+    from box_agent.desktop_memory.windows_files import WindowsFileAPI
+
+    def no_identity_lookup(*args):
+        pytest.fail("Session diagnostics must not require owner or ACL lookup")
+
+    monkeypatch.setattr(WindowsFileAPI, "user_sid", no_identity_lookup)
+    monkeypatch.setattr(WindowsFileAPI, "security", no_identity_lookup)
+    writer = SessionTraceWriter(session_id="export", acp_session_id="test", trace_dir=tmp_path, enabled=True)
+    if existing:
+        writer.file_path.touch()
+    writer.write("turn.input", data={"content": "输入"})
+    writer.write("turn.output", data={"content": "回复"})
+    assert [row["event"] for row in _records(writer)] == ["turn.input", "turn.output"]
+
+
 def test_writer_appends_jsonl_and_preserves_ids_with_redaction(tmp_path):
     writer = SessionTraceWriter(
         session_id="office/session 1",
@@ -95,6 +143,14 @@ def test_writer_appends_jsonl_and_preserves_ids_with_redaction(tmp_path):
     assert records[0]["data"]["total_tokens"] == 12
 
 
+def test_trace_preserves_surrogate_escaped_file_name_and_surrounding_content(tmp_path):
+    writer = SessionTraceWriter(session_id="files", acp_session_id="acp", trace_dir=tmp_path, enabled=True)
+    filename = "报告-\udcff.txt"
+    writer.write("tool.response", data={"filename": filename, "error": "无法打开文件"})
+    record, = _records(writer)
+    assert record["data"] == {"filename": filename, "error": "无法打开文件"}
+
+
 def test_writer_failure_never_escapes_into_agent_flow(tmp_path):
     blocked_trace_dir = tmp_path / "not-a-directory"
     blocked_trace_dir.write_text("occupied", encoding="utf-8")
@@ -108,6 +164,83 @@ def test_writer_failure_never_escapes_into_agent_flow(tmp_path):
     writer.write("turn.input", turn_id="turn-failure", data={"content": "still safe"})
 
     assert blocked_trace_dir.read_text(encoding="utf-8") == "occupied"
+
+
+@pytest.mark.parametrize("source", ["default_link", "environment", "argument"])
+def test_unsafe_trace_directory_disables_diagnostics_without_writing_outside_profile(
+    tmp_path, monkeypatch, caplog, source,
+):
+    profile = tmp_path / "profile"
+    (profile / "log").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.setenv("BOX_AGENT_HOME", str(profile))
+    options = {}
+    if source == "default_link":
+        try:
+            (profile / "log/sessions").symlink_to(outside, target_is_directory=True)
+        except OSError:
+            pytest.skip("Directory symlinks unavailable on this platform")
+    elif source == "environment":
+        monkeypatch.setenv("BOX_AGENT_SESSION_TRACE_DIR", str(outside))
+    else:
+        options["trace_dir"] = outside
+
+    writer = SessionTraceWriter(session_id="unsafe-path", acp_session_id="acp", enabled=True, **options)
+    writer.write("session.start", data={"content": "must stay private"})
+
+    assert writer.enabled is False
+    assert list(outside.iterdir()) == []
+    assert "session trace disabled" in caplog.text
+    if source == "default_link":
+        assert (profile / "log/sessions").is_symlink()
+
+
+def test_disabled_trace_writer_does_not_resolve_diagnostic_directory(tmp_path, monkeypatch):
+    def unexpected():
+        pytest.fail("disabled diagnostics must not resolve a directory")
+
+    monkeypatch.setattr(session_trace_module, "default_session_trace_dir", unexpected)
+    writer = SessionTraceWriter(session_id="disabled", acp_session_id="acp", enabled=False)
+    writer.write("session.start")
+
+
+@pytest.mark.asyncio
+async def test_acp_continues_with_unsafe_default_trace_directory(tmp_path, monkeypatch, caplog):
+    from tests.test_acp import DoneLLM, DummyConn
+
+    profile = tmp_path / "profile"
+    workspace = profile / "workspace"
+    (profile / "log").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    try:
+        (profile / "log/sessions").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks unavailable on this platform")
+    monkeypatch.setenv("BOX_AGENT_HOME", str(profile))
+    monkeypatch.setenv("BOX_AGENT_SESSION_TRACE_ENABLED", "1")
+    config = Config(
+        llm=LLMConfig(api_key="test"),
+        agent=AgentConfig(workspace_dir=str(workspace), enable_memory=False, max_steps=1),
+        tools=ToolsConfig(enable_mcp=False, enable_skills=False, enable_sub_agent=False),
+    )
+    adapter = BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system")
+    try:
+        for text in ("first turn", "second turn"):
+            session = await adapter.new_session(str(workspace), session_id="unsafe-trace-session")
+            state = adapter._sessions[session.session_id]
+            assert state.trace_writer.enabled is False
+            result = await adapter.prompt(session.session_id, [{"type": "text", "text": text}])
+            assert result.stop_reason == "end_turn"
+        assert [message.content for message in state.agent.messages
+                if message.role == "user" and message.source != "runtime"] == [
+            "first turn", "second turn",
+        ]
+        assert list(outside.iterdir()) == []
+        assert "session trace disabled" in caplog.text
+    finally:
+        await adapter.aclose()
 
 
 def _trace_file(path, *, size: int, mtime: float):
@@ -281,6 +414,37 @@ async def test_scoped_trace_can_be_closed_from_another_task_context(tmp_path):
         "source.next",
         "source.close",
     ]
+
+
+@pytest.mark.parametrize("connection_error", [False, True])
+async def test_incomplete_stream_keeps_filtered_partial_output_at_default_log_level(tmp_path, monkeypatch, connection_error):
+    monkeypatch.delenv("BOX_AGENT_LOG_LEVEL", raising=False)
+    monkeypatch.delenv("BOX_AGENT_SESSION_TRACE_ENABLED", raising=False)
+
+    class PartialProvider:
+        async def generate_stream(self, *args, **kwargs):
+            for part in ("ordinary partial reply: pass", "word=", "fixture-partial", " follow-up"):
+                yield StreamEvent(type="text", delta=part)
+            if connection_error:
+                raise ConnectionError("fixture disconnected")
+
+    client = LLMClient(api_key="test", provider=LLMProvider.OPENAI, model="test-model")
+    client._client = PartialProvider()
+    writer = SessionTraceWriter(session_id="partial", acp_session_id="acp-partial", trace_dir=tmp_path)
+    token = set_session_trace_writer(writer, turn_id="partial-turn")
+    try:
+        stream = client.generate_stream([Message(role="user", content="request")])
+        if connection_error:
+            with pytest.raises(ConnectionError, match="fixture disconnected"):
+                _ = [event async for event in stream]
+        else:
+            _ = [event async for event in stream]
+    finally:
+        reset_session_trace_writer(token)
+    request, error = _records(writer)
+    assert error["event"] == "llm.error" and error["llm_call_id"] == request["llm_call_id"]
+    assert error["data"]["partial_content"] == "ordinary partial reply: password=<redacted> follow-up"
+    assert error["data"]["error_type"] == ("ConnectionError" if connection_error else "IncompleteStream")
 
 
 @pytest.mark.asyncio
@@ -468,12 +632,12 @@ async def test_core_records_tool_request_and_response_without_changing_events(tm
 
 
 @pytest.mark.asyncio
-async def test_acp_uses_upstream_session_id_without_changing_generated_acp_id(
+async def test_acp_uses_upstream_session_id_with_stable_acp_identity(
     tmp_path,
     monkeypatch,
 ):
     class DummyConn:
-        async def sessionUpdate(self, payload):
+        async def session_update(self, session_id, update, **meta):
             return None
 
     class DoneLLM:
@@ -505,20 +669,20 @@ async def test_acp_uses_upstream_session_id_without_changing_generated_acp_id(
         tools=ToolsConfig(enable_sub_agent=False),
     )
     agent = BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system")
-    session = await agent.newSession(
-        SimpleNamespace(
+    session = await agent.new_session(
+        **acp_params(SimpleNamespace(
             cwd=str(tmp_path),
             field_meta={"session_id": "office-session-current", "session_mode": "general"},
-        )
+        ))
     )
 
-    assert session.sessionId.startswith("sess-0-")
+    assert session.sessionId.startswith("acp-v1-")
     await agent.prompt(
-        SimpleNamespace(
+        **acp_params(SimpleNamespace(
             sessionId=session.sessionId,
             prompt=[{"text": "user input"}],
             field_meta={"turn_id": "turn-current"},
-        )
+        ))
     )
 
     trace_path = tmp_path / "traces" / "office-session-current.jsonl"

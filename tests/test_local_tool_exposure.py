@@ -1,12 +1,14 @@
 """Direct and discoverable local tools read their original state owners."""
 
+import json
 from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
 
 from box_agent.agent import Agent
-from box_agent.tools.bash_tool import BackgroundShell, BackgroundShellManager, BashOutputTool, BashKillTool
+from box_agent.tools.bash_tool import BackgroundShell, BackgroundShellManager, BashTool, BashOutputTool, BashKillTool
+from box_agent.tools.engine.engine import DefaultToolEngine
 from box_agent.tools.plan_tool import PlanStore, PlanReadTool, PlanWriteTool
 from box_agent.tools.todo_tool import TodoStore, TodoReadTool, TodoWriteTool
 from tests.test_local_tool_search import LocalTool
@@ -82,20 +84,64 @@ def test_original_skill_tool_hints_follow_method_requirements_not_skill_name(tmp
     assert visible(agent) == frozenset({"tool_search", *expected})
 
 
-def test_owned_completed_unread_shell_exposes_output_and_kill_without_other_owner_leak(tmp_path, monkeypatch):
+def test_background_shell_tools_are_offered_from_first_request_in_stable_order(tmp_path, monkeypatch):
     monkeypatch.setattr(BackgroundShellManager, "_shells", {})
-    shell = BackgroundShell("shell-1", "command", SimpleNamespace(), 0.0, owner_id="other")
+    tools = [
+        BashTool(workspace_dir=str(tmp_path), process_owner_id="mine"),
+        BashOutputTool(process_owner_id="mine"), BashKillTool(process_owner_id="mine"),
+    ]
+    agent = Agent(llm_client=object(), system_prompt="test", tools=tools, workspace_dir=str(tmp_path))
+    first = agent.mcp_tool_exposure.prepare_tools(list(agent.tools.values()))
+    assert {"bash", "bash_output", "bash_kill"} <= first.offered_names
+
+    shell = BackgroundShell("shell-1", "command", SimpleNamespace(), 0.0, owner_id="mine")
     shell.status = "completed"
     shell.add_output("unread result")
     BackgroundShellManager.add(shell)
-    agent = Agent(llm_client=object(), system_prompt="test", tools=[
-        BashOutputTool(process_owner_id="mine"), BashKillTool(process_owner_id="mine"),
-    ], workspace_dir=str(tmp_path))
-    assert "bash_output" not in visible(agent)
-    shell.owner_id = "mine"
-    assert {"bash_output", "bash_kill"} <= visible(agent)
+    assert agent.mcp_tool_exposure.prepare_tools(list(agent.tools.values())).tools == first.tools
     BackgroundShellManager._remove(shell.bash_id)
-    assert {"bash_output", "bash_kill"} <= visible(agent)
+    assert agent.mcp_tool_exposure.prepare_tools(list(agent.tools.values())).tools == first.tools
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", [None, "my-session"])
+async def test_v2_delivers_background_controls_only_after_own_background_start(tmp_path, owner):
+    bash = BashTool(workspace_dir=str(tmp_path), process_owner_id=owner)
+    controls = ["bash_output", "bash_kill"]
+    agent = Agent(llm_client=object(), system_prompt="test", workspace_dir=str(tmp_path),
+                  tools=[bash, BashOutputTool(owner), BashKillTool(owner)], tool_interface_version=2)
+    manager = agent.mcp_tool_exposure
+    engine = DefaultToolEngine(tools=agent.tools, tool_exposure=manager)
+    peer = BashTool(workspace_dir=str(tmp_path), process_owner_id="another-session")
+    other = await peer.execute(command="echo peer", run_in_background=True)
+    try:
+        assert other.success
+        assert (await bash.execute(command="echo foreground")).success
+        first = engine.prepare_tools()
+        assert first.targets.keys().isdisjoint(controls)
+        assert manager.pending_bootstrap_descriptions() == ()
+        search = await agent.tools["tool_search"].invoke({"tool_names": controls})
+        assert not json.loads(search.content)["activated"]
+
+        started = await bash.execute(command="echo buffered", run_in_background=True)
+        assert started.success
+        try:
+            assert engine.prepare_tools().definitions == first.definitions
+            descriptions = manager.pending_bootstrap_descriptions()
+            assert {json.loads(text)["name"] for text in descriptions} == set(controls)
+            manager.ack_bootstrap_descriptions(descriptions)
+            assert manager.pending_bootstrap_descriptions() == ()
+            prepared = engine.prepare_tools()
+            assert set(prepared.routed_targets) == set(controls)
+            assert prepared.definitions == first.definitions
+            if owner is not None:
+                # ACP can bind a fresh tool instance to a retained runtime process.
+                rebound = BashTool(workspace_dir=str(tmp_path), process_owner_id=owner)
+                assert rebound.background_controls_ready
+        finally:
+            await BackgroundShellManager.terminate(started.bash_id, owner)
+    finally:
+        await peer.cleanup_background_processes()
 
 
 @pytest.mark.parametrize("heading", ["## Deferred MCP tools", "## Discoverable tools"])
@@ -108,3 +154,19 @@ def test_child_prompt_does_not_inherit_parent_discovery_instructions(heading):
     assert "Parent constraints." in child_prompt
     assert "Keep this boundary." in child_prompt
     assert "`tool_search` is not available here" in child_prompt
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_discovered_interface_maps_workflow_apis_without_relaxing_user_constraints(tmp_path, version):
+    user_policy = "Only read the account; wait for the user to approve any changes."
+    agent = Agent(llm_client=object(), system_prompt=user_policy, tools=[],
+                  workspace_dir=str(tmp_path), tool_interface_version=version)
+    assert agent.system_prompt.startswith(user_policy)
+    mapping = "Workflow documents and Skills may describe tools or APIs from another environment."
+    if version == 1:
+        assert mapping not in agent.system_prompt
+    else:
+        assert mapping in agent.system_prompt
+        assert "Preserve their business steps, constraints, approvals and manual choices" in agent.system_prompt
+        assert "invoke its callable_function" in agent.system_prompt
+        assert "If no equivalent exists, identify the exact gap" in agent.system_prompt

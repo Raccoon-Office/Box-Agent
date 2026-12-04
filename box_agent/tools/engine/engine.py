@@ -17,12 +17,20 @@ from ...artifact_publication import apply_delivery_policy
 from ..chat_references import ChatReferences
 from ...kernel.hook_types import HookContext, ResultText, copy_data
 from ...loop_guards import (
-    FINAL_SUMMARY_EXCLUDED_TOOLS, delegated_tool_call_budget_wrapup_text,
-    search_files_empty_result_guidance, search_files_result_is_empty,
-    tool_call_budget_wrapup_text, total_tool_call_budget_wrapup_text,
+    FINAL_SUMMARY_EXCLUDED_TOOLS,
+    delegated_tool_call_budget_wrapup_text,
+    search_files_empty_result_guidance,
+    search_files_result_is_empty,
+    tool_call_budget_wrapup_text,
+    total_tool_call_budget_wrapup_text,
+)
+from .convergence import (
+    TOOL_CALL_CLOSEOUT_MIN_BUDGET,
+    TOOL_CALL_CLOSEOUT_RESERVE,
+    closeout_tool_reserve_guidance,
 )
 from ...schema import Message, ToolCall
-from ...session_log import SessionLogDurabilityError
+from ...session_log import SessionLogDurabilityError, run_session_write
 from ...session_trace import emit_session_trace
 from ..base import Tool, ToolResult, ToolInvocationContext, bind_tool_cancellation
 from ..file_change_receipts import persist_file_change
@@ -44,7 +52,7 @@ from ..file_result_adapter import (
 from ..web_search_policy import SearchBatch, WebSearchPolicy
 from .artifact_results import (
     _snapshot_workspace_signatures, _detect_tool_artifacts,
-    _detect_regex_artifacts, _detect_changed_files,
+    _detect_regex_artifacts, _detect_changed_files, _detect_file_artifacts, _detect_text_artifacts,
 )
 from .budget import ToolBudgetState
 from .call_contracts import (
@@ -89,6 +97,8 @@ class DefaultToolEngine:
         is_tool_visible: Callable[[str], bool] | None = None,
     ) -> PreparedTools:
         """Prepare the model's definitions without copying tool instances."""
+        if self._tool_exposure is not None and getattr(self._tool_exposure, "stable_prefix", False):
+            self._tool_exposure._live_candidates = lambda tools=self._tools: tools
         return prepare_tools(
             list(self._tools.values()),
             tool_exposure=self._tool_exposure,
@@ -98,6 +108,10 @@ class DefaultToolEngine:
                 else None
             ),
         )
+
+    async def aconfigure_run(self, context: ToolRunContext, options: ToolExecutionOptions) -> None:
+        # Rebuilding ChatReferences can persist legacy file references.
+        await run_session_write(context.session_log, self.configure_run, context, options)
 
     def configure_run(self, context: ToolRunContext, options: ToolExecutionOptions) -> None:
         """Bind run services once; keep every session-owned object borrowed."""
@@ -124,7 +138,14 @@ class DefaultToolEngine:
             max_delegated_tool_calls=None,
             search_files_empty_result_limit=options.search_files_empty_result_limit,
             logger=_log,
+            has_publish_artifact="publish_artifact" in self._tools,
         )
+        self._budget.sync_user_messages(
+            context.messages, workspace_dir=context.workspace_dir
+        )
+        if self._references is not None:
+            self._budget.record_chat_reference_paths(self._references.paths)
+        self._step_blocked_all_tools = False
         self._search = WebSearchPolicy(options.web_search_batch_size, options.tool_call_limits.get("web_search", 0))
         self._recovery: _ModelHistoryPlaceholderRecovery | None = None
         self._placeholder_repairs = 0
@@ -165,10 +186,61 @@ class DefaultToolEngine:
                 and not self._empty_search_guidance):
             self._empty_search_guidance = True
             guidance.append(search_files_empty_result_guidance(options.search_files_empty_result_limit))
+        has_publish = "publish_artifact" in self._tools
+        remaining_candidates: list[int] = []
+        if options.max_tool_calls is not None:
+            remaining_candidates.append(options.max_tool_calls - budget.tool_call_total)
+        for ancestor in self._ancestor_budgets:
+            remaining_candidates.append(ancestor.limit - ancestor.used)
+        effective_remaining = min(remaining_candidates) if remaining_candidates else None
+
         if (options.max_tool_calls is not None and budget.tool_call_total >= options.max_tool_calls
                 and "__total__" not in budget.tool_budget_wrapup_injected):
             budget.tool_budget_wrapup_injected.add("__total__")
             guidance.append(total_tool_call_budget_wrapup_text(options.max_tool_calls))
+
+        tools_exhausted = (
+            self._step_blocked_all_tools
+            or (effective_remaining is not None and effective_remaining <= 0)
+        )
+        if tools_exhausted:
+            budget.pending_blocked_domain_guidance.clear()
+            budget.pending_deliverable_guidance.clear()
+            return guidance
+
+        large_budget_candidates: list[tuple[int, int]] = []
+        if (
+            options.max_tool_calls is not None
+            and options.max_tool_calls >= TOOL_CALL_CLOSEOUT_MIN_BUDGET
+        ):
+            large_budget_candidates.append(
+                (options.max_tool_calls - budget.tool_call_total, options.max_tool_calls)
+            )
+        for ancestor in self._ancestor_budgets:
+            if ancestor.limit >= TOOL_CALL_CLOSEOUT_MIN_BUDGET:
+                large_budget_candidates.append((ancestor.limit - ancestor.used, ancestor.limit))
+        if large_budget_candidates and not budget.closeout_reserve_guidance_injected:
+            cand_rem, cand_lim = min(large_budget_candidates, key=lambda item: item[0])
+            shown_rem = (
+                min(cand_rem, effective_remaining)
+                if effective_remaining is not None
+                else cand_rem
+            )
+            if cand_rem <= TOOL_CALL_CLOSEOUT_RESERVE:
+                budget.closeout_reserve_guidance_injected = True
+                guidance.append(
+                    closeout_tool_reserve_guidance(
+                        max(0, shown_rem),
+                        cand_lim,
+                        has_publish_artifact=has_publish,
+                    )
+                )
+        if budget.pending_blocked_domain_guidance:
+            guidance.extend(budget.pending_blocked_domain_guidance)
+            budget.pending_blocked_domain_guidance.clear()
+        if budget.pending_deliverable_guidance:
+            guidance.extend(budget.pending_deliverable_guidance)
+            budget.pending_deliverable_guidance.clear()
         return guidance
 
     def _event(self, record: ToolEngineProgress | ToolEngineActivity, step: int) -> AgentEvent:
@@ -188,9 +260,11 @@ class DefaultToolEngine:
         snapshot, snapshot_error = _prepare_browser_snapshot_output(
             call.name, call.arguments, context.workspace_dir,
         )
-        screenshot, screenshot_error = _prepare_browser_screenshot_output(
-            call.name, call.arguments, context.workspace_dir,
-        )
+        screenshot, screenshot_error = (None, None)
+        if call.screenshot_target is None or "filename" in call.arguments:
+            screenshot, screenshot_error = _prepare_browser_screenshot_output(
+                call.name, call.arguments, context.workspace_dir,
+            )
         # The adapters consume a managed filename. Preserve that saved target
         # when rechecking unchanged arguments after a Hook, replace it if a Hook
         # explicitly supplies a new managed target.
@@ -225,7 +299,7 @@ class DefaultToolEngine:
         context = self._context
         path_error = self._prepare_paths(call)
         intent_error = context.policy_error(call.name, call.arguments)
-        offer_error = prepared.admission_error(call.name)
+        offer_error = call.resolution_error or (prepared.validate_routed_call(call.name) if call.routed else prepared.admission_error(call.name))
         if offer_error and intent_error:
             offer_error = f"{intent_error}\n{offer_error}"
         placeholder = _model_history_placeholder_argument(call.name, call.arguments)
@@ -245,7 +319,9 @@ class DefaultToolEngine:
         elif call.name == "web_search":
             call.allowed, call.rejection = self._search.reserve(call.arguments, search, self._budget)
         else:
-            call.allowed, call.rejection = self._budget.reserve(call.name)
+            call.allowed, call.rejection = self._budget.reserve(
+                call.name, call.arguments, workspace_dir=context.workspace_dir
+            )
         call.user_visible = call.allowed or (
             placeholder is not None and self._placeholder_repairs >= _MODEL_HISTORY_PLACEHOLDER_REPAIR_LIMIT
         )
@@ -276,13 +352,17 @@ class DefaultToolEngine:
                 ))
             if call.allowed:
                 final_path_error = self._prepare_paths(call)
-                final_error = (prepared.admission_error(call.name)
+                final_error = ((prepared.validate_routed_call(call.name) if call.routed else prepared.admission_error(call.name))
                                or context.policy_error(call.name, call.arguments)
                                or self._argument_error(call, summary) or final_path_error)
                 if final_error:
                     call.allowed, call.rejection = False, final_error
         if call.allowed and call.target is not None:
-            context.record_call(call, control.step)
+            # Hooks can add interactive capabilities to an otherwise parallel call.
+            # Reclassify before dispatch using the final, validated arguments.
+            if call.parallel and call.target.invocation_may_require_user_input(call.arguments):
+                call.parallel = False
+            await run_session_write(context.session_log, context.record_call, call, control.step)
         call.started_at = perf_counter()
         trace = {
             "tool_name": call.name, "tool_id": call.tool_id, "server_name": call.server_name,
@@ -293,9 +373,6 @@ class DefaultToolEngine:
             trace["parallel"] = True
         emit_session_trace("tool.request", turn_id=context.turn_id, step=control.step,
                            tool_call_id=call.call_id, data=trace)
-        if (not call.parallel and self._options.artifact_detection_enabled
-                and call.allowed and call.user_visible and context.workspace_dir):
-            call.before_files = _snapshot_workspace_signatures(context.workspace_dir)
 
     def _hook_context(self, call: ToolCallRecord, step: int, event: str, **payload: Any) -> HookContext:
         """由装配层的运行身份创建本次工具调用快照。"""
@@ -309,7 +386,7 @@ class DefaultToolEngine:
         )
 
     def _request(self, call: ToolCallRecord, prepared: PreparedTools) -> ToolInvocationRequest:
-        error = call.rejection if not call.allowed else prepared.validate_call(call.name)
+        error = call.rejection if not call.allowed else (prepared.validate_routed_call(call.name) if call.routed else prepared.validate_call(call.name))
         if call.allowed and call.target is None:
             error = f"Unknown tool: {call.name}"
         result = ToolResult(
@@ -319,6 +396,7 @@ class DefaultToolEngine:
             call.call_id, call.name, call.arguments, immediate_result=result,
             on_invoke=lambda: setattr(call, "invoked", True),
             invocation_context=self._invocation_context(call),
+            admission_check=(lambda: (prepared.validate_routed_call(call.name) if call.routed else prepared.validate_call(call.name)) or self._context.policy_error(call.name, call.arguments)) if call.routed or getattr(self._tool_exposure, "stable_prefix", False) else None,
         )
 
     def _invocation_context(self, call: ToolCallRecord) -> ToolInvocationContext:
@@ -326,6 +404,10 @@ class DefaultToolEngine:
             parent_tool_call_id=call.call_id, skill_reader=self._context.skill_reader,
             child_budgets=self._child_budgets, budget_charge=call.budget_charge,
             chat_references=self._references,
+            completion_gate=self._context.completion_gates.get(call.name),
+            capability_gates=tuple(self._context.completion_gates.values()),
+            managed_browser_click_requested=self._context.managed_browser_click_requested,
+            browser_qa_budget=self._budget if call.name == "browser_repl_js" else None,
         )
 
     def _log_result(self, call: ToolCallRecord, result: ToolResult) -> None:
@@ -338,9 +420,9 @@ class DefaultToolEngine:
                 tool_id=call.tool_id, server_name=call.server_name,
             )
 
-    def _retain_displayed_file(self, artifact: ArtifactEvent) -> None:
+    async def _retain_displayed_file(self, artifact: ArtifactEvent) -> None:
         if self._references is not None:
-            self._references.retain(Path(artifact.abs_path))
+            await run_session_write(self._context.session_log, self._references.retain, Path(artifact.abs_path))
 
     async def _finish_call(self, call: ToolCallRecord, result: ToolResult,
                            prepared: PreparedTools, control: ToolStepControl,
@@ -353,13 +435,14 @@ class DefaultToolEngine:
                 async with aclosing(stream_tool_permission_chain(
                     result=result, permission_negotiator=context.permission_negotiator,
                     tool_name=call.name, tool=call.target, arguments=call.arguments,
-                    retry_offer_error=lambda: prepared.validate_call(call.name),
+                    retry_offer_error=lambda: (prepared.validate_routed_call(call.name) if call.routed else prepared.validate_call(call.name)) or context.policy_error(call.name, call.arguments),
                     retry_records=lambda approval: self._scheduler.invoke_serial(
                         ToolInvocationRequest(
                             call.call_id, call.name, call.arguments,
                             approved_permission_request=approval,
                             invocation_context=self._invocation_context(call),
                             on_invoke=lambda: setattr(call, "invoked", True),
+                            admission_check=(lambda: (prepared.validate_routed_call(call.name) if call.routed else prepared.validate_call(call.name)) or context.policy_error(call.name, call.arguments)) if call.routed or getattr(self._tool_exposure, "stable_prefix", False) else None,
                         )
                     ),
                     on_retry=lambda retry: self._log_result(call, retry),
@@ -368,7 +451,9 @@ class DefaultToolEngine:
                         if isinstance(record, PermissionChainCompleted):
                             result, call.policy_decision = record.result, record.policy_decision
                             if self._references is not None and call.policy_decision and call.policy_decision.get("decision") == "denied":
-                                self._references.denied(result.permission_request or {})
+                                await run_session_write(
+                                    context.session_log, self._references.denied, result.permission_request or {},
+                                )
                         else:
                             yield self._event(record, control.step)
             else:
@@ -411,6 +496,17 @@ class DefaultToolEngine:
             self._recovery, call.name, call.arguments, result,
         )
         self._budget.record_delegated_tool_budget(call.name, result.raw_output, call.call_id)
+        if call.executed:
+            if call.screenshot_target is not None and result.success:
+                self._budget.record_generated_path(
+                    str(call.screenshot_target.resolve(strict=False))
+                )
+            self._budget.observe_completed_call(
+                call.name,
+                call.arguments,
+                result,
+                workspace_dir=context.workspace_dir,
+            )
         if call.name == "search_files":
             if search_files_result_is_empty(result):
                 self._budget.search_files_consecutive_empty_results += 1
@@ -420,7 +516,7 @@ class DefaultToolEngine:
             summary.successful_tools.add(call.name)
             if (result.content or "").strip() and not search_files_result_is_empty(result):
                 summary.made_progress = True
-            if call.allowed and getattr(call.target, "ends_turn_on_success", False):
+            if call.allowed and call.target is not None and call.target.ends_turn_after_success(result):
                 summary.completed_turn_ending_tool = call.name
         content, error = result.content, result.error
         text_resolution = None
@@ -438,7 +534,7 @@ class DefaultToolEngine:
                 content=content, error=error,
             )
         hook_text_modified = bool(text_resolution and text_resolution.modified)
-        outcome = process_tool_result(ToolResultPipelineInput(
+        outcome = await run_session_write(context.session_log, process_tool_result, ToolResultPipelineInput(
             messages=context.messages, tool_call_id=call.call_id, tool_name=call.name,
             arguments=call.arguments, result=result, visible_content=content, visible_error=error,
             result_storage=context.result_storage, tool=call.target, session_id=context.session_id,
@@ -451,6 +547,12 @@ class DefaultToolEngine:
             hook_text_modified=hook_text_modified,
             correction_observer=context.correction_observer, executed=call.executed,
         ))
+        if outcome.correction_notice is not None:
+            summary.correction_notices.append(outcome.correction_notice)
+        if (call.name == "tool_search" and call.requested_name == "tool_search"
+                and result.success and self._tool_exposure is not None
+                and getattr(self._tool_exposure, "stable_prefix", False)):
+            self._tool_exposure.record_search_result(call.call_id, result.content)
         self._search.record_result(outcome, search)
         if context.hook_dispatch is not None and not context.is_cancelled():
             await context.hook_dispatch.observe(self._hook_context(
@@ -464,6 +566,13 @@ class DefaultToolEngine:
         artifacts = []
         temporary = (result.raw_output or {}).get("temporary") is True
         if self._options.artifact_detection_enabled and result.success and context.workspace_dir and not temporary:
+            if content == result.content:
+                call.artifact_evidence_files = result._artifact_evidence_files
+            # Shared delivery may bound a large tool result after hooks have
+            # filtered it. Scan that already-existing text in bounded chunks.
+            if (call.name != "web_search" and len(content) > 65536
+                    and len(outcome.visible_content) < len(content)):
+                call.artifact_evidence_text = content
             if call.parallel:
                 if call.user_visible:
                     artifacts, paths = _detect_regex_artifacts(
@@ -477,13 +586,43 @@ class DefaultToolEngine:
                     call.call_id, call.name, outcome.visible_content, result.raw_output,
                     call.before_files, after, context.workspace_dir,
                 )
+                if (result.raw_output or {}).get("type") == "intermediate_asset":
+                    _, protected = _detect_regex_artifacts(
+                        call.call_id, call.name, "", result.raw_output, context.workspace_dir,
+                    )
+                    emitted_paths.update(protected)
+            # Only use the tool-owned evidence when hooks did not replace its
+            # result text. Never infer an evidence path from model-visible text.
+            if call.artifact_evidence_files and (not call.parallel or call.user_visible):
+                extra = _detect_file_artifacts(
+                    call.call_id, call.name, call.artifact_evidence_files,
+                    context.workspace_dir,
+                    None if call.parallel else call.before_files,
+                    None if call.parallel else after,
+                    {artifact.abs_path for artifact in artifacts} | emitted_paths,
+                )
+                artifacts.extend(extra)
+                emitted_paths.update(artifact.abs_path for artifact in extra)
+            if call.artifact_evidence_text and (not call.parallel or call.user_visible):
+                extra = _detect_text_artifacts(
+                    call.call_id, call.name, call.artifact_evidence_text,
+                    context.workspace_dir,
+                    None if call.parallel else call.before_files,
+                    None if call.parallel else after,
+                    {artifact.abs_path for artifact in artifacts} | emitted_paths,
+                )
+                artifacts.extend(extra)
+                emitted_paths.update(artifact.abs_path for artifact in extra)
         # Commit retention before exposing either the structured result or its
         # artifact events. A consumer may render a file from either channel.
         if self._references is not None and call.user_visible and result.success and not temporary:
-            self._references.retain_text(outcome.visible_content)
-            self._references.retain_output(result.raw_output)
+            def retain_result():
+                self._references.retain_text(outcome.visible_content)
+                self._references.retain_output(result.raw_output)
+
+            await run_session_write(context.session_log, retain_result)
         for artifact in artifacts:
-            self._retain_displayed_file(artifact)
+            await self._retain_displayed_file(artifact)
         for event in outcome.events:
             yield event
         for artifact in artifacts:
@@ -506,11 +645,21 @@ class DefaultToolEngine:
     async def _execute_calls(self, prepared: PreparedTools, calls: list[ToolCall],
                              control: ToolStepControl) -> AsyncIterator[AgentEvent | ToolStepSummary]:
         context = self._context
+        self._budget.sync_user_messages(
+            context.messages, workspace_dir=context.workspace_dir
+        )
+        self._step_blocked_all_tools = (
+            control.allowed_names is not None and len(control.allowed_names) == 0
+        )
         self._execution_targets.clear()
         self._execution_targets.update(prepared.targets)
+        self._execution_targets.update(prepared.routed_targets)
         summary, search = ToolStepSummary(), SearchBatch()
         unique, duplicates, first_by_signature = [], [], {}
-        for original, normalized in zip(calls, prepared.canonicalize_calls(calls)):
+        for original in calls:
+            normalized, routed, resolution_error = prepared.resolve_call(original)
+            if not routed:
+                normalized = prepared.canonicalize_calls([original])[0]
             name, arguments = normalized.function.name, normalized.function.arguments
             deduplicate = prepared.allows_batch_deduplication(name)
             signature = (
@@ -518,7 +667,8 @@ class DefaultToolEngine:
             ) if deduplicate else None
             tool_id, server_name = prepared.target_identity(name)
             call = ToolCallRecord(normalized.id, original.function.name, name, arguments,
-                                  prepared.targets.get(name), tool_id, server_name)
+                                  (prepared.routed_targets.get(name) if routed else prepared.targets.get(name)), tool_id, server_name,
+                                  routed=routed, resolution_error=resolution_error)
             if deduplicate and signature in first_by_signature:
                 duplicates.append((call, first_by_signature[signature]))
             else:
@@ -527,7 +677,11 @@ class DefaultToolEngine:
                 unique.append(call)
         if duplicates:
             _log.info("tool/dedupe skipped=%d unique=%d", len(duplicates), len(unique))
-        turn_boundary = any(getattr(call.target, "ends_turn_on_success", False) for call in unique)
+        turn_boundary = any(
+            getattr(call.target, "ends_turn_on_success", False)
+            or (call.target is not None and call.target.invocation_may_require_user_input(call.arguments))
+            for call in unique
+        )
         search_batch = self._options.web_search_concurrency > 1 and all(call.name == "web_search" for call in unique)
         serial, parallel = [], []
         for call in unique:
@@ -538,9 +692,13 @@ class DefaultToolEngine:
             )
             (parallel if call.parallel else serial).append(call)
         outcomes: dict[str, bool] = {}
-        for call in serial:
-            async for event in self._start_call(call, prepared, control, summary, search):
-                yield event
+
+        async def finish_serial(call: ToolCallRecord) -> AsyncIterator[AgentEvent]:
+            # A reclassified call can wait for a preceding parallel batch. Take
+            # its artifact snapshot only once that batch has actually finished.
+            if (self._options.artifact_detection_enabled and call.allowed
+                    and call.user_visible and context.workspace_dir):
+                call.before_files = _snapshot_workspace_signatures(context.workspace_dir)
             result = ToolResult(success=False, content="", error="Tool execution interrupted — no result returned.")
             async with aclosing(self._scheduler.invoke_serial(self._request(call, prepared))) as records:
                 async for record in records:
@@ -553,15 +711,30 @@ class DefaultToolEngine:
                     if isinstance(event, ToolCallResult):
                         outcomes[call.call_id] = event.success
                     yield event
+
+        for call in serial:
+            async for event in self._start_call(call, prepared, control, summary, search):
+                yield event
+            async with aclosing(finish_serial(call)) as events:
+                async for event in events:
+                    yield event
             if context.is_cancelled():
                 return
+        serial_after_hooks = []
         if parallel:
             before = (_snapshot_workspace_signatures(context.workspace_dir)
                       if self._options.artifact_detection_enabled and context.workspace_dir else None)
-            for call in parallel:
+            for index, call in enumerate(parallel):
                 async for event in self._start_call(call, prepared, control, summary, search):
                     yield event
-            context.flush_calls()
+                if not call.parallel:
+                    # Keep the prepared prefix parallel. This call has already
+                    # run its Hook; leave later calls unstarted until it finishes.
+                    serial_after_hooks = parallel[index:]
+                    parallel = parallel[:index]
+                    break
+        if parallel:
+            await run_session_write(context.session_log, context.flush_calls)
             results = {}
             async with aclosing(self._scheduler.invoke_parallel([self._request(call, prepared) for call in parallel])) as records:
                 async for record in records:
@@ -582,21 +755,56 @@ class DefaultToolEngine:
                         if isinstance(event, ToolCallResult):
                             outcomes[call.call_id] = event.success
                             if call.user_visible and not (event.raw_output or {}).get("temporary"):
-                                artifact_results[call.call_id] = event.content
+                                artifact_results[call.call_id] = (
+                                    event.content,
+                                    call.artifact_evidence_files,
+                                    call.artifact_evidence_text,
+                                    call.name,
+                                )
                         yield event
             if self._options.artifact_detection_enabled and context.workspace_dir:
                 after = _snapshot_workspace_signatures(context.workspace_dir)
-                for call_id, content in artifact_results.items():
+                for call_id, (content, evidence_files, evidence_text, tool_name) in artifact_results.items():
                     for artifact in _detect_changed_files(
                         call_id, before, after, emitted, context.workspace_dir, content=content,
                     ):
                         emitted.add(artifact.abs_path)
-                        self._retain_displayed_file(artifact)
+                        await self._retain_displayed_file(artifact)
                         yield artifact
+                    extra = _detect_file_artifacts(
+                        call_id, tool_name, evidence_files,
+                        context.workspace_dir, before, after, emitted,
+                    )
+                    for artifact in extra:
+                        emitted.add(artifact.abs_path)
+                        await self._retain_displayed_file(artifact)
+                        yield artifact
+                    if evidence_text:
+                        extra = _detect_text_artifacts(
+                            call_id, tool_name, evidence_text,
+                            context.workspace_dir, before, after, emitted,
+                        )
+                        for artifact in extra:
+                            emitted.add(artifact.abs_path)
+                            await self._retain_displayed_file(artifact)
+                            yield artifact
+            if context.is_cancelled():
+                return
+        for index, call in enumerate(serial_after_hooks):
+            call.parallel = False
+            if index:
+                async for event in self._start_call(call, prepared, control, summary, search):
+                    yield event
+            async with aclosing(finish_serial(call)) as events:
+                async for event in events:
+                    yield event
             if context.is_cancelled():
                 return
         for duplicate, source in duplicates:
-            duplicate_events = self._finish_duplicate(duplicate, source, outcomes.get(source.call_id), control.step)
+            duplicate_events = await run_session_write(
+                context.session_log, self._finish_duplicate, duplicate, source,
+                outcomes.get(source.call_id), control.step,
+            )
             if context.hook_dispatch is not None and not context.is_cancelled():
                 final = duplicate_events[-1]
                 await context.hook_dispatch.observe(self._hook_context(

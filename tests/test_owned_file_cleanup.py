@@ -101,17 +101,21 @@ async def test_displayed_qa_image_cannot_be_deleted_by_later_cleanup(
     "rm -rf qa",
     "rm -f qa/.preview.png.artifact.json && rm -f qa/preview.png",
 ])
-async def test_displayed_image_survives_cleanup_after_runtime_recreation(tmp_path, command):
+async def test_displayed_image_survives_cleanup_within_session(tmp_path, command):
+    from box_agent.tools.base import ToolInvocationContext
+    from box_agent.tools.chat_references import ChatReferences
+    from box_agent.tools.engine.execution import invoke_tool_once
+
     folder = tmp_path / "qa"
     folder.mkdir()
     path = folder / "preview.png"
     path.write_bytes(b"displayed QA")
-    retain_chat_file(path)
-    # A later publication must preserve retention across another tool instance.
+    guard = ChatReferences(tmp_path)
+    guard.retain(path)
     write_metadata(path, {"type": "artifact"})
     bash = BashTool(workspace_dir=str(tmp_path), bypass_dangerous_command_approval=True)
 
-    result = await bash.execute(command=command)
+    result = await invoke_tool_once(bash, {"command": command}, ToolInvocationContext(chat_references=guard))
 
     assert not result.success
     assert result.permission_request is None
@@ -122,12 +126,19 @@ async def test_displayed_image_survives_cleanup_after_runtime_recreation(tmp_pat
 
 @pytest.mark.asyncio
 async def test_displayed_image_with_quoted_brackets_cannot_be_cleaned(tmp_path):
+    from box_agent.tools.base import ToolInvocationContext
+    from box_agent.tools.chat_references import ChatReferences
+    from box_agent.tools.engine.execution import invoke_tool_once
+
     path = tmp_path / "QA 图 [1].png"
     path.write_bytes(b"displayed QA")
-    retain_chat_file(path)
+    guard = ChatReferences(tmp_path)
+    guard.retain(path)
     bash = BashTool(workspace_dir=str(tmp_path), bypass_dangerous_command_approval=True)
 
-    result = await bash.execute(command="rm -f 'QA 图 [1].png'")
+    result = await invoke_tool_once(
+        bash, {"command": "rm -f 'QA 图 [1].png'"}, ToolInvocationContext(chat_references=guard),
+    )
 
     assert not result.success
     assert result.permission_request is None

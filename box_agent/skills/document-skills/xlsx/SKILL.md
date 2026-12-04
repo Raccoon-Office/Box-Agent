@@ -71,6 +71,33 @@ A user may ask you to create, edit, or analyze the contents of an .xlsx file. Yo
 
 **Excel Export**: Use Python-native libraries (`pandas`, `openpyxl`) as the default for creating and editing `.xlsx` files. LibreOffice (`soffice`) is a **system-level dependency** that may or may not be installed — never assume it is available. Only attempt LibreOffice-based recalculation when formula values must be baked into the file, and always check for `soffice` availability first via `recalc.py` (which handles the check gracefully)
 
+### pandas Excel export compatibility
+
+- In `DataFrame.to_excel()` and `Series.to_excel()`, pass every argument after the writer/path by keyword. In particular, use `df.to_excel(writer, sheet_name="关键结论", index=False)`, never `df.to_excel(writer, "关键结论", index=False)`. pandas 3 requires keyword-only arguments here; the keyword form also works with pandas 2. Do not downgrade pandas or switch Python environments to keep an old positional call working.
+- Prepare the data before opening `ExcelWriter`, then write the intended sheets inside its context manager. After it closes, reopen the file and verify sheet names, row counts and key values before delivery.
+- If writing raises `TypeError` about positional arguments, fix the call and rerun the export. With the `openpyxl` engine, closing a writer before any sheet was written can raise `At least one sheet must be visible` and obscure the original exception. Inspect the original traceback/exception context and fix the first write failure; adding a blank sheet or suppressing the error does not repair the missing report.
+
+#### Multiple-sheet export example
+
+Given prepared DataFrames `df` and `summary`, export them with explicit sheet names:
+
+```python
+import pandas as pd
+from openpyxl import load_workbook
+
+with pd.ExcelWriter("analysis.xlsx", engine="openpyxl") as writer:
+    df.to_excel(writer, sheet_name="成绩明细", index=False)
+    summary.to_excel(writer, sheet_name="关键结论", index=False)
+
+workbook = load_workbook("analysis.xlsx", read_only=True, data_only=True)
+try:
+    assert workbook.sheetnames == ["成绩明细", "关键结论"]
+    assert workbook["成绩明细"].max_row == len(df) + 1
+    assert workbook["关键结论"].max_row == len(summary) + 1
+finally:
+    workbook.close()
+```
+
 ### Excel table and AutoFilter compatibility
 
 - Never set `worksheet.auto_filter.ref` on a range that overlaps an Excel `Table` on the same worksheet. A table owns its own filter definition; writing both filters over the same cells creates an OOXML package that Excel repairs by deleting the table/filter.
@@ -82,6 +109,7 @@ A user may ask you to create, edit, or analyze the contents of an .xlsx file. Yo
   ```
 - Use `worksheet.auto_filter.ref` only for a plain cell range that does not overlap any table.
 - Before delivering every `.xlsx` or `.xlsm` file, run `python scripts/validate_xlsx.py <excel_file>`. Treat an `invalid` result as a blocking error, fix every reported overlap, and rerun until the script returns `valid`.
+- Run this validator once for each final file version. Reuse its successful result in later workflow steps while the workbook is unchanged; rerun after a relevant edit. Combine independent content, formula, chart, and package checks in the same execution when possible. This structural validator does not verify requested values, formulas, charts, or other deliverables: those requirements still need their own evidence, which may be collected in that same execution.
 
 ## Reading and analyzing data
 

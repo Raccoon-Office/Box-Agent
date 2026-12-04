@@ -1,9 +1,11 @@
 """Agent integration tests for durable Session Log checkpoints."""
 
+import asyncio
 import json
 import os
 import subprocess
 import sys
+import threading
 import tracemalloc
 from dataclasses import replace
 from hashlib import sha256
@@ -12,9 +14,16 @@ from pathlib import Path
 import pytest
 
 from box_agent.agent import Agent
-from box_agent.events import DoneEvent, StopReason, SummarizationEvent
+from box_agent.events import (
+    ContentEvent,
+    DoneEvent,
+    StopReason,
+    SummarizationEvent,
+    ThinkingEvent,
+    ToolCallResult,
+)
 from box_agent.hooks import BaseHook
-from box_agent.schema import FunctionCall, LLMResponse, Message, StreamEvent, ToolCall
+from box_agent.schema import FunctionCall, LLMResponse, Message, StreamEvent, ToolCall, TokenUsage
 from box_agent.session_log import (
     SessionLog,
     SessionLogDurabilityError,
@@ -70,11 +79,12 @@ class _CheckpointInspectingLLM:
     async def generate_stream(self, **_kwargs):
         event_types = [event["type"] for event in _read_durable_events(self.path)]
         self.saw_durable_request = event_types[:4] == [
-            "turn/start",
             "user/message",
+            "turn/start",
             "step/start",
             "request/header",
         ]
+        yield StreamEvent(type="thinking", delta="live reasoning")
         yield StreamEvent(type="text", delta="durable answer")
         yield StreamEvent(type="finish", finish_reason="stop")
 
@@ -99,20 +109,79 @@ async def test_agent_persists_request_before_provider_and_restores_messages(tmp_
 
     assert llm.saw_durable_request
     assert any(isinstance(event, DoneEvent) for event in events)
+    assert any(isinstance(event, ThinkingEvent) and event.content == "live reasoning" for event in events)
+    assert any(isinstance(event, ContentEvent) and event.content == "durable answer" for event in events)
+    assert "assistant/chunk" not in {event["type"] for event in _read_durable_events(log.path)}
     restored = SessionLog.open(
         tmp_path / "sessions",
         session_id=session_id,
         cwd=tmp_path,
     )
-    assert [(message.role, message.content) for message in restored.replay().messages] == [
+    messages = restored.replay().messages
+    assert [(message.role, message.content) for message in messages] == [
         ("user", "persist me"),
         ("assistant", "durable answer"),
     ]
+    assert messages[-1].thinking == "live reasoning"
     assert [event["type"] for event in restored.events][-2:] == [
         "step/end",
         "turn/end",
     ]
     restored.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_batch_reopens_with_completed_tool_result_and_missing_reply(tmp_path):
+    from box_agent.kernel.tool_messages import validate_tool_history
+
+    class FixtureLLM:
+        model = "test-model"
+        max_output_tokens = 1024
+
+        async def generate_stream(self, **kwargs):
+            yield StreamEvent(type="finish", finish_reason="tool_calls", tool_calls=[
+                ToolCall(id=name, type="function",
+                         function=FunctionCall(name="fixture_write", arguments={"filename": name}))
+                for name in ("completed.txt", "cancelled.txt")
+            ])
+
+    class FixtureTool(Tool):
+        name = "fixture_write"
+        description = "Write a fixture file"
+        parameters = {"type": "object", "properties": {"filename": {"type": "string"}}}
+
+        async def execute(self, filename):
+            (tmp_path / filename).write_text("written", encoding="utf-8")
+            return ToolResult(success=True, content="file written")
+
+    sessions = tmp_path / "sessions"
+    log = SessionLog.create(sessions, session_id="cancelled-batch", cwd=tmp_path)
+    agent = Agent(llm_client=FixtureLLM(), system_prompt="system", tools=[FixtureTool()],
+                  workspace_dir=str(tmp_path), session_log=log, deferred_mcp_loading_enabled=False)
+    cancel_event = asyncio.Event()
+    agent.add_user_message("Write both fixture files.")
+    try:
+        async for event in agent.run_events(cancel_event=cancel_event, artifact_detection_enabled=False):
+            if isinstance(event, ToolCallResult):
+                assert event.success
+                cancel_event.set()
+        assert (tmp_path / "completed.txt").read_text(encoding="utf-8") == "written"
+        assert not (tmp_path / "cancelled.txt").exists()
+    finally:
+        log.close()
+
+    restored = SessionLog.open(sessions, session_id="cancelled-batch", cwd=tmp_path)
+    try:
+        messages = restored.replay().messages
+        validate_tool_history(messages)
+        assert [(m.tool_call_id, m.content) for m in messages if m.role == "tool"][0] == (
+            "completed.txt", "file written",
+        )
+        assert messages[-1].tool_call_id == "cancelled.txt"
+        assert "no result recorded" in messages[-1].content
+        assert restored.history_messages()[-1][2]["error"]["code"] == "TOOL_OUTCOME_UNKNOWN"
+    finally:
+        restored.close()
 
 
 def test_agent_clear_history_persists_surface_reset(tmp_path):
@@ -260,6 +329,54 @@ async def test_tool_side_effect_starts_only_after_exact_call_is_durable(tmp_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("disk_error", [False, True])
+async def test_tool_waits_for_background_dispatch_fsync(tmp_path, monkeypatch, disk_error):
+    from box_agent import session_log
+
+    log = SessionLog.create(tmp_path, session_id="dispatch", cwd=tmp_path)
+    tool = _DurabilityInspectingTool(log.path)
+    agent = Agent(
+        llm_client=_ToolCallingLLM(), system_prompt="system", tools=[tool],
+        workspace_dir=str(tmp_path), hooks=[_ArgumentHook()], session_log=log,
+        deferred_mcp_loading_enabled=False,
+    )
+    agent.add_user_message("perform it")
+    entered = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    fsync = session_log._timed_fsync
+
+    def hold_dispatch(fd):
+        if fd == log._handle.fileno() and log.events[-1]["type"] == "tool/call":
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+            if disk_error:
+                raise OSError("simulated disk failure")
+        fsync(fd)
+
+    async def run():
+        return [event async for event in agent.run_events()]
+
+    monkeypatch.setattr(session_log, "_timed_fsync", hold_dispatch)
+    turn = asyncio.create_task(run())
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        assert not tool.executed
+        release.set()
+        if disk_error:
+            with pytest.raises(SessionLogDurabilityError):
+                await turn
+            assert not tool.executed
+        else:
+            await turn
+            assert tool.executed and tool.saw_durable_call
+    finally:
+        release.set()
+        await asyncio.gather(turn, return_exceptions=True)
+        log.close()
+
+
+@pytest.mark.asyncio
 async def test_flush_failure_prevents_provider_call(tmp_path, monkeypatch):
     log = SessionLog.create(
         tmp_path / "sessions",
@@ -341,6 +458,9 @@ async def test_runtime_wrapup_survives_interruption_before_model_response(
         model = "test-model"
         max_output_tokens = 1024
 
+        def estimate_text_tokens(self, text):
+            return len(text.encode("utf-8")) // 3
+
         async def generate_stream(self, *, messages, **kwargs):
             if any(marker in str(message.content) for message in messages):
                 interrupt(messages, "provider")
@@ -348,15 +468,19 @@ async def test_runtime_wrapup_survives_interruption_before_model_response(
                 # Grow history after the first request so compaction and the
                 # wrap-up injection both happen on the next step.
                 history.extend(Message(role="user" if index % 2 == 0 else "assistant",
-                                       content=f"history-{index}:" + "x" * 2000)
+                                       content=f"history-{index}:" + "x" * 200)
                                for index in range(24))
-            yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[
+            yield StreamEvent(type="finish", finish_reason="tool",
+                              usage=TokenUsage(prompt_tokens=8000, total_tokens=8000), tool_calls=[
                 ToolCall(id="failed-call", type="function", function=FunctionCall(
                     name="failing_probe", arguments={},
                 )),
             ])
 
     class Summary:
+        def estimate_text_tokens(self, text):
+            return len(text.encode("utf-8")) // 3
+
         async def generate(self, *, messages, **kwargs):
             interrupt(messages, "summary")
 
@@ -392,6 +516,9 @@ async def test_runtime_wrapup_survives_interruption_before_model_response(
 
 
 class _SummaryCheckpointLLM:
+    def estimate_text_tokens(self, text):
+        return len(text.encode("utf-8")) // 3
+
     def __init__(self, path: Path) -> None:
         self.path = path
         self.saw_start = False
@@ -416,6 +543,9 @@ class _SummaryCheckpointLLM:
 
 
 class _PostCompactionLLM:
+    def estimate_text_tokens(self, text):
+        return len(text.encode("utf-8")) // 3
+
     model = "test-model"
     max_output_tokens = 1024
 
@@ -446,8 +576,8 @@ class _ReplayAuthoritativeStore:
     def __getattr__(self, name):
         return getattr(self.log, name)
 
-    def replace_surface(self, messages, **kwargs):
-        result = self.log.replace_surface(messages, **kwargs)
+    def commit_compaction(self, plan, **kwargs):
+        result = self.log.commit_compaction(plan, **kwargs)
         self.after_replace = True
         return result
 
@@ -743,14 +873,15 @@ async def test_compaction_is_durable_before_live_context_switch(tmp_path):
         tools=[],
         workspace_dir=str(tmp_path),
         # Keep room for tool_search's local/connector schema after compaction,
-        # while the long history still forces the real summary path below.
+        # while provider usage triggers compaction with an in-budget summary.
         token_limit=8_000,
         deferred_mcp_loading_enabled=False,
         session_log=log,
     )
     for index in range(24):
         role = "user" if index % 2 == 0 else "assistant"
-        agent.messages.append(Message(role=role, content=f"old-{index}:" + "x" * 2_000))
+        agent.messages.append(Message(role=role, content=f"old-{index}:" + "x" * 200))
+    agent.messages[-1].usage = TokenUsage(prompt_tokens=8000, total_tokens=8000)
     agent.add_user_message("latest request")
     options = replace(agent.default_run_options(), summary_llm=summary_llm)
 
@@ -792,7 +923,8 @@ async def test_compaction_replaces_live_messages_from_post_flush_replay(tmp_path
     )
     for index in range(24):
         role = "user" if index % 2 == 0 else "assistant"
-        agent.messages.append(Message(role=role, content=f"old-{index}:" + "x" * 2_000))
+        agent.messages.append(Message(role=role, content=f"old-{index}:" + "x" * 200))
+    agent.messages[-1].usage = TokenUsage(prompt_tokens=8000, total_tokens=8000)
     agent.add_user_message("latest request")
 
     events = [event async for event in agent.run_events(
@@ -822,7 +954,8 @@ async def test_compaction_replay_failure_does_not_close_turn_with_old_live_surfa
     )
     for index in range(24):
         role = "user" if index % 2 == 0 else "assistant"
-        agent.messages.append(Message(role=role, content=f"old-{index}:" + "x" * 2_000))
+        agent.messages.append(Message(role=role, content=f"old-{index}:" + "x" * 200))
+    agent.messages[-1].usage = TokenUsage(prompt_tokens=8000, total_tokens=8000)
     agent.add_user_message("latest request")
 
     with pytest.raises(SessionLogReplayError, match="committed"):
@@ -836,8 +969,18 @@ async def test_compaction_replay_failure_does_not_close_turn_with_old_live_surfa
         "durable compacted history" in str(message.content)
         for message in persisted_messages
     )
-    assert all("old-0:" not in str(message.content) for message in persisted_messages)
+    _assert_old_history_is_archived(persisted_messages)
     log.close()
+
+
+def _assert_old_history_is_archived(messages):
+    archive, = [message for message in messages if message.earlier_user_messages is not None]
+    assert archive.role == "user" and archive.source == "runtime"
+    assert archive.content.index("durable compacted history") < archive.content.index("[Earlier User Messages]")
+    originals = [f"old-{index}:" + "x" * 200 for index in range(0, 14, 2)]
+    assert archive.earlier_user_messages == originals
+    assert all(message.content not in originals and not str(message.content).startswith("old-1:")
+               for message in messages)
 
 
 @pytest.mark.asyncio
@@ -858,8 +1001,9 @@ async def test_replay_recovery_preserves_next_user_input_without_restoring_stale
     for index in range(24):
         agent.messages.append(Message(
             role="user" if index % 2 == 0 else "assistant",
-            content=f"old-{index}:" + "x" * 2_000,
+            content=f"old-{index}:" + "x" * 200,
         ))
+    agent.messages[-1].usage = TokenUsage(prompt_tokens=8000, total_tokens=8000)
     agent.add_user_message("original request")
     options = replace(agent.default_run_options(), summary_llm=_SummaryCheckpointLLM(log.path))
     try:
@@ -880,7 +1024,7 @@ async def test_replay_recovery_preserves_next_user_input_without_restoring_stale
         for messages in (llm.normal_messages, log.replay().messages):
             assert sum(message.content == new_input for message in messages) == 1
             assert any("durable compacted history" in str(message.content) for message in messages)
-            assert all("old-0:" not in str(message.content) for message in messages)
+            _assert_old_history_is_archived(messages)
         if select_skill:
             assert any("EXACT-REVIEW-METHOD" in str(message.content)
                        for message in llm.normal_messages)
@@ -911,7 +1055,8 @@ async def test_compaction_without_native_replay_keeps_in_memory_surface(tmp_path
     )
     for index in range(24):
         role = "user" if index % 2 == 0 else "assistant"
-        agent.messages.append(Message(role=role, content=f"old-{index}:" + "x" * 2_000))
+        agent.messages.append(Message(role=role, content=f"old-{index}:" + "x" * 200))
+    agent.messages[-1].usage = TokenUsage(prompt_tokens=8000, total_tokens=8000)
     agent.add_user_message("latest request")
 
     events = [event async for event in agent.run_events(
@@ -922,13 +1067,17 @@ async def test_compaction_without_native_replay_keeps_in_memory_surface(tmp_path
     assert any(isinstance(event, SummarizationEvent) for event in events)
     assert any(isinstance(event, DoneEvent) for event in events)
     # The live surface came from the in-memory post-compaction messages: it
-    # carries the summary and drops the old history, without replay().
+    # carries the summary and archived originals without replay().
     assert any(
         "durable compacted history" in str(message.content)
         for message in agent.messages
     )
-    assert all("old-0:" not in str(message.content) for message in agent.messages)
-    # The durable surface is still committed via replace_surface + flush.
+    _assert_old_history_is_archived(agent.messages)
+    # The legacy writer serializes the whole surface. Its retained rows must
+    # not resurrect measurements from the previous prefix on reopen.
+    before_reply = log.replay().messages[:-1]
+    assert all(m.usage is None and m.request_only_input_tokens == 0 for m in before_reply)
+    assert sum(m.content.startswith("old-23:") for _, m, _ in log.history_messages()) == 1
     assert any(
         "durable compacted history" in str(message.content)
         for message in log.replay().messages

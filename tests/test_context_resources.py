@@ -112,6 +112,16 @@ def test_resource_receipt_is_bounded() -> None:
     assert len(receipt) <= 300
     assert "refresh=true" in receipt
 
+    for ending in ("", "\n", "\r\n", "\r"):
+        receipt = build_resource_receipt(
+            descriptor, ["source-1", "source-2"], refresh_unchanged=True,
+            eof_newline=ending,
+        )
+        assert len(receipt) <= 300
+        assert "Sources: source-1,source-2" in receipt
+        assert "content version is unchanged" in receipt
+        assert f"File EOF newline: {ending!r};" in receipt
+
 
 def test_requested_skill_reference_path_stays_pinned_after_resolution() -> None:
     assert (
@@ -131,3 +141,9 @@ def test_requested_skill_workflow_path_stays_pinned_after_resolution() -> None:
         )
         is ResourceClass.INSTRUCTION_PINNED
     )
+
+
+def test_managed_builtin_skill_instructions_stay_pinned() -> None:
+    root = "/profile/builtin-skills/service/snapshots/version/pptx"
+    for relative in ("SKILL.md", "references/contract.md", "workflows/export.md"):
+        assert classify_read_resource(f"{root}/{relative}") is ResourceClass.INSTRUCTION_PINNED

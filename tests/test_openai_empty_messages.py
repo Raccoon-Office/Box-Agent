@@ -1,4 +1,4 @@
-"""Empty assistant compatibility at the OpenAI SDK HTTP boundary."""
+"""Empty message compatibility at the OpenAI SDK HTTP boundary."""
 
 import json
 
@@ -6,13 +6,12 @@ import httpx
 from openai import AsyncOpenAI
 import pytest
 
-from box_agent.events import DoneEvent, StopReason, ToolCallResult
+from box_agent.events import DoneEvent, ErrorEvent, StopReason, ToolCallResult
 from box_agent.llm.openai_client import OpenAIClient
 from box_agent.retry import RetryConfig
 from box_agent.runtime import run_agent_loop
 from box_agent.schema import Message
 from box_agent.tools.file_tools import ReadTool
-from box_agent.turn_continuation import model_says_continue
 
 
 PLACEHOLDER = "（该轮模型未返回可见回复。）"
@@ -59,6 +58,34 @@ async def wire_client():
         yield client, requests, stream_replies
     finally:
         await client.client.close()
+
+
+@pytest.mark.asyncio
+async def test_file_reference_omits_empty_user_text_on_first_send_and_followup(wire_client):
+    client, requests, _ = wire_client
+    empty = {"type": "text", "text": ""}
+    reference = {"type": "text", "text": "[File reference] sample.pdf"}
+    whitespace = {"type": "text", "text": " \n"}
+    blocks = [empty, reference, whitespace, empty]
+    message = Message(role="user", content=blocks)
+
+    await client.generate([message])
+    _ = [event async for event in client.generate_stream([message, Message(role="user", content="continue")])]
+
+    assert [req["messages"][0]["content"] for req in requests] == [[reference, whitespace]] * 2
+    assert requests[1]["messages"][1]["content"] == "continue"
+    assert message.content == blocks
+
+
+@pytest.mark.parametrize(("role", "content"), [
+    ("user", ""),
+    ("user", []),
+    ("user", [{"type": "text", "text": ""}, {"type": "text", "text": ""}]),
+    ("assistant", [{"type": "text", "text": ""}, {"type": "text", "text": "answer"}]),
+    ("tool", [{"type": "text", "text": ""}, {"type": "text", "text": "result"}]),
+])
+def test_content_outside_mixed_user_blocks_keeps_its_representation(role, content):
+    assert Message(role=role, content=content).model_content() == content
 
 
 @pytest.mark.asyncio
@@ -126,6 +153,46 @@ async def test_empty_text_with_tool_call_keeps_content_and_tool_pair(wire_client
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_ids", [(None, "second"), ("same", "same"), (" ", "second")])
+@pytest.mark.parametrize("recovers", [True, False])
+async def test_invalid_tool_ids_are_rejected_before_execution(wire_client, tmp_path, invalid_ids, recovers):
+    client, requests, stream_replies = wire_client
+    path = tmp_path / "answer.txt"
+    path.write_text("42", encoding="utf-8")
+
+    def reply(ids):
+        calls = []
+        for index, call_id in enumerate(ids):
+            call = {"index": index, "type": "function", "function": {
+                "name": "read_file", "arguments": json.dumps({"path": str(path)}),
+            }}
+            if call_id is not None:
+                call["id"] = call_id
+            calls.append(call)
+        return {"tool_calls": calls}, "tool_calls"
+
+    stream_replies.extend([reply(invalid_ids), reply(("recovered",) if recovers else invalid_ids)])
+    messages = [Message(role="user", content="Read answer.txt.")]
+    tool = ReadTool(workspace_dir=str(tmp_path))
+    events = [event async for event in run_agent_loop(
+        llm=client, messages=messages, tools={tool.name: tool}, max_steps=5,
+        workspace_dir=str(tmp_path), artifact_detection_enabled=False, max_truncated_tool_call_retries=1,
+    )]
+    retry_messages = requests[1]["messages"]
+    assert all(message["role"] != "tool" and not message.get("tool_calls") for message in retry_messages)
+    assert "missing or repeated tool call IDs" in retry_messages[-1]["content"]
+    results = [event.tool_call_id for event in events if isinstance(event, ToolCallResult)]
+    if recovers:
+        assert results == ["recovered"]
+        assert any(isinstance(event, DoneEvent) and event.stop_reason is StopReason.END_TURN for event in events)
+    else:
+        assert results == []
+        assert len(requests) == 2
+        assert any(isinstance(event, ErrorEvent) and event.error_code == "LLM_INVALID_TOOL_CALL_IDS"
+                   for event in events)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("content", [
     "  Visible answer.\n",
     [{"type": "text", "text": " "}, {"type": "text", "text": "Answer."}],
@@ -170,28 +237,6 @@ async def test_thinking_only_assistant_is_not_replaced(wire_client, stream, api_
 
 
 @pytest.mark.asyncio
-async def test_judge_fills_assistant_made_empty_by_reasoning_redaction(wire_client):
-    client, requests, _ = wire_client
-    messages = [
-        Message(role="user", content="Old request."),
-        Message(role="assistant", content="", thinking="Original reasoning."),
-        Message(role="user", content="Finish the task."),
-        Message(role="assistant", content="I will continue working."),
-    ]
-    before = [message.model_copy(deep=True) for message in messages]
-
-    assert not await model_says_continue(client, messages=messages)
-
-    assert len(requests) == 1
-    assert requests[0]["messages"][1] == {"role": "assistant", "content": PLACEHOLDER}
-    assert requests[0]["messages"][3] == {
-        "role": "assistant", "content": "I will continue working.",
-    }
-    assert requests[0]["messages"][-1]["role"] == "user"
-    assert messages == before
-
-
-@pytest.mark.asyncio
 async def test_tool_empty_final_retry_excludes_the_discarded_empty_response(wire_client, tmp_path):
     client, requests, stream_replies = wire_client
     path = tmp_path / "answer.txt"
@@ -213,7 +258,7 @@ async def test_tool_empty_final_retry_excludes_the_discarded_empty_response(wire
         workspace_dir=str(tmp_path), artifact_detection_enabled=False,
     )]
 
-    assert len(requests) == 4  # Tool call, empty final, retry, continuation judge.
+    assert len(requests) == 3  # Tool call, empty final, retry.
     # An empty attempt is not an accepted inference round. Keep the tool
     # protocol group, but do not commit a synthetic empty assistant reply.
     assert requests[2]["messages"][3]["role"] == "user"

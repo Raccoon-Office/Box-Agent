@@ -1,5 +1,6 @@
 """The same routing contract reaches parent/child requests through every host."""
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,6 +11,7 @@ from box_agent.agent_session import AgentSession
 from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
 from box_agent.env_context import EnvContext
 from box_agent.plugins.builtins import SessionResources
+from box_agent.plugins.repl.tools import ReplTool
 from box_agent.prompt_capabilities import render_web_access_policy
 from box_agent.mcp_servers.web_extract import WebExtractTool
 from box_agent.schema import StreamEvent
@@ -113,18 +115,37 @@ def test_routing_contract_prioritizes_explicit_targets_and_preserves_recovery_bo
         "Fetch 不能替代交互或展示",
         "权限拒绝和访问限制不能靠切换绕过",
         "“让我看/检查”本身不要求系统浏览器",
-        "不执行无条件 Fetch→内置→系统降级",
+        "不做无条件 Fetch→内置→系统降级",
+        "某通道不可用不代表其他通道不可用",
+        "验证页不算取得正文，按工具返回的指引继续",
+        "等待用户确认",
+        "不替用户完成或绕过验证",
+        "不复用跨通道的标签页",
+        "读取正文不等于已打开给用户看",
     ):
         assert boundary in policy
+    # web_extract's WEB_VERIFICATION_REQUIRED error carries the fetch-specific
+    # recovery steps (see test_web_extract); the policy does not repeat them.
+    assert "WEB_VERIFICATION_REQUIRED" not in policy
 
 
 @pytest.mark.parametrize("profile", ["acp", "cli", "python"])
-async def test_routing_contract_reaches_model_requests_on_initial_and_follow_up_turns(tmp_path, profile):
+@pytest.mark.parametrize("desktop_tool_available", [False, True])
+@pytest.mark.parametrize("requests", [
+    ("总结 https://example.com/article 的正文", "继续核对刚才的文章"),
+    ("检查生成的本地 HTML 页面的布局和交互", "继续检查页面在手机宽度下的显示"),
+], ids=["article", "html-layout"])
+async def test_routing_contract_reaches_model_requests_on_initial_and_follow_up_turns(
+    tmp_path, profile, desktop_tool_available, requests,
+):
     captured = []
 
     class CaptureLLM:
         async def generate_stream(self, **kwargs):
-            captured.append(kwargs["messages"][0].content)
+            captured.append((
+                kwargs["messages"][0].content,
+                {tool.name for tool in kwargs.get("tools", [])},
+            ))
             yield StreamEvent(type="text", delta="No external request was made.")
             yield StreamEvent(type="finish", finish_reason="stop")
 
@@ -139,20 +160,33 @@ async def test_routing_contract_reaches_model_requests_on_initial_and_follow_up_
             enable_bash=False, enable_plan=False, enable_todo=False, enable_sub_agent=False,
         ),
     )
+    tools = [WebExtractTool(None)]
+    if desktop_tool_available:
+        tools.append(ReplTool(SimpleNamespace(cua_service=None), "cua"))
     session = await AgentSession.open(
         config=config,
         options=SessionOptions(profile=profile, workspace_dir=tmp_path, sandbox_mode=False),
-        host=HostBindings(llm_client=CaptureLLM(), tools=[WebExtractTool(None)]),
+        host=HostBindings(llm_client=CaptureLLM(), tools=tools),
     )
     try:
-        for request in ("总结 https://example.com/article 的正文", "继续核对刚才的文章"):
+        for request in requests:
             session.agent.add_user_message(request)
             await session.agent.run()
         assert len(captured) == 2
-        for prompt in captured:
+        lookup = await session.agent.tools["tool_search"].execute(tool_names=["cua_repl_js"])
+        matches = json.loads(lookup.content)["activated"]
+        assert any(entry["name"] == "cua_repl_js" and entry.get("tool_ref") for entry in matches) is desktop_tool_available
+        for prompt, tool_names in captured:
+            assert {"tool_search", "call_tool"} <= tool_names
+            assert "ensure_cua_ready" not in tool_names
             assert prompt.count("## Web Access Routing") == 1
+            assert "本地 HTML 页面的渲染、页面截图、布局和交互验收同样使用内置浏览器" in prompt
+            assert "无需先准备或检查桌面控制" in prompt
+            assert "只有确需操作原生桌面应用或浏览器外的系统界面时才准备桌面控制" in prompt
             assert "5. 已知公开 URL" in prompt
             assert "当前任务实际提供的工具清单" in prompt
+            assert "验证页不算取得正文" in prompt
+            assert "等待用户确认" in prompt
     finally:
         await session.aclose()
 
@@ -196,7 +230,8 @@ def session_config(workspace, *, sub_agents=False):
 
 @pytest.mark.parametrize("profile", ["acp", "cli", "python"])
 @pytest.mark.parametrize("discovery", ["before_session", "between_turns"])
-async def test_default_session_keeps_policy_when_catalog_tools_arrive(tmp_path, monkeypatch, profile, discovery):
+@pytest.mark.parametrize("version", [1, 2])
+async def test_default_session_keeps_policy_when_catalog_tools_arrive(tmp_path, monkeypatch, profile, discovery, version):
     # ACP's shared MCP catalog may already be ready, or finish after creation.
     # Neither path adds catalog-only tools to resources.tools.
     catalog = mcp_tool_catalog.MCPToolCatalog()
@@ -204,8 +239,10 @@ async def test_default_session_keeps_policy_when_catalog_tools_arrive(tmp_path, 
     if discovery == "before_session":
         catalog.replace_server("playwright", [browser_tool()])
     llm = RequestCapture()
+    config = session_config(tmp_path)
+    config.agent.tool_interface_version = version
     session = await AgentSession.open(
-        config=session_config(tmp_path),
+        config=config,
         options=SessionOptions(profile=profile, workspace_dir=tmp_path, sandbox_mode=False),
         host=HostBindings(llm_client=llm, base_tools=[], output=lambda _: None),
     )
@@ -220,7 +257,11 @@ async def test_default_session_keeps_policy_when_catalog_tools_arrive(tmp_path, 
         for prompt, names in llm.requests:
             assert "tool_search" in names
             assert prompt.count("## Web Access Routing") == 1
-        assert "managed_browser_navigate" in llm.requests[-1][1]
+        # V1 exposes always-load MCP tools directly. V2 routes them via call_tool.
+        assert ("managed_browser_navigate" in llm.requests[-1][1]) is (version == 1)
+        if discovery == "between_turns":
+            assert "managed_browser_navigate" not in llm.requests[0][1]
+        assert ("call_tool" in llm.requests[-1][1]) is (version == 2)
     finally:
         await session.aclose()
 

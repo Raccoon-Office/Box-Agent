@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from pathlib import Path
 from time import perf_counter
 from types import SimpleNamespace
@@ -291,6 +292,8 @@ def test_schema_exposes_flat_contract_with_safe_defaults():
         "files",
         "write_scope",
         "budget",
+        "work_items",
+        "resume_from",
     }
     assert input_schema["required"] == ["task"]
     assert "default" not in properties["required_tools"]
@@ -313,10 +316,9 @@ def test_description_explains_flat_contract_and_derived_policy():
     assert "`web_extract`" in description
     assert "restricted to assigned Skills and dependencies" in description
     assert "fail-closed runtime policy" in description
-    assert "`managed_browser_click`" in description
-    assert "`managed_browser_evaluate`" in description
-    assert "`managed_browser_take_screenshot`" in description
-    assert "`managed_browser_run_code`" in description
+    assert "managed_browser_* tools may be named explicitly" in description
+    assert "each child uses its own managed browser context" in description
+    assert "both REPL interfaces remain parent-only" in description
     assert "uploads" in description
     assert "run_code and file uploads cannot" not in (
         tool.parameters["properties"]["required_tools"]["description"]
@@ -422,12 +424,13 @@ async def test_one_shot_child_has_independent_replayable_session_log(tmp_path):
     assert child.header["parentSession"] == "parent-session"
     assert child.header["origin"] == "subagent"
     assert child.header["delegationDepth"] == 1
-    assert any(event["type"] == "subagent/descriptor" for event in child.events)
-    assert [message.role for message in child.replay().messages] == [
-        "user",
-        "assistant",
-    ]
-    assert child.events[-1]["type"] == "turn/end"
+    event_types = [event["type"] for event in child.events]
+    assert "subagent/descriptor" in event_types
+    assert "assistant/chunk" not in event_types
+    messages = child.replay().messages
+    assert [message.role for message in messages] == ["user", "assistant"]
+    assert messages[-1].content == "child durable result"
+    assert event_types[-1] == "turn/end"
     child.close()
     parent_log.close()
 
@@ -1200,6 +1203,7 @@ async def test_tool_free_child_receives_required_skill_closure_only_as_reference
         yield StreamEvent(type="finish", finish_reason="stop")
 
     llm = AsyncMock()
+    llm.estimate_text_tokens = lambda text: len(text.encode("utf-8")) // 3
     llm.generate_stream = capture
     tool = SubAgentTool(llm=llm, parent_tools={}, workspace_dir=str(tmp_path), token_limit=token_limit)
     tool.set_skill_provider(lambda: loader)
@@ -1298,8 +1302,6 @@ async def test_file_inputs_keep_default_search_tools_and_explicit_read_batch(
             self.requests.append((kwargs.get("call_kind"), [
                 message.model_copy(deep=True) for message in messages
             ]))
-            if kwargs.get("call_kind") == "turn_continuation_judge":
-                return LLMResponse(content='{"continue":false}', finish_reason="stop")
             self.generate_calls += 1
             return LLMResponse(content="Plan read.", finish_reason="stop")
 
@@ -1475,6 +1477,7 @@ async def test_oversized_child_skill_bundle_requires_granted_read_capability(tmp
         yield StreamEvent(type="finish", finish_reason="stop")
 
     llm = AsyncMock()
+    llm.estimate_text_tokens = lambda text: len(text.encode("utf-8")) // 3
     llm.generate.return_value = LLMResponse(content="done", finish_reason="stop")
     llm.generate_stream = capture
     parent_tools = {"get_skill": GetSkillTool(loader), "list_skills": ListSkillsTool(loader),
@@ -1664,14 +1667,15 @@ async def test_sub_agent_forwards_web_search_reference_event():
     assert result.content == f"child summary [{model_reference}]"
 
 
-async def test_sub_agent_web_extract_uses_child_model_context(monkeypatch):
+async def test_sub_agent_web_extract_uses_child_model_and_parent_session(monkeypatch):
     """Child web extraction must not inherit the surrounding parent model."""
     from box_agent.schema import FunctionCall, ToolCall
 
     class FakeSession:
         arguments = None
 
-        async def call_tool(self, name, arguments):
+        async def call_tool(self, name, arguments, *, meta=None):
+            self.meta = meta
             assert name == "web_extract"
             self.arguments = arguments
             return SimpleNamespace(
@@ -1733,6 +1737,7 @@ async def test_sub_agent_web_extract_uses_child_model_context(monkeypatch):
     parent_token = set_model_tool_context(
         model="parent-model",
         max_output_tokens=111,
+        session_id="parent-session",
     )
     try:
         result = await tool.execute(
@@ -1743,10 +1748,12 @@ async def test_sub_agent_web_extract_uses_child_model_context(monkeypatch):
         assert restored_context is not None
         assert restored_context.model == "parent-model"
         assert restored_context.max_output_tokens == 111
+        assert restored_context.session_id == "parent-session"
     finally:
         reset_model_tool_context(parent_token)
 
     assert result.success is True
+    assert session.meta == {"box_agent_session_id": "parent-session"}
     assert session.arguments == {
         "url": "https://example.com",
         "model": "child-model",
@@ -1774,11 +1781,12 @@ async def test_llm_exception_returns_error():
     llm.generate_stream = boom
     tool = SubAgentTool(llm=llm, parent_tools={})
     result = await tool.execute(task="Try this")
-    # run_agent_loop catches the exception and yields DoneEvent with error as final_content,
-    # so SubAgentTool wraps it as a successful result containing the error text.
     # The error is humanized via classify_llm_error: "API timeout" classifies as a
     # timeout, so the friendly Chinese message is surfaced rather than the raw string.
+    assert result.success is False
     assert "超时" in result.content
+    assert "超时" in result.error
+    assert result.raw_output["stop_reason"] == "error"
 
 
 async def test_max_steps_respected():
@@ -2045,6 +2053,48 @@ async def test_batch_files_keeps_permission_denial_fail_closed(tmp_path):
     llm.generate.assert_not_called()
 
 
+async def test_batch_child_cancelled_during_final_flush_can_be_reopened(tmp_path, monkeypatch):
+    root = tmp_path / "sessions"
+    parent = SessionLog.create(root, session_id="parent", cwd=tmp_path)
+    (tmp_path / "one.md").write_text("fixture", encoding="utf-8")
+    llm = AsyncMock()
+    llm.generate.return_value = LLMResponse(content="child answer", finish_reason="stop")
+    tool = SubAgentTool(llm=llm, parent_tools={"read_file": ReadTool(workspace_dir=str(tmp_path))},
+                        workspace_dir=str(tmp_path))
+    tool.set_parent_session_log(parent)
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+    child_id = None
+    flush = SessionLog.flush
+
+    def hold_final(log):
+        nonlocal child_id
+        if log.header.get("parentSession") == "parent" and log.events[-1]["type"] == "turn/end":
+            child_id = log.header["id"]
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+        flush(log)
+
+    monkeypatch.setattr(SessionLog, "flush", hold_final)
+    execution = asyncio.create_task(tool.execute(task="Summarize", files=["one.md"]))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        execution.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await execution
+        child = SessionLog.open(root, session_id=child_id, cwd=tmp_path)
+        try:
+            assert [e["data"]["reason"]["kind"] for e in child.events if e["type"] == "turn/end"] == ["completed"]
+            assert child.replay().messages[-1].content == "child answer"
+        finally:
+            child.close()
+    finally:
+        release.set()
+        await asyncio.gather(execution, return_exceptions=True)
+        parent.close()
+
+
 async def test_batch_files_prefetch_propagates_cancellation():
     started = asyncio.Event()
 
@@ -2162,6 +2212,18 @@ async def test_batch_files_uses_configurable_synthesis_timeout():
                 "selected_char_count": 10,
                 "selected_line_count": 1,
                 "truncated": True,
+            },
+            "FILE_CONTENT_TRUNCATED",
+        ),
+        (
+            "first fragment of a long line",
+            {
+                "source_char_count": 120_000,
+                "selected_char_count": 16_384,
+                "selected_line_count": 1,
+                "truncated": False,
+                "partial": True,
+                "next_byte_offset": 16_384,
             },
             "FILE_CONTENT_TRUNCATED",
         ),
@@ -2622,7 +2684,8 @@ async def test_parallel_sub_agents_get_distinct_browser_keys():
     assert all(k.startswith("sess-3:subagent-") for k in llm.observed)
 
 
-def test_add_workspace_tools_wires_sub_agent_token_limit(tmp_path) -> None:
+@pytest.mark.parametrize("token_limit", [None, 12345])
+def test_add_workspace_tools_wires_sub_agent_token_limit(tmp_path, token_limit) -> None:
     """Sub-agent config and live capability providers flow through setup."""
     from box_agent.config import AgentConfig, ToolLimitsConfig, ToolsConfig
     from box_agent.tools.setup import add_workspace_tools
@@ -2632,7 +2695,7 @@ def test_add_workspace_tools_wires_sub_agent_token_limit(tmp_path) -> None:
             sub_agent={"general_max_steps": 55, "no_progress_steps": 9}
         )
         agent = AgentConfig(
-            sub_agent_token_limit=12345,
+            sub_agent_token_limit=token_limit,
             sub_agent_batch_synthesis_timeout_seconds=234.5,
         )
         tools = ToolsConfig(
@@ -2656,7 +2719,7 @@ def test_add_workspace_tools_wires_sub_agent_token_limit(tmp_path) -> None:
     )
 
     sub_agent = next(t for t in tools if t.name == "sub_agent")
-    assert sub_agent._token_limit == 12345
+    assert sub_agent._token_limit == token_limit
     assert sub_agent._tool_limits.sub_agent.general_max_steps == 55
     assert sub_agent._no_progress_limit == 9
     assert sub_agent._batch_synthesis_timeout_seconds == 234.5

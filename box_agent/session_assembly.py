@@ -21,6 +21,8 @@ from .env_context import EnvContext, build_env_context_prompt
 from .experts import ExpertSessionContext
 from .execution_profile import FAST_OPTIONAL_SKILLS
 from .tools.permissions import CapabilityPolicy
+from .skill_paths import managed_builtin_skills_dir
+from .tools.bash_tool import BashTool
 from .tools.runtime import (
     SkillRuntimeContext, build_skill_runtime_context, build_skill_runtime_prompt,
 )
@@ -28,7 +30,9 @@ from .tools.setup import (
     build_file_delivery_prompt, build_image_generation_prompt, build_sandbox_info_prompt,
     render_system_prompt_template,
 )
-from .prompt_capabilities import render_web_access_policy, resolve_capability_placeholders
+from .prompt_capabilities import (
+    render_image_generation_policy, render_web_access_policy, resolve_capability_placeholders,
+)
 from .project_context import (
     PROJECT_WORKSPACE_MODE_PROMPT, WORKSPACE_STATEMENT_PREFIX, append_prompt_segment, compose_prompt_segments,
     build_project_startup_context_prompt,
@@ -81,6 +85,7 @@ async def prepare_model(resources: SessionResources) -> None:
                 retryable_exceptions=(Exception,),
             ) if retry.enabled else None,
             max_output_tokens=llm.max_output_tokens, auth_file=llm.auth_file,
+            context_window=llm.context_window,
             max_request_body_bytes=llm.max_request_body_bytes,
             timeout=llm.timeout,
             reasoning_effort_when_disabled=llm.reasoning_effort_when_disabled,
@@ -92,13 +97,15 @@ async def prepare_model(resources: SessionResources) -> None:
 
 
 async def prepare_memory(resources: SessionResources) -> None:
-    from .memory import ExternalMemoryBackend, MemoryRuntime, memory_identity, uses_local_memory
+    from .memory import ExternalMemoryBackend, memory_identity, uses_local_memory
 
     context = resources.context
     config = context.config
     resources.memory_manager = context.host.memory_manager
     if context.options.utility:
-        # 工具型会话保留宿主提供的引导信息，仍不创建提取或外部保存资源。
+        # 保留 local 宿主的引导信息；远端后端不进入 utility 会话。
+        if isinstance(resources.memory_manager, ExternalMemoryBackend):
+            resources.memory_manager = None
         resources.state.update(memory_manager=None, memory_runtime=None, memory_extractor=None)
         return
     if not config.agent.enable_memory and not uses_local_memory(resources.memory_manager):
@@ -120,6 +127,8 @@ async def prepare_memory(resources: SessionResources) -> None:
         if isinstance(resources.memory_manager, ExternalMemoryBackend):
             settings.memory_backend_type = resources.memory_manager.backend_type
             settings.memory_external = resources.memory_manager.config
+            if settings.memory_backend_type == "desktop":
+                settings.memory_desktop = resources.memory_manager.desktop_config
         elif uses_local_memory(resources.memory_manager):
             settings.memory_backend_type = "local"
         settings.memory_tenant_id, settings.memory_user_id = memory_identity(
@@ -133,12 +142,12 @@ async def prepare_memory(resources: SessionResources) -> None:
     elif isinstance(resources.memory_manager, ExternalMemoryBackend):
         # ACP 可借用进程后端配置，但每个会话的请求上下文必须独立。
         manager = resources.memory_manager
-        resources.memory_manager = type(manager)(
-            manager.backend_type, manager.config, manager.tenant_id, manager.user_id, manager.corrections,
-        )
+        resources.memory_manager = manager.clone_for_session()
     resources.state["memory_manager"] = resources.memory_manager
     if isinstance(resources.memory_manager, ExternalMemoryBackend):
-        runtime = MemoryRuntime(resources.memory_manager)
+        runtime = resources.memory_manager.create_runtime()
+        if resources.memory_manager.backend_type == "memsense" and not context.options.resume_session_log:
+            runtime.warm_preload()
         resources.state["memory_runtime"] = runtime
         resources.state["memory_extractor"] = None
         resources.cleanup.push_async_callback(runtime.aclose)
@@ -280,7 +289,10 @@ async def prepare_tools(resources: SessionResources) -> None:
         grant_store = grant_store if grant_store is not None else GrantStore()
         policy = (CapabilityPolicy.from_config(config)
                   if getattr(config.officev3, "_present", False)
-                  else CapabilityPolicy(session_workspace_root=str(context.workspace)))
+                  else CapabilityPolicy(
+                      session_workspace_root=str(context.workspace),
+                      builtin_skills_dir=managed_builtin_skills_dir(config),
+                  ))
         if not policy.session_workspace_root:
             policy = policy.model_copy(update={"session_workspace_root": str(context.workspace)})
         permission_engine = build_permission_engine(
@@ -329,6 +341,25 @@ async def prepare_tools(resources: SessionResources) -> None:
         ) if options.profile == "acp" else {}),
     )
     resources.tools.extend(host.extra_tools)
+    from .plugins.repl import prepare_repl
+
+    from .tools.mcp_loader import get_cua_service
+
+    if options.profile in {"acp", "cli"} or allow_full_access:
+        # Older ACP hosts omit the mode. Their GUI capabilities use the standard tier.
+        mode = (options.permission_mode if options.profile == "acp"
+                else "full_access" if allow_full_access else "default")
+        prepare_repl(
+            resources, permission_mode=mode,
+            cua_service=get_cua_service() if config.tools.enable_mcp else None,
+            require_browser_repl=(options.profile == "acp"
+                                  and os.environ.get("BOX_AGENT_REQUIRE_CONFIGURED_BROWSER_REPL") == "1"),
+        )
+    from .plugins.cua.tools import prepare_native_tools
+
+    prepare_native_tools(
+        resources, cua_service=get_cua_service() if config.tools.enable_mcp else None,
+    )
     resources.state.update(
         permission_engine=permission_engine, grant_store=grant_store,
         skill_runtime_context=runtime_context, skill_loader=resources.skill_loader,
@@ -336,20 +367,28 @@ async def prepare_tools(resources: SessionResources) -> None:
     )
     await _bind_skill_runtime(resources)
     if scratch is not None:
-        from .tools.skill_scratch import cleanup_skill_scratch_dir
+        from .tools.skill_scratch import close_skill_scratch_dir
 
-        resources.cleanup.callback(cleanup_skill_scratch_dir, scratch)
+        resources.cleanup.push_async_callback(close_skill_scratch_dir, scratch)
 
 
 async def _prepare_memory_prompt(resources: SessionResources, prompt: str) -> str:
     """共享槽位装配只负责位置，具体内容仍由现有 memory 能力提供。"""
-    from .memory import ExternalMemoryBackend, MEMORY_CONTEXT_SLOT, place_memory_block
+    from .memory import (
+        ExternalMemoryBackend, MEMORY_BLOCK_SLOT, MEMORY_CONTEXT_SLOT, place_memory_block, uses_memory_history,
+    )
 
     manager = resources.memory_manager
     if resources.context.options.utility or manager is None:
-        return prompt.replace(MEMORY_CONTEXT_SLOT, "")
+        return (place_memory_block(prompt, "") if MEMORY_BLOCK_SLOT in prompt
+                else prompt.replace(MEMORY_CONTEXT_SLOT, ""))
+    if uses_memory_history(manager):
+        # 迁移宿主传入的旧记忆块，避免其留在固定系统前缀中。
+        return place_memory_block(prompt, "")
     external = isinstance(manager, ExternalMemoryBackend)
-    if _prepared(resources) and not external and MEMORY_CONTEXT_SLOT not in prompt:
+    if _prepared(resources) and not external and not any(
+        slot in prompt for slot in (MEMORY_BLOCK_SLOT, MEMORY_CONTEXT_SLOT)
+    ):
         # 已装配宿主继续拥有本地提示，仅在显式给出新槽位时填充。
         return prompt
     memory = await asyncio.to_thread(manager.recall)
@@ -396,7 +435,9 @@ async def prepare_prompt(resources: SessionResources) -> None:
             status("⚠️  Code workspace prompt not found", success=False)
 
     memory_block = None
-    if resources.memory_manager is not None and not options.utility:
+    from .memory import uses_memory_history
+
+    if resources.memory_manager is not None and not options.utility and not uses_memory_history(resources.memory_manager):
         memory_block = await asyncio.to_thread(resources.memory_manager.recall) or None
         resources.state["memory_block"] = memory_block
 
@@ -408,6 +449,7 @@ async def prepare_prompt(resources: SessionResources) -> None:
     if not options.utility:
         available_tools |= {"tool_search"}
 
+    shell_tool = next((tool for tool in reversed(resources.tools) if tool.name == "bash"), None)
     child_segments: list[str] = []
     resources.system_prompt = build_session_prompt(
         config, template,
@@ -420,6 +462,7 @@ async def prepare_prompt(resources: SessionResources) -> None:
         policy=options.effective_policy,
         env_context=resources.state.get("env_context"),
         skill_runtime_context=resources.state.get("skill_runtime_context"),
+        shell_name=shell_tool.shell_name if isinstance(shell_tool, BashTool) else None,
         expert_context=resources.state.get("expert_context"),
         workspace_layout=options.workspace_layout,
         follow_up_suggestions_enabled=options.follow_up_suggestions_enabled,
@@ -430,6 +473,12 @@ async def prepare_prompt(resources: SessionResources) -> None:
         available_tools=available_tools,
     )
 
+    repl_notice = resources.state.pop("repl_unavailable_notice", None)
+    if repl_notice and resources.state.get("require_browser_repl"):
+        repl_notice += " The host requires Browser REPL repair before browser actions can resume."
+    resources.system_prompt = append_prompt_segment(
+        resources.system_prompt, repl_notice,
+    )
     resources.state["child_system_prompt"] = compose_prompt_segments(
         child_segments[0], segments=child_segments[1:],
     )
@@ -466,9 +515,11 @@ async def finish_session(session: Any, resources: SessionResources) -> None:
             if skill is not None and getattr(skill, "source", None) == "connector":
                 grants.add(skill.name)
     if session_skill_loader:
-        from box_agent.tools.skill_loader import SkillSelector, move_skill_slot_to_end
+        from box_agent.tools.skill_loader import SKILL_SLOT_SENTINEL, SkillSelector, move_skill_slot_to_end
 
-        relocated_prompt = move_skill_slot_to_end(agent.messages[0].content)
+        relocated_prompt = (agent.messages[0].content.replace(SKILL_SLOT_SENTINEL, "")
+                            if getattr(agent, "stable_prefix", False)
+                            else move_skill_slot_to_end(agent.messages[0].content))
         if relocated_prompt != agent.messages[0].content:
             agent.set_system_prompt(relocated_prompt, preserve_child_prompt=True)
         selector = SkillSelector(
@@ -483,9 +534,13 @@ async def finish_session(session: Any, resources: SessionResources) -> None:
         )
         selector.bind(agent.messages[0].content)
         if expert_context:
-            expert_skill_prompt = selector.update(expert_context.skill_query(), refresh=False)
-            if expert_skill_prompt is not None:
-                agent.set_system_prompt(expert_skill_prompt, preserve_child_prompt=True)
+            update_catalog = getattr(agent, "update_skill_catalog", None)
+            if callable(update_catalog):
+                update_catalog(selector, expert_context.skill_query(), refresh=False)
+            else:
+                expert_skill_prompt = selector.update(expert_context.skill_query(), refresh=False)
+                if expert_skill_prompt is not None:
+                    agent.set_system_prompt(expert_skill_prompt, preserve_child_prompt=True)
         session.skill_selector = selector
 
 
@@ -659,9 +714,10 @@ _MODE_PROMPT_MAP = {
 
 def _child_prompt_template(template: str) -> str:
     """Project only the packaged template before mixing in caller content."""
+    from .memory import MEMORY_BLOCK_SLOT, MEMORY_CONTEXT_SLOT, place_memory_block
     from .tools.skill_loader import SKILL_SLOT_SENTINEL
 
-    packaged = Path(__file__).with_name("config").joinpath("system_prompt.md").read_text(encoding="utf-8")
+    packaged = (Config.get_bundled_config_dir() / "system_prompt.md").read_text(encoding="utf-8")
     template = template.replace(SKILL_SLOT_SENTINEL, "{SKILLS_METADATA}")
     if template in (packaged, packaged.replace("{SKILLS_METADATA}", "")):
         template = template[template.index("## Working Guidelines\n"):]
@@ -669,7 +725,8 @@ def _child_prompt_template(template: str) -> str:
         end = template.index("</workflow>", start) + len("</workflow>")
         template = template[:start] + template[end:]
     # These are builder-owned insertion slots, never a search over user data.
-    return template.replace("{SKILLS_METADATA}", "").replace("{MEMORY_CONTEXT}", "")
+    template = template.replace("{SKILLS_METADATA}", "").replace(MEMORY_CONTEXT_SLOT, "")
+    return place_memory_block(template, "") if MEMORY_BLOCK_SLOT in template else template
 
 
 def _compose_session_prompt(
@@ -688,6 +745,7 @@ def _compose_session_prompt(
     follow_up_suggestions_enabled: bool,
     host_ui_hints: bool,
     available_tools: frozenset[str] | None = None,
+    shell_name: str | None = None,
     child_prompt_segments: list[str] | None = None,
     skill_sourcing_provided: bool = False,
 ) -> str:
@@ -697,36 +755,34 @@ def _compose_session_prompt(
     unknown) gates tool-specific guidance so the prompt never instructs the
     model to call a tool this session lacks.
     """
+    from .memory import MEMORY_BLOCK_SLOT, place_memory_block
+
     child_template = _child_prompt_template(template) if child_prompt_segments is not None else ""
+    if MEMORY_BLOCK_SLOT in template:
+        # 组装基础提示时先渲染规则。实际模型请求再填入当天记忆正文。
+        template = place_memory_block(template, "")
     if skills_slot:
         from .tools.skill_loader import SKILL_SLOT_SENTINEL
 
         template = template.replace("{SKILLS_METADATA}", SKILL_SLOT_SENTINEL)
     else:
         template = template.replace("{SKILLS_METADATA}", "")
-    base_prompt = compose_prompt_segments(
-        resolve_capability_placeholders(render_system_prompt_template(template), available_tools,
-                                       skill_sourcing_provided=skill_sourcing_provided),
-        replacements={
-            "{SANDBOX_INFO}": build_sandbox_info_prompt(available_tools) if sandbox_mode else "",
-            "{FILE_DELIVERY_INFO}": build_file_delivery_prompt(available_tools),
-        },
-        segments=(
-            PROJECT_WORKSPACE_MODE_PROMPT
-            if session_mode == "code_agent"
-            else None,
-        ),
-    )
-    if child_prompt_segments is not None:
-        child_prompt_segments.append(compose_prompt_segments(
-            resolve_capability_placeholders(render_system_prompt_template(child_template), available_tools,
+    def render_base(text: str) -> str:
+        return compose_prompt_segments(
+            resolve_capability_placeholders(render_system_prompt_template(text), available_tools,
                                            skill_sourcing_provided=skill_sourcing_provided),
             replacements={
-                "{SANDBOX_INFO}": build_sandbox_info_prompt(available_tools) if sandbox_mode else "",
+                "{SANDBOX_INFO}": build_sandbox_info_prompt(
+                    available_tools, file_delivery_included="{FILE_DELIVERY_INFO}" in text,
+                ) if sandbox_mode else "",
                 "{FILE_DELIVERY_INFO}": build_file_delivery_prompt(available_tools),
             },
             segments=(PROJECT_WORKSPACE_MODE_PROMPT if session_mode == "code_agent" else None,),
-        ))
+        )
+
+    base_prompt = render_base(template)
+    if child_prompt_segments is not None:
+        child_prompt_segments.append(render_base(child_template))
 
     def append(segment: str | None, *, inherit: bool = True, skip_empty: bool = True) -> str:
         if child_prompt_segments is not None and inherit and (segment or not skip_empty):
@@ -734,6 +790,7 @@ def _compose_session_prompt(
         return append_prompt_segment(base_prompt, segment, skip_empty=skip_empty)
 
     base_prompt = append(render_web_access_policy(available_tools))
+    base_prompt = append(render_image_generation_policy(available_tools))
 
     if workspace is not None:
         base_prompt = append(
@@ -764,7 +821,7 @@ def _compose_session_prompt(
         env_context=env_context,
     )
     base_prompt = append(
-        build_skill_runtime_prompt(runtime_context),
+        build_skill_runtime_prompt(runtime_context, shell_name=shell_name),
     )
 
     # Action hints steer the user to host settings UI (e.g. officev3 tabs);
@@ -820,6 +877,7 @@ def build_session_prompt(
     memory_block: str | None = None,
     prompt_suffix: str | None = None,
     available_tools: frozenset[str] | None = None,
+    shell_name: str | None = None,
     child_prompt_segments: list[str] | None = None,
 ) -> str:
     """The one system-prompt builder for CLI, ACP and Python SDK sessions."""
@@ -841,14 +899,17 @@ def build_session_prompt(
         follow_up_suggestions_enabled=follow_up_suggestions_enabled,
         host_ui_hints=host_ui_hints,
         available_tools=available_tools,
+        shell_name=shell_name,
         child_prompt_segments=child_prompt_segments,
         skill_sourcing_provided=SKILL_SOURCE_DISCOVERY_PROMPT in (prompt_suffix or ""),
     )
-    from .memory import ExternalMemoryBackend, MEMORY_CONTEXT_SLOT, place_memory_block
+    from .memory import ExternalMemoryBackend, MEMORY_CONTEXT_SLOT, place_memory_block, uses_memory_history
 
     # 统一装配器使用后端已有的槽位规则，避免各入口重复召回或追加记忆。
     if utility or (memory is None and not memory_block):
         prompt = prompt.replace(MEMORY_CONTEXT_SLOT, "")
+    elif uses_memory_history(memory):
+        prompt = place_memory_block(prompt, "")
     else:
         prompt = place_memory_block(
             prompt, memory_block or "", reserve=isinstance(memory, ExternalMemoryBackend),
@@ -903,7 +964,8 @@ def create_application_runtime():
 
 def build_session_permission_policy(config, workspace, permission_mode, filesystem_policy):
     """Compose normalized host filesystem context with configured capabilities."""
-    policy = CapabilityPolicy.from_config(config) if getattr(config.officev3, "_present", False) else CapabilityPolicy()
+    policy = (CapabilityPolicy.from_config(config) if getattr(config.officev3, "_present", False)
+              else CapabilityPolicy(builtin_skills_dir=managed_builtin_skills_dir(config)))
     if permission_mode == "default":
         policy = policy.with_filesystem_overrides(
             session_workspace_root=str(workspace), allowed_directories=[],
@@ -913,6 +975,8 @@ def build_session_permission_policy(config, workspace, permission_mode, filesyst
         policy = policy.with_filesystem_overrides(
             **filesystem_policy, replace_allowed_directories=permission_mode == "default",
         )
+    if not policy.session_workspace_root:
+        policy = policy.model_copy(update={"session_workspace_root": str(workspace)})
     return policy
 
 

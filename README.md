@@ -49,6 +49,14 @@ Most agent frameworks are either too simple (no sandbox, no tools) or too comple
 
 ## Key Features
 
+### Local Video Reading
+
+`read_video` samples timestamped frames through the existing image-understanding
+path, transcribes speech with the desktop Volc ASR service, and supports time-range
+reads and continuation. It requires ffmpeg/ffprobe and the corresponding vision
+and speech-service configuration. See [video reading](docs/VIDEO_READING.md) for
+runtime setup, sampling limits, partial results and streaming-ASR latency.
+
 ### Local Email Analysis
 
 `read_email` decodes local `.eml` headers, plain/HTML bodies and attachment
@@ -98,6 +106,13 @@ limits, compatibility behavior, and host diagnostics.
 
 Python runs in an isolated Jupyter kernel with pre-installed data science packages (`pandas`, `numpy`, `matplotlib`, `scikit-learn`, `openpyxl`, `xlrd`). Generated files (charts, CSVs, PDFs) are automatically detected and surfaced as structured artifacts.
 
+`execute_code` keeps a bounded 32 KiB head/tail preview of stdout/stderr.
+Larger output is streamed in full to an internal file; model replies, UI events,
+and traces carry the preview and file reference instead of the full text.
+Read that file in bounded pages to recover omitted content. If output persistence
+fails, the reply explicitly reports that the full output is unavailable and keeps
+the preview, without interrupting the Agent loop or rerunning the code.
+
 ### Multi-Provider LLM
 
 One config, any provider:
@@ -121,13 +136,25 @@ model: "your-model"
 
 ### Staged Context Compression
 
+`read_file` preserves its existing line pagination (`offset`, `limit`, default
+500 lines, maximum 2000). Set `byte_offset=0` to read at most 16 KiB of text,
+then pass the returned `next_byte_offset` until it is null. Byte mode seeks
+directly, preserves UTF-8 characters and original newlines, and overrides
+`offset`/`limit`. A line page above 100,000 characters automatically returns
+the first byte chunk starting at that page's first line; byte continuation
+reads toward EOF. Line scanning uses bounded 64 KiB reads. Fragments report
+their byte range without claiming complete-line context coverage. Reads use
+the current file, not a snapshot; existing model-context budgets still apply.
+
 - **Oversized tool results**: Individual results are persisted immediately when needed; fresh parallel results also share a 50k-character pre-request budget. The model receives a stable preview while full text remains on disk. Read results are exempt and stay bounded by Read's own line/character controls.
+- **Tool output delivery**: All tools share a final guard before model history, host events and diagnostic traces. Text above 512 KiB and structured metadata above 64 KiB are externalized; a 1 MiB serialized result budget accounts for combined fields and JSON escaping below the 4 MiB event limit. Valid Read pages and small semantic model projections remain intact. Tools may supply a private `raw_output_preview` for their own host schema: Plan preserves identity, titles and step structure while bounding narrative fields; Todo preserves execution state and prioritizes active work. Both previews are capped at 48 KiB and 64 steps/items. The shared layer validates these previews, saves the complete original JSON, and adds `_persisted_output` with `path`, `output_truncated` and `file_complete`. It does not recursively rewrite unknown business fields; results without a valid tool-owned preview retain only verbatim small fields and the file reference. Output-storage/serialization failures produce an explicit partial/unavailable notice without repeating the tool or stopping the Agent Loop; cancellation and durable session-commit failures retain their existing behavior. This guard cannot prevent memory used to construct the original output inside a tool.
 - **Usage-aware auto-summary**: The next request is estimated from the latest real API usage plus subsequent messages. When it reaches the model-derived safety threshold, older history is summarized into a `user` message while bounded recent messages and todo, plan, and skill state are restored.
 - **Tool-call arguments**: Write/edit arguments remain verbatim until a whole-history summary replaces their turn; they are not independently compacted.
 - **Legacy safety guard**: Internal history placeholders from older or externally supplied sessions are rejected if a model tries to reuse them as executable file/code arguments; Box-Agent requests one clean regeneration instead of writing the placeholder to disk.
 
 ### More
 
+- **Image inputs**: Each message and `inspect_images` call accepts up to 20 images. Existing file-size, total-byte, pixel, permission, and model-context budgets still apply; model vision support is required to inspect image contents.
 - **MCP Tools**: Connect to any [MCP server](https://github.com/modelcontextprotocol/servers) — web search, knowledge graphs, databases
 - **Claude Skills**: 12 built-in runtime, Office, and artifact skills, plus on-demand marketplace skill sources
 - **ACP Protocol**: Embed Box Agent in Electron apps, Zed Editor, or any ACP-compatible host via JSON-RPC over stdio
@@ -237,8 +264,8 @@ Common development loop:
 # Run the smallest relevant test while iterating
 uv run pytest tests/test_bash_tool.py -q
 
-# Run the broader suite before handing off
-uv run pytest tests/ -q
+# Run the full suite when the change's impact or CI gate requires it
+bash general_review/ci/test.sh
 
 # Catch whitespace/patch formatting issues
 git diff --check
@@ -279,7 +306,7 @@ model: "claude-sonnet-4-20250514"
 provider: "anthropic" # "anthropic" or "openai"
 max_steps: 300
 max_parallel_tools: 8
-parallel_tool_timeout_seconds: 900
+# parallel_tool_timeout_seconds: 1800 # Override the per-step parallel tool batch timeout
 provider_stale_seconds: 300
 sub_agent_token_limit: 50000
 sub_agent_batch_synthesis_timeout_seconds: 600 # 0 disables the extra batch synthesis cap
@@ -318,6 +345,8 @@ For endpoints that reject `reasoning_effort: "none"`, see
 `reasoning_effort_when_disabled: low` compatibility option and child Agent inheritance.
 
 See [isolated runtime profiles](docs/isolated-runtime-profile.md) and the no-background-startup [example configuration](box_agent/config/isolated-profile-example.yaml). This is path/configuration isolation, not an OS sandbox or permission to call a model.
+
+The optional desktop memory backend hands off bounded, redacted evidence from the current canonical Session Log through a native control capability. The host durably records QA and evidence together; missing evidence does not prevent ordinary QA, and unknown results retain the original input for recovery. Once QA is confirmed, a background producer can generate a typed Experience proposal from host-frozen evidence and advance host-validated Fact/Observation persistence using the MemSense 2.2.3.8 name-array and scenario protocol. The default local backend does not require a desktop service. See the [desktop memory contract and verification boundary](docs/DESKTOP_MEMORY.md), [evidence collection](box_agent/desktop_memory/evidence.py), and [producer regression tests](tests/test_desktop_memory_experience.py). Packaged hosts require a runtime rebuild, installation and restart before using these source changes.
 
 ## CLI Usage
 
@@ -358,6 +387,10 @@ and must still protect existing user changes.
 
 ### Agent Trace diagnostics
 
+Desktop memory sessions use the same trace format and log settings as other sessions. To investigate a turn, compare the messages in `llm.request` (including recalled memory) with the tool arguments, results and subsequent model response. Recognized credentials are masked in diagnostic output. Failed Bash commands include an exit code when supplied by the tool or recoverable from its error message.
+
+Session traces include these bodies at the default log level. Setting `BOX_AGENT_LOG_LEVEL=debug` enables additional diagnostic output. ACP debug logs record the size of each streamed text fragment. The session trace records the assembled reply in `llm.response`, or the text received before an interruption in `llm.error.partial_content`, so credential filtering sees the complete available text.
+
 Run `box-agent trace-viewer` to open the packaged, offline developer viewer. Open `~/.box-agent/log/sessions/` for a newest-first overview of every trace, then select one run to inspect per-turn metrics, LLM/tool waterfalls, raw events, and the complete system → user → assistant/tool → final-response chain. You can still open one `.jsonl` file directly.
 
 Both ACP and CLI create session traces automatically. Each CLI invocation writes
@@ -368,7 +401,11 @@ CLI traces include input, LLM/tool activity, final output, stop reason and turn
 duration; no test-harness writer is required. Startup probes and idle CLI commands
 are outside the turn trace. Set `BOX_AGENT_SESSION_TRACE_DIR` to override the
 directory, or `BOX_AGENT_SESSION_TRACE_ENABLED=0` to disable tracing. CLI trace
-initialization or write failures do not fail the task. These files contain sensitive task data; the same
+initialization or write failures do not fail the task. ACP follows the same best-effort
+policy: if a trace directory cannot be resolved safely during initialization, that
+session's diagnostic writer is disabled with a warning without blocking the conversation. Explicit profiles continue
+to reject trace paths that resolve outside `BOX_AGENT_HOME`; no files or directory
+links are moved or repaired automatically. These files contain sensitive task data; the same
 retention policy below applies to both entrypoints.
 
 Choose **Compare sources** to compare equivalent runs from any number of sources. The selected root uses source directories directly, without an extra data-directory level:
@@ -400,7 +437,7 @@ box-agent install-browser   # downloads Chromium and flips the entry to enabled
 
 Requires Node.js ≥ 18 on `PATH`. Chromium lands in `~/.box-agent/browsers/` (shared by CLI and ACP runtime) and `mcpServers.playwright.disabled` in `~/.box-agent/config/mcp.json` is set to `false`.
 
-**ACP embedders**: no env-var plumbing required — `box-agent-acp` defaults `PLAYWRIGHT_BROWSERS_PATH` to the same `~/.box-agent/browsers/` path. To point at a different cache, export `PLAYWRIGHT_BROWSERS_PATH=<your path>` before spawning `box-agent-acp` (our setdefault won't override it).
+**ACP embedders**: no env-var plumbing required — `box-agent-acp` defaults `PLAYWRIGHT_BROWSERS_PATH` to `BOX_AGENT_HOME/browsers` when an explicit profile is configured, or `~/.box-agent/browsers/` otherwise. To point at a different cache, export `PLAYWRIGHT_BROWSERS_PATH=<your path>` before spawning `box-agent-acp`. With an explicit profile, ordinary relative overrides are anchored to `BOX_AGENT_HOME` before tool subprocesses change their working directory; Playwright's special `0` value is preserved. Browser caches may live outside the profile, including through Windows directory junctions; this does not relax the path checks for configuration, sessions, or memory. ACP startup does not require the browser cache to exist or download a browser.
 
 **Web access routing** is shared by CLI, ACP and child agents through the
 capability-gated `Web Access Routing` prompt. Explicit browser/tab/reader choices
@@ -441,6 +478,11 @@ Use `/goal <objective>` or `--goal "<objective>"` to keep a durable workspace ob
 In non-interactive `--task` mode and ACP sessions, active goals also use bounded autopilot: when a turn ends naturally but the goal is still `active`, Box-Agent automatically continues in the same session until the model marks the goal `complete`, marks it `blocked`, the user cancels, `goal_autopilot_max_turns` / `goal_autopilot_max_seconds` is reached, or `goal_autopilot_no_progress_turns` consecutive automatic continuations make no recorded goal progress. Use `--no-goal-autopilot` for one CLI run, or set `goal_autopilot_enabled: false` in config.
 
 ## ACP & Editor Integration
+
+For primary chat requests, Box Agent displays the hosted gateway's message for
+HTTP 429 business codes `200103`, `200108`, `200109`, and `200110`. The same
+message is available in the ACP prompt result's `_meta.error`. Code `200109`
+ends the turn on receipt and sets `_meta.errorDetails.retryable` to `false`.
 
 ACP `session/cancel` interrupts a pending primary model stream read without
 waiting for the next HTTP chunk or activity heartbeat, then closes the stream
@@ -516,7 +558,7 @@ from the Lab root to build both clients. Neither command uploads artifacts.
 ## Testing
 
 ```bash
-uv run pytest tests/ -v          # all tests
+bash general_review/ci/test.sh       # all tests, up to four workers
 uv run pytest tests/test_core.py -v   # core + context compression
 uv run pytest --cov              # with coverage
 ```

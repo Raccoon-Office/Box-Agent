@@ -17,7 +17,7 @@ A user may ask you to create, edit, or analyze the contents of a .docx file. A .
 Use "Text extraction" or "Raw XML access" sections below
 
 ### Creating New Document
-Use "Creating a new Word document" workflow
+Choose the simple or advanced route under "Creating a new Word document".
 
 ### Editing Existing Document
 - **Your own document + simple changes**
@@ -54,12 +54,43 @@ You need raw XML access for: comments, complex formatting, document structure, e
 
 ## Creating a new Word document
 
-When creating a new Word document from scratch, use **docx-js**, which allows you to create Word documents using JavaScript/TypeScript.
+### Simple text documents (default for brief requests)
 
-### Workflow
+For a brief introduction, explanation, note, or summary saved to Word, create a concise document with a title and a few paragraphs. Unless the user requests depth or a longer format, aim for 1–2 pages; a short Chinese introduction usually needs about 600–1,000 Chinese characters. Follow explicit length and content requirements instead of this default. Preserve supplied text in full when the user asks to save it to Word.
+
+Use the bundled creator below. It uses the managed Python environment's `python-docx` dependency, creates an A4 document, checks the package and text, and refuses to overwrite an existing output. This route does not require reading `docx-js.md` or writing a generation script.
+
+1. Prepare the requested text directly. For a familiar historical topic, use established facts and qualify genuine uncertainty. Check dependencies or fonts only after an actual failure or when a requested format needs them.
+2. Use `write_file` to save one small UTF-8 JSON file under `$BOX_AGENT_SCRATCH_DIR` (expanded to its absolute path), with this shape:
+
+   ```json
+   {"title": "Document title", "paragraphs": ["First paragraph.", "Second paragraph."]}
+   ```
+
+   A complete small file needs only `path` and `content`; the default `final=true` commits it in one call. If writing disposable inputs outside scratch, declare `temporary=true` when creating them.
+3. Run `scripts/create_simple_docx.py` with a new output path in the user's workspace. Use the managed Python command from the runtime context in place of `python`, quote the expanded script path, and adapt environment variable syntax to the active shell:
+
+   ```bash
+   python scripts/create_simple_docx.py "$BOX_AGENT_SCRATCH_DIR/word-content.json" "/absolute/workspace/introduction.docx"
+   ```
+
+4. Check the successful receipt (`validation: package_and_text`), then deliver the Word file through the available artifact publication tool. The receipt verifies the package and text, not visual rendering. For this plain title-and-paragraph format, no PDF, page images, or visual repair loop is needed unless the user requests them or there is evidence of a layout problem.
+
+Keep the scope proportional to the request. Covers, contents pages, tables, appendices, custom typography, and multi-file scripts belong to tasks that need them. A simple introduction should not grow into a multi-chapter report.
+
+### Advanced documents
+
+For requested tables, images, complex layout, or detailed formatting, use **docx-js** and the workflow below. Use the user's requested scope; the tutorial's examples are API references, not a checklist of features to add.
+
 1. **MANDATORY - READ ENTIRE FILE**: Read [`docx-js.md`](docx-js.md) (~500 lines) completely from start to finish. **NEVER set any range limits when reading this file.** Read the full file content for detailed syntax, critical formatting rules, and best practices before proceeding with document creation.
-2. Create a JavaScript/TypeScript file using Document, Paragraph, TextRun components (You can assume all dependencies are installed, but if not, refer to the dependencies section below)
+2. Save CommonJS generation scripts as `.cjs` under `$BOX_AGENT_SCRATCH_DIR` using Document, Paragraph, TextRun components. Use the managed Node command and module paths from the runtime context. The `.cjs` suffix works even when the script path belongs to a package with `"type": "module"`; do not save `require()` examples as `.js` or rename protected workspace files to recover. Use ESM syntax only when deliberately writing an ESM script.
 3. Export as .docx using Packer.toBuffer()
+
+### Temporary files and recovery
+
+- Put disposable generation inputs, scripts, PDFs, and unshared previews under `$BOX_AGENT_SCRATCH_DIR`; the session manages their cleanup. Keep the requested Word output and retained review evidence in the workspace.
+- An unfinished `write_file` transaction has not changed its target. After a chunk conflict, follow the returned restart index directly. To abandon that path, call `write_file` with the same path, `content=''`, and `cancel=true`. Deleting the target does not restart or cancel the transaction.
+- Rerender previews to a fresh scratch subdirectory or a new prefix. Avoid wildcard deletion as a prerequisite for rendering. Declare temporary outputs when creating them, rather than trying to claim them with `temporary_files` during deletion.
 
 ## Editing an existing Word document
 
@@ -156,6 +187,8 @@ Example - Changing "30 days" to "60 days" in a sentence:
 
 ## Converting Documents to Images
 
+Use this only when the user asks about visual layout or a layout problem needs diagnosis. To verify text content after writing a document, read it back with python-docx or pandoc instead; rendering to images is slow and not needed for text checks. Render at most once per check, and stop when it passes.
+
 To visually analyze Word documents, convert them to images using a two-step process:
 
 1. **Convert DOCX to PDF**:
@@ -189,8 +222,11 @@ pdftoppm -jpeg -r 150 -f 2 -l 5 document.pdf page  # Converts only pages 2-5
 
 ## Dependencies
 
+Use the runtime context's known interpreters and module paths first. Do not preflight every dependency for a simple document. When a requested conversion, page-count check, or an actual failure requires discovery, run `python scripts/probe_environment.py` with the managed Python command. It reports each module and command independently; a missing optional utility is not proof that all document creation is unavailable. Read the individual results and choose only capabilities needed by the task. For example, use available `pypdf` for PDF page counts without requiring `pdfinfo`; rendering still requires an available converter and image tool. If a required capability has no valid alternative, report that specific unverified requirement rather than claiming success. Do not join independent optional probes with `&&`.
+
 Required dependencies (install if not available):
 
+- **python-docx**: Included in the application-managed Python for the simple creation route; use runtime environment recovery if unavailable.
 - **pandoc**: `sudo apt-get install pandoc` (for text extraction)
 - **docx**: `npm install -g docx` (for creating new documents)
 - **LibreOffice**: `sudo apt-get install libreoffice` (for PDF conversion)

@@ -154,12 +154,29 @@ tool_limits:
 
 调用方可以通过 `budget.max_steps` 和 `budget.max_tool_calls` 请求更小预算，超过配置
 上限的值会被截断。`budget` 必须是 JSON 对象，不能是序列化 JSON 文本。
-`sub_agent_token_limit` 独立限制子上下文。
+默认在路由完成后，用实际子模型的窗口和输出上限按
+`int(0.8 * (context_window - min(max_output_tokens, 20_000)))` 推导安全输入额度，与主 Agent 公式一致。
+Skill 预检、通用循环和 batch_files 预取后的完整请求共用
+该额度。显式正数 `sub_agent_token_limit` 保留为额外上限，省略或 `null` 表示自动。
+缺少模型窗口元数据时，兼容回退到主配置的默认安全输入额度；这不代表已知该模型容量。
 
 可恢复的产物工作流使用两套计数。父 Agent 的一次 `sub_agent` 调用只在主工作流
 `max_tool_calls` 中计一次；子 Agent 内部工具仅计入独立的
 `max_delegated_tool_calls` 聚合预算。子任务预算耗尽后只阻止继续启动子 Agent，主 Agent
 仍保留合并、QA 和最终交付额度。
+
+## 并行子任务收尾与接续
+
+标准 runtime 的并行批次默认上限为 30 分钟。第 25 分钟向运行中的子
+Agent 发送收尾信号。子 Agent 在安全执行边界停止开启新工作，截止时仍在运行的调用
+会被取消。同批已完成的结果继续交给主 Agent。显式配置的收尾窗口取 5 分钟与批次
+时限六分之一中的较小值。
+
+需要接续的通用委派可用 `work_items` 提供可独立验证的工作项，每项包含唯一的
+`id` 和 `task`。子 Agent 通过独立的 `sub_agent_checkpoint` 记录已完成项。交接
+结果包含检查点、已确认的工作区产物和待办项 ID。主 Agent 可在同一运行会话中用
+`resume_from` 接续一次，运行时按原权限和范围委派待办项。缺少工作项列表时，先
+核对已记录的产物，再识别仍需执行的工作。
 
 ## 诊断
 
@@ -171,6 +188,8 @@ tool_limits:
 - 内部派生约束和应用的默认值
 - 归一化 `files` 与有效预算
 - 模型/工具调用次数、usage 和模型路由诊断
+
+普通子循环会在可用时返回 `stop_reason`。子任务发生致命错误，或以 `error`、`cancelled`、`interrupted` 停止时，即使已有部分输出也返回 `success: false`，并保留输出、错误原因及可用的错误码、类别和详情。非致命的步数／输出上限和等待用户输入仍沿用原有结果语义。
 
 执行前失败使用 `type: sub_agent_delegation_error`，并返回稳定 `code`、
 `retryable`、`invalid_fields` 及适用的修正信息。子级进度使用

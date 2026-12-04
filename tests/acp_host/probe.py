@@ -105,10 +105,11 @@ class AcpHostProbe:
             self._temp.cleanup()
             self._temp = None
 
-    async def kill(self) -> None:
+    async def kill(self, timeout_s: float = 10.0) -> None:
         if self._proc and self._proc.returncode is None:
             self._proc.kill()
-            await self._proc.wait()
+            # Bounded: a wedged child watcher must fail the test, not hang the run.
+            await asyncio.wait_for(self._proc.wait(), timeout=timeout_s)
 
     async def request(self, method: str, params: dict | None = None) -> object:
         async with self._lock:

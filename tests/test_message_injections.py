@@ -1,5 +1,7 @@
 """Message and host-event contracts for typed runtime injections."""
 
+import asyncio
+import threading
 from dataclasses import asdict
 
 import pytest
@@ -9,6 +11,43 @@ from box_agent.injections import (
     parse_queued_injection,
 )
 from box_agent.schema import Message
+from box_agent.session_log import SessionLog
+
+
+@pytest.mark.asyncio
+async def test_cancelling_during_a_supplement_commit_keeps_its_durable_receipt(tmp_path):
+    queue = InjectionManager()
+    queue.submit({"id": "supplement", "content": "one more detail"})
+    messages = []
+    log = SessionLog.create(tmp_path, session_id="supplements", cwd=tmp_path)
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def commit():
+        log.append_unlogged_messages(messages, turn=1, step=1)
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        log.flush()
+
+    applying = asyncio.create_task(queue.aapply_next(messages, commit=commit, session_log=log))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        assert not queue.cancel("supplement")
+        applying.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await applying
+        assert queue.status("supplement") is InjectionStatus.INJECTED
+        assert len(messages) == 1
+    finally:
+        release.set()
+        await asyncio.gather(applying, return_exceptions=True)
+        log.close()
+    reopened = SessionLog.open(tmp_path, session_id="supplements", cwd=tmp_path)
+    try:
+        assert [m.content for m in reopened.replay().messages] == [messages[0].content]
+    finally:
+        reopened.close()
 
 
 @pytest.mark.parametrize("kind", list(InjectionKind))
@@ -25,7 +64,7 @@ def test_injection_type_selects_framing_source_and_visibility(kind):
     assert "source" not in message.model_dump()
     assert asdict(event) == {
         "content": content, "injection_id": "receipt-1", "kind": kind.value,
-        "user_visible": kind is InjectionKind.USER_SUPPLEMENT,
+        "user_visible": kind is InjectionKind.USER_SUPPLEMENT, "status": "injected",
     }
     if kind is InjectionKind.USER_SUPPLEMENT:
         assert message.source == "user"
@@ -101,13 +140,16 @@ def test_pending_and_injected_receipts_follow_actual_history_insertion():
     assert event.injection_id == "user-1"
     assert event.content == "use Chinese"
     assert history[0].content.endswith("use Chinese")
+    with pytest.raises(ValueError, match="INJECTION_IDEMPOTENCY_CONFLICT"):
+        manager.submit(item)
+    item["content"] = "use Chinese"
     assert not manager.submit(item)
     assert not manager.cancel("user-1")
     assert not manager.submit(item)
 
 
 @pytest.mark.asyncio
-async def test_cancel_preserves_fifo_and_allows_only_cancelled_id_to_be_reused():
+async def test_cancel_preserves_fifo_and_requires_a_new_id_for_changed_input():
     manager = InjectionManager()
     await manager.put({"id": "one", "content": "first"})
     manager.put_nowait({"id": "two", "content": "cancel me"})
@@ -117,22 +159,25 @@ async def test_cancel_preserves_fifo_and_allows_only_cancelled_id_to_be_reused()
     assert manager.cancel("two")
     assert manager.status("two") is InjectionStatus.CANCELLED
     assert not manager.cancel("two")
-    assert manager.submit({"id": "two", "content": "replacement"})
+    with pytest.raises(ValueError, match="INJECTION_IDEMPOTENCY_CONFLICT"):
+        manager.submit({"id": "two", "content": "replacement"})
+    assert manager.submit({"id": "four", "content": "replacement"})
     history = []
     events = [manager.apply_next(history)[1] for _ in range(3)]
-    assert [event.injection_id for event in events] == ["one", "three", "two"]
+    assert [event.injection_id for event in events] == ["one", "three", "four"]
     assert [message.source for message in history] == ["user", "runtime", "user"]
     assert [event.user_visible for event in events] == [True, False, True]
     await manager.join()
 
 
-def test_taken_message_cannot_be_cancelled_or_queued_twice():
+def test_taken_message_can_be_cancelled_without_requeueing_the_same_id():
     manager = InjectionManager()
     item = {"id": "one", "content": "first"}
     manager.submit(item)
     assert manager.get_nowait() == item
     assert manager.status("one") is InjectionStatus.TAKEN
-    assert not manager.cancel("one")
+    assert manager.cancel("one")
+    assert manager.status("one") is InjectionStatus.CANCELLED
     assert not manager.submit(item)
 
 

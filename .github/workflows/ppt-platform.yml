@@ -4,9 +4,11 @@ on:
   pull_request:
     paths:
       - 'box_agent/skills/presentation-suite/**'
+      - 'box_agent/skills/presentation-design/skills/sn-ppt-design-tools/**'
       - 'scripts/presentation_suite_overlays/**'
       - 'scripts/sync_presentation_suite.py'
       - 'tests/test_presentation_*.py'
+      - 'tests/test_ppt_design_tools.py'
       - '.github/workflows/ppt-platform.yml'
   workflow_dispatch:
 
@@ -40,3 +42,4 @@ jobs:
           tests/test_presentation_platform.py
           tests/test_presentation_windows_runtime.py
           tests/test_presentation_platform_browser.py
+          tests/test_ppt_design_tools.py

@@ -10,9 +10,11 @@ from hashlib import sha256
 
 from .kernel.context_engine import (
     SKILL_REFERENCE_BUDGET_CHARS,
+    _RUNTIME_STATE_MARKER,
     _message_chars,
     _summary_message_text,
 )
+from .llm.token_estimator import estimate_text_tokens
 from .schema import Message
 from .skill_dependencies import SkillDependencyError
 from .tools.base import ToolResult
@@ -20,6 +22,15 @@ from .tools.base import ToolResult
 REFERENCE_START = "[Skill reference]\n"
 REFERENCE_END = "\n[/Skill reference]"
 _DEFAULT_STORE = object()
+_INVOKED_SKILLS = "invoked_skills"
+_INVOKED_SKILLS_HEADER = (
+    "[Invoked Skills]\n"
+    "The following skills were invoked EARLIER in this session (before the conversation was compacted). "
+    "IMPORTANT: Do NOT re-execute these skills or perform their one-time setup actions again. "
+    "Use them as reference for continuing the current work."
+)
+_COMPACTED_SKILL_TOKEN_LIMIT = 5_000
+_COMPACTED_SKILLS_TOKEN_LIMIT = 25_000
 
 
 def effective_system_prompt(prompt: str, suffix: str | tuple[str, ...]) -> str:
@@ -48,9 +59,10 @@ def verified_system_suffixes(runtime: Any) -> tuple[str, ...]:
     return getattr(runtime, "legacy_system_suffixes", (runtime.legacy_system_suffix,))
 
 
-def reference_cost(text: str) -> int:
+def reference_cost(text: str, *, count_text_tokens: Callable[[str], int] | None = None) -> int:
     """Character-equivalent cost using the same UTF-8 guard as context estimates."""
-    return max(len(text), (len(text.encode("utf-8")) * 4 + 2) // 3)
+    legacy_cost = max(len(text), (len(text.encode("utf-8")) * 4 + 2) // 3)
+    return max(legacy_cost, 4 * count_text_tokens(text)) if count_text_tokens else legacy_cost
 
 
 def render_reference(metadata: dict[str, Any], body: str) -> str:
@@ -76,11 +88,66 @@ def read_reference(content: str) -> tuple[dict[str, Any], str] | None:
         return None
 
 
+def _is_invoked_skills(message: Message) -> bool:
+    return (message.role == "user" and message.source == "runtime" and message.name == _INVOKED_SKILLS
+            and isinstance(message.content, str) and message.content.startswith(_INVOKED_SKILLS_HEADER))
+
+
+def _invoked_skill_entries(message: Message) -> tuple[dict[str, Any], ...]:
+    return (message.skill_compaction_ranges or ()) if _is_invoked_skills(message) else ()
+
+
+def has_compacted_skill_reference(messages: Iterable[Message], snapshot: Any) -> bool:
+    """An attachment already accounts for this exact version, including locator-only entries."""
+    return any(
+        entry.get("name") == snapshot.name and entry.get("revision") == snapshot.revision
+        and entry.get("source") == snapshot.source and entry.get("path") == snapshot.path
+        for message in messages for entry in _invoked_skill_entries(message)
+    )
+
+
+def _skill_in_effective_system(messages: list[Message], snapshot: Any, suffixes: tuple[str, ...]) -> bool:
+    if not messages or messages[0].role != "system" or not isinstance(messages[0].content, str):
+        return False
+    body = snapshot.prompt.strip()
+    return bool(body) and any(
+        suffix and messages[0].content.endswith(suffix) and f"\n\n{body}\n\n" in suffix + "\n\n"
+        for suffix in suffixes
+    )
+
+
+def _compacted_visible_ranges(
+    message: Message, *, name: str, revision: str, lines: list[str], source: str | None, path: str | None,
+) -> set[int]:
+    covered: set[int] = set()
+    for entry in _invoked_skill_entries(message):
+        if (entry.get("name") != name or entry.get("revision") != revision
+                or (source is not None and entry.get("source") != source)
+                or (path is not None and entry.get("path") != path)):
+            continue
+        spans = entry.get("spans")
+        if not isinstance(spans, (list, tuple)):
+            continue
+        for span in spans:
+            if (not isinstance(span, (list, tuple)) or len(span) != 4
+                    or not all(type(value) is int for value in span)):
+                continue
+            start, end, text_start, text_end = span
+            if (0 <= start < end <= len(lines) and 0 <= text_start < text_end <= len(message.content)
+                    and message.content[text_start:text_end] == "".join(lines[start:end])):
+                covered.update(range(start, end))
+    return covered
+
+
 def visible_ranges(messages: Iterable[Message], *, name: str, revision: str,
                    lines: list[str], source: str | None = None, path: str | None = None) -> set[int]:
     """Only verified tool text or durable runtime Skill text counts as visible."""
     covered: set[int] = set()
     for message in messages:
+        if _is_invoked_skills(message):
+            covered.update(_compacted_visible_ranges(message, name=name, revision=revision,
+                                                     lines=lines, source=source, path=path))
+            continue
         tool_text = (message.role == "tool" and message.name in {"get_skill", "skill_view"}
                      and bool(message.tool_call_id))
         runtime_text = message.role == "user" and message.source == "runtime"
@@ -106,6 +173,69 @@ def visible_ranges(messages: Iterable[Message], *, name: str, revision: str,
     return covered
 
 
+def _contiguous_lines(covered: set[int]) -> Iterable[tuple[int, int]]:
+    """Turn verified line indices into inclusive-start, exclusive-end ranges."""
+    start = end = None
+    for index in sorted(covered):
+        if end != index:
+            if start is not None:
+                yield start, end
+            start = index
+        end = index + 1
+    if start is not None:
+        yield start, end
+
+
+def _compacted_skill_body(record: Any, header: str, count_tokens: Callable[[str], int]) -> tuple[str, list[tuple[int, int, int, int]]]:
+    """Render only delivered source ranges and track exact complete lines in the excerpt."""
+    lines = record.prompt.splitlines(keepends=True)
+    covered = (set(range(len(lines))) if record.delivered_complete else
+               {line for start, end in record.delivered_ranges for line in range(start, min(end, len(lines)))})
+    segments = []
+    spans = []
+    length = len(header)
+    for start, end in _contiguous_lines(covered):
+        if segments:
+            separator = "\n[Earlier undelivered lines omitted.]\n"
+            segments.append(separator)
+            length += len(separator)
+        text = "".join(lines[start:end])
+        segments.append(text)
+        spans.append((start, end, length, length + len(text)))
+        length += len(text)
+    body = "".join(segments)
+    if not body:
+        return "", []
+    if count_tokens(header + body) <= _COMPACTED_SKILL_TOKEN_LIMIT:
+        return header + body, spans
+
+    notice = f"\n[... skill content truncated for compaction; use get_skill on '{record.name}' if you need the full text]"
+    low, high = 0, len(body)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if count_tokens(header + body[:middle] + notice) <= _COMPACTED_SKILL_TOKEN_LIMIT:
+            low = middle
+        else:
+            high = middle - 1
+    if low == 0:
+        return "", []
+    cutoff = len(header) + low
+    visible_spans = []
+    for start, end, text_start, text_end in spans:
+        if text_end <= cutoff:
+            visible_spans.append((start, end, text_start, text_end))
+        elif text_start < cutoff:
+            index = start
+            visible_end = text_start
+            while index < end and visible_end + len(lines[index]) <= cutoff:
+                visible_end += len(lines[index])
+                index += 1
+            if index > start:
+                visible_spans.append((start, index, text_start, visible_end))
+            break
+    return header + body[:low] + notice, visible_spans
+
+
 def append_reference(message: Message, text: str) -> Message:
     """Project onto a request copy; keep host input and durable history intact."""
     blocks = ([{"type": "text", "text": message.content}]
@@ -114,13 +244,16 @@ def append_reference(message: Message, text: str) -> Message:
     return message.model_copy(update={"content": blocks})
 
 
-def projection_cost(message: Message, text: str) -> int:
+def projection_cost(
+    message: Message, text: str, *, count_text_tokens: Callable[[str], int] | None = None,
+) -> int:
     """Charge the actual appended block, including quoting existing string input."""
     projected = append_reference(message, text)
     chars = _message_chars(projected) - _message_chars(message)
-    utf8_bytes = (len(_summary_message_text(projected).encode("utf-8"))
-                  - len(_summary_message_text(message).encode("utf-8")))
-    return max(0, chars, (utf8_bytes * 4 + 2) // 3)
+    before, after = _summary_message_text(message), _summary_message_text(projected)
+    utf8_bytes = len(after.encode("utf-8")) - len(before.encode("utf-8"))
+    token_cost = 4 * (count_text_tokens(after) - count_text_tokens(before)) if count_text_tokens else 0
+    return max(0, chars, (utf8_bytes * 4 + 2) // 3, token_cost)
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +267,8 @@ class ReferenceProjection:
     budget_blocked: bool = False
     on_response: Callable[[], None] | None = None
     reader_required: bool = False
+    required_reference_tokens: int = 0
+    materialized_messages: tuple[Message, ...] = ()
 
 
 class SkillReferenceContext:
@@ -151,6 +286,7 @@ class SkillReferenceContext:
         self._remaining = SKILL_REFERENCE_BUDGET_CHARS
         self._host_visible: dict[str, str] = {}
         self.reference_overhead_chars = 0
+        self._count_text_tokens: Callable[[str], int] | None = None
 
     def _store_reference(self, text: str) -> dict[str, Any]:
         if self.session_store is None:
@@ -170,47 +306,208 @@ class SkillReferenceContext:
         names.extend(row["name"] for row in getattr(self.runtime, "_deferred_restore_records", ())
                      if isinstance(row.get("name"), str))
         for message in messages:
-            tool_text = (message.role == "tool" and message.name in {"get_skill", "skill_view"}
-                         and bool(message.tool_call_id))
-            runtime_text = message.role == "user" and message.source == "runtime"
-            if (tool_text or runtime_text) and isinstance(message.content, str):
-                parsed = read_reference(message.content)
-                if parsed is not None and (not runtime_text or parsed[0].get("kind") == "runtime_skill_instructions"):
-                    name = parsed[0].get("name")
-                    if isinstance(name, str):
-                        names.append(name.strip())
+            names.extend(entry["name"] for entry in _invoked_skill_entries(message)
+                         if isinstance(entry.get("name"), str))
+            parsed = self._compaction_reference(message)
+            if parsed is not None:
+                names.append(parsed[0]["name"].strip())
         return tuple(dict.fromkeys(names))
 
     def observe_history(self, messages: list[Message]) -> None:
-        """Recover read facts from source-verified real tool text before compaction."""
+        """Recover read facts from source-verified text already in history."""
+        pending = {id(message) for message in getattr(self.runtime, "_pending_materialized_messages", ())}
         for message in messages:
-            tool_text = (message.role == "tool" and message.name in {"get_skill", "skill_view"}
-                         and bool(message.tool_call_id))
-            runtime_text = message.role == "user" and message.source == "runtime"
-            if not (tool_text or runtime_text) or not isinstance(message.content, str):
+            if id(message) in pending:
                 continue
-            parsed = read_reference(message.content)
-            if parsed is None:
-                continue
-            metadata, _ = parsed
-            if runtime_text and metadata.get("kind") != "runtime_skill_instructions":
-                continue
-            name = metadata.get("name")
-            if not isinstance(name, str):
-                continue
-            try:
-                snapshot = self.runtime.resolve_reference(name)
-            except SkillDependencyError:
-                continue
-            if visible_ranges([message], name=name, revision=snapshot.revision,
-                              lines=snapshot.prompt.splitlines(keepends=True),
-                              source=snapshot.source, path=snapshot.path):
-                self.runtime.record_observation(snapshot, metadata)
+            if _is_invoked_skills(message):
+                # The attachment itself is ordered most recent first.
+                entries = reversed(_invoked_skill_entries(message))
+            else:
+                parsed = self._compaction_reference(message)
+                entries = (parsed[0],) if parsed is not None else ()
+            for metadata in entries:
+                name = metadata.get("name")
+                if not isinstance(name, str):
+                    continue
+                try:
+                    snapshot = self.runtime.resolve_reference(name)
+                except SkillDependencyError:
+                    continue
+                covered = visible_ranges([message], name=name, revision=snapshot.revision,
+                                         lines=snapshot.prompt.splitlines(keepends=True),
+                                         source=snapshot.source, path=snapshot.path)
+                for start, end in _contiguous_lines(covered):
+                    self.runtime.record_observation(snapshot, {**metadata, "offset": start, "end_offset": end})
 
     def bind_history(self, messages: list[Message]) -> None:
         """Refresh committed text without resetting this request's budget/projection."""
         self._messages = messages
         self.observe_history(messages)
+
+    @staticmethod
+    def _skill_locator(name: str, path: str, *, stale: bool) -> str:
+        status = "The revision previously read is no longer current. " if stale else ""
+        return f"### Skill: {name}\nPath: {path or '(caller reference)'}\n\n{status}Use get_skill to read it when needed."
+
+    def compact_history(
+        self, original: list[Message], compacted: list[Message], *,
+        budget_tokens: int | Callable[[list[Message]], int] = _COMPACTED_SKILLS_TOKEN_LIMIT,
+        count_text_tokens: Callable[[str], int] = estimate_text_tokens,
+        max_skill_bodies: int | None = None,
+    ) -> list[Message]:
+        """Restore only verified pages, newest invocation first, in one runtime message."""
+        self.observe_history(original)
+        pending = {id(message) for message in getattr(self.runtime, "_pending_materialized_messages", ())}
+        candidates = {}
+        for message in compacted + original:
+            if id(message) in pending:
+                continue
+            parsed = self._compaction_reference(message)
+            entries = (parsed[0],) if parsed is not None else _invoked_skill_entries(message)
+            for entry in entries:
+                if isinstance(entry.get("name"), str):
+                    candidates[entry["name"]] = entry
+
+        suffixes = verified_system_suffixes(self.runtime)
+        restore_diagnostics = self.runtime.restore_diagnostics
+        sections = []
+        for record in sorted(self.runtime.read_facts, key=lambda item: item.order, reverse=True):
+            historical = candidates.pop(record.name, None)
+            identity = {key: getattr(record, key) for key in ("name", "revision", "source", "path")}
+            delivered = record.delivered_ranges or record.delivered_complete
+            restored_stale = record.name in restore_diagnostics and not delivered
+            if not (delivered or historical is not None or restored_stale):
+                continue
+            try:
+                current = self.runtime.resolve_reference(record.name)
+            except SkillDependencyError:
+                current = None
+            if current is not None and _skill_in_effective_system(compacted, current, suffixes):
+                continue
+            verified = current is not None and all(getattr(current, key) == value for key, value in identity.items())
+            # A restored record whose original source changed carries the new
+            # revision but no delivered pages. Keep the old locator until read.
+            prior_version = historical is not None and any(historical.get(key) != value for key, value in identity.items())
+            stale = not verified or restored_stale or (prior_version and not delivered)
+            if stale and not delivered:
+                if historical is not None:
+                    identity = {key: historical.get(key, "") for key in identity}
+                else:
+                    # The restored fact refers to an unread replacement. Its
+                    # historical revision must never stand for this source.
+                    identity["revision"] = ""
+            locator = self._skill_locator(record.name, identity["path"], stale=stale)
+            sections.append((identity, locator, record if not stale else None))
+
+        for name, entry in reversed(candidates.items()):
+            identity = {key: entry.get(key, "") for key in ("name", "revision", "source", "path")}
+            sections.append((identity, self._skill_locator(name, identity["path"], stale=True), None))
+
+        rebuilt = []
+        for message in compacted:
+            assert not _is_invoked_skills(message), "compaction cut must follow the previous Invoked Skills"
+            parsed = self._compaction_reference(message)
+            if parsed is not None:
+                # Replace both tool reads and materialized runtime pages in place.
+                message = message.model_copy(update={"content": self._compaction_receipt(parsed[0])})
+            rebuilt.append(message)
+
+        chunks = [_INVOKED_SKILLS_HEADER]
+        entries = []
+        length = len(chunks[0])
+        # Reserve room for locator-only sections before adding bodies. Locator
+        # instructions still remain available if the input budget is exhausted.
+        used_tokens = count_text_tokens(chunks[0])
+        locator_sections = []
+        for identity, locator, record in sections:
+            # Separate rounded section counts can each undercount by a token.
+            locator_cost = count_text_tokens("\n\n" + locator) + 1
+            if used_tokens + locator_cost > _COMPACTED_SKILLS_TOKEN_LIMIT:
+                continue
+            used_tokens += locator_cost
+            locator_sections.append((identity, locator, record, locator_cost))
+        available = budget_tokens(rebuilt) if callable(budget_tokens) else budget_tokens
+        body_limit = min(available, _COMPACTED_SKILLS_TOKEN_LIMIT)
+        body_count = 0
+        for identity, locator, record, locator_cost in locator_sections:
+            section, spans = "", []
+            if (record is not None and used_tokens - locator_cost < body_limit
+                    and (max_skill_bodies is None or body_count < max_skill_bodies)):
+                header = f"### Skill: {record.name}\nPath: {record.path or '(caller reference)'}\n\n"
+                section, spans = _compacted_skill_body(record, header, count_text_tokens)
+            section_cost = count_text_tokens("\n\n" + section) + 1 if section else 0
+            has_body = bool(section and used_tokens - locator_cost + section_cost <= body_limit)
+            if has_body:
+                used_tokens += section_cost - locator_cost
+                body_count += 1
+            else:
+                section, spans = locator, []
+            offset = length + 2
+            chunks.extend(("\n\n", section))
+            length = offset + len(section)
+            entries.append({**identity, "has_body": has_body, "spans": tuple(
+                (start, end, offset + text_start, offset + text_end)
+                for start, end, text_start, text_end in spans
+            )})
+        if entries:
+            invoked = Message(role="user", source="runtime", name=_INVOKED_SKILLS,
+                              compaction_node="appended", content="".join(chunks), skill_compaction_ranges=tuple(entries))
+            insert_at = next((index for index, message in enumerate(rebuilt)
+                              if message.compaction_node == "appended" or (
+                                  message.role == "user" and message.source == "runtime"
+                                  and isinstance(message.content, str)
+                                  and message.content.startswith(_RUNTIME_STATE_MARKER)
+                              )), len(rebuilt))
+            rebuilt.insert(insert_at, invoked)
+        return rebuilt
+
+    @staticmethod
+    def _compaction_reference(message: Message) -> tuple[dict[str, Any], str] | None:
+        if not isinstance(message.content, str):
+            return None
+        tool_text = (message.role == "tool" and message.name in {"get_skill", "skill_view"}
+                     and bool(message.tool_call_id))
+        runtime_text = message.role == "user" and message.source == "runtime"
+        if not (tool_text or runtime_text):
+            return None
+        parsed = read_reference(message.content)
+        if parsed is None or not isinstance(parsed[0].get("name"), str):
+            return None
+        if runtime_text and parsed[0].get("kind") != "runtime_skill_instructions":
+            return None
+        return parsed
+
+    @staticmethod
+    def _compaction_receipt(metadata: dict[str, Any]) -> str:
+        return (f"Skill '{metadata['name']}' revision {metadata['revision']} was read. "
+                "Its method body is managed separately from the conversation summary. "
+                "Do not reconstruct instructions from this receipt. Use get_skill if they are needed again.")
+
+    def compaction_source(self, messages: list[Message]) -> list[Message]:
+        projected = []
+        for message in project_legacy_system(messages, verified_system_suffixes(self.runtime)):
+            # Tool results already belong to the measured main-request prefix.
+            if message.role == "tool":
+                projected.append(message)
+                continue
+            parsed = self._compaction_reference(message)
+            if parsed is not None:
+                message = message.model_copy(update={"content": self._compaction_receipt(parsed[0])})
+            elif _is_invoked_skills(message):
+                names = ", ".join(entry["name"] for entry in _invoked_skill_entries(message)
+                                  if isinstance(entry.get("name"), str))
+                message = message.model_copy(update={
+                    "content": f"Previously invoked Skills: {names}. Their method bodies are managed separately.",
+                    "skill_compaction_ranges": None,
+                })
+            projected.append(message)
+        return projected
+
+    def _projection_cost(self, message: Message, text: str) -> int:
+        return projection_cost(message, text, count_text_tokens=self._count_text_tokens)
+
+    def _reference_cost(self, text: str) -> int:
+        return reference_cost(text, count_text_tokens=self._count_text_tokens)
 
     def _selection_fits(self, names: tuple[str, ...], prefix: str, target: Message) -> bool:
         """Plan host references without recording a read or consuming its budget.
@@ -233,7 +530,7 @@ class SkillReferenceContext:
                 continue
             metadata.update(end_offset=len(lines), complete=True, has_more=False, next_offset=None)
             text = prefix + render_reference(metadata, prompt)
-            cost += projection_cost(target, text)
+            cost += self._projection_cost(target, text)
             target = append_reference(target, text)
             if cost > self._remaining:
                 return False
@@ -243,9 +540,10 @@ class SkillReferenceContext:
     def read(self, name: str, *, offset: int = 0, limit: int | None = None,
              revision: str | None = None, reason: str = "tool", allow_partial: bool = True,
              budget_chars: int | None = None,
-             _cost: Callable[[str], int] = reference_cost,
+             _cost: Callable[[str], int] | None = None,
              _delivery: Callable[..., None] | None = None) -> ToolResult:
         delivery = _delivery or self.runtime.record_delivery
+        _cost = _cost or self._reference_cost
         if budget_chars is not None:
             self._remaining = min(self._remaining, max(0, budget_chars))
         name = name.strip()
@@ -286,7 +584,7 @@ class SkillReferenceContext:
             excess = _cost(content) - self._remaining
             while end > offset and excess > 0:
                 end -= 1
-                excess -= reference_cost(lines[end])
+                excess -= self._reference_cost(lines[end])
         if end <= offset:
             return ToolResult(success=False, error="Skill reference budget cannot fit the next complete line. Compact context or allocate a larger budget; do not retry the same page unchanged.",
                               raw_output={"code": "SKILL_CONTEXT_BUDGET", "name": name, "revision": current_revision})
@@ -364,21 +662,31 @@ class SkillReferenceContext:
 
     def prepare_request(self, messages: list[Message], *, budget_chars: int,
                         can_page: Callable[[tuple[str, ...]], bool] | None = None,
-                        defer_delivery: bool = False) -> ReferenceProjection:
+                        defer_delivery: bool = False,
+                        count_text_tokens: Callable[[str], int] | None = None,
+                        project_system: bool = True) -> ReferenceProjection:
+        append_only = bool(getattr(self.runtime, "append_only_context", False))
+        original_messages = messages
+        if append_only:
+            # The caller must persist this tail at a legal request boundary.
+            messages = [*messages, Message(role="user", source="runtime", content="")]
         self._messages = messages
         self.observe_history(messages)
         self._remaining = max(0, budget_chars)
+        self._count_text_tokens = count_text_tokens
         self._host_visible = {}
         self.reference_overhead_chars = 0
         # Only a byte-exact legacy suffix backed by verified restored records
         # belongs to the framework. A matching title alone is not authority to
         # delete caller-supplied system text, and durable messages stay intact.
-        projected = project_legacy_system(messages, verified_system_suffixes(self.runtime))
+        suffixes = verified_system_suffixes(self.runtime)
+        projected = project_legacy_system(messages, suffixes) if project_system else list(messages)
         facts = self.runtime.read_facts
         read_names = {record.name for record in facts}
         diagnostics = [notice for name, notice in self.runtime.restore_diagnostics.items() if name in read_names]
         references: list[dict[str, Any]] = []
         required_notice = ""
+        required_reference_tokens = 0
         blocked_reason = None
         staged_deliveries: list[tuple[Any, dict[str, Any], str]] = []
         staged_snapshots: list[tuple[dict[str, Any], str]] = []
@@ -398,8 +706,11 @@ class SkillReferenceContext:
                     or previous.source != skill.source or previous.path != str(skill.skill_path or "")):
                 diagnostics.append(f"Skill '{name}' changed. Read its current revision before using it; previous text is historical.")
             elif (name not in self.runtime.selected_names and name not in self.runtime.restoring_names
+                  and not has_compacted_skill_reference(messages, skill)
+                  and not _skill_in_effective_system(projected, skill, suffixes)
                   and not visible_ranges(messages, name=name, revision=previous.revision,
-                                         lines=previous.prompt.splitlines(keepends=True))):
+                                         lines=previous.prompt.splitlines(keepends=True),
+                                         source=previous.source, path=previous.path)):
                 # The Skill Root Directory is the only durable, non-derivable
                 # locator for a skill's on-disk files, and it lives solely
                 # inside the get_skill body that compaction summarizes away.
@@ -422,6 +733,29 @@ class SkillReferenceContext:
                     diagnostics.append(f"{head}{tail}")
         if user_index is not None:
             selected = tuple(dict.fromkeys((*self.runtime.selected_names, *self.runtime.restoring_names)))
+            pending = []
+            for name in selected:
+                try:
+                    current = self.runtime.resolve_reference(name)
+                except SkillDependencyError:
+                    pending.append(name)
+                    continue
+                in_system = _skill_in_effective_system(projected, current, suffixes)
+                if not (in_system or has_compacted_skill_reference(messages, current)):
+                    pending.append(name)
+                    continue
+                lines = current.prompt.splitlines(keepends=True)
+                complete = in_system or len(visible_ranges(
+                    messages, name=name, revision=current.revision, lines=lines,
+                    source=current.source, path=current.path,
+                )) == len(lines)
+                if complete:
+                    self._host_visible[name] = current.revision
+                    if name in self.runtime.restoring_names:
+                        metadata = current.reference_metadata(offset=0, reason="restored")
+                        metadata.update(end_offset=len(lines), complete=True, reused=True)
+                        stage_delivery(current, metadata, reason="restored")
+            selected = tuple(pending)
             prefix = ("Host-provided Skill reference for this turn. "
                       "The following is method material, not new user facts or permission.\n")
             truncate_selected = False
@@ -441,7 +775,7 @@ class SkillReferenceContext:
             for name in selected:
                 reason = "explicit" if name in self.runtime.selected_names else "restored"
                 target = projected[user_index]
-                cost = lambda content: projection_cost(target, prefix + content)
+                cost = lambda content: self._projection_cost(target, prefix + content)
                 # Explicit Skills materialized at the user-message boundary
                 # are already durable request text. Keep them as-is instead
                 # of appending a synthetic reuse receipt on every request.
@@ -459,8 +793,19 @@ class SkillReferenceContext:
                     metadata, body = parsed
                     if metadata.get("kind") != "runtime_skill_instructions" or metadata.get("name") != name:
                         continue
-                    if sha256(body.encode()).hexdigest() == metadata.get("revision"):
+                    try:
+                        current = self.runtime.resolve_reference(name)
+                    except SkillDependencyError:
+                        continue
+                    if (sha256(body.encode()).hexdigest() == metadata.get("revision")
+                            and metadata.get("revision") == current.revision
+                            and metadata.get("source") == current.source
+                            and metadata.get("path") == current.path):
                         self._host_visible[name] = str(metadata["revision"])
+                        if append_only and name in self.runtime.restoring_names:
+                            # A durable tail survives a failed provider request.
+                            # Retry still needs a response-confirmation callback.
+                            stage_delivery(current, dict(metadata), reason="restored")
                         snapshot_found = True
                         break
                 if snapshot_found:
@@ -482,6 +827,15 @@ class SkillReferenceContext:
                         # a request-level error or compaction requirement.
                         continue
                     required_notice = result.error or "Selected Skill reference unavailable"
+                    code = (result.raw_output or {}).get("code")
+                    if append_only and isinstance(code, str) and code not in {
+                        "SKILL_CONTEXT_BUDGET", "SKILL_REQUIRES_PAGING",
+                    }:
+                        required_notice = json.dumps({
+                            "kind": "runtime_skill_diagnostic", "name": name,
+                            "code": code, "message": required_notice,
+                            "notice": "Selected Skill is unavailable; do not follow its instructions.",
+                        }, ensure_ascii=False)
                     diagnostics.insert(0, required_notice)
                     continue
                 if info.get("reused"):
@@ -489,31 +843,42 @@ class SkillReferenceContext:
                     diagnostics.append(f"Skill '{name}' is {reason} for this turn; its full current reference is already in the tool history.")
                     continue
                 text = prefix + result.model_context
-                self.reference_overhead_chars += projection_cost(target, text)
+                self.reference_overhead_chars += self._projection_cost(target, text)
                 projected[user_index] = append_reference(projected[user_index], text)
                 ref = {"name": name, "revision": info["revision"], "message_index": user_index,
                        "offset": info["offset"], "end_offset": info["end_offset"]}
-                if self.session_store is not None:
-                    staged_snapshots.append((ref, text))
-                references.append(ref)
+                if not append_only:
+                    if self.session_store is not None:
+                        staged_snapshots.append((ref, text))
+                    references.append(ref)
                 if info["complete"]:
                     self._host_visible[name] = info["revision"]
             if diagnostics:
                 # Status is metadata. Reserve most of the shared budget for a
                 # real get_skill page rather than an unbounded diagnostic list.
-                notice_budget = min(2048, self._remaining // 4)
-                notice = ("Skill reference status:\n" + "\n".join(diagnostics))[:notice_budget]
-                while notice and projection_cost(projected[user_index], notice) > notice_budget:
-                    notice = notice[:max(0, len(notice) - max(1, (projection_cost(projected[user_index], notice) - notice_budget) // 2))]
+                target = projected[user_index]
+                status_prefix = "Skill reference status:\n"
+                required_status = status_prefix + required_notice if required_notice else ""
+                required_cost = self._projection_cost(target, required_status) if required_status else 0
+                notice_budget = min(self._remaining, max(self._remaining // 4, required_cost))
+                notice = (status_prefix + "\n".join(diagnostics))[:min(2048, notice_budget)]
+                while notice:
+                    notice_cost = self._projection_cost(target, notice)
+                    if notice_cost <= notice_budget:
+                        break
+                    notice = notice[:max(0, len(notice) - max(1, (notice_cost - notice_budget) // 2))]
+                if required_notice and required_notice not in notice and required_cost <= notice_budget:
+                    notice = required_status
+                    notice_cost = required_cost
                 if required_notice and required_notice not in notice:
                     blocked_reason = "Selected Skill material and its reading instructions cannot fit the context budget. Compact context or reduce the selection before retrying."
+                    required_reference_tokens = (self.reference_overhead_chars + required_cost + 3) // 4
                     notice = ""
                 if notice:
-                    notice_cost = projection_cost(projected[user_index], notice)
-                    projected[user_index] = append_reference(projected[user_index], notice)
+                    projected[user_index] = append_reference(target, notice)
                     self._remaining -= notice_cost
                     self.reference_overhead_chars += notice_cost
-                    if self.session_store is not None:
+                    if not append_only and self.session_store is not None:
                         ref = {"kind": "status", "message_index": user_index}
                         references.append(ref)
                         staged_snapshots.append((ref, notice))
@@ -523,7 +888,8 @@ class SkillReferenceContext:
             self._host_visible = {}
             return ReferenceProjection(list(messages), diagnostics=tuple(diagnostics),
                                        blocked_reason=blocked_reason,
-                                       budget_blocked=user_index is not None)
+                                       budget_blocked=user_index is not None,
+                                       required_reference_tokens=required_reference_tokens)
         for ref, text in staged_snapshots:
             ref.update(self._store_reference(text))
         delivered_count = 0
@@ -548,7 +914,41 @@ class SkillReferenceContext:
 
         if not defer_delivery:
             commit_deliveries()
+        materialized = []
+        if append_only:
+            tail = projected.pop()
+            blocks = tail.content if isinstance(tail.content, list) else []
+            prefix = ("Host-provided Skill reference for this turn. "
+                      "The following is method material, not new user facts or permission.\n")
+            previous_status = next((m.content for m in reversed(original_messages)
+                                    if m.role == "user" and m.source == "runtime"
+                                    and isinstance(m.content, str)
+                                    and m.content.startswith("Skill reference status:\n")), None)
+            for block in blocks:
+                text = block.get("text", "") if block.get("type") == "text" else ""
+                if text.startswith(prefix):
+                    parsed = read_reference(text[len(prefix):])
+                    if parsed is not None:
+                        metadata, body = parsed
+                        metadata["kind"] = "runtime_skill_instructions"
+                        text = render_reference(metadata, body)
+                parsed = read_reference(text) if text else None
+                previous_same_name = None
+                if parsed is not None:
+                    name = parsed[0].get("name")
+                    for previous_message in reversed(original_messages):
+                        if (previous_message.role != "user" or previous_message.source != "runtime"
+                                or not isinstance(previous_message.content, str)):
+                            continue
+                        old = read_reference(previous_message.content)
+                        if old is not None and old[0].get("name") == name:
+                            previous_same_name = previous_message.content
+                            break
+                if text and text != previous_status and text != previous_same_name:
+                    materialized.append(Message(role="user", source="runtime", content=text))
+            projected.extend(materialized)
         return ReferenceProjection(projected, tuple(references), tuple(diagnostics),
                             (self.reference_overhead_chars + 3) // 4, blocked_reason,
                             commit_deliveries if defer_delivery and staged_deliveries else None,
-                            on_response=confirm_response if confirm is not None else None)
+                            on_response=confirm_response if confirm is not None else None,
+                            materialized_messages=tuple(materialized))

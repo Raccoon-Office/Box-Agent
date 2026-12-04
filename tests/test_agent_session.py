@@ -1,5 +1,7 @@
 """Session-owned configuration and state across the public execution path."""
 
+from tests.acp_helpers import acp_params
+
 import json
 import asyncio
 from pathlib import Path
@@ -55,7 +57,7 @@ def session_config(tmp_path, *, max_steps=2):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "max_steps, expected_reason, expected_calls",
-    [(1, StopReason.MAX_STEPS, 1), (2, StopReason.END_TURN, 2)],
+    [(1, StopReason.MAX_STEPS, 2), (2, StopReason.END_TURN, 2)],
 )
 async def test_session_config_controls_actual_loop_step_limit(
     tmp_path, max_steps, expected_reason, expected_calls,
@@ -231,9 +233,9 @@ async def test_acp_creates_configured_session_and_runs_through_it(tmp_path, monk
     loader = SkillLoader(method.parent.parent)
     loader.discover_skills()
     adapter = acp_module.BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system", skill_loader=loader)
-    response = await adapter.newSession(SimpleNamespace(
+    response = await adapter.new_session(**acp_params(SimpleNamespace(
         cwd=None, field_meta={"session_mode": "general"},
-    ))
+    )))
     session = adapter._sessions[response.sessionId]
     # Historical compatibility views cannot select methods or raise quotas.
     session.preloaded_skill_names.append("research-synthesis")
@@ -249,10 +251,10 @@ async def test_acp_creates_configured_session_and_runs_through_it(tmp_path, monk
     # A new adapter default must not replace an existing session's config.
     adapter._config = config.model_copy(deep=True)
     adapter._config.tool_limits.web_search.deep_research_total_calls = 1
-    result = await adapter.prompt(SimpleNamespace(
+    result = await adapter.prompt(**acp_params(SimpleNamespace(
         sessionId=response.sessionId, prompt=[{"text": "hello"}],
         field_meta={"selected_skill_names": ["research-synthesis"]} if selected else {},
-    ))
+    )))
 
     assert isinstance(session, AgentSession)
     assert session.config is config
@@ -261,7 +263,7 @@ async def test_acp_creates_configured_session_and_runs_through_it(tmp_path, monk
 
 
 @pytest.mark.asyncio
-async def test_model_switch_keeps_session_config_context_budget(tmp_path):
+async def test_model_switch_keeps_explicit_session_budget_after_default_changes(tmp_path):
     from box_agent.acp import BoxACPAgent
     from tests.test_lite_llm_routing import _DummyConn, _DummyLLM
 
@@ -269,19 +271,181 @@ async def test_model_switch_keeps_session_config_context_budget(tmp_path):
     config.llm.context_window = 100_000
     config.llm.max_output_tokens = 20_000
     adapter = BoxACPAgent(_DummyConn(), config, _DummyLLM("main"), [], "system")
-    response = await adapter.newSession(SimpleNamespace(cwd=str(tmp_path)))
+    response = await adapter.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path))))
     session = adapter._sessions[response.sessionId]
     adapter._config = config.model_copy(deep=True)
     adapter._config.llm.context_window = 200_000
 
-    result = await adapter.prompt(SimpleNamespace(
+    result = await adapter.prompt(**acp_params(SimpleNamespace(
         sessionId=response.sessionId, prompt=[{"text": "hello"}],
-        field_meta={"llm_binding": {"source": "builtin", "model": "another-model"}},
-    ))
+        field_meta={"llm_binding": {"source": "builtin", "model": "another-model",
+                                    "contextWindow": 100_000, "maxTokens": 20_000}},
+    )))
 
     assert result.stopReason == "end_turn"
     assert session.agent.llm.model == "another-model"
-    assert session.agent.token_limit == 72_000
+    assert session.agent.token_limit == 64_000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["fits", "compacts", "recheck_rejects"])
+@pytest.mark.parametrize("entrypoint", ["prompt", "resume", "resume_twice", "load", "new"])
+async def test_acp_narrower_model_commits_only_after_the_complete_request_fits(tmp_path, case, entrypoint):
+    from box_agent.acp import BoxACPAgent
+    from box_agent.schema import Message
+    from tests.test_image_context import image_block
+    from tests.test_lite_llm_routing import _DummyConn, _DummyLLM
+
+    calls = []
+    prepared = []
+
+    class RecordingLLM(_DummyLLM):
+        def for_model(self, model, *, max_output_tokens=None):
+            client = RecordingLLM(model)
+            client.model = model
+            client.context_window = self.context_window
+            client.capabilities = {"image_input": model == "model-main"}
+            if max_output_tokens is not None:
+                client.max_output_tokens = max_output_tokens
+            return client
+
+        def preflight_image_request(self, messages, tools, **kwargs):
+            if self.model == "small":
+                prepared.append((session.agent.llm.model, [msg.content for msg in messages]))
+                if case == "recheck_rejects":
+                    return {"fits": not any("Continue with the saved decision." in str(msg.content)
+                                            for msg in messages)}
+            return {"fits": True}
+
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            kind = kwargs.get("call_kind", "")
+            calls.append((self.model, kind, session.agent.llm.model, [msg.content for msg in messages]))
+            text = "<summary>Continue with the saved decision.</summary>" if kind == "context_summary" else "Done."
+            yield StreamEvent(type="text", delta=text)
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    config = session_config(tmp_path)
+    config.llm.context_window = 300_000
+    config.llm.max_output_tokens = 4_000
+    main = RecordingLLM("main")
+    main.context_window = config.llm.context_window
+    main.max_output_tokens = 4_000
+    main.capabilities = {"image_input": True}
+    adapter = BoxACPAgent(_DummyConn(), config, main, [], "system")
+    response = await adapter.new_session(**acp_params(SimpleNamespace(
+        cwd=str(tmp_path), field_meta={"session_id": "context-transition-test"},
+    )))
+    session = adapter._sessions[response.sessionId]
+    original_limit = session.agent.token_limit
+    old_output = "Old detail. " * 9_000
+    if case != "fits":
+        session.agent.add_user_message("Decide what to do next.")
+        session.agent.messages.append(Message(role="assistant", content=old_output))
+
+    target_binding = {"source": "builtin", "model": "small",
+                      "contextWindow": 48_000, "maxTokens": 1_000}
+    if entrypoint != "prompt":
+        session.agent.session_log.append_unlogged_messages(session.agent.messages[1:], turn=0, step=None)
+        session.agent.session_log.flush()
+        if entrypoint == "new":
+            await adapter.new_session(
+                cwd=str(tmp_path), session_id="context-transition-test",
+                llm_binding=target_binding, execution_profile="deep",
+            )
+        else:
+            restore = adapter.resume_session if entrypoint.startswith("resume") else adapter.load_session
+            await restore(cwd=str(tmp_path), session_id=response.sessionId,
+                          llm_binding=target_binding, execution_profile="deep")
+            if entrypoint == "resume_twice":
+                await restore(cwd=str(tmp_path), session_id=response.sessionId, execution_profile="deep")
+        session = adapter._sessions[response.sessionId]
+
+    prompt = [{"type": "text", "text": "Keep this pending message."}]
+    if case == "recheck_rejects":
+        prompt.append({"type": "image", "mimeType": "image/png", "data": image_block()["data"]})
+    result = await adapter.prompt(**acp_params(SimpleNamespace(
+        sessionId=response.sessionId, prompt=prompt,
+        # Resume/load carry the selected model themselves; the next prompt
+        # need not repeat that binding to receive the same transition guard.
+        field_meta={"llm_binding": target_binding} if entrypoint == "prompt" else {},
+    )))
+
+    assert prepared and all(model == "model-main" for model, _ in prepared)
+    assert any("Keep this pending message." in str(content) for _, contents in prepared for content in contents)
+    summaries = [call for call in calls if call[1] == "context_summary"]
+    main_calls = [call for call in calls if not call[1]]
+    if case == "fits":
+        assert not summaries
+    else:
+        assert len(summaries) == 1
+        assert summaries[0][:3] == ("model-main", "context_summary", "model-main")
+        assert old_output in summaries[0][3]
+        assert any("Continue with the saved decision." in str(content)
+                   for _, contents in prepared for content in contents)
+
+    if case == "recheck_rejects":
+        assert result.field_meta["ok"] is False
+        assert result.field_meta["errorCode"] == "MODEL_SWITCH_CONTEXT_PREPARATION_FAILED"
+        assert not main_calls
+        assert session.llm_binding is None
+        assert session.agent.llm.model == "model-main"
+        assert session.agent.token_limit == original_limit
+        restored = session.agent.session_log.replay()
+        assert any(msg.content == old_output for msg in restored.messages)
+        assert any(str(msg.content).startswith("Keep this pending message.") for msg in restored.messages)
+        assert len(restored.images) == 1 and restored.images[0]["active"]
+        assert session.agent.image_context.images[0]["active"]
+        retry = await adapter.prompt(**acp_params(SimpleNamespace(
+            sessionId=response.sessionId, prompt=[{"text": "Continue the saved request."}],
+        )))
+        assert retry.field_meta["ok"] is True
+        _, _, model, contents = next(call for call in calls if not call[1])
+        assert model == "model-main"
+        assert any("Keep this pending message." in str(content) for content in contents)
+        assert any(isinstance(content, list) and any(block.get("type") == "input_image" for block in content)
+                   for content in contents)
+    else:
+        assert result.field_meta["ok"] is True
+        assert len(main_calls) == 1 and main_calls[0][:3] == ("small", "", "small")
+        assert old_output not in main_calls[0][3]
+        assert session.llm_binding["model"] == "small"
+        assert session.agent.llm.model == "small"
+        assert session.agent.token_limit == 37_600
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("override_at", ["resume", "prompt"])
+async def test_pending_smaller_model_can_be_replaced_before_the_next_prompt(tmp_path, override_at):
+    from box_agent.acp import BoxACPAgent
+    from tests.test_lite_llm_routing import _DummyConn, _DummyLLM
+
+    config = session_config(tmp_path)
+    config.llm.context_window = 300_000
+    main = _DummyLLM("main")
+    main.context_window = 300_000
+    adapter = BoxACPAgent(_DummyConn(), config, main, [], "system")
+    try:
+        created = await adapter.new_session(str(tmp_path))
+        target = {"source": "builtin", "model": "small", "contextWindow": 48_000, "maxTokens": 1_000}
+        await adapter.resume_session(str(tmp_path), created.session_id, llm_binding=target)
+        state = adapter._sessions[created.session_id]
+        assert state.session_llm.model == "model-main"
+        assert state.pending_llm_binding["model"] == "small"
+        replacement = {"source": "builtin", "model": "replacement",
+                       "contextWindow": 300_000, "maxTokens": 80_000}
+        if override_at == "resume":
+            await adapter.resume_session(str(tmp_path), created.session_id, llm_binding=replacement)
+        result = await adapter.prompt(
+            created.session_id, [{"type": "text", "text": "Continue."}],
+            **({"llm_binding": replacement} if override_at == "prompt" else {}),
+        )
+        state = adapter._sessions[created.session_id]
+        assert result.field_meta["ok"] is True
+        assert state.session_llm.model == "replacement"
+        assert state.llm_binding["model"] == "replacement"
+        assert state.pending_llm_binding is None
+    finally:
+        await adapter.aclose()
 
 
 @pytest.mark.asyncio
@@ -384,22 +548,22 @@ async def test_acp_closes_session_stream_before_returning_prompt(tmp_path):
     adapter = BoxACPAgent(
         _DummyConn(), session_config(tmp_path), _DummyLLM("main"), [], "system",
     )
-    response = await adapter.newSession(SimpleNamespace(cwd=str(tmp_path)))
+    response = await adapter.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path))))
     state = adapter._sessions[response.sessionId]
-    first = await adapter.prompt(SimpleNamespace(
+    first = await adapter.prompt(**acp_params(SimpleNamespace(
         sessionId=response.sessionId, prompt=[{"text": "first"}],
-    ))
+    )))
     assert first.stopReason == "end_turn"
     # Finalizers must not reactivate a prompt after ACP reports completion.
     for _ in range(3):
         await asyncio.sleep(0)
     assert state.turn_active is False
-    assert await adapter.extMethod("inject", {
+    assert await adapter.ext_method("inject", {
         "sessionId": response.sessionId, "text": "too late", "injectionId": "late",
-    }) == {"error": "no_active_turn"}
-    second = await adapter.prompt(SimpleNamespace(
+    }) == {"error": "no_active_turn", "injectionId": "late"}
+    second = await adapter.prompt(**acp_params(SimpleNamespace(
         sessionId=response.sessionId, prompt=[{"text": "second"}],
         field_meta={"llm_binding": {"source": "builtin", "model": "next-model"}},
-    ))
+    )))
     assert second.stopReason == "end_turn"
     assert state.agent.llm.model == "next-model"

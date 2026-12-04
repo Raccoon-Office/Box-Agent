@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from box_agent import composition
+from box_agent.agent import Agent
 from box_agent.cache_fingerprint import build_cache_fingerprint
 from box_agent.core import run_agent_loop
 from box_agent.events import ToolCallResult
@@ -34,6 +35,42 @@ from tests.test_tool_engine_compatibility import (
     _SCHEMA_FIXTURE,
     isolated_setup,
 )
+
+
+@pytest.mark.asyncio
+async def test_v2_desktop_tools_are_callable_after_discovery_without_growing_the_prefix(isolated_setup):
+    assembly = await _assemble(isolated_setup, defaults=True, llm_mode="vision", sandbox=True)
+    agent = Agent(llm_client=assembly.llm, system_prompt="test", tools=assembly.tools,
+                  workspace_dir=str(assembly.workspace), tool_interface_version=2)
+    exposure = agent.mcp_tool_exposure
+    engine = DefaultToolEngine(tools=agent.tools, tool_exposure=exposure)
+    # A Skill hint must not eagerly reintroduce JSONL in v2.
+    agent.local_tool_exposure.require_tools(("query_jsonl",))
+    first = engine.prepare_tools()
+    names = {"query_jsonl", "sub_agent", "create_scheduled_task", "read_video", "inspect_images",
+             "read_email", "extract_email_attachment"}
+    assert names.isdisjoint(first.targets)
+    assert {"tool_search", "call_tool", "bash", "execute_code"} <= first.targets.keys()
+    assert all(json.loads(item).get("name") not in names for item in exposure.pending_bootstrap_descriptions())
+
+    for name in sorted(names):
+        result = await agent.tools["tool_search"].invoke({"tool_names": [name]})
+        assert result.success
+        descriptor, = json.loads(result.content)["activated"]
+        assert descriptor["name"] == name
+        assert descriptor["input_schema"] == agent.tools[name].parameters
+        call = ToolCall(id="invoke", type="function", function=FunctionCall(
+            name="call_tool", arguments={"tool_ref": descriptor["tool_ref"], "arguments_json": "{}"}))
+        assert engine.prepare_tools().resolve_call(call)[2]
+        exposure.record_search_result(name, result.content)
+        exposure.acknowledge_search_results([
+            Message(role="tool", name="tool_search", tool_call_id=name, content=result.content),
+        ])
+        prepared = engine.prepare_tools()
+        resolved, routed, error = prepared.resolve_call(call)
+        assert routed and error is None
+        assert prepared.routed_targets[resolved.function.name] is agent.tools[name]
+        assert prepared.definitions == first.definitions
 
 
 @pytest.mark.asyncio
@@ -67,8 +104,10 @@ async def test_preparation_preserves_legacy_order_schemas_and_aliases(
     expected_names = _c5_names(set(baseline)) - _C5_DISCOVERABLE - {"obsidian_daily_note"}
     expected_names.add("list_skills")
     expected_names.add("query_jsonl")  # The existing file configuration supplies JSONL directly.
+    # validate_table is discoverable; a table completion gate delivers it on demand.
     expected_names.add("publish_artifact")
     expected_names.add("ensure_cua_ready")
+    expected_names.add("read_video")
     expected_names.update(_EMAIL_SCHEMAS)
     if not all_capabilities:
         expected_names -= {

@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from .tools.permissions import GrantStore, PermissionEngine
     from .tools.runtime import SkillRuntimeContext
     from .tools.skill_preload import SkillPreloadAttribution
-    from .tools.skill_scratch import SkillScratchDirectory
+    from .tools.skill_scratch import SessionSkillScratch, SkillScratchDirectory
 
 
 @dataclass
@@ -49,7 +49,7 @@ class AgentSession:
     session_llm: SessionBoundLLM | None = None
     summary_llm: SessionBoundLLM | None = None
     cancelled: bool = False
-    skill_scratch_dir: SkillScratchDirectory | None = None
+    skill_scratch_dir: SessionSkillScratch | SkillScratchDirectory | None = None
     permission_engine: PermissionEngine | None = None
     grant_store: GrantStore | None = None
     memory_extractor: Any | None = None
@@ -59,6 +59,8 @@ class AgentSession:
     inject_queue: asyncio.Queue[Any] = field(default_factory=InjectionManager)
     turn_active: bool = False
     memory_block: str | None = None
+    reasoning_effort: str | None = None
+    raccoon_thinking_level: str | None = None
     thinking_enabled: bool = False
     execution_profile: ExecutionProfile = "standard"
     explicitly_allowed_skill_names: set[str] = field(default_factory=set)
@@ -86,6 +88,10 @@ class AgentSession:
     mcp_fallback_tools: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        self.agent._input_permission_engine = self.permission_engine
+        self.agent._input_allow_full_access = bool(self.config and self.config.tools.allow_full_access)
+        if isinstance(self.inject_queue, InjectionManager):
+            self.inject_queue.prepare_input = getattr(self.agent, "prepare_injected_input", None)
         self._run_handle = AgentRunHandle(self)
         self.plugin_session: PluginSession | None = None
         self._owns_plugin_runtime = False
@@ -98,10 +104,28 @@ class AgentSession:
         self._external_run_cleanup: asyncio.Future | None = None
         self._active_events: Any = None
         self._active_activation: Any = None
+        self._sync_image_context_profile()
+
+    def _sync_image_context_profile(self) -> None:
+        image_ctx = getattr(self.agent, "image_context", None)
+        if image_ctx is not None and hasattr(image_ctx, "pin_small_turn_uploads"):
+            image_ctx.pin_small_turn_uploads = (
+                not self.utility_session and self.execution_profile == "deep"
+            )
 
     @property
     def run_handle(self) -> AgentRunHandle:
         return self._run_handle
+
+    async def add_user_input(self, value, **kwargs) -> None:
+        if (self._closed or self._closing or self.turn_active or self._run_handle.is_active
+                or getattr(self, "_preparing_input", False)):
+            raise RuntimeError("session is not available for input")
+        self._preparing_input = True
+        try:
+            await self.agent.aadd_user_input(value, **kwargs)
+        finally:
+            self._preparing_input = False
 
     @classmethod
     def create(
@@ -121,6 +145,7 @@ class AgentSession:
         skill_runtime: Any = _UNSET,
         utility: bool = False,
         allowed_connector_ids_provider: Callable[[], frozenset[str]] | None = None,
+        connector_discovery=None,
         agent_factory: AgentFactory = Agent,
         **state: Any,
     ) -> AgentSession:
@@ -132,12 +157,16 @@ class AgentSession:
 
         settings = config.agent
         capabilities = {}
+        if state.pop("require_browser_repl", False):
+            capabilities["require_browser_repl"] = True
         if skill_runtime is not _UNSET:
             capabilities["skill_runtime"] = skill_runtime
         if session_id is not None:
             capabilities["session_id"] = session_id
         if session_projection is not None:
             capabilities["session_projection"] = session_projection
+        if connector_discovery is not None:
+            capabilities["connector_discovery"] = connector_discovery
         agent = AgentService(agent_factory=agent_factory).create_agent(
             llm_client=llm_client,
             system_prompt=system_prompt,
@@ -170,6 +199,7 @@ class AgentSession:
                 and config.tools.enable_mcp
                 and config.tools.mcp.deferred_loading_enabled
             ),
+            tool_interface_version=1 if utility else settings.tool_interface_version,
             session_log=session_log,
             **({"enable_builtin_tools": False} if utility else {}),
             **({"plugins": plugins} if plugins else {}),
@@ -201,7 +231,7 @@ class AgentSession:
         from .composition import _attach_cleanup_error
         from .plugins.runtime import PluginRuntime
         from .session_context import HostBindings, SessionContext, SessionOptions
-        from .session_log import SessionLog, run_session_io
+        from .session_log import run_session_write
 
         options = options or SessionOptions()
         if state:
@@ -221,17 +251,18 @@ class AgentSession:
             replay = getattr(session_log, "replay", None)
             projection = resources.state.pop("session_projection", session_projection)
             if projection is None and callable(replay):
-                projection = (await run_session_io(replay)
-                              if isinstance(session_log, SessionLog) else replay())
+                projection = await run_session_write(session_log, replay)
             if skill_runtime is not None and skill_runtime.loader is not None and callable(replay):
                 records = projection.skills
                 names = tuple(dict.fromkeys(row["name"] for row in records
                                             if isinstance(row, dict) and isinstance(row.get("name"), str)))
-                restore_validation = await skill_runtime.loader.avalidate_references(names, allow_stale=False)
+                if names:
+                    restore_validation = await skill_runtime.loader.avalidate_references(names, allow_stale=False)
             scope = (skill_runtime.reference_scope(restore_validation)
                      if restore_validation is not None else nullcontext())
             with scope:
-                session = cls.create(
+                session = await run_session_write(
+                    session_log if agent_factory is Agent else None, cls.create,
                     config=config,
                     agent_factory=agent_factory,
                     llm_client=resources.llm_client,
@@ -246,6 +277,8 @@ class AgentSession:
                     **resources.state,
                 )
             session.plugin_session = plugins
+            if options.allow_full_access is not None:
+                session.agent._input_allow_full_access = options.allow_full_access
             session._owns_plugin_runtime = owns_runtime
             plugins.owner = session
             from .session_assembly import finish_session
@@ -272,6 +305,9 @@ class AgentSession:
 
     def build_run_options(self, **overrides: Any) -> AgentRunOptions:
         """Bind session state before applying explicit host turn overrides."""
+        from .memory import MemoryManager
+
+        self._sync_image_context_profile()
 
         values = {
             "summary_llm": self.summary_llm,
@@ -280,7 +316,8 @@ class AgentSession:
         }
         if self.memory_extractor is not None:
             values["memory_extractor"] = self.memory_extractor
-        if self.memory_runtime is not None and self.memory_manager is not None:
+        # 本地预载也独立于自动提取开关。
+        if self.memory_manager is not None and (self.memory_runtime is not None or isinstance(self.memory_manager, MemoryManager)):
             values["memory_manager"] = self.memory_manager
         values.update(overrides)
         return replace(self.agent.default_run_options(), **values)
@@ -322,6 +359,7 @@ class AgentSession:
         activation = None
         primary_error = None
         try:
+            self._sync_image_context_profile()
             effective_options = options if options is not None else self.build_run_options()
             if self.plugin_session is not None:
                 from .kernel.ports import KernelServices

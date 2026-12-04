@@ -29,6 +29,22 @@ _current_session_key: ContextVar[str | None] = ContextVar(
 _current_host_binding: ContextVar[str | None] = ContextVar(
     "box_agent_browser_host_binding", default=None
 )
+_current_page_identity: ContextVar[dict[str, str] | None] = ContextVar(
+    "box_agent_browser_page_identity", default=None,
+)
+
+
+def set_browser_page_identity(identity: dict[str, str] | None) -> Token:
+    return _current_page_identity.set(identity)
+
+
+def reset_browser_page_identity(token: Token) -> None:
+    _current_page_identity.reset(token)
+
+
+def current_browser_page_identity() -> dict[str, str] | None:
+    identity = _current_page_identity.get()
+    return dict(identity) if identity is not None else None
 
 
 def set_browser_host_binding(binding: str | None) -> Token[str | None]:

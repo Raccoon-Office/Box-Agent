@@ -58,6 +58,29 @@ async def test_external_failure_never_launches_and_close_never_stops_host():
 
 
 @pytest.mark.asyncio
+async def test_legacy_probe_cannot_replace_strict_readiness_for_other_callers():
+    async def strict(endpoint):
+        return False
+
+    async def legacy(endpoint):
+        return True
+
+    async def forbidden(config):
+        pytest.fail("external must not launch")
+
+    manager = CuaRuntimeManager(
+        CuaRuntimeConfig(enabled=True, mode="external", endpoint="host"),
+        probe=strict, start=forbidden,
+    )
+    try:
+        results = await asyncio.gather(manager.ensure_ready(probe=legacy), manager.ensure_ready())
+        assert [result.state for result in results] == ["ready", "unavailable"]
+        assert (await manager.ensure_ready()).state == "unavailable"
+    finally:
+        await manager.close()
+
+
+@pytest.mark.asyncio
 async def test_concurrent_ensure_starts_once_and_owned_close_is_idempotent():
     daemon = Daemon()
     calls = 0

@@ -14,9 +14,11 @@ from .skill_dependencies import SkillDependencyError, resolve_required_skills
 from .skill_state import SkillReferenceSnapshot, SkillRead, SkillSessionState
 from .skill_restore import invalid_restore, recover_available_records, validate_restore_records
 from .tools.base import ToolResult
-from .skill_context import render_reference, read_reference
+from .skill_context import has_compacted_skill_reference, read_reference, render_reference
 
-from box_agent.tools.skill_loader import SkillLoader, SkillValidation, SKILL_VALIDATION_TIMEOUT_SECONDS
+from box_agent.tools.skill_loader import (
+    SKILL_USAGE_GUIDANCE, SKILL_VALIDATION_TIMEOUT_SECONDS, SkillLoader, SkillValidation,
+)
 from box_agent.tools.skill_preload import (
     AutoLoadedSkillsPrompt,
     build_auto_loaded_skills_prompt,
@@ -27,12 +29,14 @@ class SkillRuntime:
     """Borrow the loader; own source validity, selection and delivery facts."""
 
     def __init__(self, loader: SkillLoader | None, *, session_log: Any = None,
-                 allow_partial_restore: bool = False):
+                 allow_partial_restore: bool = False, append_only_context: bool = False):
         self.loader = loader
+        self.append_only_context = append_only_context
         self.session_log = session_log
         self._allow_partial_restore = allow_partial_restore
         self.state = SkillSessionState()
         self.turn_deliveries: dict[str, dict[str, Any]] = {}
+        self._compaction_candidates: set[str] = set()
         self._pending_materialized_messages: list[Any] = []
         self._restore_pending: tuple[str, ...] = ()
         self._restoring: tuple[str, ...] = ()
@@ -44,11 +48,59 @@ class SkillRuntime:
         self._reference_validation: SkillValidation | None = None
         self.validation_timeout_seconds = SKILL_VALIDATION_TIMEOUT_SECONDS
 
+    def catalog_message(self, selector: Any, messages: list[Any], user_input: str,
+                        *, refresh: bool = True, reader_description: str = "") -> Any | None:
+        """Return a changed trusted catalog snapshot for durable tail insertion."""
+        from .schema import Message
+
+        catalog = selector.render_catalog(user_input, refresh=refresh)
+        reader_supplies_guidance = SKILL_USAGE_GUIDANCE in reader_description
+        paragraph = "\n" + SKILL_USAGE_GUIDANCE + "\n"
+        if catalog and reader_supplies_guidance:
+            # The native reader already supplies the rule. Store exactly the catalog we send.
+            catalog = catalog.replace(paragraph, "\n", 1)
+        content = ("[Host Skill catalog: current visible recommendations; this snapshot "
+                   "supersedes earlier Skill catalog snapshots. Metadata is not permission. "
+                   "Use list_skills for the full catalog.]\n" +
+                   (catalog or "No Skill recommendations are currently visible.") +
+                   "\nVisible catalog version: " + selector.catalog_scope_version())
+        marker = "[Host Skill catalog: current visible recommendations;"
+        previous = next((message.content for message in reversed(messages)
+                         if message.role == "user" and message.source == "runtime"
+                         and isinstance(message.content, str) and message.content.startswith(marker)), None)
+        # The bounded preview renders each recommendation as one JSON line.
+        # Reordering the same preview does not require another snapshot.
+        if previous is not None:
+            # Reuse an older full snapshot when its recommendations still match.
+            if reader_supplies_guidance:
+                previous = previous.replace(paragraph, "\n", 1)
+            if sorted(previous.splitlines()) == sorted(content.splitlines()):
+                return None
+        return Message(role="user", source="runtime", runtime_kind="skill_catalog", content=content)
+
     def begin_turn(self) -> None:
+        # Mark only: normal requests retain their exact historical prefix.
+        self._compaction_candidates = set(self.state.reads)
         self.turn_deliveries.clear()
         # A rejected request has not delivered its restored methods. Retain
         # them across retries until a complete read or explicit removal.
         self._restoring = self._restore_pending
+
+    @property
+    def reclaimable_after_compaction(self) -> frozenset[str]:
+        active = set(self.selected_names) | set(self.restoring_names) | set(self.turn_deliveries)
+        if self.loader is not None and active:
+            names = sorted(name for name in active
+                           if name not in self.state.reads or self.state.reads[name].source != "caller")
+            try:
+                active.update(skill.name for skill in resolve_required_skills(self.loader, names))
+            except SkillDependencyError:
+                # A failed selection is not evidence that older methods can
+                # be discarded. Normal request validation reports the error.
+                return frozenset()
+        # A new turn alone does not establish a task switch. Without a current
+        # method selection/read, conservatively preserve possible continuation.
+        return frozenset(self._compaction_candidates - active) if active else frozenset()
 
     def select(self, names: list[str] | tuple[str, ...]) -> None:
         self.state.selected = tuple(dict.fromkeys(name.strip() for name in names if name.strip()))
@@ -109,7 +161,8 @@ class SkillRuntime:
                 continue
             prompt = skill.prompt
             revision = skill.revision
-            if (name, revision, skill.source, skill.path) in existing:
+            if ((name, revision, skill.source, skill.path) in existing
+                    or has_compacted_skill_reference(messages, skill)):
                 continue
             lines = prompt.splitlines(keepends=True)
             metadata = skill.reference_metadata(offset=0, reason="explicit")
@@ -181,6 +234,7 @@ class SkillRuntime:
 
     def clear_references(self) -> None:
         self.state = SkillSessionState()
+        self._compaction_candidates.clear()
         self._restore_pending = self._restoring = ()
         self._restore_diagnostics.clear()
         self._deferred_restore_records = []
@@ -482,6 +536,12 @@ class SkillRuntime:
         """Record returned material; this says nothing about current visibility."""
         if reason != "restored" and not metadata.get("reused"):
             self._remember(snapshot, snapshot.prompt, reason, metadata)
+        elif reason == "tool" and metadata.get("reused"):
+            record = self.state.reads.get(snapshot.name)
+            if (record is not None and record.revision == snapshot.revision
+                    and record.source == snapshot.source and record.path == snapshot.path):
+                self.state.sequence += 1
+                self.state.reads[snapshot.name] = replace(record, order=self.state.sequence)
         self.turn_deliveries[snapshot.name] = dict(metadata)
         if metadata.get("complete"):
             self._restore_pending = tuple(name for name in self._restore_pending if name != snapshot.name)
@@ -509,6 +569,7 @@ class SkillRuntime:
                 if (current is not None and current.revision == snapshot.revision
                         and current.source == snapshot.source and current.path == snapshot.path):
                     confirmed.add(snapshot.name)
+                    self.record_observation(snapshot, {"offset": 0, "end_offset": len(snapshot.prompt.splitlines())})
             self._restore_pending = tuple(name for name in self._restore_pending if name not in confirmed)
 
         return confirm
@@ -519,7 +580,10 @@ class SkillRuntime:
         ranges = set(old.delivered_ranges) if (old and old.revision == snapshot.revision
                   and old.source == snapshot.source and old.path == snapshot.path) else set()
         pair = (metadata["offset"], metadata["end_offset"])
-        if pair in ranges:
+        if not 0 <= pair[0] < pair[1] or (old and old.delivered_complete and ranges):
+            return
+        covered = {line for start, end in ranges for line in range(start, end)}
+        if set(range(*pair)) <= covered:
             return
         ranges.add(pair)
         self.state.sequence += 1

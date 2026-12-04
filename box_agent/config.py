@@ -27,7 +27,8 @@ DEFAULT_MODEL = "claude-sonnet-4-20250514"
 HOSTED_GATEWAY_API_KEY_PLACEHOLDER = "box-agent-auth-json"
 XIAOHUANXIONG_MAX_OUTPUT_TOKENS = 80000
 USER_CONFIGURED_MAX_OUTPUT_TOKENS = 63999
-CONTEXT_INPUT_SAFETY_RATIO = 0.9
+CONTEXT_INPUT_SAFETY_RATIO = 0.8
+OUTPUT_RESERVE_CAP_TOKENS = 20_000
 
 
 def derive_context_token_limit(context_window: int, max_output_tokens: int) -> int:
@@ -37,11 +38,10 @@ def derive_context_token_limit(context_window: int, max_output_tokens: int) -> i
         raise ValueError("context_window must be positive")
     if max_output_tokens <= 0:
         raise ValueError("max_output_tokens must be positive")
-    if max_output_tokens >= context_window:
-        raise ValueError("max_output_tokens must be smaller than context_window")
-    token_limit = int(
-        (context_window - max_output_tokens) * CONTEXT_INPUT_SAFETY_RATIO
-    )
+    reserve = min(max_output_tokens, OUTPUT_RESERVE_CAP_TOKENS)
+    if reserve >= context_window:
+        raise ValueError("output reserve must be smaller than context_window")
+    token_limit = int((context_window - reserve) * CONTEXT_INPUT_SAFETY_RATIO)
     if token_limit <= 0:
         raise ValueError("model capabilities leave no safe input token budget")
     return token_limit
@@ -104,9 +104,8 @@ class LLMConfig(BaseModel):
     def context_token_limit(self) -> int:
         """Token threshold that triggers context summarization.
 
-        Derived as 90% of the input budget — i.e. 90% of
-        ``context_window - max_output_tokens``. The 10% headroom absorbs
-        token-estimate drift and the summarization request itself.
+        Reserve up to 20,000 output tokens, then use 80% of the remaining
+        window for input. The remaining headroom absorbs token-estimate drift.
         """
         return derive_context_token_limit(self.context_window, self.max_output_tokens)
 
@@ -238,7 +237,7 @@ class ExternalMemoryConfig(BaseModel):
     max_retries: int = Field(default=1, ge=0, le=3)
     context_max_chars: int = Field(default=16000, ge=1)
     # 仅 MemSense 使用，按服务端 UTC 日期读取近期摘要；0 表示关闭日期预载。
-    date_memory_load_days: int = Field(default=3, ge=0, le=31)
+    date_memory_load_days: int = Field(default=0, ge=0, le=31)
     save_queue_limit: int = Field(default=128, ge=1)
     shutdown_timeout_seconds: float = Field(default=20, gt=0, le=60)
     # 以下操作均可省略；mem0/memu 占位类型使用相同映射。
@@ -255,10 +254,21 @@ class ImageContextConfig(BaseModel):
     max_encoded_bytes: int = Field(default=10 * 1024 * 1024, gt=0, strict=True)
 
 
+class DesktopMemoryConfig(BaseModel):
+    """Private host bootstrap location; credentials never enter public metadata."""
+
+    bootstrap_file: str = Field(default="", repr=False, max_length=4096)
+    identity_epoch: str = Field(default="", repr=False, max_length=64)
+    preload_verify_key: str = Field(default="", repr=False, exclude=True, max_length=64)
+
+
 class AgentConfig(BaseModel):
     """Agent configuration"""
 
     max_steps: int = 300
+    # New host sessions pin this protocol in Session Log. Existing sessions
+    # retain their recorded version; unmarked historical logs use v1.
+    tool_interface_version: Literal[1, 2] = 2
     workspace_dir: str = Field(default_factory=default_workspace_dir)
     # Hard ceiling on how many parallel_safe tool calls (sub_agent,
     # generate_image) run concurrently within a single step, regardless of how
@@ -269,19 +279,19 @@ class AgentConfig(BaseModel):
     # Wall-clock cap for one batch of parallel_safe tool calls. Completed
     # sibling results are kept; unfinished siblings get synthetic timeout
     # failures so the parent can continue instead of waiting forever.
-    parallel_tool_timeout_seconds: float = 900.0
+    parallel_tool_timeout_seconds: float = 1800.0
     # Seconds a streaming response may go without a new provider chunk before
     # the loop treats it as stale and triggers bounded recovery. The default
     # matches the shared runtime fallback; raise it for slow/deep-thinking
     # models whose single step can legitimately exceed it, or lower it to fail
-    # faster. The ``BOX_AGENT_PROVIDER_STALE_SECONDS`` env var overrides this.
+    # faster. Also bounds the non-streaming completion judge's total wait;
+    # expiry reports an incomplete task, not a successful completion verdict.
+    # The ``BOX_AGENT_PROVIDER_STALE_SECONDS`` env var overrides this.
     provider_stale_seconds: float = 300.0
-    # Per-call token budget for sub-agent child contexts before they summarize.
-    # The child runs in an isolated context, so this is independent of the main
-    # loop's context_token_limit. Single source of truth for the value that was
-    # previously hardcoded in SubAgentTool; shown only as a commented advanced
-    # override in config-example.yaml so new user configs do not pin it.
-    sub_agent_token_limit: int = 50_000
+    # None derives each child's safe input budget from its actual routed model,
+    # using the same formula as the main agent. A positive legacy override is
+    # an optional cap, never permission to exceed the selected model's capacity.
+    sub_agent_token_limit: int | None = Field(default=None, gt=0)
     # Total wall-clock cap for the tool-free synthesis call used by
     # Tool-free synthesis used when a sub_agent request includes ``files``.
     # Set to 0 to rely only on the provider request timeout. This remains
@@ -318,10 +328,11 @@ class AgentConfig(BaseModel):
     enable_memory: bool = True
     memory_dir: str = Field(default_factory=default_memory_dir)
     # 后端选择和内部身份；是否向远端发送身份由具体协议决定。
-    memory_backend_type: Literal["local", "memsense", "generic", "mem0", "memu"] = "local"
+    memory_backend_type: Literal["local", "memsense", "generic", "mem0", "memu", "desktop"] = "local"
     memory_tenant_id: str = "default"
     memory_user_id: str = "default"
     memory_external: ExternalMemoryConfig = Field(default_factory=ExternalMemoryConfig)
+    memory_desktop: DesktopMemoryConfig = Field(default_factory=DesktopMemoryConfig, repr=False)
 
     # Memory auto-extraction
     enable_memory_extraction: bool = True
@@ -666,6 +677,9 @@ class Config(BaseModel):
         if agent_data.get("parallel_tool_timeout_seconds") is None:
             agent_data.pop("parallel_tool_timeout_seconds", None)
         agent_config = AgentConfig(**agent_data)
+        from .desktop_memory.launch import desktop_launch_agent
+
+        agent_config = desktop_launch_agent(agent_config)
 
         # Parse tools configuration
         tools_data = data.get("tools", {})
@@ -774,6 +788,13 @@ class Config(BaseModel):
         return Path(__file__).parent
 
     @classmethod
+    def get_bundled_config_dir(cls) -> Path:
+        """Return immutable prompt/template resources for this installation."""
+        from .resource_paths import bundled_resource_dir
+
+        return bundled_resource_dir("config", package_dir=cls.get_package_dir())
+
+    @classmethod
     def find_config_file(cls, filename: str) -> Path | None:
         path = cls._find_config_file(filename)
         if path is not None and filename in PROMPT_TEMPLATE_FILES:
@@ -795,7 +816,7 @@ class Config(BaseModel):
         Search for config file in the following order of priority:
         1) box_agent/config/{filename} in current directory (development mode)
         2) ~/.box-agent/config/{filename} in user home directory
-        3) {package}/box_agent/config/{filename} in package installation directory
+        3) bundled config resources (runtime/config in a standalone runtime)
 
         Args:
             filename: Configuration file name (e.g., "config.yaml", "mcp.json", "system_prompt.md")
@@ -809,7 +830,7 @@ class Config(BaseModel):
                 return configured
             # Only immutable packaged prompt resources may fall back, never credentials/config/MCP.
             if filename in {"system_prompt.md", "analysis_prompt.md", "code_prompt.md"}:
-                bundled = cls.get_package_dir() / "config" / filename
+                bundled = cls.get_bundled_config_dir() / filename
                 if bundled.is_file():
                     return bundled
             return None
@@ -825,7 +846,7 @@ class Config(BaseModel):
             return user_config
 
         # Priority 3: Package installation directory's config/ subdirectory
-        package_config = cls.get_package_dir() / "config" / filename
+        package_config = cls.get_bundled_config_dir() / filename
         if package_config.exists():
             return package_config
 
@@ -866,7 +887,7 @@ class Config(BaseModel):
         if target.exists():
             return target
 
-        example = cls.get_package_dir() / "config" / "config-example.yaml"
+        example = cls.get_bundled_config_dir() / "config-example.yaml"
         if example.exists():
             shutil.copy2(example, target)
         else:
@@ -899,7 +920,7 @@ def prompt_override_drift(path: Path, filename: str) -> dict[str, Any] | None:
     version no longer fills (they would leak verbatim into the prompt).
     Returns ``None`` when ``path`` is the packaged file or matches it.
     """
-    bundled = Config.get_package_dir() / "config" / filename
+    bundled = Config.get_bundled_config_dir() / filename
     try:
         if not bundled.is_file() or path.resolve() == bundled.resolve():
             return None

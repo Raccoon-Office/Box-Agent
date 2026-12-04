@@ -49,6 +49,13 @@ box-agent --task "分析 sales.csv — 按收入展示前 10 名产品的柱状�
 
 ## 核心特性
 
+### 本地视频读取
+
+内置 `read_video` 自动抽取带时间戳的画面，复用现有图片理解链路，并使用桌面端同一套
+火山语音服务转写音轨；支持按时间段读取和长视频分段继续。需要 ffmpeg/ffprobe 及可用的
+视觉模型、语音服务配置。运行时配置、抽样范围、部分成功状态和实时转写耗时见
+[视频读取说明](docs/VIDEO_READING.md)。
+
 ### 子 Agent 并行
 
 通过扁平任务契约把隔离工作委派给子 Agent，可选声明工具、Skills、文件、写入范围
@@ -250,7 +257,7 @@ model: "claude-sonnet-4-20250514"
 provider: "anthropic" # "anthropic" 或 "openai"
 max_steps: 200
 max_parallel_tools: 8
-parallel_tool_timeout_seconds: 900
+# parallel_tool_timeout_seconds: 1800 # 单步并行工具批次超时，单位为秒
 sub_agent_batch_synthesis_timeout_seconds: 300 # 设为 0 可关闭额外综合超时
 goal_autopilot_enabled: true
 goal_autopilot_max_turns: 3
@@ -268,6 +275,8 @@ box-agent config --edit             # 用编辑器打开配置
 box-agent doctor                    # 检查环境与 API 连通性
 box-agent doctor --json             # 机器可读健康检查
 ```
+
+可选桌面记忆后端从当前轮次的真实 Session Log 固定有界、脱敏的证据，通过原生控制凭据交接；普通工具不能上传证据。宿主将 QA 意图与证据一起持久化，证据缺失不阻止普通 QA，结果未知保留原输入恢复。确认 QA 接收后，后台生产者可基于宿主固定的证据生成新经验提案，并通过宿主校验依次推进 Fact、Observation 保存。默认 local 后端不依赖桌面服务。参见 [桌面记忆契约与验证边界](docs/DESKTOP_MEMORY.md)、[证据采集](box_agent/desktop_memory/evidence.py) 与 [生产者回归测试](tests/test_desktop_memory_experience.py)。打包宿主须重新构建、安装并重启运行时，不能将源码测试通过视为外部宿主或后端已完成端到端验收。
 
 ## CLI 用法
 
@@ -328,6 +337,8 @@ uv run python -m box_agent.trace_viewer.server --port 8766
 在非交互 `--task` 模式和 ACP 会话里，active goal 会启用有边界的自动续跑：如果一轮自然结束但 goal 仍是 `active`，Box-Agent 会在同一个 session 内自动继续，直到模型把 goal 标记为 `complete`、标记为 `blocked`、用户取消，达到 `goal_autopilot_max_turns` / `goal_autopilot_max_seconds`，或连续 `goal_autopilot_no_progress_turns` 个自动续跑轮次没有记录到 goal 进展。单次 CLI 运行可用 `--no-goal-autopilot` 关闭，也可以在配置中设置 `goal_autopilot_enabled: false`。
 
 ## ACP 与编辑器集成
+
+主聊天请求收到小浣熊网关返回的 HTTP 429 时，`200103`、`200108`、`200109`、`200110` 四个业务码使用服务端提供的展示文案。ACP 轮次结果的 `_meta.error` 携带同一文案。收到 `200109` 时，当前轮次立即结束，`_meta.errorDetails.retryable` 为 `false`。
 
 Box Agent 支持 [Agent Communication Protocol](https://github.com/nichochar/agent-client-protocol)，可嵌入编辑器和应用。
 

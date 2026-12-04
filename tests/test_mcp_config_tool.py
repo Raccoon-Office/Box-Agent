@@ -70,9 +70,15 @@ async def test_list_is_config_only_and_does_not_expose_connection_secrets(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("launch_env", "profile"), [
+    ({}, "ephemeral-isolated"),
+    ({"RACCOON_BROWSER_HOST_FILE": "/host/browser.json"}, "host-managed"),
+])
 async def test_inspect_browser_reports_current_headed_isolated_config(
     tmp_path,
     monkeypatch,
+    launch_env,
+    profile,
 ) -> None:
     config_path = tmp_path / "mcp.json"
     config_path.write_text(
@@ -81,6 +87,7 @@ async def test_inspect_browser_reports_current_headed_isolated_config(
                 "mcpServers": {
                     "playwright": {
                         "command": "node",
+                        "env": launch_env,
                         "args": [
                             "bootstrap.js",
                             "playwright-mcp.js",
@@ -105,7 +112,7 @@ async def test_inspect_browser_reports_current_headed_isolated_config(
     assert f"Browser automation config: {config_path}" in result.content
     assert "mode=headed" in result.content
     assert "isolated=true" in result.content
-    assert "profile=ephemeral-isolated" in result.content
+    assert f"profile={profile}" in result.content
     assert "executable=configured=true" in result.content
     assert "enabled=true" in result.content
     assert "not proof of the running process" in result.content
@@ -363,3 +370,47 @@ async def test_add_preserves_explicit_always_load_and_reports_pending_runtime(
     assert "pending" in result.content
     written = json.loads(config_path.read_text(encoding="utf-8"))
     assert written["mcpServers"]["core"]["alwaysLoad"] is True
+
+
+@pytest.mark.asyncio
+async def test_list_includes_credential_free_runtime_status_for_user_servers(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    config_path = tmp_path / "mcp.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "auth-mcp": {"url": "https://example.test/auth?token=secret-1"},
+                    "oauth-mcp": {"url": "https://example.test/oauth"},
+                    "broken-mcp": {"url": "https://example.test/broken"},
+                    "ok-mcp": {"command": "node", "args": ["ok.js"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "box_agent.tools.mcp_config_tool._resolve_write_target",
+        lambda: config_path,
+    )
+    monkeypatch.setattr(
+        "box_agent.tools.mcp_loader.get_user_mcp_runtime_statuses",
+        lambda: [
+            {"name": "auth-mcp", "owner": "user", "state": "failed", "auth_status": 401, "tool_count": 0},
+            {"name": "oauth-mcp", "owner": "user", "state": "connecting", "auth_status": None, "tool_count": 0, "awaiting_credential": True},
+            {"name": "broken-mcp", "owner": "user", "state": "failed", "auth_status": None, "tool_count": 0},
+            {"name": "ok-mcp", "owner": "user", "state": "connected", "auth_status": None, "tool_count": 2},
+        ],
+    )
+
+    result = await McpConfigTool().execute(action="list")
+
+    assert result.success is True
+    assert "may lag behind recent config edits until reload" in result.content
+    assert "auth-mcp [enabled] transport=url runtime=unauthorized" in result.content
+    assert "oauth-mcp [enabled] transport=url runtime=authorizing" in result.content
+    assert "broken-mcp [enabled] transport=url runtime=error" in result.content
+    assert "ok-mcp [enabled] transport=stdio runtime=connected(2 tools)" in result.content
+    assert "secret-1" not in result.content

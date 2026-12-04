@@ -3,7 +3,7 @@
 Box-Agent controls durable context growth at two boundaries:
 
 1. Tool results are persisted before they can dominate a later model request.
-2. Conversation history is summarized only when the next request approaches the model's effective input limit.
+2. Conversation history is compacted when the next request reaches the effective input limit or the provider rejects its length.
 
 The two mechanisms are deliberately separate. Tool-result storage is lossless at the storage layer: the complete result remains on disk while the model keeps a bounded head-and-tail working preview plus the recovery path. Context summarization is lossy, so it runs later and preserves a bounded working set.
 
@@ -14,13 +14,36 @@ inferences, subject to encoded-byte and provider request-body limits. Pixels sta
 outside durable message content; SessionLog records references and lifecycle
 metadata. See [Image context](IMAGE_CONTEXT.md) for the complete contract.
 
+Summary preflight reuses applicable API usage from the same route. An input count reported for the rejected main request takes precedence over earlier response usage. New instructions, images and tool schemas contribute their local token cost multiplied by the route’s calibration ratio. Trimming and retries retain the measurement and apply the net change in projected input, even after the message carrying usage has been cut. If the summary service reports a newer input count, the next retry uses that count and excludes the discarded summary output. With no applicable usage, and after compaction until fresh usage arrives, the runtime uses the calibrated local estimate of the complete request. For a known window it reserves 1,024 tokens of framing headroom and requires room for at least `min(8192, configured_output)` output tokens. The request and its instruction both use `max_tokens = min(configured_output, window − input − 1024)`. Tightening this number triggers another measurement of the rendered request. Clients with fixed output limits need room for the entire configured output. An undeclared output cap defaults to 8,192. With an unknown window, preflight uses the supplied session input limit.
+
+When an ACP prompt selects a model with a smaller safe input budget, Box-Agent
+prepares the full request against the target model before changing the session
+binding. If the request exceeds the budget, the previous session's summary
+route compacts the history with room for request assembly and any required
+Skill reading notice. Box-Agent then prepares the complete target request
+again. An unsuccessful target-budget check returns `MODEL_SWITCH_CONTEXT_PREPARATION_FAILED` and
+keeps the previous binding, original history and submitted user message with
+its attachments. The target model receives the request only after it passes
+this check.
+
+When required images cannot be adopted for an ordinary request, `ErrorEvent.error_code` is `INPUT_IMAGE_NOT_ADOPTED` (ACP `errorCode`). The original `INPUT_IMAGE_NOT_ADOPTED:required_image_unavailable_or_over_budget` message and `error_details.reason` remain available for diagnostics. Hosts should translate the code at display time and support older text-only records. Model-switch failures retain `MODEL_SWITCH_CONTEXT_PREPARATION_FAILED`.
+
+The same preflight applies when `session/resume`, `session/load`, or repeated
+`session/new` rebinds an existing live session with a smaller model (for example,
+while changing its execution profile). Restore keeps the accepted model and
+defers the requested binding to the next prompt, which may override that choice.
+Restore itself does not call a model. A cold restore without a live previous
+session has no previous client to reuse and retains the ordinary bounded
+compaction path with the supplied model.
+
 ## Request lifecycle
 
 ```text
 tool finishes
   -> persist its result and any session-owned image attachments
   -> append tool messages and attachment references
-  -> before the next LLM request, enforce the fresh-result aggregate budget
+  -> before the next main request, apply the aggregate budget to unsent results
+  -> flush any resulting edits to the Session Log and update live history
   -> select retained images and enforce image/request-body budgets
   -> reserve the request-only image cost from the text-history limit
   -> compact conversation history when necessary
@@ -49,7 +72,8 @@ from public ToolResult serialization, durable message content and ordinary
 AgentLogger history. Session traces and provider debug logs redact raw image
 payloads. A summary may receive still-active images when its model and budgets
 permit; summary calls do not advance the main-model inference counter or retire
-images merely because the summary provider has a smaller body limit.
+images merely because the summary provider has a smaller body limit. Once a user
+image moves behind the cut, its archived path lets the model reopen it on demand.
 
 An empty or discarded retry retains the same image age. An accepted, committed
 main-model response advances the counter, including tool-call responses within
@@ -57,14 +81,142 @@ a user turn. Other tools' transient overlays, and CUA with `persist_images: fals
 retain their one-request behavior. Session restore and history edits restore
 image occurrences together with their committed inference counter.
 
-Provider usage includes image input. The assistant message retains the numeric
-request-only token estimate, which is subtracted from the text-history estimate
-before adding the current request's overlay. Image cost is estimated from pixel
-dimensions; base64 length is used for transport budgets, not conversational text.
+Provider usage includes image input. The assistant message retains a numeric
+request-only estimate for usage recorded without a request snapshot. Snapshots
+also recognize request-only messages already covered by measured usage. The
+local context calculation uses image dimensions, and the transport budget uses
+the encoded byte length.
+
+## Large-table processing before context growth
+
+For CSV/TSV/Excel calculations, shared capability-gated guidance prefers a small
+schema/sample and data profile, then full-record processing with `execute_code`
+or an existing Python interpreter through `bash`. Parsing may be chunked, but
+sampling is not evidence of complete computation. Validate record counts,
+types, missing values, parse errors and task-specific reconciliation; never
+silently drop bad records. Return aggregates, validation results and bounded
+exceptions, then reopen saved outputs and verify their format and key totals.
+
+With file tools enabled, `validate_table` enforces a completion gate for existing
+local CSV/TSV inputs explicitly referenced by the current user turn. After read
+authorization it pins source SHA-256 and parses every original record to EOF,
+including superseded, cancelled and tail records. The declared contract must
+cover every column: required/nullable, text, integer, finite decimal with bounds
+and scale, date, boolean or explicit enum values.
+
+Source fingerprinting checks file identity, size and modification time across
+the open handle and path, and retains change-time checks between handle reads.
+On Windows, handle/path comparisons omit `ctime` because the two APIs can expose
+change time and creation time respectively; macOS/Linux retain that comparison.
+Full-file SHA-256 checks still reject changed input contents.
+
+User supplements received during a run add their explicitly referenced inputs to
+the same gate without discarding earlier receipts or relaxing the locked purpose.
+Quoted and Markdown paths are matched as whole paths, not as extra bare filenames.
+The CSV parser supports fields up to at least 16 Mi characters, retaining any
+higher process-wide allowance; parser errors still leave EOF coverage unverified.
+
+The default `profile="declared_fields"` applies the user's actual field rules,
+including legitimate negative amounts, revision zero or higher precision.
+Column names never select domain semantics. Explicit `profile="transaction_v1"`
+for matching order/refund requirements enforces required IDs, integer revision >= 1,
+finite nonnegative amount with at most two decimal places, status and present
+region/currency as enums, date as a date, and is_test as a boolean. These fields
+cannot be weakened to nullable/text. The selected profile is locked with the
+field contract and inherited by later calls; it cannot be downgraded after
+discovering invalid data.
+
+Receipts contain source/contract hashes, logical record counts, per-field counts
+and at most 20 error samples. Session Log events `table.inputs`, `table.validation`
+and `completion.check` retain audit evidence. Model claims and public result JSON
+cannot credit a gate. Missing receipts allow at most two repair prompts;
+incomplete scans, changed inputs, failed checks or exhausted repair attempts end
+with `COMPLETION_GATE_UNSATISFIED`. Scanned field contracts cannot be relaxed,
+and later turns must revalidate.
+
+Interactive user questions and plan-approval pauses retain pending checks.
+`completion.paused` stores capability-owned inputs, hashes, locked contracts,
+roles and scan receipts in Session Log; a reopened session restores them before
+adding any newly supplied inputs. An in-memory conversation uses a scoped
+checkpoint on its existing tools. Transcript text and public tool JSON are never
+replayed as validation evidence. Resumed checks recheck current file hashes;
+missing capabilities or unsupported checkpoints block completion. A terminal
+success, failure or cancellation closes the pending task with `completion.closed`,
+so an unrelated later task starts fresh. Only Session Log provides durable state.
+
+Declare `purpose` before the first scan: `diagnosis` only inspects/reports errors;
+`computation` requires valid inputs and is the initial default. Omitted later
+calls inherit the run's locked purpose. The `table.purpose` event records this
+decision; it cannot be changed after discovering invalid data. Both purposes
+still require every original input/field, EOF and hashes matching the validated version. Diagnosis
+must truthfully report findings and deliver/read back requested artifacts;
+computation additionally requires every input to be valid.
+
+For user-requested in-place edits/appends, declare `source_mode="edit_target"`
+on that file's first validation call, before writing. The default `input` role
+remains immutable, and roles cannot change after scanning starts. An edit target
+must first receive a complete original scan; the original receipt is retained.
+Each edited version must be fully rescanned with the declared field contract and the
+final version must be valid, even in diagnosis mode. A write without a new scan
+requests validation instead of treating an expected edit as irreparable source
+damage. Other input files retain their immutable hashes. This declaration must
+match the user's instruction; it does not authorize writes or prove edit intent,
+and normal tool permissions and producer write receipts remain unchanged.
+For schema-changing edits, declare `output_fields` alongside the original
+`fields` before the first scan. Both contracts are locked. Later calls can omit
+`fields` to inherit the applicable final contract; original and final scans must
+each cover every column and record.
+
+Pure file management uses explicit roles before the operation. `delete_target`
+without fields prepares deletion, even for a malformed CSV; completion requires
+the path to be absent. `replace_target` with the required final `fields` prepares
+whole-file replacement without processing old records; after writing, call
+the validator again to fully validate the new file. These preparation calls
+return `operation_ready=true`, `validation_complete=null`, `data_valid=null`,
+and record `table.file_operation`, not data-scan evidence. They retain the old
+hash but never certify the old data or authorize the actual write. Missing
+deletion or final validation blocks completion. Other inputs remain mandatory,
+and roles/contracts cannot be switched after declaration. These roles must
+match user instructions, not be used to skip validation of calculation inputs.
+
+For a rename or move, declare `source_mode="move_target"`, `destination_path`
+and the complete original `fields` before the first scan and before moving.
+The destination must be different and absent, and is locked with the contract.
+Both the declared absolute path and its resolved target are retained; the
+declared path must still resolve to that target before and after hashing,
+including after Session Log restore.
+Unlike deletion preparation, this call still scans every original field and
+record to EOF. After the authorized move, completion requires the original
+path to be absent and the destination to be readable, without replaced symlinks,
+with the full SHA-256 matching the original receipt. The existing computation
+or diagnosis validity rule still applies. Copying without removing the source,
+changing bytes, missing scans, or missing validation of other inputs blocks
+completion. The original receipt and destination survive an interactive pause
+and Session Log restore. This declaration neither moves a file nor changes
+writer permissions or chat-reference protection; it verifies an already
+completed move. A rename that also changes data is not covered by this role.
+
+For scan calls, tool `success` and `validation_complete` mean the validation ran completely.
+`data_valid` independently reports data quality, or `null` for an incomplete
+scan. A completed diagnosis can return `success=true, validation_complete=true,
+data_valid=false` and finish normally; the same invalid data still blocks a
+computation task. Legacy `valid` keeps its original meaning. Consumers must not
+use tool success as a substitute for data validity. Task termination,
+`completion.check`, and `table.validation` retain their separate outcomes.
+Purpose must match the user's task; this declaration neither infers user intent
+nor replaces business-delivery acceptance.
+
+This proves **whole-source validation against the declared contract**. Business
+meaning, allowed enums and bounds still come from task requirements; the gate
+does not infer them or prove subsequent calculations/output correctness. Compute
+and readback reconciliation remain necessary. Excel, paths discovered only in
+tool output and sessions without this tool are outside this gate. Plan approval
+and waiting for user input are not evidence of completed data processing.
+`read_file` pagination, JSONL policy, 600-second waits and 429 behavior are unchanged.
 
 ## Oversized tool-result storage
 
-`ToolResultStorage` in `box_agent/tool_result_storage.py` owns persistence, preview rendering, and per-conversation deduplication. The shared loop invokes it for both sequential and parallel tools; CLI and ACP do not duplicate this policy.
+`ToolResultStorage` in `box_agent/tool_result_storage.py` writes full results and builds previews. The shared CLI and ACP loop commits the chosen text to conversation history for both sequential and parallel tools.
 
 ### Immediate per-result check
 
@@ -72,7 +224,7 @@ The minimum shared model-facing result limit is 20,000 characters and scales wit
 
 The following results are not processed a second time:
 
-- a tool result whose `model_context` projection was actually selected is frozen by `tool_use_id`;
+- a tool result whose `model_context` projection was selected carries its budget exemption on the message itself;
 - `read_file`, `query_jsonl`, and `search_files` declare infinity and rely on line/character pagination, cursor/structured summarization, and result-count/character pagination respectively;
 - `bash` and `bash_output` also declare infinity because they already apply one 50,000-character 40% head + 60% tail truncation inside the tool.
 
@@ -82,13 +234,12 @@ When an eligible result exceeds the limit:
 
 - a string is saved as `.txt`;
 - an array containing only text blocks is serialized as formatted JSON and saved as `.json`;
-- files live under `~/.box-agent/sessions/<session>/tool-results/<tool_use_id>.<ext>`;
-- exclusive-create (`x`, equivalent to `wx`) prevents overwriting an existing result;
+- files live in the session's `tool-results/` directory, normally under `~/.box-agent/sessions/<session>/`;
 - a stable `<persisted-output>` head-and-tail preview replaces the model-facing content.
 
 The original result is preserved when it is below the limit, contains an image or any other non-text block, or cannot be persisted. Empty output is normalized to `(<Tool name> completed with no output)`; for Bash this is `(Bash completed with no output)`.
 
-Each `tool_use_id` receives one decision. A persisted replacement is cached and reused in later loop iterations, so the result is not written repeatedly. Results already present when a session is resumed are frozen and are not retroactively externalized.
+Each invocation starts with its own result, even when a provider reuses a tool call ID. The writer finishes a uniquely named file before publishing the usual `<tool_use_id>.<ext>` name. A collision with different bytes uses a content-hash suffix. If the filesystem cannot create the hard link, the preview points to the completed file under its unique name.
 
 Tools may still bound their own output for operational reasons. When they do, they pass the complete persistable text through `ToolResult.persistence_content`; only `ToolResultStorage` writes it. Bash uses this path for both successful and failed commands: the complete output is saved, while the model keeps the tool-generated head/tail plus the saved path instead of receiving a second generic 2,000-character head preview. Semantic `model_context` projections remain a separate tool concern; once selected, neither the immediate check nor the fresh aggregate budget processes them again.
 
@@ -116,15 +267,44 @@ For a self-bounded tool that supplies `persistence_content`, the body is labeled
 
 ### Aggregate fresh-result budget
 
-Before every LLM request, results first seen during the current conversation are checked against a contextual aggregate budget of `max(50,000, context_token_limit * 0.50)` characters. The pass:
+Before preparing the next main request, the kernel budgets eligible tool results
+after the last assistant message in the current projection. An injected user
+message leaves those results eligible. If cancellation, a step limit, or an
+ends-turn tool stops the loop after tool execution, the next turn or resumed
+session checks that same tail. A subsequent assistant message closes the batch.
+If a main request was already recorded and processing stopped before its
+assistant reply, replay uses the `request/header` sequence to recognize the
+tool messages already covered by that request. Their text stays stable even
+if disk writes recover or the budget shrinks on retry. In-memory sessions
+carry the same boundary on the submitted messages.
 
-1. Considers only fresh `tool_use_id` values.
-2. Excludes selected `model_context` projections, but still counts self-bounded tools whose per-result declaration is infinity. Infinity disables immediate per-result persistence; it does not exempt a parallel batch from the aggregate budget.
-3. Sorts eligible results from largest to smallest.
-4. Keeps a head-and-tail preview plus the recovery path, shrinking each preview according to the batch budget, and counts the wrapper's actual model-facing length.
-5. Persists and replaces the largest results until the actual remaining fresh content is at or below the budget.
+The durable `tool_result_budget_exempt` flag preserves selected semantic
+projections, tool-bounded results supplied with a complete payload, and final
+delivery notices. It stays in message metadata and is omitted from provider
+payloads. Existing `<persisted-output>` receipts, including the
+`Error: <persisted-output>` form, are also recognized on restore. Older logs can lack the flag.
+An unmarked semantic result in their unsent tail may receive the same budget
+check as ordinary text.
 
-Unsupported blocks and persistence failures remain unchanged. Since IDs are marked seen during the pass, later requests do not reconsider the same results. This handles a batch of parallel tool calls whose individual results are below the per-result limit but are too large together.
+The default aggregate budget is `max(50,000, context_token_limit * 0.50)`
+characters. A parallel batch can exceed it even when each page fits individually.
+The store takes the largest eligible text results first, persists their complete
+contents and counts each preview's actual length, including its recovery path.
+It stops when the batch fits or it exhausts the candidates. Multimedia results
+and results whose write fails retain their current content.
+
+For a logged session, the Session Log is the source of durable model history.
+Each budget rewrite appends one derived `tool/result` before the request.
+Its `surfaceOp` is `{"op":"replace","start":seq,"end":seq}` and
+`sourceEventSeqs` is `[seq]`, where `seq` identifies the active node at that
+message position. The event carries the new `data.message`, `data.surfaceDerived`
+set to `true`, and `data.edit.reason` set to `tool_result_budget`. The default
+store also records `persistedPath` and `originalChars` in `data.edit`.
+After flushing the edit, the kernel updates the live message. Replay yields the
+preview, while host history displays the original committed tool message once.
+Existing duplicate records in older logs are retained. A third-party session
+store can commit the full surface if it lacks single-message replacement. An
+in-memory run applies the same budget directly to its message list.
 
 ## Context-limit compaction
 
@@ -134,14 +314,16 @@ The Kernel supplies a `CompactionInput` to `CompactEnginePort`. The default
 engine delegates to the existing compression algorithm; it does not replace
 the request Context interface or introduce a second Skill loading policy.
 Inputs distinguish the tool catalog used for runtime-state recovery from the
-exact offered schemas used for estimation, and retain forced recovery and the
-summary-request input limit.
+exact offered schemas used for estimation. They also carry the offered schemas in
+request order for the summary, the available main-request prefix, the forced
+recovery flag, and the summary-request input limit.
 
 Context projects effective history before compaction. The engine calls the
 Kernel's `before_summary` callback before a summary attempt or deterministic
 fallback. The Kernel commits the returned surface and flushes it before changing
-live messages; request delivery/response callbacks and the one-retry input-budget
-rule are unchanged. Static and managed composition preserve supplied compactors,
+live messages. Ordinary requests that remain over budget after reprojection
+tighten the history budget and retry, with at most three compaction attempts per
+step. Request delivery/response callbacks remain unchanged. Static and managed composition preserve supplied compactors,
 including falsey instances. `CompactionOutcome` retains legacy tuple iteration;
 its limit flag must agree with its existing blocked mode.
 
@@ -150,63 +332,300 @@ its limit flag must agree with its existing blocked mode.
 The trigger is derived from the model's input budget:
 
 ```text
-autoCompactThreshold = 0.9 * (context_window - max_output_tokens)
+output_reserve = min(max_output_tokens, 20_000)
+autoCompactThreshold = int(0.8 * (context_window - output_reserve))
 ```
 
-`LLMConfig.context_token_limit` reserves the configured maximum output budget,
-then keeps 10% of the remaining input budget as headroom for estimation drift
-and the summary request.
+On a 180,000-token window, a configured output of 8,000 gives a threshold of
+137,600 tokens. Configured outputs of 20,000, 64,000, and 80,000 all give a
+threshold of 128,000 tokens. A 256,000-token window with a 64,000-token output
+limit gives a threshold of 188,800, and a 1,000,000-token window with a
+100,000-token output limit gives a threshold of 784,000.
+
+Before sending a main request with a known window, Box-Agent computes the
+available output from the projected input and 1,024 tokens of envelope headroom,
+with `output_reserve` as the floor. The request's output limit is the smaller of
+the applicable output allowance and that available capacity. OpenAI-compatible
+and Anthropic adapters apply the override to the current request only. Anthropic
+recomputes its thinking budget below the effective output limit. With an unknown
+window the request uses the configured allowance. Auxiliary requests still have
+their own output caps.
+
+Sub-agents use the same formula after their actual model has been selected.
+The default `sub_agent_token_limit` is `null` (automatic), with a positive
+explicit value acting only as an additional cap. Skill preflight, the child
+loop and fully prefetched batch requests all use that child's resolved budget;
+parallel siblings do not share a mutable derived limit.
 
 ACP model bindings may override both values with the selected model's
 `contextWindow` and `maxTokens`. The Agent derives its input limit when the
 session is created and recomputes it whenever the binding changes between
-turns. Missing binding capabilities fall back to `config.yaml`, which remains
-the capability source for user-configured model presets.
+turns. When the binding omits a capability, the Agent uses the applicable
+profile, client, catalog, or `config.yaml` values.
+
+Automatic routing also checks each candidate's input budget before ranking it.
+When the output limit is known, it uses the same `derive_context_token_limit`
+calculation, including any smaller output cap for that auxiliary call. A missing
+catalog output limit inherits the current client's output limit; if neither is
+known, routing retains the legacy 80% window budget. Candidates with no remaining
+input budget are excluded. If any candidate declares a context window, only
+candidates with known, sufficient capacity are eligible. An insufficient pool
+raises `AUTO_MODEL_CONTEXT_CAPACITY_EXCEEDED`; it never falls back to the largest
+insufficient window or to a candidate with unknown capacity. Entirely missing
+window metadata retains legacy routing with `context_capacity=unknown`; this
+does not establish capacity safety. Known-capacity diagnostics include
+`context_capacity=estimated` and `input_token_budget`. These checks use routing
+estimates and do not replace the full-request accounting and compaction below.
+If a capacity-checked model cannot be bound, `AUTO_MODEL_BINDING_FAILED` stops
+the call instead of silently inheriting the previous, unverified client budget.
+The resolved client also receives the selected candidate's known context window,
+so child loops apply that model's limit to the complete request after assembly.
+
+### Explaining a model-routing decision
+
+Lexical task signals separate clearly delimited translation source from the
+instruction. For example, translating a sentence containing “error” or “fixed”
+does not itself add a `debug` tag or require ability 3. This applies to direct
+Chinese/English translation requests with paired quotes or a single-line source
+after a colon. Additional analysis/fix actions, unclosed quotes, and ambiguous
+boundaries retain the original classification. Full request text, length
+thresholds, and token estimates are unchanged. Explicit image/tool/capability
+requirements and desktop thinking/expert signals still apply, as do manual
+bindings and session continuity rules.
+
+`resolve_model_client` emits `model.routing` records through the existing Python
+INFO logger and, when a session trace context is active, the session JSONL trace.
+ACP sends Python logs to stderr; the desktop host collects them in
+`box-agent-stderr.log` under its logs directory. Trace files use the existing
+`BOX_AGENT_SESSION_TRACE_DIR` / `log/sessions` location and retention policy;
+`BOX_AGENT_SESSION_TRACE_ENABLED=0` disables that trace transport. Other hosts
+must enable INFO logging to retain decisions made outside a trace context.
+
+Group records by `routing_id`. An Agent attempt records `decision`, followed by
+`bound`, `inherited`, or `binding_failed`; a rejected selection only records
+`decision`. `strategy` distinguishes child tasks and utility calls. Within a trace,
+the outer record also carries `session_id` and `turn_id`. The desktop's main-model
+selection uses `[local-agent] model routing` in its Electron log, with its own
+`routing_id` and `session_id`: `decision` is followed by `persisted` or
+`preparation_failed`. These IDs identify attempts within each engine, not one
+cross-process transaction. A selected candidate does not prove that a binding
+was saved or that a provider request succeeded.
+
+The versioned `decision` contains task tags, required ability, estimated input,
+capacity certainty, and up to 64 candidate summaries. `candidate_count` and
+`candidates_truncated` expose omissions; the selected candidate is always kept.
+For each candidate, inspect `input_token_budget`, `matched_tags`,
+`rejection_reasons`, and `score_breakdown`:
+
+| Field / reason | Meaning |
+| --- | --- |
+| `context_capacity`, `context_unknown`, `ability`, `vision` in `rejection_reasons` | Candidate failed the corresponding constraint; `score=null` means it did not enter ranking. |
+| `highest_score` | An eligible model won the existing score calculation. |
+| `catalog_order_tiebreak` | Eligible scores tied; the earlier catalog entry won. |
+| `previous_model_eligible` (desktop) | The current model still qualifies and was retained, even if another model scores higher. `minimum_ability_level` includes the current model's ability. |
+| `manual_model`, `no_auto_model_pool`, `task_context_not_supplied` | A fixed or existing binding was retained without a new automatic ranking. |
+| `no_context_candidate`, `no_ability_candidate`, `no_vision_candidate` | No candidate passed the relevant constraint. |
+
+Scores preserve the existing policy: 100 per matching tag, ability × 20 for
+non-simple tasks or ability × -5 for simple tasks, and 25 for a `fast` model on
+a simple task. The desktop also adds 2 for its catalog default. Constraint
+rejections take precedence over scores. For example, a model with a matching
+`code` tag and ability 3 scores 160; another ability-3 model without matching
+tags scores 60. A model with insufficient input capacity or ability cannot win
+by having more matching tags.
+
+Records project only these diagnostic fields: they do not copy the task text,
+file paths, credentials, full model bindings, or exception text. Model names and
+tags are bounded. Logging failures do not change routing outcomes. These records
+explain local policy and client preparation, not model quality or a gateway's
+eventual backend choice.
+
+See the [routing evaluation baseline](../test_workspace/README.md#自动路由评测基线2026-10-31)
+for offline policy checks and controlled comparisons of captured fixed-model and
+automatic runs. Reports keep observed routing decisions, actual model requests,
+and independent task outcomes separate.
 
 ### Estimating the next request
 
-Provider clients attach usage metadata to the assistant message produced by a real API response. Compaction finds the newest such message and computes its complete response context as:
+The counting identity consists of the provider protocol, API base URL and requested model. Session and ACP wrappers forward it. Clients bound to the same route share usage and calibration across output caps. A change of provider, endpoint or model isolates both. Older snapshots from the built-in wrappers can be matched by their original route hash when all three fields are known.
 
-```text
-input_tokens
-+ cache_creation_input_tokens
-+ cache_read_input_tokens
-+ output_tokens
-```
+The most recent available provider usage for the same route anchors the estimate.
+Anthropic's context count includes input, cache creation, cache reads, and output.
+OpenAI-compatible responses use `total_tokens` when present and otherwise sum input
+and output. Cache and reasoning details are already included in those counts.
+Input calibration requires an input count or a reported total and output count.
 
-It then estimates messages appended after that response conservatively. If no message has real API usage, the entire pending request—including tool schemas—is estimated with the larger of `characters / 4` and UTF-8 bytes `/ 3`. This avoids severe under-counting for CJK and other multibyte text.
+The next main request and first summary compare their projection with the request
+that produced the usage. Changes made before that request was sent are already
+accounted for. The runtime applies the calibrated net local cost of subsequent
+additions, removals and replacements, including temporary overlays and tool schemas.
+When the total includes the reply, only subsequent edits to that reply affect the delta.
+For the same route, the first summary starts from the main request budget and applies
+the net change in messages and schemas, including its instruction. An unchanged prefix
+retains the measured completion tokens. Fingerprint-only snapshots support append-only
+changes. If earlier input changed and its former cost is unavailable, the main request
+is estimated in full using the route calibration. Snapshotless in-memory usage deducts
+`request_only_input_tokens` and charges new messages and offered schemas.
+The runtime estimates the whole request when usage
+is absent, the route cannot be matched, or compaction has cleared the old usage.
+
+The Session Log keeps snapshot hashes and aggregate counts in private
+`contextUsage` metadata, along with a checksum bound to the response. Replay
+validates that metadata before reusing usage. The latest active snapshot is kept,
+and history revisions restore the corresponding checkpoint. A fully assembled
+request within budget can skip the separate history-only check, which avoids
+reserving room for appended content twice.
+
+The default local counter uses character classes, transitions, and repeated runs.
+For example, common Han characters cost about 1.07 tokens each, kana 0.77, and
+Hangul syllables 1.31. Latin letters, digits, punctuation, spaces, and newlines use
+different weights. Custom clients can supply a synchronous
+`estimate_text_tokens(text)` method. Image estimates still use dimensions. Skill
+text and regular text share the same counter.
+
+After each main response with reported input usage, the session divides actual
+input by the local estimate of that request and uses the resulting ratio directly.
+Each local estimate used for a window, threshold, output allowance or rebuilt history is
+`ceil(local_tokens × route_ratio)`. Measured usage is already in provider tokens.
+The summary route supplies its own ratio. The 15,000-token recent window, the
+2,000/10,000-token user archive quotas, the 5,000/25,000-token Skill quotas and
+the 12,000-token fallback allowance use local counts. A provider's
+context-length rejection can also supply an actual input count for calibration.
+The ratio starts at `1.0` and is held in memory for the session.
+
+The active client's window and matching catalog entry bound the run budget. ACP
+uses the binding's explicit `contextWindow` when present and adds it to the
+selected session catalog entry. Otherwise it uses the smallest applicable window
+from the profile, client, catalog, and startup configuration. A binding for a
+different model requires a known window. Profile output limits apply when host
+metadata omits them.
+
+The local counter approximates provider tokenization. Context accounting can
+also differ when the provider omits reasoning tokens from usage.
 
 ### Compacted message layout
 
-Compaction makes one summary request by appending a temporary `user` instruction to the exact existing message list. It does not serialize messages into a new prompt and does not split or roll the source. This preserves the complete provider message prefix so the summary request can reuse its KV cache. ACP resolves this call through the session model router and caps it at 4,096 output tokens. Automatic sessions may select only from the host-provided `autoRouting.models` pool, ranked by the summary task tags, ability, and context fit. Context fit uses the active Agent's safe input limit so a small-window utility model is not selected for a larger history. Explicitly selected sessions stay on that exact model; there is no independent lite-model switch. ACP ignores `autoRouting` when `routingMode=manual`, even if the host sends a stale or malformed pool. This applies to session, child-agent, and utility bindings; legacy builtin bindings without a routing mode retain pool-based routing. Other hosts may supply a dedicated summary client or fall back to the main client. Tools and thinking are disabled. The instruction requires a chronological list of every user message and places all structured analysis inside one `<summary>...</summary>` block, with an embedded nine-section output example. The response must consist of exactly one non-empty summary block; only its inner text is written after `Summary:` and the tags are discarded. The requested and locally enforced summary limit is 8,000 characters; if the rebuilt request still exceeds the safe input limit, the same summary is deterministically tightened to 4,000 and finally 2,000 characters without another provider call. If the call fails, is malformed, or returns empty output, an explicitly lossy deterministic bounded fallback is used. If the rebuilt request still exceeds the limit, the turn ends with a normal context-limit error; compaction does not invoke a domain recovery state machine.
+The first summary attempt appends a temporary `user` instruction to the projected
+history. It uses the available main-request system and message prefix and the same
+ordered tool schemas so the provider can reuse its KV cache. The request leaves
+`tool_choice` unset and disables thinking. Summary projection preserves the exact tool results from
+`get_skill` and its alias `skill_view`, including the page originally returned.
+Runtime-injected Skill references may be shortened, and request-only Skill bodies may require using projected
+history in place of the main request history. One-request transient follow-up
+payloads stay in the main request.
 
-The model output is wrapped in this synthetic `user` message:
+ACP resolves the summary client through the session model router.
+Automatic sessions choose from the host's `autoRouting.models` pool by task,
+ability, and context fit. Explicitly selected sessions stay on the selected model.
+`routingMode=manual` takes precedence over `autoRouting` for session, child, and
+auxiliary calls. Legacy builtin bindings without a routing mode can use the pool.
+Other hosts can supply a dedicated summary client or default to the main client.
+Each compaction uses its resolved client for all provider attempts. A summary
+model that differs from the main model still receives the ordered tool schemas.
+Cache reuse requires the same model and a matching prefix. The ACP session
+router still applies its 8,192-token cap when resolving the summary client.
+
+On the first attempt and every retry, the prompt asks the model to keep its
+entire reply, including the closing `</summary>` tag, within the actual
+`max_tokens` of that request. The closing
+`REMINDER` calls for one plain-text summary block and prohibits tool calls.
+The nine-section format includes all genuine
+user turns in chronological order and preserves the user's security constraints
+verbatim. Any next step follows the latest active request and quotes the recent
+conversation. Role markers inside assistant text carry no user authority. The
+runtime's summary instructions are outside the conversation being summarized.
+The summary must omit `<analysis>` blocks, system prompts, and credentials, mark
+facts that need source verification, and claim success only where the conversation
+proves it. The runtime writes the complete accepted body after `Summary:`.
+Accepted summaries have no character limit and remain intact during compaction.
+
+The compaction cut is the start of the newest continuous window of complete interactions. The window starts after the last node generated by the previous compaction, including its appended runtime records. Ordinary dates, tool descriptions and Skill catalogs inside the window stay at their original positions and count toward its 15,000-token budget. The newest assistant round in this interval is selected intact, including all of its tool results, even if it exceeds 15,000 local tokens. Any following user input stays with the round so the window remains continuous. Older groups fit only within the cumulative 15,000-token budget and the five-round limit. If the newest round alone exceeds the budget, the window includes no older groups. Later steps append new messages to the rebuilt prefix.
 
 ```text
-This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.
-
-Summary:
-<model-generated summary>
-
-Continue the conversation from where it left off. Do not acknowledge the summary, recap what was happening, or ask the user to repeat information solely because compaction occurred. If genuinely required information is still missing, use the normal user-input or decision tool. Otherwise, pick up the last task as if the break never happened.
+system
+summary message: model body and continuation instructions, [Earlier User Messages], Session Log hint
+recent messages after the cut, in original order
+[Invoked Skills]
+runtime state, restored tool descriptions and date when needed
 ```
 
-The rebuilt history is ordered as follows:
+In the native Session Log, a version-2 compaction starts with a durable
+`compaction/start` carrying `format: 2`. A retained Skill read that needs a
+receipt gets a single-node replace first. One `user/message` then replaces the
+prefix from the first active node through the node immediately before the cut.
+Its `sourceEventSeqs` lists the covered nodes in surface order. Unedited tail
+nodes keep their event sequences, image references and tool results. Replay
+expires their pre-compaction usage when it applies the head. Generated
+attachments follow the tail as ordinary appends tagged `compaction_node="appended"`.
 
-```text
-system message
-summary user message
-bounded recent messages
-runtime-state user message
-```
+The success record, `compaction/end`, carries the first retained sequence
+(`cutSeq`, null for an empty tail), the inclusive bounds of the last submitted
+summary input (`summaryInput`), ranges removed by summary-input trimming
+(`summaryOmitted`), estimates, retries and degradation. The kernel flushes the
+new surface and end record together before switching live messages to replay.
+A provider failure or rapid-refill stop closes the attempt with an error and
+stage. Each complete JSONL prefix remains replayable if the process stops
+between records. Host history reads original appends and filters generated
+nodes and derived edits. Legacy summary events and their copy brackets remain
+readable.
 
-Recent selection applies to user, assistant, and tool messages. Assistant tool calls stay grouped with their contiguous tool results. Selection targets at most 5 messages and 20,000 total characters, and the latest real user message is always retained verbatim. When the newest complete protocol group alone exceeds the character cap, compaction keeps the exact assistant tool calls, arguments, result IDs, ordering, and result count while replacing already-summarized assistant reasoning and tool-result bodies with bounded receipts. A request is blocked only when the remaining exact user text, tool-call arguments, system instructions, tool schemas, bounded summary, and runtime state still cannot fit.
+The summary message carries the full originals of earlier user entries in `earlier_user_messages` for replay and subsequent compactions. Its visible archive is chronological. Each ordinary entry has up to 2,000 local tokens, keeping both ends, and ordinary entries share 10,000 tokens. When the latest real user precedes the cut, its complete text and paths follow those entries, outside both quotas. When it falls inside the recent window it appears there once. Recent history may therefore start with an assistant.
 
-Compaction does not discover, reread, or replay recent files.
+An archived user entry lists each attached file. Images use the workspace path when available, then the absolute session image-store path. An unavailable image is marked explicitly. The original upload references and file facts stay in Session Log. Subsequent requests can reopen an archived image with `inspect_images` when needed. The recovery hint gives the absolute session log path and the available reader.
 
-Current goal, todo, and plan state are read through their explicit, side-effect-free `compaction_state` contract; compaction never invokes a normal tool call. Their combined runtime-state message is capped at 12,000 characters. SkillRuntime owns selection and versioned read facts. Context places selected or restored Skill bodies in ordinary request material, or they arrive through real reading-tool replies; it checks coverage against final visible text. Full Skill bodies are not pinned in the system message, and historical `get_skill` calls are never replayed. See [Skill Engine](design/skill-engine.md) for paging, source validation and request-commit behavior. Internal summary/runtime-state messages are excluded whenever control policy asks for the latest real user text.
+Goal, Plan, and Todo contribute through their side-effect-free `compaction_state`
+contract. The runtime shares the 12,000-character budget across the blocks in that
+order, leaving room for later blocks and passing along unused capacity.
 
-If the rebuilt request still exceeds the safe limit, the outcome is marked blocked instead of silently sending a known-oversized request.
+Compaction restores Skill text that the model actually received, newest delivery
+first. The live Skill's revision, source, and path must still match. The
+`[Invoked Skills]` message tells the model to treat these Skills as reference and
+avoid repeating one-time setup. Each section is capped at 5,000 tokens and the
+message at 25,000. A truncated body directs the model to `get_skill` for the rest.
+Stale Skills and Skills whose bodies do not fit retain name and path locators.
+The delivery ledger credits only visible ranges, in both append-only and ordinary
+contexts. A Skill already in an effective system suffix needs no duplicate
+attachment. Summary input preserves historical Skill tool results. Runtime-injected Skill bodies
+can become receipts. Ordinary request delivery retains its 100,000-character reference budget. [Skill Engine](design/skill-engine.md)
+
+### Fitting the compacted request
+
+After initial window selection, Box-Agent uses the following order to fit the
+rebuilt request. After each removal it rebuilds the projection, including Skill
+restoration, tool instructions, and the date, then re-estimates input tokens and
+stops as soon as the request fits the target.
+
+1. Drop the oldest complete assistant round. Move the cut forward and archive the real users that leave the recent window.
+2. Remove restored Skill bodies, oldest invocation first. Each locator retains its name, path and reread instructions.
+3. Remove ordinary visible user entries, oldest first. The newest real user and the model’s complete summary remain protected.
+4. Remove Todo, Plan and Goal in that order.
+
+The target is the hard input limit minus any requested headroom. Once optional material is exhausted, a result inside the hard limit can proceed. A result above it is `blocked`.
+
+### Summary retries and provider recovery
+
+Each compaction starts with one shared-prefix request and allows three shared retries in total. The last failure determines the next request.
+
+| Failure | Next action |
+| --- | --- |
+| Local input preflight or provider `context_length` | Remove the oldest eligible message group and check the remaining output room using the calibrated change in projected input. Stop at the first group boundary that fits. Keep tool calls with their results and preserve system messages, all real users, previous summaries and compaction metadata. If the provider rejects an input that passed preflight, drop one group and preflight again. |
+| Output limit reached before a complete summary | Ask for a complete rewrite including the closing tag. Quote the previous limit and the actual token allowance for this request. |
+| Tool call, ambiguous tags, empty or malformed summary | Append the strict format reminder. A single complete nonempty block is accepted on a length finish even if it has surrounding text. |
+| Connection, timeout, 429, 5xx, authentication, permission or other provider error | The model client applies its retry policy. The kernel ends the turn with the ordinary structured provider error. The prior message surface stays active. |
+
+After shared content retries, one independent request uses the same model, the latest trimmed source, a summary-only system instruction, strict formatting and no tools. Another content failure selects the local fallback. Preparing a shorter shared request consumes one retry slot, regardless of how many groups the local preflight removes. With no removable groups left, recovery proceeds to the independent request. Each new compaction starts with a fresh allowance, including the next step after a fallback.
+
+### Local fallback and Session Log recovery
+
+The fallback uses the most recent real user or summary as its anchor. It keeps a continuous suffix of complete assistant rounds after that anchor within 12,000 local tokens, newest first for selection and chronological for delivery. If the newest anchor has no subsequent interactions, the fallback includes the preceding anchor when available and uses the 12,000-token allowance for the interactions between the two anchors. An oversized newest group yields an empty suffix. The allowance applies only to interactions. Both cases use groups after the last generated compaction node. If the previous anchor was followed by a restored Skill or date, interactions preceding that restoration can be recovered from the log. The first retained group defines the cut. An adjacent anchor can stay in the original tail. An anchor before a gap moves into the fallback head, with its original text and attachment paths or its structured summary and archive. If the adjacent anchor is the very first surface node, the head takes its place so the replace covers a nonempty prefix.
+
+If input still exceeds the target, remove the oldest retained group first. If more space is needed, remove the preceding anchor. For a preceding summary, first remove its visible user entries from oldest to newest, including its latest entry, and then remove the whole summary if needed. A preceding real user message is removed as a unit. Finally, if the latest anchor is a summary, remove its older visible user entries while keeping its summary body and latest user entry. The latest anchor stays in the fallback. Skill bodies and Todo/Plan/Goal are restored only in summary mode.
+
+An omission adds one final runtime user message with `runtime_kind="compaction_notice"`. When the log and omitted seqs can both be located, it lists the ranges and the absolute `session.jsonl` path. Otherwise it just reports the omission. Only when earlier information is needed should the model query those ranges with `query_jsonl` or paginate with `read_file`. The fallback head and notice carry the union of earlier and newly omitted sequence ranges in `omitted_ranges`. Subsequent compactions read this field. With no omissions there is no final notice. Both summary and fallback write their head once. Older logs now replay workflow checkpoint and mid-turn update text at their original positions.
+
+A pre-output rejection of a main request permits two reactive compactions for that individual request. Any successful response renews the allowance, including a tool-call response without usage. Reported input can calibrate the route. The reported limit keeps its kind. A total window (input plus max_tokens, such as OpenAI `maximum context length`) tightens the input limit in provider tokens after the output reserve and also clamps max_tokens for the rest of the run. An input-only limit (such as `Range of input length should be [1, N]` or `maximum input length is N`) tightens only the input limit, without an output reserve, and never clamps max_tokens. Exhaustion returns `CONTEXT_INPUT_BUDGET_EXCEEDED` with `reactiveCompactionAttempts`. Partial output ends the request and is preserved.
+
+Rapid refills still count once per distinct step. Three consecutive refills within the next one to three steps end the turn with `CONTEXT_COMPACTION_THRASHING`. The summary retry budget lives only for one compaction. Events expose `summary_retries`, `head_truncated` and `summary_path`. The corresponding Session Log fields are `summaryRetries`, `headTruncated` and `summaryPath` (`shared`, `independent` or `deterministic`). The `degradation` object records `droppedRounds`, `droppedSkillBodies`, `droppedEarlierUsers` and `droppedRuntimeState`.
 
 ## Adjacent protections
 
@@ -216,9 +635,18 @@ Write/edit tool-call arguments remain verbatim until whole-history compaction su
 
 Direct regression coverage lives in:
 
-- `tests/test_tool_result_storage.py` for type handling, exclusive writes, previews, Read single-result opt-out, failures, deduplication, and aggregate ordering;
-- `tests/test_core.py` for pre-request enforcement, usage-plus-delta estimation, exact-prefix one-shot summarization, fallback estimation, bounded retention, and runtime-state restoration;
-- `tests/test_auth.py` for the derived threshold.
+- File-prefix recovery, stable event identity and end-record metadata are exercised by the [crash replay](../tests/test_compaction_crash_replay.py), [session log plan](../tests/test_session_log_compaction_plan.py) and [kernel commit](../tests/test_compaction_commit.py) tests.
+- `tests/test_tool_result_storage.py` for type handling, exclusive writes, previews, Read single-result opt-out, failures, reused IDs, and aggregate ordering.
+- `tests/test_tool_result_surface.py` for stable request prefixes across compaction and reopen, and original tool results in ACP history.
+- `tests/test_auth.py` and `tests/test_main_input_budget.py` for the derived threshold, model binding, and request output limits.
+- `tests/test_context_token_estimation.py` and `tests/test_session_log.py` for usage shapes, calibration, and replay.
+- `tests/test_context_compaction_retention.py` and `tests/test_core.py` for retention and runtime-state restoration.
+- `tests/test_compaction_budget_convergence.py` for degradation order, headroom,
+  archive replay, and reactive recovery.
+- `tests/test_compaction_resource_retention.py` for Skill restoration and reference coverage.
+- `tests/test_context_compaction_e2e.py`, `tests/test_context_compaction_recovery.py`, and `tests/test_error_messages.py` for summary preflight, retries, rapid refills, and provider errors.
+- `tests/test_compaction_session_log.py` for the recovery hint and restricted-mode
+  reads within the Box-Agent state directory.
 - `tests/test_image_inspection_tool.py`, `tests/test_multimodal_message_conversion.py`,
   `tests/test_session_trace.py`, and `tests/test_llm_debug_logging.py` for the
   request-only native image path, provider conversion, and payload redaction.

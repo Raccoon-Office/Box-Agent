@@ -64,6 +64,8 @@ class ToolRunContext:
     skill_reader: Callable[..., ToolResult] | None = None
     correction_observer: Callable[[str, ToolResult, str | None, str, dict, bool], CorrectionNotice | None] | None = None
     session_log: Any = None
+    completion_gates: dict[str, Any] = field(default_factory=dict)
+    managed_browser_click_requested: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,7 +103,11 @@ class ToolCallRecord:
     parallel: bool = False
     invoked: bool = False
     executed: bool = False
+    routed: bool = False
+    resolution_error: str | None = None
     hook_rejection: dict[str, Any] | None = None
+    artifact_evidence_text: str | None = None
+    artifact_evidence_files: tuple[Path, ...] = ()
 
 
 @dataclass(slots=True)
@@ -114,5 +120,6 @@ class ToolStepSummary:
     successful_tools: set[str] = field(default_factory=set)
     transient_blocks: list[dict[str, Any]] = field(default_factory=list)
     transient_tokens: int = 0
+    correction_notices: list[CorrectionNotice] = field(default_factory=list)
     repair_guidance: str | None = None
     search_guidance: str | None = None

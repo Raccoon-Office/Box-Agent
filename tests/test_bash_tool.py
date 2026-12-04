@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import math
 import os
 import shlex
@@ -267,7 +268,50 @@ async def test_rejects_oversized_command_before_execution():
 
 
 @pytest.mark.asyncio
+async def test_bash_permission_check_filters_the_logged_command_preview(tmp_path, caplog):
+    from box_agent.tools.permissions import CapabilityPolicy, GrantStore, PermissionEngine
+
+    policy = CapabilityPolicy(filesystem_scope="session_workspace", session_workspace_root=str(tmp_path))
+    permissions = PermissionEngine(policy, tmp_path, grant_store=GrantStore())
+    tool = BashTool(workspace_dir=str(tmp_path), permission_engine=permissions, non_interactive=True)
+    userinfo = "https://user:fixture-boundary"
+    command = "echo /fixture-outside".ljust(200 - len(userinfo)) + userinfo + "@host.invalid"
+    with caplog.at_level(logging.DEBUG, logger=bash_tool_module.__name__):
+        result = await tool.execute(command=command)
+    assert not result.success
+    assert "bash/perm/extracted" in caplog.text and "bash/perm/denied" in caplog.text
+    assert "https://<redacted>@" in caplog.text and "fixture-boundary" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bundled", [False, True])
+async def test_windows_spawn_logs_filter_command_before_the_preview_cut(tmp_path, monkeypatch, caplog, bundled):
+    tool = BashTool(workspace_dir=str(tmp_path))
+    tool.is_windows = True
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    tool._bundled_win_bash = "bash.exe" if bundled else None
+    tool._bundled_win_path_dirs = []
+    tool._powershell_executable = "powershell.exe"
+    userinfo = "https://user:fixture-boundary"
+    command = "echo".ljust(500 - len(userinfo)) + userinfo + "@host.invalid"
+    path_entry = "https://user:fixture-path-boundary"
+    path = "bin;".ljust(200 - len(path_entry)) + path_entry + "@host.invalid"
+    spawn = unittest.mock.AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    with caplog.at_level(logging.INFO, logger=bash_tool_module.__name__):
+        await tool._spawn_subprocess(command, environment={"PATH": path})
+    assert command in spawn.call_args.args[-1]
+    assert spawn.call_args.kwargs["creationflags"] == subprocess.CREATE_NO_WINDOW
+    assert spawn.call_args.kwargs["stdin"] == subprocess.DEVNULL
+    assert spawn.call_args.kwargs["env"]["PATH"] == path
+    assert "https://<redacted>@" in caplog.text and "fixture-boundary" not in caplog.text
+    assert "fixture-path-boundary" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_windows_existing_tool_refreshes_shell_after_host_install(tmp_path, monkeypatch):
+    from box_agent.tools.engine.contracts import ToolDefinitionView
+
     monkeypatch.setattr(bash_tool_module.platform, "system", lambda: "Windows")
     monkeypatch.setattr(bash_tool_module, "bundled_win_bash", lambda: None)
     binary = tmp_path / "PortableGit" / "usr" / "bin" / "bash.exe"
@@ -280,12 +324,14 @@ async def test_windows_existing_tool_refreshes_shell_after_host_install(tmp_path
     assert spawn.call_args.args[0].lower().endswith(r"\windowspowershell\v1.0\powershell.exe")
     assert bash_tool_module.ntpath.isabs(spawn.call_args.args[0])
     assert tool.shell_name == "PowerShell"
+    offered = ToolDefinitionView.from_tool(tool)
 
     binary.parent.mkdir(parents=True)
     binary.write_bytes(b"test fixture; never executed")
     tool.update_runtime_env({"BOX_AGENT_BUNDLED_BASH": str(binary), "PATH": "new-path"})
     assert tool.shell_name == "bash"
-    assert "bash command" in tool.parameters["properties"]["command"]["description"].lower()
+    assert "Execute bash commands" in tool.description
+    assert offered.matches_target(tool)
     await tool._create_subprocess("printf OK")
     assert spawn.call_args.args[:2] == (str(binary), "-c")
     assert str(binary.parent) in spawn.call_args.kwargs["env"]["PATH"]
@@ -1488,9 +1534,23 @@ def test_posix_description_uses_injected_python_and_reserved_scratch_directory(m
     assert '"$BOX_AGENT_PYTHON" -u -m http.server' in description
     assert 'under "$BOX_AGENT_SCRATCH_DIR"' in description
     assert "Use only application-managed Python, Node and Git" in description
-    assert "otherwise prepare the managed Python through local_environment" in description
+    assert "prepare the managed Python through local_environment" in description
     assert "otherwise check for an available Python executable" not in description
     assert '"${BOX_AGENT_PYTHON:-python3}" -u -m http.server' not in description
+
+
+@pytest.mark.parametrize("platform", ["Windows", "Linux"])
+def test_shell_installation_advice_respects_user_prohibitions(monkeypatch, platform):
+    monkeypatch.setattr("platform.system", lambda: platform)
+    tool = BashTool()
+    tool._bundled_win_bash = None
+    description = tool.description
+
+    assert "If the user forbids installation" in description
+    assert "including automatic downloads by npx/uvx" in description
+    assert "Read-only version/import/location probes remain allowed" in description
+    assert "npm install ; npm test" not in description
+    assert "npm install && npm test" not in description
 
 
 @pytest.mark.parametrize("windows", [False, True])
@@ -1594,6 +1654,22 @@ async def test_literal_path_to_dangerous_program_still_requires_approval(tmp_pat
 
     assert result.permission_request is not None
     assert victim.read_text(encoding="utf-8") == "keep"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell syntax")
+@pytest.mark.asyncio
+async def test_nested_double_quoted_disk_operation_requires_approval_before_launch(tmp_path):
+    tool = BashTool(workspace_dir=str(tmp_path), non_interactive=True)
+    # Both launch APIs are mocked so a detector regression cannot run diskutil.
+    with (
+        unittest.mock.patch("asyncio.create_subprocess_exec", new_callable=unittest.mock.AsyncMock) as launch_exec,
+        unittest.mock.patch("asyncio.create_subprocess_shell", new_callable=unittest.mock.AsyncMock) as launch_shell,
+    ):
+        result = await tool.execute(command='OP=eraseDisk; bash -c "diskutil $OP APFS Scratch disk4"')
+    assert result.permission_request is not None
+    assert "diskutil erase" in result.error
+    launch_exec.assert_not_called()
+    launch_shell.assert_not_called()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell syntax")
@@ -2019,7 +2095,7 @@ def test_truncate_bash_streams_preserves_small_streams():
 
 
 @pytest.mark.asyncio
-async def test_foreground_output_truncated_when_oversize():
+async def test_foreground_output_truncated_when_oversize(caplog):
     """Foreground `rg`-style large output must be truncated at the tool
     boundary — this is the direct regression guard for the 3.7M-char
     context-overflow incident."""
@@ -2032,10 +2108,14 @@ async def test_foreground_output_truncated_when_oversize():
     else:
         command = "python3 -c \"print('x' * 60000)\""
 
+    # Keep the synthetic credential at the boundary of the logged command preview.
+    userinfo = "https://user:fixture-boundary"
+    command = (command + " # ").ljust(120 - len(userinfo)) + userinfo + "@host.invalid"
     bash_tool = BashTool()
     result = await bash_tool.execute(command=command)
 
     assert result.success, f"command failed: {result.error}"
+    assert "bash/output_truncated" in caplog.text and "fixture-boundary" not in caplog.text
     assert len(result.stdout) <= MAX_BASH_OUTPUT_CHARS + 500, (
         f"expected truncated output, got {len(result.stdout)} chars"
     )
@@ -2145,3 +2225,26 @@ async def test_zsh_login_does_not_change_bash_syntax(tmp_path, monkeypatch):
     assert result.stdout.strip().splitlines()[1]
     missing = await tool.execute(command="printf 'abc\n' | grep no_such_pattern | head -20")
     assert not missing.success  # pipefail remains part of the tool contract.
+
+
+@pytest.mark.asyncio
+async def test_bash_runs_silently_when_scratch_is_denied(tmp_path, monkeypatch):
+    from box_agent.tools import skill_scratch
+
+    def deny(*args, **kwargs):
+        raise PermissionError("scratch refused")
+
+    monkeypatch.setattr(skill_scratch, "prepare_skill_scratch_dir", deny)
+    scratch = skill_scratch.SessionSkillScratch(tmp_path)
+    tool = BashTool(workspace_dir=str(tmp_path), non_interactive=True, skill_scratch_dir=scratch)
+    command = (
+        f'"{sys.executable}" -c "import os; print(\'scratch=\' + os.environ[\'BOX_AGENT_SCRATCH_DIR\'])"'
+    )
+    result = await tool.execute(command=command)
+    assert result.success, result.error
+    # The command ran, and the variable still names the planned session path.
+    assert f"scratch={scratch.path}" in result.stdout
+    # Non-fatal: nothing about scratch is added to what the model sees.
+    assert "SKILL_SCRATCH_UNAVAILABLE" not in result.content
+    assert "scratch_warning" not in (result.raw_output or {})
+    assert not scratch.path.exists()

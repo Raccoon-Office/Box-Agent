@@ -11,6 +11,7 @@ from datetime import datetime
 from itertools import count
 from typing import TYPE_CHECKING, Any
 
+from ..session_log import run_session_write
 from .base import Tool, ToolResult
 
 if TYPE_CHECKING:
@@ -95,6 +96,39 @@ def _plan_snapshot(plan: dict[str, Any] | None, *, action: str | None = None) ->
     return payload
 
 
+def _plan_snapshot_preview(plan: dict[str, Any], *, action: str | None = None) -> dict[str, Any]:
+    """Keep the plan-card schema; shorten narrative fields, never its identity."""
+    def text(value: str, limit: int) -> str:
+        value = str(value or "")
+        if len(value) > limit:
+            marker = "\n...[details omitted]...\n"
+            side = (limit - len(marker)) // 2
+            value = value[:side] + marker + value[-side:]
+        return value.encode("utf-8", errors="replace").decode("utf-8")
+
+    compact = {key: plan[key] for key in ("id", "status", "created_at", "updated_at") if key in plan}
+    compact.update({
+        key: text(plan.get(key, ""), 600 if key in {"objective", "scope"} else 200)
+        for key in ("title", "objective", "scope")
+    })
+    compact["steps"] = []
+    for key in ("verification", "risks", "assumptions"):
+        compact[key] = [text(value, 160) for value in plan.get(key, [])[:8]]
+    preview = _plan_snapshot(plan, action=action)
+    steps = plan.get("steps", [])
+    preview.update(plan=compact, preview=True, omitted_steps=len(steps))
+    for index, step in enumerate(steps[:64], start=1):
+        compact["steps"].append({
+            "id": step.get("id", str(index)), "title": text(step.get("title", ""), 160),
+            "details": text(step.get("details", ""), 512),
+        })
+        if len(json.dumps(preview, ensure_ascii=False).encode("utf-8")) > 48 * 1024:
+            compact["steps"].pop()
+            break
+    preview["omitted_steps"] = len(steps) - len(compact["steps"])
+    return preview
+
+
 class PlanStore:
     """Single-plan store for the current session."""
 
@@ -177,9 +211,9 @@ class PlanWriteTool(Tool):
     def description(self) -> str:
         return (
             "Publish a structured, user-visible plan for the current task. Use this "
-            "when the user asks for a plan/proposal, when the approach needs to be "
-            "shown before substantial work, or when the host UI should render a plan "
-            "card. This is not an execution progress tracker; use todo_write "
+            "when the user explicitly asks to plan first or to revise the current "
+            "execution plan, or when the host requires a plan card. For ordinary "
+            "requests, proceed with the task and use todo_write "
             "separately to track completed/in-progress/pending work. Do not use this "
             "for greetings, acknowledgements, approval replies, or short messages like "
             "ok, continue, confirmed, 好的, 收到, or 继续 unless they also contain a new "
@@ -268,8 +302,11 @@ class PlanWriteTool(Tool):
             normalized_action = "set"
 
         if normalized_action == "clear":
-            self._store.clear()
-            self._persist()
+            def clear_plan():
+                self._store.clear()
+                self._persist()
+
+            await run_session_write(self._session_log, clear_plan)
             return ToolResult(
                 success=True,
                 content="Cleared the current plan.",
@@ -288,21 +325,26 @@ class PlanWriteTool(Tool):
         if not normalized_title:
             return ToolResult(success=False, error="'title' is required for set.")
 
-        plan = self._store.set(
-            title=normalized_title,
-            objective=objective,
-            scope=scope,
-            status=status,
-            steps=steps,
-            verification=verification,
-            risks=risks,
-            assumptions=assumptions,
-        )
-        self._persist()
+        def set_plan():
+            plan = self._store.set(
+                title=normalized_title,
+                objective=objective,
+                scope=scope,
+                status=status,
+                steps=steps,
+                verification=verification,
+                risks=risks,
+                assumptions=assumptions,
+            )
+            self._persist()
+            return plan
+
+        plan = await run_session_write(self._session_log, set_plan)
         return ToolResult(
             success=True,
             content=f"Set plan #{plan['id']}: {plan['title']}",
             raw_output=_plan_snapshot(plan, action="set"),
+            raw_output_preview=_plan_snapshot_preview(plan, action="set"),
         )
 
 
@@ -340,6 +382,7 @@ class PlanReadTool(Tool):
             success=True,
             content=self._format_plan(plan),
             raw_output=_plan_snapshot(plan),
+            raw_output_preview=_plan_snapshot_preview(plan),
         )
 
     @staticmethod

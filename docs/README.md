@@ -19,6 +19,8 @@ contracts.
 | Review change history | [Change index](changes/README.md) | Same document |
 | Current published/unreleased state | [Release State](RELEASE_STATE.md) | Same document |
 | Third-party model API behavior | [Third-party API Compatibility](THIRD_PARTY_API_COMPATIBILITY.md) | Same document |
+| DSH migration capability inventory (design, not implemented) | — | [现有能力盘点与 DSH 迁移表](DSH_MIGRATION_INVENTORY_CN.md) |
+| Cross-engine behavior contracts (Box source baseline executed) | — | [首批行为集成测试基线](DSH_BEHAVIOR_BASELINE_CN.md) |
 
 ## Core runtime behavior
 
@@ -28,9 +30,11 @@ contracts.
 | Workflow ownership and third-party Skill recovery | [Workflow Ownership](WORKFLOW_OWNERSHIP.md) | Same document |
 | Flat sub-agent request and derived policy | [Sub-agent Delegation](SUB_AGENT_DELEGATION.md) | [子 Agent 委派](SUB_AGENT_DELEGATION_CN.md) |
 | Agent session and scoped plugin lifecycle | [Agent Session](AGENT_SESSION.md) | Same document |
+| Session shell selection and managed Python guidance (`session_assembly.py`, `tools/bash_tool.py`, `tools/runtime.py`, ACP environment refresh) | [Shell and managed runtime guidance](AGENT_SESSION.md#shell-and-managed-runtime-guidance) | Same document |
 | Persistent memory integration | [Memory Integration](MEMORY_INTEGRATION.md) | Same document |
 | Hosted login recovery | [Hosted login recovery](hosted-auth-recovery.md) | Same document |
 | Hosted web image search | [Web Image Search](WEB_SEARCH_IMAGE_SEARCH.md) | [联网文搜图](WEB_SEARCH_IMAGE_SEARCH_CN.md) |
+| Local video reading and desktop speech transcription | [Video Reading](VIDEO_READING.md) | Same document |
 | Controlled HTML PPTX compiler | [PPTX Architecture](PPTX_CONTROLLED_HTML_ARCHITECTURE.md) | [PPTX 架构](PPTX_CONTROLLED_HTML_ARCHITECTURE_CN.md) |
 | Controlled HTML PPTX development and extension | [PPTX Development Guide](PPTX_CONTROLLED_HTML_DEVELOPMENT.md) | [PPTX 开发与扩展手册](PPTX_CONTROLLED_HTML_DEVELOPMENT_CN.md) |
 
@@ -39,8 +43,11 @@ contracts.
 Start with the [ACP integration index](INTEGRATION.md), then open the specific
 wire contract:
 
+- [Structured input and selection policy](integration/acp-sdk-0.12.md#2a输入事实与-agent-职责): `input_context`,
+  `selection_context`, `database_context`, projection and idempotency.
 - [Host progress events](integration/host-progress-events.md): sub-agent, plan,
-  todo, goal, and other structured tool activity.
+  todo, goal, and other structured tool activity; session correlation for model
+  requests and MCP tool calls.
 - [Artifact protocol](ARTIFACT_PROTOCOL.md): generated file discovery and host
   rendering.
 - [Action Hint protocol](ACTION_HINT_PROTOCOL.md): model-generated navigation

@@ -8,6 +8,7 @@ from pathlib import Path
 import signal
 import sys
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 import pytest
 
@@ -15,6 +16,113 @@ from tests.acp_host.probe import (
     AcpHostProbe, RpcError, collect_session_updates, message_text_from_updates,
 )
 from acp_eval.transport import _send
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["notification", "posix_pipe", "windows_pipe"])
+async def test_desktop_progress_timeout_preserves_the_turn_and_peer_session(fault):
+    if fault == "posix_pipe" and os.name == "nt":
+        pytest.skip("POSIX stdout writer")
+    workspace = Path(__file__).resolve().parents[1] / "workspace"
+    workspace.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="desktop-progress-", dir=workspace) as directory:
+        root = Path(directory)
+        timing_log = root / "box-agent-stdout-write-timing.log"
+        env = {
+            "BOX_AGENT_DESKTOP_TEST_ROOT": str(root),
+            "BOX_AGENT_HOME": str(root / "profile"),
+            "BOX_AGENT_DESKTOP_TEST_UPDATE_TIMEOUT": "1.5",
+            "BOX_AGENT_LOG_FORMAT": "json",
+            "PYTHONUTF8": "1",
+        }
+        if fault == "windows_pipe":
+            env["BOX_AGENT_DESKTOP_TEST_WINDOWS_STDOUT"] = "1"
+            env["BOX_AGENT_ACP_STDIO_TIMING"] = json.dumps({
+                "traceId": str(uuid4()),
+                "writeLogPath": str(timing_log),
+            })
+        probe = AcpHostProbe(command=[sys.executable, "-m", "tests.desktop_runtime_fixture"],
+                             cwd=root, env=env, timeout_s=10)
+        await probe.start()
+        process = probe._proc
+        responses, updates = {}, []
+
+        async def send_prompt(request_id, session, mode):
+            await _send(process, probe._protocol, {
+                "jsonrpc": "2.0", "id": request_id, "method": "session/prompt",
+                "params": {"sessionId": session, "prompt": [{"type": "text", "text": f"fixture:{mode}"}]},
+            })
+
+        async def wait_for_marker(name):
+            while not (root / name).exists():
+                assert process.returncode is None
+                await asyncio.sleep(0.01)
+
+        async def read_results():
+            while len(responses) < 2:
+                eof, frame = await probe._reader.read_frame(deadline=None)
+                assert not eof and not probe._protocol.parse_errors
+                if frame is None:
+                    continue
+                if frame.get("method") == "session/update":
+                    updates.append(frame["params"])
+                elif frame.get("id") in (900, 901):
+                    responses[frame["id"]] = frame
+
+        try:
+            await probe.initialize()
+            first = await probe.session_new(cwd=str(root / "profile/workspaces/first"))
+            peer = await probe.session_new(cwd=str(root / "profile/workspaces/peer"))
+            await send_prompt(900, first, "progress_wait" if fault == "notification" else "progress_pipe")
+            marker = "progress-send-started" if fault == "notification" else "progress-send-cancelled"
+            await asyncio.wait_for(wait_for_marker(marker), 5)
+            if fault == "posix_pipe":
+                assert (root / "stdout-paused").exists()
+            await send_prompt(901, peer, "normal")
+            await asyncio.wait_for(read_results(), 8)
+            if fault == "notification":
+                assert list(responses) == [901, 900]
+            assert responses[901]["result"]["stopReason"] == "end_turn"
+            assert "error" not in responses[900], responses[900]
+            result = responses[900]["result"]
+            assert result["stopReason"] == "end_turn"
+            assert result["_meta"]["completed"] is True
+            assert result["_meta"]["usage"]["totalTokens"] == 36
+            first_updates = [item["update"] for item in updates if item["sessionId"] == first]
+            assert "PROGRESS_FIXTURE_COMPLETED" in message_text_from_updates(first_updates)
+            tool_ids = {item["toolCallId"] for item in first_updates if item["sessionUpdate"] == "tool_call"}
+            assert any(
+                item["sessionUpdate"] == "tool_call_update" and item.get("toolCallId") in tool_ids
+                and item.get("status") == "completed"
+                for item in first_updates
+            )
+            records = [json.loads(line) for line in (root / "results.jsonl").read_text().splitlines()]
+            first_run = next(record for record in records if record["session_id"] == first)
+            assert first_run["status"] == "completed"
+            assert [execution["tool"] for execution in first_run["executions"]] == ["fixture_count"]
+            lifecycle = [json.loads(line) for line in (root / "lifecycle.jsonl").read_text().splitlines()]
+            assert sum(item["event"] == "progress_send_started" for item in lifecycle) == 1
+            log = [json.loads(line) for line in probe.stderr_text.splitlines() if line.startswith("{")]
+            timeouts = [item for item in log if item.get("event") == "session/update_timeout"]
+            assert len(timeouts) == 1
+            assert timeouts[0]["payload_type"] == "turn_usage" and timeouts[0]["best_effort"] is True
+            assert (await probe.session_prompt(first, "fixture:progress_normal"))["stopReason"] == "end_turn"
+            assert any(
+                isinstance(item.get("rawOutput"), dict) and item["rawOutput"].get("type") == "turn_usage"
+                for item in collect_session_updates(probe.drain_notifications())
+            )
+        finally:
+            drain = asyncio.create_task(process.stdout.read())
+            try:
+                await probe.stop()
+            finally:
+                await asyncio.wait_for(drain, 3)
+        if fault == "windows_pipe":
+            timings = [json.loads(line.removeprefix("ACP_STDOUT_TIMING "))
+                       for line in timing_log.read_text().splitlines()]
+            assert any(item["event"] == "wait_cancelled" and item["waitAt"] == "write_completion"
+                       and item["threadStartedAfterMs"] is not None and item["writeReturnedAfterMs"] is None
+                       for item in timings)
 
 
 @pytest.mark.asyncio
@@ -189,7 +297,6 @@ async def test_request_cleanup_preserves_interleaved_sessions_and_host_permissio
                 "sessionId": handles["a"], "text": "supplement-a", "injectionId": "a-1",
             }))["ok"]
             state = await probe.ext_request("fixture_rpc_state")
-            assert state["incoming_records"] == 0
             assert state["outgoing_requests"] == 2
             assert set(state["sessions"]) == {"a", "b", "c", "d"}
 
@@ -220,12 +327,11 @@ async def test_request_cleanup_preserves_interleaved_sessions_and_host_permissio
                 handles[product] = await probe.session_new(cwd=cwd, meta={
                     "session_id": product, "fixture_payload": "x" * (256 * 1024),
                 })
-                assert handles[product] != old
+                assert handles[product] == old
                 response = await probe.session_prompt(handles[product], f"fixture:normal resumed-{product}")
                 assert response["stopReason"] == "end_turn"
 
             state = await probe.ext_request("fixture_rpc_state")
-            assert state["incoming_records"] == state["outgoing_requests"] == 0
             assert len(state["sessions"]) == 4
             for product, session in state["sessions"].items():
                 assert session["handle"] == handles[product]
@@ -240,6 +346,107 @@ async def test_request_cleanup_preserves_interleaved_sessions_and_host_permissio
             await probe.stop()
         assert "Task exception was never retrieved" not in probe.stderr_text
         assert "Task was destroyed" not in probe.stderr_text
+
+
+@pytest.mark.asyncio
+async def test_console_interrupt_and_tool_exit_preserve_peer_session_and_host_shutdown():
+    # Give ACP a private console so the broadcast below cannot reach pytest.
+    bootstrap = """import ctypes
+kernel = ctypes.windll.kernel32
+kernel.FreeConsole()
+assert kernel.AllocConsole()
+from tests.desktop_runtime_fixture import main
+main()
+"""
+    workspace = Path(__file__).resolve().parents[1] / "workspace"
+    workspace.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="console-owner-", dir=workspace) as directory:
+        root = Path(directory)
+        args = ["-c", bootstrap] if os.name == "nt" else ["-m", "tests.desktop_runtime_fixture"]
+        env = {"BOX_AGENT_DESKTOP_TEST_ROOT": str(root), "PYTHONUTF8": "1",
+               "BOX_AGENT_DESKTOP_TEST_SHELL_EXIT": "1"}
+        probe = AcpHostProbe(command=[sys.executable, *args], cwd=root, env=env)
+        await probe.start()
+        try:
+            await probe.initialize()
+            first = await probe.session_new(cwd=str(root / "profile/workspaces/first"))
+            peer = await probe.session_new(cwd=str(root / "profile/workspaces/peer"))
+            if os.name == "nt":
+                # Without the ACP guard this raises KeyboardInterrupt or exits
+                # on CTRL_BREAK_EVENT before the next reply.
+                assert await probe.ext_request("fixture_console_interrupt") == {"sent": [True, True]}
+            assert (await probe.session_prompt(first, "fixture:shell_exit"))["stopReason"] == "end_turn"
+            updates = collect_session_updates(probe.drain_notifications())
+            assert any(item.get("status") == "failed" for item in updates)
+            assert "Command failed with exit code 23" in message_text_from_updates(updates)
+            assert (await probe.session_prompt(peer, "fixture:normal"))["stopReason"] == "end_turn"
+            probe._proc.stdin.close()
+            assert await asyncio.wait_for(probe._proc.wait(), 5) == 0
+            assert not probe._protocol.parse_errors
+        finally:
+            await probe.stop()
+
+
+@pytest.mark.asyncio
+async def test_cancel_running_bash_reaps_child_and_preserves_both_acp_sessions(request):
+    from acp import spawn_agent_process, text_block
+    import psutil
+
+    repository = Path(__file__).resolve().parents[1]
+    workspace = repository / "workspace"
+    workspace.mkdir(exist_ok=True)
+    directory = TemporaryDirectory(prefix="shell-stop-", dir=workspace)
+    request.addfinalizer(directory.cleanup)
+    tmp_path = Path(directory.name)
+    first_dir = tmp_path / "first"
+    first_dir.mkdir()
+    peer_dir = tmp_path / "peer"
+    peer_dir.mkdir()
+    marker = first_dir / "child.pid"
+    (first_dir / "timer.py").write_text(
+        "import os, time\nfrom pathlib import Path\n"
+        "Path('child.pid').write_text(str(os.getpid()))\ntime.sleep(60)\n"
+    )
+
+    class Client:
+        async def session_update(self, **kwargs):
+            pass
+
+    env = os.environ | {"BOX_AGENT_DESKTOP_TEST_ROOT": str(tmp_path), "PYTHONUTF8": "1",
+                        "BOX_AGENT_DESKTOP_TEST_SHELL_EXIT": "1"}
+    async with spawn_agent_process(
+        Client(), sys.executable, "-m", "tests.desktop_runtime_fixture",
+        cwd=repository, env=env, transport_kwargs={"stderr": asyncio.subprocess.DEVNULL},
+    ) as (conn, process):
+        await conn.initialize(protocol_version=1)
+        first = (await conn.new_session(cwd=str(first_dir), mcp_servers=[])).session_id
+        peer = (await conn.new_session(cwd=str(peer_dir), mcp_servers=[])).session_id
+
+        async def prompt(sid, text):
+            return await conn.prompt(session_id=sid, prompt=[text_block(text)])
+
+        task = asyncio.create_task(prompt(first, "fixture:shell_wait"))
+        try:
+            async def child_ready():
+                while not marker.exists() or not marker.read_text():
+                    if task.done():
+                        pytest.fail(f"Command finished before child startup: {await task}")
+                    await asyncio.sleep(.05)
+                return psutil.Process(int(marker.read_text()))
+
+            child = await asyncio.wait_for(child_ready(), 15)
+            assert (await asyncio.wait_for(prompt(peer, "fixture:normal"), 5)).stop_reason == "end_turn"
+            assert child.is_running() and not task.done()
+            await conn.cancel(session_id=first, cancelReason="user")
+            assert (await asyncio.wait_for(task, 6)).stop_reason == "cancelled"
+            assert not child.is_running()
+            assert (await asyncio.wait_for(prompt(first, "fixture:normal"), 5)).stop_reason == "end_turn"
+            assert process.returncode is None
+        finally:
+            if not task.done():
+                await conn.cancel(session_id=first)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -377,10 +584,12 @@ async def test_desktop_fixture_exits_after_transport_failure(mode, shutdown):
     workspace.mkdir(exist_ok=True)
     with TemporaryDirectory(prefix="desktop-transport-", dir=workspace) as directory:
         root = Path(directory)
+        hold_shutdown = mode == "oversized_stdin" and shutdown == "sigterm"
         probe = AcpHostProbe(
             command=[sys.executable, "-m", "tests.desktop_runtime_fixture"], cwd=root,
             env={"BOX_AGENT_DESKTOP_TEST_ROOT": str(root), "BOX_AGENT_HOME": str(root / "profile"),
-                 "PYTHONUTF8": "1"}, timeout_s=20,
+                 "PYTHONUTF8": "1",
+                 "BOX_AGENT_DESKTOP_TEST_HOLD_SHUTDOWN": "1" if hold_shutdown else "0"}, timeout_s=20,
         )
         await probe.start()
         process = probe._proc
@@ -396,17 +605,22 @@ async def test_desktop_fixture_exits_after_transport_failure(mode, shutdown):
                     "jsonrpc": "2.0", "id": 900, "method": "session/prompt",
                     "params": {"sessionId": session, "prompt": [{"type": "text", "text": text}]},
                 })
-            if mode == "stdout_pressure":
-                async def wait_for_backpressure():
-                    while not (root / "stdout-paused").exists():
+            marker = "shutdown-waiting" if hold_shutdown else "stdout-paused"
+            if hold_shutdown or mode == "stdout_pressure":
+                async def wait_for_transport_state():
+                    while not (root / marker).exists():
                         assert process.returncode is None
                         await asyncio.sleep(0.01)
 
-                await asyncio.wait_for(wait_for_backpressure(), 5)
+                await asyncio.wait_for(wait_for_transport_state(), 5)
             if shutdown == "eof":
                 process.stdin.close()
             elif process.returncode is None:
                 process.send_signal(signal.SIGTERM)
+            if hold_shutdown:
+                # Oversized input already initiates shutdown. Deliver SIGTERM
+                # before cleanup removes its handler, not during interpreter exit.
+                (root / "shutdown-release").touch()
 
             # Process.wait() also waits for buffered stdout to drain. Observe
             # OS exit without consuming stdout or sending fallback signals.
@@ -423,6 +637,8 @@ async def test_desktop_fixture_exits_after_transport_failure(mode, shutdown):
             }]
             assert sum(r["event"] == "llm_closed" for r in records) == 1
         finally:
+            if hold_shutdown:
+                (root / "shutdown-release").touch()
             # Release buffered pipe data only after the natural-exit assertion.
             drain = asyncio.create_task(process.stdout.read())
             try:

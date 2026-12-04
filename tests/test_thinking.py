@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from tests.acp_helpers import acp_params
+
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -203,6 +205,19 @@ async def test_openai_request_no_extra_body_by_default(monkeypatch):
         ("SenseNova-Flash-Lite-test", False, None, "none"),
         ("SenseNova-Flash-Lite-test", True, None, "high"),
         ("SN-SenseNova-6-8-Flash-Lite", True, None, "max"),
+        (
+            "sensenova-flash-763b-v55-all-step1400-deepseek-v41-flash",
+            True,
+            None,
+            "high",
+        ),
+        (
+            "sensenova-flash-763b-v55-all-step1400-deepseek-v41-flash",
+            False,
+            None,
+            "none",
+        ),
+        ("sn-sensenova-v55-qwen-distill", True, None, "high"),
         (
             "SN-DeepSeek-V4-Pro",
             True,
@@ -715,6 +730,16 @@ async def test_sensenova_sdk_sends_reasoning_effort_in_wire_body(
         ("raccoon-405a1c", False, {}),
         ("sn-sensenova-6-8-flash-lite", True, {"reasoning_effort": "max"}),
         ("sn-sensenova-6-8-flash-lite", False, {"reasoning_effort": "none"}),
+        (
+            "sensenova-flash-763b-v55-all-step1400-deepseek-v41-flash",
+            True,
+            {"reasoning_effort": "high"},
+        ),
+        (
+            "sensenova-flash-763b-v55-all-step1400-deepseek-v41-flash",
+            False,
+            {"reasoning_effort": "none"},
+        ),
         ("kimi-k3", True, {"reasoning_effort": "max"}),
         ("kimi-k3", False, {"reasoning_effort": "low"}),
         ("sn-kimi-k3", True, {"reasoning_effort": "max"}),
@@ -898,6 +923,12 @@ def test_openai_response_parses_reasoning_aliases(reasoning_fields):
         ("https://xiaohuanxiong.com/api/web/llm/v2", "sn-deepseek-v4-pro", "reasoning_content"),
         ("https://code-stage.xiaohuanxiong.com/api/web/llm/v2", "sn-kimi-k3", "reasoning_content"),
         ("https://code-stage.xiaohuanxiong.com/api/web/llm/v2/", " SN-Kimi-K3 ", "reasoning_content"),
+        ("http://127.0.0.1:30000/v1", "sensenova-flash-763b-v55-all-step1400-deepseek-v41-flash", "reasoning_content"),
+        ("https://api.custom-sglang.internal/v1", "SenseNova-V6-Pro", "reasoning_content"),
+        ("https://api.deepseek.com/v1", "deepseek-reasoner", "reasoning_content"),
+        ("https://other.example/v1", "sn-deepseek-v4-flash", "reasoning_content"),
+        ("https://openrouter.ai/api/v1", "deepseek/deepseek-r1", "reasoning_details"),
+        ("https://sub.openrouter.ai/api/v1", "sensenova-v6", "reasoning_details"),
         ("https://xiaohuanxiong.com/api/web/llm/v2", "sn-glm-5-3", "reasoning_details"),
         ("https://xiaohuanxiong.com/api/web/llm/v2", "raccoon-8c4485", "reasoning_details"),
         ("https://xiaohuanxiong.com/api/web/llm/v2", "sn-kimi-k3", "reasoning_details"),
@@ -1043,7 +1074,7 @@ async def test_run_agent_loop_forwards_thinking_flag():
 @pytest.mark.asyncio
 async def test_acp_new_session_reads_deep_think(tmp_path):
     class _Conn:
-        async def sessionUpdate(self, payload):
+        async def session_update(self, session_id, update, **meta):
             pass
 
     class _LLM:
@@ -1058,15 +1089,15 @@ async def test_acp_new_session_reads_deep_think(tmp_path):
     )
     agent = BoxACPAgent(_Conn(), config, _LLM(), [], "base")
 
-    session = await agent.newSession(
-        SimpleNamespace(
+    session = await agent.new_session(
+        **acp_params(SimpleNamespace(
             cwd=str(tmp_path),
             field_meta={
                 "session_mode": "general",
                 "deep_think": True,
                 "execution_profile": "fast",
             },
-        )
+        ))
     )
     state = agent._sessions[session.sessionId]
     assert state.thinking_enabled is True
@@ -1077,7 +1108,7 @@ async def test_acp_new_session_reads_deep_think(tmp_path):
 @pytest.mark.asyncio
 async def test_acp_new_session_default_no_deep_think(tmp_path):
     class _Conn:
-        async def sessionUpdate(self, payload):
+        async def session_update(self, session_id, update, **meta):
             pass
 
     class _LLM:
@@ -1090,8 +1121,8 @@ async def test_acp_new_session_default_no_deep_think(tmp_path):
     )
     agent = BoxACPAgent(_Conn(), config, _LLM(), [], "base")
 
-    session = await agent.newSession(
-        SimpleNamespace(cwd=str(tmp_path), field_meta={"session_mode": "general"})
+    session = await agent.new_session(
+        **acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={"session_mode": "general"}))
     )
     state = agent._sessions[session.sessionId]
     assert state.thinking_enabled is False
@@ -1105,7 +1136,7 @@ async def test_acp_run_turn_uses_agent_facade_with_deep_think(tmp_path, monkeypa
     from box_agent.events import DoneEvent, StopReason
 
     class _Conn:
-        async def sessionUpdate(self, payload):
+        async def session_update(self, session_id, update, **meta):
             pass
 
     class _LLM:
@@ -1120,11 +1151,11 @@ async def test_acp_run_turn_uses_agent_facade_with_deep_think(tmp_path, monkeypa
     )
     agent = BoxACPAgent(_Conn(), config, _LLM(), [], "base")
 
-    session = await agent.newSession(
-        SimpleNamespace(
+    session = await agent.new_session(
+        **acp_params(SimpleNamespace(
             cwd=str(tmp_path),
             field_meta={"session_mode": "general", "deep_think": True},
-        )
+        ))
     )
     state = agent._sessions[session.sessionId]
 
@@ -1138,10 +1169,10 @@ async def test_acp_run_turn_uses_agent_facade_with_deep_think(tmp_path, monkeypa
     monkeypatch.setattr(state.agent, "run_events", fake_run_events)
 
     await agent.prompt(
-        SimpleNamespace(
+        **acp_params(SimpleNamespace(
             sessionId=session.sessionId,
             prompt=[{"type": "text", "text": "hi"}],
-        )
+        ))
     )
 
     options = captured["options"]

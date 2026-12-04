@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from .argument_limits import MAX_GENERATED_BODY_CHARS, RECOMMENDED_GENERATED_BODY_CHARS
 from .base import Tool, ToolInvocationContext, ToolResult
-from .file_change_receipts import before_write, destination_lock, file_change_result
+from .file_change_receipts import abefore_write, destination_lock, file_change_result
 from .file_tools import _resolve_from_active_root
 from .safety import backup_file, builtin_skill_write_error, validate_path_in_workspace
 
@@ -42,6 +42,7 @@ class StagedFileWriteTool(Tool):
         allow_full_access: bool = True,
         permission_engine: PermissionEngine | None = None,
         relative_root_dir: str | None = None,
+        builtin_skills_dir: Path | None = None,
     ) -> None:
         self.workspace_dir = Path(workspace_dir).absolute()
         self.relative_root_dir = (
@@ -49,6 +50,7 @@ class StagedFileWriteTool(Tool):
         )
         self.allow_full_access = allow_full_access
         self._perm = permission_engine
+        self._builtin_skills_dir = builtin_skills_dir
         self._writes: dict[str, _StagedWrite] = {}
         self._staging_dir = self.relative_root_dir / ".box-agent-staging"
         self._cleanup_stale_files()
@@ -143,7 +145,7 @@ class StagedFileWriteTool(Tool):
             if action == "append_file":
                 return self._append_file(write_id, chunk_index, path)
             if action == "commit":
-                return self._commit(write_id, expected_chunks, expected_sha256)
+                return await self._commit(write_id, expected_chunks, expected_sha256)
             if action == "abort":
                 return self._abort(write_id)
             return ToolResult(success=False, error=f"Unknown staged file action: {action}")
@@ -158,7 +160,7 @@ class StagedFileWriteTool(Tool):
         )
 
     def _permission_error(self, path: Path, capability: str) -> ToolResult | None:
-        if capability == "filesystem.write" and (error := builtin_skill_write_error(path)):
+        if capability == "filesystem.write" and (error := builtin_skill_write_error(path, self._builtin_skills_dir)):
             return ToolResult(success=False, error=error)
         if self._perm:
             decision = self._perm.check(
@@ -349,7 +351,7 @@ class StagedFileWriteTool(Tool):
             },
         )
 
-    def _commit(
+    async def _commit(
         self,
         write_id: str | None,
         expected_chunks: int | None,
@@ -384,10 +386,10 @@ class StagedFileWriteTool(Tool):
             )
         if error := self._permission_error(state.target, "filesystem.write"):
             return error
+        before = await abefore_write(state.target)
         state.target.parent.mkdir(parents=True, exist_ok=True)
         if state.target.exists():
             backup_file(state.target)
-        before = before_write(state.target)
         os.replace(state.temporary, state.target)
         self._writes.pop(resolved_write_id, None)
         result = ToolResult(

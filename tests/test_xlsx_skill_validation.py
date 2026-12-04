@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import importlib.util
+import os
+import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -136,3 +140,61 @@ def test_xlsx_skill_resolves_validator_to_an_executable_absolute_path() -> None:
 
     assert skill is not None
     assert str(VALIDATOR_PATH) in skill.content
+
+
+def test_loaded_xlsx_skill_explains_keyword_only_export_and_chained_failure() -> None:
+    loader = SkillLoader(REPO_ROOT / "box_agent" / "skills")
+    loader.discover_skills()
+    skill = loader.get_skill("xlsx")
+
+    assert skill is not None
+    assert 'sheet_name="关键结论"' in skill.content
+    assert "Series.to_excel()" in skill.content
+    assert "keyword-only" in skill.content
+    assert "At least one sheet must be visible" in skill.content
+    assert "fix the first write failure" in skill.content
+
+
+def test_xlsx_skill_export_example_round_trips_named_sheets(tmp_path: Path) -> None:
+    """Execute the delivered example, including against a host-managed Python.
+
+    BOX_AGENT_TEST_PYTHON can select the desktop runtime without installing test
+    dependencies into it. The default exercises the development environment.
+    """
+    loader = SkillLoader(REPO_ROOT / "box_agent" / "skills")
+    loader.discover_skills()
+    skill = loader.get_skill("xlsx")
+    assert skill is not None
+    section = skill.content.split("#### Multiple-sheet export example", 1)[1]
+    match = re.search(r"```python\n(.*?)\n```", section, re.DOTALL)
+    assert match is not None
+
+    program = """
+import sys
+import pandas as pd
+from openpyxl import load_workbook
+
+df = pd.DataFrame({"姓名": ["学生甲", "学生乙"], "总分": [495, 448]})
+summary = pd.DataFrame({"指标": ["进步最大"], "结果": ["学生甲"]})
+exec(compile(sys.argv[1], "xlsx-skill-example", "exec"))
+workbook = load_workbook("analysis.xlsx", read_only=True, data_only=True)
+try:
+    assert workbook.sheetnames == ["成绩明细", "关键结论"]
+    assert list(workbook["成绩明细"].values) == [
+        ("姓名", "总分"), ("学生甲", 495), ("学生乙", 448),
+    ]
+    assert list(workbook["关键结论"].values) == [
+        ("指标", "结果"), ("进步最大", "学生甲"),
+    ]
+finally:
+    workbook.close()
+print("pandas", pd.__version__, "named-sheet export passed")
+"""
+    result = subprocess.run(
+        [os.environ.get("BOX_AGENT_TEST_PYTHON", sys.executable), "-c", program, match.group(1)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

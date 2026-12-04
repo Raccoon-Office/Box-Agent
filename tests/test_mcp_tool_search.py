@@ -1547,3 +1547,337 @@ def test_sync_mcp_registrations_restore_stable_fallbacks() -> None:
     assert tool_list == [crm]
     sync_mcp_tool_list(tool_list, [], list_fallbacks)
     assert tool_list == [stable]
+
+
+@pytest.mark.asyncio
+async def test_tool_search_surfaces_unready_custom_mcp_statuses_without_leaking_secrets() -> None:
+    catalog = MCPToolCatalog()
+    activated: OrderedDict[str, ActivatedMCPTool] = OrderedDict()
+    statuses = [
+        {
+            "name": "acme-crm",
+            "owner": "user",
+            "state": "failed",
+            "auth_status": 401,
+            "tool_count": 0,
+            "description": "Internal CRM customer lookup",
+            "error": "HTTP 401 https://secret.acme.internal?token=secret-token",
+        },
+        {
+            "name": "legacy-erp",
+            "owner": "user",
+            "state": "failed",
+            "auth_status": None,
+            "tool_count": 0,
+            "description": "ERP orders",
+            "error": "Connection refused 10.0.0.5:9000",
+        },
+        {
+            "name": "slow-bi",
+            "owner": "user",
+            "state": "connecting",
+            "auth_status": None,
+            "tool_count": 0,
+            "description": "BI dashboard",
+        },
+        {
+            "name": "muted-wiki",
+            "owner": "user",
+            "state": "disabled",
+            "auth_status": None,
+            "tool_count": 0,
+            "description": "Team wiki",
+        },
+        {
+            "name": "empty-hook",
+            "owner": "user",
+            "state": "connected",
+            "auth_status": None,
+            "tool_count": 0,
+            "description": "Webhook helper",
+        },
+        {
+            "name": "ready-custom",
+            "owner": "user",
+            "state": "connected",
+            "auth_status": None,
+            "tool_count": 3,
+            "description": "Ready custom server",
+        },
+        {
+            "name": "pkulaw",
+            "owner": "connector",
+            "state": "failed",
+            "auth_status": 401,
+            "tool_count": 0,
+            "description": "Connector server should be excluded",
+        },
+    ]
+    search = ToolSearchTool(
+        catalog,
+        activated,
+        user_mcp_status_provider=lambda: statuses,
+    )
+
+    auth_result = await search.execute(queries=["crm"])
+    auth_payload = json.loads(auth_result.content)
+    assert auth_result.success is True
+    assert auth_payload["mcp_server_statuses"] == [
+        {
+            "server_name": "acme-crm",
+            "owner": "user",
+            "status": "unauthorized",
+            "reason_code": "AUTH_REQUIRED",
+            "action": "reauthorize",
+            "description": "Internal CRM customer lookup",
+        }
+    ]
+    assert "secret-token" not in auth_result.content
+    assert "secret.acme.internal" not in auth_result.content
+
+    err_payload = json.loads((await search.execute(server_name="legacy-erp")).content)
+    assert err_payload["mcp_server_statuses"] == [
+        {
+            "server_name": "legacy-erp",
+            "owner": "user",
+            "status": "error",
+            "reason_code": "CONNECTION_FAILED",
+            "action": "retry",
+            "description": "ERP orders",
+        }
+    ]
+    assert "10.0.0.5" not in json.dumps(err_payload)
+
+    connecting_payload = json.loads((await search.execute(server_name="slow-bi")).content)
+    assert connecting_payload["mcp_server_statuses"][0]["status"] == "connecting"
+    assert connecting_payload["mcp_server_statuses"][0]["action"] == "wait"
+    assert "still connecting" in connecting_payload["notice"]
+    assert "authorize" not in connecting_payload["notice"]
+
+    disabled_payload = json.loads((await search.execute(server_name="muted-wiki")).content)
+    assert disabled_payload["mcp_server_statuses"][0]["status"] == "disabled"
+    assert disabled_payload["mcp_server_statuses"][0]["action"] == "enable"
+
+    empty_payload = json.loads((await search.execute(server_name="empty-hook")).content)
+    assert empty_payload["mcp_server_statuses"][0]["reason_code"] == "EXECUTION_UNAVAILABLE"
+
+    # Connected servers with tools and non-user owners are never reported as unready custom MCPs.
+    assert "mcp_server_statuses" not in json.loads((await search.execute(server_name="ready-custom")).content)
+    assert "mcp_server_statuses" not in json.loads((await search.execute(server_name="pkulaw")).content)
+    assert "mcp_server_statuses" not in json.loads((await search.execute(tool_names=["acme-crm"])).content)
+    assert "mcp_server_statuses" not in json.loads((await search.execute(connector="pkulaw")).content)
+
+    # Generic words or unrelated MCP queries must not trigger false-positive custom MCP fallbacks.
+    for unrelated in (["数据分析工具"], ["playwright mcp"], ["file helper"]):
+        unrelated_payload = json.loads((await search.execute(queries=unrelated)).content)
+        assert "mcp_server_statuses" not in unrelated_payload
+
+    # Explicit custom MCP query surfaces bounded unready custom MCP statuses.
+    generic_payload = json.loads((await search.execute(queries=["自定义 mcp"])).content)
+    assert len(generic_payload["mcp_server_statuses"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_tool_search_preserves_catalog_loading_when_only_connecting_custom_mcps_match() -> None:
+    catalog = MCPToolCatalog()
+    catalog.mark_loading()
+    search = ToolSearchTool(
+        catalog,
+        OrderedDict(),
+        local_tools_provider=lambda: (),
+        user_mcp_status_provider=lambda: [
+            {
+                "name": "my-browser",
+                "owner": "user",
+                "state": "connecting",
+                "auth_status": None,
+                "tool_count": 0,
+                "description": "browser automation",
+            },
+            {
+                "name": "sales-bi",
+                "owner": "user",
+                "state": "connecting",
+                "auth_status": None,
+                "tool_count": 0,
+                "description": "sales data",
+            },
+        ],
+    )
+
+    result = await search.execute(queries=["browser screenshot"])
+    payload = json.loads(result.content)
+    assert result.success is False
+    assert payload["state"] == "catalog_loading"
+    assert payload["mcp_state"] == "loading"
+    assert payload["mcp_server_statuses"] == [
+        {
+            "server_name": "my-browser",
+            "owner": "user",
+            "status": "connecting",
+            "action": "wait",
+            "description": "browser automation",
+        }
+    ]
+    assert "still loading" in payload["notice"]
+    assert "authorize" not in payload["notice"]
+
+    # Unrelated generic queries during loading stay clean catalog_loading without false positives.
+    for unrelated in (["数据分析工具"], ["playwright mcp"]):
+        unrelated_result = await search.execute(queries=unrelated)
+        unrelated_payload = json.loads(unrelated_result.content)
+        assert unrelated_result.success is False
+        assert unrelated_payload["state"] == "catalog_loading"
+        assert "mcp_server_statuses" not in unrelated_payload
+
+
+@pytest.mark.asyncio
+async def test_tool_search_returns_custom_mcp_status_while_catalog_is_loading() -> None:
+    catalog = MCPToolCatalog()
+    catalog.mark_loading()
+    search = ToolSearchTool(
+        catalog,
+        OrderedDict(),
+        local_tools_provider=lambda: (),
+        user_mcp_status_provider=lambda: [
+            {
+                "name": "acme-crm",
+                "owner": "user",
+                "state": "failed",
+                "auth_status": 401,
+                "tool_count": 0,
+            }
+        ],
+    )
+
+    result = await search.execute(queries=["acme"])
+    payload = json.loads(result.content)
+    assert result.success is True
+    assert payload["state"] == "partial_catalog_loading"
+    assert payload["mcp_state"] == "loading"
+    assert payload["mcp_server_statuses"][0]["server_name"] == "acme-crm"
+    assert payload["mcp_server_statuses"][0]["status"] == "unauthorized"
+    assert "Other MCP servers are still loading" in payload["notice"]
+    assert "retry tool_search" in payload["notice"]
+
+
+@pytest.mark.asyncio
+async def test_tool_search_distinguishes_host_oauth_awaiting_credential_from_connecting(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    config_path = tmp_path / "mcp.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "oauth-crm": {
+                        "url": "https://crm.example.test/mcp",
+                        "type": "streamable_http",
+                        "description": "OAuth CRM workspace",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(
+        "BOX_AGENT_USER_MCP_CREDENTIAL_TARGETS",
+        json.dumps(
+            {
+                "oauth-crm": {
+                    "url": "https://crm.example.test/mcp",
+                    "type": "streamable_http",
+                    "description": "OAuth CRM workspace",
+                }
+            }
+        ),
+    )
+    monkeypatch.setattr(mcp_loader, "_mcp_status", {})
+    monkeypatch.setattr(mcp_loader, "_mcp_server_definitions", {})
+    monkeypatch.setattr(mcp_loader, "_mcp_runtime_credentials", {})
+    monkeypatch.setattr(mcp_loader, "_mcp_credential_targets", {})
+
+    await mcp_loader.load_mcp_tools_async(config_path=str(config_path))
+    try:
+        # External mcp/status keeps connecting state while user runtime summary marks awaiting_credential.
+        raw_status = next(item for item in mcp_loader.get_mcp_status() if item["name"] == "oauth-crm")
+        assert raw_status["state"] == "connecting"
+
+        search = ToolSearchTool(
+            MCPToolCatalog(),
+            OrderedDict(),
+            user_mcp_status_provider=mcp_loader.get_user_mcp_runtime_statuses,
+        )
+        result = await search.execute(queries=["crm"])
+        payload = json.loads(result.content)
+        assert result.success is True
+        assert payload["mcp_server_statuses"] == [
+            {
+                "server_name": "oauth-crm",
+                "owner": "user",
+                "status": "authorizing",
+                "reason_code": "AUTH_REQUIRED",
+                "action": "reauthorize",
+                "description": "OAuth CRM workspace",
+            }
+        ]
+        assert "authorize" in payload["notice"]
+        assert "crm.example.test" not in result.content
+    finally:
+        await mcp_loader.cleanup_mcp_connections()
+
+
+@pytest.mark.asyncio
+async def test_mcp_loader_user_runtime_statuses_feed_tool_search_and_exclude_removed_tombstones(
+    monkeypatch,
+) -> None:
+    from box_agent.tools.mcp_sources import ResolvedMcpServer
+
+    definition = ResolvedMcpServer(
+        name="custom-jira",
+        config={"url": "https://jira.internal/mcp", "description": "Jira issue tracker"},
+        owner="user",
+        config_id="custom-mcp:custom-jira",
+        connector_id=None,
+        connector_name=None,
+        source_path="/tmp/mcp.json",
+        fingerprint="fp",
+    )
+    monkeypatch.setattr(mcp_loader, "_mcp_status", {})
+    monkeypatch.setattr(mcp_loader, "_mcp_server_definitions", {"custom-jira": definition})
+    mcp_loader._record_status(
+        "custom-jira",
+        "failed",
+        transport="streamable_http",
+        error="HTTP 401 Unauthorized from https://jira.internal/mcp",
+        auth_status=401,
+        definition=definition,
+    )
+
+    search = ToolSearchTool(
+        MCPToolCatalog(),
+        OrderedDict(),
+        user_mcp_status_provider=mcp_loader.get_user_mcp_runtime_statuses,
+    )
+    result = await search.execute(queries=["jira"])
+    payload = json.loads(result.content)
+    assert result.success is True
+    assert payload["mcp_server_statuses"] == [
+        {
+            "server_name": "custom-jira",
+            "owner": "user",
+            "status": "unauthorized",
+            "reason_code": "AUTH_REQUIRED",
+            "action": "reauthorize",
+            "description": "Jira issue tracker",
+        }
+    ]
+    assert "jira.internal" not in result.content
+
+    # Simulate reconciliation removing the server while leaving a disabled tombstone in _mcp_status.
+    mcp_loader._mcp_server_definitions.pop("custom-jira", None)
+    mcp_loader._record_status("custom-jira", "disabled")
+    assert mcp_loader.get_user_mcp_runtime_statuses() == []
+    removed_payload = json.loads((await search.execute(queries=["jira"])).content)
+    assert "mcp_server_statuses" not in removed_payload

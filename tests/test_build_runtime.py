@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tarfile
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -13,6 +14,16 @@ from scripts import build_runtime
 from scripts.build_runtime import _relativize_node_manifest
 
 
+@pytest.mark.parametrize('external', [False, True])
+def test_runtime_collects_native_panel_source(external):
+    args = build_runtime.pyinstaller_collect_args(external_python_sandbox=external)
+    assert ('--collect-data', 'box_agent.mcp_servers') in set(zip(args[::2], args[1::2]))
+    files = pytest.importorskip('PyInstaller.utils.hooks').collect_data_files('box_agent.mcp_servers')
+    assert any(Path(source).name == 'panel_keyboard.swift'
+               and destination == 'box_agent/mcp_servers/native'
+               for source, destination in files)
+
+
 def test_linux_runtime_pins_openai_to_utf8_header_compatible_version() -> None:
     project = (build_runtime.PROJECT_ROOT / "pyproject.toml").read_text()
     dockerfile = (
@@ -21,6 +32,20 @@ def test_linux_runtime_pins_openai_to_utf8_header_compatible_version() -> None:
 
     assert '"openai==2.8.0"' in project
     assert 'openai.__version__ == "2.8.0"' in dockerfile
+
+
+def test_ppt_skill_and_runtimes_install_the_same_pdf_backend() -> None:
+    try:
+        import tomllib
+    except ImportError:  # Python 3.10
+        import tomli as tomllib
+
+    root = build_runtime.PROJECT_ROOT
+    entry = root / "box_agent/skills/presentation-design/skills/sn-ppt-design-entry/requirements.txt"
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    for packages in (entry.read_text().splitlines(), project["project"]["optional-dependencies"]["runtime"],
+                     build_runtime._SANDBOX_BUNDLED_PACKAGES):
+        assert [pkg for pkg in packages if pkg.lower().startswith("pymupdf")] == ["pymupdf>=1.24.3,<2"]
 
 
 def test_relativize_node_manifest_rewrites_paths_under_node_root(tmp_path: Path) -> None:
@@ -98,6 +123,18 @@ def test_pyinstaller_target_arch_args_omits_non_macos() -> None:
     assert build_runtime.pyinstaller_target_arch_args(plat="linux", arch="x64") == []
 
 
+def test_macos_runtime_includes_repl_modules_loaded_by_path() -> None:
+    root = build_runtime.PROJECT_ROOT
+    args = build_runtime.pyinstaller_vendor_args(root, plat="darwin")
+    files = set(zip(args[::2], args[1::2]))
+    for relative in (
+        Path("box_agent/_vendor/mac_cua/cua_images.py"),
+        Path("box_agent/_vendor/mac_cua/cua_adapter/cua_evidence.py"),
+    ):
+        assert (root / relative).is_file()
+        assert ("--add-data", f"{root / relative}{os.pathsep}{relative.parent}") in files
+
+
 def test_bundled_stable_runtime_components_default_platforms() -> None:
     assert build_runtime.bundled_stable_runtime_components(
         plat="darwin",
@@ -126,6 +163,7 @@ def test_runtime_manifest_advertises_bundled_web_extract_mcp() -> None:
     assert manifest["entry"] == "bin/box-agent-acp"
     assert manifest["managed_mcp_config_version"] == 1
     assert manifest["connector_skill_sources_version"] == 1
+    assert manifest["plugin_skills_env_version"] == 1
     assert manifest["mcp_multi_source_version"] == 1
     assert "connector_mcp_proxy_version" not in manifest
     assert manifest["mcp_servers"] == {
@@ -176,8 +214,10 @@ def test_pyinstaller_args_keep_bundled_sandbox_by_default() -> None:
     assert "pandas" in hidden
     assert "pip._internal.cli.main" in hidden
     assert "box_agent.mcp_servers.web_extract_server" in hidden
-    assert "box_agent.mcp_servers.cua_server" in hidden
-    assert "box_agent.mcp_servers.cua_panel_keyboard" in hidden
+    assert "box_agent._vendor.mac_cua.cua_adapter.cua_adapter" in hidden
+    assert "box_agent.mcp_servers.cua_server" not in hidden
+    assert "box_agent.mcp_servers.cua_adapter" not in hidden
+    assert "box_agent.mcp_servers.cua_panel_keyboard" not in hidden
     assert ("--collect-all", "ipykernel") in collect_pairs
     assert ("--collect-submodules", "pandas") in collect_pairs
     assert ("--collect-submodules", "pip") in collect_pairs
@@ -197,8 +237,10 @@ def test_pyinstaller_args_drop_sandbox_stack_for_external_python_mode() -> None:
     assert "dateutil" in hidden
     assert "dateutil.parser" in hidden
     assert "box_agent.mcp_servers.web_extract_server" in hidden
-    assert "box_agent.mcp_servers.cua_server" in hidden
-    assert "box_agent.mcp_servers.cua_panel_keyboard" in hidden
+    assert "box_agent._vendor.mac_cua.cua_adapter.cua_adapter" in hidden
+    assert "box_agent.mcp_servers.cua_server" not in hidden
+    assert "box_agent.mcp_servers.cua_adapter" not in hidden
+    assert "box_agent.mcp_servers.cua_panel_keyboard" not in hidden
     assert "ipykernel" not in hidden
     assert "pandas" not in hidden
     assert "pip._internal.cli.main" not in hidden

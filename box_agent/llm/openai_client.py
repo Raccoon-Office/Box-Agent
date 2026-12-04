@@ -8,11 +8,16 @@ import os
 import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextvars import ContextVar
 from time import monotonic
 from typing import Any
+from urllib.parse import urlparse
 
-from openai import AsyncOpenAI, BadRequestError
+import httpx
+from openai import AsyncOpenAI, BadRequestError, DefaultAsyncHttpxClient
 
+from ..auth import is_private_service_url
+from ..payload_privacy import redact_diagnostic_text
 from ..retry import RetryConfig, StreamInterrupted, async_retry, is_retryable_stream_error
 from ..schema import FunctionCall, LLMResponse, Message, StreamEvent, TokenUsage, ToolCall
 from ..tools.argument_limits import (
@@ -31,7 +36,7 @@ from .image_payload import (
 )
 from ..client_info import should_attach_client_headers
 from ..session_trace import emit_session_trace
-from .error_messages import is_retryable_llm_error
+from .error_messages import gateway_rate_limit, is_gateway_chat_url, is_retryable_llm_error
 from .debug_logging import (
     log_llm_error_meta,
     log_llm_request,
@@ -40,6 +45,26 @@ from .debug_logging import (
 )
 
 logger = logging.getLogger(__name__)
+
+_OPENING_MAIN_CHAT_STREAM: ContextVar[bool] = ContextVar("opening_main_chat_stream", default=False)
+
+
+async def _check_gateway_retry(response: httpx.Response) -> None:
+    if (
+        response.status_code != 429 or not _OPENING_MAIN_CHAT_STREAM.get()
+        or response.request.method != "POST" or not is_gateway_chat_url(str(response.request.url))
+    ):
+        return
+    # The SDK decides whether to retry before reading a streaming error body.
+    # aread() caches the body for its normal RateLimitError handling.
+    await response.aread()
+    try:
+        limit = gateway_rate_limit(response.json())
+    except ValueError:
+        return
+    if limit is not None and limit[0] == 200109:
+        response.headers["x-should-retry"] = "false"
+
 
 # Fallback completion-token budget when no explicit value is supplied.
 # Many OpenAI-protocol relay/proxy gateways default to 4096, which silently
@@ -133,7 +158,35 @@ def _is_sensenova_model(model: str | None) -> bool:
     )
 
 
-def _apply_thinking_params(
+def _has_builtin_sensenova_prefix(model: str | None) -> bool:
+    """Return whether ``model`` explicitly starts with a built-in SenseNova prefix."""
+    return bool(
+        model and model.strip().casefold().startswith(_DEFAULT_SENSENOVA_MODEL_PREFIXES)
+    )
+
+
+def _is_openrouter_endpoint(api_base: str) -> bool:
+    """Return whether ``api_base`` points to OpenRouter (which expects reasoning_details)."""
+    try:
+        host = (urlparse(api_base.strip()).hostname or "").casefold().rstrip(".")
+    except ValueError:
+        return False
+    return host == "openrouter.ai" or host.endswith(".openrouter.ai")
+
+
+def _should_replay_reasoning_content(api_base: str, model: str | None) -> bool:
+    """Return whether assistant history should replay plain thinking via ``reasoning_content``."""
+    normalized_base = api_base.strip().rstrip("/")
+    normalized_model = (model or "").strip().casefold()
+    replay_models = _REASONING_CONTENT_REPLAY_MODELS.get(normalized_base, frozenset())
+    if normalized_model in replay_models:
+        return True
+    if _is_openrouter_endpoint(normalized_base):
+        return False
+    return _is_sensenova_model(model) or "deepseek" in normalized_model
+
+
+def _apply_legacy_thinking_params(
     params: dict[str, Any],
     *,
     model: str | None,
@@ -161,6 +214,13 @@ def _apply_thinking_params(
     if any(marker in normalized_model for marker in _GLM_5_3_MODEL_MARKERS):
         params["reasoning_effort"] = deep_think_effort if thinking_enabled else "low"
         return
+    if _has_builtin_sensenova_prefix(model):
+        if thinking_enabled:
+            params["reasoning_effort"] = deep_think_effort
+        else:
+            default_effort = "low" if normalized_model in _SENSENOVA_LOW_DEFAULT_MODELS else "none"
+            params["reasoning_effort"] = reasoning_effort_when_disabled or default_effort
+        return
     if "deepseek" in normalized_model or "doubao" in normalized_model:
         params["extra_body"] = _litellm_extra_body(
             {"thinking": {"type": "enabled" if thinking_enabled else "disabled"}}
@@ -183,6 +243,60 @@ def _apply_thinking_params(
     if _is_sensenova_model(model):
         default_effort = "low" if normalized_model in _SENSENOVA_LOW_DEFAULT_MODELS else "none"
         params["reasoning_effort"] = reasoning_effort_when_disabled or default_effort
+
+
+def _apply_thinking_params(
+    params: dict[str, Any], *, model: str | None, thinking_enabled: bool,
+    reasoning_effort_when_disabled: str | None = None,
+    reasoning_effort: str | None = None,
+) -> None:
+    """Keep legacy and utility behavior; translate an explicit session effort."""
+    from .reasoning import parse_reasoning_effort
+
+    effort = parse_reasoning_effort(reasoning_effort)
+    _apply_legacy_thinking_params(
+        params, model=model, thinking_enabled=thinking_enabled and effort != "fast",
+        reasoning_effort_when_disabled=reasoning_effort_when_disabled,
+    )
+    if effort == "low" and thinking_enabled:
+        # Keep any native thinking switch enabled and honor the explicit API effort.
+        params["reasoning_effort"] = effort
+        return
+    if re.search(r"(?:^|/)gpt-(?:4(?:\.1|o)?|3\.5)(?:$|[-/:])", (model or "").casefold()):
+        params.pop("reasoning_effort", None)
+        return
+    if effort is None or not thinking_enabled:
+        return
+    name = (model or "").strip().casefold()
+    # Chat Completions cannot reason with function tools on these models.
+    if re.search(r"(?:^|/)gpt-6-(?:sol|luna)(?:$|[-/:])", name) and any(
+        tool.get("type") == "function" for tool in params.get("tools", [])
+    ):
+        return
+    if not thinking_enabled or effort == "fast":
+        # These models cannot disable reasoning, even for a fast request.
+        if "kimi-k3" in name or re.search(r"(?:^|/)gpt-(?:6-astra|6\.1-(?:sol|terra))(?:$|[-/:])", name):
+            params["reasoning_effort"] = "low"
+        return
+    if _has_builtin_sensenova_prefix(model):
+        params["reasoning_effort"] = effort
+        return
+    if "qwen" in name or "doubao" in name:
+        return  # These existing dialects expose an on/off switch only.
+    if "kimi-k3" in name:
+        params["reasoning_effort"] = "max" if effort in ("xhigh", "max") else "high"
+    elif "deepseek" in name and _MAX_REASONING_EFFORT_MODELS.search(name):
+        params["reasoning_effort"] = "max" if effort == "max" else "high"
+    elif any(marker in name for marker in ("glm-5.2", "glm-5-2", "glm-5.3", "glm-5-3")):
+        params["reasoning_effort"] = "max" if effort in ("xhigh", "max") else "high"
+    elif "deepseek" in name:
+        return
+    elif "gemini" in name:
+        params["reasoning_effort"] = "medium" if effort == "medium" else "high"
+    else:
+        # OpenAI-compatible endpoints receive the exact choice. Unsupported
+        # values remain visible provider errors; never retry at a hidden tier.
+        params["reasoning_effort"] = effort
 
 
 def _tool_parameter_types(
@@ -465,7 +579,7 @@ def _repair_tool_call_arguments(
         json.loads(fixed)
         logger.warning(
             "Repaired malformed tool_call arguments for %r: %s -> %s",
-            tool_name, raw_stripped[:80], fixed[:80],
+            tool_name, redact_diagnostic_text(raw_stripped)[:80], redact_diagnostic_text(fixed)[:80],
         )
         return fixed
     except json.JSONDecodeError:
@@ -500,9 +614,31 @@ def _get_field(value: Any, name: str) -> Any:
     return getattr(value, name, None)
 
 
+def _usage_count(provider_usage: Any, *fields: str) -> int | None:
+    for field in fields:
+        value = _get_field(provider_usage, field)
+        if isinstance(value, str) and value.isascii() and value.isdecimal():
+            try:
+                value = int(value)
+            except ValueError:
+                continue
+        if type(value) is int and value >= 0:
+            return value
+    return None
+
+
 def _token_usage_from_openai(provider_usage: Any) -> TokenUsage:
-    """Keep cached prompt tokens as a subset of the provider's prompt total."""
-    prompt_tokens = _get_field(provider_usage, "prompt_tokens") or 0
+    """Prefer the wire total and recover a missing component when both other counts are known."""
+    prompt = _usage_count(provider_usage, "prompt_tokens", "input_tokens")
+    completion = _usage_count(provider_usage, "completion_tokens", "output_tokens")
+    total = _usage_count(provider_usage, "total_tokens")
+    if total is None:
+        total = (prompt or 0) + (completion or 0)
+    elif prompt is None and completion is not None and completion <= total:
+        prompt = total - completion
+    elif completion is None and prompt is not None and prompt <= total:
+        completion = total - prompt
+    prompt_tokens = prompt or 0
     cached_tokens = _get_field(
         _get_field(provider_usage, "prompt_tokens_details"), "cached_tokens"
     )
@@ -521,16 +657,18 @@ def _token_usage_from_openai(provider_usage: Any) -> TokenUsage:
         or reasoning_tokens < 0
     ):
         reasoning_tokens = None
-    return TokenUsage(
+    usage = TokenUsage(
         prompt_tokens=prompt_tokens,
-        completion_tokens=_get_field(provider_usage, "completion_tokens") or 0,
-        total_tokens=_get_field(provider_usage, "total_tokens") or 0,
+        completion_tokens=completion or 0,
+        total_tokens=total,
         input_tokens=prompt_tokens - cached_tokens,
-        output_tokens=_get_field(provider_usage, "completion_tokens") or 0,
+        output_tokens=completion or 0,
         reasoning_tokens=reasoning_tokens,
         cache_read_input_tokens=cached_tokens,
         cache_read_input_tokens_reported=cache_reported,
     )
+    usage._prefer_reported_total = True
+    return usage
 
 
 def _reasoning_text_from_aliases(value: Any) -> str:
@@ -550,6 +688,8 @@ class OpenAIClient(LLMClientBase):
     - Tool calling
     - Retry logic
     """
+
+    provider = "openai"
 
     def __init__(
         self,
@@ -606,7 +746,16 @@ class OpenAIClient(LLMClientBase):
             api_key=api_key,
             base_url=api_base,
             timeout=timeout,
+            # Redirects may forward login metadata and the request body outside
+            # the private service boundary, even when Authorization is stripped.
+            http_client=(
+                DefaultAsyncHttpxClient(follow_redirects=False)
+                if is_private_service_url(api_base) else None
+            ),
         )
+        if is_gateway_chat_url(f"{api_base.rstrip('/')}/chat/completions"):
+            # Keep the SDK-owned pool, timeout, redirect and cleanup behavior.
+            self.client._client.event_hooks["response"].append(_check_gateway_retry)
 
     async def _bound_request_body(
         self, params: dict[str, Any], *, turn_id: str, preserve_image_bytes: bool = False,
@@ -641,10 +790,28 @@ class OpenAIClient(LLMClientBase):
             params.update(stream=True, stream_options={"include_usage": True})
         if tools:
             params["tools"] = self._convert_tools(tools)
-        _apply_thinking_params(
-            params, model=self.model, thinking_enabled=thinking_enabled,
-            reasoning_effort_when_disabled=getattr(self, "reasoning_effort_when_disabled", None),
-        )
+        from .reasoning import normalize_raccoon_thinking, unified_thinking_params
+        unified = unified_thinking_params(self, thinking_enabled)
+        if unified is not None:
+            if unified:
+                # SDK merges this into the HTTP top level (no nested extra_body).
+                params["extra_body"] = unified
+        else:
+            capability = normalize_raccoon_thinking(
+                getattr(self, "raccoon_thinking_models", {}).get(self.model)
+            )
+            unmanaged = capability is not None and capability.get("managed") is False
+            _apply_thinking_params(
+                params, model=self.model,
+                # Explicitly unmanaged models retain native policy even with a
+                # saved unified preference. Unknown auto/child routes must not
+                # turn that preference into native thinking.
+                thinking_enabled=thinking_enabled and (
+                    unmanaged or getattr(self, "raccoon_thinking_level", None) is None
+                ),
+                reasoning_effort_when_disabled=getattr(self, "reasoning_effort_when_disabled", None),
+                reasoning_effort=getattr(self, "reasoning_effort", None),
+            )
         if (self.api_base, params.get("model", "")) in getattr(self, "_max_completion_token_bindings", set()):
             params["max_completion_tokens"] = params.pop("max_tokens")
         return params
@@ -724,6 +891,7 @@ class OpenAIClient(LLMClientBase):
         tools: list[Any] | None = None,
         *,
         thinking_enabled: bool = False,
+        max_output_tokens: int | None = None,
         session_id: str = "",
         turn_id: str = "",
         title: str = "",
@@ -745,8 +913,10 @@ class OpenAIClient(LLMClientBase):
             Exception: API call failed
         """
 
+        default_max_tokens = self._consume_effective_max_tokens()
         params = self._request_body_params(
-            api_messages, tools, max_tokens=self._consume_effective_max_tokens(),
+            api_messages, tools,
+            max_tokens=default_max_tokens if max_output_tokens is None else max_output_tokens,
             thinking_enabled=thinking_enabled, stream=False,
         )
 
@@ -846,7 +1016,7 @@ class OpenAIClient(LLMClientBase):
                 api_messages.append(
                     {
                         "role": "user",
-                        "content": self._convert_input_content(msg.content),
+                        "content": self._convert_input_content(msg.model_content()),
                     }
                 )
 
@@ -876,10 +1046,7 @@ class OpenAIClient(LLMClientBase):
                     assistant_msg["tool_calls"] = tool_calls_list
 
                 if msg.thinking:
-                    replay_models = _REASONING_CONTENT_REPLAY_MODELS.get(
-                        self.api_base.strip().rstrip("/"), frozenset()
-                    )
-                    if (self.model or "").strip().casefold() in replay_models:
+                    if _should_replay_reasoning_content(self.api_base, self.model):
                         assistant_msg["reasoning_content"] = msg.thinking
                     else:
                         assistant_msg["reasoning_details"] = [{"text": msg.thinking}]
@@ -1059,6 +1226,7 @@ class OpenAIClient(LLMClientBase):
         tools: list[Any] | None = None,
         *,
         thinking_enabled: bool = False,
+        max_output_tokens: int | None = None,
         session_id: str = "",
         turn_id: str = "",
         title: str = "",
@@ -1094,6 +1262,7 @@ class OpenAIClient(LLMClientBase):
                 request_params["api_messages"],
                 request_params["tools"],
                 thinking_enabled=thinking_enabled,
+                **({"max_output_tokens": max_output_tokens} if max_output_tokens is not None else {}),
                 session_id=session_id,
                 turn_id=turn_id,
                 title=title,
@@ -1106,6 +1275,7 @@ class OpenAIClient(LLMClientBase):
                 request_params["api_messages"],
                 request_params["tools"],
                 thinking_enabled=thinking_enabled,
+                **({"max_output_tokens": max_output_tokens} if max_output_tokens is not None else {}),
                 session_id=session_id,
                 turn_id=turn_id,
                 title=title,
@@ -1122,6 +1292,7 @@ class OpenAIClient(LLMClientBase):
         tools: list[Any] | None = None,
         *,
         thinking_enabled: bool = False,
+        max_output_tokens: int | None = None,
         session_id: str = "",
         turn_id: str = "",
         title: str = "",
@@ -1134,9 +1305,10 @@ class OpenAIClient(LLMClientBase):
         """
         request_params = self._prepare_request(messages, tools)
 
+        default_max_tokens = self._consume_effective_max_tokens()
         params = self._request_body_params(
             request_params["api_messages"], request_params["tools"],
-            max_tokens=self._consume_effective_max_tokens(),
+            max_tokens=default_max_tokens if max_output_tokens is None else max_output_tokens,
             thinking_enabled=thinking_enabled, stream=True,
         )
 
@@ -1168,6 +1340,7 @@ class OpenAIClient(LLMClientBase):
         oversized_info: list[dict[str, Any]] = []
         provider_request_id: str | None = None
         provider_response_id: str | None = None
+        main_chat = not call_kind
 
         async def _open_stream() -> Any:
             nonlocal provider_request_id
@@ -1198,9 +1371,13 @@ class OpenAIClient(LLMClientBase):
                 except AttributeError:
                     return await _await_if_needed(self.client.chat.completions.create(**params))
 
-            return await self._call_with_token_limit_fallback(
-                lambda: self._call_with_hosted_auth_retry(_once), params,
-            )
+            token = _OPENING_MAIN_CHAT_STREAM.set(main_chat)
+            try:
+                return await self._call_with_token_limit_fallback(
+                    lambda: self._call_with_hosted_auth_retry(_once, main_chat=main_chat), params,
+                )
+            finally:
+                _OPENING_MAIN_CHAT_STREAM.reset(token)
 
         import asyncio as _asyncio
 
@@ -1227,7 +1404,7 @@ class OpenAIClient(LLMClientBase):
                 log_llm_error_meta(provider="openai", mode="stream", exc=exc)
                 if (
                     attempt < max_attempts - 1
-                    and is_retryable_llm_error(exc)
+                    and is_retryable_llm_error(exc, main_chat=main_chat)
                     and is_retryable_stream_error(exc)
                 ):
                     delay = self.retry_config.calculate_delay(attempt)
@@ -1360,7 +1537,7 @@ class OpenAIClient(LLMClientBase):
                             break
             except Exception as exc:
                 log_llm_error_meta(provider="openai", mode="stream", exc=exc)
-                if is_retryable_llm_error(exc) and is_retryable_stream_error(exc):
+                if is_retryable_llm_error(exc, main_chat=main_chat) and is_retryable_stream_error(exc):
                     if any_user_yield:
                         # Once we've yielded deltas to the consumer we cannot
                         # rewind — surface partial content instead of retrying.

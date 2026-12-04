@@ -6,12 +6,14 @@ import asyncio
 import base64
 import io
 import json
+import os
 from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from box_agent.llm.capabilities import image_input_support
+from box_agent.input_images import MAX_INPUT_IMAGES
 from box_agent.llm.image_payload import RequestBodyTooLargeError
 from box_agent.llm.task_budgets import (
     LONG_TASK_MAX_OUTPUT_TOKENS, SMALL_TASK_MAX_OUTPUT_TOKENS,
@@ -32,9 +34,9 @@ _MAX_TOTAL_IMAGE_PIXELS = 80_000_000
 _MAX_LONG_EDGE_PX = 1568
 _RETRY_LONG_EDGE_PX = 1024
 _IMAGE_TIMEOUT_RETRIES = 1
-_MAX_IMAGES = 6
+_MAX_IMAGES = MAX_INPUT_IMAGES
 _JPEG_QUALITY = 85
-_IMAGE_INSPECTION_TIMEOUT = 120.0
+_IMAGE_INSPECTION_TIMEOUT = 60.0
 _MAX_MODEL_CONTEXT_CHARS = 24_000
 _UNSUPPORTED_IMAGE_INPUT_MARKERS = (
     "doesn't support the image content block",
@@ -54,7 +56,7 @@ class _PermissionRequired(ValueError):
 
 
 class ImageInspectionTool(Tool):
-    """Inspect local PNG/JPEG images with an injected multimodal LLM."""
+    """Inspect local PNG, JPEG, and WebP images with an injected multimodal LLM."""
 
     def __init__(
         self,
@@ -92,7 +94,8 @@ class ImageInspectionTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Inspect 1-6 local PNG/JPEG images. proxy returns a vision model's "
+            f"Inspect 1-{_MAX_IMAGES} local PNG, JPEG, or WebP images (first frame for animated WebP). "
+            "proxy returns a vision model's "
             "written analysis; native shows image pixels to you under the session's "
             "image-context retention policy. Omit strategy to use native when the "
             "active main model declares image support, otherwise proxy. "
@@ -116,7 +119,7 @@ class ImageInspectionTool(Tool):
                         "maxLength": 4096,
                     },
                     "description": (
-                        "Local PNG/JPEG paths. Relative paths resolve from the active "
+                        "Local PNG, JPEG, or WebP paths. Relative paths resolve from the active "
                         "session cwd."
                     ),
                 },
@@ -393,25 +396,25 @@ class ImageInspectionTool(Tool):
         remaining_bytes: int,
         max_long_edge: int = _MAX_LONG_EDGE_PX,
     ) -> dict[str, Any]:
-        file_path = self._resolve_readable_path(path)
-        if not file_path.exists():
-            raise ValueError(f"image file not found: {path}")
-        if not file_path.is_file():
-            raise ValueError(f"image path is not a file: {path}")
+        from .mcp_result_hooks import read_persisted_mcp_image
 
-        try:
-            source_size = file_path.stat().st_size
-        except OSError as exc:
-            raise ValueError(f"failed to inspect image: {path}: {exc}") from None
-        if source_size > _MAX_IMAGE_BYTES:
-            raise ValueError(f"image is too large: {path}")
-        if source_size > remaining_bytes:
-            raise ValueError("combined image size exceeds the image inspection limit")
-
-        try:
-            raw = file_path.read_bytes()
-        except OSError as exc:
-            raise ValueError(f"failed to read image: {path}: {exc}") from None
+        file_path = self._resolve_from_active_root(path).absolute()
+        raw = read_persisted_mcp_image(file_path)
+        if raw is None:
+            file_path = self._resolve_readable_path(path)
+            if not file_path.exists():
+                raise ValueError(f"image file not found: {path}")
+            if not file_path.is_file():
+                raise ValueError(f"image path is not a file: {path}")
+            try:
+                source_size = file_path.stat().st_size
+                if source_size > _MAX_IMAGE_BYTES:
+                    raise ValueError(f"image is too large: {path}")
+                if source_size > remaining_bytes:
+                    raise ValueError("combined image size exceeds the image inspection limit")
+                raw = file_path.read_bytes()
+            except OSError as exc:
+                raise ValueError(f"failed to read image: {path}: {exc}") from None
         if len(raw) > _MAX_IMAGE_BYTES:
             raise ValueError(f"image is too large: {path}")
         if len(raw) > remaining_bytes:
@@ -425,9 +428,9 @@ class ImageInspectionTool(Tool):
         try:
             with Image.open(io.BytesIO(raw)) as opened:
                 image_format = (opened.format or "").upper()
-                if image_format not in {"PNG", "JPEG"}:
+                if image_format not in {"PNG", "JPEG", "WEBP"}:
                     raise ValueError(
-                        f"unsupported image type for {path}; only PNG and JPEG are supported"
+                        f"unsupported image type for {path}; supported formats are PNG, JPEG, and WebP"
                     )
                 source_pixels = opened.width * opened.height
                 if source_pixels > _MAX_IMAGE_PIXELS:
@@ -435,8 +438,13 @@ class ImageInspectionTool(Tool):
                 orientation = opened.getexif().get(274, 1)
                 opened.load()
                 normalized = ImageOps.exif_transpose(opened)
-                mime_type = "image/png" if image_format == "PNG" else "image/jpeg"
-                if max(normalized.size) <= max_long_edge and orientation == 1:
+                # Convert WebP to PNG for both provider input and session storage.
+                mime_type = "image/jpeg" if image_format == "JPEG" else "image/png"
+                if (
+                    image_format != "WEBP"
+                    and max(normalized.size) <= max_long_edge
+                    and orientation == 1
+                ):
                     encoded = raw
                     encoded_width, encoded_height = normalized.size
                 else:
@@ -453,6 +461,8 @@ class ImageInspectionTool(Tool):
         return {
             "index": index,
             "path": self._display_path(file_path),
+            "resolved_path": os.path.normcase(str(file_path.resolve(strict=False))),
+            "raw_sha256": sha256(raw).hexdigest(),
             "mime_type": mime_type,
             "data": base64.b64encode(encoded).decode("ascii"),
             "source_bytes": len(raw),
@@ -601,6 +611,8 @@ class ImageInspectionTool(Tool):
                     {
                         "type": "input_image",
                         "source_label": f"Image {image['index']}: {image['path']}",
+                        "source_path": image.get("resolved_path"),
+                        "source_file_sha256": image.get("raw_sha256"),
                         "media_type": image["mime_type"],
                         "data": image["data"],
                         "width": image["width"],
@@ -642,6 +654,8 @@ class ImageInspectionTool(Tool):
         safe = {"category": category, "httpStatus": status,
                 "retryable": details["retryable"], "requestId": details["requestId"]}
         error = f"IMAGE_REQUEST_FAILED: {message} (category={category}, http_status={status}, retryable={safe['retryable']})"
+        if category == "timeout" and self._default_native_input_supported():
+            error += " The active main model supports native image input; retry with strategy='native' or omit strategy."
         return ToolResult(success=False, error=error,
                           raw_output={"code": "IMAGE_REQUEST_FAILED", "tool": self.name, "provider_error": safe})
 

@@ -146,12 +146,18 @@ collection, and runtime-manifest helpers as the generic builder. This keeps the
 
 The Windows-specific `scripts/build_win_runtime.py` defaults to a slim ACP build;
 `--bundled-python-sandbox` produces the full Python/Node/PortableGit bundle.
-`--exe-only` updates only `bin/`, the manifest, and version: it does not install
-stable runtimes. Its selected profile must match the existing manifests in both
-the output directory and any `--install-to` target. Full-bundle incremental builds
+`--exe-only` updates `bin/`, `skills/`, `config/`, the manifest, and version while
+keeping the installed stable runtimes. Its selected profile must match the existing
+manifests in the output directory and any `--install-to` target. Full-bundle incremental builds
 still need `--bundled-python-sandbox`. A profile mismatch, missing manifest, or
 unknown profile is rejected before any build changes. To switch profiles, omit
 `--exe-only` and run a clean build, preferably in a separate output directory.
+
+The Windows builder installs its Python dependencies and PyInstaller at the versions in `uv.lock`.
+On hosts with only Python and pip, the builder installs uv first.
+The build host also needs Node.js 22–24 and npm on PATH. Clean builds and
+incremental updates install the locked Windows x64 PPT renderer dependencies
+in the Skill directory so clients can export offline.
 
 #### Key Constraints
 
@@ -290,9 +296,9 @@ container limits:
 ```yaml
 max_steps: 300
 max_parallel_tools: 8
-parallel_tool_timeout_seconds: 900
+parallel_tool_timeout_seconds: 1800
 provider_stale_seconds: 300
-sub_agent_token_limit: 50000
+sub_agent_token_limit: null
 sub_agent_batch_synthesis_timeout_seconds: 600
 ```
 
@@ -300,11 +306,41 @@ These limits control different operations: `max_steps` bounds top-level model
 iterations, `max_parallel_tools` caps `parallel_safe` calls in one step,
 `parallel_tool_timeout_seconds` caps one such parallel batch,
 `provider_stale_seconds` bounds how long a provider stream may remain silent,
-`sub_agent_token_limit` bounds each child context before summarization, and the
-batch synthesis setting caps only the tool-free request inferred from `files`.
+`sub_agent_token_limit` defaults to `null`, deriving each child's safe input
+budget from its actual model; a positive value sets an additional explicit cap.
+The batch synthesis setting caps only the tool-free request inferred from `files`.
 Setting the last value to `0` disables that extra cap, not the provider timeout.
 The inferred batch path also enforces file/count/content limits; see
 [Sub-agent Delegation](SUB_AGENT_DELEGATION.md).
+When the shared loop exhausts `max_steps`, it makes at most one additional
+request with a wrap-up instruction to summarize existing results and remaining gaps.
+The tool list is preserved; further tool calls receive budget errors through the
+existing execution gate, without running the tools. For example,
+`max_steps: 1` allows one work iteration followed by one summary request if needed.
+The summary is streamed and saved, but the stop reason remains `max_steps`
+(`max_turn_requests` in ACP); this does not certify task completion. This also
+applies to children using the general loop. Cancellation and provider failures
+retain their existing handling. An empty summary falls back to the original step-limit
+notice with `max_steps`, without more requests. The CLI prints a short limit notice
+after an already displayed summary instead of repeating its content.
+
+Like Claude Code / Codex, a reply without tool calls ends the turn; no extra model
+request asks whether the answer stopped early. The former completion check
+(`turn_continuation_judge`) and its `TURN_COMPLETION_CHECK_TIMEOUT` /
+`TURN_COMPLETION_INCOMPLETE` error codes are removed. Empty-reply retry, truncation
+continuation and capability `completion_checks` are unchanged. Stream checks wake at the
+remaining wait deadline even when the activity heartbeat interval is longer; exhausted
+stale recovery returns `LLM_PROVIDER_STALE_TIMEOUT`. Standard ACP evaluation derives
+its default attempt deadline from the runtime wait/recovery policy and records explicit
+shorter deadlines as constrained; see the [evaluation runner](../test_workspace/acp_eval/README.md).
+An explicit 180-second attempt can still expire before the default 300-second model wait.
+
+For the subprocess-kernel path of `execute_code`, the optional host preparation check,
+environment preparation, and kernel startup each have a separate 60-second limit with phase diagnostics. These stages
+are separate from code execution. The execution `timeout` is a wall-clock budget that output
+cannot reset; write-guard setup and cleanup have 15 seconds of additional allowance.
+Timeout or cancellation discards the busy kernel. After a preparation timeout, inspect or
+prepare the managed environment through `local_environment` before retrying.
 Tool-limit defaults live only in `box_agent/config.py` and are intentionally
 absent from newly generated user configs, so runtime upgrades can update them.
 Add only deliberate overrides under `tool_limits:`; inspect effective values

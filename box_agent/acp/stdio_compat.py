@@ -1,40 +1,127 @@
-"""Local stdio bridge for ACP that lifts the StreamReader buffer ceiling.
+"""Bounded ACP stdio with host-disconnect and platform lifecycle handling.
 
-The upstream ``acp.stdio.stdio_streams()`` constructs ``asyncio.StreamReader()``
-without a ``limit`` argument, which defaults to 64 KiB. A single JSON-RPC frame
-on stdin that exceeds that (e.g. a ``session/prompt`` carrying base64-inlined
-images, a large pasted document, or a host that bundles extra context into
-``_meta``) causes ``readline()`` to raise ``asyncio.LimitOverrunError`` inside
-``Connection._receive_loop``. The loop only catches ``CancelledError`` and
-silently dies; every subsequent outgoing RPC is then rejected with
-``ConnectionError("Connection closed")`` and the session is unrecoverable.
-
-We replicate just the stdio helpers (``_WritePipeProtocol``,
-``_StdoutTransport``, ``_start_stdin_feeder``, plus the POSIX/Windows variants)
-from upstream and pass ``limit=_READ_LIMIT`` when constructing the reader.
-The reader also notifies the server when the protocol consumes stdin EOF or
-encounters a fatal read error, which stops the SDK receive loop.
-Everything else in ``acp`` — ``AgentSideConnection``, ``Connection``, the
-dispatcher, schemas — is still used unchanged.
+SDK 0.12.1 accepts a reader limit, but its default NDJSON transport joins
+unlimited readuntil chunks, so that limit is not a message-size ceiling.
+Use the SDK's message transport interface with bounded readline instead.
+The SDK continues to own JSON-RPC routing, requests and response correlation.
 """
 
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
+import json
 import logging
+import os
 import platform
+import queue
+import re
 import sys
 import threading
+import time
 from asyncio import transports as aio_transports
 from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
 from typing import cast
+
+from box_agent.log_files import open_private_log
 
 # 32 MiB. Default asyncio limit (64 KiB) is too small for ACP frames that may
 # include restored conversation context, generated artifacts, or base64-inlined
 # images. Keep an explicit ceiling, but leave enough room for large officev3
 # resume prompts so the ACP receive loop does not die before it can respond.
 _READ_LIMIT = 32 * 1024 * 1024
+_STDOUT_TIMING_QUEUE_LIMIT = 32
+_STDOUT_TIMING_LOG_MAX_BYTES = 512 * 1024
+_STDOUT_TIMING_LOG_NAME = "box-agent-stdout-write-timing.log"
+
+
+class StdioTransport:
+    """Serialize frames without a connection-long payload or sender queue."""
+
+    def __init__(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+        *, on_disconnect: Callable[[], None] | None = None,
+    ) -> None:
+        self._reader = reader
+        self._writer = writer
+        self._send_lock = asyncio.Lock()
+        self._write_needs_drain = False
+        self._closed = False
+        self._on_disconnect = on_disconnect
+
+    def _disconnect(self) -> None:
+        if self._on_disconnect is not None:
+            callback, self._on_disconnect = self._on_disconnect, None
+            callback()
+
+    async def send(self, message: dict) -> None:
+        # Serialization errors reject only this request; a broken pipe ends
+        # the connection. Keep each frame and drain under the same lock.
+        frame = (json.dumps(message, separators=(",", ":")) + "\n").encode("utf-8")
+        transport = getattr(self._writer, "transport", None)
+        try:
+            async with self._send_lock:
+                if self._closed:
+                    raise ConnectionError("Transport closed")
+                try:
+                    if isinstance(transport, _StdoutTransport):
+                        await transport.write_frame(frame)
+                    else:
+                        # A timed-out sender may have left buffered bytes.
+                        if self._write_needs_drain:
+                            await self._writer.drain()
+                        self._writer.write(frame)
+                        self._write_needs_drain = True
+                        await self._writer.drain()
+                        self._write_needs_drain = False
+                except Exception:
+                    self._disconnect()
+                    raise
+        except asyncio.CancelledError:
+            # A notification can time out behind another sender holding the lock.
+            if isinstance(transport, _StdoutTransport):
+                transport.report_cancelled_wait("send_lock")
+            raise
+
+    async def receive(self) -> dict | None:
+        try:
+            while True:
+                line = await self._reader.readline()
+                if not line:
+                    self._disconnect()
+                    return None
+                if not line.strip():
+                    continue
+                try:
+                    message = json.loads(line)
+                except (ValueError, UnicodeError):
+                    logging.exception("Error parsing JSON-RPC message")
+                    continue
+                if not isinstance(message, dict):
+                    raise ValueError("ACP frame must be a JSON object")
+                return message
+        except Exception:
+            self._disconnect()
+            raise
+
+    async def close(self) -> None:
+        self._closed = True
+        async with self._send_lock:
+            transport = getattr(self._writer, "transport", None)
+            if isinstance(transport, _StdoutTransport):
+                try:
+                    await transport.drain_frame()
+                except BaseException:
+                    # The frame may still hold the pipe; never flush on the loop.
+                    transport.release()
+                    raise
+                # Drained: retire the dedicated write thread and flush.
+                transport.close()
+            else:
+                await self._writer.drain()
 
 
 class _StdioStreamReader(asyncio.StreamReader):
@@ -79,35 +166,218 @@ class _WritePipeProtocol(asyncio.BaseProtocol):
 
     async def _drain_helper(self) -> None:
         if self._paused and self._drain_waiter is not None:
-            await self._drain_waiter
+            await asyncio.shield(self._drain_waiter)
 
 
 def _start_stdin_feeder(loop: asyncio.AbstractEventLoop, reader: asyncio.StreamReader) -> None:
     def blocking_read() -> None:
         try:
             while True:
-                data = sys.stdin.buffer.readline()
+                # Bound the feeder allocation too: a Windows pipe does not use
+                # asyncio's read transport or its buffer limit.
+                data = sys.stdin.buffer.readline(_READ_LIMIT + 1)
                 if not data:
                     break
                 loop.call_soon_threadsafe(reader.feed_data, data)
+                if len(data) > _READ_LIMIT and not data.endswith(b"\n"):
+                    break  # Let bounded readline report the oversized frame.
         finally:
             loop.call_soon_threadsafe(reader.feed_eof)
 
     threading.Thread(target=blocking_read, daemon=True).start()
 
 
+@dataclass(slots=True)
+class _StdoutWriteTiming:
+    start_byte: int
+    end_byte: int
+    scheduled_ns: int
+    scheduled_unix_ms: int
+    submitted_ns: int | None = None
+    started_ns: int | None = None
+    written_ns: int | None = None
+    flushed_ns: int | None = None
+    reported: bool = False
+    settled_reported: bool = False
+
+    def elapsed_ms(self, stamp_ns: int | None) -> float | None:
+        return None if stamp_ns is None else round((stamp_ns - self.scheduled_ns) / 1_000_000, 3)
+
+
+class _StdoutTimingLog:
+    """Best-effort file sink isolated from the protocol and both child pipes."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._records: queue.Queue[dict[str, object] | None] = queue.Queue(
+            maxsize=_STDOUT_TIMING_QUEUE_LIMIT,
+        )
+        self._closed = False
+        threading.Thread(target=self._run, name="acp-stdout-timing", daemon=True).start()
+
+    def emit(self, record: dict[str, object]) -> None:
+        if not self._closed:
+            with contextlib.suppress(queue.Full):
+                self._records.put_nowait(record)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with contextlib.suppress(queue.Full):
+            self._records.put_nowait(None)
+
+    def _run(self) -> None:
+        while (record := self._records.get()) is not None:
+            # A diagnostic failure, including a writer exception, is silent.
+            with contextlib.suppress(Exception):
+                self._write(record)
+            if self._closed and self._records.empty():
+                return
+
+    def _write(self, record: dict[str, object]) -> None:
+        body = json.dumps(record, separators=(",", ":"))
+        line = f"ACP_STDOUT_TIMING {body}\n"
+        with open_private_log(self._path, "a") as output:
+            # Reserve a byte for Windows text-mode newline translation.
+            if output.tell() + len(line) + 1 <= _STDOUT_TIMING_LOG_MAX_BYTES:
+                output.write(line)
+
+
 class _StdoutTransport(asyncio.BaseTransport):
     def __init__(self) -> None:
         self._is_closing = False
+        # run_acp_server redirects sys.stdout to stderr after constructing us.
+        # Keep protocol bytes on the original pipe, including on Windows.
+        self._stdout = sys.stdout.buffer
+        self._frame: asyncio.Task[None] | None = None
+        # Protocol writes must not queue behind tools or session I/O in the
+        # loop's shared default executor; a starved write times out the turn.
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="acp-stdout",
+        )
+        self._trace_id = ""
+        self._timing_log: _StdoutTimingLog | None = None
+        timing_config = os.environ.get("BOX_AGENT_ACP_STDIO_TIMING")
+        if timing_config:
+            with contextlib.suppress(Exception):
+                config = json.loads(timing_config)
+                trace_id = config["traceId"]
+                log_path = Path(config["writeLogPath"])
+                if (
+                    log_path.is_absolute()
+                    and log_path.name == _STDOUT_TIMING_LOG_NAME
+                    and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", trace_id)
+                ):
+                    self._timing_log = _StdoutTimingLog(log_path)
+                    self._trace_id = trace_id
+        # Offsets are from process launch and include the NDJSON newline.
+        self._next_byte = 0
+        self._timing: _StdoutWriteTiming | None = None
 
-    def write(self, data: bytes) -> None:  # type: ignore[override]
+    async def write_frame(self, data: bytes) -> None:
+        # Windows pipe writes can block even with the asyncio send lock held.
+        # A cancelled sender must leave its frame ordered ahead of the next one.
+        await self.drain_frame()
+        if self._timing_log is not None:
+            timing = _StdoutWriteTiming(
+                self._next_byte, self._next_byte + len(data),
+                time.monotonic_ns(), time.time_ns() // 1_000_000,
+            )
+            self._next_byte = timing.end_byte
+            self._timing = timing
+            self._frame = asyncio.create_task(self._write_timed_frame(data, timing))
+        else:
+            self._frame = asyncio.create_task(self._run_write(data))
+        await self.drain_frame()
+
+    async def _run_write(self, data: bytes, timing: _StdoutWriteTiming | None = None) -> None:
         if self._is_closing:
+            raise ConnectionError("stdout closed")
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(self._executor, self.write, data, timing)
+
+    async def _write_timed_frame(self, data: bytes, timing: _StdoutWriteTiming) -> None:
+        timing.submitted_ns = time.monotonic_ns()
+        await self._run_write(data, timing)
+
+    async def drain_frame(self) -> None:
+        frame, timing = self._frame, self._timing
+        if frame is None:
             return
         try:
-            sys.stdout.buffer.write(data)
-            sys.stdout.buffer.flush()
-        except Exception:
-            logging.exception("Error writing to stdout")
+            await asyncio.shield(frame)
+        except asyncio.CancelledError:
+            self.report_cancelled_wait("write_completion")
+            raise
+        finally:
+            if frame.done():
+                # A done callback may still be queued when close drains a frame.
+                # Enqueue its diagnostic before close retires the timing sink.
+                if timing is not None and timing.reported:
+                    self._report_settled_timing(timing, frame)
+                self._frame = None
+                self._timing = None
+
+    def report_cancelled_wait(self, wait_at: str) -> None:
+        frame, timing = self._frame, self._timing
+        if frame is None or timing is None or timing.reported:
+            return
+        timing.reported = True
+        self._report_timing(timing, "wait_cancelled", wait_at=wait_at)
+        frame.add_done_callback(lambda done: self._report_settled_timing(timing, done))
+
+    def _report_settled_timing(self, timing: _StdoutWriteTiming, frame: asyncio.Task[None]) -> None:
+        if timing.settled_reported:
+            return
+        timing.settled_reported = True
+        if frame.cancelled():
+            outcome = "cancelled"
+        else:
+            outcome = "failed" if frame.exception() is not None else "completed"
+        self._report_timing(timing, "write_settled", outcome=outcome)
+
+    def _report_timing(
+        self, timing: _StdoutWriteTiming, event: str, *,
+        outcome: str | None = None, wait_at: str | None = None,
+    ) -> None:
+        timing_log = self._timing_log
+        if timing_log is None:
+            return
+        # Read latest phases first, so the snapshot always includes prerequisites
+        # even if the worker thread advances while we read its timestamps.
+        flushed, written = timing.flushed_ns, timing.written_ns
+        started, submitted = timing.started_ns, timing.submitted_ns
+        observed_ns = time.monotonic_ns()
+        record: dict[str, object] = {
+            "event": event,
+            "outcome": outcome,
+            "waitAt": wait_at,
+            "traceId": self._trace_id,
+            "frameStartByte": timing.start_byte,
+            "frameEndByte": timing.end_byte,
+            "scheduledAtUnixMs": timing.scheduled_unix_ms,
+            "observedAtUnixMs": time.time_ns() // 1_000_000,
+            "observedAfterMs": timing.elapsed_ms(observed_ns),
+            "submittedAfterMs": timing.elapsed_ms(submitted),
+            "threadStartedAfterMs": timing.elapsed_ms(started),
+            "writeReturnedAfterMs": timing.elapsed_ms(written),
+            "flushReturnedAfterMs": timing.elapsed_ms(flushed),
+        }
+        with contextlib.suppress(Exception):
+            timing_log.emit(record)
+
+    def write(self, data: bytes, timing: _StdoutWriteTiming | None = None) -> None:  # type: ignore[override]
+        if self._is_closing:
+            raise ConnectionError("stdout closed")
+        if timing is not None:
+            timing.started_ns = time.monotonic_ns()
+        self._stdout.write(data)
+        if timing is not None:
+            timing.written_ns = time.monotonic_ns()
+        self._stdout.flush()
+        if timing is not None:
+            timing.flushed_ns = time.monotonic_ns()
 
     def can_write_eof(self) -> bool:  # type: ignore[override]
         return False
@@ -115,10 +385,21 @@ class _StdoutTransport(asyncio.BaseTransport):
     def is_closing(self) -> bool:  # type: ignore[override]
         return self._is_closing
 
-    def close(self) -> None:  # type: ignore[override]
+    def close_timing_log(self) -> None:
+        if self._timing_log is not None:
+            self._timing_log.close()
+
+    def release(self) -> None:
+        """Stop accepting frames without touching the pipe; never blocks."""
         self._is_closing = True
+        self.close_timing_log()
+        # Let an in-flight frame settle on its own thread.
+        self._executor.shutdown(wait=False)
+
+    def close(self) -> None:  # type: ignore[override]
+        self.release()
         with contextlib.suppress(Exception):
-            sys.stdout.flush()
+            self._stdout.flush()
 
     def abort(self) -> None:  # type: ignore[override]
         self.close()

@@ -1,9 +1,4 @@
-"""Public browser tool names and MCP transport aliases.
-
-MCP servers keep their native transport names.  The agent exposes a stable,
-user-oriented namespace so the model can tell which browser state a tool will
-touch before reading its description.
-"""
+"""Stable names for the internal managed and user Browser MCP backends."""
 
 from __future__ import annotations
 
@@ -63,7 +58,7 @@ _BROWSER_TOOL_REFERENCE_RE = re.compile(r"\bbrowser_[A-Za-z0-9_]+\b")
 
 
 def public_browser_tool_name(server_name: str, remote_name: str) -> str:
-    """Return the model-facing name for a browser MCP tool."""
+    """Return the backend name used by Browser REPL for a browser MCP tool."""
     if server_name == "playwright" and remote_name.startswith("browser_"):
         return f"{MANAGED_BROWSER_PREFIX}{remote_name.removeprefix('browser_')}"
     if server_name == "browser-gateway":
@@ -80,10 +75,18 @@ def public_browser_tool_name(server_name: str, remote_name: str) -> str:
 def public_browser_tool_description(
     server_name: str,
     description: str,
+    remote_name: str = "",
 ) -> str:
     """Add controller context and rewrite transport names for public tools."""
     if server_name == "playwright":
         rewritten = public_browser_tool_text(server_name, description)
+        if remote_name == "browser_take_screenshot":
+            rewritten += (
+                " Screenshots are saved in the session cwd (also when filename is omitted); "
+                "use the returned absolute path for local reads. Inline MCP previews can be "
+                "downsampled independently of the saved original. Never change page dimensions "
+                "or layout to satisfy a preview's pixel limit; inspect the saved image or a crop."
+            )
         return (
             "Managed browser controlled through Playwright MCP. "
             f"{rewritten}"
@@ -147,5 +150,5 @@ def public_browser_tool_parameters(
 
 
 def is_browser_tool_name(name: str) -> bool:
-    """Return whether a name denotes a public browser tool."""
+    """Return whether a name belongs to either Browser backend."""
     return name.startswith((MANAGED_BROWSER_PREFIX, USER_BROWSER_PREFIX))

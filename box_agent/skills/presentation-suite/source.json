@@ -236,7 +236,7 @@
       "source_sha256": "644e0cae9b40f0b10ab729a01bd32032e3973bac22be3dccae01bf6ae7fde969"
     },
     "skills/sn-ppt-dazzle/SKILL.md": {
-      "sha256": "66662d3e05f1685b77b4b51b15a5ccde30634a48fc1ab92a63889883e028fb81",
+      "sha256": "8fdfdc01d0996b8d1924935a25fb23a6ebbc2aec69e26a0b3f868100e4105fd8",
       "source_path": "skills/sn-ppt-dazzle/SKILL.md",
       "source_sha256": "680f8c4eb578190e2ed4beffe415d7d94ce7d3bd50f160904b214c90de3fe147"
     },
@@ -252,9 +252,9 @@
     },
     "skills/sn-ppt-dazzle/scripts/artifact_metadata.py": {
       "input_path": "box_agent/artifact_metadata.py",
-      "sha256": "fd89204a5f005cc29c78261cf9178521d173834ff33ebd327499cc43a51e82d1",
+      "sha256": "c3a114fe33726648ec4f09c2308c2c78401e1b72f43f53d74d5c0f5ed21b1464",
       "source_path": "skills/sn-ppt-dazzle/scripts/artifact_metadata.py",
-      "source_sha256": "fd89204a5f005cc29c78261cf9178521d173834ff33ebd327499cc43a51e82d1"
+      "source_sha256": "c3a114fe33726648ec4f09c2308c2c78401e1b72f43f53d74d5c0f5ed21b1464"
     },
     "skills/sn-ppt-dazzle/scripts/render_deck.py": {
       "sha256": "a49fe283b43839979eca02d672de815c6efb62bed69da006125dca1c0c91c767",
@@ -267,7 +267,7 @@
       "source_sha256": "fa1306bcf83baf9f6f8c06e20c8019896c60925b44e7f4e12ec8fb4b2df3165b"
     },
     "skills/sn-ppt-doctor/SKILL.md": {
-      "sha256": "1c57dd75f37317a4f8e4909a702d7bc8817ddcb6885360171df34fd21f9219a7",
+      "sha256": "06a06108193e2575915f659b8092e76488999f8b506f890b5e8e0533bbe9f04d",
       "source_path": "skills/sn-ppt-doctor/SKILL.md",
       "source_sha256": "bc2ba1b05b87aa0064e82a70359568368f5a00376c27759554e355039bb39caf"
     },
@@ -293,9 +293,9 @@
     },
     "skills/sn-ppt-entry/scripts/artifact_metadata.py": {
       "input_path": "box_agent/artifact_metadata.py",
-      "sha256": "fd89204a5f005cc29c78261cf9178521d173834ff33ebd327499cc43a51e82d1",
+      "sha256": "c3a114fe33726648ec4f09c2308c2c78401e1b72f43f53d74d5c0f5ed21b1464",
       "source_path": "skills/sn-ppt-entry/scripts/artifact_metadata.py",
-      "source_sha256": "fd89204a5f005cc29c78261cf9178521d173834ff33ebd327499cc43a51e82d1"
+      "source_sha256": "c3a114fe33726648ec4f09c2308c2c78401e1b72f43f53d74d5c0f5ed21b1464"
     },
     "skills/sn-ppt-entry/scripts/parse_user_docs.py": {
       "sha256": "4be3eb83b91731206665bbb7ff9cb69834e01cbc905a4a70ef36642b9fdb7672",
@@ -308,7 +308,7 @@
       "source_sha256": "a29eba114f6916a15edd8c855ccc8c19150d117505ab37a442d33216ed1c9dc3"
     },
     "skills/sn-ppt-standard/SKILL.md": {
-      "sha256": "0e6db3b78c9b80931a2045fca4fc1993fbe347167e5fda5c2b9ee6d4f66456d3",
+      "sha256": "6705d9faefac1f39ed9255e2b683b592cc93cabf22c902a88aae14833f000d3f",
       "source_path": "skills/sn-ppt-standard/SKILL.md",
       "source_sha256": "6e32143cd1fcf07bca4fdb4414cff586fc2bfbe68e6684c213347782795fae5a"
     },
@@ -406,12 +406,12 @@
     },
     "skills/sn-ppt-standard/scripts/artifact_metadata.py": {
       "input_path": "box_agent/artifact_metadata.py",
-      "sha256": "fd89204a5f005cc29c78261cf9178521d173834ff33ebd327499cc43a51e82d1",
+      "sha256": "c3a114fe33726648ec4f09c2308c2c78401e1b72f43f53d74d5c0f5ed21b1464",
       "source_path": "skills/sn-ppt-standard/scripts/artifact_metadata.py",
-      "source_sha256": "fd89204a5f005cc29c78261cf9178521d173834ff33ebd327499cc43a51e82d1"
+      "source_sha256": "c3a114fe33726648ec4f09c2308c2c78401e1b72f43f53d74d5c0f5ed21b1464"
     },
     "skills/sn-ppt-standard/scripts/deck.py": {
-      "sha256": "f32494b4c5638419975e1269cc3de4ea164eeeecf4d747f8999d4aab5e7cf100",
+      "sha256": "2f8fe47b1121755752e65380d379f23058d54cdefed39f451830953c996fce20",
       "source_path": "skills/sn-ppt-standard/scripts/deck.py",
       "source_sha256": "972fa637662ebffc764291f2177510a215fb42874b003a0e233bab918a02a6e0"
     },
@@ -456,7 +456,7 @@
       "source_sha256": "1945ca3bedc1355760f11a73d05767f6f261ff3056249c62a81a5cf2c08bddfd"
     },
     "skills/sn-ppt-standard/scripts/export_pptx/lib/pptx_builder.mjs": {
-      "sha256": "6cc9d7f7b2952ccabcdaaa7f288a5978c382eb43f92084d8638c9ebcf9ec67c0",
+      "sha256": "e80448e781f41bc01d7e84a678ec0ff6ed3583d2aac7343e40560222617335b4",
       "source_path": "skills/sn-ppt-standard/scripts/export_pptx/lib/pptx_builder.mjs",
       "source_sha256": "0323483cc487a9327573faa164b5d88a7d93ff15d30bf7dc4b39d63456681d73"
     },
@@ -537,7 +537,7 @@
       "source_sha256": "894542a3843a80cf8cba1901a272600d30d3dcc12f3b467cba4783a49df204a1"
     },
     "skills/sn-ppt-standard/scripts/font_bundle.py": {
-      "sha256": "7869aa40580504b7afde5c24aa337309beda04be380a8ab56c5499dd2fb70488",
+      "sha256": "1f1e2c366e2c76791dd2ae538514c33f5971ce86fd9c6e3a1b50ae0e5026ccba",
       "source_path": "skills/sn-ppt-standard/scripts/font_bundle.py",
       "source_sha256": "8e33b716a5430a7b209a6a504e24878bdb739f03755dc5976e76ad0108de2595"
     },
@@ -671,7 +671,10 @@
     "bounded-image-inspection-recovery",
     "native-windows-rendering",
     "workspace-canvas-dimensions",
-    "centralized-artifact-metadata"
+    "centralized-artifact-metadata",
+    "host-chromium-preparation",
+    "preserve-chat-font-subsets",
+    "presentation-font-fallback"
   ],
   "repository": "https://gitlab.sh.sensetime.com/stc-fvg/sensenova-presentation-int.git",
   "revision": "e82cdb296b880a79a50711bc2937bf70b2222dc3",

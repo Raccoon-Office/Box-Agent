@@ -18,9 +18,16 @@ pattern-match on the lowercased string form.
 from __future__ import annotations
 
 import json
+import re
 from typing import NamedTuple
+from urllib.parse import urlsplit
 
-from ..auth import HostedAuthRefreshError, HostedAuthRequiredError
+from ..auth import (
+    HostedAuthRefreshError,
+    HostedAuthRequiredError,
+    is_private_service_url,
+    should_attach_auth_header,
+)
 
 
 class FriendlyError(NamedTuple):
@@ -41,6 +48,13 @@ class FriendlyError(NamedTuple):
 
 # Categories that are model refusals rather than system failures.
 _SOFT_CATEGORIES: frozenset[str] = frozenset({"content_filter"})
+_REQUEST_BODY_LIMIT_TOKENS = (
+    "request_body_too_large", "request body too large", "request body exceeds",
+    "payload too large", "request entity too large",
+)
+_REQUEST_BODY_LIMIT_MESSAGE = "本次请求超过接口大小限制。请减少每次查看的图片，或缩小单张图片的查看范围。"
+_RATE_LIMIT_MESSAGE = "请求过于频繁，已触发服务限流（429）。请稍候片刻再重试。"
+_GATEWAY_CHAT_PATHS = ("/api/web/llm/v2/chat/completions", "/api/desktop/llm/v1/chat/completions")
 
 
 # Ordered list of (category, substring-tokens, friendly-message). First match wins,
@@ -48,8 +62,8 @@ _SOFT_CATEGORIES: frozenset[str] = frozenset({"content_filter"})
 _RULES: tuple[tuple[str, tuple[str, ...], str], ...] = (
     (
         "request_body_too_large",
-        ("request_body_too_large", "request body exceeds", "payload too large", "request entity too large"),
-        "本次请求超过接口大小限制。请减少每次查看的图片，或缩小单张图片的查看范围。",
+        _REQUEST_BODY_LIMIT_TOKENS,
+        _REQUEST_BODY_LIMIT_MESSAGE,
     ),
     (
         "content_filter",
@@ -71,7 +85,7 @@ _RULES: tuple[tuple[str, tuple[str, ...], str], ...] = (
     (
         "rate_limit",
         ("rate limit", "rate_limit", "too many requests", "429", "tpm", "rpm"),
-        "请求过于频繁，已触发服务限流（429）。请稍候片刻再重试。",
+        _RATE_LIMIT_MESSAGE,
     ),
     (
         "quota",
@@ -88,7 +102,10 @@ _RULES: tuple[tuple[str, tuple[str, ...], str], ...] = (
     (
         "context_length",
         ("context_length_exceeded", "context length", "maximum context",
-         "too long", "reduce the length", "input prompt token len"),
+         "context window", "prompt is too long", "prompt too long", "input is too long",
+         "input too long", "messages are too long", "input prompt token len",
+         "exceeded model token limit", "prompt exceeds max length", "input length exceeds",
+         "maximum input length", "input token exceed the limit"),
         "当前对话内容过长，超出所选模型可处理的上限。"
         "请新建会话，或精简历史消息、附件和本次输入后重试。",
     ),
@@ -141,6 +158,7 @@ _BUSINESS_ERROR_CATEGORIES: dict[str, str] = {
     "arrearage": "quota",
     "unsupported_parameter": "unsupported_parameter",
     "context_length_exceeded": "context_length",
+    "1261": "context_length",  # Z.AI prompt length limit
     "model_not_found": "model_not_found",
     "internal_error": "server_error",
     "server_error": "server_error",
@@ -157,6 +175,45 @@ _RAW_FALLBACK_LIMIT = 300
 # point of this module is to never let error-handling code raise, so this is the
 # floor we always fall back to.
 _GENERIC_FALLBACK = "模型调用失败，请稍后重试。"
+
+_TOKEN_NUMBER = r"[0-9][0-9,]{0,14}"
+# ``window`` limits count input together with the requested output; ``input``
+# limits cap the prompt alone and never reserve output room. Losing that
+# distinction makes recovery subtract an output budget the provider never
+# charged, so it must ride on the parsed value.
+_CONTEXT_TOKEN_PATTERNS = tuple(
+    (re.compile(pattern, re.IGNORECASE), kind) for pattern, kind in (
+        (rf"prompt is too long:\s*(?P<actual>{_TOKEN_NUMBER})\s+tokens\s*>\s*"
+         rf"(?P<limit>{_TOKEN_NUMBER})\s+maximum", "window"),
+        (rf"maximum context length is\s+(?P<limit>{_TOKEN_NUMBER})\s+tokens[.\s]+"
+         rf"however,?\s+your messages resulted in\s+(?P<actual>{_TOKEN_NUMBER})\s+tokens", "window"),
+        (rf"maximum context length is\s+(?P<limit>{_TOKEN_NUMBER})\s+tokens[.\s]+"
+         rf"however,?\s+you requested\s+{_TOKEN_NUMBER}\s+tokens\s*\((?P<actual>{_TOKEN_NUMBER})\s+in the messages",
+         "window"),
+        (rf"maximum context length is\s+(?P<limit>{_TOKEN_NUMBER})\s+tokens[.\s]+"
+         rf"however,?\s+you requested\s+(?P<actual>{_TOKEN_NUMBER})\s+tokens in the messages", "window"),
+        (rf"input prompt token len\s+(?P<actual>{_TOKEN_NUMBER})\s*\+\s*max_new_tokens\s+{_TOKEN_NUMBER}"
+         rf"\s*>\s*(?P<limit>{_TOKEN_NUMBER})", "window"),
+        (rf"`inputs`\s+tokens\s*\+\s*`max_new_tokens`\s+must be\s*<=\s*(?P<limit>{_TOKEN_NUMBER})"
+         rf"(?:\.\s*given:\s*(?P<actual>{_TOKEN_NUMBER})\s+`inputs`\s+tokens)?", "window"),
+        (rf"`inputs`\s+must have less than\s+(?P<limit>{_TOKEN_NUMBER})\s+tokens\.\s*"
+         rf"given:\s*(?P<actual>{_TOKEN_NUMBER})", "input"),
+        (rf"range of input length should be\s*\[\s*1\s*,\s*(?P<limit>{_TOKEN_NUMBER})\s*\]", "input"),
+        (rf"exceeded model token limit\s*:\s*(?P<limit>{_TOKEN_NUMBER})", "window"),
+        (rf"maximum input length(?: is| of|:)\s*(?P<limit>{_TOKEN_NUMBER})\s+tokens?\b", "input"),
+    )
+)
+
+
+def _context_length_counts(haystack: str) -> tuple[int | None, int, str] | None:
+    for pattern, kind in _CONTEXT_TOKEN_PATTERNS:
+        if match := pattern.search(haystack):
+            limit = int(match["limit"].replace(",", ""))
+            if limit > 0:
+                raw_actual = match.groupdict().get("actual")
+                actual = int(raw_actual.replace(",", "")) if raw_actual else 0
+                return actual or None, limit, kind
+    return None
 
 
 def classify_llm_error(exc: BaseException) -> FriendlyError:
@@ -190,8 +247,12 @@ def classify_llm_error(exc: BaseException) -> FriendlyError:
 
     try:
         if _safe_http_status_code(root) == 413:
-            return FriendlyError(message="本次请求超过接口大小限制。请减少每次查看的图片，或缩小单张图片的查看范围。",
-                                 category="request_body_too_large")
+            explicit_body_limit = any(token in haystack for token in _REQUEST_BODY_LIMIT_TOKENS)
+            explicit_context_limit = _context_length_counts(haystack) is not None or any(
+                token in haystack for token in ("context_length_exceeded", "prompt is too long", "prompt too long")
+            )
+            if explicit_body_limit or not explicit_context_limit:
+                return FriendlyError(message=_REQUEST_BODY_LIMIT_MESSAGE, category="request_body_too_large")
         # Recognized business codes are more specific than generic prose.
         # Keep unknown codes, including HTTP numbers, on the text fallback.
         code = extract_llm_error_code(root)
@@ -210,7 +271,9 @@ def classify_llm_error(exc: BaseException) -> FriendlyError:
                 category="model_configuration",
             )
         for category, tokens, message in _RULES:
-            if any(tok in haystack for tok in tokens):
+            if any(_matches_error_token(haystack, tok) for tok in tokens) or (
+                category == "context_length" and _context_length_counts(haystack) is not None
+            ):
                 return FriendlyError(
                     message=message,
                     category=category,
@@ -262,14 +325,74 @@ def extract_llm_error_code(exc: BaseException) -> int | str | None:
         return None
 
 
+def is_gateway_chat_url(url: str) -> bool:
+    """Match the chat endpoint on the hosted gateway or its private deployment."""
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme not in {"http", "https"} or not should_attach_auth_header(url):
+            return False
+        path = parsed.path.rstrip("/")
+        return path in _GATEWAY_CHAT_PATHS or (
+            path.endswith(_GATEWAY_CHAT_PATHS) and is_private_service_url(url)
+        )
+    except ValueError:
+        return False
+
+
+def gateway_rate_limit(body: object) -> tuple[int, str | None] | None:
+    """Read a gateway envelope or the error object already unwrapped by the SDK."""
+    if not isinstance(body, dict):
+        return None
+    node = body.get("error", body)
+    if not isinstance(node, dict):
+        return None
+    code = _normalize_error_code(node.get("code"))
+    if not isinstance(code, int) or code not in (200103, 200108, 200109, 200110):
+        return None
+    # The gateway's top-level message is a machine identifier. Its display
+    # text lives in details; OpenAI-shaped errors use error.message instead.
+    if node is body and ("details" in node or "biz_code" in node):
+        message = node.get("details")
+    else:
+        message = node.get("message")
+    if not isinstance(message, str) or message.strip() in {"", "limiter_request_error"}:
+        message = None
+    return code, message
+
+
+def _gateway_chat_rate_limit(root: BaseException) -> tuple[int, str | None] | None:
+    if _safe_http_status_code(root) != 429:
+        return None
+    request = _safe_attr(_safe_attr(root, "response"), "request")
+    if _safe_attr(request, "method") != "POST":
+        return None
+    if not is_gateway_chat_url(_safe_str(_safe_attr(request, "url"))):
+        return None
+    return gateway_rate_limit(_safe_attr(root, "body"))
+
+
+def client_error_details(exc: BaseException, client: object, *, chat: bool = False) -> dict[str, object]:
+    return structured_llm_error(
+        exc, provider=_safe_attr(client, "provider"), model=_safe_attr(client, "model"), main_chat=chat,
+    )
+
+
 def structured_llm_error(
     exc: BaseException,
     *,
     provider: object = "",
     model: object = "",
+    main_chat: bool = False,
 ) -> dict[str, object]:
     """Return a stable, JSON-serializable provider error envelope."""
-    friendly = classify_llm_error(exc)
+    root = _safe_unwrap(exc)
+    gateway_limit = _gateway_chat_rate_limit(root) if main_chat else None
+    if gateway_limit is not None:
+        code, display_text = gateway_limit
+        friendly = FriendlyError(display_text or _RATE_LIMIT_MESSAGE, "rate_limit")
+    else:
+        code = extract_llm_error_code(exc)
+        friendly = classify_llm_error(exc)
     normalized_provider = _normalize_identity(provider)
     normalized_model = _normalize_identity(model)
     message = friendly.message
@@ -287,7 +410,6 @@ def structured_llm_error(
             f"请检查 model 名称及其与{provider_label} 的兼容性。"
         )
 
-    root = _safe_unwrap(exc)
     body = _safe_attr(root, "body")
     error_type = _normalize_error_code(_safe_attr(root, "type"))
     if error_type is None:
@@ -306,15 +428,15 @@ def structured_llm_error(
             request_id = None
 
     try:
-        retryable = is_retryable_llm_error(exc)
+        retryable = code != 200109 if gateway_limit is not None else is_retryable_llm_error(exc)
     except Exception:
         retryable = False
 
-    return {
+    details = {
         "source": "llm_provider",
         "category": friendly.category,
         "reason": reason,
-        "code": extract_llm_error_code(exc),
+        "code": code,
         "type": error_type,
         "httpStatus": _safe_http_status_code(root),
         "provider": normalized_provider or None,
@@ -323,6 +445,14 @@ def structured_llm_error(
         "retryable": retryable,
         "requestId": request_id,
     }
+    if friendly.category == "context_length":
+        counts = _context_length_counts(_build_haystack(root))
+        if counts is not None:
+            actual, limit, kind = counts
+            if actual is not None:
+                details["actualInputTokens"] = actual
+            details["inputLimitTokens" if kind == "input" else "contextWindowTokens"] = limit
+    return details
 
 
 def _normalize_error_code(value: object) -> int | str | None:
@@ -408,12 +538,16 @@ def _safe_http_status_code(exc: BaseException) -> int | None:
 
 
 
-def is_hosted_provider_auth_rejection(exc: BaseException) -> bool:
+def is_hosted_provider_auth_rejection(exc: BaseException, *, main_chat: bool = False) -> bool:
     """True when the provider rejected the request as unauthorized (401 / 200003)."""
     try:
         root = _unwrap(exc)
     except Exception:
         root = exc
+    if main_chat:
+        gateway_limit = _gateway_chat_rate_limit(root)
+        if gateway_limit is not None and gateway_limit[0] == 200109:
+            return False
     try:
         status = _http_status_code(root)
     except Exception:
@@ -432,7 +566,7 @@ def is_hosted_provider_auth_rejection(exc: BaseException) -> bool:
         haystack = ""
     return "200003" in haystack or "authorization_verify_error" in haystack
 
-def is_retryable_llm_error(exc: BaseException) -> bool:
+def is_retryable_llm_error(exc: BaseException, *, main_chat: bool = False) -> bool:
     """Whether a (non-streaming) LLM call error is worth retrying.
 
     Retries transient conditions — 429 rate limits, 5xx server errors, request
@@ -452,6 +586,11 @@ def is_retryable_llm_error(exc: BaseException) -> bool:
 
     if isinstance(root, HostedAuthRequiredError):
         return False
+
+    if main_chat:
+        gateway_limit = _gateway_chat_rate_limit(root)
+        if gateway_limit is not None:
+            return gateway_limit[0] != 200109
 
     # HTTP status is the most precise signal, so check it FIRST. A structured
     # 4xx must fail fast even when its message happens to contain a
@@ -564,6 +703,12 @@ def _looks_like_unsupported_model(haystack: str) -> bool:
         and "but you passed" in normalized
     )
     return explicit_unsupported or supported_names_mismatch
+
+
+def _matches_error_token(haystack: str, token: str) -> bool:
+    if token.isdecimal():
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", haystack))
+    return token in haystack
 
 
 def _unwrap(exc: BaseException) -> BaseException:

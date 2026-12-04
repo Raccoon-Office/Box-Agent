@@ -23,7 +23,8 @@ from pathlib import Path
 from typing import Any, TypeVar
 from uuid import uuid4
 
-from .llm.debug_logging import sanitize_for_logging
+from .log_files import open_session_trace
+from .payload_privacy import diagnostic_event_fields
 
 from box_agent.user_paths import state_path
 
@@ -254,29 +255,6 @@ def safe_session_trace_name(session_id: str) -> str:
     return f"{safe}.jsonl"
 
 
-def _trace_value(value: Any) -> Any:
-    """Return a full JSON-safe value while redacting credential-like keys."""
-
-    if isinstance(value, Mapping):
-        result: dict[str, Any] = {}
-        for key, item in value.items():
-            result.update(sanitize_for_logging({str(key): _trace_value(item)}))
-        return result
-    if isinstance(value, list | tuple):
-        return [_trace_value(item) for item in value]
-    if hasattr(value, "model_dump"):
-        try:
-            return sanitize_for_logging(value.model_dump(exclude_none=True))
-        except Exception:
-            pass
-    if hasattr(value, "to_schema"):
-        try:
-            return sanitize_for_logging(value.to_schema())
-        except Exception:
-            pass
-    return sanitize_for_logging(value)
-
-
 class SessionTraceWriter:
     """Append standalone JSON records to one file for one product session."""
 
@@ -291,8 +269,19 @@ class SessionTraceWriter:
         self.session_id = session_id.strip() or acp_session_id.strip() or "unknown-session"
         self.acp_session_id = acp_session_id.strip()
         self.enabled = session_trace_enabled() if enabled is None else enabled
-        self.trace_dir = Path(trace_dir) if trace_dir is not None else default_session_trace_dir()
-        self.file_path = self.trace_dir / safe_session_trace_name(self.session_id)
+        self.trace_dir: Path | None = None
+        self.file_path: Path | None = None
+        if not self.enabled:
+            return
+        try:
+            self.trace_dir = (
+                state_path("log/sessions", trace_dir)
+                if trace_dir is not None else default_session_trace_dir()
+            )
+            self.file_path = self.trace_dir / safe_session_trace_name(self.session_id)
+        except Exception as error:
+            self.enabled = False
+            logger.warning("session trace disabled: diagnostic directory unavailable: %s", error)
 
     def write(
         self,
@@ -306,7 +295,7 @@ class SessionTraceWriter:
     ) -> None:
         """Append one trace record; never raise into the caller."""
 
-        if not self.enabled:
+        if not self.enabled or self.trace_dir is None or self.file_path is None:
             return
         try:
             record: dict[str, Any] = {
@@ -326,17 +315,13 @@ class SessionTraceWriter:
             if tool_call_id:
                 record["tool_call_id"] = tool_call_id
             if data is not None:
-                record["data"] = _trace_value(dict(data))
+                record["data"] = diagnostic_event_fields(event, data)
 
             line = json.dumps(record, ensure_ascii=False, separators=(",", ":"), default=str)
             with _WRITE_LOCK:
                 self.trace_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-                descriptor = os.open(
-                    self.file_path,
-                    os.O_APPEND | os.O_CREAT | os.O_WRONLY,
-                    0o600,
-                )
-                with os.fdopen(descriptor, "a", encoding="utf-8") as handle:
+                # Surrogate-escaped file names remain readable as JSON escapes.
+                with open_session_trace(self.file_path) as handle:
                     handle.write(line + "\n")
                     handle.flush()
             _maybe_cleanup_session_traces(

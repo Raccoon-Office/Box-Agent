@@ -2,7 +2,8 @@
 
 Spawns a child agent loop with its own message history so that
 intermediate tool output (file reads, exploratory analysis, etc.)
-stays out of the parent context.  Only the final summary is returned.
+stays out of the parent context. The parent receives a final summary or a
+bounded handoff of checkpointed work when the batch reaches its deadline.
 
 Multiple sub-agent calls are ``parallel_safe`` and will be executed
 concurrently via ``asyncio.gather`` in the core loop.
@@ -13,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
@@ -20,24 +22,24 @@ from uuid import uuid4
 from ..config import AgentConfig, ToolLimitsConfig
 from ..events import (
     ArtifactEvent,
-    ContentEvent,
     DoneEvent,
     ErrorEvent,
     LLMOutputEvent,
     ProgressEvent,
     StepEnd,
     StepStart,
+    StopReason,
     SubAgentEvent,
     ToolCallResult,
     ToolCallStart,
-    ThinkingEvent,
     WebSearchEvent,
 )
 from ..llm.model_routing import resolve_model_client
+from ..llm.capabilities import bound_context_token_limit
 from ..schema import Message
 from ..skill_dependencies import SkillDependencyError
-from ..session_log import SessionLog, SessionLogDurabilityError
-from .base import EventEmittingTool, Tool, ToolInvocationContext, ToolResult
+from ..session_log import SessionLog, SessionLogDurabilityError, run_session_io, run_session_write
+from .base import EventEmittingTool, ParallelToolWindow, Tool, ToolInvocationContext, ToolResult
 from .file_change_receipts import FileWriteInvocationContext
 from .schema_validation import ToolArgumentIssue
 from .jupyter_tool import JupyterSandboxTool, SandboxStatusTool
@@ -54,6 +56,13 @@ from .sub_agent_capabilities import (
     SKILL_READ_TOOL_NAMES,
     ResolvedCapabilityBundle,
     parse_delegation_spec,
+)
+from .sub_agent_handoff import (
+    CHECKPOINT_TOOL,
+    WORK_ITEMS_SCHEMA,
+    SubAgentCheckpointTool,
+    SubAgentHandoff,
+    normalize_work_items,
 )
 
 _DEFERRED_MCP_HEADINGS = ("## Deferred MCP tools\n", "## Discoverable tools\n")
@@ -104,6 +113,7 @@ _DEFAULT_AGENT_CONFIG = AgentConfig()
 _DEFAULT_BATCH_SYNTHESIS_TIMEOUT_SECONDS = (
     _DEFAULT_AGENT_CONFIG.sub_agent_batch_synthesis_timeout_seconds
 )
+MAX_PENDING_HANDOFFS = 32
 
 
 class _WriteScopedTool(Tool):
@@ -183,18 +193,21 @@ class SubAgentTool(EventEmittingTool):
     kernel sessions and its own message history. In an automatic hosted-model
     session it may receive an isolated
     model binding selected from the host allowlist; manual sessions keep the
-    parent model. Only the final textual summary is returned to the parent.
+    parent model. A final result or a bounded handoff is returned to the parent.
     """
 
     aliases = ("sessions_spawn", "delegate_task")
 
     parallel_safe = True
+    supports_parallel_handoff = True
     supports_delegated_budget = True
 
     async def _invoke_validated(self, arguments, *, context):
         from .delegated_budget import bind_budgets, current_budgets
 
         budgets = (context.child_budgets if context is not None else ()) or current_budgets()
+        if context is not None and context.parallel_window is not None:
+            arguments = {**arguments, "_parallel_window": context.parallel_window}
         with bind_budgets(budgets):
             return await super()._invoke_validated(arguments, context=context)
 
@@ -207,7 +220,7 @@ class SubAgentTool(EventEmittingTool):
         parent_tools: dict[str, Tool],
         workspace_dir: str | None = None,
         tool_limits: ToolLimitsConfig | None = None,
-        token_limit: int = _DEFAULT_AGENT_CONFIG.sub_agent_token_limit,
+        token_limit: int | None = _DEFAULT_AGENT_CONFIG.sub_agent_token_limit,
         parent_system_prompt: str | None = None,
         no_progress_limit: int | None = None,
         batch_synthesis_timeout_seconds: float = _DEFAULT_BATCH_SYNTHESIS_TIMEOUT_SECONDS,
@@ -230,6 +243,7 @@ class SubAgentTool(EventEmittingTool):
         # ``Agent.__init__`` after the agent's ``self.tools`` dict (which
         # ``register_mcp_tools`` mutates in place) is built.
         self._tool_provider: Callable[[], dict[str, Tool]] | None = None
+        self._tool_exposure_provider: Callable[[], Any] | None = None
         self._skill_provider: Callable[[], Any] | None = None
         self._skill_access_filter: Callable[[Any], bool] | None = None
         self._capability_state_provider: Callable[[], Any] | None = None
@@ -249,15 +263,26 @@ class SubAgentTool(EventEmittingTool):
         # apply to child agents. None lets run_agent_loop resolve env/default.
         self._provider_stale_seconds = provider_stale_seconds
         self._parent_session_log: SessionLog | None = None
+        self._pending_handoffs: dict[str, tuple[dict[str, Any], SubAgentHandoff]] = {}
 
     def set_parent_session_log(self, session_log: SessionLog) -> None:
         """Attach the parent's canonical log so children can persist lineage."""
 
+        if self._parent_session_log is not session_log:
+            self._pending_handoffs.clear()
         self._parent_session_log = session_log
 
     def set_thinking_enabled(self, enabled: bool) -> None:
         """Bind the parent session's current thinking setting before a turn."""
         self._thinking_enabled = enabled
+
+    @staticmethod
+    def _close_child_log(log: SessionLog, interrupted: bool) -> None:
+        try:
+            if interrupted and not log.failed and log.repair_interrupted_turn():
+                log.flush()
+        finally:
+            log.close()
 
     def _create_child_session_log(
         self,
@@ -305,6 +330,10 @@ class SubAgentTool(EventEmittingTool):
         """
         self._tool_provider = provider
 
+    def set_tool_exposure_provider(self, provider: Callable[[], Any]) -> None:
+        """Supply parent validation authority for a scoped stable child session."""
+        self._tool_exposure_provider = provider
+
     def set_skill_provider(self, provider: Callable[[], Any]) -> None:
         """Wire a callable returning the current live SkillLoader."""
         self._skill_provider = provider
@@ -331,6 +360,38 @@ class SubAgentTool(EventEmittingTool):
             if isinstance(live, dict):
                 return {n: t for n, t in live.items() if n != self.name}
         return dict(self._child_tools_snapshot)
+
+    def invocation_may_require_user_input(self, arguments: dict[str, Any]) -> bool:
+        continuation = arguments.get("resume_from")
+        if isinstance(continuation, str) and continuation in self._pending_handoffs:
+            arguments = self._pending_handoffs[continuation][0]
+        live_tools = self._resolve_child_tools()
+        parsed = self._parse_delegation(arguments, live_tools)
+        if isinstance(parsed, CapabilityFailure):
+            return False
+        return any(
+            getattr(live_tools.get(name), "may_require_user_input", False)
+            for name in parsed.required_tools
+        )
+
+    def _parse_delegation(
+        self, arguments: dict[str, Any], live_tools: dict[str, Tool],
+    ) -> DelegationSpec | CapabilityFailure:
+        return parse_delegation_spec(
+            task=arguments.get("task"),
+            title=arguments.get("title", ""),
+            skills=arguments.get("skills"),
+            required_tools=arguments.get("required_tools"),
+            files=arguments.get("files"),
+            write_scope=arguments.get("write_scope"),
+            budget=arguments.get("budget"),
+            default_required_tools=tuple(sorted(
+                (DEFAULT_READ_TOOL_NAMES | SKILL_READ_TOOL_NAMES | PATH_SCOPED_WRITE_TOOLS)
+                & set(live_tools)
+            )),
+            general_max_steps=self._tool_limits.sub_agent.general_max_steps,
+            general_max_tool_calls=self._tool_limits.sub_agent.general_max_tool_calls,
+        )
 
     def _resolve_skill_loader(self) -> Any | None:
         if self._skill_provider is None:
@@ -387,11 +448,10 @@ class SubAgentTool(EventEmittingTool):
             "edit_file, and append_file, restricted to those outputs; pass an explicit "
             "minimal list for other work or an empty list for a tool-free task. Explicit tools "
             "still pass a fail-closed runtime policy: unknown MCP tools and file uploads "
-            "are not delegated. Managed Playwright tools including page interaction, "
-            "screenshots, evaluate, `managed_browser_run_code`, dialogs, and navigation "
-            "(`managed_browser_click`, `managed_browser_type`, `managed_browser_evaluate`, "
-            "`managed_browser_handle_dialog`, `managed_browser_take_screenshot`) may be named "
-            "explicitly when the parent session already has them. Image tools require explicit "
+            "are not delegated. Available managed_browser_* tools may be named explicitly; "
+            "each child uses its own managed browser context. User-browser tools, native CUA "
+            "and both REPL interfaces remain parent-only. Do not bypass these restrictions "
+            "through shell/code tools. Image tools require explicit "
             "selection. "
             "`bash` and `execute_code` may be named explicitly when the parent has them. "
             "Bash uses the parent's existing permissions and approval rules; Python "
@@ -403,7 +463,11 @@ class SubAgentTool(EventEmittingTool):
             "`files` and `required_tools:[\"read_file\"]` to use the bounded "
             "completeness-checked batch fast path. Omitted tools with files and a one-step "
             "budget also retain that path when no write_scope is given. Pass "
-            "`budget` as an object such as `{max_steps:24, max_tool_calls:36}`."
+            "`budget` as an object such as `{max_steps:24, max_tool_calls:36}`. "
+            "For long multi-item work, supply distinct `work_items` so the child can checkpoint "
+            "finished items. Reuse the completed results in a timeout handoff. "
+            "If it supplies `resume_from`, pass that value with `task: 'Continue pending items'` "
+            "to resume only the checkpoint's pending items, once."
         )
 
     @property
@@ -450,9 +514,9 @@ class SubAgentTool(EventEmittingTool):
                         "A non-empty "
                         "write_scope also supplies available write_file, edit_file, and "
                         "append_file within that scope. Explicit lists, including [], "
-                        "are never expanded. Managed Playwright tools including "
-                        "managed_browser_run_code may be named when already active on "
-                        "the parent; file uploads cannot."
+                        "are never expanded. Available managed_browser_* tools may be named "
+                        "explicitly and run in a child-owned browser context. User-browser "
+                        "tools, native CUA and both REPL interfaces remain parent-only."
                     ),
                     "items": {"type": "string"},
                     "uniqueItems": True,
@@ -494,6 +558,15 @@ class SubAgentTool(EventEmittingTool):
                     },
                     "additionalProperties": False,
                 },
+                "work_items": WORK_ITEMS_SCHEMA,
+                "resume_from": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "description": (
+                        "One-use reference from a sub-agent handoff. Pass this with a task placeholder; "
+                        "the original permissions and pending work items are restored by the runtime."
+                    ),
+                },
             },
             "required": ["task"],
             "additionalProperties": False,
@@ -530,6 +603,7 @@ class SubAgentTool(EventEmittingTool):
         bundle: ResolvedCapabilityBundle,
         *,
         include_skill_bodies: bool = True,
+        checkpoint_context: str = "",
     ) -> list[Message]:
         system_parts = [_EXPLICIT_SUB_AGENT_SYSTEM_PROMPT.rstrip()]
         system_parts.append(
@@ -548,6 +622,8 @@ class SubAgentTool(EventEmittingTool):
             )
 
         user_content = f"## Delegated task\n{spec.task}"
+        if checkpoint_context:
+            user_content += checkpoint_context
         if bundle.skills:
             if include_skill_bodies:
                 skill_text = "\n\n".join(skill.to_prompt().strip() for skill in bundle.skills)
@@ -585,28 +661,35 @@ class SubAgentTool(EventEmittingTool):
         spec: DelegationSpec,
         bundle: ResolvedCapabilityBundle,
         child_tools: dict[str, Tool],
+        *,
+        llm: Any,
+        token_limit: int,
+        checkpoint_context: str = "",
     ) -> list[Message] | CapabilityFailure:
-        messages = self._explicit_messages(spec, bundle)
+        messages = self._explicit_messages(spec, bundle, checkpoint_context=checkpoint_context)
         if not bundle.skills:
             return messages
         # Match the child loop's existing safe-input threshold and schema
         # estimate, rather than imposing a second fixed output reservation.
         from ..kernel.context_engine import _estimate_context_from_latest_response
 
-        estimated, _ = _estimate_context_from_latest_response(messages, child_tools)
-        if estimated < self._token_limit:
+        budget_tools = child_tools if spec.strategy == "general_loop" else None
+        estimated, _ = _estimate_context_from_latest_response(messages, budget_tools, llm=llm)
+        if estimated < token_limit:
             return messages
         # batch_files performs one synthesis call with no tools after host
         # prefetch; its read_file grant is not a model-side paging capability.
         can_read = spec.strategy == "general_loop" and bool({"get_skill", "read_file"} & set(child_tools))
         if can_read:
-            messages = self._explicit_messages(spec, bundle, include_skill_bodies=False)
-            estimated, _ = _estimate_context_from_latest_response(messages, child_tools)
-            if estimated < self._token_limit:
+            messages = self._explicit_messages(
+                spec, bundle, include_skill_bodies=False, checkpoint_context=checkpoint_context,
+            )
+            estimated, _ = _estimate_context_from_latest_response(messages, budget_tools, llm=llm)
+            if estimated < token_limit:
                 return messages
-        return self._skill_reference_budget_failure(estimated, can_read=can_read)
+        return self._skill_reference_budget_failure(estimated, token_limit=token_limit, can_read=can_read)
 
-    def _skill_reference_budget_failure(self, estimated: int, *, can_read: bool) -> CapabilityFailure:
+    def _skill_reference_budget_failure(self, estimated: int, *, token_limit: int, can_read: bool) -> CapabilityFailure:
         return CapabilityFailure(
             code="SKILL_REFERENCE_BUDGET_EXCEEDED",
             message=(
@@ -615,7 +698,7 @@ class SubAgentTool(EventEmittingTool):
                 "grant a bounded read capability before retrying."
             ),
             retryable=False,
-            details={"estimated_tokens": estimated, "token_limit": self._token_limit,
+            details={"estimated_tokens": estimated, "token_limit": token_limit,
                      "has_skill_reader": can_read},
         )
 
@@ -700,6 +783,8 @@ class SubAgentTool(EventEmittingTool):
     def _validate_skill_scope(
         bundle: ResolvedCapabilityBundle,
         parent_tools: dict[str, Tool],
+        *,
+        catalog=None,
     ) -> CapabilityFailure | None:
         # Delegating a body is a read too, even when the child has no tools.
         # Use the parent's actual configured policy, without inventing a
@@ -732,6 +817,17 @@ class SubAgentTool(EventEmittingTool):
                     retryable=False,
                     details={"skill": skill.name},
                 )
+            if isinstance(skill_tool, GetSkillTool) and (
+                not skill_tool.allow_component_setup or skill_tool.skip_video_generation
+            ):
+                requirement = skill_tool.component_requirement(skill.name, catalog=catalog)
+                if requirement is not None:
+                    return CapabilityFailure(
+                        code="SKILL_RUNTIME_UNAVAILABLE",
+                        message=requirement.error or f"Skill '{skill.name}' is unavailable for this continuation.",
+                        retryable=False,
+                        details={"skill": skill.name},
+                    )
         return None
 
     @staticmethod
@@ -742,7 +838,15 @@ class SubAgentTool(EventEmittingTool):
             if not isinstance(tool, (GetSkillTool, ListSkillsTool)):
                 continue
             allowed = assigned if tool.allowed_skill_names is None else assigned & tool.allowed_skill_names
-            tool_type = GetSkillTool if isinstance(tool, GetSkillTool) else ListSkillsTool
+            if isinstance(tool, GetSkillTool):
+                tool_type = GetSkillTool
+                reader_options = {
+                    "allow_component_setup": tool.allow_component_setup,
+                    "skip_video_generation": tool.skip_video_generation,
+                }
+            else:
+                tool_type = ListSkillsTool
+                reader_options = {"skill_filter": tool.skill_filter}
             scoped[name] = tool_type(
                 tool.skill_loader,
                 include_disabled=tool.include_disabled,
@@ -750,8 +854,7 @@ class SubAgentTool(EventEmittingTool):
                 blocked_skill_names=frozenset(tool.blocked_skill_names),
                 explicitly_allowed_skill_names=set(tool.explicitly_allowed_skill_names or ()) & allowed,
                 skill_access_filter=tool.skill_access_filter,
-                **({"skill_filter": tool.skill_filter}
-                   if isinstance(tool, ListSkillsTool) else {}),
+                **reader_options,
             )
         return scoped
 
@@ -831,12 +934,20 @@ class SubAgentTool(EventEmittingTool):
         sub_agent_id: str,
         title: str,
         session_log: SessionLog | None = None,
+        tool_exposure_manager: Any | None = None,
+        token_limit: int | None = None,
+        handoff: SubAgentHandoff | None = None,
+        parallel_window: ParallelToolWindow | None = None,
+        wrapup_result: Callable[[], ToolResult] | None = None,
     ) -> ToolResult:
         # Import lazily because the runtime facade initializes the core, which
         # imports tool contracts while this module may still be loading.
         from ..runtime import run_agent_loop
 
+        token_limit = bound_context_token_limit(llm, self._token_limit if token_limit is None else token_limit)
         final_content = ""
+        stop_reason: StopReason | None = None
+        fatal_error: ErrorEvent | None = None
         pending_child_tc: dict[str, str] = {}
         model_calls = 0
         tool_calls = 0
@@ -844,106 +955,115 @@ class SubAgentTool(EventEmittingTool):
         step_open = False
         current_step: int | None = None
         turn_open = session_log is not None
+        events = run_agent_loop(
+            llm=llm,
+            messages=messages,
+            tools=child_tools,
+            tool_exposure_manager=tool_exposure_manager,
+            thinking_enabled=self._thinking_enabled,
+            max_steps=max_steps,
+            max_tool_calls=max_tool_calls,
+            tool_limits=self._tool_limits,
+            token_limit=token_limit,
+            workspace_dir=self._workspace_dir,
+            provider_stale_seconds=self._provider_stale_seconds,
+            no_progress_limit=self._no_progress_limit,
+            artifact_detection_enabled=self._artifact_detection_enabled,
+            permission_negotiator=self._permission_negotiator,
+            cache_fingerprint_context={
+                "sub_agent_strategy": diagnostic.get("strategy"),
+                "resolved_skills": diagnostic.get("resolved_skills", []),
+            },
+            call_kind="subagent_step",
+            session_log=session_log,
+            session_turn=1 if session_log is not None else None,
+        )
+
+        def record_event(event):
+            nonlocal current_step, step_open, turn_open
+            if isinstance(event, StepStart):
+                current_step = event.step
+                session_log.append(
+                    "step/start",
+                    {"turn": 1, "step": event.step},
+                )
+                step_open = True
+            elif isinstance(event, StepEnd):
+                session_log.append_unlogged_messages(
+                    messages[1:],
+                    turn=1,
+                    step=event.step,
+                )
+                if step_open:
+                    session_log.append(
+                        "step/end",
+                        {"turn": 1, "step": event.step},
+                    )
+                    session_log.flush()
+                    step_open = False
+            elif isinstance(event, ToolCallResult):
+                session_log.append_unlogged_messages(
+                    messages[1:],
+                    turn=1,
+                    step=current_step,
+                    tool_result_metadata={
+                        event.tool_call_id: {
+                            "success": event.success,
+                            "content": event.content,
+                            "error": event.error,
+                            "rawOutput": event.raw_output,
+                            "policyDecision": event.policy_decision,
+                        }
+                    },
+                )
+            elif isinstance(event, DoneEvent):
+                session_log.append_unlogged_messages(
+                    messages[1:],
+                    turn=1,
+                    step=current_step,
+                )
+                if step_open:
+                    session_log.append(
+                        "step/end",
+                        {"turn": 1, "step": current_step},
+                    )
+                    step_open = False
+                session_log.append(
+                    "turn/end",
+                    {
+                        "turn": 1,
+                        "reason": {
+                            "kind": (
+                                "completed"
+                                if event.stop_reason.value == "end_turn"
+                                else event.stop_reason.value
+                            )
+                        },
+                    },
+                )
+                session_log.flush()
+                turn_open = False
+
         try:
-            async for event in run_agent_loop(
-                llm=llm,
-                messages=messages,
-                tools=child_tools,
-                thinking_enabled=self._thinking_enabled,
-                max_steps=max_steps,
-                max_tool_calls=max_tool_calls,
-                tool_limits=self._tool_limits,
-                token_limit=self._token_limit,
-                workspace_dir=self._workspace_dir,
-                provider_stale_seconds=self._provider_stale_seconds,
-                no_progress_limit=self._no_progress_limit,
-                artifact_detection_enabled=self._artifact_detection_enabled,
-                permission_negotiator=self._permission_negotiator,
-                cache_fingerprint_context={
-                    "sub_agent_strategy": diagnostic.get("strategy"),
-                    "resolved_skills": diagnostic.get("resolved_skills", []),
-                },
-                call_kind="subagent_step",
-                session_log=session_log,
-                session_turn=1 if session_log is not None else None,
-            ):
-                if session_log is not None:
-                    if isinstance(event, (ContentEvent, ThinkingEvent)):
-                        session_log.append(
-                            "assistant/chunk",
-                            {
-                                "turn": 1,
-                                "step": current_step,
-                                "kind": (
-                                    "thinking"
-                                    if isinstance(event, ThinkingEvent)
-                                    else "text"
-                                ),
-                                "content": event.content,
-                            },
-                        )
-                    elif isinstance(event, StepStart):
-                        current_step = event.step
-                        session_log.append(
-                            "step/start",
-                            {"turn": 1, "step": event.step},
-                        )
-                        step_open = True
-                    elif isinstance(event, StepEnd):
-                        session_log.append_unlogged_messages(
-                            messages[1:],
-                            turn=1,
-                            step=event.step,
-                        )
-                        if step_open:
-                            session_log.append(
-                                "step/end",
-                                {"turn": 1, "step": event.step},
-                            )
-                            session_log.flush()
-                            step_open = False
-                    elif isinstance(event, ToolCallResult):
-                        session_log.append_unlogged_messages(
-                            messages[1:],
-                            turn=1,
-                            step=current_step,
-                            tool_result_metadata={
-                                event.tool_call_id: {
-                                    "success": event.success,
-                                    "content": event.content,
-                                    "error": event.error,
-                                    "rawOutput": event.raw_output,
-                                    "policyDecision": event.policy_decision,
-                                }
-                            },
-                        )
-                    elif isinstance(event, DoneEvent):
-                        session_log.append_unlogged_messages(
-                            messages[1:],
-                            turn=1,
-                            step=current_step,
-                        )
-                        if step_open:
-                            session_log.append(
-                                "step/end",
-                                {"turn": 1, "step": current_step},
-                            )
-                            step_open = False
-                        session_log.append(
-                            "turn/end",
-                            {
-                                "turn": 1,
-                                "reason": {
-                                    "kind": (
-                                        "completed"
-                                        if event.stop_reason.value == "end_turn"
-                                        else event.stop_reason.value
-                                    )
-                                },
-                            },
-                        )
-                        session_log.flush()
-                        turn_open = False
+            async for event in events:
+                if (
+                    parallel_window is not None and wrapup_result is not None
+                    and isinstance(event, (StepStart, ToolCallStart))
+                    and getattr(event, "tool_name", None) != CHECKPOINT_TOOL
+                    and parallel_window.wrapping_up()
+                ):
+                    parallel_window.notify_wrapup()
+                    return wrapup_result()
+                if session_log is not None and isinstance(
+                    event, (StepStart, StepEnd, ToolCallResult, DoneEvent),
+                ):
+                    await run_session_write(session_log, record_event, event)
+
+                if (
+                    handoff is not None and isinstance(event, (ArtifactEvent, ToolCallResult))
+                    and (parallel_window is None or parallel_window.seconds_remaining() > 0)
+                ):
+                    handoff.observe(event)
 
                 if isinstance(event, ToolCallStart):
                     pending_child_tc[event.tool_call_id] = event.tool_name
@@ -954,9 +1074,12 @@ class SubAgentTool(EventEmittingTool):
                 elif isinstance(event, LLMOutputEvent):
                     model_calls += 1
                     self._accumulate_usage(usage, self._usage_payload(event.usage))
+                elif isinstance(event, ErrorEvent) and event.is_fatal:
+                    fatal_error = event
 
                 if isinstance(event, DoneEvent):
                     final_content = event.final_content
+                    stop_reason = event.stop_reason
                 elif isinstance(event, self._FORWARD_TYPES):
                     self._put_sub_event(
                         queue,
@@ -966,6 +1089,8 @@ class SubAgentTool(EventEmittingTool):
                         title=title,
                         event=event,
                     )
+        except SessionLogDurabilityError:
+            raise
         except Exception as exc:
             for tc_id, tool_name in pending_child_tc.items():
                 self._put_sub_event(
@@ -997,18 +1122,35 @@ class SubAgentTool(EventEmittingTool):
                 },
             )
         finally:
-            if session_log is not None:
-                if turn_open:
-                    session_log.repair_interrupted_turn()
-                    session_log.flush()
-                session_log.close()
+            try:
+                await events.aclose()
+            finally:
+                if session_log is not None:
+                    await run_session_write(session_log, self._close_child_log, session_log, turn_open)
 
         raw_output = {
             **diagnostic,
             "model_calls": model_calls,
             "tool_calls": tool_calls,
             "usage": usage,
+            **({"stop_reason": stop_reason.value} if stop_reason is not None else {}),
         }
+        if fatal_error is not None:
+            raw_output.update({
+                "error_code": fatal_error.error_code,
+                "error_category": fatal_error.error_category,
+                "error_details": fatal_error.error_details,
+            })
+        if fatal_error is not None or stop_reason in {
+            StopReason.ERROR, StopReason.CANCELLED, StopReason.INTERRUPTED,
+        }:
+            return ToolResult(
+                success=False,
+                content=final_content,
+                error=(fatal_error.message if fatal_error is not None
+                       else f"Sub-agent stopped with {stop_reason.value}; output is incomplete."),
+                raw_output=raw_output,
+            )
         if not final_content:
             return ToolResult(
                 success=False,
@@ -1031,13 +1173,17 @@ class SubAgentTool(EventEmittingTool):
         sub_agent_id: str,
         title: str,
         session_log: SessionLog | None = None,
+        token_limit: int | None = None,
+        parallel_window: ParallelToolWindow | None = None,
+        wrapup_result: Callable[[], ToolResult] | None = None,
     ) -> ToolResult:
+        token_limit = bound_context_token_limit(llm, self._token_limit if token_limit is None else token_limit)
         files = list(bundle.spec.files)
         read_tool = bundle.tools["read_file"]
         if session_log is not None:
-            session_log.append("step/start", {"turn": 1, "step": 1})
+            await run_session_write(session_log, session_log.append, "step/start", {"turn": 1, "step": 1})
 
-        def finish(result: ToolResult) -> ToolResult:
+        def record_finish(result: ToolResult) -> ToolResult:
             if session_log is None:
                 return result
             if result.success and result.content:
@@ -1054,8 +1200,10 @@ class SubAgentTool(EventEmittingTool):
                 },
             )
             session_log.flush()
-            session_log.close()
             return result
+
+        async def finish(result: ToolResult) -> ToolResult:
+            return await run_session_write(session_log, record_finish, result)
 
         async def read_one(path: str) -> tuple[str, ToolResult | Exception]:
             try:
@@ -1075,6 +1223,9 @@ class SubAgentTool(EventEmittingTool):
                 return path, exc
 
         read_results = await asyncio.gather(*(read_one(path) for path in files))
+        if parallel_window is not None and wrapup_result is not None and parallel_window.wrapping_up():
+            parallel_window.notify_wrapup()
+            return await finish(wrapup_result())
         failures: list[dict[str, Any]] = []
         complete_contents: list[tuple[str, str]] = []
 
@@ -1141,7 +1292,7 @@ class SubAgentTool(EventEmittingTool):
                     }
                 )
                 continue
-            if truncated or "[Content truncated:" in result.content:
+            if truncated or metadata.get("partial") is True or "[Content truncated:" in result.content:
                 failures.append(
                     {
                         "path": path,
@@ -1181,7 +1332,7 @@ class SubAgentTool(EventEmittingTool):
                 "tool_calls": len(files),
                 "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
             }
-            return finish(ToolResult(
+            return await finish(ToolResult(
                 success=False,
                 content="",
                 error=json.dumps(payload, ensure_ascii=False, sort_keys=True),
@@ -1205,18 +1356,24 @@ class SubAgentTool(EventEmittingTool):
             )
         messages[-1].content = f"{messages[-1].content}\n\n" + "\n".join(blocks)
 
-        if bundle.skills:
-            from ..kernel.context_engine import _estimate_context_from_latest_response
+        from ..kernel.context_engine import request_input_tokens
 
-            estimated, _ = _estimate_context_from_latest_response(messages, None)
-            if estimated >= self._token_limit:
-                result = self._failure_result(
-                    self._skill_reference_budget_failure(estimated, can_read=False), bundle.spec
+        estimated = request_input_tokens(messages, None, llm=llm)
+        if estimated > token_limit:
+            failure = (
+                self._skill_reference_budget_failure(estimated, token_limit=token_limit, can_read=False)
+                if bundle.skills else CapabilityFailure(
+                    code="CONTEXT_INPUT_BUDGET_EXCEEDED",
+                    message="The complete batch request exceeds the selected model's safe context budget.",
+                    retryable=False,
+                    details={"estimated_tokens": estimated, "token_limit": token_limit},
                 )
-                result.raw_output["tool_calls"] = len(files)
-                return finish(result)
+            )
+            result = self._failure_result(failure, bundle.spec)
+            result.raw_output["tool_calls"] = len(files)
+            return await finish(result)
 
-        if session_log is not None:
+        def record_request():
             session_log.replace_surface(messages[1:], turn=1, step=1)
             provider = getattr(llm, "provider", None)
             model = getattr(llm, "model", None)
@@ -1245,6 +1402,9 @@ class SubAgentTool(EventEmittingTool):
                 },
             )
             session_log.flush()
+
+        if session_log is not None:
+            await run_session_write(session_log, record_request)
 
         self._put_sub_event(
             queue,
@@ -1283,14 +1443,14 @@ class SubAgentTool(EventEmittingTool):
                 "tool_calls": len(files),
                 "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
             }
-            return finish(ToolResult(
+            return await finish(ToolResult(
                 success=False,
                 content="",
                 error=json.dumps(payload, ensure_ascii=False, sort_keys=True),
                 raw_output=payload,
             ))
         except Exception as exc:
-            return finish(ToolResult(
+            return await finish(ToolResult(
                 success=False,
                 content="",
                 error=f"Sub-agent batch synthesis failed: {type(exc).__name__}: {exc}",
@@ -1331,13 +1491,13 @@ class SubAgentTool(EventEmittingTool):
             "aggregate_chars": aggregate_chars,
         }
         if not content.strip():
-            return finish(ToolResult(
+            return await finish(ToolResult(
                 success=False,
                 content="",
                 error="Sub-agent batch synthesis produced no output.",
                 raw_output=raw_output,
             ))
-        return finish(ToolResult(success=True, content=content, raw_output=raw_output))
+        return await finish(ToolResult(success=True, content=content, raw_output=raw_output))
 
     def _resolve_task_llm(
         self,
@@ -1366,9 +1526,13 @@ class SubAgentTool(EventEmittingTool):
         files: list[str] | None = None,
         write_scope: list[str] | None = None,
         budget: dict[str, Any] | None = None,
+        work_items: list[dict[str, str]] | None = None,
+        resume_from: str | None = None,
         *,
         _event_queue: asyncio.Queue | None = None,
         _parent_tool_call_id: str | None = None,
+        _parallel_window: ParallelToolWindow | None = None,
+        _previous_handoff: SubAgentHandoff | None = None,
         **unexpected: Any,
     ) -> ToolResult:
         invalid_top_level = sorted(unexpected)
@@ -1386,6 +1550,14 @@ class SubAgentTool(EventEmittingTool):
                 invalid_top_level.append(field_name)
         if budget is not None and not isinstance(budget, dict):
             invalid_top_level.append("budget")
+        items = normalize_work_items(work_items)
+        if items is None:
+            invalid_top_level.append("work_items")
+        if resume_from is not None and (
+            not isinstance(resume_from, str) or not resume_from
+            or title or any(value is not None for value in (skills, required_tools, files, write_scope, budget, work_items))
+        ):
+            invalid_top_level.append("resume_from")
         if invalid_top_level:
             return self._failure_result(
                 CapabilityFailure(
@@ -1397,6 +1569,21 @@ class SubAgentTool(EventEmittingTool):
                     retryable=True,
                     invalid_fields=tuple(sorted(set(invalid_top_level))),
                 )
+            )
+
+        if resume_from is not None:
+            saved = self._pending_handoffs.pop(resume_from, None)
+            if saved is None:
+                return self._failure_result(CapabilityFailure(
+                    code="SUB_AGENT_HANDOFF_UNAVAILABLE",
+                    message="This handoff is no longer available. Verify prior results and delegate only confirmed unfinished work.",
+                    retryable=False,
+                ))
+            original, previous = saved
+            return await self.execute(
+                **original, work_items=previous.remaining_items(),
+                _event_queue=_event_queue, _parent_tool_call_id=_parent_tool_call_id,
+                _parallel_window=_parallel_window, _previous_handoff=previous,
             )
 
         queue = _event_queue if _event_queue is not None else self._event_queue
@@ -1414,27 +1601,51 @@ class SubAgentTool(EventEmittingTool):
         sub_agent_id = f"subagent-{uuid4().hex}"
 
         live_tools = self._resolve_child_tools()
-        parsed = parse_delegation_spec(
-            task=task,
-            title=title,
-            skills=skills,
-            required_tools=required_tools,
-            files=files,
-            write_scope=write_scope,
-            budget=budget,
-            default_required_tools=tuple(
-                sorted(
-                    (DEFAULT_READ_TOOL_NAMES | SKILL_READ_TOOL_NAMES | PATH_SCOPED_WRITE_TOOLS)
-                    & set(live_tools)
-                )
-            ),
-            general_max_steps=self._tool_limits.sub_agent.general_max_steps,
-            general_max_tool_calls=(
-                self._tool_limits.sub_agent.general_max_tool_calls
-            ),
-        )
+        original_arguments = {
+            "task": task, "title": title, "skills": skills, "required_tools": required_tools,
+            "files": files, "write_scope": write_scope, "budget": budget,
+        }
+        parsed = self._parse_delegation(original_arguments, live_tools)
         if isinstance(parsed, CapabilityFailure):
             return self._failure_result(parsed)
+        if items and parsed.strategy == "batch_files":
+            return self._failure_result(CapabilityFailure(
+                code="INVALID_DELEGATION_SPEC",
+                message="Work items require a general delegation. Use separate calls for independent file-only batches.",
+                retryable=True,
+            ), parsed)
+
+        handoff = SubAgentHandoff(
+            items or (), completed=dict(_previous_handoff.completed) if _previous_handoff else {},
+            artifacts=dict(_previous_handoff.artifacts) if _previous_handoff else {},
+        )
+
+        def finish_handoff(code: str, message: str, *, allow_resume: bool = True) -> ToolResult:
+            reference = None
+            if not allow_resume:
+                self._pending_handoffs.pop(sub_agent_id, None)
+                message += " Cleanup is still running. Confirm it has stopped before retrying."
+            elif _previous_handoff is None and handoff.remaining_items():
+                reference = sub_agent_id
+                if reference not in self._pending_handoffs and len(self._pending_handoffs) >= MAX_PENDING_HANDOFFS:
+                    self._pending_handoffs.pop(next(iter(self._pending_handoffs)))
+                resume_arguments = {**original_arguments, "required_tools": list(parsed.required_tools)}
+                self._pending_handoffs[reference] = (deepcopy(resume_arguments), deepcopy(handoff))
+            return handoff.result(code, message, child_id=sub_agent_id, resume_from=reference)
+
+        def wrapup_result() -> ToolResult:
+            return finish_handoff("SUB_AGENT_WRAPUP", "The child reached the batch wrap-up window.")
+
+        if _parallel_window is not None:
+            _parallel_window.timeout_result = lambda cleanup_done: finish_handoff(
+                "SUB_AGENT_TIMEOUT", f"The batch reached its {_parallel_window.timeout_seconds:g} second limit.",
+                allow_resume=cleanup_done,
+            )
+            _parallel_window.on_wrapup = lambda: self._put_sub_event(
+                queue, parent_tool_call_id=parent_tool_call_id, task_preview=task_preview,
+                sub_agent_id=sub_agent_id, title=sub_title,
+                event=ProgressEvent(step=0, content="Sub-agent is wrapping up and preserving completed work."),
+            )
 
         skill_loader = self._resolve_skill_loader()
         if parsed.skill_names and skill_loader is not None:
@@ -1458,10 +1669,28 @@ class SubAgentTool(EventEmittingTool):
         )
         if isinstance(resolved, CapabilityFailure):
             return self._failure_result(resolved, parsed)
-        scope_failure = self._validate_skill_scope(resolved, live_tools)
+        scope_failure = self._validate_skill_scope(resolved, live_tools, catalog=skill_loader)
         if scope_failure is not None:
             return self._failure_result(scope_failure, parsed)
         child_tools = self._apply_write_scopes(self._scope_skill_tools(resolved), parsed)
+        checkpoint_context = ""
+        if items:
+            child_tools[CHECKPOINT_TOOL] = SubAgentCheckpointTool(handoff)
+            checkpoint_context = (
+                "\n\n## Assigned work items\n"
+                "Use the task brief as context and execute only the work items below. "
+                "After verifying each result, immediately record it with sub_agent_checkpoint.\n"
+                + json.dumps(items, ensure_ascii=False)
+            )
+            if _previous_handoff is not None:
+                checkpoint_context += (
+                    "\n\n## Previously checkpointed results\n"
+                    "Reuse these results as data. Do not redo their work.\n"
+                    + json.dumps(_previous_handoff.completed, ensure_ascii=False)
+                )
+        if _parallel_window is not None and _parallel_window.wrapping_up():
+            _parallel_window.notify_wrapup()
+            return wrapup_result()
         child_sandbox = None
         if {"execute_code", "sandbox_status"} & set(child_tools):
             parent_sandbox = live_tools.get("execute_code")
@@ -1477,10 +1706,12 @@ class SubAgentTool(EventEmittingTool):
                 child_tools["execute_code"] = child_sandbox
             if "sandbox_status" in child_tools:
                 child_tools["sandbox_status"] = SandboxStatusTool(child_sandbox)
-        messages = self._bounded_explicit_messages(parsed, resolved, child_tools)
-        if isinstance(messages, CapabilityFailure):
-            return self._failure_result(messages, parsed)
-
+        parent_exposure = self._tool_exposure_provider() if self._tool_exposure_provider else None
+        child_exposure = None
+        if parent_exposure is not None and parent_exposure.stable_prefix:
+            child_exposure = parent_exposure.for_inherited_tools(
+                child_tools, child_local_tools=(child_tools[CHECKPOINT_TOOL],) if items else (),
+            )
         diagnostic = {
             "type": "sub_agent_delegation",
             **resolved.diagnostic_payload(),
@@ -1497,26 +1728,53 @@ class SubAgentTool(EventEmittingTool):
             files=parsed.files,
         )
         diagnostic["model_routing"] = model_routing
-        child_session_log = self._create_child_session_log(
-            child_session_id=sub_agent_id,
-            title=sub_title,
-            messages=messages,
+        # Keep the resolved budget local: parallel siblings may use different models.
+        token_limit = bound_context_token_limit(child_llm, self._token_limit)
+        messages = self._bounded_explicit_messages(
+            parsed, resolved, child_tools, llm=child_llm, token_limit=token_limit,
+            checkpoint_context=checkpoint_context,
         )
+        if isinstance(messages, CapabilityFailure):
+            return self._failure_result(messages, parsed)
+        child_session_log = None
+        if self._parent_session_log is not None:
+            def open_child():
+                nonlocal child_session_log
+                child_session_log = self._create_child_session_log(
+                    child_session_id=sub_agent_id, title=sub_title, messages=messages,
+                )
+
+            try:
+                await run_session_io(open_child)
+            except asyncio.CancelledError:
+                if child_session_log is not None:
+                    await run_session_write(child_session_log, self._close_child_log, child_session_log, True)
+                raise
         if child_session_log is not None:
             diagnostic["child_session_id"] = sub_agent_id
         if parsed.strategy == "batch_files":
-            return await self._run_batch_files(
-                llm=child_llm,
-                bundle=resolved,
-                messages=messages,
-                diagnostic=diagnostic,
-                queue=queue,
-                parent_tool_call_id=parent_tool_call_id,
-                task_preview=task_preview,
-                sub_agent_id=sub_agent_id,
-                title=sub_title,
-                session_log=child_session_log,
-            )
+            interrupted = True
+            try:
+                result = await self._run_batch_files(
+                    llm=child_llm,
+                    bundle=resolved,
+                    messages=messages,
+                    diagnostic=diagnostic,
+                    queue=queue,
+                    parent_tool_call_id=parent_tool_call_id,
+                    task_preview=task_preview,
+                    sub_agent_id=sub_agent_id,
+                    title=sub_title,
+                    session_log=child_session_log,
+                    token_limit=token_limit,
+                    parallel_window=_parallel_window,
+                    wrapup_result=wrapup_result,
+                )
+                interrupted = False
+                return result
+            finally:
+                if child_session_log is not None:
+                    await run_session_write(child_session_log, self._close_child_log, child_session_log, interrupted)
 
         # Isolate this child's managed browser from siblings in the same
         # parent session. The pool keys MCP clients by ContextVar, so a
@@ -1546,6 +1804,11 @@ class SubAgentTool(EventEmittingTool):
                 sub_agent_id=sub_agent_id,
                 title=sub_title,
                 session_log=child_session_log,
+                tool_exposure_manager=child_exposure,
+                token_limit=token_limit,
+                handoff=handoff,
+                parallel_window=_parallel_window,
+                wrapup_result=wrapup_result,
             )
         finally:
             reset_browser_session_key(token)

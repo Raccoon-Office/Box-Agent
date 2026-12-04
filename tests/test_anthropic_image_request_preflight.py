@@ -62,11 +62,39 @@ async def _client(limit, captured):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
+async def test_anthropic_request_output_cap_resizes_thinking_and_does_not_leak(stream):
+    captured = []
+    client = await _client(None, captured)
+    client.reasoning_effort = "max"
+    messages = [Message(role="user", content="Continue")]
+    try:
+        if stream:
+            events = [event async for event in client.generate_stream(
+                messages, thinking_enabled=True, max_output_tokens=4_096,
+            )]
+            assert events[-1].type == "finish"
+        else:
+            response = await client.generate(messages, thinking_enabled=True, max_output_tokens=4_096)
+            assert response.content == "seen"
+        await client.generate(messages, thinking_enabled=True)
+    finally:
+        await client.client.close()
+
+    first, second = [payload for _, payload in captured]
+    assert first["max_tokens"] == 4_096
+    assert first["thinking"]["budget_tokens"] == 3_072
+    assert second["max_tokens"] == 16_384
+    assert second["thinking"]["budget_tokens"] == 12_288
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("thinking", [False, True])
 async def test_anthropic_preflight_equals_wire_and_preserves_pixels(stream, thinking):
     captured = []
     client = await _client(100_000, captured)
     messages = _messages()
+    messages[-1].content.insert(0, {"type": "text", "text": ""})
     before = [message.model_dump() for message in messages]
     tools = [{"name": "probe", "description": "含完整工具描述", "input_schema": {"type": "object"}}]
     try:
@@ -81,11 +109,14 @@ async def test_anthropic_preflight_equals_wire_and_preserves_pixels(stream, thin
         await client.client.close()
     size, body = captured[0]
     assert size == metrics["body_bytes"]
-    assert body["system"] == messages[0].content
+    # The full system prompt is kept, as one cache-marked block.
+    assert body["system"] == [{"type": "text", "text": messages[0].content, "cache_control": {"type": "ephemeral"}}]
     assert len(body["messages"]) == 1  # Adjacent users merge without losing the image overlay.
+    assert all(block.get("text") != "" for block in body["messages"][0]["content"])
     image = body["messages"][0]["content"][-1]
     assert image["source"]["data"] == messages[-1].content[-1]["data"]
     assert image["source"]["media_type"] == "image/png"
+    assert image["cache_control"] == {"type": "ephemeral"}  # rolling tail breakpoint
     assert [message.model_dump() for message in messages] == before
     assert metrics["non_image_bytes"] < metrics["body_bytes"]
 

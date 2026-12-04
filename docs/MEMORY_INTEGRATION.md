@@ -1,5 +1,38 @@
 # Memory System Integration Guide
 
+## 可选桌面记忆后端
+
+`memory_backend_type: desktop` 已注册到共同的 CLI/ACP 装配；私有配置为
+`memory_desktop.bootstrap_file` 和 `memory_desktop.identity_epoch`。构造及会话打开不访问代理，
+每真实轮次按 Host 返回的固定来源读取；不构造本地 MemoryManager、不加载纠错、不启动本地提取维护。
+宿主通过私有启动元数据选择此后端，并提供兼容的原生代理；具体桌面产品的发布状态不由本仓库声明。
+默认 local 配置保持原行为，不需要桌面服务。不要将通用 memsense 配置指向桌面代理。
+启动、协议协商与恢复约定见 [Desktop memory contract](DESKTOP_MEMORY.md)。
+
+传输仅支持固定的 loopback 协议 V2，首次请求才读取私有 bootstrap，并固定 identity_epoch；
+无环境代理、重定向或 HTTP 重试。超时覆盖文件读取至响应体，已派发变更的失败保留 unknown。
+POSIX 校验文件归属、权限与链接；Windows 使用句柄及私有 ACL 校验。
+对应自动化测试包含可移植的 Win32 接口替身；条件用例跳过不等于 Windows 实机通过。
+
+`CoreVisibilityGuard` 通过 `ModelInputGuard` 接入最终模型输入投影。完整读取仅形成 pending；
+实际请求提交且模型成功响应后才激活资格。准备新请求时先撤销旧资格，新请求仍包含完整结果时可重新激活。
+Session Log 工作线程负责组装请求，授权通知由发起会话 I/O 的事件循环调度。实际写入会消费资格。
+`DesktopInputGuard` 对可选预载和完整读取保留 1,024 token 余量，估算采用模型输入预算与 UTF-8 字节上界的较大值。图片按像素估算。首轮窗口放不下预载时固定为空。后续轮次把已授权的固定正文计入正常对话预算。完整读取放不下时，工具返回空对象并撤销写入资格。普通对话继续使用原有模型预算。检索失败返回空列表，写入无法确认时返回 `{"applied":null}`。底层错误只进入本地日志。
+宿主仍须实现代理和 commit/revoke 回调及最终写入门禁；合成 Host 测试不能代替真实宿主验收。
+最终 QA 捕获原轮次来源与事件键，只交接合格在线云端轮次；HTTP 超时不自动重发，
+durable_unknown 不计为云端已保存。确认 QA 后，后台 `ExperienceRuntime` 可向宿主领取任务，
+使用固定证据和独立、无工具的模型请求生成提案，再通过宿主推进 Fact 和 Observation 保存。
+宿主负责持久任务、租约、证据和版本校验、幂等及未知结果恢复；Box-Agent 不直接写远端存储。
+没有可复用候选时可正常结束；不将助手声明本身当作执行成功证据。
+桌面轮次沿用普通会话的日志设置和 trace 格式。可在 `llm.request` 查看本次请求使用的记忆，在 `tool.request` 和 `tool.response` 核对工具参数与结果。诊断输出会遮盖可识别的凭证值。POSIX 下，运行日志目录、新建的会话日志目录及详细日志文件限制为所有者访问。Windows 写入正文前检查文件权限。已有共享权限的文件可能仍被其他账号打开，写入端会跳过。桌面轮次的 stderr 保留事件元数据。
+私有 core/mutate 只返回 revision/正文摘要等元数据，由工具核对原候选，不回传另一份全文；
+原始 core/read 及 mutate 请求允许解码后 32 MiB，JSON 线上预算容纳最坏六倍转义。
+全文从最终投影移除后必须重新读取，恢复旧工具消息不能重新激活；认证/身份/关闭记忆信号清除预载和资格。
+测试入口包括 `tests/test_desktop_memory_transport.py`、`tests/test_desktop_memory_visibility.py`、
+`tests/test_desktop_memory_evidence.py` 和 `tests/test_desktop_memory_experience.py`。
+源码测试覆盖传输、真实执行循环中的读取资格及后台生产者；不代表发布包已构建、安装、重启，
+也不代表任一外部宿主或后端已完成端到端验收。
+
 ## 后端选择与外部接入
 
 默认 `memory_backend_type: local` 使用原有本地记忆。`memsense` 提供原生接入；
@@ -16,7 +49,7 @@ memory_external:
   timeout_seconds: 30
   max_retries: 1
   context_max_chars: 16000
-  date_memory_load_days: 3 # 仅 MemSense；0 关闭日期预载
+  date_memory_load_days: 0 # 仅兼容显式请求日期的 MemSense 调用
   save_queue_limit: 128
   shutdown_timeout_seconds: 45
   # headers: {} # 按部署要求配置认证头，凭证只保存在本地配置中
@@ -24,7 +57,7 @@ memory_external:
 
 | 行为 | local | memsense |
 | --- | --- | --- |
-| 核心上下文 | 会话开始加载本地核心和目录摘要 | 每个真实用户轮次开始读取两个核心文件及近期日期摘要 |
+| 核心上下文 | 会话开始加载本地核心和目录摘要 | 后台读取两个核心文件，首次模型请求固定可用正文 |
 | 搜索 | 本地 topic/关键词检索 | `/v1/memory/resource_search`，检索会话标题和历史记忆 |
 | 保存 | 原有工具写入及本地 LLM 提取 | 整轮结束后，后台调用 `/v1/memory/save` 保存用户输入和最终回答 |
 | 文件修改 | 保留 `memory_write` | `memory_write` / `memory_edit`，仅两个核心文件 |
@@ -50,7 +83,7 @@ MCP 等第三方工具即使注册为同名 memory 工具，也不能借用本�
 
 ### MemSense 核心文件工具
 
-修改前必须在同一会话显式 `memory_read` 目标文件；自动 system prompt
+修改前必须在同一会话显式 `memory_read` 目标文件；自动记忆
 预载不解锁修改，读取另一文件也不能解锁目标文件。工具描述说明这一要求，
 执行时同样强制校验。read 的完整 JSON 结构进入模型的工具消息，例如：
 
@@ -90,28 +123,22 @@ exists=false 时只允许 write 创建，不允许 edit。
 读取记录仅保存在独立会话后端中，重开会话需要重新读取。
 
 此版本收紧了 MemSense 模型工具接口：旧的省略 path、带 memory:// 前缀或读取
-任意搜索资源的 memory_read 调用需改为两个必填短路径。后端内部资源读取
-和日期自动预载保留，local/generic 的工具参数和行为不变。
+任意搜索资源的 memory_read 调用需改为两个必填短路径。后端内部仍可按路径读取资源。local/generic 使用各自的工具参数。
 
-### System prompt 的记忆位置
+### 自动记忆的注入位置
 
-模板可以使用 `{MEMORY_CONTEXT}` 指定记忆位置；默认模板已预留该位置。
-旧模板没有占位符时自动追加，禁用记忆和 utility 会话移除占位符。
-local 保留原有内容和加载时机，generic 保留服务返回格式。
-外部后端每个真实用户轮次原位替换一个 `--- MEMORY START ---` 块；
-同轮工具调用和自动续跑不重复读取。读取失败清除旧数据、保留空块位置，
-不影响后续恢复或其他系统提示。
+六种内置后端把自动预载的记忆放入实际发给模型的 `system` 消息。
+内置 system prompt 用 `{MEMORY_BLOCK}` 指定位置，默认模板
+`box_agent/config/memory_block_default.md` 提供 `Memory Rules` 和 `Memory Content`。
+默认模板的 `{MEMORY_CONTENT}` 接收后端正文，例如 `local` 的核心记忆和搜索路由摘要。
+直连 `memsense` 和 `desktop` 的 `cloud` 来源共用 `box_agent/config/memory_block_memsense.md`。
+用户明确要求删除某条记忆时，该模板引导模型先加载 `memory-guide` 并用当前会话的工具处理，
+验证删除成功后才确认结果。
+桌面与直连 MemSense 在首次模型请求时固定当前已就绪的长期记忆，冷缓存也固定为空。Session Log 的 `memory/session-preload` 事件保存这次选择。续聊、跨日、压缩和重开同一会话均复用它；新会话可以使用后台更新的缓存。首个请求的预算放不下记忆时也固定为空。旧会话已有助手回复或旧版按日快照时，升级后首次续聊固定为空，新会话使用当前长期记忆。临时会话只在进程内保存快照。桌面每轮仍向 Host 核对授权。授权通知晚到时，可以用 Host 随本轮请求签发的凭据复用已固定的正文。身份、来源或记忆代际与原记录不符，或授权不可用时，省略整个记忆块。
 
-MemSense 块包含 `User Profile`、`Long-term Memory`、`Recent Date Memory`
-三个非空分区及使用规则，全部位于 system prompt 中。日期按旧到新排列，
-自动注入只保留日期标题和摘要正文；模型工具不开放日期文件的显式读取或修改。
-`date_memory_load_days` 仅用于 MemSense，默认 3，范围 0～31；读取
-`memory://date-memory/YYYY-MM-DD.md`。日期依据本轮时间戳和 MemSense 服务端
-的 UTC 日分区计算，包含当天和此前若干天，每个新 query 重新计算和读取。
-服务端不存在或为空的文件不生成分区；失败文件单独记录日志，其他文件继续使用。
-日期预载只读取已有摘要，不会等待后台保存或代替服务端生成摘要。
-`context_max_chars` 限制后端上下文总长度；MemSense 截断保留完整 mem 条目
-边界；核心文件截断时提示通过 memory_read 获取完整内容，日期只标记摘要截断。
+自动预载按用户维护记忆、画像、自动长期记忆分别分配 2,400、1,200、1,400 个 Unicode 字符。优先选择最新完整条目，略过放不下的条目。日期摘要和按问题召回的经验通过工具按需获取。`memory_search` 等工具的返回结果跟在当前用户消息之后。历史压缩排除自动预载，后台 QA 保存使用本轮原始用户输入与最终回答。
+
+`local` 按日加载 `MEMORY.md` 和 `memory_summary.md`，按记忆目录隔离。`generic`、`mem0` 和 `memu` 按各自 HTTP 映射加载配置的 recall。直连 MemSense 的会话预载只读取核心文件，`date_memory_load_days` 默认 0。
 
 MemSense 的会话文件路径要求 UUID。已有 UUID 会话标识保持不变，CLI/ACP 等
 非 UUID 标识在后端内结合 tenant/user 稳定映射为 UUID；本地 Session Log 和
@@ -173,8 +200,7 @@ CLI 和 ACP 的自动续跑共享外层用户轮次：开始时刷新一次，�
 自行推断宿主的真实用户轮次，外部保存应通过共享服务边界调用。
 
 取消、失败、等待用户或无最终回答的运行不保存。远端失败记录日志，
-取消会中断正在等待的远端预载，并等待请求清理后沿用宿主的取消结果；下一轮可重新刷新。
-不改变主任务结果；日志不记录 QA 正文和认证头。CLI 将 memory 日志写入
+对话取消时沿用宿主的取消结果。日志不记录 QA 正文和认证头。CLI 将 memory 日志写入
 `~/.box-agent/log/memory_<进程号>.log`（设置 `BOX_AGENT_HOME` 时使用该目录下
 的 `log/`），按 5 MiB 轮转，保留 3 个备份。重试、最终失败和退出
 清理均不向终端显示提示。日志目录或磁盘不可写时无法保留相关记录，但仍不会
@@ -191,7 +217,7 @@ Box-Agent provides persistent cross-session memory with core memory plus topic-s
 
 | Type | Purpose | Recall behavior | Storage |
 |------|---------|-----------------|---------|
-| **Core memory** | User identity, explicit preferences, local defaults, durable behavioral rules | Automatically injected into the system prompt at session start | `~/.box-agent/memory/MEMORY.md` |
+| **Core memory** | User identity, explicit preferences, local defaults, durable behavioral rules | Loaded into the system prompt on the first turn of the session or of a new day | `~/.box-agent/memory/MEMORY.md` |
 | **Memory summary** | Lightweight routing guide for deciding whether a request should search memory | Injected with core memory; does not contain full context entries | `~/.box-agent/memory/memory_summary.md` |
 | **Context / experience memory** | Project context, task templates, historical notes, decisions, deadlines, prior pitfalls | Topic-routed search on demand via `memory_search`; weak auto-match may surface v2 hits | `~/.box-agent/memory/v2/experiences/<topic>.md` |
 
@@ -300,7 +326,7 @@ Models should call `memory_search` with short durable keys instead of whole acti
 
 No additional integration code is needed. When `enable_memory: true`:
 
-- **Startup**: `MEMORY.md` is recalled and injected into the system prompt if non-empty. `memory_summary.md` is also injected when searchable v2 or legacy context exists, so the model can decide whether to call `memory_search` without an extra routing model call.
+- **Startup.** Recall adds core memory from `MEMORY.md` and a routing summary when available. If a context transaction is busy, recall uses the cached routing summary and includes cached core memory only while the file revision still matches. Core and routing can degrade independently if either read fails. The same behavior applies when creating an ACP session.
 - **During a session**: the agent can call `memory_write`, `memory_read`, and `memory_search`.
 - **Lifecycle extraction**: when `enable_memory_extraction: true`, the agent loop asks the LLM to extract cross-session-useful memory at protected lifecycle points. Explicit user profile/preferences/local defaults can go to core; project and task history go to topic-sharded v2 experience memory.
 
@@ -349,11 +375,11 @@ Memory updated (context, fallback_appended). Current context memory: ...
 
 ### 4.2 Automatic recall
 
-On ACP `newSession`, Box-Agent:
+On the first model turn of a session or of a new day, Box-Agent:
 
-1. Reads `MEMORY.md`.
-2. Builds a memory block if core memory exists.
-3. Appends the block to the session system prompt.
+1. Reads `MEMORY.md` and `memory_summary.md` for local memory.
+2. Saves the formatted system memory block in the Session Log for reuse that day.
+3. Appends the block to the system message of each model request.
 
 Format:
 

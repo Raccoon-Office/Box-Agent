@@ -12,13 +12,16 @@ from typing import Any
 from uuid import uuid4
 
 from ..client_info import ClientInfo, scoped_client_info
+from ..config import derive_context_token_limit
 from ..retry import RetryConfig
 from ..schema import LLMProvider, LLMResponse, Message, StreamEvent
 from ..session_trace import emit_session_trace
 from .anthropic_client import AnthropicClient
 from .base import LLMClientBase, closing_llm_stream
 from .openai_client import OpenAIClient
+from .reasoning import ReasoningEffort, parse_reasoning_effort, parse_raccoon_thinking_level
 from .think_tag_splitter import split_inline_think, unwrap_think_tags
+from .token_estimator import estimate_text_tokens
 from .token_meter import record_usage
 
 logger = logging.getLogger(__name__)
@@ -32,7 +35,9 @@ def _trace_int(value: Any) -> int:
 
 
 def _trace_request_message(message: Message) -> dict[str, Any]:
-    payload = message.model_dump(exclude_none=True)
+    payload = message.model_dump(exclude_none=True, exclude=Message.PROJECTION_METADATA)
+    if message.role == "user":
+        payload["source"] = message.source
     if not message.trace_redact_content or not isinstance(message.content, list):
         return payload
 
@@ -172,6 +177,7 @@ class LLMClient:
         reasoning_effort_when_disabled: str | None = None,
         max_request_body_bytes: int | None = None,
         image_input: bool | None = None,
+        context_window: int | None = None,
     ):
         """Initialize LLM client with specified provider.
 
@@ -192,6 +198,11 @@ class LLMClient:
         self.model = model
         self.retry_config = retry_config or RetryConfig()
         self.max_output_tokens = max_output_tokens
+        if context_window is not None:
+            if type(context_window) is not int:
+                raise ValueError("context_window must be an integer")
+            derive_context_token_limit(context_window, max_output_tokens)
+        self.context_window = context_window
         self.auth_token = auth_token
         self.auth_file = auth_file
         self.timeout = timeout
@@ -239,6 +250,10 @@ class LLMClient:
 
         logger.info("Initialized LLM client with provider: %s, api_base: %s", provider, api_base)
 
+    @property
+    def token_count_identity(self) -> tuple[str, str, str]:
+        return self._client.token_count_identity
+
     async def aclose(self) -> None:
         """Close the SDK transport when its owning runtime releases it.
 
@@ -250,6 +265,32 @@ class LLMClient:
             closer = getattr(getattr(self._client, "client", None), "close", None)
         if closer is not None:
             await closer()
+
+    def estimate_text_tokens(self, text: str) -> int:
+        """Estimate text locally when provider token counts are unavailable."""
+        return estimate_text_tokens(text)
+
+    def for_reasoning_effort(self, effort: ReasoningEffort) -> "LLMClient":
+        """Isolate session policy while sharing the owned SDK transport."""
+        validated = parse_reasoning_effort(effort)
+        client = copy(self)
+        client._client = copy(self._client)
+        client.reasoning_effort = validated
+        client._client.reasoning_effort = validated
+        if hasattr(client._client, "_ephemeral_max_output_tokens"):
+            client._client._ephemeral_max_output_tokens = None
+        return client
+
+    def for_raccoon_thinking_level(self, level: str) -> "LLMClient":
+        """Bind unified preference without mutating defaults or transient caps."""
+        validated = parse_raccoon_thinking_level(level)
+        client = copy(self)
+        client._client = copy(self._client)
+        client.raccoon_thinking_level = validated
+        client._client.raccoon_thinking_level = validated
+        if hasattr(client._client, "_ephemeral_max_output_tokens"):
+            client._client._ephemeral_max_output_tokens = None
+        return client
 
     def for_model(self, model: str, *, max_output_tokens: int | None = None) -> "LLMClient":
         """Return a client with the same endpoint/auth settings for ``model``.
@@ -267,6 +308,8 @@ class LLMClient:
         # without creating an unbounded set of HTTP connection pools.
         client = copy(self)
         client._client = copy(self._client)
+        if normalized_model != self.model:
+            client.context_window = None
         client.model = normalized_model
         client._client.model = normalized_model
         if max_output_tokens is not None:
@@ -304,6 +347,7 @@ class LLMClient:
         tools: list | None = None,
         *,
         thinking_enabled: bool = False,
+        max_output_tokens: int | None = None,
         session_id: str = "",
         turn_id: str = "",
         title: str = "Box-Agent",
@@ -315,6 +359,7 @@ class LLMClient:
             messages: List of conversation messages
             tools: Optional list of Tool objects or dicts
             thinking_enabled: Enable provider-native extended thinking.
+            max_output_tokens: Optional output cap for this request only.
             session_id: Optional caller-owned session id.
             turn_id: Optional caller-owned turn id.
             title: Optional trace title.
@@ -343,6 +388,7 @@ class LLMClient:
                 messages,
                 tools,
                 thinking_enabled=thinking_enabled,
+                **({"max_output_tokens": max_output_tokens} if max_output_tokens is not None else {}),
                 session_id=session_id,
                 turn_id=turn_id,
                 title=title,
@@ -402,6 +448,7 @@ class LLMClient:
         tools: list | None = None,
         *,
         thinking_enabled: bool = False,
+        max_output_tokens: int | None = None,
         session_id: str = "",
         turn_id: str = "",
         title: str = "Box-Agent",
@@ -416,6 +463,7 @@ class LLMClient:
             messages: List of conversation messages
             tools: Optional list of Tool objects or dicts
             thinking_enabled: Enable provider-native extended thinking.
+            max_output_tokens: Optional output cap for this request only.
             session_id: Optional caller-owned session id.
             turn_id: Optional caller-owned turn id.
             title: Optional trace title.
@@ -449,6 +497,7 @@ class LLMClient:
                 messages,
                 tools,
                 thinking_enabled=thinking_enabled,
+                **({"max_output_tokens": max_output_tokens} if max_output_tokens is not None else {}),
                 session_id=session_id,
                 turn_id=turn_id,
                 title=title,
@@ -535,8 +584,13 @@ class LLMClient:
 class SessionBoundLLM:
     """Stable per-session LLM reference with inherited request correlation."""
 
-    def __init__(self, client: LLMClient):
-        self._delegate = client
+    def __init__(
+        self, client: LLMClient, *, reasoning_effort: ReasoningEffort | None = None,
+        raccoon_thinking_level: str | None = None,
+    ):
+        self._raccoon_thinking_level = raccoon_thinking_level
+        self._reasoning_effort = parse_reasoning_effort(reasoning_effort)
+        self.bind(client)
         self._session_id = ""
         self._turn_id = ""
         self._title = "Box-Agent"
@@ -545,7 +599,20 @@ class SessionBoundLLM:
         self._auto_model_candidates: tuple[dict[str, Any], ...] = ()
 
     def bind(self, client: LLMClient) -> None:
-        self._delegate = client
+        self._delegate = (
+            client.for_reasoning_effort(self._reasoning_effort)
+            if self._reasoning_effort is not None else client
+        )
+
+        if self._raccoon_thinking_level is not None:
+            self._delegate = self._delegate.for_raccoon_thinking_level(
+                self._raccoon_thinking_level,
+            )
+
+    @property
+    def token_count_identity(self) -> tuple[str, str, str] | None:
+        """Read the current binding on every request, including after a rebind."""
+        return getattr(self._delegate, "token_count_identity", None)
 
     @property
     def auto_model_candidates(self) -> tuple[dict[str, Any], ...]:
@@ -566,8 +633,16 @@ class SessionBoundLLM:
         if not callable(clone_for_model):
             raise ValueError("configured LLM client does not support child model binding")
         child = SessionBoundLLM(
-            clone_for_model(model, max_output_tokens=max_output_tokens)
+            clone_for_model(model, max_output_tokens=max_output_tokens),
+            reasoning_effort=self._reasoning_effort,
+            raccoon_thinking_level=self._raccoon_thinking_level,
         )
+        if model.strip() == self.model:
+            child.context_window = getattr(self, "context_window", None)
+            if max_output_tokens is None:
+                limit = getattr(self, "max_output_tokens", None)
+                if type(limit) is int:
+                    child.max_output_tokens = limit
         child.set_request_context(
             session_id=self._session_id,
             turn_id=self._turn_id,
@@ -608,6 +683,7 @@ class SessionBoundLLM:
         tools: list | None = None,
         *,
         thinking_enabled: bool = False,
+        max_output_tokens: int | None = None,
         session_id: str = "",
         turn_id: str = "",
         title: str = "",
@@ -623,6 +699,8 @@ class SessionBoundLLM:
         effective_call_kind = call_kind.strip() or self._call_kind
         if effective_call_kind:
             kwargs["call_kind"] = effective_call_kind
+        if max_output_tokens is not None:
+            kwargs["max_output_tokens"] = max_output_tokens
         with scoped_client_info(self._client_info):
             return await client.generate(messages, tools, **kwargs)
 
@@ -632,6 +710,7 @@ class SessionBoundLLM:
         tools: list | None = None,
         *,
         thinking_enabled: bool = False,
+        max_output_tokens: int | None = None,
         session_id: str = "",
         turn_id: str = "",
         title: str = "",
@@ -647,6 +726,8 @@ class SessionBoundLLM:
         effective_call_kind = call_kind.strip() or self._call_kind
         if effective_call_kind:
             kwargs["call_kind"] = effective_call_kind
+        if max_output_tokens is not None:
+            kwargs["max_output_tokens"] = max_output_tokens
         async with closing_llm_stream(client.generate_stream(messages, tools, **kwargs)) as stream:
             while True:
                 try:

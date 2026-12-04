@@ -14,6 +14,8 @@ Recommended host layout:
 
 Box-Agent emits per-user-turn usage snapshots as `update_tool_call.rawOutput.type === "turn_usage"`. A turn is one user-visible prompt/response loop, not one model call. Tool calls, retries, summarization, and auto-continuations within that loop should be aggregated under the same turn id.
 
+Display-only `agent_progress` and `turn_usage` notifications are best effort. If one of these sends times out, notifications of these types are skipped for a short cooldown (about 10 seconds) and then retried, so some intermediate snapshots may be missing; `turn_usage` snapshots are cumulative, so the next delivered one is current. Final token totals remain available in the prompt response when it is delivered.
+
 Hosts should pass the business conversation id and optional display title on
 `session/new._meta`, and the business turn id on every `session/prompt._meta.turnId`
 (or `_meta.turn_id`):
@@ -50,6 +52,20 @@ may override the cached title with `_meta.title`, `_meta.session_title`, or
 `_meta.sessionTitle`. If no title is provided, the title defaults to
 `Box-Agent`. Empty session or turn ids are omitted.
 
+When a model-tool context with a session ID is available, remote MCP tool calls
+to `xiaohuanxiong.com` and its subdomains carry it in request metadata,
+including calls from sub-agents. Eligible SSE and Streamable HTTP `tools/call`
+POST requests also carry `X-RACCOON-Session-ID` when the trimmed ID is non-empty printable ASCII.
+`RACCOON_PRIVATE_DEPLOYMENT=true` disables this automatic remote MCP
+correlation. Direct calls to other remote domains and IP addresses omit it.
+When a 307 or 308 redirect preserves the POST body, the redirect target can
+receive the session metadata in that body. The HTTP correlation header remains
+scoped to Raccoon domains; this header restriction does not prevent the body
+from reaching a third-party redirect target.
+The local web-extract MCP receives session correlation through request metadata
+and forwards it to its model requests. These changes require an updated
+Box-Agent runtime and a restarted web-extract MCP process.
+
 Both streaming and non-streaming OpenAI-compatible and Anthropic requests use
 this domain restriction. Third-party hosts, personal servers, localhost, and IP
 addresses (including `10.158.136.99`) receive neither `X-RACCOON-*` correlation
@@ -66,7 +82,7 @@ a refresh response of 401 instead asks the user to log in again. Neither case
 is retried automatically. A user-configured API key and non-hosted endpoint do
 not use this hosted-login preflight.
 
-Hosts may supply `_meta.client_info` during ACP initialize, session creation,
+Hosts may supply `_meta.host_client_info` during ACP initialize, session creation,
 or a lightweight LLM prompt. Supported fields are `name`, `platform`, `version`, `os_version`
 (or `osVersion`), `channel`, and `device_id` (or `deviceId`). On allowed model
 requests, `x-client-name` uses the host-supplied `name` after trimming whitespace;
@@ -187,7 +203,9 @@ When the user explicitly asks to plan first, Box-Agent may emit an early skeleto
 }
 ```
 
-Hosts can force this plan flow deterministically without relying on user text heuristics by passing `_meta.forcePlanStart: true` (or `_meta.force_plan_start: true`) on `session/prompt`. The same flag can be set on `session/new` as a session default. Box-Agent emits the early `action: "start"` skeleton before the LLM call and injects hidden guidance requiring the model to publish the full plan through `plan_write`; if the model answers without a plan first, Box-Agent gives it one hidden retry before ending the turn.
+ACP starts this flow when the current user request explicitly asks to plan first, for example `先规划一下`, `plan first`, or `/plan`. The `_meta.forcePlanStart` and `_meta.force_plan_start` fields are compatibility hints. Box-Agent emits the early `action: "start"` skeleton before the model call and requires the model to publish the full plan through `plan_write`. If it answers before publishing a plan, Box-Agent gives it one retry.
+
+An explicit planning turn waits for confirmation unless the host sends `_meta.autoApprovePlan: true` or its equivalent `_meta.auto_approve_plan`. A confirmation reply continues the pending plan, and an explicit request such as `修改当前计划` can revise it. An ordinary request in the same session supersedes the pending plan and executes immediately. A model-initiated `plan_write` during an ordinary turn can publish a snapshot while execution continues.
 
 The full plan later replaces the skeleton with `action: "set"`:
 
@@ -303,7 +321,7 @@ Example:
 Host-to-agent control:
 
 - On `session/new` or `session/prompt`, pass `_meta.goal` as either a string objective or an object. Object shape supports `action`, `objective`, `status`, `evidence`, `progress`, `blockedReason`, and `completedBy`.
-- At runtime, call `extMethod("goal", { sessionId, action, ... })`. Supported actions are `get`, `set`, `pause`, `resume`, `complete`, `clear`, `progress`, and `block`.
+- At runtime, call `ext_method("goal", { sessionId, action, ... })`. Supported actions are `get`, `set`, `pause`, `resume`, `complete`, `clear`, `progress`, and `block`.
 - `action: "complete"` may include `evidence` and `completedBy`; model-driven completion through `goal_write` requires non-empty `evidence`.
 - `action: "block"` requires `blockedReason`.
 

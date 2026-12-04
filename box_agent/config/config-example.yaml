@@ -34,11 +34,19 @@ agent:
     keep_rounds: 3
     max_encoded_bytes: 10485760
 
-# ===== Computer Use (Optional) =====
-# With tools.enable_mcp enabled, CUA is registered by default. Install the
-# driver with `box-agent install-cua`; `ensure_cua_ready` starts it on demand.
-# No driver binary is bundled and no manual CUA mcp.json entry is needed.
+# ===== Browser and Computer Use (Optional) =====
+# Native macOS CUA REPL requires a matching pinned Driver.
+# Without a usable REPL, macOS CLI/ACP/Python SDK keep fixed App tools for authorized Drivers;
+# this does not enable local JS or bypass CUA/MCP disable settings and OS permissions.
+# plugins.cua.tool_interface: driver keeps the raw Driver MCP interface on any platform.
+# macOS ACP: browser and native CUA are available in all three session permission modes.
+# Standard and extended modes run the GUI JS worker in the macOS sandbox.
+# Ordinary sessions can chat without GUI access. No CUA mcp.json entry is needed.
 # plugins:
+#   repl:
+#     trusted_local_code: true
+#     # Remove the obsolete enabled key. To keep local JS disabled, set trusted_local_code: false.
+#     node_path: /absolute/path/to/node # Optional; no automatic runtime download.
 #   cua:
 #     server_name: computer-use
 #     feed_screenshots: true
@@ -106,10 +114,10 @@ retry:
 # packaged runtime updates can revise defaults without rewriting user config.
 # max_steps: 300 # Maximum execution steps
 max_parallel_tools: 8 # Hard cap on concurrent parallel_safe tool calls (sub_agent, generate_image) per step
-parallel_tool_timeout_seconds: 900 # Per-step wall-clock cap for one parallel_safe tool batch
+# parallel_tool_timeout_seconds: 1800 # Per-step wall-clock cap for one parallel_safe tool batch
 # provider_stale_seconds: 300 # Seconds without a new provider chunk before a stream is treated as stale.
 #                             # Raise for slow/deep-thinking models; env BOX_AGENT_PROVIDER_STALE_SECONDS overrides.
-# sub_agent_token_limit: 50000 # Per-call child context budget
+# sub_agent_token_limit: null # Auto from the routed model; a positive value sets an explicit input cap
 # sub_agent_batch_synthesis_timeout_seconds: 600 # files batch synthesis call; 0 disables this extra cap
 workspace_dir: "./workspace" # Working directory
 system_prompt_path: "system_prompt.md" # System prompt file (same config directory)
@@ -159,7 +167,7 @@ memory_user_id: default # 空值也使用 default
 #   timeout_seconds: 30
 #   max_retries: 1
 #   context_max_chars: 16000
-#   date_memory_load_days: 3 # 仅 MemSense，按 UTC 日期读取最近几天；0 关闭
+#   date_memory_load_days: 0 # MemSense 非系统上下文读取的日期数
 #   save_queue_limit: 128
 #   shutdown_timeout_seconds: 45
 # 通用协议映射和会话身份覆盖见 docs/MEMORY_INTEGRATION.md。

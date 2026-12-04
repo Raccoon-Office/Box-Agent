@@ -60,6 +60,43 @@ flowchart LR
 
 读取时共用 Loader 的来源优先级、全局禁用、损坏、平台与 required 依赖检查。循环、缺失或不可用的 required 依赖返回诊断，不先交付 parent 正文。主会话返回 required/related 名称，由模型继续读取；不会递归塞入全部依赖正文。脚本、模板及其他资源继续使用原有 `read_file`、执行工具和权限机制。
 
+### 2.1 Desktop-managed builtin Skill sources
+
+桌面宿主通过 Agent 子进程环境 `BOX_AGENT_BUILTIN_SKILLS_DIR` 指定生效的内置
+Skill 根目录。`skill_paths.resolve_builtin_skills_dir` 是共享解析入口：未设置时
+继续使用 `tools.skills_dir` 和既有开发/包路径查找；独立 runtime 的默认
+`skills` 使用 `bin/` 同级的随包资源。设置时要求非空，且在展开 `~` 后为
+绝对路径，不会因非法值静默回退。启用 `BOX_AGENT_HOME` 时，除当前运行包的
+实际内置 Skill 根目录外，包目录外的来源仍必须在该独立 profile 内；目录
+或符号链接解析后逃出 profile 会被拒绝。
+宿主不要为这个过程改写共享 `config.yaml`，也不要搬迁或删除旧用户 Skill 目录。
+
+目录中的普通 `_manifest.json` 文件必须显式带 `"desktopManaged": true`，才会
+通过 `managed_builtin_skills_dir` 启用额外只读保护；`skills` 列表及路径字段继续
+遵循 Loader 的 manifest 格式。关闭 Skills、缺失/损坏/符号链接 manifest 或
+用户 Skill 目录本身及其祖先不启用这层保护。未标记的自定义来源保留旧行为，
+随包 Skill 的原有保护仍然生效。这个标记是宿主管理约定，不是来源认证机制。
+
+共享 Tool 权限与写入检查保护受管来源，`mv`/`Move-Item` 同时校验源与目标，
+两侧的相对路径都按前序 `cd`/`Set-Location` 后可能的工作目录解析，即使目标
+是绝对路径也不能跳过源路径检查。Bash 检查是有界命令检查，不是任意程序的
+操作系统沙箱。受管来源中的 `SKILL.md`、`references` 和 `workflows` 读取正文
+按解析后的真实根目录标为 `instruction_pinned`，不要求目录名含 `skills`；普通
+脚本和来源外文件不因此固定。旧来源的路径识别规则保留。
+
+受管宿主的 PPT 图片状态同步脚本通过当前 Loader 的官方或显式 expert 绑定
+查找，每次使用前刷新并校验资源位于 Skill 根内；用户来源不能获得这种信任。
+旧宿主保留随包脚本路径。
+
+配套 runtime 必须声明 `manifest.json` 的 `builtin_skills_env_version: 1`。
+`raccoon-lab` 负责下载、校验、快照发布和向子进程传入目录；此处不实现后台
+同步。发布时需分别验证源码、runtime 构建/安装、进程重启和真实新任务，Python
+sdist/wheel 或单元测试不能证明已安装客户端生效。回滚需恢复旧 runtime，并让
+配套宿主停止依赖新能力、恢复旧来源选择；已有配置和用户文件无需迁移。
+
+回归入口：`tests/test_builtin_skill_read_only.py`、`tests/test_read_file_bytes.py`、
+`tests/test_tools.py`、`tests/test_skill_loader.py` 和 `tests/test_isolated_profile.py`。
+
 ## 3. 正文进入普通上下文
 
 真实 `get_skill` 的正文保留在对应的 tool 消息中，`ToolResult.model_context` 明确提供模型应看到的有界正文或页面。它不再经由 `skill_result_adapter.py` 升为 system；不再使用的适配器已删除。通用结果存储不能把这份已经分配预算的 Skill 正文再次替换成短预览。
@@ -104,9 +141,11 @@ Context 的预算面向下一次完整模型请求：包括已有消息、工具
 
 `reference_cost` 同时考虑字符数与 UTF-8 字节数，避免中文等多字节正文低估成本。资料页的外壳、元信息、短复用回执也计入预算。宿主资料使用 `projection_cost` 比较追加前后的最终 `Message`，计入正文转义、文本块包装及原字符串转为消息块的增量，不只计算原始资料文字。`PreparedContext.input_tokens` 记录请求资料的估算开销；内部 assistant 消息上的 `request_only_input_tokens` 让后续上下文估算扣回这部分非持久输入，避免下一页预算重复计数。
 
+transient 接纳、历史预算预留和最终请求检查共用当前模型的请求计数器，包含消息包装、转义和图片估算，不另用字节除数估算同一份附加正文。`PreparedContext.total_input_tokens` 可选地返回最终检查使用的完整请求成本（含声明的额外预留）；Kernel 优先复用该值，旧 Context 未提供时仍按投影消息估算。
+
 宿主多选先检查整个资料包。预算内的完整资料包可直接交付，即使本次没有读取工具。若全部选中正文不能共同放入请求，只有本次 `PreparedTools` 中存在真实、已曝光且可调用的 `GetSkillTool`，并且其允许范围和 profile 限制支持读取整组选中名称，才**整组改为名称与读取提示，使用 `get_skill` 逐页读取**。同名工具或仅有 schema 不足以证明分页能力；每次真实调用仍走权限检查。不会先固定放入短 Skill，让长 Skill 的后续页持续没有空间。
 
-当前真实 tool 消息中已经完整可见的正文可参与复用，不重复占用宿主投影预算。没有适用的分页 reader，或剩余预算连显式选择的分页提示都放不下时，Context 返回预算型阻断。Kernel 若本次请求尚未压缩，就复用现有压缩和 Session Log 写入流程，压缩一次后以同一个 `PreparedTools` 重新组装；不重放步骤通知、Hook 或 Tool。重新组装仍失败才在 provider 调用前发出 Error/Done，不静默丢掉用户选择，也不无限压缩。来源、权限等非预算错误不触发这条恢复路径。
+当前真实 tool 消息中已经完整可见的正文可参与复用，不重复占用宿主投影预算。没有适用的分页 reader，或剩余预算连显式选择的分页提示都放不下时，Context 返回预算型阻断。普通请求复用现有压缩和 Session Log 写入流程，每次压缩后以同一个 `PreparedTools` 重新组装；若完整请求仍超限，则按实际超出量及重新投影的附加成本继续收紧历史预算，每步最多尝试三次压缩。不重放步骤通知、Hook 或 Tool，不截断受保护的用户输入或工具协议组；必须保留的输入无法适配、预算无法再收紧或达到上限时，在 provider 调用前发出预算类 Error/Done。来源、权限等非预算错误不触发这条重试路径。
 
 最终检查还包括普通请求的额外消息和 transient 声明成本；即使没有选中 Skill，也不能发送超过安全输入额度的请求。1024 token 是 Skill 分配的余量，不另作普通请求的硬下限。压缩后的真实历史重新决定正文是否可见，历史“已读”记录不能替代正文。宿主资料只有在 `request/context` 写入并 flush、请求诊断日志写入均成功后，才由 `on_committed` 登记请求交付事实；待恢复资料仍保留，直到有效模型响应触发 `on_response`。压缩、请求记录失败、再次超限或 provider 失败均不能提前消耗待恢复资料。
 

@@ -232,9 +232,14 @@ def near_limit_wrapup_text(step: int, max_steps: int) -> str:
     ``step`` is the 0-based loop index (as in ``run_agent_loop``).
     """
     remaining = max_steps - step
-    return (
+    notice = (
+        f"⚠️ 步数预算已用尽（{max_steps} 步）。本次请求仅用于收尾，不代表任务已全部完成。"
+        if remaining <= 0 else
         f"⚠️ 步数预算即将用尽（已到第 {step + 1}/{max_steps} 步，约剩 {remaining} 步）。"
-        "现在请停止调用任何工具、停止继续搜索或探索。"
+    )
+    return (
+        notice
+        + "现在请停止调用任何工具、停止继续搜索或探索。"
         "仅基于你已经收集到的信息，在本轮直接给出完整、可独立阅读的最终答案/总结："
         "包含关键结论、数据、以及已产出的文件路径；若有未覆盖的缺口，简要标注即可，"
         "不要再去调查。"
@@ -317,6 +322,9 @@ _CLEAN_ENDING_CHARS: Final[frozenset[str]] = frozenset(
 # Markdown structural last-lines that are complete as-is.
 _TABLE_ROW_RE: Final = re.compile(r"^\s*\|.*\|\s*$")
 _LIST_ITEM_RE: Final = re.compile(r"^\s*([-*+]|\d+[.)])\s+\S")
+_NUMERIC_FIELD_RE: Final = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_-]*\s*[:=]\s*[+-]?[0-9]+(?:\.[0-9]+)?%?"
+)
 _ATOMIC_ASCII_REPLY_RE: Final = re.compile(
     r"^[A-Za-z0-9./\\:@+#%?&=~_-]{1,256}$"
 )
@@ -354,6 +362,8 @@ def looks_like_truncated_output(text: str) -> bool:
     if stripped[-1] in _CLEAN_ENDING_CHARS:
         return False
     last_line = stripped.rsplit("\n", 1)[-1].strip()
+    if _NUMERIC_FIELD_RE.fullmatch(last_line):
+        return False
     if _looks_like_atomic_ascii_reply(last_line):
         return False
     if last_line.startswith("```"):

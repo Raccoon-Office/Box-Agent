@@ -27,16 +27,23 @@ from typing import TYPE_CHECKING, Any
 from pydantic import Field, model_validator
 
 from ..config import ToolsConfig
+from ..payload_privacy import redact_diagnostic_text
 from .chat_references import bash_chat_mutation_error
-from .base import Tool, ToolResult
+from .base import Tool, ToolResult, tool_cancellation_requested
 from .argument_limits import MAX_BASH_COMMAND_CHARS
 from .pptx_safety import (
     detect_pptx_image_status_command_bypass,
     detect_pptx_self_check_bypass,
 )
-from .runtime import bundled_win_bash
+from .runtime import bundled_win_bash, managed_python_shell_command
 from .shell_inspection import inspect_shell_command
 from .owned_file_cleanup import OwnedFileCleanup
+from .skill_scratch import (
+    SKILL_SCRATCH_ENV,
+    SessionSkillScratch,
+    SkillScratchUnavailable,
+    try_prepare_scratch,
+)
 from .safety import (
     backup_file,
     builtin_skill_command_write_error,
@@ -978,6 +985,8 @@ class BashTool(Tool):
         ),
         max_timeout_seconds: int = _DEFAULT_TOOLS_CONFIG.bash_max_timeout_seconds,
         pptx_sync_script_provider: Callable[[], Path | None] | None = None,
+        builtin_skills_dir: Path | None = None,
+        skill_scratch_dir: SessionSkillScratch | None = None,
     ):
         """Initialize BashTool with OS-specific shell detection.
 
@@ -1006,6 +1015,8 @@ class BashTool(Tool):
                 "max_timeout_seconds cannot be lower than default_timeout_seconds"
             )
         self._pptx_sync_script_provider = pptx_sync_script_provider
+        self._builtin_skills_dir = builtin_skills_dir
+        self._skill_scratch_dir = skill_scratch_dir
         self.default_timeout_seconds = default_timeout_seconds
         self.max_timeout_seconds = max_timeout_seconds
         self.is_windows = platform.system() == "Windows"
@@ -1035,6 +1046,7 @@ class BashTool(Tool):
         self.non_interactive = non_interactive
         self._perm = permission_engine
         self.process_owner_id = process_owner_id
+        self._started_background_shell = False
         self.bypass_dangerous_command_approval = bypass_dangerous_command_approval
         self._approved_safety_commands: set[str] = set()
         self._subprocess_env = None
@@ -1060,6 +1072,8 @@ class BashTool(Tool):
             self._subprocess_env = os.environ.copy()
         if self._subprocess_env is not None:
             self._subprocess_env.pop("BOX_AGENT_OUTPUT_DIR", None)
+            if self._skill_scratch_dir is not None:
+                self._subprocess_env.pop(SKILL_SCRATCH_ENV, None)
 
     def _refresh_windows_shell(self, runtime_env: dict[str, str] | None = None) -> None:
         """Resolve the shell again after the host finishes preparing a runtime."""
@@ -1152,31 +1166,15 @@ class BashTool(Tool):
     async def _create_subprocess(
         self, command: str, *, merge_stderr: bool = False,
     ) -> asyncio.subprocess.Process:
-        from .python_mutation_guard import PythonMutationGuard, uses_python
-
-        guard = None
-        if uses_python(command):
-            startup = asyncio.create_task(asyncio.to_thread(PythonMutationGuard, self._subprocess_env))
-            try:
-                guard = await asyncio.shield(startup)
-            except asyncio.CancelledError:
-                guard = await asyncio.shield(startup)
-                await asyncio.to_thread(guard.close)
-                raise
-        try:
-            process = await self._spawn_subprocess(
-                command, merge_stderr=merge_stderr,
-                environment=guard.environment if guard else self._subprocess_env,
-            )
-        except BaseException:
-            if guard:
-                await asyncio.to_thread(guard.close)
-            raise
-        if guard:
-            # The lease belongs to the process, including background jobs. It
-            # must outlive execute() and never mutate the tool's cached env.
-            process._box_agent_guard_task = asyncio.create_task(guard.close_on_exit(process))
-        return process
+        environment = self._subprocess_env
+        if self._skill_scratch_dir is not None:
+            environment = {
+                **(environment if environment is not None else os.environ),
+                SKILL_SCRATCH_ENV: str(self._skill_scratch_dir.path),
+            }
+        return await self._spawn_subprocess(
+            command, merge_stderr=merge_stderr, environment=environment,
+        )
 
     async def _spawn_subprocess(
         self, command: str, *, merge_stderr: bool = False, environment: dict | None = None,
@@ -1211,13 +1209,14 @@ class BashTool(Tool):
                     spawn_env["PATH"] = os.pathsep.join(path_parts)
                 log.info(
                     "bash/spawn shell=bundled_bash cmd=%r cwd=%s merge_stderr=%s path_head=%s",
-                    command[:500], self.workspace_dir, merge_stderr,
-                    spawn_env.get("PATH", "")[:200],
+                    redact_diagnostic_text(command)[:500], self.workspace_dir, merge_stderr,
+                    redact_diagnostic_text(spawn_env.get("PATH", ""))[:200],
                 )
                 guarded_command = f"set -o pipefail\n{command}"
                 return await asyncio.create_subprocess_exec(
                     self._bundled_win_bash, "-c", guarded_command,
                     stdin=asyncio.subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=stderr,
                     cwd=self.workspace_dir,
@@ -1225,11 +1224,12 @@ class BashTool(Tool):
                 )
             log.info(
                 "bash/spawn shell=powershell cmd=%r cwd=%s merge_stderr=%s",
-                command[:500], self.workspace_dir, merge_stderr,
+                redact_diagnostic_text(command)[:500], self.workspace_dir, merge_stderr,
             )
             return await asyncio.create_subprocess_exec(
                 self._powershell_executable, "-NoProfile", "-Command", command,
                 stdin=asyncio.subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=stderr,
                 cwd=self.workspace_dir,
@@ -1473,89 +1473,44 @@ class BashTool(Tool):
         return "bash"
 
     @property
+    def background_controls_ready(self) -> bool:
+        """Include retained handles when ACP rebinds an existing process owner."""
+        return self._started_background_shell or (
+            self.process_owner_id is not None
+            and bool(BackgroundShellManager.get_available_ids(self.process_owner_id))
+        )
+
+    @property
     def description(self) -> str:
-        shell_examples = {
-            "Windows": f"""Execute PowerShell commands in foreground or background.
-
-Use only application-managed Python, Node and Git. If missing, use local_environment(action="ensure") for that capability when available; join any active installation. Do not use or install alternate runtimes or ask the user to switch environments. On failure, report the returned cause or retry the managed installer.
-
-Do NOT use Get-Content/type to read files; use read_file instead.
-For routine file discovery and content search, use glob/grep when available or search_files. Use bash rg only for specialized operations those tools do not express, such as exact match counts.
-For a one-level directory view, use a read-only non-recursive command such as Get-ChildItem -Name. Do not use PowerShell for recursive file discovery or content search.
-Reserve bash for that directory view, git, builds, tests, package managers, processes, scripts, and system commands.
-Git: read-only commands (status, diff, log, show) are fine. Do not commit, push, amend, rebase, stash, reset --hard, clean, checkout/restore over uncommitted changes, use --force/--no-verify, or change git config unless the user explicitly asks; the working tree may contain the user's own uncommitted work.
-
-Parameters:
-  - command (required): PowerShell command to execute
-  - timeout (optional): Timeout in seconds (default: {self.default_timeout_seconds}, max: {self.max_timeout_seconds}) for foreground commands
-  - run_in_background (optional): Set true for commands that must continue after the tool call
-  - lifetime (optional): `turn` (default) is reclaimed when the current turn ends; `runtime` survives the turn and is reclaimed when explicitly killed or when Box-Agent exits
-
-Tips:
-  - Quote file paths with spaces: cd "My Documents"
-  - Chain dependent commands with semicolon: npm install ; npm test
-  - Use absolute paths instead of cd when possible
-  - For background commands, monitor with bash_output and terminate with bash_kill
-  - Use lifetime=runtime only when the user explicitly needs a service or command to remain available after the final response
-
-Examples:
-  - git status
-  - npm test
-  - python -u -m http.server 0 --bind 127.0.0.1 (with run_in_background=true; read the dynamic port with bash_output)""",
-            "Unix": f"""Execute bash commands in foreground or background.
-
-Use only application-managed Python, Node and Git. If missing, use local_environment(action="ensure") for that capability when available; join any active installation. Do not use or install alternate runtimes or ask the user to switch environments. On failure, report the returned cause or retry the managed installer.
-
-Do NOT use cat/head/tail to read files; use read_file instead.
-For routine file discovery and content search, use glob/grep when available or search_files. Use bash rg only for specialized operations those tools do not express, such as exact match counts.
-For a one-level directory view, use a read-only non-recursive command such as find . -mindepth 1 -maxdepth 1 -print. Do not use Bash for recursive file discovery or content search.
-Reserve bash for that directory view, git, builds, tests, package managers, processes, scripts, and system commands.
-Git: read-only commands (status, diff, log, show) are fine. Do not commit, push, amend, rebase, stash, reset --hard, clean, checkout/restore over uncommitted changes, use --force/--no-verify, or change git config unless the user explicitly asks; the working tree may contain the user's own uncommitted work.
-
-Parameters:
-  - command (required): Bash command to execute
-  - timeout (optional): Timeout in seconds (default: {self.default_timeout_seconds}, max: {self.max_timeout_seconds}) for foreground commands
-  - run_in_background (optional): Set true for commands that must continue after the tool call
-  - lifetime (optional): `turn` (default) is reclaimed when the current turn ends; `runtime` survives the turn and is reclaimed when explicitly killed or when Box-Agent exits
-
-Tips:
-  - Quote file paths with spaces: cd "My Documents"
-  - Chain dependent commands with &&: npm install && npm test
-  - Use absolute paths instead of cd when possible
-  - Put disposable patch/check scripts and other intermediate files under "$BOX_AGENT_SCRATCH_DIR"; the session cleans this reserved directory safely, so do not remove it with rm or publish/link temporary scripts as deliverables
-  - If cleanup returns CHAT_REFERENCE_PROTECTED, leave those files in place and continue the task. Do not retry via another command/tool or ask for automatic-cleanup approval
-  - Prefer the grep tool for searches (no matches is a normal empty result). Shell grep/rg exit 1 means no matches; diff exit 1 means differences. Use separate calls for queries: compound commands and pipelines retain native failure/short-circuit semantics. Do not mask errors with blanket `|| true`
-  - Keep retained QA reports, requested previews, and delivery dependencies in the task directory. Do not recursively delete QA/task directories as delivery housekeeping; leave undeclared files in place.
-  - Files referenced by chat and their local dependencies must remain available. Never delete or move them as cleanup. Normal edits and appends are allowed. Only a current explicit user deletion request may enter the dedicated confirmation flow.
-  - For temporary script outputs elsewhere, declare temporary_files before creation. Paths must be new and parent directories must exist. Clean unchanged, unpublished files with exact rm targets in a separate command, optionally `cd ... && rm ... && ls`.
-  - If BOX_AGENT_PYTHON points to a working managed interpreter, run it as "$BOX_AGENT_PYTHON"; otherwise prepare the managed Python through local_environment when available. Do not write "$BOX_AGENT_PYTHON:-python3" (invalid variable syntax).
-  - For one-off data scripts, validate input types and never append to a collection while iterating it; collect additions separately or iterate over a copy
-  - A timeout, resource stop, or optional QA failure is advisory for artifact workflows: preserve usable output, record the warning, and continue to delivery when safe
-  - For background commands, monitor with bash_output and terminate with bash_kill
-  - Use lifetime=runtime only when the user explicitly needs a service or command to remain available after the final response
-
-Examples:
-  - git status
-  - npm test
-  - "$BOX_AGENT_PYTHON" -u -m http.server 0 --bind 127.0.0.1 (with run_in_background=true; read the dynamic port with bash_output)""",
-        }
-        # When the bundled Git-for-Windows bash is active on Win, the shell is
-        # POSIX bash with coreutils — use the Unix description so the LLM
-        # picks bash syntax (`&&`, `$()`, `grep`, `sed`) instead of PowerShell.
-        if self.is_windows and self._bundled_win_bash is None:
-            return shell_examples["Windows"]
-        return shell_examples["Unix"]
+        powershell = self.is_windows and self._bundled_win_bash is None
+        shell = "PowerShell" if powershell else "bash"
+        listing = "Get-ChildItem -Name" if powershell else "find . -mindepth 1 -maxdepth 1 -print"
+        python = managed_python_shell_command(self.shell_name)
+        description = f"""Execute {shell} commands for builds, tests, git, scripts and processes. Foreground timeout (default: {self.default_timeout_seconds}, max: {self.max_timeout_seconds}) in seconds. Background starts return a bash_id for bash_output and bash_kill.
+Call directly once the command and target are clear, including an explicit request to continue. The runtime handles permission and dangerous-command confirmation.
+Use only application-managed Python, Node and Git. Follow local_environment shell changes. If missing, prepare the managed Python through local_environment or request the needed capability with local_environment(action="ensure"); join an active installation. Do not use or install alternate runtimes. Example: {python} -u -m http.server 0 --bind 127.0.0.1.
+If the user forbids installation, avoid provisioning, including automatic downloads by npx/uvx. Read-only version/import/location probes remain allowed. Use existing capabilities or report the blocker.
+Read text with read_file; use glob/grep when available or search_files for routine searches. Use bash rg only for specialized operations such as exact counts. List one level with {listing}.
+Do not commit, push, amend, rebase, stash, reset, clean, overwrite uncommitted work, force, skip hooks or change git config without explicit request."""
+        if powershell:
+            return description
+        return description + """
+Put disposable scripts under "$BOX_AGENT_SCRATCH_DIR"; leave its cleanup to the session. Elsewhere declare temporary_files before creation and remove only unchanged, unpublished files by exact path. Preserve chat-linked files, dependencies and retained QA outputs; respect CHAT_REFERENCE_PROTECTED.
+Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means differences. Avoid blanket || true. Preserve usable artifacts after optional QA failures."""
 
     @property
     def parameters(self) -> dict[str, Any]:
-        cmd_desc = f"The {self.shell_name} command to execute. Quote file paths with spaces using double quotes."
+        # The same schema stays callable after local_environment switches shells.
         return {
             "type": "object",
             "properties": {
                 "command": {
                     "type": "string",
                     "maxLength": MAX_BASH_COMMAND_CHARS,
-                    "description": cmd_desc,
+                    "description": (
+                        "Command in the active shell's syntax. "
+                        "Quote file paths with spaces using double quotes."
+                    ),
                 },
                 "timeout": {
                     "type": "integer",
@@ -1584,13 +1539,17 @@ Examples:
                     "type": "string",
                     "enum": [BASH_LIFETIME_TURN, BASH_LIFETIME_RUNTIME],
                     "description": (
-                        "Optional background-process lifetime. 'turn' (default) "
-                        "is automatically reclaimed when the current turn ends. "
-                        "Use 'runtime' only when the user explicitly asks for a "
-                        "service or command to remain available after the final "
-                        "response; it remains manageable with bash_output/bash_kill "
-                        "until Box-Agent exits. Fully consumed, completed shell history "
-                        "is limited to the most recent 128 records per runtime."
+                        "Optional background-process lifetime. 'turn' (default) is for "
+                        "the agent's own checks, such as previewing a page it built: "
+                        "bash_kill it as soon as the check is done; anything left is "
+                        "reclaimed when the turn ends. Use 'runtime' only when the user "
+                        "explicitly wants to use the service or command after the final "
+                        "response (e.g. 'start it so I can look'): after validating, close "
+                        "only the automation browser and keep the shell running; the final "
+                        "response gives the URL and bash_id and says it runs until "
+                        "bash_kill, a Box-Agent restart or client exit. Fully consumed, "
+                        "completed shell history is limited to the most recent 128 "
+                        "records per runtime."
                     ),
                     "default": BASH_LIFETIME_TURN,
                 },
@@ -1600,6 +1559,30 @@ Examples:
         }
 
     async def execute(
+        self,
+        command: str,
+        timeout: int | None = None,
+        run_in_background: bool = False,
+        lifetime: str = BASH_LIFETIME_TURN,
+        temporary_files: list[str] | None = None,
+    ) -> ToolResult:
+        # Scratch is optional for a shell command: an access error is logged
+        # and the command still runs. A path rejected by a safety check (or
+        # not yet validated) is never handed to the command.
+        if self._skill_scratch_dir is not None:
+            try:
+                await try_prepare_scratch(self._skill_scratch_dir)
+            except SkillScratchUnavailable as exc:
+                return BashOutputResult(
+                    success=False, error=str(exc), stdout="", stderr=str(exc), exit_code=-1,
+                    raw_output={"code": exc.code},
+                )
+        return await self._execute_command(
+            command, timeout=timeout, run_in_background=run_in_background,
+            lifetime=lifetime, temporary_files=temporary_files,
+        )
+
+    async def _execute_command(
         self,
         command: str,
         timeout: int | None = None,
@@ -1670,7 +1653,10 @@ Examples:
                     exit_code=1,
                 )
             # --- Safety checks ---
-            if source_error := builtin_skill_command_write_error(command, self.workspace_dir):
+            if source_error := builtin_skill_command_write_error(
+                command, self.workspace_dir, self._builtin_skills_dir,
+                environment=self._subprocess_env,
+            ):
                 return BashOutputResult(
                     success=False, error=source_error, stdout="", stderr=source_error,
                     exit_code=1,
@@ -1695,6 +1681,7 @@ Examples:
                 workspace_dir=self.workspace_dir,
                 runtime_env=self._subprocess_env,
                 expert_sync_script=expert_sync_script,
+                builtin_skills_dir=self._builtin_skills_dir,
                 shell_style=(
                     "powershell"
                     if self.is_windows and self._bundled_win_bash is None
@@ -1755,11 +1742,14 @@ Examples:
                     self._subprocess_env
                 ),
             )
-            if danger_reason and is_safe_scratch_cleanup(
-                command,
-                (self._subprocess_env or {}).get("BOX_AGENT_SCRATCH_DIR"),
-            ):
-                danger_reason = None
+            if danger_reason:
+                if self._skill_scratch_dir is None:
+                    scratch_root = (self._subprocess_env or {}).get(SKILL_SCRATCH_ENV)
+                else:
+                    prepared = self._skill_scratch_dir.prepared
+                    scratch_root = prepared.path if prepared is not None else None
+                if is_safe_scratch_cleanup(command, scratch_root):
+                    danger_reason = None
             owned_cleanup_targets = (
                 self.owned_file_cleanup.targets(command)
                 if danger_reason == "rm: removes files/directories" else []
@@ -1803,7 +1793,7 @@ Examples:
                 abs_paths = extract_absolute_paths(permission_command)
                 log.debug(
                     "bash/perm/extracted paths=%s reason=%s cmd=%r",
-                    abs_paths, escape_reason, command[:200],
+                    abs_paths, escape_reason, redact_diagnostic_text(command)[:200],
                 )
 
                 # CONSERVATIVE: if an escape pattern has no extractable path,
@@ -1839,7 +1829,7 @@ Examples:
                     if not decision.allowed:
                         log.warning(
                             "bash/perm/denied path=%s cap=%s extracted=%s cmd=%r",
-                            p, cap, abs_paths, command[:200],
+                            p, cap, abs_paths, redact_diagnostic_text(command)[:200],
                         )
                         extracted_summary = (
                             f" Extracted paths from command: {abs_paths}."
@@ -1909,6 +1899,12 @@ Examples:
             elif timeout > self.max_timeout_seconds:
                 timeout = self.max_timeout_seconds
 
+            if tool_cancellation_requested():
+                error = "Command cancelled before launch."
+                return BashOutputResult(
+                    success=False, error=error, stdout="", stderr=error, exit_code=-1,
+                )
+
             if run_in_background:
                 # Background execution: Create isolated process
                 bash_id = str(uuid.uuid4())[:8]
@@ -1928,6 +1924,7 @@ Examples:
 
                 # Start monitoring task
                 await BackgroundShellManager.start_monitor(bash_id)
+                self._started_background_shell = True
 
                 # Return immediately with bash_id
                 message = f"Command started in background. Use bash_output to monitor (bash_id='{bash_id}')."
@@ -1952,6 +1949,13 @@ Examples:
                     deadline = time.monotonic() + timeout
                     resource_error: str | None = None
                     while not communicate_task.done():
+                        if tool_cancellation_requested():
+                            # The finally block reaps the foreground tree before the
+                            # tool returns. Earlier external effects may still exist.
+                            error = "Foreground command interrupted. Verify any partial effects before retrying."
+                            return BashOutputResult(
+                                success=False, error=error, stdout="", stderr=error, exit_code=-1,
+                            )
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             break
@@ -2019,7 +2023,7 @@ Examples:
                         }
                         log.warning(
                             "bash/output_truncated command=%r dropped=%d stdout_chars=%d stderr_chars=%d",
-                            command[:120], dropped, original_stdout_chars, original_stderr_chars,
+                            redact_diagnostic_text(command)[:120], dropped, original_stdout_chars, original_stderr_chars,
                         )
 
                     # Create result (content auto-formatted by model_validator)

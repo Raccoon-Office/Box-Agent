@@ -7,16 +7,21 @@ wire 格式，但底层共享 core/tool 行为仍可能一致。
 > ACP 入口：`box-agent-acp` 走 stdio JSON-RPC。
 > 公共扩展点：`session/new._meta`（一次性配置）、`session/prompt._meta`（每轮可变）、`update_tool_call.rawOutput`（结构化产物）。
 
+SDK 0.12.1 与配套 Lab 的接口、生命周期约束和回归矩阵见
+[ACP SDK 0.12 对接与验证](integration/acp-sdk-0.12.md)。
+
 ---
 
 ## 协议清单
 
 | 协议                  | 方向        | 入口                                  | 文档                                                             | 用途                                                                              |
 | --------------------- | ----------- | ------------------------------------- | ---------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| **Structured Input** | 前端 → 后端 | `session/prompt._meta` + `_inject._meta` | [ACP SDK 0.12 对接](integration/acp-sdk-0.12.md#2a输入事实与-agent-职责) | 结构化输入事实、选区策略、数据库上下文及幂等边界 |
 | **Action Hint**       | 后端 → 前端 | 模型 markdown 围栏块                  | [ACTION_HINT_PROTOCOL.md](./ACTION_HINT_PROTOCOL.md)             | 模型在合适场景输出 `action_hint` 块，前端解析为可点击设置入口                     |
 | **Memory Match**      | 后端 → 前端 | `update_tool_call.rawOutput`          | [MEMORY_MATCH_PROTOCOL.md](./MEMORY_MATCH_PROTOCOL.md)           | 宿主展示本轮 `memory_search` 或后端自动匹配到的上下文记忆                         |
 | **Memory Proposal**   | 双向        | `session/memory_proposal` + extension methods | [MEMORY_PROPOSAL_PROTOCOL.md](./MEMORY_PROPOSAL_PROTOCOL.md) | 记忆晋升提案的 push、list、apply 流程 |
 | **Env Context**       | 前端 → 后端 | `session/new._meta.env_context`       | [ENV_CONTEXT_PROTOCOL.md](./ENV_CONTEXT_PROTOCOL.md)             | 宿主把 CLI 路径 / 平台 / 浏览器工具状态等已知事实喂给模型，避免它否认已可用的工具 |
+| **Connector Discovery** | 双向 | `session/new/prompt._meta` + `update_tool_call.rawOutput` | [按需发现连接器](#按需发现连接器与恢复入口) | 未连接能力发现、结构化设置请求及逐轮权限核验 |
 | **Filesystem Policy** | 前端 → 后端 | `session/new._meta.filesystem_policy` | [FILESYSTEM_POLICY_PROTOCOL.md](./FILESYSTEM_POLICY_PROTOCOL.md) | 宿主声明 session 工作区根 + 额外允许目录，避免反复触发 `permission/request` 协商  |
 | **Permission Mode**   | 前端 → 后端 | `session/new._meta.permission_mode`   | [FILESYSTEM_POLICY_PROTOCOL.md](./FILESYSTEM_POLICY_PROTOCOL.md) | `default` 显式受限；`full_access` 仅在服务端 `tools.allow_full_access` 已启用时生效 |
 | **Artifact**          | 后端 → 前端 | `update_tool_call.rawOutput`          | [ARTIFACT_PROTOCOL.md](./ARTIFACT_PROTOCOL.md)                   | 宿主收集、解析并渲染 Agent 生成的文件产物                                          |
@@ -29,6 +34,149 @@ wire 格式，但底层共享 core/tool 行为仍可能一致。
 ---
 
 ## 典型对接场景
+
+### 视频插件配套技能与安装恢复
+
+支持此链路的 runtime manifest 声明 `plugin_skills_env_version: 1`。宿主通过进程环境
+`BOX_AGENT_PLUGIN_SKILLS_DIR` 指定当前 `BOX_AGENT_HOME/plugins/skills`；未传时 CLI 和旧宿主保持原有来源。
+这个目录是插件配套资源，不属于后台内置技能目录，也不属于普通用户技能。
+
+宿主显式安装视频插件时，从应用分发的 Agent 资源复制 `hyperframes-video/SKILL.md`，
+同时校验运行组件、模板、浏览器和技能。完整就绪后才设置 `BOX_AGENT_VIDEO_RUNTIME_READY=1`；
+安装前的 `env_context.hyperframes.setup_supported=true` 允许模型请求安装引导。
+未就绪时 `get_skill` 返回 `runtime_component_required` v1，组件为 `video-generation`，
+代码为 `VIDEO_GENERATION_SETUP_REQUIRED`。模型解释后结束回合，宿主等待用户点击安装。
+宿主刷新进程环境并在同一产品会话发送一次短继续消息；保留历史、产物及当前连接器选择，
+不重放原请求或附件。`video` 仍仅表示 `read_video` 所需的 ffmpeg/ffprobe。
+用户选择暂不安装时，宿主验证原回执并发送一次带有稳定 `request_id` 和
+`skip_component_id: "video-generation"` 的 `session/prompt._meta.component_continuation`。
+跳过连接或视频安装的续跑不再请求安装本地视频插件。若插件不可用或本次跳过了插件，
+`get_skill` 返回当前限制，任务可以继续完成大纲、旁白或分镜。委派的 Skill 也沿用该回合的跳过选择。
+
+### 按需发现连接器与恢复入口
+
+这是可选的版本 1 扩展，只在新建的工具接口 v2 会话中协商启用：
+
+1. `initialize` 返回 `_meta.connector_discovery = {"versions": [1]}`。
+2. 宿主在 `session/new._meta.host_capabilities.connector_discovery` 传整数 `1`，
+   并在 `_meta.connector_discovery` 提供下述快照。
+3. 启用后的会话返回 `_meta.capabilities.connector_discovery_versions = [1]`。
+   宿主以此回执决定后续 `session/prompt` 是否发送新快照。
+
+会话模式以可忽略的 `connectors/discovery-contract` 事件保存在 Session Log；
+完整连接器清单只保存在运行时。已有会话、工具接口 v1、旧宿主和 utility 会话
+保持 legacy 行为，不因后续提供元数据自动升级。新模式会话恢复时需要宿主重新提供
+能力声明和快照；旧宿主重绑时使用 legacy 行为，保留已存的模式供受支持宿主恢复。
+`session/new` 可同时传新快照与旧 `connector_statuses`，以支持工具接口 v1 回退。
+新模式从本轮内存快照取出输入框可见的连接器（已配置或当前会话已选中），
+把 ID、名称和宿主条目的原始 `status` 随用户消息写入 `<connector-status>`。
+宿主快照包含 `seko` 时也写入它的状态，包括未配置、未授权或未选中的情况。
+首个快照和后续变化才追加到对话，最新快照覆盖之前的状态。
+连接状态不代表当前会话已选中或可执行，执行仍需通过实时工具权限检查。
+
+用户在任务暂停时选择暂不连接或使用，宿主验证原任务的可信回执后，在同一会话发送一次继续请求。
+`session/prompt._meta.connector_continuation` 带有稳定 `request_id` 和 `skip_connector_id`。
+续跑回合仅排除该连接器，不再为它返回连接准备回执。其他连接器仍可被搜索；
+明确查询尚未就绪的其他连接器时，照常返回连接准备回执并等待用户选择。
+跳过视频安装的 `component_continuation` 仍仅发现已就绪的连接器。
+任务可以使用现有工具或直接回答，可先完成独立部分并说明剩余限制。
+下一条普通消息按该回合的连接器选择和实时状态处理。
+
+```json
+{
+  "selected_connector_ids": [],
+  "connector_discovery": {
+    "schema_version": 1,
+    "catalog_revision": "manifest-content-revision",
+    "state_revision": 1,
+    "available": true,
+    "entries": [{
+      "id": "tmeet",
+      "name": "腾讯会议",
+      "description": "管理会议、录制和纪要。",
+      "kind": "cli",
+      "auth_mode": "oauth",
+      "skills": ["tmeet"],
+      "keywords": ["meeting", "minutes", "会議"],
+      "configured": false,
+      "enabled": false,
+      "status": "disconnected",
+      "execution_ready": false
+    }]
+  }
+}
+```
+
+宿主 manifest 是能力简介和可选关键词的单一来源。快照最多 256 项；ID 匹配
+`^[a-z0-9][a-z0-9_-]{0,63}$` 且不可重复；name 最多 128 字符，description
+1024，auth_mode 32，catalog_revision 128，reason_code 64。
+skills 最多 16 项、每项 128 字符；keywords 最多 16 项、每项 64 字符。
+所有长度按 Unicode 字符计，禁止控制换行；未知字段（包括凭据、地址和 schema）拒绝。
+state_revision 是非负 JavaScript 安全整数，同一绑定内不可回退，同 revision 内容不可变化；
+选择变化只通过 `selected_connector_ids` 表达。快照缺失、无效、版本倒退或
+`available: false` 时，若会话已有宿主状态快照，本轮追加 `status: unavailable`
+并声明之前的状态失效；没有历史快照时继续省略状态块。重复不可用状态不重复追加，
+有效状态恢复后重新追加快照。状态文本构造异常同样以不可用状态降级。
+普通对话继续，工具调用仍按原有权限和就绪条件校验。
+
+原生 status 保留 `disconnected`、`configuring`、`authorizing`、`connecting`、
+`connected`、`unauthorized`、`error`、`cancelling`、`disconnecting`、`disabled` 和 `unknown`。
+建议的 reason_code 包括 `STATUS_UNAVAILABLE`、`SKILL_UNAVAILABLE`、`AUTH_REQUIRED`、
+`CONNECTION_FAILED`、`EXECUTION_UNAVAILABLE`、`UNSUPPORTED_*`，不放底层错误或凭据。
+模型通过 `tool_search(query/queries)` 还能看到最多 3 个相关候选，候选用途最多
+160 字符；候选、状态、action、CLI 方法名与附加 notice 的实际 JSON 文本总计最多
+2400 字符（包括转义）。完整清单不进入模型消息或工具定义，固定引导总计不超过
+600 字符，包括状态说明以及连接器发现和设置引导。
+已在当前请求可见的候选简介不重复发送；压缩、移除后可再次完整发现，状态仍逐次返回。
+
+普通查询的 `connector_candidates` 仅说明能力，不激活工具，也不发起设置。
+只有 `tool_search(connector="精确 ID 或唯一名称")` 单独指定连接器且该项未就绪时，
+返回成功的发现结果和下述 `rawOutput`：
+
+```json
+{
+  "type": "connector_action_required",
+  "version": 1,
+  "connector_id": "tmeet",
+  "action": "connect",
+  "state_revision": 1,
+  "wait_for_user": true
+}
+```
+
+action 为 `connect`（未配置）、`enable`（已配置但禁用）、`reauthorize`（授权失效）、
+`retry`（配置后故障或执行能力缺失）、`select`（已就绪但当前会话未选）、`wait`
+（正在配置/授权/连接/取消/断开），或 `recheck`（状态未知/不可读/平台不支持）。
+未知和进行中状态优先于配置标志，授权失效优先于禁用。
+server_name、tool_names、混合查询和不唯一的名称不会生成设置回执；现有 MCP 工具
+的 count、top_k、精确 scope、schema 与 tool_ref 语义保持不变。
+
+`wait_for_user: true` 表示 Agent 保存当前工具结果后以 `waiting_for_user` 停止本轮，
+同批后续工具及下一轮模型调用都不执行。宿主可立即展示一个就绪操作入口，用户确认且所需能力
+就绪后在原会话继续，暂缓时不发送继续消息。旧版回执可缺省此字段，沿用回合完成后的恢复入口。
+当视频制作、短视频或分镜故事创作未指定服务或本地方案时，提示词建议先发现 SEKO；明确指定的方案优先。
+
+发现不授予权限。`selected_connector_ids` 是选择状态的唯一来源；执行还要求当前
+快照 configured/enabled/connected/execution_ready，并保留实际 MCP runtime 与工具
+门禁检查。CLI 的 execution_ready 必须由宿主核验驱动/文件/owner/技能启用，
+Agent 只允许加载真实 Skill loader 中属于该已选连接器且与快照 skills 名称一致的
+启用方法；不会伪造 MCP schema 或仅凭已加载的历史技能恢复授权。
+自定义 MCP 和 computer use 沿用原有独立发现、开关和权限流程。
+
+设置、授权、取消和 UI 由宿主负责，Agent 没有静默连接/安装接口。用户完成设置后，
+宿主确认执行能力、更新选择及快照，等待当前轮结束，再向同一会话发送普通续做输入，
+使用稳定的 `turn_id` 保持原有幂等边界。不要重发原始业务请求、把运行时热更新当作
+会话选择，或只凭旧回执重试写入操作。Agent 会重新搜索并在真实调用时再次检查权限。
+
+### MCP 服务使用说明
+
+内置和自定义 MCP 都可以在握手时返回 `instructions`。Box-Agent 将它作为该服务的外部使用说明。
+普通工具随成功激活它的 `tool_search` 结果提供说明，`alwaysLoad` 工具随首次曝光提供说明。
+模型当前可见的同一服务、同一说明只发送一次，重连后按新握手返回的说明处理。
+未返回说明、工具不可用或只命中连接器候选时，不新增说明。调用仍需通过原有权限检查。
+
+每个服务的说明最多保留 2,048 字符，超出时用省略号标记。每次发送的说明合计最多
+4,096 个 JSON 字符，并受该次工具发现或曝光的剩余预算约束。超出预算时优先保留可调用的工具定义。
 
 ### 运行时限前收尾
 
@@ -68,6 +216,9 @@ wire 格式，但底层共享 core/tool 行为仍可能一致。
 宿主可分别展示文件保留、删除取消及缩小搜索范围提示；Agent 对相同诊断的重复拦截给出停止重试提示，
 同一错误码下不同原因或目标的诊断仍完整保留。
 一次性脚本使用已有 `$BOX_AGENT_SCRATCH_DIR`，不将其发布或链接为交付物。
+该目录为工作区内的 `.box-agent-scratch/<会话唯一 ID>/`，也可存放临时预览。
+回合清理会保留助手回复中引用的预览及其本地依赖，并清理可丢弃的临时文件。
+启用 Session Log 时，预览引用随会话持久化，文件保留在原路径。
 
 ### 同一产品会话的并发请求
 
@@ -84,6 +235,48 @@ JSON-RPC 错误 `code=-32010`、`data.code="SESSION_BUSY"`，
 正在被替换的旧句柄的 `session/prompt`，也会立即返回 `SESSION_BUSY`。
 首次创建尚无旧句柄时，错误中不包含 `data.sessionId`。服务端不会排队或自动重试；
 其他产品会话不受此限制。请求结束后可正常重建并恢复历史。
+
+`initialize._meta.session_replay.protocol_version=1` 表示支持按请求取消历史回放。
+宿主在 `session/load._meta.replayRequestId` 中传入该 JSON-RPC 请求的数字 ID。
+此回放的每条更新都带相同的 `_meta.replayRequestId`。超时后，宿主可调用
+`_cancel_session_replay`，传入 `{sessionId, requestId}` 并等待 `{settled: true}`。
+取消完成后，该会话可以通过相同 ID 的 `session/resume` 恢复上下文，再发送新消息。
+与旧版运行时通信时，宿主可等原请求的迟到响应或该进程退出，确认恢复占用已结束。
+
+Agent 将历史整理放到工作线程，并在整理和发送时检查取消。`session/replay` 记录
+`bound`、`history_ready`、`first_update_written`，对应绑定、整理和首条更新写出。
+
+`session/load` 和 `session/resume` 遇到会话写锁占用时，返回 `code=-32012`、
+`data.code="SESSION_BUSY"` 和 `data.resource="writer_lock"`。Windows 会保留
+`data.winerror`，共享冲突为 32，字节锁冲突为 33。会话存储访问或 I/O 失败返回
+`data.code="SESSION_STORAGE_UNAVAILABLE"`，并提供 `operation`（`open`、`restore`、
+`prompt` 或 `workspace`）和 `reason`（`access_denied` 或 `io_error`）。
+
+会话临时目录由依赖它的工具在调用时准备。因普通系统错误（如拒绝访问）准备失败属于非致命问题：
+Bash 和 Python 沙箱照常执行，`BOX_AGENT_SCRATCH_DIR` 保持指向已校验到失败位置的计划路径，工具结果不附加提示，
+命令若写入该目录会自然报错并由模型处理。若路径被安全检查拒绝（链接、重解析点、非目录、越出工作区）或准备超时
+（状态未知），Bash 和 Python 沙箱不执行并返回 `SKILL_SCRATCH_UNAVAILABLE` 工具错误，避免命令沿链接写到工作区外。
+视频读取必须使用临时目录，失败时同样返回该工具错误。ACP 连接继续处理会话请求。
+
+临时目录的准备、诊断和清理各自在独立守护线程中运行，互不占用，也不阻塞进程退出。准备最多等待 5 秒，
+诊断 2 秒，清理 10 秒。清理会先把可丢弃的文件或目录移入本次清理的私有目录，再从那里删除。
+超时记 `skill_scratch/cleanup_timeout`，本轮照常结束。超时和取消都会停止领取其他文件。
+若此时文件系统仍在移动某个条目，下次工具调用会使用新的会话临时目录，旧目录中剩余的文件会在后续清理时重新检查。
+若延迟的移动带走了预览，而原路径又已被占用，新写入的内容保留在原处。可按
+`skill_scratch/cleanup_restore_failed` 日志中的 `isolated` 路径找回之前的预览。
+正在删除已隔离文件时，下一轮可直接复用原路径。上一次清理未结束时跳过重复清理（`skill_scratch/cleanup_skipped`）。
+
+失败原因只记日志：ACP 写到 stderr，CLI 写到 `~/.box-agent/log/skill_scratch_<pid>.log`，每个会话同一原因只记一次，
+恢复后记一条 `skill_scratch/recovered`。`skill_scratch/unavailable` 行包含 `error_type`、`winerror`、`errno`、
+`failed_path`、工作区/`.box-agent-scratch`/计划路径各自的状态（含 Windows 文件属性）和位置提示
+`hints`（`onedrive`、`user_documents` 等受控文件夹访问常见目录、`network_share`）和 `path_validated`，用于区分权限、
+Defender 受控文件夹访问、删除挂起和同步盘占用等情况。
+
+宿主可在同一聊天下用独立的 `desktop-recovery-<UUID>` 创建运行会话，并用
+`session_continuation` 传入可读的聊天文字。已在 `sessions` 中的会话继续使用原目录和写锁。
+新建的独立恢复会话使用 `recovered-sessions`。若 `operation` 是 `prompt`，本轮可能已执行部分操作，宿主应
+保留已收到的内容并等待用户发送新消息。
+原会话恢复时，已发出但缺失结果的工具操作会在历史更新中标注 `_meta.toolOutcomeUnknown`。
 
 宿主关闭 stdin 或终止服务时，ACP 先停止接收新的 `session/new` 和
 `session/prompt`，取消并等待在途会话创建/重绑完成回滚，再释放会话资源。
@@ -115,7 +308,62 @@ ACP 连接不保存已完成的入站 RPC 正文、响应或异常历史；单�
 2. 后端 sanitize（绝对路径校验、长度限制等）后写入 system prompt 的"可用 CLI"清单。
 3. 模型不再说"你机器上没装"，而是直接通过 bash 工具调用绝对路径。
 
+### Playwright MCP 截图原图与本地路径
+
+Agent 对 `browser_take_screenshot` 的 MCP arguments 注入
+`_meta.box_agent_screenshot_original=true`。支持该协商的宿主适配器返回未经过
+MCP 预览缩放的 image content，并附带
+`structuredContent.raccoonScreenshot={version:1, inline:"original", mimeType:"image/png"}`
+（JPEG 使用 `image/jpeg`）。此元数据由执行适配器添加，不在模型工具参数中公开。
+未协商的普通 MCP 客户端仍获得上游原有的缩略图行为。
+显式配置 `imageResponses=omit` 优先于原图协商：服务不返回 inline 图片或原图回执，
+并说明禁用原因。Agent 没有收到图片时不宣称任务目录中的截图已保存。
+
+MCP 进程 cwd 与任务 cwd 可以不同。Agent 消费任务目录内的 `filename`，将返回的
+图像字节保存到该绝对路径；省略文件名时在任务 cwd 生成唯一文件名。保存结果的
+`raw_output.browser_screenshot` 提供 `path`、`width`、`height` 与 `quality`，
+供宿主检查；模型读取结果中明确给出的绝对路径，不自行拼接 MCP 缓存路径。
+旧服务没有原图回执时，`quality` 标记为 `preview`，不宣称它是原图。
+预览的像素限制不能作为改变页面版式、画布尺寸或重复相同截图的理由；细节检查
+应读取保存图或裁剪图像，不改动页面来适配预览。
+
 ---
+
+## 独立运行包资源布局
+
+独立 runtime 把只读资源放在 `bin/` 同级，CLI 和 ACP 使用同一套定位规则：
+
+```text
+box-agent-runtime/
+├── manifest.json
+├── bin/
+│   ├── box-agent-acp[.exe]
+│   └── _internal/                 # Python 模块、库及 MCP 静态资源
+├── skills/                        # 随包内置 Skill、脚本、引用文件和 _manifest.json
+└── config/                        # 随包默认提示词、配置示例和 MCP 示例
+```
+
+定位以当前可执行文件所在的 `bin/` 为依据，不依赖进程工作目录或 `manifest.json`。
+打包运行时，可执行文件未位于 `bin/` 会报告布局错误，不回退查找包内旧资源。
+`get_skill` 返回新资源目录中的路径，后续读取和脚本执行沿用这套路径；内置
+Skill 的写保护也覆盖新位置。显式的 `tools.skills_dir`、宿主
+`BOX_AGENT_BUILTIN_SKILLS_DIR` 和用户配置优先级保持原有语义。
+未设置 `BOX_AGENT_HOME` 时，显式相对 Skill 路径仍优先查找工作目录；
+未显式配置 `tools.skills_dir` 时，独立 runtime 默认使用随包 `skills/`。
+
+内置 Skill 清单损坏或暂时无法读取时，运行时沿用当前进程最近一次有效的清单。
+没有可用清单缓存时，受影响的内置来源暂时跳过，会话仍可使用其他来源。
+目录扫描或单个 Skill 文件访问失败时，会话仍可恢复历史、续聊并使用可读的 Skill。
+桌面端 Skill 开关文件无法解析时使用默认开关状态。
+
+这里的 `config/` 是发行资源，不是用户状态目录。实际 `config.yaml`、认证、
+MCP 配置及会话状态仍使用原有用户目录或显式 `BOX_AGENT_HOME`；启用独立
+profile 后，不会从运行包回退读取认证或 MCP 配置。
+
+源码和 pip 安装仍使用 `box_agent/skills`、`box_agent/config`，Python 包和
+`mcp_servers` 的位置不变。更新独立 runtime 必须一起交付 `bin/`、`skills/`
+和 `config/`；只替换旧二进制不足以启用新布局。Windows `--exe-only` 构建及
+安装也会同步更新这两份资源。该布局不承诺缩短宿主自行选择的运行包父目录。
 
 ## 安全约束（最低限度）
 

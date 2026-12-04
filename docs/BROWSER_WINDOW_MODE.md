@@ -1,5 +1,75 @@
 # Managed browser window modes
 
+When a session registers `browser_repl_js`, models select `managed` (Playwright
+MCP) or `user` (the connected browser) through its `mode`. Both backends are
+available alongside existing browser MCP tools. Previously authorized browser
+tool references remain valid. The REPL is an additional interface; unmapped
+capabilities such as chunked reads, confirmed submission, full-page screenshots
+and network inspection use the selected backend's existing tools. Reobserve
+before changing interfaces after an error; never replay uncertain input.
+A parent agent can discover and call the browser MCP tools its host already
+enabled and authorized, including without a Browser REPL. This includes ordinary CLI
+sessions and Windows and Linux hosts. A macOS ACP host that selects the trusted
+REPL can set `BOX_AGENT_REQUIRE_CONFIGURED_BROWSER_REPL=1` to require repair
+if Node or the required worker sandbox is unavailable. A browser action error
+does not change the session's entrypoint.
+
+Across both browser interfaces, a current-page user-browser follow-up such as “继续” uses the tab identity returned by a
+successful connector operation in the immediately preceding turn. The extension
+checks the active tab before reading or acting. Switching to another tab, even
+one with the same URL, requires returning to the original tab or explicitly
+asking to use the current page. Older connectors can still handle explicit
+current-page requests but cannot authorize an implicit continuation.
+This requires the matching Gateway, Electron daemon and extension protocol:
+the daemon creates an opaque connection/tab binding, and the extension checks
+the active Chrome tab ID before scripting. Extension reconnection invalidates
+old bindings. Page metadata cannot supply that identity. Long-read results keep
+their Gateway `session_id` for `browser_read_section`. Cached sections retain the
+attested identity of the page they came from, so a section-only turn can continue
+that binding. This does not claim that the cached page is still active. URL-based
+reads/open operations do not require a previous-page binding. `session_call`
+declares and receives `expected_tab` inside `args`, alongside its read parameters.
+Connection loss or replacement after dispatch reports `connector_interrupted`
+with outcome unknown; observe before continuing and do not replay input.
+
+Available managed browser tools can be explicitly delegated to child agents.
+Each child owns its context and closes only that context on completion or
+cancellation. A shared-context MCP tool is rejected for delegation before any
+browser work; the parent can still use it. User-browser tools, native CUA and both mutable REPL interfaces
+remain parent-only. No browser tools are delegated by default.
+
+The paired desktop MCP adapter attaches a host-owned context and Page identity
+to each managed tab. Fixed REPL handles carry that identity through selection
+and every read/input call. The adapter checks the actual captured Playwright Tab
+before dispatch. Closing a page and opening the same URL in its old slot cannot
+reuse the binding; navigation within the same Page keeps it. Page text cannot
+create a receipt. Other MCP backends that expose only indexes and URLs cannot
+support fixed REPL handles or `newTab`; they fail before input with
+`StableTabIdentityUnavailable`. Existing managed MCP tools and the explicitly
+floating `getTab('current')` remain available on those backends.
+
+Browser REPL requires macOS and `plugins.repl.trusted_local_code: true`.
+Both browser modes work in standard, unrestricted-filesystem and full-access ACP
+sessions. Standard and unrestricted-filesystem sessions confine the Node worker
+with the macOS sandbox. Browser actions still go through the selected backend. New configurations can omit the retired `plugins.repl.enabled`
+key. When migrating a profile that explicitly set it to false, set
+`trusted_local_code: false` to preserve its opt-out before removing the key.
+Restricted macOS CLI sessions also prepare a sandboxed REPL when trusted local
+code is enabled. Without a usable native REPL, macOS CLI, ACP and Python SDK keep fixed native
+desktop tools backed by a session-owned adapter; this does not enable local
+JavaScript. Fixed tools support older host Drivers after checking availability
+and OS permissions. A selected REPL still requires its matching pinned Driver
+and does not fall back after an identity mismatch. Disabling CUA or MCP disables
+the fixed tools as well. `plugins.cua.tool_interface: driver` preserves the raw
+Driver MCP interface, including on non-macOS platforms, instead of the App REPL
+or fixed App tools. `ensure_cua_ready` remains available without a native REPL
+to prepare the selected interface. Native desktop tools remain parent-only.
+
+Deploy the matching desktop client, extension and bundled MCP adapter before
+Box-Agent. Older connectors support explicit current-page requests but cannot
+attest implicit continuations; stock managed MCP cannot attest fixed handles.
+Source tests and component builds alone do not verify an installed host or GUI.
+
 `mcp_config(action="inspect_browser")` reports the connected runtime's current
 session mode before consulting the user MCP config file. A runtime response uses
 `source=runtime`, `scope=session`, `mode=headed|headless`, `switch_supported`, and
@@ -7,8 +77,8 @@ session mode before consulting the user MCP config file. A runtime response uses
 proof of a live browser. Shared or externally owned connections report mode
 unknown and do not support session switching.
 
-Use `mcp_config(action="set_browser_mode", mode="headed")` to open a visible
-independent browser, or `mode="headless"` for background work. This requires the
+Use `mcp_config(action="set_browser_mode", mode="headed")` or `mode="headless"`
+to request a launch mode. The embedded host controls panel visibility in either mode. This requires the
 existing owned, isolated Playwright pool. The operation waits for the session's
 in-flight tool call, closes its old context, and verifies a page in the requested
 mode. Other sessions and the default MCP configuration remain unchanged.
@@ -16,20 +86,18 @@ mode. Other sessions and the default MCP configuration remain unchanged.
 The pool continues sharing the default browser process. A session selecting the
 alternate mode owns an additional managed MCP process; the existing pool limit,
 idle reaper, session close and runtime shutdown clean it up. No duplicate server
-entries or host-wide reconnects are used. Public `managed_browser_*` names stay
-unchanged.
+entries or host-wide reconnects are used.
 
-Changing mode resets tabs, cookies, login, form state and element refs. The result
-reports `changed` and `state_reset`; callers must navigate again and obtain a new
-snapshot after reset. There is no automatic state migration. Re-selecting an
+The result reports `changed` and `state_reset`. Unsaved form edits can be lost.
+After reset, reopen the intended URL, bind the tab again and obtain a fresh snapshot.
+An embedded profile can retain cookies, so check login on the page. Re-selecting an
 already active mode preserves the context. Failed or cancelled startup is not a
 successful switch and its client is closed. Session mode is ephemeral and ends
 when the session or runtime closes.
 
 OfficeV3 keeps `--headless --isolated` as the new-session default. Its system MCP
-file and user-editable MCP file remain separate. The browser-use skill selects
-headed for “打开浏览器” or a request to show a page, uses background mode for
-independent retrieval, and preserves the mode for follow-up actions. Existing
+file and user-editable MCP file remain separate. To show an existing embedded page,
+use the host's presentation control and confirm that the page is visible. Existing
 user tabs and login state still require Browser Connector; a headed managed
 window does not inherit them.
 

@@ -164,8 +164,11 @@ def test_invalid_design_returns_field_error_without_fallback(design_case, mutati
 
 def test_unchanged_input_reuses_design_and_changed_content_invalidates_it(design_case):
     root, outline, _, _ = design_case
+    delivery_path = root / "qa/design_delivery.json"
+    accepted = json.loads(delivery_path.read_text())
     result = run("design_plan.js", "prepare", "outline.json", cwd=root)
     assert json.loads(result.stdout)["reusable"] is True
+    assert json.loads(delivery_path.read_text()) == accepted
     outline["slides"][0]["bullets"].append("必须保留的新增条目")
     write(root / "outline.json", outline)
     stale = scaffold(root)
@@ -173,6 +176,21 @@ def test_unchanged_input_reuses_design_and_changed_content_invalidates_it(design
     assert "stale" in stale.stderr
     refreshed = run("design_plan.js", "prepare", "outline.json", cwd=root)
     assert json.loads(refreshed.stdout)["reusable"] is False
+    assert json.loads(delivery_path.read_text())["status"] == "degraded"
+
+
+def test_reuse_recovers_stale_pending_report_from_verified_design_receipt(design_case):
+    root, _, _, _ = design_case
+    delivery_path = root / "qa/design_delivery.json"
+    accepted_hash = json.loads(delivery_path.read_text())["plan_hash"]
+    write(delivery_path, {"ok": True, "status": "degraded", "reason": "Design pending"})
+    result = run("design_plan.js", "prepare", "outline.json", cwd=root)
+    assert json.loads(result.stdout)["reusable"] is True
+    report = json.loads(delivery_path.read_text())
+    assert report["status"] == "design_accepted"
+    assert report["plan_hash"] == accepted_hash
+    assert report["correction_used"] is False
+    assert "reason" not in report and "primary_artifact" not in report
 
 
 def test_main_cannot_override_designer_with_cli_flags(design_case):
@@ -490,9 +508,12 @@ def test_two_failed_design_attempts_cannot_be_replaced_by_a_third(design_case):
 def test_brief_is_bounded_and_details_are_loaded_only_when_needed(design_case):
     root, _, data, _ = design_case
     metadata = json.loads((root / "design_input.json").read_text())
-    brief = json.loads(Path(metadata["request_file"]).read_text())
+    brief_text = Path(metadata["request_file"]).read_text(encoding="utf-8")
+    brief = json.loads(brief_text)
     assert "catalog" not in metadata
-    assert len(Path(metadata["request_file"]).read_text()) < 8000
+    # Keep the size budget independent of pytest's machine-specific temp path.
+    workspace_prefix = json.dumps(str(root.resolve()) + os.sep, ensure_ascii=False)[:-1]
+    assert len(brief_text.replace(workspace_prefix, '"<workspace>/')) < 8000
     assert "themes" not in brief and "outline" not in brief
     for item in brief["required_read_files"]:
         packet = Path(item["path"])
@@ -651,6 +672,22 @@ def test_verbatim_user_geometry_remains_a_hard_constraint(design_case, monkeypat
     result = import_plan(root, plan)
     assert result.returncode != 0
     assert "design_contract" in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("verbatim", [True, False])
+def test_hard_requirement_list_checks_each_item_against_user_request(design_case, monkeypatch, verbatim):
+    import base64
+    root, outline, _, _ = design_case
+    source = "请做三页演示，第1页必须使用金字塔结构，颜色使用蓝色。"
+    monkeypatch.setenv("BOX_AGENT_SOURCE_TEXT_B64", base64.b64encode(source.encode()).decode())
+    outline["slides"][0]["hard_requirements"] = [
+        "第1页必须使用金字塔结构", "颜色使用蓝色" if verbatim else "颜色使用红色",
+    ]
+    write(root / "outline.json", outline)
+    prepared = run("design_plan.js", "prepare", "outline.json", cwd=root)
+    assert (prepared.returncode == 0) == verbatim, prepared.stdout + prepared.stderr
+    if not verbatim:
+        assert "must quote the actual user request verbatim" in prepared.stderr
 
 
 def test_response_import_accepts_one_json_object_wrapped_in_prose(design_case):

@@ -1,5 +1,7 @@
 """Lite LLM routing: fallback when unconfigured, separate client when present."""
 
+from tests.acp_helpers import acp_params
+
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,6 +32,7 @@ class _DummyLLM:
         self.last_messages = None
         self.last_kwargs = None
         self.max_output_tokens = 80000
+        self.context_window = 180000
 
     async def generate(self, messages, tools=None, **kwargs):
         self.last_messages = messages
@@ -50,13 +53,14 @@ class _DummyLLM:
     def for_model(self, model: str, *, max_output_tokens: int | None = None):
         client = _DummyLLM(f"bound-{model}")
         client.model = model
+        client.context_window = self.context_window
         if max_output_tokens is not None:
             client.max_output_tokens = max_output_tokens
         return client
 
 
 class _DummyConn:
-    async def sessionUpdate(self, payload):
+    async def session_update(self, session_id, update, **meta):
         pass
 
 
@@ -86,6 +90,171 @@ def test_lite_llm_aliases_main_when_omitted(tmp_path):
     agent, main, lite = _make_agent(tmp_path, lite=False)
     assert agent._lite_llm is main
     assert agent._lite_llm is lite  # same object
+
+
+@pytest.mark.parametrize("vision_context,available", [(32_000, True), (1_000, False)])
+def test_optional_vision_capacity_does_not_abort_text_session_setup(tmp_path, vision_context, available):
+    from box_agent.tools.setup import add_workspace_tools
+
+    llm = _DummyLLM("text")
+    llm.max_output_tokens = 64_000
+    llm.capabilities = {"image_input": False}
+    llm.auto_model_candidates = (
+        {"model": llm.model, "tags": ["code"], "abilityLevel": 4,
+         "contextWindow": 180_000, "maxTokens": 64_000},
+        {"model": "vision", "tags": ["vision"], "abilityLevel": 4,
+         "contextWindow": vision_context},
+    )
+    config = Config(llm=LLMConfig(api_key="test"), agent=AgentConfig(), tools=ToolsConfig(
+        enable_bash=False, enable_todo=False, enable_sub_agent=False,
+    ))
+    tools = []
+    add_workspace_tools(tools, config, tmp_path, llm=llm, output=lambda *a: None)
+    vision = next((tool for tool in tools if tool.name == "inspect_images"), None)
+    assert (vision is not None) is available
+    if available:
+        assert vision.llm.model == "vision"
+        assert vision.llm.context_window == vision_context
+    assert llm.max_output_tokens == 64_000 and llm.model == "model-text"
+    assert any(tool.name == "read_file" for tool in tools)
+
+
+def test_routing_diagnostic_explains_scores_and_each_exclusion_without_task_contents():
+    selected, diagnostic = select_auto_model([
+        {"model": "small", "tags": ["code"], "abilityLevel": 1, "contextWindow": 1_000},
+        {"model": "code", "tags": ["code"], "abilityLevel": 3, "contextWindow": 20_000},
+        {"model": "other", "tags": [], "abilityLevel": 3, "contextWindow": 20_000},
+    ], task="编写代码 private-task-marker", estimated_input_tokens=900)
+    assert selected["model"] == "code"
+    assert diagnostic["reason"] == "highest_score"
+    assert diagnostic["schema_version"] == 1
+    assert diagnostic["candidates"][0]["rejection_reasons"] == ["context_capacity", "ability"]
+    assert diagnostic["candidates"][0]["score"] is None
+    assert diagnostic["candidates"][1]["score"] == 160
+    assert diagnostic["candidates"][1]["selected"] is True
+    assert diagnostic["candidates"][2]["score"] == 60
+    assert "private-task-marker" not in json.dumps(diagnostic)
+
+
+def test_routing_failure_carries_the_exclusion_diagnostic():
+    with pytest.raises(ValueError, match="AUTO_MODEL_CONTEXT_CAPACITY_EXCEEDED") as caught:
+        select_auto_model([
+            {"model": "small", "tags": [], "abilityLevel": 3, "contextWindow": 1_000},
+            {"model": "unknown", "tags": ["vision"], "abilityLevel": 3},
+        ], task="private-task-marker", estimated_input_tokens=900, task_tags=["vision"])
+    diagnostic = caught.value.diagnostic
+    assert diagnostic["reason"] == "no_context_candidate"
+    assert diagnostic["status"] == "rejected"
+    assert diagnostic["candidates"][0]["rejection_reasons"] == ["context_capacity", "vision"]
+    assert diagnostic["candidates"][1]["rejection_reasons"] == ["context_unknown"]
+    assert "private-task-marker" not in json.dumps(diagnostic)
+
+
+def test_routing_records_correlated_decision_and_binding_in_session_trace(tmp_path):
+    from box_agent.session_trace import SessionTraceWriter, set_session_trace_writer, reset_session_trace_writer
+    writer = SessionTraceWriter(session_id="routing-session", acp_session_id="acp-routing", trace_dir=tmp_path, enabled=True)
+    token = set_session_trace_writer(writer, turn_id="turn-routing")
+    llm = _DummyLLM("automatic")
+    llm.auto_model_candidates = [{"model": "chosen", "tags": [], "abilityLevel": 3, "contextWindow": 20_000, "maxTokens": 1_000}]
+    try:
+        client, _ = resolve_model_client(llm, task="private-task-marker")
+    finally:
+        reset_session_trace_writer(token)
+    records = [json.loads(line) for line in writer.file_path.read_text().splitlines()]
+    assert [item["event"] for item in records] == ["model.routing", "model.routing"]
+    assert [item["data"]["phase"] for item in records] == ["decision", "bound"]
+    assert len({item["data"]["routing_id"] for item in records}) == 1
+    assert all(item["turn_id"] == "turn-routing" and item["session_id"] == "routing-session" for item in records)
+    assert records[-1]["data"]["actual_model"] == client.model == "chosen"
+    assert "private-task-marker" not in json.dumps(records)
+
+
+def test_routing_diagnostics_bound_candidates_and_keep_the_winner():
+    pool = [{"model": f"model-{index}", "tags": ["code"] if index == 70 else [], "abilityLevel": 3} for index in range(71)]
+    selected, diagnostic = select_auto_model(pool, task="code")
+    assert selected["model"] == "model-70"
+    assert diagnostic["candidate_count"] == 71
+    assert diagnostic["candidates_truncated"] == 7
+    assert len(diagnostic["candidates"]) == 64
+    assert diagnostic["candidates"][-1]["selected"] is True
+    selected, diagnostic = select_auto_model(pool[:2], task="hello")
+    assert selected["model"] == "model-0"
+    assert diagnostic["reason"] == "catalog_order_tiebreak"
+
+
+def test_routing_logging_failure_does_not_change_the_result(monkeypatch):
+    from box_agent.llm import model_routing
+    import box_agent.session_trace as trace
+    def fail(*args, **kwargs):
+        raise OSError("fixture private-log-error")
+    monkeypatch.setattr(model_routing.logger, "info", fail)
+    monkeypatch.setattr(trace, "emit_session_trace", fail)
+    llm = _DummyLLM("automatic")
+    llm.auto_model_candidates = [{"model": "chosen", "tags": [], "abilityLevel": 3}]
+    routed, _ = resolve_model_client(llm, task="hello")
+    assert routed.model == "chosen"
+
+
+def test_routing_logs_rejections_without_a_trace_context_or_stdout(caplog, capsys):
+    llm = _DummyLLM("automatic")
+    llm.auto_model_candidates = [
+        {"model": "small", "tags": [], "abilityLevel": 3, "contextWindow": 1_000}
+    ]
+    with caplog.at_level("INFO", logger="box_agent.llm.model_routing"):
+        with pytest.raises(ValueError, match="AUTO_MODEL_CONTEXT_CAPACITY_EXCEEDED"):
+            resolve_model_client(llm, task="private-task-marker", estimated_input_tokens=900)
+    records = [
+        json.loads(record.message.removeprefix("model.routing "))
+        for record in caplog.records if record.name == "box_agent.llm.model_routing"
+    ]
+    assert len(records) == 1
+    assert records[0]["phase"] == "decision"
+    assert records[0]["decision"]["reason"] == "no_context_candidate"
+    assert "private-task-marker" not in json.dumps(records)
+    assert capsys.readouterr().out == ""
+
+
+def test_routing_inheritance_records_actual_model_and_distinct_attempts(caplog):
+    llm = _DummyLLM("manual")
+    with caplog.at_level("INFO", logger="box_agent.llm.model_routing"):
+        for _ in range(2):
+            client, diagnostic = resolve_model_client(llm, task="hello")
+            assert client is llm
+            assert diagnostic == {"mode": "inherit", "reason": "no_auto_model_pool"}
+    records = [
+        json.loads(record.message.removeprefix("model.routing "))
+        for record in caplog.records if record.name == "box_agent.llm.model_routing"
+    ]
+    assert [record["phase"] for record in records] == ["decision", "inherited"] * 2
+    assert records[0]["routing_id"] == records[1]["routing_id"]
+    assert records[2]["routing_id"] == records[3]["routing_id"]
+    assert records[0]["routing_id"] != records[2]["routing_id"]
+    assert records[1]["actual_model"] == records[3]["actual_model"] == "model-manual"
+
+
+@pytest.mark.parametrize("failure", ["capacity", "binding", "unexpected"])
+def test_routing_failure_trace_never_reports_a_successful_binding(tmp_path, monkeypatch, failure):
+    from box_agent.session_trace import SessionTraceWriter, set_session_trace_writer, reset_session_trace_writer
+    writer = SessionTraceWriter(session_id="routing-session", acp_session_id="acp-routing", trace_dir=tmp_path, enabled=True)
+    token = set_session_trace_writer(writer, turn_id="turn-failed")
+    llm = _DummyLLM("automatic")
+    binding_failure = failure != "capacity"
+    llm.auto_model_candidates = [{"model": "chosen", "tags": [], "abilityLevel": 3, "contextWindow": 2_000 if binding_failure else 1_000, "maxTokens": 100}]
+    if binding_failure:
+        def fail(*args, **kwargs):
+            error_type = RuntimeError if failure == "unexpected" else ValueError
+            raise error_type("private-provider-secret")
+        monkeypatch.setattr(llm, "for_model", fail)
+    try:
+        with pytest.raises(RuntimeError if failure == "unexpected" else ValueError):
+            resolve_model_client(llm, task="private-task-marker", estimated_input_tokens=900)
+    finally:
+        reset_session_trace_writer(token)
+    records = [json.loads(line) for line in writer.file_path.read_text().splitlines()]
+    assert [item["data"]["phase"] for item in records] == (["decision", "binding_failed"] if binding_failure else ["decision"])
+    assert all("actual_model" not in item["data"] for item in records)
+    assert "private-provider-secret" not in json.dumps(records)
+    assert "private-task-marker" not in json.dumps(records)
 
 
 def test_lite_llm_distinct_when_provided(tmp_path):
@@ -240,6 +409,288 @@ def test_automatic_routing_rejects_missing_hard_vision_capability():
         )
 
 
+@pytest.mark.parametrize("tokens, expected", [(800, "small"), (801, "large"), (1_600, "large")])
+def test_auto_routing_obeys_input_capacity_boundary(tokens, expected):
+    selected, diagnostic = select_auto_model(
+        [
+            {"model": "small", "tags": ["fast"], "abilityLevel": 3, "contextWindow": 1_000},
+            {"model": "large", "tags": [], "abilityLevel": 3, "contextWindow": 2_000},
+        ],
+        task="hello",
+        estimated_input_tokens=tokens,
+    )
+    assert selected["model"] == expected
+    assert diagnostic["context_capacity"] == "estimated"
+
+
+@pytest.mark.parametrize("explicit_estimate", [False, True])
+@pytest.mark.parametrize("include_unknown", [False, True])
+def test_auto_routing_rejects_insufficient_capacity_without_largest_or_unknown_fallback(
+    explicit_estimate, include_unknown,
+):
+    candidates = [
+        {"model": "small", "tags": [], "abilityLevel": 3, "contextWindow": 1_000},
+        {"model": "large", "tags": [], "abilityLevel": 3, "contextWindow": 2_000},
+    ]
+    if include_unknown:
+        candidates.append({"model": "unknown", "tags": ["fast"], "abilityLevel": 3})
+    with pytest.raises(ValueError, match="AUTO_MODEL_CONTEXT_CAPACITY_EXCEEDED"):
+        select_auto_model(
+            candidates,
+            task="x" * 3_202,
+            **({"estimated_input_tokens": 1_601} if explicit_estimate else {}),
+        )
+
+
+def test_auto_routing_prefers_known_capacity_and_marks_all_unknown_legacy_pools():
+    unknown = {"model": "unknown", "tags": ["fast"], "abilityLevel": 3}
+    known = {"model": "known", "tags": [], "abilityLevel": 3, "contextWindow": 1_000}
+    selected, diagnostic = select_auto_model([unknown, known], task="hello")
+    assert selected["model"] == "known"
+    assert diagnostic["context_capacity"] == "estimated"
+    selected, diagnostic = select_auto_model([unknown], task="hello", estimated_input_tokens=50_000)
+    assert selected["model"] == "unknown"
+    assert diagnostic["context_capacity"] == "unknown"
+
+
+@pytest.mark.parametrize("constraint", ["vision", "ability"])
+def test_auto_routing_does_not_relax_capabilities_to_fit_input(constraint):
+    with pytest.raises(ValueError, match=constraint):
+        select_auto_model(
+            [
+                {"model": "small", "tags": ["vision"], "abilityLevel": 3, "contextWindow": 1_000},
+                {"model": "large", "tags": [] if constraint == "vision" else ["vision"],
+                 "abilityLevel": 1 if constraint == "ability" else 3, "contextWindow": 2_000},
+            ],
+            task="hello", task_tags=["vision"], required_ability_level=3,
+            estimated_input_tokens=801,
+        )
+
+
+def test_model_resolver_stops_before_cloning_when_no_candidate_can_fit(monkeypatch):
+    llm = _DummyLLM("automatic")
+    llm.auto_model_candidates = [
+        {"model": "small", "tags": [], "abilityLevel": 3, "contextWindow": 1_000},
+    ]
+    calls = []
+    monkeypatch.setattr(llm, "for_model", lambda *args, **kwargs: calls.append(args))
+    with pytest.raises(ValueError, match="AUTO_MODEL_CONTEXT_CAPACITY_EXCEEDED"):
+        resolve_model_client(llm, task="hello", estimated_input_tokens=801)
+    assert calls == []
+    assert llm.model == "model-automatic"
+
+
+@pytest.mark.parametrize("output, budget", [(100, 720), (400, 480)])
+def test_auto_routing_reserves_output_and_the_agent_safety_margin(output, budget):
+    candidates = [{"model": "small", "tags": [], "abilityLevel": 3,
+                   "contextWindow": 1_000, "maxTokens": output}]
+    selected, diagnostic = select_auto_model(candidates, task="hello", estimated_input_tokens=budget)
+    assert selected["model"] == "small"
+    assert diagnostic["input_token_budget"] == budget
+    with pytest.raises(ValueError, match="AUTO_MODEL_CONTEXT_CAPACITY_EXCEEDED"):
+        select_auto_model(candidates, task="hello", estimated_input_tokens=budget + 1)
+
+
+@pytest.mark.parametrize("output", [1_000, 1_001])
+def test_auto_routing_rejects_output_limits_that_leave_no_input_capacity(output):
+    with pytest.raises(ValueError, match="AUTO_MODEL_CONTEXT_CAPACITY_EXCEEDED"):
+        select_auto_model(
+            [{"model": "small", "tags": [], "abilityLevel": 3,
+              "contextWindow": 1_000, "maxTokens": output}],
+            task="a",
+        )
+
+
+def test_auto_routing_uses_capped_reserve_for_large_output_cap():
+    candidate = {"model": "small", "tags": [], "abilityLevel": 3,
+                 "contextWindow": 32_000, "maxTokens": 64_000}
+    _, diagnostic = select_auto_model([candidate], task="hello", estimated_input_tokens=9_600)
+    assert diagnostic["input_token_budget"] == 9_600
+
+
+def test_routing_uses_the_actual_auxiliary_output_cap_without_changing_the_pool():
+    llm = _DummyLLM("automatic")
+    candidate = {"model": "large", "tags": ["summary"], "abilityLevel": 3,
+                 "contextWindow": 1_000, "maxTokens": 400}
+    llm.auto_model_candidates = [candidate]
+    routed, diagnostic = resolve_model_client(
+        llm, task="hello", estimated_input_tokens=700, max_output_tokens_cap=100,
+    )
+    assert routed.model == "large"
+    assert routed.max_output_tokens == 100
+    assert diagnostic["input_token_budget"] == 720
+    assert candidate["maxTokens"] == 400
+    with pytest.raises(ValueError, match="AUTO_MODEL_CONTEXT_CAPACITY_EXCEEDED"):
+        resolve_model_client(llm, task="hello", estimated_input_tokens=721, max_output_tokens_cap=100)
+
+
+def test_routing_reserves_the_inherited_output_limit_when_the_catalog_omits_it():
+    llm = _DummyLLM("automatic")
+    llm.max_output_tokens = 200
+    llm.auto_model_candidates = [{"model": "small", "tags": [], "abilityLevel": 3, "contextWindow": 1_000}]
+    routed, diagnostic = resolve_model_client(llm, task="hello", estimated_input_tokens=630, max_output_tokens_cap=800)
+    assert routed.max_output_tokens == 200
+    assert diagnostic["input_token_budget"] == 640
+    with pytest.raises(ValueError, match="AUTO_MODEL_CONTEXT_CAPACITY_EXCEEDED"):
+        resolve_model_client(llm, task="hello", estimated_input_tokens=641, max_output_tokens_cap=800)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_model", [False, True])
+@pytest.mark.parametrize("reference_repetitions", [100, 7_000])
+async def test_routed_child_checks_full_input_against_its_selected_model_window(
+    reference_repetitions, same_model, monkeypatch,
+):
+    import asyncio
+
+    from box_agent import runtime
+    from box_agent.events import DoneEvent, ErrorEvent, StopReason
+    from box_agent.llm import SessionBoundLLM
+    from box_agent.schema import Message
+    from box_agent.tools.sub_agent_tool import SubAgentTool
+    from tests.test_main_input_budget import wire_llm
+
+    loop_events = []
+    run_agent_loop = runtime.run_agent_loop
+
+    async def record_loop(**kwargs):
+        async for event in run_agent_loop(**kwargs):
+            loop_events.append(event)
+            yield event
+
+    monkeypatch.setattr(runtime, "run_agent_loop", record_loop)
+    async with wire_llm(context_window=100_000) as (base, requests):
+        parent = SessionBoundLLM(base)
+        selected_model = base.model if same_model else "small-model"
+        parent.set_auto_model_candidates([{
+            "model": selected_model, "tags": ["general"], "abilityLevel": 3,
+            "contextWindow": 8_000, "maxTokens": 1_000,
+        }])
+        tool = SubAgentTool(llm=parent, parent_tools={}, artifact_detection_enabled=False)
+        child, routing = tool._resolve_task_llm(task="hello", strategy="general_loop")
+        reference = "Reference: " + "龘 " * reference_repetitions
+        queue = asyncio.Queue()
+        result = await tool._run_general_loop(
+            llm=child,
+            messages=[Message(role="system", content=reference), Message(role="user", content="hello")],
+            child_tools={}, max_steps=1, max_tool_calls=None,
+            diagnostic={"strategy": "general_loop"}, queue=queue,
+            parent_tool_call_id="test-child", task_preview="hello",
+            sub_agent_id="routed-child", title="routed child",
+        )
+        assert routing["input_token_budget"] == 5_600
+        assert child.context_window == 8_000
+        events = []
+        while not queue.empty():
+            events.append(queue.get_nowait().event)
+        if reference_repetitions == 7_000:
+            # The independent summary fits without the large system message.
+            # A main request would still have to carry that system message.
+            assert len(requests) == 1
+            summary_request = requests[0]
+            assert summary_request["model"] == selected_model
+            assert summary_request["messages"][0] == {
+                "role": "system",
+                "content": "You are a helpful AI assistant tasked with summarizing conversations.",
+            }
+            assert all(message["content"] != reference for message in summary_request["messages"])
+            assert not summary_request.get("tools")
+            assert not result.success
+            assert result.raw_output["stop_reason"] == "error"
+            assert any(isinstance(event, ErrorEvent)
+                       and event.error_code == "CONTEXT_INPUT_BUDGET_EXCEEDED" for event in events)
+            assert any(isinstance(event, DoneEvent) and event.stop_reason == StopReason.ERROR
+                       for event in loop_events)
+        else:
+            assert result.success
+            assert not any(isinstance(event, ErrorEvent) for event in events)
+            assert len(requests) == 1
+            assert requests[0]["model"] == selected_model
+            assert requests[0]["messages"][0]["content"] == reference
+        assert parent.context_window == 100_000
+        assert parent.model == "budget-model"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_model", [False, True])
+async def test_routing_without_a_catalog_window_preserves_the_cloned_client_capacity(same_model):
+    from box_agent.llm import SessionBoundLLM
+    from tests.test_main_input_budget import wire_llm
+
+    async with wire_llm(context_window=100_000) as (base, requests):
+        parent = SessionBoundLLM(base)
+        parent.set_auto_model_candidates([{
+            "model": base.model if same_model else "other-model",
+            "tags": ["general"], "abilityLevel": 3, "maxTokens": 1_000,
+        }])
+        child, routing = resolve_model_client(parent, task="hello")
+        assert child.context_window == (100_000 if same_model else None)
+        assert routing["context_capacity"] == "unknown"
+        assert parent.context_window == 100_000
+        assert requests == []
+
+
+def test_capacity_checked_routing_rejects_a_client_that_cannot_bind_its_window(monkeypatch):
+    class ReadOnlyClient:
+        __slots__ = ()
+        model = "small-model"
+        max_output_tokens = 1_000
+        context_window = None
+
+    parent = _DummyLLM("automatic")
+    parent.auto_model_candidates = [{
+        "model": "small-model", "tags": ["general"], "abilityLevel": 3,
+        "contextWindow": 8_000, "maxTokens": 1_000,
+    }]
+    monkeypatch.setattr(parent, "for_model", lambda *args, **kwargs: ReadOnlyClient())
+    with pytest.raises(ValueError, match="AUTO_MODEL_BINDING_FAILED"):
+        resolve_model_client(parent, task="hello")
+    assert parent.context_window == 180_000
+    assert parent.model == "model-automatic"
+
+
+@pytest.mark.parametrize("failure", ["unavailable", "raises"])
+def test_capacity_checked_routing_does_not_fall_back_to_the_original_client_on_binding_failure(monkeypatch, failure):
+    llm = _DummyLLM("small")
+    llm.max_output_tokens = 100
+    llm.auto_model_candidates = [
+        {"model": "model-small", "tags": [], "abilityLevel": 3, "contextWindow": 1_000, "maxTokens": 100},
+        {"model": "large", "tags": [], "abilityLevel": 3, "contextWindow": 2_000, "maxTokens": 100},
+    ]
+    def fail(*args, **kwargs):
+        raise ValueError("fixture binding rejected")
+    monkeypatch.setattr(llm, "for_model", None if failure == "unavailable" else fail)
+    with pytest.raises(ValueError, match="AUTO_MODEL_BINDING_FAILED"):
+        resolve_model_client(llm, task="hello", estimated_input_tokens=900)
+    assert llm.model == "model-small"
+
+
+@pytest.mark.asyncio
+async def test_acp_session_with_large_context_can_prepare_its_bounded_compaction_model(tmp_path, monkeypatch):
+    agent, main, _ = _make_agent(tmp_path, lite=True)
+    main.context_window = 1_000_000
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path / "browsers"))
+    binding = {
+        "source": "builtin", "model": "large", "contextWindow": 1_000_000, "maxTokens": 100_000,
+        "autoRouting": {"models": [{
+            "model": "large", "tags": ["summary"], "abilityLevel": 3,
+            "contextWindow": 1_000_000, "maxTokens": 100_000,
+        }]},
+    }
+    try:
+        session = await agent.new_session(**acp_params(SimpleNamespace(
+            cwd=str(tmp_path), field_meta={"llm_binding": binding},
+        )))
+        state = agent._sessions[session.sessionId]
+        assert state.agent.token_limit == 784_000
+        assert state.summary_llm.model == "large"
+        assert state.summary_llm.max_output_tokens == 8_192
+        assert main.last_messages is None
+    finally:
+        await agent.aclose()
+
+
 def test_llm_client_for_model_preserves_endpoint_auth_and_default(tmp_path):
     auth_file = tmp_path / "auth.json"
     client = LLMClient(
@@ -276,16 +727,16 @@ def test_llm_client_for_model_preserves_endpoint_auth_and_default(tmp_path):
 async def test_conversation_sessions_bind_models_without_mutating_each_other(tmp_path):
     agent, main, _lite = _make_agent(tmp_path, lite=True)
 
-    first = await agent.newSession(
-        SimpleNamespace(
+    first = await agent.new_session(
+        **acp_params(SimpleNamespace(
             cwd=str(tmp_path),
             field_meta={
                 "llm_binding": {"source": "builtin", "model": "model-normal"}
             },
-        )
+        ))
     )
-    second = await agent.newSession(
-        SimpleNamespace(
+    second = await agent.new_session(
+        **acp_params(SimpleNamespace(
             cwd=str(tmp_path),
             field_meta={
                 "llm_binding": {
@@ -295,7 +746,7 @@ async def test_conversation_sessions_bind_models_without_mutating_each_other(tmp
                     "maxTokens": 16000,
                 }
             },
-        )
+        ))
     )
 
     first_state = agent._sessions[first.sessionId]
@@ -312,8 +763,8 @@ async def test_conversation_sessions_bind_models_without_mutating_each_other(tmp
         "maxTokens": 16000,
     }
     assert second_state.agent.llm.max_output_tokens == 16000
-    assert first_state.agent.token_limit == 104400
-    assert second_state.agent.token_limit == 100800
+    assert first_state.agent.token_limit == 128_000
+    assert second_state.agent.token_limit == 89_600
 
 
 @pytest.mark.asyncio
@@ -354,8 +805,8 @@ async def test_profile_bound_sessions_keep_distinct_endpoints(tmp_path, monkeypa
     monkeypatch.setenv("BOX_AGENT_MODEL_PROFILES_FILE", str(registry))
     agent, _main, _lite = _make_agent(tmp_path, lite=True)
 
-    first = await agent.newSession(
-        SimpleNamespace(
+    first = await agent.new_session(
+        **acp_params(SimpleNamespace(
             cwd=str(tmp_path),
             field_meta={
                 "llm_binding": {
@@ -367,10 +818,10 @@ async def test_profile_bound_sessions_keep_distinct_endpoints(tmp_path, monkeypa
                     "model": "model-a-selected",
                 }
             },
-        )
+        ))
     )
-    second = await agent.newSession(
-        SimpleNamespace(
+    second = await agent.new_session(
+        **acp_params(SimpleNamespace(
             cwd=str(tmp_path),
             field_meta={
                 "llm_binding": {
@@ -382,7 +833,7 @@ async def test_profile_bound_sessions_keep_distinct_endpoints(tmp_path, monkeypa
                     "model": "model-b-selected",
                 }
             },
-        )
+        ))
     )
 
     first_llm = agent._sessions[first.sessionId].session_llm
@@ -402,8 +853,8 @@ async def test_session_binding_rejects_invalid_max_tokens(tmp_path):
     agent, _main, _lite = _make_agent(tmp_path, lite=True)
 
     with pytest.raises(ValueError, match="llm_binding.maxTokens is invalid"):
-        await agent.newSession(
-            SimpleNamespace(
+        await agent.new_session(
+            **acp_params(SimpleNamespace(
                 cwd=str(tmp_path),
                 field_meta={
                     "llm_binding": {
@@ -412,12 +863,12 @@ async def test_session_binding_rejects_invalid_max_tokens(tmp_path):
                         "maxTokens": 0,
                     }
                 },
-            )
+            ))
         )
 
     with pytest.raises(ValueError, match="llm_binding.contextWindow is invalid"):
-        await agent.newSession(
-            SimpleNamespace(
+        await agent.new_session(
+            **acp_params(SimpleNamespace(
                 cwd=str(tmp_path),
                 field_meta={
                     "llm_binding": {
@@ -426,15 +877,15 @@ async def test_session_binding_rejects_invalid_max_tokens(tmp_path):
                         "contextWindow": 0,
                     }
                 },
-            )
+            ))
         )
 
     with pytest.raises(
         ValueError,
-        match="llm_binding.maxTokens must be smaller than contextWindow",
+        match="llm_binding.maxTokens leaves no safe input budget for contextWindow",
     ):
-        await agent.newSession(
-            SimpleNamespace(
+        await agent.new_session(
+            **acp_params(SimpleNamespace(
                 cwd=str(tmp_path),
                 field_meta={
                     "llm_binding": {
@@ -444,15 +895,15 @@ async def test_session_binding_rejects_invalid_max_tokens(tmp_path):
                         "maxTokens": 16000,
                     }
                 },
-            )
+            ))
         )
 
 
 @pytest.mark.asyncio
 async def test_auto_session_exposes_allowlisted_models_to_sub_agent(tmp_path):
     agent, _main, _lite = _make_agent(tmp_path, lite=True)
-    session = await agent.newSession(
-        SimpleNamespace(
+    session = await agent.new_session(
+        **acp_params(SimpleNamespace(
             cwd=str(tmp_path),
             field_meta={
                 "llm_binding": {
@@ -476,7 +927,7 @@ async def test_auto_session_exposes_allowlisted_models_to_sub_agent(tmp_path):
                     },
                 }
             },
-        )
+        ))
     )
     state = agent._sessions[session.sessionId]
     sub_agent = state.agent.tools["sub_agent"]
@@ -489,13 +940,13 @@ async def test_auto_session_exposes_allowlisted_models_to_sub_agent(tmp_path):
 @pytest.mark.asyncio
 async def test_manual_session_keeps_sub_agent_on_parent_model(tmp_path):
     agent, _main, _lite = _make_agent(tmp_path, lite=True)
-    session = await agent.newSession(
-        SimpleNamespace(
+    session = await agent.new_session(
+        **acp_params(SimpleNamespace(
             cwd=str(tmp_path),
             field_meta={
                 "llm_binding": {"source": "builtin", "model": "model-normal"}
             },
-        )
+        ))
     )
     state = agent._sessions[session.sessionId]
 
@@ -506,8 +957,8 @@ async def test_manual_session_keeps_sub_agent_on_parent_model(tmp_path):
 @pytest.mark.asyncio
 async def test_switching_to_manual_binding_clears_child_auto_routing(tmp_path):
     agent, _main, _lite = _make_agent(tmp_path, lite=True)
-    session = await agent.newSession(
-        SimpleNamespace(
+    session = await agent.new_session(
+        **acp_params(SimpleNamespace(
             cwd=str(tmp_path),
             field_meta={
                 "llm_binding": {
@@ -524,19 +975,19 @@ async def test_switching_to_manual_binding_clears_child_auto_routing(tmp_path):
                     },
                 }
             },
-        )
+        ))
     )
     state = agent._sessions[session.sessionId]
     assert len(state.session_llm.auto_model_candidates) == 1
 
     await agent.prompt(
-        SimpleNamespace(
+        **acp_params(SimpleNamespace(
             sessionId=session.sessionId,
             prompt=[{"text": "manual now"}],
             field_meta={
                 "llm_binding": {"source": "builtin", "model": "model-normal"}
             },
-        )
+        ))
     )
 
     assert state.session_llm.auto_model_candidates == ()
@@ -545,20 +996,20 @@ async def test_switching_to_manual_binding_clears_child_auto_routing(tmp_path):
 @pytest.mark.asyncio
 async def test_session_switches_model_between_turns_without_recreating_agent(tmp_path):
     agent, main, _lite = _make_agent(tmp_path, lite=True)
-    session = await agent.newSession(
-        SimpleNamespace(
+    session = await agent.new_session(
+        **acp_params(SimpleNamespace(
             cwd=str(tmp_path),
             field_meta={
                 "llm_binding": {"source": "builtin", "model": "model-normal"}
             },
-        )
+        ))
     )
     state = agent._sessions[session.sessionId]
     original_agent = state.agent
     original_session_llm = state.session_llm
 
     await agent.prompt(
-        SimpleNamespace(
+        **acp_params(SimpleNamespace(
             sessionId=session.sessionId,
             prompt=[{"text": "hello"}],
             field_meta={
@@ -569,7 +1020,7 @@ async def test_session_switches_model_between_turns_without_recreating_agent(tmp
                     "maxTokens": 16000,
                 }
             },
-        )
+        ))
     )
 
     assert agent._sessions[session.sessionId] is state
@@ -584,7 +1035,7 @@ async def test_session_switches_model_between_turns_without_recreating_agent(tmp
         "maxTokens": 16000,
     }
     assert state.agent.llm.max_output_tokens == 16000
-    assert state.agent.token_limit == 100800
+    assert state.agent.token_limit == 89_600
     assert main.model == "model-main"
 
 
@@ -762,9 +1213,9 @@ def test_config_lite_llm_max_output_tokens_rejects_ceiling(tmp_path):
 @pytest.mark.parametrize("purpose", ["title", "summary", "rewrite", "expert", "other"])
 async def test_host_default_routes_unbound_utilities_without_using_process_model(tmp_path, purpose):
     agent, main, _ = _make_agent(tmp_path, lite=True)
-    await agent.initialize(SimpleNamespace(field_meta={
+    await agent.initialize(**acp_params(SimpleNamespace(protocolVersion=1, field_meta={
         "llm_binding": {"source": "builtin", "model": "visible-model"},
-    }))
+    })))
     result = await agent._llm_prompt({"prompt": "hello", "_meta": {"purpose": purpose}})
     assert result["text"] == "reply-from-bound-visible-model"
     assert main.last_messages is None
@@ -782,10 +1233,10 @@ async def test_host_default_auto_pool_is_used_by_titles_and_unbound_sessions(tmp
             {"model": "summary-model", "tags": ["summary", "fast"], "abilityLevel": 1},
         ]},
     }
-    await agent.initialize(SimpleNamespace(field_meta={"llm_binding": binding}))
+    await agent.initialize(**acp_params(SimpleNamespace(protocolVersion=1, field_meta={"llm_binding": binding})))
     result = await agent._llm_prompt({"prompt": "hello", "_meta": {"purpose": "title"}})
     assert result["text"] == "reply-from-bound-summary-model"
-    session = await agent.newSession(SimpleNamespace(cwd=str(tmp_path), field_meta={}))
+    session = await agent.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={})))
     state = agent._sessions[session.sessionId]
     assert state.session_llm.model == "analysis-model"
     assert len(state.session_llm.auto_model_candidates) == 2
@@ -801,13 +1252,13 @@ async def test_session_utilities_and_compaction_keep_their_model_after_default_c
     agent, main, _ = _make_agent(tmp_path, lite=True)
     monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
     monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path / "browsers"))
-    await agent.initialize(SimpleNamespace(field_meta={
+    await agent.initialize(**acp_params(SimpleNamespace(protocolVersion=1, field_meta={
         "llm_binding": {"source": "builtin", "model": "default-model"},
-    }))
-    session = await agent.newSession(SimpleNamespace(cwd=str(tmp_path), field_meta={
+    })))
+    session = await agent.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={
         "session_id": "original-session",
         "llm_binding": {"source": "builtin", "model": "session-model"},
-    }))
+    })))
     state = agent._sessions[session.sessionId]
     result = await agent._llm_prompt({"prompt": "title", "_meta": {
         "session_id": "original-session", "purpose": "title",
@@ -841,9 +1292,9 @@ async def test_memory_bootstrap_waits_for_host_binding_and_starts_once(tmp_path,
 
     monkeypatch.setattr("box_agent.memory_maintainer.MemoryMaintainer", maintainer)
     assert agent._memory_bootstrap_task is None
-    await agent.initialize(SimpleNamespace(field_meta={
+    await agent.initialize(**acp_params(SimpleNamespace(protocolVersion=1, field_meta={
         "llm_binding": {"source": "builtin", "model": "visible-model"},
-    }))
+    })))
     await agent._memory_bootstrap_task
     agent._start_memory_bootstrap()
     memory.import_openclaw.assert_awaited_once()
@@ -874,10 +1325,10 @@ async def test_memory_bootstrap_releases_its_profile_client_on_completion_or_shu
 
     agent._memory = SimpleNamespace(import_openclaw=import_memory)
     agent._config.agent.memory_maintainer_enabled = False
-    await agent.initialize(SimpleNamespace(field_meta={"llm_binding": {
+    await agent.initialize(**acp_params(SimpleNamespace(protocolVersion=1, field_meta={"llm_binding": {
         "source": "profile", "version": 2, "profileId": "profile",
         "profileRevision": "revision", "routingMode": "manual", "model": "visible-model",
-    }}))
+    }})))
     await started.wait()
     if not cancel:
         await agent._memory_bootstrap_task
@@ -927,10 +1378,10 @@ async def test_manual_pool_cannot_switch_sessions_children_or_utilities(tmp_path
         ]},
     }
     try:
-        await agent.initialize(SimpleNamespace(field_meta={"llm_binding": binding}))
+        await agent.initialize(**acp_params(SimpleNamespace(protocolVersion=1, field_meta={"llm_binding": binding})))
         result = await agent._llm_prompt({"prompt": "summarize", "_meta": {"purpose": "title"}})
         assert result["text"] == "reply-from-bound-chosen-model"
-        session = await agent.newSession(SimpleNamespace(cwd=str(tmp_path), field_meta={}))
+        session = await agent.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={})))
         state = agent._sessions[session.sessionId]
         assert state.session_llm.model == "chosen-model"
         assert state.session_llm.auto_model_candidates == ()
@@ -941,15 +1392,15 @@ async def test_manual_pool_cannot_switch_sessions_children_or_utilities(tmp_path
 
         # First enable automatic routing, then reuse its pool with an explicit manual choice.
         auto = {**binding, "routingMode": "auto"}
-        await agent.prompt(SimpleNamespace(
+        await agent.prompt(**acp_params(SimpleNamespace(
             sessionId=session.sessionId, prompt=[{"text": "hello"}],
             field_meta={"llm_binding": auto},
-        ))
+        )))
         assert len(state.session_llm.auto_model_candidates) == 1
-        await agent.prompt(SimpleNamespace(
+        await agent.prompt(**acp_params(SimpleNamespace(
             sessionId=session.sessionId, prompt=[{"text": "debug this complex code"}],
             field_meta={"llm_binding": binding},
-        ))
+        )))
         assert state.session_llm.model == "chosen-model"
         assert state.session_llm.auto_model_candidates == ()
         result = await agent._llm_prompt({

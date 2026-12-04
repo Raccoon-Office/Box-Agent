@@ -1,5 +1,6 @@
 """Behavior tests for the durable append-only Session Log."""
 
+import asyncio
 import json
 import errno
 import ntpath
@@ -7,19 +8,461 @@ import os
 import posixpath
 import subprocess
 import sys
+import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 
 import box_agent.session_log as session_log_module
-from box_agent.schema import FunctionCall, Message, ToolCall
+from box_agent.schema import FunctionCall, Message, TokenUsage, ToolCall
 from box_agent.session_log import (
     SessionLog,
     SessionLogCorrupted,
+    SessionLogDurabilityError,
     SessionLogInUseError,
     SessionLogWorkspaceMismatch,
+    run_session_write,
 )
+
+
+@pytest.mark.parametrize("failure_phase", ["before", "after"])
+def test_failed_stream_close_retains_writer_until_explicit_retry(tmp_path, failure_phase):
+    log = SessionLog.create(tmp_path, session_id="retry-close", cwd=tmp_path)
+    original = log._handle
+
+    class FailingClose:
+        attempts = 0
+
+        def __getattr__(self, name):
+            return getattr(original, name)
+
+        def close(self):
+            self.attempts += 1
+            if self.attempts == 1:
+                if failure_phase == "after":
+                    original.close()
+                raise OSError(errno.EIO, "temporary stream close failure")
+            original.close()
+
+    handle = log._handle = FailingClose()
+    try:
+        with pytest.raises(OSError, match="temporary stream close failure"):
+            log.close()
+        assert not log._closed
+        assert log.failed
+        assert original.closed == (failure_phase == "after")
+        with pytest.raises(SessionLogInUseError):
+            SessionLog.open(tmp_path, session_id="retry-close", cwd=tmp_path)
+        with pytest.raises(SessionLogDurabilityError):
+            log.stage_ignorable("input/context", {})
+        with pytest.raises(SessionLogDurabilityError):
+            log.append("goal/change", {})
+        log.close()
+        log.close()
+        assert log._closed and original.closed and handle.attempts == 2
+        SessionLog.open(tmp_path, session_id="retry-close", cwd=tmp_path).close()
+    finally:
+        log.close()
+
+
+@pytest.mark.parametrize("release_first", [False, True])
+def test_failed_lock_close_can_be_retried_without_releasing_twice(tmp_path, monkeypatch, release_first):
+    log = SessionLog.create(tmp_path, session_id="retry-unlock", cwd=tmp_path)
+    release = session_log_module._release_writer_lock
+    attempts = []
+
+    def fail_once(handle):
+        attempts.append(handle)
+        if len(attempts) == 1:
+            if release_first:
+                release(handle)
+            raise OSError(errno.EIO, "temporary lock close failure")
+        release(handle)
+
+    monkeypatch.setattr(session_log_module, "_release_writer_lock", fail_once)
+    try:
+        with pytest.raises(OSError, match="temporary lock close failure"):
+            log.close()
+        assert not log._closed and log._handle.closed
+        log.close()
+        log.close()
+        assert log._closed and len(attempts) == 2
+    finally:
+        log.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_checkpoint_keeps_its_place_until_disk_write_finishes(tmp_path, monkeypatch):
+    log = SessionLog.create(tmp_path, session_id="ordered", cwd=tmp_path)
+    entered = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    fsync = session_log_module._timed_fsync
+    started = []
+
+    def hold_first(fd):
+        if started == ["first"]:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+        fsync(fd)
+
+    def record(name):
+        started.append(name)
+        log.append("assistant/chunk", {"turn": 1, "step": 1, "kind": "text", "content": name})
+        log.flush()
+
+    monkeypatch.setattr(session_log_module, "_timed_fsync", hold_first)
+    pending = []
+    try:
+        first = asyncio.create_task(run_session_write(log, record, "first"))
+        pending.append(first)
+        await asyncio.wait_for(entered.wait(), 3)
+        for name in ("second", "cancelled in queue", "third"):
+            pending.append(asyncio.create_task(run_session_write(log, record, name)))
+        await asyncio.sleep(0)
+        first.cancel()
+        pending[2].cancel()
+        await asyncio.sleep(0)
+        first.cancel()
+        await asyncio.sleep(0)
+        assert not first.done()
+        assert started == ["first"]
+        release.set()
+        results = await asyncio.gather(*pending, return_exceptions=True)
+        assert isinstance(results[0], asyncio.CancelledError)
+        assert isinstance(results[2], asyncio.CancelledError)
+        assert results[1] is results[3] is None
+    finally:
+        release.set()
+        await asyncio.gather(*pending, return_exceptions=True)
+        log.close()
+
+    reopened = SessionLog.open(tmp_path, session_id="ordered", cwd=tmp_path)
+    try:
+        assert [(e["seq"], e["data"]["content"]) for e in reopened.events] == [
+            (0, "first"), (1, "second"), (2, "third"),
+        ]
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("replace_surface", [False, True])
+@pytest.mark.parametrize("cache_usage", [False, True])
+def test_reopen_preserves_measured_context_and_request_only_fingerprints(tmp_path, replace_surface, cache_usage):
+    from box_agent.kernel.context_engine import _fallback_context_estimate, capture_request_usage, request_input_tokens
+
+    llm = SimpleNamespace(model="model", provider="openai", api_base="https://budget.invalid/v1",
+                          estimate_text_tokens=lambda text: (len(text.encode("utf-8")) + 1) // 2)
+    history = [Message(role="system", content="system"), Message(role="user", content="龘 " * 5_000)]
+    overlay = Message(role="user", source="runtime", content="private-request-only-marker " * 20)
+    usage = TokenUsage(prompt_tokens=1_000, completion_tokens=10, total_tokens=1_010)
+    if cache_usage:
+        usage.input_tokens = 800
+        usage.cache_creation_input_tokens = 100
+        usage.cache_read_input_tokens = 200
+        usage.output_tokens = 10
+    usage._request_snapshot = capture_request_usage([*history, overlay], len(history), [], llm)
+    response = Message(role="assistant", content="answer", usage=usage)
+    before = request_input_tokens([*history, response, overlay], {}, llm=llm)
+    public_response = response.model_dump(mode="json", exclude_none=True)
+    log = SessionLog.create(tmp_path, session_id="measured", cwd=tmp_path)
+    if replace_surface:
+        log.append_unlogged_messages([Message(role="user", content="old")], turn=1, step=1)
+        log.replace_surface([history[1], response], turn=1, step=2)
+    else:
+        log.append_unlogged_messages([history[1], response], turn=1, step=1)
+    path = log.path
+    log.close()
+    assert "private-request-only-marker" not in path.read_text()
+
+    reopened = SessionLog.open(tmp_path, session_id="measured", cwd=tmp_path)
+    try:
+        restored = reopened.replay().messages
+        assert request_input_tokens([history[0], *restored, overlay], {}, llm=llm) == before
+        assert before == (1_110 if cache_usage else 1_010)
+        assert request_input_tokens([history[0], *restored], {}, llm=llm) == (
+            before - _fallback_context_estimate([overlay], {}, llm=llm)
+        )
+        assert restored[-1].model_dump(mode="json", exclude_none=True) == public_response
+        assert restored[-1].usage._request_snapshot == usage._request_snapshot
+        assert reopened.append_unlogged_messages(restored, turn=2, step=1) == []
+        changed_system = history[0].model_copy(update={"content": "new policy " * 1_000})
+        assert request_input_tokens([changed_system, *restored, overlay], {}, llm=llm) > before + 4_000
+        added_tool = SimpleNamespace(to_openai_schema=lambda: {"description": "tool schema " * 1_000})
+        assert request_input_tokens([history[0], *restored, overlay], {"new": added_tool}, llm=llm) > before + 4_000
+        llm.model = "different-model"
+        assert request_input_tokens([history[0], *restored, overlay], {}, llm=llm) > 10_000
+    finally:
+        reopened.close()
+
+
+def test_replay_recounts_input_when_legacy_snapshot_cannot_price_a_removed_overlay(tmp_path):
+    from dataclasses import replace
+    from box_agent.kernel.context_engine import capture_request_usage, request_input_tokens
+
+    route = SimpleNamespace(model="primary")
+    user = Message(role="user", content="hello")
+    overlay = Message(role="user", source="runtime", content="temporary note " * 10)
+    usage = TokenUsage(prompt_tokens=200, completion_tokens=8, total_tokens=208)
+    usage._request_snapshot = replace(capture_request_usage([user, overlay], 1, [], route), local_input_tokens=None)
+    log = SessionLog.create(tmp_path, session_id="legacy-usage", cwd=tmp_path)
+    try:
+        log.append_unlogged_messages([user, Message(role="assistant", content="ok", usage=usage)], turn=1, step=1)
+        restored = log.replay().messages
+        assert restored[-1].usage._request_snapshot.local_input_tokens is None
+        assert request_input_tokens(restored, {}, llm=route) == request_input_tokens(
+            [user, Message(role="assistant", content="ok")], {}, llm=route,
+        )
+        assert request_input_tokens([*restored, overlay], {}, llm=route) == 208
+    finally:
+        log.close()
+
+
+@pytest.mark.parametrize(("fields", "known_input"), [
+    ({"total_tokens": 100}, 0),
+    ({"total_tokens": 100, "prompt_tokens": 80, "completion_tokens": 10}, 80),
+])
+def test_replay_preserves_openai_total_and_known_input_separately(tmp_path, fields, known_input):
+    from box_agent.kernel.context_engine import capture_request_usage, reported_input_tokens
+    from box_agent.llm.openai_client import _token_usage_from_openai
+
+    route = SimpleNamespace(model="primary")
+    history = [Message(role="user", content="hello")]
+    usage = _token_usage_from_openai(fields)
+    usage._request_snapshot = capture_request_usage(history, len(history), [], route)
+    history.append(Message(role="assistant", content="ok", usage=usage))
+    log = SessionLog.create(tmp_path, session_id="openai-usage", cwd=tmp_path)
+    try:
+        log.append_unlogged_messages(history, turn=1, step=1)
+        restored = log.replay().messages[-1].usage
+        assert restored.context_tokens == usage.context_tokens == 100
+        assert reported_input_tokens(restored) == known_input
+    finally:
+        log.close()
+
+
+@pytest.mark.parametrize("corruption", [
+    "missing", "future_version", "boolean_count", "negative_output", "bad_fingerprint",
+    "changed_count", "changed_route", "changed_response", "changed_usage", "invalid_unicode",
+])
+def test_reopen_ignores_unusable_context_measurements_without_losing_history(tmp_path, corruption):
+    from box_agent.kernel.context_engine import capture_request_usage, request_input_tokens
+
+    llm = SimpleNamespace(model="model", estimate_text_tokens=lambda text: len(text))
+    user = Message(role="user", content="long history " * 1_000)
+    usage = TokenUsage(prompt_tokens=100, completion_tokens=10, total_tokens=110)
+    usage._request_snapshot = capture_request_usage([user], 1, [], llm)
+    log = SessionLog.create(tmp_path, session_id="invalid-measurement", cwd=tmp_path)
+    log.append_unlogged_messages([user, Message(role="assistant", content="answer", usage=usage)], turn=1, step=1)
+    path = log.path
+    log.close()
+
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    data = next(record["data"] for record in records if record.get("type") == "assistant/message")
+    metadata = data["contextUsage"]
+    if corruption == "missing":
+        del data["contextUsage"]
+    elif corruption == "future_version":
+        metadata["version"] = 2
+    elif corruption == "boolean_count":
+        metadata["contextTokens"] = True
+    elif corruption == "negative_output":
+        metadata["outputTokens"] = -1
+    elif corruption == "bad_fingerprint":
+        metadata["history"] = ["invalid"]
+    elif corruption == "changed_count":
+        metadata["contextTokens"] += 1
+    elif corruption == "changed_route":
+        metadata["route"] = "sha256:" + "0" * 64
+    elif corruption == "changed_response":
+        data["message"]["content"] = "changed answer"
+    elif corruption == "invalid_unicode":
+        metadata["extra"] = "\ud800"
+    else:
+        data["message"]["usage"]["prompt_tokens"] += 1
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+
+    reopened = SessionLog.open(tmp_path, session_id="invalid-measurement", cwd=tmp_path, recover=True)
+    try:
+        restored = reopened.replay().messages
+        assert len(restored) == 2
+        assert restored[0] == user
+        assert restored[-1].usage._request_snapshot is None
+        assert request_input_tokens(restored, {}, llm=llm) > 10_000
+    finally:
+        reopened.close()
+
+
+def test_replay_uses_latest_active_measurement_and_compaction_clears_it(tmp_path):
+    from box_agent.kernel.context_engine import capture_request_usage, request_input_tokens
+
+    llm = SimpleNamespace(model="model", estimate_text_tokens=lambda text: len(text))
+    messages = [Message(role="user", content="history " * 1_000)]
+    log = SessionLog.create(tmp_path, session_id="measurement-timeline", cwd=tmp_path)
+    checkpoints = []
+    for turn in range(1, 4):
+        usage = TokenUsage(prompt_tokens=100 * turn, completion_tokens=10, total_tokens=100 * turn + 10)
+        usage._request_snapshot = capture_request_usage(messages, len(messages), [], llm)
+        # The live loop retains only its latest snapshot; this must not rewrite
+        # older persisted messages merely because their private state changed.
+        for message in messages:
+            if message.usage is not None:
+                message.usage._request_snapshot = None
+        messages.append(Message(role="assistant", content=f"answer {turn}", usage=usage))
+        appended = log.append_unlogged_messages(messages, turn=turn, step=1)
+        assert all(event["surfaceOp"] == "append" for event in appended)
+        checkpoints.append(appended[-1]["seq"])
+    log.close()
+
+    reopened = SessionLog.open(tmp_path, session_id="measurement-timeline", cwd=tmp_path)
+    try:
+        restored = reopened.replay().messages
+        assert [message.usage._request_snapshot is not None for message in restored[1:]] == [False, False, True]
+        assert request_input_tokens(restored, {}, llm=llm) == 310
+        assert reopened.append_unlogged_messages(restored, turn=4, step=1) == []
+        reopened.append("history/revise", {
+            "revision_id": "r2", "previous_revision_id": "initial", "turn_id": "t4",
+            "restore_through_seq": checkpoints[0],
+        })
+        revised = reopened.replay().messages
+        assert len(revised) == 2
+        assert request_input_tokens(revised, {}, llm=llm) == 110
+        assert reopened.append_unlogged_messages(revised, turn=4, step=1) == []
+        compacted = [
+            Message(role="user", source="runtime", content="summary " * 50),
+            revised[-1].model_copy(update={"usage": None, "request_only_input_tokens": 0}),
+        ]
+        reopened.replace_surface(compacted, turn=4, step=1)
+        assert reopened.append_unlogged_messages(compacted, turn=4, step=1) == []
+    finally:
+        reopened.close()
+
+    compacted_log = SessionLog.open(tmp_path, session_id="measurement-timeline", cwd=tmp_path)
+    try:
+        restored = compacted_log.replay().messages
+        assert restored == compacted
+        assert request_input_tokens(restored, {}, llm=llm) > 310
+    finally:
+        compacted_log.close()
+
+
+def test_message_reconciliation_leaves_old_measurements_to_session_recovery(tmp_path, monkeypatch):
+    from box_agent.kernel.context_engine import capture_request_usage, request_input_tokens
+
+    llm = SimpleNamespace(model="model", estimate_text_tokens=lambda text: len(text))
+    question = Message(role="user", content="question")
+    usage = TokenUsage(input_tokens=800, output_tokens=10, total_tokens=810)
+    usage._request_snapshot = capture_request_usage([question], 1, [], llm)
+    answer = Message(role="assistant", content="answer", usage=usage)
+    log = SessionLog.create(tmp_path, session_id="reconcile-measurement", cwd=tmp_path)
+    try:
+        log.append_unlogged_messages([question, answer], turn=1, step=1)
+        log.flush()
+    finally:
+        log.close()
+
+    reopened = SessionLog.open(tmp_path, session_id="reconcile-measurement", cwd=tmp_path)
+    restored = reopened.replay().messages
+    restore_usage = session_log_module._restore_context_usage
+    restored_measurements = []
+
+    def track_restore(message, metadata):
+        if metadata is not None:
+            restored_measurements.append(message.content)
+        restore_usage(message, metadata)
+
+    monkeypatch.setattr(session_log_module, "_restore_context_usage", track_restore)
+    followup = Message(role="user", content="follow-up")
+    try:
+        assert reopened.append_unlogged_messages(restored, turn=2, step=1) == []
+        [event] = reopened.append_unlogged_messages([*restored, followup], turn=2, step=1)
+        assert event["surfaceOp"] == "append"
+        assert restored_measurements == []
+        reopened.flush()
+    finally:
+        reopened.close()
+
+    reloaded = SessionLog.open(tmp_path, session_id="reconcile-measurement", cwd=tmp_path)
+    try:
+        recovered = reloaded.replay().messages
+        assert recovered == [*restored, followup]
+        assert recovered[1].usage._request_snapshot == usage._request_snapshot
+        assert request_input_tokens(recovered[:2], {}, llm=llm) == 810
+        assert "answer" in restored_measurements
+    finally:
+        reloaded.close()
+
+
+@pytest.mark.parametrize(("data", "surface_op", "error"), [
+    ({"role": "user"}, "append", "invalid message"),
+    ({"role": "user", "content": "bad"}, "unknown", "invalid surfaceOp"),
+    ({"role": "user", "content": "bad"}, {"op": "replace", "start": 0, "end": 99}, "missing node"),
+])
+def test_reconciliation_rejects_corrupt_surface_even_after_reset(tmp_path, data, surface_op, error):
+    log = SessionLog.create(tmp_path, session_id="malformed-surface", cwd=tmp_path)
+    try:
+        first = Message(role="user", content="known prefix")
+        log.append_unlogged_messages([first], turn=1, step=1)
+        assert log.append_unlogged_messages([first], turn=1, step=1) == []
+        log.append("user/message", data, surface_op=surface_op)
+        log.reset_surface(reason="reset does not hide malformed events")
+        # A partial refresh from a valid prefix must also fail on subsequent calls.
+        for _ in range(2):
+            with pytest.raises(SessionLogCorrupted, match=error):
+                log.append_unlogged_messages([], turn=2, step=1)
+    finally:
+        log.close()
+
+
+def test_reconciliation_uses_persisted_message_after_caller_mutation(tmp_path):
+    log = SessionLog.create(tmp_path, session_id="surface-ownership", cwd=tmp_path)
+    first = Message(role="user", content=[{"type": "text", "text": "persisted"}])
+    try:
+        payload = first.model_dump(mode="json", exclude_none=True)
+        event = log.append("user/message", payload, surface_op="append")
+        assert log.append_unlogged_messages([first], turn=1, step=1) == []
+
+        event["data"]["content"][0]["text"] = "changed by caller"
+        log.history_messages()[0][2]["content"][0]["text"] = "changed by history reader"
+
+        assert log.append_unlogged_messages([first], turn=1, step=1) == []
+        assert log.replay().messages == [first]
+    finally:
+        log.close()
+
+
+def test_failed_message_append_does_not_enter_recovered_surface(tmp_path, monkeypatch):
+    before = Message(role="user", content="committed prefix")
+    followup = Message(role="assistant", content="answer")
+    log = SessionLog.create(tmp_path, session_id="append-failure", cwd=tmp_path)
+    try:
+        log.append_unlogged_messages([before], turn=1, step=1)
+        log.flush()
+        assert log.append_unlogged_messages([before], turn=1, step=1) == []
+        original_size = log.path.stat().st_size
+
+        def fail_write(_):
+            raise OSError(errno.ENOSPC, "disk full")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(log._handle, "write", fail_write)
+            with pytest.raises(SessionLogDurabilityError, match="session log append failed"):
+                log.append_unlogged_messages([before, followup], turn=1, step=1)
+        assert log.failed
+        assert log.path.stat().st_size == original_size
+    finally:
+        log.close()
+
+    reopened = SessionLog.open(tmp_path, session_id="append-failure", cwd=tmp_path)
+    try:
+        assert reopened.replay().messages == [before]
+        [reply] = reopened.append_unlogged_messages([before, followup], turn=1, step=1)
+        assert reply["type"] == "assistant/message" and reply["surfaceOp"] == "append"
+        reopened.flush()
+        assert reopened.replay().messages == [before, followup]
+    finally:
+        reopened.close()
 
 
 def test_history_revision_restores_tool_pairs_and_all_prefix_state_after_reopen(tmp_path):
@@ -217,6 +660,28 @@ def test_session_log_replays_a_durable_user_message(tmp_path):
     restored.close()
 
 
+def test_legacy_assistant_chunks_are_preserved_without_entering_replay_history(tmp_path):
+    session_id = "legacy-chunks"
+    log = SessionLog.create(tmp_path, session_id=session_id, cwd=tmp_path)
+    for kind, content in [("thinking", "older reasoning"), ("text", "older partial text")]:
+        log.append("assistant/chunk", {"turn": 1, "step": 1, "kind": kind, "content": content})
+    response = Message(role="assistant", content="committed response")
+    log.append_unlogged_messages([response], turn=1, step=1)
+    log.close()
+    original = log.path.read_bytes()
+
+    restored = SessionLog.open(tmp_path, session_id=session_id, cwd=tmp_path)
+    try:
+        assert [event["type"] for event in restored.events] == [
+            "assistant/chunk", "assistant/chunk", "assistant/message",
+        ]
+        assert restored.replay().messages == [response]
+        assert [message for _, message, _ in restored.history_messages()] == [response]
+    finally:
+        restored.close()
+    assert log.path.read_bytes() == original
+
+
 def test_session_log_rejects_workspace_change_without_mutating_log(tmp_path):
     root = tmp_path / "sessions"
     workspace = tmp_path / "workspace"
@@ -321,7 +786,7 @@ def test_session_log_restores_legacy_workspace_without_rewriting_header(
     assert log.path.read_bytes() == before
 
 
-def test_replay_filters_only_known_legacy_workflow_context(tmp_path):
+def test_replay_and_history_preserve_messages_with_legacy_workflow_text(tmp_path):
     log = SessionLog.create(tmp_path, session_id="legacy-workflow", cwd=tmp_path)
     messages = [
         "Please explain [Post-Compaction Workflow Checkpoint] to me.",
@@ -356,10 +821,8 @@ def test_replay_filters_only_known_legacy_workflow_context(tmp_path):
         cwd=tmp_path,
     )
 
-    assert [message.content for message in restored.replay().messages] == [
-        messages[0],
-        messages[4],
-    ]
+    assert [message.content for message in restored.replay().messages] == messages
+    assert [message.content for _, message, _ in restored.history_messages()] == messages
     restored.close()
 
 
@@ -554,6 +1017,65 @@ def test_user_message_source_is_persisted_and_replayed(tmp_path):
     log.close()
 
 
+def test_single_surface_edit_uses_projected_position_and_preserves_original_history(tmp_path):
+    log = SessionLog.create(tmp_path, session_id="single-edit", cwd=tmp_path)
+    legacy = Message(role="user", content="[Post-Compaction Workflow Checkpoint] old")
+    first = Message(role="tool", name="read", tool_call_id="reused", content="first result")
+    second = first.model_copy(update={"content": "second result"})
+    tail = Message(role="user", content="follow up")
+    image = {"imageId": "i1", "source": "image_inspect"}
+    log.queue_message_images(second, [image])
+    _, _, target, _ = log.append_unlogged_messages([legacy, first, second, tail], turn=1, step=1)
+    images = log.replay().images
+    edit = {"reason": "tool_result_budget", "persistedPath": "results/tool.txt", "originalChars": 13}
+    preview = second.model_copy(update={"content": "preview"})
+    updated = [legacy, first, preview, tail]
+    try:
+        event = log.replace_surface_message(2, preview, turn=2, step=3, edit=edit)
+        assert event["type"] == "tool/result"
+        assert event["surfaceOp"] == {"op": "replace", "start": target["seq"], "end": target["seq"]}
+        assert event["sourceEventSeqs"] == [target["seq"]]
+        assert event["data"] == {
+            "message": preview.model_dump(mode="json", exclude_none=True), "turn": 2, "step": 3,
+            "surfaceDerived": True, "images": [image], "edit": edit,
+        }
+        assert log.replay().messages == updated
+        assert log.append_unlogged_messages(updated, turn=2, step=3) == []
+        replacement = log.replace_surface_message(2, second, turn=2, step=4, edit={"reason": "undo"})
+        assert replacement["sourceEventSeqs"] == [event["seq"]]
+        log.flush()
+    finally:
+        log.close()
+
+    reopened = SessionLog.open(tmp_path, session_id="single-edit", cwd=tmp_path)
+    try:
+        assert reopened.replay(through_seq=event["seq"]).messages == updated
+        assert reopened.replay().messages == [legacy, first, second, tail]
+        assert reopened.replay().images == images
+        assert [msg for _, msg, _ in reopened.history_messages()] == [legacy, first, second, tail]
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize(("index", "update"), [
+    (-1, {}), (1, {}), (0, {"role": "assistant"}), (0, {"tool_call_id": "different"}),
+    (0, {"name": "other_tool"}),
+])
+def test_invalid_single_surface_edit_leaves_log_intact(tmp_path, index, update):
+    log = SessionLog.create(tmp_path, session_id="invalid-single-edit", cwd=tmp_path)
+    original = Message(role="tool", content="raw", name="read", tool_call_id="call")
+    try:
+        log.append_unlogged_messages([original], turn=1, step=1)
+        with pytest.raises(SessionLogCorrupted, match="surface edit"):
+            log.replace_surface_message(
+                index, original.model_copy(update=update), turn=1, step=2, edit={"reason": "budget"},
+            )
+        assert len(log.events) == 1
+        assert log.replay().messages == [original]
+    finally:
+        log.close()
+
+
 def test_live_surface_rewrite_is_reconciled_without_failing_the_task(
     tmp_path,
     caplog,
@@ -588,7 +1110,7 @@ def test_live_surface_rewrite_is_reconciled_without_failing_the_task(
         ),
     ]
 
-    with caplog.at_level("WARNING", logger="box_agent.session_log"):
+    with caplog.at_level("ERROR", logger="box_agent.session_log"):
         replacement = log.append_unlogged_messages(
             rewritten_messages,
             turn=1,
@@ -930,5 +1452,36 @@ def test_reset_then_append_and_compact_preserves_only_the_new_surface_after_reop
         assert projection.skills[0]["name"] == "method"
         assert any(event["type"] == "surface/reset" for event in reopened.events)
         assert any(event.get("data", {}).get("content") == "cleared history" for event in reopened.events)
+    finally:
+        reopened.close()
+
+
+def test_repeated_request_headers_reuse_memory_and_remain_independent_audit_records(tmp_path):
+    log = SessionLog.create(tmp_path, session_id="headers", cwd=tmp_path)
+    header = {"system": "instructions", "tools": [{"name": "reader"}]}
+    try:
+        for turn in (1, 2):
+            log.append("request/header", {"turn": turn, "header": header})
+        header["tools"][0]["name"] = "writer"
+        log.append("request/header", {"turn": 3, "header": header})
+        log.flush()
+        original = log.path.read_bytes()
+
+        def check(store):
+            events = store._events
+            assert events[0]["data"]["header"] is events[1]["data"]["header"]
+            assert events[1]["data"]["header"] is not events[2]["data"]["header"]
+            exported = store.event_page(0)
+            exported[0]["data"]["header"]["tools"].clear()
+            assert [e["data"]["header"]["tools"][0]["name"] for e in store.events] == ["reader", "reader", "writer"]
+            assert exported[1]["data"]["header"]["tools"] == [{"name": "reader"}]
+
+        check(log)
+    finally:
+        log.close()
+    reopened = SessionLog.open(tmp_path, session_id="headers", cwd=tmp_path)
+    try:
+        check(reopened)
+        assert reopened.path.read_bytes() == original
     finally:
         reopened.close()

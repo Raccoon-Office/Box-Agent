@@ -12,6 +12,7 @@ import re
 import threading
 import time
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
@@ -19,8 +20,14 @@ from typing import TYPE_CHECKING, Any, Iterator
 
 from ..events import ProgressEvent
 from ..model_history import is_model_history_placeholder
-from .file_change_receipts import FileChangeReceiptMixin, before_write, file_change_result
-from .base import EventEmittingTool, Tool, ToolResult
+from .file_change_receipts import (
+    FileChangeReceiptMixin,
+    abefore_write,
+    acapture_before_bytes,
+    file_change_result,
+)
+from .base import EventEmittingTool, Tool, ToolInvocationContext, ToolInvocationRejected, ToolResult
+from .completion_checks import CompletionContext, CompletionIssue
 from .argument_limits import MAX_GENERATED_BODY_CHARS
 from .file.path_candidates import home_relative_path_candidates
 from .pptx_safety import detect_pptx_self_check_bypass
@@ -699,10 +706,82 @@ class _CommittedTextWrite:
     result: ToolResult
 
 
+_active_completion_gate: ContextVar[_WriteCompletionCheck | None] = ContextVar(
+    "write_file_completion_gate", default=None
+)
+
+
+class _WriteCompletionCheck:
+    """Require writes attempted in this run to reach an atomic commit or explicit cancel."""
+
+    def __init__(self, tool: WriteTool):
+        self.tool = tool
+        self.uncommitted: set[str] = set()
+
+    def snapshot(self) -> dict:
+        return {"version": 1, "uncommitted": sorted(self.uncommitted)}
+
+    def observe(self, result: ToolResult) -> None:
+        output = result.raw_output or {}
+        raw_path = output.get("path")
+        if not isinstance(raw_path, str):
+            return
+        norm_path = str(self.tool._target(raw_path))
+        state = output.get("transaction_state")
+        if state in {"committed", "cancelled"} and result.success:
+            self.uncommitted.discard(norm_path)
+        elif state in {"active", "discarded", "none"}:
+            self.uncommitted.add(norm_path)
+
+    async def check(self) -> CompletionIssue | None:
+        if not self.uncommitted:
+            return None
+        instructions = []
+        for path in sorted(self.uncommitted):
+            state = self.tool._pending.get(self.tool._target(path))
+            index = state.next_index if state is not None else 0
+            instructions.append(f"{path}: continue with chunk_index={index}")
+        return CompletionIssue(
+            "WRITE_FILE_UNCOMMITTED",
+            "Uncommitted write_file output. Finish the remaining content and set "
+            "final=true on the last chunk, or pass content='' and cancel=true "
+            "only if that path was intentionally abandoned; "
+            + "; ".join(instructions),
+        )
+
+
 class WriteTool(FileChangeReceiptMixin, Tool):
     """Atomically write a UTF-8 file in one call or ordered chunks."""
 
     aliases = ("write",)
+    uses_invocation_context = True
+
+    async def create_completion_gate(self, context: CompletionContext) -> _WriteCompletionCheck:
+        return _WriteCompletionCheck(self)
+
+    async def restore_completion_gate(self, context: CompletionContext, state: dict) -> _WriteCompletionCheck:
+        if state.get("version") != 1 or not isinstance(state.get("uncommitted"), list):
+            raise ValueError("Invalid write_file completion checkpoint")
+        if not all(isinstance(path, str) for path in state["uncommitted"]):
+            raise ValueError("Invalid write_file completion paths")
+        gate = _WriteCompletionCheck(self)
+        gate.uncommitted.update(str(self._target(path)) for path in state["uncommitted"])
+        return gate
+
+    async def _invoke_validated(self, arguments: dict, *, context: ToolInvocationContext | None):
+        gate = (
+            context.completion_gate
+            if context is not None and isinstance(context.completion_gate, _WriteCompletionCheck)
+            else None
+        )
+        token = _active_completion_gate.set(gate)
+        try:
+            result = await super()._invoke_validated(arguments, context=context)
+        finally:
+            _active_completion_gate.reset(token)
+        if gate is not None:
+            gate.observe(result)
+        return result
 
     def __init__(
         self,
@@ -710,6 +789,7 @@ class WriteTool(FileChangeReceiptMixin, Tool):
         allow_full_access: bool = True,
         permission_engine: PermissionEngine | None = None,
         relative_root_dir: str | None = None,
+        builtin_skills_dir: Path | None = None,
     ):
         """Initialize WriteTool with workspace directory.
 
@@ -725,6 +805,7 @@ class WriteTool(FileChangeReceiptMixin, Tool):
         )
         self.allow_full_access = allow_full_access
         self._perm = permission_engine
+        self._builtin_skills_dir = builtin_skills_dir
         self._pending: dict[Path, _PendingTextWrite] = {}
         self._committed: dict[Path, _CommittedTextWrite] = {}
 
@@ -754,7 +835,7 @@ class WriteTool(FileChangeReceiptMixin, Tool):
                     "type": "string",
                     "description": (
                         "Prefer a path relative to the active file root "
-                        f"({self.relative_root_dir}). Absolute paths are used exactly "
+                        "(the configured working root). Absolute paths are used exactly "
                         "as supplied."
                     ),
                 },
@@ -781,6 +862,14 @@ class WriteTool(FileChangeReceiptMixin, Tool):
                     "default": False,
                     "description": "On the final chunk, explicitly mark a new disposable file for later approval-free exact rm. Does not grant cleanup rights over existing files or published deliverables.",
                 },
+                "cancel": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Discard an uncommitted transaction for path when that target "
+                        "was intentionally abandoned; pass content=''."
+                    ),
+                },
             },
             "required": ["path", "content"],
             "additionalProperties": False,
@@ -794,7 +883,7 @@ class WriteTool(FileChangeReceiptMixin, Tool):
         ).resolve(strict=False)
 
     def _permission_error(self, target: Path) -> ToolResult | None:
-        if error := builtin_skill_write_error(target):
+        if error := builtin_skill_write_error(target, self._builtin_skills_dir):
             return ToolResult(success=False, error=error)
         if self._perm:
             decision = self._perm.check(
@@ -920,6 +1009,7 @@ class WriteTool(FileChangeReceiptMixin, Tool):
             "path": str(state.target),
             "transaction_state": "discarded",
             "transaction_discarded": True,
+            "target_written": False,
             "reason": reason,
             "next_chunk_index": state.next_index,
             "size_bytes": state.size_bytes,
@@ -935,7 +1025,12 @@ class WriteTool(FileChangeReceiptMixin, Tool):
             raw_output["cleanup_error"] = cleanup_error
         return ToolResult(
             success=False,
-            error=error,
+            error=(
+                f"{error} This transaction did not write the target. "
+                "Do not delete the target to recover or restart. "
+                "To abandon this output, call write_file for the same path "
+                "with content='' and cancel=true."
+            ),
             raw_output=raw_output,
         )
 
@@ -1068,7 +1163,7 @@ class WriteTool(FileChangeReceiptMixin, Tool):
         state.size_bytes += len(data)
         return None
 
-    def _commit(self, state: _PendingTextWrite, *, temporary: bool = False) -> ToolResult:
+    async def _commit(self, state: _PendingTextWrite, *, temporary: bool = False) -> ToolResult:
         if error := self._permission_error(state.target):
             return self._active_result(state, error)
         try:
@@ -1096,7 +1191,11 @@ class WriteTool(FileChangeReceiptMixin, Tool):
                 reason="pptx_self_check_bypass",
             )
         digest = self._sha256_file(state.temporary)
-        before = before_write(state.target)
+        try:
+            before = await abefore_write(state.target)
+        except ToolInvocationRejected:
+            self._discard(state)
+            raise
         backup_path = backup_file(state.target)
         created = False
         try:
@@ -1204,9 +1303,10 @@ class WriteTool(FileChangeReceiptMixin, Tool):
         self,
         path: str,
         content: str,
-        chunk_index: int = 0,
+        chunk_index: int | None = None,
         final: bool = True,
         temporary: bool = False,
+        cancel: bool = False,
     ) -> ToolResult:
         """Write one complete file or advance a path-keyed chunk transaction."""
         state: _PendingTextWrite | None = None
@@ -1215,6 +1315,70 @@ class WriteTool(FileChangeReceiptMixin, Tool):
             state = self._pending.get(target)
             if error := self._permission_error(target):
                 return self._active_result(state, error) if state is not None else error
+            if cancel:
+                if content != "":
+                    err = ToolResult(
+                        success=False,
+                        error=(
+                            "WRITE_FILE_CANCEL_WITH_CONTENT: cancel=true requires "
+                            "empty content ('')."
+                        ),
+                    )
+                    return self._active_result(state, err) if state is not None else err
+                if temporary:
+                    err = ToolResult(
+                        success=False,
+                        error=(
+                            "WRITE_FILE_CANCEL_INVALID_OPTIONS: cancel=true cannot "
+                            "be combined with temporary=true."
+                        ),
+                    )
+                    return self._active_result(state, err) if state is not None else err
+                gate = _active_completion_gate.get()
+                has_gate_uncommitted = gate is not None and str(target) in gate.uncommitted
+                if state is None and not has_gate_uncommitted:
+                    return ToolResult(
+                        success=False,
+                        error=(
+                            "WRITE_FILE_TRANSACTION_NOT_FOUND: no uncommitted write "
+                            f"for {target} to cancel."
+                        ),
+                        raw_output={
+                            "type": "write_file_transaction_cancel_missing",
+                            "path": str(target),
+                            "cancelled": False,
+                        },
+                    )
+                raw_output: dict[str, Any] = {
+                    "type": "write_file_transaction_cancelled",
+                    "path": str(target),
+                    "transaction_state": "cancelled",
+                    "cancelled": True,
+                }
+                if state is not None:
+                    cleanup_error = self._discard(state)
+                    if cleanup_error is not None:
+                        raw_output["cleanup_error"] = cleanup_error
+                return ToolResult(
+                    success=True,
+                    content=f"Cancelled uncommitted write_file transaction for {target}.",
+                    raw_output=raw_output,
+                )
+            if chunk_index is None:
+                if state is not None:
+                    return self._active_result(
+                        state,
+                        ToolResult(
+                            success=False,
+                            error=(
+                                "WRITE_FILE_CHUNK_INDEX_REQUIRED: an active transaction "
+                                f"requires chunk_index={state.next_index}. "
+                                "Accepted chunks were retained; retry with that index."
+                            ),
+                            raw_output={"action": "continue", "restart_required": False},
+                        ),
+                    )
+                chunk_index = 0
             data = content.encode("utf-8")
             if state is None:
                 replay = self._committed_replay(
@@ -1273,7 +1437,7 @@ class WriteTool(FileChangeReceiptMixin, Tool):
                     )
                 return append_result
             if final:
-                return self._commit(state, temporary=temporary)
+                return await self._commit(state, temporary=temporary)
             return ToolResult(
                 success=True,
                 content=(
@@ -1337,6 +1501,7 @@ class AppendTool(FileChangeReceiptMixin, Tool):
         allow_full_access: bool = True,
         permission_engine: PermissionEngine | None = None,
         relative_root_dir: str | None = None,
+        builtin_skills_dir: Path | None = None,
     ):
         """Initialize AppendTool with workspace directory."""
         self.workspace_dir = Path(workspace_dir).absolute()
@@ -1345,6 +1510,7 @@ class AppendTool(FileChangeReceiptMixin, Tool):
         )
         self.allow_full_access = allow_full_access
         self._perm = permission_engine
+        self._builtin_skills_dir = builtin_skills_dir
 
     @property
     def name(self) -> str:
@@ -1391,7 +1557,7 @@ class AppendTool(FileChangeReceiptMixin, Tool):
                 relative_root_dir=self.relative_root_dir,
             )
 
-            if error := builtin_skill_write_error(file_path):
+            if error := builtin_skill_write_error(file_path, self._builtin_skills_dir):
                 return ToolResult(success=False, error=error)
 
             if self._perm:
@@ -1431,6 +1597,7 @@ class AppendTool(FileChangeReceiptMixin, Tool):
             if existed and not content:
                 return ToolResult(success=True, content=f"Successfully appended to {file_path}")
 
+            await acapture_before_bytes(file_path, original if existed else None)
             backup_file(file_path)
             file_path.parent.mkdir(parents=True, exist_ok=True)
             with file_path.open("a", encoding="utf-8") as f:
@@ -1444,6 +1611,8 @@ class AppendTool(FileChangeReceiptMixin, Tool):
             return file_change_result(result, self.workspace_dir.resolve(), file_path,
                                       hashlib.sha256(original).hexdigest() if existed else None,
                                       hashlib.sha256(expected).hexdigest(), verify_current=True)
+        except ToolInvocationRejected:
+            raise
         except Exception as e:
             return ToolResult(success=False, content="", error=str(e))
 
@@ -1459,6 +1628,7 @@ class EditTool(FileChangeReceiptMixin, Tool):
         allow_full_access: bool = True,
         permission_engine: PermissionEngine | None = None,
         relative_root_dir: str | None = None,
+        builtin_skills_dir: Path | None = None,
     ):
         """Initialize EditTool with workspace directory.
 
@@ -1474,6 +1644,7 @@ class EditTool(FileChangeReceiptMixin, Tool):
         )
         self.allow_full_access = allow_full_access
         self._perm = permission_engine
+        self._builtin_skills_dir = builtin_skills_dir
 
     @property
     def name(self) -> str:
@@ -1525,7 +1696,7 @@ class EditTool(FileChangeReceiptMixin, Tool):
                     file_path = workspace_candidate
 
             # Path validation
-            if error := builtin_skill_write_error(file_path):
+            if error := builtin_skill_write_error(file_path, self._builtin_skills_dir):
                 return ToolResult(success=False, error=error)
             if self._perm:
                 decision = self._perm.check(
@@ -1582,6 +1753,7 @@ class EditTool(FileChangeReceiptMixin, Tool):
             if new_content == content:
                 return ToolResult(success=True, content=f"Successfully edited {file_path}")
 
+            await acapture_before_bytes(file_path, original)
             # Backup before editing
             backup_file(file_path)
 
@@ -1597,5 +1769,7 @@ class EditTool(FileChangeReceiptMixin, Tool):
                 hashlib.sha256(new_content.replace("\n", os.linesep).encode("utf-8")).hexdigest(),
                 verify_current=True,
             )
+        except ToolInvocationRejected:
+            raise
         except Exception as e:
             return ToolResult(success=False, content="", error=str(e))

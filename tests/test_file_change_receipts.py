@@ -1,4 +1,7 @@
 """Producer receipts coexist with parallel scripts and version-checked host history."""
+
+from tests.acp_helpers import acp_params
+from acp.schema import SessionNotification
 import asyncio
 import base64
 import hashlib
@@ -176,6 +179,13 @@ async def test_native_same_name_writes_have_distinct_connected_versions(tmp_path
 @pytest.mark.parametrize('screenshot', [False, True])
 async def test_browser_receipt_comes_from_persisted_payload(tmp_path, screenshot):
     data = b'image' if screenshot else b'page'
+    if screenshot:
+        import io
+        from PIL import Image
+
+        stream = io.BytesIO()
+        Image.new('RGB', (2, 2)).save(stream, format='PNG')
+        data = stream.getvalue()
     result = ToolResult(success=True, content='page', raw_output={'mcp_inline_images': [{'data': base64.b64encode(data).decode()}]})
     target = tmp_path / ('shot.png' if screenshot else 'page.md')
     adapter = _persist_browser_screenshot_output if screenshot else _persist_browser_snapshot_output
@@ -332,7 +342,8 @@ def test_native_write_replaces_fifo_without_blocking_for_optional_evidence(tmp_p
 async def test_acp_wire_binds_actual_write_to_its_original_tool_and_turn(tmp_path):
     class Connection:
         updates = []
-        async def sessionUpdate(self, payload):
+        async def session_update(self, session_id, update, **meta):
+            payload = SessionNotification(session_id=session_id, update=update, field_meta=meta or None)
             self.updates.append(payload.update)
     class Model:
         calls = 0
@@ -353,10 +364,10 @@ async def test_acp_wire_binds_actual_write_to_its_original_tool_and_turn(tmp_pat
                     tools=ToolsConfig(enable_sub_agent=False))
     conn = Connection()
     adapter = BoxACPAgent(conn, config, Model(), [], 'system')
-    session = await adapter.newSession(SimpleNamespace(cwd=str(tmp_path), field_meta={
+    session = await adapter.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={
         'session_mode': 'code_agent', 'session_id': 'host-session',
-    }))
-    response = await adapter.prompt(SimpleNamespace(sessionId=session.sessionId, prompt=[{'text': 'write'}], field_meta={}))
+    })))
+    response = await adapter.prompt(**acp_params(SimpleNamespace(sessionId=session.sessionId, prompt=[{'text': 'write'}], field_meta={})))
     assert response.field_meta['ok'] is True
     start = next(u for u in conn.updates if u.sessionUpdate == 'tool_call' and u.toolCallId == 'writer')
     finish = next(u for u in conn.updates if u.sessionUpdate == 'tool_call_update' and
@@ -395,7 +406,8 @@ async def test_acp_native_revisions_keep_delivery_policy_without_workspace_snaps
         def __init__(self):
             self.updates = []
 
-        async def sessionUpdate(self, payload):
+        async def session_update(self, session_id, update, **meta):
+            payload = SessionNotification(session_id=session_id, update=update, field_meta=meta or None)
             self.updates.append(payload.update)
 
     class Model:
@@ -425,25 +437,25 @@ async def test_acp_native_revisions_keep_delivery_policy_without_workspace_snaps
 
     config = Config(
         llm=LLMConfig(api_key='test'),
-        agent=AgentConfig(max_steps=3, workspace_dir=str(tmp_path)),
+        agent=AgentConfig(max_steps=3, workspace_dir=str(tmp_path), tool_interface_version=1),
         tools=ToolsConfig(enable_sub_agent=False, enable_todo=False),
     )
     conn = Connection()
     adapter = BoxACPAgent(conn, config, Model(), [], 'system')
-    session = await adapter.newSession(SimpleNamespace(cwd=str(tmp_path), field_meta={
+    session = await adapter.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={
         'session_mode': 'code_agent', 'session_id': 'host-session',
-    }))
+    })))
     original_agent = adapter._sessions[session.sessionId].agent
     if tool_name == 'append_file':
         activated = await original_agent.tools['tool_search'].invoke({'tool_names': [tool_name]})
         assert activated.success
     for revision in (1, 2):
         offset = len(conn.updates)
-        response = await adapter.prompt(SimpleNamespace(
+        response = await adapter.prompt(**acp_params(SimpleNamespace(
             sessionId=session.sessionId,
             prompt=[{'text': 'revise the report'}],
             field_meta={'task_id': f'task-{revision}', 'turn_id': f'turn-{revision}'},
-        ))
+        )))
         assert response.field_meta['ok'] is True
         assert adapter._sessions[session.sessionId].agent is original_agent
         writes = [
@@ -593,3 +605,692 @@ async def test_delegated_writes_through_workspace_aliases_keep_their_scope(tmp_p
     tool = _WriteScopedTool(cls(workspace_dir=str(alias)), str(alias), ('allowed',))
     arguments = {'path': 'allowed/a.txt', **({'old_str': 'a', 'new_str': 'b'} if kind == 'edit' else {'content': 'b'})}
     assert changes(await tool.invoke(arguments))[0]['path'] == 'allowed/a.txt'
+
+
+def test_parse_change_checkpoint_target_validates_boundaries(tmp_path):
+    from box_agent.tools.file_change_receipts import (
+        MAX_CHECKPOINT_FILE_BYTES,
+        parse_change_checkpoint_target,
+    )
+
+    workspace = tmp_path / 'workspace'
+    checkpoint = tmp_path / 'checkpoint'
+    workspace.mkdir()
+    checkpoint.mkdir()
+
+    target = parse_change_checkpoint_target(
+        {'change_checkpoint': {'version': 1, 'checkpoint_dir': str(checkpoint)}},
+        workspace,
+    )
+    assert target is not None
+    assert target.checkpoint_dir == checkpoint.resolve()
+    assert target.workspace_dir == workspace.resolve()
+    assert target.max_file_bytes == MAX_CHECKPOINT_FILE_BYTES
+
+    capped = parse_change_checkpoint_target(
+        {'change_checkpoint': {'version': 1, 'checkpoint_dir': str(checkpoint), 'max_file_bytes': 128}},
+        workspace,
+    )
+    assert capped is not None and capped.max_file_bytes == 128
+
+    inside_ws = workspace / 'nested-cp'
+    inside_ws.mkdir()
+    symlink_cp = tmp_path / 'symlink-cp'
+    symlink_cp.symlink_to(checkpoint, target_is_directory=True)
+
+    for invalid_meta in [
+        None,
+        {},
+        {'change_checkpoint': {'version': 2, 'checkpoint_dir': str(checkpoint)}},
+        {'change_checkpoint': {'version': True, 'checkpoint_dir': str(checkpoint)}},
+        {'change_checkpoint': {'version': 1, 'checkpoint_dir': 'relative/path'}},
+        {'change_checkpoint': {'version': 1, 'checkpoint_dir': str(tmp_path / 'missing')}},
+        {'change_checkpoint': {'version': 1, 'checkpoint_dir': str(workspace)}},
+        {'change_checkpoint': {'version': 1, 'checkpoint_dir': str(inside_ws)}},
+        {'change_checkpoint': {'version': 1, 'checkpoint_dir': str(tmp_path)}},
+        {'change_checkpoint': {'version': 1, 'checkpoint_dir': str(symlink_cp)}},
+    ]:
+        assert parse_change_checkpoint_target(invalid_meta, workspace) is None
+
+
+@pytest.mark.asyncio
+async def test_on_demand_checkpoint_captures_first_write_wins_and_respects_limits(tmp_path):
+    from box_agent.tools.file_change_receipts import (
+        ChangeCheckpointTarget,
+        reset_change_checkpoint,
+        set_change_checkpoint,
+    )
+
+    workspace = tmp_path / 'workspace'
+    checkpoint = tmp_path / 'checkpoint'
+    workspace.mkdir()
+    checkpoint.mkdir()
+    (workspace / 'existing.txt').write_text('v0', encoding='utf-8')
+    (workspace / 'oversized.txt').write_bytes(b'x' * 200)
+
+    token = set_change_checkpoint(
+        ChangeCheckpointTarget(
+            checkpoint_dir=checkpoint.resolve(),
+            workspace_dir=workspace.resolve(),
+            max_file_bytes=64,
+        )
+    )
+    try:
+        writer = WriteTool(workspace_dir=str(workspace))
+        appender = AppendTool(workspace_dir=str(workspace))
+        editor = EditTool(workspace_dir=str(workspace))
+
+        # Multiple writes to an existing file keep the pre-turn v0 snapshot.
+        assert (await editor.invoke({'path': 'existing.txt', 'old_str': 'v0', 'new_str': 'v1'})).success
+        assert (await appender.invoke({'path': 'existing.txt', 'content': '-v2'})).success
+        assert (await writer.invoke({'path': 'existing.txt', 'content': 'v3'})).success
+        assert (checkpoint / 'before' / 'existing.txt').read_text(encoding='utf-8') == 'v0'
+
+        # Newly created file stays absent from before/ even after later edits in the same turn.
+        assert (await writer.invoke({'path': 'new.txt', 'content': 'first'})).success
+        assert (await appender.invoke({'path': 'new.txt', 'content': '-second'})).success
+        assert (await editor.invoke({'path': 'new.txt', 'old_str': 'first', 'new_str': 'third'})).success
+        assert not (checkpoint / 'before' / 'new.txt').exists()
+
+        # Oversized pre-existing file skips before/ without failing writes, and subsequent
+        # smaller rewrites do not backfill an intermediate before/ snapshot.
+        assert (await writer.invoke({'path': 'oversized.txt', 'content': 'small'})).success
+        assert (await editor.invoke({'path': 'oversized.txt', 'old_str': 'small', 'new_str': 'tiny'})).success
+        assert not (checkpoint / 'before' / 'oversized.txt').exists()
+
+        # Staged write and publish_artifact commit also capture before/.
+        (workspace / 'staged.txt').write_text('staged-v0', encoding='utf-8')
+        staged = StagedFileWriteTool(workspace_dir=str(workspace))
+        begin = await staged.invoke({'action': 'begin', 'path': 'staged.txt', 'expected_chunks': 1})
+        write_id = begin.raw_output['write_id']
+        assert (await staged.invoke({'action': 'append_text', 'write_id': write_id, 'chunk_index': 0, 'content': 'staged-v1'})).success
+        assert (await staged.invoke({'action': 'commit', 'write_id': write_id})).success
+        assert (checkpoint / 'before' / 'staged.txt').read_text(encoding='utf-8') == 'staged-v0'
+
+        (workspace / 'deliverable.txt').write_text('doc-v0', encoding='utf-8')
+        pub = PublishArtifactTool(workspace)
+        pub_begin = await pub.invoke({'action': 'begin', 'path': 'deliverable.txt'})
+        Path(pub_begin.raw_output['staging_path']).write_text('doc-v1', encoding='utf-8')
+        assert (await pub.invoke({'action': 'commit', 'write_id': pub_begin.raw_output['write_id']})).success
+        assert (checkpoint / 'before' / 'deliverable.txt').read_text(encoding='utf-8') == 'doc-v0'
+    finally:
+        reset_change_checkpoint(token)
+
+
+@pytest.mark.asyncio
+async def test_on_demand_checkpoint_capture_failure_never_blocks_writes_or_records_intermediate(
+    tmp_path, monkeypatch,
+):
+    from box_agent.tools import file_change_receipts as receipts
+
+    workspace = tmp_path / 'workspace'
+    checkpoint = tmp_path / 'checkpoint'
+    workspace.mkdir()
+    checkpoint.mkdir()
+    (workspace / 'doc.txt').write_text('v0', encoding='utf-8')
+
+    fail_first = {'fail': True}
+    real_prepare = receipts._prepare_before_destination
+
+    def flaky_prepare(cp, rel):
+        if fail_first['fail']:
+            fail_first['fail'] = False
+            raise OSError('simulated disk full')
+        return real_prepare(cp, rel)
+
+    monkeypatch.setattr(receipts, '_prepare_before_destination', flaky_prepare)
+    token = receipts.set_change_checkpoint(
+        receipts.ChangeCheckpointTarget(
+            checkpoint_dir=checkpoint.resolve(),
+            workspace_dir=workspace.resolve(),
+        )
+    )
+    try:
+        editor = EditTool(workspace_dir=str(workspace))
+        assert (await editor.invoke({'path': 'doc.txt', 'old_str': 'v0', 'new_str': 'v1'})).success
+        assert (await editor.invoke({'path': 'doc.txt', 'old_str': 'v1', 'new_str': 'v2'})).success
+        assert (workspace / 'doc.txt').read_text(encoding='utf-8') == 'v2'
+        # Second edit must not capture intermediate v1 as pre-turn state.
+        assert not (checkpoint / 'before' / 'doc.txt').exists()
+    finally:
+        receipts.reset_change_checkpoint(token)
+
+
+@pytest.mark.asyncio
+async def test_acp_advertises_change_checkpoint_capability_and_scopes_turn_capture(tmp_path):
+    from box_agent.tools.file_change_receipts import get_change_checkpoint
+
+    workspace = tmp_path / 'workspace'
+    checkpoint = tmp_path / 'checkpoint'
+    workspace.mkdir()
+    checkpoint.mkdir()
+    (workspace / 'note.txt').write_text('before-turn', encoding='utf-8')
+
+    class Connection:
+        def __init__(self):
+            self.updates = []
+
+        async def session_update(self, session_id, update, **meta):
+            self.updates.append(update)
+
+    class Model:
+        def __init__(self):
+            self.calls = 0
+
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                yield StreamEvent(type='finish', finish_reason='tool', tool_calls=[
+                    ToolCall(id='edit-1', type='function', function=FunctionCall(name='edit_file', arguments={
+                        'path': 'note.txt', 'old_str': 'before-turn', 'new_str': 'after-turn',
+                    })),
+                ])
+            else:
+                yield StreamEvent(type='text', delta='done')
+                yield StreamEvent(type='finish', finish_reason='stop')
+
+        async def generate(self, messages, tools=None, **kwargs):
+            return LLMResponse(content='done', finish_reason='stop')
+
+    config = Config(
+        llm=LLMConfig(api_key='test'),
+        agent=AgentConfig(max_steps=3, workspace_dir=str(workspace)),
+        tools=ToolsConfig(enable_sub_agent=False),
+    )
+    conn = Connection()
+    adapter = BoxACPAgent(conn, config, Model(), [], 'system')
+    session = await adapter.new_session(**acp_params(SimpleNamespace(
+        cwd=str(workspace),
+        field_meta={'session_mode': 'code_agent', 'session_id': 'cp-session'},
+    )))
+    assert session.field_meta['capabilities']['change_checkpoint_versions'] == [1]
+
+    response = await adapter.prompt(**acp_params(SimpleNamespace(
+        sessionId=session.sessionId,
+        prompt=[{'text': 'edit note'}],
+        field_meta={
+            'change_checkpoint': {'version': 1, 'checkpoint_dir': str(checkpoint)},
+        },
+    )))
+    assert response.field_meta['ok'] is True
+    assert get_change_checkpoint() is None
+    assert (checkpoint / 'before' / 'note.txt').read_text(encoding='utf-8') == 'before-turn'
+    assert (workspace / 'note.txt').read_text(encoding='utf-8') == 'after-turn'
+
+
+@pytest.mark.asyncio
+async def test_failed_email_extract_on_existing_file_does_not_suppress_later_before_snapshot(tmp_path):
+    from email.message import EmailMessage
+    from box_agent.tools.file.email_tool import ExtractEmailAttachmentTool
+    from box_agent.tools.file_change_receipts import (
+        ChangeCheckpointTarget,
+        reset_change_checkpoint,
+        set_change_checkpoint,
+    )
+
+    workspace = tmp_path / 'workspace'
+    checkpoint = tmp_path / 'checkpoint'
+    workspace.mkdir()
+    checkpoint.mkdir()
+
+    msg = EmailMessage()
+    msg['Subject'] = 'Test'
+    msg['From'] = 'a@example.com'
+    msg['To'] = 'b@example.com'
+    msg.set_content('body')
+    msg.add_attachment(b'attachment-bytes', maintype='application', subtype='octet-stream', filename='report.bin')
+    (workspace / 'mail.eml').write_bytes(msg.as_bytes())
+    (workspace / 'existing.bin').write_bytes(b'original-existing')
+
+    token = set_change_checkpoint(
+        ChangeCheckpointTarget(
+            checkpoint_dir=checkpoint.resolve(),
+            workspace_dir=workspace.resolve(),
+        )
+    )
+    try:
+        extractor = ExtractEmailAttachmentTool(workspace_dir=str(workspace))
+        # Fails because existing.bin already exists; must not mark existing.bin as newly created.
+        failed = await extractor.invoke({
+            'path': 'mail.eml',
+            'attachment_index': 1,
+            'output_path': 'existing.bin',
+        })
+        assert not failed.success
+        assert (await WriteTool(workspace_dir=str(workspace)).invoke({
+            'path': 'existing.bin',
+            'content': 'overwritten',
+        })).success
+        assert (checkpoint / 'before' / 'existing.bin').read_bytes() == b'original-existing'
+
+        # Succeeds for a brand-new output; later edit in same turn must keep before/ absent.
+        created = await extractor.invoke({
+            'path': 'mail.eml',
+            'attachment_index': 1,
+            'output_path': 'fresh.bin',
+        })
+        assert created.success
+        assert (await WriteTool(workspace_dir=str(workspace)).invoke({
+            'path': 'fresh.bin',
+            'content': 'edited-fresh',
+        })).success
+        assert not (checkpoint / 'before' / 'fresh.bin').exists()
+    finally:
+        reset_change_checkpoint(token)
+
+
+def test_parse_change_checkpoint_target_reason_codes_and_trailing_space(tmp_path):
+    from box_agent.tools.file_change_receipts import parse_change_checkpoint_target_with_reason
+
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    trailing_cp = tmp_path / 'checkpoint '
+    trailing_cp.mkdir()
+
+    target, reason = parse_change_checkpoint_target_with_reason(
+        {'change_checkpoint': {'version': 1, 'checkpoint_dir': str(trailing_cp)}},
+        workspace,
+    )
+    assert reason is None
+    assert target is not None
+    assert target.checkpoint_dir == trailing_cp.resolve()
+
+    inside_ws = workspace / 'nested-cp'
+    inside_ws.mkdir()
+    symlink_cp = tmp_path / 'symlink-cp'
+    symlink_cp.symlink_to(trailing_cp, target_is_directory=True)
+
+    assert parse_change_checkpoint_target_with_reason({}, workspace) == (None, None)
+    assert parse_change_checkpoint_target_with_reason({'change_checkpoint': 'bad'}, workspace) == (None, 'invalid_payload')
+    assert parse_change_checkpoint_target_with_reason(
+        {'change_checkpoint': {'version': 2, 'checkpoint_dir': str(trailing_cp)}}, workspace,
+    ) == (None, 'unsupported_version')
+    assert parse_change_checkpoint_target_with_reason(
+        {'change_checkpoint': {'version': 1, 'checkpoint_dir': '   '}}, workspace,
+    ) == (None, 'empty_dir')
+    assert parse_change_checkpoint_target_with_reason(
+        {'change_checkpoint': {'version': 1, 'checkpoint_dir': 'relative/cp'}}, workspace,
+    ) == (None, 'relative_dir')
+    assert parse_change_checkpoint_target_with_reason(
+        {'change_checkpoint': {'version': 1, 'checkpoint_dir': str(symlink_cp)}}, workspace,
+    ) == (None, 'symlink_dir')
+    assert parse_change_checkpoint_target_with_reason(
+        {'change_checkpoint': {'version': 1, 'checkpoint_dir': str(tmp_path / 'missing')}}, workspace,
+    ) == (None, 'missing_or_not_dir')
+    assert parse_change_checkpoint_target_with_reason(
+        {'change_checkpoint': {'version': 1, 'checkpoint_dir': str(inside_ws)}}, workspace,
+    ) == (None, 'overlaps_workspace')
+    assert parse_change_checkpoint_target_with_reason(
+        {'change_checkpoint': {'version': 1, 'checkpoint_dir': str(tmp_path)}}, workspace,
+    ) == (None, 'overlaps_workspace')
+
+
+@pytest.mark.asyncio
+async def test_unreadable_first_write_records_path_and_blocks_intermediate_snapshot(tmp_path, monkeypatch):
+    from box_agent.tools import file_change_receipts as receipts
+
+    workspace = tmp_path / 'workspace'
+    checkpoint = tmp_path / 'checkpoint'
+    workspace.mkdir()
+    checkpoint.mkdir()
+    target = workspace / 'secret.txt'
+    target.write_text('v0', encoding='utf-8')
+
+    real_os_open = os.open
+    fail_once = {'active': True}
+
+    def flaky_os_open(path, *args, **kwargs):
+        if Path(path).resolve() == target.resolve() and fail_once['active']:
+            fail_once['active'] = False
+            raise PermissionError('simulated unreadable pre-existing file')
+        return real_os_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(receipts.os, 'open', flaky_os_open)
+    token = receipts.set_change_checkpoint(
+        receipts.ChangeCheckpointTarget(
+            checkpoint_dir=checkpoint.resolve(),
+            workspace_dir=workspace.resolve(),
+        )
+    )
+    try:
+        writer = WriteTool(workspace_dir=str(workspace))
+        # First write cannot read v0 (PermissionError), still succeeds atomically -> writes v1.
+        assert (await writer.invoke({'path': 'secret.txt', 'content': 'v1'})).success
+        # Second write in the same turn must NOT backfill intermediate v1 into before/.
+        assert (await writer.invoke({'path': 'secret.txt', 'content': 'v2'})).success
+        assert target.read_text(encoding='utf-8') == 'v2'
+        assert not (checkpoint / 'before' / 'secret.txt').exists()
+    finally:
+        receipts.reset_change_checkpoint(token)
+
+
+@pytest.mark.asyncio
+async def test_case_insensitive_checkpoint_dedup_prevents_intermediate_backfill(tmp_path):
+    from box_agent.tools.file_change_receipts import (
+        ChangeCheckpointTarget,
+        acapture_before_bytes,
+        reset_change_checkpoint,
+        set_change_checkpoint,
+    )
+
+    workspace = tmp_path / 'workspace'
+    checkpoint = tmp_path / 'checkpoint'
+    workspace.mkdir()
+    checkpoint.mkdir()
+
+    token = set_change_checkpoint(
+        ChangeCheckpointTarget(
+            checkpoint_dir=checkpoint.resolve(),
+            workspace_dir=workspace.resolve(),
+            case_insensitive=True,
+        )
+    )
+    try:
+        # First write creates report.txt (absent before turn).
+        await acapture_before_bytes(workspace / 'report.txt', None)
+        # Second write in same turn references Report.txt with different casing.
+        await acapture_before_bytes(workspace / 'Report.txt', b'intermediate-v1')
+        assert not (checkpoint / 'before' / 'report.txt').exists()
+        assert not (checkpoint / 'before' / 'Report.txt').exists()
+    finally:
+        reset_change_checkpoint(token)
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_ignores_root_staging_only_and_runs_io_off_event_loop(tmp_path, monkeypatch):
+    import threading
+    from box_agent.tools import file_change_receipts as receipts
+
+    workspace = tmp_path / 'workspace'
+    checkpoint = tmp_path / 'checkpoint'
+    workspace.mkdir()
+    checkpoint.mkdir()
+
+    (workspace / '.box-agent-staging').mkdir()
+    (workspace / '.box-agent-staging' / 'tmp.txt').write_text('root-staging', encoding='utf-8')
+    (workspace / 'reports' / '.box-agent-staging').mkdir(parents=True)
+    (workspace / 'reports' / '.box-agent-staging' / 'keep.txt').write_text('nested-user', encoding='utf-8')
+    (workspace / 'doc.txt').write_text('v0', encoding='utf-8')
+
+    loop_thread_id = threading.get_ident()
+    observed_threads: list[int] = []
+    real_before_write_sync = receipts._before_write_sync
+    real_capture_sync = receipts._capture_before_bytes_sync
+
+    def spy_before_write_sync(path, checkpoint_arg):
+        observed_threads.append(threading.get_ident())
+        return real_before_write_sync(path, checkpoint_arg)
+
+    def spy_capture_sync(checkpoint_arg, path, original):
+        observed_threads.append(threading.get_ident())
+        return real_capture_sync(checkpoint_arg, path, original)
+
+    monkeypatch.setattr(receipts, '_before_write_sync', spy_before_write_sync)
+    monkeypatch.setattr(receipts, '_capture_before_bytes_sync', spy_capture_sync)
+
+    token = receipts.set_change_checkpoint(
+        receipts.ChangeCheckpointTarget(
+            checkpoint_dir=checkpoint.resolve(),
+            workspace_dir=workspace.resolve(),
+        )
+    )
+    try:
+        await receipts.abefore_write(workspace / 'doc.txt')
+        await receipts.acapture_before_bytes(workspace / '.box-agent-staging' / 'tmp.txt', b'root-staging')
+        await receipts.acapture_before_bytes(workspace / 'reports' / '.box-agent-staging' / 'keep.txt', b'nested-user')
+
+        assert len(observed_threads) == 3
+        assert all(tid != loop_thread_id for tid in observed_threads)
+        assert (checkpoint / 'before' / 'doc.txt').read_text(encoding='utf-8') == 'v0'
+        assert not (checkpoint / 'before' / '.box-agent-staging' / 'tmp.txt').exists()
+        assert (checkpoint / 'before' / 'reports' / '.box-agent-staging' / 'keep.txt').read_text(encoding='utf-8') == 'nested-user'
+    finally:
+        receipts.reset_change_checkpoint(token)
+
+
+@pytest.mark.asyncio
+async def test_acp_resume_and_load_advertise_change_checkpoint_and_warn_on_invalid_meta(tmp_path, monkeypatch):
+    from box_agent import acp as acp_module
+
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    nested_cp = workspace / 'nested-cp'
+    nested_cp.mkdir()
+
+    class Connection:
+        def __init__(self):
+            self.updates = []
+
+        async def session_update(self, session_id, update, **meta):
+            self.updates.append(update)
+
+    class Model:
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            yield StreamEvent(type='text', delta='ok')
+            yield StreamEvent(type='finish', finish_reason='stop')
+
+        async def generate(self, messages, tools=None, **kwargs):
+            return LLMResponse(content='ok', finish_reason='stop')
+
+    warnings: list[str] = []
+    real_warn = acp_module.log.warn
+
+    def spy_warn(event, **kwargs):
+        warnings.append(f'{event}:{kwargs.get("message", "")}')
+        return real_warn(event, **kwargs)
+
+    monkeypatch.setattr(acp_module.log, 'warn', spy_warn)
+
+    config = Config(
+        llm=LLMConfig(api_key='test'),
+        agent=AgentConfig(max_steps=2, workspace_dir=str(workspace)),
+        tools=ToolsConfig(enable_sub_agent=False),
+    )
+    adapter = BoxACPAgent(Connection(), config, Model(), [], 'system')
+    created = await adapter.new_session(**acp_params(SimpleNamespace(
+        cwd=str(workspace),
+        field_meta={'session_mode': 'code_agent', 'session_id': 'cap-session'},
+    )))
+    assert created.field_meta['capabilities']['change_checkpoint_versions'] == [1]
+
+    # Prompt with overlapping checkpoint_dir should warn with reason code and still succeed.
+    prompt_res = await adapter.prompt(**acp_params(SimpleNamespace(
+        sessionId=created.sessionId,
+        prompt=[{'text': 'hi'}],
+        field_meta={'change_checkpoint': {'version': 1, 'checkpoint_dir': str(nested_cp)}},
+    )))
+    assert prompt_res.field_meta['ok'] is True
+    assert any('overlaps_workspace' in w for w in warnings)
+
+    # Release writer lock before resuming/loading on fresh adapter instances.
+    adapter._sessions[created.sessionId].agent.session_log.close()
+
+    # Resume and load on a fresh adapter instance both advertise change_checkpoint_versions: [1].
+    adapter2 = BoxACPAgent(Connection(), config, Model(), [], 'system')
+    resumed = await adapter2.resume_session(**acp_params(SimpleNamespace(
+        sessionId=created.sessionId,
+        cwd=str(workspace),
+        field_meta={'session_mode': 'code_agent'},
+    )))
+    assert resumed.field_meta['capabilities']['change_checkpoint_versions'] == [1]
+    adapter2._sessions[created.sessionId].agent.session_log.close()
+
+    adapter3 = BoxACPAgent(Connection(), config, Model(), [], 'system')
+    loaded = await adapter3.load_session(**acp_params(SimpleNamespace(
+        sessionId=created.sessionId,
+        cwd=str(workspace),
+        field_meta={'session_mode': 'code_agent'},
+    )))
+    assert loaded.field_meta['capabilities']['change_checkpoint_versions'] == [1]
+    adapter3._sessions[created.sessionId].agent.session_log.close()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_async_checkpoint_aborts_before_backup_or_commit(tmp_path, monkeypatch):
+    import threading
+    from box_agent.tools import file_change_receipts as receipts
+    from box_agent.tools import image_generation_tool as img_mod
+    from box_agent.tools.base import bind_tool_cancellation
+
+    workspace = tmp_path / 'workspace'
+    checkpoint = tmp_path / 'checkpoint'
+    workspace.mkdir()
+    checkpoint.mkdir()
+
+    def make_blocker(real_fn):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def wrapped(*args, **kwargs):
+            entered.set()
+            assert release.wait(timeout=5)
+            return real_fn(*args, **kwargs)
+
+        return entered, release, wrapped
+
+    async def run_cancelled_during_checkpoint(coro_factory, entered: threading.Event, release: threading.Event):
+        cancelled = {'flag': False}
+        with bind_tool_cancellation(lambda: cancelled['flag']):
+            task = asyncio.create_task(coro_factory())
+            await asyncio.to_thread(entered.wait, 5)
+            assert entered.is_set()
+            cancelled['flag'] = True
+            release.set()
+            return await task
+
+    real_before_write_sync = receipts._before_write_sync
+    real_capture_sync = receipts._capture_before_bytes_sync
+
+    token = receipts.set_change_checkpoint(
+        receipts.ChangeCheckpointTarget(
+            checkpoint_dir=checkpoint.resolve(),
+            workspace_dir=workspace.resolve(),
+        )
+    )
+    try:
+        # 1) WriteTool._commit
+        write_target = workspace / 'write.txt'
+        write_target.write_text('v0', encoding='utf-8')
+        entered, release, blocked_before = make_blocker(real_before_write_sync)
+        monkeypatch.setattr(receipts, '_before_write_sync', blocked_before)
+        writer = WriteTool(workspace_dir=str(workspace))
+        res = await run_cancelled_during_checkpoint(
+            lambda: writer.invoke({'path': 'write.txt', 'content': 'v1'}),
+            entered,
+            release,
+        )
+        assert not res.success
+        assert (res.raw_output or {}).get('code') == 'TOOL_EXECUTION_CANCELLED'
+        assert write_target.read_text(encoding='utf-8') == 'v0'
+        assert not list(workspace.glob('*write.txt*bak*'))
+        assert not list(workspace.glob('*.tmp*'))
+
+        # 2) StagedFileWriteTool._commit
+        staged_target = workspace / 'staged.txt'
+        staged_target.write_text('staged-v0', encoding='utf-8')
+        staged = StagedFileWriteTool(workspace_dir=str(workspace))
+        begin = await staged.invoke({'action': 'begin', 'path': 'staged.txt', 'expected_chunks': 1})
+        write_id = begin.raw_output['write_id']
+        assert (await staged.invoke({'action': 'append_text', 'write_id': write_id, 'chunk_index': 0, 'content': 'staged-v1'})).success
+        entered, release, blocked_before = make_blocker(real_before_write_sync)
+        monkeypatch.setattr(receipts, '_before_write_sync', blocked_before)
+        res = await run_cancelled_during_checkpoint(
+            lambda: staged.invoke({'action': 'commit', 'write_id': write_id}),
+            entered,
+            release,
+        )
+        assert not res.success
+        assert (res.raw_output or {}).get('code') == 'TOOL_EXECUTION_CANCELLED'
+        assert staged_target.read_text(encoding='utf-8') == 'staged-v0'
+        assert not list(workspace.glob('*staged.txt*bak*'))
+
+        # 3) PublishArtifactTool._execute
+        pub_target = workspace / 'deliverable.txt'
+        pub_target.write_text('doc-v0', encoding='utf-8')
+        pub = PublishArtifactTool(workspace)
+        pub_begin = await pub.invoke({'action': 'begin', 'path': 'deliverable.txt'})
+        Path(pub_begin.raw_output['staging_path']).write_text('doc-v1', encoding='utf-8')
+        entered, release, blocked_before = make_blocker(real_before_write_sync)
+        monkeypatch.setattr(receipts, '_before_write_sync', blocked_before)
+        res = await run_cancelled_during_checkpoint(
+            lambda: pub.invoke({'action': 'commit', 'write_id': pub_begin.raw_output['write_id']}),
+            entered,
+            release,
+        )
+        assert not res.success
+        assert (res.raw_output or {}).get('code') == 'TOOL_EXECUTION_CANCELLED'
+        assert pub_target.read_text(encoding='utf-8') == 'doc-v0'
+        assert not list(workspace.glob('.*.commit-*'))
+
+        # 4) GenerateImageTool.execute
+        img_target = workspace / 'pic.png'
+        img_target.write_bytes(b'orig-img')
+        img_tool = img_mod.GenerateImageTool(
+            workspace_dir=str(workspace),
+            endpoint='https://example.invalid/images',
+        )
+        monkeypatch.setattr(img_tool, '_requires_billing', lambda endpoint: False)
+        monkeypatch.setattr(img_tool, '_request_image', AsyncMock(return_value=(b'new-img', 'image/png')))
+        monkeypatch.setattr(img_mod, 'apply_text_watermark', lambda data, mime, text, visible=False: (data, {'applied': False, 'metadata_applied': False}))
+        entered, release, blocked_before = make_blocker(real_before_write_sync)
+        monkeypatch.setattr(receipts, '_before_write_sync', blocked_before)
+        res = await run_cancelled_during_checkpoint(
+            lambda: img_tool.invoke({'prompt': 'draw', 'output_path': 'pic.png', 'publish_artifact': False}),
+            entered,
+            release,
+        )
+        assert not res.success
+        assert (res.raw_output or {}).get('code') == 'TOOL_EXECUTION_CANCELLED'
+        assert img_target.read_bytes() == b'orig-img'
+
+        # 5) AppendTool.execute
+        append_target = workspace / 'append.txt'
+        append_target.write_text('a0', encoding='utf-8')
+        entered, release, blocked_capture = make_blocker(real_capture_sync)
+        monkeypatch.setattr(receipts, '_capture_before_bytes_sync', blocked_capture)
+        appender = AppendTool(workspace_dir=str(workspace))
+        res = await run_cancelled_during_checkpoint(
+            lambda: appender.invoke({'path': 'append.txt', 'content': '-a1'}),
+            entered,
+            release,
+        )
+        assert not res.success
+        assert (res.raw_output or {}).get('code') == 'TOOL_EXECUTION_CANCELLED'
+        assert append_target.read_text(encoding='utf-8') == 'a0'
+        assert not list(workspace.glob('*append.txt*bak*'))
+
+        # 6) EditTool.execute
+        edit_target = workspace / 'edit.txt'
+        edit_target.write_text('e0', encoding='utf-8')
+        entered, release, blocked_capture = make_blocker(real_capture_sync)
+        monkeypatch.setattr(receipts, '_capture_before_bytes_sync', blocked_capture)
+        editor = EditTool(workspace_dir=str(workspace))
+        res = await run_cancelled_during_checkpoint(
+            lambda: editor.invoke({'path': 'edit.txt', 'old_str': 'e0', 'new_str': 'e1'}),
+            entered,
+            release,
+        )
+        assert not res.success
+        assert (res.raw_output or {}).get('code') == 'TOOL_EXECUTION_CANCELLED'
+        assert edit_target.read_text(encoding='utf-8') == 'e0'
+        assert not list(workspace.glob('*edit.txt*bak*'))
+    finally:
+        receipts.reset_change_checkpoint(token)
+
+
+def test_is_case_insensitive_dir_probes_same_volume_ancestors_for_numeric_leaf(tmp_path, monkeypatch):
+    from box_agent.tools import file_change_receipts as receipts
+
+    numeric_leaf = tmp_path / 'workspace' / '12345'
+    numeric_leaf.mkdir(parents=True)
+
+    monkeypatch.setattr(receipts.os.path, 'normcase', lambda value: value)
+    monkeypatch.setattr(receipts.sys, 'platform', 'darwin')
+    monkeypatch.setattr(receipts.os.path, 'samefile', lambda a, b: False)
+
+    assert receipts._is_case_insensitive_dir(numeric_leaf) is False
+
+    monkeypatch.setattr(receipts.os.path, 'samefile', lambda a, b: True)
+    assert receipts._is_case_insensitive_dir(numeric_leaf) is True
+
+

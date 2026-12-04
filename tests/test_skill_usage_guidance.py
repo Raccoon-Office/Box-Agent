@@ -46,3 +46,31 @@ async def test_required_method_use_rule_reaches_both_entrypoints_without_promoti
     privileged = [system, *[m["content"] for m in wire if m["role"] in {"system", "developer"}]]
     assert body not in json.dumps(privileged)
     assert json.dumps(wire).count(body) == 1
+
+
+@pytest.mark.parametrize("has_reader", [False, True])
+def test_catalog_keeps_one_copy_of_the_usage_rule_in_the_native_interface(tmp_path, has_reader):
+    from box_agent.agent import Agent
+    from box_agent.tools.skill_loader import SKILL_USAGE_GUIDANCE, SkillSelector
+
+    path = tmp_path / "review" / "SKILL.md"
+    path.parent.mkdir()
+    path.write_text("---\nname: review\ndescription: review documents\n---\nInspect the document.")
+    loader = SkillLoader(sources=[(tmp_path, "user")], skill_settings_path=tmp_path / "settings.json")
+    loader.discover_skills()
+    selector = SkillSelector(loader)
+    tools = [GetSkillTool(loader)] if has_reader else []
+    agent = Agent(llm_client=object(), tools=tools, system_prompt="BASE", tool_interface_version=2)
+    agent.update_skill_catalog(selector, "review")
+    catalog = agent._pending_skill_catalog
+    assert catalog is not None and '"name": "review"' in catalog.content
+    assert catalog.content.count(SKILL_USAGE_GUIDANCE) + sum(
+        tool.description.count(SKILL_USAGE_GUIDANCE) for tool in tools
+    ) == 1
+
+    # Historical sessions may have the full rule in a previously delivered catalog.
+    old_catalog = agent.skill_runtime.catalog_message(selector, [], "review")
+    agent.messages.append(old_catalog)
+    agent.update_skill_catalog(selector, "review")
+    assert agent._pending_skill_catalog is None
+    assert SKILL_USAGE_GUIDANCE in old_catalog.content

@@ -5,10 +5,13 @@ Generate .docx files with JavaScript/TypeScript.
 **Important: Read this entire document before starting.** Critical formatting rules and common pitfalls are covered throughout - skipping sections may result in corrupted files or rendering issues.
 
 ## Setup
+Save the CommonJS examples in this guide as a `.cjs` script under `$BOX_AGENT_SCRATCH_DIR`, and execute it with the managed Node command and module paths from the runtime context. A `.js` script inside a `"type": "module"` package cannot use `require()`; `.cjs` selects CommonJS regardless of that package scope. Write the requested `.docx` to the user's output path, keeping the disposable script in scratch.
+
 Assumes docx is already installed globally
 If not installed: `npm install -g docx`
 
 ```javascript
+const fs = require('node:fs');
 const { Document, Packer, Paragraph, TextRun, Table, TableRow, TableCell, ImageRun, Media, 
         Header, Footer, AlignmentType, PageOrientation, LevelFormat, ExternalHyperlink, 
         InternalHyperlink, TableOfContents, HeadingLevel, BorderStyle, WidthType, TabStopType, 

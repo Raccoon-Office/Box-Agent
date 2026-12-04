@@ -7,6 +7,45 @@ from box_agent.tools.file.jsonl_tool import JsonlQueryTool
 from box_agent.tools.file.read_tool import MAX_READ_CHARS, ReadTool
 
 
+def test_query_jsonl_model_schemas_do_not_require_regex_support():
+    tool = JsonlQueryTool()
+
+    for parameters in (
+        tool.to_schema()["input_schema"],
+        tool.to_openai_schema()["function"]["parameters"],
+    ):
+        assert parameters["properties"]["fields"]["items"] == {"type": "string"}
+
+
+async def test_query_jsonl_invocation_projects_supported_pointer_characters(tmp_path):
+    source = tmp_path / "events.jsonl"
+    source.write_text(
+        json.dumps({
+            "id": 42,
+            "data": {"error": "target"},
+            "": "empty key",
+            "a/b": "slash",
+            "a~b": "tilde",
+            "line\nbreak": "newline",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    projection = {
+        "/id": 42,
+        "/data/error": "target",
+        "/": "empty key",
+        "/a~1b": "slash",
+        "/a~0b": "tilde",
+        "/line\nbreak": "newline",
+    }
+    tool = JsonlQueryTool(workspace_dir=str(tmp_path))
+
+    result = await tool.invoke({"path": "events.jsonl", "fields": list(projection)})
+
+    assert result.success is True
+    assert json.loads(result.content)["records"][0]["data"] == projection
+
+
 async def test_query_jsonl_documented_call_filters_and_projects_nested_fields(tmp_path):
     tool = JsonlQueryTool(workspace_dir=str(tmp_path))
     example_text = tool.description.split("Example: ", 1)[1]
@@ -69,22 +108,29 @@ async def test_query_jsonl_locates_records_on_both_sides_of_raw_read_limit(
         path="events.jsonl", offset=record["line"], limit=1,
     )
 
-    assert read.success is can_read
+    assert read.success is True
     if can_read:
         assert f"1|{original.decode().rstrip()}" in read.content
     else:
-        assert read.content == ""
-        assert "safety limit" in read.error
+        assert read.raw_output["partial"] is True
+        assert read.raw_output["next_byte_offset"]
+        assert "query_jsonl" in read.content
     assert source.read_bytes() == original
 
 
-@pytest.mark.parametrize("invalid", ["id", "#id", " /id", "data.error"])
+@pytest.mark.parametrize("invalid", ["", "id", "#id", " /id", "data.error"])
 @pytest.mark.parametrize("parameter", ["fields", "where"])
-async def test_query_jsonl_keeps_rejecting_undocumented_pointer_syntax(tmp_path, invalid, parameter):
+@pytest.mark.parametrize("invoke", [False, True])
+async def test_query_jsonl_keeps_rejecting_undocumented_pointer_syntax(
+    tmp_path, invalid, parameter, invoke,
+):
     tool = JsonlQueryTool(workspace_dir=str(tmp_path))
     arguments = {parameter: [invalid] if parameter == "fields" else {invalid: 42}}
 
-    result = await tool.execute(path="events.jsonl", **arguments)
+    if invoke:
+        result = await tool.invoke({"path": "events.jsonl", **arguments})
+    else:
+        result = await tool.execute(path="events.jsonl", **arguments)
 
     assert result.success is False
     assert "beginning with '/'" in result.error

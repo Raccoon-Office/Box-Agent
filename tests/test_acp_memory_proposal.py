@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from tests.acp_helpers import acp_params
+
 import asyncio
 import threading
 from pathlib import Path
@@ -12,13 +14,16 @@ import pytest
 
 from box_agent.acp import BoxACPAgent
 from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
+from box_agent.context_input import DefaultContextEngine
 from box_agent.llm import SessionBoundLLM
-from box_agent.memory import MemoryManager, write_context_file
+from box_agent.memory import MemoryManager, is_memory_history_message, write_context_file
+from box_agent.schema import Message
+from box_agent.tools.engine.preparation import prepare_tools
 from tests.test_memory_promotion import _entry  # reuse helper
 
 
 class DummyConn:
-    async def sessionUpdate(self, payload):
+    async def session_update(self, session_id, update, **meta):
         pass
 
 
@@ -126,21 +131,53 @@ async def test_memory_proposal_list_waits_off_event_loop(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_session_recall_waits_off_event_loop(tmp_path: Path):
+@pytest.mark.parametrize("core_change", ["unchanged", "rewritten", "deleted"])
+async def test_system_memory_uses_current_core_and_cached_routing_while_memory_is_busy(tmp_path: Path, core_change, monkeypatch):
     agent, mgr = _make_agent(tmp_path)
+    # 单独验证自动预载，排除按问题召回纠错条目的索引读锁。
+    monkeypatch.setattr(mgr, "recall_corrections", lambda *args, **kwargs: [])
     mgr.write_context("- project memory", topic="project")
+    mgr.write_core("- cached preference")
+    assert "cached preference" in mgr.recall()
+    if core_change == "rewritten":
+        mgr.write_core("- updated preference")
+    elif core_change == "deleted":
+        mgr.memory_file.unlink()
+    transaction_acquired = threading.Event()
+    release_transaction = threading.Event()
 
-    session = await _run_while_memory_transaction_is_held(
-        mgr,
-        agent.newSession(
-            SimpleNamespace(
-                cwd=str(tmp_path),
-                field_meta={"session_mode": "general"},
-            )
-        ),
-    )
+    def hold_transaction() -> None:
+        with mgr.context_transaction():
+            transaction_acquired.set()
+            assert release_transaction.wait(timeout=10.0)
 
-    assert session.sessionId in agent._sessions
+    holder = asyncio.create_task(asyncio.to_thread(hold_transaction))
+    try:
+        assert await asyncio.to_thread(transaction_acquired.wait, 2.0)
+        session = await asyncio.wait_for(
+            agent.new_session(**acp_params(SimpleNamespace(
+                cwd=str(tmp_path), field_meta={"session_mode": "general"},
+            ))),
+            timeout=3.0,
+        )
+        assert not release_transaction.is_set()
+        assert not holder.done()
+        state = agent._sessions[session.sessionId]
+        engine = DefaultContextEngine()
+        engine.bind_memory(state.memory_manager)
+        projection = await asyncio.wait_for(engine.aprepare_request(
+            [Message(role="system", content=state.agent.system_prompt), Message(role="user", content="continue")],
+            prepared_tools=prepare_tools([]), token_limit=20000,
+        ), timeout=2)
+        snapshot = projection.messages[0]
+        assert snapshot.role == "system"
+        assert not any(is_memory_history_message(message) for message in projection.messages)
+        assert ("updated preference" in snapshot.content) == (core_change == "rewritten")
+        assert ("cached preference" in snapshot.content) == (core_change == "unchanged")
+        assert "`project`" in snapshot.content
+    finally:
+        release_transaction.set()
+        await asyncio.wait_for(holder, timeout=2.0)
 
 
 @pytest.mark.asyncio
@@ -205,7 +242,7 @@ async def test_memory_proposal_list_include_plan_attaches_plan(
 
     monkeypatch.setattr(mgr, "plan_promotion", fake_plan_promotion)
 
-    result = await agent.extMethod(
+    result = await agent.ext_method(
         "memory_proposal_list", {"sessionId": "", "includePlan": True}
     )
 
@@ -237,7 +274,7 @@ async def test_memory_proposal_list_include_plan_default_off(
 
     monkeypatch.setattr(mgr, "plan_promotion", fake_plan_promotion)
 
-    result = await agent.extMethod("memory_proposal_list", {"sessionId": ""})
+    result = await agent.ext_method("memory_proposal_list", {"sessionId": ""})
 
     assert "plan" not in result
     assert called is False
@@ -255,7 +292,7 @@ async def test_memory_proposal_list_include_plan_planner_failure_yields_no_plan(
 
     monkeypatch.setattr(mgr, "plan_promotion", fake_plan_promotion)
 
-    result = await agent.extMethod(
+    result = await agent.ext_method(
         "memory_proposal_list", {"sessionId": "", "includePlan": True}
     )
 
@@ -277,7 +314,7 @@ async def test_memory_proposal_list_include_plan_no_candidates_skips_planner(
 
     monkeypatch.setattr(mgr, "plan_promotion", fake_plan_promotion)
 
-    result = await agent.extMethod(
+    result = await agent.ext_method(
         "memory_proposal_list", {"sessionId": "", "includePlan": True}
     )
 
@@ -380,7 +417,7 @@ async def test_memory_proposal_apply_plan_apply_overwrites_core(tmp_path: Path):
     write_context_file(mgr.context_file, [a, b])
     mgr.write_core("- old core")
 
-    result = await agent.extMethod(
+    result = await agent.ext_method(
         "memory_proposal_apply",
         {
             "sessionId": "",
@@ -409,7 +446,7 @@ async def test_memory_proposal_apply_plan_reject_marks_candidates(tmp_path: Path
     write_context_file(mgr.context_file, [a, b])
     mgr.write_core("- untouched core")
 
-    result = await agent.extMethod(
+    result = await agent.ext_method(
         "memory_proposal_apply",
         {
             "sessionId": "",
@@ -440,7 +477,7 @@ async def test_memory_proposal_apply_plan_skip_is_noop(tmp_path: Path):
     mgr.write_core("- core stays")
     before = {e.id: e.core_status for e in mgr._read_context_entries()}
 
-    result = await agent.extMethod(
+    result = await agent.ext_method(
         "memory_proposal_apply",
         {
             "sessionId": "",
@@ -465,7 +502,7 @@ async def test_memory_proposal_apply_plan_invalid_decision(tmp_path: Path):
     a = _entry("- A", hits=10)
     write_context_file(mgr.context_file, [a])
 
-    result = await agent.extMethod(
+    result = await agent.ext_method(
         "memory_proposal_apply",
         {
             "sessionId": "",
@@ -485,7 +522,7 @@ async def test_memory_proposal_apply_plan_invalid_decision(tmp_path: Path):
 @pytest.mark.asyncio
 async def test_memory_proposal_apply_plan_missing_consumed_ids(tmp_path: Path):
     agent, _ = _make_agent(tmp_path)
-    result = await agent.extMethod(
+    result = await agent.ext_method(
         "memory_proposal_apply",
         {
             "sessionId": "",
@@ -507,7 +544,7 @@ async def test_memory_proposal_apply_plan_apply_with_empty_new_core(tmp_path: Pa
     a = _entry("- A", hits=10)
     write_context_file(mgr.context_file, [a])
 
-    result = await agent.extMethod(
+    result = await agent.ext_method(
         "memory_proposal_apply",
         {
             "sessionId": "",

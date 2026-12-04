@@ -14,17 +14,24 @@ from collections.abc import Collection
 from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Mapping, Optional
-from uuid import uuid4
 
 from box_agent.config import Config, ToolLimitsConfig
+from box_agent.skill_paths import (
+    bundled_gui_skill_dirs,
+    host_plugin_skills_dir,
+    managed_builtin_skills_dir,
+    resolve_builtin_skills_dir,
+)
 from box_agent.llm.capabilities import image_input_support, model_candidate_has_tag
-from box_agent.llm.model_routing import resolve_model_client
+from box_agent.llm.model_routing import ModelRoutingError, resolve_model_client
+from box_agent.llm.task_budgets import LONG_TASK_MAX_OUTPUT_TOKENS
 from box_agent.tools.base import Tool
-from box_agent.tools.argument_limits import RECOMMENDED_GENERATED_BODY_CHARS
+from box_agent.tools.argument_limits import RECOMMENDED_WRITE_FILE_CHUNK_CHARS
 from box_agent.tools.bash_tool import BashKillTool, BashOutputTool, BashTool
 from box_agent.tools.execution_result_tool import ReportExecutionResultTool
 from box_agent.tools.file import JsonlQueryTool, ReadTool
 from box_agent.tools.file.email_tool import ExtractEmailAttachmentTool, ReadEmailTool
+from box_agent.tools.file.validate_table_tool import ValidateTableTool
 from box_agent.tools.file_tools import (
     AppendTool,
     EditTool,
@@ -44,11 +51,11 @@ from box_agent.tools.jupyter_tool import (
 )
 from box_agent.tools.mcp_loader import (
     load_mcp_tools_async,
+    prepare_mcp_loading,
     set_mcp_timeout_config,
     set_playwright_isolation_config,
 )
 from box_agent.tools.mcp_bootstrap import bootstrap_managed_mcp_config
-from box_agent.tools.mcp_tool_catalog import get_mcp_tool_catalog
 from box_agent.tools.memory_tool import (
     create_memory_tools,
     MemoryDeleteCorrectionTool,
@@ -71,13 +78,15 @@ from box_agent.tools.ripgrep_tool import (
 )
 from box_agent.tools.runtime import SkillRuntimeContext, build_skill_runtime_context
 from box_agent.tools.skill_execution_env import build_skill_execution_env
-from box_agent.tools.skill_scratch import SKILL_SCRATCH_DIR_NAME, prepare_skill_scratch_dir
+from box_agent.tools.skill_scratch import SessionSkillScratch
 from box_agent.tools.mcp_config_tool import McpConfigTool
 from box_agent.tools.schedule_tool import CreateScheduledTaskTool
 from box_agent.tools.skill_tool import create_skill_tools
 from box_agent.tools.sub_agent_tool import SubAgentTool
 from box_agent.tools.todo_tool import TodoReadTool, TodoStore, TodoWriteTool
 from box_agent.tools.image_inspection_tool import ImageInspectionTool
+from box_agent.tools.video_tool import ReadVideoTool
+from box_agent.tools.web_tools import create_web_tools
 
 from box_agent.user_paths import configured_box_agent_home, state_path
 
@@ -118,33 +127,55 @@ def _image_capable_llm(llm: Any | None) -> Any | None:
         )
         if not vision_candidates:
             return None
-        resolved, diagnostic = resolve_model_client(
-            llm,
-            task="分析图片内容并执行视觉质量审查",
-            strategy="utility",
-            auto_model_candidates=vision_candidates,
-            task_tags=("vision", "analysis"),
-            required_ability_level=3,
-        )
-        return resolved if diagnostic.get("mode") == "auto" else None
+        # Preserve the selected client's budget when it already fits. Only retry
+        # capacity rejection with the largest existing vision per-call budget,
+        # so switching thinking on later still has its normal allowance.
+        for output_cap in (None, LONG_TASK_MAX_OUTPUT_TOKENS):
+            try:
+                resolved, diagnostic = resolve_model_client(
+                    llm,
+                    task="分析图片内容并执行视觉质量审查",
+                    strategy="utility",
+                    auto_model_candidates=vision_candidates,
+                    task_tags=("vision", "analysis"),
+                    required_ability_level=3,
+                    max_output_tokens_cap=output_cap,
+                )
+            except ModelRoutingError as exc:
+                if exc.diagnostic.get("reason") != "no_context_candidate":
+                    return None
+            else:
+                return resolved if diagnostic.get("mode") == "auto" else None
+        # Rejections are already recorded; this capability is optional.
+        return None
 
     return None if current_support is False else llm
 
 
-def build_sandbox_info_prompt(tools: Collection[str] | None = None) -> str:
+def build_sandbox_info_prompt(
+    tools: Collection[str] | None = None, *, file_delivery_included: bool = False,
+) -> str:
     """Build the sandbox prompt block for the registered session tools."""
     if tools is not None and "execute_code" not in tools:
         return ""
     location_line = (
         "沙箱有独立 `sys.executable`，cwd 是当前会话工作目录；"
         "存盘路径由当前任务和用户要求决定，不要默认创建或使用 `output/` 目录；"
-        "禁写 `/mnt/data/`、`sandbox:` 前缀。读取用户上传文件时优先原样使用 host "
-        "在当前消息中提供的完整路径；若仅有文件名，或完整路径返回 `FileNotFoundError` / "
-        "`No such file or directory`，不要猜测 `../` 层级；直接调用 `search_files`，以 "
-        "`File Access Context` 中的 `Current workspace` 为 `path`、原文件名为 `pattern`、"
-        "`target=\"files\"` 精确定位，找到唯一结果后，将搜索 `path` 与返回的相对路径"
-        "拼接为绝对路径再重试；无结果或有多个同名结果时停止并请用户确认。"
+        "禁写 `/mnt/data/`、`sandbox:` 前缀。"
     )
+    if file_delivery_included:
+        location_line += "上传文件按「附件定位」规则读取。"
+    elif tools is not None and "search_files" not in tools:
+        location_line += "读取用户上传文件时优先使用 host 提供的完整路径，缺少路径时请求确认，不猜测目录层级。"
+    else:
+        location_line += (
+            "读取用户上传文件时优先原样使用 host "
+            "在当前消息中提供的完整路径；若仅有文件名，或完整路径返回 `FileNotFoundError` / "
+            "`No such file or directory`，不要猜测 `../` 层级；直接调用 `search_files`，以 "
+            "`File Access Context` 中的 `Current workspace` 为 `path`、原文件名为 `pattern`、"
+            "`target=\"files\"` 精确定位，找到唯一结果后，将搜索 `path` 与返回的相对路径"
+            "拼接为绝对路径再重试；无结果或有多个同名结果时停止并请用户确认。"
+        )
 
     prompt = f"""
 ## Python Sandbox (execute_code)
@@ -152,12 +183,12 @@ def build_sandbox_info_prompt(tools: Collection[str] | None = None) -> str:
 Python 代码通过 `execute_code` 在**隔离 Jupyter kernel** 中运行，和 host Python 独立：
 
 - **运行位置**：{location_line}
-- **状态持久**：同会话内变量、import、已加载数据保留到下一次调用；保持分步执行避免错误。
+- **状态持久**：同会话内变量、import、已加载数据保留到下一次调用；无需等待其他工具结果的读取、计算、生成和核验可在一次调用中按依赖顺序完成，需要外部结果或发现错误时再分步，不为分步本身增加调用。
 - **预装包**：pandas、numpy、matplotlib、seaborn、scikit-learn、openpyxl、xlrd、python-docx、pypdf、pdfplumber、reportlab、python-pptx、beautifulsoup4、lxml、pillow、requests、pyyaml、python-dateutil、chardet + 标准库——**不要重装**，会拖慢首次执行。
 - **装新包**：仅在确认缺失时安装，并确认目标解释器。kernel 可用时，可在 `execute_code` 内用 `%pip install <pkg>`；使用 shell 时，应通过目标解释器的 `-m pip` 安装，不能假定其他环境的包会被当前 kernel 使用。
 - **用 execute_code**：数据分析、可视化、CSV/Excel/JSON/图片读写、Word/PDF/PPT 处理、多步计算、需保留状态的脚本。
 - **单次代码大小**：每次 `execute_code(code=...)` 控制在 {MAX_EXECUTE_CODE_CHARS} 字符以内；大脚本/模板/数据要预先分段执行，最后再读取校验；不要等到 `EXECUTE_CODE_TOO_LARGE` 后才拆，也不要把大段内容塞进一个工具参数。生成静态内容（共享样式/HTML/CSS/JS/JSON manifest/base64/生成文件正文）时，除非必须用 Python 处理，否则不要把正文塞进 `execute_code`。
-- **大文件落盘**：小文件用 `write_file(path, content)` 一次写完；若预计单次模型输出容纳不下，就对同一路径按顺序调用 `write_file`，首块用 `chunk_index=0, final=false`，后续逐次递增索引，最后一块用 `final=true`。每个生成块建议不超过 {RECOMMENDED_GENERATED_BODY_CHARS:,} 字符。禁止把文件正文、heredoc 或 base64 载荷塞进 `bash`；最后用 `read_file` 或渲染检查校验。
+- **大文件落盘**：小文件用 `write_file(path, content)` 一次写完；若预计单次模型输出容纳不下，就对同一路径按顺序调用 `write_file`，首块用 `chunk_index=0, final=false`，后续逐次递增索引，最后一块用 `final=true`。每个生成块建议不超过 {RECOMMENDED_WRITE_FILE_CHUNK_CHARS:,} 字符。禁止把文件正文、heredoc 或 base64 载荷塞进 `bash`；最后用 `read_file` 读回校验；只有版式本身是验收项、或已激活的格式 Skill 要求视觉检查时，才渲染成图片检查。
 - **必须执行**：用户要求“用/使用/运行 Python”得到一个具体结果（如生成随机数、计算数值、处理数据/文件、运行脚本）时，必须实际运行 Python 并返回真实执行结果；可使用 `execute_code` 或可用的 shell Python，不限定执行入口；不要只给代码示例。只有用户明确问“怎么写/示例代码/解释代码”时才只返回代码。
 - **用 bash**：仓库代码编辑、测试/构建、系统命令、git——与沙箱无关。
 
@@ -166,17 +197,13 @@ Python 代码通过 `execute_code` 在**隔离 Jupyter kernel** 中运行，和 
 Excel/Word/PDF/PowerPoint 优先在沙箱内用 Python 包，避免外部 CLI：
 
 - **Excel**：`pandas`+`openpyxl` 读写，`xlrd` 读 `.xls`；仅公式重算才考虑 LibreOffice。
-- **Word**：`python-docx` 读写；跨格式转换才用 `pandoc`。
+- **Word**：`python-docx` 读写；写入后用 `python-docx` 按文档实际结构读回核对一次（正文段落之外，含表格等写入的内容）。生成器已有回执覆盖对应内容且文件未改时复用，不另做相同回读；回执未覆盖的表格、格式或页数等要求仍须核验。不要转成图片或截图检查，除非用户要求版式；含修订（插入/删除标记）的文档 `python-docx` 读不全，改用 `pandoc --track-changes=all` 读回核对，pandoc 不可用时直接读 `word/document.xml` 中的 `w:ins`/`w:del`，都无法确认就在交付中注明修订未核对；跨格式转换也用 `pandoc`。
 - **PDF**：`pypdf`（合并/拆分）、`pdfplumber`（文本/表格抽取）、`reportlab`（生成）。
 - **PowerPoint**：`python-pptx` 可用于读取、抽取、检查和编辑；复杂创作任务优先遵循已激活的格式 Skill。
 
 **Skill vs Sandbox**：数据抽取/格式转换/表格处理 → 沙箱；复杂版式/OOXML 精操作/模板化生成/公式重算 → 先加载 skill。
 """
     if tools is not None:
-        if "search_files" not in tools:
-            prompt = prompt.replace(location_line,
-                location_line.split("读取用户上传文件时", 1)[0]
-                + "读取用户上传文件时优先使用 host 提供的完整路径，缺少路径时请求确认，不猜测目录层级。")
         lines = prompt.splitlines(keepends=True)
         if not {"write_file", "read_file"} <= set(tools):
             lines = [line for line in lines if not line.startswith("- **大文件落盘**")]
@@ -197,14 +224,13 @@ def build_file_delivery_prompt(tools: Collection[str] | None = None) -> str:
     image = tools is None or "generate_image" in tools
     background_shell = tools is None or {"bash", "bash_output", "bash_kill"} <= set(tools)
     preview_directory = '"$PWD"'
+    # Turn/runtime semantics and cleanup live in the bash ``lifetime``
+    # parameter; the system prompt only routes previews away from file://.
     preview_guidance = (
-        "\n- **本地 HTML 预览**：Playwright MCP 不要打开 `file://`。用 bash 后台启动仅监听 "
-        "loopback 的动态端口预览：`${BOX_AGENT_PYTHON:-python3} -u -m http.server 0 "
+        "\n- **本地 HTML 预览**：Playwright MCP 不要打开 `file://`。用 bash 后台运行 "
+        "`${BOX_AGENT_PYTHON:-python3} -u -m http.server 0 "
         f"--bind 127.0.0.1 --directory {preview_directory}`，从 `bash_output` 读取实际端口后访问 "
-        "`http://127.0.0.1:<port>/...`。模型仅为自己验证时使用 `lifetime=\"turn\"`，验证后立即 "
-        "`bash_kill`，任务结束时 runtime 会兜底回收；用户明确要求在最终回复后亲自访问服务（如“启动服务我看一下”）时，"
-        "使用 `lifetime=\"runtime\"`，验证后只关闭自动化浏览器，不停止服务，最终回复提供链接、`bash_id`，"
-        "并说明服务会持续到显式 `bash_kill`、Box-Agent 重启或客户端退出。"
+        "`http://127.0.0.1:<port>/...`；`lifetime` 按 bash 参数说明选择。"
     )
     prompt = (
         "- **目录**：bash、文件工具、" + ("`generate_image`、" if image else "") + "视觉检查和 Python 沙箱的相对路径"
@@ -269,26 +295,23 @@ def build_image_generation_prompt(
     if tools is not None and "generate_image" not in tools:
         return (
             "## Native Image Generation\n\n"
-            "- 当前会话没有生图工具，不能通过该工具生成图片。"
-            "用户要求生成位图时不要尝试调用生图工具；用户未禁止时可改用 HTML/SVG、PIL 等方式，"
+            "- 当前会话没有内置生图工具，不能通过该内置工具生成图片。"
+            "用户明确指定其他生图服务时，按统一生图选路规则使用当前可用的对应工具。"
+            "未指定其他服务时，用户未禁止则可改用 HTML/SVG、PIL 等方式，"
             "并说明这是替代方案；用户明确禁止这些回退时如实报告阻塞，不得假装已生成图片。"
         )
     configured = image_generation_service_configured(config, env)
     status = (
-        "已配置，可以调用 `generate_image`。"
+        "已配置，可以调用 `generate_image`"
         if configured
-        else "未配置；调用失败时必须如实报告阻塞，不得假装已生成图片。"
+        else "未配置；调用会失败，须如实报告阻塞，不得假装已生成图片"
     )
+    # When to prefer the tool, edit modes, fallback limits and failure
+    # handling live in the generate_image description and results.
     return (
         "## Native Image Generation\n\n"
-        "- `generate_image` 是 Box-Agent 的标准工具，CLI 与 ACP 共用；"
-        "是否可用只由 Box-Agent 自身的 `image_generation.endpoint` 或对应环境变量决定，"
-        "不由宿主 `env_context` 控制。\n"
-        f"- 当前生图服务：{status}\n"
-        "- 用户明确要求生图、生成新图片、插画、海报或位图信息图，且没有要求可编辑 HTML 时，"
-        "优先调用 `generate_image`。\n"
-        "- 用户明确禁止 HTML/CSS/SVG、PIL 或截图回退时，`generate_image` 失败后必须如实报告阻塞，"
-        "不得擅自改用这些路径。"
+        f"- 当前生图服务：{status}。可用性只由 Box-Agent 自身的生图配置决定，不由宿主 `env_context` 控制；"
+        "适用场景、回退限制和失败处理以 `generate_image` 工具说明及返回为准。"
     )
 
 
@@ -387,33 +410,7 @@ async def initialize_base_tools(
     if config.tools.enable_skills:
         _out(f"{Colors.BRIGHT_CYAN}Loading Claude Skills...{Colors.RESET}")
         try:
-            # Resolve builtin skills directory with priority search
-            skills_path = Path(config.tools.skills_dir).expanduser()
-            if skills_path.is_absolute():
-                builtin_dir = skills_path
-            else:
-                # Search in priority order:
-                # 1. Current directory (dev mode: ./skills or ./box_agent/skills)
-                # 2. Package directory (installed: site-packages/box_agent/skills)
-                search_paths = [
-                    skills_path,  # ./skills for backward compatibility
-                    Path("box_agent") / skills_path,  # ./box_agent/skills
-                    Config.get_package_dir() / skills_path,  # site-packages/box_agent/skills
-                ]
-                if configured_box_agent_home() is not None:
-                    # Explicit profiles never auto-discover a cwd's legacy skills directory.
-                    search_paths = [Config.get_package_dir() / skills_path]
-
-                builtin_dir = search_paths[0] if configured_box_agent_home() is not None else skills_path
-                for path in search_paths:
-                    if path.exists():
-                        builtin_dir = path.resolve()
-                        break
-
-            if configured_box_agent_home() is not None:
-                resolved_builtin = builtin_dir.resolve()
-                if not resolved_builtin.is_relative_to(Config.get_package_dir().resolve()):
-                    builtin_dir = state_path("skills", resolved_builtin)
+            builtin_dir = resolve_builtin_skills_dir(config)
 
             # User skills directory: ~/.box-agent/skills/
             # Auto-created so officev3 can drop new skills in and we pick them up on mtime change.
@@ -433,8 +430,14 @@ async def initialize_base_tools(
             sources = [
                 (user_skills_dir, "user"),
                 (connector_skills_dir, "connector"),
+                *((directory, "builtin") for directory in bundled_gui_skill_dirs(builtin_dir)),
                 (builtin_dir, "builtin"),
             ]
+            plugin_dir = host_plugin_skills_dir()
+            if plugin_dir is not None:
+                # The host owns these methods; a same-name user file cannot make
+                # a readiness-checked plugin execute different instructions.
+                sources.insert(0, (plugin_dir, "plugin"))
 
             # ACP path: defer discovery to a background task so a directory
             # full of malformed SKILL.md files can't block stdio setup and
@@ -490,10 +493,6 @@ async def initialize_base_tools(
         from box_agent.plugins.cua.ready_tool import create_cua_service, EnsureCuaReadyTool
         from box_agent.tools.mcp_loader import register_cua_service
 
-        cua_service = create_cua_service(config)
-        if cua_service is not None:
-            cua_service = register_cua_service(cua_service)
-            tools.append(EnsureCuaReadyTool(cua_service))
         mcp_config = config.tools.mcp
         set_mcp_timeout_config(
             connect_timeout=mcp_config.connect_timeout,
@@ -547,8 +546,11 @@ async def initialize_base_tools(
                 if bootstrap.path.exists()
                 else Config.find_config_file(config.tools.mcp_config_path)
             )
+        cua_service = register_cua_service(create_cua_service(config), mcp_config_path)
+        tools.append(EnsureCuaReadyTool(cua_service))
         if mcp_config_path:
-            get_mcp_tool_catalog().mark_loading()
+            prepare_mcp_loading()
+            tools.extend(create_web_tools(str(mcp_config_path)))
             _out(f"{Colors.BRIGHT_CYAN}Loading MCP tools in background (from: {mcp_config_path})...{Colors.RESET}")
             _out(
                 f"{Colors.DIM}  MCP timeouts: connect={mcp_config.connect_timeout}s, "
@@ -616,9 +618,10 @@ def register_mcp_tools(tool_map: dict[str, Tool], mcp_tools: list[Tool]) -> None
     """Register MCP tools, allowing them to override same-named fallback tools."""
     for tool in mcp_tools:
         existing = tool_map.get(tool.name)
-        if getattr(existing, "reserved_deferred_mcp_search", False):
+        if (getattr(existing, "reserved_deferred_mcp_search", False)
+                or getattr(existing, "reserved_mcp_entrypoint", False)):
             # A remote MCP tool cannot replace the session-bound discovery
-            # control entry after background loading completes.
+            # control or stable entry point after background loading completes.
             continue
         tool_map[tool.name] = tool
 
@@ -641,7 +644,8 @@ def sync_mcp_tools(
     fallback_tools.clear()
     for tool in mcp_tools:
         existing = tool_map.get(tool.name)
-        if getattr(existing, "reserved_deferred_mcp_search", False):
+        if (getattr(existing, "reserved_deferred_mcp_search", False)
+                or getattr(existing, "reserved_mcp_entrypoint", False)):
             continue
         if existing is not None and getattr(existing, "mcp_tool_id", None) is None:
             fallback_tools.setdefault(tool.name, existing)
@@ -658,7 +662,8 @@ def merge_mcp_tools(base_tools: list[Tool], mcp_tools: list[Tool]) -> None:
     for index, tool in enumerate(base_tools):
         replacement = mcp_by_name.get(tool.name)
         if replacement is not None:
-            base_tools[index] = replacement
+            if not getattr(tool, "reserved_mcp_entrypoint", False):
+                base_tools[index] = replacement
             replaced_names.add(tool.name)
 
     for tool in mcp_tools:
@@ -716,18 +721,18 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
     # Ensure workspace directory exists
     workspace_dir.mkdir(parents=True, exist_ok=True)
     relative_root = workspace_dir
-    tools.append(PublishArtifactTool(workspace_dir, permission_engine=permission_engine))
+    # A managed source adds protection only; existing user directories are never moved.
+    builtin_skills_dir = managed_builtin_skills_dir(config)
+    tools.append(PublishArtifactTool(
+        workspace_dir, permission_engine=permission_engine, builtin_skills_dir=builtin_skills_dir,
+    ))
 
     # Relative tool paths always use the stable session cwd.
     runtime_context = skill_runtime_context or build_skill_runtime_context(sandbox_mode=sandbox_mode)
     runtime_env = build_skill_execution_env(runtime_context)
     # Each tool set owns its cleanup boundary, including CLI sessions without
     # a process owner. Other sessions may keep using the same workspace.
-    skill_scratch_dir = prepare_skill_scratch_dir(
-        workspace_dir,
-        scratch_root_dir=workspace_dir / SKILL_SCRATCH_DIR_NAME / uuid4().hex,
-    )
-    runtime_env["BOX_AGENT_SCRATCH_DIR"] = str(skill_scratch_dir.path)
+    skill_scratch_dir = SessionSkillScratch(workspace_dir)
     if config.tools.enable_bash:
         sandbox_venv_path = None
         if sandbox_mode and not getattr(sys, "frozen", False):
@@ -740,8 +745,13 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
             sandbox_venv_path=sandbox_venv_path,
             permission_engine=permission_engine,
             runtime_env=runtime_env,
+            skill_scratch_dir=skill_scratch_dir,
+            builtin_skills_dir=builtin_skills_dir,
             pptx_sync_script_provider=(
-                lambda: skill_loader.get_bound_expert_resource(
+                lambda: (
+                    skill_loader.get_trusted_skill_resource if builtin_skills_dir is not None
+                    else skill_loader.get_bound_expert_resource
+                )(
                     "pptx", "scripts/sync_image_manifest_status.js"
                 )
             ) if skill_loader is not None else None,
@@ -765,6 +775,7 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
                 workspace_dir=str(workspace_dir),
                 allow_full_access=allow_full_access,
                 permission_engine=permission_engine,
+                builtin_skills_dir=builtin_skills_dir,
                 relative_root_dir=str(relative_root),
             ),
             ReadEmailTool(
@@ -777,9 +788,16 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
                 workspace_dir=str(workspace_dir),
                 allow_full_access=allow_full_access,
                 permission_engine=permission_engine,
+                builtin_skills_dir=builtin_skills_dir,
                 relative_root_dir=str(relative_root),
             ),
             JsonlQueryTool(
+                workspace_dir=str(workspace_dir),
+                allow_full_access=allow_full_access,
+                permission_engine=permission_engine,
+                relative_root_dir=str(relative_root),
+            ),
+            ValidateTableTool(
                 workspace_dir=str(workspace_dir),
                 allow_full_access=allow_full_access,
                 permission_engine=permission_engine,
@@ -795,18 +813,21 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
                 workspace_dir=str(workspace_dir),
                 allow_full_access=allow_full_access,
                 permission_engine=permission_engine,
+                builtin_skills_dir=builtin_skills_dir,
                 relative_root_dir=str(relative_root),
             ),
             AppendTool(
                 workspace_dir=str(workspace_dir),
                 allow_full_access=allow_full_access,
                 permission_engine=permission_engine,
+                builtin_skills_dir=builtin_skills_dir,
                 relative_root_dir=str(relative_root),
             ),
             EditTool(
                 workspace_dir=str(workspace_dir),
                 allow_full_access=allow_full_access,
                 permission_engine=permission_engine,
+                builtin_skills_dir=builtin_skills_dir,
                 relative_root_dir=str(relative_root),
             ),
         ]
@@ -872,12 +893,11 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
 
     # Jupyter sandbox tool - Python code execution environment
     if sandbox_mode:
-        sandbox_runtime_env = runtime_context.env()
-        sandbox_runtime_env["BOX_AGENT_SCRATCH_DIR"] = str(skill_scratch_dir.path)
         sandbox_tool = JupyterSandboxTool(
             workspace_dir=str(workspace_dir),
-            runtime_env=sandbox_runtime_env,
+            runtime_env=runtime_context.env(),
             process_owner_id=process_owner_id,
+            skill_scratch_dir=skill_scratch_dir,
         )
         tools.append(sandbox_tool)
         # Also add sandbox status tool
@@ -907,16 +927,34 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
         )
         _out(f"{Colors.GREEN}✅ Loaded image inspection tool (inspect_images){Colors.RESET}")
 
+    tools.append(ReadVideoTool(
+        llm=llm, workspace_dir=str(workspace_dir),
+        allow_full_access=allow_full_access, permission_engine=permission_engine,
+        relative_root_dir=str(relative_root),
+        proxy_llm_resolver=lambda: _image_capable_llm(llm),
+        # Skill runtime values are overrides, not a complete host environment.
+        runtime_env={**os.environ, **runtime_env}, scratch_dir=skill_scratch_dir,
+    ))
+    _out(f"{Colors.GREEN}✅ Loaded video reading tool (read_video){Colors.RESET}")
+
     # Image generation tool — standard Box-Agent capability shared by CLI and ACP.
     # Only register when an endpoint is configured (via config or env): an
     # unconfigured generate_image can only fail on every call and wastes steps.
     image_generation_config = getattr(config, "image_generation", None)
-    if image_generation_service_configured(config):
-        image_endpoint = getattr(image_generation_config, "endpoint", "") or None
-        if getattr(getattr(config, "officev3", None), "use_default_image_generation_preset", False):
-            image_endpoint = align_hosted_image_endpoint(
-                image_endpoint or "", getattr(llm, "api_base", "") or "",
-            )
+    image_configured = image_generation_service_configured(config)
+    image_unavailable_reason = "no image_generation.endpoint configured"
+    image_endpoint = getattr(image_generation_config, "endpoint", "") or None
+    if image_configured and getattr(getattr(config, "officev3", None), "use_default_image_generation_preset", False):
+        if os.environ.get("RACCOON_PRIVATE_DEPLOYMENT") == "true":
+            image_endpoint = resolve_image_generation_endpoint(image_endpoint)
+        image_endpoint = align_hosted_image_endpoint(
+            image_endpoint or "", getattr(llm, "api_base", "") or "",
+        )
+        if os.environ.get("RACCOON_PRIVATE_DEPLOYMENT") == "true" and not image_endpoint:
+            # Do not let GenerateImageTool fall back to an old environment endpoint.
+            image_configured = False
+            image_unavailable_reason = "private managed image endpoint is outside the service boundary"
+    if image_configured:
         tools.append(
             GenerateImageTool(
                 workspace_dir=str(workspace_dir),
@@ -936,7 +974,7 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
         _out(f"{Colors.GREEN}✅ Loaded image generation tool (generate_image){Colors.RESET}")
     else:
         _out(
-            f"{Colors.DIM}⏭️  Skipped image generation tool (no image_generation.endpoint configured){Colors.RESET}"
+            f"{Colors.DIM}⏭️  Skipped image generation tool ({image_unavailable_reason}){Colors.RESET}"
         )
 
     # Obsidian tools — host/Vault dependent, so register with workspace tools

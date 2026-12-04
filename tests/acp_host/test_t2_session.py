@@ -1,10 +1,9 @@
 """Session behavior through the real ACP subprocess."""
 import asyncio
-import os
-import signal
 
 import pytest
 
+from . import probe as probe_module
 from .probe import RpcError, collect_session_updates, message_text_from_updates
 
 
@@ -46,19 +45,32 @@ async def test_cancel_during_response_returns_cancelled(live_probe):
 
 
 @pytest.mark.asyncio
-async def test_killed_process_fails_pending_request(connected_probe):
+async def test_killed_process_fails_pending_request(connected_probe, monkeypatch):
+    """A request still awaiting its response fails with ``eof`` once the server dies.
+
+    The request is held pending by sending it without the trailing newline, so
+    the server never sees a complete JSON-RPC frame and cannot answer. Do not
+    use SIGSTOP here: on macOS ``os.waitid(WEXITED | WNOWAIT)`` also returns for
+    a *stopped* child, so asyncio's child watcher then calls a blocking
+    ``waitpid(pid, 0)`` on the event-loop thread and the whole loop (including
+    the later ``kill()``) freezes forever.
+    """
     probe, _ = connected_probe
-    if not hasattr(signal, 'SIGSTOP'):
-        pytest.skip('Pending-request kill probe requires POSIX SIGSTOP')
-    os.kill(probe._proc.pid, signal.SIGSTOP)
+
+    async def send_partial_frame(process, recorder, message):
+        process.stdin.write(recorder.record_sent(message).rstrip(b"\n"))
+        await process.stdin.drain()
+
+    monkeypatch.setattr(probe_module, '_send', send_partial_frame)
     pending = asyncio.create_task(probe.initialize())
     try:
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.2)
         assert not pending.done()
         await probe.kill()
         with pytest.raises(RpcError) as error:
-            await pending
+            await asyncio.wait_for(pending, timeout=10)
         assert error.value.code == 'eof'
     finally:
-        await probe.kill()
+        pending.cancel()
         await asyncio.gather(pending, return_exceptions=True)
+        await probe.kill()

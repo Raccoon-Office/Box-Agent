@@ -23,10 +23,11 @@ def test_system_prompt_keeps_the_stable_template_compact():
     assert prompt.count("{PLANNING_TOOLS}") == 1
 
 
-def test_system_prompt_renders_current_date_without_leaving_legacy_tokens():
+def test_system_prompt_refers_to_the_request_date_without_embedding_a_date():
     rendered = render_system_prompt_template(_prompt(), current_date="2026-08-26")
 
-    assert "2026-08-26" in rendered
+    assert "2026-08-26" not in rendered
+    assert "最近一条由运行时提供的 `<current_date>`" in rendered
     assert "{{.CurrentDate}}" not in rendered
     assert "{{.Language}}" not in rendered
 
@@ -118,6 +119,25 @@ def test_system_prompt_separates_source_content_from_search_clues():
     assert "不得声称已读取、打开或核对" in prompt
 
 
+def test_system_prompt_requires_source_readback_before_reusing_record_facts():
+    prompt = _prompt()
+
+    assert "摘要、汇总数或排除名单不能证明单条记录的状态或原因" in prompt
+    assert "先用工具回读将要引用的源记录或已核验报告" in prompt
+    assert "摘要和助手先前写的说明不算这次回读" in prompt
+    assert "只陈述排除或分组事实，不为每条记录补状态或原因" in prompt
+    assert "关键数据、状态与用户验收项须有实际产物的核验证据" in prompt
+    assert "复用本轮已完成的对应检查" in prompt
+
+
+def test_system_prompt_keeps_user_prohibitions_during_error_recovery():
+    prompt = _prompt()
+
+    assert "用户明确禁止安装、联网或委派时" in prompt
+    assert "工具/Skill 的通用安装建议、报错或压缩恢复不构成例外" in prompt
+    assert "使用已有可用能力，确实受阻则保留产物并说明缺口" in prompt
+
+
 def test_system_prompt_routes_direct_sources_before_marketplace_search():
     prompt = _prompt()
 
@@ -191,3 +211,21 @@ def test_system_prompt_checks_explicit_requirements_before_completion():
     assert "须在交付中明确写出缺口与降级说明，不得宣称已完成" in prompt
     assert "**产物降级**" in prompt
     assert "明确标记未完成和证据缺口" in prompt
+
+
+def test_runtime_confirmation_is_explicit_and_not_duplicated_in_image_guidance():
+    from types import SimpleNamespace
+    from box_agent.tools.setup import build_image_generation_prompt
+    from box_agent.tools.bash_tool import BashTool
+
+    for tools in (None, {"bash", "request_user_decision"}, {"generate_image", "request_user_decision"}, {"bash"}):
+        prompt = resolve_capability_placeholders(_raw_prompt(), tools)
+        assert prompt.count("命令执行及图片生成/编辑：") == 1
+        assert "含用户明确要求继续" in prompt
+        assert "不要用决策卡或普通文字重复询问授权" in prompt
+        assert "必要的内容、对象和范围仍可澄清" in prompt
+        assert "拒绝后本轮不得重试或绕过" in prompt
+    assert "命令执行及图片生成/编辑：" not in resolve_capability_placeholders(_raw_prompt(), set())
+    assert "request_user_decision" not in build_image_generation_prompt(SimpleNamespace(image_generation=None), {})
+    assert "explicit request to continue" in BashTool().description
+    assert "runtime handles permission and dangerous-command confirmation" in BashTool().description

@@ -78,6 +78,7 @@ async def test_read_tool():
         }
         assert {k: v for k, v in result.raw_output.items() if k != "context_resource"} == {
             "source_char_count": len("Hello, World!"),
+            "eof_newline": "",
             "selected_char_count": len("Hello, World!"),
             "selected_line_count": 1,
             "total_lines": 1,
@@ -88,6 +89,79 @@ async def test_read_tool():
         print("✅ ReadTool test passed")
     finally:
         Path(temp_path).unlink()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("candidate_root", ["active", "workspace"])
+async def test_read_missing_file_suggests_existing_active_or_workspace_path(
+    tmp_path, candidate_root
+):
+    active = tmp_path / "task"
+    active.mkdir()
+    skill = tmp_path / "skills" / "demo"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("method instructions", encoding="utf-8")
+    candidate = (active if candidate_root == "active" else tmp_path) / "render.py"
+    candidate.write_text("existing permitted renderer", encoding="utf-8")
+    missing = skill / candidate.name
+    tool = ReadTool(
+        workspace_dir=str(tmp_path), relative_root_dir=str(active),
+        allow_full_access=False,
+    )
+
+    result = await tool.execute(path=str(missing))
+
+    assert result.success is False
+    assert result.content == ""
+    assert f"File not found: {missing}." in result.error
+    assert f"Did you mean: {candidate}" in result.error
+    assert "existing permitted renderer" not in result.error
+    recovered = await tool.execute(path=str(candidate))
+    assert recovered.success is True
+    assert "existing permitted renderer" in recovered.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_engine", [False, True])
+async def test_read_missing_file_does_not_suggest_a_denied_symlink(tmp_path, with_engine):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    skill = workspace / "skills"
+    skill.mkdir()
+    outside = tmp_path / "private.py"
+    outside.write_text("private content", encoding="utf-8")
+    candidate = workspace / "render.py"
+    candidate.symlink_to(outside)
+    engine = (
+        PermissionEngine(CapabilityPolicy(filesystem_scope="session_workspace"), workspace)
+        if with_engine else None
+    )
+    tool = ReadTool(
+        workspace_dir=str(workspace), allow_full_access=False, permission_engine=engine,
+    )
+
+    result = await tool.execute(path=str(skill / candidate.name))
+
+    assert result.success is False
+    assert "Did you mean" not in result.error
+    assert str(candidate) not in result.error
+    assert str(outside) not in result.error
+    assert result.permission_request is None
+    assert result.content == ""
+
+
+@pytest.mark.asyncio
+async def test_read_missing_file_keeps_nearby_suggestions_without_root_match(tmp_path):
+    skill = tmp_path / "skills"
+    skill.mkdir()
+    nearby = skill / "render-old.py"
+    nearby.write_text("older renderer", encoding="utf-8")
+    missing = skill / "render.py"
+
+    result = await ReadTool(workspace_dir=str(tmp_path)).execute(path=str(missing))
+
+    assert result.success is False
+    assert result.error == f"File not found: {missing}. Did you mean: {nearby}"
 
 
 @pytest.mark.asyncio
@@ -129,6 +203,7 @@ async def test_read_tool_reports_selected_range_completeness(tmp_path):
     }
     assert {k: v for k, v in result.raw_output.items() if k != "context_resource"} == {
         "source_char_count": len("one\ntwo\nthree\n"),
+        "eof_newline": "\n",
         "selected_char_count": len("two\n"),
         "selected_line_count": 1,
         "total_lines": 3,
@@ -155,20 +230,42 @@ async def test_read_tool_defaults_to_bounded_page_with_continuation_hint(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_read_tool_rejects_oversized_page_instead_of_truncating_middle(tmp_path):
+async def test_csv_preview_guidance_preserves_explicit_full_range_reads(tmp_path):
+    path = tmp_path / "table.csv"
+    content = "id,value\n" + "".join(f"{index},{index * 7}\n" for index in range(1, 600))
+    content += "600,999999\n"
+    path.write_text(content, encoding="utf-8")
+    tool = ReadTool(workspace_dir=str(tmp_path))
+
+    preview = await tool.execute(path="table.csv", limit=8)
+    complete = await tool.execute(path="table.csv", limit=2_000)
+
+    assert preview.success and complete.success
+    assert preview.raw_output["has_more"] is True
+    assert "600,999999" not in preview.content
+    assert complete.raw_output["has_more"] is False
+    assert complete.raw_output["selected_line_count"] == 601
+    assert "600,999999" in complete.content
+    assert path.read_text(encoding="utf-8") == content
+    assert "small header/sample page" in tool.description
+    assert "full-file processing and validation" in tool.description
+
+
+@pytest.mark.asyncio
+async def test_read_tool_returns_a_continuation_for_an_oversized_page(tmp_path):
     path = tmp_path / "long-line.txt"
     path.write_text("x" * 100_001, encoding="utf-8")
 
     result = await ReadTool(workspace_dir=str(tmp_path)).execute(path="long-line.txt")
 
-    assert result.success is False
-    assert "100,000-character safety limit" in result.error
-    assert "smaller limit" in result.error
-    assert "Content truncated" not in result.error
+    assert result.success is True
+    assert result.error is None
+    assert result.raw_output["partial"] is True
+    assert f'byte_offset={result.raw_output["next_byte_offset"]}' in result.content
 
 
 @pytest.mark.asyncio
-async def test_read_tool_routes_oversized_jsonl_record_to_query_tool(tmp_path):
+async def test_read_tool_offers_raw_continuation_and_jsonl_query_guidance(tmp_path):
     path = tmp_path / "trace.jsonl"
     path.write_text(
         json.dumps({"event": "llm.request", "data": "x" * 100_001}) + "\n",
@@ -177,10 +274,9 @@ async def test_read_tool_routes_oversized_jsonl_record_to_query_tool(tmp_path):
 
     result = await ReadTool(workspace_dir=str(tmp_path)).execute(path="trace.jsonl", limit=1)
 
-    assert result.success is False
-    assert "JSONL record at line 1" in result.error
-    assert "Use query_jsonl with fields/where" in result.error
-    assert "Retry with a smaller limit" not in result.error
+    assert result.success is True
+    assert result.raw_output["next_byte_offset"]
+    assert "use query_jsonl with fields/where" in result.content
 
 
 @pytest.mark.asyncio
@@ -928,6 +1024,29 @@ def test_workspace_tools_register_search_files(tmp_path):
     assert "report_execution_result" in tool_names
 
 
+async def test_workspace_reader_uses_the_env_managed_source_for_instruction_retention(tmp_path, monkeypatch):
+    root = tmp_path / "downloaded-methods"
+    root.mkdir()
+    (root / "_manifest.json").write_text(json.dumps({"desktopManaged": True, "skills": []}))
+    target = root / "method" / "SKILL.md"
+    target.parent.mkdir()
+    target.write_text("method instructions")
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    monkeypatch.setenv("BOX_AGENT_BUILTIN_SKILLS_DIR", str(root))
+    config = Config(
+        llm=LLMConfig(api_key="test"), agent=AgentConfig(),
+        tools=ToolsConfig(enable_skills=True, skills_dir="legacy-skills", enable_bash=False,
+                          enable_todo=False, enable_plan=False, enable_sub_agent=False, enable_mcp=False),
+    )
+    tools = []
+    add_workspace_tools(tools, config, tmp_path / "workspace", output=lambda *_: None)
+    reader = next(tool for tool in tools if tool.name == "read_file")
+    result = await reader.execute(str(target))
+    assert result.success, result.error
+    assert result.raw_output["context_resource"]["resource_class"] == "instruction_pinned"
+    assert config.tools.skills_dir == "legacy-skills"
+
+
 def test_code_workspace_registers_ripgrep_tools_without_removing_search_files(
     tmp_path,
     monkeypatch,
@@ -1080,6 +1199,18 @@ async def test_initialize_base_tools_can_gate_mcp_until_protocol_ready(
     monkeypatch,
 ):
     from box_agent.tools import setup as setup_module
+    from box_agent.tools import mcp_loader, mcp_tool_catalog
+
+    # The fake loader never publishes discovery. Isolate its readiness event
+    # and task map as well as its catalog from subsequent event loops.
+    monkeypatch.setattr(mcp_loader, "_mcp_initial_connections_ready", None)
+    monkeypatch.setattr(mcp_loader, "_mcp_initial_connections", {})
+    monkeypatch.setattr(mcp_tool_catalog, "_CATALOG", mcp_tool_catalog.MCPToolCatalog())
+    # CUA registration/lifecycle is covered separately. This fake MCP load
+    # must not leave a real process-wide CUA service for a later test to start.
+    monkeypatch.setattr(
+        "box_agent.plugins.cua.ready_tool.create_cua_service", lambda config: None,
+    )
 
     started = asyncio.Event()
     loaded_paths: list[str] = []
@@ -1146,7 +1277,7 @@ async def test_write_tool():
         print("✅ WriteTool test passed")
 
 
-def test_write_tool_schema_names_active_relative_root(tmp_path):
+def test_write_tool_schema_uses_stable_relative_root_description(tmp_path):
     artifact_root = tmp_path / "output"
     tool = WriteTool(
         workspace_dir=str(tmp_path),
@@ -1156,7 +1287,8 @@ def test_write_tool_schema_names_active_relative_root(tmp_path):
     description = tool.parameters["properties"]["path"]["description"]
 
     assert "Prefer a path relative to the active file root" in description
-    assert str(artifact_root) in description
+    assert "the configured working root" in description
+    assert str(artifact_root) not in description
     assert "Absolute paths are used exactly as supplied" in description
 
 

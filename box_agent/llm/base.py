@@ -48,6 +48,8 @@ class LLMClientBase(ABC):
     regardless of the underlying API protocol (Anthropic, OpenAI, etc.).
     """
 
+    provider: str
+
     def __init__(
         self,
         api_key: str,
@@ -79,6 +81,11 @@ class LLMClientBase(ABC):
 
         # Callback for tracking retry count
         self.retry_callback = None
+
+    @property
+    def token_count_identity(self) -> tuple[str, str, str]:
+        """Identify the protocol, endpoint and model used for provider usage."""
+        return self.provider, self.api_base.rstrip("/"), self.model
 
     async def _auth_headers(
         self,
@@ -117,7 +124,7 @@ class LLMClientBase(ABC):
             and self.api_key.strip() in HOSTED_AUTH_API_KEY_PLACEHOLDERS
         )
 
-    async def _call_with_hosted_auth_retry(self, operation):
+    async def _call_with_hosted_auth_retry(self, operation, *, main_chat: bool = False):
         """Recover a rejected file token once, before any stream is consumed."""
         from .error_messages import is_hosted_provider_auth_rejection
 
@@ -152,7 +159,7 @@ class LLMClientBase(ABC):
         try:
             return await call_once()
         except Exception as first:
-            if not uses_file or not is_hosted_provider_auth_rejection(first):
+            if not uses_file or not is_hosted_provider_auth_rejection(first, main_chat=main_chat):
                 raise
             # Prefer the credential actually sent, including pre-request refresh.
             request = getattr(first, "request", None)
@@ -167,7 +174,7 @@ class LLMClientBase(ABC):
             try:
                 return await call_once()
             except Exception as second:
-                if is_hosted_provider_auth_rejection(second):
+                if is_hosted_provider_auth_rejection(second, main_chat=main_chat):
                     raise HostedAuthRequiredError("登录态已过期，请重新登录") from second
                 raise
 
@@ -217,6 +224,7 @@ class LLMClientBase(ABC):
         tools: list[Any] | None = None,
         *,
         thinking_enabled: bool = False,
+        max_output_tokens: int | None = None,
         session_id: str = "",
         turn_id: str = "",
         title: str = "",
@@ -231,6 +239,7 @@ class LLMClientBase(ABC):
                 provider (Anthropic native, or Qwen-style ``enable_thinking``
                 for OpenAI-compatible endpoints). Silent no-op for providers
                 that don't support it.
+            max_output_tokens: Optional output cap for this request only.
             session_id: Optional caller-owned session id.
             turn_id: Optional caller-owned turn id.
             title: Optional trace title. Non-ASCII values are emitted as UTF-8
@@ -248,6 +257,7 @@ class LLMClientBase(ABC):
         tools: list[Any] | None = None,
         *,
         thinking_enabled: bool = False,
+        max_output_tokens: int | None = None,
         session_id: str = "",
         turn_id: str = "",
         title: str = "",
@@ -262,6 +272,7 @@ class LLMClientBase(ABC):
             messages: List of conversation messages
             tools: Optional list of Tool objects or dicts
             thinking_enabled: See ``generate()``.
+            max_output_tokens: See ``generate()``.
             session_id: See ``generate()``.
             turn_id: See ``generate()``.
             title: See ``generate()``.

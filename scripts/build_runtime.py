@@ -36,6 +36,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from box_agent.tools.runtime import DEFAULT_NODE_VERSION, NodeRuntimeManager
+from scripts.mac_build_preflight import check_node_environment, check_disk_space, assert_ppt_native_packages
 from box_agent.tools.jupyter_tool import SANDBOX_DEFAULT_PACKAGES
 from box_agent.tools.mcp_bootstrap import MANAGED_MCP_CONFIG_VERSION
 
@@ -69,8 +70,73 @@ PYTHON_STANDALONE_SHA256 = (
 )
 BUILD_TOOLS_CACHE = Path.home() / ".cache" / "box-agent-build-tools"
 
-# ── Platform detection ───────────────────────────────────────
+# Mutable per-user configuration is never part of a published runtime.
+_RUNTIME_CONFIG_FILES = frozenset({
+    "config-example.yaml", "isolated-profile-example.yaml", "mcp-example.json",
+    "system_prompt.md", "analysis_prompt.md", "code_prompt.md",
+    "memory_block_default.md", "memory_block_memsense.md",
+})
+_RUNTIME_RESOURCE_JUNK = frozenset({
+    "node_modules", "__pycache__", ".git", ".venv", "venv", ".pytest_cache",
+    ".DS_Store", "Thumbs.db",
+})
 
+
+def copy_runtime_resources(project_root: Path, runtime_dir: Path) -> None:
+    """Publish resource data beside bin/, excluding developer/local state."""
+    package = project_root / "box_agent"
+    for name in ("skills", "config"):
+        source = package / name
+        if source.is_symlink() or not source.is_dir():
+            raise RuntimeError(f"Runtime resource source is missing or redirected: {source}")
+
+        def ignored(directory: str, names: list[str]) -> set[str]:
+            omitted = {
+                item for item in names
+                if item in _RUNTIME_RESOURCE_JUNK or item.endswith((".pyc", ".pyo"))
+            }
+            if name == "config" and Path(directory) == source:
+                omitted.update(set(names) - _RUNTIME_CONFIG_FILES)
+            for item in set(names) - omitted:
+                if (Path(directory) / item).is_symlink():
+                    raise RuntimeError(f"Runtime resource source contains a link: {Path(directory) / item}")
+            return omitted
+
+        shutil.copytree(source, runtime_dir / name, ignore=ignored)
+    required_files = ("skills/_manifest.json", *(f"config/{name}" for name in sorted(_RUNTIME_CONFIG_FILES)))
+    for required in required_files:
+        if not (runtime_dir / required).is_file():
+            raise RuntimeError(f"Runtime resource is missing: {required}")
+
+
+def install_ppt_design_dependencies(runtime_dir: Path, plat: str, arch: str) -> None:
+    """Install the locked renderer and native image library for the target once."""
+    module = runtime_dir / "skills/presentation-design/skills/sn-ppt-dsl"
+    npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+    if not npm:
+        raise RuntimeError("Building the PPT design renderer requires npm on the build host")
+    options = {"env": {**os.environ, "npm_config_engine_strict": "true"}} if plat == "darwin" else {}
+    subprocess.run(
+        [npm, "ci", "--omit=dev", "--include=optional", "--ignore-scripts", "--no-bin-links",
+         "--no-audit", "--no-fund", "--os=" + plat, "--cpu=" + arch],
+        check=True, cwd=module, **options,
+    )
+    if plat == "darwin":
+        assert_ppt_native_packages(module, arch)
+    if plat == "win32":
+        # npm may exit successfully even when the optional native package was skipped.
+        native = f"sharp-win32-{arch}"
+        if not (module / "node_modules" / "@img" / native / "lib" / f"{native}.node").is_file():
+            raise RuntimeError(f"npm ci did not install @img/{native}, required for PPT image export")
+
+
+def assemble_runtime_resources(project_root: Path, runtime_dir: Path, plat: str, arch: str) -> None:
+    """Stage clean Skill sources, then install the renderer for the target platform."""
+    copy_runtime_resources(project_root, runtime_dir)
+    install_ppt_design_dependencies(runtime_dir, plat, arch)
+
+
+# ── Platform detection ───────────────────────────────────────
 
 ARCH_ALIASES = {
     "x86_64": "x64",
@@ -165,12 +231,32 @@ def env_flag(name: str) -> bool:
     return value is not None and value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def pyinstaller_vendor_args(project_root: Path, *, plat: str) -> list[str]:
+    """Include the macOS REPL resources that are loaded from filesystem paths."""
+    if plat != "darwin":
+        return []
+    package = Path("box_agent/_vendor/mac_cua")
+    assets = (
+        "manifest.json",
+        "cua_api.md",
+        "cua_images.py",
+        "cua_adapter/cua_evidence.py",
+        "cua_adapter/cua_repl.mjs",
+    )
+    args = []
+    for asset in assets:
+        relative = package / asset
+        args.extend(["--add-data", f"{project_root / relative}{os.pathsep}{relative.parent}"])
+    return args
+
+
 def pyinstaller_hidden_imports(*, external_python_sandbox: bool = False) -> list[str]:
     """Return PyInstaller hidden imports for the ACP runtime build."""
     hidden_imports = [
         "box_agent",
         "box_agent.acp",
         "box_agent.acp.debug_logger",
+        "box_agent.session_import_worker",
         "box_agent.agent",
         "box_agent.cli",
         "box_agent.config",
@@ -184,9 +270,10 @@ def pyinstaller_hidden_imports(*, external_python_sandbox: bool = False) -> list
         "box_agent.mcp_servers",
         "box_agent.mcp_servers.web_extract",
         "box_agent.mcp_servers.web_extract_server",
-        "box_agent.mcp_servers.cua_adapter",
-        "box_agent.mcp_servers.cua_panel_keyboard",
-        "box_agent.mcp_servers.cua_server",
+        "box_agent.plugins.repl",
+        "box_agent.plugins.repl.runtime",
+        "box_agent.plugins.repl.tools",
+        "box_agent._vendor.mac_cua.cua_adapter.cua_adapter",
         "box_agent.retry",
         "box_agent.schema",
         "box_agent.tools",
@@ -267,6 +354,9 @@ def pyinstaller_hidden_imports(*, external_python_sandbox: bool = False) -> list
 def pyinstaller_collect_args(*, external_python_sandbox: bool = False) -> list[str]:
     """Return flattened PyInstaller collect args for the ACP runtime build."""
     collect_groups = [
+        # The bounded panel helper compiles this package's native Swift source
+        # at runtime; Python module discovery alone does not bundle that file.
+        ("--collect-data", "box_agent.mcp_servers"),
         ("--collect-all", "tiktoken"),
         ("--collect-all", "tiktoken_ext"),
         ("--collect-all", "jupyter_client"),
@@ -430,6 +520,8 @@ def build_runtime_manifest(
         "managed_mcp_config_version": MANAGED_MCP_CONFIG_VERSION,
         "connector_skill_sources_version": 1,
         "mcp_multi_source_version": 1,
+        "builtin_skills_env_version": 1,
+        "plugin_skills_env_version": 1,
         "external_python_sandbox": external_python_sandbox,
         "bundled_stable_runtimes": list(bundled_components),
         "mcp_servers": {
@@ -664,6 +756,9 @@ def build_runtime(
     """Build the runtime artifact and return the archive path."""
     plat, arch = parse_target(target)
     require_supported_build_process(plat, arch)
+    if plat == "darwin":
+        print("[mac-preflight] " + json.dumps(check_node_environment(PROJECT_ROOT)), flush=True)
+        check_disk_space(output_dir)
     if plat in {"darwin", "linux"}:
         external_python_sandbox = True
     project_root = PROJECT_ROOT
@@ -696,17 +791,6 @@ def build_runtime(
 
     entry_point = project_root / "box_agent" / "acp" / "runtime_entry.py"
 
-    # Collect data files: config/, skills/
-    datas = [
-        (str(project_root / "box_agent" / "config"), "box_agent/config"),
-        (str(project_root / "box_agent" / "skills"), "box_agent/skills"),
-        (str(project_root / "box_agent" / "mcp_servers" / "native"), "box_agent/mcp_servers/native"),
-    ]
-    datas_args = []
-    for src, dst in datas:
-        if Path(src).exists():
-            datas_args.extend(["--add-data", f"{src}{os.pathsep}{dst}"])
-
     hidden_imports = pyinstaller_hidden_imports(
         external_python_sandbox=external_python_sandbox
     )
@@ -729,7 +813,7 @@ def build_runtime(
         "--distpath", str(dist_dir),
         "--workpath", str(output_dir / "pyinstaller_build"),
         "--specpath", str(output_dir),
-        *datas_args,
+        *pyinstaller_vendor_args(project_root, plat=plat),
         *hidden_args,
         *collect_args,
         *exclude_args,
@@ -767,6 +851,8 @@ def build_runtime(
             shutil.copytree(item, dest)
         else:
             shutil.copy2(item, dest)
+
+    assemble_runtime_resources(project_root, runtime_dir, plat, arch)
 
     # Ensure entry is executable
     entry_bin = bin_dir / "box-agent-acp"
@@ -989,13 +1075,8 @@ def _install_portable_python_win(runtime_dir: Path) -> None:
     _install_sandbox_packages_win(python_exe)
 
 
-# Pre-installed into the bundled Python's site-packages so that the frozen
-# Win build's ``execute_code`` (InProcessKernelSession) can ``import pandas``
-# etc. without spawning pip at first run. Mirrors
-# Win build's ``execute_code`` (InProcessKernelSession) can ``import pandas``
-# only if the underlying portable Python already has these wheels. Mirror
-# ``box_agent.tools.jupyter_tool.SANDBOX_DEFAULT_PACKAGES`` + ``ipykernel``.
-_SANDBOX_BUNDLED_PACKAGES = (*SANDBOX_DEFAULT_PACKAGES, "ipykernel")
+# The standalone Windows interpreter runs the kernel and the built-in PDF figure CLI.
+_SANDBOX_BUNDLED_PACKAGES = (*SANDBOX_DEFAULT_PACKAGES, "ipykernel", "pymupdf>=1.24.3,<2")
 
 
 def _install_sandbox_packages_win(python_exe: Path) -> None:

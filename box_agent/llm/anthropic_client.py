@@ -2,6 +2,7 @@
 
 import inspect
 import logging
+import os
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack
 from time import monotonic
@@ -9,6 +10,7 @@ from typing import Any
 
 import anthropic
 
+from ..auth import is_private_service_url
 from ..retry import RetryConfig, StreamInterrupted, async_retry, is_retryable_stream_error
 from ..schema import FunctionCall, LLMResponse, Message, StreamEvent, TokenUsage, ToolCall
 from ..tools.argument_limits import (
@@ -35,6 +37,73 @@ logger = logging.getLogger(__name__)
 _THINKING_BUDGET = 8000
 
 
+_PROMPT_CACHE_ENV = "BOX_AGENT_PROMPT_CACHE"
+_EPHEMERAL = {"type": "ephemeral"}
+# Anthropic rejects cache_control on these blocks; empty text blocks are
+# invalid with or without it.
+_UNCACHEABLE_BLOCKS = frozenset({"thinking", "redacted_thinking"})
+
+
+def prompt_cache_enabled(env: Any = None) -> bool:
+    """Prompt-cache breakpoints are on unless BOX_AGENT_PROMPT_CACHE disables them."""
+    value = (os.environ if env is None else env).get(_PROMPT_CACHE_ENV, "")
+    return value.strip().lower() not in {"0", "false", "off", "no"}
+
+
+def _has_cache_control(value: Any) -> bool:
+    """True when any block already sets cache_control (a key, not message text)."""
+    if isinstance(value, dict):
+        return "cache_control" in value or any(_has_cache_control(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_has_cache_control(item) for item in value)
+    return False
+
+
+def apply_cache_breakpoints(params: dict[str, Any]) -> None:
+    """Mark the stable prefix and the conversation tail as cache breakpoints.
+
+    Prefix order is tools -> system -> messages, so one breakpoint on the
+    system block covers both fixed tool schemas and the system prompt, and a
+    rolling breakpoint on the last cacheable message block lets each step read
+    the previous step's prefix. At most two of Anthropic's four breakpoints
+    are used. Blocks are copied before marking: message content may be shared
+    with stored conversation history and must not be mutated.
+
+    A request that already carries any cache_control (a caller's own
+    breakpoints, possibly with a 1h TTL) is left untouched: adding ours could
+    exceed the four-breakpoint limit, put a shorter TTL ahead of a longer one,
+    or overwrite the caller's TTL.
+    """
+    if _has_cache_control([params.get("tools"), params.get("system"), params.get("messages")]):
+        return
+    system = params.get("system")
+    if isinstance(system, str) and system:
+        params["system"] = [{"type": "text", "text": system, "cache_control": _EPHEMERAL}]
+    elif params.get("tools"):
+        tools = params["tools"]
+        params["tools"] = [*tools[:-1], {**tools[-1], "cache_control": _EPHEMERAL}]
+    messages = params.get("messages") or []
+    for index in range(len(messages) - 1, -1, -1):
+        content = messages[index].get("content")
+        if isinstance(content, str):
+            if not content:
+                continue
+            blocks = [{"type": "text", "text": content}]
+        elif isinstance(content, list):
+            blocks = list(content)
+        else:
+            continue
+        for position in range(len(blocks) - 1, -1, -1):
+            block = blocks[position]
+            if not isinstance(block, dict) or block.get("type") in _UNCACHEABLE_BLOCKS:
+                continue
+            if block.get("type") == "text" and not block.get("text"):
+                continue
+            blocks[position] = {**block, "cache_control": _EPHEMERAL}
+            messages[index] = {**messages[index], "content": blocks}
+            return
+
+
 async def _await_if_needed(value: Any) -> Any:
     """Return awaitable SDK values and direct SDK values through one path."""
     if inspect.isawaitable(value):
@@ -50,6 +119,8 @@ class AnthropicClient(LLMClientBase):
     - Tool calling
     - Retry logic
     """
+
+    provider = "anthropic"
 
     def __init__(
         self,
@@ -93,22 +164,51 @@ class AnthropicClient(LLMClientBase):
             base_url=api_base,
             api_key=api_key,
             timeout=timeout,
+            http_client=(
+                anthropic.DefaultAsyncHttpxClient(follow_redirects=False)
+                if is_private_service_url(api_base) else None
+            ),
         )
 
     def _request_body_params(
         self, system_message: str | None, api_messages: list[dict[str, Any]],
         tools: list[Any] | None, *, thinking_enabled: bool,
+        max_output_tokens: int | None = None,
     ) -> dict[str, Any]:
         """Share exact request parameters between preflight and both transports."""
-        params: dict[str, Any] = {"max_tokens": self.max_output_tokens, "messages": api_messages}
+        max_tokens = self.max_output_tokens if max_output_tokens is None else max_output_tokens
+        params: dict[str, Any] = {"max_tokens": max_tokens, "messages": api_messages}
         if self.model:
             params["model"] = self.model
         if system_message:
             params["system"] = system_message
         if tools:
             params["tools"] = self._convert_tools(tools)
-        if thinking_enabled:
-            params["thinking"] = {"type": "enabled", "budget_tokens": _THINKING_BUDGET}
+        effort = getattr(self, "reasoning_effort", None)
+        import re
+        adaptive = re.search(r"(?:^|[/.])claude-opus-4[.-][78](?:$|[-:])", self.model or "")
+        if adaptive and thinking_enabled and effort != "fast":
+            params["thinking"] = {"type": "adaptive"}
+            if effort is not None:
+                # The bundled SDK predates output_config; extra_body merges at HTTP top level.
+                params["extra_body"] = {"output_config": {"effort": effort}}
+        elif thinking_enabled and effort != "fast":
+            budget = {
+                "low": 2000, "medium": 4000, "high": 8000, "xhigh": 16000, "max": 32000,
+            }.get(effort, _THINKING_BUDGET)
+            # Thinking and the final response share max_tokens. Reserve a
+            # quarter (at least 1024 tokens) for text or tool arguments rather
+            # than allowing high efforts to consume almost the entire cap.
+            response_reserve = max(1024, (max_tokens + 3) // 4)
+            budget = min(budget, max_tokens - response_reserve)
+            if budget < 1024:
+                raise ValueError(
+                    "thinking requires max_output_tokens of at least 2048 "
+                    "to leave room for the final response"
+                )
+            params["thinking"] = {"type": "enabled", "budget_tokens": budget}
+        if prompt_cache_enabled():
+            apply_cache_breakpoints(params)
         return params
 
     def preflight_image_request(
@@ -136,6 +236,7 @@ class AnthropicClient(LLMClientBase):
         tools: list[Any] | None = None,
         *,
         thinking_enabled: bool = False,
+        max_output_tokens: int | None = None,
         session_id: str = "",
         turn_id: str = "",
         title: str = "",
@@ -160,6 +261,7 @@ class AnthropicClient(LLMClientBase):
         async def _once():
             params = self._request_body_params(
                 system_message, api_messages, tools, thinking_enabled=thinking_enabled,
+                max_output_tokens=max_output_tokens,
             )
 
             auth_headers = await self._auth_headers(
@@ -275,7 +377,7 @@ class AnthropicClient(LLMClientBase):
                     api_messages.append(
                         {
                             "role": msg.role,
-                            "content": self._convert_input_content(msg.content),
+                            "content": self._convert_input_content(msg.model_content()),
                         }
                     )
 
@@ -436,6 +538,7 @@ class AnthropicClient(LLMClientBase):
         tools: list[Any] | None = None,
         *,
         thinking_enabled: bool = False,
+        max_output_tokens: int | None = None,
         session_id: str = "",
         turn_id: str = "",
         title: str = "",
@@ -471,6 +574,7 @@ class AnthropicClient(LLMClientBase):
                 request_params["api_messages"],
                 request_params["tools"],
                 thinking_enabled=thinking_enabled,
+                **({"max_output_tokens": max_output_tokens} if max_output_tokens is not None else {}),
                 session_id=session_id,
                 turn_id=turn_id,
                 title=title,
@@ -483,6 +587,7 @@ class AnthropicClient(LLMClientBase):
                 request_params["api_messages"],
                 request_params["tools"],
                 thinking_enabled=thinking_enabled,
+                **({"max_output_tokens": max_output_tokens} if max_output_tokens is not None else {}),
                 session_id=session_id,
                 turn_id=turn_id,
                 title=title,
@@ -498,6 +603,7 @@ class AnthropicClient(LLMClientBase):
         tools: list[Any] | None = None,
         *,
         thinking_enabled: bool = False,
+        max_output_tokens: int | None = None,
         session_id: str = "",
         turn_id: str = "",
         title: str = "",
@@ -513,6 +619,7 @@ class AnthropicClient(LLMClientBase):
         params = self._request_body_params(
             request_params["system_message"], request_params["api_messages"], request_params["tools"],
             thinking_enabled=thinking_enabled,
+            max_output_tokens=max_output_tokens,
         )
 
         auth_headers = await self._auth_headers(

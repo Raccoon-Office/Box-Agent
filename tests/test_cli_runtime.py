@@ -242,6 +242,29 @@ def test_cli_node_execution_env_preserves_user_environment(monkeypatch, tmp_path
     assert "npm_config_cache" not in env
 
 
+@pytest.mark.parametrize("collision", [False, True])
+async def test_install_browser_zero_cache_never_creates_a_zero_directory(tmp_path, monkeypatch, collision):
+    monkeypatch.chdir(tmp_path)
+    if collision:
+        (tmp_path / "0").write_text("preserve")
+    monkeypatch.setattr(cli, "_cli_node_execution_env", lambda: ("fixture-npx", {"PLAYWRIGHT_BROWSERS_PATH": "0"}))
+    calls = []
+
+    def install(*args, **kwargs):
+        calls.append((args, kwargs))
+        return cli.subprocess.CompletedProcess(args[0], 0)
+
+    monkeypatch.setattr(cli.subprocess, "run", install)
+    monkeypatch.setattr(cli, "_ensure_user_mcp_config", lambda: tmp_path / "mcp.json")
+    monkeypatch.setattr(cli, "_enable_playwright_in_mcp", lambda path: None)
+    await cli.cmd_install_browser()
+    assert len(calls) == 1
+    assert calls[0][1]["env"]["PLAYWRIGHT_BROWSERS_PATH"] == "0"
+    assert not (tmp_path / "0").is_dir()
+    if collision:
+        assert (tmp_path / "0").read_text() == "preserve"
+
+
 class _CaptureStreamLLM:
     instances: list["_CaptureStreamLLM"] = []
 
@@ -567,6 +590,16 @@ def test_cli_unwritable_memory_log_does_not_print_or_interrupt(failure, tmp_path
         logging.getLogger("box_agent.memory").warning("memory reason=TimeoutError")
     captured = capsys.readouterr()
     assert captured.out == captured.err == ""
+
+
+def test_cli_scratch_diagnostics_go_to_file_not_terminal(tmp_path: Path, monkeypatch, capsys) -> None:
+    log_path = tmp_path / "log" / "skill_scratch.log"
+    monkeypatch.setattr(cli, "state_path", lambda _: log_path)
+    with cli._skill_scratch_file_logging():
+        logging.getLogger("box_agent.tools.skill_scratch").warning("skill_scratch/unavailable winerror=5")
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == ""
+    assert "winerror=5" in log_path.read_text(encoding="utf-8")
 
 
 def test_interactive_cli_delivers_explicit_skill_as_ordinary_reference(
@@ -1143,6 +1176,30 @@ def _exercise_cli_source_binding(
     ))
     assert exit_code == 0
     return captured, bash
+
+
+@pytest.mark.parametrize("interactive", [False, True])
+def test_cli_login_refresh_does_not_retry_unrelated_failed_mcp(tmp_path, monkeypatch, interactive):
+    from box_agent.tools import mcp_loader
+
+    monkeypatch.setattr(mcp_loader, "resolve_auth_token", lambda *_args: "new-product-login")
+    monkeypatch.setattr(mcp_loader, "_mcp_status", {
+        "unrelated": mcp_loader.McpServerStatus(name="unrelated", state="failed", auth_status=403),
+    })
+    monkeypatch.setattr(mcp_loader, "_mcp_connections", [])
+    reconnects = []
+
+    async def reconnect(name):
+        reconnects.append(name)
+        return {"success": False, "error": "unrelated service is unavailable"}
+
+    monkeypatch.setattr(mcp_loader, "reconnect_mcp_server", reconnect)
+    captured, _ = _exercise_cli_source_binding(
+        tmp_path, monkeypatch, task=None if interactive else "hello",
+        inputs=("hello",) if interactive else (),
+    )
+    assert captured == ["hello"]
+    assert reconnects == []
 
 
 def test_cli_task_binds_verbatim_source_for_skill_subprocesses(tmp_path, monkeypatch):

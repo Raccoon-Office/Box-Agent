@@ -51,6 +51,29 @@ def _tool(tmp_path: Path, llm=None, **kwargs) -> ImageInspectionTool:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("snapshot", [False, True])
+async def test_twenty_images_are_loaded_without_truncation_and_twenty_one_are_rejected(tmp_path, snapshot):
+    paths = []
+    for index in range(21):
+        image = tmp_path / f"{index}.png"
+        image.write_bytes(_ONE_PIXEL_PNG)
+        paths.append(str(image))
+    llm = FakeVisionLLM()
+    tool = (ImageAttachmentSnapshotTool(llm=None, workspace_dir=str(tmp_path), allow_full_access=False)
+            if snapshot else _tool(tmp_path, llm))
+    result = await tool.invoke({"image_paths": paths[:20], "instruction": "Describe all images."})
+    assert result.success, result.error
+    assert len(result.raw_output["images"]) == 20
+    if snapshot:
+        assert len([b for b in result.image_content if b["type"] == "input_image"]) == 20
+    else:
+        assert len([b for b in llm.messages[1].content if b["type"] == "input_image"]) == 20
+    rejected = await tool.invoke({"image_paths": paths, "instruction": "Describe all images."})
+    assert not rejected.success
+    assert rejected.raw_output["code"] == "INVALID_TOOL_ARGUMENTS"
+
+
+@pytest.mark.asyncio
 async def test_attachment_snapshot_respects_read_permissions_without_a_vision_client(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -178,6 +201,50 @@ async def test_inspect_images_native_returns_private_persistable_canonical_block
     assert result.image_source == "image_inspect"
     assert result.image_context_eligible
     assert set(tmp_path.iterdir()) == {image}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy", ["native", "proxy"])
+@pytest.mark.parametrize("animated", [False, True], ids=["still", "animated"])
+async def test_inspect_images_sends_webp_as_png(
+    tmp_path: Path, strategy: str, animated: bool
+):
+    from PIL import Image
+
+    source = tmp_path / "reference.webp"
+    first_frame = Image.new("RGBA", (16, 12), (50, 100, 150, 128))
+    options = {}
+    if animated:
+        next_frame = Image.new("RGBA", first_frame.size, (150, 100, 50, 255))
+        options = {"save_all": True, "append_images": [next_frame], "duration": 100}
+    first_frame.save(source, lossless=True, **options)
+    original = source.read_bytes()
+
+    llm = FakeVisionLLM()
+    result = await _tool(tmp_path, llm, native_supported=True).invoke({
+        "image_paths": [source.name],
+        "instruction": "Describe it.",
+        "strategy": strategy,
+    })
+
+    assert result.success, result.error
+    if strategy == "native":
+        assert llm.calls == 0
+        assert result.image_context_eligible
+        blocks = result.image_content
+    else:
+        assert llm.calls == 1
+        assert result.content == llm.content
+        blocks = llm.messages[1].content
+    block = next(block for block in blocks if block["type"] == "input_image")
+    assert block["media_type"] == "image/png"
+    assert result.raw_output["images"][0]["path"] == source.name
+    with Image.open(io.BytesIO(base64.b64decode(block["data"]))) as sent:
+        assert sent.format == "PNG"
+        assert sent.size == first_frame.size
+        assert sent.getpixel((0, 0)) == first_frame.getpixel((0, 0))
+    assert source.read_bytes() == original
+    assert set(tmp_path.iterdir()) == {source}
 
 
 @pytest.mark.asyncio
@@ -405,7 +472,7 @@ async def test_inspect_images_lets_instruction_determine_multi_image_answer(tmp_
         ),
         (
             {
-                "image_paths": [f"{index}.png" for index in range(7)],
+                "image_paths": [f"{index}.png" for index in range(21)],
                 "instruction": "Describe them.",
             },
             "/image_paths",
@@ -425,13 +492,15 @@ async def test_inspect_images_schema_rejects_invalid_arguments(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("filename", ["fake.jpg", "fake.webp"])
 async def test_inspect_images_rejects_file_with_image_extension_but_invalid_bytes(
     tmp_path: Path,
+    filename: str,
 ):
-    (tmp_path / "fake.jpg").write_bytes(b"not a jpeg")
+    (tmp_path / filename).write_bytes(b"not an image")
 
     result = await _tool(tmp_path).invoke(
-        {"image_paths": ["fake.jpg"], "instruction": "Describe it."}
+        {"image_paths": [filename], "instruction": "Describe it."}
     )
 
     assert not result.success
@@ -666,6 +735,32 @@ async def test_inspect_images_retries_provider_timeout_with_smaller_view(tmp_pat
     assert result.success
     assert llm.calls == 2
     assert llm.widths[1] < llm.widths[0]
+
+
+@pytest.mark.asyncio
+async def test_inspect_images_proxy_timeout_suggests_native_when_supported(tmp_path: Path, monkeypatch):
+    import box_agent.tools.image_inspection_tool as module
+
+    assert module._IMAGE_INSPECTION_TIMEOUT == 60.0
+    monkeypatch.setattr(module, "_IMAGE_INSPECTION_TIMEOUT", 0.01)
+    image = tmp_path / "poster.png"
+    image.write_bytes(_ONE_PIXEL_PNG)
+
+    class AlwaysTimeoutLLM:
+        async def generate(self, messages, **_kwargs):
+            await asyncio.sleep(1)
+
+    tool = ImageInspectionTool(
+        AlwaysTimeoutLLM(),
+        workspace_dir=str(tmp_path),
+        native_supported=True,
+    )
+    result = await tool.invoke(
+        {"image_paths": ["poster.png"], "instruction": "Review it.", "strategy": "proxy"}
+    )
+    assert not result.success
+    assert "category=timeout" in (result.error or "")
+    assert "strategy='native'" in (result.error or "")
 
 
 class ToolConfig:
@@ -914,3 +1009,68 @@ async def test_proxy_provider_error_is_actionable_without_raw_payload(tmp_path, 
     again = await tool.execute(image_paths=['slide.png'], instruction='Inspect', strategy='proxy')
     assert again.raw_output['code'] == 'IMAGE_REQUEST_FAILED'
     assert provider.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_inspect_own_cua_screenshot_outside_workspace_without_granting_file_access(tmp_path):
+    from box_agent.plugins.cua.config import CuaConfig
+    from box_agent.plugins.cua.wiring import build_cua_bindings
+    from box_agent.tools.mcp_result_hooks import bind_mcp_result_adapter
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    binding = build_cua_bindings(llm=object(), config=CuaConfig(),
+                                 sidecar_dir=tmp_path / "session" / "images")
+    reference = binding.sidecar.persist_block({
+        "media_type": "image/png", "data": base64.b64encode(_ONE_PIXEL_PNG).decode(),
+    })
+    tool = _tool(workspace, native_supported=True)
+    args = {"image_paths": [reference["path"]], "instruction": "Read screenshot.", "strategy": "native"}
+    assert not (await tool.invoke(args)).success
+    with bind_mcp_result_adapter(binding):
+        result = await tool.invoke(args)
+        assert result.success, result.error
+        assert base64.b64decode(next(b for b in result.image_content if b["type"] == "input_image")["data"]) == _ONE_PIXEL_PNG
+        other = tmp_path / "other-session" / "images" / Path(reference["path"]).name
+        other.parent.mkdir(parents=True)
+        other.write_bytes(_ONE_PIXEL_PNG)
+        denied = await tool.invoke({**args, "image_paths": [str(other)]})
+        assert not denied.success
+        arbitrary = binding.sidecar.directory / "private.png"
+        arbitrary.write_bytes(_ONE_PIXEL_PNG)
+        assert not (await tool.invoke({**args, "image_paths": [str(arbitrary)]})).success
+    assert not (await tool.invoke(args)).success
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["tamper", "symlink", "directory_symlink"])
+async def test_cua_screenshot_read_rejects_changed_or_redirected_bytes(tmp_path, damage):
+    from box_agent.plugins.cua.config import CuaConfig
+    from box_agent.plugins.cua.wiring import build_cua_bindings
+    from box_agent.tools.mcp_result_hooks import bind_mcp_result_adapter
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    binding = build_cua_bindings(llm=object(), config=CuaConfig(),
+                                 sidecar_dir=tmp_path / "session" / "images")
+    reference = binding.sidecar.persist_block({
+        "media_type": "image/png", "data": base64.b64encode(_ONE_PIXEL_PNG).decode(),
+    })
+    image = Path(reference["path"])
+    if damage == "tamper":
+        image.write_bytes(_ONE_PIXEL_PNG + b"changed")
+    elif damage == "symlink":
+        outside = tmp_path / "outside.png"
+        outside.write_bytes(_ONE_PIXEL_PNG)
+        image.unlink()
+        image.symlink_to(outside)
+    else:
+        moved = tmp_path / "moved"
+        binding.sidecar.directory.rename(moved)
+        binding.sidecar.directory.symlink_to(moved, target_is_directory=True)
+    with bind_mcp_result_adapter(binding):
+        result = await _tool(workspace, native_supported=True).invoke({
+            "image_paths": [str(image)], "instruction": "Read screenshot.", "strategy": "native",
+        })
+    assert not result.success
+    assert result.image_content is None

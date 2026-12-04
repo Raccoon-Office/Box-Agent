@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import json
@@ -11,6 +12,10 @@ import pytest
 
 from box_agent.config import Config, ImageGenerationConfig, Officev3Config, ToolsConfig
 from box_agent.llm.debug_logging import reset_llm_debug_sink, set_llm_debug_sink
+from box_agent.llm.request_context import scoped_request_context
+from box_agent.tools.base import bind_tool_cancellation
+from box_agent.tools.billing import confirmation
+from box_agent.tools.engine.execution import stream_tool_invocation
 from box_agent.tools.image_generation_tool import GenerateImageTool
 from box_agent.tools.setup import (
     add_workspace_tools,
@@ -32,8 +37,49 @@ def patch_async_client(monkeypatch: pytest.MonkeyPatch, handler) -> None:
     monkeypatch.setattr(
         httpx,
         "AsyncClient",
-        lambda **_: original(transport=httpx.MockTransport(handler)),
+        lambda **kwargs: original(transport=httpx.MockTransport(handler), **kwargs),
     )
+
+
+@pytest.mark.asyncio
+async def test_stop_serial_image_request_closes_http_connection_before_response(tmp_path, monkeypatch):
+    received, closed, cancel = (asyncio.Event() for _ in range(3))
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+
+    async def hold_response(reader, writer):
+        try:
+            headers = await reader.readuntil(b"\r\n\r\n")
+            length = httpx.Headers(
+                line.split(b":", 1) for line in headers.split(b"\r\n")[1:] if line
+            )["content-length"]
+            await reader.readexactly(int(length))
+            received.set()
+            if await reader.read() == b"":
+                closed.set()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_server(hold_response, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        tool = GenerateImageTool(workspace_dir=str(tmp_path), api_key="test",
+                                 endpoint=f"http://127.0.0.1:{port}/v1/images/generations")
+        async def invoke():
+            return [record async for record in stream_tool_invocation(
+                tool, {"prompt": "draw", "output_path": "result.png"}, is_cancelled=cancel.is_set,
+            )]
+
+        task = asyncio.create_task(invoke())
+        try:
+            await asyncio.wait_for(received.wait(), 3)
+            cancel.set()
+            records = await asyncio.wait_for(task, 3)
+            assert not records[-1].result.success and "cancelled" in records[-1].result.error
+            await asyncio.wait_for(closed.wait(), 3)
+            assert not (tmp_path / "result.png").exists()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -1140,10 +1186,20 @@ def test_image_generation_service_is_box_agent_configured_for_cli_and_acp() -> N
 
     assert image_generation_service_configured(Config(), {}) is True
     prompt = build_image_generation_prompt(Config(), {})
-    assert "Box-Agent 的标准工具" in prompt
-    assert "CLI 与 ACP 共用" in prompt
+    assert "当前生图服务：已配置" in prompt
     assert "不由宿主 `env_context` 控制" in prompt
-    assert "优先调用 `generate_image`" in prompt
+    assert "以 `generate_image` 工具说明及返回为准" in prompt
+    # When-to-use, edit modes and fallback limits live once, in the tool description.
+    assert "优先调用 `generate_image`" not in prompt
+    description = GenerateImageTool().description
+    assert "shared by CLI and ACP" in description
+    assert "prefer this tool over HTML/CSS, SVG, PIL" in description
+    assert "image-to-image with reference_images" in description
+    assert "HTML/PPTX" in description
+    assert "If the user forbids fallback and this tool fails, report the request as blocked" in description
+    assert "call this tool directly" in description
+    assert "runtime handles billing" in description
+    assert "explicit request to continue" in description
 
 
 def test_image_generation_service_accepts_cli_environment_override() -> None:
@@ -1249,6 +1305,102 @@ def test_workspace_image_endpoint_follows_hosted_session_only_for_default_preset
     assert tool.endpoint == expected
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("base", [
+    "https://tenant.example",
+    "https://tenant.example:8443/office",
+])
+async def test_private_managed_image_requests_use_host_configured_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, base: str,
+) -> None:
+    monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "true")
+    monkeypatch.setenv("RACCOON_PRIVATE_OFFICE_URL", base)
+    requests = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((str(request.url), await request.aread()))
+        return httpx.Response(200, json={"data": [{"b64_json": base64.b64encode(PNG_BYTES).decode()}]})
+
+    patch_async_client(monkeypatch, handler)
+
+    class ToolConfig:
+        tools = ToolsConfig(enable_bash=False, enable_file_tools=False, enable_todo=False, enable_sub_agent=False)
+        image_generation = ImageGenerationConfig(
+            endpoint=f"{base}/api/web/llm/v2/images/gen",
+            api_key="synthetic-key",
+        )
+        officev3 = Officev3Config(use_default_image_generation_preset=True)
+
+    class SessionLlm:
+        api_base = f"{base}/api/web/llm/v2"
+
+    tools = []
+    add_workspace_tools(tools, ToolConfig(), tmp_path, llm=SessionLlm(), output=lambda *_: None)
+    tool = next(tool for tool in tools if tool.name == "generate_image")
+    reference = tmp_path / "reference.png"
+    reference.write_bytes(PNG_BYTES)
+    await tool._request_image(prompt="sample prompt", size="1024x1024", style=None, negative_prompt=None)
+    await tool._request_image_edit(
+        prompt="sample edit", size="1024x1024", style=None, negative_prompt=None,
+        reference_paths=[reference],
+    )
+    assert [url for url, _ in requests] == [
+        f"{base}/api/web/llm/v2/images/gen",
+        f"{base}/api/web/llm/v2/images/edits",
+    ]
+    assert b"sample prompt" in requests[0][1]
+    assert b"sample edit" in requests[1][1]
+    assert PNG_BYTES in requests[1][1]
+
+
+@pytest.mark.parametrize("endpoint,llm_base,private_base", [
+    ("https://code-test.xiaohuanxiong.com/api/web/llm/v2/images/gen", "https://other.example/api/web/llm/v2", "https://tenant.example/office"),
+    ("https://code-test.xiaohuanxiong.com/api/web/llm/v2/images/gen", "https://tenant.example/office/api/web/llm/v2", "https://tenant.example/office"),
+    ("https://other.example/custom", "https://tenant.example/office/api/web/llm/v2", "https://tenant.example/office"),
+    ("https://tenant.example/office/images/gen", "https://tenant.example/office/images/gen", "https://tenant.example/office/images/gen"),
+])
+@pytest.mark.parametrize("endpoint_in_config", [True, False])
+def test_private_managed_image_untrusted_or_unknown_endpoint_is_not_registered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, endpoint: str, llm_base: str, private_base: str,
+    endpoint_in_config: bool,
+) -> None:
+    monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "true")
+    monkeypatch.setenv("RACCOON_PRIVATE_OFFICE_URL", private_base)
+    monkeypatch.setenv("BOX_AGENT_IMAGE_GENERATION_ENDPOINT", endpoint)
+
+    class ToolConfig:
+        tools = ToolsConfig(enable_bash=False, enable_file_tools=False, enable_todo=False, enable_sub_agent=False)
+        image_generation = ImageGenerationConfig(endpoint=endpoint if endpoint_in_config else "")
+        officev3 = Officev3Config(use_default_image_generation_preset=True)
+
+    class SessionLlm:
+        api_base = llm_base
+
+    tools = []
+    add_workspace_tools(tools, ToolConfig(), tmp_path, llm=SessionLlm(), output=lambda *_: None)
+    assert all(tool.name != "generate_image" for tool in tools)
+
+
+def test_private_explicit_custom_image_service_remains_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "true")
+    monkeypatch.setenv("RACCOON_PRIVATE_OFFICE_URL", "https://tenant.example/office")
+
+    class ToolConfig:
+        tools = ToolsConfig(enable_bash=False, enable_file_tools=False, enable_todo=False, enable_sub_agent=False)
+        image_generation = ImageGenerationConfig(endpoint="https://custom.example/v1/images/generations")
+        officev3 = Officev3Config(use_default_image_generation_preset=False)
+
+    class SessionLlm:
+        api_base = "https://tenant.example/office/api/web/llm/v2"
+
+    tools = []
+    add_workspace_tools(tools, ToolConfig(), tmp_path, llm=SessionLlm(), output=lambda *_: None)
+    tool = next(tool for tool in tools if tool.name == "generate_image")
+    assert tool.endpoint == "https://custom.example/v1/images/generations"
+
+
 def test_default_image_endpoint_is_pinned_for_each_session(tmp_path: Path) -> None:
     class ToolConfig:
         tools = ToolsConfig(enable_bash=False, enable_file_tools=False, enable_todo=False, enable_sub_agent=False)
@@ -1323,7 +1475,7 @@ async def test_workspace_tools_share_stable_cwd(
             endpoint="https://image.example.test/v1/images/generations",
         )
 
-    add_workspace_tools(
+    scratch = add_workspace_tools(
         tools,
         Config(),
         workspace,
@@ -1369,9 +1521,8 @@ async def test_workspace_tools_share_stable_cwd(
     assert by_name["bash"].workspace_dir == str(workspace)
     assert by_name["bash"].scope_root_dir == str(workspace)
     assert "BOX_AGENT_OUTPUT_DIR" not in by_name["bash"]._subprocess_env
-    scratch_dir = Path(by_name["bash"]._subprocess_env["BOX_AGENT_SCRATCH_DIR"])
-    assert scratch_dir.parent == workspace / ".box-agent-scratch"
-    assert scratch_dir.is_dir()
+    assert scratch.path.parent == workspace / ".box-agent-scratch"
+    assert not scratch.path.parent.exists()
 
     node = shutil.which("node")
     if node is None:
@@ -1473,7 +1624,7 @@ async def test_generate_image_watermarks_by_default(
 
 
 @pytest.mark.asyncio
-async def test_generate_image_watermark_disabled_keeps_original_bytes(
+async def test_published_image_cannot_disable_ai_label(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1494,9 +1645,9 @@ async def test_generate_image_watermark_disabled_keeps_original_bytes(
 
     assert result.success, result.error
     saved = (tmp_path / "assets/generated/plain.png").read_bytes()
-    assert saved == source  # untouched
-    assert result.raw_output["watermark"]["applied"] is False
-    assert result.raw_output["watermark"]["reason"] == "disabled by caller"
+    assert saved != source
+    assert result.raw_output["watermark"]["applied"] is True
+    assert result.raw_output["aigc_metadata_applied"] is True
 
 
 @pytest.mark.asyncio
@@ -1681,7 +1832,8 @@ async def test_intermediate_image_failure_does_not_publish_artifact(
 @pytest.mark.parametrize("scenario", [
     "expired", "near_expiry", "401", "200003", "200003_string", "rejected_twice",
     "refresh_401", "refresh_503", "missing_refresh", "missing_login",
-    "explicit_key", "custom_host", "environment", "server_error", "download_401",
+    "explicit_key", "custom_host", "environment", "environment_ip", "isolated_ip",
+    "server_error", "download_401",
 ])
 async def test_image_requests_handle_hosted_auth(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edit: bool, scenario: str,
@@ -1691,16 +1843,18 @@ async def test_image_requests_handle_hosted_auth(
         return f"header.{payload}.signature"
 
     monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "false")
     now = int(time.time())
     old_token = jwt(now - 60 if scenario == "expired" else now + 60 if scenario == "near_expiry" else now + 3600)
     new_token = jwt(now + 7200)
-    state = {"access_token": old_token, "refresh_token": "refresh-secret"}
+    state = {"access_token": old_token, "refresh_token": "refresh-secret", "office_identity": "team-one"}
     if scenario == "missing_refresh":
         state.pop("refresh_token")
-    if scenario in {"missing_login", "environment"}:
+    if scenario in {"missing_login", "environment", "environment_ip", "isolated_ip"}:
         state = {}
-    if scenario == "environment":
+    if scenario in {"environment", "environment_ip"}:
         monkeypatch.delenv("BOX_AGENT_HOME")
+    if scenario in {"environment", "environment_ip", "isolated_ip"}:
         monkeypatch.setenv("BOX_AGENT_AUTH_TOKEN", "environment-token")
     auth_file = tmp_path / "auth.json"
     auth_file.write_text(json.dumps(state))
@@ -1719,6 +1873,11 @@ async def test_image_requests_handle_hosted_auth(
             calls.append("download")
             return httpx.Response(401)
         calls.append("image")
+        expected_org = None if scenario == "explicit_key" else state.get("office_identity")
+        assert request.headers.get("X-Org-Code") == expected_org
+        assert request.headers["X-RACCOON-Session-ID"] == "billing-session"
+        assert request.headers["X-RACCOON-Turn-ID"] == "billing-turn"
+        assert dict(request.headers.raw)[b"X-RACCOON-Title"] == "生成测试图片".encode("utf-8")
         assert request.url.path.endswith("/images/edits" if edit else "/images/generations")
         bodies.append(request.content)
         authorizations.append(request.headers.get("Authorization", ""))
@@ -1733,17 +1892,25 @@ async def test_image_requests_handle_hosted_auth(
         return httpx.Response(200, content=PNG_BYTES, headers={"Content-Type": "image/png"})
 
     patch_async_client(monkeypatch, handler)
+    origin = {
+        "custom_host": "https://image.example.test",
+        "environment_ip": "http://10.158.136.99:9000",
+        "isolated_ip": "http://10.158.136.99:9000",
+    }.get(scenario, "https://image.xiaohuanxiong.com")
     tool = GenerateImageTool(
         workspace_dir=str(tmp_path), allow_full_access=False,
-        endpoint="https://image.example.test/v1/images/generations" if scenario == "custom_host" else "https://image.xiaohuanxiong.com/v1/images/generations",
+        endpoint=f"{origin}/v1/images/generations",
         auth_file=str(auth_file), api_key="dedicated-key" if scenario == "explicit_key" else "",
     )
     (tmp_path / "reference.png").write_bytes(PNG_BYTES)
-    result = await tool.execute(
-        prompt="draw a tree", output_path="result.png", watermark=False,
-        reference_images=["reference.png"] if edit else None,
-        image_mode="image_to_image" if edit else "text_to_image",
-    )
+    with scoped_request_context(
+        session_id="billing-session", turn_id="billing-turn", title="生成测试图片",
+    ):
+        result = await tool.execute(
+            prompt="draw a tree", output_path="result.png", watermark=False,
+            reference_images=["reference.png"] if edit else None,
+            image_mode="image_to_image" if edit else "text_to_image",
+        )
     success = scenario in {"expired", "near_expiry", "401", "200003", "200003_string"}
     assert result.success == success, result.error
     if scenario in {"expired", "near_expiry"}:
@@ -1768,8 +1935,292 @@ async def test_image_requests_handle_hosted_auth(
         assert "重新登录" in result.error
     if scenario == "explicit_key":
         assert authorizations == ["Bearer dedicated-key"]
-    if scenario == "custom_host":
+    if scenario in {"custom_host", "isolated_ip"}:
         assert authorizations == [""]
-    if scenario == "environment":
+    if scenario in {"environment", "environment_ip"}:
         assert authorizations == ["Bearer environment-token"]
     assert (tmp_path / "result.png").exists() == success
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [False, True])
+@pytest.mark.parametrize("phase", ["before_first_post", "before_retry"])
+async def test_cancel_during_auth_refresh_prevents_next_image_post(tmp_path, monkeypatch, edit, phase):
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "false")
+    expiry = int(time.time()) + (10 if phase == "before_first_post" else 3600)
+    claims = base64.urlsafe_b64encode(json.dumps({"exp": expiry}).encode()).decode().rstrip("=")
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({
+        "access_token": f"header.{claims}.signature", "refresh_token": "refresh", "office_identity": "team",
+    }))
+    refresh_started = asyncio.Event()
+    release_refresh = asyncio.Event()
+    cancelled = asyncio.Event()
+    image_posts = []
+
+    async def handler(request):
+        if request.url.path.endswith("/auth/v1/refresh"):
+            refresh_started.set()
+            await release_refresh.wait()
+            new_claims = base64.urlsafe_b64encode(
+                json.dumps({"exp": int(time.time()) + 7200}).encode(),
+            ).decode().rstrip("=")
+            return httpx.Response(200, json={"data": {"access_token": f"header.{new_claims}.signature"}})
+        image_posts.append(request)
+        return httpx.Response(401)
+
+    async def approve(_capability):
+        return True
+
+    patch_async_client(monkeypatch, handler)
+    tool = GenerateImageTool(
+        workspace_dir=str(tmp_path), endpoint="https://image.xiaohuanxiong.com/v1/images/generations",
+        auth_file=str(auth_file), api_key="",
+    )
+    reference = tmp_path / "ref.png"
+    reference.write_bytes(PNG_BYTES)
+    billing = confirmation.set(approve)
+    try:
+        with bind_tool_cancellation(cancelled.is_set):
+            task = asyncio.create_task(tool.execute(
+                prompt="draw", output_path="result.png",
+                reference_images=[str(reference)] if edit else None,
+            ))
+            try:
+                await asyncio.wait_for(refresh_started.wait(), 2)
+                cancelled.set()
+                release_refresh.set()
+                result = await asyncio.wait_for(task, 2)
+            finally:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    finally:
+        confirmation.reset(billing)
+    assert not result.success
+    assert "cancelled" in result.error
+    assert len(image_posts) == (0 if phase == "before_first_post" else 1)
+    assert not (tmp_path / "result.png").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intermediate", [True, False])
+async def test_saved_image_labels_dimensions_and_digest(tmp_path, monkeypatch, intermediate):
+    import io
+    from PIL import Image
+    source = _real_png()
+    patch_async_client(monkeypatch, _b64_handler(source))
+    tool = GenerateImageTool(workspace_dir=str(tmp_path), endpoint="https://image.example.test/v1/images/generations")
+    result = await tool.execute(prompt="hero", output_path="result.png", watermark=False,
+                                publish_artifact=not intermediate)
+    assert result.success, result.error
+    saved = (tmp_path / "result.png").read_bytes()
+    image = Image.open(io.BytesIO(saved))
+    original = Image.open(io.BytesIO(source))
+    assert json.loads(image.info["AIGC"])["Label"] == "1"
+    assert result.raw_output["aigc_metadata_applied"]
+    assert result.raw_output["width"] == image.width
+    assert result.raw_output["height"] == image.height
+    assert result.raw_output["size_bytes"] == len(saved)
+    if intermediate:
+        assert image.size == original.size
+        assert image.convert("RGB").tobytes() == original.tobytes()
+    else:
+        assert image.height > original.height
+    from box_agent.artifact_metadata import read_metadata
+    metadata = read_metadata(tmp_path / "result.png", tmp_path)
+    assert metadata["sha256"] == hashlib.sha256(saved).hexdigest()
+
+
+@pytest.mark.asyncio
+async def test_labeling_failure_does_not_publish_or_overwrite(tmp_path, monkeypatch):
+    import io
+    from PIL import Image, PngImagePlugin
+    info = PngImagePlugin.PngInfo()
+    info.add_itxt("XML:com.adobe.xmp", "<broken")
+    data = io.BytesIO()
+    Image.new("RGB", (100, 100)).save(data, "PNG", pnginfo=info)
+    patch_async_client(monkeypatch, _b64_handler(data.getvalue()))
+    tool = GenerateImageTool(workspace_dir=str(tmp_path), endpoint="https://image.example.test/v1/images/generations")
+    for name in ("existing.png", "new.png"):
+        target = tmp_path / name
+        if name == "existing.png":
+            target.write_bytes(_real_png())
+        before = target.read_bytes() if target.exists() else None
+        result = await tool.execute(prompt="hero", output_path=name)
+        assert not result.success
+        assert "required image labels" in result.error
+        if before is None:
+            assert not target.exists()
+        else:
+            assert target.read_bytes() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [False, True])
+@pytest.mark.parametrize("status", [307, 308])
+@pytest.mark.parametrize("location", ["/untrusted", "https://outside.example/untrusted"])
+@pytest.mark.parametrize("explicit_key", [False, True])
+async def test_private_image_requests_do_not_forward_redirects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    edit: bool, status: int, location: str, explicit_key: bool,
+) -> None:
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "true")
+    monkeypatch.setenv("RACCOON_PRIVATE_OFFICE_URL", "https://tenant.example/office")
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({"access_token": "host-login-token"}))
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if request.url.path.startswith("/office/"):
+            expected = "dedicated-key" if explicit_key else "host-login-token"
+            assert request.headers["authorization"] == f"Bearer {expected}"
+            return httpx.Response(status, headers={"Location": location})
+        return httpx.Response(200, content=PNG_BYTES, headers={"Content-Type": "image/png"})
+
+    patch_async_client(monkeypatch, handler)
+    tool = GenerateImageTool(
+        workspace_dir=str(tmp_path),
+        endpoint="https://tenant.example/office/v1/images/generations",
+        auth_file=str(auth_file), api_key="dedicated-key" if explicit_key else "",
+    )
+    reference = tmp_path / "reference.png"
+    reference.write_bytes(PNG_BYTES)
+    result = await tool.execute(
+        prompt="private prompt", output_path="result.png", watermark=False,
+        reference_images=["reference.png"] if edit else None,
+        image_mode="image_to_image" if edit else "text_to_image",
+    )
+    assert not result.success
+    assert len(calls) == 1  # 重定向目标不能收到令牌、提示词或参考图片。
+    assert calls[0].url.path.endswith("/images/edits" if edit else "/images/generations")
+    assert not (tmp_path / "result.png").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [False, True])
+@pytest.mark.parametrize("status", [307, 308])
+@pytest.mark.parametrize("private_mode", [False, True])
+async def test_non_private_image_services_keep_redirect_behavior(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    edit: bool, status: int, private_mode: bool,
+) -> None:
+    monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "true" if private_mode else "false")
+    monkeypatch.setenv("RACCOON_PRIVATE_OFFICE_URL", "https://tenant.example/office")
+    origin = "https://custom.example" if private_mode else "https://image.xiaohuanxiong.com"
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        assert request.headers["authorization"] == "Bearer dedicated-key"
+        if request.url.path != "/final":
+            return httpx.Response(status, headers={"Location": "/final"})
+        return httpx.Response(200, content=PNG_BYTES, headers={"Content-Type": "image/png"})
+
+    patch_async_client(monkeypatch, handler)
+    tool = GenerateImageTool(
+        workspace_dir=str(tmp_path), endpoint=f"{origin}/v1/images/generations",
+        api_key="dedicated-key",
+    )
+    (tmp_path / "reference.png").write_bytes(PNG_BYTES)
+    result = await tool.execute(
+        prompt="draw", output_path="result.png", watermark=False,
+        reference_images=["reference.png"] if edit else None,
+        image_mode="image_to_image" if edit else "text_to_image",
+    )
+    assert result.success, result.error
+    assert len(calls) == 2
+    assert calls[0].content == calls[1].content
+
+
+@pytest.mark.asyncio
+async def test_private_image_edit_auth_uses_actual_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    endpoint = "https://tenant.example/office/images/generations"
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "true")
+    monkeypatch.setenv("RACCOON_PRIVATE_OFFICE_URL", endpoint)
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({"access_token": "host-login-token"}))
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        assert request.url.path == "/office/images/edits"
+        assert "authorization" not in request.headers
+        return httpx.Response(200, content=PNG_BYTES, headers={"Content-Type": "image/png"})
+
+    patch_async_client(monkeypatch, handler)
+    tool = GenerateImageTool(workspace_dir=str(tmp_path), endpoint=endpoint, auth_file=str(auth_file), api_key="")
+    (tmp_path / "reference.png").write_bytes(PNG_BYTES)
+
+    async def reject(_capability):
+        pytest.fail("A custom edit endpoint does not request hosted billing")
+
+    billing = confirmation.set(reject)
+    try:
+        assert tool.invocation_may_require_user_input({"image_mode": "image_to_image"}) is False
+        result = await tool.execute(
+            prompt="edit", reference_images=["reference.png"], image_mode="image_to_image",
+            output_path="result.png", watermark=False,
+        )
+    finally:
+        confirmation.reset(billing)
+    assert result.success, result.error
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [False, True])
+async def test_private_image_service_accepts_successful_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edit: bool,
+) -> None:
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "true")
+    monkeypatch.setenv("RACCOON_PRIVATE_OFFICE_URL", "https://tenant.example/office")
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({"access_token": "host-login-token"}))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/office/v1/images/{'edits' if edit else 'generations'}"
+        assert request.headers["authorization"] == "Bearer host-login-token"
+        return httpx.Response(200, content=PNG_BYTES, headers={"Content-Type": "image/png"})
+
+    patch_async_client(monkeypatch, handler)
+    tool = GenerateImageTool(
+        workspace_dir=str(tmp_path), endpoint="https://tenant.example/office/v1/images/generations",
+        auth_file=str(auth_file),
+    )
+    (tmp_path / "reference.png").write_bytes(PNG_BYTES)
+    result = await tool.execute(
+        prompt="draw", output_path="result.png", watermark=False,
+        reference_images=["reference.png"] if edit else None,
+        image_mode="image_to_image" if edit else "text_to_image",
+    )
+    assert result.success, result.error
+    assert (tmp_path / "result.png").read_bytes() == PNG_BYTES
+
+
+@pytest.mark.asyncio
+async def test_unconfigured_and_failed_image_results_forbid_switching_services(tmp_path, monkeypatch) -> None:
+    # The system prompt no longer repeats "do not switch to Seko on failure";
+    # every default-service failure result has to carry it.
+    from unittest.mock import AsyncMock
+
+    for name in ("BOX_AGENT_IMAGE_GENERATION_ENDPOINT", "BOX_AGENT_IMAGE_GEN_ENDPOINT"):
+        monkeypatch.delenv(name, raising=False)
+    unconfigured = await GenerateImageTool(workspace_dir=str(tmp_path), endpoint="").execute(
+        prompt="draw", output_path="out.png")
+    tool = GenerateImageTool(workspace_dir=str(tmp_path), endpoint="https://images.example/v1/images/generations",
+                             api_key="custom")
+    monkeypatch.setattr(tool, "_request_image", AsyncMock(side_effect=RuntimeError("upstream 500")))
+    failed = await tool.execute(prompt="draw", output_path="out.png")
+    for result in (unconfigured, failed):
+        assert not result.success
+        assert "Do not switch to Seko or another image service unless the user explicitly selected it" in result.error
+    assert "blocked" in unconfigured.error
+    assert failed.error.startswith("Image generation failed: upstream 500")

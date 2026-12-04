@@ -29,6 +29,7 @@ class SummaryLLMPort(Protocol):
         tools: list[Any] | None = None,
         *,
         thinking_enabled: bool = False,
+        max_output_tokens: int | None = None,
         session_id: str = "",
         turn_id: str = "",
         title: str = "",
@@ -52,6 +53,7 @@ class LLMPort(Protocol):
         tools: list[Any] | None = None,
         *,
         thinking_enabled: bool = False,
+        max_output_tokens: int | None = None,
         session_id: str = "",
         turn_id: str = "",
         title: str = "",
@@ -123,8 +125,10 @@ class SessionStorePort(Protocol):
     *optional* native capability: the kernel feature-detects it and, when a
     third-party Store does not provide it, keeps the validated post-compaction
     in-memory surface instead (docs/design/skill-engine.md §6). It is
-    intentionally NOT part of the required Protocol so custom Stores are not
-    forced to implement it.
+    intentionally outside the required Protocol so custom Stores can omit it.
+    The optional ``replace_surface_message(index, message, *, turn, step, edit)``
+    capability appends one derived edit at a replay-visible message index.
+    The kernel probes it with ``getattr`` and uses ``replace_surface`` when absent.
     """
 
     def append(
@@ -135,6 +139,7 @@ class SessionStorePort(Protocol):
         surface_op: str | dict[str, Any] | None = None,
         source_event_seqs: list[int] | None = None,
         ignorable: bool = False,
+        timestamp_ms: int | None = None,
     ) -> dict[str, Any]: ...
 
     def append_unlogged_messages(
@@ -383,7 +388,13 @@ class ContextEnginePort(Protocol):
 
     Prepared results may supply ``on_committed`` for logged request delivery
     and ``on_response`` for a nonempty response without stale/truncation flags.
-    Both callbacks are optional; the Kernel does not interpret their state.
+    An optional synchronous ``on_dispatch`` runs as the provider stream opens.
+    It may return a persistence callback to run concurrently under the session writer.
+    If present, ``history_updates`` names the new durable tail messages of the
+    accepted projection, committed before request dispatch and Skill references.
+    An optional ``total_input_tokens`` reports the complete cost used by the
+    request guard, including schemas, references, images and reserved input.
+    Older results omit it; Kernel then estimates their projected messages.
 
     Implementations may add ``abind_history`` and ``aprepare_request`` async
     variants for source I/O. The Kernel prefers them while preserving the

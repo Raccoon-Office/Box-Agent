@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Union
+from typing import Any, TypedDict, Union
 
 
 class StopReason(str, Enum):
@@ -233,6 +233,15 @@ class ArtifactEvent:
 # ── Summarization ───────────────────────────────────────────────
 
 
+class CompactionDegradation(TypedDict):
+    """Optional context removed to fit the rebuilt request."""
+
+    droppedRounds: int
+    droppedSkillBodies: int
+    droppedEarlierUsers: int
+    droppedRuntimeState: list[str]
+
+
 @dataclass(frozen=True)
 class SummarizationEvent:
     """Message history is being summarized to stay within token limits."""
@@ -247,6 +256,10 @@ class SummarizationEvent:
     error: str | None = None
     error_type: str | None = None
     trigger_source: str = "none"
+    summary_retries: int = 0
+    head_truncated: bool = False
+    summary_path: str | None = None
+    degradation: CompactionDegradation | None = None
 
 
 # ── Errors & completion ─────────────────────────────────────────
@@ -357,6 +370,7 @@ class InjectedMessageEvent:
     # 将已有的注入类型传给事件消费者，用于区分文本补写、任务续跑和重试。
     # 老调用方可以不传此字段；消费者不得通过解析提示词正文猜测注入类型。
     kind: str | None = None
+    status: str = "injected"
 
 
 # ── Memory promotion proposal ───────────────────────────────────

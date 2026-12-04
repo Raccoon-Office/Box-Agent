@@ -104,10 +104,14 @@ dispatch 与 `mcp_servers` 声明一致；不要再维护 Windows 独立副本�
 
 Windows 专用脚本 `scripts/build_win_runtime.py` 默认构建精简 ACP；
 `--bundled-python-sandbox` 构建内含 Python/Node/PortableGit 的完整包。
-`--exe-only` 只更新 `bin/`、manifest 和版本，不安装三件套，因此所选模式必须与
-输出目录及 `--install-to` 目标的已有 manifest 一致。完整包增量重建仍需加
+`--exe-only` 同步更新 `bin/`、`skills/`、`config/`、manifest 和版本，保留已安装的三件套。
+所选模式必须与输出目录及 `--install-to` 目标的已有 manifest 一致。完整包增量重建仍需加
 `--bundled-python-sandbox`。跨模式、清单缺失或模式无法确定时会在任何构建修改前
 报错；需要切换模式时去掉 `--exe-only`，执行一次完整构建，建议使用独立输出目录。
+
+Windows 构建脚本按 `uv.lock` 安装 Python 依赖与 PyInstaller。构建机只有 Python 和 pip 时，脚本会先安装 uv。
+构建机还需要可从 PATH 调用的 Node.js 22～24 和 npm。完整构建和增量更新都会按锁文件把
+Windows x64 的 PPT 导出依赖装进 Skill 目录，客户端可离线导出。
 
 #### 从源码构建
 
@@ -230,19 +234,41 @@ services:
 ```yaml
 max_steps: 300
 max_parallel_tools: 8
-parallel_tool_timeout_seconds: 900
+parallel_tool_timeout_seconds: 1800
 provider_stale_seconds: 300
-sub_agent_token_limit: 50000
+sub_agent_token_limit: null
 sub_agent_batch_synthesis_timeout_seconds: 600
 ```
 
 这些配置分别控制不同操作：`max_steps` 限制顶层模型迭代，`max_parallel_tools`
 限制单步中 `parallel_safe` 调用并发量，`parallel_tool_timeout_seconds` 限制一个
 并发批次，`provider_stale_seconds` 限制 Provider 流连续无新数据的等待时间，
-`sub_agent_token_limit` 限制子 Agent 摘要前的独立上下文预算，最后一项只
+`sub_agent_token_limit` 默认 `null`，按实际子模型能力推导安全输入预算；显式正数只作为
+额外上限。最后一项只
 限制传入 `files` 时推导出的无工具综合请求。将最后一项设为 `0` 只会关闭这层额外限制，
 不会关闭 provider timeout。批处理策略还包含文件数量与内容硬限制，详见
 [子 Agent 委派](SUB_AGENT_DELEGATION_CN.md)。
+共享循环耗尽 `max_steps` 后，最多追加一次带收尾指令的模型请求，总结已有结果和剩余缺口。
+工具列表保持不变；模型若继续请求工具，由现有执行器拒绝并返回预算错误，不实际执行。
+例如，`max_steps: 1` 允许一轮工作，必要时再请求一次总结。总结会流式输出并保存，但停止原因
+仍为 `max_steps`（ACP 中为 `max_turn_requests`），不代表任务已完成。使用通用循环的子智能体
+也遵循此规则。取消和模型服务故障保持原有处理；收尾仍为空时，返回原有步数上限提示，
+保留 `max_steps`，不再追加请求。CLI 已输出总结时只补充一行上限提示，不重复打印总结。
+
+与 Claude Code / Codex 一致，模型给出不含工具调用的回复即结束本轮，不再额外请求模型判断"是否提前停下"。
+原先的结束检查（`turn_continuation_judge`）及其 `TURN_COMPLETION_CHECK_TIMEOUT` /
+`TURN_COMPLETION_INCOMPLETE` 错误码已删除。空回复重试、截断续写和能力完成检查（`completion_checks`）不受影响。
+
+模型无响应检查按剩余预算唤醒，不会被更长的活动心跳间隔拖后；恢复耗尽后返回
+`LLM_PROVIDER_STALE_TIMEOUT`。标准 ACP 评测默认按模型等待和恢复预算计算总时限，
+显式更短时限会记录为预算受限；详见[评测时限说明](../test_workspace/README.md#基础任务验收口径)。
+例如显式 180 秒总时限仍可能早于默认的 300 秒模型等待触发，不能混为模型质量结论。
+
+`execute_code` 的子进程内核路径中，宿主准备检查（如有）、环境准备和内核启动各阶段最多等待 60 秒，
+失败返回阶段诊断。这些准备阶段与代码执行预算分开计算。
+代码执行参数 `timeout` 是持续输出也不能重置的墙钟预算，写保护设置及清理另留 15 秒；
+超时或取消会丢弃忙碌内核，后续调用创建新内核。准备超时应通过
+`local_environment` 检查或准备托管环境后重试，避免另建运行时。
 工具阈值默认值只保存在 `box_agent/config.py`，新生成的用户配置不会显式写入这些值，
 因此 runtime 升级可以更新默认值。只有确实需要长期固定的覆盖项才应写入
 `tool_limits:`；可通过 `box-agent config --json` 查看当前生效值。未知或非法字段会直接

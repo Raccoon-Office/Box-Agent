@@ -1,4 +1,6 @@
 """Managed adapter assembly behavior, using deterministic local capabilities."""
+
+from tests.acp_helpers import acp_params
 from types import SimpleNamespace
 import pytest
 import box_agent.acp as acp
@@ -160,7 +162,7 @@ async def test_acp_uses_shared_preparation_and_managed_session(tmp_path, monkeyp
         resources.system_prompt += "\nASSEMBLY SENTINEL"
     monkeypatch.setattr(assembly, "prepare_prompt", prompt)
     adapter = acp.BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system")
-    result = await adapter.newSession(SimpleNamespace(cwd=None, field_meta={"utility": True}))
+    result = await adapter.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"utility": True})))
     state = adapter._sessions[result.sessionId]
     assert calls and calls[0].config is config
     assert "ASSEMBLY SENTINEL" in state.agent.system_prompt
@@ -196,7 +198,7 @@ async def test_acp_preparation_preserves_direct_prompt_and_tool_contract(tmp_pat
         return scratch
     monkeypatch.setattr(acp, "add_workspace_tools", workspace_tools)
     adapter = acp.BoxACPAgent(DummyConn(), config, DoneLLM(), [], "BASE\n{SANDBOX_INFO}\n{FILE_DELIVERY_INFO}", memory_manager=memory)
-    result = await adapter.newSession(SimpleNamespace(cwd=None, field_meta={"utility": utility, "artifact_mode": artifact_mode}))
+    result = await adapter.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"utility": utility, "artifact_mode": artifact_mode})))
     state = adapter._sessions[result.sessionId]
     resources = state.plugin_session.resources
     options = resources.context.options
@@ -231,9 +233,9 @@ async def test_acp_sessions_share_runtime_and_rebind_closes_only_old_session(tmp
     config = Config(llm=LLMConfig(api_key="test"), agent=AgentConfig(workspace_dir=str(tmp_path), enable_memory=False), tools=ToolsConfig(enable_mcp=False, enable_skills=False))
     adapter = acp.BoxACPAgent(DummyConn(), config, DoneLLM(), [], "base")
     request = SimpleNamespace(cwd=None, field_meta={"utility": True, "session_id": "product-managed"})
-    first = await adapter.newSession(request)
+    first = await adapter.new_session(**acp_params(request))
     old = adapter._sessions[first.sessionId]
-    second = await adapter.newSession(request)
+    second = await adapter.new_session(**acp_params(request))
     current = adapter._sessions[second.sessionId]
     assert old._closed
     assert not current._closed
@@ -265,7 +267,7 @@ async def test_managed_session_keeps_connector_skill_grants_for_parent_and_child
         f"BASE\n{SKILL_SLOT_SENTINEL}", skill_loader=loader,
     )
     try:
-        response = await adapter.newSession(SimpleNamespace(cwd=str(tmp_path), field_meta={}))
+        response = await adapter.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={})))
         state = adapter._sessions[response.sessionId]
         skill_tool = state.agent.tools["get_skill"]
         catalog_tool = state.agent.tools["list_skills"]
@@ -279,10 +281,10 @@ async def test_managed_session_keeps_connector_skill_grants_for_parent_and_child
         assert "pkulaw" not in (catalog_update or "")
         assert "pkulaw" not in state.skill_selector.matched_skill_names
 
-        await adapter.prompt(SimpleNamespace(
+        await adapter.prompt(**acp_params(SimpleNamespace(
             sessionId=response.sessionId, prompt=[{"text": "pkulaw legal search"}],
             field_meta={"selected_connector_ids": ["pkulaw"]},
-        ))
+        )))
         assert state.connector_skill_grants == {"pkulaw"}
         visible = (await catalog_tool.execute(query="pkulaw")).raw_output["skills"]
         assert [row["name"] for row in visible] == ["pkulaw"]
@@ -352,7 +354,7 @@ async def test_acp_unavailable_skill_state_does_not_block_managed_session(tmp_pa
     monkeypatch.setattr(acp, "Agent", agent_factory)
     monkeypatch.setattr(assembly, "prepare_tools", tools)
     adapter = acp.BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system")
-    result = await adapter.newSession(SimpleNamespace(cwd=None, field_meta={"utility": True}))
+    result = await adapter.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"utility": True})))
     assert adapter._sessions[result.sessionId].plugin_session is not None
     assert closed == []
     await adapter.aclose()
@@ -377,11 +379,136 @@ async def test_acp_finish_failure_releases_unpublished_session(tmp_path, monkeyp
     monkeypatch.setattr(assembly, "finish_session", finish)
     adapter = acp.BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system")
     with pytest.raises(ValueError, match="session finalization failed"):
-        await adapter.newSession(SimpleNamespace(cwd=None, field_meta={"utility": True}))
+        await adapter.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"utility": True})))
     assert len(closed) == 1
     assert adapter._sessions == {}
     assert adapter._plugin_runtime._sessions == {}
     await adapter.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("failure", ["trace", "cancelled", "response"])
+async def test_acp_late_initialization_failure_releases_resources_and_allows_retry(
+    tmp_path, monkeypatch, existing, failure,
+):
+    import asyncio
+    from box_agent.session_log import SessionLog
+
+    profile = tmp_path / "profile"
+    workspace = profile / "workspace"
+    monkeypatch.setenv("BOX_AGENT_HOME", str(profile))
+    config = Config(
+        llm=LLMConfig(api_key="test"),
+        agent=AgentConfig(workspace_dir=str(workspace), enable_memory=False, max_steps=1),
+        tools=ToolsConfig(enable_mcp=False, enable_skills=False, enable_sub_agent=False),
+    )
+    closed = []
+    original_tools = assembly.prepare_tools
+
+    async def tools(resources):
+        await original_tools(resources)
+        resources.cleanup.callback(closed.append, resources.context.session_key)
+
+    monkeypatch.setattr(assembly, "prepare_tools", tools)
+    adapter = acp.BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system")
+    request = {"cwd": str(workspace), "session_id": "retry-late-initialization"}
+    try:
+        if existing:
+            session = await adapter.new_session(**request)
+            await adapter.prompt(session.session_id, [{"type": "text", "text": "kept history"}])
+
+        with monkeypatch.context() as failing:
+            expected_error = asyncio.CancelledError if failure == "cancelled" else ValueError
+            expected_message = "late initialization failed"
+
+            def fail(*args, **kwargs):
+                raise expected_error(expected_message)
+
+            failing.setattr(acp, "NewSessionResponse" if failure == "response" else "SessionTraceWriter", fail)
+            # Python 3.10 can drop a cancelled child task's exception message.
+            match = None if failure == "cancelled" else expected_message
+            with pytest.raises(expected_error, match=match):
+                await adapter.new_session(**request)
+
+        assert len(closed) == 1 + existing
+        assert adapter._sessions == {}
+        assert adapter._plugin_runtime._sessions == {}
+        assert adapter._session_bindings_in_progress == {}
+        restored = SessionLog.open(profile / "sessions", session_id=request["session_id"], cwd=workspace)
+        try:
+            if existing:
+                assert any(message.content == "kept history" for message in restored.replay().messages)
+        finally:
+            restored.close()
+
+        session = await adapter.new_session(**request)
+        state = adapter._sessions[session.session_id]
+        if existing:
+            assert any(message.content == "kept history" for message in state.agent.messages)
+        result = await adapter.prompt(session.session_id, [{"type": "text", "text": "retry succeeded"}])
+        assert result.stop_reason == "end_turn"
+    finally:
+        # Also release leaked locks when running the regression against the baseline.
+        logs = [session.owner.agent.session_log for session in adapter._plugin_runtime._sessions.values()
+                if session.owner is not None and session.owner.agent.session_log is not None]
+        await adapter.aclose()
+        for session_log in logs:
+            session_log.close()
+
+
+@pytest.mark.asyncio
+async def test_acp_initialization_error_keeps_primary_error_and_unlocks_when_cleanup_fails(
+    tmp_path, monkeypatch,
+):
+    from box_agent.plugins.host import PluginCleanupError
+    from box_agent.session_log import SessionLog
+    from box_agent.user_paths import state_path
+
+    config = Config(
+        llm=LLMConfig(api_key="test"),
+        agent=AgentConfig(workspace_dir=str(tmp_path), enable_memory=False),
+        tools=ToolsConfig(enable_mcp=False, enable_skills=False, enable_sub_agent=False),
+    )
+    original_tools = assembly.prepare_tools
+    primary_error = ValueError("trace initialization failed")
+    cleanup_error = RuntimeError("resource cleanup failed")
+    closed = []
+
+    def close():
+        closed.append(True)
+        if len(closed) == 1:
+            raise cleanup_error
+
+    async def tools(resources):
+        await original_tools(resources)
+        resources.cleanup.callback(close)
+
+    def fail_trace(**kwargs):
+        raise primary_error
+
+    monkeypatch.setattr(assembly, "prepare_tools", tools)
+    adapter = acp.BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system")
+    request = {"cwd": str(tmp_path), "session_id": "cleanup-failure"}
+    try:
+        with monkeypatch.context() as failing:
+            failing.setattr(acp, "SessionTraceWriter", fail_trace)
+            with pytest.raises(ValueError, match="trace initialization failed") as caught:
+                await adapter.new_session(**request)
+        assert caught.value is primary_error
+        assert isinstance(primary_error.__cause__, PluginCleanupError)
+        assert primary_error.__cause__.errors == (cleanup_error,)
+        assert closed == [True]
+        assert adapter._sessions == {}
+        restored = SessionLog.open(state_path("sessions"), session_id=request["session_id"], cwd=tmp_path)
+        restored.close()
+        await adapter.new_session(**request)
+    finally:
+        logs = [session.owner.agent.session_log for session in adapter._plugin_runtime._sessions.values()
+                if session.owner is not None and session.owner.agent.session_log is not None]
+        await adapter.aclose()
+        for session_log in logs:
+            session_log.close()
 
 
 @pytest.mark.asyncio
@@ -407,3 +534,38 @@ async def test_owned_client_cleanup_preserves_primary_error_without_python311_ap
             await assembly.close_owned_clients([client, client])
     assert closed == [client]
     assert isinstance(caught.value.__cause__, RuntimeError)
+
+
+@pytest.mark.parametrize("source", ["implicit", "configured-empty", "configured-root", "host-root"])
+def test_session_permission_policy_fills_only_missing_workspace_root(tmp_path, source):
+    from box_agent.config import FilesystemPermissions, Officev3Config, Officev3Paths, Officev3Permissions
+
+    workspace = tmp_path / "workspace"
+    declared = tmp_path / "declared-root"
+    allowed = tmp_path / "allowed"
+    config = Config(llm=LLMConfig(api_key="test"), agent=AgentConfig(), tools=ToolsConfig())
+    expected_root = str(workspace)
+    expected_scope = "session_workspace"
+    expected_allowed = ()
+    filesystem_policy = None
+    if source.startswith("configured"):
+        officev3 = Officev3Config(
+            permissions=Officev3Permissions(filesystem=FilesystemPermissions(
+                scope="custom", allowed_directories=[str(allowed)],
+            )),
+            paths=Officev3Paths(session_workspace_root=str(declared) if source == "configured-root" else ""),
+        )
+        officev3._present = True
+        config.officev3 = officev3
+        expected_scope = "custom"
+        expected_allowed = (str(allowed),)
+        if source == "configured-root":
+            expected_root = str(declared)
+    elif source == "host-root":
+        filesystem_policy = {"session_workspace_root": str(declared), "allowed_directories": [str(allowed)]}
+        expected_root = str(declared)
+        expected_allowed = (str(allowed),)
+    policy = assembly.build_session_permission_policy(config, workspace, None, filesystem_policy)
+    assert policy.session_workspace_root == expected_root
+    assert policy.filesystem_scope == expected_scope
+    assert policy.allowed_directories == expected_allowed

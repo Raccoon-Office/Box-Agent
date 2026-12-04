@@ -51,10 +51,13 @@ def _strip_plot_data(text: str) -> str:
     SSE events.  Keeping them in the model context wastes tokens and can
     cause context-length issues.
 
-    Returns a short placeholder when stripping leaves the string empty.
+    Returns a short placeholder when removing plot markers leaves no text.
     """
-    cleaned = _PLOT_DATA_RE.sub("", text).strip()
-    return cleaned if cleaned else "图表已生成"
+    without_markers, removed_count = _PLOT_DATA_RE.subn("", text)
+    cleaned = without_markers.strip()
+    if removed_count and not cleaned:
+        return "图表已生成"
+    return cleaned
 
 
 def _model_history_placeholder_argument(
@@ -203,8 +206,8 @@ def _tool_message_content_for_model(
 ) -> str:
     """Return the content stored in conversation history for a tool result.
 
-    ToolCallResult events and logs keep full visible output.  This path controls
-    only what future LLM calls receive in ``messages``.
+    This path selects what future LLM calls receive in ``messages``. The shared
+    delivery guard subsequently bounds both model and host output if needed.
     """
     if not result.success:
         return f"Error: {visible_error}"
@@ -217,7 +220,15 @@ def _tool_message_content_for_model(
     # offset/limit can reliably retrieve content instead of replacing the
     # requested region with another history preview.
     if tool_name == "read_file" and (result.raw_output or {}).get("truncated") is False:
-        return visible_content
+        content = visible_content
+        newline = (result.raw_output or {}).get("eof_newline")
+        if isinstance(newline, str) and newline in {"", "\n", "\r\n", "\r"}:
+            return (
+                f"{content}\n\n[File EOF newline: {newline!r}; '' means none. "
+                "Numbered output normalizes line endings; use byte_offset=0 "
+                "to preserve original line endings when copying text.]"
+            )
+        return content
 
     if (
         tool_name != "read_file"
@@ -288,6 +299,7 @@ def _context_resource_history_decision(
             descriptor,
             source_ids,
             refresh_unchanged=refresh_requested,
+            eof_newline=(result.raw_output or {}).get("eof_newline"),
         ),
     )
 
@@ -321,7 +333,13 @@ def _record_context_resource_history(
         return
     # Hook-modified or pre-compacted content is not an exact file body and
     # therefore cannot safely contribute coverage.
-    if model_content != visible_content or visible_content != result.content:
+    expected_content = visible_content
+    if (result.raw_output or {}).get("truncated") is False:
+        expected_content = _tool_message_content_for_model(
+            tool_name="read_file", arguments={}, result=result,
+            visible_content=visible_content, visible_error=None,
+        )
+    if model_content != expected_content or visible_content != result.content:
         return
     ledger.register_full_source(tool_call_id, descriptor, model_content)
     if ledger.source(tool_call_id) is not None:

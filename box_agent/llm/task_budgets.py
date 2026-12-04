@@ -10,7 +10,6 @@ from .model_routing import resolve_model_client
 SMALL_TASK_MAX_OUTPUT_TOKENS = 8_192
 TITLE_MAX_OUTPUT_TOKENS = 8_000
 LONG_TASK_MAX_OUTPUT_TOKENS = 16_384
-CONTINUATION_THINKING_MAX_OUTPUT_TOKENS = 12_288
 
 _LIGHTWEIGHT_PURPOSES = {
     "openclaw-memory", "questionnaire-memory", "tag-extract",

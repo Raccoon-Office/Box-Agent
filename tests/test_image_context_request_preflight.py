@@ -12,7 +12,9 @@ import pytest
 from box_agent.llm.image_payload import RequestBodyTooLargeError
 from box_agent.llm.llm_wrapper import LLMClient, SessionBoundLLM
 from box_agent.llm.openai_client import OpenAIClient
-from box_agent.schema import LLMProvider, Message
+from box_agent.config import ImageContextConfig
+from box_agent.image_context import ImageContext
+from box_agent.schema import FunctionCall, LLMProvider, Message, ToolCall
 
 
 def _message() -> Message:
@@ -118,3 +120,54 @@ async def test_session_bound_wrapper_exposes_preflight_and_token_fallback_reserv
         assert retry["token_parameter_reserve_bytes"] == 0
     finally:
         await llm.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_retained_inspection_keeps_wire_prefix_until_image_expiration(stream):
+    captured = []
+    client = await _client(100_000, captured)
+    client.capabilities = {"image_input": True}
+    context = ImageContext(config=ImageContextConfig(keep_rounds=2))
+    invocation = ToolCall(id="inspect-1", type="function", function=FunctionCall(
+        name="inspect_images", arguments={"image_paths": ["old.png"]},
+    ))
+    messages = [Message(role="system", content="Finish the task."), Message(role="user", content="Inspect then write."),
+                Message(role="assistant", content="", tool_calls=[invocation]),
+                Message(role="tool", name="inspect_images", tool_call_id="inspect-1", content="Snapshot loaded.")]
+    context.register(messages[-1], [_message().content[1]], source="image_inspect")
+
+    async def send(projection):
+        if stream:
+            _ = [event async for event in client.generate_stream(projection.messages)]
+        else:
+            await client.generate(projection.messages)
+
+    try:
+        first = context.prepare(messages, llm=client)
+        await send(first)
+        response = Message(role="assistant", content="Written image findings.")
+        context.mark_response(response)
+        messages.extend([response, Message(role="user", content="Continue writing.")])
+        second = context.prepare(messages, llm=client)
+        await send(second)
+        response = Message(role="assistant", content="More text written.")
+        context.mark_response(response)
+        messages.extend([response, Message(role="user", content="Finish with text.")])
+        expired = context.prepare(messages, llm=client)
+        await send(expired)
+    finally:
+        await client.client.close()
+
+    first_body, second_body, expired_body = [body for _, body in captured]
+    assert second_body["messages"][:len(first_body["messages"])] == first_body["messages"]
+    assert first_body["messages"][0] == second_body["messages"][0] == expired_body["messages"][0]
+    image_index = next(index for index, message in enumerate(first_body["messages"])
+                       if isinstance(message["content"], list))
+    first_image = first_body["messages"][image_index]["content"][1]["image_url"]
+    assert first_image == second_body["messages"][image_index]["content"][1]["image_url"]
+    assert expired_body["messages"][:image_index] == first_body["messages"][:image_index]
+    assert all(isinstance(message["content"], str) for message in expired_body["messages"])
+    assert expired.manifest["evicted"][0]["reason"] == "round_limit"
+    assert first.manifest["encodedBytes"] == second.manifest["encodedBytes"]
+    assert len(captured) == 3

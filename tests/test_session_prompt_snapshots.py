@@ -16,6 +16,8 @@ Regenerate after an intentional change with::
 
 from __future__ import annotations
 
+from tests.acp_helpers import acp_params
+
 import datetime as dt
 import os
 import re
@@ -29,6 +31,7 @@ import box_agent.tools.runtime as runtime_module
 import box_agent.tools.setup as tools_setup
 from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
 from box_agent.env_context import EnvContext
+from box_agent.memory import MemoryManager
 from box_agent.plugins.builtins import SessionResources
 from box_agent.session_context import HostBindings, SessionContext, SessionOptions
 from box_agent.tools.image_generation_tool import _API_KEY_ENV, _ENDPOINT_ENV
@@ -47,7 +50,7 @@ FULL_TOOLS = frozenset("""
     generate_image get_skill glob goal_read goal_write grep inspect_images list_skills mcp_config memory_read memory_search
     memory_write plan_read plan_write publish_artifact query_jsonl read_email read_file report_execution_result
     request_user_decision request_user_input sandbox_status search_files sub_agent todo_read todo_write
-    tool_search write_file
+    tool_search validate_table write_file
 """.split())
 # No image service, no ripgrep, planning/delegation and bash disabled by config.
 MINIMAL_TOOLS = FULL_TOOLS - {
@@ -71,7 +74,7 @@ CASES = {
     "acp_code_agent_minimal_tools": ("acp", "code_agent", False, True, False, MINIMAL_TOOLS),
     "acp_code_agent_no_file_tools": ("acp", "code_agent", False, True, False, MINIMAL_TOOLS - {
         "read_file", "read_email", "extract_email_attachment", "search_files", "query_jsonl",
-        "write_file", "edit_file", "append_file",
+        "write_file", "edit_file", "append_file", "validate_table",
     }),
     "python_data_analysis_no_sandbox": ("python", "data_analysis", False, False, False,
                                         FULL_TOOLS - {"execute_code"}),
@@ -81,16 +84,6 @@ CASES = {
 # Cases assembled with an officev3-style filesystem policy (the ACP main path).
 POLICY_CASES = {"acp_general_with_policy"}
 EXTRA_ALLOWED_DIRECTORY = "/Users/demo/Documents"
-
-
-class _Memory:
-    def read_core(self) -> str:
-        return "name: snapshot user, prefers concise answers in Chinese"
-
-    def recall(self) -> str:
-        from box_agent.memory import MemoryManager
-
-        return MemoryManager.build_memory_block("# Core Memory\n- 姓名：快照用户\n- 偏好：中文回复")
 
 
 def _template() -> str:
@@ -108,8 +101,8 @@ def pinned_environment(monkeypatch):
     monkeypatch.setattr(tools_setup, "date", FixedDate)
     for name in (*_ENDPOINT_ENV, *_API_KEY_ENV):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(runtime_module, "build_skill_runtime_prompt", lambda _ctx: SKILL_RUNTIME_MARKER)
-    monkeypatch.setattr(session_assembly, "build_skill_runtime_prompt", lambda _ctx: SKILL_RUNTIME_MARKER)
+    monkeypatch.setattr(runtime_module, "build_skill_runtime_prompt", lambda _ctx, **_: SKILL_RUNTIME_MARKER)
+    monkeypatch.setattr(session_assembly, "build_skill_runtime_prompt", lambda _ctx, **_: SKILL_RUNTIME_MARKER)
 
 
 async def _assemble(name: str, workspace: Path, *, workspace_layout=None, child: bool = False) -> str:
@@ -150,7 +143,8 @@ async def _assemble(name: str, workspace: Path, *, workspace_layout=None, child:
     )
     host = HostBindings(system_prompt=_template() if profile == "acp" else None)
     resources = SessionResources(context=SessionContext(config=config, options=options, host=host))
-    resources.memory_manager = _Memory()
+    resources.memory_manager = MemoryManager(str(workspace.parent / "memory"))
+    resources.memory_manager.write_core("- 姓名：快照用户\n- 偏好：中文回复")
     resources.tools = [SimpleNamespace(name=tool) for tool in sorted(tools)]
     await session_assembly.prepare_prompt(resources)
     return resources.state["child_system_prompt"] if child else resources.system_prompt
@@ -182,6 +176,8 @@ async def test_session_prompt_has_no_unrendered_placeholders(name, tmp_path, pin
     prompt = await _assemble(name, workspace)
 
     assert not re.findall(r"\{[A-Z_]{3,}\}|\{\{\.[A-Za-z]+\}\}", prompt)
+    assert "## Memory Rules" in prompt
+    assert "--- MEMORY START ---" not in prompt and "快照用户" not in prompt
 
 
 # Every tool name a session could have. A backticked mention of one of these is
@@ -351,6 +347,7 @@ async def test_sub_agent_inherited_prompt_matches_snapshot(name, tmp_path, pinne
 INHERITED_CONSTRAINTS = (
     "<safety_guardrails>", "<language_principles>", "### Factual & Search Reliability", "### Safety",
     "### File & Bash Operations", "## File Access Context", "- Current workspace: `", "## Skill Runtime Context",
+    "## Memory Rules",
 )
 
 
@@ -359,7 +356,7 @@ async def test_sub_agent_drops_parent_only_blocks_and_keeps_constraints(name, tm
     from box_agent.tools.sub_agent_tool import _child_safe_parent_prompt
 
     parent_markers = (
-        "--- MEMORY START ---\n", "<workflow>\n", "# Role\n",
+        "<workflow>\n", "# Role\n",
         "## 用户引导提示 (Action Hint)\n", "## 后续建议（仅供本地 Agent 输入框使用）\n",
         "## Native Image Generation\n", "## Available Skills\n",
     )
@@ -380,7 +377,7 @@ async def test_sub_agent_drops_parent_only_blocks_and_keeps_constraints(name, tm
         assert marker not in child
     # (The Attention rule's conditional "若 `request_user_input` 可用" stays; a
     # child never has that tool, so the condition is simply false.)
-    parent_only_text = ["request_user_decision", "action_hint", "快照用户", "看山工作台，一款 AI 桌面工作平台，定位为",
+    parent_only_text = ["request_user_decision", "action_hint", "看山工作台，一款 AI 桌面工作平台，定位为",
                         "parent-only catalog"]
     if name == "acp_general_follow_up":
         parent_only_text.append("follow_up_suggestions")
@@ -438,7 +435,7 @@ async def test_skill_sourcing_rule_is_stated_once(tmp_path, marketplace):
                     tools=ToolsConfig(enable_mcp=False, enable_skills=False))
     agent = BoxACPAgent(DummyConn(), config, DoneLLM(), [], _template())
     meta = {"host_capabilities": {"skillhub_search": 1}} if marketplace else {}
-    session = await agent.newSession(SimpleNamespace(cwd=str(tmp_path), field_meta=meta))
+    session = await agent.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta=meta)))
     prompt = agent._sessions[session.sessionId].agent.system_prompt
 
     assert ("search_skillhub" in agent._sessions[session.sessionId].agent.tools) is marketplace
@@ -461,7 +458,7 @@ async def test_supplied_marketplace_tool_retains_source_and_denial_rules(tmp_pat
                     agent=AgentConfig(workspace_dir=str(tmp_path), enable_memory=False),
                     tools=ToolsConfig(enable_mcp=False, enable_skills=False))
     agent = BoxACPAgent(DummyConn(), config, DoneLLM(), [SkillHubSearchTool(searcher)], _template())
-    session = await agent.newSession(SimpleNamespace(cwd=str(tmp_path), field_meta={}))
+    session = await agent.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={})))
     state = agent._sessions[session.sessionId]
     assert 'search_skillhub' in state.agent.tools
     assert state.agent.system_prompt.count('不得绕过用户已拒绝的安装授权') == 1
@@ -479,3 +476,28 @@ def test_python_builder_and_child_keep_sourcing_without_a_suffix(tmp_path):
     for text in [prompt, '\n'.join(child)]:
         assert text.count('不得绕过用户已拒绝的安装授权') == 1
         assert '继续搜索 GitHub 等公开来源并核对仓库与 SKILL.md' in text
+
+
+@pytest.mark.parametrize("with_delivery", [True, False])
+@pytest.mark.parametrize("with_search", [True, False])
+def test_parent_and_child_have_one_actionable_attachment_lookup(tmp_path, with_delivery, with_search):
+    from box_agent.session_assembly import build_session_prompt
+
+    template = "{SANDBOX_INFO}"
+    tools = {"execute_code"}
+    if with_delivery:
+        template += "\n{FILE_DELIVERY_INFO}"
+    if with_search:
+        tools.add("search_files")
+    child = []
+    config = Config(llm=LLMConfig(api_key="test"), agent=AgentConfig(), tools=ToolsConfig())
+    prompt = build_session_prompt(config, template, workspace=tmp_path, session_mode=None,
+                                  available_tools=frozenset(tools), child_prompt_segments=child)
+    for text in (prompt, "\n".join(child)):
+        assert ("上传文件按「附件定位」规则读取。" in text) == with_delivery
+        if with_search:
+            assert text.count("将搜索 `path` 与返回的相对路径拼接为绝对路径再重试") == 1
+            assert text.count("无结果或有多个同名结果时停止并请用户确认") == 1
+        else:
+            assert "不猜测目录层级" in text
+            assert "将搜索 `path`" not in text

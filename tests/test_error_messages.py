@@ -2,12 +2,16 @@
 
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from box_agent.llm.error_messages import (
     classify_llm_error,
+    client_error_details,
     extract_llm_error_code,
     humanize_llm_error,
+    is_gateway_chat_url,
+    is_retryable_llm_error,
     structured_llm_error,
 )
 from box_agent.retry import RetryExhaustedError, StreamInterrupted
@@ -62,6 +66,87 @@ def test_auth_error():
 def test_rate_limit_error():
     exc = _FakeAPIError("Rate limit reached for requests", status_code=429)
     assert classify_llm_error(exc).category == "rate_limit"
+
+
+_CHAT_URL = "https://xiaohuanxiong.com/api/web/llm/v2/chat/completions"
+
+
+def _chat_error(body, *, url=_CHAT_URL, status=429):
+    exc = _FakeAPIError("provider error", status_code=status, body=body)
+    exc.response = httpx.Response(status, request=httpx.Request("POST", url), headers={"x-request-id": "req-1"})
+    return exc
+
+
+@pytest.mark.parametrize("code,shape", [
+    (200103, "gateway"), (200108, "openai"), (200109, "openai"), (200110, "sdk"),
+])
+def test_main_chat_reports_gateway_display_text_verbatim(code, shape):
+    # Include a classifier token and whitespace to prove that the message is
+    # displayed as data and that the structured code controls classification.
+    message = f"  服务端原文：content_filter [{code}] "
+    body = {"code": str(code), "message": message}
+    if shape == "gateway":
+        body.update(message="limiter_request_error", details=message)
+    elif shape == "openai":
+        body = {"error": body}
+    else:
+        body["type"] = "rate_limit_error"
+    exc = RetryExhaustedError(_chat_error(body), attempts=1)
+    details = client_error_details(exc, SimpleNamespace(provider="openai", model="model"), chat=True)
+    assert details["message"] == message
+    assert details["category"] == details["reason"] == "rate_limit"
+    assert details["code"] == code
+    assert details["retryable"] is (code != 200109)
+    assert details["requestId"] == "req-1"
+    assert is_retryable_llm_error(exc, main_chat=True) is (code != 200109)
+
+
+@pytest.mark.parametrize("body", [
+    {"code": 200109, "message": "limiter_request_error"},
+    {"code": 200109, "details": [], "message": "internal identifier"},
+    {"code": 200109, "biz_code": "ban", "message": "internal identifier"},
+    {"details": "unrelated outer detail", "error": {"code": 200109, "message": " "}},
+])
+def test_main_chat_ban_without_display_text_keeps_friendly_429_and_stops_retry(body):
+    exc = _chat_error(body)
+    details = client_error_details(exc, object(), chat=True)
+    assert details["message"] == humanize_llm_error(_chat_error({}))
+    assert details["code"] == 200109
+    assert details["retryable"] is False
+    assert not is_retryable_llm_error(exc, main_chat=True)
+
+
+@pytest.mark.parametrize("chat,url,status,code", [
+    (False, _CHAT_URL, 429, 200109),
+    (True, _CHAT_URL, 503, 200109),
+    (True, _CHAT_URL, 429, 200111),
+    (True, _CHAT_URL.replace("xiaohuanxiong.com", "example.com"), 429, 200109),
+    (True, _CHAT_URL.replace("chat/completions", "images/gen"), 429, 200109),
+])
+def test_unrelated_calls_keep_existing_provider_error_behavior(chat, url, status, code):
+    exc = _chat_error({"error": {"code": code, "message": "来自服务端的文案"}}, url=url, status=status)
+    details = client_error_details(exc, object(), chat=chat)
+    assert details == structured_llm_error(exc)
+    assert details["message"] != "来自服务端的文案"
+    assert is_retryable_llm_error(exc, main_chat=chat)
+
+
+def test_private_gateway_scopes_rate_limits_to_configured_service_path(monkeypatch):
+    monkeypatch.setenv("RACCOON_PRIVATE_DEPLOYMENT", "true")
+    monkeypatch.setenv("RACCOON_PRIVATE_OFFICE_URL", "https://tenant.example/office")
+    assert is_gateway_chat_url("https://tenant.example/office/api/web/llm/v2/chat/completions")
+    assert not is_gateway_chat_url("https://tenant.example/other/api/web/llm/v2/chat/completions")
+    assert not is_gateway_chat_url(_CHAT_URL)
+
+
+def test_bad_request_with_status_digits_in_request_id_is_not_rate_limited():
+    exc = _FakeAPIError(
+        "Error code: 400 - A parameter specified in the request is not valid "
+        "Request id: 0217932929879831cb6d3ad1bdd7a7436196dd041d7fa42685429",
+        status_code=400,
+        body={"error": {"code": "400", "message": "A parameter specified in the request is not valid"}},
+    )
+    assert classify_llm_error(exc).category == "unknown"
 
 
 def test_quota_error():
@@ -244,6 +329,8 @@ def test_sensenova_prompt_token_limit_error_is_concise_and_actionable():
     assert details["code"] == 400
     assert details["httpStatus"] == 400
     assert details["retryable"] is False
+    assert details["actualInputTokens"] == 319_439
+    assert details["contextWindowTokens"] == 262_144
     assert details["message"] == (
         "当前对话内容过长，超出所选模型可处理的上限。"
         "请新建会话，或精简历史消息、附件和本次输入后重试。"
@@ -494,3 +581,85 @@ def test_hosted_auth_errors_keep_canonical_message():
         assert classify_llm_error(exc).message == str(exc)
         assert humanize_llm_error(exc) == str(exc)
         assert "API 密钥" not in humanize_llm_error(exc)
+
+
+@pytest.mark.parametrize(("message", "status", "expected"), [
+    ("prompt is too long: 210,000 tokens > 200,000 maximum", 413, (210_000, 200_000)),
+    ("This model's maximum context length is 128000 tokens. However, your messages resulted in 130500 tokens.", 400,
+     (130_500, 128_000)),
+    ("This model's maximum context length is 128000 tokens. However, you requested 130500 tokens "
+     "(125000 in the messages, 5500 in the completion).", 400, (125_000, 128_000)),
+    ("This model's maximum context length is 32768 tokens. However, you requested 40000 tokens "
+     "(36000 in the messages, 4000 in the completion).", 400, (36_000, 32_768)),
+    ("This model's maximum context length is 2048 tokens. However, you requested 2074 tokens in the messages, "
+     "Please reduce the length of the messages.", 400, (2_074, 2_048)),
+    ("`inputs` tokens + `max_new_tokens` must be <= 32768. Given: 36000 `inputs` tokens and 4000 `max_new_tokens`",
+     422, (36_000, 32_768)),
+    ("`inputs` must have less than 32768 tokens. Given: 36000", 422, (36_000, 32_768, "inputLimitTokens")),
+    ("the input prompt token len 243000 + max_new_tokens 63999 > 262144No fallback model", 400, (243_000, 262_144)),
+])
+def test_context_error_reports_actual_input_and_window_without_counting_requested_output(message, status, expected):
+    error = _FakeAPIError("bad request", status_code=status, body={"error": {"message": message}})
+    details = structured_llm_error(RetryExhaustedError(error, attempts=1))
+    actual, limit, key = (*expected, "contextWindowTokens")[:3]
+    other = "inputLimitTokens" if key == "contextWindowTokens" else "contextWindowTokens"
+    assert details["category"] == "context_length"
+    assert (details["actualInputTokens"], details[key]) == (actual, limit)
+    assert other not in details
+
+
+@pytest.mark.parametrize(("message", "key", "limit"), [
+    ("Range of input length should be [1, 129024]", "inputLimitTokens", 129_024),
+    ("`inputs` tokens + `max_new_tokens` must be <= 32768", "contextWindowTokens", 32_768),
+    ("exceeded model token limit: 262144", "contextWindowTokens", 262_144),
+    ("Invalid request: Your request exceeded model token limit: 262144 (requested: 269030)",
+     "contextWindowTokens", 262_144),
+    ("Your request exceeded model token limit", None, None),
+    ("Prompt exceeds max length", None, None),
+    ("input length exceeds", None, None),
+    ("maximum input length", None, None),
+    ("maximum input length is 16,384 tokens", "inputLimitTokens", 16_384),
+])
+def test_context_error_reports_only_known_token_counts(message, key, limit):
+    details = structured_llm_error(_FakeAPIError(message, status_code=400))
+    assert details["category"] == "context_length"
+    assert details["retryable"] is False
+    assert "actualInputTokens" not in details
+    for name in ("contextWindowTokens", "inputLimitTokens"):
+        assert details.get(name) == (limit if name == key else None)
+
+
+def test_glm_prompt_limit_business_code_classifies_without_prose():
+    error = _FakeAPIError("bad request", status_code=400, body={"error": {"code": "1261"}})
+    assert structured_llm_error(error)["category"] == "context_length"
+
+
+def test_deepseek_input_token_limit_prose_distinguishes_it_from_quota_errors():
+    error = _FakeAPIError("bad request", status_code=400, body={"error": {
+        "type": "api_error",
+        "code": "quota_limit_reached",
+        "message": "Input token exceed the limit (request id: abc123)",
+    }})
+    details = structured_llm_error(error)
+    assert details["category"] == "context_length"
+    assert "actualInputTokens" not in details
+    assert "contextWindowTokens" not in details
+    assert "inputLimitTokens" not in details
+
+
+@pytest.mark.parametrize(("message", "status", "category"), [
+    ("request body exceeds maximum size", 413, "request_body_too_large"),
+    ("Request body too large: input length exceeds 10 MiB", 413, "request_body_too_large"),
+    ("Payload too large: Range of input length should be [1, 129024]", 413, "request_body_too_large"),
+    ("413 Request Too Large", 413, "request_body_too_large"),
+    ("tool schema description too long", 400, "unknown"),
+    ("Invalid 'tools[0].function.name': string too long", 400, "unknown"),
+    ("Input tokens exceed the monthly usage limit", 400, "unknown"),
+    ("`max_new_tokens` must be <= 4096. Given: 10000", 422, "unknown"),
+])
+def test_non_context_request_size_errors_do_not_imply_overflow(message, status, category):
+    details = structured_llm_error(_FakeAPIError(message, status_code=status))
+    assert details["category"] == category
+    assert "actualInputTokens" not in details
+    assert "contextWindowTokens" not in details
+    assert "inputLimitTokens" not in details

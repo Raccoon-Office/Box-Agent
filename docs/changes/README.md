@@ -6,6 +6,334 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-11-30 — JSONL tool schema compatibility
+
+- Remove the prefix-only `^/` pattern from `query_jsonl.fields` in the model-facing
+  schema so constrained schema parsers do not need to support it. The tool's
+  existing entry-point validation still requires every field and filter key to
+  start with `/`, including pointers with escaped characters or newlines.
+- Invalid field prefixes now receive the tool's JSON Pointer error through
+  `invoke`, matching direct execution. No configuration or data migration is
+  needed. Source tests do not establish model-service or packaged-host behavior.
+
+## Windows ACP console interrupts
+
+On Windows, a pipe-hosted ACP process (stdin is not a console) installs a Win32
+`SetConsoleCtrlHandler` routine (plus `SIG_IGN` for `SIGINT`/`SIGBREAK`) to
+ignore console Ctrl+C and Ctrl+Break while allowing `CTRL_CLOSE_EVENT` /
+`CTRL_LOGOFF_EVENT` / `CTRL_SHUTDOWN_EVENT` through, so a console control event
+raised by one tool cannot stop the process and every other session in it. Git
+Bash, PowerShell and Jupyter kernels start with `CREATE_NO_WINDOW`, which gives
+each one its own hidden console. Hosts stop ACP by closing stdin or terminating
+its process tree, as before. No host flag or paired desktop release is needed.
+ACP started from an interactive console keeps its keyboard interrupt. macOS and
+Linux are unchanged. Rollback is a runtime revert. See the
+[host contract](../integration/acp-sdk-0.12.md#长驻进程约束) and the
+[native Windows checks](../../.github/workflows/windows-acp.yml).
+
+## 2026-11-30 — Remove the turn continuation judge (PR #337)
+
+- **Change:** A final reply without tool calls now ends the turn, matching
+  Claude Code / Codex. `box_agent/turn_continuation.py` (the
+  `turn_continuation_judge` auxiliary request, its continuation prompt and
+  `PreparedTools.recovery_context`) is deleted, together with the
+  `TURN_COMPLETION_CHECK_TIMEOUT` / `TURN_COMPLETION_INCOMPLETE` error codes.
+  Empty-final-answer retry, truncation continuation and capability
+  `completion_checks` are unchanged; follow-up suggestions never depended on it.
+- **Evidence:** a real-model A/B on `sn-deepseek-v4-pro` and
+  `sn-sensenova-6-8-flash-lite` (27 existing cases plus 8 premature-stop
+  probes × 3) made 96 judge calls with 0 "continue" verdicts, while the judge
+  cost 7–12% extra uncached input tokens and seconds of latency per turn.
+- **Risk / rollback:** models that announce work and stop are no longer
+  re-prompted. MiniMax-class models and multi-turn tasks were not measured.
+  Rollback is a revert of PR #337; there is no config, protocol or Session Log
+  migration. Hosts that matched `TURN_COMPLETION_*` codes simply stop seeing them.
+
+## 2026-11-27 — Context compaction display notice
+
+- **Change:** The `codex/context-compaction-notice` contribution adds optional ACP
+  `context_compaction` v1 metadata after a committed `SummarizationEvent`. See the
+  [wire contract](../integration/acp-sdk-0.12.md#context-compaction-display-notice-2026-11-27).
+  It supplements existing compression and Session Log contracts; it does not
+  change compaction thresholds, summary policy, or historical model messages.
+- **Ownership and compatibility:** ACP uses its bounded best-effort progress
+  sender. The payload contains no summary, private context, or provider error.
+  Hosts ignore unknown versions, deduplicate by event-derived `toolCallId`, and
+  retain received notices in display snapshots, outside answer/model text.
+  Undelivered notices are not reconstructed on history replay. No migration or
+  new configuration is required. Older runtimes simply omit the notice; older
+  desktop hosts drop the unknown `toolCallId` update without rendering it.
+- **Memory scheduling:** No kernel change. Current `main` already creates the
+  pre-compaction memory extraction task on the owning session loop after the
+  persisted commit returns; the added e2e test locks that behavior in.
+- **Proof:** `tests/test_acp.py` covers notification shape, session ownership,
+  success/fallback/failure, and stalled-consumer isolation;
+  `tests/test_context_compaction_e2e.py` is a regression test for persisted
+  compaction and owner-loop memory scheduling. A rebuilt/installed darwin-arm64
+  development runtime passed real ACP probes and paired Lab display/switch-back
+  acceptance using a local mock provider. Real-model summary quality and other platforms are not covered;
+  source tests and packaged runtime status must still be reported per PR Head.
+- **Rollback and dependency:** Revert the optional ACP translation and paired
+  `raccoon-lab` display support together if needed; saved messages stay readable.
+  The paired host must ship a runtime containing the notification to display it;
+  no release is implied.
+
+## Five-level session reasoning and unified hosted thinking (PR #257)
+
+- **Scope and source:** [PR #257](https://github.com/Raccoon-Office/Box-Agent/pull/257)
+  owns the implementation and [source protocol](https://github.com/Raccoon-Office/Box-Agent/blob/54e3e51fdb5abd44a760d44e72b070a8dbc8df09/docs/reasoning-configuration.md).
+  This companion record lands ahead of that implementation; it does not activate
+  or release the protocol. Read the source contract while the PR is pending,
+  then the repository's [thinking configuration](../reasoning-configuration.md).
+- **Native compatibility:** Optional ACP `reasoning_effort` accepts `fast`,
+  `medium`, `high`, `xhigh`, and `max`; omission retains the legacy boolean
+  selection. Provider adapters own native wire mapping and Anthropic response
+  headroom. Opus 4.7/4.8 also use adaptive thinking for legacy
+  `deep_think=true` without an explicit effort; only explicit non-Fast choices
+  add `output_config.effort`. Fast, utilities, and omitted disabled choices do
+  not request thinking. This model-specific format change must not be confused
+  with retaining the previous manual-budget request.
+- **Hosted contract:** ACP initialize advertises
+  `_meta.raccoon_thinking.protocol_version: 1`; hosts renegotiate it per process
+  before sending `_meta.raccoon_thinking_level` (`off`, `level_1` through
+  `level_5`). The native host validates `models[].params.raccoon_thinking` and
+  freezes `raccoonThinkingModels` in an authenticated model-profile revision.
+  That metadata, rather than a model-name guess or renderer flag, selects the
+  unified HTTP field. Explicit unmanaged entries keep native policy, including
+  when a unified preference was saved; managed unsupported entries omit both
+  native and unified controls. Missing/malformed capabilities do not enable
+  unified requests. Invalid, null, or mutually exclusive ACP fields fail with
+  `-32602` before workspace creation.
+- **Session and auxiliary boundary:** Store the original preference across
+  model switches, child clones, and smaller-window restores; derive each
+  request's supported value without mutating process defaults or the saved
+  choice. Read with the [context compression contract](../CONTEXT_COMPRESSION.md):
+  deferred model binding uses the new session preference, not the old client's.
+  Utilities and summaries do not inherit main-request thinking controls;
+  utility runs also keep memory disabled instead of restoring a process backend.
+- **Deployment and rollback:** `raccoon-lab` owns UI/persistence and authenticated
+  catalog profiles; the business backend and matching LiteLLM deployment own
+  unified-to-provider translation. Omitted preferences remain compatible with
+  older hosts; an older runtime without the advertised capability requires the
+  paired host to omit/reset the new preference or request an upgrade. Coordinate
+  rollback of runtime, host controls/profile metadata, and backend support;
+  do not leave a host requiring a capability the restored runtime lacks. No
+  existing session history or user data is rewritten by this protocol.
+- **Proof and remaining boundary:** Pinned source regression entry points are
+  [protocol/SDK wire tests](https://github.com/Raccoon-Office/Box-Agent/blob/54e3e51fdb5abd44a760d44e72b070a8dbc8df09/tests/test_unified_thinking.py),
+  [native effort/budget tests](https://github.com/Raccoon-Office/Box-Agent/blob/54e3e51fdb5abd44a760d44e72b070a8dbc8df09/tests/test_reasoning_effort.py),
+  and [catalog validation tests](https://github.com/Raccoon-Office/Box-Agent/blob/54e3e51fdb5abd44a760d44e72b070a8dbc8df09/tests/test_thinking_catalog_managed.py).
+  Existing disabled-policy, model-profile, session/input-budget, and utility
+  memory tests cover adjacent contracts. These anchors are not a claim that a
+  later Head or installed runtime passed. Rebuild, install, restart, fresh-task
+  desktop validation, and real provider acceptance remain separate release
+  checks; earlier runtime evidence cannot certify the main-synchronized Head.
+
+## Desktop-managed builtin Skill sources (PR #269)
+
+- [PR #269](https://github.com/Raccoon-Office/Box-Agent/pull/269) adds
+  `BOX_AGENT_BUILTIN_SKILLS_DIR` as a process-local builtin source override.
+  Unset hosts retain legacy config/package resolution. Explicit `BOX_AGENT_HOME`
+  profiles retain source containment; no shared config or user-directory migration
+  is required. See the [Skill source contract](../design/skill-engine.md#21-desktop-managed-builtin-skill-sources).
+- A regular manifest with `desktopManaged: true` opts into additional shared Tool
+  read-only protection. This extends the independent Skill guard retained by
+  [PR #264](#product-directory-defaults-and-bash-traversal-pr-264), without changing
+  its product-directory permissions. Move sources and destinations use possible
+  post-cd directories even with an absolute destination. Managed instruction reads
+  use the resolved source root rather than depending on directory names.
+- Proof anchors: `tests/test_builtin_skill_read_only.py`, `test_read_file_bytes.py`,
+  `test_tools.py`, `test_skill_loader.py` and `test_isolated_profile.py`. These are
+  regression entry points, not a statement that a specific Head or runtime passed.
+- The paired desktop must prepare/publish the source and pass the environment.
+  Its runtime must declare `builtin_skills_env_version: 1`; build, install, restart
+  and fresh live-task verification remain separate release checks. Rollback restores
+  the prior runtime and paired host source selection; existing user files remain.
+
+## Product directory defaults and Bash traversal (PR #264)
+
+- [PR #264](https://github.com/Raccoon-Office/Box-Agent/pull/264) changes the
+  shared filesystem default: actual Box-Agent package/data/runtime roots and
+  trusted host-provided client installation/data roots are read/write.
+  `BOX_AGENT_RUNTIME_ROOT`, `BOX_AGENT_CLIENT_ROOT` and
+  `BOX_AGENT_CLIENT_DATA_ROOT` carry absolute runtime facts. Filesystem roots,
+  the user home itself and its ancestors are not inferred product roots.
+- The maintainer explicitly accepts Bash access through logical product paths
+  and product symlinks to external files, including writes to application code
+  and data. This supersedes the physical-containment assumption for Bash
+  product-directory access. File tools retain canonical-target checks; the
+  existing bounded bundled Skill write guard and dangerous-command approval
+  remain separate. Read together with the
+  [Filesystem Policy](../FILESYSTEM_POLICY_PROTOCOL.md).
+- Restricted ACP sessions initialize the shared permission engine and default a
+  missing session workspace root to the actual workspace. CLI/ACP do not keep
+  separate copies of this filesystem policy.
+- Proof anchors: `tests/test_permissions.py`,
+  `tests/test_builtin_skill_read_only.py`, `tests/test_shell_inspection.py`,
+  `tests/test_acp.py` and `tests/test_session_adapter_assembly.py`. They cover
+  literal/variable/glob destinations (including destination links), directory copy/sync, env wrapper facts,
+  child shell scopes, outer double-quote versus child parameter expansion,
+  dangerous-command approval before launch, substitution timing and normal product writes. Exact-head
+  CI and review results belong to the PR; these anchors do not certify a later
+  commit or an installed client.
+- Client path propagation is a paired desktop change awaiting integration.
+  Source tests and Python sdist/wheel builds do not prove a native runtime
+  rebuild, installation, host restart or fresh live task. Old hosts retain
+  existing session grants and the Agent-owned default roots. No data migration
+  is required. Roll back this PR and, if integrated, the paired host startup
+  environment change.
+
+## MCP session correlation and redirect boundary (PR #238)
+
+- MCP tool calls propagate the active session ID in message metadata to Raccoon
+  endpoints and to the bundled web extractor; child runs inherit their parent
+  session ID unless explicitly overridden. SSE and Streamable HTTP attach the
+  session header only to eligible Raccoon `tools/call` POST requests. Private
+  deployment disables automatic remote MCP correlation.
+- Direct third-party MCP calls omit automatic correlation, but a cross-domain
+  307 or 308 redirect can forward the original POST body and its session
+  metadata even though the correlation header is omitted on that hop.
+- Runtime and bundled web-extract process must both be updated and restarted.
+  Reverting the change requires restoring the previous runtime and extractor.
+  Hosted downstream forwarding and installed-runtime behavior require separate
+  verification. See [host progress events](../integration/host-progress-events.md)
+  and `tests/test_mcp_session_header.py`, `tests/test_web_extract_server.py`,
+  and `tests/test_sub_agent_tool.py` for the contract and regression anchors.
+
+## Structured input and selection ownership (PR #246)
+
+- Agent validates and projects `input_context`, `selection_context`, and `database_context` for normal prompts, history edits, and injections. Source facts are data, not tool authorization; selection guidance distinguishes questions from requested edits.
+- Semantic context participates in turn and injection idempotency; prompts without new context retain the old fingerprint. Existing history is not rewritten. Hosts using structured context send the corresponding input facts; file attachments retain their existing representation.
+- Contract and proof entry points: [ACP SDK 0.12 integration](../integration/acp-sdk-0.12.md#2a输入事实与-agent-职责), `tests/test_input_context.py`, `tests/test_message_injections.py`, and `tests/test_acp_history_edit.py`. These are source references, not a claim of a test run or packaged-host acceptance.
+- Reverting the change requires coordinating the Agent and paired host input behavior; installed-runtime and real-model verification remain separate from source-level evidence.
+
+## 2026-11-07 — Actionable turn recovery after tool progress
+
+- The completion judge may return a bounded `next_action` hint with an incomplete
+  verdict. Recovery identifies that missing action; legacy boolean-only verdicts
+  fall back to the candidate response. Hints remain reference data and cannot
+  grant permissions, choose for the user, or expand the task.
+- Two recovery attempts are allowed between tool-progress outcomes. The existing
+  tool engine defines progress as a successful result with non-empty content,
+  excluding empty file searches. Failed or empty results do not renew recovery;
+  the second attempt directs the model to resume from the current state, preserve
+  completed work, and perform the first remaining action. When only verification
+  remains, it checks the existing result.
+  This is an execution signal, not proof that the whole task is complete.
+- The run's step and tool budgets still apply. Persistent incomplete responses
+  still report `TURN_COMPLETION_INCOMPLETE`; cancellation, manual decisions and
+  completion gates retain their existing behavior. CLI and ACP share the policy.
+- No public boolean judge API, host protocol, configuration or Session Log schema
+  changes. Packaged hosts require a runtime rebuild, restart and fresh-task check.
+- Regression coverage: `tests/test_turn_continuation.py` and
+  `tests/test_turn_continuation_thinking.py`.
+
+## 2026-11-02 — Incomplete file delivery and bounded recovery
+
+- Omitting `chunk_index` during an active `write_file` transaction now reports
+  the required next index and retains accepted chunks. Single-call writes still
+  omit chunk parameters; explicit conflicting retries retain their restart contract.
+- A capability-owned completion check blocks successful completion while an
+  attempted file write remains uncommitted, including after a discarded transaction
+  or interactive pause. It allows bounded repair and otherwise reports failure.
+- After automatic continuation or step budget exhaustion, a final incomplete
+  verdict reports `TURN_COMPLETION_INCOMPLETE`; a completed answer still succeeds.
+- `publish_artifact` requires non-empty `path` for publish/begin and `write_id`
+  for commit/abort, with parameter errors before filesystem access. Action-specific
+  checks stay in the tool entry point: its provider-facing schema keeps a flat
+  object root because model gateways reject top-level schema combinators.
+  Existing valid publication and generation transactions keep their behavior.
+- Source regression coverage: `test_file_tool_size_guard.py`,
+  `test_publish_artifact_tool.py`, `test_turn_continuation.py`, and `test_completion.py`.
+  Packaged behavior requires a runtime rebuild, host restart, and fresh task probe.
+
+## 2026-11-02 — Bounded parallel full-suite test runner
+
+- Preflight and GitHub CI share `general_review/ci/test.sh`: pytest-xdist selects
+  at most four CPU-based workers, groups by file and reports the 20 slowest
+  phases. The full selection, existing timeout exclusion and fail-fast gate
+  ordering are preserved. Focused pytest commands retain serial defaults.
+- ASR response test fixtures pin gzip timestamps so worker collection does not
+  produce clock-dependent parameter IDs; a clock-change regression covers it.
+- The existing xdist worker override can force serial execution with
+  `PYTEST_XDIST_AUTO_NUM_WORKERS=0`. No dependency or application runtime changes;
+  reverting the runner and its callers restores serial CI.
+- A macOS ARM64 comparison passed the same 9,238 tests and skipped the same 305:
+  576.17 seconds serial versus 180.83 seconds with four workers. Linux/Windows
+  timings and live provider/browser probes remain separate validation.
+
+## 2026-11-02 — Verification pages block extraction and request browser recovery
+
+- `web_extract` reports `WEB_VERIFICATION_REQUIRED` for the observed WeChat
+  verification screen, verification headings paired with challenge instructions,
+  and Cloudflare's documented [`cf-mitigated: challenge` header](https://developers.cloudflare.com/cloudflare-challenges/challenge-types/challenge-pages/detect-response/).
+  Detection precedes HTTP status handling, summarization and caching, so challenge
+  text is neither returned as article content nor cached as a successful read.
+  Text recognition ignores script/style/comment/template headings and requires
+  leading challenge instructions, preserving articles that quote verification
+  messages. Unclassified HTTP denials retain their existing behavior.
+- Shared routing and the MCP error direct the model to discover an available
+  browser and revisit the original URL, preserving explicit channel choices.
+  Human verification requires a visible page, user takeover and confirmation,
+  then a fresh read in the same browser. Unavailable browsers remain an explicit
+  blocker; permissions and access restrictions cannot be bypassed.
+- The standalone extractor does not own browser sessions: browser recovery is
+  model-directed through existing tools. Parser/MCP/prompt tests do not prove
+  live model compliance or site access. Consuming hosts need a runtime rebuild,
+  install, restart and fresh-task verification. No config, dependency or stored
+  data migration; reverting this change restores the previous extraction policy.
+
+## 2026-11-02 — DOCX reading selects Python before text tools
+
+- Shared file guidance routes `.docx` directly to `execute_code` with
+  `python-docx`, or an available managed Python through `bash` when the sandbox
+  tool is absent. Sessions without execution report the missing capability.
+  The `read_file` description also directs DOCX away from text reads before
+  the first call. Guidance covers paragraphs, tables and nullable styles.
+- This changes model-facing guidance, not parsers, tool results or permissions.
+  Prompt/schema tests do not prove live model compliance. Installed hosts need
+  a runtime rebuild, install and restart; revert the guidance to roll back.
+
+## 2026-11-02 — Single-walk recursive grep includes
+
+- `grep` routes `**/*.py` and shared literal-prefix forms such as
+  `src/app/**/*.{ts,tsx}` to native file types and negative sibling globs.
+  The search keeps its original cwd and recursive no-follow walker; no
+  positive whitelist overrides ignore files. These patterns need one content
+  search instead of file discovery plus repeated root walks.
+- The optimization accepts ASCII literal directory components and simple
+  basename globs using ASCII letters, digits, `._-` and `*`. Ambiguous prefix
+  files, complex patterns, oversized filters and tight Windows command lines
+  retain the bounded discovery/batch implementation described below.
+- Native fixed prefixes use actual platform directory boundaries: on POSIX,
+  a sibling named `src\file.py` is excluded from `src/**/*.py` rather than
+  treated as a virtual subpath. The fallback's legacy backslash normalization
+  is outside this optimization.
+- Tests cover single-process execution, ignore precedence, prefix siblings,
+  prefix-file collisions, symlink replacement and both execution paths. No
+  public arguments, dependencies, config or persistence changes. Source-only
+  checks do not update installed runtimes; revert this optimization to restore
+  discovery and batching for every recursive path include.
+
+## 2026-11-02 — Ripgrep selection and long-line previews
+
+- `glob` and `grep.include` preserve ripgrep character-class negation and
+  escaped literals during Python path filtering. Path includes select
+  non-ignored files before content search; unrelated oversized files no longer
+  make the selected results incomplete. Selected files become anchored literal
+  globs on a recursive search, preserving rg's no-follow behavior if files or
+  parent directories become symlinks after discovery. Selection uses the
+  ignore rules observed during discovery. File batches share one result limit
+  and timeout; pending candidates flush by batch age even during continuous
+  nonmatching discovery. Windows batches budget the fully escaped and quoted
+  command line, including the regex and UTF-16 size.
+  Early stops drain stdout, and cancellation closes both discovery and search.
+- Long-line grep previews retain the first match and its original character
+  column, with explicit truncation markers. Public arguments, configuration,
+  dependencies and stored-session formats are unchanged. Source regression
+  proof does not update installed hosts; runtime rebuild/install/restart and
+  live-task validation remain separate. Revert these search changes to roll back.
+
 ## 2026-10-14 — Transaction staging and truncation continuation (PR #212)
 
 - Change: [PR #212](https://github.com/Raccoon-Office/Box-Agent/pull/212),
@@ -107,6 +435,10 @@ decision, read those entries together.
 
 | Area | Affected paths or keywords | Current effective decision | Relationship | Details |
 | --- | --- | --- | --- | --- |
+| Windows ACP console interrupts | `run_acp_server`, `bash_tool.py`, `jupyter_tool.py` | Pipe-hosted Windows ACP ignores console Ctrl+C/Break via Win32 `SetConsoleCtrlHandler` + `SIG_IGN`; shell and kernel children get their own hidden console (`CREATE_NO_WINDOW`). | Runtime-only; no host contract change. | [Console interrupts](#windows-acp-console-interrupts) |
+| Session reasoning and hosted thinking | `llm/reasoning.py`, `model_profiles.py`, `reasoning_effort`, `raccoon_thinking_level`, `raccoonThinkingModels` | PR #257 adds isolated native effort and capability-gated hosted preferences; utilities retain disabled policy and unmanaged entries retain native routing. | Companion record precedes implementation; coordinates host/backend/runtime adoption and rollback, without changing existing data. | [PR #257 contract and rollout](#five-level-session-reasoning-and-unified-hosted-thinking-pr-257) |
+| Product directory access | `PermissionEngine`, `shell_inspection.py`, `BOX_AGENT_CLIENT_ROOT`, `BOX_AGENT_CLIENT_DATA_ROOT`, restricted ACP | Actual product roots default to read/write; Bash product symlink traversal is accepted while canonical file checks and recognized builtin Skill write guards remain. | Supersedes physical containment for Bash product access; paired desktop path propagation and runtime rollout remain separate. | [PR #264](#product-directory-defaults-and-bash-traversal-pr-264) |
+| ACP structured input | `input_context.py`, `selection_context`, `database_context`, history edit, `_inject` | Agent validates and projects host facts; semantic context participates in idempotency without granting tool access. | Paired host contract; prompts without new context retain their fingerprint. | [PR #246](#structured-input-and-selection-ownership-pr-246) |
 | Session/output directories | `params.cwd`, `artifact_mode`, `artifact_root_dir`, `BOX_AGENT_OUTPUT_DIR`, artifact scan, PPT, research | Session cwd is stable; legacy path selectors warn and are ignored; General-mode task folders are model-created file organization only. | Supersedes fixed per-session output-root behavior. | [2026-09-09 cwd-owned task organization](#2026-09-09--cwd-owned-task-organization-and-legacy-output-root-deprecation) |
 | Artifact transaction inputs and truncated replies | `artifact_publication.py`, `tools/engine/artifact_results.py`, `publish_artifact_tool.py`, `.box-agent-staging`, `loop_guards.py`, `truncation_continuation_text` | Root staging inputs never become deliverables; final committed paths use normal ownership rules. Runtime user-role continuation follows the received tail; complete last-line ASCII markers/paths suppress normal-stop truncation retries. | Hardens existing publication and truncation recovery; explicit length recovery remains unchanged. | [PR #212 boundaries and proof](#2026-10-14--transaction-staging-and-truncation-continuation-pr-212) |
 | Tool name aliases | `Tool.aliases`, `build_tool_name_index`, OpenClaw, Hermes | Compatibility names are execution-only, use canonical Box-Agent argument schemas, and fail closed on conflicts. | Built-in mappings complete the generic alias mechanism in `fad2436`. | [2026-08-20 built-in aliases](#2026-08-20--built-in-tool-name-compatibility-aliases) |
@@ -118,8 +450,9 @@ decision, read those entries together.
 | Tool invocation | `box_agent/tools/base.py`, `schema_validation.py`, `Tool.invoke` | Tool schemas and arguments fail closed before `execute()` is called. | Current at this baseline. | [PR #33](#2026-08-17--validate-tool-arguments-before-execution-pr-33) |
 | Image inspection | `inspect_images`, `vision_review`, canonical image blocks, structured image attachments, transient follow-up | Image inspection is instruction-driven and read-only; `proxy` returns utility-model text, while `native` uses a bounded one-request main-model overlay that never enters durable history. | PR #62 replaced `vision_review`; PR #76 is being rebased as an additive native strategy. | [PR #62](#2026-08-21--instruction-driven-image-inspection-pr-62), [PR #76](#2026-08-23--request-only-native-image-inspection-pr-76) |
 | Shell safety inspection | `shell_inspection.py`, `safety.py`, `bash_tool.py`, dangerous commands, DWS | Policy checks inspect shell structure and executable invocations while treating embedded-language bodies as data; bounded parsing fails closed for policy-relevant ambiguity. | Pending PR #63; must be reviewed as a security-boundary change. | [PR #63](#2026-08-21--structure-aware-shell-policy-inspection-pr-63) |
+| Compaction display notice | `SummarizationEvent`, ACP `context_compaction` | Committed compaction emits bounded optional metadata; hosts own display snapshots. | Adds to existing compression contracts; no replay backfill or data migration. | [2026-11-27 notice](#2026-11-27--context-compaction-display-notice) |
 | Context compression | `box_agent/core.py`, tool-call arguments, history summarization | Normal unsummarized history retains exact tool-call arguments; whole-history summarization remains a separate boundary. | Current at this baseline. | [PR #35](#2026-08-17--preserve-tool-call-arguments-in-normal-history-pr-35) |
-| Turn continuation judge | `turn_continuation.py`, `AgentLoopKernel`, `turn_continuation_judge`, `request_user_decision` | The auxiliary judge evaluates an isolated copy of the already-appended transcript, with only read-only runtime facts; it cannot mutate main history. Provider/client timeout remains authoritative, while caller cancellation or new user input interrupts the auxiliary request. | Hardens the existing model-guided continuation behavior without a public protocol or Session Log migration. | [PR #161](#2026-09-21--continuation-judge-transcript-isolation-and-timeout-authority-pr-161) |
+| Turn end (former continuation judge) | `AgentLoopKernel`, text-only final replies | A reply without tool calls ends the turn; no auxiliary judge request is made. | Removes the PR #161 judge and its `TURN_COMPLETION_*` error codes. | [2026-11-30 removal](#2026-11-30--remove-the-turn-continuation-judge-pr-337) |
 | Agent kernel and plugin composition | `box_agent/kernel/`, `box_agent/plugins/`, `composition.py`, `KernelServices`, `AgentLoopKernel`, `PluginHost` | ACP/CLI public entry points keep their signatures while the shared loop consumes an immutable Port bundle resolved by an explicit startup-static plugin host. | Pending implementation; reorganizes ownership without adding discovery, hot reload, or a protocol migration. | [2026-09-03 kernel/plugin boundary](#2026-09-03--stable-kernel-and-static-plugin-composition) |
 | Hook dispatch and static providers | `hook_bus.py`, `kernel/hook_types.py`, `plugins/hooks.py`, HookDispatchPort, HookProviderPort | One frozen bus per Run dispatches lifecycle observers, tool-argument decisions and visible-result decisions; cleanup finishes before plugin disposal. | Extends static plugin composition and the Tool Engine execution seam while preserving legacy hooks, context ownership and Session Log contracts. | [2026-09-10 HookBus](#2026-09-10--run-scoped-hookbus-and-static-hook-providers), [kernel/plugin boundary](#2026-09-03--stable-kernel-and-static-plugin-composition), [Tool Engine](#2026-09-09--tool-engine-ownership-and-local-discovery) |
 | MCP deferred loading | `mcp_tool_catalog.py`, `mcp_tool_search.py`, `tool_search` | Ordinary MCP schemas are hidden by default until session-scoped activation; `alwaysLoad` remains eager. | Current; later research hardening may also apply to research paths. | [PR #31](#2026-08-17--deferred-mcp-catalog-and-session-exposure-pr-31), [later hardening](#other-target-branch-changes-after-or-adjacent-to-those-prs) |

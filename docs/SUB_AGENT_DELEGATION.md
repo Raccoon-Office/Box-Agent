@@ -185,8 +185,14 @@ tool_limits:
 
 Callers may request smaller `budget.max_steps` and `budget.max_tool_calls`.
 Values above the configured limits are clamped. `budget` must be a JSON object,
-not serialized JSON text. `sub_agent_token_limit` independently bounds the
-child context.
+not serialized JSON text. By default, each child derives its safe input budget
+after routing using its selected model's capabilities and the main agent's
+formula, `int(0.8 * (context_window - min(max_output_tokens, 20_000)))`.
+Skill preflight, the general loop and prefetched batch requests
+share that budget. An explicit positive `sub_agent_token_limit` remains an
+optional cap; omitted or `null` means automatic. Models without window metadata
+fall back to the main configuration's default safe input budget; this is a
+compatibility fallback, not a declaration of the unknown model's capacity.
 
 Recoverable artifact workflows keep two ledgers. A parent `sub_agent` call
 counts once against the parent workflow's `max_tool_calls`; the child's
@@ -194,6 +200,23 @@ internal tool calls count only against the workflow's separate
 `max_delegated_tool_calls` aggregate. Exhausting delegated work blocks new
 sub-agents but preserves the parent's completion reserve for merge, QA, and
 delivery.
+
+## Wrapping up timed parallel work
+
+The standard runtime bounds a parallel batch at 30 minutes by default. At 25
+minutes active children receive a wrap-up signal. They stop taking on new work
+at a safe execution boundary. A child that is still busy at the deadline is
+cancelled. Completed sibling results remain available. Overrides reserve the
+smaller of five minutes or one sixth of the configured limit for wrap-up.
+
+For resumable work, give a general-loop delegation distinct `work_items` with
+an `id` and `task` for each independently verifiable item. The child records
+finished items using its local `sub_agent_checkpoint` tool. A handoff includes
+checkpointed results, confirmed workspace outputs, and pending item IDs. Use its
+`resume_from` reference once in the same running parent session to delegate only
+those pending items under the original scope. For a delegation without a list
+of work items, verify the recorded outputs and identify remaining work before
+delegating again.
 
 ## Diagnostics
 
@@ -205,6 +228,8 @@ Successful `ToolResult.raw_output` includes:
 - derived constraints and applied defaults
 - normalized `files` and effective budget
 - model/tool-call counts, usage, and model-routing diagnostics
+
+General-loop results also report `stop_reason` when available. A fatal child error or an `error`, `cancelled`, or `interrupted` stop returns `success: false`, even if partial output exists; the output is preserved along with the error and available error code/category/details. Nonfatal step/output limits and waiting for user input retain their existing result semantics.
 
 Pre-execution failures use `type: sub_agent_delegation_error` with a stable
 `code`, `retryable`, `invalid_fields`, and correction metadata where relevant.
