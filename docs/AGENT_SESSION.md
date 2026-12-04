@@ -240,6 +240,31 @@ box-agent goal status --session-id report-work
 box-agent goal progress "Inputs checked" --session-id report-work
 ```
 
+#### Decisions in task mode
+
+`--task` runs unattended, so no host renders `request_user_decision` cards or
+runs their countdown. The CLI sets `SessionOptions.auto_resolve_decisions`, and
+a decision whose timeout default the tool policy already allows is submitted
+immediately: the model receives a `[HOST_USER_DECISION_RESPONSE]` with
+`trigger: "timeout"` and continues in the same turn. The policy allows this only
+when the call supplies a default option and a 10–120 second timeout, declares
+`risk_level: "low"`, `reversible: true` and `preserves_user_intent: true`, and
+the `decision_kind` is not sensitive (for example `publish`, `payment`,
+`permission` or `delete`). For instance, the presentation skill's mode and
+outline cards proceed with their recommended option.
+
+Any other decision, and `request_user_input`, still ends the run. The CLI then
+prints the resume command on stderr, and `--json` reports
+`runStatus: "waiting_for_user"`; the exit code stays 0. Answer by resuming the
+session with the reply as the next task:
+
+```bash
+box-agent --resume report-work --task "design"
+```
+
+ACP and the Python SDK leave `auto_resolve_decisions` off; their hosts render
+the card and own the countdown.
+
 `SessionLog.open_or_create(..., prepare_resume=False)` lets shared session
 preparation validate current Skill sources before repairing interrupted calls.
 `SessionOptions.resume_session_log` enables this ordering. CLI restores strictly;
