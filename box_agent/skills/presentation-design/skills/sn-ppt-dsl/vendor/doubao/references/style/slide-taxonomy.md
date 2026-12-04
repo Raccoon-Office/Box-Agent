@@ -108,6 +108,14 @@
 
 
 ## 图形选型通用规则
+
+以下 `<SKILL_ROOT>` 指加载 `sn-ppt-dsl` 时返回的绝对 Skill 根目录（包含该技能的 `SKILL.md`），不是项目目录或本参考文件所在目录。Python 函数从其 `vendor/doubao/scripts` 目录导入，保持当前项目工作目录不变。
+
 - ** 用户要的是简单的 PPT 或数据关系 **→ 原生 `<chart>`**：柱 / 条 / 折线 / 面积 / 饼 / 雷达 / 组合。照抄范例 [`../xml/slides_chart_demo.xml`](../xml/slides_chart_demo.xml)；具体视觉规格（配色、去除默认装饰、数据标签、坐标轴）以所选场景文档为准。
-- ** 用户要的是专业、好看、高端的 PPT 或原生图表不支持 **→ 16 张 SVG 专业图**：**动手前先跑** `python3 -c "from scripts.gen_svg_charts import chart_help; print(chart_help())"` 一次拿完整调用范式总览（也可 `chart_help(slug)` 拿单张详情；本场景偏好哪几张见对应场景文档「常用 SVG 图」。
+- ** 用户要的是专业、好看、高端的 PPT 或原生图表不支持 **→ 16 张 SVG 专业图**：动手前先用以下命令一次拿完整调用范式总览；也可在导入后调用 `chart_help(slug)` 拿单张详情。本场景偏好哪几张见对应场景文档「常用 SVG 图」。
+
+  ```bash
+  python -c "import sys; sys.path.insert(0, sys.argv[1]); from gen_svg_charts import chart_help; print(chart_help())" "<SKILL_ROOT>/vendor/doubao/scripts"
+  ```
+
 - **并列要点、单一数字、纯文字论证 → 不用图**：走所选场景文档的排版语言（大数字、极细线段、字号差、留白），不为了"有图"硬塞。

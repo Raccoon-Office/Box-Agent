@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -320,11 +321,13 @@ def parse_cli_args(argv: list[str]) -> tuple[str | None, dict[str, Any]]:
 
 
 def print_usage() -> None:
+    path = str(Path(__file__).resolve())
+    command = f'python "{path}"' if sys.platform == "win32" else shlex.join(["python", path])
     usage = [
         "Usage:",
-        "  python3 iconpark_tool.py search --query <text> [--category <Category>] [--limit 8]",
-        "  python3 iconpark_tool.py resolve --name <name|iconType>",
-        "  python3 iconpark_tool.py list-categories",
+        f"  {command} search --query <text> [--category <Category>] [--limit 8]",
+        f"  {command} resolve --name <name|iconType>",
+        f"  {command} list-categories",
     ]
     print("\n".join(usage), file=sys.stderr)
 

@@ -50,7 +50,7 @@
 
 素材可跨页复用，但检查每次引用是否承担明确作用。重复整张氛围图会削弱页面节奏；适合时使用有意义的局部近景、另一观察角度或对应证据图，不为增加变化而强求每页生图。素材到位后逐页核对大纲要求的特征是否看清，结论不能由程序的“图片存在”检查替代。
 
-搜图调用宿主能力或同级 `sn-ppt-design-tools/scripts/image_search.py`，从结果页核对来源及许可后再用 `fetch_image.py` 保存到当前任务 `assets/`。生图调用宿主能力或 `sn-ppt-design-tools/scripts/image_generate.py`，提示词放在任务 `assets/`；使用当前已配置的模型，无需新接口。按照 [能力选择规则](../../sn-ppt-design-tools/references/capability-policy.md) 处理失败，不静默把一种图片用途换成另一种。
+搜图调用宿主能力或同级素材工具的 `"<TOOLS_SKILL_ROOT>/scripts/image_search.py"`，从结果页核对来源及许可后再用同目录的 `fetch_image.py` 保存到当前任务 `assets/`。生图调用宿主能力或 `"<TOOLS_SKILL_ROOT>/scripts/image_generate.py"`；`TOOLS_SKILL_ROOT` 是 sn-ppt-design-tools 加载回执中的实际绝对根目录，不是当前任务目录。提示词放在任务 `assets/`；使用当前已配置的模型，无需新接口。按照 [能力选择规则](../../sn-ppt-design-tools/references/capability-policy.md) 处理失败，不静默把一种图片用途换成另一种。
 
 `assets/sources.json` 是图片来源清单，不是第二套页面格式。每张 XML 引用的图片登记一条，`file` 使用 `assets/` 下的相对文件名：
 

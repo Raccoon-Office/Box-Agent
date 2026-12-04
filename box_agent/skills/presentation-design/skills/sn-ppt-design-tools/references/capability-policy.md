@@ -16,11 +16,12 @@
 
 ## 路径
 
-各 PPT Skill 从自己的 `SKILL_DIR` 取得同级 skills 目录：
-
-```text
-PPT_TOOLS_DIR = dirname(SKILL_DIR)/sn-ppt-design-tools
-```
+`TOOLS_SKILL_ROOT` 是 `sn-ppt-design-tools` 的实际绝对根目录，即其加载回执中的
+**Skill Root Directory**，也是该模块 `SKILL.md` 所在目录。已加载时复用该路径。
+从其他 PPT Skill 定位它时，以当前技能的实际根目录的父目录找到同级
+`sn-ppt-design-tools`，而不是从项目工作目录拼接；独立包以其实际模块名为准。
+命令写为 `python3 "<TOOLS_SKILL_ROOT>/scripts/web_search.py" ...`，将占位符替换为
+完整路径并保留引号。这个约定不会自动设置 shell 环境变量。
 
 `sn-ppt-design-tools` 随 PPT 整包交付，不检查“是否安装”，也不扫描其他仓库位置。
 
@@ -52,6 +53,6 @@ PPT_TOOLS_DIR = dirname(SKILL_DIR)/sn-ppt-design-tools
 - 场景插画需要生成时，图片生成按 `native generation -> bundled generation -> none` 处理；两层都不可用或失败时，说明缺口并调整页面，不能悄悄用程序绘制的场景 SVG 代替。只有输出 Skill 重新判断图片用途、核对来源与授权后，才能明确改用合适的现成图片。
 - 用户提供的合适图片优先。原生形状和 SVG 适合流程、图标、结构与数据示意；不以对象名称决定来源，例如“荷花”既可能需要实拍，也可能需要氛围插画。
 
-搜图和生图只提供 XML 中引用的局部素材。将宿主生成或附件提取的图片归入素材目录时，在同一次素材整理命令内运行同级 sn-ppt-dsl 的 `scripts/review_image.py DECK_DIR`，用返回的 inspect 路径看图。备用下载和生图脚本直接返回 inspect。实际图片及其来源要写入 `assets/sources.json`，搜索图片记录来源页与许可，生图记录模型与提示词文件，不记录密钥。所有设计风格统一由 XML 编译成 PPTX，不用整页图片打包替代页面源文件。
+搜图和生图只提供 XML 中引用的局部素材。将宿主生成或附件提取的图片归入素材目录时，在同一次素材整理命令内运行 `python "<DSL_SKILL_ROOT>/scripts/review_image.py" "<DECK_DIR>"`；`DSL_SKILL_ROOT` 是同级 sn-ppt-dsl 的实际根目录，用返回的 inspect 路径看图。备用下载和生图脚本直接返回 inspect。实际图片及其来源要写入 `assets/sources.json`，搜索图片记录来源页与许可，生图记录模型与提示词文件，不记录密钥。所有设计风格统一由 XML 编译成 PPTX，不用整页图片打包替代页面源文件。
 
 无图片时必须重新组织版式，不保留空图片框、破图、占位图或“待生成”文字。
