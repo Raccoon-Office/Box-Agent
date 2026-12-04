@@ -28,6 +28,8 @@ provider: "anthropic"
 
 # Image history remains in context while the complete provider request fits
 # within 30 MB (or a smaller configured provider limit).
+# Explicit agent.image_context.keep_rounds / max_encoded_bytes values still apply;
+# leave them unset or null to use request-size-only retention.
 
 # ===== Browser and Computer Use (Optional) =====
 # Native macOS CUA REPL requires a matching pinned Driver.

@@ -9,7 +9,8 @@ The two mechanisms are deliberately separate. Tool-result storage is lossless at
 
 Images use a session-owned attachment store and request-only projections.
 Uploads, native image inspection and persisted CUA screenshots share a 30 MB
-request-body budget. Session Log records image references and delivery state.
+request-body budget. Explicit legacy round or encoded-byte limits still apply.
+Session Log records image references and delivery state.
 See [Image context](IMAGE_CONTEXT.md) for eviction order and recovery.
 
 Summary preflight reuses applicable API usage from the same route. An input count reported for the rejected main request takes precedence over earlier response usage. New instructions, images and tool schemas contribute their local token cost multiplied by the route’s calibration ratio. Trimming and retries retain the measurement and apply the net change in projected input, even after the message carrying usage has been cut. If the summary service reports a newer input count, the next retry uses that count and excludes the discarded summary output. With no applicable usage, and after compaction until fresh usage arrives, the runtime uses the calibrated local estimate of the complete request. For a known window it reserves 1,024 tokens of framing headroom and requires room for at least `min(8192, configured_output)` output tokens. The request and its instruction both use `max_tokens = min(configured_output, window − input − 1024)`. Tightening this number triggers another measurement of the rendered request. Clients with fixed output limits need room for the entire configured output. An undeclared output cap defaults to 8,192. With an unknown window, preflight uses the supplied session input limit.
@@ -51,8 +52,9 @@ tool finishes
 
 ## Native image input
 
-The runtime selects native inspection when the current model declares image
-support. Other models use the configured proxy and receive text. Capability
+When no legacy strategy is explicit, the runtime selects native inspection
+when the current model declares image support. Other models use the configured
+proxy and receive text. Capability
 resolution checks explicit declarations, current-model catalog tags and then
 the maintained model-name allowlist.
 

@@ -30,6 +30,7 @@ from .schema import Message
 
 _IMAGE_BLOCK_TYPES = {"input_image", "image", "image_url"}
 _REQUEST_LIMIT_NOTE = "[Media removed: request limit."
+RETENTION_LIMIT_REASONS = frozenset({"provider_body_limit", "encoded_byte_budget", "round_limit"})
 _REREAD_GUIDANCE = (
     "This makes room for newer images. Re-reading resends the retained images and can push others out. "
     "Re-read only the specific images you still need."
@@ -233,7 +234,7 @@ class ImageContext:
             if (
                 ref.get("evicted")
                 and (not ref.get("delivered") or (
-                    ref.get("evictionReason") == "provider_body_limit" and not ref.get("anchored")
+                    ref.get("evictionReason") in RETENTION_LIMIT_REASONS and not ref.get("anchored")
                 ))
                 and not ref.get("noticeDelivered")
                 and ref.get("evictionReason") != "superseded_by_newer_inspection"
@@ -505,7 +506,7 @@ class ImageContext:
             evicted.append({"imageId": ref["imageId"], "reason": reason,
                             "neverDelivered": not ref.get("delivered", False)})
             unowned_budget_notice = (
-                reason == "provider_body_limit" and not ref.get("anchored")
+                reason in RETENTION_LIMIT_REASONS and not ref.get("anchored")
                 and ref["imageId"] not in message_image_ids
             )
             if not suppress_notice and (not ref.get("delivered", False) or unowned_budget_notice):
@@ -546,6 +547,10 @@ class ImageContext:
                 ref["imageId"] not in message_image_ids
             ):
                 continue
+            if (self.config.keep_rounds is not None
+                    and request_round - ref.get("createdRound", request_round) >= self.config.keep_rounds):
+                evict(ref, "round_limit")
+                continue
             if ref["imageId"] in overlay_inspections:
                 target_key = self._inspect_target_key(ref)
                 latest = latest_inspect_entry.get(target_key) if target_key is not None else None
@@ -571,6 +576,12 @@ class ImageContext:
 
         # Stable age across edited continuations; equal rounds keep registration order.
         candidates.sort(key=lambda ref: ref.get("createdRound", request_round))
+        if self.config.max_encoded_bytes is not None:
+            encoded_bytes = sum(ref.get("base64Bytes", 0) for ref in candidates)
+            while candidates and encoded_bytes > self.config.max_encoded_bytes:
+                ref = candidates.pop(0)
+                encoded_bytes -= ref.get("base64Bytes", 0)
+                evict(ref, "encoded_byte_budget")
         victims, sizes = _removal_order(candidates, messages)
         available_refs = {ref["imageId"]: ref for ref in candidates}
         raw_images = {key for key in sizes if isinstance(key, tuple)}
@@ -598,6 +609,16 @@ class ImageContext:
                 ref[key] = block[key]
             block["preserve_image_bytes"] = True
             hydrated[ref["imageId"]] = (ref, block)
+        # Older sidecars can omit encoded sizes; enforce explicit limits on
+        # verified archive bytes too, before any provider request is rendered.
+        if self.config.max_encoded_bytes is not None:
+            encoded_bytes = sum(block["base64Bytes"] for _, block in hydrated.values())
+            for image_id in list(hydrated):
+                if encoded_bytes <= self.config.max_encoded_bytes:
+                    break
+                ref, block = hydrated.pop(image_id)
+                encoded_bytes -= block["base64Bytes"]
+                evict(ref, "encoded_byte_budget")
         victims = deque(key for key in victims if isinstance(key, tuple) or key in hydrated)
         removals = {ref["imageId"]: self._notice(ref, ref.get("evictionReason", "unavailable"))
                     for ref in self.images if ref.get("evicted")}

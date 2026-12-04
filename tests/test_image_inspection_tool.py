@@ -286,33 +286,58 @@ async def test_schema_exposes_only_paths_and_question_and_legacy_arguments_work_
 
     class Guard:
         async def acheck(self, tool_name, arguments, permission):
-            assert arguments == {"image_paths": ["slide.png"], "question": "Describe it."}
+            assert arguments == {"image_paths": ["slide.png"], "question": "Describe it.", "strategy": "proxy"}
             return None, frozenset()
 
     (tmp_path / "slide.png").write_bytes(_ONE_PIXEL_PNG)
     tool = _tool(tmp_path, native_supported=True)
-    assert set(tool.parameters["properties"]) == {"image_paths", "question"}
+    assert set(tool.to_schema()["input_schema"]["properties"]) == {"image_paths", "question"}
+    assert set(tool.to_openai_schema()["function"]["parameters"]["properties"]) == {"image_paths", "question"}
     result = await invoke_tool_once(
         tool, {"image_paths": ["slide.png"], "instruction": "Describe it.", "strategy": "proxy"},
         ToolInvocationContext(chat_references=Guard()),
     )
-    assert result.success and result.image_context_eligible
-    assert tool.llm.calls == 0
+    assert result.success and not result.image_context_eligible
+    assert tool.llm.calls == 1
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("capability", [False, None])
-async def test_legacy_native_strategy_cannot_override_text_or_unknown_main_model(tmp_path, capability):
+@pytest.mark.parametrize("entrypoint", ["execute", "invoke"])
+async def test_legacy_native_strategy_rejects_text_or_unknown_main_without_calling_proxy(tmp_path, capability, entrypoint):
     (tmp_path / "slide.png").write_bytes(_ONE_PIXEL_PNG)
     main = SimpleNamespace(model="sn-glm-5-3", capabilities={"image_input": capability})
     proxy = FakeVisionLLM()
     tool = _tool(tmp_path, proxy, native_supported=True, native_capability_llm=main)
-    result = await tool.invoke({
+    arguments = {
         "image_paths": ["slide.png"], "instruction": "Describe it.", "strategy": "native",
-    })
-    assert result.success and not result.image_context_eligible
-    assert result.content == proxy.content
-    assert proxy.calls == 1
+    }
+    result = await (tool.execute(**arguments) if entrypoint == "execute" else tool.invoke(arguments))
+    assert not result.success and "IMAGE_NATIVE_UNSUPPORTED" in result.error
+    assert proxy.calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entrypoint", ["execute", "invoke"])
+@pytest.mark.parametrize("strategy", ["native", "proxy"])
+async def test_legacy_explicit_strategy_keeps_the_selected_image_recipient(tmp_path, entrypoint, strategy):
+    (tmp_path / "slide.png").write_bytes(_ONE_PIXEL_PNG)
+    main = FakeVisionLLM()
+    main.model, main.api_base = "main-vision", "https://main-provider.test"
+    main.capabilities = {"image_input": True}
+    proxy = FakeVisionLLM()
+    proxy.model, proxy.api_base = "proxy-vision", "https://proxy-provider.test"
+    tool = _tool(tmp_path, proxy, native_capability_llm=main)
+    arguments = {"image_paths": ["slide.png"], "instruction": "Describe it.", "strategy": strategy}
+    result = await (tool.execute(**arguments) if entrypoint == "execute" else tool.invoke(arguments))
+    assert result.success, result.error
+    assert main.calls == 0
+    if strategy == "proxy":
+        assert proxy.calls == 1 and result.image_context_eligible is False
+        assert result.content == proxy.content
+    else:
+        assert proxy.calls == 0 and result.image_context_eligible is True
+        assert result.image_content
 
 
 @pytest.mark.asyncio
@@ -404,7 +429,7 @@ async def test_omitted_image_strategy_uses_tags_before_model_allowlist(
 
 
 @pytest.mark.asyncio
-async def test_rebound_main_model_determines_mode_even_with_legacy_proxy_argument(tmp_path):
+async def test_rebound_main_model_changes_automatic_mode_but_preserves_explicit_proxy(tmp_path):
     (tmp_path / "slide.png").write_bytes(_ONE_PIXEL_PNG)
     proxy = FakeVisionLLM()
     main = SimpleNamespace(capabilities={"image_input": False})
@@ -413,8 +438,8 @@ async def test_rebound_main_model_determines_mode_even_with_legacy_proxy_argumen
     assert not (await tool.invoke(arguments)).image_context_eligible
     main.capabilities = {"image_input": True}
     assert (await tool.invoke(arguments)).image_context_eligible
-    assert (await tool.invoke({**arguments, "strategy": "proxy"})).image_context_eligible
-    assert proxy.calls == 1
+    assert not (await tool.invoke({**arguments, "strategy": "proxy"})).image_context_eligible
+    assert proxy.calls == 2
 
 
 @pytest.mark.asyncio

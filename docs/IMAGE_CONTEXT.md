@@ -3,11 +3,14 @@
 The CLI, ACP and Python Agent use the same image policy. OpenAI and Anthropic
 requests can contain up to 30,000,000 bytes of serialized UTF-8 JSON, including
 messages, tool definitions, image data and provider framing. A lower configured
-gateway limit also applies. The number of images and elapsed inference rounds
-do not trigger eviction. The legacy `agent.image_context.keep_rounds` and
-`max_encoded_bytes` settings are accepted when loading older configurations
-and have no effect on retention. A single `inspect_images` call still accepts
-up to 20 local paths.
+gateway limit also applies. With no explicit retention limits, the number of
+images and elapsed inference rounds do not trigger eviction. Explicit
+`agent.image_context.keep_rounds` and `max_encoded_bytes` settings still enforce
+their round and encoded-image-byte limits, including configurations created
+before this change. Neither limit is set by default. Administrators can remove
+an explicit limit or set it to `null` to adopt request-size-only retention;
+upgrading never silently discards an existing limit. A single `inspect_images`
+call still accepts up to 20 local paths.
 
 ## Files and version-one event metadata
 
@@ -98,11 +101,18 @@ in memory for both native and proxy inspection, preserving transparency and
 leaving the source file intact. Animated WebP is inspected using its first
 frame.
 
-`inspect_images` checks the current main-model capability on every invocation:
+Without an explicit legacy strategy, `inspect_images` checks the current
+main-model capability on every invocation:
 confirmed image support selects native, while a text-only or unknown main
 model uses the configured vision proxy. The model supplies `image_paths` and
 `question`. Proxy analysis is an ordinary text tool result.
 Its archived images are ineligible for projection into the main model.
+Existing `instruction` callers remain compatible. An explicit legacy
+`strategy="proxy"` still sends images only to the configured vision proxy;
+`strategy="native"` still requires confirmed main-model image support and
+returns `IMAGE_NATIVE_UNSUPPORTED` without calling a proxy when unavailable.
+Those legacy fields are accepted at invocation but omitted from newly
+advertised provider schemas. A model rebind never overrides an explicit choice.
 A switch to a text-only binding excludes pixels while retaining the history
 and archived files.
 

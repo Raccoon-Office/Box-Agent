@@ -74,9 +74,9 @@ def provider(tmp_path, monkeypatch):
             thread.join()
 
 
-def _model(provider, vision, *, max_request_body_bytes=None):
+def _model(provider, vision, *, max_request_body_bytes=None, model="fixture-main"):
     llm = LLMClient(provider=LLMProvider.OPENAI, api_base=provider.url, api_key="test",
-                    model="fixture-main", max_output_tokens=1000,
+                    model=model, max_output_tokens=1000,
                     max_request_body_bytes=max_request_body_bytes)
     llm.auto_model_candidates = (
         {"model": llm.model, "tags": ["vision" if vision else "code"], "abilityLevel": 4},
@@ -85,14 +85,14 @@ def _model(provider, vision, *, max_request_body_bytes=None):
     return llm
 
 
-def _agent(workspace, llm, log):
+def _agent(workspace, llm, log, *, image_context=None):
     tools = []
     add_workspace_tools(tools, ToolConfig(), workspace, allow_full_access=False, llm=llm,
                         output=lambda *_: None)
     inspector = next(tool for tool in tools if tool.name == "inspect_images")
     return Agent(llm_client=llm, system_prompt="Inspect the supplied images.", tools=[inspector],
                  session_log=log, workspace_dir=str(workspace), enable_builtin_tools=False,
-                 deferred_mcp_loading_enabled=False, max_steps=4)
+                 deferred_mcp_loading_enabled=False, max_steps=4, image_context=image_context)
 
 
 def _tool_call(call_id, name, arguments, *, index=0):
@@ -183,6 +183,42 @@ async def test_text_only_main_receives_proxy_answer_as_ordinary_tool_result(tmp_
     assert all(not _urls(request["messages"]) for request in provider.main)
     tool, = [m for m in after_inspect["messages"] if m["role"] == "tool"]
     assert tool["tool_call_id"] == "read" and tool["content"] == PROXY_FINDING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy, vision", [("proxy", True), ("native", False), ("native", True)])
+async def test_legacy_explicit_recipient_is_preserved_at_the_provider_boundary(tmp_path, provider, strategy, vision):
+    raw = _png("green")
+    (tmp_path / "chart.png").write_bytes(raw)
+    provider.steps.extend([_tool_call("read", "inspect_images", {
+        "image_paths": ["chart.png"], "instruction": "Describe the chart.", "strategy": strategy,
+    }), "Finished."])
+    llm = _model(provider, vision=vision)
+    proxy_llm = _model(provider, vision=True, model="fixture-proxy")
+    try:
+        with closing(SessionLog.create(tmp_path / "logs", session_id="legacy-recipient", cwd=tmp_path)) as log:
+            agent = _agent(tmp_path, llm, log)
+            inspector = agent.tools["inspect_images"]
+            inspector._proxy_llm_resolver = lambda: proxy_llm
+            agent.add_user_message("Inspect the chart using the requested recipient.")
+            await _run(agent)
+    finally:
+        await llm.aclose()
+        await proxy_llm.aclose()
+    first, after = provider.main
+    schema = next(tool["function"]["parameters"] for tool in first["tools"]
+                  if tool["function"]["name"] == "inspect_images")
+    assert set(schema["properties"]) == {"image_paths", "question"}
+    if strategy == "proxy":
+        proxy, = provider.proxy
+        assert _urls(proxy["messages"]) == [_wire_url(raw)]
+        assert all(not _urls(request["messages"]) for request in provider.main)
+    elif vision:
+        assert not provider.proxy and _urls(after["messages"]) == [_wire_url(raw)]
+    else:
+        assert not provider.proxy and all(not _urls(request["messages"]) for request in provider.main)
+        assert any("IMAGE_NATIVE_UNSUPPORTED" in _text(message)
+                   for message in after["messages"] if message["role"] == "tool")
 
 
 @pytest.mark.asyncio
@@ -367,6 +403,35 @@ async def test_30mb_wire_limit_removes_an_older_real_upload_when_only_two_images
     old_upload = next(m for m in after if "Remember the first color." in _text(m))
     _assert_seen_notice(_text(old_upload))
     assert any(m.get("content") == "The first image is blue." for m in after)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", ["rounds", "bytes"])
+async def test_explicit_image_limits_bound_real_uploads_at_the_provider_boundary(tmp_path, provider, limit):
+    from box_agent.config import ImageContextConfig
+
+    raw = _png("blue")
+    config = (ImageContextConfig(keep_rounds=1) if limit == "rounds" else
+              ImageContextConfig(max_encoded_bytes=4 * ((len(raw) + 2) // 3) - 1))
+    provider.steps.extend(["Initial response.", "Continue from the written findings."])
+    llm = _model(provider, vision=True)
+    try:
+        with closing(SessionLog.create(tmp_path / "logs", session_id="explicit-limit", cwd=tmp_path)) as log:
+            agent = _agent(tmp_path, llm, log, image_context=config)
+            agent.add_user_message(_upload("Inspect this image.", raw))
+            await _run(agent)
+            if limit == "rounds":
+                agent.add_user_message("Continue without rereading.")
+                await _run(agent)
+            ref, = log.replay().images
+            assert ref["evictionReason"] == ("round_limit" if limit == "rounds" else "encoded_byte_budget")
+            assert log.replay().messages == agent.messages[1:]
+    finally:
+        await llm.aclose()
+    assert not provider.proxy
+    assert [_urls(request["messages"]) for request in provider.main] == (
+        [[_wire_url(raw)], []] if limit == "rounds" else [[]]
+    )
 
 
 @pytest.mark.asyncio

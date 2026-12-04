@@ -248,7 +248,7 @@ class ExternalMemoryConfig(BaseModel):
 
 
 class ImageContextConfig(BaseModel):
-    """Legacy YAML fields. Image retention now follows the full request size."""
+    """Optional explicit retention limits, in addition to the full request size."""
 
     keep_rounds: int | None = Field(default=None, gt=0, strict=True)
     max_encoded_bytes: int | None = Field(default=None, gt=0, strict=True)

@@ -1036,8 +1036,8 @@ def test_seeded_excluded_image_keeps_its_pending_not_delivered_notice(tmp_path):
     log.close()
 
 
-def test_more_than_five_images_remain_visible_across_rounds_with_legacy_limits():
-    context = ImageContext(config=ImageContextConfig(keep_rounds=1, max_encoded_bytes=1))
+def test_more_than_five_images_remain_visible_across_rounds_without_explicit_limits():
+    context = ImageContext()
     message = Message(role="user", content="Compare these six images")
     refs = context.register(message, [image_block()] * 6, source="user_upload")
     for _ in range(4):
@@ -1045,6 +1045,58 @@ def test_more_than_five_images_remain_visible_across_rounds_with_legacy_limits()
         assert len(image_blocks(request.messages)) == 6
         assert request.manifest["evicted"] == []
         context.mark_response(Message(role="assistant", content="Comparison"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", ["rounds", "bytes"])
+async def test_explicit_yaml_image_limits_still_bound_requests_after_upgrade_and_restart(tmp_path, limit):
+    block = image_block()
+    yaml = tmp_path / "config.yaml"
+    value = "keep_rounds: 1" if limit == "rounds" else f"max_encoded_bytes: {len(block['data']) - 1}"
+    yaml.write_text(f"api_key: test\nagent:\n  image_context:\n    {value}\n")
+    config = Config.from_yaml(yaml).agent.image_context
+    sessions = tmp_path / "sessions"
+    with closing(SessionLog.create(sessions, session_id="configured-limit", cwd=tmp_path)) as log:
+        llm = RecordingLLM(log=log)
+        agent = make_agent(tmp_path, llm, log, image_context=config)
+        agent.add_user_message("Inspect this upload.", image_content=[block])
+        await run(agent)
+        assert len(image_blocks(llm.requests[0])) == (1 if limit == "rounds" else 0)
+        if limit == "rounds":
+            agent.add_user_message("Continue writing.")
+            await run(agent)
+            assert not image_blocks(llm.requests[-1])
+        ref = log.replay().images[0]
+        assert ref["evictionReason"] == ("round_limit" if limit == "rounds" else "encoded_byte_budget")
+        snapshot = agent.image_context.store.path_for(ref)
+        assert snapshot.exists()
+
+    with closing(SessionLog.open(sessions, session_id="configured-limit", cwd=tmp_path)) as log:
+        llm = RecordingLLM(log=log)
+        agent = make_agent(tmp_path, llm, log, image_context=config)
+        agent.add_user_message("Continue after restart.")
+        await run(agent)
+        assert not image_blocks(llm.requests[0])
+        assert snapshot.exists() and log.replay().images[0]["evicted"]
+
+
+def test_explicit_encoded_limit_counts_legacy_references_without_size_metadata():
+    block = image_block()
+    context = ImageContext(config=ImageContextConfig(max_encoded_bytes=len(block["data"])))
+    message = Message(role="user", content="Compare both images.")
+    refs = context.register(message, [block, block], source="user_upload", anchored=True)
+    message.content = [{"type": "text", "text": "Compare both images."}, *(
+        {"type": "input_image_reference", "imageId": ref["imageId"]} for ref in refs
+    )]
+    for ref in context.images:
+        ref.pop("base64Bytes")
+    projection = context.prepare([message], llm=RecordingLLM())
+    assert [ref["imageId"] for ref in projection.manifest["selected"]] == [refs[1]["imageId"]]
+    assert projection.manifest["evicted"] == [{"imageId": refs[0]["imageId"],
+                                              "reason": "encoded_byte_budget", "neverDelivered": True}]
+    assert projection.manifest["encodedBytes"] == len(block["data"])
+    assert len(image_blocks(projection.messages)) == 1
+    assert "was not delivered" in str(projection.messages)
 
 
 def test_budget_removes_oldest_inspections_before_uploads_and_keeps_notices_in_place():

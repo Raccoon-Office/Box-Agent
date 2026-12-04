@@ -646,13 +646,14 @@ class DefaultContextEngine:
                          if message.input_facts and requires_input_contract(message.input_facts)]
         input_manifest = None
         if input_records:
+            from .image_context import RETENTION_LIMIT_REASONS
             from .input_resources import verify_input_versions
             pending = [record for record in input_records if record["id"] not in self._input_settled]
             budget_removals = {ref["imageId"] for ref in getattr(self.image_context, "images", ())
-                               if ref.get("evictionReason") == "provider_body_limit"}
+                               if ref.get("evictionReason") in RETENTION_LIMIT_REASONS}
             if image_projection is not None:
                 budget_removals.update(ref["imageId"] for ref in image_projection.manifest.get("evicted", ())
-                                       if ref["reason"] == "provider_body_limit")
+                                       if ref["reason"] in RETENTION_LIMIT_REASONS)
             input_manifest = {"phase": "candidate", "inputs": [
                 {"id": record["id"], "fingerprint": record["fingerprint"],
                  "files": record["context"].get("files", [])} for record in input_records

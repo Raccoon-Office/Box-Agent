@@ -127,31 +127,52 @@ class ImageInspectionTool(Tool):
                     "maxLength": 8000,
                     "description": "Question or task to answer from the supplied images.",
                 },
+                "strategy": {
+                    "type": "string", "enum": ["proxy", "native"],
+                    "description": "Legacy explicit image recipient; omitted calls use runtime selection.",
+                },
             },
             "required": ["image_paths", "question"],
         }
 
+    def to_schema(self) -> dict[str, Any]:
+        # Keep the legacy recipient choice valid without advertising it to new calls.
+        schema = super().to_schema()
+        schema["input_schema"]["properties"].pop("strategy")
+        return schema
+
+    def to_openai_schema(self) -> dict[str, Any]:
+        schema = super().to_openai_schema()
+        schema["function"]["parameters"]["properties"].pop("strategy")
+        return schema
+
     def normalize_arguments(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        if "instruction" not in arguments and "strategy" not in arguments:
+        if "instruction" not in arguments:
             return arguments
         normalized = dict(arguments)
-        if "instruction" in normalized:
-            normalized.setdefault("question", normalized.pop("instruction"))
-        normalized.pop("strategy", None)
+        normalized.setdefault("question", normalized.pop("instruction"))
         return normalized
 
     async def _invoke_validated(
         self, arguments: dict[str, Any], *, context: ToolInvocationContext | None,
     ) -> ToolResult:
-        return await self.execute(arguments["image_paths"], arguments["question"])
+        return await self.execute(arguments["image_paths"], arguments["question"], strategy=arguments.get("strategy"))
 
     async def execute(
         self, image_paths: list[str], instruction: str = "", strategy: str | None = None,
         *, question: str | None = None,
     ) -> ToolResult:
-        """Inspect images using the active model's input capabilities."""
+        """Select a mode unless a compatible caller explicitly chose a recipient."""
+        native = self._native_input_supported()
+        if strategy is not None:
+            if not isinstance(strategy, str) or strategy.strip().lower() not in {"proxy", "native"}:
+                return self._error("IMAGE_INPUT_INVALID", "strategy must be 'proxy' or 'native'")
+            strategy = strategy.strip().lower()
+            if strategy == "native" and not native:
+                return self._error("IMAGE_NATIVE_UNSUPPORTED", "the active main model is not known to accept image input")
+            native = strategy == "native"
         return await self.inspect(image_paths, question if question is not None else instruction,
-                                  native=self._native_input_supported())
+                                  native=native)
 
     async def inspect(self, image_paths: list[str], instruction: str, *, native: bool) -> ToolResult:
         """Inspect authorized local images using the caller's resolved runtime mode."""

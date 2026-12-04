@@ -12,7 +12,6 @@ import pytest
 from box_agent.llm.image_payload import RequestBodyTooLargeError
 from box_agent.llm.llm_wrapper import LLMClient, SessionBoundLLM
 from box_agent.llm.openai_client import OpenAIClient
-from box_agent.config import ImageContextConfig
 from box_agent.image_context import ImageContext
 from box_agent.schema import FunctionCall, LLMProvider, Message, ToolCall
 
@@ -128,7 +127,7 @@ async def test_retained_inspection_keeps_wire_prefix_until_request_budget_evicts
     captured = []
     client = await _client(100_000, captured)
     client.capabilities = {"image_input": True}
-    context = ImageContext(config=ImageContextConfig(keep_rounds=2))
+    context = ImageContext()
     invocation = ToolCall(id="inspect-1", type="function", function=FunctionCall(
         name="inspect_images", arguments={"image_paths": ["old.png"]},
     ))
@@ -156,7 +155,7 @@ async def test_retained_inspection_keeps_wire_prefix_until_request_budget_evicts
         messages.extend([response, Message(role="user", content="Finish with text.")])
         third = context.prepare(messages, llm=client)
         await send(third)
-        # The former two-round limit is ignored. A lower request budget still
+        # Without an explicit round limit, a lower request budget still
         # removes the image while keeping the history before its source intact.
         required = third.manifest["requestSize"]["required_body_bytes"]
         client.max_request_body_bytes = required * 100 // 95 - 1
