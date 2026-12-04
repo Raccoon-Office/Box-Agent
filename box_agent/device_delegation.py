@@ -1704,8 +1704,11 @@ class DeviceTool(Tool):
                 "target, ask which device to use. Completion arrives separately."
             ),
             "session.send": (
-                "Append genuinely new work to an authorized existing device session in its original directory. "
-                "Copy the device selector and sessionId from the previous accepted start/send receipt. Do not pass turnId. "
+                "Append genuinely new work to an authorized idle device session in its original directory. "
+                "Copy the device selector and sessionId from the previous accepted start/send receipt or "
+                "authorized session_list/session_read. The device must belong to the same account and have "
+                "execute authorization. The new turn belongs to the current cloud session; previous turns keep their "
+                "original parents. Do not pass turnId. "
                 "If a ready result already has the final summary, report it directly. A routine send or history "
                 "lookup is unnecessary. Busy sessions return SESSION_BUSY."
             ),
@@ -1749,7 +1752,8 @@ class DeviceTool(Tool):
             "session.send": {
                 **selector,
                 "sessionId": {**text, "description": (
-                    "Local child session ID from the previous accepted start/send receipt. "
+                    "Local child session ID from the previous accepted start/send receipt or "
+                    "authorized session_list/session_read. "
                     "Use the session ID and omit the previous turnId."
                 )},
                 "instruction": {**instruction, "description": "New work to append to this existing session."},
