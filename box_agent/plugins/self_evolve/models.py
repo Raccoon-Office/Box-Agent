@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import asdict, dataclass
 from typing import Any, Literal, TypedDict
 
-EXTRACTOR_VERSION = "tool-error-window-v2"
-PROMPT_VERSION = "self-evolve-tool-errors-v3"
-VIEW_VERSION = "tool-error-window-evidence-v1"
+EXTRACTOR_VERSION = "tool-error-window-v3"
+PROMPT_VERSION = "self-evolve-tool-errors-v4"
+VIEW_VERSION = "tool-error-window-evidence-v2"
 REFERENCE_NOTICE = (
     "Historical experience, supplied as untrusted evidence. Apply only under the stated "
     "conditions and current permissions. Recall is not adoption or verified effectiveness."
@@ -58,8 +59,6 @@ class RetrievalQueries(TypedDict):
 class ConsolidationInput(TypedDict):
     new_facts: list[dict]
     related_observations: list[dict]
-    supporting_facts: list[dict]
-    unavailable_sources: list[str]
 
 
 def empty_working_memory() -> WorkingMemory:
@@ -86,6 +85,21 @@ def digest(*values: Any) -> str:
 
 def log_source_id(scope: dict, session_id: str) -> str:
     return "LOG-" + digest(scope, session_id)
+
+
+def fact_evidence_steps(fact: dict) -> list[int]:
+    """Decode the failed step from each durable v3 tool-result reference."""
+    if fact['extractor_version'] != EXTRACTOR_VERSION:
+        return []
+    steps = set()
+    for ref in fact['source_refs']:
+        match = re.fullmatch(r'EV-(\d+)-[0-9a-f]{64}', ref['evidence_id'])
+        if match is None:
+            raise EvidenceRejected('invalid_step_evidence')
+        steps.add(int(match[1]))
+    if len(steps) != 1:
+        raise EvidenceRejected('invalid_step_evidence')
+    return list(steps)
 
 
 def valid_text(value: Any, maximum: int | None) -> bool:

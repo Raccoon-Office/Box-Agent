@@ -109,20 +109,20 @@ plugins:
 
 1. 主会话每个 QA 闭合后，从原始 Session Log 匹配 `tool/call` 和 `tool/result`，按调用 ID 去重。`data.result.success` 为 `false` 的明确回执进入失败判定。缺少明确回执或因中断产生的结果未知单独记录。
 2. 同一模型回复的工具调用组成一轮。每个报错轮独立提取同一 QA 内的前一工具轮、报错轮和最多五个后继工具轮。同轮多个失败共用窗口，窗口可以重叠。无失败 QA 直接完成学习任务。
-3. Fact 提取读取窗口内的工具名、参数、原始回执 `data.result`、错误和证据编号。每条 Fact 的 `evidence_ids` 对应自己的失败调用。同一轮的其他失败、错误中提到的依赖和之后的补读可以作为事实描述。模型侧页尾建议不进入提取窗口。
-4. 在线与归档使用同一归属规则。失败的 `get_skill` 或 `skill_view` 指向可识别的 Skill，或命令实际调用了已知 Skill 目录的脚本时，该 Skill 是直接归属。无法唯一确定时，取同一主会话在调用发起前最近一次成功读取的规范名称。分页和具名复用回执都算读取。宿主选中、列举、失败及显式暂缓都不会推进最近读取。此前没有成功读取就保留无归属的 Fact。
-5. 一条 Fact 引用多个失败时，先检查这些调用是否唯一指向同一个 Skill。如果直接目标有歧义或没有直接目标，以最早被引用的失败发起时间取最近读取。新 Fact 的首个实体是归属 Skill，之后可跟工具、格式等普通实体。无归属的 Fact 使用空实体列表。学习快照和 MemSense 共用原有的 `source_refs`。核对归属时，用 `source_qa_id` 找到原 QA，用 `evidence_id` 区分重叠的窗口，再用 `call_id` 和 `event_seqs` 定位原始调用与回执。按同一规则可复算判定依据、失败调用序号及所用的最近读取回执序号。
-6. 同一个 QA 的新 Facts 按 Skill 归属分组，无归属的单独成组。不同组可并发整理，同一组按提取顺序每次最多处理 8 条。每批重新读取该组全部有效的 Observation 及其支撑 Facts，上一批写入的经验可供下一批更新。完整输入超过模型预算时，该批保留待重试。同一 Skill、同一操作的 Facts 可以跨 QA 支撑同一经验。`create`、`update`、`merge`、`disable` 都校验来源和目标归属。新 Observation 的 `entities` 只存该 Skill 名，或在无归属时为空。`scenario` 用“在……时，”写出调用前的适用条件，`content` 写应核对、准备或满足的条件，`rationale` 记录失败、调整和验证范围。没有增量时返回 `{"operations":[]}`。
+3. Fact 提取读取窗口内的步骤编号、工具名、参数、原始回执和错误。模型只输出 `facts`，每条只写 `content`。程序为同一报错轮的每条 Fact 填写相同的 `evidence_ids: [报错步骤编号]`，MemSense 的 `source_refs` 仅指向该轮实际失败的调用和回执。前后轮用于理解失败条件和验证结果。
+4. 在线与归档都以报错步骤开始前最近一次成功的 `get_skill` 或 `skill_view` 确定归属。分页和具名复用回执都算读取。同一步中刚读到的 Skill 从下一步起生效。`entities` 保存 Skill 规范名称和 `revision:<完整 SHA-256>`。此前没有成功读取时为 `[]`，历史读取缺少版本时只存名称。
+5. 同一个 QA 的新 Facts 按 Skill 名称和版本分组，无归属的单独成组。不同组可并发，同组按提取顺序每批最多 8 条。模型只接收本批 `new_facts` 和该组全部有效的 `related_observations`。每批开始时重新读取，上一批写入的经验可供下一批更新。完整输入超过模型预算时，该批保留待重试。
+6. 模型返回整理后应保留的完整 `observations` 列表和本批 `reason`。每条填写 `observation_id`、`memory_type`、`scenario`、`content`、`rationale`。旧条目沿用输入编号，新增条目填 `null`。程序给新增或改写的条目关联本批 Fact，改写保留原来源，原样返回的条目保留原修订。遗漏的条目停用，空列表停用该组全部有效条目。插件读回 Observation 时把来源显示为按 `source_qa_id` 和 `step` 去重的 `evidence_ids`。
 
 ## Skill 召回与投递
 
-成功执行 `get_skill` 或 `skill_view` 时，每次读取记录一次召回。宿主显式选中的 Skill 正文出现在实际请求里也会触发。插件按规范名称匹配 Observation 的 `entities`，读完召回分页，核验活动修订、支撑 Fact、撤回和遗忘状态。
+成功执行 `get_skill` 或 `skill_view` 时，每次读取记录一次召回。宿主显式选中的 Skill 正文出现在实际请求里也会触发。插件按名称和运行时版本精确匹配 Observation，读完召回分页，核验活动修订、支撑 Fact、撤回和遗忘状态。缺少版本的旧记录仅供历史查询。
 
 `assist` 只在这次实际返回全文或最后一页正文时追加 `## 操作经验`。小节包含当前 Skill 的全部可投递 Observation，先按不同支撑 Fact 的数量降序，再按 `observation_id` 升序。每条完整拼接已保存的 `scenario` 和 `content`。
 
 中间页、具名复用回执和宿主正文只触发召回。列举、失败和 `not_needed_reason` 暂缓不附加经验。`shadow` 只记录命中，`assist --no-learn` 仍照常召回与投递。经验参与普通压缩。恢复时只重建通过原生校验的正文，压缩后再次实际读到末页会按当时的候选重排。
 
-`experience/skill_recall` 记录全部命中。`experience/operation_context` 关联主请求里的 `role=tool` 消息、原 `tool_call_id`、Skill、页范围及实际投递的 Observation ID 和修订。旧记录直接使用新排序。历史多归属记录继续按原有标签召回，获得新的单一归属需要从原始轨迹另行提取。
+`experience/skill_recall` 记录全部命中。`experience/operation_context` 关联主请求里的 `role=tool` 消息、原 `tool_call_id`、Skill 名称和版本、页范围及实际投递的 Observation ID 和修订。
 
 ## 直接纠正、撤回和遗忘
 

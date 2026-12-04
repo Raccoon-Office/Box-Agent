@@ -1,22 +1,24 @@
 """Fetch and revalidate all operation experiences associated with a Skill."""
 
-from .models import entity_key, observation_reference
+from .attribution import SkillVersion, fact_owner
+from .models import EXTRACTOR_VERSION, observation_reference
 
 OPERATION_EXPERIENCE = 'operation_experience'
 
 
-def matches_skill(row: dict, skill: str) -> bool:
-    key = entity_key(skill)
-    return any(entity_key(name) == key for name in row['entities'])
+def matches_skill(row: dict, skill: SkillVersion) -> bool:
+    return bool(skill.revision) and fact_owner(row) == skill
 
 
 class ExperienceRecall:
     def __init__(self, remote, store):
         self.remote, self.store = remote, store
 
-    async def skill_ids(self, skill: str) -> set[str]:
+    async def skill_ids(self, skill: SkillVersion) -> set[str]:
+        if not skill.revision:
+            return set()
         rows = await self.remote.directory('observations', {
-            'memory_type': OPERATION_EXPERIENCE, 'status': 'active', 'entities': [skill],
+            'memory_type': OPERATION_EXPERIENCE, 'status': 'active', 'entities': [skill.name],
         })
         return {row['observation_id'] for row in rows
                 if row['memory_type'] == OPERATION_EXPERIENCE and row['status'] == 'active'
@@ -37,7 +39,7 @@ class ExperienceRecall:
             if oid not in latest or row['revision'] > latest[oid]['revision']:
                 latest[oid] = row
         fact_ids = sorted({fid for row in latest.values() for fid in row['fact_ids']})
-        facts = {fact['fact_id'] for fact in await self.remote.get('facts', fact_ids)
-                 if self.store.fact_usable(fact)}
+        owners = {fact['fact_id']: fact_owner(fact) for fact in await self.remote.get('facts', fact_ids)
+                  if self.store.fact_usable(fact) and fact['extractor_version'] == EXTRACTOR_VERSION}
         return {oid: row for oid, row in latest.items()
-                if row['fact_ids'] and all(fid in facts for fid in row['fact_ids'])}
+                if row['fact_ids'] and all(fid in owners and owners[fid] == fact_owner(row) for fid in row['fact_ids'])}
