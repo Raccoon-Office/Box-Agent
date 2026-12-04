@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from acp_eval.batch_runner import run_batch
+from acp_eval.resources import DEFAULT_MIN_FREE_DISK_BYTES
 
 
 def _positive_float(value: str) -> float:
@@ -27,6 +28,13 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+def _non_negative_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be non-negative")
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="acp-eval",
@@ -39,6 +47,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout-seconds", type=_positive_float,
                         help="explicit attempt deadline; default covers runtime wait/recovery policy (at least 2700s)")
     parser.add_argument("--parallelism", type=_positive_int, default=1)
+    parser.add_argument("--min-free-disk-mb", type=_non_negative_int,
+                        default=DEFAULT_MIN_FREE_DISK_BYTES // 1024**2,
+                        help="minimum free MiB before starting each ACP attempt (default: 2048)")
     parser.add_argument("--rate-limit-retries", type=int, choices=range(6), default=2,
                         help="retry a pre-tool provider 429 with new attempts (default: 2)")
     parser.add_argument("--rate-limit-backoff-seconds", type=_positive_float, default=120.0,
@@ -99,6 +110,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             model_binding=model_binding,
             rate_limit_retries=args.rate_limit_retries,
             rate_limit_backoff_seconds=args.rate_limit_backoff_seconds,
+            min_free_disk_bytes=args.min_free_disk_mb * 1024**2,
         )
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(f"acp-eval: {error}", file=sys.stderr)

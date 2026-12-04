@@ -4,6 +4,9 @@ from pathlib import Path
 
 import pytest
 
+import acp_eval.resources as resources
+import test_workspace.run_acp_eval as runner_module
+
 from test_workspace.refresh_box_agent_auth import AuthRefreshError
 from test_workspace.run_acp_eval import (
     DEFAULT_DATASET,
@@ -13,6 +16,40 @@ from test_workspace.run_acp_eval import (
     main,
     run_name,
 )
+
+
+@pytest.fixture(autouse=True)
+def adequate_entry_disk_space(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(resources, "disk_usage", lambda _: SimpleNamespace(free=100 * 1024**3))
+
+
+def test_low_disk_stops_before_auth_refresh_and_output_creation(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    dataset = tmp_path / "dataset.jsonl"
+    dataset.write_text('{"id":"one","query":"test","input_files":[]}\n')
+    monkeypatch.setattr(resources, "disk_usage", lambda _: SimpleNamespace(free=0))
+    calls = []
+    monkeypatch.setattr(runner_module, "ensure_fresh_auth", lambda: calls.append("auth"))
+    monkeypatch.setattr(runner_module.subprocess, "run", lambda *a, **k: calls.append("subprocess"))
+    with pytest.raises(resources.InsufficientDiskSpace):
+        main(["--repo-root", str(tmp_path), "--dataset", str(dataset), "--count", "1",
+              "--model", "sn-deepseek-v4-pro"])
+    assert calls == []
+    assert not (tmp_path / "test_workspace/outputs").exists()
+
+
+def test_disk_minimum_reaches_acp_command(tmp_path):
+    command = build_command(tmp_path, tmp_path / "dataset", tmp_path / "out", [], None, 1,
+                            min_free_disk_mb=4096)
+    assert command[command.index("--min-free-disk-mb") + 1] == "4096"
+
+
+def test_entry_rejects_negative_disk_minimum(tmp_path):
+    dataset = tmp_path / "dataset.jsonl"
+    dataset.write_text('{"id":"one","query":"test","input_files":[]}\n')
+    with pytest.raises(ValueError, match="min-free-disk"):
+        main(["--dataset", str(dataset), "--min-free-disk-mb", "-1"])
 
 
 def test_default_dataset_is_committed_text_only_smoke_cases():

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import errno
 import platform
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,7 @@ from typing import Any
 import pytest
 
 import acp_eval.batch_runner as batch_runner_module
+import acp_eval.resources as resources_module
 from acp_eval.batch_runner import load_dataset, run_batch
 from acp_eval.cli import main
 
@@ -124,6 +126,75 @@ def stable_runtime(label: str = "one") -> dict[str, Any]:
             "git_commit_status": "available",
         },
     }
+
+
+def test_low_disk_records_unstarted_cases_as_resource_blocks_not_acp_failures(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(batch_runner_module, "_runtime_identity", lambda *_: stable_runtime())
+    monkeypatch.setattr(resources_module, "disk_usage", lambda _: SimpleNamespace(free=0))
+    dataset = write_dataset(tmp_path / "data", [record("one"), record("two")])
+    repo = make_fake_repo(tmp_path / "repo")
+    called = []
+    monkeypatch.setattr(batch_runner_module, "_copied_case_fingerprint", lambda *a, **k: called.append(True))
+    output = tmp_path / "out"
+    assert run_batch(dataset, output, repo, 2, 1, []) == 1
+    summary = read_json(output / "summary.json")
+    assert called == []
+    assert summary["counts"]["executed"] == 0
+    assert summary["counts"]["resource_blocked"] == 2
+    assert summary["counts"]["acp_failed"] == 0
+    assert summary["counts"]["infrastructure_errors"] == 2
+    assert not list(output.glob("cases/*/attempts/*"))
+    assert all(c["infrastructure_error"] for c in summary["cases"])
+    assert read_json(output / "manifest.json")["finished_at"]
+
+
+def test_storage_failure_stops_queued_cases_but_preserves_first_attempt(tmp_path, monkeypatch):
+    import acp_eval.lifecycle as lifecycle
+    original = lifecycle.append_jsonl
+    def disk_full_at_stop(path, item):
+        if item["event"] == "process.stop_requested":
+            raise OSError(errno.ENOSPC, "events full")
+        return original(path, item)
+    monkeypatch.setattr(lifecycle, "append_jsonl", disk_full_at_stop)
+    monkeypatch.setattr(batch_runner_module, "_runtime_identity", lambda *_: stable_runtime())
+    dataset = write_dataset(tmp_path / "data", [record("one"), record("two")])
+    output = tmp_path / "out"
+    assert run_batch(dataset, output, make_fake_repo(tmp_path / "repo"), 2, 1, []) == 1
+    summary = read_json(output / "summary.json")
+    assert summary["cases"][0]["attempt_path"]
+    assert summary["cases"][0]["infrastructure_error"]["errno"] == errno.ENOSPC
+    assert summary["cases"][0]["completeness_status"] != "complete"
+    assert summary["cases"][1]["disposition"] == "resource_blocked"
+    assert len(list(output.glob("cases/*/attempts/*"))) == 1
+
+
+def test_retry_history_disk_failure_stops_new_work_and_releases_summary_reserve(tmp_path, monkeypatch):
+    original_write = batch_runner_module.atomic_write_json
+    original_reserve = batch_runner_module.MetadataReserve
+    reserves = []
+    def reserve_factory(directory):
+        reserve = original_reserve(directory)
+        reserves.append(reserve)
+        return reserve
+    def disk_full(path, value):
+        if path.name == "retry-history.json":
+            raise OSError(errno.ENOSPC, "retry history full")
+        if path.name == "summary.json":
+            assert reserves[0]._file.closed
+        return original_write(path, value)
+    monkeypatch.setattr(batch_runner_module, "MetadataReserve", reserve_factory)
+    monkeypatch.setattr(batch_runner_module, "atomic_write_json", disk_full)
+    monkeypatch.setattr(batch_runner_module, "_runtime_identity", lambda *_: stable_runtime())
+    dataset = write_dataset(tmp_path / "data", [record("one"), record("two")])
+    output = tmp_path / "out"
+    assert run_batch(dataset, output, make_fake_repo(tmp_path / "repo"), 2, 1, []) == 1
+    summary = read_json(output / "summary.json")
+    assert summary["cases"][0]["disposition"] == "indexing_error"
+    assert summary["cases"][0]["infrastructure_error"]["operation"] == "retry_history"
+    assert summary["cases"][1]["disposition"] == "resource_blocked"
+    assert len(list(output.glob("cases/*/attempts/*"))) == 1
+    assert read_json(output / "manifest.json")["finished_at"]
 
 
 def test_rate_limit_recovery_preserves_both_attempts_and_shared_budget(tmp_path, monkeypatch):

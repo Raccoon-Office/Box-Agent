@@ -4,7 +4,7 @@ import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic_ns
-from typing import Any
+from typing import Any, Callable
 
 from acp_eval.storage import append_jsonl, append_raw
 
@@ -12,19 +12,35 @@ from acp_eval.storage import append_jsonl, append_raw
 class ProcessRecorder:
     """Append timestamped process lifecycle events to a JSONL file."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(
+        self, path: Path, on_write_error: Callable[[str, OSError], None] | None = None,
+    ) -> None:
         self.path = Path(path)
+        self.on_write_error = on_write_error
+        self.write_error: dict[str, Any] | None = None
+        self.dropped_events = 0
 
     def write(self, event: str, **data: Any) -> None:
-        append_jsonl(
-            self.path,
-            {
-                "event": event,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "monotonic_ns": monotonic_ns(),
-                **data,
-            },
-        )
+        if self.write_error is not None:
+            self.dropped_events += 1
+            return
+        try:
+            append_jsonl(
+                self.path,
+                {
+                    "event": event,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "monotonic_ns": monotonic_ns(),
+                    **data,
+                },
+            )
+        except OSError as error:
+            # Diagnostics must not interrupt TERM/KILL, pipe draining, or the
+            # primary error path. The owner still marks capture incomplete.
+            self.write_error = {"event": event, "errno": error.errno, "error": str(error)[:1000]}
+            self.dropped_events = 1
+            if self.on_write_error is not None:
+                self.on_write_error(event, error)
 
 
 async def _wait_for_exit(

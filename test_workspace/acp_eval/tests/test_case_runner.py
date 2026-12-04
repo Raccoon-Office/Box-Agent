@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import errno
 import sys
 import time
 from dataclasses import replace
@@ -11,6 +12,9 @@ from typing import Any
 import pytest
 
 import acp_eval.case_runner as case_runner_module
+import acp_eval.lifecycle as lifecycle_module
+import acp_eval.resources as resources_module
+from acp_eval.resources import InsufficientDiskSpace, MetadataReserve
 from acp_eval.case_runner import CaseConfig, run_case
 
 
@@ -92,6 +96,80 @@ def run_mode(tmp_path: Path, mode: str, timeout: float = 2.0):
     )
     assert len(attempts) == 1
     return result, attempts[0], config, record
+
+
+def test_low_disk_does_not_create_attempt_or_start_acp(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    config = make_config(tmp_path, "normal")
+    monkeypatch.setattr(resources_module, "disk_usage", lambda _: SimpleNamespace(free=0))
+    calls = []
+    monkeypatch.setattr(case_runner_module, "_run_process", lambda *args: calls.append(args))
+    with pytest.raises(InsufficientDiskSpace):
+        run_case({"id": "low-disk", "query": "test", "input_files": []}, config)
+    assert calls == []
+    assert not (config.evaluation_dir / "cases").exists()
+
+
+def test_process_log_failure_at_shutdown_keeps_exit_and_incomplete_metadata(tmp_path, monkeypatch):
+    original = lifecycle_module.append_jsonl
+    def fail_at_shutdown(path, event):
+        if event["event"] == "process.stop_requested":
+            raise OSError(errno.ENOSPC, "process log full")
+        return original(path, event)
+    monkeypatch.setattr(lifecycle_module, "append_jsonl", fail_at_shutdown)
+    result, attempt, _, _ = run_mode(tmp_path, "normal")
+    assert result.process_exit_code is not None
+    assert result.completeness_status != "complete"
+    assert result.infrastructure_error["errno"] == errno.ENOSPC
+    assert read_json(attempt / "run.json")["infrastructure_error"]["errno"] == errno.ENOSPC
+    assert read_json(attempt / "manifest.json")["status"] == "incomplete"
+    assert read_json(attempt / "completeness.json")["status"] != "complete"
+
+
+def test_initial_process_log_failure_does_not_launch_agent(tmp_path, monkeypatch):
+    def full(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "cannot capture lifecycle")
+    monkeypatch.setattr(lifecycle_module, "append_jsonl", full)
+    calls = []
+    monkeypatch.setattr(case_runner_module, "_run_process", lambda *args: calls.append(args))
+    result, attempt, _, _ = run_mode(tmp_path, "normal")
+    assert calls == []
+    assert result.acp_status == "error"
+    assert result.completeness_status != "complete"
+    assert read_json(attempt / "run.json")["infrastructure_error"]["errno"] == errno.ENOSPC
+
+
+def test_reserved_space_is_released_after_bulk_failure_before_terminal_json(tmp_path, monkeypatch):
+    released = []
+    original_release = MetadataReserve.release
+    original_write = case_runner_module.atomic_write_json
+    original_snapshot = case_runner_module.write_snapshot
+
+    def release(self):
+        original_release(self)
+        released.append(True)
+
+    def write(path, data):
+        terminal = path.name in {"run.json", "completeness.json"} or (
+            path.name == "manifest.json" and data.get("finished_at"))
+        if terminal and not released:
+            raise OSError(errno.ENOSPC, "space is still reserved")
+        return original_write(path, data)
+
+    def snapshot(workspace, path):
+        if path.name == "files-after.json":
+            assert not released
+            raise OSError(errno.ENOSPC, "bulk snapshot full")
+        return original_snapshot(workspace, path)
+
+    monkeypatch.setattr(MetadataReserve, "release", release)
+    monkeypatch.setattr(case_runner_module, "atomic_write_json", write)
+    monkeypatch.setattr(case_runner_module, "write_snapshot", snapshot)
+    result, attempt, _, _ = run_mode(tmp_path, "normal")
+    assert result.completeness_status != "complete"
+    assert read_json(attempt / "run.json")["infrastructure_error"]["errno"] == errno.ENOSPC
+    assert read_json(attempt / "manifest.json")["finished_at"]
+    assert read_json(attempt / "completeness.json")["status"] != "complete"
 
 
 @pytest.mark.parametrize("mode, statuses, completeness", [

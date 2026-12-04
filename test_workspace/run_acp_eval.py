@@ -9,10 +9,16 @@ import os
 import random
 import secrets
 import subprocess
+import sys
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+try:
+    from acp_eval.resources import DEFAULT_MIN_FREE_DISK_BYTES, InsufficientDiskSpace, require_disk_space
+except ModuleNotFoundError:  # Direct source checkout, before uv loads the project.
+    from acp_eval.src.acp_eval.resources import DEFAULT_MIN_FREE_DISK_BYTES, InsufficientDiskSpace, require_disk_space
 
 try:
     from test_workspace.refresh_box_agent_auth import (
@@ -81,6 +87,7 @@ def build_command(
     model_binding: dict[str, Any] | None = None,
     rate_limit_retries: int = 2,
     rate_limit_backoff_seconds: float = 120.0,
+    min_free_disk_mb: int | None = None,
 ) -> list[str]:
     command = [
         "uv",
@@ -123,6 +130,8 @@ def build_command(
         command.extend(("--model", model))
     if model_max_tokens is not None:
         command.extend(("--model-max-tokens", str(model_max_tokens)))
+    if min_free_disk_mb is not None:
+        command.extend(("--min-free-disk-mb", str(min_free_disk_mb)))
     return command
 
 
@@ -137,6 +146,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout-seconds", type=float,
                         help="显式指定单次 ACP 时限；默认按运行时等待预算计算，至少 2700 秒")
     parser.add_argument("--parallelism", type=int)
+    parser.add_argument("--min-free-disk-mb", type=int,
+                        default=DEFAULT_MIN_FREE_DISK_BYTES // 1024**2,
+                        help="每次启动ACP前要求的最小可用MiB，默认2048")
     parser.add_argument("--rate-limit-retries", type=int, choices=range(6), default=2,
                         help="尚未执行工具的 429 最多重试次数，默认 2；0 禁用重试")
     parser.add_argument("--rate-limit-backoff-seconds", type=float, default=120.0,
@@ -171,6 +183,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise ValueError("--timeout-seconds 必须为有限正数")
     if args.effect_eval_timeout_seconds <= 0:
         raise ValueError("--effect-eval-timeout-seconds 必须大于 0")
+    if args.min_free_disk_mb < 0:
+        raise ValueError("--min-free-disk-mb 必须为非负数")
     if not math.isfinite(args.rate_limit_backoff_seconds) or not 0 < args.rate_limit_backoff_seconds <= 600:
         raise ValueError("--rate-limit-backoff-seconds 必须在 (0, 600] 内")
     if args.model_max_tokens is not None and args.model_max_tokens < 1:
@@ -193,6 +207,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     uses_builtin_auth = (
         isinstance(model_binding, dict) and model_binding.get("source") == "builtin"
     ) or (isinstance(args.model, str) and args.model.strip().startswith("sn-"))
+    # Reject before credential refresh, output creation, or subprocess launch.
+    require_disk_space(repo_root, args.min_free_disk_mb * 1024**2)
     if uses_builtin_auth:
         try:
             ensure_fresh_auth()
@@ -229,6 +245,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "requested_timeout_seconds": args.timeout_seconds,
         "rate_limit_retries": args.rate_limit_retries,
         "rate_limit_backoff_seconds": args.rate_limit_backoff_seconds,
+        "min_free_disk_mb": args.min_free_disk_mb,
     }
     (output_dir / "selection.json").write_text(
         json.dumps(selection, ensure_ascii=False, indent=2) + "\n",
@@ -249,6 +266,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         model_binding,
         args.rate_limit_retries,
         args.rate_limit_backoff_seconds,
+        args.min_free_disk_mb,
     )
     print(f"输出目录: {output_dir}")
     print(f"随机种子: {seed}")
@@ -258,4 +276,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except InsufficientDiskSpace as error:
+        print(f"acp-eval: {error}; 未刷新登录、创建评测输出或启动Agent。", file=sys.stderr)
+        raise SystemExit(2)
