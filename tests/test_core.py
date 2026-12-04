@@ -3365,12 +3365,10 @@ async def test_cancellation_after_tool():
 
 
 @pytest.mark.asyncio
-async def test_cancellation_interrupts_opted_in_event_tool():
+async def test_cancellation_interrupts_event_tool_without_opt_in():
     """A cancellable long-running tool must not wait for execute() to return."""
 
     class BlockingSearchTool(EventEmittingTool):
-        cancel_on_agent_cancel = True
-
         def __init__(self):
             super().__init__()
             self.started = False

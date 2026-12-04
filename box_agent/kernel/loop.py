@@ -231,6 +231,7 @@ async def _stream_with_activity(
     *,
     stale_seconds: float | None = None,
     wait_cancelled: Callable[[], Awaitable[None]] | None = None,
+    retain_cleanup: Callable[[asyncio.Task], None] | None = None,
     _runtime_defaults: _LoopRuntimeDefaults = _DEFAULT_LOOP_RUNTIME_DEFAULTS,
 ) -> AsyncIterator[StreamEvent]:
     """Add bounded host heartbeats and stop a provider stream that is stale."""
@@ -244,11 +245,13 @@ async def _stream_with_activity(
         stale_seconds=stale_seconds,
         activity_interval_seconds=_runtime_defaults.llm_activity_interval_seconds,
         wait_cancelled=wait_cancelled,
+        retain_cleanup=retain_cleanup,
     )) as events:
         async for event in events:
             yield event
 from ..schema import LLMResponse, Message, StreamEvent
 from ..tools.base import (
+    current_tool_cancel_checker, current_tool_run_control,
     Tool,
     ToolResult,
 )
@@ -824,10 +827,15 @@ async def _run_agent_loop_impl(
                 "artifact_root_dir is deprecated and ignored; artifact discovery uses workspace_dir"
             )
 
+    # Delegated kernels inherit the same turn without owning the host's event reader.
+    run_control = run_control or current_tool_run_control()
+    parent_cancelled = current_tool_cancel_checker()
+
     def cancelled() -> bool:
         return bool(
             (run_control is not None and run_control.cancelled)
             or (is_cancelled is not None and is_cancelled())
+            or (parent_cancelled is not None and parent_cancelled())
         )
     effective_tool_limits = tool_limits or ToolLimitsConfig()
     web_search_batch_size = effective_tool_limits.web_search.batch_size
@@ -1169,6 +1177,7 @@ async def _run_agent_loop_impl(
         messages=messages, hooks=hook_mgr, result_storage=result_storage,
         hook_dispatch=_services.hook_dispatch, hook_context=_services.hook_context,
         is_cancelled=cancelled, record_call=tool_messages.record_call,
+        run_control=run_control if hasattr(run_control, "own_invocations") else None,
         flush_calls=tool_messages.flush_calls,
         commit_result=tool_messages.commit_result,
         validate_followup=validate_followup,
@@ -2090,6 +2099,7 @@ async def _run_agent_loop_impl(
                     llm_stream,
                     stale_seconds=effective_provider_stale_seconds,
                     wait_cancelled=run_control.wait_cancelled if run_control is not None else None,
+                    retain_cleanup=run_control.retain_cleanup_task if run_control is not None else None,
                     _runtime_defaults=_runtime_defaults,
                 )) as chunks:
                     async for chunk in chunks:
@@ -3394,10 +3404,42 @@ class AgentLoopKernel:
         )
         bounded = _provider_error_boundary(events, self._services.hook_bus)
         try:
-            async for event in bounded:
-                if isinstance(event, DoneEvent) and completion_checks is not None and not completion_checks.suspended:
-                    await run_session_write(completion_checks.context.session_log, completion_checks.close)
+            control = self._run_arguments.get("run_control")
+            if not hasattr(control, "read_kernel_event"):
+                control = None
+            terminal_emitted = False
+            while True:
+                interrupted = False
+                try:
+                    if control is None:
+                        event = await anext(bounded)
+                    else:
+                        event = await control.read_kernel_event(bounded)
+                except StopAsyncIteration:
+                    break
+                except asyncio.CancelledError as exc:
+                    if control is None or exc.args != (control,):
+                        raise
+                    # A stop can arrive between two yields, with the provider's
+                    # stream still open. Close it before publishing a terminal event.
+                    await bounded.aclose()
+                    await events.aclose()
+                    if terminal_emitted:
+                        return
+                    _cleanup_incomplete_messages(self._run_arguments["messages"])
+                    interrupted = True
+                    event = DoneEvent(stop_reason=StopReason.CANCELLED, final_content="Task cancelled by user.")
+                if isinstance(event, DoneEvent):
+                    if control is not None and event.stop_reason == StopReason.CANCELLED:
+                        await control.finish_cancelled_turn()
+                    if interrupted and self._services.hook_bus.hooks:
+                        await self._services.hook_bus.fire_done(stop_reason=event.stop_reason, final_content=event.final_content)
+                    terminal_emitted = True
+                    if completion_checks is not None and not completion_checks.suspended:
+                        await run_session_write(completion_checks.context.session_log, completion_checks.close)
                 yield event
+                if interrupted:
+                    return
         finally:
             await bounded.aclose()
             await events.aclose()

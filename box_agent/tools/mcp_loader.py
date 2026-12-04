@@ -951,8 +951,6 @@ class MCPTool(Tool):
     """Wrapper for MCP tools with timeout handling."""
 
     uses_invocation_context = True
-    cancel_on_agent_cancel = True
-
     def __init__(
         self,
         name: str,

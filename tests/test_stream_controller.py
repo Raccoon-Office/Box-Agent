@@ -8,6 +8,7 @@ import weakref
 import pytest
 
 from box_agent.kernel import stream_controller
+from box_agent.run_control import RunControl
 from box_agent.schema import StreamEvent
 
 
@@ -32,8 +33,10 @@ async def test_model_wait_deadline_does_not_wait_for_a_longer_activity_interval(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["empty", "chunks", "provider_error", "close_after_chunk"])
-async def test_finished_stream_releases_request_and_read_tasks_without_gc(outcome):
+@pytest.mark.parametrize("managed_cleanup", [False, True])
+async def test_finished_stream_releases_request_and_read_tasks_without_gc(outcome, managed_cleanup):
     closed = asyncio.Event()
+    control = RunControl()
     requests = []
     reads = []
 
@@ -61,6 +64,7 @@ async def test_finished_stream_releases_request_and_read_tasks_without_gc(outcom
         try:
             async with aclosing(stream_controller.stream_with_activity(
                 provider(), stale_seconds=60, activity_interval_seconds=1,
+                retain_cleanup=control.retain_cleanup_task if managed_cleanup else None,
             )) as stream:
                 async for event in stream:
                     received.append(event.delta)
@@ -85,11 +89,138 @@ async def test_finished_stream_releases_request_and_read_tasks_without_gc(outcom
         # no cyclic collection is allowed to hide a retained request here.
         await asyncio.sleep(0)
         assert closed.is_set()
+        assert not control.has_pending_cleanup
         assert reads and all(ref() is None for ref in reads)
         assert all(ref() is None for ref in requests)
     finally:
         if was_enabled:
             gc.enable()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_consumer", [False, True])
+@pytest.mark.parametrize("cleanup_error", [False, True])
+async def test_managed_cancel_returns_while_provider_cleanup_remains_owned(cancel_consumer, cleanup_error, caplog):
+    control = RunControl()
+    started, cleaning, release, closed = (asyncio.Event() for _ in range(4))
+    cancellations = []
+
+    async def provider():
+        try:
+            started.set()
+            await asyncio.Event().wait()
+            yield StreamEvent(type="text", delta="unreachable")
+        except asyncio.CancelledError:
+            cancellations.append("cancel")
+            cleaning.set()
+            await release.wait()
+            if cleanup_error:
+                raise ValueError("late provider cleanup failure")
+            raise
+        finally:
+            closed.set()
+
+    async def collect():
+        return [event async for event in stream_controller.stream_with_activity(
+            provider(), stale_seconds=60, activity_interval_seconds=15,
+            wait_cancelled=control.wait_cancelled,
+            retain_cleanup=control.retain_cleanup_task,
+            cleanup_grace_seconds=0.02,
+        )]
+
+    consumer = asyncio.create_task(collect())
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        if cancel_consumer:
+            consumer.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(consumer), 0.5)
+        else:
+            control.request_cancel()
+            assert await asyncio.wait_for(asyncio.shield(consumer), 0.5) == []
+        assert cleaning.is_set()
+        assert not closed.is_set()
+        assert control.has_pending_cleanup
+        assert not await control.wait_cleanup(timeout=0.01)
+        assert cancellations == ["cancel"]
+        release.set()
+        assert await control.wait_cleanup(timeout=1)
+        assert closed.is_set()
+        assert ("late provider cleanup failure" in caplog.text) is cleanup_error
+        assert control.cleanup_confirmed is not cleanup_error
+        assert control.needs_runtime_replacement is cleanup_error
+    finally:
+        release.set()
+        await asyncio.gather(consumer, return_exceptions=True)
+        await control.wait_cleanup(timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_provider_close_still_runs_after_a_cancelled_read_cleanup_fails():
+    control = RunControl()
+    started, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class Provider:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await release.wait()
+                raise ValueError("read cleanup failed")
+
+        async def aclose(self):
+            closed.set()
+
+    async def collect():
+        return [event async for event in stream_controller.stream_with_activity(
+            Provider(), stale_seconds=60, activity_interval_seconds=15,
+            wait_cancelled=control.wait_cancelled,
+            retain_cleanup=control.retain_cleanup_task, cleanup_grace_seconds=0.02,
+        )]
+
+    consumer = asyncio.create_task(collect())
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        control.request_cancel()
+        assert await asyncio.wait_for(consumer, 0.5) == []
+        assert control.has_pending_cleanup
+        release.set()
+        assert await control.wait_cleanup(timeout=1)
+        assert closed.is_set()
+        assert control.cleanup_failed
+        assert not control.cleanup_confirmed
+    finally:
+        release.set()
+        await asyncio.gather(consumer, return_exceptions=True)
+        await control.wait_cleanup(timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_managed_provider_close_error_does_not_confirm_cleanup():
+    control = RunControl()
+
+    class Provider:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise StopAsyncIteration
+
+        async def aclose(self):
+            raise RuntimeError("provider connection did not close")
+
+    with pytest.raises(RuntimeError, match="provider connection did not close"):
+        async for _event in stream_controller.stream_with_activity(
+            Provider(), stale_seconds=60, activity_interval_seconds=15,
+            retain_cleanup=control.retain_cleanup_task,
+        ):
+            pass
+    assert control.cleanup_failed
+    assert not control.cleanup_confirmed
 
 
 @pytest.mark.asyncio

@@ -11,6 +11,11 @@ import subprocess
 from pathlib import Path
 from typing import Mapping
 
+from .process_cleanup import await_cleanup, start_cleanup
+
+
+_PROCESS_CLEANUP_TIMEOUT = 5.0
+
 
 def python_candidates(runtime_env: Mapping[str, str], workspace: str | None = None) -> list[dict]:
     """Inspect known locations only; never recursively search disks or install."""
@@ -92,8 +97,13 @@ print(json.dumps({'version': sys.version.split()[0], 'missing_modules': missing,
         return {**result, "error_code": "PYTHON_UNRUNNABLE"}
     finally:
         if proc is not None and proc.returncode is None:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-            await proc.wait()
+            async def cleanup() -> None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+
+            await await_cleanup(start_cleanup(
+                cleanup(), name="python-probe-cleanup", owner=("python-probe", id(proc)),
+            ), timeout=_PROCESS_CLEANUP_TIMEOUT)

@@ -11,6 +11,7 @@ import asyncio
 import json
 from typing import Any
 
+from ..session_log import run_session_io
 from .base import Tool, ToolResult
 
 
@@ -268,7 +269,7 @@ class MemoryWriteTool(Tool):
         try:
             if category == "context":
                 if mode == "overwrite":
-                    await asyncio.to_thread(
+                    await run_session_io(
                         self._mgr.write_context,
                         content,
                         topic=topic,
@@ -277,7 +278,7 @@ class MemoryWriteTool(Tool):
                 elif self._llm is not None:
                     strategy = await self._mgr.update_context_with_llm(content, self._llm, topic=topic)
                 else:
-                    await asyncio.to_thread(
+                    await run_session_io(
                         self._mgr.append_context,
                         content,
                         topic=topic,
@@ -287,9 +288,9 @@ class MemoryWriteTool(Tool):
                 label = "context"
             else:
                 if mode == "overwrite":
-                    await asyncio.to_thread(self._mgr.write_core, content)
+                    await run_session_io(self._mgr.write_core, content)
                 else:
-                    await asyncio.to_thread(self._mgr.append_core, content)
+                    await run_session_io(self._mgr.append_core, content)
                 current = await asyncio.to_thread(self._mgr.read_core)
                 label = "core"
                 strategy = mode
@@ -647,7 +648,7 @@ class MemoryWriteCorrectionTool(Tool):
                     error="这条不算可复用纠错（偏好/敏感/一次性），没记下。",
                 )
 
-            entry = await asyncio.to_thread(self._mgr.remember_verified_correction, draft)
+            entry = await run_session_io(self._mgr.remember_verified_correction, draft)
             return ToolResult(
                 success=True,
                 content=f"已记住这个解决办法，下次遇到相同情况会提前提醒。\n解决办法：{lesson.strip()}",
@@ -695,7 +696,7 @@ class MemorySupersedeCorrectionTool(Tool):
 
     async def execute(self, entry_id: str, reason: str = "fixed") -> ToolResult:
         try:
-            entry = await asyncio.to_thread(
+            entry = await run_session_io(
                 self._mgr.supersede_correction,
                 entry_id,
                 reason=reason,
@@ -746,7 +747,7 @@ class MemoryDeleteCorrectionTool(Tool):
 
     async def execute(self, entry_id: str) -> ToolResult:
         try:
-            entry = await asyncio.to_thread(self._mgr.delete_correction, entry_id)
+            entry = await run_session_io(self._mgr.delete_correction, entry_id)
             return ToolResult(
                 success=True,
                 content="已忘掉这条解决办法。",

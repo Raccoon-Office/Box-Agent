@@ -6,7 +6,7 @@ against the current connection; no persistent connection handle is required.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -778,6 +778,24 @@ class McpAppsACP:
             item.cancel()
         if interactions:
             await asyncio.gather(*(item.task for item in interactions), return_exceptions=True)
+
+    def detach_session(self, session_id: str) -> Callable[[], Awaitable[None]]:
+        """Revoke old interactions now; their captured tasks can finish separately."""
+        state = self.sessions.get(session_id)
+        if state is not None:
+            state._mcp_apps_closing = True
+        interactions = []
+        for key, item in tuple(self._interactions.items()):
+            if key[0] == session_id:
+                self._interactions.pop(key)
+                interactions.append(item)
+                item.cancel()
+
+        async def finish() -> None:
+            if interactions:
+                await asyncio.gather(*(item.task for item in interactions), return_exceptions=True)
+
+        return finish
 
     async def close(self) -> None:
         for session_id in list(self.sessions):

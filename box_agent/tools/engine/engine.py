@@ -154,6 +154,7 @@ class DefaultToolEngine:
         self._execution_targets: dict[str, Tool] = {}
         self._scheduler = ToolEngine(
             tools=self._execution_targets, is_cancelled=context.is_cancelled,
+            run_control=context.run_control,
             activity_interval_seconds=options.activity_interval_seconds,
             event_poll_interval_seconds=options.event_poll_interval_seconds,
             cancel_grace_seconds=options.cancel_grace_seconds,

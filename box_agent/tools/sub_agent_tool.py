@@ -13,10 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 from uuid import uuid4
 
 from ..config import AgentConfig, ToolLimitsConfig
@@ -39,10 +38,11 @@ from ..llm.capabilities import bound_context_token_limit
 from ..schema import Message
 from ..skill_dependencies import SkillDependencyError
 from ..session_log import SessionLog, SessionLogDurabilityError, run_session_io, run_session_write
-from .base import EventEmittingTool, ParallelToolWindow, Tool, ToolInvocationContext, ToolResult
+from .base import EventEmittingTool, ParallelToolWindow, Tool, ToolInvocationContext, ToolResult, current_tool_run_control
 from .file_change_receipts import FileWriteInvocationContext
 from .schema_validation import ToolArgumentIssue
 from .jupyter_tool import JupyterSandboxTool, SandboxStatusTool
+from .process_cleanup import await_cleanup, start_cleanup
 from .skill_catalog_tool import ListSkillsTool
 from .skill_tool import GetSkillTool
 from .sub_agent_capabilities import (
@@ -66,6 +66,7 @@ from .sub_agent_handoff import (
 )
 
 _DEFERRED_MCP_HEADINGS = ("## Deferred MCP tools\n", "## Discoverable tools\n")
+_CHILD_CLEANUP_TIMEOUT = 5.0
 _CHILD_MCP_BOUNDARY = (
     "## Inherited MCP capability boundary\n"
     "The parent agent owns deferred MCP discovery. Use only the real MCP tools "
@@ -264,6 +265,17 @@ class SubAgentTool(EventEmittingTool):
         self._provider_stale_seconds = provider_stale_seconds
         self._parent_session_log: SessionLog | None = None
         self._pending_handoffs: dict[str, tuple[dict[str, Any], SubAgentHandoff]] = {}
+        self._resource_cleanups: dict[object, Callable[[], Awaitable[None]]] = {}
+
+    async def shutdown_owned_resources(self) -> None:
+        """Retry this tool instance's captured child resources during retirement."""
+        results = await asyncio.gather(
+            *(cleanup() for cleanup in tuple(self._resource_cleanups.values())),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     def set_parent_session_log(self, session_log: SessionLog) -> None:
         """Attach the parent's canonical log so children can persist lineage."""
@@ -1754,10 +1766,43 @@ class SubAgentTool(EventEmittingTool):
             reset_browser_session_key,
             set_browser_session_key,
         )
-        from .mcp_loader import close_browser_session
+        from .mcp_loader import close_browser_session, get_playwright_session_pool
 
         parent_key = current_browser_session_key()
         child_key = f"{parent_key or '__default__'}:{sub_agent_id}"
+        control = current_tool_run_control()
+        cleanup_owner = ("sub-agent", child_key)
+        registration = object()
+        ready = asyncio.Event()
+        resource_cleanups: list[Callable[[], Awaitable[Any]]] = []
+        active_cleanup: asyncio.Task[None] | None = None
+
+        async def cleanup() -> None:
+            # Keep only failed resources so a retry never closes a replacement.
+            callbacks = tuple(resource_cleanups)
+            results = await asyncio.gather(*(callback() for callback in callbacks), return_exceptions=True)
+            failure = None
+            for callback, result in zip(callbacks, results):
+                if isinstance(result, BaseException):
+                    failure = failure or result
+                else:
+                    resource_cleanups.remove(callback)
+            if failure is not None:
+                raise failure
+            self._resource_cleanups.pop(registration, None)
+
+        async def retry_cleanup() -> None:
+            nonlocal active_cleanup
+            await ready.wait()
+            if active_cleanup is None or active_cleanup.done():
+                active_cleanup = start_cleanup(
+                    cleanup(), name="sub-agent-resource-cleanup", owner=cleanup_owner, control=control,
+                )
+            await await_cleanup(active_cleanup, timeout=_CHILD_CLEANUP_TIMEOUT)
+
+        # Retirement can begin before the child reaches finally. Keep a handle
+        # now so its snapshot also waits for and retries these child resources.
+        self._resource_cleanups[registration] = retry_cleanup
         token = set_browser_session_key(child_key)
         try:
             return await self._run_general_loop(
@@ -1782,10 +1827,10 @@ class SubAgentTool(EventEmittingTool):
         finally:
             reset_browser_session_key(token)
             if child_sandbox is not None:
-                await child_sandbox.shutdown_owned_sessions()
-            try:
-                await close_browser_session(child_key)
-            except Exception as error:
-                logging.getLogger(__name__).warning(
-                    "browser session cleanup failed for %s: %s", child_key, error,
-                )
+                resource_cleanups.append(child_sandbox.shutdown_owned_sessions)
+            pool = get_playwright_session_pool()
+            browser_cleanup = pool.detach(child_key) if pool is not None else lambda: close_browser_session(child_key)
+            if browser_cleanup is not None:
+                resource_cleanups.append(browser_cleanup)
+            ready.set()
+            await retry_cleanup()

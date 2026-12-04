@@ -602,6 +602,7 @@ async def test_cancel_while_reopening_keeps_peer_responsive_and_connector_revoke
         release.set()
         assert (await asyncio.wait_for(pending, 5)).stop_reason == "cancelled"
         assert len(llm.requests) == 2
+        await asyncio.wait_for(asyncio.gather(*tuple(host._session_creation_tasks)), 5)
         state = host._sessions[first.session_id]
         assert state.selected_connector_ids == set() and state.current_task_id == "continued-task"
     finally:
@@ -658,6 +659,7 @@ async def test_targeted_cancel_only_stops_the_matching_reopening_turn(tmp_path, 
         response = await asyncio.wait_for(pending, 5)
         assert response.stop_reason == ("cancelled" if target == "new-turn" else "end_turn")
         assert len(llm.requests) == (2 if target == "new-turn" else 3)
+        await asyncio.wait_for(asyncio.gather(*tuple(host._session_creation_tasks)), 5)
         assert not host._waking_prompts
     finally:
         close_release.set()

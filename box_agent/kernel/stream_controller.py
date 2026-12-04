@@ -77,6 +77,8 @@ async def stream_with_activity(
     stale_seconds: float,
     activity_interval_seconds: float,
     wait_cancelled: Callable[[], Awaitable[None]] | None = None,
+    retain_cleanup: Callable[[asyncio.Task], None] | None = None,
+    cleanup_grace_seconds: float = 2.0,
 ) -> AsyncIterator[StreamEvent]:
     """Wake on cancellation as well as provider data, heartbeats, and staleness."""
     iterator = stream.__aiter__()
@@ -127,30 +129,45 @@ async def stream_with_activity(
             yield chunk
             next_chunk = asyncio.create_task(iterator.__anext__())
     finally:
+        if cancel_wait is not None:
+            cancel_wait.cancel()
+            await asyncio.gather(cancel_wait, return_exceptions=True)
+
+        async def drain_provider(read: asyncio.Task | None) -> None:
+            try:
+                if read is not None and not read.done():
+                    read.cancel()
+                    try:
+                        await read
+                    except (asyncio.CancelledError, StopAsyncIteration):
+                        pass
+                elif read is not None and not read.cancelled():
+                    # Cancellation can interrupt asyncio.wait after this read finishes
+                    # but before result() consumes it. Retain ownership of that outcome,
+                    # including normal generator exhaustion, during consumer shutdown.
+                    read.exception()
+            finally:
+                closer = getattr(iterator, "aclose", None)
+                if closer is not None:
+                    try:
+                        await closer()
+                    except RuntimeError:
+                        if retain_cleanup is not None:
+                            raise
+                    except asyncio.CancelledError:
+                        pass
+
         try:
-            if cancel_wait is not None:
-                cancel_wait.cancel()
-                await asyncio.gather(cancel_wait, return_exceptions=True)
-            if next_chunk is not None and not next_chunk.done():
-                next_chunk.cancel()
-                try:
-                    await next_chunk
-                except (asyncio.CancelledError, StopAsyncIteration):
-                    pass
-            elif next_chunk is not None and not next_chunk.cancelled():
-                # Cancellation can interrupt asyncio.wait after this read finishes
-                # but before result() consumes it. Retain ownership of that outcome,
-                # including normal generator exhaustion, during consumer shutdown.
-                next_chunk.exception()
+            if retain_cleanup is None:
+                await drain_provider(next_chunk)
+            else:
+                # Never close a generator concurrently with an outstanding
+                # __anext__. This owner drains the read, then closes the stream.
+                cleanup = asyncio.create_task(drain_provider(next_chunk))
+                retain_cleanup(cleanup)
+                done, _ = await asyncio.wait((cleanup,), timeout=cleanup_grace_seconds)
+                if done:
+                    await cleanup
         finally:
-            # A completed read owns its exception traceback, which can point
-            # back to this frame and its caller's session. Do not retain it here
-            # (or in asyncio.wait's result sets) after settling the read.
             next_chunk = None
             cancel_wait = None
-        closer = getattr(iterator, "aclose", None)
-        if closer is not None:
-            try:
-                await closer()
-            except (RuntimeError, asyncio.CancelledError):
-                pass

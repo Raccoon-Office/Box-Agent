@@ -59,8 +59,8 @@ def test_image_routing_is_absent_without_image_or_discovery_capability(tools):
 
 def test_native_image_guidance_respects_explicit_service_choice(config):
     description = GenerateImageTool().description
-    assert "default image tool" in description
-    assert "unless the user explicitly selects another image service" in description
+    assert "configured default service" in description
+    assert "unless the user explicitly selects another for this task" in description
     assert "follow-up edits" in description
     assert "runtime handles billing confirmation" in description
     prompt = build_image_generation_prompt(config, {}, tools={"generate_image"})

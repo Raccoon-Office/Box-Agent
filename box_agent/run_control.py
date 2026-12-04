@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
+import logging
+import weakref
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Hashable, Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any, TypeVar
 from uuid import uuid4
 
@@ -12,6 +15,8 @@ from .events import PermissionRequestEvent
 from .tools.permissions import GrantStore
 
 _T = TypeVar("_T")
+_log = logging.getLogger(__name__)
+_retained_cleanup_tasks: set[asyncio.Task[Any]] = set()
 
 
 class RunControl:
@@ -23,6 +28,23 @@ class RunControl:
         self._state = "running"
         self._cancelled = False
         self._cancel_gate = asyncio.Event()
+        self._active_invocations: set[Callable[[], None]] = set()
+        self._kernel_reader: asyncio.Task | None = None
+        self._stop_before_next_read = False
+        self._cleanup_tasks: dict[asyncio.Task[Any], Hashable | None] = {}
+        self._cleanup_failed = False
+        self._cleanup_failures: set[Hashable] = set()
+        self._cancelled_tasks: weakref.WeakSet[asyncio.Task] = weakref.WeakSet()
+
+    def cancel_task(self, task: asyncio.Task, message: Any = None) -> None:
+        """Send one owned cancellation without interrupting its cleanup again."""
+        if task.done() or task in self._cancelled_tasks:
+            return
+        self._cancelled_tasks.add(task)
+        if message is None:
+            task.cancel()
+        else:
+            task.cancel(message)
 
     @property
     def state(self) -> str:
@@ -43,10 +65,114 @@ class RunControl:
             self._resume_gate.set()
 
     def request_cancel(self) -> None:
+        if self._cancelled:
+            return
         self._cancelled = True
         self._state = "cancelled"
         self._resume_gate.set()
         self._cancel_gate.set()
+        if self._active_invocations:
+            # The scheduler records interruption separately from resource cleanup.
+            for stop in tuple(self._active_invocations):
+                stop()
+        elif self._kernel_reader is not None and self._kernel_reader is not asyncio.current_task():
+            self.cancel_task(self._kernel_reader, self)
+        else:
+            self._stop_before_next_read = True
+
+    async def read_kernel_event(self, events: AsyncIterator[_T]) -> _T:
+        """Only interrupt kernel work. The host owns delivery between reads."""
+        if self._stop_before_next_read:
+            self._stop_before_next_read = False
+            raise asyncio.CancelledError(self)
+        self._kernel_reader = asyncio.current_task()
+        try:
+            return await anext(events)
+        finally:
+            self._kernel_reader = None
+
+    @contextmanager
+    def own_invocations(self, stop: Callable[[], None]) -> Iterator[None]:
+        self._active_invocations.add(stop)
+        try:
+            if self._cancelled:
+                stop()
+            yield
+        finally:
+            self._active_invocations.discard(stop)
+
+    def retain_timed_out_tool(self, task: asyncio.Task) -> None:
+        """An automatic batch timeout can precede a user stop in the same turn."""
+        self.retain_cleanup_task(task)
+
+    @property
+    def has_pending_cleanup(self) -> bool:
+        return any(not task.done() for task in self._cleanup_tasks)
+
+    @property
+    def cleanup_failed(self) -> bool:
+        return self._cleanup_failed or bool(self._cleanup_failures)
+
+    @property
+    def cleanup_confirmed(self) -> bool:
+        """Whether owned local cleanup finished without a reported failure."""
+        return not self._cleanup_tasks and not self.cleanup_failed
+
+    @property
+    def needs_runtime_replacement(self) -> bool:
+        return not self.cleanup_confirmed
+
+    def mark_cleanup_failed(self, owner: Hashable | None = None) -> None:
+        """Record a resource failure, or an unowned failure that cannot be cleared."""
+        if owner is None:
+            self._cleanup_failed = True
+        else:
+            self._cleanup_failures.add(owner)
+
+    def clear_cleanup_failure(self, owner: Hashable) -> None:
+        """A caller that confirmed a resource's retry may clear only its failure."""
+        if owner is None:
+            raise ValueError("An explicit cleanup owner is required")
+        self._cleanup_failures.discard(owner)
+
+    def retain_cleanup_task(self, task: asyncio.Task[Any], *, owner: Hashable | None = None) -> None:
+        """Keep cleanup alive after the logical turn, and observe its outcome."""
+        if task in self._cleanup_tasks:
+            return
+        self._cleanup_tasks[task] = owner
+        _retained_cleanup_tasks.add(task)
+        if task.done():
+            self._cleanup_done(task)
+        else:
+            task.add_done_callback(self._cleanup_done)
+
+    def _cleanup_done(self, task: asyncio.Task[Any]) -> None:
+        owner = self._cleanup_tasks.pop(task, None)
+        _retained_cleanup_tasks.discard(task)
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            self.mark_cleanup_failed(owner)
+            _log.warning("Retained run cleanup failed", exc_info=(type(error), error, error.__traceback__))
+
+    async def wait_cleanup(self, timeout: float) -> bool:
+        """Bound the caller's wait without cancelling cleanup a second time."""
+        deadline = asyncio.get_running_loop().time() + max(0, timeout)
+        while self._cleanup_tasks:
+            _, pending = await asyncio.wait(
+                tuple(self._cleanup_tasks),
+                timeout=max(0, deadline - asyncio.get_running_loop().time()),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if pending and asyncio.get_running_loop().time() >= deadline:
+                return False
+        return True
+
+    async def finish_cancelled_turn(self) -> None:
+        # Retired runs retain their resources until cleanup actually completes.
+        # Publishing the cancellation result does not wait for every resource.
+        await self.wait_cleanup(timeout=0)
 
     async def wait_cancelled(self) -> None:
         await self._cancel_gate.wait()
@@ -54,7 +180,7 @@ class RunControl:
     async def run_until_cancelled(
         self, operation: Callable[[], Coroutine[Any, Any, _T]], *, cancelled_result: _T,
     ) -> _T:
-        """Cancel and drain an outstanding host operation when the run stops."""
+        """Cancel a host operation and retain cleanup outside the logical turn."""
         if self.cancelled:
             return cancelled_result
         pending = asyncio.create_task(operation())
@@ -65,8 +191,10 @@ class RunControl:
         finally:
             for task in (pending, cancelled):
                 if not task.done():
-                    task.cancel()
-            await asyncio.gather(pending, cancelled, return_exceptions=True)
+                    self.cancel_task(task)
+            if self.cancelled or not pending.done():
+                self.retain_cleanup_task(pending)
+            await asyncio.gather(cancelled, return_exceptions=True)
 
     async def checkpoint(self) -> bool:
         """Wait until this run may make its next externally visible action."""
@@ -113,6 +241,8 @@ class PermissionBroker:
         self._grant_store = grant_store
         self._result_only = False
         self._fallback_tasks: dict[str, asyncio.Task] = {}
+        self._cancel_event = asyncio.Event()
+        self._cleanup_control = RunControl()
 
     def use_result_only(self) -> None:
         """Route pending and future permissions to an awaited host callback."""
@@ -140,12 +270,12 @@ class PermissionBroker:
 
     async def aclose(self) -> None:
         self.cancel()
-        tasks = tuple(self._fallback_tasks.values())
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
         self._fallback_tasks.clear()
+        await self._cleanup_control.wait_cleanup(timeout=0)
 
-    def bind_run(self, *, run_id: str, grant_store: GrantStore | None) -> None:
+    def bind_run(
+        self, *, run_id: str, grant_store: GrantStore | None, control: RunControl | None = None,
+    ) -> None:
         """Bind once to the owning run and its existing permission store."""
         if (run_id != self._run_id or self._event_sink is not None
                 or self._cancelled or self._pending):
@@ -153,6 +283,35 @@ class PermissionBroker:
         if self._grant_store is not None and self._grant_store is not grant_store:
             raise ValueError("permission broker belongs to a different grant store")
         self._grant_store = grant_store
+        if control is not None:
+            self._cleanup_control = control
+
+    def _retire_notification(self, task: asyncio.Task) -> None:
+        if not task.done():
+            self._cleanup_control.cancel_task(task)
+            self._cleanup_control.retain_cleanup_task(task)
+        elif not task.cancelled():
+            if self._cancelled:
+                self._cleanup_control.retain_cleanup_task(task)
+            else:
+                task.exception()
+
+    async def _await_notification(self, notification: Awaitable[Any]) -> bool:
+        async def wait_notification():
+            return await notification
+
+        task = notification if isinstance(notification, asyncio.Task) else asyncio.create_task(wait_notification())
+        cancelled = asyncio.create_task(self._cancel_event.wait())
+        try:
+            await asyncio.wait((task, cancelled), return_when=asyncio.FIRST_COMPLETED)
+            if self._cancelled:
+                return False
+            await task
+            return True
+        finally:
+            cancelled.cancel()
+            await asyncio.gather(cancelled, return_exceptions=True)
+            self._retire_notification(task)
 
     def set_event_sink(
         self,
@@ -193,7 +352,8 @@ class PermissionBroker:
             else:
                 notification = self._on_request(request)
             if notification is not None:
-                await notification
+                if not await self._await_notification(notification):
+                    return False
             grant_scope = await future
             if grant_scope is None or self._cancelled:
                 return False
@@ -207,9 +367,7 @@ class PermissionBroker:
             self._pending.pop(request_id, None)
             task = self._fallback_tasks.pop(request_id, None)
             if task is not None:
-                if not task.done():
-                    task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+                self._retire_notification(task)
 
     async def respond(self, command: ControlCommand) -> bool:
         """Apply one permission command; return false for stale/unknown IDs."""
@@ -250,9 +408,9 @@ class PermissionBroker:
 
     def cancel(self) -> None:
         self._cancelled = True
+        self._cancel_event.set()
         for task in self._fallback_tasks.values():
-            if not task.done():
-                task.cancel()
+            self._retire_notification(task)
         for _request, future in self._pending.values():
             if not future.done():
                 future.set_result(None)

@@ -33,12 +33,16 @@ from weakref import WeakValueDictionary
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 from mcp.shared.exceptions import McpError
 
+from .base import current_tool_run_control
 from .browser_runtime_scope import current_browser_session_key
+
+if TYPE_CHECKING:
+    from ..run_control import RunControl
 
 DEFAULT_SESSION_KEY = "__default__"
 
@@ -132,10 +136,15 @@ class _PooledClient:
     # therefore owned by a dedicated runner task that holds the AsyncExitStack
     # open until ``close_requested`` is set, then unwinds it in place.
     runner: asyncio.Task | None = None
+    ready: asyncio.Future[Any] | None = None
     close_requested: asyncio.Event = field(default_factory=asyncio.Event)
+    close_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    cleanup_task: asyncio.Task | None = None
+    cleanup_control: RunControl | None = None
     in_use: int = 0
     calls: int = 0
     closing: bool = False
+    closed: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -182,10 +191,11 @@ async def _run_client(
         if not ready.done():
             ready.set_exception(error)
             return
-        # Teardown noise (BrokenResourceError, closed SSE streams, cancel
-        # scope groups) is not actionable once the client is being closed.
-        if isinstance(error, asyncio.CancelledError):
-            raise
+        # Expected stream closure is harmless; preserve real teardown failures
+        # so the owner cannot claim successful resource cleanup.
+        if isinstance(error, Exception) and _session_terminated(error):
+            return
+        raise
 
 
 class PlaywrightSessionPool:
@@ -214,10 +224,11 @@ class PlaywrightSessionPool:
         self._wait_timeout = wait_timeout
         self._time = time_fn
         self._clients: dict[str, _PooledClient] = {}
+        self._detached: dict[int, _PooledClient] = {}
         self._generation = 0
         self._lock: asyncio.Lock | None = None
         self._condition: asyncio.Condition | None = None
-        self._first_call_lock_obj: asyncio.Lock | None = None
+        self._warming: _PooledClient | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._reaper: asyncio.Task | None = None
         self._closed = False
@@ -256,19 +267,23 @@ class PlaywrightSessionPool:
         if self._mode_factory is None:
             raise RuntimeError("Session browser switching is unavailable")
         key = self._resolve_key()
-        async with self._session_lock(key):
+        owner = self._session_lock(key)
+        async with owner:
+            if self._session_locks.get(key) is not owner:
+                raise BrowserSessionExpiredError()
             if self._closed:
                 raise RuntimeError("PlaywrightSessionPool is closed")
             changed = mode != self._modes.get(key, self._default_mode)
             needs_page = changed or self._live(key) is None
             reset = False
             if changed:
-                async with self._sync():
-                    client = self._clients.get(key)
-                    if client is not None:
-                        reset = client.calls > 0
-                        await self._close_client(client, reason="window-mode-changed")
-                    self._modes[key] = mode
+                client = self._clients.get(key)
+                if client is not None:
+                    reset = client.calls > 0
+                    await self._close_client(client, reason="window-mode-changed")
+                if self._session_locks.get(key) is not owner:
+                    raise BrowserSessionExpiredError()
+                self._modes[key] = mode
             # Verify browser launch, not merely MCP initialize/list_tools.
             try:
                 async with self._lease(key) as session:
@@ -281,9 +296,12 @@ class PlaywrightSessionPool:
                     )
                     if getattr(result, "isError", False):
                         raise RuntimeError("Browser launch failed; requested mode is not verified")
+                    if self._session_locks.get(key) is not owner:
+                        raise BrowserSessionExpiredError()
                     self._clients[key].extra["browser_started"] = True
             except BaseException:
-                await self._close_session(key)
+                if self._session_locks.get(key) is owner:
+                    await self._close_session(key)
                 raise
             return {
                 **self.browser_status(key),
@@ -318,14 +336,40 @@ class PlaywrightSessionPool:
         if self._condition is None or self._loop is not loop:
             self._lock = asyncio.Lock()
             self._condition = asyncio.Condition(self._lock)
-            self._first_call_lock_obj = asyncio.Lock()
             self._loop = loop
         return self._condition
 
-    @property
-    def _first_call_lock(self) -> asyncio.Lock:
-        self._sync()
-        return self._first_call_lock_obj
+    async def _notify_waiters(self) -> None:
+        condition = self._sync()
+        async with condition:
+            condition.notify_all()
+
+    def detach(self, key: str) -> Callable[[], Awaitable[None]] | None:
+        """Revoke this incarnation synchronously and return its retryable cleanup.
+
+        The returned callable owns the old client, not its reusable session key.
+        Callers supervise cleanup separately from binding the replacement session.
+        Old leases/queued operations keep their old lock and cannot use the new one.
+        """
+        self._session_locks.pop(key, None)
+        client = self._clients.pop(key, None)
+        if client is not None:
+            client.closing = True
+            self._detached[id(client)] = client
+        clients = tuple(client for client in self._detached.values() if client.key == key)
+        if not clients:
+            return None
+        asyncio.create_task(self._notify_waiters())
+
+        async def cleanup() -> None:
+            for client in clients:
+                if client.cleanup_task is not None:
+                    # Observe the original task's failure before a successful
+                    # retry clears it from the original turn's RunControl.
+                    await asyncio.shield(asyncio.gather(client.cleanup_task, return_exceptions=True))
+                await self._close_client(client, reason="session-retired", strict=True)
+
+        return cleanup
 
     @staticmethod
     def _resolve_key() -> str:
@@ -342,38 +386,37 @@ class PlaywrightSessionPool:
 
     def _evictable(self) -> _PooledClient | None:
         candidates = [
-            c for c in self._clients.values() if c.in_use == 0 and not c.closing
+            c for c in self._clients.values()
+            if c.in_use == 0 and not c.closing and c.session is not None
         ]
         if not candidates:
             return None
         return min(candidates, key=lambda c: c.last_used)
 
     async def _create(self, key: str) -> _PooledClient:
+        owner = self._session_lock(key)
         condition = self._sync()
         async with condition:
             if self._closed:
                 raise RuntimeError("PlaywrightSessionPool is closed")
-            # Another task may have created it while we waited for the lock.
-            live = self._live(key)
-            if live is not None:
-                return live
-
-            # Drop a stale-generation client under the same key.
-            stale = self._clients.get(key)
-            if stale is not None and not stale.closing:
-                await self._close_client(stale, reason="stale-generation")
-
-            # Make room.
             deadline = self._time() + self._wait_timeout
-            while len(self.active_keys()) >= self._max_clients:
+            while True:
                 if self._closed:
                     raise RuntimeError("PlaywrightSessionPool is closed")
-                live = self._live(key)
-                if live is not None:
-                    return live
+                if self._session_locks.get(key) is not owner:
+                    raise BrowserSessionExpiredError()
+                client = self._live(key)
+                if client is not None:
+                    break
+                stale = self._clients.pop(key, None)
+                if stale is not None:
+                    self._schedule_close(stale, reason="stale-generation")
+                if len(self.active_keys()) < self._max_clients:
+                    break
                 victim = self._evictable()
                 if victim is not None:
-                    await self._close_client(victim, reason="lru-evict")
+                    self._clients.pop(victim.key)
+                    self._schedule_close(victim, reason="lru-evict")
                     continue
                 remaining = deadline - self._time()
                 if remaining <= 0:
@@ -383,47 +426,61 @@ class PlaywrightSessionPool:
                 except asyncio.TimeoutError:
                     raise BrowserSessionLimitError(self._max_clients) from None
 
+            if client is None:
+                ready = asyncio.get_running_loop().create_future()
+                # Consume factory errors even if every waiting caller was cancelled.
+                ready.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+                close_requested = asyncio.Event()
+                mode = self._modes.get(key, self._default_mode)
+                factory = self._factory
+                if mode != self._default_mode and self._mode_factory is not None:
+                    async def factory(stack: AsyncExitStack) -> Any:
+                        return await self._mode_factory(stack, mode)
+                now = self._time()
+                client = _PooledClient(
+                    key=key, session=None, generation=self._generation,
+                    created_at=now, last_used=now, ready=ready,
+                    close_requested=close_requested,
+                )
+                client.runner = asyncio.create_task(
+                    _run_client(factory, ready, close_requested),
+                    name=f"playwright-session-client-{key}",
+                )
+                # Reserve capacity before initializing, without holding the pool lock
+                # across network/transport setup or cancelled client's teardown.
+                self._clients[key] = client
+                self._ensure_reaper()
+        try:
+            if client.session is None:
+                client.session = await asyncio.shield(client.ready)
             if self._closed:
                 raise RuntimeError("PlaywrightSessionPool is closed")
-            live = self._live(key)
-            if live is not None:
-                return live
-
-            generation = self._generation
-            loop = asyncio.get_running_loop()
-            ready: asyncio.Future[Any] = loop.create_future()
-            close_requested = asyncio.Event()
-            mode = self._modes.get(key, self._default_mode)
-            factory = self._factory
-            if mode != self._default_mode and self._mode_factory is not None:
-                async def factory(stack: AsyncExitStack) -> Any:
-                    return await self._mode_factory(stack, mode)
-            runner = asyncio.create_task(
-                _run_client(factory, ready, close_requested),
-                name=f"playwright-session-client-{key}",
-            )
-            try:
-                session = await ready
-                if self._closed:
-                    raise RuntimeError("PlaywrightSessionPool is closed")
-            except BaseException:
-                close_requested.set()
-                runner.cancel()
-                await asyncio.gather(runner, return_exceptions=True)
-                raise
-            now = self._time()
-            client = _PooledClient(
-                key=key,
-                session=session,
-                generation=generation,
-                created_at=now,
-                last_used=now,
-                runner=runner,
-                close_requested=close_requested,
-            )
-            self._clients[key] = client
-            self._ensure_reaper()
+            if self._clients.get(key) is not client or client.closing:
+                raise BrowserSessionExpiredError()
             return client
+        except BaseException:
+            if self._clients.get(key) is client:
+                self._clients.pop(key)
+                self._schedule_close(
+                    client, reason="initialization-interrupted", control=current_tool_run_control(),
+                )
+            raise
+
+    def _schedule_close(
+        self, client: _PooledClient, *, reason: str, control: RunControl | None = None,
+    ) -> None:
+        client.closing = True
+        self._detached[id(client)] = client
+
+        async def cleanup() -> None:
+            await self._close_client(client, reason=reason)
+
+        task = asyncio.create_task(cleanup(), name="playwright-client-cleanup")
+        client.cleanup_task = task
+        if control is not None:
+            client.cleanup_control = control
+            control.retain_cleanup_task(task, owner=id(client))
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
 
     async def _close_tabs(self, client: _PooledClient) -> None:
         """Best-effort: close every tab so the upstream context leaves no windows."""
@@ -431,50 +488,67 @@ class PlaywrightSessionPool:
             # No tool call happened → upstream never created a backend/browser
             # for this client. Calling browser_tabs now would *launch* one.
             return
-        try:
-            await close_all_tabs(client.session)
-        except Exception as error:  # noqa: BLE001
-            sys.stderr.write(
-                f"[browser] tab cleanup skipped for session {client.key!r}: {error}\n"
-            )
+        await close_all_tabs(client.session)
 
-    async def _close_client(self, client: _PooledClient, *, reason: str) -> None:
-        if client.closing:
-            return
+    async def _close_client(self, client: _PooledClient, *, reason: str, strict: bool = False) -> None:
+        async with client.close_lock:
+            if not client.closed:
+                await self._finish_close_client(client, reason=reason, strict=strict)
+            if client.cleanup_control is not None:
+                client.cleanup_control.clear_cleanup_failure(id(client))
+
+    async def _finish_close_client(self, client: _PooledClient, *, reason: str, strict: bool) -> None:
         client.closing = True
         try:
-            if reason != "session-terminated":
-                await self._close_tabs(client)
-        finally:
-            # Cancelling tab cleanup must still release the task that owns the
-            # MCP transport. Keep it registered until teardown has settled.
-            client.close_requested.set()
             try:
-                if client.runner is not None:
-                    try:
-                        await asyncio.wait_for(
-                            asyncio.shield(client.runner), timeout=_CLIENT_CLOSE_TIMEOUT
-                        )
-                    except (asyncio.TimeoutError, asyncio.CancelledError) as error:
-                        client.runner.cancel()
-                        await asyncio.gather(client.runner, return_exceptions=True)
-                        if isinstance(error, asyncio.CancelledError):
-                            raise
-            finally:
-                if self._clients.get(client.key) is client:
-                    self._clients.pop(client.key)
-                if self._condition is not None:
-                    self._condition.notify_all()
+                if reason != "session-terminated":
+                    await self._close_tabs(client)
+            except Exception as error:  # noqa: BLE001
+                if strict:
+                    # Preserve the owned transport for retry; never close a
+                    # replacement looked up later by the stable session key.
+                    raise
+                sys.stderr.write(
+                    f"[browser] tab cleanup skipped for session {client.key!r}: {error}\n"
+                )
+            except BaseException:
+                await self._close_transport(client)
+                raise
+            await self._close_transport(client)
+            client.closed = True
+        finally:
+            if self._clients.get(client.key) is client:
+                self._clients.pop(client.key)
+            if client.closed:
+                self._detached.pop(id(client), None)
+            await self._notify_waiters()
+            if client.closed:
                 sys.stderr.write(
                     f"[browser] closed managed browser context for session {client.key!r} "
                     f"({reason})\n"
                 )
 
+    async def _close_transport(self, client: _PooledClient) -> None:
+        client.close_requested.set()
+        if client.runner is not None:
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(client.runner), timeout=_CLIENT_CLOSE_TIMEOUT
+                )
+            except (asyncio.TimeoutError, asyncio.CancelledError) as error:
+                client.runner.cancel()
+                done, _ = await asyncio.wait({client.runner}, timeout=_CLIENT_CLOSE_TIMEOUT)
+                if not done:
+                    raise TimeoutError("Browser transport has not finished closing") from error
+                if not client.runner.cancelled():
+                    client.runner.result()
+                if isinstance(error, asyncio.CancelledError):
+                    raise
+
     async def _discard_terminated(self, client: _PooledClient) -> None:
         # The caller holds this session's lease lock. Preserve its selected
         # mode and every other session; do not retry tools on a dead transport.
-        async with self._sync():
-            await self._close_client(client, reason="session-terminated")
+        await self._close_client(client, reason="session-terminated")
 
     def _ensure_reaper(self) -> None:
         if self._idle_timeout <= 0 or self._closed:
@@ -506,14 +580,18 @@ class PlaywrightSessionPool:
         concurrent sessions on one browser without making them wait on each
         other's navigations. Failures are ignored — the real call reports them.
         """
-        async with self._first_call_lock:
-            live = self._live(key)
-            if live is None:
-                client = await self._create(key)
-            else:
-                client = live
+        condition = self._sync()
+        async with condition:
+            while self._warming is not None and self._live(self._warming.key) is self._warming:
+                if self._clients.get(key) is not client or client.closing:
+                    raise BrowserSessionExpiredError()
+                await condition.wait()
+            if self._clients.get(key) is not client or client.closing:
+                raise BrowserSessionExpiredError()
             if client.calls > 0:
                 return client
+            self._warming = client
+        try:
             client.in_use += 1
             client.calls += 1
             try:
@@ -532,7 +610,14 @@ class PlaywrightSessionPool:
             finally:
                 client.in_use -= 1
                 client.last_used = self._time()
+            if self._clients.get(key) is not client or client.closing:
+                raise BrowserSessionExpiredError()
             return client
+        finally:
+            async with condition:
+                if self._warming is client:
+                    self._warming = None
+                condition.notify_all()
 
     # ----------------------------------------------------------------- public
     async def reap_idle(self) -> list[str]:
@@ -541,14 +626,12 @@ class PlaywrightSessionPool:
             return []
         now = self._time()
         closed: list[str] = []
-        condition = self._sync()
-        async with condition:
-            for client in list(self._clients.values()):
-                if client.in_use or client.closing:
-                    continue
-                if now - client.last_used >= self._idle_timeout:
-                    await self._close_client(client, reason="idle-timeout")
-                    closed.append(client.key)
+        for client in list(self._clients.values()):
+            if client.in_use or client.closing or client.session is None:
+                continue
+            if now - client.last_used >= self._idle_timeout:
+                await self._close_client(client, reason="idle-timeout")
+                closed.append(client.key)
         return closed
 
     async def resolve(self, key: str | None = None) -> Any:
@@ -556,15 +639,15 @@ class PlaywrightSessionPool:
         if self._closed:
             raise RuntimeError("PlaywrightSessionPool is closed")
         key = key or self._resolve_key()
-        live = self._live(key)
-        if live is not None:
-            return live.session
         return (await self._create(key)).session
 
     @asynccontextmanager
     async def lease(self, key: str | None = None) -> AsyncIterator[Any]:
         key = key or self._resolve_key()
-        async with self._session_lock(key):
+        owner = self._session_lock(key)
+        async with owner:
+            if self._session_locks.get(key) is not owner:
+                raise BrowserSessionExpiredError()
             async with self._lease(key) as session:
                 yield session
 
@@ -574,17 +657,14 @@ class PlaywrightSessionPool:
         if self._closed:
             raise RuntimeError("PlaywrightSessionPool is closed")
         key = key or self._resolve_key()
-        client = self._live(key)
-        if client is None:
-            client = await self._create(key)
-        if client.calls == 0:
-            client = await self._warm_up(key, client)
-        # No await between the lookup above and this increment, so an eviction
-        # cannot slip in between (eviction only picks in_use == 0).
+        client = await self._create(key)
+        # Keep the reserved context in use while waiting for first-call warmup.
         client.in_use += 1
-        client.calls += 1
         client.last_used = self._time()
         try:
+            if client.calls == 0:
+                client = await self._warm_up(key, client)
+            client.calls += 1
             yield client.session
         except Exception as error:
             if _session_terminated(error):
@@ -599,7 +679,10 @@ class PlaywrightSessionPool:
                     self._condition.notify_all()
 
     async def close(self, key: str) -> bool:
-        async with self._session_lock(key):
+        owner = self._session_lock(key)
+        async with owner:
+            if self._session_locks.get(key) is not owner:
+                return False
             self._modes.pop(key, None)
             return await self._close_session(key)
 
@@ -608,12 +691,7 @@ class PlaywrightSessionPool:
         client = self._clients.get(key)
         if client is None or client.closing:
             return False
-        condition = self._sync()
-        async with condition:
-            client = self._clients.get(key)
-            if client is None or client.closing:
-                return False
-            await self._close_client(client, reason="session-closed")
+        await self._close_client(client, reason="session-closed")
         return True
 
     def invalidate(self) -> None:
@@ -630,10 +708,9 @@ class PlaywrightSessionPool:
             if reaper is not None:
                 reaper.cancel()
                 await asyncio.gather(reaper, return_exceptions=True)
-            condition = self._sync()
-            async with condition:
-                for client in list(self._clients.values()):
-                    await self._close_client(client, reason="pool-shutdown")
+            clients = {id(c): c for c in [*self._clients.values(), *self._detached.values()]}
+            for client in clients.values():
+                await self._close_client(client, reason="pool-shutdown")
             self._generation += 1
             self._modes.clear()
 

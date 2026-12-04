@@ -35,6 +35,7 @@ def release(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "executable", str(executable))
     monkeypatch.setattr(Config, "get_package_dir", classmethod(lambda cls: package))
     monkeypatch.setenv("BOX_AGENT_HOME", str(profile))
+    monkeypatch.setattr("box_agent.tools.skill_loader.SKILL_SETTINGS_PATH", profile / "config/skill-settings.json")
     monkeypatch.delenv(BUILTIN_SKILLS_ENV, raising=False)
     return runtime, package, profile
 

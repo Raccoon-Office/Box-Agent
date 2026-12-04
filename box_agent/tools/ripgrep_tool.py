@@ -19,6 +19,7 @@ from subprocess import list2cmdline
 from typing import TYPE_CHECKING, Any, Mapping
 
 from .base import Tool, ToolResult
+from .process_cleanup import await_cleanup, start_cleanup
 from .safety import validate_path_in_workspace
 
 if TYPE_CHECKING:
@@ -38,6 +39,7 @@ _MAX_SEARCH_TARGETS = 128
 _MAX_SEARCH_TARGET_BYTES = 16 * 1024
 _MAX_SEARCH_COMMAND_CHARS = 32_767 if os.name == "nt" else None
 _DISCOVERY_BATCH_WAIT_SECONDS = 0.05
+_PROCESS_CLEANUP_TIMEOUT = 5.0
 
 
 def _unescaped(value: str, start: int = 0):
@@ -348,7 +350,6 @@ def resolve_ripgrep_executable(
 
 class _RipgrepTool(Tool):
     parallel_safe = True
-    cancel_on_agent_cancel = True
     max_result_size_chars = math.inf
 
     def __init__(
@@ -475,25 +476,42 @@ class _RipgrepTool(Tool):
         return bytes(retained).decode("utf-8", errors="replace") + suffix
 
     @staticmethod
-    async def _stop_process(process: asyncio.subprocess.Process) -> None:
-        async def drain_stdout() -> None:
-            if process.stdout is not None:
-                while await process.stdout.read(64 * 1024):
-                    pass
+    async def _stop_process(process: asyncio.subprocess.Process, *readers: asyncio.Task) -> None:
+        owned_readers = getattr(process, "_box_agent_cleanup_readers", None)
+        if owned_readers is None:
+            owned_readers = process._box_agent_cleanup_readers = set()
+        owned_readers.update(readers)
 
-        # A paused stdout pipe can keep wait() pending after the child exits.
-        drain_task = asyncio.create_task(drain_stdout())
-        try:
-            if process.returncode is None:
-                with suppress(ProcessLookupError):
-                    process.terminate()
-            await asyncio.wait_for(process.wait(), timeout=1.0)
-        except asyncio.TimeoutError:
-            with suppress(ProcessLookupError):
-                process.kill()
-            await process.wait()
-        finally:
-            await drain_task
+        async def stop() -> None:
+            async def drain_stdout() -> None:
+                if process.stdout is not None:
+                    while await process.stdout.read(64 * 1024):
+                        pass
+
+            # A paused stdout pipe can keep wait() pending after the child exits.
+            drain_task = asyncio.create_task(drain_stdout())
+            try:
+                try:
+                    if process.returncode is None:
+                        with suppress(ProcessLookupError):
+                            process.terminate()
+                    await asyncio.wait_for(process.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    with suppress(ProcessLookupError):
+                        process.kill()
+                    await process.wait()
+                await drain_task
+            finally:
+                for reader in (*owned_readers, drain_task):
+                    reader.cancel()
+                await asyncio.gather(*owned_readers, drain_task, return_exceptions=True)
+
+        task = getattr(process, "_box_agent_cleanup_task", None)
+        if task is None:
+            task = process._box_agent_cleanup_task = start_cleanup(
+                stop(), name="ripgrep-process-cleanup", owner=("ripgrep", id(process)),
+            )
+        await await_cleanup(task, timeout=_PROCESS_CLEANUP_TIMEOUT)
 
     @staticmethod
     def _exit_status(
@@ -670,13 +688,11 @@ class GlobTool(_RipgrepTool):
                 await process.wait()
             stderr = await stderr_task
         except asyncio.CancelledError:
-            await self._stop_process(process)
-            stderr_task.cancel()
-            await asyncio.gather(stderr_task, return_exceptions=True)
+            await self._stop_process(process, stderr_task)
             raise
         finally:
             if process.returncode is None:
-                await self._stop_process(process)
+                await self._stop_process(process, stderr_task)
 
         partial = False
         if not truncated and not timed_out and process.returncode not in {0, 1}:
@@ -932,10 +948,7 @@ class GrepTool(_RipgrepTool):
         finally:
             if read_task is not None:
                 read_task.cancel()
-                await asyncio.gather(read_task, return_exceptions=True)
-            await self._stop_process(process)
-            stderr_task.cancel()
-            await asyncio.gather(stderr_task, return_exceptions=True)
+            await self._stop_process(process, stderr_task, *([read_task] if read_task else []))
 
     async def _search_records(
         self,
@@ -1001,9 +1014,7 @@ class GrepTool(_RipgrepTool):
                     if status.error:
                         return
                 finally:
-                    await self._stop_process(process)
-                    stderr_task.cancel()
-                    await asyncio.gather(stderr_task, return_exceptions=True)
+                    await self._stop_process(process, stderr_task)
 
     async def execute(
         self,

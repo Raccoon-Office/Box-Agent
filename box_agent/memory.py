@@ -1710,6 +1710,8 @@ class MemoryManager:
 
         from .schema import Message as Msg
 
+        from .session_log import run_session_io
+
         context = await asyncio.to_thread(self.read_context)
         prompt = _CONTEXT_UPDATE_USER_PROMPT.format(
             core_memory=await asyncio.to_thread(self.read_core) or "(empty)",
@@ -1738,7 +1740,7 @@ class MemoryManager:
         except Exception:
             logger.exception("Context memory update planning failed; falling back to append")
             before = await asyncio.to_thread(self.read_context)
-            await asyncio.to_thread(self.append_context, content, topic=topic)
+            await run_session_io(self.append_context, content, topic=topic)
             after = await asyncio.to_thread(self.read_context)
             return "fallback_appended" if after != before else "no_change"
 
@@ -1747,7 +1749,7 @@ class MemoryManager:
         for op in operations:
             if isinstance(op, dict) and op.get("action") == "add" and not op.get("topic"):
                 op["topic"] = topic
-        changed = await asyncio.to_thread(self.apply_context_operations, operations)
+        changed = await run_session_io(self.apply_context_operations, operations)
         return "applied" if changed else "no_change"
 
     @_serialized_context

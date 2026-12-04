@@ -20,6 +20,7 @@ from box_agent.llm.capabilities import image_input_support
 from .base import EventEmittingTool, ToolResult, check_tool_cancellation
 from .file.read_tool import ReadTool
 from .image_inspection_tool import ImageInspectionTool
+from .process_cleanup import await_cleanup, start_cleanup
 from .runtime_components import runtime_component_required
 from .skill_scratch import SessionSkillScratch, SkillScratchUnavailable
 from .video_transcription import TranscriptionError, VolcAsrConfig, transcribe_pcm
@@ -30,6 +31,7 @@ _MAX_RANGE_SECONDS = 600
 _MAX_FRAMES = 6
 _MAX_CACHE_ENTRIES = 3
 _PROCESS_TIMEOUT = 60
+_PROCESS_CLEANUP_TIMEOUT = 5.0
 _MAX_PROCESS_OUTPUT = 2 * 1024**2
 _MAX_MODEL_CONTEXT_CHARS = 24_000
 _FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,flv,mpeg,mpegts,ogg"
@@ -87,15 +89,22 @@ async def _run_process(args: list[str]) -> tuple[bytes, bytes]:
     except asyncio.TimeoutError:
         raise VideoReadError("VIDEO_DECODE_TIMEOUT", "Media decoding timed out; read a smaller time range") from None
     finally:
-        if process.returncode is None:
+        async def cleanup() -> None:
             try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-        await process.wait()
-        for reader in readers:
-            reader.cancel()
-        await asyncio.gather(*readers, return_exceptions=True)
+                if process.returncode is None:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                await process.wait()
+            finally:
+                for reader in readers:
+                    reader.cancel()
+                await asyncio.gather(*readers, return_exceptions=True)
+
+        await await_cleanup(start_cleanup(
+            cleanup(), name="video-process-cleanup", owner=("video", id(process)),
+        ), timeout=_PROCESS_CLEANUP_TIMEOUT)
 
 
 @dataclass
@@ -115,8 +124,6 @@ class _VideoSourceReader(ReadTool):
 
 class ReadVideoTool(EventEmittingTool):
     """Read sampled frames and speech while leaving the source video unchanged."""
-
-    cancel_on_agent_cancel = True
 
     def __init__(
         self, llm: Any = None, *, workspace_dir: str = ".", allow_full_access: bool = True,

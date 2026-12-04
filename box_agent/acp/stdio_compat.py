@@ -65,7 +65,9 @@ class StdioTransport:
         try:
             async with self._send_lock:
                 if self._closed:
-                    raise ConnectionError("Transport closed")
+                    # SDK request handlers can finish while close is draining.
+                    # The disconnected response is cancelled, never successful.
+                    raise asyncio.CancelledError("ACP transport is closing")
                 try:
                     if isinstance(transport, _StdoutTransport):
                         await transport.write_frame(frame)
@@ -79,6 +81,8 @@ class StdioTransport:
                         self._write_needs_drain = False
                 except Exception:
                     self._disconnect()
+                    if self._closed:
+                        raise asyncio.CancelledError("ACP transport is closing")
                     raise
         except asyncio.CancelledError:
             # A notification can time out behind another sender holding the lock.

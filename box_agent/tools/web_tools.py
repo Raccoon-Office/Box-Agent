@@ -30,8 +30,6 @@ class FirstPartyWebTool(Tool):
 
     reserved_mcp_entrypoint = True
     uses_invocation_context = True
-    cancel_on_agent_cancel = True
-
     def __init__(self, name: str) -> None:
         self._name = name
         self._server_name = _WEB_SERVERS[name]

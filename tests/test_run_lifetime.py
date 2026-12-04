@@ -12,6 +12,7 @@ from box_agent.agent_run import AgentRunHandle
 from box_agent.agent_service import AgentService
 from box_agent.api import ControlCommand, RunRequest
 from box_agent.events import ContentEvent, DoneEvent, StopReason
+from box_agent.run_control import RunControl
 
 
 @pytest.fixture
@@ -27,6 +28,52 @@ def without_cyclic_gc():
 
 class _Payload:
     pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+async def test_cleanup_blocks_only_reuse_of_the_old_session_objects(cleanup_fails):
+    release = asyncio.Event()
+
+    class Session:
+        cancelled = False
+
+        def __init__(self):
+            self.agent = SimpleNamespace(workspace_dir="same-workspace")
+
+        def build_run_options(self, **kwargs):
+            return kwargs
+
+        async def run_events(self, *, options):
+            yield DoneEvent(stop_reason=StopReason.CANCELLED, final_content=options["turn_id"])
+
+    async def cleanup():
+        await release.wait()
+        if cleanup_fails:
+            raise RuntimeError("cleanup failed")
+
+    service = AgentService()
+    session_a, session_b = Session(), Session()
+    control = RunControl()
+    control.retain_cleanup_task(asyncio.create_task(cleanup()))
+    first = await service.start(RunRequest("first", "a"), session=session_a, control=control)
+    try:
+        assert (await first.result()).status == "cancelled"
+        with pytest.raises(RuntimeError, match="unconfirmed run cleanup"):
+            await service.start(RunRequest("unsafe-reuse", "a", user_message="next"), session=session_a)
+        second = await service.start(RunRequest("independent", "b"), session=session_b)
+        assert (await second.result()).final_content == "independent"
+        release.set()
+        assert await control.wait_cleanup(timeout=1)
+        if cleanup_fails:
+            with pytest.raises(RuntimeError, match="unconfirmed run cleanup"):
+                await service.start(RunRequest("failed-cleanup", "a"), session=session_a)
+        else:
+            resumed = await service.start(RunRequest("after-cleanup", "a"), session=session_a)
+            assert (await resumed.result()).final_content == "after-cleanup"
+    finally:
+        release.set()
+        await control.wait_cleanup(timeout=1)
 
 
 @pytest.mark.asyncio

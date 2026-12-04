@@ -29,7 +29,9 @@ from pydantic import Field, model_validator
 from ..config import ToolsConfig
 from ..payload_privacy import redact_diagnostic_text
 from .chat_references import bash_chat_mutation_error
-from .base import Tool, ToolResult, tool_cancellation_requested
+from .base import Tool, ToolResult, current_tool_run_control, tool_cancellation_requested
+from .process_cleanup import await_cleanup, start_cleanup
+from .bash_windows_job import create_owned_windows_subprocess
 from .argument_limits import MAX_BASH_COMMAND_CHARS
 from .pptx_safety import (
     detect_pptx_image_status_command_bypass,
@@ -76,6 +78,7 @@ BASH_LIFETIME_RUNTIME = "runtime"
 _BASH_LIFETIMES = frozenset({BASH_LIFETIME_TURN, BASH_LIFETIME_RUNTIME})
 _FOREGROUND_PROCESS_TREE_MEMORY_LIMIT_BYTES = 2 * 1024 * 1024 * 1024
 _FOREGROUND_RESOURCE_POLL_SECONDS = 0.5
+_PROCESS_CLEANUP_TIMEOUT = 5.0
 
 
 def _truncate_bash_output(text: str, label: str, limit: int = MAX_BASH_OUTPUT_CHARS) -> tuple[str, int]:
@@ -760,6 +763,12 @@ class BackgroundShellManager:
         for shell in completed:
             if excess <= 0:
                 break
+            if job := getattr(shell.process, "_box_agent_windows_job", None):
+                try:
+                    if job.active_processes():
+                        continue
+                except OSError:
+                    continue  # Retain ownership when liveness is unknown.
             if not sys.platform.startswith("win"):
                 # The wrapper may have exited while a child service still uses
                 # its process group, even when that child closed stdout.
@@ -804,6 +813,8 @@ class BackgroundShellManager:
         """Remove a background shell from management (internal use only)."""
         if bash_id in cls._shells:
             shell = cls._shells.pop(bash_id)
+            if job := getattr(shell.process, "_box_agent_windows_job", None):
+                job.close()
             if not preserve_output:
                 shell._output.close()
 
@@ -825,6 +836,9 @@ class BackgroundShellManager:
                 shell._output.finish()
                 returncode = await process.wait()
                 shell.update_status(is_alive=False, exit_code=returncode)
+                if job := getattr(process, "_box_agent_windows_job", None):
+                    if not job.active_processes():
+                        job.close()
             except Exception as e:
                 shell.status = "error"
                 shell.output_error = f"Failed to read background output: {e}"
@@ -872,6 +886,31 @@ class BackgroundShellManager:
         if not shell:
             raise ValueError(f"Shell not found: {bash_id}")
 
+        task = getattr(shell, "_termination_task", None)
+        if not hasattr(shell, "_cleanup_control"):
+            shell._cleanup_control = current_tool_run_control()
+        if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
+            task = shell._termination_task = start_cleanup(
+                cls._terminate_shell(shell, preserve_output=preserve_output),
+                name="bash-background-cleanup", owner=("bash", id(shell)),
+                control=shell._cleanup_control,
+            )
+        try:
+            await await_cleanup(task, timeout=_PROCESS_CLEANUP_TIMEOUT)
+        except BaseException:
+            if preserve_output:
+                # An interrupted bash_kill will never consume its final output.
+                def release_output(done: asyncio.Task) -> None:
+                    if not done.cancelled() and done.exception() is None:
+                        shell._output.close()
+                task.add_done_callback(release_output)
+            raise
+        return shell
+
+    @classmethod
+    async def _terminate_shell(cls, shell: BackgroundShell, *, preserve_output: bool) -> None:
+        bash_id = shell.bash_id
+
         # A stopped reader cannot drain a paused pipe. Close that pipe before
         # process.wait(), which can otherwise wait for pipe EOF after exit.
         reader = cls._monitor_tasks.get(bash_id)
@@ -902,8 +941,6 @@ class BackgroundShellManager:
             cls._remove(bash_id)
             raise
         cls._remove(bash_id, preserve_output=preserve_output)
-
-        return shell
 
     @classmethod
     async def terminate_owner(
@@ -1172,9 +1209,22 @@ class BashTool(Tool):
                 **(environment if environment is not None else os.environ),
                 SKILL_SCRATCH_ENV: str(self._skill_scratch_dir.path),
             }
-        return await self._spawn_subprocess(
+        launch = asyncio.create_task(self._spawn_subprocess(
             command, merge_stderr=merge_stderr, environment=environment,
-        )
+        ))
+        try:
+            return await asyncio.shield(launch)
+        except asyncio.CancelledError:
+            # The OS may already have created the shell before asyncio returns
+            # its handle. Keep ownership until that tree has been reaped.
+            while not launch.done():
+                try:
+                    await asyncio.shield(launch)
+                except asyncio.CancelledError:
+                    pass
+            process = launch.result()
+            await self._cleanup_foreground_process(process, asyncio.create_task(process.communicate()))
+            raise
 
     async def _spawn_subprocess(
         self, command: str, *, merge_stderr: bool = False, environment: dict | None = None,
@@ -1213,7 +1263,7 @@ class BashTool(Tool):
                     redact_diagnostic_text(spawn_env.get("PATH", ""))[:200],
                 )
                 guarded_command = f"set -o pipefail\n{command}"
-                return await asyncio.create_subprocess_exec(
+                return await create_owned_windows_subprocess(
                     self._bundled_win_bash, "-c", guarded_command,
                     stdin=asyncio.subprocess.DEVNULL,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -1226,7 +1276,7 @@ class BashTool(Tool):
                 "bash/spawn shell=powershell cmd=%r cwd=%s merge_stderr=%s",
                 redact_diagnostic_text(command)[:500], self.workspace_dir, merge_stderr,
             )
-            return await asyncio.create_subprocess_exec(
+            return await create_owned_windows_subprocess(
                 self._powershell_executable, "-NoProfile", "-Command", command,
                 stdin=asyncio.subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -1300,6 +1350,10 @@ class BashTool(Tool):
         async def cleanup() -> None:
             try:
                 await self._kill_process_tree(process)
+            except Exception:
+                if control := current_tool_run_control():
+                    control.mark_cleanup_failed()
+                raise
             finally:
                 if not communicate_task.done():
                     communicate_task.cancel()
@@ -1339,18 +1393,21 @@ class BashTool(Tool):
           3. ``killpg(pgid, SIGKILL)`` — unconditional reap.
           4. Poll up to 2s so ``process.wait()`` actually sees exits.
 
-        Windows: ``taskkill /PID <pid> /T /F`` — ``/T`` recurses the whole
-        subtree, ``/F`` force-terminates every descendant. Falls back to
-        ``process.kill()`` if ``taskkill`` is missing or times out.
+        Windows: terminate the command's Job Object, even if the shell has
+        already exited. Legacy/unowned process handles use bounded taskkill.
 
-        Always ``await process.wait()`` at the end to avoid a zombie.
+        Reap with a deadline: an inherited pipe must not block cancellation.
         """
         if not sys.platform.startswith("win"):
             await BashTool._kill_process_tree_unix(process)
         else:
             await BashTool._kill_process_tree_windows(process)
         try:
-            await process.wait()
+            await asyncio.wait_for(process.wait(), timeout=2.0)
+        except asyncio.TimeoutError:
+            log.warning("bash/reap_timeout pid=%s", process.pid)
+            if control := current_tool_run_control():
+                control.mark_cleanup_failed()
         except Exception:
             # Reaping is best-effort; never let cleanup mask the timeout error.
             pass
@@ -1394,6 +1451,8 @@ class BashTool(Tool):
             return
         except (PermissionError, OSError):
             # Cannot signal the group — fall through to point-kill the wrapper.
+            if control := current_tool_run_control():
+                control.mark_cleanup_failed()
             if process.returncode is None:
                 try:
                     process.kill()
@@ -1410,6 +1469,8 @@ class BashTool(Tool):
         except ProcessLookupError:
             return
         except (PermissionError, OSError):
+            if control := current_tool_run_control():
+                control.mark_cleanup_failed()
             if process.returncode is None:
                 try:
                     process.kill()
@@ -1417,11 +1478,13 @@ class BashTool(Tool):
                     pass
             return
 
-        await _wait_for_group_exit(2.0)
+        if not await _wait_for_group_exit(2.0):
+            if control := current_tool_run_control():
+                control.mark_cleanup_failed()
 
     @staticmethod
     async def _kill_process_tree_windows(process: asyncio.subprocess.Process) -> None:
-        """Windows subtree kill via ``taskkill /T /F``.
+        """Kill the owned Windows Job; retain taskkill for legacy handles.
 
         ``process.kill()`` on Windows maps to ``TerminateProcess(pid)`` which
         does NOT touch child processes. When a Git-for-Windows ``bash.exe``
@@ -1430,6 +1493,14 @@ class BashTool(Tool):
         ``communicate()`` never returns. ``taskkill /T /F`` walks the child
         tree by parent-PID and force-terminates every descendant.
         """
+        if job := getattr(process, "_box_agent_windows_job", None):
+            try:
+                await job.terminate()
+            finally:
+                # KILL_ON_JOB_CLOSE is also the fallback if query/termination
+                # fails. It targets only this command, never the shared Agent.
+                job.close()
+            return
         if process.returncode is not None:
             return  # already reaped by the OS
 
@@ -1450,7 +1521,7 @@ class BashTool(Tool):
             return
 
         try:
-            await asyncio.wait_for(killer.wait(), timeout=10.0)
+            await asyncio.wait_for(killer.wait(), timeout=2.0)
         except asyncio.TimeoutError:
             try:
                 killer.kill()
@@ -1467,6 +1538,12 @@ class BashTool(Tool):
                     process.kill()
                 except ProcessLookupError:
                     pass
+        finally:
+            # Also reap the helper if taskkill itself had to be terminated.
+            try:
+                await asyncio.wait_for(killer.wait(), timeout=0.5)
+            except (asyncio.TimeoutError, OSError):
+                pass
 
     @property
     def name(self) -> str:
@@ -2062,7 +2139,8 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     )
 
                 finally:
-                    if process.returncode is None or not communicate_task.done():
+                    if (process.returncode is None or not communicate_task.done()
+                            or getattr(process, "_box_agent_windows_job", None)):
                         await self._cleanup_foreground_process(process, communicate_task)
                     if guard_task := getattr(process, "_box_agent_guard_task", None):
                         await asyncio.shield(guard_task)

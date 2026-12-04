@@ -16,8 +16,9 @@ from box_agent.kernel.tool_engine import (
     ToolInvocationCompleted,
     ToolInvocationRequest,
 )
+from box_agent.run_control import RunControl
 from box_agent.session_log import SessionLogDurabilityError
-from box_agent.tools.base import EventEmittingTool, Tool, ToolResult
+from box_agent.tools.base import EventEmittingTool, Tool, ToolResult, current_tool_run_control
 
 
 class _TestTool(Tool):
@@ -41,6 +42,7 @@ def _engine(
     tools: dict[str, Tool],
     *,
     is_cancelled=lambda: False,
+    run_control=None,
     activity_interval_seconds: float = 0.005,
     cancel_grace_seconds: float = 0.02,
     max_parallel_tools: int = 2,
@@ -50,6 +52,7 @@ def _engine(
     return ToolEngine(
         tools=tools,
         is_cancelled=is_cancelled,
+        run_control=run_control,
         activity_interval_seconds=activity_interval_seconds,
         event_poll_interval_seconds=0.002,
         cancel_grace_seconds=cancel_grace_seconds,
@@ -63,6 +66,7 @@ def _engine(
 
 @pytest.mark.asyncio
 async def test_serial_ordinary_invocation_relays_activity_before_real_result() -> None:
+    release = asyncio.Event()
     expected = ToolResult(
         success=True,
         content="ordinary complete",
@@ -77,7 +81,7 @@ async def test_serial_ordinary_invocation_relays_activity_before_real_result() -
             return "ordinary"
 
         async def execute(self, **_kwargs: Any) -> ToolResult:
-            await asyncio.sleep(0.02)
+            await release.wait()
             self.finished = True
             return expected
 
@@ -96,6 +100,7 @@ async def test_serial_ordinary_invocation_relays_activity_before_real_result() -
             activity_observed_while_running = (
                 activity_observed_while_running or not tool.finished
             )
+            release.set()
 
     assert activity_observed_while_running is True
     assert records[0] == ToolEngineActivity(tool_name="ordinary")
@@ -150,10 +155,9 @@ async def test_serial_event_tool_relays_queued_event_before_completion() -> None
 
 
 @pytest.mark.asyncio
-async def test_serial_opt_in_cancellation_waits_for_grace_boundary() -> None:
-    class CancellationTool(EventEmittingTool, _TestTool):
-        cancel_on_agent_cancel = True
-
+async def test_serial_stop_returns_while_retaining_cleanup_past_grace_boundary() -> None:
+    control = RunControl()
+    class CancellationTool(_TestTool):
         def __init__(self) -> None:
             super().__init__()
             self.started = False
@@ -182,8 +186,9 @@ async def test_serial_opt_in_cancellation_waits_for_grace_boundary() -> None:
             record
             async for record in _engine(
                 {"cancellable": tool},
-                is_cancelled=lambda: tool.started,
-                activity_interval_seconds=1.0,
+                is_cancelled=lambda: control.cancelled,
+                run_control=control,
+                activity_interval_seconds=15.0,
                 cancel_grace_seconds=grace_seconds,
             ).invoke_serial(
                 ToolInvocationRequest(
@@ -196,9 +201,14 @@ async def test_serial_opt_in_cancellation_waits_for_grace_boundary() -> None:
 
     runner = asyncio.create_task(collect_records())
     try:
-        await asyncio.sleep(0.05)
-        assert runner.done() is True
-        records = await runner
+        while not tool.started:
+            await asyncio.sleep(0)
+        control.request_cancel()
+        records = await asyncio.wait_for(asyncio.shield(runner), 0.5)
+        assert tool.cancel_count == 1
+        assert not tool.stopped.is_set()
+        assert control.has_pending_cleanup
+        assert not await control.wait_cleanup(timeout=0.01)
 
         completion = records[-1]
         assert isinstance(completion, ToolInvocationCompleted)
@@ -207,8 +217,11 @@ async def test_serial_opt_in_cancellation_waits_for_grace_boundary() -> None:
             content="",
             error="Tool execution cancelled before completion.",
         )
-        assert tool.cancel_count >= 2
-        assert tool.stopped.is_set() is False
+        assert tool.cancel_count == 1
+        tool.release.set()
+        assert await control.wait_cleanup(timeout=1)
+        assert tool.stopped.is_set()
+        assert not control.has_pending_cleanup
     finally:
         tool.release.set()
         if not runner.done():
@@ -442,6 +455,184 @@ async def test_parallel_wrapup_uses_the_configured_limit_and_defers_queued_work(
 
 
 @pytest.mark.asyncio
+async def test_user_stop_after_parallel_deadline_does_not_rejoin_unfinished_cleanup():
+    control = RunControl()
+    cleaning, release = asyncio.Event(), asyncio.Event()
+
+    class DelayedTool(_TestTool):
+        name = "slow"
+
+        async def execute(self):
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    cleaning.set()
+            return ToolResult(success=False, error="stopped")
+
+    engine = _engine({"slow": DelayedTool()}, is_cancelled=lambda: control.cancelled,
+                     run_control=control, batch_timeout_seconds=0.02)
+    try:
+        records = [record async for record in engine.invoke_parallel([
+            ToolInvocationRequest("slow", "slow", {})
+        ])]
+        assert records[-1].timed_out and cleaning.is_set()
+        control.request_cancel()
+        await asyncio.wait_for(control.finish_cancelled_turn(), 0.5)
+        assert control.has_pending_cleanup
+        assert not await control.wait_cleanup(timeout=0.01)
+        release.set()
+        assert await control.wait_cleanup(timeout=1)
+    finally:
+        release.set()
+        await control.wait_cleanup(timeout=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delayed_cleanup", [False, True])
+async def test_turn_stop_keeps_finished_parallel_result_and_never_starts_queued_sibling(delayed_cleanup):
+    control = RunControl()
+    both_running = asyncio.Event()
+    cleanup_release = asyncio.Event()
+    entered, stopped = [], []
+
+    class ParallelTool(_TestTool):
+        name = "parallel"
+
+        async def execute(self, value):
+            entered.append(value)
+            if value == "finished":
+                return ToolResult(success=True, content=value)
+            if len(entered) == 3:
+                both_running.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                if delayed_cleanup:
+                    await cleanup_release.wait()
+                stopped.append(value)
+
+    engine = _engine({"parallel": ParallelTool()}, is_cancelled=lambda: control.cancelled,
+                     run_control=control, max_parallel_tools=2, batch_timeout_seconds=None)
+
+    async def collect():
+        return [event async for event in engine.invoke_parallel([
+            ToolInvocationRequest(value, "parallel", {"value": value})
+            for value in ("finished", "left", "right", "queued")
+        ])]
+
+    task = asyncio.create_task(collect())
+    try:
+        await asyncio.wait_for(both_running.wait(), 2)
+        control.request_cancel()
+        records = await asyncio.wait_for(task, 2)
+        completion = records[-1]
+        assert completion.cancelled
+        assert entered == ["finished", "left", "right"]
+        assert sorted(stopped) == ([] if delayed_cleanup else ["left", "right"])
+        assert control.has_pending_cleanup is delayed_cleanup
+        assert [item.result.success for item in completion.outcomes] == [True, False, False, False]
+        cleanup_release.set()
+        assert await control.wait_cleanup(timeout=1)
+        assert sorted(stopped) == ["left", "right"]
+    finally:
+        cleanup_release.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await control.wait_cleanup(timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_stopped_delegation_keeps_child_cleanup_visible_to_the_parent_run():
+    control = RunControl()
+    started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    child_controls = []
+
+    class ChildTool(_TestTool):
+        name = "child"
+
+        async def execute(self):
+            child_controls.append(current_tool_run_control())
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await release.wait()
+
+    class DelegationTool(_TestTool):
+        name = "delegation"
+
+        async def execute(self):
+            # Like a child agent, the nested scheduler inherits the current
+            # run through its invocation context rather than creating a run.
+            async for _record in _engine({"child": ChildTool()}).invoke_serial(
+                ToolInvocationRequest("child-1", "child", {}),
+            ):
+                pass
+            return ToolResult(success=True, content="child finished")
+
+    async def collect():
+        return [record async for record in _engine(
+            {"delegation": DelegationTool()},
+            is_cancelled=lambda: control.cancelled, run_control=control,
+        ).invoke_serial(ToolInvocationRequest("parent-1", "delegation", {}))]
+
+    task = asyncio.create_task(collect())
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        control.request_cancel()
+        records = await asyncio.wait_for(asyncio.shield(task), 0.5)
+        assert child_controls == [control]
+        assert cleaning.is_set()
+        assert not records[-1].result.success
+        assert control.has_pending_cleanup
+        assert not await control.wait_cleanup(timeout=0.01)
+        release.set()
+        assert await control.wait_cleanup(timeout=1)
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await control.wait_cleanup(timeout=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel", [False, True])
+async def test_cleanup_failure_during_grace_does_not_confirm_resource_shutdown(parallel):
+    control = RunControl()
+    started = asyncio.Event()
+
+    class FailingCleanupTool(_TestTool):
+        name = "failure"
+
+        async def execute(self):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                raise RuntimeError("resource cleanup failed")
+
+    engine = _engine({"failure": FailingCleanupTool()},
+                     is_cancelled=lambda: control.cancelled, run_control=control)
+    request = ToolInvocationRequest("failure", "failure", {})
+
+    async def collect():
+        stream = engine.invoke_parallel([request]) if parallel else engine.invoke_serial(request)
+        return [record async for record in stream]
+
+    task = asyncio.create_task(collect())
+    await asyncio.wait_for(started.wait(), 1)
+    control.request_cancel()
+    records = await asyncio.wait_for(task, 1)
+    outcome = records[-1].outcomes[0] if parallel else records[-1]
+    assert not outcome.result.success
+    assert not control.has_pending_cleanup
+    assert control.cleanup_failed
+    assert not control.cleanup_confirmed
+    assert control.needs_runtime_replacement
+
+
+@pytest.mark.asyncio
 async def test_parallel_cancellation_synthesizes_existing_error() -> None:
     class BlockingTool(_TestTool):
         parallel_safe = True
@@ -520,8 +711,6 @@ async def test_serial_cancellation_propagates_durability_failure_during_grace() 
     failure = SessionLogDurabilityError("cancel cleanup flush failed")
 
     class CancelCleanupFailureTool(EventEmittingTool, _TestTool):
-        cancel_on_agent_cancel = True
-
         def __init__(self) -> None:
             super().__init__()
             self.started = False
@@ -560,8 +749,6 @@ async def test_serial_cancellation_propagates_durability_failure_during_grace() 
 @pytest.mark.asyncio
 async def test_serial_cancellation_return_during_grace_keeps_synthetic_result() -> None:
     class CancelCleanupReturnsTool(EventEmittingTool, _TestTool):
-        cancel_on_agent_cancel = True
-
         def __init__(self) -> None:
             super().__init__()
             self.started = False
@@ -626,8 +813,6 @@ async def test_serial_cancellation_return_during_grace_keeps_synthetic_result() 
 @pytest.mark.asyncio
 async def test_serial_cancellation_cancelled_error_during_grace_keeps_synthetic_result() -> None:
     class CancelCleanupCancelsTool(EventEmittingTool, _TestTool):
-        cancel_on_agent_cancel = True
-
         def __init__(self) -> None:
             super().__init__()
             self.started = False

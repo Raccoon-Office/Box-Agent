@@ -80,6 +80,20 @@ Lab 真实 SDK 子进程测试使用 9 个中文/空格/特殊字符同名文件
 
 Agent 最多保留最近使用的 8 个可回收空闲会话，回收时释放日志和写锁，历史保存在原工作区绑定的日志中。正在运行、等待审批或持有临时授权等状态的会话继续驻留。支持恢复的宿主可在创建或恢复时传入 `_meta.idle_session_resume: true`。收到 `-32012` 且 `error.data.code` 为 `SESSION_RESUME_REQUIRED` 表示本次操作尚未执行，宿主可核对当前账户与会话归属，使用原 ID、工作区和授权恢复，然后发送该次操作。超时和断线没有这项保证。对于旧宿主或绑定在运行中已改变的会话，Agent 在当前连接保留恢复参数并按需打开既有日志。宿主可调用幂等的 `session/close` 释放空闲会话及恢复参数，忙碌会话返回 `SESSION_BUSY`。关闭失败时保留该会话的写入所有权，宿主可再次显式关闭以重试；回收或恢复失败不要求停止或重启 Agent。
 
+
+取消恢复能力在 initialize 的 `_meta.session_cancel_recovery` 中协商：`protocol_version: 1`、`ping: 1`、`retry_cleanup: 1`、`cleanup_status: 1`。支持时，`session/close` 可带 `force: true, turn_id` 对当前已取消轮做有界逻辑退役；它仍受会话生命周期检查约束，不能用来重试旧轮资源清理。
+
+| 线上传输方法名 | Agent SDK `ext_method` 回调名 | 参数及结果 |
+| --- | --- | --- |
+| `_session/ping` | `session/ping` | `nonce`（1–128 字符）；立即返回同一 nonce 和 `accepting` |
+| `_session/retry_cleanup` | `session/retry_cleanup` | `sessionId`、`turn_id`；返回 `status: running` 或 `complete` |
+
+SDK 自动去掉一个前导下划线；回调名不要再加 `_`。这两个扩展不经过 `_bound_session` 或活跃轮 busy 检查。ping 不执行模型、工具、文件读写或会话恢复。retry 只访问原 `(sessionId, turn_id)` 及宿主身份的退役记录；并发重复调用共用一次有界尝试，不访问新轮。未知或非所属记录返回 `UNKNOWN_CANCELLED_TURN`。未完成记录不因新轮建立而删除，完成后仅保留有上限的轻量回执。
+
+`cancelled` 表示逻辑执行结束；`cleanup_pending: true` 仍需保护旧资源可能写入的文件。后续 `session_info_update._meta` 带 `turn_id` 和 `cleanup_complete: true`，或 `cleanup_failed: true, cleanup_retryable: true, cleanup_error_code: RESOURCE_CLEANUP_UNCONFIRMED`。清理失败落入已有诊断日志，不写已关闭的 Session Log。完成状态不能被迟到的 pending/failed 撤销；宿主按来源 child/启动代次、会话、轮次核对。未声明能力时不发送新扩展，不把不支持方法当成共享进程故障。
+
+旧连接已退役时，可在新连接恢复聊天绑定；文件保护另行等待资源退出确认。POSIX 的 Bash、Python 工具可建立独立进程组，因此 Agent 本体或其进程组退出不能单独证明这些工具退出。缺少完整证据时保留旧 writer 的文件保护；Windows 外层 Job 的成员全部退出可作为完整进程树证据。迟到的旧进程确认只作用于该进程拥有的记录。
+
 恢复中的 prompt 保留其轮次 ID；带 `cancelReason: user` 和 `turnId` 的取消只作用于匹配轮次，迟到的旧轮取消不会丢弃新输入。恢复或编辑历史后，Skill 的用户原文来源从有效 Session Log 重建，保留原始用户事实，不混入助手输出、自动续跑提示、压缩摘要或已丢弃历史，并保持既有长度上限。显式关闭还会停止该会话拥有的 Python 内核；停止失败时保留失败内核与会话所有权供重试，其他会话的内核和对话继续可用。
 
 对于仍绑定会话的 `session/prompt` 结构化错误，Agent 只在确认该会话没有在途执行或清理后附加 `error.data.session_writes_stopped: true`；宿主可将准确匹配的请求视为远端结束，但仍需等本地清理后才解除写入保护。未确认时不附加该字段，保留 busy 等既有错误结构；宿主收到显式 `false` 时也继续保护。普通 JSON-RPC error 只代表对应请求已返回，不能据此推断旧任务也已停止；例如历史修订冲突可发生在取消旧轮之前。旧 runtime 缺少此字段时，宿主保留原有窄范围兼容规则。
