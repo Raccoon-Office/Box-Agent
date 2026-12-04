@@ -112,6 +112,50 @@ async def test_active_session_rejects_cursor_resume_without_replacing_state(tmp_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("conflict", [
+    "_history_edit_in_progress", "extension_calls", "_closing", "_mcp_apps_closing",
+])
+async def test_active_resume_preserves_conflicting_operation_guards(tmp_path, conflict):
+    host, llm, session_id, updates = await seeded(tmp_path)
+    state = host._sessions[session_id]
+    try:
+        state.turn_active = True
+        setattr(state, conflict, True)
+        with pytest.raises(RequestError) as busy:
+            await host.resume_session(str(tmp_path), session_id)
+        assert busy.value.code == -32010
+        assert busy.value.data == {"code": "SESSION_BUSY", "sessionId": session_id}
+        assert host._sessions[session_id] is state
+        assert not updates
+        assert len(llm.requests) == 3
+    finally:
+        setattr(state, conflict, False)
+        state.turn_active = False
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("meta", [
+    {"reasoningEffort": None}, {"reasoningEffort": "invalid"},
+    {"reasoningEffort": "high", "raccoonThinkingLevel": "high"},
+])
+async def test_active_resume_rejects_invalid_thinking_options_without_replacing_state(tmp_path, meta):
+    host, llm, session_id, updates = await seeded(tmp_path)
+    state = host._sessions[session_id]
+    try:
+        state.turn_active = True
+        with pytest.raises(RequestError) as invalid:
+            await host.resume_session(str(tmp_path), session_id, **meta)
+        assert invalid.value.code == -32602
+        assert host._sessions[session_id] is state
+        assert not updates
+        assert len(llm.requests) == 3
+    finally:
+        state.turn_active = False
+        await host.aclose()
+
+
+@pytest.mark.asyncio
 async def test_replay_rejects_interleaved_prompt_and_resume_then_releases_guard(tmp_path):
     host, llm, session_id, updates = await seeded(tmp_path)
     entered, release = asyncio.Event(), asyncio.Event()
@@ -128,6 +172,8 @@ async def test_replay_rejects_interleaved_prompt_and_resume_then_releases_guard(
             await host.prompt(session_id, [{'type': 'text', 'text': 'must not run'}])
         with pytest.raises(RequestError, match='active task'):
             await host.resume_session(str(tmp_path), session_id, replayFromTurnId='t2')
+        with pytest.raises(RequestError, match='active task'):
+            await host.resume_session(str(tmp_path), session_id)
         assert len(llm.requests) == 3
         release.set()
         await task

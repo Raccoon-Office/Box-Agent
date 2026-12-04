@@ -160,6 +160,12 @@ async def test_cloud_expert_waits_without_spinning_on_local_interaction(tmp_path
         await asyncio.sleep(0.02)
         assert waits == 1
         assert not pending.done()
+        resumed = await adapter.resume_session(str(tmp_path), created.session_id, device={"version": 1})
+        assert resumed.field_meta["deviceExpert"] == created.field_meta["deviceExpert"]
+        assert resumed.field_meta["capabilities"] == created.field_meta["capabilities"]
+        assert resumed.field_meta["turnId"] == "first"
+        assert adapter._sessions[created.session_id].device_expert_id == "official-1688"
+        assert not pending.done() and waits == 1
         released.set()
         assert (await asyncio.wait_for(pending, 5)).field_meta["completed"] is True
     finally:

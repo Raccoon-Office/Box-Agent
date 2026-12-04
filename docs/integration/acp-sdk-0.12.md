@@ -78,6 +78,8 @@ Lab 真实 SDK 子进程测试使用 9 个中文/空格/特殊字符同名文件
 
 `session/resume` 接受与 load 相同的会话参数，共用既有日志、身份、工作区及并发校验，但不发送历史 `session/update`。响应保留 `_meta.historyRevisionId` 等会话元数据，下一次 prompt 使用原模型上下文。宿主按 `sessionCapabilities.resume` 和 `sessionCapabilities.close` 检查能力。SDK 0.12.1 的服务端连接须开启 `use_unstable_protocol` 才能路由这两个方法。
 
+普通 resume 遇到同一进程内仍在准备、执行、取消或收尾的原任务时，校验原工作区后直接返回成功，保留原任务、日志写锁和生效配置，不应用新的模型、授权或 org。此时响应 `_meta` 带回原会话能力、适用的 `deviceExpert` 标记，以及 `historyRevisionId`、原 `turnId` 和 `runStatus: "running"`。成功只表示连接原运行任务，不代表任务完成或历史已补齐；带游标回放、load 及其他并发保护保持原行为。
+
 Agent 最多保留最近使用的 8 个可回收空闲会话，回收时释放日志和写锁，历史保存在原工作区绑定的日志中。正在运行、等待审批或持有临时授权等状态的会话继续驻留。支持恢复的宿主可在创建或恢复时传入 `_meta.idleSessionResume: true`。收到 `-32012` 且 `error.data.code` 为 `SESSION_RESUME_REQUIRED` 表示本次操作尚未执行，宿主可核对当前账户与会话归属，使用原 ID、工作区和授权恢复，然后发送该次操作。超时和断线没有这项保证。对于旧宿主或绑定在运行中已改变的会话，Agent 在当前连接保留恢复参数并按需打开既有日志。宿主可调用幂等的 `session/close` 释放空闲会话及恢复参数，忙碌会话返回 `SESSION_BUSY`。关闭失败时保留该会话的写入所有权，宿主可再次显式关闭以重试；回收或恢复失败不要求停止或重启 Agent。
 
 
