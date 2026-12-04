@@ -7,7 +7,7 @@ import os
 import tempfile
 from pathlib import Path
 from shutil import disk_usage
-from typing import Any
+from typing import Any, Mapping
 
 
 DEFAULT_MIN_FREE_DISK_BYTES = 2 * 1024**3
@@ -38,6 +38,13 @@ def require_disk_space(path: Path, required_bytes: int, *, reserve_bytes: int = 
 def io_error_details(error: OSError, operation: str) -> dict[str, Any]:
     return {"kind": "capture_io_error", "operation": operation,
             "errno": error.errno, "message": str(error)[:1000]}
+
+
+def is_storage_exhaustion(error: Mapping[str, Any] | None) -> bool:
+    return error is not None and (
+        error.get("kind") == "insufficient_disk_space"
+        or error.get("errno") in {errno.ENOSPC, errno.EDQUOT}
+    )
 
 
 class MetadataReserve:

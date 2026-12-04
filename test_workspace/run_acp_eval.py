@@ -17,8 +17,11 @@ from typing import Any
 
 try:
     from acp_eval.resources import DEFAULT_MIN_FREE_DISK_BYTES, InsufficientDiskSpace, require_disk_space
-except ModuleNotFoundError:  # Direct source checkout, before uv loads the project.
-    from acp_eval.src.acp_eval.resources import DEFAULT_MIN_FREE_DISK_BYTES, InsufficientDiskSpace, require_disk_space
+except ModuleNotFoundError:  # Source checkout, before uv loads the standalone project.
+    if __package__:
+        from .acp_eval.src.acp_eval.resources import DEFAULT_MIN_FREE_DISK_BYTES, InsufficientDiskSpace, require_disk_space
+    else:
+        from acp_eval.src.acp_eval.resources import DEFAULT_MIN_FREE_DISK_BYTES, InsufficientDiskSpace, require_disk_space
 
 try:
     from test_workspace.refresh_box_agent_auth import (

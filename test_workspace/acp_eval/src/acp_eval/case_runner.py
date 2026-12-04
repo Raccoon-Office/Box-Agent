@@ -26,7 +26,7 @@ from acp_eval.models import AttemptManifest, CaseMetadata, FollowUpTurn, RunResu
 from acp_eval.protocol import ACPAccumulator, ProtocolRecorder
 from acp_eval.resources import (
     DEFAULT_MIN_FREE_DISK_BYTES, METADATA_RESERVE_BYTES, MetadataReserve,
-    io_error_details, require_disk_space,
+    io_error_details, is_storage_exhaustion, require_disk_space,
 )
 from acp_eval.snapshots import build_artifact_inventory, write_snapshot
 from acp_eval.stderr_scan import scan_stderr, summarize_stderr
@@ -82,8 +82,11 @@ class _AttemptState:
 
 def _capture_io_error(state: _AttemptState, operation: str, error: OSError) -> None:
     state.collection_error = True
-    if state.infrastructure_error is None:
-        state.infrastructure_error = io_error_details(error, operation)
+    details = io_error_details(error, operation)
+    if state.infrastructure_error is None or (
+        is_storage_exhaustion(details) and not is_storage_exhaustion(state.infrastructure_error)
+    ):
+        state.infrastructure_error = details
     if state.error is None:
         state.error = f"{type(error).__name__}: {error}"
 

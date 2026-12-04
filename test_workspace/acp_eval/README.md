@@ -20,6 +20,10 @@ attempts finish cleanup and preserve their existing evidence. Summary counts
 include `infrastructure_errors` and `resource_blocked` when present. These are
 execution/capture failures, not task-quality scores.
 
+The storage stop interrupts rate-limit cooldown waits and is checked again
+before an attempt starts. Storage exhaustion takes precedence over an earlier
+diagnostic I/O error, so a failed error-log write cannot hide ENOSPC/EDQUOT.
+
 Process-event logging is best effort after its first I/O error so a full disk
 cannot prevent TERM/KILL and process reaping. The error still marks capture
 incomplete. Each active attempt and batch holds 1 MiB of real temporary disk

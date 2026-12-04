@@ -4,7 +4,9 @@ import json
 import os
 import errno
 import platform
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event, Lock
 from typing import Any
 
 import pytest
@@ -195,6 +197,93 @@ def test_retry_history_disk_failure_stops_new_work_and_releases_summary_reserve(
     assert summary["cases"][1]["disposition"] == "resource_blocked"
     assert len(list(output.glob("cases/*/attempts/*"))) == 1
     assert read_json(output / "manifest.json")["finished_at"]
+
+
+def test_storage_stop_is_rechecked_after_cooldown_before_starting_an_attempt(tmp_path, monkeypatch):
+    stop = Event()
+    monkeypatch.setattr(batch_runner_module, "Event", lambda: stop)
+    monkeypatch.setattr(batch_runner_module, "_runtime_identity", lambda *_: stable_runtime())
+    def storage_failed_while_waiting(self, deadline, **kwargs):
+        stop.set()
+        return 0.0, None
+    monkeypatch.setattr(batch_runner_module._RateLimitCooldown, "wait", storage_failed_while_waiting)
+    calls = []
+    def should_not_start(*args):
+        calls.append(True)
+        raise AssertionError("An attempt started after the storage stop")
+    monkeypatch.setattr(batch_runner_module, "run_case", should_not_start)
+    dataset = write_dataset(tmp_path / "data", [record("one")])
+    output = tmp_path / "out"
+    assert run_batch(dataset, output, make_fake_repo(tmp_path / "repo"), 2, 1, []) == 1
+    assert calls == []
+    assert read_json(output / "summary.json")["cases"][0]["disposition"] == "resource_blocked"
+
+
+def test_storage_failure_interrupts_another_worker_waiting_for_rate_limit(tmp_path, monkeypatch):
+    waiting, failed = Event(), Event()
+    cooldowns = []
+    original_cooldown = batch_runner_module._RateLimitCooldown
+    class WaitingCooldown(original_cooldown):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.defer()
+            self.entries = 0
+            self.entry_lock = Lock()
+            cooldowns.append(self)
+        def wait(self, deadline, **kwargs):
+            with self.entry_lock:
+                self.entries += 1
+                first = self.entries == 1
+            if first:
+                waiting.set()
+                return super().wait(deadline, **kwargs)
+            assert waiting.wait(5)
+            return 0.0, None
+    monkeypatch.setattr(batch_runner_module, "_RateLimitCooldown", WaitingCooldown)
+    monkeypatch.setattr(batch_runner_module, "_runtime_identity", lambda *_: stable_runtime())
+    calls = []
+    def disk_full(record, config):
+        calls.append(record["id"])
+        failed.set()
+        raise OSError(errno.ENOSPC, "capture storage full")
+    monkeypatch.setattr(batch_runner_module, "run_case", disk_full)
+    dataset = write_dataset(tmp_path / "data", [record("one"), record("two")])
+    output = tmp_path / "out"
+    repo = make_fake_repo(tmp_path / "repo")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(run_batch, dataset, output, repo, 60, 2, [],
+                                 rate_limit_backoff_seconds=30)
+        try:
+            assert failed.wait(10)
+            assert future.result(timeout=2.5) == 1
+        finally:
+            for cooldown in cooldowns:
+                cooldown.stop()  # Reap the old non-interruptible implementation on failure.
+    assert len(calls) == 1
+    assert sum(c["disposition"] == "resource_blocked" for c in read_json(output / "summary.json")["cases"]) == 1
+
+
+@pytest.mark.parametrize("storage_errno", [errno.ENOSPC, errno.EDQUOT])
+def test_stderr_storage_exhaustion_is_not_hidden_by_a_diagnostic_permission_error(tmp_path, monkeypatch, storage_errno):
+    import acp_eval.lifecycle as lifecycle
+    original_event = lifecycle.append_jsonl
+    def stderr_full(*args, **kwargs):
+        raise OSError(storage_errno, "stderr storage full")
+    def event_denied(path, item):
+        if item["event"] == "stream.error":
+            raise OSError(errno.EACCES, "diagnostic permission denied")
+        return original_event(path, item)
+    monkeypatch.setattr(lifecycle, "append_raw", stderr_full)
+    monkeypatch.setattr(lifecycle, "append_jsonl", event_denied)
+    monkeypatch.setattr(batch_runner_module, "_runtime_identity", lambda *_: stable_runtime())
+    dataset = write_dataset(tmp_path / "data", [record("one"), record("two")])
+    output = tmp_path / "out"
+    assert run_batch(dataset, output, make_fake_repo(tmp_path / "repo", "trailing-stderr"), 2, 1, []) == 1
+    cases = read_json(output / "summary.json")["cases"]
+    assert cases[0]["infrastructure_error"]["errno"] == storage_errno
+    assert cases[0]["completeness_status"] != "complete"
+    assert cases[1]["disposition"] == "resource_blocked"
+    assert len(list(output.glob("cases/*/attempts/*"))) == 1
 
 
 def test_rate_limit_recovery_preserves_both_attempts_and_shared_budget(tmp_path, monkeypatch):

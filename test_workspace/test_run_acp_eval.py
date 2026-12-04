@@ -1,4 +1,7 @@
 import json
+import os
+import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -22,6 +25,18 @@ from test_workspace.run_acp_eval import (
 def adequate_entry_disk_space(monkeypatch):
     from types import SimpleNamespace
     monkeypatch.setattr(resources, "disk_usage", lambda _: SimpleNamespace(free=100 * 1024**3))
+
+
+@pytest.mark.parametrize("argv", [
+    ["-c", "import test_workspace.run_acp_eval"],
+    ["test_workspace/run_acp_eval.py", "--help"],
+])
+def test_entry_imports_from_source_without_installed_evaluator_or_pythonpath(argv):
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    root = Path(__file__).resolve().parent.parent
+    done = subprocess.run([sys.executable, *argv], cwd=root, env=env,
+                          capture_output=True, text=True, timeout=15)
+    assert done.returncode == 0, done.stderr
 
 
 def test_low_disk_stops_before_auth_refresh_and_output_creation(tmp_path, monkeypatch):

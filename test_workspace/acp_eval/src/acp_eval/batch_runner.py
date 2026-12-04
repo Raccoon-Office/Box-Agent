@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import errno
 import json
 import math
 import re
@@ -24,7 +23,7 @@ from acp_eval.ids import new_run_id
 from acp_eval.models import CaseMetadata, RunResult, WorkspaceSetup
 from acp_eval.resources import (
     DEFAULT_MIN_FREE_DISK_BYTES, METADATA_RESERVE_BYTES, InsufficientDiskSpace,
-    MetadataReserve, io_error_details,
+    MetadataReserve, io_error_details, is_storage_exhaustion,
 )
 from acp_eval.storage import atomic_write_json, sha256_file
 
@@ -716,10 +715,12 @@ class _RateLimitCooldown:
         with self.lock:
             self.stopped = True
 
-    def wait(self, deadline: float) -> tuple[float, str | None]:
+    def wait(self, deadline: float, *, stop_event: Event | None = None) -> tuple[float, str | None]:
         started = monotonic()
         waited = False
         while True:
+            if stop_event is not None and stop_event.is_set():
+                return (monotonic() - started if waited else 0.0), "storage_circuit_open"
             with self.lock:
                 now = monotonic()
                 reason = 'circuit_open' if self.stopped else None
@@ -728,7 +729,10 @@ class _RateLimitCooldown:
                 return (now - started if waited else 0.0), reason or 'evaluation_deadline'
             if not delay:
                 return (now - started if waited else 0.0), None
-            sleep(min(delay, 1.0))
+            if stop_event is None:
+                sleep(min(delay, 1.0))
+            else:
+                stop_event.wait(min(delay, 1.0))
             waited = True
 
 
@@ -935,8 +939,7 @@ def run_batch(
         resource_stop = Event()
 
         def stop_on_storage_error(summary: Mapping[str, Any]) -> None:
-            error = summary.get("infrastructure_error") or {}
-            if error.get("kind") == "insufficient_disk_space" or error.get("errno") in {errno.ENOSPC, errno.EDQUOT}:
+            if is_storage_exhaustion(summary.get("infrastructure_error")):
                 resource_stop.set()
 
         def write_retry_history(record: dict[str, Any], payload: dict[str, Any], current: dict[str, Any]) -> None:
@@ -1020,8 +1023,10 @@ def run_batch(
                 if resource_stop.is_set():
                     stop_reason = "storage_circuit_open"
                     break
-                waited, stop_reason = cooldown.wait(deadline)
+                waited, stop_reason = cooldown.wait(deadline, stop_event=resource_stop)
                 wait_seconds += waited
+                if resource_stop.is_set():
+                    stop_reason = "storage_circuit_open"
                 if stop_reason:
                     break
                 remaining = deadline - monotonic() if attempts or waited else timeout_seconds
