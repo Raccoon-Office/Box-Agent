@@ -1069,6 +1069,20 @@ def _session_busy_error(session_id: str | None, *, rebinding: bool = False) -> R
     return RequestError(-32010, message, data)
 
 
+def _validate_session_thinking_meta(meta: dict[str, Any]) -> None:
+    try:
+        if "reasoning_effort" in meta:
+            if meta["reasoning_effort"] is None:
+                raise ValueError("reasoning_effort must not be null")
+            parse_reasoning_effort(meta["reasoning_effort"])
+        if "raccoon_thinking_level" in meta:
+            parse_raccoon_thinking_level(meta["raccoon_thinking_level"])
+            if "reasoning_effort" in meta:
+                raise ValueError("reasoning_effort and raccoon_thinking_level are mutually exclusive")
+    except ValueError as exc:
+        raise RequestError(-32602, "Invalid params", {"detail": str(exc)}) from exc
+
+
 def _session_storage_error(error: OSError, operation: str) -> RequestError:
     cause = error.__cause__ if isinstance(error.__cause__, OSError) else error
     winerror = getattr(cause, "winerror", None)
@@ -1187,6 +1201,7 @@ class SessionState(AgentSession):
     _history_restore_failed: bool = field(default=False, init=False, repr=False)
     _mcp_apps_closing: bool = field(default=False, init=False, repr=False)
     resume_params: NewSessionRequest | None = field(default=None, repr=False)
+    session_capabilities: dict[str, Any] = field(default_factory=dict, repr=False)
     host_can_resume: bool = False
     last_used: float = field(default_factory=perf_counter, init=False)
     extension_calls: int = field(default=0, init=False)
@@ -2162,17 +2177,7 @@ class BoxACPAgent:
     ) -> NewSessionResponse:
         upstream_session_id = stored_id or session_id
         meta = getattr(params, "field_meta", None) or {}
-        try:
-            if "reasoning_effort" in meta:
-                if meta["reasoning_effort"] is None:
-                    raise ValueError("reasoning_effort must not be null")
-                parse_reasoning_effort(meta["reasoning_effort"])
-            if "raccoon_thinking_level" in meta:
-                parse_raccoon_thinking_level(meta["raccoon_thinking_level"])
-                if "reasoning_effort" in meta:
-                    raise ValueError("reasoning_effort and raccoon_thinking_level are mutually exclusive")
-        except ValueError as exc:
-            raise RequestError(-32602, "Invalid params", {"detail": str(exc)}) from exc
+        _validate_session_thinking_meta(meta)
         await self._wait_for_retirement(session_id)
         self._require_accepting_requests()
         reserved = self._session_bindings_in_progress.get(upstream_session_id)
@@ -3056,6 +3061,7 @@ class BoxACPAgent:
             if response_meta:
                 kwargs["field_meta"] = response_metadata(response_meta)
             response = NewSessionResponse(**kwargs)
+            state.session_capabilities = response.field_meta["capabilities"].copy()
         except BaseException as error:
             from box_agent.session_assembly import attach_cleanup_error
 
@@ -3157,6 +3163,57 @@ class BoxACPAgent:
                     "SESSION_LOG_CORRUPTED")
             raise RequestError(-32012, code, {"code": code}) from exc
 
+    async def _resume_running_session(
+        self, cwd: str, session_id: str, meta: dict[str, Any],
+    ) -> ResumeSessionResponse | None:
+        """Reconnect an in-flight prompt without replacing its binding."""
+        if session_id not in self._sessions:
+            return None
+        self._require_accepting_requests()
+        self._upstream_from_handle(session_id)
+        _validate_session_thinking_meta(request_metadata(meta))
+        workspace = Path(cwd or self._config.agent.workspace_dir).expanduser()
+        if not workspace.is_absolute():
+            workspace = await run_session_io(_session_workspace_path, str(workspace))
+        # Re-read after any path resolution; the original request may have ended.
+        self._require_accepting_requests()
+        state = self._sessions.get(session_id)
+        if state is None:
+            return None
+        prompt_running = (
+            state._prompt_in_progress and state._prompt_finished is not None
+            and not state._prompt_finished.done()
+        )
+        if not (prompt_running or state.turn_active or state.run_handle.is_active):
+            return None
+        if (
+            state._closed or state._closing or state._mcp_apps_closing
+            or state._history_edit_in_progress or state.extension_calls
+            or session_id in self._retirements or session_id in self._session_replays
+            or session_id in self._waking_prompts
+            or state.upstream_session_id in self._session_bindings_in_progress
+            or any(session_id in binding.handles for binding in self._session_bindings_in_progress.values())
+        ):
+            raise _session_busy_error(session_id)
+        session_log = state.agent.session_log
+        try:
+            if session_log is not None:
+                session_log.assert_workspace(workspace)
+        except SessionLogWorkspaceMismatch as exc:
+            raise RequestError(-32012, "SESSION_WORKSPACE_MISMATCH", {
+                "code": "SESSION_WORKSPACE_MISMATCH",
+            }) from exc
+        # Reconnect only: keep the original task, writer, configuration and org.
+        response_meta: dict[str, Any] = {
+            "capabilities": state.session_capabilities.copy(),
+            "historyRevisionId": session_log.current_revision() if session_log else "initial",
+            "turnId": state.prompt_target_turn or state.current_turn_id,
+            "runStatus": "running",
+        }
+        if state.device_expert_id is not None:
+            response_meta["deviceExpert"] = {"id": state.device_expert_id}
+        return ResumeSessionResponse(field_meta=response_meta)
+
     @_with_request_org
     async def resume_session(
         self, cwd: str, session_id: str, mcp_servers=None, additional_directories=None, **meta: Any,
@@ -3167,6 +3224,10 @@ class BoxACPAgent:
         if replay_requested and (not isinstance(replay_from, str) or not replay_from.strip()):
             raise RequestError(-32602, "replayFromTurnId must be a non-empty string",
                                {"code": "INVALID_REPLAY_CURSOR"})
+        if not replay_requested:
+            running = await self._resume_running_session(cwd, session_id, meta)
+            if running is not None:
+                return running
         response = await self._restore_session(cwd, session_id, mcp_servers, additional_directories, **meta)
         if replay_from is not None:
             await self._replay_session_history(session_id, replay_from_turn_id=replay_from)

@@ -2746,6 +2746,7 @@ async def test_overlapping_request_preserves_original_task_state(
     monkeypatch.setattr(acp_module, "cleanup_turn_resources", cleanup)
     first = asyncio.create_task(agent.prompt(**acp_params(SimpleNamespace(
         sessionId=session.sessionId, prompt=[{"text": "original task"}],
+        field_meta={"turnId": "original-turn"},
     ))))
     try:
         await asyncio.wait_for(started.wait(), 5)
@@ -2756,21 +2757,31 @@ async def test_overlapping_request_preserves_original_task_state(
         history = deepcopy(state.agent.messages)
         turn_id, turn_counter = state.current_turn_id, state.turn_counter
         handle, injection_run = state.run_handle, state.inject_queue.run_id
+        resume_params = state.resume_params
+        llm_binding, pending_llm_binding = state.llm_binding, state.pending_llm_binding
+        device_delegations, device_auto_wake_enabled = state.device_delegations, state.device_auto_wake_enabled
 
-        with pytest.raises(RequestError) as raised:
-            if request_kind == "rebind":
-                await asyncio.wait_for(resume_created_session(agent, session.sessionId, **acp_params(SimpleNamespace(
-                    cwd=str(tmp_path), field_meta={"session_id": "busy-product"},
+        if request_kind == "rebind":
+            for _ in range(2):
+                resumed = await asyncio.wait_for(resume_created_session(agent, session.sessionId, **acp_params(SimpleNamespace(
+                    cwd=str(tmp_path), field_meta={
+                        "session_id": "busy-product", "selectedConnectorIds": ["unexpected"],
+                        "llmBinding": {"source": "builtin", "model": "ignored-model"},
+                        "device": {"version": 1}, "org": "other-org",
+                    },
                 ))), 5)
-            else:
+                assert resumed.field_meta["runStatus"] == "running"
+                assert resumed.field_meta["turnId"] == "original-turn"
+                assert resumed.field_meta["historyRevisionId"] == "initial"
+        else:
+            with pytest.raises(RequestError) as raised:
                 await asyncio.wait_for(agent.prompt(**acp_params(SimpleNamespace(
                     sessionId=session.sessionId, prompt=[{"text": "must not enter history"}],
                     field_meta={"selected_connector_ids": ["unexpected"]},
                 ))), 5)
-
-        assert raised.value.code == -32010
-        assert raised.value.data == {"code": "SESSION_BUSY", "sessionId": session.sessionId}
-        assert "Wait for it to finish" in str(raised.value)
+            assert raised.value.code == -32010
+            assert raised.value.data == {"code": "SESSION_BUSY", "sessionId": session.sessionId}
+            assert "Wait for it to finish" in str(raised.value)
         assert agent._sessions[session.sessionId] is state
         assert not state._closed
         assert state.agent.messages == history
@@ -2781,6 +2792,10 @@ async def test_overlapping_request_preserves_original_task_state(
         assert state.inject_queue.run_id == injection_run
         assert state.inject_queue.qsize() == 1
         assert not state.selected_connector_ids
+        assert state.resume_params is resume_params
+        assert state.llm_binding is llm_binding and state.pending_llm_binding is pending_llm_binding
+        assert state.device_delegations is device_delegations
+        assert state.device_auto_wake_enabled is device_auto_wake_enabled
         assert not first.done()
         if phase == "running":
             assert state.turn_active
@@ -2788,7 +2803,7 @@ async def test_overlapping_request_preserves_original_task_state(
                 "sessionId": session.sessionId, "text": "another supplement", "injectionId": "new",
             })
             assert result["ok"] is True
-            # The rejected request must not clear deduplication receipts either.
+            # Overlapping requests must not clear deduplication receipts either.
             duplicate = await agent.ext_method("inject", {
                 "sessionId": session.sessionId, "text": "keep supplement", "injectionId": "keep",
             })

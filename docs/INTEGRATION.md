@@ -230,8 +230,15 @@ PR #291 的配套桌面客户端为 [raccoon-lab `619d84e12`](https://gitlab.bj.
 需要重建历史视图时调用 `session/load`。升级前保存的 `acp-v1-…` 句柄也按此方式恢复。
 普通建会话请求省略 `_meta.session_id`。恢复失败时保留原绑定，以便核对句柄和工作区。
 
-恢复遇到 `SESSION_BUSY` 时，等待原请求及取消清理结束后重试。同一会话正在重绑期间，
-发给该句柄的执行请求也可能返回 `SESSION_BUSY`。
+同一 Agent 进程中，运行中会话的普通 `session/resume`（不带 `replayFromTurnId`）
+校验原工作区后直接复用原任务并返回成功，不重建绑定、不重跑任务，也不应用本次恢复传入的
+模型、授权或组织选择。响应 `_meta` 提供 `turnId`、`runStatus: "running"` 和
+`historyRevisionId`，并带回原会话能力及适用的 `deviceExpert` 标记；
+这是运行状态快照，不能据此认定任务已完成。
+该路径不回放历史，也不负责将原 ACP 请求转接到新的云端连接。
+
+带游标回放、历史编辑、扩展调用或会话关闭、重绑等冲突仍可能返回 `SESSION_BUSY`，
+需等待对应操作结束后重试。同一运行中会话的新执行请求也继续返回 `SESSION_BUSY`。
 
 `initialize._meta.sessionReplay.protocolVersion=1` 表示支持按请求取消历史回放。
 宿主在 `session/load._meta.replayRequestId` 中传入该 JSON-RPC 请求的数字 ID。
