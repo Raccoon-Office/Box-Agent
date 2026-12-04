@@ -46,6 +46,7 @@ class Connection:
 class FlightsLLM:
     model = "fixture-model"
     max_output_tokens = 2048
+    initial_request_count = 3
 
     def __init__(self):
         self.requests = []
@@ -58,12 +59,19 @@ class FlightsLLM:
             yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[
                 ToolCall(id="flights-original", type="function", function=FunctionCall(
                     name="list_flights", arguments={"date": "2026-11-20"}))])
+        elif len(self.requests) == 2:
+            yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[
+                ToolCall(id="flights-display-only", type="function", function=FunctionCall(
+                    name="mcp_app_followup", arguments={"action": "stop", "tool_call_id": "flights-original",
+                        "disposition": "display_only", "reason": "The requested flight list is already returned; no booking was requested."}))])
         else:
             yield StreamEvent(type="text", delta="Found flights.")
             yield StreamEvent(type="finish", finish_reason="stop")
 
 
 class StableFlightsLLM(FlightsLLM):
+    initial_request_count = 4
+
     async def generate_stream(self, messages, tools=None, **kwargs):
         self.requests.append(deepcopy(messages))
         self.offered_descriptions.append({tool.name: tool.description for tool in tools or []})
@@ -76,6 +84,10 @@ class StableFlightsLLM(FlightsLLM):
             call = ToolCall(id="flights-original", type="function", function=FunctionCall(
                 name="call_tool", arguments={"tool_ref": target['tool_ref'],
                                              "arguments_json": json.dumps({"date": "2026-11-20"})}))
+        elif len(self.requests) == 3:
+            call = ToolCall(id="flights-display-only", type="function", function=FunctionCall(
+                name="mcp_app_followup", arguments={"action": "stop", "tool_call_id": "flights-original",
+                    "disposition": "display_only", "reason": "The requested flight list is already returned; no booking was requested."}))
         else:
             yield StreamEvent(type="text", delta="Found flights.")
             yield StreamEvent(type="finish", finish_reason="stop")
@@ -174,7 +186,7 @@ async def test_resource_failure_logs_codes_and_stack_without_private_payloads(
                    and item.getMessage().startswith('MCP App resource read failed ')]
         if failure == 'logging_failure':
             assert entries == []
-            assert len(calls(record)) == 1 and len(llm.requests) == 2
+            assert len(calls(record)) == 1 and len(llm.requests) == llm.initial_request_count
             return
         assert len(entries) == 1
         entry = entries[0]
@@ -202,7 +214,7 @@ async def test_resource_failure_logs_codes_and_stack_without_private_payloads(
         else:
             assert errors[0]['type'] == f'builtins.{"TimeoutError" if failure == "timeout" else "ValueError"}'
         assert 'MCP App resource read failed' not in capsys.readouterr().out
-        assert len(calls(record)) == 1 and len(llm.requests) == 2
+        assert len(calls(record)) == 1 and len(llm.requests) == llm.initial_request_count
 
 
 @pytest.mark.asyncio
@@ -246,7 +258,7 @@ async def test_app_workflow_guidance_reaches_model_without_changing_card_result(
             }]
         assert MCP_APP_MODEL_GUIDANCE in description
         guidance = ' '.join(description.split())
-        assert 'invite the user to act in the card and hand off' in guidance
+        assert 'register the card' in guidance
         assert '30-second' not in guidance
         assert '5 seconds apart' not in guidance
         assert 'Actually wait between checks using an available tool' not in guidance
@@ -288,11 +300,13 @@ async def test_real_stdio_app_roundtrip_keeps_complete_data_out_of_model_and_ref
         assert first == second
         assert first['structuredContent']['revision'] == 2
         assert [item['name'] for item in calls(record)] == ['list_flights', 'refresh_flights']
-        assert len(llm.requests) == 2
+        assert len(llm.requests) == llm.initial_request_count
         assert any(event['type'] == SNAPSHOT_EVENT and event['ignorable'] for event in state.agent.session_log.events)
         interactions = [e for e in state.agent.session_log.events if e['type'] == INTERACTION_EVENT]
         assert [e['data']['status'] for e in interactions] == ['started', 'completed']
-        assert len([m for m in state.agent.messages if m.role == 'tool']) == 1
+        assert [m.tool_call_id for m in state.agent.messages if m.role == 'tool'] == [
+            'flights-original', 'flights-display-only',
+        ]
 
 
 @pytest.mark.asyncio
@@ -609,7 +623,7 @@ async def test_app_reply_checks_its_original_binding_and_preserves_its_receipt(t
                 assert await host.ext_method("mcp/apps/call", params) == completed
                 assert [item["name"] for item in calls(record)] == ["list_flights", "refresh_flights"]
                 assert not replacement_log.exists()
-            assert len(llm.requests) == 2
+            assert len(llm.requests) == llm.initial_request_count
         finally:
             send_reply.set()
             await asyncio.gather(pending, return_exceptions=True)
@@ -624,7 +638,7 @@ async def test_history_recovers_snapshot_and_resources_without_running_tools(tmp
         conn.updates.clear()
         await host.load_session(str(tmp_path), session_id)
         assert len(calls(record)) == 1
-        assert len(llm.requests) == 2
+        assert len(llm.requests) == llm.initial_request_count
         assert any(u.get('_meta', {}).get('mcpApp') for u in conn.updates)
         restored = await host.ext_method('mcp/apps/snapshot', request(session_id))
         assert restored['result'] == original['result']
@@ -678,7 +692,7 @@ async def test_history_restores_old_resource_or_current_ui_without_rewriting_sna
         assert host._sessions[session_id].agent.session_log.events == events
         assert (await host.ext_method('mcp/apps/snapshot', request(session_id))) == snapshot
         assert len(calls(record)) == 1
-        assert len(llm.requests) == 2
+        assert len(llm.requests) == llm.initial_request_count
 
 
 @pytest.mark.asyncio
@@ -786,7 +800,7 @@ async def test_bare_invalid_params_only_retries_a_changed_historical_ui(tmp_path
             await host.ext_method('mcp/apps/resource', request(session_id, uri=uri))
         assert seen == [uri] + ([current_uri] if resource_case == 'both_invalid' else [])
         assert len(calls(record)) == 1
-        assert len(llm.requests) == 2
+        assert len(llm.requests) == llm.initial_request_count
 
 
 @pytest.mark.asyncio
@@ -1215,7 +1229,7 @@ async def test_app_context_persistence_endpoints_are_removed_and_old_ignorable_e
         events = host._sessions[session_id].agent.session_log.events
         assert len([event for event in events if event['type'] == 'mcp-app/model-context']) == 1
         assert 'must-not-save' not in json.dumps(events)
-        assert len(llm.requests) == 2 and len(calls(record)) == 1
+        assert len(llm.requests) == llm.initial_request_count and len(calls(record)) == 1
 
 
 @pytest.mark.asyncio
@@ -1936,7 +1950,7 @@ async def test_history_open_renews_changed_hosted_login_without_a_prompt(tmp_pat
         assert current == first
         page = await host.ext_method("mcp/apps/resource", stale)
         assert page["contents"][0]["uri"] == first["resourceUri"]
-        assert renewals == [backend.name] and len(llm.requests) == 2 and len(calls(record)) == 1
+        assert renewals == [backend.name] and len(llm.requests) == llm.initial_request_count and len(calls(record)) == 1
 
 
 @pytest.mark.asyncio
@@ -1952,7 +1966,7 @@ async def test_repeated_session_reload_preserves_resources_and_interaction_dedup
             assert resource['contents'][0]['mimeType'] == 'text/html;profile=mcp-app'
             assert await host.ext_method('mcp/apps/call', params) == first
             assert [item['name'] for item in calls(record)] == ['list_flights', 'refresh_flights']
-        assert len(llm.requests) == 2
+        assert len(llm.requests) == llm.initial_request_count
 
 
 @pytest.mark.asyncio
@@ -1986,7 +2000,7 @@ async def test_request_connector_context_preserves_session_and_existing_card(tmp
         assert state.selected_connector_ids == set()
         assert state.connector_statuses is None
         assert state.agent.messages == messages
-        assert len(llm.requests) == 2
+        assert len(llm.requests) == llm.initial_request_count
         # A successful App request never grants the model or subsequent requests access.
         with pytest.raises(RequestError, match='APP_CONNECTOR_DISABLED'):
             await host.ext_method('mcp/apps/snapshot', request(session_id))
@@ -2058,7 +2072,7 @@ async def test_open_app_uses_current_connection_without_reopening_or_reexecuting
                 assert [item["name"] for item in calls(record)] == ["list_flights", "refresh_flights"]
             else:
                 assert [item["name"] for item in calls(record)] == ["list_flights", "refresh_flights", "refresh_flights"]
-            assert len(llm.requests) == 2
+            assert len(llm.requests) == llm.initial_request_count
             assert (await host.ext_method("mcp/apps/snapshot", request(session_id))) == snapshot
         finally:
             if replacement is not None:

@@ -30,24 +30,62 @@ assume that the card has rendered or that the user's task is complete.
 - Final business result or failure: report the verified outcome and relevant
   result truthfully; this takes precedence over the handoff wording below.
   A failed status query alone does not prove the business operation failed.
-- User action required: invite the user to act in the card and hand off.
-  Never approve on the user's behalf, bypass App-only visibility, or replace
-  the card with a second confirmation.
-- Already submitted and running: if useful, discover and use model-visible
-  status-query tools with IDs returned by the service. Continue through the
-  existing Agent tool loop; honor any stated polling interval and existing
-  step, time and cancellation limits. Avoid tight or unproductive polling.
+- User action required: in the first response after the card result, write a
+  short progress sentence directing the user to the card's current controls
+  and status. With mcp_app_followup available, emit this progress sentence
+  before calling start in that same response; do not wait for list or start
+  to return. To register the card, use the original tool call's ID from the
+  conversation; use list only if that ID is unavailable. Start with
+  tool_call_id alone if a business task ID does not exist yet, then use the
+  returned watch_id to wait and keep this turn active. Waiting for confirmation
+  is pending work, not task completion or unavailability. Never approve on the user's behalf, bypass App-only
+  visibility, or replace the card with a second confirmation.
+- Already submitted and running: use mcp_app_followup when available to
+  consume the card's queries instead of issuing duplicate status requests.
+  Without that tool, discover model-visible status-query tools and use IDs
+  returned by the service. Honor any stated interval and existing step,
+  time and cancellation limits. Avoid tight or unproductive polling.
   Do not repeat a submission or mutation merely to check its status.
+- With mcp_app_followup available, every new card needs a decision before
+  a final reply. If the requested result still needs user confirmation or
+  execution, use start/wait to reuse the card's existing queries for
+  the current turn, without a separate five-minute limit or polling timer. Do not require the
+  user to separately ask for monitoring. For a verified final result or a
+  display-only card with no pending work, use stop with tool_call_id,
+  disposition=final/display_only and a factual reason; do not start an
+  unnecessary wait. Use unavailable only when observation cannot proceed.
+  Select business-state/result compare_paths from actual public observations
+  to ignore timestamps; paths are relative to observation.result.data, without
+  an extra /data prefix. Follow the card, not a single query tool: confirmation,
+  cancellation and task-query results may use different tools. On each meaningful
+  state transition, include one short progress sentence in this response before
+  continuing tools; the text must reflect the actual result, not a fixed template.
+  Settings-only updates do not imply a task-state change. Interpret the result; stop
+  on a verified terminal outcome. If the card closes, query takeover requires
+  an available model-visible read-only tool and the active turn's normal limits.
+  A follow-up wait keeps this turn active; it does not monitor after a final reply.
+- When the whole request is ready to finish and report_execution_result is needed,
+  emit stop and report_execution_result together in the same model response using
+  the verified result, then provide the final answer. Do not spend a separate
+  model round merely to select each independent closeout tool.
+- A follow-up timeout is not a business failure or proof that generation has not
+  happened. Treat a nonterminal last_observation as historical, report that the
+  current outcome is unconfirmed, and do not ask for reconfirmation or resubmit
+  based only on that old state.
 - Unclear state: use an available read-only status query when it can resolve
   the uncertainty. Never invent a tool, ID, state or completion claim.
-A normal card handoff is not a status report. Use one short action-oriented
+A normal card handoff is not a status report. For pending work, this is a
+progress message before start, not the final reply. Use one short action-oriented
 sentence in the user's language identifying the card and how to continue there.
+The user may already have acted while this response was being generated: refer
+to the card's current controls and status instead of unconditionally asking
+for confirmation again. Do not repeat the invitation after start returns.
 Do not repeat transient request statuses such as "not generated", "not completed"
 or "still pending"; do not repeat quoted prices, fees, credits, request parameters
 or prompt details. Refer the user to the card's current display for those details.
-For example: "The card is ready; review or adjust it and confirm there, using
-its current display for details and updates." Adapt this to the supported action;
-do not invent a confirmation step for a display-only card.
+For example: "Use the card's current controls to continue and view its progress."
+Adapt this to the supported action; do not invent a confirmation step for a
+display-only card.
 These wording limits apply only to a normal handoff, not a verified final result
 or failure, or an explicit user question about status, price or parameters.
 Do not frame a handoff as failure or abandonment, claim a pending operation

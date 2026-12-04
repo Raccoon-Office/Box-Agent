@@ -218,9 +218,14 @@ async def test_acp_preparation_preserves_direct_prompt_and_tool_contract(tmp_pat
         expected = append_prompt_segment(expected, "MEMORY BLOCK")
         expected = f"{expected.rstrip()}\n\n{build_image_generation_prompt(config, tools=available_tools)}"
         assert recorded and recorded[0][0] == recorded[0][1]
-        assert [tool.to_schema() for tool in resources.tools] == recorded[0][0]
+        # ACP appends the session-owned follow-up tool after shared workspace tools.
+        followup_tool = state.agent.tools["mcp_app_followup"]
+        assert [tool.to_schema() for tool in resources.tools] == [
+            *recorded[0][0], followup_tool.to_schema(),
+        ]
     else:
         assert resources.tools == [] and recorded == []
+        assert "mcp_app_followup" not in state.agent.tools
     assert resources.system_prompt == expected
     assert memory.recalls == (0 if utility else 1)
     assert state.memory_extractor is None

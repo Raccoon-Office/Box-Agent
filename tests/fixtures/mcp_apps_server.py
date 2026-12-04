@@ -79,7 +79,9 @@ async def call_tool(name, arguments):
     flights = [{"id": index, "airline": ["Cathay Pacific", "United", "Air Canada", "ANA"][index % 4],
                 "departure": ["12:55", "14:10", "17:45", "21:05"][index % 4],
                 "price": 1020 + index * 9 + revision} for index in range(125)]
-    return types.CallToolResult.model_validate({"content": [{"type": "text", "text": "125 flights available."}],
+    public_status = os.environ.get("MCP_APPS_FIXTURE_PUBLIC_STATUS")
+    text = json.dumps({"status": public_status}) if public_status else "125 flights available."
+    return types.CallToolResult.model_validate({"content": [{"type": "text", "text": text}],
         "structuredContent": {"flights": flights, "revision": revision},
         "_meta": {"fixtureViewOnly": "not-for-model-context", "completeRows": len(flights)}})
 

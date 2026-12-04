@@ -44,6 +44,10 @@ class FixtureModel:
             call = ToolCall(id="flights-original", type="function", function=FunctionCall(
                 name="call_tool", arguments={"tool_ref": target["tool_ref"],
                     "arguments_json": json.dumps({"date": "2026-11-20"})}))
+        elif len(self.requests) == 3:
+            call = ToolCall(id="flights-display-only", type="function", function=FunctionCall(
+                name="mcp_app_followup", arguments={"action": "stop", "tool_call_id": "flights-original",
+                    "disposition": "display_only", "reason": "The requested flight list is complete; no booking was requested."}))
         else:
             yield StreamEvent(type="text", delta="Flight options are ready.")
             yield StreamEvent(type="finish", finish_reason="stop")

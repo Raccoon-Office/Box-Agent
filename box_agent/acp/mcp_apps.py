@@ -27,6 +27,7 @@ from box_agent.session_log import run_session_write
 from box_agent.tools.base import ToolInvocationContext
 from box_agent.tools.chat_references import ChatReferences
 from box_agent.tools.model_tool_context import set_model_tool_context, reset_model_tool_context
+from box_agent.tools.mcp_app_followup import McpAppFollowupTool, McpAppObservations, model_observation
 
 log = logging.getLogger(__name__)
 VERSION = 1
@@ -142,6 +143,199 @@ class McpAppsACP:
         from box_agent.tools.mcp_apps import set_mcp_apps_host_capability
         set_mcp_apps_host_capability(True)
         self._interactions: dict[tuple[str, str], _Interaction] = {}
+        self.observations = McpAppObservations()
+
+    def followup_tool(self, session_id: str) -> McpAppFollowupTool:
+        async def request(params, context):
+            state = self.sessions.get(session_id)
+            if state is None or state.agent.tools.get(tool.name) is not tool:
+                raise ValueError("MCP_APP_SESSION_UNAVAILABLE")
+            try:
+                return await self._followup(session_id, params, context)
+            except RequestError as error:
+                raise ValueError((error.data or {}).get("code", "MCP_APP_FOLLOWUP_UNAVAILABLE")) from None
+        def pending():
+            return [watch.id for watch in self.observations.watches.values()
+                    if watch.session_id == session_id
+                    and self.observations.get(session_id, watch.id).status == "active"]
+        async def new_cards(start_sequence):
+            state = self.sessions.get(session_id)
+            if (state is None or state.agent.tools.get(tool.name) is not tool
+                    or getattr(state, "_closed", False) or getattr(state, "_mcp_apps_closing", False)):
+                return []
+            def created():
+                events = _active_events(state)
+                calls = {event["data"].get("callId") for event in events if event["type"] == "tool/call"}
+                return list(dict.fromkeys(
+                    event["data"]["toolCallId"] for event in events
+                    if event["type"] == SNAPSHOT_EVENT and event["seq"] >= start_sequence
+                    and event["data"].get("toolCallId") in calls
+                ))
+            cards = await run_session_write(state.agent.session_log, created)
+            handled = self.observations.handled_cards(session_id)
+            return [call_id for call_id in cards if call_id not in handled]
+        tool = McpAppFollowupTool(request, pending, new_cards)
+        return tool
+
+    async def _followup(self, session_id: str, params: dict, context: ToolInvocationContext | None):
+        _, state = self._state({"sessionId": session_id})
+        action = params["action"]
+        if action == "list":
+            def cards():
+                values = []
+                for event in reversed(_active_events(state)):
+                    if event["type"] != SNAPSHOT_EVENT:
+                        continue
+                    saved = event["data"]
+                    if any(item["tool_call_id"] == saved["toolCallId"] for item in values):
+                        continue
+                    if _saved_snapshot(state, saved["toolCallId"]) is None:
+                        continue
+                    values.append({"tool_call_id": saved["toolCallId"], "server_name": saved["serverName"],
+                                   "tool_name": saved["tool"]["name"],
+                                   "result_preview": json.dumps(model_observation(saved["result"]), ensure_ascii=False)[:1500]})
+                    if len(values) == 8:
+                        break
+                return values
+            saved_cards = await run_session_write(state.agent.session_log, cards)
+            ids = {card["tool_call_id"] for card in saved_cards}
+            recent = [{"tool_call_id": call_id, "tool_name": item.tool_name,
+                       "result_preview": json.dumps(item.value, ensure_ascii=False)[:1500]}
+                      for call_id, item in self.observations.recent.get(session_id, []) if call_id in ids]
+            return {"cards": saved_cards, "recent_observations": recent[-8:], "trust": "untrusted-reference-data"}
+        if action == "start" or (action == "stop" and not params.get("watch_id")):
+            call_id = _string(params.get("tool_call_id"))
+            saved = await run_session_write(state.agent.session_log, _saved_snapshot, state, call_id)
+            if saved is None:
+                raise _error("MCP_APP_SNAPSHOT_UNAVAILABLE")
+            if action == "stop":
+                disposition = params.get("disposition")
+                if disposition not in {"final", "display_only", "unavailable"}:
+                    raise ValueError("MCP_APP_DISPOSITION_REQUIRED")
+                _string(params.get("reason"), limit=1000)
+                self.observations.resolve_card(session_id, call_id)
+                return {"tool_call_id": call_id, "status": "stopped", "disposition": disposition}
+            arguments = _bounded_copy(params["match_arguments"], 4096) if "match_arguments" in params else None
+            watch = self.observations.start(session_id, call_id,
+                                            params.get("query_name", ""), arguments, params.get("compare_paths"),
+                                            sample=model_observation(saved["result"]))
+            if watch.status == "active":
+                # A card can receive several independent task results before
+                # registration. Return and acknowledge all pending changes once.
+                update = self.observations.consume_update(watch)
+                if update is not None:
+                    return update
+            return self.observations.receipt(watch)
+        watch = self.observations.get(session_id, _string(params.get("watch_id"), limit=128))
+        if action == "stop":
+            self.observations.stop(watch)
+            return self.observations.receipt(watch)
+        saved = await run_session_write(state.agent.session_log, _saved_snapshot, state, watch.tool_call_id)
+        if saved is None:
+            self.observations.stop(watch, "unavailable")
+            return self.observations.receipt(watch)
+        if action == "wait":
+            if "compare_paths" in params:
+                self.observations.configure(watch, params["compare_paths"], model_observation(saved["result"]))
+            result = await self.observations.wait(watch)
+            # This consumes a received card result, without dispatching another
+            # MCP request. Only its original session/history must still exist.
+            self._assert_current(session_id, state)
+            if await run_session_write(state.agent.session_log, _saved_snapshot, state, watch.tool_call_id) is None:
+                self.observations.stop(watch, "unavailable")
+                return {"watch_id": watch.id, "status": "unavailable"}
+            self._assert_current(session_id, state)
+            if self.observations.get(session_id, watch.id).status != "active":
+                return self.observations.receipt(watch)
+            return result
+        if action == "query":
+            from box_agent.tools.mcp_loader import current_mcp_app_binding
+            binding = current_mcp_app_binding(saved["serverName"], lambda: self._allowed_connectors(state, {}))
+            return await self._followup_query(session_id, state, saved, binding, watch, params, context)
+        raise ValueError("MCP_APP_INVALID_FOLLOWUP_ACTION")
+
+    async def _followup_query(self, session_id, state, saved, binding, watch, params, context):
+        from box_agent.tools.mcp_loader import call_mcp_app_tool, resolve_mcp_app_tool
+        if watch.status != "active":
+            return self.observations.receipt(watch)
+        if not self.observations.card_closed(watch):
+            raise ValueError("MCP_APP_CARD_STILL_POLLING")
+        if watch.busy:
+            raise ValueError("MCP_APP_FOLLOWUP_BUSY")
+        name = _string(params.get("query_name") or watch.query_name)
+        arguments = _bounded_copy(params.get("arguments"), 4096)
+        interval = params.get("poll_interval_seconds")
+        if (not isinstance(arguments, dict) or not isinstance(interval, (int, float))
+                or isinstance(interval, bool) or not 1 <= interval <= 300
+                or not all(arguments.get(key) == value for key, value in watch.match_arguments.items())):
+            raise ValueError("MCP_APP_INVALID_QUERY")
+        target = resolve_mcp_app_tool(saved["serverName"], name, server_identity=binding.server_identity,
+                                      generation=binding.generation, actor="model",
+                                      allowed_connector_ids=lambda: self._allowed_connectors(state, {}))
+        annotations = target.mcp_descriptor.get("annotations")
+        if not isinstance(annotations, dict) or annotations.get("readOnlyHint") is not True:
+            raise ValueError("MCP_APP_QUERY_NOT_READ_ONLY")
+        exposure = state.agent.mcp_tool_exposure
+        if exposure is not None and exposure.validate_call(target.name, target.mcp_generation, target):
+            raise ValueError("MCP_APP_QUERY_NOT_AVAILABLE")
+        loop = asyncio.get_running_loop()
+        active_run = state.agent.active_tool_run_context
+        watch.busy = True
+        try:
+            def revoked():
+                return (watch.status != "active"
+                        or not self.observations.card_closed(watch)
+                        or self.sessions.get(session_id) is not state or state.cancelled
+                        or (active_run is not None and active_run.is_cancelled())
+                        or getattr(state, "_history_edit_in_progress", False)
+                        or getattr(state, "_mcp_apps_closing", False))
+            while True:
+                self.observations.get(session_id, watch.id)
+                if revoked():
+                    status = "card_active" if watch.status == "active" and not self.observations.card_closed(watch) else None
+                    return self.observations.receipt(watch, status)
+                update = self.observations.consume_update(watch)
+                if update is not None:
+                    return update
+                delay = watch.next_query_at - loop.time()
+                if delay > 0:
+                    watch.event.clear()
+                    try:
+                        await asyncio.wait_for(watch.event.wait(), delay)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+                arguments, authorized = await self._authorize(
+                    state, session_id, target.name, context.parent_tool_call_id if context else watch.id,
+                    arguments, revoked,
+                )
+                if not all(arguments.get(key) == value for key, value in watch.match_arguments.items()):
+                    raise ValueError("MCP_APP_QUERY_TASK_CHANGED")
+                watch.next_query_at = loop.time() + interval
+                started_at = loop.time()
+                with self._execution_scope(session_id, state):
+                    result = await call_mcp_app_tool(
+                        saved["serverName"], name, arguments, server_identity=binding.server_identity,
+                        generation=binding.generation, actor="model",
+                        allowed_connector_ids=lambda: self._allowed_connectors(state, {}), invocation_context=context,
+                        is_cancelled=lambda: revoked() or not authorized(),
+                    )
+                self._assert_current(session_id, state)
+                if watch.status != "active":
+                    return self.observations.receipt(watch)
+                self.observations.observe(session_id, watch.tool_call_id, name, arguments, result,
+                                          started_at=started_at)
+                update = self.observations.consume_update(watch)
+                if update is not None:
+                    return update
+                # An unchanged takeover response keeps waiting in this same tool
+                # call; it does not spend another model request. The next query
+                # still observes the selected interval and normal turn cancellation.
+        except asyncio.CancelledError:
+            self.observations.stop(watch, "cancelled")
+            raise
+        finally:
+            watch.busy = False
 
     def has_active_interaction(self, session_id: str) -> bool:
         return any(key[0] == session_id and not item.task.done() for key, item in self._interactions.items())
@@ -242,8 +436,17 @@ class McpAppsACP:
     async def dispatch(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         used_connection_retry = False
         try:
-            if method not in {"mcp/apps/snapshot", "mcp/apps/resource", "mcp/apps/call", "mcp/apps/cancel"}:
+            if method not in {"mcp/apps/snapshot", "mcp/apps/resource", "mcp/apps/call", "mcp/apps/cancel", "mcp/apps/view"}:
                 raise _error("MCP_APP_METHOD_UNSUPPORTED")
+            if method == "mcp/apps/view":
+                session_id, _ = self._state(params)
+                call_id, view_id = _string(params.get("toolCallId")), _string(params.get("viewId"), limit=128)
+                if type(params.get("open")) is not bool:
+                    raise _error("MCP_APP_INVALID_REQUEST")
+                if params["open"]:
+                    self._history(params)
+                self.observations.view(session_id, call_id, view_id, params["open"])
+                return {}
             if method == "mcp/apps/cancel":
                 session_id, _ = self._state(params)
                 key = session_id, _string(params.get("interactionId"))
@@ -527,6 +730,7 @@ class McpAppsACP:
                         session_log, ChatReferences, state.agent.workspace_dir, state.agent.messages, session_log,
                     ),
                 )
+                observation_started_at = asyncio.get_running_loop().time()
                 result = await call_mcp_app_tool(
                     snapshot["serverName"], name, arguments,
                     server_identity=binding.server_identity, generation=binding.generation,
@@ -538,6 +742,12 @@ class McpAppsACP:
                 raise _error("MCP_APP_SNAPSHOT_UNAVAILABLE")
             result = _bounded_copy(result, MAX_SNAPSHOT_BYTES)
             await run_session_write(session_log, checkpoint, "completed", result=result)
+            try:
+                self.observations.observe(session_id, snapshot["toolCallId"], name, arguments, result,
+                                          started_at=observation_started_at)
+            except Exception:
+                # Optional follow-up cannot delay/reject the card's real result.
+                pass
             return result
         except BaseException as exc:
             # A retried cancel or session close must let the failure receipt settle.
@@ -562,6 +772,7 @@ class McpAppsACP:
         state = self.sessions.get(session_id)
         if state is not None:
             state._mcp_apps_closing = True
+        self.observations.close_session(session_id)
         interactions = [item for key, item in self._interactions.items() if key[0] == session_id]
         for item in interactions:
             item.cancel()
@@ -569,6 +780,8 @@ class McpAppsACP:
             await asyncio.gather(*(item.task for item in interactions), return_exceptions=True)
 
     async def close(self) -> None:
+        for session_id in list(self.sessions):
+            self.observations.close_session(session_id)
         for state in self.sessions.values():
             state._mcp_apps_closing = True
         interactions = list(self._interactions.values())
