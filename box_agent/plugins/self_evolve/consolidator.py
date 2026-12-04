@@ -2,11 +2,13 @@
 
 import asyncio
 
-from .attribution import fact_owner
+from box_agent.correction import classify_forbidden_content
+
+from .attribution import SkillVersion, fact_owner
 from .client import MemSenseError
 from .models import (
-    EXTRACTOR_VERSION, ConsolidationInput, EvidenceRejected, check_refs, digest, entity_key,
-    valid_text,
+    EXTRACTOR_VERSION, ConsolidationInput, EvidenceRejected, check_refs, digest,
+    entity_key, fact_evidence_steps, valid_text,
 )
 from .prompts import OPERATION_CONSOLIDATION_PROMPT
 
@@ -19,34 +21,21 @@ def pick_record(row):
                                'entities', 'fact_ids', 'status', 'superseded_by', 'status_reason')}
 
 
-def fact_input(row):
-    return {**{k: row[k] for k in ('fact_id', 'source_qa_id', 'content', 'entities')},
-            'skill': fact_owner(row)}
+OBSERVATION_FIELDS = ('memory_type', 'scenario', 'content', 'rationale')
 
 
-def model_view(data: ConsolidationInput) -> tuple[ConsolidationInput, dict[str, str], dict[str, str]]:
-    new = {row['fact_id']: f'N{i}' for i, row in enumerate(data['new_facts'], 1)}
-    supporting = [row for row in data['supporting_facts'] if row['fact_id'] not in new]
-    facts = {**new, **{row['fact_id']: f'S{i}' for i, row in enumerate(supporting, 1)}}
-    observations = {row['observation_id']: f'O{i}'
-                    for i, row in enumerate(data['related_observations'], 1)}
-    unavailable = {fid: f'U{i}' for i, fid in enumerate(
-        (fid for fid in data['unavailable_sources'] if fid not in facts), 1)}
-    source_refs = {**facts, **unavailable}
-    fact_views = {row['fact_id']: {**row, 'fact_id': facts[row['fact_id']]}
-                  for row in [*data['new_facts'], *supporting]}
+def model_view(data: ConsolidationInput) -> tuple[ConsolidationInput, dict[str, dict]]:
+    previous = {f'O{i}': row for i, row in enumerate(data['related_observations'], 1)}
     payload: ConsolidationInput = {
-        **data,
-        'new_facts': [fact_views[row['fact_id']] for row in data['new_facts']],
-        'supporting_facts': [fact_views[row['fact_id']] for row in supporting],
+        'new_facts': [{'source_qa_id': fact['source_qa_id'], 'content': fact['content'],
+                       'entities': fact['entities'], 'evidence_ids': fact_evidence_steps(fact)}
+                      for fact in data['new_facts']],
         'related_observations': [
-            {**row, 'observation_id': observations[row['observation_id']],
-             'fact_ids': [source_refs[fid] for fid in row['fact_ids']]}
-            for row in data['related_observations']
+            {'observation_id': alias, **{key: row[key] for key in OBSERVATION_FIELDS}}
+            for alias, row in previous.items()
         ],
-        'unavailable_sources': list(unavailable.values()),
     }
-    return payload, {ref: fid for fid, ref in facts.items()}, {ref: oid for oid, ref in observations.items()}
+    return payload, previous
 
 
 class ObservationConsolidator:
@@ -75,123 +64,68 @@ class ObservationConsolidator:
         return list(found.values())
 
     async def inputs(
-        self, owner: str | None, new_facts: list[dict], previous_ids: set[str],
+        self, owner: SkillVersion | None, new_facts: list[dict], previous_ids: set[str],
     ) -> ConsolidationInput:
         filters: dict[str, str | list[str]] = {'status': 'active', 'memory_type': 'operation_experience'}
-        entities = [owner] if owner is not None else []
         if owner is not None:
-            filters['entities'] = [entity_key(owner)]
+            filters['entities'] = [entity_key(owner.name)]
         listed = await self.remote.directory('observations', filters)
-        ids = previous_ids | {row['observation_id'] for row in listed if row['entities'] == entities}
+        ids = previous_ids | {row['observation_id'] for row in listed if fact_owner(row) == owner}
         current = await self.active_targets(sorted(ids))
-        related = [row for row in current if row['entities'] == entities]
+        related = [row for row in current if fact_owner(row) == owner]
         evidence_ids = sorted({fid for row in related for fid in row['fact_ids']})
         evidence = await self.remote.get('facts', evidence_ids)
-        support = {f['fact_id']: f for f in evidence if f['extractor_version'] == EXTRACTOR_VERSION
+        support = {f['fact_id'] for f in evidence if f['extractor_version'] == EXTRACTOR_VERSION
                    and fact_owner(f) == owner and self.valid_fact(f)}
-        eligible = sorted(
-            ({**row, 'skill': owner} for row in related
-             if row['fact_ids'] and all(fid in support for fid in row['fact_ids'])),
-            key=lambda row: row['observation_id'],
-        )
-        supporting_ids = sorted({fid for row in eligible for fid in row['fact_ids']})
-        return {
-            'new_facts': [fact_input(f) for f in new_facts],
-            'related_observations': eligible,
-            'supporting_facts': [fact_input(support[fid]) for fid in supporting_ids],
-            'unavailable_sources': [],
-        }
+        eligible = sorted((row for row in related if row['fact_ids'] and support.issuperset(row['fact_ids'])),
+                          key=lambda row: row['observation_id'])
+        return {'new_facts': new_facts, 'related_observations': eligible}
 
     @staticmethod
-    def validate(proposal, data, fact_ids, observation_ids):
-        if not isinstance(proposal, dict) or set(proposal) != {'operations'}:
+    def operations(batch_id, proposal, previous, new_facts):
+        if not isinstance(proposal, dict) or set(proposal) != {'observations', 'reason'}:
             raise EvidenceRejected('invalid_observation_response')
-        decisions = proposal['operations']
-        if not isinstance(decisions, list) or len(decisions) > 200:
-            raise EvidenceRejected('invalid_observation_array')
-        valid_facts = {f['fact_id']: f for f in [*data['new_facts'], *data['supporting_facts']]}
-        new_ids = {f['fact_id'] for f in data['new_facts']}
-        old = {r['observation_id']: r for r in data['related_observations'] if r['status'] == 'active'}
-        used = set()
-        from box_agent.correction import classify_forbidden_content
-        for row in decisions:
-            if not isinstance(row, dict):
-                raise EvidenceRejected('invalid_observation_schema')
-            operation = row.get('operation')
-            fields = {'operation', 'observation_ids', 'fact_ids', 'reason'}
-            if operation != 'disable':
-                fields |= {'memory_type', 'scenario', 'content', 'rationale'}
-            if set(row) != fields or not valid_text(row['reason'], None):
-                raise EvidenceRejected('invalid_observation_schema')
-            for key in ('observation_ids', 'fact_ids'):
-                check_refs(row[key], required=key == 'fact_ids')
-            try:
-                ids = [observation_ids[ref] for ref in row['observation_ids']]
-            except KeyError:
-                raise EvidenceRejected('invalid_observation_targets') from None
-            if ((operation == 'create' and ids) or (operation in {'update', 'disable'} and len(ids) != 1)
-                    or (operation == 'merge' and len(ids) < 2)
-                    or operation not in {'create', 'update', 'merge', 'disable'}
-                    or any(i not in old or i in used for i in ids)):
-                raise EvidenceRejected('invalid_observation_targets')
-            used.update(ids)
-            try:
-                sources = [fact_ids[ref] for ref in row['fact_ids']]
-            except KeyError:
-                raise EvidenceRejected('observation_evidence_without_source') from None
-            fids = set(sources)
-            if not fids <= valid_facts.keys() or not fids & new_ids:
-                raise EvidenceRejected('observation_evidence_without_source')
-            owners = {valid_facts[fid]['skill'] for fid in fids} | {old[oid]['skill'] for oid in ids}
-            if len(owners) != 1:
-                raise EvidenceRejected('observation_skill_mismatch')
-            if operation != 'disable':
-                if row['memory_type'] != 'operation_experience':
-                    raise EvidenceRejected('invalid_observation_memory_type')
-                if not valid_text(row['scenario'], None):
-                    raise EvidenceRejected('invalid_observation_scenario')
-                if not valid_text(row['content'], None):
-                    raise EvidenceRejected('unbounded_observation_content')
-                if not valid_text(row['rationale'], None):
-                    raise EvidenceRejected('invalid_observation_rationale')
-            if any(classify_forbidden_content(row[k]) == 'secret'
-                   for k in ('reason', 'scenario', 'content', 'rationale') if k in row):
-                raise EvidenceRejected('unsafe_observation_content')
-            row['observation_ids'] = ids
-            row['fact_ids'] = sources
-        return decisions
+        rows, reason = proposal['observations'], proposal['reason']
+        if not isinstance(rows, list) or not valid_text(reason, None):
+            raise EvidenceRejected('invalid_observation_response')
+        if classify_forbidden_content(reason) == 'secret':
+            raise EvidenceRejected('unsafe_observation_content')
 
-    def operations(self, qa_id, decisions, data):
-        old = {r['observation_id']: r for r in data['related_observations']}
-        facts = {f['fact_id']: f for f in [*data['new_facts'], *data['supporting_facts']]}
-        operations, merges = [], []
-        for index, row in enumerate(decisions):
-            ids = row['observation_ids']
-            oid = ids[0] if ids else 'O-' + digest(qa_id, decisions, index)
-            owner = facts[row['fact_ids'][0]]['skill']
-            entities = [owner] if owner is not None else []
-            if row['operation'] == 'disable':
-                fids = list(row['fact_ids'])
-                fids.extend(f for f in old[oid]['fact_ids'] if f not in fids)
-                fids = fids[:200]
-                record = {**pick_record(old[oid]), 'status': 'disabled', 'status_reason': row['reason'],
-                          'superseded_by': None, 'fact_ids': fids, 'entities': entities}
-            else:
-                record = {'observation_id': oid, 'memory_type': row['memory_type'],
-                          'scenario': row['scenario'], 'content': row['content'], 'rationale': row['rationale'],
-                          'entities': entities,
-                          'fact_ids': row['fact_ids'], 'status': 'active',
-                          'status_reason': None, 'superseded_by': None}
-            operations.append({'operation': 'update' if ids else 'create', 'reason': row['reason'],
-                               'expected_revision': old[oid]['revision'] if ids else 0, 'record': record})
-            for other in ids[1:]:
-                operations.append({'operation': 'update', 'expected_revision': old[other]['revision'],
-                                   'reason': row['reason'], 'record': {**pick_record(old[other]),
-                                   'status': 'superseded', 'superseded_by': oid, 'status_reason': None}})
-                merges.append((other, oid))
+        operations, retained = [], set()
+        new_ids = [f['fact_id'] for f in new_facts]
+        for index, row in enumerate(rows):
+            if not isinstance(row, dict) or set(row) != {'observation_id', *OBSERVATION_FIELDS}:
+                raise EvidenceRejected('invalid_observation_schema')
+            alias = row['observation_id']
+            if alias is not None and (not isinstance(alias, str) or alias not in previous or alias in retained):
+                raise EvidenceRejected('invalid_observation_targets')
+            if row['memory_type'] != 'operation_experience':
+                raise EvidenceRejected('invalid_observation_memory_type')
+            for field in ('scenario', 'content', 'rationale'):
+                if not valid_text(row[field], None) or classify_forbidden_content(row[field]) == 'secret':
+                    raise EvidenceRejected('invalid_observation_' + field)
+
+            old = previous.get(alias)
+            if old is not None:
+                retained.add(alias)
+                if all(row[k] == old[k] for k in OBSERVATION_FIELDS):
+                    continue
+            sources = list(dict.fromkeys([*(old['fact_ids'] if old else []), *new_ids]))
+            check_refs(sources, required=True)
+            oid = old['observation_id'] if old else 'O-' + digest(batch_id, index, row)
+            record = {**row, 'observation_id': oid, 'fact_ids': sources, 'entities': new_facts[0]['entities'],
+                      'status': 'active', 'status_reason': None, 'superseded_by': None}
+            operations.append({'operation': 'update' if old else 'create', 'reason': reason,
+                               'expected_revision': old['revision'] if old else 0, 'record': record})
+
+        for alias, old in previous.items():
+            if alias not in retained:
+                record = {**pick_record(old), 'status': 'disabled', 'status_reason': reason, 'superseded_by': None}
+                operations.append({'operation': 'update', 'reason': reason,
+                                   'expected_revision': old['revision'], 'record': record})
         if len(operations) > 200:
             raise EvidenceRejected('atomic_batch_too_large')
-        return operations, merges
+        return operations
 
     async def commit(self, identity, prepared):
         body = prepared['body']
@@ -225,37 +159,42 @@ class ObservationConsolidator:
         if 'observation_commit' in progress or progress.get('consolidation_started'):
             await self._resume_legacy(job)
 
-        groups: dict[str | None, list[dict]] = {}
+        groups: dict[tuple[str, SkillVersion | None], list[dict]] = {}
         remaining = progress.get('remaining_consolidation_skills')
         for fact in facts:
             owner = fact_owner(fact)
-            if remaining is None or owner in remaining:
-                groups.setdefault(owner, []).append(fact)
+            if remaining is None or (owner.name if owner else None) in remaining:
+                groups.setdefault((fact['extractor_version'], owner), []).append(fact)
 
         completed = {r['batch_id']: r for r in progress.get('consolidation_batches', []) if 'batch_id' in r}
         # Older receipts cover several Skills and are narrowed by owner when reading their targets.
         legacy_ids = {r['observation_id'] for r in progress.get('result_refs', [])} if remaining is not None else set()
         slots = asyncio.Semaphore(MAX_CONCURRENT_SKILLS)
 
-        async def run_skill(owner: str | None, group: list[dict]) -> None:
+        async def run_skill(version: str, owner: SkillVersion | None, group: list[dict]) -> None:
             async with slots:
                 previous_ids = set(legacy_ids)
+                # Keep the original batch identity to settle writes prepared by the v2 extractor.
+                batch_owner = owner.name if version != EXTRACTOR_VERSION and owner else owner
+                can_learn = version == EXTRACTOR_VERSION and (owner is None or owner.revision is not None)
                 for start in range(0, len(group), FACTS_PER_BATCH):
                     # Partition the frozen manifest before filtering withdrawn Facts.
                     batch = group[start:start + FACTS_PER_BATCH]
                     fact_ids = [fact['fact_id'] for fact in batch]
-                    batch_id = digest(owner, fact_ids)
+                    batch_id = digest(batch_owner, fact_ids)
                     receipt = completed.get(batch_id)
                     if receipt is None:
-                        usable = [fact for fact in batch if self.valid_fact(fact)]
+                        usable = [fact for fact in batch if can_learn and self.valid_fact(fact)]
                         saved = await self._process_batch(job, batch_id, owner, usable, previous_ids)
-                        receipt = self._record_batch(progress, saved, batch_id=batch_id, skill=owner, fact_ids=fact_ids)
+                        receipt = self._record_batch(progress, saved, batch_id=batch_id, fact_ids=fact_ids,
+                                                     skill=owner.name if owner else None,
+                                                     skill_revision=owner.revision if owner else None)
                         progress['pending_observation_batches'].pop(batch_id, None)
                         self.store.checkpoint(job['qa_id'], progress=progress, state='confirmed')
                     previous_ids.update(r['observation_id'] for r in receipt['result_refs'])
 
         # Finish sibling groups before releasing the QA's user lock, even on a partial failure.
-        outcomes = await asyncio.gather(*(run_skill(owner, group) for owner, group in groups.items()),
+        outcomes = await asyncio.gather(*(run_skill(version, owner, group) for (version, owner), group in groups.items()),
                                         return_exceptions=True)
         for outcome in outcomes:
             if isinstance(outcome, BaseException):
@@ -303,27 +242,28 @@ class ObservationConsolidator:
         self.store.checkpoint(job['qa_id'], progress=progress)
 
     async def _process_batch(
-        self, job: dict, batch_id: str, owner: str | None, new_facts: list[dict], previous_ids: set[str],
+        self, job: dict, batch_id: str, owner: SkillVersion | None, new_facts: list[dict], previous_ids: set[str],
     ) -> dict:
         progress = job['progress']
         pending = progress.setdefault('pending_observation_batches', {})
         identity = f"{job['qa_id']}:observations:{batch_id}"
+        new_ids = [f['fact_id'] for f in new_facts]
         for _ in range(3):
             prepared = pending.get(batch_id)
+            if not new_facts and (prepared is None or not self.store.operation_started(
+                    'observations/save', identity, prepared['body'])):
+                return {'result_refs': []}
             if prepared is None:
-                if not new_facts:
-                    return {'result_refs': []}
                 supplied = await self.inputs(owner, new_facts, previous_ids)
-                payload, fact_ids, observation_ids = model_view(supplied)
+                payload, previous = model_view(supplied)
                 proposal = await self.model.ask(OPERATION_CONSOLIDATION_PROMPT, payload, call_kind='experience_consolidate')
-                decisions = self.validate(proposal, supplied, fact_ids, observation_ids)
-                operations, merges = self.operations(job['qa_id'], decisions, supplied)
-                targets = {oid for decision in decisions for oid in decision['observation_ids']}
+                operations = self.operations(batch_id, proposal, previous, new_facts)
                 prepared = {
-                    'body': {'operations': operations}, 'merges': merges,
+                    'body': {'operations': operations}, 'merges': [],
+                    'new_fact_ids': new_ids,
                     'base_refs': [{'observation_id': row['observation_id'], 'revision': row['revision']}
-                                  for row in supplied['related_observations'] if row['observation_id'] in targets],
-                    'input_hash': digest(payload), 'decision_hash': digest(decisions),
+                                  for row in previous.values()],
+                    'input_hash': digest(payload), 'decision_hash': digest(proposal),
                 }
                 if not operations:
                     return {**prepared, 'result_refs': []}
@@ -332,16 +272,16 @@ class ObservationConsolidator:
 
             # A sent write must be retried with exactly the same body and key.
             if not self.store.operation_started('observations/save', identity, prepared['body']):
-                refs = prepared['base_refs']
-                current = await self.remote.get('observations', [r['observation_id'] for r in refs])
-                expected = {r['observation_id']: r['revision'] for r in refs}
-                if (len(current) != len(expected) or any(r['status'] != 'active'
-                        or r['revision'] != expected[r['observation_id']] for r in current)):
+                current = await self.inputs(owner, new_facts, previous_ids)
+                expected = {r['observation_id']: r['revision'] for r in prepared['base_refs']}
+                revisions = {r['observation_id']: r['revision'] for r in current['related_observations']}
+                if revisions != expected or prepared['new_fact_ids'] != new_ids:
                     del pending[batch_id]
                     self.store.checkpoint(job['qa_id'], progress=progress)
                     continue
-                fids = sorted({f for op in prepared['body']['operations'] for f in op['record']['fact_ids']})
-                facts = await self.remote.get('facts', fids)
+                fids = {f for op in prepared['body']['operations'] for f in op['record']['fact_ids']}
+                fids.update(new_ids)
+                facts = await self.remote.get('facts', sorted(fids))
                 if len(facts) != len(fids) or not all(self.valid_fact(f) for f in facts):
                     del pending[batch_id]
                     self.store.checkpoint(job['qa_id'], progress=progress)

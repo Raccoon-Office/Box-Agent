@@ -11,7 +11,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .models import EvidenceRejected, MemoryType, digest, observation_reference
+from .attribution import fact_owner
+from .models import EvidenceRejected, MemoryType, digest, fact_evidence_steps, observation_reference
 
 
 class MemSenseError(RuntimeError):
@@ -174,3 +175,45 @@ class MemSenseClient:
 
     async def aclose(self):
         await self.http.aclose()
+
+
+class ExperienceRecords:
+    """Show QA steps on plugin reads while keeping the stored MemSense records intact."""
+
+    def __init__(self, storage: MemSenseClient):
+        self.storage = storage
+
+    def __getattr__(self, name):
+        return getattr(self.storage, name)
+
+    async def _with_evidence(self, record_type, rows):
+        records = [dict(row) for row in rows]
+        for record in records:
+            skill = fact_owner(record)
+            if skill and skill.revision:
+                record['entities'] = skill.entities
+        if record_type == 'facts':
+            for fact in records:
+                fact['evidence_ids'] = fact_evidence_steps(fact)
+            return records
+        ids = sorted({fid for row in records for fid in row['fact_ids']})
+        facts = await self.storage.get('facts', ids)
+        sources = {f['fact_id']: [(f['source_qa_id'], step) for step in fact_evidence_steps(f)] for f in facts}
+        if set(sources) != set(ids):
+            raise EvidenceRejected('observation_fact_readback_missing')
+        for record in records:
+            steps = dict.fromkeys(source for fid in record.pop('fact_ids') for source in sources[fid])
+            record['evidence_ids'] = [{'source_qa_id': qa, 'step': step} for qa, step in steps]
+        return records
+
+    async def get(self, record_type, ids, *, revision=None):
+        rows = await self.storage.get(record_type, ids, revision=revision)
+        return await self._with_evidence(record_type, rows)
+
+    async def pages(self, record_type, filter):
+        async for page in self.storage.pages(record_type, filter):
+            yield await self._with_evidence(record_type, page)
+
+    async def directory(self, record_type, filter=None):
+        rows = await self.storage.directory(record_type, filter)
+        return await self._with_evidence(record_type, rows)

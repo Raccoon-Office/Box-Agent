@@ -45,27 +45,26 @@ class ErrorWindow:
     def window_id(self) -> str:
         return 'WIN-' + digest(self.turn.job['qa_id'], self.failed[0].call['seq'])
 
-    def evidence_id(self, event_seqs: list[int]) -> str:
-        return 'EV-' + digest(self.window_id, event_seqs)
+    @property
+    def failed_step(self) -> int:
+        return self.failed[0].call['data']['step']
 
     def record(self) -> dict:
         rounds = (self.previous, self.failed, *self.following)
         return {
             'window_id': self.window_id,
-            'failed_step': self.failed[0].call['data']['step'],
+            'failed_step': self.failed_step,
             'failed_call_ids': [row.call_id for row in self.failed if row.success is False],
             'round_call_ids': [[row.call_id for row in group] for group in rounds if group],
         }
 
-    def fit(self, budget: int) -> tuple[dict, dict, int]:
-        refs, rows = {}, {}
-        focus_ids = {row.call_id for row in self.failed if row.success is False}
+    def fit(self, budget: int) -> tuple[dict, list[dict], int]:
+        rows = {}
         calls = (*self.previous, *self.failed, *(row for group in self.following for row in group))
-        for index, row in enumerate(calls, 1):
+        for row in calls:
             outcome = row.outcome
-            prefix = 'F' if row.call_id in focus_ids else 'E'
             rows[row.call_id] = {
-                'evidence_id': f'{prefix}{index}', 'tool_name': row.name,
+                'step': row.call['data']['step'], 'tool_name': row.name,
                 'arguments': safe(row.call['data'].get('arguments', {})),
                 'result': {'success': row.success, 'content': safe(outcome.get('content'))}
                           if row.result is not None else None,
@@ -89,21 +88,21 @@ class ErrorWindow:
         else:
             raise EvidenceRejected('input_too_large')
         source_id = log_source_id(self.turn.job['scope'], self.turn.header['id'])
-        for call in calls:
+        refs = []
+        for call in self.failed:
+            if call.success is not False:
+                continue
             row = view[call.call_id]
-            seqs = [call.call['seq']]
-            if call.result is not None:
-                seqs.append(call.result['seq'])
-            alias = row['evidence_id']
+            seqs = [call.call['seq'], call.result['seq']]
             cropped = row != rows[call.call_id]
-            refs[alias] = {
-                'evidence_id': self.evidence_id(seqs),
+            refs.append({
+                'evidence_id': f'EV-{self.failed_step}-{digest(self.window_id, seqs)}',
                 'source_id': source_id, 'session_id': self.turn.header['id'],
-                'event_seqs': seqs, 'event_type': 'tool/result' if call.result is not None else 'tool/call',
+                'event_seqs': seqs, 'event_type': 'tool/result',
                 'call_id': call.call_id, 'coverage': 'excerpt' if cropped else 'full',
                 'view_spec': {'format_version': VIEW_VERSION, 'excerpt_limit': limit if cropped else None},
                 'visible_sha256': digest(row),
-            }
+            })
         return payload, refs, limit
 
 

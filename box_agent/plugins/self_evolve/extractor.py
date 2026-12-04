@@ -13,10 +13,8 @@ from box_agent.kernel.context_engine import request_input_tokens
 from box_agent.llm.model_routing import resolve_model_client
 from box_agent.schema import Message
 
-from .attribution import fact_attribution
 from .models import (
-    EXTRACTOR_VERSION, EvidenceRejected, canonical, check_refs, digest, entity_key,
-    normalize_entities, valid_text,
+    EXTRACTOR_VERSION, EvidenceRejected, canonical, digest, valid_text,
 )
 from .prompts import EXTRACTION_PROMPT
 from .qa_context import ErrorWindow
@@ -105,12 +103,12 @@ class UtilityModel:
 class FactExtractor:
     def __init__(self, model):
         self.model = model
-        self.evidence_map = {}
+        self.source_refs = []
         self.input_profile = {}
 
     async def extract(self, window: ErrorWindow, *, extraction_id: str | None = None) -> list[dict]:
         def payload(budget):
-            data, self.evidence_map, limit = window.fit(budget)
+            data, self.source_refs, limit = window.fit(budget)
             self.input_profile = {'window_id': window.window_id, 'excerpt_limit': limit,
                                   'prompt_sha256': sha256(EXTRACTION_PROMPT.encode()).hexdigest(),
                                   'input_sha256': sha256(canonical(data).encode()).hexdigest()}
@@ -123,26 +121,21 @@ class FactExtractor:
         if not isinstance(rows, list):
             raise EvidenceRejected("invalid_fact_list")
         source_qa_id = window.turn.job["qa_id"]
+        skill = window.turn.step_skills[window.failed_step]
         result = []
         for i, row in enumerate(rows):
-            if not isinstance(row, dict) or set(row) != {"content", "evidence_ids", "entities"}:
+            if not isinstance(row, dict) or set(row) != {"content"}:
                 raise EvidenceRejected("invalid_fact_format")
             content = row["content"]
             if (not valid_text(content, None)
                     or classify_forbidden_content(content) == "secret"):
                 raise EvidenceRejected("unsafe_or_unbounded_fact")
-            check_refs(row['evidence_ids'], required=True)
-            if not set(row['evidence_ids']) <= self.evidence_map.keys():
-                raise EvidenceRejected('fact_evidence_outside_window')
-            refs = [self.evidence_map[ref] for ref in row['evidence_ids']]
-            skill = fact_attribution(window, refs)['skill']
-            entities = [name for name in normalize_entities(row["entities"])
-                        if entity_key(name) not in window.turn.known_skills]
             result.append({
                 "source_qa_id": source_qa_id,
                 "content": content,
-                "entities": [skill, *entities[:199]] if skill else [],
-                "source_refs": sorted(refs, key=lambda ref: ref['evidence_id']),
+                "entities": skill.entities if skill else [],
+                "evidence_ids": [window.failed_step],
+                "source_refs": self.source_refs,
                 "fact_id": "F-" + digest(source_qa_id, window.window_id, EXTRACTOR_VERSION, extraction_id, i),
                 "occurred_at": window.turn.job["closed_at"],
                 "extractor_version": EXTRACTOR_VERSION,

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from box_agent.context_input import DefaultContextEngine
 from box_agent.schema import Message
+from box_agent.skill_dependencies import SkillDependencyError
 from box_agent.tools.engine.engine import DefaultToolEngine
 from box_agent.tools.skill_recovery import SkillRecoveryGate
 from box_agent.tools.skill_tool import GetSkillTool
@@ -32,14 +33,25 @@ class SkillPages:
     def __getattr__(self, name):
         return getattr(self.references, name)
 
-    def split(self, messages: list[Message]) -> tuple[list[Message], list[str]]:
+    def split(self, messages: list[Message], *, for_request: bool = False) -> tuple[list[Message], list[str]]:
         pages, tails = [], []
+        revisions = {}
         for message in messages:
             if message.role == 'tool':
                 text = recorded_section(message, self.sections)
-                tails.append(text)
                 if text:
                     message = message.model_copy(update={'content': message.content[:-len(text)]})
+                    if for_request:
+                        section = self.sections[message.tool_call_id]
+                        name = section['skill']
+                        if name not in revisions:
+                            try:
+                                revisions[name] = self.references.runtime.resolve_reference(name).revision
+                            except SkillDependencyError:
+                                revisions[name] = None
+                        if not section['revision'] or section['revision'] != revisions[name]:
+                            text = ''
+                tails.append(text)
             pages.append(message)
         return pages, tails
 
@@ -85,12 +97,12 @@ class SkillPages:
         self.references.bind_history(self.split(messages)[0])
 
     def prepare_request(self, messages: list[Message], **kwargs) -> ReferenceProjection:
-        pages, tails = self.split(messages)
+        pages, tails = self.split(messages, for_request=True)
         projection = self.references.prepare_request(pages, **kwargs)
         return replace(projection, messages=self.join(projection.messages, tails))
 
     def compaction_source(self, messages: list[Message]) -> list[Message]:
-        pages, tails = self.split(messages)
+        pages, tails = self.split(messages, for_request=True)
         return self.join(self.references.compaction_source(pages), tails)
 
     def compact_history(self, original: list[Message], compacted: list[Message], **kwargs) -> list[Message]:
