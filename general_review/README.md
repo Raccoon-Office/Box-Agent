@@ -26,11 +26,13 @@ For only the full test suite, use the same entry point as GitHub CI:
 bash general_review/ci/test.sh
 ```
 
-The full suite uses pytest-xdist CPU autodetection with at most four workers.
-Tests in each file stay on one worker; different files can run concurrently.
-The runner prints the 20 slowest phases and preserves the existing unreachable
-MCP timeout exclusion. The install, compile, test and build gates still stop on
-the first failure. To debug the full suite serially with the same selection:
+The main suite uses pytest-xdist CPU autodetection with at most four workers.
+Tests in each main-suite file stay on one worker. Offline ACP capture tests run
+afterward with at most two workers, distributing individual cases to balance the
+largest module. Both suites print their 20 slowest phases. The existing main-suite
+MCP timeout exclusion and all test selections are unchanged. The install,
+compile, test and build gates still stop on the first failure. To run both suites
+serially with the same selection:
 
 ```bash
 PYTEST_XDIST_AUTO_NUM_WORKERS=0 bash general_review/ci/test.sh
@@ -49,6 +51,15 @@ The shared entry was then rerun in 173.99 seconds with 9,245 passed and the same
 305 skipped, including seven new runner contract tests.
 ASR packet test fixtures also fix gzip timestamps, so worker collection remains
 identical across different wall-clock times; the test selection stays intact.
+
+On 2026-12-04, a macOS ARM64 comparison on 12 logical CPUs and 24 GiB RAM ran the
+same 233 offline ACP cases in 60.04 seconds serially and 43.85 seconds with two
+workers distributing cases individually, a 27% reduction. Four workers took
+42.57 seconds, so the new default uses two to limit resource use. All case IDs
+and outcomes matched. Increasing the main-suite limit to six did not establish
+a stable gain: it took 258.52 seconds versus 281.58 and 261.41 seconds for the
+four-worker controls. Keep the four-worker main-suite limit. These main-suite
+runs all retained the same four baseline failures; they were not passing runs.
 
 Provider credentials, Agent prompts, scanner rules, SQLite data, logs, and
 other deployment state belong to the external `teamwork_review_agents`

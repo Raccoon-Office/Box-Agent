@@ -41,9 +41,11 @@ bash general_review/ci/test.sh
 uv build
 ```
 
-测试入口与 GitHub CI 共用，按文件分配至最多 4 个 worker，输出最慢的 20 个阶段；
-测试范围和既有超时用例排除不变。需要串行排查时设置
-`PYTEST_XDIST_AUTO_NUM_WORKERS=0`；局部迭代仍直接运行相关 pytest 文件。
+测试入口与 GitHub CI 共用。主测试仍按文件分配至最多 4 个进程；随后运行的离线
+ACP 采集测试最多使用 2 个进程，逐用例分配，避免单个大文件限制并行收益。
+两组测试均输出最慢的 20 个阶段，测试范围和既有超时用例排除不变。需要将两组
+测试都改为串行排查时，设置 `PYTEST_XDIST_AUTO_NUM_WORKERS=0`；局部迭代仍直接
+运行相关 pytest 文件。
 
 首个失败步骤阻止后续步骤和 Review Agent。代码失败或超时写入 GitHub
 `failure`；基础设施故障写入 `error` 并按策略重试。同一仓库、PR、Head SHA

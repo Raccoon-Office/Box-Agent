@@ -45,6 +45,11 @@ The repository-owned command is:
 bash general_review/ci/preflight.sh
 ```
 
+The main suite keeps at most four workers with file-based distribution. Offline
+ACP capture tests then run with at most two workers, distributing individual
+cases. Test selection and failure propagation are unchanged. Set
+`PYTEST_XDIST_AUTO_NUM_WORKERS=0` to run both suites serially.
+
 The generic review engine runs it in a detached temporary worktree at the exact
 PR Head. A failure or timeout publishes `failure` and blocks Review Agents. An
 infrastructure error publishes `error` and may retry according to policy. A new

@@ -35,7 +35,8 @@ def fake_uv(tmp_path, monkeypatch):
         "args = sys.argv[1:]\n"
         "with Path(os.environ['PREFLIGHT_TEST_CALLS']).open('a') as f:\n"
         "    f.write(json.dumps({'args': args, 'workers': os.environ.get('PYTEST_XDIST_AUTO_NUM_WORKERS'), "
-        "'repl_node': os.environ.get('BOX_AGENT_TEST_REPL_NODE')}) + '\\n')\n"
+        "'repl_node': os.environ.get('BOX_AGENT_TEST_REPL_NODE'), "
+        "'pythonpath': os.environ.get('PYTHONPATH')}) + '\\n')\n"
         "if 'general_review.ci.prepare_repl_node' in args: print('/fixture/managed node/bin/node')\n"
         "sys.exit(23 if os.environ.get('PREFLIGHT_FAIL_COMMAND') in args else 0)\n"
     )
@@ -52,8 +53,8 @@ def fake_uv(tmp_path, monkeypatch):
     return calls
 
 
-def _run(script):
-    return subprocess.run(["bash", str(script)], cwd=ROOT, capture_output=True, text=True, timeout=10)
+def _run(script, *args):
+    return subprocess.run(["bash", str(script), *args], cwd=ROOT, capture_output=True, text=True, timeout=10)
 
 
 @pytest.mark.parametrize("entry", ["local", "preflight", "github"])
@@ -67,7 +68,10 @@ def test_full_suite_entries_share_bounded_parallelism_and_original_coverage(fake
     assert result.returncode == 0, result.stderr
     calls = [json.loads(line)["args"] for line in fake_uv.read_text().splitlines()]
     pytest_call, acp_call = [args for args in calls if args[:2] == ["run", "pytest"]]
-    assert acp_call == ["run", "pytest", "test_workspace/acp_eval/tests", "-q", "--tb=short"]
+    assert acp_call == [
+        "run", "pytest", "test_workspace/acp_eval/tests", "-q", "--tb=short",
+        "-n", "auto", "--maxprocesses=2", "--dist=load", "--durations=20",
+    ]
     assert pytest_call[:3] == ["run", "pytest", "tests/"]
     assert pytest_call[pytest_call.index("-n") + 1] == "auto"
     assert "--maxprocesses=4" in pytest_call
@@ -86,7 +90,10 @@ def test_full_suite_entries_share_bounded_parallelism_and_original_coverage(fake
         assert calls == [pytest_call, acp_call]
 
 
-@pytest.mark.parametrize("failed_gate,count", [("sync", 1), ("compileall", 2), ("pytest", 3)])
+@pytest.mark.parametrize("failed_gate,count", [
+    ("sync", 1), ("compileall", 2), ("pytest", 3),
+    ("test_workspace/acp_eval/tests", 4),
+])
 def test_preflight_stops_before_later_gates_when_a_command_fails(fake_uv, monkeypatch, failed_gate, count):
     monkeypatch.setenv("PREFLIGHT_FAIL_COMMAND", failed_gate)
     result = _run(PREFLIGHT)
@@ -121,3 +128,39 @@ def test_full_suite_preserves_standard_serial_worker_override(fake_uv, monkeypat
     calls = [json.loads(line) for line in fake_uv.read_text().splitlines()]
     assert len(calls) == 2
     assert all(call["workers"] == "0" for call in calls)
+
+
+def test_context_cache_gate_keeps_focused_selection_then_parallel_offline_tests(fake_uv):
+    result = _run(TEST_SCRIPT, "--context-cache-only")
+    assert result.returncode == 0, result.stderr
+    focused, offline = [json.loads(line)["args"] for line in fake_uv.read_text().splitlines()]
+    assert {arg for arg in focused if arg.startswith("tests/")} == {
+        "tests/test_context_cache_eval.py",
+        "tests/test_table_quality_eval.py",
+        "tests/test_table_execution_gate.py",
+        "tests/test_skill_recovery_gate.py",
+        "tests/test_compaction_budget_convergence.py",
+        "tests/test_stable_request_prefix.py",
+        "tests/test_stable_tool_exposure.py",
+        "tests/test_skill_append_only_context.py",
+        "tests/test_compaction_resource_retention.py",
+        "tests/test_openai_cache_usage.py",
+        "tests/test_stable_acp_protocol.py",
+        "tests/test_tool_call_routing.py",
+        "tests/test_tool_interface_sessions.py",
+        "tests/test_stable_session_adapters.py",
+    }
+    assert "-n" not in focused
+    assert offline[:3] == ["run", "pytest", "test_workspace/acp_eval/tests"]
+    assert "--maxprocesses=2" in offline
+    assert "--dist=load" in offline
+    assert "--deselect" not in offline
+
+
+def test_offline_tests_preserve_existing_pythonpath_without_changing_main_tests(fake_uv, monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", "/fixture/existing")
+    result = _run(TEST_SCRIPT)
+    assert result.returncode == 0, result.stderr
+    main, offline = [json.loads(line) for line in fake_uv.read_text().splitlines()]
+    assert main["pythonpath"] == "/fixture/existing"
+    assert offline["pythonpath"] == "test_workspace/acp_eval/src" + os.pathsep + "/fixture/existing"
