@@ -1741,6 +1741,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 trusted_executable_references=trusted_runtime_executable_references(
                     self._subprocess_env
                 ),
+                environment=self._subprocess_env,
             )
             if danger_reason:
                 if self._skill_scratch_dir is None:

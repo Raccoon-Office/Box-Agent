@@ -211,6 +211,106 @@ class TestDetectDangerousCommand:
         assert detect_dangerous_command(command) is not None
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell grammar")
+    @pytest.mark.parametrize(
+        "command",
+        [
+            '"$HOME/.local/bin/douyin-open-cli" video list -h 2>&1',
+            '"${HOME}/.local/bin/douyin-open-cli" video list -h 2>&1',
+            '$HOME/.local/bin/douyin-open-cli video list -h',
+            '${HOME}/.local/bin/douyin-open-cli video list -h',
+            '"$HOME"/.local/bin/douyin-open-cli video list -h',
+            '"${HOME}"/.local/bin/douyin-open-cli video list -h',
+            '"$HOME/Library/Application Support/测试工具" --help',
+            'command "$HOME/.local/bin/douyin-open-cli" --help',
+            'env MODE=test "$HOME/.local/bin/douyin-open-cli" --help',
+            '''bash -c '"$HOME/.local/bin/douyin-open-cli" --help' ''',
+            'bash -c "\\\"$HOME/.local/bin/douyin-open-cli\\\" --help"',
+            'bash -c "$HOME/.local/bin/douyin-open-cli --help"',
+            'TOOL=/bin/echo && "$TOOL" hello && "$HOME/.local/bin/tool" --help',
+        ],
+    )
+    def test_home_executable_path_does_not_require_safety_approval(self, monkeypatch, command):
+        monkeypatch.setenv("HOME", "/home/test-user")
+
+        assert detect_dangerous_command(command) is None
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell grammar")
+    def test_quoted_home_executable_path_allows_spaces_in_home(self):
+        assert detect_dangerous_command(
+            '"$HOME/.local/bin/tool" --help',
+            environment={"HOME": "/home/测试 User"},
+        ) is None
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell grammar")
+    @pytest.mark.parametrize(
+        ("command", "home_dir"),
+        [
+            ('bash -c "$HOME/bin/tool --help"', '/bin/echo ok; rm cache.tmp; #'),
+            ('bash -c "\\\"$HOME/bin/tool\\\" --help"', '/tmp/user"; rm cache.tmp; #'),
+        ],
+    )
+    def test_reparsed_home_value_cannot_hide_dangerous_commands(self, command, home_dir):
+        # Inspection only: neither the injected program nor rm is executed.
+        assert detect_dangerous_command(
+            command, environment={"HOME": home_dir},
+        ) == "rm: removes files/directories"
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            '"$HOME" --help',
+            '"${HOME}tool" --help',
+            '"${HOME:-/bin}/echo" hello',
+            '"${HOME%/*}/echo" hello',
+            '"${!HOME}/echo" hello',
+            '"$HOME/.local/bin/$TOOL" --help',
+            '"$HOME/.local/bin/$(printf tool)" --help',
+            '"$HOME/.local/bin/`printf tool`" --help',
+            '"$HOME/.local/bin/"* --help',
+            'HOME=/bin; "$HOME/echo" hello',
+            'HOME=/bin "$HOME/echo" hello',
+            'export HOME=/bin; "$HOME/echo" hello',
+            'unset HOME; "$HOME/echo" hello',
+            'read HOME; "$HOME/echo" hello',
+            'printf -v HOME /bin; "$HOME/echo" hello',
+            'NAME=HOME; printf -v "$NAME" /bin; "$HOME/echo" hello',
+            'source env.sh; "$HOME/echo" hello',
+            'eval "true"; "$HOME/echo" hello',
+            'IFS=/; $HOME/bin/echo hello',
+        ],
+    )
+    def test_dynamic_or_reassigned_home_executable_still_requires_approval(self, command):
+        assert detect_dangerous_command(command) is not None
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell grammar")
+    @pytest.mark.parametrize(
+        "environment",
+        [{}, {"HOME": "relative"}, {"HOME": "/home/test user"}, {"HOME": "/home/*"}],
+    )
+    def test_unquoted_home_executable_requires_a_known_single_path(self, environment):
+        assert detect_dangerous_command(
+            '$HOME/.local/bin/tool --help', environment=environment,
+        ) is not None
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell grammar")
+    @pytest.mark.parametrize(
+        ("command", "reason"),
+        [
+            ('"$HOME/bin/rm" cache.tmp', "rm: removes files/directories"),
+            ('"${HOME}/bin/chmod" 777 file', "chmod: changes file permissions"),
+            ('"$HOME/bin/sh" -c "rm cache.tmp"', "rm: removes files/directories"),
+            ('"$HOME/bin/env" rm cache.tmp', "rm: removes files/directories"),
+            ('"$HOME/bin/echo" "$(rm cache.tmp)"', "rm: removes files/directories"),
+            ('"$HOME/bin/mv" cache.tmp /dev/null', "mv to /dev/null: destroys file"),
+            ('"$HOME/bin/echo" ok > /etc/example', "write to /etc: modifies system config"),
+        ],
+    )
+    def test_home_executable_paths_still_check_dangerous_operations(self, monkeypatch, command, reason):
+        monkeypatch.setenv("HOME", "/home/test-user")
+
+        assert detect_dangerous_command(command) == reason
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell grammar")
     @pytest.mark.usefixtures("posix_command_parser")
     @pytest.mark.parametrize(
         "command",

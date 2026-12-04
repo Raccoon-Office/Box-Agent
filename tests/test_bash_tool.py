@@ -1629,6 +1629,79 @@ async def test_literal_executable_path_runs_repeatedly_without_safety_approval(t
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell syntax")
 @pytest.mark.asyncio
+async def test_home_executable_help_runs_without_safety_approval(tmp_path):
+    home_dir = tmp_path / "测试 User"
+    executable = home_dir / ".local" / "bin" / "douyin-open-cli"
+    executable.parent.mkdir(parents=True)
+    executable.write_text('#!/bin/sh\nprintf "%s\\n" "$*"\n', encoding="utf-8")
+    executable.chmod(0o755)
+    tool = BashTool(
+        workspace_dir=str(tmp_path),
+        runtime_env={"HOME": str(home_dir)},
+        non_interactive=True,
+    )
+    tool._use_login_shell = False
+
+    result = await tool.execute(command='"$HOME/.local/bin/douyin-open-cli" video list -h 2>&1')
+
+    assert result.success, result.error
+    assert result.stdout.strip() == "video list -h"
+    assert result.permission_request is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell syntax")
+@pytest.mark.asyncio
+async def test_home_executable_still_requires_outside_workspace_permission(tmp_path, monkeypatch):
+    from box_agent.tools.permissions import CapabilityPolicy, GrantStore, PermissionEngine
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    engine = PermissionEngine(
+        CapabilityPolicy(
+            filesystem_scope="session_workspace",
+            session_workspace_root=str(workspace),
+        ),
+        workspace,
+        grant_store=GrantStore(),
+    )
+    engine._home_dir = tmp_path.resolve()
+    tool = BashTool(
+        workspace_dir=str(workspace),
+        allow_full_access=False,
+        permission_engine=engine,
+        non_interactive=True,
+    )
+    with (
+        unittest.mock.patch("asyncio.create_subprocess_exec", new_callable=unittest.mock.AsyncMock) as launch_exec,
+        unittest.mock.patch("asyncio.create_subprocess_shell", new_callable=unittest.mock.AsyncMock) as launch_shell,
+    ):
+        result = await tool.execute(command='"$HOME/.local/bin/douyin-open-cli" video list -h 2>&1')
+
+    assert result.permission_request is not None
+    assert result.permission_request["scope"] == "filesystem"
+    launch_exec.assert_not_called()
+    launch_shell.assert_not_called()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell syntax")
+@pytest.mark.asyncio
+async def test_dangerous_home_executable_requires_approval_before_launch(tmp_path):
+    tool = BashTool(workspace_dir=str(tmp_path), non_interactive=True)
+    with (
+        unittest.mock.patch("asyncio.create_subprocess_exec", new_callable=unittest.mock.AsyncMock) as launch_exec,
+        unittest.mock.patch("asyncio.create_subprocess_shell", new_callable=unittest.mock.AsyncMock) as launch_shell,
+    ):
+        result = await tool.execute(command='"$HOME/bin/rm" cache.tmp')
+
+    assert result.permission_request is not None
+    assert "rm: removes files/directories" in result.error
+    launch_exec.assert_not_called()
+    launch_shell.assert_not_called()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell syntax")
+@pytest.mark.asyncio
 async def test_ambiguous_dynamic_command_approval_remains_one_shot(tmp_path):
     tool = BashTool(workspace_dir=str(tmp_path), non_interactive=True)
     command = 'TOOL=echo; "$TOOL" hello'

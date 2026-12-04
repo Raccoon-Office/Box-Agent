@@ -430,6 +430,7 @@ _SHELL_ASSIGNMENT_WORD_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]+\])
 _SHELL_VARIABLE_NAME_RE = re.compile(
     r"^(?:\$([A-Za-z_][A-Za-z0-9_]*)|\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}|%([A-Za-z_][A-Za-z0-9_]*)%)$"
 )
+_HOME_EXECUTABLE_PATH_RE = re.compile(r"\$(?:HOME|\{HOME\})/[\w./~+,:=@% \-]+")
 # Deliberately recognize only a literal path word, not general shell expansion.
 _LITERAL_PATH_WORD = (
     r"(?:[\w./~+,:=@%\-]|\\[ \t])+"
@@ -579,10 +580,39 @@ def _literal_executable_inspection_command(
     return command[:start] + shlex.quote(executable) + command[end:]
 
 
+def _literal_home_executable_path(
+    invocation: ShellInvocation, *, inherited_home: str, allow_unquoted: bool,
+) -> bool:
+    """Recognize a HOME directory prefix followed by a fixed executable path."""
+    if platform.system() == "Windows":
+        return False
+    if invocation.dynamic_executable_sources not in {("$HOME",), ("${HOME}",)}:
+        return False
+    if _HOME_EXECUTABLE_PATH_RE.fullmatch(invocation.executable) is None:
+        return False
+    # Nested -c inspection also retains the original word with local bindings only.
+    home = dict(invocation.known_variables).get("HOME", inherited_home)
+    if not home.startswith("/"):
+        return False
+    index = invocation.executable_index
+    raw = invocation.raw_words[index] if index < len(invocation.raw_words) else None
+    if raw is None:
+        return False
+    if raw.startswith(('"$HOME/', '"${HOME}/', '"$HOME"/', '"${HOME}"/')):
+        return True
+    # Unquoted expansion must stay one word and cannot introduce pathname globs.
+    return (
+        allow_unquoted
+        and raw.startswith(("$HOME/", "${HOME}/"))
+        and re.fullmatch(r"[\w./~+,:=@%\-]+", home) is not None
+    )
+
+
 def detect_dangerous_command(
     command: str,
     *,
     trusted_executable_references: Iterable[str] = (),
+    environment: Mapping[str, str] | None = None,
 ) -> str | None:
     """Check whether the shell actually invokes a dangerous operation.
 
@@ -590,6 +620,7 @@ def detect_dangerous_command(
         command: The shell command string to check.
         trusted_executable_references: Exact variable references whose current
             environment values were verified as executable absolute paths.
+        environment: Subprocess environment; defaults to the current environment.
 
     Returns:
         A human-readable reason string if the command is dangerous, or None if safe.
@@ -597,11 +628,13 @@ def detect_dangerous_command(
     trusted_references = _TRUSTED_DYNAMIC_EXECUTABLE_REFERENCES | frozenset(
         trusted_executable_references
     )
-    inspection = inspect_shell_command(command)
+    home = (os.environ if environment is None else environment).get("HOME")
+    home_environment = {"HOME": home} if isinstance(home, str) else {}
+    inspection = inspect_shell_command(command, environment=home_environment)
     if inspection_command := _literal_executable_inspection_command(
         command, inspection, trusted_references
     ):
-        inspection = inspect_shell_command(inspection_command)
+        inspection = inspect_shell_command(inspection_command, environment=home_environment)
     mutated_variables, unknown_environment_mutation = _shell_environment_mutations(
         inspection
     )
@@ -613,9 +646,19 @@ def detect_dangerous_command(
             and not unknown_environment_mutation
             and reference_variable not in mutated_variables
         )
+        literal_home_path = (
+            "HOME" not in mutated_variables
+            and not unknown_environment_mutation
+            and _literal_home_executable_path(
+                invocation,
+                inherited_home=home_environment.get("HOME", ""),
+                allow_unquoted="IFS" not in mutated_variables,
+            )
+        )
         if (
             invocation.dynamic_executable_sources
             and not trusted_dynamic_reference
+            and not literal_home_path
         ):
             return "Dynamically constructed shell executable"
         if reason := _dangerous_invocation_reason(invocation):
