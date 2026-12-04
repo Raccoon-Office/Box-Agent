@@ -1,0 +1,269 @@
+{
+  "sub_agent": [
+    {
+      "path": [
+        "description"
+      ],
+      "before": "Delegate one complex, self-contained work unit to an isolated child agent. Use it when independent context, parallel latency, or evidence isolation is worth the startup and merge cost. The parent remains responsible for synthesis, conflicts, final deliverables, and verification.\n\nPass a complete `task` brief. `required_tools` defaults only to available trusted read/search tools (`read_file`, `read_email`, `query_jsonl`, `search_files`, `grep`, `glob`, `web_search`, `web_extract`). Declaring `skills` also includes available get_skill/list_skills, restricted to assigned Skills and dependencies. With an exact `write_scope`, omitted tools also include the parent's available write_file, edit_file, and append_file, restricted to those outputs; pass an explicit minimal list for other work or an empty list for a tool-free task. Explicit tools still pass a fail-closed runtime policy: unknown MCP tools and file uploads are not delegated. Available managed_browser_* tools may be named explicitly; each child uses its own managed browser context. User-browser tools, native CUA and both REPL interfaces remain parent-only. Do not bypass these restrictions through shell/code tools. Image tools require explicit selection. `bash` and `execute_code` may be named explicitly when the parent has them. Bash uses the parent's existing permissions and approval rules; Python uses a child-isolated kernel with the parent's runtime and workspace. `sandbox_status` reports only this child's kernels. Path-based write tools require an exact `write_scope`, with disjoint scopes for parallel children.\n\nFor the same read-only operation over known local text files, pass their paths in `files` and `required_tools:[\"read_file\"]` to use the bounded completeness-checked batch fast path. Omitted tools with files and a one-step budget also retain that path when no write_scope is given. Pass `budget` as an object such as `{max_steps:24, max_tool_calls:36}`. For long multi-item work, supply distinct `work_items` so the child can checkpoint finished items. Reuse the completed results in a timeout handoff. If it supplies `resume_from`, pass that value with `task: 'Continue pending items'` to resume only the checkpoint's pending items, once.",
+      "after": "Delegate one complex, self-contained task to an isolated child when independent context, parallel latency, or evidence isolation justifies the overhead. The parent remains responsible for synthesis, conflicts, final deliverables, and verification. Never bypass tool restrictions through shell/code. For long multi-item work, supply work_items; reuse completed outputs after timeout and resume only pending work once with resume_from."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "title",
+        "description"
+      ],
+      "before": "A short, distinct label (about 4-12 characters / 2-6 words) naming what makes THIS unit different from its siblings — e.g. the page topic, file name, or data slice. Do NOT repeat the shared context that every sibling shares (the company name, the common task stem); put only the distinguishing part here. Used as the display label in parallel-task UIs.",
+      "after": "Short UI label (4-12 characters or 2-6 words) distinguishing this unit; omit shared task or company wording."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "task",
+        "description"
+      ],
+      "before": "A clear, self-contained description of the task for the sub-agent to execute. Include all necessary context — the sub-agent cannot see prior conversation history.",
+      "after": "Self-contained task with all required context; the child cannot see prior conversation history."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "skills",
+        "description"
+      ],
+      "before": "Optional Skills whose instructions guide this child. Skills cannot add tools or expand the derived child policy.",
+      "after": "Assigned Skills and dependencies only; instructions cannot expand tools or permissions."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "required_tools",
+        "description"
+      ],
+      "before": "Exact parent tools requested for this child. When omitted, defaults to available local read/search (including grep/glob) and web_search/web_extract; declared skills add available get_skill/list_skills within their assigned scope. A non-empty write_scope also supplies available write_file, edit_file, and append_file within that scope. Explicit lists, including [], are never expanded. Available managed_browser_* tools may be named explicitly and run in a child-owned browser context. User-browser tools, native CUA and both REPL interfaces remain parent-only.",
+      "after": "Exact parent tool names. Explicit lists, including [], are never expanded. If omitted: available trusted read/search tools (read_file, read_email, query_jsonl, search_files, grep, glob, web_search, web_extract), plus get_skill/list_skills restricted to assigned Skills and dependencies, and scoped file-write tools when write_scope is set. Image tools, bash, execute_code, and managed_browser_* require explicit selection. The fail-closed runtime policy excludes unknown MCP tools, file uploads, user-browser tools, native CUA, and both REPL interfaces. Bash keeps parent permissions and approval rules; Python shares parent runtime and workspace with isolated kernels. Each child uses its own managed browser context; sandbox_status covers this child's kernels."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "files",
+        "description"
+      ],
+      "before": "Known local text files supplied as child task inputs. When tools resolve to read_file only, runtime uses the bounded batch fast path; additional tools keep the general agent loop.",
+      "after": "Known local text files for the same read-only operation. With read_file as the only tool, use the bounded completeness-checked batch fast path; other tools keep the general agent loop. Omitted tools with a one-step budget also select this path when write_scope is absent."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "write_scope",
+        "description"
+      ],
+      "before": "Exact session-cwd-relative output paths or directories for write_file, append_file, or edit_file. Required for those tools; parallel children must use disjoint scopes. When required_tools is omitted, this scope enables available file-write tools for these outputs, still subject to parent resource permissions.",
+      "after": "Exact session-cwd-relative output paths/directories for write_file, edit_file, and append_file; required for these tools. Parallel children need disjoint scopes. These tools are added when required_tools is omitted; parent permissions still apply."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "budget",
+        "description"
+      ],
+      "before": "Optional numeric limits as a JSON object, for example {\"max_steps\":24,\"max_tool_calls\":36}. Never pass a serialized JSON string.",
+      "after": "JSON object, e.g. {\"max_steps\":24,\"max_tool_calls\":36}. Never pass a serialized JSON string."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "resume_from",
+        "description"
+      ],
+      "before": "One-use reference from a sub-agent handoff. Pass this with a task placeholder; the original permissions and pending work items are restored by the runtime.",
+      "after": "One-use handoff reference. Pass task='Continue pending items'; runtime restores original permissions and pending work."
+    }
+  ],
+  "inspect_images": [
+    {
+      "path": [
+        "description"
+      ],
+      "before": "Inspect 1-20 local PNG, JPEG, or WebP images (first frame for animated WebP). Ask a question about the images. The runtime delivers pixels to an image-capable main model or returns a vision model's written answer. Never modifies files.",
+      "after": "Inspect 1-20 local PNG/JPEG/WebP images; animated WebP uses its first frame. Runtime supplies pixels to a vision-capable main model or returns a vision model's answer. Read-only."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "image_paths",
+        "description"
+      ],
+      "before": "Local PNG, JPEG, or WebP paths. Relative paths resolve from the active session cwd.",
+      "after": "Local paths; relative to the active session cwd."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "question",
+        "description"
+      ],
+      "before": "Question or task to answer from the supplied images.",
+      "after": "Question or task about the images."
+    }
+  ],
+  "generate_image": [
+    {
+      "path": [
+        "description"
+      ],
+      "before": "Standard Box-Agent image tool shared by CLI and ACP. This is the default image tool; use it unless the user explicitly selects another image service for the current image task, including that task's follow-up edits. Generate or edit a bitmap image with the Box-Agent-configured image service, save it inside the session cwd, and return a local path for use in HTML/PPTX assets. For explicit native image, illustration, poster, cover, or bitmap infographic requests, prefer this tool over HTML/CSS, SVG, PIL, or screenshot generation unless the user asks for one of those editable/rendered formats. Use text-to-image when the user asks for a new image. Use image-to-image with reference_images when the user asks to modify, redraw, restyle, or preserve a supplied image/logo/sketch. Use for PPT image_plan items marked `generate`. When this service is selected and the image request is clear, including an explicit request to continue, call this tool directly; the runtime handles billing confirmation. Do not ask separately for authorization. If the user forbids fallback and this tool fails, report the request as blocked. If the service is not configured, report the blocked image generation instead of pretending an asset exists. Configuration: image_generation.endpoint in config.yaml; optional image_generation.api_key for a dedicated bearer token. Environment overrides are also supported.",
+      "after": "Generate or edit bitmap images with the configured default service; save inside the session cwd and return a local path for HTML/PPTX or standalone delivery. Use this service unless the user explicitly selects another for this task, including follow-up edits. For native images, illustrations, posters, covers, or bitmap infographics, prefer this tool over HTML/CSS, SVG, PIL, or screenshot generation unless the user asks for one of those formats. Use for PPT image_plan items marked generate. New images use text-to-image; edits use image-to-image with reference_images. For a clear request, including an explicit request to continue, call this tool directly; runtime handles billing confirmation. Do not ask again. If unavailable, or the user forbids fallback and generation fails, report blocked; never claim a missing image exists."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "prompt",
+        "description"
+      ],
+      "before": "Detailed image prompt. Do not ask the service to render text inside the image unless explicitly required.",
+      "after": "Detailed image prompt; include rendered text only when explicitly requested."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "output_path",
+        "description"
+      ],
+      "before": "Session-cwd-relative image path, for example assets/generated/slide-03-hero.png. Use the task directory selected in conversation when one exists.",
+      "after": "Path relative to session cwd, within the task directory when one was chosen."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "size",
+        "description"
+      ],
+      "before": "Pixel size to request, e.g. 2048x2048.",
+      "after": "Requested pixel size, e.g. 2048x2048."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "width",
+        "description"
+      ],
+      "before": "Legacy requested width. Seedream/Doubao will map this to a supported size.",
+      "after": "Legacy width; Seedream/Doubao maps it to a supported size."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "height",
+        "description"
+      ],
+      "before": "Legacy requested height. Seedream/Doubao will map this to a supported size.",
+      "after": "Legacy height; Seedream/Doubao maps it to a supported size."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "style",
+        "description"
+      ],
+      "before": "Optional visual style hint.",
+      "after": "Visual style."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "alt_text",
+        "description"
+      ],
+      "before": "Optional accessibility text for the generated asset.",
+      "after": "Accessibility text."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "negative_prompt",
+        "description"
+      ],
+      "before": "Optional things to avoid.",
+      "after": "Content to avoid."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "image_mode",
+        "description"
+      ],
+      "before": "Use image_to_image when editing or restyling supplied reference images. Defaults to image_to_image if reference_images is non-empty.",
+      "after": "Defaults to image_to_image with non-empty reference_images; otherwise text_to_image."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "reference_images",
+        "description"
+      ],
+      "before": "Workspace-relative image paths to preserve or edit. Required for image_to_image tasks such as 'change this logo', 'use this sketch', or 'based on this image'.",
+      "after": "Session-cwd-relative source images; required for edits/restyling or preserving a supplied image, logo, or sketch."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "metadata",
+        "description"
+      ],
+      "before": "Optional metadata such as slide, purpose, placement, kind, or aspect ratio.",
+      "after": "Asset metadata, e.g. slide, purpose, placement, kind, or aspect ratio."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "watermark",
+        "description"
+      ],
+      "before": "Internal flag for the 'AI 生成' watermark, ON by default. DO NOT set this. Omit it for every normal image so the watermark stays on. Only pass false for intermediate assets when the PPTX skill instructs it. Published images always retain the AI label. A plain, solid-color, test, or 'no text' image is NOT a reason to disable it.",
+      "after": "Internal flag: omit for normal images to keep 'AI 生成'. Set false only for intermediate assets when instructed by the PPTX Skill. Published images always retain the AI label; solid-color, test, or 'no text' requests do not waive it."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "publish_artifact",
+        "description"
+      ],
+      "before": "Publish the image as a standalone user deliverable. When omitted, defaults to false in a producer-declared delivery scope, true elsewhere. Set false for intermediate assets embedded in a larger deliverable, as instructed by the PPTX skill. The saved file remains available.",
+      "after": "Publish as a standalone user deliverable. Defaults to false in a producer-declared delivery scope, true elsewhere. Set false for intermediate assets embedded in a larger deliverable as instructed by the PPTX Skill; file stays saved."
+    },
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "watermark_text",
+        "description"
+      ],
+      "before": "Additional watermark text alongside the required 'AI 生成' label. Only set when the user explicitly asks for specific watermark wording (e.g. a brand name).",
+      "after": "Extra wording beside required 'AI 生成'; set only when the user explicitly requests that wording."
+    }
+  ]
+}

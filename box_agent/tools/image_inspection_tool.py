@@ -95,9 +95,9 @@ class ImageInspectionTool(Tool):
     @property
     def description(self) -> str:
         return (
-            f"Inspect 1-{_MAX_IMAGES} local PNG, JPEG, or WebP images (first frame for animated WebP). "
-            "Ask a question about the images. The runtime delivers pixels to an image-capable "
-            "main model or returns a vision model's written answer. Never modifies files."
+            f"Inspect 1-{_MAX_IMAGES} local PNG/JPEG/WebP images; animated WebP uses its first frame. "
+            "Runtime supplies pixels to a vision-capable main model or returns a vision "
+            "model's answer. Read-only."
         )
 
     @property
@@ -117,15 +117,14 @@ class ImageInspectionTool(Tool):
                         "maxLength": 4096,
                     },
                     "description": (
-                        "Local PNG, JPEG, or WebP paths. Relative paths resolve from the active "
-                        "session cwd."
+                        "Local paths; relative to the active session cwd."
                     ),
                 },
                 "question": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 8000,
-                    "description": "Question or task to answer from the supplied images.",
+                    "description": "Question or task about the images.",
                 },
                 "strategy": {
                     "type": "string", "enum": ["proxy", "native"],

@@ -303,37 +303,51 @@ def test_schema_exposes_flat_contract_with_safe_defaults():
     assert openai_schema["function"]["name"] == "sub_agent"
 
 
-def test_description_explains_flat_contract_and_derived_policy():
+def test_definition_explains_flat_contract_and_derived_policy():
     llm = AsyncMock()
     tool = SubAgentTool(llm=llm, parent_tools={})
     description = tool.description
+    parameters = tool.parameters["properties"]
+    required_tools = parameters["required_tools"]["description"]
 
     assert "independent context, parallel latency, or evidence isolation" in description
-    assert "trusted read/search tools" in description
-    assert "`grep`" in description
-    assert "`glob`" in description
-    assert "`web_search`" in description
-    assert "`web_extract`" in description
-    assert "restricted to assigned Skills and dependencies" in description
-    assert "fail-closed runtime policy" in description
-    assert "managed_browser_* tools may be named explicitly" in description
-    assert "each child uses its own managed browser context" in description
-    assert "both REPL interfaces remain parent-only" in description
-    assert "uploads" in description
-    assert "run_code and file uploads cannot" not in (
-        tool.parameters["properties"]["required_tools"]["description"]
-    )
-    assert "bounded completeness-checked batch fast path" in description
     assert "parent remains responsible" in description
     assert "final deliverables" in description
-    assert "exact `write_scope`" in description
-    assert "Pass `budget` as an object such as `{max_steps:24, max_tool_calls:36}`." in description
+    assert "Never bypass tool restrictions through shell/code" in description
+    assert "reuse completed outputs" in description
+    assert "resume only pending work once" in description
 
-    parameters = tool.parameters["properties"]
+    assert "cannot see prior conversation history" in parameters["task"]["description"]
+    assert "cannot expand tools or permissions" in parameters["skills"]["description"]
+    assert "Explicit lists, including [], are never expanded" in required_tools
+    assert "If omitted: available trusted read/search tools" in required_tools
+    for name in ("read_file", "read_email", "query_jsonl", "search_files", "grep", "glob",
+                 "web_search", "web_extract", "get_skill", "list_skills"):
+        assert name in required_tools
+    assert "restricted to assigned Skills and dependencies" in required_tools
+    assert "Image tools, bash, execute_code, and managed_browser_* require explicit selection" in required_tools
+    assert "fail-closed runtime policy excludes unknown MCP tools, file uploads" in required_tools
+    assert "user-browser tools, native CUA, and both REPL interfaces" in required_tools
+    assert "parent permissions and approval rules" in required_tools
+    assert "Python shares parent runtime and workspace with isolated kernels" in required_tools
+    assert "Each child uses its own managed browser context" in required_tools
+    assert "sandbox_status covers this child's kernels" in required_tools
+
+    files = parameters["files"]["description"]
+    assert "same read-only operation" in files
+    assert "read_file as the only tool" in files
+    assert "bounded completeness-checked batch fast path" in files
+    assert "general agent loop" in files
+    assert "one-step budget" in files
+    assert "write_scope is absent" in files
+    assert "Exact session-cwd-relative output paths/directories" in parameters["write_scope"]["description"]
+    assert "disjoint scopes" in parameters["write_scope"]["description"]
+    assert "parent permissions still apply" in parameters["write_scope"]["description"]
     assert '{"max_steps":24,"max_tool_calls":36}' in parameters["budget"]["description"]
     assert "Never pass a serialized JSON string" in parameters["budget"]["description"]
-    assert "disjoint scopes" in parameters["write_scope"]["description"]
-    assert "general agent loop" in parameters["files"]["description"]
+    assert "One-use" in parameters["resume_from"]["description"]
+    assert "task='Continue pending items'" in parameters["resume_from"]["description"]
+    assert "restores original permissions and pending work" in parameters["resume_from"]["description"]
 
 
 # ── Tool filtering ───────────────────────────────────────────

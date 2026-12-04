@@ -92,6 +92,11 @@ _IMAGE_LABEL_SCHEMA_CHANGES = json.loads(
     (Path(__file__).parent / "fixtures/tool_engine/image_label_schema_changes.json").read_text(encoding="utf-8")
 )
 _SCHEMA_FIXTURE = Path(__file__).parent / "fixtures/tool_engine/c1_schemas.json"
+_COMPACT_TOOL_DESCRIPTION_CHANGES = json.loads(
+    (Path(__file__).parent / "fixtures/tool_engine/compact_tool_description_changes.json").read_text(
+        encoding="utf-8"
+    )
+)
 _PUBLISH_ARTIFACT_SCHEMA = {
     "aliases": [],
     "schema": {
@@ -647,6 +652,14 @@ def _assert_schema_contract(tools, profile):
                 "When this service is selected and the image request is clear, including an explicit request to continue, "
                 "call this tool directly; the runtime handles billing confirmation. Do not ask separately for authorization. ",
             )
+        for change in _COMPACT_TOOL_DESCRIPTION_CHANGES.get(tool.name, ()):
+            assert change["path"][-1] == "description"
+            target = entry["schema"]
+            *parents, field = change["path"]
+            for key in parents:
+                target = target[key]
+            assert target[field] == change["before"], (tool.name, change["path"])
+            target[field] = change["after"]
         assert list(tool.aliases) == entry["aliases"], tool.name
         assert _normalized_schema(tool.to_schema(), profile) == entry["schema"], tool.name
         schema = entry["schema"]

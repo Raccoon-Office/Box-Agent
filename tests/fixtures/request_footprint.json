@@ -5,10 +5,10 @@
   "acp_general_chat": {
    "system_bytes": 34561,
    "system_sha256": "6d57a686f97d9452",
-   "tools_bytes": 35329,
+   "tools_bytes": 33231,
    "tool_count": 15,
    "messages_bytes": 218,
-   "request_bytes": 70409,
+   "request_bytes": 68311,
    "tools": {
     "bash": {
      "bytes": 3602,
@@ -35,10 +35,10 @@
      "sha256": "2750f991cea773ed"
     },
     "inspect_images": {
-     "bytes": 784,
-     "description_bytes": 235,
-     "parameters_bytes": 462,
-     "sha256": "2be59cda47049e6b"
+     "bytes": 674,
+     "description_bytes": 178,
+     "parameters_bytes": 409,
+     "sha256": "75fa54457787ce8e"
     },
     "mcp_app_followup": {
      "bytes": 6012,
@@ -83,10 +83,10 @@
      "sha256": "e5e181e3aefa0800"
     },
     "sub_agent": {
-     "bytes": 5560,
-     "description_bytes": 2232,
-     "parameters_bytes": 3240,
-     "sha256": "a3f15fe395564b03"
+     "bytes": 3572,
+     "description_bytes": 433,
+     "parameters_bytes": 3057,
+     "sha256": "3bc861c7e3cc5d7e"
     },
     "tool_search": {
      "bytes": 1941,
@@ -105,10 +105,10 @@
   "acp_code_agent_chat": {
    "system_bytes": 36920,
    "system_sha256": "6825b97e7f5338d0",
-   "tools_bytes": 37254,
+   "tools_bytes": 35156,
    "tool_count": 17,
    "messages_bytes": 218,
-   "request_bytes": 74720,
+   "request_bytes": 72622,
    "tools": {
     "bash": {
      "bytes": 3602,
@@ -147,10 +147,10 @@
      "sha256": "51c8fe2fbca9b57a"
     },
     "inspect_images": {
-     "bytes": 784,
-     "description_bytes": 235,
-     "parameters_bytes": 462,
-     "sha256": "2be59cda47049e6b"
+     "bytes": 674,
+     "description_bytes": 178,
+     "parameters_bytes": 409,
+     "sha256": "75fa54457787ce8e"
     },
     "mcp_app_followup": {
      "bytes": 6012,
@@ -195,10 +195,10 @@
      "sha256": "e5e181e3aefa0800"
     },
     "sub_agent": {
-     "bytes": 5560,
-     "description_bytes": 2232,
-     "parameters_bytes": 3240,
-     "sha256": "a3f15fe395564b03"
+     "bytes": 3572,
+     "description_bytes": 433,
+     "parameters_bytes": 3057,
+     "sha256": "3bc861c7e3cc5d7e"
     },
     "tool_search": {
      "bytes": 1941,
@@ -217,10 +217,10 @@
   "acp_data_analysis_chat": {
    "system_bytes": 41071,
    "system_sha256": "7368a161491fd1f9",
-   "tools_bytes": 35329,
+   "tools_bytes": 33231,
    "tool_count": 15,
    "messages_bytes": 218,
-   "request_bytes": 77463,
+   "request_bytes": 75365,
    "tools": {
     "bash": {
      "bytes": 3602,
@@ -247,10 +247,10 @@
      "sha256": "2750f991cea773ed"
     },
     "inspect_images": {
-     "bytes": 784,
-     "description_bytes": 235,
-     "parameters_bytes": 462,
-     "sha256": "2be59cda47049e6b"
+     "bytes": 674,
+     "description_bytes": 178,
+     "parameters_bytes": 409,
+     "sha256": "75fa54457787ce8e"
     },
     "mcp_app_followup": {
      "bytes": 6012,
@@ -295,10 +295,10 @@
      "sha256": "e5e181e3aefa0800"
     },
     "sub_agent": {
-     "bytes": 5560,
-     "description_bytes": 2232,
-     "parameters_bytes": 3240,
-     "sha256": "a3f15fe395564b03"
+     "bytes": 3572,
+     "description_bytes": 433,
+     "parameters_bytes": 3057,
+     "sha256": "3bc861c7e3cc5d7e"
     },
     "tool_search": {
      "bytes": 1941,
@@ -317,10 +317,10 @@
   "acp_general_csv": {
    "system_bytes": 34561,
    "system_sha256": "6d57a686f97d9452",
-   "tools_bytes": 35329,
+   "tools_bytes": 33231,
    "tool_count": 15,
    "messages_bytes": 7348,
-   "request_bytes": 77539,
+   "request_bytes": 75441,
    "tools": {
     "bash": {
      "bytes": 3602,
@@ -347,10 +347,10 @@
      "sha256": "2750f991cea773ed"
     },
     "inspect_images": {
-     "bytes": 784,
-     "description_bytes": 235,
-     "parameters_bytes": 462,
-     "sha256": "2be59cda47049e6b"
+     "bytes": 674,
+     "description_bytes": 178,
+     "parameters_bytes": 409,
+     "sha256": "75fa54457787ce8e"
     },
     "mcp_app_followup": {
      "bytes": 6012,
@@ -395,10 +395,10 @@
      "sha256": "e5e181e3aefa0800"
     },
     "sub_agent": {
-     "bytes": 5560,
-     "description_bytes": 2232,
-     "parameters_bytes": 3240,
-     "sha256": "a3f15fe395564b03"
+     "bytes": 3572,
+     "description_bytes": 433,
+     "parameters_bytes": 3057,
+     "sha256": "3bc861c7e3cc5d7e"
     },
     "tool_search": {
      "bytes": 1941,

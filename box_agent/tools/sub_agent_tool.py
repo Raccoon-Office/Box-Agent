@@ -435,39 +435,12 @@ class SubAgentTool(EventEmittingTool):
     @property
     def description(self) -> str:
         return (
-            "Delegate one complex, self-contained work unit to an isolated child agent. "
-            "Use it when independent context, parallel latency, or evidence isolation is worth "
-            "the startup and merge cost. The parent remains responsible for synthesis, conflicts, "
-            "final deliverables, and verification.\n\n"
-            "Pass a complete `task` brief. `required_tools` defaults only to available trusted "
-            "read/search tools (`read_file`, `read_email`, `query_jsonl`, `search_files`, `grep`, `glob`, "
-            "`web_search`, `web_extract`). Declaring `skills` also includes available "
-            "get_skill/list_skills, "
-            "restricted to assigned Skills and dependencies. With an exact "
-            "`write_scope`, omitted tools also include the parent's available write_file, "
-            "edit_file, and append_file, restricted to those outputs; pass an explicit "
-            "minimal list for other work or an empty list for a tool-free task. Explicit tools "
-            "still pass a fail-closed runtime policy: unknown MCP tools and file uploads "
-            "are not delegated. Available managed_browser_* tools may be named explicitly; "
-            "each child uses its own managed browser context. User-browser tools, native CUA "
-            "and both REPL interfaces remain parent-only. Do not bypass these restrictions "
-            "through shell/code tools. Image tools require explicit "
-            "selection. "
-            "`bash` and `execute_code` may be named explicitly when the parent has them. "
-            "Bash uses the parent's existing permissions and approval rules; Python "
-            "uses a child-isolated kernel with the parent's runtime and workspace. "
-            "`sandbox_status` reports only this child's kernels. Path-based "
-            "write tools require an exact `write_scope`, with disjoint scopes for parallel "
-            "children.\n\n"
-            "For the same read-only operation over known local text files, pass their paths in "
-            "`files` and `required_tools:[\"read_file\"]` to use the bounded "
-            "completeness-checked batch fast path. Omitted tools with files and a one-step "
-            "budget also retain that path when no write_scope is given. Pass "
-            "`budget` as an object such as `{max_steps:24, max_tool_calls:36}`. "
-            "For long multi-item work, supply distinct `work_items` so the child can checkpoint "
-            "finished items. Reuse the completed results in a timeout handoff. "
-            "If it supplies `resume_from`, pass that value with `task: 'Continue pending items'` "
-            "to resume only the checkpoint's pending items, once."
+            "Delegate one complex, self-contained task to an isolated child when independent "
+            "context, parallel latency, or evidence isolation justifies the overhead. "
+            "The parent remains responsible for synthesis, conflicts, final deliverables, "
+            "and verification. Never bypass tool restrictions through shell/code. "
+            "For long multi-item work, supply work_items; reuse completed outputs after "
+            "timeout and resume only pending work once with resume_from."
         )
 
     @property
@@ -479,27 +452,22 @@ class SubAgentTool(EventEmittingTool):
                     "type": "string",
                     "default": "",
                     "description": (
-                        "A short, distinct label (about 4-12 characters / 2-6 words) "
-                        "naming what makes THIS unit different from its siblings — e.g. "
-                        "the page topic, file name, or data slice. Do NOT repeat the "
-                        "shared context that every sibling shares (the company name, "
-                        "the common task stem); put only the distinguishing part here. "
-                        "Used as the display label in parallel-task UIs."
+                        "Short UI label (4-12 characters or 2-6 words) distinguishing "
+                        "this unit; omit shared task or company wording."
                     ),
                 },
                 "task": {
                     "type": "string",
                     "description": (
-                        "A clear, self-contained description of the task for the "
-                        "sub-agent to execute. Include all necessary context — the "
-                        "sub-agent cannot see prior conversation history."
+                        "Self-contained task with all required context; the child "
+                        "cannot see prior conversation history."
                     ),
                 },
                 "skills": {
                     "type": "array",
                     "description": (
-                        "Optional Skills whose instructions guide this child. Skills "
-                        "cannot add tools or expand the derived child policy."
+                        "Assigned Skills and dependencies only; instructions cannot "
+                        "expand tools or permissions."
                     ),
                     "items": {"type": "string"},
                     "default": [],
@@ -507,16 +475,17 @@ class SubAgentTool(EventEmittingTool):
                 "required_tools": {
                     "type": "array",
                     "description": (
-                        "Exact parent tools requested for this child. When omitted, "
-                        "defaults to available local read/search (including grep/glob) and "
-                        "web_search/web_extract; "
-                        "declared skills add available get_skill/list_skills within their assigned scope. "
-                        "A non-empty "
-                        "write_scope also supplies available write_file, edit_file, and "
-                        "append_file within that scope. Explicit lists, including [], "
-                        "are never expanded. Available managed_browser_* tools may be named "
-                        "explicitly and run in a child-owned browser context. User-browser "
-                        "tools, native CUA and both REPL interfaces remain parent-only."
+                        "Exact parent tool names. Explicit lists, including [], are never expanded. "
+                        "If omitted: available trusted read/search tools (read_file, read_email, "
+                        "query_jsonl, search_files, grep, glob, web_search, web_extract), plus "
+                        "get_skill/list_skills restricted to assigned Skills and dependencies, "
+                        "and scoped file-write tools when write_scope is set. Image tools, "
+                        "bash, execute_code, and managed_browser_* require explicit selection. "
+                        "The fail-closed runtime policy excludes unknown MCP tools, file uploads, "
+                        "user-browser tools, native CUA, and both REPL interfaces. Bash keeps "
+                        "parent permissions and approval rules; Python shares parent runtime "
+                        "and workspace with isolated kernels. Each child uses its own managed "
+                        "browser context; sandbox_status covers this child's kernels."
                     ),
                     "items": {"type": "string"},
                     "uniqueItems": True,
@@ -524,9 +493,11 @@ class SubAgentTool(EventEmittingTool):
                 "files": {
                     "type": "array",
                     "description": (
-                        "Known local text files supplied as child task inputs. When tools "
-                        "resolve to read_file only, runtime uses the bounded batch fast path; "
-                        "additional tools keep the general agent loop."
+                        "Known local text files for the same read-only operation. With "
+                        "read_file as the only tool, use the bounded completeness-checked "
+                        "batch fast path; other tools keep the general agent loop. Omitted "
+                        "tools with a one-step budget also select this path when write_scope "
+                        "is absent."
                     ),
                     "items": {"type": "string"},
                     "maxItems": 32,
@@ -535,11 +506,10 @@ class SubAgentTool(EventEmittingTool):
                 "write_scope": {
                     "type": "array",
                     "description": (
-                        "Exact session-cwd-relative output paths or directories for "
-                        "write_file, append_file, or edit_file. Required for those tools; "
-                        "parallel children must use disjoint scopes. When required_tools "
-                        "is omitted, this scope enables available file-write tools for "
-                        "these outputs, still subject to parent resource permissions."
+                        "Exact session-cwd-relative output paths/directories for write_file, "
+                        "edit_file, and append_file; required for these tools. Parallel children "
+                        "need disjoint scopes. These tools are added when required_tools is "
+                        "omitted; parent permissions still apply."
                     ),
                     "items": {"type": "string"},
                     "minItems": 1,
@@ -548,9 +518,8 @@ class SubAgentTool(EventEmittingTool):
                 "budget": {
                     "type": "object",
                     "description": (
-                        "Optional numeric limits as a JSON object, for example "
-                        "{\"max_steps\":24,\"max_tool_calls\":36}. Never pass a "
-                        "serialized JSON string."
+                        "JSON object, e.g. {\"max_steps\":24,\"max_tool_calls\":36}. "
+                        "Never pass a serialized JSON string."
                     ),
                     "properties": {
                         "max_steps": {"type": "integer", "minimum": 1},
@@ -563,8 +532,8 @@ class SubAgentTool(EventEmittingTool):
                     "type": "string",
                     "maxLength": 80,
                     "description": (
-                        "One-use reference from a sub-agent handoff. Pass this with a task placeholder; "
-                        "the original permissions and pending work items are restored by the runtime."
+                        "One-use handoff reference. Pass task='Continue pending items'; "
+                        "runtime restores original permissions and pending work."
                     ),
                 },
             },

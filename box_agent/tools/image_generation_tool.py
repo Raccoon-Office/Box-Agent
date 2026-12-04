@@ -477,22 +477,18 @@ class GenerateImageTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Standard Box-Agent image tool shared by CLI and ACP. This is the default image tool; "
-            "use it unless the user explicitly selects another image service for the current image task, "
-            "including that task's follow-up edits. Generate or edit a bitmap image "
-            "with the Box-Agent-configured image service, save it inside "
-            "the session cwd, and return a local path for use in HTML/PPTX assets. "
-            "For explicit native image, illustration, poster, cover, or bitmap infographic requests, "
+            "Generate or edit bitmap images with the configured default service; save inside "
+            "the session cwd and return a local path for HTML/PPTX or standalone delivery. "
+            "Use this service unless the user explicitly selects another for this task, "
+            "including follow-up edits. For native images, illustrations, posters, covers, "
+            "or bitmap infographics, "
             "prefer this tool over HTML/CSS, SVG, PIL, or screenshot generation unless the user asks "
-            "for one of those editable/rendered formats. Use text-to-image when the user "
-            "asks for a new image. Use image-to-image with reference_images when the user asks to modify, "
-            "redraw, restyle, or preserve a supplied image/logo/sketch. Use for PPT image_plan items marked "
-            "`generate`. When this service is selected and the image request is clear, including an explicit request to continue, "
-            "call this tool directly; the runtime handles billing confirmation. Do not ask separately for authorization. "
-            "If the user forbids fallback and this tool fails, report the request as blocked. "
-            "If the service is not configured, report the blocked image generation instead of "
-            "pretending an asset exists. Configuration: image_generation.endpoint in config.yaml; optional "
-            "image_generation.api_key for a dedicated bearer token. Environment overrides are also supported."
+            "for one of those formats. Use for PPT image_plan items marked generate. "
+            "New images use text-to-image; edits use image-to-image with reference_images. "
+            "For a clear request, including an explicit request to continue, call this tool "
+            "directly; runtime handles billing confirmation. Do not ask again. If unavailable, "
+            "or the user forbids fallback and generation fails, report blocked; never claim "
+            "a missing image exists."
         )
 
     @property
@@ -502,86 +498,83 @@ class GenerateImageTool(Tool):
             "properties": {
                 "prompt": {
                     "type": "string",
-                    "description": "Detailed image prompt. Do not ask the service to render text inside the image unless explicitly required.",
+                    "description": "Detailed image prompt; include rendered text only when explicitly requested.",
                 },
                 "output_path": {
                     "type": "string",
                     "description": (
-                        "Session-cwd-relative image path, for example "
-                        "assets/generated/slide-03-hero.png. Use the task directory "
-                        "selected in conversation when one exists."
+                        "Path relative to session cwd, within the task directory when one was chosen."
                     ),
                 },
                 "size": {
                     "type": "string",
-                    "description": "Pixel size to request, e.g. 2048x2048.",
+                    "description": "Requested pixel size, e.g. 2048x2048.",
                     "default": _DEFAULT_LARGE_IMAGE_SIZE,
                 },
                 "width": {
                     "type": "integer",
-                    "description": "Legacy requested width. Seedream/Doubao will map this to a supported size.",
+                    "description": "Legacy width; Seedream/Doubao maps it to a supported size.",
                 },
                 "height": {
                     "type": "integer",
-                    "description": "Legacy requested height. Seedream/Doubao will map this to a supported size.",
+                    "description": "Legacy height; Seedream/Doubao maps it to a supported size.",
                 },
                 "style": {
                     "type": "string",
-                    "description": "Optional visual style hint.",
+                    "description": "Visual style.",
                 },
                 "alt_text": {
                     "type": "string",
-                    "description": "Optional accessibility text for the generated asset.",
+                    "description": "Accessibility text.",
                 },
                 "negative_prompt": {
                     "type": "string",
-                    "description": "Optional things to avoid.",
+                    "description": "Content to avoid.",
                 },
                 "image_mode": {
                     "type": "string",
                     "enum": ["text_to_image", "image_to_image"],
                     "description": (
-                        "Use image_to_image when editing or restyling supplied reference images. "
-                        "Defaults to image_to_image if reference_images is non-empty."
+                        "Defaults to image_to_image with non-empty reference_images; "
+                        "otherwise text_to_image."
                     ),
                 },
                 "reference_images": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "Workspace-relative image paths to preserve or edit. Required for image_to_image tasks "
-                        "such as 'change this logo', 'use this sketch', or 'based on this image'."
+                        "Session-cwd-relative source images; required for edits/restyling "
+                        "or preserving a supplied image, logo, or sketch."
                     ),
                 },
                 "metadata": {
                     "type": "object",
-                    "description": "Optional metadata such as slide, purpose, placement, kind, or aspect ratio.",
+                    "description": "Asset metadata, e.g. slide, purpose, placement, kind, or aspect ratio.",
                     "additionalProperties": True,
                 },
                 "watermark": {
                     "type": "boolean",
                     "description": (
-                        "Internal flag for the 'AI 生成' watermark, ON by default. "
-                        "DO NOT set this. Omit it for every normal image so the watermark stays on. "
-                        "Only pass false for intermediate assets when the PPTX skill instructs it. "
-                        "Published images always retain the AI label. A plain, solid-color, test, or 'no text' image "
-                        "is NOT a reason to disable it."
+                        "Internal flag: omit for normal images to keep 'AI 生成'. Set false only "
+                        "for intermediate assets when instructed by the PPTX Skill. Published "
+                        "images always retain the AI label; solid-color, test, or 'no text' requests "
+                        "do not waive it."
                     ),
                 },
                 "publish_artifact": {
                     "type": "boolean",
                     "description": (
-                        "Publish the image as a standalone user deliverable. When omitted, "
-                        "defaults to false in a producer-declared delivery scope, true elsewhere. "
-                        "Set false for intermediate assets embedded in a larger deliverable, "
-                        "as instructed by the PPTX skill. The saved file remains available."
+                        "Publish as a standalone user deliverable. Defaults to false in a "
+                        "producer-declared delivery scope, true elsewhere. Set false for "
+                        "intermediate assets embedded in a larger deliverable as instructed "
+                        "by the PPTX Skill; file stays saved."
                     ),
                 },
                 "watermark_text": {
                     "type": "string",
                     "description": (
-                        "Additional watermark text alongside the required 'AI 生成' label. "
-                        "Only set when the user explicitly asks for specific watermark wording (e.g. a brand name)."
+                        "Extra wording beside required 'AI 生成'; set only when the user "
+                        "explicitly requests that wording."
                     ),
                 },
             },

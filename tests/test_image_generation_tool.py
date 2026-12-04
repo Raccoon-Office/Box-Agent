@@ -1192,13 +1192,20 @@ def test_image_generation_service_is_box_agent_configured_for_cli_and_acp() -> N
     # When-to-use, edit modes and fallback limits live once, in the tool description.
     assert "优先调用 `generate_image`" not in prompt
     description = GenerateImageTool().description
-    assert "shared by CLI and ACP" in description
+    assert "configured default service" in description
+    assert "unless the user explicitly selects another" in description
+    assert "including follow-up edits" in description
     assert "prefer this tool over HTML/CSS, SVG, PIL" in description
+    for use_case in ("illustrations", "posters", "covers", "bitmap infographics"):
+        assert use_case in description
     assert "image-to-image with reference_images" in description
     assert "HTML/PPTX" in description
-    assert "If the user forbids fallback and this tool fails, report the request as blocked" in description
+    assert "If unavailable" in description
+    assert "user forbids fallback and generation fails, report blocked" in description
+    assert "never claim a missing image exists" in description
     assert "call this tool directly" in description
     assert "runtime handles billing" in description
+    assert "Do not ask again" in description
     assert "explicit request to continue" in description
 
 
