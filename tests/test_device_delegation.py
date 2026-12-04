@@ -115,6 +115,62 @@ async def test_cloud_expert_turn_uses_current_device_and_reuses_child_session(tm
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("intermediate_status", ["waiting_input", "waiting_approval"])
+async def test_cloud_expert_waits_without_spinning_on_local_interaction(tmp_path, intermediate_status):
+    from acp import text_block
+    from box_agent.acp import BoxACPAgent
+    from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
+    from examples.device_parent_demo import DeterministicLLM
+
+    first_wait = asyncio.Event()
+    released = asyncio.Event()
+    waits = 0
+
+    class Conn:
+        async def ext_method(self, method, payload):
+            nonlocal waits
+            if payload["operation"] == "list":
+                return {"devices": [{"deviceId": "d", "online": True,
+                         "authorization": {"execute": True, "view": True},
+                         "capabilities": ["session.execute", "session.history"]}]}
+            if payload["operation"] == "session.wait":
+                waits += 1
+                first_wait.set()
+                status = "succeeded" if released.is_set() else intermediate_status
+                return {"timedOut": False, "results": [{"deviceId": "d", "sessionId": "local", "turnId": "child",
+                         "source": "device", "seq": waits, "status": status,
+                         "complete": status == "succeeded", "summary": "完成结果",
+                         **({"approval": approval()} if status == "waiting_approval" else {})}]}
+            return {"deviceId": "d", "sessionId": "local", "turnId": "child", "status": "accepted"}
+
+        async def session_update(self, *args, **kwargs):
+            pass
+
+    adapter = BoxACPAgent(
+        Conn(), Config(agent=AgentConfig(workspace_dir=str(tmp_path)),
+                       tools=ToolsConfig(), llm=LLMConfig(api_key="test")),
+        DeterministicLLM(), [], "test",
+    )
+    try:
+        created = await adapter.new_session(str(tmp_path), [], device={"version": 1},
+                                            deviceExpert={"id": "official-1688"})
+        pending = asyncio.create_task(adapter.prompt(created.session_id, [text_block("找供应商")],
+                                                     turnId="first", sourceDeviceId="d"))
+        await asyncio.wait_for(first_wait.wait(), 5)
+        await asyncio.sleep(0.02)
+        assert waits == 1
+        assert not pending.done()
+        released.set()
+        assert (await asyncio.wait_for(pending, 5)).field_meta["completed"] is True
+    finally:
+        released.set()
+        if 'pending' in locals() and not pending.done():
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        await adapter.aclose()
+
+
+@pytest.mark.asyncio
 async def test_cloud_expert_requires_a_current_device_before_dispatch(tmp_path):
     from acp import text_block
     from box_agent.acp import BoxACPAgent
