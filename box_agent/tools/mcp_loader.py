@@ -1270,6 +1270,7 @@ class MCPTool(Tool):
         release_browser_runtime_after_call = False
         concurrency_slot_acquired = False
         waiting_for_concurrency_slot = self._concurrency_limiter is not None
+        waiting_for_session_recovery = False
         awaiting_session_reply = None
 
         try:
@@ -1368,8 +1369,14 @@ class MCPTool(Tool):
                 elif self._is_hosted_web_search and self._server_url:
                     result = await self._call_hosted_search(call_arguments, call_options)
                 elif self._server_url:
+                    def mark_session_recovery_wait() -> None:
+                        nonlocal waiting_for_session_recovery
+                        waiting_for_session_recovery = True
+
                     awaiting_session_reply = self._session
-                    result = await self._call_with_session_recovery_notice(call_arguments, call_options)
+                    result = await self._call_with_session_recovery_notice(
+                        call_arguments, call_options, on_recovery_started=mark_session_recovery_wait,
+                    )
                     awaiting_session_reply = None
                 else:
                     check_mcp_app_dispatch()
@@ -1524,6 +1531,12 @@ class MCPTool(Tool):
                     f"MCP tool concurrency queue timed out after {timeout}s. "
                     "Too many tasks are using the shared WebSearch connection."
                 )
+            elif waiting_for_session_recovery:
+                error = (
+                    f"MCP session recovery wait timed out at the original {timeout}s tool deadline. "
+                    "The rejected call was not executed. "
+                    "Use tool_search to check current availability before deciding whether to continue."
+                )
             else:
                 error = (
                     f"MCP tool execution timed out after {timeout}s. "
@@ -1557,7 +1570,10 @@ class MCPTool(Tool):
             if browser_runtime_acquired and release_browser_runtime_after_call:
                 await release_browser_runtime_for_current_turn()
 
-    async def _call_with_session_recovery_notice(self, arguments: dict[str, Any], options: dict[str, Any]):
+    async def _call_with_session_recovery_notice(
+        self, arguments: dict[str, Any], options: dict[str, Any], *,
+        on_recovery_started: Callable[[], None],
+    ) -> types.CallToolResult:
         """Restore a rejected connection; leave a fresh business call to the model."""
         lock = _mcp_reconnect_locks.setdefault(self._server_name, asyncio.Lock())
         async with lock:
@@ -1602,6 +1618,7 @@ class MCPTool(Tool):
                 ),
                 f"mcp-tool-recovery:{self._server_name}", notify,
             )
+            on_recovery_started()
             result = await asyncio.shield(job)
             if result.get("superseded"):
                 raise RuntimeError(

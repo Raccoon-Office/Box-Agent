@@ -93,6 +93,7 @@ async def search_server(monkeypatch, request):
     state = SimpleNamespace(
         initialized=0, expired=set(), calls=[], fail_initialize=False,
         reject_calls=False, tool_error=False, waiting=0, barrier=None, stall_initialize=None,
+        release_initialize=None,
         executed=[], hold_accepted=None, release_accepted=None, fail_after_execution=False,
     )
 
@@ -107,7 +108,7 @@ async def search_server(monkeypatch, request):
             state.initialized += 1
             if state.stall_initialize is not None:
                 state.stall_initialize.set()
-                await asyncio.Event().wait()
+                await (state.release_initialize or asyncio.Event()).wait()
             if state.fail_initialize:
                 return httpx.Response(404)
             return httpx.Response(200, headers={"mcp-session-id": str(state.initialized)}, json={

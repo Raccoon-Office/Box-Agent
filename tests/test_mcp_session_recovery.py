@@ -442,6 +442,86 @@ async def test_global_cleanup_stops_recovery_after_waiter_leaves(search_server):
 
 
 @pytest.mark.parametrize("search_server", ["generic"], indirect=True)
+@pytest.mark.parametrize("waiting_for", ["initialize", "peer"])
+@pytest.mark.parametrize("compat_timeout", [False, True], ids=["default", "py310"])
+async def test_original_deadline_preserves_rejected_outcome_and_background_recovery(
+    search_server, monkeypatch, waiting_for, compat_timeout,
+):
+    state = search_server
+    if compat_timeout:
+        monkeypatch.setattr(mcp_loader, "_timeout", mcp_loader._timeout_compat)
+    release = asyncio.Event()
+    accepted = None
+    notices = []
+    expected_writes = []
+    if waiting_for == "initialize":
+        state.stall_initialize = asyncio.Event()
+        state.release_initialize = release
+    else:
+        state.hold_accepted = asyncio.Event()
+        state.release_accepted = release
+        accepted = asyncio.create_task(state.tool.invoke({"value": "held"}))
+        expected_writes = ["held"]
+    try:
+        if accepted is not None:
+            await asyncio.wait_for(state.hold_accepted.wait(), 2)
+        state.expired.add("1")
+        state.tool._execute_timeout = 0.1
+        with mcp_loader.bind_mcp_recovery_notifications(
+            lambda: notices.append(mcp_loader._mcp_status[state.tool.server_name].state),
+        ):
+            result = await asyncio.wait_for(state.tool.invoke({"value": "rejected"}), 2)
+        assert not result.success
+        assert "recovery wait timed out" in result.error
+        assert "original 0.1s tool deadline" in result.error
+        assert "The rejected call was not executed" in result.error
+        assert "tool_search" in result.error
+        assert "execution timed out" not in result.error
+        if accepted is None:
+            assert state.stall_initialize.is_set()
+        else:
+            assert not accepted.done()
+        assert [p["arguments"]["value"] for p in state.executed] == expected_writes
+        jobs = tuple(mcp_loader._mcp_recovery_jobs)
+        assert len(jobs) == 1 and not jobs[0].done()
+        assert notices == []
+
+        release.set()
+        if accepted is not None:
+            assert (await asyncio.wait_for(accepted, 2)).success
+        await asyncio.wait_for(asyncio.gather(*jobs), 2)
+        assert not mcp_loader._mcp_recovery_jobs
+        assert notices == ["connected"]
+        assert state.initialized == 2
+        assert [p["arguments"]["value"] for p in state.executed] == expected_writes
+        fresh = mcp_loader.get_mcp_tools_for_server(state.tool.server_name)[0]
+        assert (await fresh.invoke({"value": "fresh"})).success
+        assert [p["arguments"]["value"] for p in state.executed] == [*expected_writes, "fresh"]
+    finally:
+        release.set()
+        if accepted is not None:
+            accepted.cancel()
+            await asyncio.gather(accepted, return_exceptions=True)
+
+
+@pytest.mark.parametrize("search_server", ["generic"], indirect=True)
+async def test_business_deadline_does_not_claim_the_call_was_rejected(search_server):
+    state = search_server
+    state.hold_accepted, state.release_accepted = asyncio.Event(), asyncio.Event()
+    state.tool._execute_timeout = 0.1
+    try:
+        result = await asyncio.wait_for(state.tool.invoke({"value": "held"}), 2)
+        assert not result.success
+        assert "MCP tool execution timed out after 0.1s" in result.error
+        assert "not executed" not in result.error
+        assert [p["arguments"]["value"] for p in state.executed] == ["held"]
+        assert not mcp_loader._mcp_recovery_jobs
+        assert state.initialized == 1
+    finally:
+        state.release_accepted.set()
+
+
+@pytest.mark.parametrize("search_server", ["generic"], indirect=True)
 async def test_recovery_wait_timeout_preserves_rejected_call_outcome(search_server, monkeypatch):
     state = search_server
     state.hold_accepted, state.release_accepted = asyncio.Event(), asyncio.Event()
