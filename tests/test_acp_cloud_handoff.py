@@ -466,9 +466,18 @@ async def test_handoff_preserves_paused_table_checks_for_local_resume(
             )
             assert response.field_meta["ok"] is True
             assert state.pending_plan_approval is None
-            assert [
+            new_completion_events = [
                 event for event in state.agent.session_log.events if event["type"].startswith("completion.")
-            ][-1]["type"] == "completion.closed"
+            ][len(paused_events):]
+            assert new_completion_events[0]["type"] == "completion.closed"
+            # Session-wide gates may check the new task after the old one closes.
+            assert all(
+                event["type"] == "completion.check"
+                and event["data"]["passed"] is True
+                and "validate_table" not in event["data"]["checks"]
+                for event in new_completion_events[1:]
+            )
+            assert id(state.agent.messages) not in validation._pending_completion_states
             return
 
         if resume != "memory":
