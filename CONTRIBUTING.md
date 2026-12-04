@@ -52,7 +52,7 @@ If you have an idea for a new feature, please create an Issue first to discuss i
    ```bash
    uv run pytest tests/test_core.py -q
    ```
-   Use `bash general_review/ci/test.sh` for the full suite with bounded parallelism.
+   Full Preflight is required before PR merge; it is not a per-commit check.
 
 6. Start the development CLI when you need a manual smoke test:
    ```bash
@@ -141,18 +141,34 @@ gates used for non-trivial changes.
    - Add necessary comments and docstrings.
    - Keep your code clean and concise.
 
-2. **Add Tests**
-   - Add test cases for new features.
-   - Ensure all tests pass:
+2. **Add and Run Focused Tests**
+   - Add or update regression tests for behavior changes.
+   - Run the tests relevant to the change, for example for a core change:
      ```bash
-     pytest tests/ -v
+     uv run pytest tests/test_core.py -q
      ```
+   - Expand coverage when shared core, cancellation, protocol, security, or other
+     affected behavior requires it. See the change-type proof table in the
+     [Maintainer Review Guide](docs/REVIEW_GUIDE.md).
+   - Documentation-only changes need link/path/command checks and diff checks;
+     they do not require the Python test suite.
 
 3. **Update Documentation**
    - If you add a new feature, update the README or relevant documentation.
    - Keep documentation in sync with your code.
 
 4. **Commit Changes**
+   - Inspect the working tree, intended diff, and staged diff once. Stage only
+     intended paths, then check the staged changes:
+     ```bash
+     git status --short --branch
+     git diff --cached
+     git diff --cached --check
+     ```
+   - Reuse recorded test results when the code, dependencies, and test environment
+     have not changed. Staging files or writing a commit message alone does not
+     require rerunning tests. Full Preflight and full PR review belong to the PR
+     merge process.
    - Use clear commit messages:
      ```bash
      git commit -m "feat(tools): Add new file search tool"
@@ -201,7 +217,7 @@ Before submitting a PR, please ensure:
 - [ ] The PR description includes Task, Proof, and Risk.
 - [ ] The code follows the project's style guide and existing architecture.
 - [ ] Focused tests were run for the changed behavior.
-- [ ] Broader tests were run when shared core, tools, MCP, memory, CLI, ACP, skills, or packaging behavior changed.
+- [ ] Broader verification was run where required by actual impact and the change-type proof table.
 - [ ] Necessary regression tests were added or an explicit reason is given.
 - [ ] Relevant documentation was updated.
 - [ ] The design and change-history indexes were assessed and updated when design boundaries or durable decisions were affected.
@@ -210,6 +226,13 @@ Before submitting a PR, please ensure:
 - [ ] No unrelated changes, local config, logs, workspace files, or generated Understand Anything graph/cache files are included.
 - [ ] The commit message is clear and follows the conventional style used in this repository.
 - [ ] The branch was rebased onto the latest base `main` before this PR was opened or updated; `main` was not merged into the feature branch.
+
+Before merging, full Preflight (`bash general_review/ci/preflight.sh`) must pass
+for the current PR Head SHA. It includes locked dependency installation,
+whole-project compilation, the full test suite, and package build. The PR
+executor supplies this result; authors do not need to duplicate it before every
+local commit. A new Head SHA requires a new PR gate result. See the
+[Pull Request Review Standard](docs/PR_REVIEW_STANDARD.md).
 
 ### Code Review
 

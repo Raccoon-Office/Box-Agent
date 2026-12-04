@@ -48,6 +48,12 @@ If Task, Proof, or Risk is missing, ask for that before doing a deep style pass.
 | Packaged runtime | Runtime build/install/probe status, or explicit source-only limitation |
 | Docs-only change | Link/path check and `git diff --check` |
 
+Select proof by actual impact; this table is not a per-commit checklist. Reuse
+recorded test results when the code, dependencies, and test environment have not
+changed. Local commits follow the [development process](../CONTRIBUTING.md#development-process).
+Full Preflight is required for the current PR Head SHA before merge, as defined
+in the [Pull Request Review Standard](PR_REVIEW_STANDARD.md).
+
 ## Blockers
 
 Request changes when any of these apply:
@@ -64,13 +70,22 @@ Request changes when any of these apply:
 
 ## Useful Local Commands
 
+Choose only the commands relevant to the change:
+
 ```bash
+# Diff checks: unstaged edits and staged content respectively
 git diff --check
-uv run pytest tests/ -q
+git diff --cached --check
+
+# Select the relevant focused tests
 uv run pytest tests/test_core.py -q
 uv run pytest tests/test_acp.py -q
 uv run pytest tests/test_memory.py -q
+
+# Only when built-in skills change
 uv run python scripts/generate_skills_manifest.py
+
+# Only for packaged runtime validation
 uv run box-agent-build-runtime
 ```
 

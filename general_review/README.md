@@ -12,7 +12,9 @@ CI infrastructure. It does not contain a deployment configuration for
   `../docs/PR_REVIEW_STANDARD_CN.md` define the repository-specific review
   standard.
 
-Run the CI command from the repository root:
+Ordinary local commits use the [focused development checks](../CONTRIBUTING.md#development-process).
+Before PR merge, run full Preflight from the repository root for the current
+PR Head SHA:
 
 ```bash
 bash general_review/ci/preflight.sh

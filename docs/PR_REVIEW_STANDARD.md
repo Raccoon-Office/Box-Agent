@@ -22,6 +22,12 @@ authority.
 
 ## 2. Merge gates
 
+Full Preflight and full PR review are required before PR merge, not before each
+local commit. Local commits use the focused checks in the
+[development process](../CONTRIBUTING.md#development-process), with recorded test
+results reused when the code, dependencies, and test environment are unchanged.
+This does not replace the PR gate result required for the current Head SHA.
+
 Pull requests pass these gates in order:
 
 1. **G0 — PR metadata:** title, scope, TPR, design impact, and target-branch
@@ -226,15 +232,27 @@ new behavior. Do not reuse an older success or review.
 
 ## 11. Common commands
 
+Choose commands by change type. Full Preflight runs the complete install,
+compile, test, and build sequence before PR merge.
+
 ```bash
 git diff --check
+git diff --cached --check
 git diff --merge-base <target-ref> <change-ref>
 git log --oneline <merge-base>..<target-ref> -- <relevant-paths>
+
+# Full Preflight before PR merge, at the current Head SHA
 bash general_review/ci/preflight.sh
+
+# Select the relevant focused tests
 uv run pytest tests/test_core.py -q
 uv run pytest tests/test_acp.py -q
 uv run pytest tests/test_memory.py -q
+
+# Only when built-in skills change
 uv run python scripts/generate_skills_manifest.py
+
+# Only for packaged runtime validation
 uv run box-agent-build-runtime
 ```
 

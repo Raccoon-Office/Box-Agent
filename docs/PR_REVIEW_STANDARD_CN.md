@@ -19,6 +19,10 @@ Skill 与 packaged runtime 之间保持清晰的责任边界。
 
 ## 2. 合并门禁与执行顺序
 
+完整预检和完整 PR 审查须在 PR 合并前完成，不是每次本地提交的要求。本地提交按
+[开发流程](../CONTRIBUTING_CN.md#开发流程)运行相关检查；代码、依赖和测试环境未变时，
+复用已有命令和结果记录。这不能替代当前 PR Head SHA 必须取得的检查结果。
+
 PR 必须依次通过以下门禁。前一层未通过时，后续自动 Agent 不启动。
 
 1. **G0 — PR 元数据**：标题、范围和 TPR 完整。
@@ -223,22 +227,23 @@ TPR: complete | incomplete | not provided by runtime
 
 ## 11. 常用验证命令
 
-```bash
-# Diff 和基础语法
-git diff --check
-uv run python -m compileall -q box_agent
+按改动类型选择命令；完整预检会在 PR 合并前执行安装、编译、测试和构建。
 
-# 完整 Preflight 测试命令
-bash general_review/ci/test.sh
+```bash
+# 分别检查未暂存差异和暂存区内容
+git diff --check
+git diff --cached --check
+
+# 完整预检：PR 合并前，针对当前 Head SHA
+bash general_review/ci/preflight.sh
 
 # 常见聚焦测试
 uv run pytest tests/test_core.py -q
 uv run pytest tests/test_acp.py -q
 uv run pytest tests/test_memory.py -q
 
-# Skill manifest 与包构建
+# 仅在内置 skills 改动时
 uv run python scripts/generate_skills_manifest.py
-uv build
 
 # 仅在 packaged runtime 受影响时
 uv run box-agent-build-runtime

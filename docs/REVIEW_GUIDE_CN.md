@@ -43,6 +43,10 @@
 | Packaged runtime | runtime build/install/probe 状态，或明确说明只验证源码 |
 | Docs-only 改动 | 链接/路径检查和 `git diff --check` |
 
+按实际影响选择验证项目，不必在每次提交前执行整张表。代码、依赖和测试环境未变时，
+复用已有命令和结果记录。本地提交遵循[开发流程](../CONTRIBUTING_CN.md#开发流程)。
+完整预检须在 PR 合并前针对当前 Head SHA 通过，详见[PR 审查规范](PR_REVIEW_STANDARD_CN.md)。
+
 ## 阻塞项
 
 遇到以下情况应 request changes：
@@ -58,13 +62,22 @@
 
 ## 常用本地命令
 
+只选择与本次改动相关的命令：
+
 ```bash
+# 分别检查未暂存差异和暂存区内容
 git diff --check
-uv run pytest tests/ -q
+git diff --cached --check
+
+# 选择相关测试
 uv run pytest tests/test_core.py -q
 uv run pytest tests/test_acp.py -q
 uv run pytest tests/test_memory.py -q
+
+# 仅在内置 skills 改动时
 uv run python scripts/generate_skills_manifest.py
+
+# 仅在验证打包后的运行时时
 uv run box-agent-build-runtime
 ```
 

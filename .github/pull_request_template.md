@@ -35,11 +35,15 @@
 
 ## Checklist
 
+Run local checks selected by change type during development. Full Preflight and
+PR review are required before merge for the current Head SHA, not before every
+local commit.
+
 - [ ] This PR has one clear behavior or subsystem scope.
 - [ ] Code path and ownership were verified from source; `.understand-anything` was used as an index when available.
 - [ ] Shared behavior is implemented in shared core logic, not duplicated across CLI and ACP.
 - [ ] Focused tests cover the changed behavior, or the missing coverage is explained.
-- [ ] Broader tests were run for shared core, tools, MCP, memory, CLI, ACP, skills, or packaging changes.
+- [ ] Broader verification was run where required by actual impact and the change-type proof table.
 - [ ] Documentation was updated for user-facing or contributor-facing changes.
 - [ ] Built-in skill changes regenerated `box_agent/skills/_manifest.json`.
 - [ ] Packaged runtime impact is stated, including whether rebuild/install/probe was done.

@@ -105,8 +105,9 @@ protocol for repository work.
 
 ### Verification Matrix
 
-Run focused checks first, then broaden only when the ownership or blast radius
-requires it.
+Select checks by change type during development and before local commits. Run
+focused checks first, then broaden only when the affected behavior requires it;
+the matrix is not a checklist to run in full before every commit.
 
 | Change type | Minimum proof |
 | --- | --- |
@@ -117,7 +118,7 @@ requires it.
 | ACP, events, or host metadata | Focused ACP/protocol tests and stdout/stderr boundary checks |
 | MCP loading or configuration | Loader/config tests plus a bounded status or connection probe when applicable |
 | Built-in Skill | Focused matcher/loader tests, regenerate `_manifest.json`, and inspect its diff |
-| Shared core, scheduling, cancellation, or security invariant | Focused regression tests plus the related core/ACP suite and full suite when feasible |
+| Shared core, scheduling, cancellation, or security invariant | Focused regression tests plus related core/ACP tests; expand further when justified by impact |
 | Runtime packaging | Build/install/probe evidence, or an explicit statement that validation stopped at source |
 | Documentation only | Link/path/command checks and `git diff --check` |
 
@@ -143,8 +144,21 @@ any boundary, name the last completed boundary and the remaining validation.
 ### Commit and Pull Request Protocol
 
 - Do not commit, push, merge, tag, or publish without explicit user authority.
-- Before a commit, inspect `git status`, the intended diff, and the staged diff.
-  Stage explicit paths; never use `git add -A` in a dirty checkout.
+- Before a local commit, inspect `git status --short --branch`, the intended
+  diff, and `git diff --cached` once. Stage explicit paths; never use
+  `git add -A` in a dirty checkout. Run `git diff --cached --check`.
+- For behavior changes, confirm that the focused checks selected from the
+  verification matrix passed. Documentation-only changes need link/path/command
+  checks and diff checks, not the Python test suite.
+- Reuse recorded test results when the code, dependencies, and test environment
+  have not changed. Staging files or writing a commit message alone does not
+  require rerunning tests.
+- Full Preflight (`bash general_review/ci/preflight.sh`) is a PR merge gate for
+  the current PR Head SHA. Ordinary local commits do not require full dependency
+  synchronization, whole-project compilation, the full test suite, package or
+  runtime builds, or full PR review by default. Select manifest and runtime
+  checks only when required by the change type. PR status reuse still requires
+  the exact Head SHA and configuration version defined in the review standard.
 - Before opening or updating a pull request, rebase the contributor branch onto
   the base repository's latest `main` (`upstream/main` for forks or `origin/main`
   for direct clones). Do not merge `main` into the contributor branch. After
@@ -176,11 +190,12 @@ Risk: remaining compatibility, packaging, migration, or follow-up concerns
 
 Use `uv` for local development.
 
-- `uv sync`: install project and dev dependencies from `pyproject.toml` and `uv.lock`.
+- `uv sync`: install project and dev dependencies during setup or after dependency changes.
 - `uv run python -m box_agent.cli`: run the CLI in development mode.
 - `uv tool install -e .`: install `box-agent` and `box-agent-acp` as editable local commands.
-- `pytest tests/ -v`: run the full test suite.
-- `pytest tests/test_agent.py -v`: run a focused subset while iterating.
+- `uv run pytest tests/test_agent.py -q`: run a focused subset while iterating.
+- `bash general_review/ci/test.sh`: run the full test suite when broader verification is justified.
+- `bash general_review/ci/preflight.sh`: run full Preflight before PR merge, including install, compile, tests, and package build.
 
 If you need bundled skills, run `git submodule update --init --recursive` before testing skill-related changes.
 
