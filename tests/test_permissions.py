@@ -25,6 +25,7 @@ from box_agent.tools.permissions import (
     CapabilityPolicy,
     PermissionDecision,
     PermissionEngine,
+    expand_inline_shell_path_variables,
     extract_absolute_paths,
 )
 
@@ -510,6 +511,38 @@ class TestExtractAbsolutePaths:
         home = str(Path.home())
         result = extract_absolute_paths("echo $HOME")
         assert home in result
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            '"${HOME}/.local/bin/douyin-open-cli" video list -h',
+            '${HOME}/.local/bin/douyin-open-cli video list -h',
+            '"${HOME}"/.local/bin/douyin-open-cli video list -h',
+            '"$HOME"/.local/bin/douyin-open-cli video list -h',
+        ],
+    )
+    def test_braced_and_split_quoted_home_paths_extracted_without_phantom_root(self, command):
+        home = str(Path.home())
+        assert extract_absolute_paths(command) == [f"{home}/.local/bin/douyin-open-cli"]
+
+    @pytest.mark.parametrize("command", ['echo ${HOME}', 'echo "${HOME}"'])
+    def test_bare_braced_home_var_extracted(self, command):
+        home = str(Path.home())
+        assert extract_absolute_paths(command) == [home]
+
+    def test_inline_braced_home_variable_expansion(self):
+        home = str(Path.home())
+        expanded = expand_inline_shell_path_variables('OUT="${HOME}/assets"; ls "$OUT/file"')
+        assert f'"{home}/assets/file"' in expanded
+
+    def test_extract_absolute_paths_uses_subprocess_home_environment(self):
+        assert extract_absolute_paths(
+            'cat "${HOME}/a.txt"',
+            environment={"HOME": "/custom/home"},
+        ) == ["/custom/home/a.txt"]
+
+    def test_home_prefix_does_not_match_other_home_variables(self):
+        assert extract_absolute_paths("echo $HOME_DIR/a") == []
 
     def test_tilde_not_in_word(self):
         """file~bak should not be matched as a tilde path."""

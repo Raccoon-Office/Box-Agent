@@ -476,9 +476,9 @@ _ESCAPE_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r'(?:^|[\s\d])>{1,2}\s*/'), "redirect to absolute path"),
     # Redirect to Windows absolute path.
     (re.compile(r'(?:^|[\s\d])>{1,2}\s*[A-Za-z]:[\\/]'), "redirect to Windows absolute path"),
-    # Home directory references: ~ and $HOME anywhere as path tokens
+    # Home directory references: ~ and $HOME/${HOME} anywhere as path tokens
     (re.compile(r'(?<!\w)~(?=/|\s|;|"|\'|&|\||$)'), "command references home directory via ~"),
-    (re.compile(r'\$HOME\b'), "command references home directory via $HOME"),
+    (re.compile(r'\$(?:HOME\b|\{HOME\})'), "command references home directory via $HOME"),
 ]
 
 # sed/perl-style substitution `s<delim>pattern<delim>replacement<delim>[flags]`.
@@ -589,6 +589,9 @@ def _literal_home_executable_path(
     if invocation.dynamic_executable_sources not in {("$HOME",), ("${HOME}",)}:
         return False
     if _HOME_EXECUTABLE_PATH_RE.fullmatch(invocation.executable) is None:
+        return False
+    suffix = invocation.executable.split("/", 1)[1]
+    if not suffix.strip() or suffix.endswith("/") or ".." in suffix.split("/"):
         return False
     # Nested -c inspection also retains the original word with local bindings only.
     home = dict(invocation.known_variables).get("HOME", inherited_home)
@@ -817,28 +820,104 @@ def _shell_environment_mutations(
 ) -> tuple[set[str], bool]:
     mutated = set(inspection.assigned_variables)
     unknown = inspection.mutating_arithmetic
+    ident_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+    def record_target(raw_name: str) -> None:
+        nonlocal unknown
+        base_name = raw_name.split("[", 1)[0]
+        if ident_re.fullmatch(base_name):
+            mutated.add(base_name)
+        else:
+            unknown = True
+
     for invocation in inspection.invocations:
         words = invocation.words
         executable = _normalized_executable(invocation.executable)
         for word in words:
             if match := _SHELL_ASSIGNMENT_WORD_RE.match(word):
                 mutated.add(match.group(1))
+        prefix = invocation.prefix
+        prefix_index = 0
+        while prefix_index < len(prefix):
+            if _normalized_executable(prefix[prefix_index]) != "env":
+                prefix_index += 1
+                continue
+            cursor = prefix_index + 1
+            while cursor < len(prefix) and prefix[cursor].startswith("-"):
+                option = prefix[cursor]
+                cursor += 1
+                if option == "--":
+                    break
+                if option in {"-i", "--ignore-environment"} or (
+                    not option.startswith("--") and "i" in option[1:]
+                ):
+                    unknown = True
+                    continue
+                if option in {"-u", "--unset"}:
+                    if cursor < len(prefix):
+                        record_target(prefix[cursor])
+                        cursor += 1
+                    else:
+                        unknown = True
+                    continue
+                if option.startswith("--unset="):
+                    record_target(option.split("=", 1)[1])
+                    continue
+                if option.startswith("-u") and len(option) > 2:
+                    record_target(option[2:])
+                    continue
+                if option in {"-C", "--argv0", "--chdir", "--split-string", "-S"} and cursor < len(prefix):
+                    cursor += 1
+            prefix_index = cursor
         if executable in {"read", "unset"}:
             for word in invocation.arguments:
-                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", word):
+                if ident_re.fullmatch(word):
                     mutated.add(word)
                 elif not word.startswith("-"):
                     unknown = True
-        if executable == "printf" and "-v" in invocation.arguments:
-            index = invocation.arguments.index("-v")
-            if index + 1 < len(invocation.arguments):
-                name = invocation.arguments[index + 1]
-                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-                    mutated.add(name)
-                else:
+        if executable == "printf":
+            arg_index = 0
+            while arg_index < len(invocation.arguments):
+                arg = invocation.arguments[arg_index]
+                arg_index += 1
+                if arg == "--" or not arg.startswith("-"):
+                    break
+                if arg == "-v":
+                    if arg_index < len(invocation.arguments):
+                        record_target(invocation.arguments[arg_index])
+                        arg_index += 1
+                    else:
+                        unknown = True
+                elif arg.startswith("-v") and len(arg) > 2:
+                    record_target(arg[2:])
+        if executable in {"for", "select"} and invocation.arguments:
+            record_target(invocation.arguments[0])
+        if executable in {"mapfile", "readarray"}:
+            arg_index = 0
+            positional_targets: list[str] = []
+            options_done = False
+            while arg_index < len(invocation.arguments):
+                arg = invocation.arguments[arg_index]
+                arg_index += 1
+                if not options_done and arg == "--":
+                    options_done = True
+                    continue
+                if not options_done and arg.startswith("-"):
+                    if arg in {"-d", "-n", "-O", "-s", "-u", "-C", "-c"} and arg_index < len(invocation.arguments):
+                        arg_index += 1
+                    continue
+                positional_targets.append(arg)
+            for target in positional_targets:
+                record_target(target)
+        if executable == "getopts" and len(invocation.arguments) >= 2:
+            record_target(invocation.arguments[1])
+        if executable in {"declare", "typeset", "local"}:
+            for arg in invocation.arguments:
+                if arg == "--" or not arg.startswith("-"):
+                    break
+                if not arg.startswith("--") and "n" in arg[1:]:
                     unknown = True
-            else:
-                unknown = True
+                    break
         if executable in {".", "eval", "source"}:
             unknown = True
     return mutated, unknown
@@ -868,11 +947,26 @@ def _dangerous_invocation_reason(invocation: ShellInvocation) -> str | None:
     return _DANGEROUS_EXECUTABLE_REASONS.get(executable)
 
 
-def _extract_path_token(command: str, match: re.Match, reason: str) -> str | None:
+def _resolve_home_dir(environment: Mapping[str, str] | None = None) -> str:
+    """Return HOME from the subprocess environment when set, else Path.home()."""
+    if environment is not None:
+        home = environment.get("HOME")
+        if isinstance(home, str) and home:
+            return home
+    return str(Path.home())
+
+
+def _extract_path_token(
+    command: str,
+    match: re.Match,
+    reason: str,
+    *,
+    environment: Mapping[str, str] | None = None,
+) -> str | None:
     """Extract the path token from a scope-escape match.
 
     Handles absolute paths (POSIX and Windows drive-letter), ``cd`` arguments,
-    ``~`` and ``$HOME`` expansion.
+    ``~`` and ``$HOME`` / ``${HOME}`` expansion.
     Factored out so both the /dev/ allowlist and workspace check can use it
     regardless of whether ``workspace_dir`` is set.
     """
@@ -896,15 +990,24 @@ def _extract_path_token(command: str, match: re.Match, reason: str) -> str | Non
         if cd_match:
             path_token = cd_match.group(1)
 
-    # For ~ and $HOME patterns, extract and expand the path
-    if path_token is None or path_token.startswith("~") or "$HOME" in (path_token or ""):
-        home_str = str(Path.home())
+    # For ~ and $HOME/${HOME} patterns, extract and expand the path
+    if (
+        path_token is None
+        or path_token.startswith("~")
+        or "$HOME" in (path_token or "")
+        or "${HOME}" in (path_token or "")
+        or reason.endswith(("via ~", "via $HOME"))
+    ):
+        home_str = _resolve_home_dir(environment)
         tilde_match = re.search(r'(?<!\w)(~(?:/[^\s;|&"\']*)?)', matched_text)
-        home_var_match = re.search(r'(\$HOME(?:/[^\s;|&"\']*)?)', matched_text)
+        home_var_match = re.search(
+            r'\$(?:HOME\b|\{HOME\})(?:["\'](?=/))?(/[^\s;|&"\']*)?',
+            matched_text,
+        )
         if tilde_match:
             path_token = home_str + tilde_match.group(1)[1:]  # strip leading ~
         elif home_var_match:
-            path_token = home_str + home_var_match.group(1)[5:]  # strip leading $HOME
+            path_token = home_str + (home_var_match.group(1) or "")
 
     return path_token
 
@@ -977,7 +1080,12 @@ def _command_has_unsafe_paths(command: str, workspace_dir: str | None) -> bool:
     return False
 
 
-def detect_scope_escape(command: str, workspace_dir: str | None = None) -> str | None:
+def detect_scope_escape(
+    command: str,
+    workspace_dir: str | None = None,
+    *,
+    environment: Mapping[str, str] | None = None,
+) -> str | None:
     """Check if a shell command attempts to escape the workspace.
 
     This is a heuristic check — not a security sandbox. It catches common
@@ -990,6 +1098,7 @@ def detect_scope_escape(command: str, workspace_dir: str | None = None) -> str |
     Args:
         command: The shell command string to check.
         workspace_dir: Absolute path to the current workspace (optional).
+        environment: Subprocess environment; defaults to the current environment.
 
     Returns:
         A reason string if escape is detected, or None if the command looks safe.
@@ -1003,7 +1112,9 @@ def detect_scope_escape(command: str, workspace_dir: str | None = None) -> str |
     for pattern, reason in _ESCAPE_PATTERNS:
         match = pattern.search(sanitized)
         if match:
-            path_token = _extract_path_token(command, match, reason)
+            path_token = _extract_path_token(
+                command, match, reason, environment=environment,
+            )
 
             # If the primary matched path is safe (/dev/ or workspace),
             # still scan the full command for other unsafe absolute paths

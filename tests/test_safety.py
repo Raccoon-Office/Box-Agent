@@ -277,10 +277,41 @@ class TestDetectDangerousCommand:
             'source env.sh; "$HOME/echo" hello',
             'eval "true"; "$HOME/echo" hello',
             'IFS=/; $HOME/bin/echo hello',
+            'env -u HOME bash -c \'"$HOME/bin/tool"\'',
+            'env --unset=HOME bash -c \'"$HOME/bin/tool"\'',
+            'env -uHOME bash -c \'"$HOME/bin/tool"\'',
+            'env -i bash -c \'"$HOME/bin/tool"\'',
+            'env -u HOME sh -c \'$HOME/bin/tool\'',
+            'for HOME in /bin; do "$HOME/echo" hi; done',
+            'select HOME in /bin; do "$HOME/echo" hi; break; done',
+            'for IFS in /; do $HOME/bin/echo hi; done',
+            'printf -vHOME /bin; "$HOME/echo" hi',
+            'printf -vIFS /; $HOME/bin/echo hi',
+            'mapfile HOME <<< /bin; "$HOME/echo" hi',
+            'readarray HOME <<< /bin; "$HOME/echo" hi',
+            'getopts a HOME -a; "$HOME/echo" hi',
+            'declare -n x=HOME; x=/bin; "$HOME/echo" hi',
+            '"$HOME/../../bin/tool" --help',
+            '"$HOME/ " --help',
+            '"$HOME/bin/" --help',
         ],
     )
-    def test_dynamic_or_reassigned_home_executable_still_requires_approval(self, command):
+    def test_dynamic_or_reassigned_home_executable_still_requires_approval(self, monkeypatch, command):
+        monkeypatch.setenv("HOME", "/home/test-user")
         assert detect_dangerous_command(command) is not None
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell grammar")
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'env -u OTHER_VAR bash -c \'"$HOME/.local/bin/tool" --help\'',
+            'for item in a b; do "$HOME/.local/bin/tool" "$item"; done',
+            'printf "%s\\n" ok && "$HOME/.local/bin/tool" --help',
+        ],
+    )
+    def test_benign_env_and_loop_commands_with_home_executable_do_not_prompt(self, monkeypatch, command):
+        monkeypatch.setenv("HOME", "/home/test-user")
+        assert detect_dangerous_command(command) is None
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell grammar")
     @pytest.mark.parametrize(
@@ -725,6 +756,25 @@ class TestDetectScopeEscape:
             pytest.skip("Windows-specific path semantics")
         assert detect_scope_escape(r"cat D:\ws\file.txt", workspace_dir=r"D:\ws") is None
         assert detect_scope_escape(r"cd D:\ws\sub", workspace_dir=r"D:\ws") is None
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            '"${HOME}/.local/bin/tool" --help',
+            '${HOME}/.local/bin/tool --help',
+            '"${HOME}"/.local/bin/tool --help',
+            '"$HOME"/.local/bin/tool --help',
+        ],
+    )
+    def test_braced_and_split_quoted_home_variants_detected_outside_workspace(self, tmp_path, command):
+        home = tmp_path / "home"
+        workspace = tmp_path / "workspace"
+        home.mkdir()
+        workspace.mkdir()
+
+        assert detect_scope_escape(
+            command, workspace_dir=str(workspace), environment={"HOME": str(home)},
+        ) is not None
 
 
 # ── validate_path_in_workspace ────────────────────────────────────────

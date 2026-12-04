@@ -1862,13 +1862,20 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     extract_absolute_paths,
                 )
 
-                permission_command = expand_inline_shell_path_variables(command)
+                permission_command = expand_inline_shell_path_variables(
+                    command,
+                    environment=self._subprocess_env,
+                )
                 escape_reason = detect_scope_escape(
                     permission_command,
                     workspace_dir=self.scope_root_dir,
+                    environment=self._subprocess_env,
                 )
 
-                abs_paths = extract_absolute_paths(permission_command)
+                abs_paths = extract_absolute_paths(
+                    permission_command,
+                    environment=self._subprocess_env,
+                )
                 log.debug(
                     "bash/perm/extracted paths=%s reason=%s cmd=%r",
                     abs_paths, escape_reason, redact_diagnostic_text(command)[:200],
@@ -1923,7 +1930,11 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                             permission_request=decision.permission_request,
                         )
             elif not self.allow_full_access:
-                escape_reason = detect_scope_escape(command, workspace_dir=self.scope_root_dir)
+                escape_reason = detect_scope_escape(
+                    command,
+                    workspace_dir=self.scope_root_dir,
+                    environment=self._subprocess_env,
+                )
                 if escape_reason:
                     return BashOutputResult(
                         success=False,

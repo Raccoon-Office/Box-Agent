@@ -603,7 +603,7 @@ class GrantStore:
 # preceded by a word char or `}` (variable close).
 _ABS_PATH_RE = re.compile(r'(?:^|\s|(?<![\w}])["\'])(\/[^\s"\'\\<>$(){};|&]+)')
 _TILDE_PATH_RE = re.compile(r'(?:^|\s|["\';=])(~(?:/[^\s"\'\\;|&]*)?)')
-_HOME_VAR_RE = re.compile(r'(\$HOME(?:/[^\s"\'\\;|&]*)?)')
+_HOME_VAR_RE = re.compile(r'\$(?:HOME\b|\{HOME\})((?:/[^\s"\'\\;|&]*)?)')
 _SHELL_PATH_ASSIGNMENT_RE = re.compile(
     r"(?m)(?:^|[;\n]\s*)(?:export\s+)?"
     r"([A-Za-z_][A-Za-z0-9_]*)="
@@ -625,7 +625,7 @@ _REDIRECT_RE = re.compile(r'(^|[\s\d])>{1,2}')
 # class. Non-greedy and matches `"` / `'` symmetrically.
 _QUOTED_SEGMENT_RE = re.compile(r'(["\'])([^"\']*?)\1')
 _QUOTED_ABSOLUTE_SUFFIX_RE = re.compile(
-    r'(["\'])(/[^"\']*)\1(/[^\s"\'<>;|&]*)'
+    r'(["\'])((?:/[^"\']*|\$(?:HOME|\{HOME\})(?:/[^"\']*)?))\1(/[^\s"\'<>;|&]*)'
 )
 
 # Windows-style absolute path: drive letter + `:` + `\` or `/`.
@@ -667,7 +667,20 @@ _WINDOWS_EXIT_SWITCH_RE = re.compile(
 )
 
 
-def expand_inline_shell_path_variables(command: str) -> str:
+def _resolve_home_dir(environment: Mapping[str, str] | None = None) -> str:
+    """Return HOME from the subprocess environment when set, else Path.home()."""
+    if environment is not None:
+        home = environment.get("HOME")
+        if isinstance(home, str) and home:
+            return home
+    return str(Path.home())
+
+
+def expand_inline_shell_path_variables(
+    command: str,
+    *,
+    environment: Mapping[str, str] | None = None,
+) -> str:
     """Expand absolute path variables declared inside one shell command.
 
     This is intentionally narrower than shell evaluation: only variables
@@ -678,6 +691,7 @@ def expand_inline_shell_path_variables(command: str) -> str:
     """
 
     path_vars: dict[str, str] = {}
+    home = _resolve_home_dir(environment)
 
     def substitute_known(value: str) -> str:
         for name, resolved in path_vars.items():
@@ -692,8 +706,12 @@ def expand_inline_shell_path_variables(command: str) -> str:
         )
         expanded = substitute_known(raw_value)
         expanded = os.path.expanduser(expanded)
-        if expanded.startswith("$HOME/"):
-            expanded = str(Path.home()) + expanded[5:]
+        if expanded in ("$HOME", "${HOME}"):
+            expanded = home
+        elif expanded.startswith("$HOME/"):
+            expanded = home + expanded[5:]
+        elif expanded.startswith("${HOME}/"):
+            expanded = home + expanded[7:]
         if os.path.isabs(expanded):
             path_vars[name] = expanded
 
@@ -748,18 +766,24 @@ def _classify_quoted_path(body: str, home: str) -> str | None:
         return home
     if body.startswith("~/") or body.startswith("~\\"):
         return home + body[1:]
-    if body == "$HOME":
+    if body in ("$HOME", "${HOME}"):
         return home
-    if body.startswith("$HOME/") or body.startswith("$HOME\\"):
+    if body.startswith(("$HOME/", "$HOME\\")):
         return home + body[5:]
+    if body.startswith(("${HOME}/", "${HOME}\\")):
+        return home + body[7:]
     return None
 
 
-def extract_absolute_paths(command: str) -> list[str]:
+def extract_absolute_paths(
+    command: str,
+    *,
+    environment: Mapping[str, str] | None = None,
+) -> list[str]:
     """Extract absolute paths from a shell command (best-effort).
 
     Handles literal absolute paths (/...), tilde paths (~/...), and
-    $HOME paths ($HOME/...). Tilde and $HOME are expanded to the real
+    $HOME/${HOME} paths ($HOME/...). Tilde and $HOME are expanded to the real
     home directory. Deduplicates results.
 
     Quoted segments (`"..."`, `'...'`) are handled by a pre-pass so paths
@@ -770,12 +794,12 @@ def extract_absolute_paths(command: str) -> list[str]:
     """
     seen: set[str] = set()
     paths: list[str] = []
-    home = str(Path.home())
+    home = _resolve_home_dir(environment)
 
     # Strip sed/perl substitution expressions first so the regex bodies don't
     # get mis-parsed as absolute paths (e.g. the `/g` flag at the end of
     # `sed 's|a|b|g'` or the literal `/` delimiters in `s/foo/bar/`).
-    command = expand_inline_shell_path_variables(command)
+    command = expand_inline_shell_path_variables(command, environment=environment)
     # Normalize shell tokens such as `"/abs/root"/slide-*.png` into one
     # quoted path before the quote-aware extractor runs. Otherwise consuming
     # the quoted prefix leaves a phantom `/slide-*.png` absolute path behind.
@@ -841,8 +865,7 @@ def extract_absolute_paths(command: str) -> list[str]:
             paths.append(expanded)
 
     for m in _HOME_VAR_RE.finditer(sanitized):
-        raw = m.group(1)  # e.g. "$HOME" or "$HOME/file.txt"
-        suffix = raw[5:]  # strip leading $HOME
+        suffix = m.group(1)  # e.g. "" or "/file.txt"
         expanded = home + suffix
         if expanded not in seen:
             seen.add(expanded)
