@@ -112,7 +112,7 @@ async def test_cancelled_tool_returns_before_cleanup_and_cannot_write_to_next_tu
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("recovery", ["close", "next_prompt", "agent_grace"])
+@pytest.mark.parametrize("recovery", ["next_prompt", "agent_grace"])
 async def test_cancelled_turn_can_be_replaced_before_its_provider_exits(tmp_path, monkeypatch, recovery):
     monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
     entered, stopping, release = (asyncio.Event() for _ in range(3))
@@ -141,7 +141,7 @@ async def test_cancelled_turn_can_be_replaced_before_its_provider_exits(tmp_path
     running = None
     try:
         init = await host.initialize(protocol_version=1)
-        assert init.field_meta["session_cancel_recovery"] == {"protocol_version": 1}
+        assert "session_cancel_recovery" not in init.field_meta
         a = await host.new_session(str(tmp_path), session_id="a")
         b = await host.new_session(str(tmp_path), session_id="b")
         old = host._sessions[a.session_id]
@@ -150,16 +150,12 @@ async def test_cancelled_turn_can_be_replaced_before_its_provider_exits(tmp_path
         await host.cancel(a.session_id, cancelReason="user", turnId="a-old")
         await asyncio.wait_for(stopping.wait(), 2)
         with pytest.raises(RequestError):
-            await host.close_session(a.session_id, force=True, turn_id="wrong-turn")
+            await host.close_session(a.session_id)
         assert host._sessions[a.session_id] is old
         assert (await prompt(host, b, "peer", "b-1")).stop_reason == "end_turn"
         if recovery != "agent_grace":
             assert not running.done()
-        if recovery == "close":
-            closed = await asyncio.wait_for(host.close_session(a.session_id, force=True, turn_id="a-old"), 3)
-            assert closed.field_meta["cleanup_pending"] is True
-            await host.resume_session(str(tmp_path), a.session_id)
-        elif recovery == "agent_grace":
+        if recovery == "agent_grace":
             result = await asyncio.wait_for(running, 1)
             assert result.stop_reason == "cancelled"
             assert result.field_meta["cleanup_pending"] is True
@@ -173,10 +169,6 @@ async def test_cancelled_turn_can_be_replaced_before_its_provider_exits(tmp_path
         assert not release.is_set()
         replacement = host._sessions[a.session_id]
         assert replacement is not old
-        # A delayed close for the old turn cannot retire the replacement.
-        with pytest.raises(RequestError):
-            await host.close_session(a.session_id, force=True, turn_id="a-old")
-        assert host._sessions[a.session_id] is replacement
         release.set()
         await asyncio.wait_for(asyncio.gather(running, return_exceptions=True), 4)
         await asyncio.wait_for(asyncio.gather(*tuple(host._cancelled_session_cleanup)), 4)
@@ -243,7 +235,7 @@ async def test_recovery_reserves_session_before_awaiting_its_history_writer(tmp_
         assert "a" in host._session_bindings_in_progress
         # Close and prompt cannot take ownership from the in-progress restore.
         with pytest.raises(RequestError):
-            await host.close_session(session.session_id, force=True, turn_id="a-old")
+            await host.close_session(session.session_id)
         release.set()
         await asyncio.wait_for(opening, 5)
         assert host._sessions[session.session_id] is not old

@@ -203,7 +203,6 @@ async def test_slow_preparation_cleanup_remains_cancelled_after_runtime_replacem
         await asyncio.wait_for(stopping.wait(), 2)
         assert old_controls[0].has_pending_cleanup
         assert (await _prompt(host, b, "peer while A cleans", "peer")).stop_reason == "end_turn"
-        await asyncio.wait_for(host.close_session(a.session_id, force=True, turn_id="old"), 3)
         assert (await _prompt(host, a, "continue", "new")).stop_reason == "end_turn"
         assert host._sessions[a.session_id] is not old_state
         release.set()

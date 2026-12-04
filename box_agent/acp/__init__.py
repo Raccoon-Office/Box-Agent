@@ -1474,7 +1474,6 @@ class BoxACPAgent:
         self._sessions: dict[str, SessionState] = {}
         self._retirements: dict[str, asyncio.Task[None]] = {}
         self._cancelled_session_cleanup: set[asyncio.Task[None]] = set()
-        self._cancelled_retired_turns: dict[str, str] = {}
         self._failed_cancelled_cleanup: dict[int, Any] = {}
         self._cancelled_cleanup_retries: dict[int, asyncio.Task[None]] = {}
         # Legacy callers can continue using an issued handle directly. Only the
@@ -1953,7 +1952,6 @@ class BoxACPAgent:
             "session_replay": {"protocol_version": 1},
             "history_import": {"protocol_version": 1},
             "history_import_control": {"protocol_version": 1},
-            "session_cancel_recovery": {"protocol_version": 1},
         }
         if skills is not None:
             # Pydantic alias: _meta ↔ field_meta
@@ -2218,7 +2216,6 @@ class BoxACPAgent:
         state._retired_after_cancel = True
         state.request_cancel()
         turn_id = state._last_prompt_turn_id or state.current_turn_id
-        self._cancelled_retired_turns[handle] = turn_id
         control = state.run_handle._control
         if state._retirement_finish_resources is None:
             # Detach exactly once, before returning cancelled. A failed history
@@ -2313,20 +2310,6 @@ class BoxACPAgent:
         ):
             raise _session_busy_error(session_id, rebinding=True)
         state = self._sessions.get(session_id)
-        if meta.get("force") is True:
-            target = _meta_string(meta, "turn_id", "turnId")
-            if not target:
-                raise RequestError(-32602, "Forced cancellation recovery requires turn_id")
-            if state is not None:
-                if not state.cancelled or target != (state._last_prompt_turn_id or state.current_turn_id):
-                    raise _session_busy_error(session_id)
-                self._start_cancelled_retirement(session_id, state)
-            elif self._cancelled_retired_turns.get(session_id) != target:
-                raise RequestError(-32012, "UNKNOWN_CANCELLED_TURN", {"code": "UNKNOWN_CANCELLED_TURN"})
-            await self._wait_for_retirement(session_id)
-            # Keep the binding so legacy clients may issue the next prompt
-            # directly; clients supporting resume can use the same stable ID.
-            return CloseSessionResponse(field_meta={"turn_id": target, "cleanup_pending": True})
         if state is not None and session_id not in self._retirements:
             if self._session_in_use(session_id, state):
                 raise _session_busy_error(session_id)
@@ -3148,7 +3131,6 @@ class BoxACPAgent:
         state.last_used = perf_counter()
         self._dormant.pop(session_id, None)
         self._sessions[session_id] = state
-        self._cancelled_retired_turns.pop(session_id, None)
         return response
 
     @staticmethod
