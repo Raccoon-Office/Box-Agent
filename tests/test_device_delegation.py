@@ -1357,15 +1357,16 @@ async def test_send_tracks_new_child_turn_and_get_carries_exact_local_identity()
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("discovery", ["session.list", "session.read"])
-async def test_new_parent_can_send_to_discovered_session_and_controls_only_its_new_turn(discovery):
+async def test_new_parent_can_send_and_cancel_discovered_turn_without_rebinding_its_result(discovery):
     calls = []
     previous = target("d", "shared-child", "old-turn")
     current = target("d", "shared-child", "new-turn")
 
     async def request(method, payload):
         calls.append(payload)
-        assert payload["sessionId"] == "cloud-b"
         operation = payload["operation"]
+        if operation != "session.cancel":
+            assert payload["sessionId"] == "cloud-b"
         if operation == "session.list":
             return {"sessions": [{"sessionId": "shared-child", "status": "idle"}]}
         if operation == "session.read":
@@ -1373,7 +1374,7 @@ async def test_new_parent_can_send_to_discovered_session_and_controls_only_its_n
         if operation == "session.send":
             return {**current, "status": "accepted"}
         if operation == "session.cancel":
-            return {**current, "accepted": True}
+            return {**payload["args"], "accepted": True}
         snapshot = {**current, "status": "running", "seq": 1, "source": "device"}
         if operation == "session.wait":
             return {"timedOut": True, "results": [], "states": [snapshot]}
@@ -1410,11 +1411,11 @@ async def test_new_parent_can_send_to_discovered_session_and_controls_only_its_n
     assert (await DeviceTool(broker, "session.wait").invoke({"targets": [current]})).success
     assert (await DeviceTool(broker, "session.cancel").invoke(current)).success
     assert calls[-1]["args"] == {"sessionId": "shared-child", "turnId": "new-turn"}
-    sent_count = len(calls)
     for parent, foreign in ((original, current), (broker, previous)):
         assert not (await DeviceTool(parent, "session.wait").invoke({"targets": [foreign]})).success
-        assert not (await DeviceTool(parent, "session.cancel").invoke(foreign)).success
-    assert len(calls) == sent_count
+        cancelled = await DeviceTool(parent, "session.cancel").invoke(foreign)
+        assert cancelled.success and cancelled.raw_output["accepted"] is True
+        assert calls[-1]["args"] == {"sessionId": foreign["sessionId"], "turnId": foreign["turnId"]}
     assert original.operations == before
     await broker.aclose()
     await original.aclose()
@@ -1600,6 +1601,39 @@ async def test_send_busy_and_unauthorized_history_remain_tool_failures():
     assert busy.raw_output["code"] == -32001
     forbidden = await DeviceTool(broker, "session.read").invoke({"deviceId": "d", "sessionId": "s"})
     assert not forbidden.success and "FORBIDDEN" in forbidden.error
+
+
+@pytest.mark.asyncio
+async def test_authorized_cloud_parent_can_cancel_another_parents_device_turn():
+    calls = []
+
+    async def request(method, params):
+        calls.append((method, params))
+        return {"accepted": True, "sessionId": "child", "turnId": "original"}
+
+    broker = DeviceDelegations("cloud-c", request, lambda: "parent-turn")
+    target = {"deviceId": "desk", "sessionId": "child", "turnId": "original"}
+    result = await DeviceTool(broker, "session.cancel").invoke(target)
+
+    assert result.success
+    assert result.raw_output["accepted"] is True
+    assert calls[0][1]["operation"] == "session.cancel"
+    assert calls[0][1]["sessionId"] == "cloud-c"
+    assert calls[0][1]["args"] == {"sessionId": "child", "turnId": "original"}
+    assert (await DeviceTool(broker, "session.cancel").invoke(target)).success
+    assert calls[1][1]["operationId"] == calls[0][1]["operationId"]
+
+
+@pytest.mark.asyncio
+async def test_cross_parent_cancel_rejects_receipt_from_another_device():
+    async def request(method, params):
+        return {"accepted": True, "deviceId": "other-desk",
+                "sessionId": "child", "turnId": "original"}
+
+    broker = DeviceDelegations("cloud-c", request, lambda: "parent-turn")
+    target = {"deviceId": "desk", "sessionId": "child", "turnId": "original"}
+    with pytest.raises(ValueError, match="identity mismatch"):
+        await broker.cancel_target(target)
 
 
 @pytest.mark.asyncio

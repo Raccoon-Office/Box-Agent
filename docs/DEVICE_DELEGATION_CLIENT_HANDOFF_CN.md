@@ -40,7 +40,7 @@
 上例为已接入文件服务的桌面。注册时由桌面按 driver 实际可执行的能力生成完整快照：同时支持列举和读取授权历史才报 `session.history`；支持接单、续发、查轮次、等待、取消和上报才报 `session.execute`；接入上传服务才报 `artifact.upload`。三个组独立。每次重连先等本次注册回执，再投递 journal 中未确认的事件。
 
 1. **解析请求**。2c 转发 `_device/request`。`params.sessionId` 是云父会话，`params.parentTurnId` 是派发父轮，`params.deviceId` 必须指向本机。按 `params.operation` 精确分派。`session.list`、`session.read` 返回授权历史；`session.start`、`session.send` 发起子轮；`session.get_turn`、`session.wait`、`session.cancel` 作用于明确指定的轮次。线上的方法保留前导下划线。
-2. **分配目标**。`start` 创建本地子会话 ID 和逻辑子轮 ID；`send` 复用已授权的会话，分配新子轮。有在途任务返回 `SESSION_BUSY`。将请求和回执写入按账号、设备隔离的 journal 后再接单。相同 `operationId`、相同请求重投时返回相同结果，写入失败时留给原请求重试。
+2. **分配目标**。`start` 创建本地子会话 ID 和逻辑子轮 ID；`send` 复用已授权的会话；空闲时分配新执行轮，运行中则为补充消息分配独立回执并调用本地 ACP `_inject`。补充回执在 `injected` 后才记成功，未注入则记失败；其他忙碌状态仍返回 `SESSION_BUSY`。将请求和回执写入按账号、设备隔离的 journal 后再接单。相同 `operationId`、相同请求重投时返回相同结果，写入失败时留给原请求重试。
 3. **运行本地 ACP**。原生宿主在 `initialize.params._meta` 声明 `{"deviceDelegationReceiver":{"version":1}}`。用 `createExternalSession` 建立或复用实际 ACP 会话，透传下面的委派元数据。`remote-device-01` 是桌面对外 ID，`acp-child-01` 是本地 ACP ID。普通用户在本地自行发起的会话沿用原有路径。
 4. **上报状态**。每个逻辑子轮独立分配递增 `seq`，从 1 起，初始接单尚未产生事件。`_device/event` 是带 ID 的请求；收到 `recorded:true` 后删除本地相应待投递项。`get` 返回本机快照；`cancel` 的 `accepted` 只是接收取消请求，最终以子轮事件为准。
 
@@ -77,9 +77,9 @@
 
 桌面路由使用当前登录账号及设备绑定核对目标；同机与跨端均沿用桌面对外的子会话 ID。ACP 反向请求外层 `params.sessionId` 属于 A，`params.args.sessionId` 指向 B，桌面负责映射 B 的实际 ACP 会话。查轮次、等待和取消使用接单回执中的真实设备、子会话和子轮 ID。查询能力与执行授权分别校验；同机也只开放当前授权范围。验收时断开 2c，验证同机接单、等待和事件回执仍可完成；指定其他设备时不得误投本机。
 
-**跨云会话续发。** 云会话 A 创建本机会话 C，上一轮结束且 C 空闲后，同账号云会话 B 在具备当前设备查看和执行授权时，可以向 C 追加新轮。目标设备和 `sessionId` 可来自已授权的 `session_list` / `session_read`，也可来自已有接单回执；不传旧 `turnId`。桌面须另查 C 是当前账号的可用设备委派会话，不能仅凭历史可见或一个本地会话 ID 接单。仍忙时返回 `SESSION_BUSY`。
+**跨云会话续发。** 云会话 A 创建本机会话 C，同账号云会话 B 在具备当前设备查看和执行授权时，可以向 C 追加工作：C 空闲时启动新轮，C 正在运行时排队注入当前轮。目标设备和 `sessionId` 可来自已授权的 `session_list` / `session_read`，也可来自已有接单回执；不传旧 `turnId`。桌面须另查 C 是当前账号的可用设备委派会话，不能仅凭历史可见或一个本地会话 ID 接单。等待输入、审批等未开放注入的忙碌状态仍返回 `SESSION_BUSY`。
 
-新轮使用 B 的 `parentSessionId`、`parentTurnId` 和新 `operationId`，接单、事件、结果、审批及产物交付均归 B。journal 按轮保留归属，A 的旧轮和晚到事件维持原绑定，不覆盖 C 全部轮次的父会话。get、wait、cancel、审批与取件仍按具体子轮校验原父会话；B 续发不授予控制 A 旧轮或取其旧轮产物的权限。新轮本机补答延续 B 的委派来源。
+新轮使用 B 的 `parentSessionId`、`parentTurnId` 和新 `operationId`，接单、事件、结果、审批及产物交付均归 B。journal 按轮保留归属，A 的旧轮和晚到事件维持原绑定，不覆盖 C 全部轮次的父会话。get、wait、审批与取件仍按具体子轮校验原父会话。具备同账号设备执行授权的云会话可以按精确 sessionId 和 turnId 取消另一父会话的轮次；取消不转移原轮结果或产物归属。新轮本机补答延续 B 的委派来源。
 
 **父轮自动续跑。** 接收 `_session/state_update`，按顶层云会话 ID 和 `_meta.turnId` 区分轮次。`update.state` 从 `running` 转为 `idle`，由本轮的 `update.stopReason`、`update.error` 和 `update._meta` 发布终态。前一轮的归档只清理自身状态。普通 v1 prompt 继续由自己的 RPC 回执收尾。普通轮与自主轮的正文和工具均使用 `session/update`，其 `params.update._meta.turnId` 在自主轮中与开始、结束通知中的 `params._meta.turnId` 相同。
 
@@ -150,7 +150,7 @@ B 在 ACP `initialize` 的 `params._meta.deviceApprovalRelay` 传 `true`。云 H
 
 ## 5. 联调与验收
 
-1. **桌面基础响应**。在已安装该分支依赖的 `apps/office-desktop` 运行 `pnpm desktop:test:device`。核对账号切换、待答、拒绝/过期审批、取消期间无额外 ACP prompt，以及同账号跨云会话续发空闲 C 后，新轮回新父会话、旧轮迟到事件仍回旧父会话。覆盖跨账号、缺执行授权、跨旧轮控制被拒绝及忙会话返回 `SESSION_BUSY`。桌面显示名、通知和历史页用真实登录账号验收。
+1. **桌面基础响应**。在已安装该分支依赖的 `apps/office-desktop` 运行 `pnpm desktop:test:device`。核对账号切换、待答、拒绝/过期审批、取消期间无额外 ACP prompt，以及同账号跨云会话续发空闲 C 和向运行中的 C 注入补充消息；补充消息的成功回执须晚于实际注入，旧轮结果和事件仍回旧父会话。覆盖有执行授权时跨父会话精确取消、跨账号或缺授权时拒绝、其他忙碌状态返回 `SESSION_BUSY`。桌面显示名、通知和历史页用真实登录账号验收。
 2. **连接独立 mock**。在 `device-delegation-mock` 按其 `README.md` 配置三个角色的凭据并启动。启动桌面进程前，显式设置 `RACCOON_DEVICE_ROUTER_URL`（mock 默认监听 `ws://127.0.0.1:8787/`）、`RACCOON_DEVICE_ROUTER_TOKEN`（对应 mock 的 `LOCAL_DESKTOP_TOKEN`）、`RACCOON_DEVICE_ROUTER_ACCOUNT_ID`（当前登录资料 ID）。缺少任一项或账号不匹配时，桌面跳过注册。连接成功后，首帧应为注册，检查稳定 `deviceId` 和当前 `deviceName` 两个字段。
 3. **无界面跨仓复现**。先在独立 mock 仓安装依赖；`DEVICE_TEST_BOX` 指向 Box-Agent 功能工作树，`DEVICE_TEST_PYTHON` 指向装有其依赖的 Python，`DEVICE_TEST_DESKTOP` 指向桌面的 `apps/office-desktop`。Windows 可选设 `DEVICE_TEST_BASE` 为已有短路径。运行 `node examples/box-desktop-smoke.mjs --input-approval`；同一入口还支持 `--write`、`--waiting-input`、`--approval`、`--cancel`、`--artifact-required` 和 `--artifact-later`。文件场景还校验实际 PUT 的字节及 Session Log 中的补报。探针使用确定性模型和两个真实 ACP 源码进程。
 4. **看两侧结果**。在独立 mock 的跨仓探针输出目录检查 `journal.sqlite3`（`entries` 保存子轮，`events` 保存待确认的上报）、`local-profile/sessions/*/session.jsonl` 和 `cloud-profile/sessions/*/session.jsonl`。组合用例应看到人工答复保留用户来源、授权前文件不存在、授权后文件写成、父模型消费最终序号并自然结束。

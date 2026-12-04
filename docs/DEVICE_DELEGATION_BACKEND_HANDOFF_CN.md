@@ -144,7 +144,7 @@ Box-Agent 发出的每条 `session/update` 用 `params.sessionId` 标识正在�
 | `session_list` / `session.list` | 同目标值 | 桌面 | 分页 | `sessions[]`；沿用设备历史入口的查看授权和分页 |
 | `session_read` / `session.read` | 同目标值 | 桌面 | `sessionId`、分页 | `sessionId,messages[]`；复用设备历史读取入口 |
 | `session_start` / `session.start` | `subagent.start` | 桌面 | `instruction`，按需加 `artifactDelivery:"cloud"` | 新子会话、新子轮，落盘后立即回 `accepted` |
-| `session_send` / `session.send` | `subagent.send` | 桌面 | `sessionId,instruction`，按需加 `artifactDelivery:"cloud"` | 同账号且具备设备执行授权时，复用已授权历史中的空闲子会话；新子轮归本次云父会话，忙时返回 `SESSION_BUSY` |
+| `session_send` / `session.send` | `subagent.send` | 桌面 | `sessionId,instruction`，空闲新轮可按需加 `artifactDelivery:"cloud"` | 同账号且具备设备执行授权时，空闲子会话启动新轮，运行中排队注入补充消息并另给回执；其他忙碌状态返回 `SESSION_BUSY` |
 | `session_get_turn` / `session.get_turn` | `subagent.get` | 目标桌面 | `sessionId,turnId` | 返回本机快照；设备不可达时返回投递错误 |
 | `session_wait` / `session.wait` | `subagent.wait` | Box 分组，各目标桌面分别响应 | `targets[],timeoutMs?` | 模型一次传 1–32 个不同目标，默认 30000 ms，范围 0–60000；每笔 ACP 只含一台设备的目标 |
 | `session_cancel` / `session.cancel` | `subagent.cancel` | 桌面 | `sessionId,turnId` | `accepted` 表示是否接收取消请求；通过子轮终态确认实际结果 |
@@ -262,9 +262,9 @@ Box-Agent 发出的每条 `session/update` 用 `params.sessionId` 标识正在�
 | 等用户、等审批、人工 Stop | `waiting_input` 可带 `inputRequest.question`，答复入口在原桌面。`waiting_approval` 带 `approvalRequestId,title,expiresAt,options`（包在 `approval` 内）。2c 展示或转交状态；审批接收方见客户端交接。`succeeded/failed/cancelled/interrupted` 为终态。运行中注入结果、自然结束后唤醒、用户 Stop 后抑制唤醒均由云 Harness 负责 |
 | 查询回包早于事件 | 已认证桌面的 get_turn 或 wait 可能先交付产物引用或待审批项。校验父会话、设备及子轮归属后，该回包也可作为具体 ID 的依据。随后可立即发起取件或人工审批，桌面校验原始文件修订或当前待审批项。事件仍按 seq 顺序入账 |
 
-**权限边界**　历史查看按当前账号和设备查看授权检查；任意本地聊天 ID 不构成访问凭据。`session.send` 还须具备当前设备执行授权，目标会话已结束上一轮且空闲。同账号的云会话 B 可以向云会话 A 创建的本机会话 C 追加新轮，目标可来自已授权的 `session.list` / `session.read`。设备上报能力不授予执行权，能查看也不等于能执行。
+**权限边界**　历史查看按当前账号和设备查看授权检查；任意本地聊天 ID 不构成访问凭据。`session.send` 还须具备当前设备执行授权；空闲目标启动新轮，运行中目标将补充消息注入原轮并单独回报注入结果。同账号的云会话 B 可以向云会话 A 创建的本机会话 C 追加新轮，目标可来自已授权的 `session.list` / `session.read`。设备上报能力不授予执行权，能查看也不等于能执行。
 
-每次接单分别绑定 `(账号, 云父会话, 父轮, operationId, deviceId, 本地 sessionId, 本地 turnId)`。B 新轮的接单、事件、结果、审批和产物交付回 B；A 的旧轮保持原绑定，晚到事件和终态补报仍回 A，不把 C 整体改绑给 B。get、每一个 wait target、cancel、审批和取件仍检查具体子轮的父会话归属，读历史或续发不授予跨旧轮控制权。审批 ACP 应答回到发卡的云 Harness；Harness 使用云身份下发设备决定，2c 校验云身份及完整目标后向原设备转发，云模型没有审批工具。
+每次接单分别绑定 `(账号, 云父会话, 父轮, operationId, deviceId, 本地 sessionId, 本地 turnId)`。B 新轮的接单、事件、结果、审批和产物交付回 B；A 的旧轮保持原绑定，晚到事件和终态补报仍回 A，不把 C 整体改绑给 B。get、每一个 wait target、审批和取件仍检查具体子轮的父会话归属。cancel 校验当前账号、目标设备执行权及精确子轮身份，允许同权限云会话取消另一父会话的轮次；不转移结果或产物归属。审批 ACP 应答回到发卡的云 Harness；Harness 使用云身份下发设备决定，2c 校验云身份及完整目标后向原设备转发，云模型没有审批工具。
 
 **父轮何时继续**　`recorded:true` 确认事件已由该跳接收。2c 可据此推进投递进度；父模型是否已读由 Box 单独记录。父轮运行中，Harness 在后续模型请求中提供未消费的子轮状态，完整的 `get/wait` 结果已在上下文时复用该结果。Box 在模型响应落盘后记录消费回执，没有待确认项时跳过历史摘要计算。2c 原样转交桌面产生的快照、事件和序号。
 
@@ -276,7 +276,7 @@ Box-Agent 发出的每条 `session/update` 用 `params.sessionId` 标识正在�
 
 1. **打通单实例**。接入生产鉴权与注册回执，先跑通 `list → start → accepted → running → succeeded`。保留方法前缀，先在云侧维持一个独立于观看端的连接。
 2. **补可靠性**。落地操作幂等、子轮归属和待投递事件；验证发出前断线返回 not_sent、丢接单回执返回 unknown 且重试只执行一次、重连不重复交付。生产持久化与多 Pod 连接归属是后端交付项。
-3. **联合验收**。令云会话连接在 Pod A、新设备观看连接在 Pod B；原桌面断线再上线后，用户仍看到同一任务结果。验证同账号新云会话可续发已完成的本机会话，新轮结果和审批回到本次发起方，旧轮迟到事件仍回原父会话；另验证跨账号、缺执行授权、跨旧轮控制被拒绝，忙时返回 `SESSION_BUSY`。超时不取消，晚到回执不唤醒已手动停止的父轮。
+3. **联合验收**。令云会话连接在 Pod A、新设备观看连接在 Pod B；原桌面断线再上线后，用户仍看到同一任务结果。验证同账号新云会话可续发已完成的本机会话，也可向运行中轮次补充消息；补充回执只在实际注入后成功，原轮结果和迟到事件仍回原父会话。验证有执行授权的跨父会话可定向取消原轮，跨账号或缺授权时拒绝；其他忙碌状态仍返回 `SESSION_BUSY`。超时不取消，晚到回执不唤醒已手动停止的父轮。
 4. **本地复现**。在独立 `device-delegation-mock` 仓执行 `npm ci`、`npm test`。`server.mjs` 提供测试传输，`broker.mjs` 处理设备路由和审批请求归属校验，`device-registration.mjs` 处理设备注册。wait 由桌面处理，mock 负责转发。`_mock/cloud/register`、`_mock/events` 和 `/rpc` 是调试接口。两端整链复用这一个服务；桌面脚本保留丢包注入、SQLite 和回放断言。环境变量及证据读取方法见[桌面整链入口](DEVICE_DELEGATION_CLIENT_HANDOFF_CN.md#桌面整链入口)。
 
 Box 侧字段和恢复规则见[设备委派协议说明](DEVICE_DELEGATION_LOCAL.md)。
