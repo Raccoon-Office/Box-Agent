@@ -185,6 +185,50 @@ async def test_queued_device_event_keeps_initiating_org_after_other_prompt(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_running_resume_preserves_prompt_and_pending_device_billing_identity(tmp_path):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def respond(request):
+        if request.headers.get("X-Org-Code") == "busy-team" and json.loads(request.content).get("stream"):
+            entered.set()
+            await release.wait()
+        return completion(request, LLMProvider.OPENAI)
+
+    async with wire_agent(tmp_path, respond=respond) as (rpc, host, requests, _):
+        sid = await new(rpc, tmp_path, device={"version": 1})
+        event = pending_device_result(host, sid, parent_org="origin-team")
+        state = host._sessions[sid]
+        broker = state.device_delegations
+        restored_org = broker._restored_org
+        busy = asyncio.create_task(prompt(rpc, sid, org="busy-team", turnId="busy"))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            count = len(requests)
+            resumed = await rpc("session/resume", {
+                "sessionId": sid, "cwd": str(tmp_path), "mcpServers": [],
+                "_meta": {"org": "resume-team", "device": {"version": 1}},
+            })
+            assert resumed["_meta"]["runStatus"] == "running"
+            assert resumed["_meta"]["turnId"] == "busy"
+            assert host._sessions[sid] is state and state.device_delegations is broker
+            assert broker._restored_org == restored_org
+            assert not busy.done() and len(requests) == count
+            assert state.device_wake_task is None and not broker.attempted_wakes
+            assert await rpc("_device/event", event) == {"recorded": True}
+            assert state.device_wake_task is None
+        finally:
+            release.set()
+            assert (await busy)["stopReason"] == "end_turn"
+        await finish_device_wake(host, sid)
+        assert len(requests) >= 2
+        assert requests[0].headers.get("X-Org-Code") == "busy-team"
+        wake_requests = [r for r in requests if "Review the device delegation updates" in r.content.decode()]
+        assert wake_requests
+        assert all(r.headers.get("X-Org-Code") == "origin-team" for r in wake_requests)
+        assert all(r.headers.get("X-Org-Code") != "resume-team" for r in requests)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["session/resume", "session/load"])
 @pytest.mark.parametrize("org", [None, "restored-team"])
 async def test_restored_device_work_uses_new_execution_identity(tmp_path, method, org):

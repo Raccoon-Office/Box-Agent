@@ -100,6 +100,109 @@ async def test_expert_wire_contract_rejects_old_team_field_without_disrupting_pe
 
 
 @pytest.mark.asyncio
+async def test_running_resume_returns_original_turn_and_preserves_peer_and_final_delivery(tmp_path, monkeypatch):
+    from acp.connection import Connection
+    from box_agent.acp.stdio_compat import StdioTransport
+
+    monkeypatch.chdir(tmp_path)
+    entered, release = asyncio.Event(), asyncio.Event()
+    updates = []
+
+    class BlockingLLM(CaptureLLM):
+        calls = 0
+
+        async def generate_stream(self, *args, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                entered.set()
+                await release.wait()
+            async for event in super().generate_stream(*args, **kwargs):
+                yield event
+
+    async def on_message(method, params, notification):
+        if method == "session/update":
+            updates.append(params)
+
+    llm = BlockingLLM()
+    host = adapter(tmp_path, llm)
+    local, remote = socket.socketpair()
+    client_reader, client_writer = await asyncio.open_connection(sock=local)
+    agent_reader, agent_writer = await asyncio.open_connection(sock=remote)
+    server = AgentSideConnection(host, StdioTransport(agent_reader, agent_writer), use_unstable_protocol=True)
+    host._conn = server
+    client = Connection(on_message, StdioTransport(client_reader, client_writer))
+
+    async def call(method, params):
+        return await asyncio.wait_for(client.send_request(method, params), 10)
+
+    first = None
+    try:
+        await call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        created = await call("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+        slow = created["sessionId"]
+        peer = (await call("session/new", {"cwd": str(tmp_path), "mcpServers": []}))["sessionId"]
+        state = host._sessions[slow]
+        log = state.agent.session_log
+        writer = log._handle
+        first = asyncio.create_task(call("session/prompt", {
+            "sessionId": slow, "prompt": [{"type": "text", "text": "original task"}],
+            "_meta": {"turnId": "original-turn"},
+        }))
+        await asyncio.wait_for(entered.wait(), 5)
+        for cwd in (str(tmp_path), "."):
+            resumed = await call("session/resume", {"sessionId": slow, "cwd": cwd, "mcpServers": []})
+            assert resumed["_meta"]["runStatus"] == "running"
+            assert resumed["_meta"]["turnId"] == "original-turn"
+            assert resumed["_meta"]["historyRevisionId"] == "initial"
+            assert resumed["_meta"]["capabilities"] == created["_meta"]["capabilities"]
+            assert "run_status" not in resumed["_meta"]
+            assert host._sessions[slow] is state
+            assert state.agent.session_log is log and log._handle is writer
+            assert not writer.closed and not first.done()
+            assert llm.calls == 1
+
+        with pytest.raises(RequestError) as mismatch:
+            await call("session/resume", {"sessionId": slow, "cwd": str(tmp_path / "other"), "mcpServers": []})
+        assert mismatch.value.code == -32012
+        assert mismatch.value.data["code"] == "SESSION_WORKSPACE_MISMATCH"
+        for method, meta in (("session/resume", {"replayFromTurnId": "original-turn"}), ("session/load", {})):
+            with pytest.raises(RequestError) as busy:
+                await call(method, {"sessionId": slow, "cwd": str(tmp_path), "mcpServers": [], "_meta": meta})
+            assert busy.value.code == -32010
+            assert busy.value.data["code"] == "SESSION_BUSY"
+
+        response = await call("session/prompt", {
+            "sessionId": peer, "prompt": [{"type": "text", "text": "independent task"}],
+            "_meta": {"turnId": "peer-turn"},
+        })
+        assert response["stopReason"] == "end_turn" and not first.done()
+        assert llm.calls == 2
+        release.set()
+        response = await first
+        assert response["stopReason"] == "end_turn"
+        assert response["_meta"]["turnId"] == "original-turn"
+        assert host._sessions[slow] is state and not state.cancelled
+        assert llm.calls == 2
+        assert sum(event["type"] == "turn/end" for event in log.events) == 1
+        assert log.replay().messages[-1].content == "generated-answer"
+        for session_id, turn in ((slow, "original-turn"), (peer, "peer-turn")):
+            assert any(item["sessionId"] == session_id and
+                       item["update"]["sessionUpdate"] == "agent_message_chunk" and
+                       item["update"]["content"]["text"] == "generated-answer" and
+                       item["update"]["_meta"]["turnId"] == turn for item in updates)
+    finally:
+        release.set()
+        if first is not None:
+            await asyncio.gather(first, return_exceptions=True)
+        await host.aclose()
+        await client.close()
+        await server.close()
+        client_writer.close()
+        agent_writer.close()
+        await asyncio.gather(client_writer.wait_closed(), agent_writer.wait_closed())
+
+
+@pytest.mark.asyncio
 async def test_session_update_serializes_matching_turn_ids_and_preserves_replay_metadata(tmp_path):
     host = adapter(tmp_path, CaptureLLM())
     connection = AgentSideConnection.__new__(AgentSideConnection)
