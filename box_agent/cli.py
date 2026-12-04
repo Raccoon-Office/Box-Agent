@@ -2221,6 +2221,7 @@ async def run_agent(
                 profile="cli", workspace_dir=workspace_dir, sandbox_mode=sandbox_mode,
                 resume_session_log=session_open.resumed,
                 non_interactive=non_interactive,
+                auto_resolve_decisions=non_interactive,
                 session_mode="code_agent" if code_workspace else None,
                 shell_python_path=resolve_cli_shell_python(),
             ),
@@ -2459,6 +2460,13 @@ async def run_agent(
                                 file=sys.stderr,
                             )
                     print_stats(agent, session_start)
+                    if agent.last_stop_reason == StopReason.WAITING_FOR_USER.value:
+                        print(
+                            f"\n{Colors.YELLOW}⚠️  Task paused waiting for user input; nothing more "
+                            f"will run unattended. Answer with: box-agent --resume "
+                            f"{logical_session_id} --task \"<your answer>\"{Colors.RESET}",
+                            file=sys.stderr,
+                        )
                     if json_summary:
                         waiting_for_user = (
                             agent.last_stop_reason == StopReason.WAITING_FOR_USER.value

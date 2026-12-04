@@ -331,6 +331,9 @@ async def prepare_tools(resources: SessionResources) -> None:
         env_context=resources.state.get("env_context"),
         **(dict(session_mode=options.session_mode)
            if _accepts_keyword(workspace_tools_factory, "session_mode") else {}),
+        **(dict(auto_resolve_decisions=True)
+           if options.auto_resolve_decisions
+           and _accepts_keyword(workspace_tools_factory, "auto_resolve_decisions") else {}),
         capability_state_provider=host.capability_state_provider or (lambda: (
             "loading" if resources.mcp_task is not None and not resources.mcp_task.done()
             else "ready"

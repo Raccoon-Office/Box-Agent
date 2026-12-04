@@ -27,6 +27,9 @@ class SessionOptions:
     memory_user_id: str | None = field(default=None, kw_only=True)
     sandbox_mode: bool = False
     non_interactive: bool = True
+    # No host renders decision cards (CLI ``--task``): submit policy-allowed
+    # timeout defaults immediately instead of ending the run unanswered.
+    auto_resolve_decisions: bool = False
     session_mode: str | None = None
     allow_full_access: bool | None = None
     permission_mode: str | None = None

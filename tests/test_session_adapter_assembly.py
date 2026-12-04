@@ -574,3 +574,33 @@ def test_session_permission_policy_fills_only_missing_workspace_root(tmp_path, s
     assert policy.session_workspace_root == expected_root
     assert policy.filesystem_scope == expected_scope
     assert policy.allowed_directories == expected_allowed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auto_resolve", [True, False])
+async def test_shared_assembly_wires_unattended_decision_resolution(tmp_path, auto_resolve):
+    from box_agent.agent_session import AgentSession
+    from box_agent.session_context import HostBindings, SessionOptions
+    from box_agent.tools.request_user_decision_tool import RequestUserDecisionTool
+
+    config = Config(
+        llm=LLMConfig(api_key="test"),
+        agent=AgentConfig(workspace_dir=str(tmp_path), enable_memory=False, enable_memory_extraction=False),
+        tools=ToolsConfig(enable_mcp=False, enable_skills=False, enable_file_tools=False,
+                          enable_bash=False, enable_sub_agent=False),
+    )
+    session = await AgentSession.open(
+        config=config,
+        options=SessionOptions(profile="cli", workspace_dir=tmp_path,
+                               auto_resolve_decisions=auto_resolve),
+        host=HostBindings(llm_client=DoneLLM(), base_tools=[]),
+    )
+    try:
+        tools = session.agent.tools
+        decision = tools["request_user_decision"] if isinstance(tools, dict) else next(
+            tool for tool in tools if tool.name == "request_user_decision"
+        )
+        assert isinstance(decision, RequestUserDecisionTool)
+        assert decision._auto_resolve_defaults is auto_resolve
+    finally:
+        await session.aclose()
