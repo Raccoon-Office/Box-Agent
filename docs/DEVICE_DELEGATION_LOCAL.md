@@ -34,6 +34,10 @@ Pagination limits are 1–100. Wait accepts 1–32 targets and timeoutMs 0–600
 
 The desktop registers its persistent installation UUID as `deviceId` and its hostname as `deviceName`. The router returns both and resolves name collisions within an account. The model uses the listed name, and Box-Agent sends the corresponding stable ID. A directory or receipt without a name still uses `deviceId`. Existing child receipts stay bound to their device ID across rename and resume. Select an online device with execute authorization and the `session.execute` capability.
 
+With the same authenticated account and current device view and execute authorization, `session_send` can append new work to an idle device session found by authorized `session_list` or `session_read`, including a session created by another cloud conversation. Copy its device selector and local `sessionId`; omit the old `turnId`. The host rejects a busy session with `SESSION_BUSY`.
+
+Each accepted send creates a new child turn owned by the calling cloud session and its current parent turn. For example, after cloud A's turn in local C ends, cloud B can send new work to C; its acceptance, events, result, approvals and artifact delivery belong to B. Keep A's old turn bindings and late events unchanged. Get, wait, cancel, approval and artifact requests remain scoped to the exact owning cloud session and child turn. Reading C's history or sending a new turn does not grant control of another parent's old turns or artifacts.
+
 For any operation, send a prompt text block containing JSON. This example reads a session after discovering its device:
 
 ```json
