@@ -13,8 +13,9 @@ import sys
 import tempfile
 import time
 from datetime import date
-from collections.abc import AsyncIterator, Callable
-from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
 from ipaddress import ip_address
@@ -1269,6 +1270,7 @@ class MCPTool(Tool):
         release_browser_runtime_after_call = False
         concurrency_slot_acquired = False
         waiting_for_concurrency_slot = self._concurrency_limiter is not None
+        waiting_for_session_recovery = False
         awaiting_session_reply = None
 
         try:
@@ -1366,6 +1368,16 @@ class MCPTool(Tool):
                         )
                 elif self._is_hosted_web_search and self._server_url:
                     result = await self._call_hosted_search(call_arguments, call_options)
+                elif self._server_url:
+                    def mark_session_recovery_wait() -> None:
+                        nonlocal waiting_for_session_recovery
+                        waiting_for_session_recovery = True
+
+                    awaiting_session_reply = self._session
+                    result = await self._call_with_session_recovery_notice(
+                        call_arguments, call_options, on_recovery_started=mark_session_recovery_wait,
+                    )
+                    awaiting_session_reply = None
                 else:
                     check_mcp_app_dispatch()
                     awaiting_session_reply = self._session
@@ -1519,6 +1531,12 @@ class MCPTool(Tool):
                     f"MCP tool concurrency queue timed out after {timeout}s. "
                     "Too many tasks are using the shared WebSearch connection."
                 )
+            elif waiting_for_session_recovery:
+                error = (
+                    f"MCP session recovery wait timed out at the original {timeout}s tool deadline. "
+                    "The rejected call was not executed. "
+                    "Use tool_search to check current availability before deciding whether to continue."
+                )
             else:
                 error = (
                     f"MCP tool execution timed out after {timeout}s. "
@@ -1552,6 +1570,71 @@ class MCPTool(Tool):
             if browser_runtime_acquired and release_browser_runtime_after_call:
                 await release_browser_runtime_for_current_turn()
 
+    async def _call_with_session_recovery_notice(
+        self, arguments: dict[str, Any], options: dict[str, Any], *,
+        on_recovery_started: Callable[[], None],
+    ) -> types.CallToolResult:
+        """Restore a rejected connection; leave a fresh business call to the model."""
+        lock = _mcp_reconnect_locks.setdefault(self._server_name, asyncio.Lock())
+        async with lock:
+            session = self._session
+            connection = next((c for c in _mcp_connections if c.session is session), None)
+            definition = _mcp_server_definitions.get(self._server_name)
+            if connection is not None:
+                connection._active_tool_calls += 1
+                connection._tool_calls_drained.clear()
+        try:
+            try:
+                check_mcp_app_dispatch()
+                return await session.call_tool(self._remote_name, arguments=arguments, **options)
+            finally:
+                if connection is not None:
+                    connection._active_tool_calls -= 1
+                    if connection._active_tool_calls == 0:
+                        connection._tool_calls_drained.set()
+        except SessionRejected as error:
+            if is_mcp_app_interaction() or connection is None:
+                raise
+
+            def same_source(current: ResolvedMcpServer | None) -> bool:
+                return bool(current and definition and not current.config.get("disabled")
+                            and current.fingerprint == definition.fingerprint)
+
+            callback = _mcp_recovery_notification.get()
+
+            def notify():
+                if callback is not None:
+                    try:
+                        callback()
+                    except Exception as failure:
+                        _warn(f"[mcp] recovery notification failed: {type(failure).__name__}")
+
+            # The request may stop waiting; the shared, bounded handshake must
+            # still settle for other conversations. Global cleanup owns this job.
+            job = _start_mcp_recovery(
+                reconnect_mcp_server(
+                    self._server_name, expected_session=session, recovery_from=connection,
+                    retry_if=same_source,
+                ),
+                f"mcp-tool-recovery:{self._server_name}", notify,
+            )
+            on_recovery_started()
+            result = await asyncio.shield(job)
+            if result.get("superseded"):
+                raise RuntimeError(
+                    "MCP connection changed during recovery; the rejected call was not executed. "
+                    "Use tool_search to check current availability before deciding whether to continue."
+                ) from error
+            if not result.get("success") or result.get("skipped"):
+                raise RuntimeError(
+                    f"MCP session recovery failed: {result.get('error', 'connection changed')}. "
+                    "The rejected call was not executed."
+                ) from error
+            raise RuntimeError(
+                "MCP session was reinitialized; the rejected call was not executed. "
+                "Use tool_search to refresh this server's tools, then submit a fresh call if still needed."
+            ) from error
+
     def _current_search_session(self) -> ClientSession:
         # Agent registries may still hold a tool from before a hot reconnect.
         for tool in get_mcp_tools_for_server(self._server_name):
@@ -1570,17 +1653,17 @@ class MCPTool(Tool):
                 session = self._current_search_session()
                 connection = next((conn for conn in _mcp_connections if conn.session is session), None)
                 if connection is not None:
-                    connection._active_search_calls += 1
-                    connection._search_calls_drained.clear()
+                    connection._active_tool_calls += 1
+                    connection._tool_calls_drained.clear()
             try:
                 try:
                     check_mcp_app_dispatch()
                     return await session.call_tool(self._remote_name, arguments=arguments, **options)
                 finally:
                     if connection is not None:
-                        connection._active_search_calls -= 1
-                        if connection._active_search_calls == 0:
-                            connection._search_calls_drained.set()
+                        connection._active_tool_calls -= 1
+                        if connection._active_tool_calls == 0:
+                            connection._tool_calls_drained.set()
             except McpError as error:
                 if attempt or not _is_terminated_session(error):
                     raise
@@ -1795,9 +1878,9 @@ class MCPServerConnection:
         self._app_epoch: object | None = None
         self.server_identity = ""
         self._web_search_concurrency_limiter: asyncio.Semaphore | None = None
-        self._active_search_calls = 0
-        self._search_calls_drained = asyncio.Event()
-        self._search_calls_drained.set()
+        self._active_tool_calls = 0
+        self._tool_calls_drained = asyncio.Event()
+        self._tool_calls_drained.set()
         # Connection state
         self.last_error: str | None = None
         self.last_auth_status: int | None = None
@@ -2495,6 +2578,19 @@ _mcp_network_epoch = 0
 _MCP_NETWORK_RECOVERY_DELAYS = (0, 2, 5)
 _mcp_recovery_jobs: set[asyncio.Task] = set()
 _mcp_source_reconcile_lock = asyncio.Lock()
+_mcp_recovery_notification: ContextVar[Callable[[], None] | None] = ContextVar(
+    "mcp_recovery_notification", default=None,
+)
+
+
+@contextmanager
+def bind_mcp_recovery_notifications(callback: Callable[[], None]) -> Iterator[None]:
+    """Notify the current host when a model tool's session recovery settles."""
+    token = _mcp_recovery_notification.set(callback)
+    try:
+        yield
+    finally:
+        _mcp_recovery_notification.reset(token)
 
 
 def _start_mcp_recovery(coro, name: str, on_done: Callable[[], None] | None = None) -> asyncio.Task:
@@ -3385,6 +3481,7 @@ async def cleanup_mcp_connections():
 
 async def reconnect_mcp_server(
     name: str, *, expected_session: ClientSession | None = None,
+    recovery_from: MCPServerConnection | None = None,
     retry_if: Callable[[ResolvedMcpServer | None], bool] | None = None,
     wait_for_lock: bool = True,
 ) -> dict:
@@ -3402,17 +3499,38 @@ async def reconnect_mcp_server(
         except TimeoutError:
             return {"success": False, "skipped": True}
     try:
-        if expected_session is not None:
-            current = next((conn for conn in _mcp_connections if conn.name == name), None)
-            if current is None:
-                return {"success": False, "error": "MCP server is no longer connected"}
-            if current.session is not expected_session:
-                return {"success": current.session is not None}
-            # Let every in-flight search receive its response before closing
-            # the SDK streams. New calls wait on this same reconnect lock.
-            await current._search_calls_drained.wait()
-            if current not in _mcp_connections:
-                return {"success": False, "error": "MCP connection was removed during recovery"}
+        expected_connection = recovery_from
+        expected_epoch = recovery_from._app_epoch if recovery_from is not None else None
+
+        def revoked() -> bool:
+            return expected_connection is not None and _mcp_connection_epochs.get(name) is not expected_epoch
+
+        if expected_session is not None or recovery_from is not None:
+            if recovery_from is None:
+                current = next((conn for conn in _mcp_connections if conn.name == name), None)
+                if current is None:
+                    return {"success": False, "error": "MCP server is no longer connected"}
+                if current.session is not expected_session:
+                    return {"success": current.session is not None}
+                expected_connection = current
+                expected_epoch = current._app_epoch
+            if revoked():
+                return {"success": False, "superseded": True}
+            # A transport failure is not a user revocation. Preserve accepted
+            # calls and finish the old owner's cleanup before rebuilding it.
+            try:
+                async with _timeout(_MCP_CONNECTION_CLOSE_TIMEOUT):
+                    await expected_connection._tool_calls_drained.wait()
+                    owner = expected_connection._connection_task
+                    if expected_connection._close_requested.is_set() and owner is not None:
+                        await asyncio.shield(owner)
+            except TimeoutError:
+                return {"success": False, "error": (
+                    f"MCP recovery wait timed out after {_MCP_CONNECTION_CLOSE_TIMEOUT:g}s "
+                    "while waiting for prior calls or connection cleanup"
+                )}
+            if revoked():
+                return {"success": False, "superseded": True}
         if retry_if is not None:
             # Recovery checks the latest enabled source before publishing anything.
             # A slow config file must not hold up other ACP sessions.
@@ -3422,6 +3540,8 @@ async def reconnect_mcp_server(
                     definitions = await asyncio.to_thread(_read_registered_servers, _mcp_sources)
                 except (OSError, ValueError) as error:
                     return {"success": False, "error": str(error)}
+            if revoked():
+                return {"success": False, "superseded": True}
             definition = definitions.get(name)
             if not retry_if(definition):
                 connected = any(c.name == name and c.session is not None for c in _mcp_connections)
