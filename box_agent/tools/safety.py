@@ -487,9 +487,18 @@ _ESCAPE_PATTERNS: list[tuple[re.Pattern, str]] = [
 # positives like "redirect to absolute path" via a stray `>/` inside the
 # pattern (e.g. `<\/strong>/<strong>` ends with `>/<`). Mirror of the same
 # constant in `permissions.py::extract_absolute_paths`.
+#
+# The expression must stand alone as a shell argument (or one `;`-separated
+# command inside a sed/perl script): `s` has to start the string or follow
+# whitespace, a quote, `;`, `{`, `(`, `|`, `&` or `=`, and the trailing flags
+# must be followed by the end, whitespace, a quote, `;`, `}`, `)`, `|` or `&`.
+# Without these boundaries a plain absolute path with a directory named `s`
+# (e.g. `/private/tmp/claude-1/s/3187/scratchpad/ppt_ws/deck`) was mangled
+# into `/private/tmp/claude-1/ _ws/deck` and then denied as out of scope.
+# Shared by `permissions.extract_absolute_paths`.
 _SED_SUBST_RE = re.compile(
     r"""
-    (?<![A-Za-z0-9_])           # `s` must not follow a word char
+    (?<![^\s'"`;{(|&=])         # start, or after whitespace/quote/separator
     s
     ([/|#,@!:%])                # the chosen delimiter (group 1)
     (?:\\.|(?!\1).)*            # pattern body: escaped char or non-delim
@@ -497,6 +506,7 @@ _SED_SUBST_RE = re.compile(
     (?:\\.|(?!\1).)*            # replacement body
     \1
     [a-zA-Z]*                   # optional flags (g, i, m, ...)
+    (?=$|[\s'"`;})|&])          # must end the argument / script command
     """,
     re.VERBOSE,
 )

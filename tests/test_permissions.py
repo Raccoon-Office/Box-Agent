@@ -616,6 +616,42 @@ class TestExtractAbsolutePaths:
         result = extract_absolute_paths("ls /Users/alice/projects")
         assert result == ["/Users/alice/projects"]
 
+    # A directory literally named `s` inside an absolute path must not be read
+    # as a sed `s/A/B/` substitution (regression: `/s/<id>/scratchpad/...`
+    # was mangled into `/ _ws/...` and denied as out of scope).
+    _S_SEGMENT_PATH = "/private/tmp/claude-1/s/3187/scratchpad/ppt_ws/deck"
+
+    def test_path_with_s_segment_double_quoted(self):
+        cmd = f'python3 x.py "{self._S_SEGMENT_PATH}"'
+        assert extract_absolute_paths(cmd) == [self._S_SEGMENT_PATH]
+
+    def test_path_with_s_segment_single_quoted(self):
+        cmd = f"python3 x.py '{self._S_SEGMENT_PATH}' --out deck.pptx"
+        assert extract_absolute_paths(cmd) == [self._S_SEGMENT_PATH]
+
+    def test_path_with_s_segment_unquoted(self):
+        cmd = f"python3 x.py {self._S_SEGMENT_PATH}"
+        assert extract_absolute_paths(cmd) == [self._S_SEGMENT_PATH]
+
+    def test_path_with_s_segment_after_cd(self):
+        cmd = f"cd {self._S_SEGMENT_PATH} && sn-ppt-dsl build"
+        assert extract_absolute_paths(cmd) == [self._S_SEGMENT_PATH]
+
+    def test_path_with_s_segment_next_to_sed(self):
+        """sed body still stripped while a `/s/` path argument survives."""
+        cmd = f"sed -i 's/foo/bar/g' {self._S_SEGMENT_PATH}/notes.md"
+        assert extract_absolute_paths(cmd) == [
+            f"{self._S_SEGMENT_PATH}/notes.md"
+        ]
+
+    def test_perl_substitution_not_extracted(self):
+        cmd = r"perl -pe 's/\/old\/x/\/new\/y/' /tmp/in.txt"
+        assert extract_absolute_paths(cmd) == ["/tmp/in.txt"]
+
+    def test_sed_script_with_multiple_commands_not_extracted(self):
+        cmd = "sed -e 's/a/b/;s#/c/d#/e/f#g' /tmp/in.txt"
+        assert extract_absolute_paths(cmd) == ["/tmp/in.txt"]
+
     def test_quoted_variable_glob_not_extracted_as_path(self):
         """`"$SRC"/slide-*.png` must not yield a phantom `/slide-*.png` path.
 

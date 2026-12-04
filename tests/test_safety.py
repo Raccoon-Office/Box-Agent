@@ -709,6 +709,16 @@ class TestDetectScopeEscape:
             detect_scope_escape("sed -i 's|/old/path|/new/path|g' file.txt") is None
         )
 
+    def test_path_with_s_directory_is_not_stripped_as_sed(self, tmp_path):
+        """A `/s/` directory segment is part of the path, not a sed expression:
+        an outside path containing it must still be caught, and the same path
+        inside the workspace must stay allowed."""
+        assert detect_scope_escape("cat /etc/s/a/b/c") is not None
+        workspace = tmp_path / "s" / "3187" / "scratchpad" / "ppt_ws"
+        workspace.mkdir(parents=True)
+        cmd = f'python3 build.py "{workspace}/deck" && cd {workspace}'
+        assert detect_scope_escape(cmd, str(workspace)) is None
+
     def test_real_redirect_after_perl_subst_still_blocked(self):
         """The strip removes the substitution body, but a real `> /abs/path`
         elsewhere in the command must still be caught."""
