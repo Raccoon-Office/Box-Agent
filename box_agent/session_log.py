@@ -311,6 +311,15 @@ def _compaction_format(event: dict[str, Any], current: int | None) -> int | None
     return current
 
 
+def _message_image_ids(data: dict[str, Any]) -> tuple[str, ...]:
+    refs = data.get("images")
+    if not isinstance(refs, list):
+        return ()
+    return tuple(ref["imageId"] for ref in refs
+                 if isinstance(ref, dict) and isinstance(ref.get("imageId"), str)
+                 and ref["imageId"])
+
+
 def _apply_surface_message(
     surface: list[tuple[int, Message]], event: dict[str, Any], *, compaction_format: int | None,
 ) -> Message:
@@ -323,6 +332,7 @@ def _apply_surface_message(
         raise SessionLogCorrupted(f"session event {seq} has an invalid message") from exc
 
     message._surface_seq = seq
+    message._image_ids = _message_image_ids(data)
     node = (seq, message)
     operation = event.get("surfaceOp")
     if operation == "append":
@@ -985,6 +995,7 @@ class SessionLog:
                     raise ValueError("conflicting image occurrence metadata")
                 queued[ref["imageId"]] = ref
             metadata["images"] = list(queued.values())
+            message._image_ids = tuple(queued)
 
     def mark_model_response(self, message: Message, round_number: int) -> None:
         """Persist the accepted inference round together with its response."""
@@ -1007,6 +1018,18 @@ class SessionLog:
             self.append("input/contract", {"schemaVersion": 1})
         if pending is not None:
             data.update(deepcopy(pending[1]))
+        # A copied projection still owns the same image occurrences. Carry
+        # their existing metadata when compaction or a whole-surface rewrite
+        # appends the copy without explicit per-message edit metadata.
+        source_seq = message._surface_seq
+        if ("images" not in data and message._image_ids and type(source_seq) is int
+                and 0 <= source_seq < len(self._events)):
+            refs = self._events[source_seq]["data"].get("images")
+            if isinstance(refs, list):
+                inherited = [deepcopy(ref) for ref in refs
+                             if isinstance(ref, dict) and ref.get("imageId") in message._image_ids]
+                if inherited:
+                    data["images"] = inherited
         if event_type == "tool/result" and "result" not in data:
             from .kernel.tool_messages import is_interrupted_tool_reply
 
@@ -1019,6 +1042,8 @@ class SessionLog:
             event_type, data, surface_op=surface_op, source_event_seqs=source_event_seqs,
         )
         message._surface_seq = event["seq"]
+        if "images" in data:
+            message._image_ids = _message_image_ids(data)
         self._pending_message_metadata.pop(id(message), None)
         return event
 

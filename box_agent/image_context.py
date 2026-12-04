@@ -154,6 +154,8 @@ class ImageContext:
             elif callable(queue):
                 queue(message, refs)
             self.add_references(refs)
+            message._image_ids += tuple(ref["imageId"] for ref in refs
+                                        if ref["imageId"] not in message._image_ids)
         return refs
 
     @staticmethod
@@ -260,6 +262,33 @@ class ImageContext:
             self._turn_compaction_baselines = staged._turn_compaction_baselines
 
         return replace(projection, on_committed=commit)
+
+    @staticmethod
+    def _inspection_boundaries(
+        messages: list[Message],
+    ) -> tuple[dict[int, int], dict[str, int | None], dict[str, int | None]]:
+        from .kernel.tool_messages import InvalidToolHistory, tool_message_groups
+
+        sequences: dict[int, int] = {}
+        calls: dict[str, int | None] = {}
+        images: dict[str, int | None] = {}
+        try:
+            for group in tool_message_groups(messages):
+                for index in group:
+                    message = messages[index]
+                    if message.role in {"user", "tool"}:
+                        for image_id in message._image_ids:
+                            images[image_id] = None if image_id in images else group.stop
+                        if type(message._surface_seq) is int:
+                            sequences[message._surface_seq] = group.stop
+                    if message.role == "tool" and message.tool_call_id:
+                        call_id = message.tool_call_id
+                        calls[call_id] = None if call_id in calls else group.stop
+        except InvalidToolHistory:
+            # Legacy or edited history may omit the source result. Keep its
+            # snapshot as historical context without splitting an open batch.
+            return {}, {}, {}
+        return sequences, calls, images
 
     def prepare(self, messages: list[Message], *, llm: Any = None, tools: Any = None,
                 thinking_enabled: bool = False, purpose: str = "main") -> ImageProjection:
@@ -419,39 +448,61 @@ class ImageContext:
             total -= block["base64Bytes"]
             evict(ref, "encoded_byte_budget")
 
-        def overlay() -> Message | None:
+        sequence_boundaries, call_boundaries, image_boundaries = self._inspection_boundaries(messages) if any(
+            ref.get("source") == "image_inspect" for ref, _ in hydrated
+        ) else ({}, {}, {})
+        historical_prefix = next((index for index, message in enumerate(messages)
+                                  if message.role != "system"), len(messages))
+
+        def overlays() -> dict[int, Message]:
             linked = {block["imageId"] for message in messages if isinstance(message.content, list)
                       for block in message.content if block.get("type") == "input_image_reference"}
-            blocks = []
+            positions: dict[int, list[dict[str, Any]]] = {}
             if self._notices:
-                blocks.append({"type": "text", "text": "\n".join(self._notices.values())})
+                positions[len(messages)] = [{"type": "text", "text": "\n".join(self._notices.values())}]
             for ref, block in hydrated:
                 if ref["imageId"] in linked:
                     continue
+                position = len(messages)
                 label = (f"Image {ref['imageId']} | source={ref.get('source', 'unknown')} | "
                          f"toolCallId={ref.get('toolCallId', '-')} | "
                          f"index={ref.get('imageIndex', '?')} | "
                          f"size={ref.get('width', '?')}x{ref.get('height', '?')}")
                 if ref.get("sourceLabel"):
                     label += f" | {ref['sourceLabel']}"
-                if (
-                    ref.get("source") == "image_inspect"
-                    and request_round > ref.get("createdRound", request_round)
-                ):
-                    label += " | status=historical_snapshot (captured before later tool steps)"
-                blocks.extend(({"type": "text", "text": label}, block))
-            return (Message(role="user", source="runtime", content=blocks, trace_redact_content=True)
-                    if blocks else None)
+                if ref.get("source") == "image_inspect":
+                    position = image_boundaries.get(ref["imageId"])
+                    sequence = ref.get("messageSeq")
+                    if position is None and type(sequence) is int:
+                        position = sequence_boundaries.get(sequence)
+                    call_id = ref.get("toolCallId")
+                    source_id = ref.get("messageId")
+                    known_source = isinstance(source_id, str) and bool(source_id)
+                    # Reused IDs must not reattach a known, missing source to
+                    # a different step. Only legacy refs may fall back to IDs.
+                    if (position is None and not known_source and type(sequence) is not int
+                            and isinstance(call_id, str)):
+                        position = call_boundaries.get(call_id)
+                    if position is None:
+                        position = historical_prefix
+                    # Stable from first delivery onward: a later round must not
+                    # relabel the same bytes and invalidate the retained prefix.
+                    label += " | status=historical_snapshot (captured at its original tool step; not a new user request)"
+                positions.setdefault(position, []).extend(({"type": "text", "text": label}, block))
+            return {position: Message(role="user", source="runtime", content=blocks, trace_redact_content=True)
+                    for position, blocks in positions.items()}
 
         preflight = getattr(llm, "preflight_image_request", None)
         metrics = None
         blocked = None
         while True:
-            image_message = overlay()
+            image_messages = overlays()
             available_images = {ref["imageId"]: block for ref, block in hydrated}
             rendered_images = set()
             provider_messages = []
-            for message in messages:
+            for index, message in enumerate(messages):
+                if index in image_messages:
+                    provider_messages.append(image_messages[index])
                 if isinstance(message.content, list):
                     blocks = []
                     for block in message.content:
@@ -466,8 +517,8 @@ class ImageContext:
                             blocks.append(block)
                     message = message.model_copy(update={"content": blocks, "trace_redact_content": True})
                 provider_messages.append(message)
-            if image_message is not None:
-                provider_messages.append(image_message)
+            if len(messages) in image_messages:
+                provider_messages.append(image_messages[len(messages)])
             if not callable(preflight) or inspect.iscoroutinefunction(preflight):
                 break
             metrics = preflight(provider_messages, tools, thinking_enabled=thinking_enabled)
@@ -506,10 +557,11 @@ class ImageContext:
         if purpose == "main":
             self._selected = [item["imageId"] for item in selected]
             self._notice_ids = list(self._notices)
-        accounting_blocks = [*(image_message.content if image_message is not None else []),
-                             *(block for ref, block in hydrated if ref["imageId"] in rendered_images)]
-        image_tokens = (_fallback_context_estimate([Message(role="user", content=accounting_blocks)], {})
-                        if accounting_blocks else 0)
+        accounting_messages = list(image_messages.values())
+        inline_images = [block for ref, block in hydrated if ref["imageId"] in rendered_images]
+        if inline_images:
+            accounting_messages.append(Message(role="user", content=inline_images))
+        image_tokens = (_fallback_context_estimate(accounting_messages, {}) if accounting_messages else 0)
         return ImageProjection(provider_messages, manifest, image_tokens,
                                blocked, tuple(self._notices.values()))
 

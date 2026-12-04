@@ -61,11 +61,27 @@ At request preparation, the shared `ImageContext` first retires stale
 (`superseded_by_newer_inspection`) or whose workspace source file changed after
 delivery (`source_file_modified`), removes over-age occurrences, then removes
 the oldest occurrences to satisfy the encoded-byte budget, then checks the
-complete provider request. Each selected image and its label are appended in
-one request-only multimodal overlay. The label identifies the occurrence,
-source, tool call, image index and dimensions (filename when available, plus
-`status=historical_snapshot` for `image_inspect` occurrences retained from an
-earlier committed round). The overlay is never logged as a new user message.
+complete provider request. Each selected image is attached once in a
+request-only projection. Native `image_inspect` snapshots follow their original
+complete tool batch; later work follows the snapshots. Parallel tool calls and
+their results remain together. If a known source step is absent, its snapshot
+stays in historical context before the actual request, without matching a newer
+same-ID call. Explicit inline image references retain their positions; unlinked
+uploads and CUA screenshots retain their existing tail-overlay behavior.
+
+Labels identify the occurrence, source, tool call, image index, dimensions and
+filename when available. Native inspection labels include the same
+`status=historical_snapshot` text from first delivery onward: this denotes a
+tool-step snapshot rather than a new user request, not delivery or age. These
+request-only image messages are never logged as new user messages.
+
+Private occurrence IDs stay with a message across copies and budget rewrites;
+SessionLog restores them from existing image metadata and carries those
+references when writing derived copies. This adds no public or provider message
+field and does not retain old message objects. Existing occurrence IDs in image
+labels remain unchanged. Retained snapshots can preserve the request prefix;
+expiry, replacement or budget changes can invalidate it earlier. See
+[request budgets and cache effects](image-request-budget.md#看图快照的位置与缓存影响).
 
 An image available for request R can participate in R, R+1 and R+2. Only an
 accepted, committed main-model response advances the counter. Empty or
