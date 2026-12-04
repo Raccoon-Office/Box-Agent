@@ -161,7 +161,7 @@ class ExternalMemorySearchTool(ExternalMemoryTool):
 
 
 def create_memory_tools(manager: Any, llm: Any = None) -> list[Tool]:
-    """按后端能力统一注册；MemSense 只开放核心文件修改，纠错仍使用本地存储。"""
+    """按后端能力注册记忆工具，仅本地后端提供纠错工具。"""
     from ..memory import ExternalMemoryBackend
 
     if manager is None:
@@ -179,13 +179,12 @@ def create_memory_tools(manager: Any, llm: Any = None) -> list[Tool]:
         if manager.backend_type == "memsense":
             tools.extend(MemsenseMemoryMutationTool(manager, operation) for operation in ("write", "edit")
                          if operation in manager.capabilities)
-        corrections = manager.corrections
-    else:
-        tools = [MemoryReadTool(manager), MemoryWriteTool(manager, llm), MemorySearchTool(manager)]
-        corrections = manager
-    tools.extend([MemoryListCorrectionsTool(corrections), MemoryWriteCorrectionTool(corrections),
-                  MemorySupersedeCorrectionTool(corrections), MemoryDeleteCorrectionTool(corrections)])
-    return tools
+        return tools
+    return [
+        MemoryReadTool(manager), MemoryWriteTool(manager, llm), MemorySearchTool(manager),
+        MemoryListCorrectionsTool(manager), MemoryWriteCorrectionTool(manager),
+        MemorySupersedeCorrectionTool(manager), MemoryDeleteCorrectionTool(manager),
+    ]
 
 
 def is_memory_tool(tool: Any) -> bool:
