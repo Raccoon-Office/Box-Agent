@@ -48,6 +48,9 @@ wire contract:
 - [Host progress events](integration/host-progress-events.md): sub-agent, plan,
   todo, goal, and other structured tool activity; session correlation for model
   requests and MCP tool calls.
+- [MCP Apps and session recovery](integration/mcp-apps.md): host integration,
+  ordinary MCP tool session recovery and status notifications (`mcp_loader.py`,
+  ACP MCP status handling).
 - [Artifact protocol](ARTIFACT_PROTOCOL.md): generated file discovery and host
   rendering.
 - [Action Hint protocol](ACTION_HINT_PROTOCOL.md): model-generated navigation
