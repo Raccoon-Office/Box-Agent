@@ -7103,10 +7103,10 @@ class BoxACPAgent:
                             )
                             if not user_visible:
                                 continue
-                            await self._send(
-                                session_id, turn_id,
-                                update_agent_message(text_block(_injected_marker(text, injection_id))),
-                            )
+                            update = update_agent_message(text_block(_injected_marker(text, injection_id)))
+                            if injection_id:
+                                update.field_meta = {"inputStatus": {"injectionId": injection_id, "status": "injected"}}
+                            await self._send(session_id, turn_id, update)
 
                         case StepEnd(step=s, elapsed_seconds=el, total_elapsed_seconds=tot):
                             log.debug("step/end", session_id=session_id, step=s, duration_ms=int(el * 1000), total_ms=int(tot * 1000))
