@@ -153,6 +153,17 @@ def test_dynamic_method_uses_box_native_tools_and_common_media_fallback():
     assert "capability-policy.md" in dynamic
 
 
+def test_bundled_image_inspection_instructions_use_the_public_tool_arguments():
+    contract = (SUITE / "skills/sn-ppt-standard/references/box-agent-tool-contract.md").read_text()
+    assert "inspect_images(image_paths=[...], question=...)" in contract
+    for path in (SUITE / "skills").rglob("*.md"):
+        text = path.read_text()
+        for arguments in re.findall(r"\binspect_images\(([^)]*)\)", text):
+            assert set(re.findall(r"(\w+)\s*=", arguments)) == {"image_paths", "question"}, path
+    assert "IMAGE_NATIVE_UNSUPPORTED" not in contract
+    assert "`proxy`" not in contract
+
+
 def _sync_function():
     namespace = runpy.run_path(str(REPO / "scripts/sync_presentation_suite.py"))
     return namespace["sync_suite"]
@@ -166,6 +177,7 @@ def source_repo(tmp_path, monkeypatch):
     monkeypatch.setitem(sync.__globals__, "_host_playwright_overlay", lambda _, data: data)
     monkeypatch.setitem(sync.__globals__, "_host_chromium_preparation_overlay", lambda _, data: data)
     monkeypatch.setitem(sync.__globals__, "_image_inspection_recovery_overlay", lambda _, data: data)
+    monkeypatch.setitem(sync.__globals__, "_image_inspection_question_overlay", lambda _, data: data)
     monkeypatch.setitem(sync.__globals__, "_windows_compat_overlay", lambda _, data: data)
     monkeypatch.setitem(sync.__globals__, "_canvas_dimensions_overlay", lambda _, data: data)
     repo = tmp_path / "upstream"

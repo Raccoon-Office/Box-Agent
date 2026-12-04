@@ -63,7 +63,7 @@ Box-Agent 子任务执行自身可用的 `generate_image`、`inspect_images` 与
    python "$SKILL_ROOT/scripts/image_cutout.py" cutout "$DECK_DIR" --asset assets/<file>
    ```
 
-   `auto` 会依次选择保留 Alpha、清除边缘连通的棋盘格/纯色背景或 GrabCut 主体分割。复杂画面由父级在看过原图后用 `--subject-box x,y,w,h` 提供 0–1 归一化主体范围。生成后父级再次对 `*-cutout.png` 运行 `python "$SKILL_ROOT/scripts/image_cutout.py" inspect "$DECK_DIR" --asset assets/<name>-cutout.png`，并用 `inspect_images(strategy="native")` 查看最终文件；只有 `meaningful_alpha: true`，且确认主体完整、边缘无明显白边/锯齿、没有把棋盘格当透明、也没有残留大块背景，才可把该素材标为 `ready`。任务要求透明元素时，普通 RGB/RGBA 全不透明图片不得返回 `ready`；不合格则换更易分离的真图或重生隔离主体，不把失败抠图交给 Slide。
+   `auto` 会依次选择保留 Alpha、清除边缘连通的棋盘格/纯色背景或 GrabCut 主体分割。复杂画面由父级在看过原图后用 `--subject-box x,y,w,h` 提供 0–1 归一化主体范围。生成后父级再次对 `*-cutout.png` 运行 `python "$SKILL_ROOT/scripts/image_cutout.py" inspect "$DECK_DIR" --asset assets/<name>-cutout.png`，并用 `inspect_images` 查看最终文件；只有 `meaningful_alpha: true`，且确认主体完整、边缘无明显白边/锯齿、没有把棋盘格当透明、也没有残留大块背景，才可把该素材标为 `ready`。任务要求透明元素时，普通 RGB/RGBA 全不透明图片不得返回 `ready`；不合格则换更易分离的真图或重生隔离主体，不把失败抠图交给 Slide。
 5. 每个候选路径确定后，先把语义素材 ID 与图片分组写入台账：
 
    ```bash

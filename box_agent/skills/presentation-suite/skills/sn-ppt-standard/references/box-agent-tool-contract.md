@@ -34,18 +34,18 @@
 | 旧 harness 写法 | Box-Agent 写法 |
 | --- | --- |
 | `terminal(command, ...)` | 父级 `bash(command, timeout)`；不用旧 `workdir/background` 参数 |
-| `vision_analyze(image_url, question)` | `inspect_images(image_paths=[...], instruction=..., strategy="native")` |
+| `vision_analyze(image_url, question)` | `inspect_images(image_paths=[...], question=...)` |
 | `image_generate(prompt, aspect_ratio)` | `generate_image(prompt, output_path, size, watermark=false)` |
 | `delegate_task(...)` | `sub_agent(title, task, required_tools, files, write_scope, budget)` |
 
-视觉模型优先使用 `strategy="native"`，让当前角色直接看新鲜像素。只有工具明确返回 `IMAGE_NATIVE_UNSUPPORTED` 时才改用 `proxy`，并在交接中标明这是代理视觉结论。HTML/CSS 修改后必须先重渲再看。
+HTML/CSS 修改后必须先重渲再看。
 
 ### 视觉检查分批（PPT Skill）
 
-- 每次模型响应最多调用一次 `inspect_images`，每批最多 4 张图；工具的通用上限不改变本 Skill 的分批上限。不得在同一响应中并行发出多个 `inspect_images` 调用（包括多个 `native` 调用）来规避限制。
+- 每次模型响应最多调用一次 `inspect_images`，每批最多 4 张图；工具的通用上限不改变本 Skill 的分批上限。不得在同一响应中并行发出多个 `inspect_images` 调用来规避限制。
 - 等待本批工具实际返回，并由模型看图形成检查结论后，先记录已覆盖页码或素材 ID、发现的问题和待检查清单，再在后续模型响应中检查下一批；工具调用成功或图片已附加都不等于已看图。
 - 保留原有总览/联系表与逐页细查流程；总览不能替代逐页细查。按原验收要求覆盖全部页面和待检素材，遗漏、失败或修改后尚未复看的页面不能标为检查完成。
-- `REQUEST_BODY_TOO_LARGE` 表示失败请求中的图片未被模型看到，不增加已覆盖清单，不得宣称本批或整册检查完成。保持原图质量，将失败批次缩小为 2 张、必要时 1 张后顺序重试；不得降低图片质量、跳过页面，也不得仅为绕过请求字节限制改用 `proxy`。单张仍超限时按待验收项读取相关高清局部，记录已检查区域及尚未检查区域；局部检查不能冒称整页已覆盖，只有原验收要求的区域与内容全部核验才标记页面完成。无法完成覆盖时保留未完成状态、错误与待检清单，如实报告阻塞。
+- `REQUEST_BODY_TOO_LARGE` 表示失败请求中的图片未被模型看到，不增加已覆盖清单，不得宣称本批或整册检查完成。保持原图质量，将失败批次缩小为 2 张、必要时 1 张后顺序重试；不得降低图片质量、跳过页面。单张仍超限时按待验收项读取相关高清局部，记录已检查区域及尚未检查区域；局部检查不能冒称整页已覆盖，只有原验收要求的区域与内容全部核验才标记页面完成。无法完成覆盖时保留未完成状态、错误与待检清单，如实报告阻塞。
 - `IMAGE_REQUEST_FAILED` 的 `category=timeout` 是视觉服务请求超时，不等于图片或页面损坏。对同一批最多自动重试一次；重试前把每张图降到 1024px 长边，并将批次限制为 2 张，必要时 1 张。仍超时、服务不支持图片或请求参数无效时，立即把该批标记为 `visual_unverified`，停止重复视觉请求。
 - 视觉降级的判定顺序固定为：按实际已有产物检查页面存在/非空、页数与顺序、HTML 自检、文本/占位符和必要资源；仅对实际已存在的 PPTX 检查包结构，不为补齐这项检查而导出新文件。确定性硬门失败的产物不得声称可用；检查通过的现有 HTML 以 `partial` 保留，并记录 `visual_unverified`、warning、未检查页/区域清单与原始错误。没有 `status: ready`、`final_pixels_inspected: yes`、`remaining: none` 的最终合同就不启动新的 PPTX 导出，不伪填 PASS 或使用 `--force`；已有 PPTX 只如实报告其存在、结构检查和验收状态，不把包结构通过等同视觉通过。正常导出和质量门不变。
 - 检查范围由 Slide / Review 方法确定：首次诊断覆盖完整要求，修复复验沿用原问题并查回归，最终全册像素覆盖不能省；不把每次复验重开为一轮全册诊断。同一批服务超时最多一次降采样重试。达到 3 次 Review 或任一页组 2 次返修后停止返工；需恢复已有验证版时按 Review 方法重新待审并检查最终像素，不在最终看图之后另跑 build。未看完的范围保留 visual_unverified，不写 PASS；禁止因低置信度审美建议继续重渲染。
@@ -112,7 +112,7 @@ python "<SKILL_ROOT>/scripts/serper_images.py" fetch --url '<图片直链>' --ro
 静态新建仍先完成 `deck.py prepare`、素材验收、catalog ready 状态与实际路径/crop 合同回填；`prepare` 不代替素材验收。随后由主 Agent 完成闭环：
 
 1. 主 Agent 连续制作一批页面；实际委派的 Slide 则写完自己 `write_scope` 内的全部首稿，一次返回全部待渲染页码。
-2. 父级运行 `render.py --batch`，使用成功回执 `images` 中本批实际 PNG，按 `next_instructions`（Slide §3）的首次检查或修复复验范围调用 `inspect_images(image_paths=[...], instruction=..., strategy="native")`。一次响应只提交本契约允许的一批，模型实际形成页码/问题结论后才继续；回执不是看图通过。
+2. 父级运行 `render.py --batch`，使用成功回执 `images` 中本批实际 PNG，按 `next_instructions`（Slide §3）的首次检查或修复复验范围调用 `inspect_images(image_paths=[...], question=...)`。一次响应只提交本契约允许的一批，模型实际形成页码/问题结论后才继续；回执不是看图通过。
 3. 有硬伤时一次汇总新鲜像素证据和精确问题，所有写页子任务返回后由主 Agent 集中修复；子任务未返回前不改其页面或共享 CSS。遵守根 Skill 规定的修复预算，不因执行者变化重置次数。
 4. 制作期重渲复看完成后进入根 Skill 阶段 5，先执行下方 `review-prep`，再按成功回执 `next_instructions` 指向的 `subagents/review.md` 执行正式 Review。正式 Review 与最终验收是同一轮，不先独立 Review 一遍；修复与复验顺序只按该方法。最终全册像素、播放器、原账本合同和 Standard exporter 均保留；命令不代替 Review 或 Entry 验收，不因此新增子任务。
 

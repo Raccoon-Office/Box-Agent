@@ -159,17 +159,9 @@ class FixtureLLM:
             ])
             return
         if not has_results and mode in {"budget", "nested"}:
-            yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
-                call("tool_search", {"tool_names": ["sub_agent"]}, 0),
-            ])
-            return
-        if mode in {"budget", "nested"} and len(results) == 1 and results[0].name == "tool_search":
-            descriptor, = json.loads(results[0].content)["activated"]
             required = "fixture_nested" if mode == "nested" else "fixture_count"
             yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
-                call("call_tool", {"tool_ref": descriptor["tool_ref"], "arguments_json": json.dumps({
-                    "task": f"fixture-leaf {index}", "required_tools": [required],
-                })}, index)
+                call("sub_agent", {"task": f"fixture-leaf {index}", "required_tools": [required]}, index)
                 for index in range(2)
             ])
             return

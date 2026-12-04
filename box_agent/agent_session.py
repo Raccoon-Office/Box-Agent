@@ -104,14 +104,6 @@ class AgentSession:
         self._external_run_cleanup: asyncio.Future | None = None
         self._active_events: Any = None
         self._active_activation: Any = None
-        self._sync_image_context_profile()
-
-    def _sync_image_context_profile(self) -> None:
-        image_ctx = getattr(self.agent, "image_context", None)
-        if image_ctx is not None and hasattr(image_ctx, "pin_small_turn_uploads"):
-            image_ctx.pin_small_turn_uploads = (
-                not self.utility_session and self.execution_profile == "deep"
-            )
 
     @property
     def run_handle(self) -> AgentRunHandle:
@@ -307,8 +299,6 @@ class AgentSession:
         """Bind session state before applying explicit host turn overrides."""
         from .memory import MemoryManager
 
-        self._sync_image_context_profile()
-
         values = {
             "summary_llm": self.summary_llm,
             "is_cancelled": lambda: self.cancelled,
@@ -359,7 +349,6 @@ class AgentSession:
         activation = None
         primary_error = None
         try:
-            self._sync_image_context_profile()
             effective_options = options if options is not None else self.build_run_options()
             if self.plugin_session is not None:
                 from .kernel.ports import KernelServices

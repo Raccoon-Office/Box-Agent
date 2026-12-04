@@ -39,7 +39,7 @@ from .events import (
 )
 from .context_resources import ContextResourceLedger
 from .config import AgentConfig, ImageContextConfig, ToolLimitsConfig
-from .image_context import ImageContext
+from .image_context import ImageContext, append_image_notices
 from .llm import LLMClient
 from .logger import AgentLogger
 from .project_context import WORKSPACE_STATEMENT_PREFIX
@@ -627,8 +627,8 @@ class Agent:
         if self.mcp_tool_exposure is not None:
             discovery_instructions = (
                 "Search results contain complete input_schema and tool_ref descriptions. "
-                "Use tool_search for query_jsonl, sub_agent, create_scheduled_task, read_video, "
-                "inspect_images, read_email and extract_email_attachment when needed. "
+                "Use tool_search for query_jsonl, create_scheduled_task, read_video, "
+                "read_email and extract_email_attachment when needed. "
                 "Call discovered tools through `call_tool` with that tool_ref and an "
                 "arguments_json string containing an object matching input_schema. "
                 "Do not call discovered names directly. Tool definitions remain fixed; "
@@ -1119,14 +1119,27 @@ class Agent:
             if refs:
                 if self.session_log is None:
                     raise ValueError("Image continuation requires a session-owned image store")
+                notices = []
                 for ref in refs:
                     if ref.get("active", True) and not ref.get("evicted"):
                         try:
                             self.image_context.store.load_block(ref)
                         except (OSError, ValueError):
                             ref.update(active=False, evicted=True, evictionReason="missing_or_corrupt_file")
-                    if ref.get("evictionReason") in {"missing_or_corrupt_file", "persistence_failed"}:
-                        seeded.content += "\n" + self.image_context._notice(ref, ref["evictionReason"])
+                    if ref.get("evicted"):
+                        notices.append(self.image_context._notice(ref, ref.get("evictionReason", "unavailable")))
+                if notices:
+                    seeded.content = append_image_notices(seeded.content, notices)
+                omitted = tuple(ref["imageId"] for ref in refs if ref.get("evicted"))
+                if omitted:
+                    seeded.removed_image_ids = omitted
+                active = [ref for ref in refs if ref.get("active", True) and ref.get("eligible", True)
+                          and not ref.get("evicted")]
+                if active:
+                    from .input_preparation import prepare_user_input
+                    facts, _ = prepare_user_input(seeded.content, self.workspace_dir)
+                    facts["images"] = active
+                    seeded.input_facts = facts
                 self.session_log.queue_message_images(seeded, refs)
                 self.image_context.add_references(refs)
             self.messages.append(seeded)

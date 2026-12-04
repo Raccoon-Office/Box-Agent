@@ -26,10 +26,11 @@ video. Remote video URLs and native video-model APIs are outside this version.
   frame timestamp (which may precede the requested start).
   Sampling may miss rapid events or small text. Reread a narrower interval for
   details. The tool does not claim continuous video coverage.
-- `strategy` has the same `native` / `proxy` meanings as `inspect_images`. Native
-  frames use the existing image retention policy; proxy analysis uses a vision
-  model and returns written findings. The main model may be text-only when a
-  vision proxy is configured. Proxy calls follow the session's thinking setting.
+- `read_video` accepts an optional `strategy`. Native frames follow the session's
+  image retention policy. Proxy analysis returns written findings and follows the
+  session's thinking setting. By default, the runtime delivers frames natively
+  when the main model declares image input support and uses the configured vision
+  proxy otherwise.
 - This version runs in the main session. Sub-agent delegation is rejected until
   native image delivery can be bound to the child model rather than the parent.
 

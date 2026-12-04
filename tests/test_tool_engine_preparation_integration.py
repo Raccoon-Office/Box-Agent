@@ -47,10 +47,10 @@ async def test_v2_desktop_tools_are_callable_after_discovery_without_growing_the
     # A Skill hint must not eagerly reintroduce JSONL in v2.
     agent.local_tool_exposure.require_tools(("query_jsonl",))
     first = engine.prepare_tools()
-    names = {"query_jsonl", "sub_agent", "create_scheduled_task", "read_video", "inspect_images",
+    names = {"query_jsonl", "create_scheduled_task", "read_video",
              "read_email", "extract_email_attachment"}
     assert names.isdisjoint(first.targets)
-    assert {"tool_search", "call_tool", "bash", "execute_code"} <= first.targets.keys()
+    assert {"tool_search", "call_tool", "bash", "execute_code", "inspect_images", "sub_agent"} <= first.targets.keys()
     assert all(json.loads(item).get("name") not in names for item in exposure.pending_bootstrap_descriptions())
 
     for name in sorted(names):

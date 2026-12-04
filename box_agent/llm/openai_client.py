@@ -28,13 +28,12 @@ from ..tools.argument_limits import (
 from ..tools.base import tool_call_name_variants
 from .base import LLMClientBase
 from .image_payload import (
-    HOSTED_MAX_REQUEST_BODY_BYTES,
+    MAX_IMAGE_CONTEXT_BODY_BYTES,
     RequestBodyTooLargeError,
     inspect_image_request,
     prepare_image_request,
     validate_image_request,
 )
-from ..client_info import should_attach_client_headers
 from ..session_trace import emit_session_trace
 from .error_messages import gateway_rate_limit, is_gateway_chat_url, is_retryable_llm_error
 from .debug_logging import (
@@ -718,8 +717,8 @@ class OpenAIClient(LLMClientBase):
             reasoning_effort_when_disabled: Endpoint override for dialects that
                 normally send "none" when thinking is disabled. "low" reduces
                 reasoning; it does not guarantee that reasoning is disabled.
-            max_request_body_bytes: Endpoint body limit with 5% headroom. None
-                defaults to 10 MB for the hosted gateway and no cap elsewhere.
+            max_request_body_bytes: Optional lower endpoint limit. The complete request
+                defaults to a maximum of 30 MB.
         """
         super().__init__(
             api_key, api_base, model, retry_config,
@@ -727,9 +726,8 @@ class OpenAIClient(LLMClientBase):
         )
         if max_request_body_bytes is not None and (type(max_request_body_bytes) is not int or max_request_body_bytes <= 0):
             raise ValueError("max_request_body_bytes must be a positive integer or null")
-        self.max_request_body_bytes = (max_request_body_bytes if max_request_body_bytes is not None
-                                       else HOSTED_MAX_REQUEST_BODY_BYTES if should_attach_client_headers(api_base)
-                                       else None)
+        self.max_request_body_bytes = min(max_request_body_bytes or MAX_IMAGE_CONTEXT_BODY_BYTES,
+                                          MAX_IMAGE_CONTEXT_BODY_BYTES)
         self.max_output_tokens = max_output_tokens
         # One-shot override applied to the next request only. The agent loop
         # sets this before retrying a truncated turn so the model has more

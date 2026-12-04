@@ -136,7 +136,7 @@ class Message(BaseModel):
     PROJECTION_METADATA: ClassVar[frozenset[str]] = frozenset({
         "host_connector_status", "earlier_user_messages", "skill_compaction_ranges",
         "compaction_node", "summary_body", "summary_visible_from", "summary_latest_full",
-        "fallback_user_count", "omitted_ranges", "user_browser_tab",
+        "fallback_user_count", "omitted_ranges", "user_browser_tab", "image_followup", "removed_image_ids",
     })
     role: str  # "system", "user", "assistant", "tool"
     source: Literal["user", "runtime"] = Field(default="user", exclude=True)
@@ -150,6 +150,9 @@ class Message(BaseModel):
     # Semantic tool projections and delivery diagnostics have already been
     # bounded. Preserve their first-send budget decision across Session Log replay.
     tool_result_budget_exempt: bool | None = None
+    # Recovery data for the interval between a completed image read and
+    # the end of its tool batch. Contains text and occurrence IDs only.
+    image_followup: list[dict[str, Any]] | None = None
     # Reconstructed from the main request/header sequence on replay. A provider
     # may have received this result even when no assistant reply was committed.
     _tool_result_submitted: bool = PrivateAttr(default=False)
@@ -165,6 +168,8 @@ class Message(BaseModel):
     # Durable original input and resource associations; only ContextEngine
     # derives the provider view. Older messages have no such record.
     input_facts: dict[str, Any] | None = None
+    # Image notices recorded on historical user messages without input_facts.
+    removed_image_ids: tuple[str, ...] | None = None
     # Original user texts carried across compaction boundaries by the Session Log.
     # Only the bounded rendering in content is sent to the model.
     earlier_user_messages: list[str] | None = None

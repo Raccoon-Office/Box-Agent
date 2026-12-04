@@ -248,10 +248,10 @@ class ExternalMemoryConfig(BaseModel):
 
 
 class ImageContextConfig(BaseModel):
-    """Shared retention policy for durable image occurrences."""
+    """Optional explicit retention limits, in addition to the full request size."""
 
-    keep_rounds: int = Field(default=3, gt=0, strict=True)
-    max_encoded_bytes: int = Field(default=10 * 1024 * 1024, gt=0, strict=True)
+    keep_rounds: int | None = Field(default=None, gt=0, strict=True)
+    max_encoded_bytes: int | None = Field(default=None, gt=0, strict=True)
 
 
 class DesktopMemoryConfig(BaseModel):

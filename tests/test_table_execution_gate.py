@@ -118,10 +118,10 @@ async def test_discovered_executor_cannot_bypass_gate_through_call_tool(tmp_path
     from box_agent.tools.mcp_tool_search import MCPToolExposureManager, ToolSearchTool
     from box_agent.tools.tool_call_tool import CallTool
     from box_agent.tools import local_tool_exposure
-    monkeypatch.setattr(local_tool_exposure, "DISCOVERABLE_LOCAL_NAMES",
-                        local_tool_exposure.DISCOVERABLE_LOCAL_NAMES | {"sub_agent"})
+    monkeypatch.setattr(local_tool_exposure, "V2_DISCOVERABLE_LOCAL_NAMES",
+                        local_tool_exposure.V2_DISCOVERABLE_LOCAL_NAMES | {"execute_code"})
     validator, _, path = await setup_gate(tmp_path)
-    executor = Executor("sub_agent")
+    executor = Executor("execute_code")
     catalog, active = MCPToolCatalog(), OrderedDict()
     search = ToolSearchTool(catalog, active)
     exposure = MCPToolExposureManager(catalog, active)
@@ -151,6 +151,6 @@ async def test_discovered_executor_cannot_bypass_gate_through_call_tool(tmp_path
         tools=tools, max_steps=5, workspace_dir=str(tmp_path), tool_exposure_manager=exposure,
     )]
     results = {e.tool_call_id: e for e in events if isinstance(e, ToolCallResult)}
-    assert results["2"].tool_name == "sub_agent" and not results["2"].success
+    assert results["2"].tool_name == "execute_code" and not results["2"].success
     assert "TABLE_VALIDATION_REQUIRED_BEFORE_EXECUTION" in results["2"].error
     assert results["4"].success and executor.calls == 1

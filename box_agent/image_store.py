@@ -39,6 +39,7 @@ class ImageRef(TypedDict, total=False):
     sourceLabel: str
     sourceFileSha256: str
     eligible: bool
+    anchored: bool
     active: bool
     evicted: bool
     evictionReason: str
@@ -58,7 +59,8 @@ class SessionImageStore:
     def __init__(self, directory: Path) -> None:
         self.directory = Path(directory)
 
-    def _path(self, reference: Mapping[str, Any]) -> Path:
+    def path_for(self, reference: Mapping[str, Any]) -> Path:
+        """Return the archive path identified by canonical session metadata."""
         if not isinstance(reference, Mapping):
             raise ValueError("invalid session image reference")
         digest = reference.get("sha256")
@@ -71,7 +73,10 @@ class SessionImageStore:
         expected = f"images/{digest}.{extension}"
         if reference.get("contentRef") != expected:
             raise ValueError("invalid session image path")
-        target = self.directory / f"{digest}.{extension}"
+        return self.directory / f"{digest}.{extension}"
+
+    def _path(self, reference: Mapping[str, Any]) -> Path:
+        target = self.path_for(reference)
         if self.directory.is_symlink() or target.is_symlink():
             raise ValueError("session image paths must not be symbolic links")
         return target

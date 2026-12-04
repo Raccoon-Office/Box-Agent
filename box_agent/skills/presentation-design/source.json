@@ -2,6 +2,7 @@
   "version": "0.6.9",
   "release_manifest_sha256": "f426e5deacf74abe69c64ef6501b09acaf22ea095c8f9c78fc17c2efa04a72c0",
   "integration_overrides": [
+    "skills/sn-ppt-design-entry/SKILL.md",
     "skills/sn-ppt-design-entry/requirements.txt",
     "skills/sn-ppt-design-tools/scripts/fetch_image.py",
     "skills/sn-ppt-design-tools/scripts/image_generate.py",

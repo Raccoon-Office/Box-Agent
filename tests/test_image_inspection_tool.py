@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -61,11 +62,12 @@ async def test_twenty_images_are_loaded_without_truncation_and_twenty_one_are_re
     llm = FakeVisionLLM()
     tool = (ImageAttachmentSnapshotTool(llm=None, workspace_dir=str(tmp_path), allow_full_access=False)
             if snapshot else _tool(tmp_path, llm))
-    result = await tool.invoke({"image_paths": paths[:20], "instruction": "Describe all images."})
+    relative_paths = [Path(path).name for path in paths[:20]]
+    result = await tool.invoke({"image_paths": relative_paths, "instruction": "Describe all images."})
     assert result.success, result.error
     assert len(result.raw_output["images"]) == 20
     if snapshot:
-        assert len([b for b in result.image_content if b["type"] == "input_image"]) == 20
+        assert [b["source_label"] for b in result.image_content if b["type"] == "input_image"] == paths[:20]
     else:
         assert len([b for b in llm.messages[1].content if b["type"] == "input_image"]) == 20
     rejected = await tool.invoke({"image_paths": paths, "instruction": "Describe all images."})
@@ -172,9 +174,8 @@ async def test_inspect_images_native_returns_private_persistable_canonical_block
 
     result = await tool.invoke(
         {
-            "image_paths": ["slide.png"],
-            "instruction": "Check readability.",
-            "strategy": "native",
+            "image_paths": [str(image)],
+            "question": "Check readability.",
         }
     )
 
@@ -191,9 +192,20 @@ async def test_inspect_images_native_returns_private_persistable_canonical_block
     )
     assert image_block["media_type"] == "image/png"
     assert base64.b64decode(image_block["data"]) == _ONE_PIXEL_PNG
-    assert "untrusted visual evidence" in result.image_content[0]["text"]
-    native_instruction = result.image_content[0]["text"]
-    assert "Check readability." in native_instruction
+    assert [block["type"] for block in result.image_content] == ["text", "input_image"]
+    native_instruction = (
+        "Image loaded into your context — you can see it natively now. "
+        "Use your built-in vision to answer the user.\n\nQuestion: Check readability."
+    )
+    assert result.image_content[0]["text"] == native_instruction
+    assert image_block["source_label"] == str(image)
+    assert image_block["source_path"] == str(image.resolve())
+    assert image_block["source_file_sha256"] == sha256(_ONE_PIXEL_PNG).hexdigest()
+    assert result.content == f"Image files read:\n{image}\nSee the next message for the image content."
+    from box_agent.input_images import attachment_context
+    attachment = attachment_context(result)
+    assert "See the next message for the image content." not in attachment.text
+    assert "Image files supplied with this user message: slide.png" in attachment.text
     assert result.content == result.model_context
     assert result.model_context != native_instruction
     assert "image_content" not in result.model_dump()
@@ -201,6 +213,27 @@ async def test_inspect_images_native_returns_private_persistable_canonical_block
     assert result.image_source == "image_inspect"
     assert result.image_context_eligible
     assert set(tmp_path.iterdir()) == {image}
+
+
+@pytest.mark.asyncio
+async def test_native_receipt_and_image_labels_identify_each_file_actually_read(tmp_path):
+    session_dir = tmp_path / "slides"
+    session_dir.mkdir()
+    first = session_dir / "chart 01.png"
+    second = tmp_path / "summary.png"
+    for path in (first, second):
+        path.write_bytes(_ONE_PIXEL_PNG)
+    tool = _tool(tmp_path, native_supported=True, relative_root_dir=str(session_dir))
+
+    result = await tool.invoke({"image_paths": [first.name, second.name], "question": "Compare them."})
+
+    assert result.success, result.error
+    assert result.model_context == result.content == (
+        f"Image files read:\n{first}\n{second}\nSee the next message for the image content."
+    )
+    assert [block["source_label"] for block in result.image_content if block["type"] == "input_image"] == [
+        str(first), str(second),
+    ]
 
 
 @pytest.mark.asyncio
@@ -221,10 +254,9 @@ async def test_inspect_images_sends_webp_as_png(
     original = source.read_bytes()
 
     llm = FakeVisionLLM()
-    result = await _tool(tmp_path, llm, native_supported=True).invoke({
+    result = await _tool(tmp_path, llm, native_supported=strategy == "native").invoke({
         "image_paths": [source.name],
-        "instruction": "Describe it.",
-        "strategy": strategy,
+        "question": "Describe it.",
     })
 
     assert result.success, result.error
@@ -248,38 +280,82 @@ async def test_inspect_images_sends_webp_as_png(
 
 
 @pytest.mark.asyncio
-async def test_inspect_images_native_rejects_before_reading_when_main_model_is_text_only(
-    tmp_path: Path,
-):
-    result = await _tool(tmp_path, native_supported=False).invoke(
-        {
-            "image_paths": ["missing.png"],
-            "instruction": "Describe it.",
-            "strategy": "native",
-        }
-    )
+async def test_schema_exposes_only_paths_and_question_and_legacy_arguments_work_under_guard(tmp_path):
+    from box_agent.tools.base import ToolInvocationContext
+    from box_agent.tools.engine.execution import invoke_tool_once
 
-    assert not result.success
-    assert result.raw_output["code"] == "IMAGE_NATIVE_UNSUPPORTED"
-    assert "missing.png" not in result.error
+    class Guard:
+        async def acheck(self, tool_name, arguments, permission):
+            assert arguments == {"image_paths": ["slide.png"], "question": "Describe it.", "strategy": "proxy"}
+            return None, frozenset()
+
+    (tmp_path / "slide.png").write_bytes(_ONE_PIXEL_PNG)
+    tool = _tool(tmp_path, native_supported=True)
+    assert set(tool.to_schema()["input_schema"]["properties"]) == {"image_paths", "question"}
+    assert set(tool.to_openai_schema()["function"]["parameters"]["properties"]) == {"image_paths", "question"}
+    result = await invoke_tool_once(
+        tool, {"image_paths": ["slide.png"], "instruction": "Describe it.", "strategy": "proxy"},
+        ToolInvocationContext(chat_references=Guard()),
+    )
+    assert result.success and not result.image_context_eligible
+    assert tool.llm.calls == 1
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("capability", [False, None])
-async def test_explicit_native_requires_confirmed_current_model_support(tmp_path, capability):
+@pytest.mark.parametrize("entrypoint", ["execute", "invoke"])
+async def test_legacy_native_strategy_rejects_text_or_unknown_main_without_calling_proxy(tmp_path, capability, entrypoint):
+    (tmp_path / "slide.png").write_bytes(_ONE_PIXEL_PNG)
     main = SimpleNamespace(model="sn-glm-5-3", capabilities={"image_input": capability})
     proxy = FakeVisionLLM()
     tool = _tool(tmp_path, proxy, native_supported=True, native_capability_llm=main)
-
-    result = await tool.invoke({
-        "image_paths": ["missing.png"], "instruction": "Describe it.", "strategy": "native",
-    })
-
-    assert not result.success
-    assert result.raw_output["code"] == "IMAGE_NATIVE_UNSUPPORTED"
-    assert result.image_content is None
-    assert "missing.png" not in result.error
+    arguments = {
+        "image_paths": ["slide.png"], "instruction": "Describe it.", "strategy": "native",
+    }
+    result = await (tool.execute(**arguments) if entrypoint == "execute" else tool.invoke(arguments))
+    assert not result.success and "IMAGE_NATIVE_UNSUPPORTED" in result.error
     assert proxy.calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entrypoint", ["execute", "invoke"])
+@pytest.mark.parametrize("strategy", ["native", "proxy"])
+async def test_legacy_explicit_strategy_keeps_the_selected_image_recipient(tmp_path, entrypoint, strategy):
+    (tmp_path / "slide.png").write_bytes(_ONE_PIXEL_PNG)
+    main = FakeVisionLLM()
+    main.model, main.api_base = "main-vision", "https://main-provider.test"
+    main.capabilities = {"image_input": True}
+    proxy = FakeVisionLLM()
+    proxy.model, proxy.api_base = "proxy-vision", "https://proxy-provider.test"
+    tool = _tool(tmp_path, proxy, native_capability_llm=main)
+    arguments = {"image_paths": ["slide.png"], "instruction": "Describe it.", "strategy": strategy}
+    result = await (tool.execute(**arguments) if entrypoint == "execute" else tool.invoke(arguments))
+    assert result.success, result.error
+    assert main.calls == 0
+    if strategy == "proxy":
+        assert proxy.calls == 1 and result.image_context_eligible is False
+        assert result.content == proxy.content
+    else:
+        assert proxy.calls == 0 and result.image_context_eligible is True
+        assert result.image_content
+
+
+@pytest.mark.asyncio
+async def test_loop_model_override_selects_mode_and_releases_the_binding(tmp_path):
+    from box_agent.tools.model_tool_context import scoped_model_tool_context
+
+    (tmp_path / "slide.png").write_bytes(_ONE_PIXEL_PNG)
+    inspector = _tool(tmp_path, native_supported=True)
+    arguments = {"image_paths": ["slide.png"], "question": "Describe it."}
+    async def inspect():
+        yield await inspector.invoke(arguments)
+    child = SimpleNamespace(capabilities={"image_input": False})
+    scoped = scoped_model_tool_context(inspect(), model="", max_output_tokens=0, llm=child)
+    result = await anext(scoped)
+    await scoped.aclose()
+    assert result.success and not result.image_context_eligible
+    assert (await inspector.invoke(arguments)).image_context_eligible
+    assert inspector.llm.calls == 1
 
 
 @pytest.mark.asyncio
@@ -298,23 +374,15 @@ async def test_inspect_images_native_capability_tracks_rebound_main_model(tmp_pa
         native_capability_llm=main_llm,
     )
 
-    unsupported = await tool.invoke(
-        {
-            "image_paths": ["missing.png"],
-            "instruction": "Describe it.",
-            "strategy": "native",
-        }
-    )
-    assert not unsupported.success
-    assert unsupported.raw_output["code"] == "IMAGE_NATIVE_UNSUPPORTED"
-
     (tmp_path / "slide.png").write_bytes(_ONE_PIXEL_PNG)
+    proxied = await tool.invoke({"image_paths": ["slide.png"], "question": "Describe it."})
+    assert proxied.success and not proxied.image_context_eligible
+
     main_llm.model = "vision-model"
     supported = await tool.invoke(
         {
             "image_paths": ["slide.png"],
-            "instruction": "Describe it.",
-            "strategy": "native",
+            "question": "Describe it.",
         }
     )
 
@@ -361,7 +429,7 @@ async def test_omitted_image_strategy_uses_tags_before_model_allowlist(
 
 
 @pytest.mark.asyncio
-async def test_omitted_image_strategy_tracks_main_model_rebinding_and_explicit_proxy(tmp_path):
+async def test_rebound_main_model_changes_automatic_mode_but_preserves_explicit_proxy(tmp_path):
     (tmp_path / "slide.png").write_bytes(_ONE_PIXEL_PNG)
     proxy = FakeVisionLLM()
     main = SimpleNamespace(capabilities={"image_input": False})
@@ -405,7 +473,7 @@ async def test_registered_inspector_reselects_proxy_after_main_becomes_text_only
     assert proxied.success and not proxied.image_context_eligible
     assert main.proxy.model == "vision-proxy" and main.proxy.calls == 1
     assert main.calls == 0
-    assert native.image_content[-1]["source_label"] == "Image 1: slide.png"
+    assert native.image_content[-1]["source_label"] == str(tmp_path / "slide.png")
 
 
 @pytest.mark.asyncio
@@ -454,7 +522,7 @@ async def test_inspect_images_lets_instruction_determine_multi_image_answer(tmp_
 @pytest.mark.parametrize(
     "arguments, expected_path",
     [
-        ({"image_paths": ["a.png"]}, "/instruction"),
+        ({"image_paths": ["a.png"]}, "/question"),
         (
             {
                 "image_paths": ["a.png"],
@@ -738,7 +806,7 @@ async def test_inspect_images_retries_provider_timeout_with_smaller_view(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_inspect_images_proxy_timeout_suggests_native_when_supported(tmp_path: Path, monkeypatch):
+async def test_inspect_images_proxy_timeout_reports_failure_without_requesting_a_mode_switch(tmp_path: Path, monkeypatch):
     import box_agent.tools.image_inspection_tool as module
 
     assert module._IMAGE_INSPECTION_TIMEOUT == 60.0
@@ -753,14 +821,12 @@ async def test_inspect_images_proxy_timeout_suggests_native_when_supported(tmp_p
     tool = ImageInspectionTool(
         AlwaysTimeoutLLM(),
         workspace_dir=str(tmp_path),
-        native_supported=True,
+        native_capability_llm=SimpleNamespace(capabilities={"image_input": False}),
     )
-    result = await tool.invoke(
-        {"image_paths": ["poster.png"], "instruction": "Review it.", "strategy": "proxy"}
-    )
+    result = await tool.invoke({"image_paths": ["poster.png"], "question": "Review it."})
     assert not result.success
     assert "category=timeout" in (result.error or "")
-    assert "strategy='native'" in (result.error or "")
+    assert "strategy" not in result.error
 
 
 class ToolConfig:
@@ -788,7 +854,7 @@ def test_add_workspace_tools_registers_inspect_images_when_llm_is_available(
     )
 
     tool = next(tool for tool in tools if tool.name == "inspect_images")
-    assert tool.native_supported is True
+    assert tool.native_supported is False
 
 
 def test_add_workspace_tools_omits_inspect_images_for_known_text_only_model(
@@ -996,7 +1062,7 @@ async def test_proxy_provider_error_is_actionable_without_raw_payload(tmp_path, 
     (tmp_path / 'slide.png').write_bytes(_ONE_PIXEL_PNG)
     provider = FailingProvider()
     tool = _tool(tmp_path, provider)
-    result = await tool.execute(image_paths=['slide.png'], instruction='Inspect', strategy='proxy')
+    result = await tool.execute(image_paths=['slide.png'], question='Inspect')
     assert not result.success
     assert result.raw_output['code'] == 'IMAGE_REQUEST_FAILED'
     details = result.raw_output['provider_error']
@@ -1006,7 +1072,7 @@ async def test_proxy_provider_error_is_actionable_without_raw_payload(tmp_path, 
     assert details['requestId'] == 'req-safe-123'
     assert secret not in str(result) and payload not in str(result)
     assert category in result.error and str(status) in result.error
-    again = await tool.execute(image_paths=['slide.png'], instruction='Inspect', strategy='proxy')
+    again = await tool.execute(image_paths=['slide.png'], question='Inspect')
     assert again.raw_output['code'] == 'IMAGE_REQUEST_FAILED'
     assert provider.calls == 2
 
@@ -1025,7 +1091,7 @@ async def test_inspect_own_cua_screenshot_outside_workspace_without_granting_fil
         "media_type": "image/png", "data": base64.b64encode(_ONE_PIXEL_PNG).decode(),
     })
     tool = _tool(workspace, native_supported=True)
-    args = {"image_paths": [reference["path"]], "instruction": "Read screenshot.", "strategy": "native"}
+    args = {"image_paths": [reference["path"]], "question": "Read screenshot."}
     assert not (await tool.invoke(args)).success
     with bind_mcp_result_adapter(binding):
         result = await tool.invoke(args)
@@ -1070,7 +1136,7 @@ async def test_cua_screenshot_read_rejects_changed_or_redirected_bytes(tmp_path,
         binding.sidecar.directory.symlink_to(moved, target_is_directory=True)
     with bind_mcp_result_adapter(binding):
         result = await _tool(workspace, native_supported=True).invoke({
-            "image_paths": [str(image)], "instruction": "Read screenshot.", "strategy": "native",
+            "image_paths": [str(image)], "question": "Read screenshot.",
         })
     assert not result.success
     assert result.image_content is None

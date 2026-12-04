@@ -195,7 +195,7 @@ async def test_screenshot_return_path_can_be_reloaded_from_another_workspace(tmp
         native_supported=True,
     )
     loaded = await inspector.execute(
-        image_paths=[path], instruction="Inspect this screenshot", strategy="native",
+        image_paths=[path], question="Inspect this screenshot",
     )
     assert loaded.success, loaded.error
     assert any(b["type"] == "input_image" for b in loaded.image_content)

@@ -110,7 +110,7 @@ Box-Agent 的文件工具根可能是会话 workspace 下的 `output`，须以 `
    ```
 
    保留正文、表格、本地图片与内嵌图片。PDF 取图从 `raw_documents.json` 中的 `figure_index` 进入。它列出每页标题及明细路径。选中材料页后，明细提供原页上可见图片 F 编号、文字 T 编号、原文和位置。每张图的 `nearby_text` 列出附近文字编号，作者结合原页判断哪些属于图注。
-   - 用 `python "<ENTRY_SKILL_ROOT>/scripts/pdf_figures.py" sheet --index "<figure_index>" --page N --out "<DECK_DIR>/source_assets/pN.jpg"` 看带编号的原页。作者需辨认素材时，用 `inspect_images` 显式指定 `strategy="native"`。
+   - 用 `python "<ENTRY_SKILL_ROOT>/scripts/pdf_figures.py" sheet --index "<figure_index>" --page N --out "<DECK_DIR>/source_assets/pN.jpg"` 看带编号的原页。作者需辨认素材时，调用 `inspect_images(image_paths=[...], question=...)`，说明需要辨认的素材。
    - 独立原图用同一脚本的 `image --index ... --page N --ids F2 --out "<DECK_DIR>/assets/figure.png"`，保留原像素和透明层。说明、图例或单位在图外时，用 `region` 与对应的 F、T 编号一起导出。扫描页或矢量图可用编号页图上的 `--grid B2-D6` 选区；需要整页时省略选区。导出按材料与页码命名。同一选区已有可用文件时直接复用。
    解析结果含 `figure_index_warning` 时仍可读取正文并使用已提取的图片。
 4. **理解材料**：完整阅读原文、表格和图片索引，缓存相关图片说明，写入 `info_pack.json`。长材料可以分段读取，但不能只看开头。

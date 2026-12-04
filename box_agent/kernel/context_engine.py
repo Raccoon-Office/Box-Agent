@@ -593,7 +593,7 @@ def _validate_transient_followup_result(
                 success=False,
                 error=(
                     "IMAGE_NATIVE_UNSUPPORTED: the active model does not support image input; "
-                    "retry inspect_images with strategy='proxy'"
+                    "use inspect_images with an available vision proxy"
                 ),
                 raw_output={"code": "IMAGE_NATIVE_UNSUPPORTED"},
             ),
@@ -624,7 +624,7 @@ def _validate_transient_followup_result(
                     "TRANSIENT_FOLLOWUP_TOO_LARGE: image input would exceed the "
                     "request-only context budget "
                     f"({pending_token_estimate + estimate} > {budget} tokens); "
-                    "use strategy='proxy' or fewer images"
+                    "request fewer images"
                 ),
                 raw_output={
                     "code": "TRANSIENT_FOLLOWUP_TOO_LARGE",

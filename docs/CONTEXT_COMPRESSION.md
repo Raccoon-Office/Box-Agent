@@ -8,11 +8,10 @@ Box-Agent controls durable context growth at two boundaries:
 The two mechanisms are deliberately separate. Tool-result storage is lossless at the storage layer: the complete result remains on disk while the model keeps a bounded head-and-tail working preview plus the recovery path. Context summarization is lossy, so it runs later and preserves a bounded working set.
 
 Images use a session-owned attachment store and request-only projections.
-Uploads, native image inspection and persisted CUA screenshots share a retention
-policy: by default an occurrence remains available for three committed main-model
-inferences, subject to encoded-byte and provider request-body limits. Pixels stay
-outside durable message content; SessionLog records references and lifecycle
-metadata. See [Image context](IMAGE_CONTEXT.md) for the complete contract.
+Uploads, native image inspection and persisted CUA screenshots share a 30 MB
+request-body budget. Explicit legacy round or encoded-byte limits still apply.
+Session Log records image references and delivery state.
+See [Image context](IMAGE_CONTEXT.md) for eviction order and recovery.
 
 Summary preflight reuses applicable API usage from the same route. An input count reported for the rejected main request takes precedence over earlier response usage. New instructions, images and tool schemas contribute their local token cost multiplied by the route’s calibration ratio. Trimming and retries retain the measurement and apply the net change in projected input, even after the message carrying usage has been cut. If the summary service reports a newer input count, the next retry uses that count and excludes the discarded summary output. With no applicable usage, and after compaction until fresh usage arrives, the runtime uses the calibrated local estimate of the complete request. For a known window it reserves 1,024 tokens of framing headroom and requires room for at least `min(8192, configured_output)` output tokens. The request and its instruction both use `max_tokens = min(configured_output, window − input − 1024)`. Tightening this number triggers another measurement of the rendered request. Clients with fixed output limits need room for the entire configured output. An undeclared output cap defaults to 8,192. With an unknown window, preflight uses the supplied session input limit.
 
@@ -47,39 +46,25 @@ tool finishes
   -> select retained images and enforce image/request-body budgets
   -> reserve the request-only image cost from the text-history limit
   -> compact conversation history when necessary
-  -> attach the selected image overlay and call the LLM
+  -> attach the selected images at their message positions and call the LLM
   -> commit the accepted response and advance the image inference counter
 ```
 
-## Request-only native image input
+## Native image input
 
-Omitting `inspect_images` strategy selects native when the current model declares
-image support; otherwise it uses the configured proxy and returns text. Explicit
-native requests retain their capability checks. Capability resolution uses an
-explicit declaration first, then current-model catalog tags, then the maintained
-model-name allowlist.
+When no legacy strategy is explicit, the runtime selects native inspection
+when the current model declares image support. Other models use the configured
+proxy and receive text. Capability
+resolution checks explicit declarations, current-model catalog tags and then
+the maintained model-name allowlist.
 
-The inspection tool validates, orientation-normalizes and downsamples its bounded
-PNG/JPEG inputs before archival. The shared image context persists those exact
-bytes, then hydrates selected occurrences into provider-neutral `input_image`
-blocks. It does not resize archived images during request preparation. Selection
-first enforces the retention window and encoded-byte budget, then checks the
-complete provider body. Excluded new images produce an explicit not-delivered
-notice; a completed tool operation is not automatically repeated.
-
-The overlay is added only to the in-memory provider request. Pixels are excluded
-from public ToolResult serialization, durable message content and ordinary
-AgentLogger history. Session traces and provider debug logs redact raw image
-payloads. A summary may receive still-active images when its model and budgets
-permit; summary calls do not advance the main-model inference counter or retire
-images merely because the summary provider has a smaller body limit. Once a user
-image moves behind the cut, its archived path lets the model reopen it on demand.
-
-An empty or discarded retry retains the same image age. An accepted, committed
-main-model response advances the counter, including tool-call responses within
-a user turn. Other tools' transient overlays, and CUA with `persist_images: false`,
-retain their one-request behavior. Session restore and history edits restore
-image occurrences together with their committed inference counter.
+Native tool results name the images read. A runtime user message follows the
+completed tool batch and carries its question and image references. Real
+uploads stay with their original user input. The provider loads the archived
+pixels into those positions for each request. To fit the 30 MB body limit,
+the runtime replaces affected messages with their remaining images and an
+omission notice. A smaller summary-model budget can exclude pixels from that
+summary alone. Session traces and provider debug logs redact the raw pixels.
 
 Provider usage includes image input. The assistant message retains a numeric
 request-only estimate for usage recorded without a request snapshot. Snapshots

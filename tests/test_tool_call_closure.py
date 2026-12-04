@@ -16,7 +16,7 @@ import pytest
 from box_agent.core import _sanitize_dangling_tool_calls
 from box_agent.correction import CorrectionNotice
 from box_agent.kernel.context_engine import _maybe_summarize
-from box_agent.kernel.tool_messages import _LEGACY_INTERRUPTED_TOOL_STUB, validate_tool_history
+from box_agent.kernel.tool_messages import _LEGACY_INTERRUPTED_TOOL_STUB, tool_message_groups, validate_tool_history
 from box_agent.schema import FunctionCall, Message, ToolCall
 
 
@@ -62,6 +62,26 @@ def test_sanitize_synthesizes_missing_tool_replies() -> None:
     for m in messages:
         if m.role == "tool" and m.tool_call_id != "call_a":
             assert m.content.strip()
+
+
+def test_interrupted_inspection_replays_image_after_the_complete_tool_batch_once():
+    blocks = [{"type": "text", "text": "Question: read it"},
+              {"type": "input_image_reference", "imageId": "image-1"}]
+    messages = [
+        Message(role="assistant", content="", tool_calls=[_mk_tool_call("a", "inspect_images"), _mk_tool_call("b")]),
+        Message(role="tool", content="read", name="inspect_images", tool_call_id="a", image_followup=blocks),
+        Message(role="user", content="continue after restart"),
+    ]
+    assert _sanitize_dangling_tool_calls(messages) == 1
+    validate_tool_history(messages)
+    assert [(m.role, m.tool_call_id) for m in messages[1:]] == [
+        ("tool", "a"), ("tool", "b"), ("user", "a"), ("user", None),
+    ]
+    assert messages[3].content == blocks and messages[3].source == "runtime"
+    assert list(tool_message_groups(messages)) == [range(4), range(4, 5)]
+    before = list(messages)
+    assert _sanitize_dangling_tool_calls(messages) == 0
+    assert messages == before
 
 
 def test_sanitize_handles_multiple_assistant_turns() -> None:

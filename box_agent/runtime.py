@@ -37,6 +37,7 @@ def run_agent_loop(**kwargs: Any) -> AsyncIterator[AgentEvent]:
     parent_context = current_model_tool_context()
     return scoped_model_tool_context(
         events,
+        llm=llm,
         model=getattr(llm, "model", ""),
         max_output_tokens=getattr(llm, "max_output_tokens", 0),
         session_id=kwargs.get(

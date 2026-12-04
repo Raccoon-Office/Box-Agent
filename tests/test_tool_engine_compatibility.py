@@ -159,7 +159,7 @@ _IMAGE_CONTEXT_SCHEMA_CHANGES = {
         {
             "path": ["description"],
             "before": "Inspect 1-6 local PNG/JPEG images. proxy returns a vision model's written analysis; native shows image pixels to you in your next request, so you must record your findings before reading another batch. Never modifies files.",
-            "after": "Inspect 1-20 local PNG, JPEG, or WebP images (first frame for animated WebP). proxy returns a vision model's written analysis; native shows image pixels to you under the session's image-context retention policy. Omit strategy to use native when the active main model declares image support, otherwise proxy. Never modifies files.",
+            "after": "Inspect 1-20 local PNG, JPEG, or WebP images (first frame for animated WebP). Ask a question about the images. The runtime delivers pixels to an image-capable main model or returns a vision model's written answer. Never modifies files.",
         },
         {
             "path": ["input_schema", "properties", "image_paths", "maxItems"],
@@ -171,13 +171,14 @@ _IMAGE_CONTEXT_SCHEMA_CHANGES = {
             "after": "Local PNG, JPEG, or WebP paths. Relative paths resolve from the active session cwd.",
         },
         {
-            "path": ["input_schema", "properties", "strategy", "default"],
-            "before": "proxy", "remove": True,
+            "path": ["input_schema", "properties", "strategy"],
+            "before": {"type": "string", "enum": ["proxy", "native"], "default": "proxy",
+                       "description": "proxy asks the configured vision utility model and returns text; native attaches canonical image blocks transiently to the active main model's next request."},
+            "remove": True,
         },
         {
-            "path": ["input_schema", "properties", "strategy", "description"],
-            "before": "proxy asks the configured vision utility model and returns text; native attaches canonical image blocks transiently to the active main model's next request.",
-            "after": "proxy asks the configured vision utility model and returns text; native attaches images to the active main model's context. Omit to choose native for a declared image-capable main model, otherwise proxy.",
+            "path": ["input_schema", "required"],
+            "before": ["image_paths", "instruction"], "after": ["image_paths", "question"],
         },
     ),
 }
@@ -454,6 +455,9 @@ def _assert_schema_contract(tools, profile):
                 del target[field]
             else:
                 target[field] = change["after"]
+        if tool.name == "inspect_images":
+            properties = entry["schema"]["input_schema"]["properties"]
+            properties["question"] = properties.pop("instruction")
         if tool.name == "tool_search":
             entry["schema"] = _CONNECTOR_SEARCH_SCHEMA
         if tool.name == "get_skill":

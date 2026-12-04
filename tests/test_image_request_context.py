@@ -69,13 +69,13 @@ async def test_custom_image_endpoint_receives_conversation_headers(tmp_path):
 @pytest.mark.asyncio
 async def test_acp_image_headers_match_the_chat_call_business_context(tmp_path, monkeypatch):
     from tests.test_acp import (
-        BoxACPAgent, DummyConn, ImageDiscoveryLLM, Config, AgentConfig, ToolsConfig, LLMConfig,
+        BoxACPAgent, DummyConn, ImageGenerationLLM, Config, AgentConfig, ToolsConfig, LLMConfig,
         ImageGenerationConfig, acp_params,
     )
     text_headers = []
     image_headers = []
 
-    class ImageLLM(ImageDiscoveryLLM):
+    class ImageLLM(ImageGenerationLLM):
         async def generate_stream(self, messages, tools=None, **kwargs):
             text_headers.append(LLMClientBase._agent_headers(
                 kwargs.get('session_id', ''), kwargs.get('turn_id', ''), kwargs.get('title', ''),

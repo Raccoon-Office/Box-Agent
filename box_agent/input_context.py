@@ -225,11 +225,13 @@ def project_user_message(message):
             f"{text}"
         )
     ordered = record.get("blocks", [])
-    if not any(block["type"] != "text" for block in ordered):
+    refs = record.get("images", [])
+    if (all(block["type"] == "text" for block in ordered)
+            and not any(ref.get("eligible", True) for ref in refs)):
         return message.model_copy(update={"content": text.replace(marker, original)})
     prefix, suffix = text.split(marker, 1)
     content = [{"type": "text", "text": prefix}] if prefix else []
-    refs = record.get("images", [])
+    linked = set()
     for block in ordered:
         if block["type"] == "text":
             content.append({"type": "text", "text": block["text"]})
@@ -239,7 +241,18 @@ def project_user_message(message):
         if block["type"] == "resource_link":
             image_index = record.get("resourceImages", {}).get(block["uri"], -1)
         if 0 <= image_index < len(refs):
-            content.append({"type": "input_image_reference", "imageId": refs[image_index]["imageId"]})
+            ref = refs[image_index]
+            if ref.get("eligible", True):
+                content.append({"type": "input_image_reference", "imageId": ref["imageId"]})
+                linked.add(ref["imageId"])
+    # SDK and older host uploads can supply sidecars alongside plain text.
+    # Keep those occurrences beside the input that introduced them.
+    for ref in refs:
+        if ref.get("eligible", True) and ref["imageId"] not in linked:
+            content.append({"type": "input_image_reference", "imageId": ref["imageId"]})
     if suffix:
         content.append({"type": "text", "text": suffix})
+    if removed := record.get("removedImages"):
+        from .image_context import remove_image_references
+        content = remove_image_references(content, removed)
     return message.model_copy(update={"content": content})

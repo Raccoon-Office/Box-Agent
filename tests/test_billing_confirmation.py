@@ -114,7 +114,7 @@ async def test_post_generation_permission_failure_does_not_offer_automatic_regen
 @pytest.mark.parametrize("decision", ["approve", "reject", "cancel_without_host_reply"])
 async def test_acp_image_permission_waits_and_finishes_in_same_turn_with_full_access(tmp_path, monkeypatch, decision):
     from tests.test_acp import (
-        BoxACPAgent, DummyConn, ImageDiscoveryLLM, Config, AgentConfig, ToolsConfig,
+        BoxACPAgent, DummyConn, ImageGenerationLLM, Config, AgentConfig, ToolsConfig,
         LLMConfig, ImageGenerationConfig, acp_params,
     )
 
@@ -144,7 +144,7 @@ async def test_acp_image_permission_waits_and_finishes_in_same_turn_with_full_ac
             endpoint='https://xiaohuanxiong.com/api/web/llm/v2/images/gen',
         ),
     )
-    agent = BoxACPAgent(conn, config, ImageDiscoveryLLM(), [], 'system')
+    agent = BoxACPAgent(conn, config, ImageGenerationLLM(), [], 'system')
     session = await agent.new_session(**acp_params(SimpleNamespace(
         cwd=str(tmp_path), field_meta={'permission_mode': 'full_access'},
     )))

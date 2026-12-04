@@ -308,7 +308,7 @@
       "source_sha256": "a29eba114f6916a15edd8c855ccc8c19150d117505ab37a442d33216ed1c9dc3"
     },
     "skills/sn-ppt-standard/SKILL.md": {
-      "sha256": "6705d9faefac1f39ed9255e2b683b592cc93cabf22c902a88aae14833f000d3f",
+      "sha256": "00cf3a6b829a864c79272715b8a295d055e5c6c922fa648dedb79c429a6fc91c",
       "source_path": "skills/sn-ppt-standard/SKILL.md",
       "source_sha256": "6e32143cd1fcf07bca4fdb4414cff586fc2bfbe68e6684c213347782795fae5a"
     },
@@ -354,7 +354,7 @@
       "source_sha256": "568e6c5249c360de868395eaf64bd7b19e2d91cd0722092abb0c59813224314c"
     },
     "skills/sn-ppt-standard/references/box-agent-tool-contract.md": {
-      "sha256": "1b6c496ad11a202773581f1b423935b55f873a7c611b6ea8f8737333dc20847b",
+      "sha256": "6b1f7933cf162a281c497ba3eaeedc6e8b66b1d45b82cd46a895ac6222d88a5d",
       "source_path": "skills/sn-ppt-standard/references/box-agent-tool-contract.md",
       "source_sha256": "a267a0f0ac1ce31ef4e1e0e44d7c7c77d333c43b51e7a41812dcaf0fc16f4b64"
     },
@@ -584,7 +584,7 @@
       "source_sha256": "0bca48250667635af7526cf25dbb27e8ed6cecbf69e4ee71dcbd2aef42d76106"
     },
     "skills/sn-ppt-standard/subagents/image.md": {
-      "sha256": "b45463800a47c1d72cf00b4c2521f68cfb7d467b5ba8b350a85f32fef1427025",
+      "sha256": "7e4fdfbdee7455b1d5a95f813c698695f0db36cf5945788d8b1a882772aae037",
       "source_path": "skills/sn-ppt-standard/subagents/image.md",
       "source_sha256": "b45463800a47c1d72cf00b4c2521f68cfb7d467b5ba8b350a85f32fef1427025"
     },
@@ -594,7 +594,7 @@
       "source_sha256": "f91366b7ea57794a2b9071f42841811560a69b155a2ccc39f7e8e252f132f373"
     },
     "skills/sn-ppt-standard/subagents/slide.md": {
-      "sha256": "b6c47079bb3b6afed182a1e06a5702ab7afdc05ee541ff715649eb69eb15fc10",
+      "sha256": "188ec7e7dd0aaef5afa03f623be53a6afb9d78695a6253c207db6fca4a10820d",
       "source_path": "skills/sn-ppt-standard/subagents/slide.md",
       "source_sha256": "387cca4f3b48326a6e3a17031963cde424dd61671c485f706eabfda0d6aed027"
     },
@@ -674,7 +674,8 @@
     "centralized-artifact-metadata",
     "host-chromium-preparation",
     "preserve-chat-font-subsets",
-    "presentation-font-fallback"
+    "presentation-font-fallback",
+    "image-inspection-question"
   ],
   "repository": "https://gitlab.sh.sensetime.com/stc-fvg/sensenova-presentation-int.git",
   "revision": "e82cdb296b880a79a50711bc2937bf70b2222dc3",

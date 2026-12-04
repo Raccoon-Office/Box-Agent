@@ -31,6 +31,44 @@ def image_blocks(body):
             for block in message["content"] if block.get("type") == "image_url"]
 
 
+def test_complete_request_accepts_exactly_30mb_and_rejects_one_more_byte():
+    from box_agent.llm.image_payload import RequestBodyTooLargeError, request_body_bytes, validate_image_request
+
+    params = {"messages": [{"role": "user", "content": ""}]}
+    limit = 30_000_000
+    params["messages"][0]["content"] = "x" * (limit - request_body_bytes(params))
+    assert validate_image_request(params, limit)["body_bytes"] == limit
+    params["messages"][0]["content"] += "!"
+    with pytest.raises(RequestBodyTooLargeError) as rejected:
+        validate_image_request(params, limit)
+    assert rejected.value.body_bytes == limit + 1
+
+
+@pytest.mark.asyncio
+async def test_eviction_is_durable_even_when_the_remaining_text_request_cannot_be_sent(tmp_path):
+    from contextlib import closing
+    from box_agent.events import ErrorEvent
+    from box_agent.session_log import SessionLog
+    from tests.test_image_context import RecordingLLM, image_block, make_agent, run
+
+    with closing(SessionLog.create(tmp_path / "logs", session_id="blocked-body", cwd=tmp_path)) as log:
+        llm = RecordingLLM(log=log)
+        agent = make_agent(tmp_path, llm, log)
+        agent.add_user_message("First image", image_content=[image_block()])
+        await run(agent)
+        llm.preflight_image_request = lambda *args, **kwargs: {"fits": False}
+        agent.add_user_message("More text")
+        events = [event async for event in agent.run_events()]
+        assert any(isinstance(event, ErrorEvent) and event.is_fatal for event in events)
+        assert len(llm.requests) == 1
+        restored = log.replay()
+        assert restored.messages == agent.messages[1:]
+        assert "Media removed: request limit." in restored.messages[0].content
+        assert not restored.images[0]["active"]
+        edits = [e for e in log.events if e["data"].get("edit", {}).get("reason") == "image_context_eviction"]
+        assert len(edits) == 1
+
+
 def reply(content="Checked", *, stream=False, tools=None):
     delta = {"tool_calls": tools} if tools else {"content": content}
     finish = "tool_calls" if tools else "stop"
@@ -93,12 +131,11 @@ async def test_multiple_oversized_images_fail_before_sending_instead_of_losing_p
 
 
 @pytest.mark.asyncio
-async def test_under_budget_keeps_bytes_and_only_hosted_endpoint_defaults_to_10mb():
-    for address, expected in [("https://api.xiaohuanxiong.com/v1", 10_000_000),
-                              ("http://192.0.2.208/v1", None)]:
+async def test_under_budget_keeps_bytes_and_endpoints_default_to_30mb():
+    for address in ("https://api.xiaohuanxiong.com/v1", "http://192.0.2.208/v1"):
         client = OpenAIClient(api_key="test", api_base=address, model="sn-sensenova-6-8-flash-lite")
         try:
-            assert client.max_request_body_bytes == expected
+            assert client.max_request_body_bytes == 30_000_000
         finally:
             await client.client.close()
     message = image_message(size=(50, 50))
@@ -190,9 +227,9 @@ async def test_native_batches_drop_oldest_images_and_never_replay_executed_tools
     requests, executed = [], []
 
     class RecordingInspectionTool(ImageInspectionTool):
-        async def execute(self, image_paths, instruction, strategy=None):
+        async def execute(self, image_paths, question, **kwargs):
             executed.append(list(image_paths))
-            return await super().execute(image_paths, instruction, strategy)
+            return await super().execute(image_paths, question, **kwargs)
 
     async def handle(request):
         body = json.loads(request.content)
@@ -202,8 +239,8 @@ async def test_native_batches_drop_oldest_images_and_never_replay_executed_tools
         next_paths = paths if len(requests) == 1 else paths[:2] if additional_batch and len(requests) == 2 else []
         calls = [{"index": i, "id": f"inspect-{len(requests)}-{i}", "type": "function",
                   "function": {"name": "inspect_images", "arguments": json.dumps({
-                      "image_paths": next_paths[start:start + 4], "instruction": "Inspect all pages.",
-                      "strategy": "native"})}} for i, start in enumerate(range(0, len(next_paths), 4))]
+                      "image_paths": next_paths[start:start + 4], "question": "Inspect all pages."})}}
+                 for i, start in enumerate(range(0, len(next_paths), 4))]
         return reply("Checked all supplied pages.", stream=True, tools=calls)
 
     llm = LLMClient(api_key="test", provider=LLMProvider.OPENAI,
@@ -227,8 +264,12 @@ async def test_native_batches_drop_oldest_images_and_never_replay_executed_tools
     assert errors and all(event.error_code == "IMAGE_NOT_DELIVERED" and not event.is_fatal for event in errors)
     assert [len(image_blocks(body)) for _, body in requests] == ([0, 2, 2] if additional_batch else [0, 2])
     assert "was not delivered" in str(requests[1][1]["messages"])
-    assert "provider_body_limit" in str(requests[1][1]["messages"])
-    assert "Do not assume its contents were seen" in str(requests[1][1]["messages"])
+    assert "Media removed: request limit." in str(requests[1][1]["messages"])
+    assert "You have not seen this image" in str(requests[1][1]["messages"])
+    second_messages = requests[1][1]["messages"]
+    replies = [index for index, m in enumerate(second_messages) if m["role"] == "tool"]
+    assert replies == [replies[0], replies[0] + 1]
+    assert [m["role"] for m in second_messages[replies[-1] + 1:][:2]] == ["user", "user"]
     assert all(size <= 152_000 for size, _ in requests)
     assert executed == ([paths[:4], paths[4:], paths[:2]] if additional_batch else [paths[:4], paths[4:]])
     refs = [ref for event in log.events for ref in event["data"].get("images", [])]

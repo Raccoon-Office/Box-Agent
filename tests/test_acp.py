@@ -2015,25 +2015,15 @@ class DoneLLM:
         return LLMResponse(content="done", finish_reason="stop")
 
 
-class ImageDiscoveryLLM(DoneLLM):
-    """Exercise the V2 image tool through the reference returned by search."""
+class ImageGenerationLLM(DoneLLM):
+    """Invoke the registered image generation tool on the first model step."""
 
     async def generate_stream(self, messages, tools=None, **kwargs):
         self.calls += 1
         if self.calls == 1:
-            assert "generate_image" not in {tool.name for tool in tools}
-            call = ToolCall(id="find-image", type="function", function=FunctionCall(
-                name="tool_search", arguments={"tool_names": ["generate_image"]},
-            ))
-        elif self.calls == 2:
-            search = next(m for m in messages if m.role == "tool" and m.tool_call_id == "find-image")
-            descriptor, = json.loads(search.content)["activated"]
-            assert descriptor["name"] == "generate_image"
+            assert "generate_image" in {tool.name for tool in tools}
             call = ToolCall(id="image", type="function", function=FunctionCall(
-                name="call_tool", arguments={
-                    "tool_ref": descriptor["tool_ref"],
-                    "arguments_json": json.dumps({"prompt": "draw", "output_path": "image.png"}),
-                },
+                name="generate_image", arguments={"prompt": "draw", "output_path": "image.png"},
             ))
         else:
             yield StreamEvent(type="text", delta="done")
@@ -4023,30 +4013,14 @@ class SubAgentLLM:
         self.calls += 1
         self.tool_sets.append([tool.name for tool in tools])
         if self.calls == 1:
+            assert "sub_agent" in self.tool_sets[0]
             yield StreamEvent(
                 type="finish", finish_reason="tool_use",
-                tool_calls=[ToolCall(id="find-sub", type="function", function=FunctionCall(
-                    name="tool_search", arguments={"tool_names": ["sub_agent"]},
+                tool_calls=[ToolCall(id="sub1", type="function", function=FunctionCall(
+                    name="sub_agent", arguments={"task": "Inspect one file", "title": "file probe"},
                 ))],
             )
         elif self.calls == 2:
-            search = next(m for m in messages if m.role == "tool" and m.tool_call_id == "find-sub")
-            descriptor, = json.loads(search.content)["activated"]
-            yield StreamEvent(
-                type="finish",
-                finish_reason="tool_use",
-                tool_calls=[
-                    ToolCall(
-                        id="sub1",
-                        type="function",
-                        function=FunctionCall(name="call_tool", arguments={
-                            "tool_ref": descriptor["tool_ref"],
-                            "arguments_json": json.dumps({"task": "Inspect one file", "title": "file probe"}),
-                        }),
-                    )
-                ],
-            )
-        elif self.calls == 3:
             yield StreamEvent(
                 type="finish",
                 finish_reason="tool_use",
@@ -4058,7 +4032,7 @@ class SubAgentLLM:
                     )
                 ],
             )
-        elif self.calls == 4:
+        elif self.calls == 3:
             yield StreamEvent(type="text", delta="child summary")
             yield StreamEvent(type="finish", finish_reason="stop")
         else:

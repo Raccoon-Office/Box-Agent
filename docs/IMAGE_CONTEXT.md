@@ -1,25 +1,16 @@
 # Image context and SessionLog persistence
 
-Uploads, `inspect_images(strategy="native")`, and CUA screenshots share one
-session-owned retention policy. CLI, ACP and Python Agent sessions use the
-same configuration:
-
-```yaml
-agent:
-  image_context:
-    keep_rounds: 3
-    max_encoded_bytes: 10485760
-```
-
-Both values must be positive integers. The byte limit counts the base64 bytes
-actually sent, independently for each occurrence, even when occurrences share
-one file. Provider full-request limits also include text, tools and JSON
-framing. A 10 MiB image budget does not guarantee that a provider accepts 10 MiB
-of images. No source has a first-delivery byte-budget exemption; in non-utility
-`deep` execution-profile sessions, up to two small user-uploaded images (`<= 2 MiB`
-total base64) in the active user turn are exempt from `keep_rounds` aging during
-that turn (unless compaction runs within that active turn) while remaining
-subject to `max_encoded_bytes` and provider body-size preflight.
+The CLI, ACP and Python Agent use the same image policy. OpenAI and Anthropic
+requests can contain up to 30,000,000 bytes of serialized UTF-8 JSON, including
+messages, tool definitions, image data and provider framing. A lower configured
+gateway limit also applies. With no explicit retention limits, the number of
+images and elapsed inference rounds do not trigger eviction. Explicit
+`agent.image_context.keep_rounds` and `max_encoded_bytes` settings still enforce
+their round and encoded-image-byte limits, including configurations created
+before this change. Neither limit is set by default. Administrators can remove
+an explicit limit or set it to `null` to adopt request-size-only retention;
+upgrading never silently discards an existing limit. A single `inspect_images`
+call still accepts up to 20 local paths.
 
 ## Files and version-one event metadata
 
@@ -41,12 +32,15 @@ rewritten. Optional fields extend existing events:
 
 Each `ImageRef` has a unique occurrence `imageId`, source, hash, session-relative
 `contentRef`, MIME, dimensions, file bytes, `base64Bytes`, `createdRound` and
-message/tool-call association (plus optional `sourceFileSha256` for native
-`image_inspect` snapshots, without persisting raw host filesystem paths).
-Metadata contains no image base64. Failed
+message/tool-call association. For native inspections, `sourceLabel` holds the
+absolute path shown in the receipt. The optional `sourceFileSha256` identifies
+the source bytes before image resizing or re-encoding. Metadata contains no
+image base64. Failed
 snapshots retain an unavailable occurrence and explicit text instead of a
-broken image reference. `Message.content` remains ordinary history, so image
-metadata does not participate in surface equality or trigger history rewriting.
+broken image reference. A native tool receipt records the text and occurrence
+IDs needed to restore its follow-up if the process stops during a tool batch.
+The runtime user message contains the same occurrence IDs. The provider
+adapter supplies the pixels at that position when preparing a request.
 
 The new reader accepts old text logs and existing CUA structured sidecar
 references. An old reader can still restore the text surface, but cannot
@@ -56,38 +50,37 @@ corrupt image files never reset the conversation.
 
 ## Requests and lifetime
 
-At request preparation, the shared `ImageContext` first retires stale
-`image_inspect` occurrences whose target path has a newer active inspection
-(`superseded_by_newer_inspection`) or whose workspace source file changed after
-delivery (`source_file_modified`), removes over-age occurrences, then removes
-the oldest occurrences to satisfy the encoded-byte budget, then checks the
-complete provider request. Each selected image is attached once in a
-request-only projection. Native `image_inspect` snapshots follow their original
-complete tool batch; later work follows the snapshots. Parallel tool calls and
-their results remain together. If a known source step is absent, its snapshot
-stays in historical context before the actual request, without matching a newer
-same-ID call. Explicit inline image references retain their positions; unlinked
-uploads and CUA screenshots retain their existing tail-overlay behavior.
+A real user's image is attached to its original input. A native inspection
+produces an English tool receipt listing each absolute file path and a runtime
+user message with the inspection question and ordered images. For a batch of
+tool calls, all tool results precede the inspection messages. Each inspection
+message retains the snapshot captured by that call, even if the source file
+is later overwritten. Reading the same path again creates a new message with
+its own question and snapshot. Both versions can appear together in a model
+request.
 
-Labels identify the occurrence, source, tool call, image index, dimensions and
-filename when available. Native inspection labels include the same
-`status=historical_snapshot` text from first delivery onward: this denotes a
-tool-step snapshot rather than a new user request, not delivery or age. These
-request-only image messages are never logged as new user messages.
+Legacy native inspection overlays also stay after their original complete tool
+batch. Private occurrence IDs survive message copies, budget rewrites and
+Session Log replay. Reused call IDs cannot move an image to a newer step; an
+unavailable original step falls back to historical context before the request.
+Legacy inspection labels remain stable from first delivery. Unlinked uploads
+and other tool images, such as CUA screenshots, retain their tail overlay.
 
-Private occurrence IDs stay with a message across copies and budget rewrites;
-SessionLog restores them from existing image metadata and carries those
-references when writing derived copies. This adds no public or provider message
-field and does not retain old message objects. Existing occurrence IDs in image
-labels remain unchanged. Retained snapshots can preserve the request prefix;
-expiry, replacement or budget changes can invalidate it earlier. See
-[request budgets and cache effects](image-request-budget.md#看图快照的位置与缓存影响).
-
-An image available for request R can participate in R, R+1 and R+2. Only an
-accepted, committed main-model response advances the counter. Empty or
-discarded attempts, network retries, preparation failures, summary requests
-and proxy calls do not. Accepted partial text counts when it is retained as a
-response. The counter is persisted with the assistant event, not the loop step.
+When the complete request exceeds its byte budget, the runtime removes one
+occurrence at a time and measures the revised request. It starts with the
+oldest native inspection, then other tool images, then real user uploads.
+An affected historical user message receives a single-node Session Log
+replacement. The message keeps its question and surviving images. Each omission
+note gives the full source path, or the absolute path to the session snapshot
+for inline uploads and older records without an absolute source path. User
+uploads also retain their position in the original input. If a prior response
+confirmed delivery, the note says the model has already seen that image and can
+use its earlier conclusions. If the image never reached a confirmed response,
+the note marks it as undelivered. When an entire native inspection loses its
+images, the message starts with the original `Question:` line, followed by
+the omission notes. Each affected message advises re-reading only the specific
+images still needed.
+The prefix before the first changed message remains available for KV reuse.
 
 Request metadata records preparation separately from response commitment:
 selected IDs, exact file hash/dimensions/encoding cost, exclusions and reasons,
@@ -108,16 +101,21 @@ in memory for both native and proxy inspection, preserving transparency and
 leaving the source file intact. Animated WebP is inspected using its first
 frame.
 
-`inspect_images` checks the current main-model capability on every invocation:
-omitting strategy selects native only for declared image support; otherwise it
-uses the configured proxy route. Explicit proxy results remain text input to
-the main model; their optional archive is ineligible for automatic injection.
-Explicit `strategy="native"` also requires confirmed image support. A model
-switch to an unsupported or unknown binding retires retained images from live
-context while preserving their archived files and the text history. An unseen
-image produces a not-delivered notice. Unsupported inspection returns a tool
-error so the agent can explain the limitation and continue with available text
-and tools instead of sending image blocks that could fail the main request.
+Without an explicit legacy strategy, `inspect_images` checks the current
+main-model capability on every invocation:
+confirmed image support selects native, while a text-only or unknown main
+model uses the configured vision proxy. The model supplies `image_paths` and
+`question`. Proxy analysis is an ordinary text tool result.
+Its archived images are ineligible for projection into the main model.
+Existing `instruction` callers remain compatible. An explicit legacy
+`strategy="proxy"` still sends images only to the configured vision proxy;
+`strategy="native"` still requires confirmed main-model image support and
+returns `IMAGE_NATIVE_UNSUPPORTED` without calling a proxy when unavailable.
+Those legacy fields are accepted at invocation but omitted from newly
+advertised provider schemas. A model rebind never overrides an explicit choice.
+A switch to a text-only binding excludes pixels while retaining the history
+and archived files.
+
 Other tools' `transient_followup_content` retains its one-request semantics.
 With CUA `persist_images: false`, screenshots also use a one-request overlay
 when feeding is enabled and the model supports vision; they create no archived
@@ -149,8 +147,7 @@ CLI, ACP, image inspection and CUA share `image_input_support()` in
    containment: `sn-kimi-k3`, `openai/gpt-6.1-sol` and dated/provider-specific
    variants match their registered model name. Broad vendor names alone do not.
 4. Otherwise the result is unknown (`None`). Unknown models do not enable
-   automatic CUA screenshot injection, retained image input, or native inspection
-   (including explicit `strategy="native"`). A custom vision model must declare
+   automatic CUA screenshot injection, retained image input, or native inspection. A custom vision model must declare
    image support through the configuration or catalog before using those paths.
    Proxy inspection can still probe an unknown binding; explicit image-support
    rejections are cached for that proxy binding and returned as tool failures.
@@ -185,7 +182,7 @@ add an entire vendor prefix. References checked on 2026-10-25:
 ## Restore, summary, reset and copy
 
 Replay rebuilds the image catalog from original events independently of the
-compacted text surface. Compaction preserves still-active images; summaries
+compacted text surface. Images anchored to retained messages stay at those positions. Summaries
 respect image and body budgets without advancing rounds. A smaller summary
 provider may exclude an image just for that summary, without retiring it from
 the main model. `surface/reset` clears the active catalog while keeping files

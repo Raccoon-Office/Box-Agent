@@ -53,7 +53,7 @@ python "<SKILL_ROOT>/scripts/dsl.py" preview "<DECK_DIR>/presentation.pptx"
 
 不自动启动浏览器、在线编辑器或工作台。直接用宿主文件/图像查看能力检查生成结果。
 
-最终 PPTX 由当前写稿 Agent 亲自逐页审阅。保留 preview 回执中的完整 inspect 路径（用脚本筛选输出时也打印路径）。将同一地址传给看图与登记。对预览返回的分批 JPG 和风险页原图调用 `inspect_images(..., strategy="native")`，在实际接收图像的作者回复中给出具体观察，并紧接着用 `dsl.py review` 登记。首轮先完成当前整册的分批看图和问题收集，再集中修改；紧凑卡片、标注与正文接近的区域先看原尺寸，优先定位数字错误、缺字、裁切和重叠。只补缺失或看不清的相应页。按回执的 `next_action` 继续：`inspect_pending_pages` 看剩余页，`repair_recorded_issues` 集中修改，`publish` 使用交付路径发布。每页普通返修最多两轮。两轮后才发现的明确硬伤，先按 [成品验收](references/qa.md) 绑定问题与证据，再开启整册唯一一次集中硬伤纠错。可读成品上的可选润色在当前稿收口。构建失败保留上一次可用成品；修好构建错误后审新版。问题仍未解决时交付工作稿并列出具体页和缺口。在已有 PPTX 上补审时，未导出的修改单列，本次观察绑定当前 PPTX。需要取回其页面 XML，可用 `dsl.py page-source presentation.pptx --pages N` 查看只读副本。
+最终 PPTX 由当前写稿 Agent 亲自逐页审阅。保留 preview 回执中的完整 inspect 路径（用脚本筛选输出时也打印路径）。将同一地址传给看图与登记。对预览返回的分批 JPG 和风险页原图调用 `inspect_images(image_paths=[...], question=...)`，在实际接收图像的作者回复中给出具体观察，并紧接着用 `dsl.py review` 登记。首轮先完成当前整册的分批看图和问题收集，再集中修改；紧凑卡片、标注与正文接近的区域先看原尺寸，优先定位数字错误、缺字、裁切和重叠。只补缺失或看不清的相应页。按回执的 `next_action` 继续：`inspect_pending_pages` 看剩余页，`repair_recorded_issues` 集中修改，`publish` 使用交付路径发布。每页普通返修最多两轮。两轮后才发现的明确硬伤，先按 [成品验收](references/qa.md) 绑定问题与证据，再开启整册唯一一次集中硬伤纠错。可读成品上的可选润色在当前稿收口。构建失败保留上一次可用成品；修好构建错误后审新版。问题仍未解决时交付工作稿并列出具体页和缺口。在已有 PPTX 上补审时，未导出的修改单列，本次观察绑定当前 PPTX。需要取回其页面 XML，可用 `dsl.py page-source presentation.pptx --pages N` 查看只读副本。
 
 ## 修改、恢复与交付
 

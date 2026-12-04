@@ -191,6 +191,9 @@ def import_continuation_images(
     user_owners: dict[int, int] = {}
     for event in events.values():
         event_type, data = event["type"], event["data"]
+        if data.get("surfaceDerived"):
+            # A targeted edit to an earlier user input does not begin a new turn.
+            continue
         if event_type == "surface/reset":
             latest_user = None
             call_owners.clear()

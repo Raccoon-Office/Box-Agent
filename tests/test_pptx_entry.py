@@ -152,7 +152,11 @@ def test_design_author_receives_native_review_and_figure_selection_instructions(
     assert "pdf_figures.py" in entry and "figure_index_warning" in entry
     assert "短标题" in story or "标题只说本页最值得记住的一件事" in story
     assert "从哪里取" in story
-    assert 'strategy="native"' in author and "当前写稿 Agent" in author
+    qa = (loader.get_skill("sn-ppt-dsl").skill_path.parent / "references" / "qa.md").read_text(encoding="utf-8")
+    assert "当前写稿 Agent" in author
+    for guidance in (entry, author, qa):
+        assert "inspect_images(image_paths=[...], question=...)" in guidance
+        assert 'strategy="native"' not in guidance
 
 
 def test_design_delivery_follows_the_current_deck_publish_receipt(loader):
