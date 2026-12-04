@@ -2,9 +2,10 @@
 
 from box_agent.llm.base import closing_llm_stream
 
+from .attribution import SkillVersion
 from .history import recorded_section
 from .models import log_source_id
-from .skill_usage import HOST_REFERENCE_PREFIX, reference_name
+from .skill_usage import HOST_REFERENCE_PREFIX, reference_skill
 
 AUXILIARY_CALLS = {'utility', 'context_summary', 'memory_extract', 'turn_continuation_judge'}
 
@@ -14,24 +15,24 @@ def auxiliary(kwargs):
     return kind in AUXILIARY_CALLS or kind.startswith('experience_')
 
 
-def delivered_host_skills(messages, selected: tuple[str, ...]) -> tuple[str, ...]:
-    names = {}
+def delivered_host_skills(messages, selected: tuple[str, ...]) -> tuple[SkillVersion, ...]:
+    skills = {}
     for message in messages:
         if message.role != 'user':
             continue
         if isinstance(message.content, str):
             if message.source == 'runtime':
-                name = reference_name(message.content, materialized=True)
-                if name in selected:
-                    names.setdefault(name, None)
+                skill = reference_skill(message.content, materialized=True)
+                if skill and skill.name in selected:
+                    skills.setdefault(skill, None)
             continue
         for block in message.content:
             content = block.get('text', '')
             if isinstance(content, str) and content.startswith(HOST_REFERENCE_PREFIX):
-                name = reference_name(content.partition('\n')[2])
-                if name in selected:
-                    names.setdefault(name, None)
-    return tuple(names)
+                skill = reference_skill(content.partition('\n')[2])
+                if skill and skill.name in selected:
+                    skills.setdefault(skill, None)
+    return tuple(skills)
 
 
 class RequestObserver:

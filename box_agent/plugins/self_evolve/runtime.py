@@ -11,7 +11,7 @@ from pathlib import Path
 from box_agent.memory import memory_identity, scoped_memory_dir
 
 from .attribution import fact_owner
-from .client import MemSenseClient
+from .client import ExperienceRecords, MemSenseClient
 from .config import SelfEvolveConfig
 from .consolidator import ObservationConsolidator
 from .extractor import FactExtractor, UtilityModel
@@ -91,12 +91,13 @@ class ExperienceRuntime:
                 # Learning uses model-declared windows, independent of the main conversation budget.
                 self.model = UtilityModel(llm, self.config)
                 try:
-                    self.remote = MemSenseClient(self.config, self.scope, self.store,
-                                                headers={**(dict(self.context.config.agent.memory_external.headers)
-                                                           if self.config.base_url == self.context.config.agent.memory_external.base_url else {}),
-                                                         **json.loads(os.environ.get(self.config.headers_env, '{}'))},
-                                                emit=self.context.emit)
-                    self.recall = ExperienceRecall(self.remote, self.store)
+                    storage = MemSenseClient(self.config, self.scope, self.store,
+                                             headers={**(dict(self.context.config.agent.memory_external.headers)
+                                                        if self.config.base_url == self.context.config.agent.memory_external.base_url else {}),
+                                                      **json.loads(os.environ.get(self.config.headers_env, '{}'))},
+                                             emit=self.context.emit)
+                    self.remote = ExperienceRecords(storage)
+                    self.recall = ExperienceRecall(storage, self.store)
                 except EvidenceRejected as error:
                     self.diagnose('remote_configuration', error)
                 self._started = True
@@ -225,7 +226,7 @@ class ExperienceRuntime:
                 new_facts = [f for f in current if self.store.fact_usable(f)]
                 self.store.check_publish(facts=new_facts)
                 self.store.associate_delivery_facts(job['qa_id'], [f['fact_id'] for f in new_facts])
-                result = await ObservationConsolidator(self.remote, self.model, self.store, self.config,
+                result = await ObservationConsolidator(self.remote.storage, self.model, self.store, self.config,
                                                        self.context.emit).process(job, current)
                 progress.update(observation_ids=[r['observation_id'] for r in result], observations_saved=len(result),
                                 delivery_fact_ids=[f['fact_id'] for f in new_facts])
@@ -248,9 +249,9 @@ class ExperienceRuntime:
         windows, unknown = error_windows(turn)
         progress = job['progress']
         previous = job['snapshot'] or ()
-        if any(fact['extractor_version'] != EXTRACTOR_VERSION for fact in previous):
+        if any(fact['extractor_version'] not in ('tool-error-window-v2', EXTRACTOR_VERSION) for fact in previous):
             raise EvidenceRejected('legacy_learning_snapshot')
-        snapshots = [fact_write_item(fact) for fact in previous]
+        snapshots = list(previous)
         progress.update(source_qa_id=job['qa_id'], prompt_version=PROMPT_VERSION, unknown_call_ids=unknown)
         completed = progress.setdefault('error_windows', {})
         for window in windows:
@@ -311,7 +312,7 @@ class ExperienceRuntime:
             raise EvidenceRejected('fact_readback_missing')
         for fact in expected:
             actual = by_id[fact['fact_id']]
-            if fact['extractor_version'] == EXTRACTOR_VERSION and fact_owner(actual) != fact_owner(fact):
+            if fact_owner(actual) != fact_owner(fact):
                 raise EvidenceRejected('fact_readback_mismatch')
             for key, value in fact.items():
                 received = actual.get(key)

@@ -11,9 +11,9 @@ from typing import Any
 
 from box_agent.session_log import KNOWN_EVENT_TYPES
 
-from .attribution import CallSkill, SkillAttribution
+from .attribution import SkillVersion
 from .models import Scope, digest
-from .skill_usage import SkillUsage
+from .skill_usage import SKILL_TOOLS, SkillUsage
 from .tool_evidence import original_event
 
 
@@ -26,8 +26,7 @@ class ClosedTurn:
     job: dict[str, Any]
     header: dict[str, Any]
     events: tuple[dict[str, Any], ...]
-    known_skills: frozenset[str] = frozenset()
-    call_skills: dict[int, CallSkill] = field(default_factory=dict)
+    step_skills: dict[int, SkillVersion | None] = field(default_factory=dict)
 
 
 class LogReader:
@@ -41,8 +40,8 @@ class LogReader:
         source_id, prefix = digest(str(path)), hashlib.sha256()
         turns, events = [], []
         skills = SkillUsage(path) if limit is None else None
-        attribution = SkillAttribution() if skills is not None else None
-        call_skills = {}
+        last_read = None
+        step_skills = {}
         active, latest_user = None, None
         ownership = {}
         scope_valid = True
@@ -103,20 +102,22 @@ class LogReader:
                     if data.get("scope") != self.scope.__dict__:
                         if skills is not None and not self.allow_unowned:
                             skills = SkillUsage(path)
-                            attribution = SkillAttribution()
-                            call_skills = {}
+                            last_read = None
+                            step_skills = {}
                         if active is not None:
                             scope_valid = False
                 if skills is not None and (self.allow_unowned or ownership.get("scope") in (None, self.scope.__dict__)):
                     if kind == "tool/call" and active is not None and original_event(event):
-                        call_skills[event['seq']] = attribution.at_call(data, header.get('cwd'))
-                    attribution.observe(event, skills.observe(event, selected=None))
+                        step_skills.setdefault(data['step'], last_read)
+                    for use in skills.observe(event, selected=None):
+                        if use.kind in SKILL_TOOLS:
+                            last_read = use.skill
                 if kind == "turn/start":
                     if active is not None or type(data.get("turn")) is not int:
                         raise InvalidSource("invalid turn start")
                     active = data["turn"]
                     events = [latest_user] if latest_user else []
-                    call_skills = {}
+                    step_skills = {}
                     scope_valid = True
                 if active is not None:
                     events.append(event)
@@ -141,9 +142,7 @@ class LogReader:
                            "closed_at": event.get("time", 0),
                            "closure_id": digest(header["id"], active, event["seq"], data),
                            "end_reason": data.get("reason", {})}
-                    turns.append(ClosedTurn(job, header, tuple(events),
-                                            frozenset(attribution.names) if attribution is not None else frozenset(),
-                                            call_skills))
+                    turns.append(ClosedTurn(job, header, tuple(events), step_skills))
                 active, events, latest_user = None, [], None
             if not cursor_seen:
                 raise InvalidSource("source truncated or cursor prefix unavailable")

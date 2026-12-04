@@ -11,7 +11,8 @@ from .models import EvidenceRejected, canonical, check_refs, digest, valid_text
 class MemoryLifecycle:
     def __init__(self, runtime):
         self.runtime = runtime
-        self.store, self.remote = runtime.store, runtime.remote
+        self.store = runtime.store
+        self.remote = runtime.remote.storage if runtime.remote else None
 
     def require_remote(self):
         if not self.remote:

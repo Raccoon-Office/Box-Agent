@@ -9,7 +9,8 @@ from box_agent.tools.base import ToolResult
 from box_agent.tools.engine.call_contracts import ToolCallRecord
 from box_agent.tools.skill_tool import GetSkillTool
 
-from .models import EvidenceRejected, valid_text
+from .attribution import SkillVersion
+from .models import EvidenceRejected
 from .recall import matches_skill
 from .skill_usage import SKILL_TOOLS, SkillUsage, SkillUse
 
@@ -30,8 +31,8 @@ class OperationContext:
         self.usage = SkillUsage(log.path)
         self.position = 0
         self.request_sequence = None
-        self.pending: dict[tuple[int, str], SkillUse] = {}
-        self.matches: dict[str, set[str]] = {}
+        self.pending: dict[tuple[int, SkillVersion], SkillUse] = {}
+        self.matches: dict[SkillVersion, set[str]] = {}
         self.rows: dict[str, dict] = {}
         self.tool_sections: dict[str, dict] = {}
         self.needs_refresh = True
@@ -53,7 +54,11 @@ class OperationContext:
                 # This successful read was handled between execution and history commit.
                 self.usage.calls.pop(data['tool_call_id'], None)
             elif event['type'] == 'experience/skill_recall' and 'section' in data:
-                self.tool_sections[data['tool_call_id']] = data['section']
+                section = data['section']
+                if data['use'].get('revision') != section['revision']:
+                    # Keep the suffix digest so historical unversioned advice can be stripped.
+                    section = {**section, 'revision': None}
+                self.tool_sections[data['tool_call_id']] = section
         return self.usage.observe(event, selected=selected)
 
     async def restore(self) -> None:
@@ -77,19 +82,21 @@ class OperationContext:
                 elif data.get('scope') == self.runtime.scope.__dict__:
                     if kind == 'experience/skill_use':
                         use = SkillUse(**data['use'])
-                        key = (use.sequence, use.name)
+                        key = (use.sequence, use.skill)
                         recorded.add(key)
                         self.pending[key] = use
                     elif kind == 'experience/skill_recall':
                         use = SkillUse(**data['use'])
-                        self.pending.pop((use.sequence, use.name), None)
-                        self.matches[use.name] = {row['observation_id'] for row in data['observations']}
+                        self.pending.pop((use.sequence, use.skill), None)
+                        self.matches = {k: v for k, v in self.matches.items() if k.name != use.name}
+                        if use.revision:
+                            self.matches[use.skill] = {row['observation_id'] for row in data['observations']}
                 if kind in ('user/message', 'turn/end'):
                     self.usage.observe(event, selected=None)
                 elif owned:
                     for use in self.observe(event, selected=()):
                         if use.kind != 'host_selection':
-                            recovered[(use.sequence, use.name)] = use
+                            recovered[(use.sequence, use.skill)] = use
             self.position += len(page)
         for key, use in recovered.items():
             if key not in recorded:
@@ -101,7 +108,7 @@ class OperationContext:
                 self.reference(row) for row in self.rows.values()])
         self.log.flush()
 
-    def scan(self, selected: tuple[str, ...], *, dispatched: tuple[str, ...] = ()) -> None:
+    def scan(self, selected: tuple[str, ...], *, dispatched: tuple[SkillVersion, ...] = ()) -> None:
         end = self.log.event_count
         changed = False
         while self.position < end:
@@ -111,9 +118,9 @@ class OperationContext:
                 if event['type'] == 'request/context' and type(data.get('step')) is int and 'turn' in data:
                     self.request_sequence = event['seq']
                 for use in self.observe(event, selected):
-                    if use.kind == 'host_selection' and use.name not in dispatched:
+                    if use.kind == 'host_selection' and use.skill not in dispatched:
                         continue
-                    key = (use.sequence, use.name)
+                    key = (use.sequence, use.skill)
                     if key not in self.pending:
                         self.pending[key] = use
                         self.append('experience/skill_use', use=asdict(use))
@@ -122,10 +129,10 @@ class OperationContext:
         if changed:
             self.log.flush()
 
-    async def refresh(self, skill: str | None = None) -> None:
+    async def refresh(self, skill: SkillVersion | None = None) -> None:
         runtime = self.runtime
         generation = self.generation
-        matches = dict(self.matches)
+        matches = {k: v for k, v in self.matches.items() if skill is None or k.name != skill.name}
 
         async def load():
             if skill is not None:
@@ -135,21 +142,21 @@ class OperationContext:
         rows = await asyncio.wait_for(load(), runtime.config.query_timeout_ms / 1000)
         if generation != self.generation or not self.enabled():
             raise EvidenceRejected('operation_experience_revoked')
-        self.matches = {name: {oid for oid in ids if oid in rows and matches_skill(rows[oid], name)}
-                        for name, ids in matches.items()}
+        self.matches = {key: {oid for oid in ids if oid in rows and matches_skill(rows[oid], key)}
+                        for key, ids in matches.items()}
         self.rows = {oid: rows[oid] for oid in sorted(set().union(*self.matches.values()))}
         self.needs_refresh = False
 
     def reference(self, row: dict) -> dict:
         oid = row['observation_id']
         return {'observation_id': oid, 'revision': row['revision'],
-                'skills': [name for name, ids in self.matches.items() if oid in ids]}
+                'skills': [key.name for key, ids in self.matches.items() if oid in ids]}
 
     def record_recall(self, use: SkillUse, **detail) -> None:
-        hits = [self.reference(self.rows[oid]) for oid in sorted(self.matches[use.name])]
+        hits = [self.reference(self.rows[oid]) for oid in sorted(self.matches[use.skill])]
         self.append('experience/skill_recall', use=asdict(use), observations=hits, **detail)
         self.log.flush()
-        self.pending.pop((use.sequence, use.name))
+        self.pending.pop((use.sequence, use.skill))
         self.runtime.context.emit('self_evolve.skill_recall', skill=use.name,
                                   use_sequence=use.sequence, observation_count=len(hits))
 
@@ -159,7 +166,7 @@ class OperationContext:
             return
         async with self.runtime.delivery_lock:
             for use in tuple(self.pending.values()):
-                await self.refresh(use.name)
+                await self.refresh(use.skill)
                 self.record_recall(use)
             if self.matches and (self.needs_refresh or new_turn):
                 await self.refresh()
@@ -170,25 +177,26 @@ class OperationContext:
                 or 'not_needed_reason' in call.arguments or not self.enabled()):
             return None
         ref = (result.raw_output or {}).get('skill_reference')
-        if not isinstance(ref, dict) or not valid_text(ref.get('name'), 512):
+        skill = SkillVersion.from_reference(ref) if isinstance(ref, dict) else None
+        if skill is None or skill.revision is None:
             return None
-        name = ref['name']
+        name = skill.name
         self.scan(())
         source = self.usage.calls[call.call_id]['sequence']
-        use = SkillUse(name, source, source, call.name)
-        self.pending[(source, name)] = use
+        use = SkillUse(name, source, source, call.name, skill.revision)
+        self.pending[(source, skill)] = use
         self.append('experience/skill_use', use=asdict(use), tool_call_id=call.call_id)
 
         async with self.runtime.delivery_lock:
-            await self.refresh(name)
+            await self.refresh(skill)
             section = ''
             detail = {'tool_call_id': call.call_id}
             page = read_reference(result.model_context) if result.model_context else None
             if (self.runtime.config.mode == 'assist' and not ref.get('reused')
-                    and page is not None and page[1] and page[0].get('name') == name
+                    and page is not None and page[1] and SkillVersion.from_reference(page[0]) == skill
                     and page[0].get('has_more') is False and page[0]['next_offset'] is None):
                 rows = self.runtime.store.publishable_observations(
-                    self.rows[oid] for oid in self.matches[name])
+                    self.rows[oid] for oid in self.matches[skill])
                 section, included = experience_section(rows)
                 if included:
                     detail['section'] = {
