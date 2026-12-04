@@ -4303,7 +4303,7 @@ class BoxACPAgent:
                 results = waiting.get("results") or []
                 if results:
                     result = results[0]
-                    if result.get("status") in {"succeeded", "failed", "cancelled"}:
+                    if result.get("status") in {"succeeded", "failed", "cancelled", "interrupted"}:
                         break
                 # Local input and approval waits return immediately; avoid a tight poll.
                 await asyncio.sleep(1)
