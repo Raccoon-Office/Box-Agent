@@ -106,6 +106,22 @@
     {
       "name": "scheduled-task",
       "path": "scheduled-task/SKILL.md"
+    },
+    {
+      "name": "sn-da-excel-workflow",
+      "path": "sn-da-excel-workflow/SKILL.md"
+    },
+    {
+      "name": "sn-da-image-caption",
+      "path": "sn-da-image-caption/SKILL.md"
+    },
+    {
+      "name": "sn-da-large-file-analysis",
+      "path": "sn-da-large-file-analysis/SKILL.md"
+    },
+    {
+      "name": "sn-da-non-spreadsheet-analysis",
+      "path": "sn-da-non-spreadsheet-analysis/SKILL.md"
     }
   ]
 }
