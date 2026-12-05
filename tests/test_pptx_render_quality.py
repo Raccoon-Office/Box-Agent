@@ -109,3 +109,30 @@ console.log(JSON.stringify({plan,error}));
 ''')
     assert '中轴递进' in data['plan']['slides'][0]['subject_expression']
     assert 'subject_expression' in data['error']
+
+
+def test_wording_repair_continues_while_defects_fall_then_hands_off_a_partial_draft(tmp_path):
+    data = js(tmp_path, r'''
+const r=require(process.argv[2]+'/scripts/render_quality.js'),os=require('os'),fs=require('fs'),path=require('path');
+const dir=fs.mkdtempSync(path.join(os.tmpdir(),'rq-'));
+const bad=n=>({ok:false,issues:Array.from({length:n},(_, i)=>({page:4,kind:'text_overflow',detail:`d${i}`})),affected_pages:[4]});
+const step=n=>{const p=r.trackRepairProgress(dir,'deck.json',bad(n));return {p,next:r.correctionNext(bad(n),true,p)};};
+const falling=[3,2,1,1].map(step);
+fs.rmSync(path.join(dir,'render_quality_progress.json'));
+const capped=[5,4,3,2].map(step);
+const passed=r.trackRepairProgress(dir,'deck.json',{ok:true,issues:[],affected_pages:[]});
+const fresh=r.trackRepairProgress(dir,'deck.json',bad(2));
+const unused=r.correctionNext(bad(2),false,{repair_allowed:false});
+console.log(JSON.stringify({falling,capped,passed,fresh,unused,max:r.MAX_WORDING_REPAIR_ROUNDS}));
+''')
+    falling, capped = data['falling'], data['capped']
+    assert [s['p']['repair_allowed'] for s in falling] == [True, True, True, False]
+    assert 'Wording repair round 1 of 3' in falling[0]['next']
+    assert 'pages 4' in falling[1]['next']
+    assert 'did not reduce' in falling[3]['next']
+    assert [s['p']['repair_allowed'] for s in capped] == [True, True, True, False]
+    assert data['max'] == 3 and 'rounds are used' in capped[3]['next']
+    for stop in (falling[3]['next'], capped[3]['next']):
+        assert 'outcome partial' in stop and 'do not report blocked' in stop
+    assert data['passed'] is None and data['fresh']['issue_counts'] == [2]
+    assert 'Do not patch wording again' in data['unused'] and '--pages 4' in data['unused']

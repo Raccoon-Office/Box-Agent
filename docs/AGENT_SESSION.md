@@ -270,7 +270,10 @@ the card and own the countdown.
 `RunResult.execution_result` holds the last `report_execution_result` the model
 submitted and the tool accepted in that run (its `raw_output`), or `None`. A
 rejected report (for example `completed` without evidence) never counts. It is
-the model's own verdict; `status` only says how the run ended.
+the model's own verdict; `status` only says how the run ended. `partial` means
+the requested deliverables exist but named quality defects remain after repair
+(a usable draft); `blocked` means the work could not continue without something
+outside the agent's control (environment, permission, data, a required output).
 
 CLI `--task --json` combines both, and the self-report can only downgrade:
 
@@ -278,7 +281,7 @@ CLI `--task --json` combines both, and the self-report can only downgrade:
 |---|---|---|---|
 | Execution error | `error` | false | 1 |
 | Waiting for a user answer | `waiting_for_user` | false | 0 |
-| Model reported `blocked` / `needs_input` | `blocked` / `needs_input` | false | 0 |
+| Model reported `partial` / `blocked` / `needs_input` | same as reported | false | 0 |
 | Otherwise (reported `completed`, or no report) | `completed` | true | 0 |
 
 The last report across goal-autopilot continuations wins. `--json` adds

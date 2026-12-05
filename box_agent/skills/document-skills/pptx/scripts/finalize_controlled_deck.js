@@ -8,7 +8,7 @@ const { createHash } = require("crypto");
 
 const { resolveArtifactPath } = require("./deck_spec_core.js");
 const { reconcileReadyManifestMedia } = require("./apply_deck_patch.js");
-const { renderQuality, correctionNext } = require("./render_quality.js");
+const { renderQuality, correctionNext, trackRepairProgress } = require("./render_quality.js");
 
 let failureContext = null;
 
@@ -178,11 +178,12 @@ function fail(stage, result, reportPath = null) {
     const quality = stage === "html_self_check" && summary
       ? renderQuality(readJson(reportPath), null) : null;
     const used = correctionAlreadyUsed(reportDir, deckPath);
-    const next = quality && !quality.ok ? correctionNext(quality, used)
+    const progress = quality ? trackRepairProgress(reportDir, deckPath, quality) : null;
+    const next = quality && !quality.ok ? correctionNext(quality, used, progress)
       : `Repair the reported ${stage} failure before retrying. Preserve existing artifacts; do not reset the deck.`;
     const qualityPath = path.join(reportDir, "render_quality.json");
     if (quality) writeJson(qualityPath, { ...quality, advisory: false,
-      correction_required: !quality.ok && !used, next });
+      correction_required: !quality.ok && !used, repair_progress: progress, next });
     const payload = {
       ok: false, stage, blocking: true, delivery_status: "partial",
       deck: deckPath, html: fs.existsSync(outputPath) ? outputPath : null, pptx: null,
@@ -571,9 +572,10 @@ function main() {
   const quality = renderQuality(htmlReport, runtimeReport);
   reports.quality = path.join(reportDir, "render_quality.json");
   const used = correctionAlreadyUsed(reportDir, deckPath);
-  const qualityNext = correctionNext(quality, used);
+  const repairProgress = trackRepairProgress(reportDir, deckPath, quality);
+  const qualityNext = correctionNext(quality, used, repairProgress);
   writeJson(reports.quality, { ...quality, advisory: false,
-    correction_required: !quality.ok && !used, next: qualityNext });
+    correction_required: !quality.ok && !used, repair_progress: repairProgress, next: qualityNext });
   if (!quality.ok) {
     console.error(`FINALIZE_FAIL stage=render_quality pages=${quality.affected_pages.join(",")} report=${reports.quality}`);
     console.error(qualityNext);
@@ -618,6 +620,7 @@ function main() {
     degraded_stages: degradedStages,
     render_quality: quality,
     correction_required: !quality.ok && !used,
+    repair_progress: repairProgress,
     next: qualityNext,
     blocking_issues: [...quality.issues.map(issue => `Page ${issue.page}: ${issue.detail}`),
       ...blockingImageIssues, ...(exportError ? [`PPTX export failed: ${exportError}`] : [])],

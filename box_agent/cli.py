@@ -2016,7 +2016,7 @@ async def _quiet_cleanup():
 # task is not done. They keep exit code 0 so a caller's pipeline (set -e, &&,
 # CI) carries on with whatever was delivered; only an execution error exits 1.
 # Callers that must tell them apart read ``runStatus`` / ``completed`` in --json.
-_UNFINISHED_REPORTED_STATUSES = frozenset({"blocked", "needs_input"})
+_UNFINISHED_REPORTED_STATUSES = frozenset({"partial", "blocked", "needs_input"})
 
 
 def cli_task_run_status(

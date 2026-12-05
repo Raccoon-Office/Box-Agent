@@ -305,3 +305,54 @@ def test_schema_is_host_neutral(tool):
     assert "jwt" not in str(schema).lower()
     assert "service url" not in str(schema).lower()
     assert schema["parameters"]["additionalProperties"] is False
+
+
+_DRAFT_CHANGE = {
+    "kind": "document",
+    "summary": "Delivered an editable 11-slide deck.",
+    "reference": "deck/output.pptx",
+}
+_FAILED_VISUAL_CHECK = {
+    "name": "render quality",
+    "status": "failed",
+    "summary": "Slide 4 still overflows by 30px after repair.",
+}
+
+
+@pytest.mark.asyncio
+async def test_partial_result_reports_a_usable_draft_with_remaining_defects(tool):
+    result = await tool.execute(
+        outcome="partial",
+        summary="Delivered the deck as an editable draft; one layout defect remains.",
+        changes=[_DRAFT_CHANGE],
+        checks=[_FAILED_VISUAL_CHECK],
+        criteria_evaluations=[],
+        known_limitations=["Slide 4 body text overflows its card by 30px."],
+        questions=[],
+    )
+
+    assert result.success
+    assert result.raw_output["outcome"] == "partial"
+    assert result.raw_output["checks"][0]["status"] == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changes,limitations,error", [
+    ([], ["Slide 4 overflows."], "Partial execution results require at least one delivered change."),
+    ([_DRAFT_CHANGE], [], "Partial execution results require a known limitation naming what remains unresolved."),
+])
+async def test_partial_result_requires_a_deliverable_and_a_named_limitation(
+    tool, changes, limitations, error,
+):
+    result = await tool.execute(
+        outcome="partial",
+        summary="Draft delivered.",
+        changes=changes,
+        checks=[_FAILED_VISUAL_CHECK],
+        criteria_evaluations=[],
+        known_limitations=limitations,
+        questions=[],
+    )
+
+    assert not result.success
+    assert result.error == error
