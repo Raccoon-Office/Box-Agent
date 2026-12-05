@@ -34,7 +34,9 @@ class DesktopMemoryTool(ExternalMemoryTool):
             "write": "完整写入 user.md 或 memory.md；须先完整 memory_read 并取得资格，保护条目不得重写。每次写后必须重新读取。",
             "edit": ("追加、替换或删除 user.md 或 memory.md 的完整条目。修改前须先完整 memory_read 同一路径，"
                      "每次修改后重新读取。要求忘记时按 memory-guide 操作，确认条目已删除后再告知用户。保护项不得改删。"),
-            "search": "搜索当前轮次来源中的历史记忆，返回有界片段及引用；实时状态仍须核实。",
+            "search": ("先用 general 搜索历史记忆。核对片段是否同时支持所问对象和具体答案。"
+                       "若无结果、对象不符、信息冲突或需要逐字原文而证据不足，再用 original 和更具体的查询找原始问答。"
+                       "不要只采用第一条；仍无可靠证据就说明无法确认。"),
             "managed_read": "按 entry_ref 和同一文件 version 分段读取用户维护条目，版本改变须重新搜索，不解锁自动核心修改。",
             "experience_search": "检索并校验可复用经验，返回适用的 Observation；独立于普通历史搜索，仅在线云端可用。",
         }[self.operation]
@@ -73,6 +75,9 @@ class DesktopMemoryTool(ExternalMemoryTool):
         else:
             properties = {"query": {"type": "string"},
                           "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 6}}
+            if self.operation == "search":
+                properties["mode"] = {"type": "string", "enum": ["general", "original"], "default": "general",
+                                      "description": "默认通用检索；证据不足时用 original 查原始问答。"}
             required = ["query"]
         return {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
 
@@ -98,6 +103,8 @@ class DesktopMemoryTool(ExternalMemoryTool):
         except MemoryEditError as exc:
             return ToolResult(success=False, error=str(exc))
         except MemoryProxyError as exc:
+            if self.operation == "search" and exc.code == "GENERAL_SEARCH_REQUIRED":
+                return ToolResult(success=False, error="请先在本轮调用 memory_search 的 general 模式；证据不足时再查原始问答。")
             if self.operation in {"write", "edit"} and exc.code == "CORE_READ_REQUIRED":
                 return ToolResult(
                     success=False,
