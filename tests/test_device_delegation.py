@@ -1365,7 +1365,7 @@ async def test_new_parent_can_send_and_cancel_discovered_turn_without_rebinding_
     async def request(method, payload):
         calls.append(payload)
         operation = payload["operation"]
-        if operation != "session.cancel":
+        if operation not in {"session.cancel", "session.wait"}:
             assert payload["sessionId"] == "cloud-b"
         if operation == "session.list":
             return {"sessions": [{"sessionId": "shared-child", "status": "idle"}]}
@@ -1375,11 +1375,14 @@ async def test_new_parent_can_send_and_cancel_discovered_turn_without_rebinding_
             return {**current, "status": "accepted"}
         if operation == "session.cancel":
             return {**payload["args"], "accepted": True}
-        snapshot = {**current, "status": "running", "seq": 1, "source": "device"}
         if operation == "session.wait":
-            return {"timedOut": True, "results": [], "states": [snapshot]}
+            assert payload["sessionId"] in {"cloud-a", "cloud-b"}
+            return {"timedOut": True, "results": [], "states": [
+                {**item, "status": "running", "seq": 1, "source": "device"}
+                for item in payload["args"]["targets"]
+            ]}
         assert operation == "session.get_turn"
-        return snapshot
+        return {**current, "status": "running", "seq": 1, "source": "device"}
 
     original = DeviceDelegations("cloud-a", request, lambda: "parent-a")
     original.save({**previous, "operationId": "old-operation", "parentTurnId": "parent-a",
@@ -1412,7 +1415,8 @@ async def test_new_parent_can_send_and_cancel_discovered_turn_without_rebinding_
     assert (await DeviceTool(broker, "session.cancel").invoke(current)).success
     assert calls[-1]["args"] == {"sessionId": "shared-child", "turnId": "new-turn"}
     for parent, foreign in ((original, current), (broker, previous)):
-        assert not (await DeviceTool(parent, "session.wait").invoke({"targets": [foreign]})).success
+        waited = await DeviceTool(parent, "session.wait").invoke({"targets": [foreign], "timeoutMs": 0})
+        assert waited.success and waited.raw_output["states"][0]["turnId"] == foreign["turnId"]
         cancelled = await DeviceTool(parent, "session.cancel").invoke(foreign)
         assert cancelled.success and cancelled.raw_output["accepted"] is True
         assert calls[-1]["args"] == {"sessionId": foreign["sessionId"], "turnId": foreign["turnId"]}
