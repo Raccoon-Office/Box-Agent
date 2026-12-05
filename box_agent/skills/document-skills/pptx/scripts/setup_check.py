@@ -51,9 +51,9 @@ def managed_node_modules() -> Path:
     return managed_node_prefix() / "node_modules"
 
 
-def hosted_browser_sdk() -> bool:
-    """Hosted clients inject their SDK and keep the interactive HTML/PPTX choice."""
-    return os.environ.get("BOX_AGENT_PLAYWRIGHT_SOURCE") == "host"
+def standalone_cli() -> bool:
+    """Only standalone CLI sessions report a blocked export instead of asking."""
+    return os.environ.get("BOX_AGENT_SKILL_ENTRY") == "cli"
 
 
 STANDALONE_BLOCKED_EXPORT = (
@@ -329,12 +329,12 @@ def main() -> int:
         if has_node_package("playwright"):
             browser_ok = has_playwright_chromium()
             print(f"  {'ok  ' if browser_ok else 'warn'} playwright chromium browser")
-            if not browser_ok and not hosted_browser_sdk():
+            if not browser_ok and standalone_cli():
                 print(f"       editable PPTX export is blocked until Chromium is installed; {STANDALONE_BLOCKED_EXPORT}")
             elif not browser_ok:
                 print("       CLI editable PPTX export is blocked until Chromium is installed; ask the user to choose HTML delivery or native PptxGenJS PPTX")
                 print(f"       download Chromium: {playwright_chromium_cmd()}")
-        elif not hosted_browser_sdk():
+        elif standalone_cli():
             print(f"       editable PPTX export is blocked without a browser host; {STANDALONE_BLOCKED_EXPORT}")
         else:
             print("       CLI editable PPTX export is blocked without a browser host; ask the user to choose HTML delivery or native PptxGenJS PPTX")

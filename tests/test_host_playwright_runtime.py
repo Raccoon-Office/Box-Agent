@@ -132,7 +132,6 @@ def test_standalone_skill_env_uses_managed_sdk(tmp_path, platform):
         SkillRuntimeContext(runtimes={}), base_env={}, platform_name=platform, home_dir=tmp_path,
     )
     assert env["BOX_AGENT_PLAYWRIGHT_MODULE_PATH"] == str(entry)
-    assert env["BOX_AGENT_PLAYWRIGHT_SOURCE"] == "managed"
     separator = ";" if platform == "win32" else ":"
     assert env["NODE_PATH"].split(separator)[0] == str(entry.parent.parent)
 
@@ -146,7 +145,6 @@ def test_host_sdk_still_wins_over_managed_sdk(tmp_path):
         platform_name="linux", home_dir=tmp_path,
     )
     assert env["BOX_AGENT_PLAYWRIGHT_MODULE_PATH"] == host
-    assert env["BOX_AGENT_PLAYWRIGHT_SOURCE"] == "host"
 
 
 def test_no_sdk_leaves_module_path_unset(tmp_path):
@@ -154,10 +152,18 @@ def test_no_sdk_leaves_module_path_unset(tmp_path):
         SkillRuntimeContext(runtimes={}), base_env={}, platform_name="linux", home_dir=tmp_path,
     )
     assert "BOX_AGENT_PLAYWRIGHT_MODULE_PATH" not in env
-    assert "BOX_AGENT_PLAYWRIGHT_SOURCE" not in env
 
 
-def _run_export_script(tmp_path, script, source):
+@pytest.mark.parametrize("entry,expected", [("cli", "cli"), ("acp", None), ("python", None), (None, None)])
+def test_only_cli_entry_is_exported_to_skills(tmp_path, entry, expected):
+    env = build_skill_execution_env(
+        SkillRuntimeContext(runtimes={}), base_env={"BOX_AGENT_SKILL_ENTRY": "cli"},
+        platform_name="linux", home_dir=tmp_path, entry=entry,
+    )
+    assert env.get("BOX_AGENT_SKILL_ENTRY") == expected
+
+
+def _run_export_script(tmp_path, script, entry, *, sdk=True):
     if NODE is None:
         pytest.skip("Node is required")
     html = tmp_path / "index.html"
@@ -167,14 +173,13 @@ def _run_export_script(tmp_path, script, source):
         "html_self_check.js": [str(html)],
         "check_html_export_env.js": [],
     }[script]
-    env = {
-        **os.environ,
-        "BOX_AGENT_PLAYWRIGHT_MODULE_PATH": str(tmp_path / "missing/playwright/index.js"),
-        "PLAYWRIGHT_BROWSERS_PATH": str(tmp_path / "browsers"),
-    }
-    env.pop("BOX_AGENT_PLAYWRIGHT_SOURCE", None)
-    if source is not None:
-        env["BOX_AGENT_PLAYWRIGHT_SOURCE"] = source
+    env = {**os.environ, "PLAYWRIGHT_BROWSERS_PATH": str(tmp_path / "browsers")}
+    for name in ("BOX_AGENT_SKILL_ENTRY", "BOX_AGENT_PLAYWRIGHT_MODULE_PATH", "NODE_PATH"):
+        env.pop(name, None)
+    if sdk:
+        env["BOX_AGENT_PLAYWRIGHT_MODULE_PATH"] = str(tmp_path / "missing/playwright/index.js")
+    if entry is not None:
+        env["BOX_AGENT_SKILL_ENTRY"] = entry
     result = subprocess.run(
         [NODE, str(SCRIPTS / script), *args], cwd=tmp_path, capture_output=True, text=True,
         env=env, check=False,
@@ -187,23 +192,24 @@ SCRIPTS_WITH_BROWSER_HINT = ["html_to_editable_pptx.js", "html_self_check.js", "
 
 
 @pytest.mark.parametrize("script", SCRIPTS_WITH_BROWSER_HINT)
-@pytest.mark.parametrize("source", ["managed", None])
-def test_standalone_blocked_export_is_reported_not_asked(tmp_path, script, source):
-    """CLI/SDK has nobody to answer a choice card: report the repair step instead."""
-    output = _run_export_script(tmp_path, script, source)
+@pytest.mark.parametrize("sdk", [True, False])
+def test_cli_blocked_export_is_reported_not_asked(tmp_path, script, sdk):
+    """CLI has nobody to answer a choice card: report the repair step instead."""
+    output = _run_export_script(tmp_path, script, "cli", sdk=sdk)
     assert "box-agent install-browser" in output
     assert "Do not ask the user to choose another generator" in output
     assert "ask the user to choose HTML" not in output
     assert "Ask the user to choose:" not in output
-    assert "native PptxGenJS PPTX" not in output
     assert "Settings -> Plugins" not in output
 
 
 @pytest.mark.parametrize("script", SCRIPTS_WITH_BROWSER_HINT)
-def test_hosted_client_keeps_its_html_or_pptx_choice(tmp_path, script):
-    """A host-injected SDK keeps the client's original recovery card wording."""
-    output = _run_export_script(tmp_path, script, "host")
+@pytest.mark.parametrize("entry", ["acp", "python", None])
+@pytest.mark.parametrize("sdk", [True, False])
+def test_non_cli_sessions_keep_the_html_or_pptx_choice(tmp_path, script, entry, sdk):
+    """The client keeps its card even before its browser runtime delivers an SDK."""
+    output = _run_export_script(tmp_path, script, entry, sdk=sdk)
     assert "ask the user to choose HTML" in output or "Ask the user to choose:" in output
     assert "Office Raccoon" in output
-    assert "Do not ask the user" not in output
     assert "box-agent install-browser" not in output
+    assert "Do not ask the user" not in output

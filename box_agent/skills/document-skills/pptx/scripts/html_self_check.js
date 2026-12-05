@@ -8,7 +8,7 @@ const {
   loadPlaywright,
   ensurePlaywrightBrowsersPath,
   officeRaccoonBrowserHostPath,
-  isHostedBrowserSdk,
+  isStandaloneCli,
   standaloneRepairLines,
 } = require("./playwright_host");
 const { resolveArtifactPath } = require("./deck_spec_core.js");
@@ -116,7 +116,7 @@ function requireModule(name, installHint) {
   } catch (error) {
     if (error && error.code === "MODULE_NOT_FOUND") {
       console.error(`Missing dependency: ${name}`);
-      if (name === "playwright" && !isHostedBrowserSdk()) {
+      if (name === "playwright" && isStandaloneCli()) {
         for (const line of standaloneRepairLines()) console.error(line);
         process.exit(1);
       }
@@ -129,7 +129,7 @@ function requireModule(name, installHint) {
 }
 
 function printBrowserInstallHint() {
-  if (!isHostedBrowserSdk()) {
+  if (isStandaloneCli()) {
     console.error("Playwright Chromium is not available.");
     for (const line of standaloneRepairLines()) console.error(line);
     return;

@@ -214,13 +214,13 @@ function chromiumLaunchOptions(playwright, options = {}) {
   };
 }
 
-// Box-Agent records where the Playwright SDK came from (BOX_AGENT_PLAYWRIGHT_SOURCE).
-// A hosted client injects its own SDK ("host") and keeps its interactive
-// recovery: the user picks HTML delivery or native PptxGenJS. Standalone
-// Box-Agent (CLI/SDK: "managed" or no SDK at all) has no one to answer such a
-// card, so a blocked export is reported with its repair step instead.
-function isHostedBrowserSdk() {
-  return process.env.BOX_AGENT_PLAYWRIGHT_SOURCE === "host";
+// Box-Agent exports BOX_AGENT_SKILL_ENTRY=cli only for standalone CLI
+// sessions, which have nobody to answer an HTML/PPTX choice card: a blocked
+// export is reported there with its repair step. Every other entry (the
+// hosted client, the Python SDK, an older runtime that sets nothing) keeps the
+// client's interactive recovery and its original wording.
+function isStandaloneCli() {
+  return process.env.BOX_AGENT_SKILL_ENTRY === "cli";
 }
 
 function standaloneRepairLines() {
@@ -236,7 +236,7 @@ function standaloneRepairLines() {
 }
 
 module.exports = {
-  isHostedBrowserSdk,
+  isStandaloneCli,
   standaloneRepairLines,
   loadPlaywright,
   chromiumLaunchOptions,
