@@ -7,7 +7,9 @@ const {
   loadPlaywright,
   ensurePlaywrightBrowsersPath,
   officeRaccoonBrowserHostPath,
+  isHostedBrowserSdk,
   resolveChromiumExecutablePath,
+  standaloneRepairLines,
 } = require("./playwright_host");
 
 function officeRaccoonPrefix() {
@@ -85,6 +87,9 @@ function main() {
   console.log("\nResult: BLOCKED for CLI HTML-to-editable-PPTX export.");
   if (!bundleOk) {
     console.log("Missing bundled converter. This skill install is incomplete; do not switch generators silently.");
+  } else if (!isHostedBrowserSdk()) {
+    console.log("Missing browser export environment.");
+    for (const line of standaloneRepairLines()) console.log(line);
   } else {
     const browsersPath = process.env.PLAYWRIGHT_BROWSERS_PATH || officeRaccoonBrowserHostPath();
     console.log("Missing browser export environment. Ask the user to choose:");

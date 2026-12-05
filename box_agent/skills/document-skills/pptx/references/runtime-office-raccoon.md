@@ -15,6 +15,7 @@
 4. If no host renderer exists during an explicit PPTX export, keep the finished
    HTML deliverable and ask whether to defer export or switch to native PPTX.
 5. When browser export is blocked and user chooses `PPTX`, switch to `PptxGenJS`.
+6. In standalone Box-Agent (CLI/SDK; `BOX_AGENT_PLAYWRIGHT_SOURCE` is not `host`) nobody can answer that choice: do not ask it. Keep the HTML as the deliverable, report that the requested PPTX was not exported, and give the repair step the script prints (`box-agent install-browser`).
 
 ## 3. Dependency install path
 

@@ -18,7 +18,7 @@ renderer are missing, tell the user this blocks HTML-to-editable-PPTX export and
 ask them to choose `HTML` or `PPTX`: `HTML` means keep the existing controlled
 `index.html + deck.json` deliverable (or `deck.html` on the explicit legacy
 route) and export later after setup; `PPTX` means switch to native PptxGenJS
-with different HTML/CSS fidelity tradeoffs.
+with different HTML/CSS fidelity tradeoffs. In standalone Box-Agent (CLI/SDK; `BOX_AGENT_PLAYWRIGHT_SOURCE` is not `host`) nobody can answer that choice: do not ask it. Keep the HTML as the deliverable, report that the requested PPTX was not exported, and give the repair step the script prints (`box-agent install-browser`).
 
 Route-change and self-check bypass rules live in `SKILL.md`. This reference adds
 editable-export details; do not use it to weaken the top-level workflow.

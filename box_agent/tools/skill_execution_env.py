@@ -80,11 +80,7 @@ def build_skill_execution_env(
     # a dependency installed with pip --user can be imported immediately by
     # that same long-running process.
     python_user_site.mkdir(parents=True, exist_ok=True)
-    npm_global_modules = (
-        skill_tools_root / "node_modules"
-        if is_windows
-        else skill_tools_root / "lib" / "node_modules"
-    )
+    npm_global_modules = managed_node_modules_dir(skill_tools_root, is_windows=is_windows)
 
     managed_dirs: list[str] = [str(npm_bin_dir)]
     node_path_entries = _split_env_paths(runtime_env.get("NODE_PATH"), separator)
@@ -107,6 +103,16 @@ def build_skill_execution_env(
         is_windows=is_windows,
     )
     host_playwright = inherited.get("BOX_AGENT_PLAYWRIGHT_MODULE_PATH")
+    playwright_source = "host" if host_playwright else None
+    if not host_playwright:
+        # Standalone entries (CLI, SDK, a host that ships no SDK) use the copy
+        # `box-agent install-browser` puts in the managed Skill tools prefix.
+        # Name it explicitly so every Skill loads the same SDK a hosted
+        # session would, instead of a bare require() from the workspace.
+        managed = managed_playwright_module(npm_global_modules)
+        if managed is not None:
+            host_playwright = str(managed)
+            playwright_source = "managed"
     if host_playwright:
         path_ops = ntpath if is_windows else os.path
         host_modules = path_ops.dirname(path_ops.dirname(host_playwright))
@@ -151,11 +157,29 @@ def build_skill_execution_env(
         result["NODE_PATH"] = separator.join(node_path)
     if host_playwright:
         result["BOX_AGENT_PLAYWRIGHT_MODULE_PATH"] = host_playwright
+    # Lets Skill scripts name the one repair path that applies: client
+    # settings for a host SDK, `box-agent install-browser` for the managed one.
+    if playwright_source:
+        result["BOX_AGENT_PLAYWRIGHT_SOURCE"] = playwright_source
+    else:
+        result.pop("BOX_AGENT_PLAYWRIGHT_SOURCE", None)
     if browser_executable:
         result["BOX_AGENT_BROWSER_EXECUTABLE_PATH"] = browser_executable
         result["AGENT_BROWSER_EXECUTABLE_PATH"] = browser_executable
     result.pop("BOX_AGENT_OUTPUT_DIR", None)
     return result
+
+
+def managed_node_modules_dir(skill_tools_root: Path, *, is_windows: bool | None = None) -> Path:
+    """Where ``npm install -g`` puts packages under the managed prefix."""
+    windows = sys.platform == "win32" if is_windows is None else is_windows
+    return skill_tools_root / "node_modules" if windows else skill_tools_root / "lib" / "node_modules"
+
+
+def managed_playwright_module(node_modules: Path) -> Path | None:
+    """Return the managed Playwright entry point, or ``None`` when absent."""
+    entry = node_modules / "playwright" / "index.js"
+    return entry if entry.is_file() else None
 
 
 def _safe_skill_tools_root(raw: str | None, *, default: Path) -> Path:

@@ -27,6 +27,10 @@ is supplied, load that exact Node module and pass
 second SDK/browser or use a bare `require('playwright')` that can select an old
 workspace dependency. Prefer the bundled rendering/export scripts, which implement
 this contract. A missing host runtime must be reported for repair in the client.
+Without a host SDK, standalone Box-Agent (CLI/SDK) supplies the copy that
+`box-agent install-browser` installed, in the same variable. When that runtime is
+missing, report the repair step the export script prints; do not turn it into a
+question about which generator to use.
 
 The main agent owns research, factual content, the outline, content filling, media
 acquisition and delivery. An isolated design role owns the registered theme preset,

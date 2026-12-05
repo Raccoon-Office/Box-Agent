@@ -10,6 +10,8 @@ const {
   loadPlaywright,
   ensurePlaywrightBrowsersPath,
   officeRaccoonBrowserHostPath,
+  isHostedBrowserSdk,
+  standaloneRepairLines,
 } = require("./playwright_host");
 const {
   injectCaptureStyles,
@@ -212,6 +214,10 @@ function requireModule(name, installHint) {
   } catch (error) {
     if (error && error.code === "MODULE_NOT_FOUND") {
       console.error(`Missing dependency: ${name}`);
+      if (name === "playwright" && !isHostedBrowserSdk()) {
+        for (const line of standaloneRepairLines()) console.error(line);
+        process.exit(1);
+      }
       console.error(installHint);
       console.error("Without a browser host, ask the user to choose HTML delivery or native PptxGenJS PPTX.");
       process.exit(1);
@@ -221,6 +227,11 @@ function requireModule(name, installHint) {
 }
 
 function printBrowserInstallHint() {
+  if (!isHostedBrowserSdk()) {
+    console.error("Playwright Chromium is not available.");
+    for (const line of standaloneRepairLines()) console.error(line);
+    return;
+  }
   const browsersPath = process.env.PLAYWRIGHT_BROWSERS_PATH || officeRaccoonBrowserHostPath();
   console.error("Playwright Chromium is not available.");
   console.error("Install it in Office Raccoon: Settings -> Plugins -> Web automation (Playwright) -> Download Chromium and enable.");

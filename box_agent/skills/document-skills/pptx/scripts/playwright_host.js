@@ -214,7 +214,30 @@ function chromiumLaunchOptions(playwright, options = {}) {
   };
 }
 
+// Box-Agent records where the Playwright SDK came from (BOX_AGENT_PLAYWRIGHT_SOURCE).
+// A hosted client injects its own SDK ("host") and keeps its interactive
+// recovery: the user picks HTML delivery or native PptxGenJS. Standalone
+// Box-Agent (CLI/SDK: "managed" or no SDK at all) has no one to answer such a
+// card, so a blocked export is reported with its repair step instead.
+function isHostedBrowserSdk() {
+  return process.env.BOX_AGENT_PLAYWRIGHT_SOURCE === "host";
+}
+
+function standaloneRepairLines() {
+  const browsersPath = process.env.PLAYWRIGHT_BROWSERS_PATH || officeRaccoonBrowserHostPath();
+  return [
+    "Repair: tell the user to run `box-agent install-browser` (installs the Playwright " +
+      "SDK and Chromium for standalone Box-Agent), then re-run this export.",
+    `Expected browser cache: ${browsersPath}`,
+    "Do not ask the user to choose another generator. Keep the finished HTML as the " +
+      "deliverable, report that the requested PPTX was not exported and why, and include " +
+      "the repair step above.",
+  ];
+}
+
 module.exports = {
+  isHostedBrowserSdk,
+  standaloneRepairLines,
   loadPlaywright,
   chromiumLaunchOptions,
   ensurePlaywrightBrowsersPath,

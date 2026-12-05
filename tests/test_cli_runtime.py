@@ -265,6 +265,58 @@ async def test_install_browser_zero_cache_never_creates_a_zero_directory(tmp_pat
         assert (tmp_path / "0").read_text() == "preserve"
 
 
+async def test_install_browser_installs_skill_sdk_then_its_chromium(tmp_path, monkeypatch):
+    """The Skill SDK lands in the managed prefix and downloads its own Chromium."""
+    root = tmp_path / "skill-tools"
+    modules = cli.managed_node_modules_dir(root)
+    env = {
+        "PLAYWRIGHT_BROWSERS_PATH": str(tmp_path / "browsers"),
+        "BOX_AGENT_SKILL_TOOLS_ROOT": str(root),
+        "BOX_AGENT_NPM": "managed-npm",
+        "BOX_AGENT_NODE": "managed-node",
+    }
+    monkeypatch.setattr(cli, "_cli_node_execution_env", lambda: ("fixture-npx", env))
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[0] == "managed-npm":
+            entry = modules / "playwright" / "index.js"
+            entry.parent.mkdir(parents=True)
+            entry.write_text("")
+        return cli.subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(cli.subprocess, "run", run)
+    monkeypatch.setattr(cli, "_ensure_user_mcp_config", lambda: tmp_path / "mcp.json")
+    monkeypatch.setattr(cli, "_enable_playwright_in_mcp", lambda path: None)
+    await cli.cmd_install_browser()
+    assert calls[0][:3] == ["managed-npm", "install", "-g"]
+    assert "playwright" in calls[0]
+    assert calls[1] == ["managed-node", str(modules / "playwright" / "cli.js"), "install", "chromium"]
+    assert len(calls) == 2
+
+
+async def test_install_browser_falls_back_to_npx_when_sdk_install_fails(tmp_path, monkeypatch):
+    env = {
+        "PLAYWRIGHT_BROWSERS_PATH": str(tmp_path / "browsers"),
+        "BOX_AGENT_SKILL_TOOLS_ROOT": str(tmp_path / "skill-tools"),
+        "BOX_AGENT_NPM": "managed-npm",
+        "BOX_AGENT_NODE": "managed-node",
+    }
+    monkeypatch.setattr(cli, "_cli_node_execution_env", lambda: ("fixture-npx", env))
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        return cli.subprocess.CompletedProcess(cmd, 1 if cmd[0] == "managed-npm" else 0)
+
+    monkeypatch.setattr(cli.subprocess, "run", run)
+    monkeypatch.setattr(cli, "_ensure_user_mcp_config", lambda: tmp_path / "mcp.json")
+    monkeypatch.setattr(cli, "_enable_playwright_in_mcp", lambda path: None)
+    await cli.cmd_install_browser()
+    assert calls[-1] == ["fixture-npx", "-y", "playwright", "install", "chromium"]
+
+
 class _CaptureStreamLLM:
     instances: list["_CaptureStreamLLM"] = []
 

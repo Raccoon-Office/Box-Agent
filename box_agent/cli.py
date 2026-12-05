@@ -103,6 +103,8 @@ from box_agent.tools.runtime import (
 from box_agent.tools.skill_execution_env import (
     bind_user_source_text,
     build_skill_execution_env,
+    managed_node_modules_dir,
+    managed_playwright_module,
 )
 from box_agent.tools.skill_scratch import acleanup_skill_scratch_dir
 from box_agent.trace_viewer import launch_trace_viewer
@@ -1351,7 +1353,7 @@ Examples:
     # install-browser subcommand
     subparsers.add_parser(
         "install-browser",
-        help="Install Chromium for Playwright MCP browser tools (~200MB)",
+        help="Install the Playwright SDK and Chromium for browser tools and PPT export (~200MB)",
     )
 
     subparsers.add_parser(
@@ -1795,12 +1797,22 @@ def _doctor_browser_status() -> dict[str, Any]:
     # Playwright prints "browser: chromium ... <install location>" and omits
     # the "Install location" section when already installed. Use "Download url"
     # presence as the "needs download" signal.
+    sdk = execution_env.get("BOX_AGENT_PLAYWRIGHT_MODULE_PATH")
     if dry_run.returncode == 0 and "Download url" not in combined:
+        if not sdk:
+            return _doctor_check(
+                "warning",
+                f"Chromium installed ({browsers_path}), but the Playwright SDK for Skills "
+                "is missing; PPT export from HTML is unavailable (run `box-agent install-browser`)",
+                npx=npx,
+                browsers_path=browsers_path,
+            )
         return _doctor_check(
             "ok",
             f"Chromium installed ({browsers_path})",
             npx=npx,
             browsers_path=browsers_path,
+            playwright_sdk=sdk,
         )
     return _doctor_check(
         "warning",
@@ -1815,8 +1827,40 @@ def _doctor_check_browser() -> None:
     print(_doctor_line("Browser", _doctor_browser_status()))
 
 
+def _managed_playwright_install_command(
+    execution_env: dict[str, str],
+) -> tuple[list[str], str] | None:
+    """Install the Skill Playwright SDK, then return its Chromium installer.
+
+    Returns ``None`` (after printing why) when no managed npm/node is usable or
+    the SDK install fails; the caller then falls back to ``npx playwright``.
+    """
+    root = execution_env.get("BOX_AGENT_SKILL_TOOLS_ROOT")
+    search_path = execution_env.get("PATH")
+    npm = execution_env.get("BOX_AGENT_NPM") or shutil.which("npm", path=search_path)
+    node = execution_env.get("BOX_AGENT_NODE") or shutil.which("node", path=search_path)
+    if not (root and npm and node):
+        return None
+    print(f"{Colors.DIM}Installing Playwright SDK into {root}{Colors.RESET}")
+    try:
+        installed = subprocess.run(
+            [npm, "install", "-g", "--no-audit", "--no-fund", "playwright"],
+            check=False,
+            env=execution_env,
+        )
+    except OSError as exc:
+        print(f"{Colors.YELLOW}⚠️  npm could not start: {exc}{Colors.RESET}")
+        return None
+    entry = managed_playwright_module(managed_node_modules_dir(Path(root)))
+    if installed.returncode != 0 or entry is None:
+        print(f"{Colors.YELLOW}⚠️  Playwright SDK install failed (exit {installed.returncode}).{Colors.RESET}")
+        return None
+    cli_js = entry.parent / "cli.js"
+    return [node, str(cli_js), "install", "chromium"], "playwright install chromium"
+
+
 async def cmd_install_browser() -> None:
-    """Install Chromium for Playwright MCP, then enable the playwright entry in mcp.json."""
+    """Install the Skill Playwright SDK and Chromium, then enable Playwright MCP in mcp.json."""
     print(f"{Colors.BOLD}Box Agent · Install Browser Runtime{Colors.RESET}\n")
 
     npx, execution_env = _cli_node_execution_env()
@@ -1830,13 +1874,24 @@ async def cmd_install_browser() -> None:
         Path(browsers_path).mkdir(parents=True, exist_ok=True)
 
     print(f"{Colors.DIM}Target: {browsers_path}{Colors.RESET}")
-    print(f"{Colors.DIM}Running: npx -y playwright install chromium (~200MB){Colors.RESET}\n")
+    # Skills that export HTML to PPTX load the Playwright Node SDK. Install it
+    # in the managed Skill tools prefix (picked up by every later session, CLI
+    # and ACP alike) and let that same SDK download its matching Chromium.
+    install_cmd = _managed_playwright_install_command(execution_env)
     try:
-        result = subprocess.run(
-            [npx, "-y", "playwright", "install", "chromium"],
-            check=False,
-            env=execution_env,
-        )
+        if install_cmd is not None:
+            install_cmd, label = install_cmd
+            print(f"{Colors.DIM}Running: {label} (~200MB){Colors.RESET}\n")
+            result = subprocess.run(install_cmd, check=False, env=execution_env)
+        else:
+            print(f"{Colors.YELLOW}⚠️  Could not install the Playwright SDK for Skills; "
+                  f"PPT export from HTML will stay unavailable.{Colors.RESET}")
+            print(f"{Colors.DIM}Running: npx -y playwright install chromium (~200MB){Colors.RESET}\n")
+            result = subprocess.run(
+                [npx, "-y", "playwright", "install", "chromium"],
+                check=False,
+                env=execution_env,
+            )
     except KeyboardInterrupt:
         print(f"\n{Colors.YELLOW}⚠️  Interrupted.{Colors.RESET}")
         sys.exit(130)

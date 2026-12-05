@@ -51,6 +51,18 @@ def managed_node_modules() -> Path:
     return managed_node_prefix() / "node_modules"
 
 
+def hosted_browser_sdk() -> bool:
+    """Hosted clients inject their SDK and keep the interactive HTML/PPTX choice."""
+    return os.environ.get("BOX_AGENT_PLAYWRIGHT_SOURCE") == "host"
+
+
+STANDALONE_BLOCKED_EXPORT = (
+    "run `box-agent install-browser`, then re-run the export; meanwhile keep the HTML "
+    "as the deliverable and report that PPTX was not exported (do not ask the user to "
+    "choose another generator)"
+)
+
+
 def playwright_install_cmd() -> str:
     return "reinstall or repair Office Raccoon's managed runtime"
 
@@ -317,9 +329,13 @@ def main() -> int:
         if has_node_package("playwright"):
             browser_ok = has_playwright_chromium()
             print(f"  {'ok  ' if browser_ok else 'warn'} playwright chromium browser")
-            if not browser_ok:
+            if not browser_ok and not hosted_browser_sdk():
+                print(f"       editable PPTX export is blocked until Chromium is installed; {STANDALONE_BLOCKED_EXPORT}")
+            elif not browser_ok:
                 print("       CLI editable PPTX export is blocked until Chromium is installed; ask the user to choose HTML delivery or native PptxGenJS PPTX")
                 print(f"       download Chromium: {playwright_chromium_cmd()}")
+        elif not hosted_browser_sdk():
+            print(f"       editable PPTX export is blocked without a browser host; {STANDALONE_BLOCKED_EXPORT}")
         else:
             print("       CLI editable PPTX export is blocked without a browser host; ask the user to choose HTML delivery or native PptxGenJS PPTX")
             print(f"       install Playwright: {playwright_install_cmd()}")
