@@ -178,3 +178,10 @@ console.log(JSON.stringify({missing:r.correctionNext(bad,true,stop,{pptxPending:
         assert 'outcome partial' in delivered and 'the deliverable exists' in delivered
         assert 'has not been produced' not in delivered
     assert 'design_plan.js correct' in data['preMissing']
+    # The hand-off is scoped to a failed or unavailable correction; a successful
+    # correction defers to the new finalization.
+    for pre in (data['preMissing'], data['preDelivered']):
+        succeeds = pre.index('If that correction succeeds, follow only the new finalization')
+        scoped = pre.index('Only if the correction is unavailable or fails')
+        hand_off = pre.index('outcome partial')
+        assert succeeds < scoped < hand_off
