@@ -179,7 +179,9 @@ function fail(stage, result, reportPath = null) {
       ? renderQuality(readJson(reportPath), null) : null;
     const used = correctionAlreadyUsed(reportDir, deckPath);
     const progress = quality ? trackRepairProgress(reportDir, deckPath, quality) : null;
-    const next = quality && !quality.ok ? correctionNext(quality, used, progress)
+    // fail() always stops before export, so a requested PPTX does not exist yet.
+    const next = quality && !quality.ok
+      ? correctionNext(quality, used, progress, { pptxPending: Boolean(requirePptx) })
       : `Repair the reported ${stage} failure before retrying. Preserve existing artifacts; do not reset the deck.`;
     const qualityPath = path.join(reportDir, "render_quality.json");
     if (quality) writeJson(qualityPath, { ...quality, advisory: false,
@@ -573,7 +575,7 @@ function main() {
   reports.quality = path.join(reportDir, "render_quality.json");
   const used = correctionAlreadyUsed(reportDir, deckPath);
   const repairProgress = trackRepairProgress(reportDir, deckPath, quality);
-  const qualityNext = correctionNext(quality, used, repairProgress);
+  const qualityNext = correctionNext(quality, used, repairProgress, { pptxPending: Boolean(exportError) });
   writeJson(reports.quality, { ...quality, advisory: false,
     correction_required: !quality.ok && !used, repair_progress: repairProgress, next: qualityNext });
   if (!quality.ok) {

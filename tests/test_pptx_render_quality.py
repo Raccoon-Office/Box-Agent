@@ -136,3 +136,17 @@ console.log(JSON.stringify({falling,capped,passed,fresh,unused,max:r.MAX_WORDING
         assert 'outcome partial' in stop and 'do not report blocked' in stop
     assert data['passed'] is None and data['fresh']['issue_counts'] == [2]
     assert 'Do not patch wording again' in data['unused'] and '--pages 4' in data['unused']
+
+
+def test_stop_instruction_exports_the_draft_first_when_the_pptx_is_missing(tmp_path):
+    data = js(tmp_path, r'''
+const r=require(process.argv[2]+'/scripts/render_quality.js');
+const bad={ok:false,issues:[{page:2,kind:'text_overflow',detail:'d'}],affected_pages:[2]};
+const stop={repair_allowed:false,improving:false,max_rounds:3};
+console.log(JSON.stringify({missing:r.correctionNext(bad,true,stop,{pptxPending:true}),
+  delivered:r.correctionNext(bad,true,stop)}));
+''')
+    assert 'has not been produced' in data['missing']
+    assert 'html_to_editable_pptx.js' in data['missing'] and 'report blocked' in data['missing']
+    assert 'the deliverable exists' not in data['missing']
+    assert 'the deliverable exists' in data['delivered']

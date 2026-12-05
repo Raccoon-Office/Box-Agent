@@ -669,8 +669,10 @@ wording only while the finalizer allows it: its `next` names the round and pages
 and `repair_progress` tracks the confirmed defect count (at most 3 rounds, each
 must reduce the count). Shorten or rephrase only the affected text with
 `apply_deck_patch.js`, keeping meaning, conditions, palette and layout, then
-finalize again. When `next` says to stop, retain HTML/PPTX as an explicitly
-degraded editable draft; do not report the deck as fully completed or mark
+finalize again. When `next` says to stop and a requested PPTX was not produced,
+first export the existing HTML draft with the existing-HTML route below; report
+`partial` only once that yields a valid PPTX, and `blocked` if that export
+fails. Otherwise retain HTML/PPTX as an explicitly degraded editable draft; do not report the deck as fully completed or mark
 visual quality passed. Report execution outcome as `partial`, never `blocked`,
 with the failed visual check non-advisory and the affected pages as known
 limitations, and describe the artifact as a degraded draft in the final response. Finalization returns `ok: false` and a nonzero exit status

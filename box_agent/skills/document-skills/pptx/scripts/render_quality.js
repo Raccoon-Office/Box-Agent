@@ -53,18 +53,22 @@ function trackRepairProgress(reportDir, deckPath, quality) {
   return progress;
 }
 
-function draftNext(progress) {
+function draftNext(progress, pptxPending) {
   const why = !progress ? "The design correction was already used or failed for this plan."
     : !progress.improving ? "The last repair did not reduce the confirmed defects."
     : `The ${progress.max_rounds} wording repair rounds are used.`;
+  if (pptxPending) {
+    // The requested PPTX was never produced: a draft only exists once it is exported.
+    return `${why} Stop repairing. The requested PPTX has not been produced yet: export the existing HTML draft with the existing-HTML route (check_html_export_env.js, html_to_editable_pptx.js, validate_pptx_package.py). Only when that creates a valid PPTX, report execution outcome partial with the affected pages as known limitations. If that export fails, the requested format was not delivered: report blocked with the export error.`;
+  }
   return `${why} Stop repairing: retain the existing HTML/PPTX as an explicitly degraded editable draft, report execution outcome partial with the affected pages as known limitations, and do not report blocked: the deliverable exists.`;
 }
 
-function correctionNext(quality, correctionUsed = false, progress = null) {
+function correctionNext(quality, correctionUsed = false, progress = null, { pptxPending = false } = {}) {
   if (quality.ok) return null;
   const pages = quality.affected_pages.join(",");
   if (correctionUsed) {
-    if (!progress?.repair_allowed) return draftNext(progress);
+    if (!progress?.repair_allowed) return draftNext(progress, pptxPending);
     return `The design correction was already used; keep the layout. Wording repair round ${progress.round + 1} of ${progress.max_rounds}: shorten or rephrase only the overflowing or truncated text on pages ${pages} with apply_deck_patch.js, keeping meaning, conditions, palette and layout, then finalize again. Continue only while the confirmed defect count keeps falling.`;
   }
   if (progress && !progress.repair_allowed) {
