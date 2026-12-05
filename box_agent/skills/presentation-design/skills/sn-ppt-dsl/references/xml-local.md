@@ -84,3 +84,41 @@
 ```
 
 只有明确作为演示/测试时才使用示例数据；正式数据须来自任务材料。
+
+## 背景蒙版与原生强调
+
+在 `<data>` 中按背景图、蒙版、文字的顺序写对象；后写的对象位于上层。蒙版使用普通矩形的 `rgba` 填充，Alpha 越大越不透明。下面 `0.65` 表示 65% 不透明。不要添加 `mask`、`opacity` 或 `zIndex` 属性。
+
+```xml
+<img src="../assets/chapter-background.png" topLeftX="0" topLeftY="0" width="960" height="540"/>
+<shape type="rect" topLeftX="0" topLeftY="0" width="960" height="540">
+  <fill><fillColor color="rgba(8,15,25,0.65)"/></fill>
+</shape>
+<shape type="text" topLeftX="64" topLeftY="75" width="760" height="40">
+  <content fontFamily="Noto Sans CJK SC" fontSize="22" color="rgb(255,205,105)" bold="true" verticalAlign="top" lineSpacing="multiple:1.2">
+    <p>01 · 章节标题</p>
+  </content>
+</shape>
+<shape type="text" topLeftX="64" topLeftY="155" width="790" height="76">
+  <content fontFamily="Noto Sans CJK SC" fontSize="42" color="rgb(255,255,255)" bold="true" verticalAlign="top" lineSpacing="multiple:1.2">
+    <p>本章核心命题</p>
+  </content>
+</shape>
+```
+
+按文字所在位置加深蒙版，保留画面主体。左侧放文字、右侧保留细节时，可将上面矩形的填充替换为：
+
+```xml
+<fill><fillColor color="linear-gradient(90deg, rgba(8,15,25,0.88) 0%, rgba(8,15,25,0.68) 45%, rgba(8,15,25,0.18) 100%)"/></fill>
+```
+
+同册章节页可以复用同一个图片文件和蒙版，使用各自的大纲章节号、标题及短引导。颜色、位置和透明度随画面与整册设计调整；这组值只演示合法写法。
+
+在原生文本内部强调关键结论、数据或短语：
+
+```xml
+<p>关键结论用<strong>加粗</strong>；关键数据用<span color="rgb(255,205,105)" bold="true">强调色</span>。</p>
+<p>重点短语可用<span backgroundColor="rgb(255,205,105)" color="rgb(8,15,25)" bold="true">原生高亮</span>。</p>
+```
+
+`span.backgroundColor` 当前输出为不透明的原生高亮。若需要半透明段落底色，先写独立的 `rect` 蒙版，再写该段原生文字。

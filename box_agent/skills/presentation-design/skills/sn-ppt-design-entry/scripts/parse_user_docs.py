@@ -1,4 +1,4 @@
-"""Parse user-uploaded docs (md/txt/pdf/docx) into a normalized JSON payload.
+"""Parse local docs (md/txt/html/htm/pdf/docx) into a normalized JSON payload.
 
 Usage:
     python parse_user_docs.py --files path1 [path2 ...]
@@ -27,6 +27,7 @@ import hashlib
 import json
 import re
 import sys
+from html.parser import HTMLParser
 from pathlib import Path
 
 from docx.opc.exceptions import PackageNotFoundError
@@ -113,6 +114,80 @@ def parse_md_or_txt(path: Path) -> dict:
         "text": raw,
         "tables": tables,
         "inherited_images": images,
+    }
+
+
+# ---------------------------------------------------------------------------
+# HTML parser: static body text, in source order
+# ---------------------------------------------------------------------------
+
+
+class _HTMLBodyText(HTMLParser):
+    _SKIP = {"head", "title", "script", "style", "template", "noscript"}
+    _HEAD_TAGS = _SKIP | {"base", "link", "meta"}
+    _BLOCK = {
+        "address", "article", "aside", "blockquote", "caption", "details", "div",
+        "dl", "dt", "dd", "fieldset", "figcaption", "figure", "footer", "form",
+        "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr", "li",
+        "main", "nav", "ol", "p", "pre", "section", "summary", "table", "tbody",
+        "thead", "tfoot", "tr", "ul",
+    }
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip: list[str] = []
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        # Both </head> and <body> may be omitted before body content.
+        if self._skip == ["head"] and tag not in self._HEAD_TAGS:
+            self._skip.clear()
+        if tag in self._SKIP:
+            self._skip.append(tag)
+        elif not self._skip:
+            if tag in self._BLOCK or tag == "br":
+                self._parts.append("\n")
+            elif tag in {"td", "th"}:
+                self._parts.append("\t")
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._skip:
+            if tag == self._skip[-1]:
+                self._skip.pop()
+        elif tag in self._BLOCK:
+            self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip == ["head"] and data.strip():
+            self._skip.clear()
+        if not self._skip:
+            self._parts.append(re.sub(r"\s+", " ", data))
+
+    def text(self) -> str:
+        # Join inline text before normalizing spacing. Inserting separators at
+        # inline tags would split words and reorder the visible link text.
+        lines = "".join(self._parts).split("\n")
+        cleaned = ["\t".join(" ".join(cell.split()) for cell in line.strip().split("\t")) for line in lines]
+        return "\n".join(line for line in cleaned if line.strip())
+
+
+def parse_html(path: Path) -> dict:
+    raw = path.read_bytes()
+    parser = _HTMLBodyText()
+    parser.feed(raw.decode("utf-8-sig", errors="replace"))
+    parser.close()
+    return {
+        "path": str(path),
+        "type": "html",
+        "text": parser.text(),
+        "tables": [],
+        "inherited_images": [],
+        "source_hash": hashlib.sha256(raw).hexdigest(),
+        "extraction_method": "static_html_body_text",
+        "extraction_limitations": (
+            "UTF-8 static source text in document order. Script-rendered content, "
+            "CSS layout and visibility, image content, and link destinations are not evaluated."
+        ),
     }
 
 
@@ -242,6 +317,8 @@ def dispatch(path: Path, asset_root: Path | None = None) -> dict:
     ext = path.suffix.lower()
     if ext in (".md", ".txt"):
         return parse_md_or_txt(path)
+    if ext in (".html", ".htm"):
+        return parse_html(path)
     if ext == ".pdf":
         return parse_pdf(path, asset_root)
     if ext == ".docx":

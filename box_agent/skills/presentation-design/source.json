@@ -1,10 +1,12 @@
 {
-  "version": "0.6.9",
+  "version": "0.6.10",
   "release_manifest_sha256": "f426e5deacf74abe69c64ef6501b09acaf22ea095c8f9c78fc17c2efa04a72c0",
   "integration_overrides": [
     "skills/sn-ppt-design-doctor/SKILL.md",
     "skills/sn-ppt-design-entry/SKILL.md",
     "skills/sn-ppt-design-entry/requirements.txt",
+    "skills/sn-ppt-design-entry/scripts/parse_user_docs.py",
+    "skills/sn-ppt-design-story/SKILL.md",
     "skills/sn-ppt-design-tools/SKILL.md",
     "skills/sn-ppt-design-tools/references/capability-policy.md",
     "skills/sn-ppt-design-tools/scripts/fetch_image.py",
@@ -14,6 +16,7 @@
     "skills/sn-ppt-dsl/SKILL.md",
     "skills/sn-ppt-dsl/references/design.md",
     "skills/sn-ppt-dsl/references/qa.md",
+    "skills/sn-ppt-dsl/references/xml-local.md",
     "skills/sn-ppt-dsl/scripts/dsl.py",
     "skills/sn-ppt-dsl/scripts/render_scratch.py",
     "skills/sn-ppt-dsl/scripts/repair.py",
@@ -21,6 +24,7 @@
     "skills/sn-ppt-dsl/scripts/review_image.py",
     "skills/sn-ppt-dsl/scripts/text_verification.py",
     "skills/sn-ppt-dsl/scripts/verify.py",
+    "skills/sn-ppt-dsl/vendor/doubao/references/style/brand-storytelling.md",
     "skills/sn-ppt-dsl/vendor/doubao/references/style/slide-taxonomy.md",
     "skills/sn-ppt-dsl/vendor/doubao/references/workflow/validation-xml.md",
     "skills/sn-ppt-dsl/vendor/doubao/references/xml/iconpark.md",
@@ -43,7 +47,7 @@
     "standalone client entry and macOS dependencies (the built-in entry and target-specific packages are supplied by the runtime)",
     "standalone license copies (npm packages include their license files)"
   ],
-  "base_version": "0.6.8",
+  "base_version": "0.6.9",
   "base_release_manifest_sha256": "f426e5deacf74abe69c64ef6501b09acaf22ea095c8f9c78fc17c2efa04a72c0",
   "upstream_version": "0.6.8"
 }
