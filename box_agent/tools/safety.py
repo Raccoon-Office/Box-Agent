@@ -16,7 +16,8 @@ from collections.abc import Iterable, Mapping
 from datetime import datetime
 from pathlib import Path
 
-from .shell_inspection import ShellInspection, ShellInvocation, ShellRedirection, inspect_shell_command
+from .shell_inspection import ShellInspection, ShellInvocation, ShellRedirection, inspect_shell_command, mask_readonly_sed_programs
+from .python_shell_inspection import mask_python_pdf_keys
 
 from box_agent.user_paths import state_path
 from box_agent.resource_paths import bundled_resource_dir
@@ -1068,7 +1069,7 @@ def _command_has_unsafe_paths(command: str, workspace_dir: str | None) -> bool:
     # Drop sed/perl substitution bodies so their literal `/…/` regex segments
     # are not scanned as filesystem paths (mirrors the same strip in
     # `extract_absolute_paths`).
-    cleaned = _SED_SUBST_RE.sub(" ", cleaned)
+    cleaned = _SED_SUBST_RE.sub(" ", mask_readonly_sed_programs(mask_python_pdf_keys(cleaned)))
     for m in _ABS_PATH_SCAN_RE.finditer(cleaned):
         p = m.group(1).rstrip(";")
         if not _path_is_safe(p, workspace_dir):
@@ -1107,7 +1108,7 @@ def detect_scope_escape(
     # regex literals can't be mis-read as redirects, `cat /…` reads, etc.
     # Replace with same-length spaces so all downstream string indices
     # (used by `_extract_path_token`) stay aligned with the original.
-    sanitized = _SED_SUBST_RE.sub(lambda m: " " * (m.end() - m.start()), command)
+    sanitized = _SED_SUBST_RE.sub(lambda m: " " * (m.end() - m.start()), mask_readonly_sed_programs(mask_python_pdf_keys(command)))
 
     for pattern, reason in _ESCAPE_PATTERNS:
         match = pattern.search(sanitized)

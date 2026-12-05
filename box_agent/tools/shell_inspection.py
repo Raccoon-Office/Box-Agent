@@ -1194,3 +1194,64 @@ def inspect_shell_command(
         ambiguous_regions=tuple(ambiguous), shell_text=shell_text,
         assigned_variables=frozenset(assigned_variables), mutating_arithmetic=mutating_arithmetic,
     )
+
+
+_SED_ADDRESS = r'(?:\d+|\$|/(?:\\.|[^/\\\r\n])*/)'
+_READONLY_SED_PROGRAM = re.compile(rf'{_SED_ADDRESS}(?:,{_SED_ADDRESS})?\s*!?\s*[pPdDqQnNhHgGxl=]')
+
+
+def mask_readonly_sed_programs(command: str) -> str:
+    """Blank only literal address-only sed programs, keeping path operands intact.
+
+    Keep the command length stable for callers that use source positions. Do
+    not hide external-file/execute commands, script files, nested shells or
+    ambiguous syntax; those retain the existing conservative path checks.
+    """
+    for invocation in inspect_shell_command(command).invocations:
+        segment = invocation.raw_segment
+        if (invocation.indirect or invocation.executable.rsplit('/', 1)[-1] != 'sed'
+                or command.count(segment) != 1):
+            continue
+        words = invocation.words
+        programs = []
+        explicit_program = False
+        index = invocation.executable_index + 1
+        while index < len(words):
+            word = words[index]
+            if word in {'-e', '--expression', '-f', '--file'}:
+                if index + 1 >= len(words):
+                    break
+                if word in {'-e', '--expression'}:
+                    programs.append(index + 1)
+                explicit_program = True
+                index += 2
+                continue
+            if word == '--':
+                index += 1
+                if not explicit_program and index < len(words):
+                    programs.append(index)
+                break
+            if word in {'--quiet', '--silent', '--regexp-extended', '--posix', '--unbuffered'} or (
+                word.startswith('-') and len(word) > 1 and set(word[1:]) <= set('nErus')
+            ):
+                index += 1
+                continue
+            if word.startswith('-'):
+                break
+            if not explicit_program:
+                programs.append(index)
+            break
+        masked = segment
+        for index in programs:
+            raw = invocation.raw_words[index] if index < len(invocation.raw_words) else None
+            literal = bool(raw and len(raw) > 1 and raw[0] == raw[-1] and (
+                (raw[0] == "'" and "'" not in raw[1:-1])
+                or (raw[0] == '"' and '$' not in raw and '`' not in raw)
+            )) or bool(raw and raw == words[index] and re.fullmatch(r'[/A-Za-z0-9_,.!^+=:@%+-]+', raw))
+            if (literal
+                    and segment.count(raw) == 1
+                    and _READONLY_SED_PROGRAM.fullmatch(words[index].strip())):
+                masked = masked.replace(raw, ' ' * len(raw), 1)
+        if masked != segment:
+            command = command.replace(segment, masked, 1)
+    return command

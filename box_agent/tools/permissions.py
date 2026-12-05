@@ -34,6 +34,8 @@ from pydantic import BaseModel
 from box_agent.user_paths import state_path
 from box_agent.resource_paths import bundled_resource_dir
 from .safety import builtin_skill_write_error
+from .shell_inspection import mask_readonly_sed_programs
+from .python_shell_inspection import mask_python_pdf_keys
 
 if TYPE_CHECKING:
     from box_agent.config import Config
@@ -810,7 +812,7 @@ def extract_absolute_paths(
         ),
         command,
     )
-    sanitized = _SED_SUBST_RE.sub(" ", command)
+    sanitized = _SED_SUBST_RE.sub(" ", mask_readonly_sed_programs(mask_python_pdf_keys(command)))
 
     sanitized = _WINDOWS_EXIT_SWITCH_RE.sub(r'\g<prefix> ', sanitized)
 
