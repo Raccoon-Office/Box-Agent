@@ -138,6 +138,27 @@ console.log(JSON.stringify({falling,capped,passed,fresh,unused,max:r.MAX_WORDING
     assert 'Do not patch wording again' in data['unused'] and '--pages 4' in data['unused']
 
 
+def test_design_correction_starts_a_fresh_wording_repair_baseline(tmp_path):
+    data = js(tmp_path, r'''
+const r=require(process.argv[2]+'/scripts/render_quality.js'),os=require('os'),fs=require('fs'),path=require('path');
+const dir=fs.mkdtempSync(path.join(os.tmpdir(),'rq-'));
+const bad=n=>({ok:false,issues:Array.from({length:n},(_, i)=>({page:4,kind:'text_overflow',detail:`d${i}`})),affected_pages:[4]});
+const track=(n,used)=>r.trackRepairProgress(dir,'deck.json',bad(n),used);
+// Before the correction: a failing finalize, then a content-only patch that did not help.
+const before=[2,2].map(n=>track(n,false));
+// The correction leaves the same two defects: wording repair must still get its rounds.
+const after=[2,1].map(n=>track(n,true));
+const next=r.correctionNext(bad(2),true,after[0]);
+console.log(JSON.stringify({before,after,next}));
+''')
+    before, after = data['before'], data['after']
+    assert before[1]['phase'] == 'before_design_correction' and before[1]['repair_allowed'] is False
+    assert after[0]['phase'] == 'after_design_correction'
+    assert after[0]['issue_counts'] == [2] and after[0]['round'] == 0
+    assert after[0]['repair_allowed'] is True and 'Wording repair round 1 of 3' in data['next']
+    assert after[1]['issue_counts'] == [2, 1] and after[1]['repair_allowed'] is True
+
+
 def test_stop_instruction_exports_the_draft_first_when_the_pptx_is_missing(tmp_path):
     data = js(tmp_path, r'''
 const r=require(process.argv[2]+'/scripts/render_quality.js');

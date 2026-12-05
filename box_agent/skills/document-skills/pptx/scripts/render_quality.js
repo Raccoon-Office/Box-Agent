@@ -25,11 +25,14 @@ function renderQuality(html, runtime) {
 
 // Wording-only repairs after the single design correction: keep going while
 // every finalization confirms fewer defects, up to a hard cap, then deliver
-// the draft. Progress is per deck and resets once quality passes.
+// the draft. Progress is per deck and per phase (before / after the design
+// correction): applying the correction starts a fresh baseline, so counts from
+// earlier attempts never spend the post-correction budget. It resets once
+// quality passes.
 const MAX_WORDING_REPAIR_ROUNDS = 3;
 const PROGRESS_FILE = "render_quality_progress.json";
 
-function trackRepairProgress(reportDir, deckPath, quality) {
+function trackRepairProgress(reportDir, deckPath, quality, correctionUsed = false) {
   const fs = require("fs");
   const path = require("path");
   const file = path.join(reportDir, PROGRESS_FILE);
@@ -37,16 +40,19 @@ function trackRepairProgress(reportDir, deckPath, quality) {
     fs.rmSync(file, { force: true });
     return null;
   }
+  const phase = correctionUsed ? "after_design_correction" : "before_design_correction";
   let counts = [];
   try {
     const saved = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (saved.deck === deckPath && Array.isArray(saved.issue_counts)) counts = saved.issue_counts;
-  } catch (_error) { /* First failing finalization for this deck. */ }
+    if (saved.deck === deckPath && saved.phase === phase && Array.isArray(saved.issue_counts)) {
+      counts = saved.issue_counts;
+    }
+  } catch (_error) { /* First failing finalization for this deck and phase. */ }
   counts = [...counts, quality.issues.length];
   const round = counts.length - 1;
   const improving = counts.length < 2 || counts.at(-1) < counts.at(-2);
   const allowed = improving && round < MAX_WORDING_REPAIR_ROUNDS;
-  const progress = { deck: deckPath, issue_counts: counts, round, improving,
+  const progress = { deck: deckPath, phase, issue_counts: counts, round, improving,
     max_rounds: MAX_WORDING_REPAIR_ROUNDS, repair_allowed: allowed };
   fs.mkdirSync(reportDir, { recursive: true });
   fs.writeFileSync(file, `${JSON.stringify(progress, null, 2)}\n`);

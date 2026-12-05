@@ -178,7 +178,7 @@ function fail(stage, result, reportPath = null) {
     const quality = stage === "html_self_check" && summary
       ? renderQuality(readJson(reportPath), null) : null;
     const used = correctionAlreadyUsed(reportDir, deckPath);
-    const progress = quality ? trackRepairProgress(reportDir, deckPath, quality) : null;
+    const progress = quality ? trackRepairProgress(reportDir, deckPath, quality, used) : null;
     // fail() always stops before export, so a requested PPTX does not exist yet.
     const next = quality && !quality.ok
       ? correctionNext(quality, used, progress, { pptxPending: Boolean(requirePptx) })
@@ -574,7 +574,7 @@ function main() {
   const quality = renderQuality(htmlReport, runtimeReport);
   reports.quality = path.join(reportDir, "render_quality.json");
   const used = correctionAlreadyUsed(reportDir, deckPath);
-  const repairProgress = trackRepairProgress(reportDir, deckPath, quality);
+  const repairProgress = trackRepairProgress(reportDir, deckPath, quality, used);
   const qualityNext = correctionNext(quality, used, repairProgress, { pptxPending: Boolean(exportError) });
   writeJson(reports.quality, { ...quality, advisory: false,
     correction_required: !quality.ok && !used, repair_progress: repairProgress, next: qualityNext });
