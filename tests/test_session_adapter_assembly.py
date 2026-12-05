@@ -606,6 +606,34 @@ async def test_shared_assembly_wires_unattended_decision_resolution(tmp_path, au
         await session.aclose()
 
 
+@pytest.mark.parametrize("profile,expected", [("cli", "cli"), ("acp", None), ("python", None)])
+async def test_shared_assembly_marks_only_cli_skill_entry(tmp_path, monkeypatch, profile, expected):
+    """Skill scripts skip the client's export choice card only in CLI sessions."""
+    from box_agent.agent_session import AgentSession
+    from box_agent.session_context import HostBindings, SessionOptions
+    from box_agent.tools.bash_tool import BashTool
+
+    monkeypatch.delenv("BOX_AGENT_SKILL_ENTRY", raising=False)
+    config = Config(
+        llm=LLMConfig(api_key="test"),
+        agent=AgentConfig(workspace_dir=str(tmp_path), enable_memory=False, enable_memory_extraction=False),
+        tools=ToolsConfig(enable_mcp=False, enable_skills=False, enable_file_tools=False,
+                          enable_bash=True, enable_sub_agent=False),
+    )
+    session = await AgentSession.open(
+        config=config,
+        options=SessionOptions(profile=profile, workspace_dir=tmp_path),
+        host=HostBindings(llm_client=DoneLLM(), base_tools=[]),
+    )
+    try:
+        tools = session.agent.tools
+        bash = next(t for t in (tools.values() if isinstance(tools, dict) else tools)
+                    if isinstance(t, BashTool))
+        assert (bash._subprocess_env or {}).get("BOX_AGENT_SKILL_ENTRY") == expected
+    finally:
+        await session.aclose()
+
+
 def test_session_options_keep_legacy_positional_order():
     from box_agent.session_context import SessionOptions
 

@@ -24,6 +24,8 @@ HTML-to-editable-PPTX export and ask them to choose:
 - `PPTX`: switch to native PptxGenJS and create a directly editable PPTX, with
   different HTML/CSS fidelity tradeoffs.
 
+In the standalone Box-Agent CLI (`BOX_AGENT_SKILL_ENTRY=cli`) nobody can answer that choice: do not ask it. Keep the HTML as the deliverable, report that the requested PPTX was not exported, and give the repair step the script prints (`box-agent install-browser`).
+
 Route-change and self-check bypass rules live in `SKILL.md`. This reference adds
 HTML authoring details; do not use it to weaken the top-level workflow.
 

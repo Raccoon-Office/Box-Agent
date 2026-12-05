@@ -214,7 +214,30 @@ function chromiumLaunchOptions(playwright, options = {}) {
   };
 }
 
+// Box-Agent exports BOX_AGENT_SKILL_ENTRY=cli only for standalone CLI
+// sessions, which have nobody to answer an HTML/PPTX choice card: a blocked
+// export is reported there with its repair step. Every other entry (the
+// hosted client, the Python SDK, an older runtime that sets nothing) keeps the
+// client's interactive recovery and its original wording.
+function isStandaloneCli() {
+  return process.env.BOX_AGENT_SKILL_ENTRY === "cli";
+}
+
+function standaloneRepairLines() {
+  const browsersPath = process.env.PLAYWRIGHT_BROWSERS_PATH || officeRaccoonBrowserHostPath();
+  return [
+    "Repair: tell the user to run `box-agent install-browser` (installs the Playwright " +
+      "SDK and Chromium for standalone Box-Agent), then re-run this export.",
+    `Expected browser cache: ${browsersPath}`,
+    "Do not ask the user to choose another generator. Keep the finished HTML as the " +
+      "deliverable, report that the requested PPTX was not exported and why, and include " +
+      "the repair step above.",
+  ];
+}
+
 module.exports = {
+  isStandaloneCli,
+  standaloneRepairLines,
   loadPlaywright,
   chromiumLaunchOptions,
   ensurePlaywrightBrowsersPath,

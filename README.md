@@ -374,7 +374,7 @@ box-agent log                # open log directory
 box-agent trace-viewer       # open the offline Agent Trace diagnostics page
 box-agent goal status        # show persistent workspace goal
 box-agent goal complete --evidence "tests passed"
-box-agent install-browser   # install Chromium for Playwright MCP (~200MB)
+box-agent install-browser   # install Playwright SDK + Chromium (browser tools, PPT export, ~200MB)
 box-agent install-node      # install managed Node.js runtime for skills (macOS)
 ```
 
