@@ -354,9 +354,9 @@ function numberTokens(value) {
 function distinctQuantitativeValueTokens(value) {
   const claimText = String(value || "")
     .replace(/https?:\/\/[^\s|]+/gi, " ")
-    .replace(/第\s*\d+\s*页/giu, " ")
+    .replace(/第\s*\d+(?:\s*[-–—~～、,，]\s*\d+)*\s*页/giu, " ")
     .replace(/(?:主题页|页面|页码)\s*[-:#]?\s*\d+/giu, " ")
-    .replace(/\b(?:page|slide)\s*[-:#]?\s*\d+\b/giu, " ")
+    .replace(/\b(?:page|slide)s?\s*[-:#]?\s*\d+(?:\s*[-–—~～,]\s*\d+)*\b/giu, " ")
     .replace(/双\s*11/giu, "双十一")
     .replace(/88\s*VIP/giu, "VIP");
   return new Set(numberTokens(claimText));
@@ -485,6 +485,9 @@ function validate(outline, opts) {
     "competition",
   ];
   const dataDisplayTerms = [
+    "timeline",
+    "时间轴",
+    "时间线",
     "chart",
     "graph",
     "plot",

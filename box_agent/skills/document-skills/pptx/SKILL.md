@@ -622,6 +622,58 @@ generated asset must be referenced for an image-complete result. If all required
 generation fails, deliver structurally usable degraded HTML and accurately report
 the unmet image requirement. Ordinary factual topics do not imply creative mode.
 
+### Images and final result reporting
+
+For an ordinary factual/training/data deck, a cover layout, columns, labels,
+footers, palette or paper texture is not an image request. Follow the inspected
+`image_plan`: when its entries are `skip`, continue with editable text/data/shapes
+and the existing source previews. Do not run image search or generation to fill
+optional slots or decorate the deck. Explicit image requests and image modes
+retain their required assets and authorization rules.
+
+When `report_execution_result` is available, finish the required work and checks
+before sending one final report. For `outcome: "completed"`, include nonempty
+`changes`, passed `checks`, and nonempty `criteria_evaluations`; checks alone
+are insufficient. Reuse host-supplied criterion indices, or enumerate the user's
+actual requirements in zero-based order when no indexed criteria are supplied.
+Every evaluation needs its status, factual summary and observed evidence such as
+the real output/QA report path. Do not send empty criterion evaluations as a
+preliminary completion report, and never invent a successful check or evidence.
+
+### Table inputs and speaker notes
+
+For CSV/TSV sources, inspect the header/sample with `read_file`. When field
+rules are inferred, call `validate_table` with `dry_run: true` first. Read all
+diagnostics, correct draft rules against the user request, then scan again
+without `dry_run` to bind the final contract before calculations. A draft
+does not authorize execution. Never invent a scale or bound for an unrelated
+column. Displaying two decimals in the PPT is output formatting, not a rule
+rejecting higher-precision source data. Once committed, preserve the locked
+contract; do not change purpose or copy/edit the source to bypass a failure.
+
+Before writing derived numeric claims from tabular inputs into the outline,
+compute them in code from the original file. Preserve the original numeric
+precision for differences, totals, ratios and rankings; formatted table strings
+are display values, never calculation inputs. Native chart series also retain
+source precision; apply number formats to their labels instead of rounding the
+series. The managed Python interpreter's standard-library `csv` and `decimal`
+modules are sufficient for simple CSV arithmetic. Construct `Decimal` from the
+source cell text; round only the completed result for display, using
+`ROUND_HALF_UP` for ordinary decimal presentation unless the user specifies a
+different rule. Save the actual operands, raw result and display result in a
+small QA record such as `qa/numeric-checks.json`.
+
+Before completion, independently recompute required derived figures from the
+original input and compare them with the visible exported PPTX text and native
+chart data. Merely confirming that the deck contains its already-written
+numbers is not a numeric check. Resolve a mismatch before reporting that the
+data requirement passed; keep any unresolved mismatch explicit.
+
+Put requested per-page speaker notes in `outline.slides[].notes` before
+design preparation. Both accepted and degraded decks preserve these notes
+through HTML and PPTX export. Keep each required visible source citation in
+the page title/message/bullets as well; speaker notes do not replace it.
+
 ### 6. Finalize and deliver
 
 ```bash
@@ -684,8 +736,9 @@ It exports and checks the current deck before reporting the PPTX path. Without
 these flags it delivers HTML only. An export failure keeps the HTML, returns a
 nonzero exit status and reports `delivery_status: partial`; it is not a completed
 PPTX delivery, even if a previous `.pptx` exists.
-The CLI exporter carries the current HTML's embedded research facts into the
-first slide's notes as a deck-level source list. This preserves references, not
+The CLI exporter carries each slide's speaker notes from the current HTML
+model into that slide's PPTX notes. It also appends embedded research facts to
+the first slide's notes as a deck-level source list. This preserves references, not
 per-page support or factual verification; keep attribution and material
 conditions in visible copy.
 
@@ -820,8 +873,16 @@ reports above are sufficient for an HTML-only delivery; PPTX structural QA is
 sufficient for an exported `.pptx`. Do not call `render_pptx.py` for visual
 judgment on every deck.
 
+A request for a preview, thumbnail, contact sheet or rendered file is an
+output request, not by itself a request for visual quality judgment. Reuse the
+finalizer's `source_previews` (labeled `preview_source: "html"`) for the optional
+overview; they are the current HTML source captures, not rendered PPTX evidence.
+Do not start font investigations, repeated crops or a browser/server just to
+provide this preview. After the required content/format checks pass, deliver the
+files and disclose any unverified optional checks.
+
 **Trigger visual inspection only when:**
-1. The user explicitly asks to see / review / render the deck.
+1. The user explicitly requests visual quality inspection or layout review of the deck; a preview request alone does not qualify.
 2. A blocker-class issue is already suspected from structural QA (e.g. text-extract shows truncated content) and visual confirmation is needed to locate the failure.
 
 **When visual inspection runs:**

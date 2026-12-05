@@ -3077,10 +3077,9 @@ def test_scaffold_infers_technical_family_from_code_and_system_outline(
     )
     assert deck["design"]["family"] == "technical-schematic"
     assert report["design_selection"]["source"] == "content_inference"
-    assert manifest["image_plan"][0]["decision"] == "generate"
-    assert "code or technical-system cover visual" in (
-        manifest["image_plan"][0]["decision_reason"]
-    )
+    # A technical diagram remains editable; the topic alone is not an image request.
+    assert manifest["image_plan"][0]["decision"] == "skip"
+    assert manifest["image_plan"][0]["acquire_via"] == "none"
 
 
 def test_explicit_family_overrides_outline_inference(tmp_path: Path) -> None:
@@ -3483,8 +3482,8 @@ def test_deck_contract_scaffolds_ordered_repeated_layouts_once(tmp_path: Path) -
     assert image_payload["deck"]["design"] == payload["deck_skeleton"]["design"]
     assert len(image_payload["image_plan"]) == 3
     assert image_payload["image_plan"][0]["slot"] == "hero"
-    assert image_payload["image_plan"][0]["decision"] == "generate"
-    assert image_payload["image_plan"][0]["status"] == "pending"
+    assert image_payload["image_plan"][0]["decision"] == "skip"
+    assert image_payload["image_plan"][0]["status"] == "skipped"
     assert image_payload["image_plan"][1]["slot"] == "image"
     assert image_payload["image_plan"][1]["decision"] == "generate"
     assert image_payload["image_plan"][1]["status"] == "pending"
@@ -6913,7 +6912,7 @@ def test_auto_image_mode_promotes_investor_pitch_cover_to_generation(
     assert "investor/pitch/launch" in cover["decision_reason"]
 
 
-def test_auto_image_mode_generates_a_generic_standard_cover_by_default(
+def test_auto_image_mode_keeps_generic_standard_cover_image_free(
     tmp_path: Path,
 ) -> None:
     deck_path = tmp_path / "deck.json"
@@ -6934,13 +6933,14 @@ def test_auto_image_mode_generates_a_generic_standard_cover_by_default(
         (tmp_path / "assets" / "generated" / "manifest.json").read_text()
     )
     cover = manifest["image_plan"][0]
-    assert cover["required"] is True
-    assert cover["decision"] == "generate"
-    assert cover["status"] == "pending"
-    assert "defaults an eligible standard cover" in cover["decision_reason"]
+    assert cover["required"] is False
+    assert cover["decision"] == "skip"
+    assert cover["status"] == "skipped"
+    assert cover["acquire_via"] == "none"
+    assert "does not request a concrete bitmap visual" in cover["decision_reason"]
 
 
-def test_auto_image_mode_uses_an_optional_inner_media_slot_by_default(
+def test_auto_image_mode_keeps_unrequested_optional_inner_media_empty(
     tmp_path: Path,
 ) -> None:
     outline_path = tmp_path / "outline.json"
@@ -6988,9 +6988,11 @@ def test_auto_image_mode_uses_an_optional_inner_media_slot_by_default(
     cover, case_study = manifest["image_plan"]
     assert cover["decision"] == "skip"
     assert case_study["slot"] == "image"
-    assert case_study["required"] is True
-    assert case_study["decision"] == "generate"
-    assert "eligible media slot" in case_study["decision_reason"]
+    assert case_study["required"] is False
+    assert case_study["decision"] == "skip"
+    assert case_study["status"] == "skipped"
+    assert case_study["acquire_via"] == "none"
+    assert "editable text, data, or shapes" in case_study["decision_reason"]
 
 
 def test_full_bleed_layout_scaffolds_a_required_background_contract(

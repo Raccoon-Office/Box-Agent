@@ -162,18 +162,21 @@ def test_controlled_cover_title_releases_export_padding(tmp_path: Path, cover_cl
     assert extent is not None and int(extent.get("cx", "0")) > 0
 
 
-def test_controlled_short_labels_release_export_padding(tmp_path: Path) -> None:
+@pytest.mark.parametrize("open_padding", [6, 12, 20, 28])
+def test_controlled_short_labels_release_export_padding(tmp_path: Path, open_padding: int) -> None:
     html, pptx = tmp_path / "labels.html", tmp_path / "labels.pptx"
     html.write_text('''<html><head><style>
       html,body{margin:0}.slide{width:1920px;height:1080px}
       .eyebrow{width:150px;padding-right:18px;font:32px sans-serif}
       .card-kicker{width:150px;padding-right:14px;font:32px sans-serif}
       .meta{width:150px;padding-right:20px;font:32px sans-serif}
+      .open-label{width:382px;padding:8px 20px;font:700 26px sans-serif;background:#1f4e79;color:white}
     </style></head><body><section class="slide">
       <p class="eyebrow" data-prop-kind="text">为什么做</p>
       <p class="card-kicker" data-prop-kind="text">活动安排</p>
       <p class="meta" data-prop-kind="text">推广策略与预算</p>
-    </section></body></html>''', encoding="utf-8")
+      <p class="open-label" data-prop-kind="text">回顾 · 来源：PDF 第 1–5 页</p>
+    </section></body></html>'''.replace('padding:8px 20px', f'padding:8px {open_padding}px'), encoding="utf-8")
     result = _run_node(EXPORT_SCRIPT_PATH, str(html), str(pptx), "--out", str(tmp_path / "slides"))
     assert result.returncode == 0, result.stdout + result.stderr
     ns = {"p": "http://schemas.openxmlformats.org/presentationml/2006/main",
@@ -181,7 +184,7 @@ def test_controlled_short_labels_release_export_padding(tmp_path: Path) -> None:
     with zipfile.ZipFile(pptx) as archive:
         slide = ET.fromstring(archive.read("ppt/slides/slide1.xml"))
     shapes = slide.findall(".//p:sp", ns)
-    for label in ("为什么做", "活动安排", "推广策略与预算"):
+    for label in ("为什么做", "活动安排", "推广策略与预算", "回顾 · 来源：PDF 第 1–5 页"):
         shape = next(shape for shape in shapes if label in "".join(shape.itertext()))
         body = shape.find("p:txBody/a:bodyPr", ns)
         assert body is not None and body.get("rIns") == "0"
@@ -225,6 +228,9 @@ def test_finalizer_delivers_the_requested_format(tmp_path: Path, require_pptx: b
     if require_pptx:
         assert pptx_path.is_file(), receipt
         assert receipt["pptx"] == str(pptx_path)
+        assert receipt["preview_source"] == "html"
+        assert len(receipt["source_previews"]) == 2
+        assert all(Path(image).is_file() for image in receipt["source_previews"])
         with zipfile.ZipFile(pptx_path) as package:
             assert package.testzip() is None
             presentation = ET.fromstring(package.read("ppt/presentation.xml"))
@@ -232,6 +238,7 @@ def test_finalizer_delivers_the_requested_format(tmp_path: Path, require_pptx: b
             assert len(presentation.findall("p:sldIdLst/p:sldId", ns)) == 2
     else:
         assert not pptx_path.exists()
+        assert receipt["source_previews"] == [] and receipt["preview_source"] is None
 
     from box_agent.tools.engine.artifact_results import _detect_tool_artifacts, _snapshot_workspace_signatures
     deliveries = _detect_tool_artifacts("finalize", "bash", result.stdout, None, {},
@@ -281,6 +288,7 @@ cp.spawnSync = (command, args, options) => {
     assert receipt["ok"] is False
     assert receipt["delivery_status"] == "partial"
     assert receipt["pptx"] is None
+    assert receipt["source_previews"] == []
     assert receipt["blocking_issues"]
     assert not list(tmp_path.glob(".pptx-export-*"))
 
@@ -365,17 +373,24 @@ def test_export_skips_page_previews_and_observes_pptx_as_process(tmp_path: Path)
         _detect_tool_artifacts, _snapshot_workspace_signatures,
     )
 
+    before = _snapshot_workspace_signatures(str(tmp_path))
     result, pptx = _export_fixture(tmp_path, marked=False)
     preview = pptx.parent / "slides/slide-01.png"
     assert preview.is_file()
     assert result["slideCount"] == 1
     events = _detect_tool_artifacts(
-        "export", "bash", f"[{preview.relative_to(tmp_path).as_posix()}]", None, {},
+        "export", "bash", json.dumps(result) + f"\n[{preview.relative_to(tmp_path).as_posix()}]", None, before,
         _snapshot_workspace_signatures(str(tmp_path)), str(tmp_path),
     )
     artifact_paths = {event.abs_path for event in events}
     assert str(pptx) in artifact_paths
     assert str(preview) not in artifact_paths
+
+    # A preview reference alone does not establish ownership of another file.
+    assert _detect_tool_artifacts(
+        "preview-only", "bash", f"[{preview.relative_to(tmp_path).as_posix()}]", None, before,
+        _snapshot_workspace_signatures(str(tmp_path)), str(tmp_path),
+    ) == []
 
 
 def _slide_picture_targets(

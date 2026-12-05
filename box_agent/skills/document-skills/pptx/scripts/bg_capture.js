@@ -122,6 +122,14 @@ async function markDecorationNodes(page) {
           el.setAttribute("data-pptx-non-decoration", "");
           return;
         }
+        // This generated, aria-hidden ornament is not an editable content field.
+        // Capture its authored glyphs instead of letting native text metrics wrap them.
+        if (el.matches('.closing-end-mark[aria-hidden="true"]')
+            && !el.hasAttribute("data-prop-kind") && !el.querySelector("[data-prop-kind]")) {
+          el.setAttribute("data-pptx-decoration", "");
+          el.removeAttribute("data-pptx-non-decoration");
+          return;
+        }
         // Treat SVG / HR / CANVAS as decoration even if they contain text.
         if (DECORATION_TAGS.has(el.tagName)) {
           el.setAttribute("data-pptx-decoration", "");

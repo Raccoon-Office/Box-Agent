@@ -60,7 +60,7 @@ const AUTO_AI_IMAGE_SOURCE_RE = /(?:生图|AI\s*(?:生成|插画|视觉)|插画|
 const AUTO_WEB_IMAGE_SOURCE_RE = /(?:真实|实景|实拍|摄影|照片|原图|新闻图|历史照片|纪实|肖像|人物|地标|建筑|城市|自然景观|产品实物|实物|工厂|酒厂|办公室|real[- ]world|documentary|photograph|photo|portrait|landmark|location|city|landscape|product\s+photo|product\s+shot|factory|office)/i;
 const AUTO_DATA_VISUAL_RE = /(?:图表|表格|数据看板|KPI|指标|chart|table|dashboard|metrics?)/i;
 const AUTO_EDITABLE_STRUCTURE_RE = /(?:可编辑|图表|表格|数据看板|KPI|指标|矩阵|流程|时间轴|路线图|架构|关系图|组织图|甘特|热力|chart|table|dashboard|metrics?|matrix|process|timeline|roadmap|architecture|diagram|gantt|heatmap)/i;
-const AUTO_TYPOGRAPHY_LED_RE = /(?:纯文字|仅文字|文字排版|排版主导|标签排版|编辑式封面|typography|text[- ]only|editorial\s+cover)/i;
+const AUTO_TYPOGRAPHY_LED_RE = /(?:纯文字|仅文字|纯排版|文字排版|排版主导|标签排版|编辑式封面|typography|text[- ]only|editorial\s+cover)/i;
 const AUTO_INNER_IMAGE_LAYOUT_IDS = new Set([
   "image-feature-v1",
   "image-full-bleed-v1",
@@ -674,6 +674,7 @@ function buildSlide(layoutId, index, outlineSlide = null) {
     ...(outlineSlide
       ? {
         source_outline_page: outlineSlide.page,
+        ...(outlineSlide.notes === undefined ? {} : { notes: outlineSlide.notes }),
         outline_intent: outlineIntentRecord(outlineSlide),
       }
       : {}),
@@ -1372,27 +1373,25 @@ function buildImagePlanEntry(
       || AUTO_PRIMARY_BITMAP_VISUAL_RE.test(slideVisualText)
     );
   const explicitOptionalVisual = Boolean(slot) && explicitGenerativeVisual;
-  const defaultVisualMedia = !AUTO_EDITABLE_STRUCTURE_RE.test(slideVisualText)
-    && !AUTO_TYPOGRAPHY_LED_RE.test(slideVisualText);
-  const defaultOptionalVisual = Boolean(slot)
-    && (defaultVisualMedia || layout.id === "project-case-study-v1");
+  const editableVisual = AUTO_EDITABLE_STRUCTURE_RE.test(slideVisualText)
+    || AUTO_TYPOGRAPHY_LED_RE.test(`${slideVisualText} ${context.visualProfile?.asset_style || ""}`);
   const autoCover = imageMode === "auto"
     && index === 0
     && !generationForbidden
     && supportsPlannedBackground
+    && (!editableVisual || explicitGenerativeVisual)
     && (
       investorCoverBrief
       || visualStoryBrief
       || productVisualBrief
       || technicalVisualBrief
       || explicitGenerativeVisual
-      || defaultVisualMedia
     )
     && strategies.includes("generate");
   const autoOptional = imageMode === "auto"
     && index > 0
     && !generationForbidden
-    && (explicitOptionalVisual || defaultOptionalVisual)
+    && explicitOptionalVisual
     && strategies.includes("generate");
   const creativeOptional = imageMode === "creative_image_mode"
     && index > 0
@@ -1424,7 +1423,6 @@ function buildImagePlanEntry(
       || visualStoryBrief
       || investorCoverBrief
       || explicitGenerativeVisual
-      || defaultVisualMedia
     );
   const required = !generationForbidden && Boolean(
     plannedGeneration
@@ -1453,15 +1451,11 @@ function buildImagePlanEntry(
       decisionReason = "the outline explicitly requests a generative visual medium such as a map, scene, photograph, or object study";
     } else if (visualStoryBrief) {
       decisionReason = "visual story brief benefits from a generated cover visual";
-    } else if (defaultVisualMedia) {
-      decisionReason = "auto mode defaults an eligible standard cover to a generated visual anchor";
     } else {
       decisionReason = "visual story brief benefits from a generated cover visual";
     }
   } else if (creativeOptional || autoOptional) {
-    decisionReason = explicitOptionalVisual
-      ? "the page visual intent explicitly requests a generative visual medium"
-      : "auto mode uses the layout's eligible media slot to add a meaningful visual anchor";
+    decisionReason = "the page visual intent explicitly requests a generative visual medium";
   } else if (index === 0) {
     decisionReason = "the outline supports a typography-led cover and does not request a concrete bitmap visual";
   }

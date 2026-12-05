@@ -151,6 +151,9 @@ function reportSummary(reportPath) {
 function correctionAlreadyUsed(reportDir, deckPath) {
   try {
     const delivery = readJson(path.join(reportDir, "design_delivery.json"));
+    if (delivery.status === "degraded" && delivery.terminal === true
+      && typeof delivery.deck === "string"
+      && path.resolve(delivery.deck) === path.resolve(deckPath)) return true;
     const planHash = readJson(deckPath).design_plan?.plan_hash;
     return Boolean(planHash && delivery.plan_hash === planHash &&
       (delivery.status === "correction_failed" || delivery.correction_used === true));
@@ -434,11 +437,22 @@ function exportRequiredPptx(htmlPath, pptxPath, slideCount, reportDir) {
     fs.renameSync(candidate, pptxPath);
     if (result.stderr) console.error(result.stderr.trim());
     console.log(`FINALIZE_PASS stage=pptx file=${pptxPath} slides=${receipt.slideCount}`);
-    return null;
+    let previews = [];
+    try {
+      if (Array.isArray(receipt.previews) && receipt.previews.length === slideCount
+        && receipt.previews.every((file, index) => typeof file === "string"
+          && path.resolve(file) === path.join(reportDir, "export-previews", `slide-${String(index + 1).padStart(2, "0")}.png`)
+          && fs.existsSync(file) && fs.statSync(file).isFile())) {
+        previews = receipt.previews;
+      }
+    } catch (_error) {
+      // Optional previews cannot withhold a successfully exported PPTX.
+    }
+    return { error: null, previews };
   } catch (error) {
     const message = error.message || String(error);
     console.error(`FINALIZE_STOP stage=pptx ${message}`);
-    return message;
+    return { error: message, previews: [] };
   } finally {
     if (temporaryDir) fs.rmSync(temporaryDir, { recursive: true, force: true });
   }
@@ -565,9 +579,10 @@ function main() {
     console.warn(`Image layout contract inspection skipped: ${error.message}`);
   }
 
-  const exportError = pptxPath
+  const exported = pptxPath
     ? exportRequiredPptx(outputPath, pptxPath, deck.slides.length, reportDir)
-    : null;
+    : { error: null, previews: [] };
+  const exportError = exported.error;
   const quality = renderQuality(htmlReport, runtimeReport);
   reports.quality = path.join(reportDir, "render_quality.json");
   const used = correctionAlreadyUsed(reportDir, deckPath);
@@ -611,6 +626,8 @@ function main() {
     html: outputPath,
     pptx: exportError ? null : pptxPath,
     requested_format: opts.requirePptx ? "pptx" : "html",
+    source_previews: exported.previews,
+    preview_source: exported.previews.length ? "html" : null,
     media_bindings: mediaBindings,
     qa_reports: Object.values(reports),
     warnings: warningCount,

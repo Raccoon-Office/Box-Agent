@@ -133,7 +133,9 @@ function recoveryDeck(input, proposedCount = 0) {
     ? ["Requested page geometry is not preserved by neutral recovery layouts; original constraints remain in design_input.json."] : [])];
   const pages = [];
   const add = (layout_id, props, source) => pages.push({ id: `slide-${String(pages.length + 1).padStart(2,"0")}`,
-    layout_id, props, source_outline_page: source });
+    layout_id, props, source_outline_page: source,
+    ...(input.outline.slides[source - 1].notes === undefined
+      ? {} : { notes: input.outline.slides[source - 1].notes }) });
   const outline = input.outline.slides;
   const groups = outline.flatMap((slide, index) => {
     const title = chunks(slide.title || "内容",64)[0];

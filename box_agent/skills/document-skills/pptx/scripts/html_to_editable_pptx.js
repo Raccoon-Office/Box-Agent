@@ -353,12 +353,14 @@ async function main() {
   const diagnostics = await page.evaluate(({ slideSelector, width, height }) => {
     const warnings = [];
     let researchNotes = "";
+    let embeddedDeck = null;
     // The current HTML owns its research sources. Planning notes and
     // private source_facts are not citations, and sibling files may be stale.
     const metadata = document.getElementById("deck-document");
     if (metadata) {
       try {
-        const researchFacts = JSON.parse(metadata.textContent)?.truth_contract?.research_facts;
+        embeddedDeck = JSON.parse(metadata.textContent);
+        const researchFacts = embeddedDeck?.truth_contract?.research_facts;
         if (researchFacts !== undefined) {
           if (!Array.isArray(researchFacts)) {
             warnings.push("Embedded research_facts must be an array; no research notes were exported.");
@@ -381,6 +383,16 @@ async function main() {
         warnings.push("Embedded #deck-document has invalid JSON; no research notes were exported.");
       }
     }
+    const noteModels = new Map((embeddedDeck?.slides || []).map(slide => [slide.id, slide]));
+    const slideNotes = Array.from(document.querySelectorAll(slideSelector), slide => {
+      const model = noteModels.get(slide.getAttribute("data-slide-id") || slide.id);
+      const notes = model?.notes;
+      if (notes === undefined) return "";
+      if (typeof notes !== "string" || /[^\u0009\u000A\u000D\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/u.test(notes)) {
+        throw new Error("Invalid speaker notes: expected XML-safe text");
+      }
+      return notes;
+    });
     let incompleteDiagramCount = 0;
     document.querySelectorAll(slideSelector).forEach((slide, slideIndex) => {
       const bounds = slide.getBoundingClientRect();
@@ -398,7 +410,7 @@ async function main() {
         }
       });
     });
-    return { warnings, incompleteDiagramCount, researchNotes };
+    return { warnings, incompleteDiagramCount, researchNotes, slideNotes };
   }, { slideSelector, width: expectedWidth, height: expectedHeight });
   diagnostics.warnings.forEach(warning => console.warn(warning));
   const diagramCount = await page.locator(diagramSelector).count();
@@ -507,13 +519,15 @@ async function main() {
   // their measured outer width while giving editable PPTX text that space:
   // different font metrics can otherwise wrap a final CJK character.
   await page.evaluate(() => {
-    const selector = ':is(.cover-copy, .editorial-cover-copy) h1[data-prop-kind="text"], .slide :is(.eyebrow, .card-kicker, .meta)[data-prop-kind="text"]';
+    const selector = ':is(.cover-copy, .editorial-cover-copy) h1[data-prop-kind="text"], .slide :is(.eyebrow, .card-kicker, .meta, .open-label)[data-prop-kind="text"]';
     for (const text of document.querySelectorAll(selector)) {
       const width = text.getBoundingClientRect().width;
       const padding = parseFloat(getComputedStyle(text).paddingRight);
-      if (!width || ![14, 18, 20, 24].includes(padding)) continue;
+      const isShortLabel = text.matches(".eyebrow, .card-kicker, .meta, .open-label");
+      if (!width || (!isShortLabel && ![14, 18, 20, 24].includes(padding))) continue;
+      const height = text.getBoundingClientRect().height;
       text.style.setProperty("box-sizing", "border-box", "important");
-      const isShortLabel = text.matches(".eyebrow, .card-kicker, .meta");
+      if (isShortLabel) text.style.setProperty("height", `${height}px`, "important");
       const available = text.parentElement?.getBoundingClientRect().width || width;
       text.style.setProperty("width", `${isShortLabel ? Math.min(width + 32, available) : width}px`, "important");
       text.style.setProperty("padding-right", "0", "important");
@@ -570,6 +584,15 @@ async function main() {
     if (bundle.split(before).length !== 2) throw new Error("Unsupported dom-to-pptx table exporter; cannot preserve row heights.");
     bundle = bundle.replace(before, after);
   }
+  // HTML reads horizontal categories from top to bottom. Native charts
+  // default to bottom to top; reverse only that axis, without sorting data.
+  const chartOrderBefore = `        barDir: spec.type === 'bar' ? 'bar' : 'col',
+        barGrouping:`;
+  const chartOrderAfter = `        barDir: spec.type === 'bar' ? 'bar' : 'col',
+        catAxisOrientation: spec.type === 'bar' ? 'maxMin' : undefined,
+        barGrouping:`;
+  if (bundle.split(chartOrderBefore).length !== 2) throw new Error("Unsupported dom-to-pptx chart exporter; cannot preserve category order.");
+  bundle = bundle.replace(chartOrderBefore, chartOrderAfter);
   // These vendor charset hints are constants, not properties of the resolved
   // browser fonts. Omit them so native viewers can choose Unicode glyphs without
   // an unrelated legacy charset constraint; keep typeface, size and language.
@@ -581,11 +604,11 @@ async function main() {
     if (bundle.split(before).length !== 2) throw new Error("Unsupported dom-to-pptx font exporter; cannot omit unverified charset hints.");
     bundle = bundle.replace(before, before.replace(/ charset=\\"(?:0|-122|-120)\\"/g, ""));
   }
-  if (diagnostics.researchNotes) {
+  if (diagnostics.researchNotes || diagnostics.slideNotes.some(Boolean)) {
     // Attach the deck-level list once, without guessing which fact supports
     // which slide. Patch only in memory; the generated vendor bundle stays intact.
     const before = "      const slide = pptx.addSlide();\n      await processSlide(root, slide, pptx, extendedOptions);";
-    const after = "      const slide = pptx.addSlide();\n      if (pptx.slides.length === 1 && options._deckResearchNotes) slide.addNotes(options._deckResearchNotes);\n      await processSlide(root, slide, pptx, extendedOptions);";
+    const after = "      const slide = pptx.addSlide();\n      const notes = [options._slideNotes?.[pptx.slides.length - 1], pptx.slides.length === 1 ? options._deckResearchNotes : null].filter(Boolean);\n      if (notes.length) slide.addNotes(notes.join(\"\\n\\n\"));\n      await processSlide(root, slide, pptx, extendedOptions);";
     if (bundle.split(before).length !== 2) throw new Error("Unsupported dom-to-pptx notes exporter; cannot preserve research sources.");
     bundle = bundle.replace(before, after);
   }
@@ -599,6 +622,7 @@ async function main() {
       diagramSelector,
       nativeChartSelector,
       researchNotes,
+      slideNotes,
     }) => {
       const api = window.domToPptx;
       if (!api || typeof api.exportToPptx !== "function") {
@@ -615,6 +639,7 @@ async function main() {
         width: 13.333,
         height: 7.5,
         _deckResearchNotes: researchNotes,
+        _slideNotes: slideNotes,
       });
       const base64 = await new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -638,6 +663,7 @@ async function main() {
       diagramSelector,
       nativeChartSelector,
       researchNotes: diagnostics.researchNotes,
+      slideNotes: diagnostics.slideNotes,
     }
   );
 

@@ -648,6 +648,7 @@ function normalizeSlide(
     id: slide.id,
     layout_id: slide.layout_id,
     props: normalizedProps,
+    ...(slide.notes === undefined ? {} : { notes: slide.notes }),
     ...(slide.source_outline_page === undefined
       ? {}
       : { source_outline_page: slide.source_outline_page }),
@@ -818,6 +819,7 @@ function validateAndNormalizeDeck(spec) {
       "id",
       "layout_id",
       "props",
+      "notes",
       "source_outline_page",
       "source_outline_item_range",
       "outline_intent",
@@ -827,6 +829,9 @@ function validateAndNormalizeDeck(spec) {
     const unknownSlideFields = Object.keys(slide).filter(key => !allowedSlideFields.includes(key));
     if (unknownSlideFields.length) {
       issues.push(`${slidePath}: unknown field(s): ${unknownSlideFields.join(", ")}`);
+    }
+    if (slide.notes !== undefined && typeof slide.notes !== "string") {
+      issues.push(`${slidePath}.notes: expected string`);
     }
     if (typeof slide.id !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(slide.id)) {
       issues.push(`${slidePath}.id: use 1-64 letters, numbers, '_' or '-', starting with alphanumeric`);

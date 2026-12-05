@@ -2,24 +2,21 @@
 
 The controlled manifest uses `mode: "auto"` for ordinary decks and
 `mode: "creative_image_mode"` only when the brief activates the strict creative
-contract below. Ordinary `auto` decks are visual-first: an eligible cover
-defaults to one bitmap visual anchor unless the outline is explicitly
-typography-, data-, diagram-, or other editable-structure-led. An inner page
-with a declared optional fixed media slot also defaults to acquisition when its
-visual intent does not call for an editable structure; a project-case layout is
-the deliberate exception because its composition already reserves a separate
-image frame alongside editable metrics. In either mode, a
-layout-required `generate` entry must resolve to a real file before final QA;
-`auto` only removes the deck-wide minimum of one generated image for briefs
-without a promoted media requirement. Any scaffolded
-entry with `required: true` must resolve through `generate` or `use_existing`;
-changing it to `skip`/`blocked` fails manifest QA. Investor/fundraising/pitch/
-launch/premium briefs and visual stories such as biographies, sports, travel,
-or history promote the cover entry in `auto` to this required state unless the
-user opts out. The scaffold also reads the bound outline, not only the deck
-title: a cover that explicitly calls for a product/client interface, code
-window, collaboration nodes, or a system-connection visual becomes a concrete
-image job in `auto`; a typography/data-led cover remains image-free.
+contract below. In ordinary `auto`, a layout slot or an unclassified visual
+description does not by itself create an image requirement. Factual summaries,
+training decks, tables, charts and editable diagrams can remain image-free.
+Cover/column/title/footer/palette/texture instructions describe layout; do not
+turn them into image search queries or generate a decorative background.
+A concrete image subject/medium, a relevant visual-story/product brief, an
+explicit image mode, a required image layout, or a supplied asset establishes
+the image job. A typography/data-led cover remains image-free unless a concrete
+bitmap visual is explicitly requested.
+
+Every scaffolded entry with `required: true` must still resolve through
+`generate` or `use_existing`; changing it to `skip`/`blocked` fails manifest QA.
+If all planned entries are `skip`, continue with editable content and source
+previews without searching or generating images. Do not promote a skipped entry
+just to fill a media slot or add atmosphere.
 
 ## 0. Creative image mode
 
@@ -42,8 +39,8 @@ Rules:
 
 1. Every slide must have one explicit `image_plan` entry.
 2. On the controlled route, `image_plan.decision` remains the compatibility/execution state `generate`, `use_existing`, or `skip`; `acquire_via` is the source decision `ai`, `web`, `user`, or `none`. They must agree with the inspected slot/background strategies. Use `status: "blocked"` for a failed required generation attempt. `draw_in_html` is a legacy/custom-HTML planning label only; never write it into the controlled scaffold manifest.
-3. Prefer a bitmap asset when it makes the slide faster to understand, more memorable, or visually credible. Choose `web` for real people, places, products, evidence, documentary subjects, and ordinary photographic atmosphere; choose `ai` for invented or deliberately stylized scenes, illustration, metaphor, abstract backgrounds, conceptual interfaces, and decorative image treatments. In ordinary `auto`, do not require explicit words such as “插画” when the chosen cover or inner-page media slot already establishes a clear image job.
-4. Do not use `skip` as the default. Use it only when the reason says why typography, data, or editable shapes are stronger than any bitmap.
+3. Prefer a bitmap asset when it makes the slide faster to understand, more memorable, or visually credible. Choose `web` for real people, places, products, evidence, documentary subjects, and ordinary photographic atmosphere; choose `ai` for invented or deliberately stylized scenes, illustration, metaphor, abstract backgrounds, conceptual interfaces, and decorative image treatments. In ordinary `auto`, identify a concrete image job from the brief or bound visual intent; a reserved media slot alone is insufficient.
+4. Use `skip` for layout-only and editable-content intent. Do not add a bitmap merely because an optional media slot exists.
 5. Use supplied or web-search source-backed images for factual, screenshot, chart, logo, real-location, or person-accuracy content. When no acceptable result exists, any generated fallback is visibly labelled as a concept and never presented as documentary evidence.
 6. Do not create generic decorative filler; generated images need a clear narrative job.
 7. A generated visual used in a project/case-study slot is concept art unless the user supplied the real project asset. Set `origin: "generated"` and label its alt/caption explicitly (for example `AI 概念视觉，实际项目图待补充`) so viewers cannot mistake it for documentary evidence.
