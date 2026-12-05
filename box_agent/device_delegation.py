@@ -1364,10 +1364,12 @@ class DeviceDelegations:
         if len(identities) != len(targets):
             raise ValueError("duplicate device wait target")
         groups: dict[str, list[dict[str, str]]] = {}
-        if not identities <= self._turn_operations.keys():
-            raise ValueError("device wait target is not owned by this parent session")
         for target in targets:
             groups.setdefault(target["deviceId"], []).append(target)
+        # One device validates its whole group before returning snapshots. Across devices,
+        # an early ready result could otherwise hide a later rejection of an unknown target.
+        if len(groups) > 1 and not identities <= self._turn_operations.keys():
+            raise ValueError("cross-parent device wait cannot span devices")
         start = clock()
 
         async def wait_group(device_id: str, group: list[dict[str, str]]) -> dict[str, Any]:
