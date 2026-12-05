@@ -2,13 +2,17 @@
   "version": "0.6.9",
   "release_manifest_sha256": "f426e5deacf74abe69c64ef6501b09acaf22ea095c8f9c78fc17c2efa04a72c0",
   "integration_overrides": [
+    "skills/sn-ppt-design-doctor/SKILL.md",
     "skills/sn-ppt-design-entry/SKILL.md",
     "skills/sn-ppt-design-entry/requirements.txt",
+    "skills/sn-ppt-design-tools/SKILL.md",
+    "skills/sn-ppt-design-tools/references/capability-policy.md",
     "skills/sn-ppt-design-tools/scripts/fetch_image.py",
     "skills/sn-ppt-design-tools/scripts/image_generate.py",
     "skills/sn-ppt-design-tools/scripts/image_search.py",
     "skills/sn-ppt-design-tools/scripts/web_search.py",
     "skills/sn-ppt-dsl/SKILL.md",
+    "skills/sn-ppt-dsl/references/design.md",
     "skills/sn-ppt-dsl/references/qa.md",
     "skills/sn-ppt-dsl/scripts/dsl.py",
     "skills/sn-ppt-dsl/scripts/render_scratch.py",
@@ -16,7 +20,14 @@
     "skills/sn-ppt-dsl/scripts/review.py",
     "skills/sn-ppt-dsl/scripts/review_image.py",
     "skills/sn-ppt-dsl/scripts/text_verification.py",
-    "skills/sn-ppt-dsl/scripts/verify.py"
+    "skills/sn-ppt-dsl/scripts/verify.py",
+    "skills/sn-ppt-dsl/vendor/doubao/references/style/slide-taxonomy.md",
+    "skills/sn-ppt-dsl/vendor/doubao/references/workflow/validation-xml.md",
+    "skills/sn-ppt-dsl/vendor/doubao/references/xml/iconpark.md",
+    "skills/sn-ppt-dsl/vendor/doubao/references/xml/xml-schema-quick-ref.md",
+    "skills/sn-ppt-dsl/vendor/doubao/scripts/gen_svg_charts.py",
+    "skills/sn-ppt-dsl/vendor/doubao/scripts/iconpark_tool.py",
+    "skills/sn-ppt-dsl/vendor/doubao/scripts/xml_lint.py"
   ],
   "skill_names": {
     "ppt068-entry": "sn-ppt-design-entry",

@@ -21,27 +21,27 @@ gen_svg_charts.py · 多张 SVG 高级图表的生成器
   violin             小提琴分布        参数：groups（[(name, [values...])] N 组），可选 title/subtitle/y_axis_label/highlight_group/y_min/y_max
 
 命令行用法：
-  python3 gen_svg_charts.py --type calheat --matrix-file matrix.json
-  python3 gen_svg_charts.py --type ridge --distributions-file dists.json
-  python3 gen_svg_charts.py --type candle --ohlc-file ohlc.json --unit '$'
-  python3 gen_svg_charts.py --type boxplot --groups-file groups.json --highlight Q3
-  python3 gen_svg_charts.py --type sankey --sankey-file sankey.json
-  python3 gen_svg_charts.py --type funnel_classic --stages '50,12,8,5,3,1' --labels '全市场,流动性,...' --descriptions '全球可交易品种;日均成交额...'
-  python3 gen_svg_charts.py --type percent_grid --grid-file pg.json --footer 'ONE TICK = ONE RESPONDENT'
-  python3 gen_svg_charts.py --type waterfall --waterfall-file wf.json
-  python3 gen_svg_charts.py --type gantt --gantt-file gt.json
-  python3 gen_svg_charts.py --type population_pyramid --pyramid-file pp.json
-  python3 gen_svg_charts.py --type event_timeline --timeline-file et.json
-  python3 gen_svg_charts.py --type marimekko --marimekko-file mk.json
-  python3 gen_svg_charts.py --type matrix_heat --matheat-file mh.json
-  python3 gen_svg_charts.py --type quadrant_2x2 --quadrant-file qd.json
-  python3 gen_svg_charts.py --type violin --violin-file vl.json
+  python "<当前 gen_svg_charts.py 的绝对路径>" --type calheat --matrix-file matrix.json
+  python "<当前 gen_svg_charts.py 的绝对路径>" --type ridge --distributions-file dists.json
+  python "<当前 gen_svg_charts.py 的绝对路径>" --type candle --ohlc-file ohlc.json --unit '$'
+  python "<当前 gen_svg_charts.py 的绝对路径>" --type boxplot --groups-file groups.json --highlight Q3
+  python "<当前 gen_svg_charts.py 的绝对路径>" --type sankey --sankey-file sankey.json
+  python "<当前 gen_svg_charts.py 的绝对路径>" --type funnel_classic --stages '50,12,8,5,3,1' --labels '全市场,流动性,...' --descriptions '全球可交易品种;日均成交额...'
+  python "<当前 gen_svg_charts.py 的绝对路径>" --type percent_grid --grid-file pg.json --footer 'ONE TICK = ONE RESPONDENT'
+  python "<当前 gen_svg_charts.py 的绝对路径>" --type waterfall --waterfall-file wf.json
+  python "<当前 gen_svg_charts.py 的绝对路径>" --type gantt --gantt-file gt.json
+  python "<当前 gen_svg_charts.py 的绝对路径>" --type population_pyramid --pyramid-file pp.json
+  python "<当前 gen_svg_charts.py 的绝对路径>" --type event_timeline --timeline-file et.json
+  python "<当前 gen_svg_charts.py 的绝对路径>" --type marimekko --marimekko-file mk.json
+  python "<当前 gen_svg_charts.py 的绝对路径>" --type matrix_heat --matheat-file mh.json
+  python "<当前 gen_svg_charts.py 的绝对路径>" --type quadrant_2x2 --quadrant-file qd.json
+  python "<当前 gen_svg_charts.py 的绝对路径>" --type violin --violin-file vl.json
 
-Python 调用：
-                              make_funnel_classic, make_percent_grid,
-                              make_waterfall, make_gantt, make_population_pyramid,
-                              make_event_timeline, make_marimekko,
-                              make_matrix_heat, make_quadrant_2x2, make_violin)
+Python 调用（先用当前文件所在目录的绝对路径设置导入位置）：
+  import sys
+  sys.path.insert(0, "<当前 gen_svg_charts.py 所在目录的绝对路径>")
+  from gen_svg_charts import chart_help, make_sankey
+  # chart_help() / chart_help("sankey") 返回可直接复用的真实导入路径。
   # 然后自己拼 <embed topLeftX=... topLeftY=... width=... height=...>{svg_str}</embed>
 
 配色：所有 make_* 函数都接受统一 `palette` 参数（None / str / dict）。
@@ -58,12 +58,14 @@ import math
 import random
 import json
 import argparse
+import shlex
 from typing import List, Sequence
 
-# Ensure this file's directory (scripts/) is on sys.path so `svg_lib.*` resolves
-# regardless of the caller's CWD or import path (e.g. `python3 -c "from scripts.gen_svg_charts import ..."`).
+# The caller locates this module explicitly; its own helpers then resolve from
+# this file's directory rather than the caller's project directory.
 import os as _os, sys as _sys
 _HERE = _os.path.dirname(_os.path.abspath(__file__))
+_STYLE_ROOT = _os.path.abspath(_os.path.join(_HERE, _os.pardir, "references", "style"))
 if _HERE not in _sys.path:
     _sys.path.insert(0, _HERE)
 
@@ -203,6 +205,10 @@ _CHART_META = [
 ]
 
 
+def _import_setup(names: Sequence[str]) -> str:
+    return ("import sys\n"
+            f"sys.path.insert(0, {_HERE!r})\n"
+            "from gen_svg_charts import " + ", ".join(names))
 
 
 def chart_help(name: str = None) -> str:
@@ -331,6 +337,11 @@ def chart_help(name: str = None) -> str:
         lines = [
             "# 多张 SVG chart 总览（每张 6 行：场景 / 函数 / 调用示例 / 骨架变体 / 关键坑）",
             "",
+            "## Python 导入（可在项目目录执行）",
+            "```python",
+            _import_setup(["chart_help", *[meta[2] for meta in _CHART_META]]),
+            "```",
+            "",
             "## 通用规则（所有 chart 都适用）",
             "  - `<embed>` 的 topLeftX/Y/width/height 由 slide 版式决定；引擎按 SVG 内部 viewBox 缩放。",
             "  - 想图占满整页 → embed 用大尺寸；想「左图 + 右侧解读栏」→ embed 用小尺寸（例如 480×275、640×360）+ 旁边放 `<shape type=\"text\">`。",
@@ -376,7 +387,7 @@ def chart_help(name: str = None) -> str:
             "## 骨架变体（skeleton variant · 新增）",
             "  - **每张图有 5 个 variant**：默认（不传 variant 或 variant='classic'）走原经典设计；传特定 variant 名（见下表）走 svg_lib 的骨架变体，同样的数据可切多种视觉气质。",
             "  - **变体是图形骨架层**，与配色（palette）、字体（font_family）正交组合。选骨架看**内容语义**（比如极简/传统/多密度对比），选 palette 看**页面底色气质**（比如深底、暖色、冷色），选字体看**deck 整体感**（比如衬线学术、无衬线科技）。",
-            "  - **强烈建议先跟 style 文档匹配骨架/palette 推荐**：参见 `references/style/<场景>.md` 的『推荐骨架/palette』小节；不同场景（business-review / academic-research / brand-storytelling ...）推荐的默认组合不同。",
+            f"  - **强烈建议先跟 style 文档匹配骨架/palette 推荐**：参见 `{_STYLE_ROOT}/<场景>.md` 的『推荐骨架/palette』小节；不同场景（business-review / academic-research / brand-storytelling ...）推荐的默认组合不同。",
             "  - 用错变体名（拼错）会直接 `raise ValueError`（列出可用清单），不会静默 fallback。",
             "",
             "## palette / 配色",
@@ -490,7 +501,7 @@ def chart_help(name: str = None) -> str:
                     f"```python\n{fn}(..., variant='{list(vhints)[0]}', palette='archive_ink', font_family='PingFang SC, sans-serif')\n```\n\n"
                     "**选 variant 的原则**：\n"
                     "  1. 数据语义决定骨架（多组分布用 boxplot/violin；占比用 marimekko/donut；时序用 candle/gantt）\n"
-                    "  2. 场景推荐见 references/style/<场景>.md 的『推荐骨架』小节\n"
+                    f"  2. 场景推荐见 {_STYLE_ROOT}/<场景>.md 的『推荐骨架』小节\n"
                     "  3. 不传或传 `None`/`'classic'` 走原经典设计（跟本 skill v1 完全一致）\n"
                 )
             lint_md = ""
@@ -506,6 +517,7 @@ def chart_help(name: str = None) -> str:
             return (
                 f"# {slug} · {name_cn}\n\n"
                 f"**场景**：{scene}\n\n"
+                f"**Python 导入（可在项目目录执行）**：\n```python\n{_import_setup(['chart_help', fn])}\n```\n\n"
                 f"**调用示例**：\n```python\n{example}\n```\n\n"
                 f"{variants_md}"
                 f"{lint_md}"
@@ -522,7 +534,9 @@ def chart_help(name: str = None) -> str:
 # CLI
 # ==============================================================
 def _cli():
-    ap = argparse.ArgumentParser()
+    path = _os.path.abspath(__file__)
+    command = f'python "{path}"' if _sys.platform == "win32" else shlex.join(["python", path])
+    ap = argparse.ArgumentParser(prog=command)
     ap.add_argument("--type", required=True,
                     choices=["calheat", "ridge", "candle", "boxplot", "sankey",
                              "funnel_classic", "percent_grid",

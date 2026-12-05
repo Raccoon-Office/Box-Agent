@@ -76,7 +76,7 @@ def test_standalone_cli_preserves_unicode_in_results_and_image_paths(tool, tmp_p
         "SN_PPT_IMAGE_GEN_MODEL": "fixture",
     }
     proc = subprocess.run([sys.executable, str(SCRIPTS / f"{tool}.py"), *arguments[tool]],
-                          env=env, capture_output=True, timeout=15)
+                          cwd=tmp_path, env=env, capture_output=True, timeout=15)
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
     assert LABEL.encode("utf-8") in proc.stdout
     result = json.loads(proc.stdout.decode("utf-8"))

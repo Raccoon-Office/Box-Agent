@@ -9,6 +9,7 @@ import copy
 import json
 import math
 import re
+import shlex
 import sys
 import unicodedata
 import xml.parsers.expat as expat
@@ -786,7 +787,13 @@ def build_iconpark_icon_type_hint(icon_type: str, supported_icon_types: set[str]
             + ", ".join(f'"{match}"' for match in close_matches)
             + "?"
         )
-    return "iconType must exist in iconpark-index.json. Use scripts/iconpark_tool.py to search supported icons."
+    command = _python_command(Path(__file__).with_name("iconpark_tool.py"))
+    return f"iconType must exist in iconpark-index.json. Use {command} search --query <text> to search supported icons."
+
+
+def _python_command(script: Path) -> str:
+    path = str(script.resolve())
+    return f'python "{path}"' if sys.platform == "win32" else shlex.join(["python", path])
 
 
 def validate_iconpark_icon_types(root: ET.Element) -> list[dict[str, Any]]:
@@ -5060,7 +5067,7 @@ def lint_xml(xml: str, source_path: str | None = None) -> dict[str, Any]:
 
 
 def print_usage() -> None:
-    print("Usage:\n  python3 xml_lint.py --input <xml_file.xml>", file=sys.stderr)
+    print(f"Usage:\n  {_python_command(Path(__file__))} --input <xml_file.xml>", file=sys.stderr)
 
 
 def run_cli(argv: list[str] | None = None) -> None:

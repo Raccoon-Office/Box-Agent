@@ -16,8 +16,12 @@ triggers:
 
 SN PPT 统一由 XML 生成 PPTX。本技能在用户要求或实际故障时运行，不作为每次生成的前置步骤。
 
+将本次加载返回的 **Skill Root Directory**（本 `SKILL.md` 所在目录）记为绝对
+`DOCTOR_SKILL_ROOT`。命令中的 `<DOCTOR_SKILL_ROOT>`替换为该实际路径并保留双引号；
+不沿用 DSL 或项目目录作为体检技能根目录，无需切换工作目录。
+
 ```bash
-python "<SKILL_ROOT>/ppt_doctor/check_environment.py"
+python "<DOCTOR_SKILL_ROOT>/ppt_doctor/check_environment.py"
 ```
 
 默认不联网、不修改配置，也不使用浏览器。在临时目录调用 `sn-ppt-dsl/scripts/dsl.py` 实际生成一页中文 PPTX，再用同一个入口预览；运行时与字体选择均复用正式流程。退出后删除临时产物，不改用户演示文稿。
@@ -46,13 +50,13 @@ python "<SKILL_ROOT>/ppt_doctor/check_environment.py"
 搜索探测只在用户要求测试远端接口时执行：
 
 ```bash
-python "<SKILL_ROOT>/ppt_doctor/check_environment.py" --probe-search
+python "<DOCTOR_SKILL_ROOT>/ppt_doctor/check_environment.py" --probe-search
 ```
 
 真实生图会发送请求；用户明确要求测试生图时执行：
 
 ```bash
-python "<SKILL_ROOT>/ppt_doctor/check_environment.py" \
+python "<DOCTOR_SKILL_ROOT>/ppt_doctor/check_environment.py" \
   --probe-image-generation --probe-output-dir "/absolute/existing/directory"
 ```
 
