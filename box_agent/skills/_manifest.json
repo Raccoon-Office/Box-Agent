@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "box_agent_version": "1.0.0",
-  "generated_at": "2026-12-05T15:27:51Z",
+  "generated_at": "2026-12-05T15:33:21Z",
   "skills": [
     {
       "name": "browser-use",
@@ -10,6 +10,10 @@
     {
       "name": "computer-use",
       "path": "computer-use/SKILL.md"
+    },
+    {
+      "name": "data-analysis-workflow",
+      "path": "data-analysis-workflow/SKILL.md"
     },
     {
       "name": "data-dashboard",

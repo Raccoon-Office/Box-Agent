@@ -40,6 +40,7 @@ BUILTIN_SKILL_NAMES: frozenset[str] = frozenset(
         "browser-use",
         "computer-use",
         "office-gui-basics",
+        "data-analysis-workflow",
         "data-dashboard",
         "docx",
         "html-templates",
