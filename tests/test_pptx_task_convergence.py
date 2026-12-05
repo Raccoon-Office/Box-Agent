@@ -211,3 +211,62 @@ def test_dense_featured_cards_export_all_text_to_pptx(tmp_path):
         text = ''.join(slide.itertext())
         for item in items:
             assert item['title'] in text and item['body'] in text
+
+
+_STOP_PRELOAD = r'''
+const cp=require('child_process'),fs=require('fs'),path=require('path'),original=cp.spawnSync;
+const SELF_CHECK=process.env.TEST_SELF_CHECK;
+cp.spawnSync=function(command,args,options){
+ if(args[0].endsWith('validate_deck_spec.js')){
+  const report=args[args.indexOf('--report')+1];fs.mkdirSync(path.dirname(report),{recursive:true});
+  fs.writeFileSync(report,JSON.stringify({ok:true,issues:[],warnings:[]}));
+  return {status:0,stdout:'',stderr:''};
+ }
+ if(args[0].endsWith('render_deck_html.js')){
+  fs.writeFileSync(args[args.indexOf('--out')+1],'<html>draft</html>');
+  return {status:0,stdout:'',stderr:''};
+ }
+ if(args[0].endsWith('html_self_check.js')){
+  const report=args[args.indexOf('--report')+1];fs.mkdirSync(path.dirname(report),{recursive:true});
+  const overflow='slide-01 div.cards-grid: visible content extends outside the slide bounds.';
+  if(SELF_CHECK==='fail'){
+   fs.writeFileSync(report,JSON.stringify({ok:false,issues:[overflow],warnings:[]}));
+   return {status:1,stdout:'',stderr:'overflow'};
+  }
+  fs.writeFileSync(report,JSON.stringify({ok:true,issues:[],warnings:[overflow]}));
+  return {status:0,stdout:'',stderr:''};
+ }
+ if(args[0].endsWith('html_to_editable_pptx.js'))return {status:1,stdout:'',stderr:'Chromium is not installed'};
+ return original.call(this,command,args,options);
+};
+'''
+
+
+@pytest.mark.parametrize('self_check', ['fail', 'warn_then_export_fails'])
+def test_stopped_repair_with_missing_pptx_never_claims_a_delivered_draft(tmp_path, design_case, self_check):
+    root, _, _, _ = design_case
+    result = scaffold(root)
+    assert result.returncode == 0, result.stderr
+    deck_path = root / 'deck.json'
+    plan_hash = json.loads(deck_path.read_text())['design_plan']['plan_hash']
+    qa = tmp_path / 'qa'
+    (qa / 'design_delivery.json').write_text(json.dumps({
+        'status': 'correction_failed', 'terminal': True, 'plan_hash': plan_hash,
+    }))
+    preload = tmp_path / 'stop-missing-pptx.cjs'
+    preload.write_text(_STOP_PRELOAD)
+    html = tmp_path / 'index.html'
+    env = {**os.environ, 'NODE_OPTIONS': f'--require={preload}', 'TEST_SELF_CHECK': self_check}
+    # The first failing finalization still offers a wording round; the second,
+    # with no fewer defects, stops repairing.
+    for _ in range(2):
+        result = _run('finalize_controlled_deck.js', str(deck_path), '--out', str(html),
+                      '--require-pptx', env=env)
+    report = json.loads(result.stdout.strip().splitlines()[-1])
+    assert result.returncode == 1 and report['pptx'] is None, result.stdout + result.stderr
+    assert report['stage'] == ('html_self_check' if self_check == 'fail' else 'pptx')
+    assert report['render_quality']['ok'] is False
+    assert 'did not reduce' in report['next']
+    assert 'has not been produced' in report['next']
+    assert 'html_to_editable_pptx.js' in report['next'] and 'report blocked' in report['next']
+    assert 'the deliverable exists' not in report['next']

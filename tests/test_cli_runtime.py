@@ -1291,6 +1291,12 @@ def _report(outcome: str, summary: str, **fields) -> dict:
 _BLOCKED = _report("blocked", "PPTX was not exported: no browser.",
                    known_limitations=["Chromium missing"])
 _NEEDS_INPUT = _report("needs_input", "Need sales data.", questions=["Q1 targets?"])
+_PARTIAL = _report(
+    "partial", "Deck delivered as a draft; slide 4 still overflows.",
+    changes=[{"kind": "document", "summary": "Editable deck", "reference": "output.pptx"}],
+    checks=[{"name": "render quality", "status": "failed", "summary": "slide 4 overflow"}],
+    known_limitations=["Slide 4 overflows by 30px"],
+)
 # Rejected by the tool (completed without changes/checks/evidence): must not count.
 _BARE_COMPLETED = _report("completed", "Done.")
 
@@ -1299,6 +1305,7 @@ _BARE_COMPLETED = _report("completed", "Done.")
     ([], "completed", 0),
     ([_BLOCKED], "blocked", 0),
     ([_NEEDS_INPUT], "needs_input", 0),
+    ([_PARTIAL], "partial", 0),
     ([_BARE_COMPLETED], "completed", 0),
     ([_BLOCKED, _BARE_COMPLETED], "blocked", 0),
 ])
@@ -1351,7 +1358,7 @@ def test_cli_task_json_reflects_the_agents_own_execution_result(
     assert summary["ok"] is True
     assert summary["runStatus"] == run_status
     assert summary["completed"] is (run_status == "completed")
-    if run_status in {"blocked", "needs_input"}:
+    if run_status in {"partial", "blocked", "needs_input"}:
         assert summary["executionResult"]["outcome"] == run_status
         assert summary["executionResult"]["summary"]
         assert "not completed" in captured.err
@@ -1367,6 +1374,7 @@ def test_cli_task_json_reflects_the_agents_own_execution_result(
     (True, False, None, "completed", 0),
     (True, False, "blocked", "blocked", 0),
     (True, False, "needs_input", "needs_input", 0),
+    (True, False, "partial", "partial", 0),
 ])
 def test_cli_task_status_precedence(ok, waiting, outcome, status, code):
     result = {"outcome": outcome} if outcome else None

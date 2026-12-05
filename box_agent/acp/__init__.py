@@ -131,6 +131,7 @@ from box_agent.tools.bash_tool import (
     BashOutputTool,
     BashTool,
 )
+from box_agent.tools.execution_result_tool import ReportExecutionResultTool
 from box_agent.tools.file_tools import WriteTool
 from box_agent.tools.skill_scratch import acleanup_skill_scratch_dir
 from box_agent.tools.skillhub_search_tool import (
@@ -2555,6 +2556,7 @@ class BoxACPAgent:
         skillhub_search_enabled = False
         skillhub_install_enabled = False
         runtime_environment_enabled = False
+        execution_result_partial = False
         host_operation_cancellation = False
         connector_discovery_requested = False
         # Lightweight one-shot utility session (e.g. host-side title/tag
@@ -2619,6 +2621,7 @@ class BoxACPAgent:
                     and host_capabilities["connector_discovery"] == 1
                 )
                 runtime_environment_enabled = host_capabilities.get("runtime_environment") == 1
+                execution_result_partial = host_capabilities.get("execution_result_partial") == 1
                 raw_skillhub_search = host_capabilities.get(
                     "skillhub_search",
                     host_capabilities.get("skillhubSearch"),
@@ -3190,6 +3193,10 @@ class BoxACPAgent:
 
             tool_names = [t.name for t in tools]
             log.info("session/new", session_id=session_id, message=f"Session ready, {len(tools)} tools: {', '.join(tool_names)}")
+            for tool in tools:
+                if isinstance(tool, ReportExecutionResultTool):
+                    # Older hosts drop an unknown outcome; only declared hosts get partial.
+                    tool.partial_supported = execution_result_partial
 
             kwargs: dict[str, Any] = {"session_id": session_id}
             response_meta: dict[str, Any] = {}
@@ -3198,6 +3205,7 @@ class BoxACPAgent:
                 "history_revision_versions": [1],
                 "managed_mcp_config_versions": [1],
                 "change_checkpoint_versions": [1],
+                "execution_result_partial_versions": [1],
             }
             response_meta["history_revision_id"] = session_log.current_revision() if session_log else "initial"
             if skillhub_search_enabled:

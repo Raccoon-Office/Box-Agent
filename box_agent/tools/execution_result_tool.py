@@ -6,7 +6,7 @@ from typing import Any
 
 from .base import Tool, ToolResult
 
-_OUTCOMES = ("completed", "blocked", "needs_input")
+_OUTCOMES = ("completed", "partial", "blocked", "needs_input")
 _CHANGE_KINDS = ("code", "document", "design", "configuration", "other")
 _CHECK_STATUSES = ("passed", "failed", "skipped")
 _CRITERION_STATUSES = ("passed", "needs_human", "failed")
@@ -23,6 +23,12 @@ def _valid_text(value: Any, max_length: int) -> bool:
 class ReportExecutionResultTool(Tool):
     """Publish the execution facts that a host can bind to its own workflow."""
 
+    # Hosts that predate ``partial`` drop a receipt with an unknown outcome.
+    # ACP sessions set this from ``host_capabilities.execution_result_partial``;
+    # when False a partial draft is sent as ``blocked`` with ``partial: true``,
+    # keeping its changes, checks and known limitations readable.
+    partial_supported: bool = True
+
     @property
     def name(self) -> str:
         return "report_execution_result"
@@ -33,8 +39,13 @@ class ReportExecutionResultTool(Tool):
             "Report the final, machine-readable result of the current execution to the "
             "host after the work and verification are finished. Report only observed "
             "changes, checks, limitations, and questions. A completed result requires "
-            "at least one change, passed checks, and criterion evidence; needs_input "
-            "requires at least one question. This result "
+            "at least one change, passed checks, and criterion evidence. Use partial "
+            "when the requested deliverables exist and are usable but some quality "
+            "checks still fail after repair: it requires at least one change and a "
+            "known limitation naming what remains. Use blocked only when the work "
+            "cannot continue without something outside the agent's control (missing "
+            "environment, permission, data, or a required output that could not be "
+            "produced). needs_input requires at least one question. This result "
             "does not submit, accept, or authorize work in any external team system: the "
             "host owns workflow identity, task versions, context, and submission."
         )
@@ -47,7 +58,11 @@ class ReportExecutionResultTool(Tool):
                 "outcome": {
                     "type": "string",
                     "enum": list(_OUTCOMES),
-                    "description": "Execution outcome; never use completed to mean accepted.",
+                    "description": (
+                        "Execution outcome; never use completed to mean accepted. "
+                        "partial = usable deliverable with remaining quality defects; "
+                        "blocked = cannot continue."
+                    ),
                 },
                 "summary": {
                     "type": "string",
@@ -306,16 +321,32 @@ class ReportExecutionResultTool(Tool):
                     "Completed execution results require evidence for every criterion."
                 ),
             )
+        if normalized_outcome == "partial" and not normalized_changes:
+            return ToolResult(
+                success=False,
+                error="Partial execution results require at least one delivered change.",
+            )
+        if normalized_outcome == "partial" and not normalized_limitations:
+            return ToolResult(
+                success=False,
+                error=(
+                    "Partial execution results require a known limitation naming "
+                    "what remains unresolved."
+                ),
+            )
         if normalized_outcome == "needs_input" and not normalized_questions:
             return ToolResult(
                 success=False,
                 error="needs_input execution results require at least one question.",
             )
 
+        wire_outcome = normalized_outcome
+        if normalized_outcome == "partial" and not self.partial_supported:
+            wire_outcome = "blocked"
         raw_output = {
             "type": "execution_result",
             "version": 1,
-            "outcome": normalized_outcome,
+            "outcome": wire_outcome,
             "summary": normalized_summary,
             "changes": normalized_changes,
             "checks": normalized_checks,
@@ -331,6 +362,8 @@ class ReportExecutionResultTool(Tool):
             "knownLimitations": normalized_limitations,
             "questions": normalized_questions,
         }
+        if wire_outcome != normalized_outcome:
+            raw_output["partial"] = True
         return ToolResult(
             success=True,
             content=f"Reported execution result: {normalized_outcome}.",
