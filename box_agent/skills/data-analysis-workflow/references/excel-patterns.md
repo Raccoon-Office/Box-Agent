@@ -79,6 +79,14 @@ def load_with_detected_header(file_path: str, sheet_name: str | int = 0, require
   iqr = q3 - q1
   outliers = df[(df[col] < q1 - 1.5 * iqr) | (df[col] > q3 + 1.5 * iqr)]
   ```
+- **Group-wise outliers** (columns whose scale depends on a category, e.g. unit price by product):
+  ```python
+  g = df.groupby(group_col)[col]
+  q1, q3 = g.transform("quantile", 0.25), g.transform("quantile", 0.75)
+  iqr = q3 - q1
+  flagged = (df[col] < q1 - 3 * iqr) | (df[col] > q3 + 3 * iqr) | df[col].isin([999999, 9999999, -1])
+  print(flagged.sum(), (df[value_col]).sum(), df.loc[~flagged, value_col].sum())  # impact on totals
+  ```
 
 ---
 

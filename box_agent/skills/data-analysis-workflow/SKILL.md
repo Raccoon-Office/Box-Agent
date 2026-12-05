@@ -71,6 +71,7 @@ print(f"Sheets: {sheet_rows}, total_rows={total_rows}")
 
 - **Inspect schema safely**: `pd.read_excel(file_path, sheet_name=target_sheet, nrows=20)` (never full-load just to inspect columns).
 - **Clean & aggregate**: handle merged cells (`ffill()`), headerless/multi-row headers, spaces in column names, numeric/unit normalization, and IQR outliers (see `references/excel-patterns.md`). On large DataFrames, use vectorized operations (`np.where`, boolean masks, `groupby().agg()`), never `df.apply(lambda...)` or `df.iterrows()`.
+- **Numeric plausibility gate (before any total)**: for every amount/price/quantity/rate column, flag values outside robust bounds *within comparable groups* (per product/category/unit; a whole-column IQR hides outliers when groups differ in scale) and sentinel values such as `999999`, `-1`, `0`. Print the flagged row count and the key totals with and without them, then state in the deliverable whether they were excluded, kept or capped. If a growth/decline or margin finding is driven by flagged rows, say so instead of attributing it to business causes.
 - **Export paths**: put temporary caches/intermediates in `tempfile.gettempdir()` or `$BOX_AGENT_SCRATCH_DIR`; write requested output files to relative paths in the active workspace and verify sheet names/row counts before finishing.
 
 ---
@@ -94,6 +95,7 @@ Load only the reference matching the input format:
 
 - **Full coverage**: always iterate all sheets, pages, slides, paragraphs, and files—never stop at index `0`.
 - **Verify extracted tables**: print column headers and the first 3 rows before computing to catch shifted headers or merged-cell misalignment.
+- **Data-quality log**: list every quality rule applied (duplicates, missing, invalid sign, numeric outliers) with affected row counts; a quality check reported as passed must include the outlier check.
 - **Units & precision**: print intermediate values, keep original units, and distinguish absolute values vs percentages.
 - **Native vision only**: for scanned PDFs, image-only slides, embedded document images, and chart/table screenshots, render/extract to temporary PNG/JPEG/WebP and call native `inspect_images` (never guess values from PIL pixel heuristics, never call external API scripts, and never write caches into builtin skill directories).
 - **Workspace hygiene**: never write outside workspace/temp directories; use keyword arguments in `df.to_excel(path, sheet_name=..., index=False)` for pandas 2/3 compatibility.
