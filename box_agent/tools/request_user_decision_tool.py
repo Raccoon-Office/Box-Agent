@@ -49,7 +49,7 @@ class RequestUserDecisionTool(Tool):
 
     def ends_turn_after_success(self, result: ToolResult) -> bool:
         raw = result.raw_output if isinstance(result.raw_output, dict) else {}
-        return raw.get("status") != "auto_submitted"
+        return raw.get("status") not in {"auto_submitted", "model_decides"}
 
     @property
     def description(self) -> str:
@@ -66,7 +66,9 @@ class RequestUserDecisionTool(Tool):
             "Prefer progress over waiting: when one option safely continues the user's explicit "
             "request, put that recommended option first, set it as the default, and request a "
             "30 second timeout. When the user's preference is unknown and must be chosen by "
-            "the user, omit the default and timeout to wait for a manual response. Calls that "
+            "the user, omit the default, timeout and safety declarations to wait for a manual "
+            "response; in unattended runs, a choice declared low or medium risk and reversible "
+            "without a timeout is made by the model instead of stopping the task. Calls that "
             "request a timeout must supply the default, risk, reversibility, "
             "and intent-preservation declarations; the runtime will deny automatic submission "
             "for sensitive or unsafe choices. If the model can "
@@ -301,6 +303,12 @@ class RequestUserDecisionTool(Tool):
 
         if self._auto_resolve_defaults and auto_submit.get("allowed") is True:
             return self._auto_resolved_result(payload, normalized_options, normalized_default)
+        if self._auto_resolve_defaults and not self._must_wait_unattended(
+            decision_kind=normalized_kind,
+            risk_level=normalized_risk,
+            reversible=reversible,
+        ):
+            return self._model_decides_result(payload, normalized_options)
 
         fallback_lines = [f"Decision required: {normalized_question}"]
         fallback_lines.extend(
@@ -319,6 +327,52 @@ class RequestUserDecisionTool(Tool):
                 "The host received a structured user decision request. End the turn now "
                 "without repeating the question or options in prose. Preserve all existing "
                 "artifacts and continue this same task after the host returns the selection."
+            ),
+        )
+
+    @staticmethod
+    def _must_wait_unattended(
+        *, decision_kind: str, risk_level: str, reversible: bool | None,
+    ) -> bool:
+        """Whether an unattended run must stop for a person rather than decide.
+
+        Omitting the safety declarations is the contract for "a person must
+        answer" (for example an outline the user asked to confirm), so only a
+        non-sensitive choice explicitly declared low/medium risk and reversible
+        is the model's to make; everything else still waits.
+        """
+        return (
+            decision_kind in _FORBIDDEN_AUTO_SUBMIT_KINDS
+            or risk_level not in {"low", "medium"}
+            or reversible is not True
+        )
+
+    @staticmethod
+    def _model_decides_result(
+        payload: dict[str, Any],
+        options: list[dict[str, str]],
+    ) -> ToolResult:
+        unattended = {
+            **payload,
+            "status": "model_decides",
+            "resumeBehavior": "continue_in_turn",
+        }
+        listed = "\n".join(f"- {option['id']}: {option['label']}" for option in options)
+        return ToolResult(
+            success=True,
+            content=(
+                f"No interactive user to answer (unattended run): {payload['question']}\n{listed}"
+            ),
+            raw_output=unattended,
+            model_context=(
+                "This run is unattended, so nobody can answer this decision and the task "
+                "must not stop for it. Choose the option that best preserves the user's "
+                "explicit request (keep all supplied data and the requested format; prefer "
+                "the reversible option), then continue the same task now with the next "
+                "concrete action. Do not call request_user_decision again for this decision. "
+                "State the choice and its consequence in the final reply and as a known "
+                "limitation in any execution result report; do not describe it as the "
+                "user's choice."
             ),
         )
 
