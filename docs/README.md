@@ -10,7 +10,7 @@ contracts.
 | Topic | English | 中文 |
 | --- | --- | --- |
 | Layered architecture and ownership | [Architecture](ARCHITECTURE.md) | [分层架构](ARCHITECTURE_CN.md) |
-| Development and extension | [Development Guide](DEVELOPMENT_GUIDE.md) | [开发指南](DEVELOPMENT_GUIDE_CN.md) |
+| Development and extension; browser install and managed Playwright SDK (`cli.py`, `tools/skill_execution_env.py`) | [Development Guide](DEVELOPMENT_GUIDE.md) | [开发指南](DEVELOPMENT_GUIDE_CN.md) |
 | Understand Anything code map | [Code Map Guide](UNDERSTAND_ANYTHING.md) | [代码图谱指南](UNDERSTAND_ANYTHING_CN.md) |
 | Production and runtime packaging | [Production Guide](PRODUCTION_GUIDE.md) | [生产指南](PRODUCTION_GUIDE_CN.md) |
 | Maintainer review | [Review Guide](REVIEW_GUIDE.md) | [维护者 Review 指南](REVIEW_GUIDE_CN.md) |
@@ -37,6 +37,7 @@ contracts.
 | Local video reading and desktop speech transcription | [Video Reading](VIDEO_READING.md) | Same document |
 | Controlled HTML PPTX compiler | [PPTX Architecture](PPTX_CONTROLLED_HTML_ARCHITECTURE.md) | [PPTX 架构](PPTX_CONTROLLED_HTML_ARCHITECTURE_CN.md) |
 | Controlled HTML PPTX development and extension | [PPTX Development Guide](PPTX_CONTROLLED_HTML_DEVELOPMENT.md) | [PPTX 开发与扩展手册](PPTX_CONTROLLED_HTML_DEVELOPMENT_CN.md) |
+| PPT Skill browser preflight and CLI export fallback (`pptx/scripts`, `BOX_AGENT_SKILL_ENTRY`) | [PPT Skill](../box_agent/skills/document-skills/pptx/SKILL.md), [editable export](../box_agent/skills/document-skills/pptx/references/html-editable.md), [HTML authoring](../box_agent/skills/document-skills/pptx/references/html-first.md), [host runtime](../box_agent/skills/document-skills/pptx/references/runtime-office-raccoon.md) | Same documents |
 
 ## ACP host integration
 
