@@ -80,6 +80,9 @@ and do not depend on a CDN. `chart-bar-v1` covers simple rankings, while
 `chart-data-v1` covers animated bar, column, line, area, pie, donut, and radar
 charts. Their editable `deck.json` props are converted to ECharts options at
 runtime and to native PptxGenJS charts during editable PPTX export.
+`chart-data-v1` allows 2–12 categories and at most 4 series: when one dimension
+exceeds 4 (e.g. 5 regions × 4 quarters), make the larger dimension the
+categories and the smaller one the series instead of dropping data or asking.
 
 Default data-display decision:
 

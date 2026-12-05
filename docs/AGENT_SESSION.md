@@ -253,7 +253,14 @@ the `decision_kind` is not sensitive (for example `publish`, `payment`,
 `permission` or `delete`). For instance, the presentation skill's mode and
 outline cards proceed with their recommended option.
 
-Any other decision, and `request_user_input`, still ends the run. The CLI then
+A decision without an allowed default does not stop the run either: the tool
+returns `status: "model_decides"` and tells the model to pick the option that
+best preserves the user's explicit request, continue in the same turn, and name
+the choice in its reply and as a known limitation of its execution result.
+Only a sensitive `decision_kind`, a declared `risk_level: "high"` or a declared
+`reversible: false` still waits for a person.
+
+Such a waiting decision, and `request_user_input`, end the run. The CLI then
 prints the resume command on stderr, and `--json` reports
 `runStatus: "waiting_for_user"`; the exit code stays 0. Answer by resuming the
 session with the reply as the next task:
