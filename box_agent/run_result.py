@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from .api import RunResult, RunStatus
-from .events import ArtifactEvent, DoneEvent, ErrorEvent, TokenUsageEvent
+from .events import ArtifactEvent, DoneEvent, ErrorEvent, TokenUsageEvent, ToolCallResult
 
 
 @dataclass
@@ -14,6 +14,7 @@ class RunResultCollector:
     usage: dict[str, int] = field(default_factory=dict)
     artifacts: list[dict[str, Any]] = field(default_factory=list)
     error: dict[str, Any] | None = None
+    execution_result: dict[str, Any] | None = None
     result: RunResult | None = None
 
     def collect(self, payload: Any) -> None:
@@ -23,6 +24,13 @@ class RunResultCollector:
             )
         elif isinstance(payload, ArtifactEvent):
             self.artifacts.append(asdict(payload))
+        elif isinstance(payload, ToolCallResult):
+            raw = payload.raw_output
+            # Only accepted reports count; a rejected one (e.g. "completed"
+            # without evidence) is retried by the model and must not stick.
+            if (payload.success and isinstance(raw, dict)
+                    and raw.get("type") == "execution_result"):
+                self.execution_result = dict(raw)
         elif isinstance(payload, ErrorEvent):
             self.error = {
                 "message": payload.message,
@@ -45,4 +53,5 @@ class RunResultCollector:
                     usage=self.usage,
                     artifacts=tuple(self.artifacts),
                     error=self.error,
+                    execution_result=self.execution_result,
                 )

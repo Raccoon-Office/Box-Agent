@@ -1254,6 +1254,126 @@ def test_cli_login_refresh_does_not_retry_unrelated_failed_mcp(tmp_path, monkeyp
     assert reconnects == []
 
 
+def _report_then_answer_llm(reports: list[dict]):
+    """LLM that submits each report_execution_result in turn, then answers."""
+
+    class _ReportThenAnswerLLM:
+        def __init__(self, *args, **kwargs) -> None:
+            self.calls = 0
+
+        async def generate_stream(self, *, messages, **kwargs):
+            self.calls += 1
+            if self.calls <= len(reports):
+                yield StreamEvent(
+                    type="finish",
+                    finish_reason="tool_use",
+                    tool_calls=[ToolCall(
+                        id=f"report-{self.calls}",
+                        type="function",
+                        function=FunctionCall(
+                            name="report_result_fixture",
+                            arguments=reports[self.calls - 1],
+                        ),
+                    )],
+                )
+                return
+            yield StreamEvent(type="text", delta="Delivered the HTML draft.")
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    return _ReportThenAnswerLLM
+
+
+def _report(outcome: str, summary: str, **fields) -> dict:
+    return {"outcome": outcome, "summary": summary, "changes": [], "checks": [],
+            "criteria_evaluations": [], "known_limitations": [], "questions": [], **fields}
+
+
+_BLOCKED = _report("blocked", "PPTX was not exported: no browser.",
+                   known_limitations=["Chromium missing"])
+_NEEDS_INPUT = _report("needs_input", "Need sales data.", questions=["Q1 targets?"])
+# Rejected by the tool (completed without changes/checks/evidence): must not count.
+_BARE_COMPLETED = _report("completed", "Done.")
+
+
+@pytest.mark.parametrize("reports,run_status,exit_expected", [
+    ([], "completed", 0),
+    ([_BLOCKED], "blocked", 0),
+    ([_NEEDS_INPUT], "needs_input", 0),
+    ([_BARE_COMPLETED], "completed", 0),
+    ([_BLOCKED, _BARE_COMPLETED], "blocked", 0),
+])
+def test_cli_task_json_reflects_the_agents_own_execution_result(
+    tmp_path: Path, monkeypatch, capsys, reports, run_status, exit_expected,
+) -> None:
+    from box_agent.tools.execution_result_tool import ReportExecutionResultTool
+
+    class AlwaysExposedReportTool(ReportExecutionResultTool):
+        # The real name is discoverable-only (exposed once a document Skill
+        # loads); keep the real validation under an always-exposed name.
+        @property
+        def name(self) -> str:
+            return "report_result_fixture"
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("api_key: test\n", encoding="utf-8")
+    workspace = tmp_path / "workspace"
+    config = Config(
+        llm=LLMConfig(api_key="test-key"),
+        agent=AgentConfig(
+            max_steps=6, workspace_dir=str(workspace), enable_memory=False,
+            enable_memory_extraction=False, memory_maintainer_enabled=False,
+            memory_promotion_proposal_enabled=False,
+        ),
+        tools=ToolsConfig(
+            enable_file_tools=False, enable_bash=False, enable_todo=False, enable_plan=False,
+            enable_sub_agent=False, enable_mcp=False, enable_skills=False, allow_full_access=True,
+        ),
+    )
+
+    async def fake_initialize_base_tools(*args, **kwargs):
+        return [AlwaysExposedReportTool()], None, None, None
+
+    monkeypatch.setattr(cli.Config, "get_default_config_path", staticmethod(lambda: config_path))
+    monkeypatch.setattr(cli.Config, "from_yaml", staticmethod(lambda _path: config))
+    monkeypatch.setattr(cli, "LLMClient", _report_then_answer_llm(reports))
+    monkeypatch.setattr(cli, "initialize_base_tools", fake_initialize_base_tools)
+    monkeypatch.setattr(cli, "add_workspace_tools", lambda *args, **kwargs: None)
+
+    exit_code = asyncio.run(cli.run_agent(
+        workspace, task="Make the deck", sandbox_mode=False, verify_api=False,
+        json_summary=True, goal_autopilot_enabled=False,
+    ))
+
+    captured = capsys.readouterr()
+    output = captured.out
+    summary = json.loads(output[output.rfind("\n{") + 1:])
+    assert exit_code == exit_expected
+    assert summary["ok"] is True
+    assert summary["runStatus"] == run_status
+    assert summary["completed"] is (run_status == "completed")
+    if run_status in {"blocked", "needs_input"}:
+        assert summary["executionResult"]["outcome"] == run_status
+        assert summary["executionResult"]["summary"]
+        assert "not completed" in captured.err
+    else:
+        assert summary["executionResult"] is None
+        assert "not completed" not in captured.err
+
+
+@pytest.mark.parametrize("ok,waiting,outcome,status,code", [
+    (False, False, "blocked", "error", 1),
+    (True, True, "blocked", "waiting_for_user", 0),
+    (True, False, "completed", "completed", 0),
+    (True, False, None, "completed", 0),
+    (True, False, "blocked", "blocked", 0),
+    (True, False, "needs_input", "needs_input", 0),
+])
+def test_cli_task_status_precedence(ok, waiting, outcome, status, code):
+    result = {"outcome": outcome} if outcome else None
+    assert cli.cli_task_run_status(ok=ok, waiting_for_user=waiting, execution_result=result) == status
+    assert cli.cli_task_exit_code(status) == code
+
+
 def test_cli_task_binds_verbatim_source_for_skill_subprocesses(tmp_path, monkeypatch):
     task = "生成 PPT，不需要生图。\n保留字符：$HOME、`literal`、引号'\"。"
     captured, _ = _exercise_cli_source_binding(tmp_path, monkeypatch, task=task)

@@ -21,7 +21,7 @@ import shutil
 import subprocess
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
@@ -2012,6 +2012,43 @@ async def _quiet_cleanup():
         pass
 
 
+# Statuses where the run itself finished but the agent's own report says the
+# task is not done. They keep exit code 0 so a caller's pipeline (set -e, &&,
+# CI) carries on with whatever was delivered; only an execution error exits 1.
+# Callers that must tell them apart read ``runStatus`` / ``completed`` in --json.
+_UNFINISHED_REPORTED_STATUSES = frozenset({"blocked", "needs_input"})
+
+
+def cli_task_run_status(
+    *, ok: bool, waiting_for_user: bool, execution_result: Mapping[str, Any] | None,
+) -> str:
+    """Resolve ``--task`` run status; the agent's own report can only downgrade it."""
+    if not ok:
+        return "error"
+    if waiting_for_user:
+        return "waiting_for_user"
+    outcome = (execution_result or {}).get("outcome")
+    if outcome in _UNFINISHED_REPORTED_STATUSES:
+        return str(outcome)
+    return "completed"
+
+
+def cli_task_exit_code(run_status: str) -> int:
+    return 1 if run_status == "error" else 0
+
+
+def _execution_result_summary(execution_result: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """The machine-readable verdict without bulky evidence lists."""
+    if execution_result is None:
+        return None
+    return {
+        "outcome": execution_result.get("outcome"),
+        "summary": execution_result.get("summary"),
+        "knownLimitations": list(execution_result.get("knownLimitations") or []),
+        "questions": list(execution_result.get("questions") or []),
+    }
+
+
 async def _run_session_turn(session: AgentSession, **overrides: Any) -> str:
     """Render a protocol-neutral run with the existing CLI behavior."""
 
@@ -2020,6 +2057,7 @@ async def _run_session_turn(session: AgentSession, **overrides: Any) -> str:
     run_id = f"run-{uuid4().hex}"
     turn_id = overrides.pop("turn_id", run_id)
     synthetic_continuation = overrides.pop("synthetic_continuation", False)
+    on_result = overrides.pop("on_result", None)
     handle = await AgentService().start(
         RunRequest(run_id, session_id, user_message,
                    metadata={"synthetic_continuation": True} if synthetic_continuation else {}),
@@ -2033,7 +2071,10 @@ async def _run_session_turn(session: AgentSession, **overrides: Any) -> str:
             session.agent,
             (envelope.payload async for envelope in handle.events()),
         )
-        return (await handle.result()).final_content
+        result = await handle.result()
+        if on_result is not None:
+            on_result(result)
+        return result.final_content
 
 
 async def run_agent(
@@ -2429,6 +2470,14 @@ async def run_agent(
                 ok = True
                 error: str | None = None
                 final_content = ""
+                # Last report_execution_result across this task's turns
+                # (goal continuations included): the model's own verdict.
+                reported: dict[str, Any] = {}
+
+                def _keep_execution_result(result: Any) -> None:
+                    if result.execution_result is not None:
+                        reported["value"] = dict(result.execution_result)
+
                 auto_enabled = (
                     goal_autopilot_enabled
                     and agent_session.config.agent.goal_autopilot_enabled
@@ -2457,6 +2506,7 @@ async def run_agent(
                                 turn_id=traced_turn.turn_id,
                                 force_plan_start=agent_session.force_plan_start,
                                 current_turn_text=task,
+                                on_result=_keep_execution_result,
                             )
                             while auto_enabled and should_continue_goal_autopilot(agent, agent.last_stop_reason):
                                 if autopilot.budget_exhausted_at(perf_counter()):
@@ -2479,6 +2529,7 @@ async def run_agent(
                                     session_id=logical_session_id,
                                     turn_id=traced_turn.turn_id,
                                     synthetic_continuation=True,
+                                    on_result=_keep_execution_result,
                                 )
                                 after_signature = goal_autopilot_progress_signature(agent.goal)
                                 if should_continue_goal_autopilot(agent, agent.last_stop_reason):
@@ -2522,19 +2573,28 @@ async def run_agent(
                             f"{logical_session_id} --task \"<your answer>\"{Colors.RESET}",
                             file=sys.stderr,
                         )
-                    if json_summary:
-                        waiting_for_user = (
-                            agent.last_stop_reason == StopReason.WAITING_FOR_USER.value
+                    execution_result = reported.get("value")
+                    run_status = cli_task_run_status(
+                        ok=ok,
+                        waiting_for_user=agent.last_stop_reason == StopReason.WAITING_FOR_USER.value,
+                        execution_result=execution_result,
+                    )
+                    if run_status in _UNFINISHED_REPORTED_STATUSES:
+                        summary = str((execution_result or {}).get("summary") or "").strip()
+                        print(
+                            f"\n{Colors.YELLOW}⚠️  The agent reported this task as "
+                            f"{run_status}, not completed"
+                            + (f": {summary}" if summary else ".")
+                            + f"{Colors.RESET}",
+                            file=sys.stderr,
                         )
+                    if json_summary:
                         _json_print({
                             "ok": ok,
                             "error": error,
-                            "runStatus": (
-                                "waiting_for_user"
-                                if waiting_for_user
-                                else ("completed" if ok else "error")
-                            ),
-                            "completed": ok and not waiting_for_user,
+                            "runStatus": run_status,
+                            "completed": run_status == "completed",
+                            "executionResult": _execution_result_summary(execution_result),
                             "workspace": str(workspace_dir),
                             "task": task,
                             "goal": goal_payload(agent.goal),
@@ -2549,7 +2609,7 @@ async def run_agent(
                             "stats": _session_stats(agent, session_start),
                         })
 
-                return 0 if ok else 1
+                return cli_task_exit_code(run_status)
 
             # 9. Setup prompt_toolkit session
             # Command completer
