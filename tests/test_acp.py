@@ -6290,6 +6290,7 @@ async def test_acp_general_mode_keeps_cwd_and_injects_directory_policy(tmp_path)
             "history_revision_versions": [1],
             "managed_mcp_config_versions": [1],
             "change_checkpoint_versions": [1],
+            "execution_result_partial_versions": [1],
         }
     }
 
@@ -8084,6 +8085,7 @@ async def test_acp_new_session_returns_only_metadata_and_first_prompt_loads_core
             "history_revision_versions": [1],
             "managed_mcp_config_versions": [1],
             "change_checkpoint_versions": [1],
+            "execution_result_partial_versions": [1],
         }
     }
     state = agent._sessions[session.sessionId]
@@ -10118,3 +10120,42 @@ async def test_acp_compaction_notice_timeout_does_not_block_other_session_or_ans
     await asyncio.wait_for(blocked.wait(), 2)
     assert (await asyncio.wait_for(prompt(second), 2)).stopReason == "end_turn"
     assert (await asyncio.wait_for(task, 2)).stopReason == "end_turn"
+
+
+_PARTIAL_DRAFT = dict(
+    outcome="partial",
+    summary="Delivered the deck as an editable draft; slide 4 still overflows.",
+    changes=[{"kind": "document", "summary": "Editable deck", "reference": "output.pptx"}],
+    checks=[{"name": "render quality", "status": "failed", "summary": "Slide 4 overflows."}],
+    criteria_evaluations=[],
+    known_limitations=["Slide 4 overflows by 30px."],
+    questions=[],
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declared", [False, True])
+async def test_acp_sends_partial_receipts_only_to_hosts_that_declare_support(tmp_path, declared):
+    config = Config(
+        llm=LLMConfig(api_key="test-key"),
+        agent=AgentConfig(workspace_dir=str(tmp_path)),
+        tools=ToolsConfig(enable_sub_agent=False),
+    )
+    host = BoxACPAgent(DummyConn(), config, DummyLLM(), [], "system")
+    meta = {"host_capabilities": {"execution_result_partial": 1}} if declared else {}
+    session = await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta=meta)))
+    assert session.field_meta["capabilities"]["execution_result_partial_versions"] == [1]
+
+    receipt = host._sessions[session.sessionId].agent.tools["report_execution_result"]
+    result = await receipt.execute(**_PARTIAL_DRAFT)
+
+    assert result.success
+    raw = result.raw_output
+    if declared:
+        assert raw["outcome"] == "partial" and "partial" not in raw
+    else:
+        # An older host only understands completed / blocked / needs_input: the
+        # draft arrives as blocked with its delivery and limitations intact.
+        assert raw["outcome"] == "blocked" and raw["partial"] is True
+    assert raw["changes"][0]["reference"] == "output.pptx"
+    assert raw["knownLimitations"] == ["Slide 4 overflows by 30px."]

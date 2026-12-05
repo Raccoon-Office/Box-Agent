@@ -356,3 +356,23 @@ async def test_partial_result_requires_a_deliverable_and_a_named_limitation(
 
     assert not result.success
     assert result.error == error
+
+
+@pytest.mark.asyncio
+async def test_partial_is_sent_as_blocked_when_the_host_has_not_declared_support():
+    tool = ReportExecutionResultTool()
+    tool.partial_supported = False
+    result = await tool.execute(
+        outcome="partial",
+        summary="Draft delivered.",
+        changes=[_DRAFT_CHANGE],
+        checks=[_FAILED_VISUAL_CHECK],
+        criteria_evaluations=[],
+        known_limitations=["Slide 4 overflows."],
+        questions=[],
+    )
+
+    assert result.success
+    assert result.raw_output["outcome"] == "blocked"
+    assert result.raw_output["partial"] is True
+    assert result.raw_output["knownLimitations"] == ["Slide 4 overflows."]

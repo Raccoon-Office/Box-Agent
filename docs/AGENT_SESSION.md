@@ -274,6 +274,11 @@ the model's own verdict; `status` only says how the run ended. `partial` means
 the requested deliverables exist but named quality defects remain after repair
 (a usable draft); `blocked` means the work could not continue without something
 outside the agent's control (environment, permission, data, a required output).
+ACP sends `partial` only to hosts that declare
+`session/new._meta.host_capabilities.execution_result_partial: 1` (the response
+advertises `capabilities.execution_result_partial_versions: [1]`). For other
+hosts the same receipt goes out as `outcome: "blocked"` with `partial: true`, so
+an older host still reads its changes, checks and known limitations.
 
 CLI `--task --json` combines both, and the self-report can only downgrade:
 

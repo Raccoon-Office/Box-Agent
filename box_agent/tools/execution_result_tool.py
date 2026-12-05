@@ -23,6 +23,12 @@ def _valid_text(value: Any, max_length: int) -> bool:
 class ReportExecutionResultTool(Tool):
     """Publish the execution facts that a host can bind to its own workflow."""
 
+    # Hosts that predate ``partial`` drop a receipt with an unknown outcome.
+    # ACP sessions set this from ``host_capabilities.execution_result_partial``;
+    # when False a partial draft is sent as ``blocked`` with ``partial: true``,
+    # keeping its changes, checks and known limitations readable.
+    partial_supported: bool = True
+
     @property
     def name(self) -> str:
         return "report_execution_result"
@@ -334,10 +340,13 @@ class ReportExecutionResultTool(Tool):
                 error="needs_input execution results require at least one question.",
             )
 
+        wire_outcome = normalized_outcome
+        if normalized_outcome == "partial" and not self.partial_supported:
+            wire_outcome = "blocked"
         raw_output = {
             "type": "execution_result",
             "version": 1,
-            "outcome": normalized_outcome,
+            "outcome": wire_outcome,
             "summary": normalized_summary,
             "changes": normalized_changes,
             "checks": normalized_checks,
@@ -353,6 +362,8 @@ class ReportExecutionResultTool(Tool):
             "knownLimitations": normalized_limitations,
             "questions": normalized_questions,
         }
+        if wire_outcome != normalized_outcome:
+            raw_output["partial"] = True
         return ToolResult(
             success=True,
             content=f"Reported execution result: {normalized_outcome}.",
