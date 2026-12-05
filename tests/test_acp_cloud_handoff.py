@@ -547,15 +547,16 @@ async def test_handoff_validates_complete_body_after_text_continuation(
 
 
 @pytest.mark.asyncio
-async def test_task_persistence_failure_revokes_valid_handoff(handoff_session, monkeypatch):
+@pytest.mark.parametrize("operation", ["begin_task", "finish_task"])
+async def test_task_persistence_failure_preserves_valid_handoff(handoff_session, monkeypatch, operation):
     adapter, session_id, _ = handoff_session
     def fail(*args, **kwargs):
         raise OSError("cannot persist task")
-    monkeypatch.setattr("box_agent.acp.finish_task", fail)
+    monkeypatch.setattr(f"box_agent.acp.{operation}", fail)
     response = await send(adapter, session_id)
-    assert response.field_meta["cloudHandoff"] is False
-    assert response.field_meta["ok"] is False
-    assert response.field_meta["messageDisplay"]["finalMessageIds"] == []
+    assert response.field_meta["cloudHandoff"] is True
+    assert response.field_meta["ok"] is True
+    assert response.field_meta["messageDisplay"]["finalMessageIds"]
 
 
 @pytest.mark.asyncio

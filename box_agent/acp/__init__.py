@@ -1144,7 +1144,6 @@ class SessionState(AgentSession):
     expert_context: ExpertSessionContext | None = None
     upstream_session_id: str = ""
     current_task_id: str = ""
-    task_registry_error: str = ""
     upstream_title: str = _DEFAULT_AGENT_TITLE
     follow_up_suggestions_enabled: bool = False
     follow_up_suggestions_task: asyncio.Task[None] | None = None
@@ -4212,14 +4211,12 @@ class BoxACPAgent:
             task_id=task_id,
             turn_id=turn_id,
         )
-        state.task_registry_error = ""
         try:
             begin_task(
                 state.agent.workspace_dir,
                 task_context,
             )
         except Exception as exc:
-            state.task_registry_error = str(exc)
             log.warn(
                 "task_registry/begin_failed",
                 session_id=session_id,
@@ -4744,7 +4741,6 @@ class BoxACPAgent:
             cloud_handoff
             and stop_reason == StopReason.END_TURN.value
             and not state.cancelled
-            and not state.task_registry_error
         ):
             try:
                 validate_cloud_handoff(message_display.final_content)
@@ -4777,7 +4773,6 @@ class BoxACPAgent:
                 execution_status=execution_status,
             )
         except Exception as exc:
-            state.task_registry_error = str(exc)
             log.warn(
                 "task_registry/finish_failed",
                 session_id=session_id,
@@ -4844,26 +4839,14 @@ class BoxACPAgent:
             and state.agent.goal.status == "active"
         ):
             acp_stop_reason = "max_turn_requests"
-        failed = (
-            stop_reason in {StopReason.ERROR.value, StopReason.INTERRUPTED.value}
-            or bool(state.task_registry_error)
-        )
+        failed = stop_reason in {StopReason.ERROR.value, StopReason.INTERRUPTED.value}
         if wrap_up_incomplete and stop_reason == StopReason.END_TURN.value:
             acp_stop_reason = "max_turn_requests"
         # ACP has no generic error stop reason. Keep stopReason protocol-valid
         # and expose the internal outcome in stable response metadata instead.
         response_meta: dict[str, Any] = {
             "ok": not failed,
-            "error": (
-                state.last_error
-                or (
-                    f"Task registry persistence failed: {state.task_registry_error}"
-                    if state.task_registry_error
-                    else "Agent execution failed."
-                )
-                if failed
-                else None
-            ),
+            "error": (state.last_error or "Agent execution failed.") if failed else None,
             "lastStopReason": stop_reason,
             "runStatus": (
                 "waiting_for_user"
@@ -4926,8 +4909,6 @@ class BoxACPAgent:
                 "noProgressTurns": autopilot.no_progress_turns,
                 "lastStopReason": stop_reason,
             }
-        if state.task_registry_error:
-            response_meta["taskRegistryError"] = state.task_registry_error
         if failed and state.last_error_code is not None:
             response_meta["errorCode"] = state.last_error_code
         if failed and state.last_error_category:
@@ -6847,7 +6828,6 @@ class BoxACPAgent:
                             lineage = artifact_observation.lineage
                             if artifact_observation.error is not None:
                                 exc = artifact_observation.error
-                                state.task_registry_error = str(exc)
                                 log.warn(
                                     "task_registry/artifact_failed",
                                     session_id=session_id,
@@ -7038,7 +7018,6 @@ class BoxACPAgent:
                                     lineage = artifact_observation.lineage
                                     if artifact_observation.error is not None:
                                         exc = artifact_observation.error
-                                        state.task_registry_error = str(exc)
                                         log.warn(
                                             "task_registry/sub_agent_artifact_failed",
                                             session_id=session_id,

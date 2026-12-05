@@ -9510,29 +9510,55 @@ async def test_acp_prompt_response_reports_turn_token_total(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_acp_registry_failure_cannot_report_task_complete(tmp_path, monkeypatch):
+async def test_acp_registry_failure_preserves_successful_turn(tmp_path, monkeypatch):
+    from box_agent.agent import Agent
+    from box_agent.events import ArtifactEvent, SubAgentEvent
+
+    report = tmp_path / "report.md"
+    report.write_text("report", encoding="utf-8")
+    artifact = ArtifactEvent(
+        tool_call_id="write", kind="document", filename=report.name,
+        rel_path=report.name, abs_path=str(report), uri=report.as_uri(),
+    )
+
+    async def run(self, **kwargs):
+        yield artifact
+        yield SubAgentEvent(parent_tool_call_id="delegate", task_preview="report", event=artifact)
+        yield DoneEvent(stop_reason=StopReason.END_TURN, final_content="done")
+
+    monkeypatch.setattr(Agent, "run_events", run)
+    # Block only the task registry. Other workspace writes remain available.
+    registry_dir = tmp_path / ".box-agent" / "task-registry"
+    registry_dir.parent.mkdir(exist_ok=True)
+    registry_dir.write_text("blocked", encoding="utf-8")
     config = Config(
         llm=LLMConfig(api_key="test-key"),
         agent=AgentConfig(max_steps=1, workspace_dir=str(tmp_path)),
         tools=ToolsConfig(enable_todo=False),
     )
-    agent = BoxACPAgent(DummyConn(), config, DoneLLM(), [], "system")
+    conn = DummyConn()
+    agent = BoxACPAgent(conn, config, DoneLLM(), [], "system")
     session = await agent.new_session(
-        **acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"}))
+        **acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={"session_mode": "general"}))
     )
 
-    def fail_finish(*args, **kwargs):
-        raise OSError("registry unavailable")
-
-    monkeypatch.setattr("box_agent.acp.finish_task", fail_finish)
     response = await agent.prompt(
         **acp_params(SimpleNamespace(sessionId=session.sessionId, prompt=[{"text": "hello"}]))
     )
 
-    assert response.field_meta["completed"] is False
-    assert response.field_meta["runStatus"] == "error"
-    assert "registry unavailable" in response.field_meta["error"]
-    assert response.field_meta["taskRegistryError"] == "registry unavailable"
+    outputs = [getattr(update.update, "rawOutput", None) for update in conn.updates]
+    artifacts = [out for out in outputs if isinstance(out, dict) and out.get("type") == "artifact"]
+    artifacts.extend(
+        out["artifact"] for out in outputs
+        if isinstance(out, dict) and out.get("event") == "artifact"
+    )
+    assert [item["rel_path"] for item in artifacts] == ["report.md", "report.md"]
+    assert all("artifact_revision_id" not in item for item in artifacts)
+    assert response.field_meta["ok"] is True
+    assert response.field_meta["completed"] is True
+    assert response.field_meta["runStatus"] == "completed"
+    assert response.field_meta["error"] is None
+    assert "taskRegistryError" not in response.field_meta
     assert "deliveryStatus" not in response.field_meta
 
 
