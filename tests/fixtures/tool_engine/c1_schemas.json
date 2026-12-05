@@ -1004,7 +1004,7 @@
       "aliases": [],
       "schema": {
         "name": "report_execution_result",
-        "description": "Report the final, machine-readable result of the current execution to the host after the work and verification are finished. Report only observed changes, checks, limitations, and questions. A completed result requires at least one change, passed checks, and criterion evidence. Use partial when the requested deliverables exist and are usable but some quality checks still fail after repair: it requires at least one change and a known limitation naming what remains. Use blocked only when the work cannot continue without something outside the agent's control (missing environment, permission, data, or a required output that could not be produced). needs_input requires at least one question. This result does not submit, accept, or authorize work in any external team system: the host owns workflow identity, task versions, context, and submission.",
+        "description": "Report the final, machine-readable result of the current execution to the host after the work and verification are finished. Report only observed changes, checks, limitations, and questions. A completed result requires nonempty changes, passed checks, and criteria_evaluations with observed evidence. Checks alone do not replace criteria_evaluations. Use partial when the requested deliverables exist and are usable but some quality checks still fail after repair: it requires at least one change and a known limitation naming what remains. Use blocked only when the work cannot continue without something outside the agent's control (missing environment, permission, data, or a required output that could not be produced). needs_input requires at least one question. This result does not submit, accept, or authorize work in any external team system: the host owns workflow identity, task versions, context, and submission.",
         "input_schema": {
           "type": "object",
           "properties": {
@@ -1105,7 +1105,7 @@
             "criteria_evaluations": {
               "type": "array",
               "maxItems": 50,
-              "description": "Zero-based evaluations for the host-provided acceptance criteria. Use needs_human when the evidence exists but the criterion requires human judgment.",
+              "description": "For outcome=completed this array MUST NOT be empty: evaluate the actual host/task acceptance criteria in zero-based order with observed evidence. Example: criterion_index=0, status=passed, summary=Output opened and checked, evidence=[result.pptx]. Never invent evidence. Use needs_human when the evidence exists but the criterion requires human judgment.",
               "items": {
                 "type": "object",
                 "properties": {
@@ -1175,7 +1175,52 @@
             "known_limitations",
             "questions"
           ],
-          "additionalProperties": false
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "properties": {
+                "outcome": {
+                  "enum": [
+                    "blocked",
+                    "needs_input"
+                  ]
+                }
+              }
+            },
+            {
+              "properties": {
+                "outcome": {
+                  "enum": [
+                    "partial"
+                  ]
+                },
+                "changes": {
+                  "minItems": 1
+                },
+                "known_limitations": {
+                  "minItems": 1
+                }
+              }
+            },
+            {
+              "properties": {
+                "outcome": {
+                  "enum": [
+                    "completed"
+                  ]
+                },
+                "changes": {
+                  "minItems": 1
+                },
+                "checks": {
+                  "minItems": 1
+                },
+                "criteria_evaluations": {
+                  "minItems": 1
+                }
+              }
+            }
+          ]
         }
       }
     },
