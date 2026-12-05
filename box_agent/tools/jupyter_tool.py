@@ -2259,13 +2259,16 @@ If the user forbids installation, do not install packages or trigger environment
             stdout, images, error = await self._execute_owned_code(execute_code, session, code, timeout)
 
             # Auto-install missing modules and retry once
+            install_notice: str | None = None
             if error and "ModuleNotFoundError" in error and not env._explicit_python:
                 pkg = self._extract_missing_module(error)
                 if pkg:
                     pip_name = self._MODULE_TO_PIP.get(pkg, pkg)
-                    ok, _ = await env.install_packages([pip_name])
+                    ok, install_msg = await env.install_packages([pip_name])
                     if ok:
                         stdout, images, error = await self._execute_owned_code(execute_code, session, code, timeout)
+                    elif isinstance(install_msg, str) and install_msg.startswith("PACKAGE_NOT_ALLOWED:"):
+                        install_notice = self._format_package_not_allowed_notice(env, pip_name, install_msg)
 
             # Hard kernel timeout: the session's IOPub idle never arrived within
             # the per-call timeout, so the kernel is still busy. Discard the
@@ -2289,6 +2292,8 @@ If the user forbids installation, do not install packages or trigger environment
                 output = stdout.strip()
                 # Failed tool history uses error, not content. Keep diagnostics
                 # in both the visible output and the model's error message.
+                if install_notice:
+                    error += f"\n\n{install_notice}"
                 if output:
                     error += f"\n\nOutput before error:\n{output}"
                 return ToolResult(
@@ -2441,6 +2446,35 @@ If the user forbids installation, do not install packages or trigger environment
         session_root = SANDBOX_BASE_DIR / "sessions" / session_id
         session_root.mkdir(parents=True, exist_ok=True)
         return session_root
+
+    @staticmethod
+    def _format_package_not_allowed_notice(
+        env: SandboxEnvironment,
+        pip_name: str,
+        install_msg: str,
+    ) -> str:
+        """Explain allowlist blocks and how the user can install manually."""
+        lines = [
+            install_msg,
+            (
+                f"Auto-install is disabled for `{pip_name}` because it is not in "
+                "Box-Agent's default runtime allowlist. Prefer solving the task with "
+                "Python's standard library or an already-installed / allowlisted package first."
+            ),
+            (
+                "If no alternative is viable, inform the user that this package is not "
+                "in the default auto-install allowlist and that they can install it "
+                f"manually into `{RUNTIME_PACKAGES_DIR}` (already on the sandbox sys.path):"
+            ),
+        ]
+        if re.fullmatch(r"[A-Za-z0-9._-]+", pip_name):
+            python_cmd = (
+                str(env.python_path)
+                if (env._bundled_override or env.python_path.is_file())
+                else "python"
+            )
+            lines.append(f'  "{python_cmd}" -m pip install --target "{RUNTIME_PACKAGES_DIR}" {pip_name}')
+        return "\n".join(lines)
 
     @staticmethod
     def _extract_missing_module(error: str) -> str | None:

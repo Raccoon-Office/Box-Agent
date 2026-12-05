@@ -7,6 +7,7 @@ import asyncio
 import os
 import threading
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -603,3 +604,113 @@ def test_frozen_without_host_python_requires_a_cancellable_runtime(
 
     with pytest.raises(RuntimeError, match="ISOLATED_KERNEL_UNAVAILABLE"):
         tool._create_session("session", tmp_path / "workspace", env)
+
+
+@pytest.mark.asyncio
+async def test_execute_surfaces_package_not_allowed_guidance_and_manual_install_command(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _clear_python_runtime_env(monkeypatch)
+    runtime_pkgs = tmp_path / "runtime-packages"
+    monkeypatch.setattr(jupyter_tool, "IS_FROZEN", True)
+    monkeypatch.setattr(jupyter_tool, "RUNTIME_PACKAGES_DIR", runtime_pkgs)
+    monkeypatch.setattr(jupyter_tool.JupyterSandboxTool, "_sessions", {})
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    tool = JupyterSandboxTool(
+        workspace_dir=str(workspace),
+        runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable},
+    )
+    env = tool._get_sandbox_env()
+    monkeypatch.setattr(env, "ensure_ready", AsyncMock())
+    monkeypatch.setattr(tool, "_get_workspace", lambda _key: workspace)
+
+    long_tb = "\n".join(f"  File 'mod_{i}.py', line {i}, in <module>" for i in range(30))
+    long_tb += "\nModuleNotFoundError: No module named 'pytesseract'"
+    monkeypatch.setattr(tool, "_execute_owned_code", AsyncMock(return_value=("", [], long_tb)))
+    tool._sessions["default"] = type(
+        "StubSession",
+        (),
+        {"workspace": workspace, "sandbox_env": env, "is_alive": lambda _self: True},
+    )()
+
+    result = await tool.execute("import pytesseract", session_id="default")
+    assert not result.success
+    assert "PACKAGE_NOT_ALLOWED: pytesseract" in result.error
+    assert "standard library" in result.error
+    assert str(runtime_pkgs) in result.error
+    assert f'"{sys.executable}" -m pip install --target "{runtime_pkgs}" pytesseract' in result.error
+
+
+@pytest.mark.asyncio
+async def test_execute_omits_unsafe_pip_command_for_crafted_module_name(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _clear_python_runtime_env(monkeypatch)
+    runtime_pkgs = tmp_path / "runtime-packages"
+    monkeypatch.setattr(jupyter_tool, "IS_FROZEN", True)
+    monkeypatch.setattr(jupyter_tool, "RUNTIME_PACKAGES_DIR", runtime_pkgs)
+    monkeypatch.setattr(jupyter_tool.JupyterSandboxTool, "_sessions", {})
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    tool = JupyterSandboxTool(
+        workspace_dir=str(workspace),
+        runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable},
+    )
+    env = tool._get_sandbox_env()
+    monkeypatch.setattr(env, "ensure_ready", AsyncMock())
+    monkeypatch.setattr(tool, "_get_workspace", lambda _key: workspace)
+
+    crafted_err = "ModuleNotFoundError: No module named 'evil;rm'"
+    monkeypatch.setattr(tool, "_execute_owned_code", AsyncMock(return_value=("", [], crafted_err)))
+    tool._sessions["default"] = type(
+        "StubSession",
+        (),
+        {"workspace": workspace, "sandbox_env": env, "is_alive": lambda _self: True},
+    )()
+
+    result = await tool.execute("import x", session_id="default")
+    assert not result.success
+    assert "PACKAGE_NOT_ALLOWED: evil;rm" in result.error
+    assert str(runtime_pkgs) in result.error
+    assert "-m pip install --target" not in result.error
+
+
+@pytest.mark.asyncio
+async def test_execute_does_not_append_allowlist_notice_on_other_install_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _clear_python_runtime_env(monkeypatch)
+    monkeypatch.setattr(jupyter_tool, "IS_FROZEN", True)
+    monkeypatch.setattr(jupyter_tool.JupyterSandboxTool, "_sessions", {})
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    tool = JupyterSandboxTool(
+        workspace_dir=str(workspace),
+        runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable},
+    )
+    env = tool._get_sandbox_env()
+    monkeypatch.setattr(env, "ensure_ready", AsyncMock())
+    monkeypatch.setattr(env, "install_packages", AsyncMock(return_value=(False, "pip install timed out (120s)")))
+    monkeypatch.setattr(tool, "_get_workspace", lambda _key: workspace)
+    monkeypatch.setattr(
+        tool,
+        "_execute_owned_code",
+        AsyncMock(return_value=("", [], "ModuleNotFoundError: No module named 'pandas'")),
+    )
+    tool._sessions["default"] = type(
+        "StubSession",
+        (),
+        {"workspace": workspace, "sandbox_env": env, "is_alive": lambda _self: True},
+    )()
+
+    result = await tool.execute("import pandas", session_id="default")
+    assert not result.success
+    assert "PACKAGE_NOT_ALLOWED" not in result.error
+    assert "-m pip install --target" not in result.error
