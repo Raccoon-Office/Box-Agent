@@ -28,3 +28,19 @@ def test_noncompleted_schema_can_report_no_changes_or_criterion_evidence(outcome
     data = payload()
     data.update(outcome=outcome, changes=[], checks=[], criteria_evaluations=[], questions=['Supply the missing input.'])
     assert not list(Draft202012Validator(ReportExecutionResultTool().parameters).iter_errors(data))
+
+
+def test_partial_schema_accepts_delivered_draft_without_completed_evidence():
+    data = payload()
+    data.update(outcome='partial', checks=[], criteria_evaluations=[],
+                known_limitations=['Page 2 still has a layout defect.'])
+    assert not list(Draft202012Validator(ReportExecutionResultTool().parameters).iter_errors(data))
+
+
+@pytest.mark.parametrize('field', ['changes', 'known_limitations'])
+def test_partial_schema_requires_delivered_change_and_known_limitation(field):
+    data = payload()
+    data.update(outcome='partial', checks=[], criteria_evaluations=[],
+                known_limitations=['Page 2 still has a layout defect.'])
+    data[field] = []
+    assert list(Draft202012Validator(ReportExecutionResultTool().parameters).iter_errors(data))

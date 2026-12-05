@@ -265,6 +265,58 @@ async def test_install_browser_zero_cache_never_creates_a_zero_directory(tmp_pat
         assert (tmp_path / "0").read_text() == "preserve"
 
 
+async def test_install_browser_installs_skill_sdk_then_its_chromium(tmp_path, monkeypatch):
+    """The Skill SDK lands in the managed prefix and downloads its own Chromium."""
+    root = tmp_path / "skill-tools"
+    modules = cli.managed_node_modules_dir(root)
+    env = {
+        "PLAYWRIGHT_BROWSERS_PATH": str(tmp_path / "browsers"),
+        "BOX_AGENT_SKILL_TOOLS_ROOT": str(root),
+        "BOX_AGENT_NPM": "managed-npm",
+        "BOX_AGENT_NODE": "managed-node",
+    }
+    monkeypatch.setattr(cli, "_cli_node_execution_env", lambda: ("fixture-npx", env))
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[0] == "managed-npm":
+            entry = modules / "playwright" / "index.js"
+            entry.parent.mkdir(parents=True)
+            entry.write_text("")
+        return cli.subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(cli.subprocess, "run", run)
+    monkeypatch.setattr(cli, "_ensure_user_mcp_config", lambda: tmp_path / "mcp.json")
+    monkeypatch.setattr(cli, "_enable_playwright_in_mcp", lambda path: None)
+    await cli.cmd_install_browser()
+    assert calls[0][:3] == ["managed-npm", "install", "-g"]
+    assert "playwright" in calls[0]
+    assert calls[1] == ["managed-node", str(modules / "playwright" / "cli.js"), "install", "chromium"]
+    assert len(calls) == 2
+
+
+async def test_install_browser_falls_back_to_npx_when_sdk_install_fails(tmp_path, monkeypatch):
+    env = {
+        "PLAYWRIGHT_BROWSERS_PATH": str(tmp_path / "browsers"),
+        "BOX_AGENT_SKILL_TOOLS_ROOT": str(tmp_path / "skill-tools"),
+        "BOX_AGENT_NPM": "managed-npm",
+        "BOX_AGENT_NODE": "managed-node",
+    }
+    monkeypatch.setattr(cli, "_cli_node_execution_env", lambda: ("fixture-npx", env))
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        return cli.subprocess.CompletedProcess(cmd, 1 if cmd[0] == "managed-npm" else 0)
+
+    monkeypatch.setattr(cli.subprocess, "run", run)
+    monkeypatch.setattr(cli, "_ensure_user_mcp_config", lambda: tmp_path / "mcp.json")
+    monkeypatch.setattr(cli, "_enable_playwright_in_mcp", lambda path: None)
+    await cli.cmd_install_browser()
+    assert calls[-1] == ["fixture-npx", "-y", "playwright", "install", "chromium"]
+
+
 class _CaptureStreamLLM:
     instances: list["_CaptureStreamLLM"] = []
 
@@ -1202,6 +1254,134 @@ def test_cli_login_refresh_does_not_retry_unrelated_failed_mcp(tmp_path, monkeyp
     assert reconnects == []
 
 
+def _report_then_answer_llm(reports: list[dict]):
+    """LLM that submits each report_execution_result in turn, then answers."""
+
+    class _ReportThenAnswerLLM:
+        def __init__(self, *args, **kwargs) -> None:
+            self.calls = 0
+
+        async def generate_stream(self, *, messages, **kwargs):
+            self.calls += 1
+            if self.calls <= len(reports):
+                yield StreamEvent(
+                    type="finish",
+                    finish_reason="tool_use",
+                    tool_calls=[ToolCall(
+                        id=f"report-{self.calls}",
+                        type="function",
+                        function=FunctionCall(
+                            name="report_result_fixture",
+                            arguments=reports[self.calls - 1],
+                        ),
+                    )],
+                )
+                return
+            yield StreamEvent(type="text", delta="Delivered the HTML draft.")
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    return _ReportThenAnswerLLM
+
+
+def _report(outcome: str, summary: str, **fields) -> dict:
+    return {"outcome": outcome, "summary": summary, "changes": [], "checks": [],
+            "criteria_evaluations": [], "known_limitations": [], "questions": [], **fields}
+
+
+_BLOCKED = _report("blocked", "PPTX was not exported: no browser.",
+                   known_limitations=["Chromium missing"])
+_NEEDS_INPUT = _report("needs_input", "Need sales data.", questions=["Q1 targets?"])
+_PARTIAL = _report(
+    "partial", "Deck delivered as a draft; slide 4 still overflows.",
+    changes=[{"kind": "document", "summary": "Editable deck", "reference": "output.pptx"}],
+    checks=[{"name": "render quality", "status": "failed", "summary": "slide 4 overflow"}],
+    known_limitations=["Slide 4 overflows by 30px"],
+)
+# Rejected by the tool (completed without changes/checks/evidence): must not count.
+_BARE_COMPLETED = _report("completed", "Done.")
+
+
+@pytest.mark.parametrize("reports,run_status,exit_expected", [
+    ([], "completed", 0),
+    ([_BLOCKED], "blocked", 0),
+    ([_NEEDS_INPUT], "needs_input", 0),
+    ([_PARTIAL], "partial", 0),
+    ([_BARE_COMPLETED], "completed", 0),
+    ([_BLOCKED, _BARE_COMPLETED], "blocked", 0),
+])
+def test_cli_task_json_reflects_the_agents_own_execution_result(
+    tmp_path: Path, monkeypatch, capsys, reports, run_status, exit_expected,
+) -> None:
+    from box_agent.tools.execution_result_tool import ReportExecutionResultTool
+
+    class AlwaysExposedReportTool(ReportExecutionResultTool):
+        # The real name is discoverable-only (exposed once a document Skill
+        # loads); keep the real validation under an always-exposed name.
+        @property
+        def name(self) -> str:
+            return "report_result_fixture"
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("api_key: test\n", encoding="utf-8")
+    workspace = tmp_path / "workspace"
+    config = Config(
+        llm=LLMConfig(api_key="test-key"),
+        agent=AgentConfig(
+            max_steps=6, workspace_dir=str(workspace), enable_memory=False,
+            enable_memory_extraction=False, memory_maintainer_enabled=False,
+            memory_promotion_proposal_enabled=False,
+        ),
+        tools=ToolsConfig(
+            enable_file_tools=False, enable_bash=False, enable_todo=False, enable_plan=False,
+            enable_sub_agent=False, enable_mcp=False, enable_skills=False, allow_full_access=True,
+        ),
+    )
+
+    async def fake_initialize_base_tools(*args, **kwargs):
+        return [AlwaysExposedReportTool()], None, None, None
+
+    monkeypatch.setattr(cli.Config, "get_default_config_path", staticmethod(lambda: config_path))
+    monkeypatch.setattr(cli.Config, "from_yaml", staticmethod(lambda _path: config))
+    monkeypatch.setattr(cli, "LLMClient", _report_then_answer_llm(reports))
+    monkeypatch.setattr(cli, "initialize_base_tools", fake_initialize_base_tools)
+    monkeypatch.setattr(cli, "add_workspace_tools", lambda *args, **kwargs: None)
+
+    exit_code = asyncio.run(cli.run_agent(
+        workspace, task="Make the deck", sandbox_mode=False, verify_api=False,
+        json_summary=True, goal_autopilot_enabled=False,
+    ))
+
+    captured = capsys.readouterr()
+    output = captured.out
+    summary = json.loads(output[output.rfind("\n{") + 1:])
+    assert exit_code == exit_expected
+    assert summary["ok"] is True
+    assert summary["runStatus"] == run_status
+    assert summary["completed"] is (run_status == "completed")
+    if run_status in {"partial", "blocked", "needs_input"}:
+        assert summary["executionResult"]["outcome"] == run_status
+        assert summary["executionResult"]["summary"]
+        assert "not completed" in captured.err
+    else:
+        assert summary["executionResult"] is None
+        assert "not completed" not in captured.err
+
+
+@pytest.mark.parametrize("ok,waiting,outcome,status,code", [
+    (False, False, "blocked", "error", 1),
+    (True, True, "blocked", "waiting_for_user", 0),
+    (True, False, "completed", "completed", 0),
+    (True, False, None, "completed", 0),
+    (True, False, "blocked", "blocked", 0),
+    (True, False, "needs_input", "needs_input", 0),
+    (True, False, "partial", "partial", 0),
+])
+def test_cli_task_status_precedence(ok, waiting, outcome, status, code):
+    result = {"outcome": outcome} if outcome else None
+    assert cli.cli_task_run_status(ok=ok, waiting_for_user=waiting, execution_result=result) == status
+    assert cli.cli_task_exit_code(status) == code
+
+
 def test_cli_task_binds_verbatim_source_for_skill_subprocesses(tmp_path, monkeypatch):
     task = "生成 PPT，不需要生图。\n保留字符：$HOME、`literal`、引号'\"。"
     captured, _ = _exercise_cli_source_binding(tmp_path, monkeypatch, task=task)
@@ -1355,3 +1535,91 @@ def test_resumed_cli_uses_log_goal_and_leaves_workspace_goal_unchanged(tmp_path,
         assert cli._load_goal_state(workspace).objective == "workspace goal"
     finally:
         reopened.close()
+
+
+_OUTLINE_CARD = {
+    "question": "是否按此大纲继续？",
+    "decision_kind": "outline_confirmation",
+    "options": [
+        {"id": "approve", "label": "按此大纲继续"},
+        {"id": "revise", "label": "需要修改"},
+    ],
+}
+
+
+def _decide_then_write_llm(card: dict, writes: list[int]):
+    """LLM that asks one decision card, then writes pages if the turn goes on."""
+
+    class _DecideThenWriteLLM:
+        def __init__(self, *args, **kwargs) -> None:
+            self.calls = 0
+
+        async def generate_stream(self, *, messages, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                yield StreamEvent(
+                    type="finish",
+                    finish_reason="tool_use",
+                    tool_calls=[ToolCall(
+                        id="decision-1", type="function",
+                        function=FunctionCall(name="request_user_decision", arguments=card),
+                    )],
+                )
+                return
+            writes.append(self.calls)
+            yield StreamEvent(type="text", delta="Wrote the slides.")
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    return _DecideThenWriteLLM
+
+
+@pytest.mark.parametrize("card,run_status,writes_pages", [
+    # The user asked to confirm the outline personally: no declarations, so the
+    # unattended run must stop before any page is written.
+    (_OUTLINE_CARD, "waiting_for_user", False),
+    # A declared low-risk, reversible choice is the model's to make.
+    ({**_OUTLINE_CARD, "decision_kind": "chart_layout", "risk_level": "low",
+      "reversible": True}, "completed", True),
+])
+def test_cli_task_unattended_decision_waits_only_when_a_person_must_answer(
+    tmp_path: Path, monkeypatch, capsys, card, run_status, writes_pages,
+) -> None:
+    from box_agent.tools.request_user_decision_tool import RequestUserDecisionTool
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("api_key: test\n", encoding="utf-8")
+    workspace = tmp_path / "workspace"
+    config = Config(
+        llm=LLMConfig(api_key="test-key"),
+        agent=AgentConfig(
+            max_steps=4, workspace_dir=str(workspace), enable_memory=False,
+            enable_memory_extraction=False, memory_maintainer_enabled=False,
+            memory_promotion_proposal_enabled=False,
+        ),
+        tools=ToolsConfig(
+            enable_file_tools=False, enable_bash=False, enable_todo=False, enable_plan=False,
+            enable_sub_agent=False, enable_mcp=False, enable_skills=False, allow_full_access=True,
+        ),
+    )
+    writes: list[int] = []
+
+    async def fake_initialize_base_tools(*args, **kwargs):
+        # The CLI wires auto_resolve_defaults=True for --task (see session assembly tests).
+        return [RequestUserDecisionTool(auto_resolve_defaults=True)], None, None, None
+
+    monkeypatch.setattr(cli.Config, "get_default_config_path", staticmethod(lambda: config_path))
+    monkeypatch.setattr(cli.Config, "from_yaml", staticmethod(lambda _path: config))
+    monkeypatch.setattr(cli, "LLMClient", _decide_then_write_llm(card, writes))
+    monkeypatch.setattr(cli, "initialize_base_tools", fake_initialize_base_tools)
+    monkeypatch.setattr(cli, "add_workspace_tools", lambda *args, **kwargs: None)
+
+    exit_code = asyncio.run(cli.run_agent(
+        workspace, task="Make the deck", sandbox_mode=False, verify_api=False,
+        json_summary=True, goal_autopilot_enabled=False,
+    ))
+
+    output = capsys.readouterr().out
+    summary = json.loads(output[output.rfind("\n{") + 1:])
+    assert exit_code == 0
+    assert summary["runStatus"] == run_status
+    assert bool(writes) is writes_pages

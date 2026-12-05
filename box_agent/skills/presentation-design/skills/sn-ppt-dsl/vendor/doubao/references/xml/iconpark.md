@@ -2,12 +2,14 @@
 
 IconPark 图标通过 `<icon>` 写入 slides XML，`iconType` 必须来自本 skill 的离线索引，避免凭记忆拼路径。
 
+以下 `<SKILL_ROOT>` 指加载 `sn-ppt-dsl` 时返回的绝对 Skill 根目录（包含该技能的 `SKILL.md`），不是项目目录或本参考文件所在目录。调用前替换为实际路径，保持当前项目工作目录不变。
+
 ## 机器优先流程
 
 ```bash
-python3 scripts/iconpark_tool.py search --query "增长趋势" --limit 8
-python3 scripts/iconpark_tool.py resolve --name chart-line
-python3 scripts/iconpark_tool.py list-categories
+python "<SKILL_ROOT>/vendor/doubao/scripts/iconpark_tool.py" search --query "增长趋势" --limit 8
+python "<SKILL_ROOT>/vendor/doubao/scripts/iconpark_tool.py" resolve --name chart-line
+python "<SKILL_ROOT>/vendor/doubao/scripts/iconpark_tool.py" list-categories
 ```
 
 `search` 返回 JSON 数组，每项包含 `iconType`、`category`、`name`、`tags`、`score`。直接把选中的 `iconType` 写入 XML，并为图标指定可见颜色：
@@ -22,7 +24,7 @@ python3 scripts/iconpark_tool.py list-categories
 
 ## 使用规则
 
-- 默认先检索：语义图标需求必须先用 `iconpark_tool.py search --limit 8` 或 `--limit 10`，让 agent 从候选里结合版面语义二次判断；不要阅读全文索引，也不要编造不存在的 `iconType`。
+- 默认先检索：语义图标需求必须先用上述绝对路径的 `search` 命令，设置 `--limit 8` 或 `--limit 10`，让 agent 从候选里结合版面语义二次判断；不要阅读全文索引，也不要编造不存在的 `iconType`。
 - 图标用于概念提示、步骤、状态、指标、角色和导航；不要用无关装饰图标填充版面。
 - 常用尺寸：行内状态图标 16-24px，标题图标 28-40px，主视觉图标 56-96px。
 - 图标必须填充颜色并和背景有足够对比；深色背景优先放在浅色圆形/方形底上，或使用 `rgba(255, 255, 255, 1)` 作为图标填充色。

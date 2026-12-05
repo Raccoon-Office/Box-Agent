@@ -4,6 +4,8 @@
 
 小型已有页编辑也要做对应范围的验证：至少读取被改页面或全文 XML，确认目标元素已更新且未破坏周边结构。
 
+以下 `<SKILL_ROOT>` 指加载 `sn-ppt-dsl` 时返回的绝对 Skill 根目录（包含该技能的 `SKILL.md`），不是项目目录或本参考文件所在目录。脚本以绝对路径调用，`--input` 指向项目里的 XML 文件。
+
 ## 两道关卡
 
 `xml_lint` 在流程里跑两次，输入不同、目的也不同，**两次都必做，谁也替代不了谁**：
@@ -19,7 +21,7 @@
 逐页闭环的一环——一页校验通过就写一页，不要攒完整份再统一校验。
 
 1. 把这一页 XML 存成本地文件：单个 `<slide>` 元素，不用包 `<presentation>`，不用写 `<?xml ...?>` 声明。
-2. 跑 `python3 scripts/xml_lint.py --input <这一页的文件>`，`error_count` 必须为 0。
+2. 跑 `python "<SKILL_ROOT>/vendor/doubao/scripts/xml_lint.py" --input "<这一页的XML绝对路径>"`，`error_count` 必须为 0。
 3. 照 `hint` 改，改完重跑，干净了再提交这一页。这一步没有截图这个选项——页还没写进去，截不到；疑似误报的留到写入后再核。
 
 改已有页时提交的是块片段（`<shape>` 之类），**lint 不收裸片段**，只认 `<presentation>` 或 `<slide>` 根，直接喂会报 `input must contain a <presentation> or <slide> root`。把新块拼回这一页回读到的 `<slide>` 里，对拼出来的整页跑——只有这样才查得出它和周边既有元素的重叠。
@@ -45,10 +47,10 @@ lark-cli slides +xml-get \
 
 ## XML 静态检查（xml-lint）
 
-上面两次跑的是同一个脚本，行为也完全一致，只是喂的文件不同：单个 `<slide>` 和完整 `<presentation>` 都能直接吃。它会检查 well-formed、schema 合法性（含 SML 命名空间前缀、iconType 合法性、必填属性与子元素、属性取值的枚举/范围/格式约束）、元素 ID 重复、文本重叠、形状/图片/表格/图表遮挡文字、元素越界、文本溢出（纵向撑破高度与横向意外换行）、文字溢出背景容器、相邻卡片背景互叠、表格尺寸、icon 填充，以及布局密度（空白页、大容器/整页内容过稀疏）。`--input` 是必填参数，指向要检查的本地 XML 文件；不带 `--input` 直接运行会报错。路径相对技能根目录，若从别处运行请补全到 `scripts/xml_lint.py` 的实际位置。
+上面两次跑的是同一个脚本，行为也完全一致，只是喂的文件不同：单个 `<slide>` 和完整 `<presentation>` 都能直接吃。它会检查 well-formed、schema 合法性（含 SML 命名空间前缀、iconType 合法性、必填属性与子元素、属性取值的枚举/范围/格式约束）、元素 ID 重复、文本重叠、形状/图片/表格/图表遮挡文字、元素越界、文本溢出（纵向撑破高度与横向意外换行）、文字溢出背景容器、相邻卡片背景互叠、表格尺寸、icon 填充，以及布局密度（空白页、大容器/整页内容过稀疏）。`--input` 是必填参数，指向要检查的本地 XML 文件；不带 `--input` 直接运行会报错。脚本固定使用 `<SKILL_ROOT>/vendor/doubao/scripts/xml_lint.py` 的绝对路径，XML 输入使用项目内文件的绝对路径；两者不从当前工作目录推断。
 
 ```bash
-python3 scripts/xml_lint.py --input <presentation.xml>
+python "<SKILL_ROOT>/vendor/doubao/scripts/xml_lint.py" --input "<presentation.xml绝对路径>"
 ```
 
 通过标准：

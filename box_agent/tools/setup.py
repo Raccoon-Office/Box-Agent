@@ -691,7 +691,9 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
                         env_context=None,
                         process_owner_id: str | None = None,
                         bypass_dangerous_command_approval: bool = False,
-                        session_mode: str | None = None):
+                        session_mode: str | None = None,
+                        auto_resolve_decisions: bool = False,
+                        skill_entry: str | None = None):
     """Add workspace-dependent tools
 
     These tools need to know the workspace directory.
@@ -716,6 +718,12 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
         bypass_dangerous_command_approval: Skip dangerous-command approval for
             an explicitly trusted full-access session.
         session_mode: Optional mode used to expose mode-specific tools.
+        auto_resolve_decisions: If True, no host renders decision cards, so
+            ``request_user_decision`` submits policy-allowed timeout defaults
+            in-turn instead of ending the run.
+        skill_entry: Session profile (``"cli"``, ``"acp"``, ...). Only
+            ``"cli"`` changes Skill script behavior; see
+            ``build_skill_execution_env``.
     """
     _out = output or print
     # Ensure workspace directory exists
@@ -729,7 +737,11 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
 
     # Relative tool paths always use the stable session cwd.
     runtime_context = skill_runtime_context or build_skill_runtime_context(sandbox_mode=sandbox_mode)
-    runtime_env = build_skill_execution_env(runtime_context)
+    # Pass the entry only when one is known, so replacements of the builder
+    # that predate the keyword keep working for direct tool-setup callers.
+    runtime_env = build_skill_execution_env(
+        runtime_context, **({"entry": skill_entry} if skill_entry else {}),
+    )
     # Each tool set owns its cleanup boundary, including CLI sessions without
     # a process owner. Other sessions may keep using the same workspace.
     skill_scratch_dir = SessionSkillScratch(workspace_dir)
@@ -881,7 +893,8 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
 
     # Public declarative decision surface for built-in and user-provided Skills.
     # The host owns rendering; this trusted tool validates any requested timeout.
-    tools.append(RequestUserDecisionTool())
+    # Unattended runs resolve policy-allowed timeout defaults in-turn.
+    tools.append(RequestUserDecisionTool(auto_resolve_defaults=auto_resolve_decisions))
     _out(f"{Colors.GREEN}✅ Loaded user-decision request tool{Colors.RESET}")
 
     # Host-neutral execution receipt. External workflow identity, task context,

@@ -33,6 +33,7 @@ from pydantic import BaseModel
 
 from box_agent.user_paths import state_path
 from box_agent.resource_paths import bundled_resource_dir
+from .safety import _SED_SUBST_RE as _SAFETY_SED_SUBST_RE
 from .safety import builtin_skill_write_error
 from .shell_inspection import mask_readonly_sed_programs
 from .python_shell_inspection import mask_python_pdf_keys
@@ -722,19 +723,8 @@ def expand_inline_shell_path_variables(
 # sed/perl-style substitution: `s<delim>pattern<delim>replacement<delim>[flags]`.
 # Stripped before path extraction so the regex bodies of `sed 's/.../.../g'`,
 # `perl -pe 's|...|...|'` etc. don't get scanned for absolute paths.
-_SED_SUBST_RE = re.compile(
-    r"""
-    (?<![A-Za-z0-9_])           # `s` must not follow a word char
-    s
-    ([/|#,@!:%])                # the chosen delimiter (group 1)
-    (?:\\.|(?!\1).)*            # pattern body: escaped char or non-delim
-    \1
-    (?:\\.|(?!\1).)*            # replacement body
-    \1
-    [a-zA-Z]*                   # optional flags (g, i, m, ...)
-    """,
-    re.VERBOSE,
-)
+# Defined once in `safety.py` (argument-boundary aware); see the comment there.
+_SED_SUBST_RE = _SAFETY_SED_SUBST_RE
 
 # Bare system roots that almost never represent a real user write/read target.
 # When the regex catches one of these (typically because of shell punctuation

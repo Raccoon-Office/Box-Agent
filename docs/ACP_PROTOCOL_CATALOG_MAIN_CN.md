@@ -116,6 +116,7 @@ Session Log 的有效 user/message 同时保存原文字段和 `input_facts`：s
 | U / N | 工作区布局 | `workspace_layout/workspaceLayout` | `{"workspace_layout":{}}` | 当前仅按已有解析器处理；废弃产物根字段不授予访问权限 |
 | U / N | 专家/专家团队 | `expert`、`expert_team/expertTeam`，profile/team/packageSnapshot/skillBindings 结构见附录 | `{"expert":{"id":"e-a","name":"分析专家","role":"分析"}}` | 保留当前；不能仅靠 name 推断权限 |
 | U / N | 宿主反向能力 | `host_capabilities/hostCapabilities`：runtime_environment=1；skillhub_search/skillhubSearch、skillhub_install/skillhubInstall 为1或 `{version:1}` | `{"host_capabilities":{"runtime_environment":1,"skillhub_search":1,"skillhub_install":1}}` | 保留；install 还依赖 search 能力 |
+| U / N | 执行回执 partial | `host_capabilities.execution_result_partial`：`1` 表示宿主能解析 `report_execution_result` 的 `outcome: "partial"`；`session/new` 响应通告 `capabilities.execution_result_partial_versions:[1]` | `{"host_capabilities":{"execution_result_partial":1}}` | 新增；未声明时 partial 草稿以 `outcome: "blocked"` 加 `partial: true` 发送，交付引用、检查与 knownLimitations 不变 |
 | U / N | 后续问题推荐 | `follow_up_suggestions/followUpSuggestions:boolean` | `{"follow_up_suggestions":true}` | 保留 |
 | U / N,P | 强制计划 | `force_plan_start/forcePlanStart:boolean` | `{"forcePlanStart":true}` | 保留显式动作语义 |
 | U / N | 计划审批默认 | `require_plan_approval/requirePlanApproval:boolean` | `{"requirePlanApproval":true}` | 保留，后续执行控制单列治理 |

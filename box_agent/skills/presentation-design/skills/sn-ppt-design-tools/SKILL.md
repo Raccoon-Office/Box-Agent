@@ -15,6 +15,11 @@ metadata:
 `references/capability-policy.md`。宿主 Agent 的等价原生工具始终优先；只有原生能力
 不存在或一次实际调用确认不可用时，才调用这里的脚本。
 
+将本次加载返回的 **Skill Root Directory**（本 `SKILL.md` 所在目录）记为绝对
+`TOOLS_SKILL_ROOT`，调用方传入的绝对任务目录记为 `DECK_DIR`。下面命令中的
+`<TOOLS_SKILL_ROOT>`、`<DECK_DIR>`须替换为这两个实际路径，保留双引号；它们不是
+预先设置的 shell 环境变量。脚本从技能目录调用，素材仍写入任务目录，无需切换工作目录。
+
 ## 持久配置
 
 四个脚本每次启动都会自动加载一个用户级 `.env`：
@@ -29,7 +34,7 @@ metadata:
 ## 普通搜索
 
 ```bash
-python3 "$PPT_TOOLS_DIR/scripts/web_search.py" "QUERY" --num 10
+python "<TOOLS_SKILL_ROOT>/scripts/web_search.py" "QUERY" --num 10
 ```
 
 配置：
@@ -42,11 +47,11 @@ python3 "$PPT_TOOLS_DIR/scripts/web_search.py" "QUERY" --num 10
 ## 图片搜索与下载
 
 ```bash
-python3 "$PPT_TOOLS_DIR/scripts/image_search.py" "QUERY" --num 10
+python "<TOOLS_SKILL_ROOT>/scripts/image_search.py" "QUERY" --num 10
 
-python3 "$PPT_TOOLS_DIR/scripts/fetch_image.py" \
+python "<TOOLS_SKILL_ROOT>/scripts/fetch_image.py" \
   "https://example.com/image.png" \
-  --deck-dir "$DECK_DIR" \
+  --deck-dir "<DECK_DIR>" \
   --output "assets/image.png" \
   --referer "https://example.com/source-page"
 ```
@@ -65,9 +70,9 @@ python3 "$PPT_TOOLS_DIR/scripts/fetch_image.py" \
 - 对同一个生图服务串行提交素材请求，避免并发耗尽每秒请求额度（`HTTP 429 / rps exhausted`）；一个请求完成后再提交下一个。批量素材可合成留足间隔的图集后裁切，但必须检查碗沿、筷子等细长物体是否跨格或被截断；辨识性强的食品优先独立构图。
 
 ```bash
-python3 "$PPT_TOOLS_DIR/scripts/image_generate.py" \
-  --prompt-file "$DECK_DIR/assets/illustration.prompt.txt" \
-  --deck-dir "$DECK_DIR" \
+python "<TOOLS_SKILL_ROOT>/scripts/image_generate.py" \
+  --prompt-file "<DECK_DIR>/assets/illustration.prompt.txt" \
+  --deck-dir "<DECK_DIR>" \
   --output "assets/illustration.png" \
   --size "1024x1024"
 ```

@@ -240,6 +240,72 @@ box-agent goal status --session-id report-work
 box-agent goal progress "Inputs checked" --session-id report-work
 ```
 
+#### Decisions in task mode
+
+`--task` runs unattended, so no host renders `request_user_decision` cards or
+runs their countdown. The CLI sets `SessionOptions.auto_resolve_decisions`, and
+a decision whose timeout default the tool policy already allows is submitted
+immediately: the model receives a `[HOST_USER_DECISION_RESPONSE]` with
+`trigger: "timeout"` and continues in the same turn. The policy allows this only
+when the call supplies a default option and a 10–120 second timeout, declares
+`risk_level: "low"`, `reversible: true` and `preserves_user_intent: true`, and
+the `decision_kind` is not sensitive (for example `publish`, `payment`,
+`permission` or `delete`). For instance, the presentation skill's mode and
+outline cards proceed with their recommended option.
+
+A decision without an allowed default that still declares `risk_level` `low`
+or `medium` and `reversible: true` does not stop the run either: the tool
+returns `status: "model_decides"` and tells the model to pick the option that
+best preserves the user's explicit request, continue in the same turn, and name
+the choice in its reply and as a known limitation of its execution result.
+Omitting those declarations is the contract for "a person must answer" (for
+example an outline the user asked to confirm personally), so such a decision,
+a sensitive `decision_kind`, a high risk or an irreversible choice still waits.
+
+Such a waiting decision, and `request_user_input`, end the run. The CLI then
+prints the resume command on stderr, and `--json` reports
+`runStatus: "waiting_for_user"`; the exit code stays 0. Answer by resuming the
+session with the reply as the next task:
+
+```bash
+box-agent --resume report-work --task "design"
+```
+
+ACP and the Python SDK leave `auto_resolve_decisions` off; their hosts render
+the card and own the countdown.
+
+#### Task status and exit code
+
+`RunResult.execution_result` holds the last `report_execution_result` the model
+submitted and the tool accepted in that run (its `raw_output`), or `None`. A
+rejected report (for example `completed` without evidence) never counts. It is
+the model's own verdict; `status` only says how the run ended. `partial` means
+the requested deliverables exist but named quality defects remain after repair
+(a usable draft); `blocked` means the work could not continue without something
+outside the agent's control (environment, permission, data, a required output).
+ACP sends `partial` only to hosts that declare
+`session/new._meta.host_capabilities.execution_result_partial: 1` (the response
+advertises `capabilities.execution_result_partial_versions: [1]`). For other
+hosts the same receipt goes out as `outcome: "blocked"` with `partial: true`, so
+an older host still reads its changes, checks and known limitations.
+
+CLI `--task --json` combines both, and the self-report can only downgrade:
+
+| Situation | `runStatus` | `completed` | Exit code |
+|---|---|---|---|
+| Execution error | `error` | false | 1 |
+| Waiting for a user answer | `waiting_for_user` | false | 0 |
+| Model reported `partial` / `blocked` / `needs_input` | same as reported | false | 0 |
+| Otherwise (reported `completed`, or no report) | `completed` | true | 0 |
+
+The last report across goal-autopilot continuations wins. `--json` adds
+`executionResult` with its `outcome`, `summary`, `knownLimitations` and
+`questions` (or `null`), and stderr names the reported status and summary.
+Only an execution error exits non-zero, so a caller's `set -e`, `&&` or CI
+step keeps going with whatever was delivered; read `runStatus` / `completed`
+to tell an unfinished task apart. ACP keeps its existing `_meta.runStatus`; hosts read the same report from the
+tool's `rawOutput`.
+
 `SessionLog.open_or_create(..., prepare_resume=False)` lets shared session
 preparation validate current Skill sources before repairing interrupted calls.
 `SessionOptions.resume_session_log` enables this ordering. CLI restores strictly;

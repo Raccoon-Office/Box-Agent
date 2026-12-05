@@ -304,7 +304,7 @@ box-agent log               # 打开日志目录
 box-agent trace-viewer      # 打开离线 Agent Trace 诊断页面
 box-agent goal status       # 查看当前工作区持久目标
 box-agent goal complete --evidence "测试已通过"
-box-agent install-browser   # 安装 Playwright MCP 所需 Chromium（约 200MB）
+box-agent install-browser   # 安装 Playwright SDK 与 Chromium（浏览器工具、PPT 导出，约 200MB）
 box-agent install-node      # 安装技能脚本使用的托管 Node.js 运行时（macOS）
 ```
 

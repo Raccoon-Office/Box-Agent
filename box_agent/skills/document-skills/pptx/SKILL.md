@@ -27,6 +27,10 @@ is supplied, load that exact Node module and pass
 second SDK/browser or use a bare `require('playwright')` that can select an old
 workspace dependency. Prefer the bundled rendering/export scripts, which implement
 this contract. A missing host runtime must be reported for repair in the client.
+Without a host SDK, Box-Agent supplies the copy that `box-agent install-browser`
+installed, in the same variable. In the standalone CLI (`BOX_AGENT_SKILL_ENTRY=cli`)
+a missing runtime is reported with the repair step the export script prints, never
+turned into a question about which generator to use.
 
 The main agent owns research, factual content, the outline, content filling, media
 acquisition and delivery. An isolated design role owns the registered theme preset,
@@ -712,14 +716,22 @@ migrated fields; a structurally valid mapping does not prove content completenes
 Apply the content patch with `apply_deck_patch.js`, then finalize once. This
 migration is part of the same correction, not another repair or review round.
 Preserve the accepted palette, theme and all unaffected pages.
-If the correction was already used or the defect persists, retain HTML/PPTX as
-an explicitly degraded editable draft; do not report the deck as fully completed
-or mark visual quality passed. Report execution outcome as `partial`, with the
-failed visual check non-advisory, and describe the artifact as a degraded draft
-in the final response. Finalization returns `ok: false` and a nonzero exit status
+If the correction was already used or the defect persists, keep repairing with
+wording only while the finalizer allows it: its `next` names the round and pages,
+and `repair_progress` tracks the confirmed defect count (at most 3 rounds, each
+must reduce the count). Shorten or rephrase only the affected text with
+`apply_deck_patch.js`, keeping meaning, conditions, palette and layout, then
+finalize again. When `next` says to stop and a requested PPTX was not produced,
+first export the existing HTML draft with the existing-HTML route below; report
+`partial` only once that yields a valid PPTX, and `blocked` if that export
+fails. Otherwise retain HTML/PPTX as an explicitly degraded editable draft; do not report the deck as fully completed or mark
+visual quality passed. Report execution outcome as `partial`, never `blocked`,
+with the failed visual check non-advisory and the affected pages as known
+limitations, and describe the artifact as a degraded draft in the final response. Finalization returns `ok: false` and a nonzero exit status
 for these confirmed defects even when it preserved usable files.
 Missing optional inspection alone never requests
-this correction. Do not start an unbounded review/repair loop.
+this correction. Do not start an unbounded review/repair loop or repair beyond
+what `next` allows.
 An actual frozen-palette mismatch is a design-contract failure, not an optional
 visual review: report the concrete component/property from QA without replacing
 the accepted colors or patching the compiler. Missing image understanding alone
@@ -1028,6 +1040,12 @@ dom-to-pptx compatibility findings as advisories; a requested native PPTX run
 must invoke `finalize_controlled_deck.js ... --require-pptx`, which promotes
 those findings to blocking export checks and creates the PPTX while preserving
 the HTML artifact. For degraded HTML, use the existing-HTML export route above.
+
+Reserve execution outcome `blocked` for work that cannot continue without
+something outside your control: a missing runtime or browser, a denied
+permission, required user data, or a requested format that could not be
+produced. A usable deck whose remaining issues are visual or wording defects is
+`partial`, not `blocked`.
 
 If a blocking structural, HTML, runtime, explicitly required image, or export
 step is blocked, explain the user-visible consequence in the active response

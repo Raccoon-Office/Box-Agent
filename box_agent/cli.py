@@ -21,7 +21,7 @@ import shutil
 import subprocess
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
@@ -103,6 +103,8 @@ from box_agent.tools.runtime import (
 from box_agent.tools.skill_execution_env import (
     bind_user_source_text,
     build_skill_execution_env,
+    managed_node_modules_dir,
+    managed_playwright_module,
 )
 from box_agent.tools.skill_scratch import acleanup_skill_scratch_dir
 from box_agent.trace_viewer import launch_trace_viewer
@@ -1351,7 +1353,7 @@ Examples:
     # install-browser subcommand
     subparsers.add_parser(
         "install-browser",
-        help="Install Chromium for Playwright MCP browser tools (~200MB)",
+        help="Install the Playwright SDK and Chromium for browser tools and PPT export (~200MB)",
     )
 
     subparsers.add_parser(
@@ -1795,12 +1797,22 @@ def _doctor_browser_status() -> dict[str, Any]:
     # Playwright prints "browser: chromium ... <install location>" and omits
     # the "Install location" section when already installed. Use "Download url"
     # presence as the "needs download" signal.
+    sdk = execution_env.get("BOX_AGENT_PLAYWRIGHT_MODULE_PATH")
     if dry_run.returncode == 0 and "Download url" not in combined:
+        if not sdk:
+            return _doctor_check(
+                "warning",
+                f"Chromium installed ({browsers_path}), but the Playwright SDK for Skills "
+                "is missing; PPT export from HTML is unavailable (run `box-agent install-browser`)",
+                npx=npx,
+                browsers_path=browsers_path,
+            )
         return _doctor_check(
             "ok",
             f"Chromium installed ({browsers_path})",
             npx=npx,
             browsers_path=browsers_path,
+            playwright_sdk=sdk,
         )
     return _doctor_check(
         "warning",
@@ -1815,8 +1827,40 @@ def _doctor_check_browser() -> None:
     print(_doctor_line("Browser", _doctor_browser_status()))
 
 
+def _managed_playwright_install_command(
+    execution_env: dict[str, str],
+) -> tuple[list[str], str] | None:
+    """Install the Skill Playwright SDK, then return its Chromium installer.
+
+    Returns ``None`` (after printing why) when no managed npm/node is usable or
+    the SDK install fails; the caller then falls back to ``npx playwright``.
+    """
+    root = execution_env.get("BOX_AGENT_SKILL_TOOLS_ROOT")
+    search_path = execution_env.get("PATH")
+    npm = execution_env.get("BOX_AGENT_NPM") or shutil.which("npm", path=search_path)
+    node = execution_env.get("BOX_AGENT_NODE") or shutil.which("node", path=search_path)
+    if not (root and npm and node):
+        return None
+    print(f"{Colors.DIM}Installing Playwright SDK into {root}{Colors.RESET}")
+    try:
+        installed = subprocess.run(
+            [npm, "install", "-g", "--no-audit", "--no-fund", "playwright"],
+            check=False,
+            env=execution_env,
+        )
+    except OSError as exc:
+        print(f"{Colors.YELLOW}⚠️  npm could not start: {exc}{Colors.RESET}")
+        return None
+    entry = managed_playwright_module(managed_node_modules_dir(Path(root)))
+    if installed.returncode != 0 or entry is None:
+        print(f"{Colors.YELLOW}⚠️  Playwright SDK install failed (exit {installed.returncode}).{Colors.RESET}")
+        return None
+    cli_js = entry.parent / "cli.js"
+    return [node, str(cli_js), "install", "chromium"], "playwright install chromium"
+
+
 async def cmd_install_browser() -> None:
-    """Install Chromium for Playwright MCP, then enable the playwright entry in mcp.json."""
+    """Install the Skill Playwright SDK and Chromium, then enable Playwright MCP in mcp.json."""
     print(f"{Colors.BOLD}Box Agent · Install Browser Runtime{Colors.RESET}\n")
 
     npx, execution_env = _cli_node_execution_env()
@@ -1830,13 +1874,24 @@ async def cmd_install_browser() -> None:
         Path(browsers_path).mkdir(parents=True, exist_ok=True)
 
     print(f"{Colors.DIM}Target: {browsers_path}{Colors.RESET}")
-    print(f"{Colors.DIM}Running: npx -y playwright install chromium (~200MB){Colors.RESET}\n")
+    # Skills that export HTML to PPTX load the Playwright Node SDK. Install it
+    # in the managed Skill tools prefix (picked up by every later session, CLI
+    # and ACP alike) and let that same SDK download its matching Chromium.
+    install_cmd = _managed_playwright_install_command(execution_env)
     try:
-        result = subprocess.run(
-            [npx, "-y", "playwright", "install", "chromium"],
-            check=False,
-            env=execution_env,
-        )
+        if install_cmd is not None:
+            install_cmd, label = install_cmd
+            print(f"{Colors.DIM}Running: {label} (~200MB){Colors.RESET}\n")
+            result = subprocess.run(install_cmd, check=False, env=execution_env)
+        else:
+            print(f"{Colors.YELLOW}⚠️  Could not install the Playwright SDK for Skills; "
+                  f"PPT export from HTML will stay unavailable.{Colors.RESET}")
+            print(f"{Colors.DIM}Running: npx -y playwright install chromium (~200MB){Colors.RESET}\n")
+            result = subprocess.run(
+                [npx, "-y", "playwright", "install", "chromium"],
+                check=False,
+                env=execution_env,
+            )
     except KeyboardInterrupt:
         print(f"\n{Colors.YELLOW}⚠️  Interrupted.{Colors.RESET}")
         sys.exit(130)
@@ -1957,6 +2012,43 @@ async def _quiet_cleanup():
         pass
 
 
+# Statuses where the run itself finished but the agent's own report says the
+# task is not done. They keep exit code 0 so a caller's pipeline (set -e, &&,
+# CI) carries on with whatever was delivered; only an execution error exits 1.
+# Callers that must tell them apart read ``runStatus`` / ``completed`` in --json.
+_UNFINISHED_REPORTED_STATUSES = frozenset({"partial", "blocked", "needs_input"})
+
+
+def cli_task_run_status(
+    *, ok: bool, waiting_for_user: bool, execution_result: Mapping[str, Any] | None,
+) -> str:
+    """Resolve ``--task`` run status; the agent's own report can only downgrade it."""
+    if not ok:
+        return "error"
+    if waiting_for_user:
+        return "waiting_for_user"
+    outcome = (execution_result or {}).get("outcome")
+    if outcome in _UNFINISHED_REPORTED_STATUSES:
+        return str(outcome)
+    return "completed"
+
+
+def cli_task_exit_code(run_status: str) -> int:
+    return 1 if run_status == "error" else 0
+
+
+def _execution_result_summary(execution_result: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """The machine-readable verdict without bulky evidence lists."""
+    if execution_result is None:
+        return None
+    return {
+        "outcome": execution_result.get("outcome"),
+        "summary": execution_result.get("summary"),
+        "knownLimitations": list(execution_result.get("knownLimitations") or []),
+        "questions": list(execution_result.get("questions") or []),
+    }
+
+
 async def _run_session_turn(session: AgentSession, **overrides: Any) -> str:
     """Render a protocol-neutral run with the existing CLI behavior."""
 
@@ -1965,6 +2057,7 @@ async def _run_session_turn(session: AgentSession, **overrides: Any) -> str:
     run_id = f"run-{uuid4().hex}"
     turn_id = overrides.pop("turn_id", run_id)
     synthetic_continuation = overrides.pop("synthetic_continuation", False)
+    on_result = overrides.pop("on_result", None)
     handle = await AgentService().start(
         RunRequest(run_id, session_id, user_message,
                    metadata={"synthetic_continuation": True} if synthetic_continuation else {}),
@@ -1978,7 +2071,10 @@ async def _run_session_turn(session: AgentSession, **overrides: Any) -> str:
             session.agent,
             (envelope.payload async for envelope in handle.events()),
         )
-        return (await handle.result()).final_content
+        result = await handle.result()
+        if on_result is not None:
+            on_result(result)
+        return result.final_content
 
 
 async def run_agent(
@@ -2221,6 +2317,7 @@ async def run_agent(
                 profile="cli", workspace_dir=workspace_dir, sandbox_mode=sandbox_mode,
                 resume_session_log=session_open.resumed,
                 non_interactive=non_interactive,
+                auto_resolve_decisions=non_interactive,
                 session_mode="code_agent" if code_workspace else None,
                 shell_python_path=resolve_cli_shell_python(),
             ),
@@ -2373,6 +2470,14 @@ async def run_agent(
                 ok = True
                 error: str | None = None
                 final_content = ""
+                # Last report_execution_result across this task's turns
+                # (goal continuations included): the model's own verdict.
+                reported: dict[str, Any] = {}
+
+                def _keep_execution_result(result: Any) -> None:
+                    if result.execution_result is not None:
+                        reported["value"] = dict(result.execution_result)
+
                 auto_enabled = (
                     goal_autopilot_enabled
                     and agent_session.config.agent.goal_autopilot_enabled
@@ -2401,6 +2506,7 @@ async def run_agent(
                                 turn_id=traced_turn.turn_id,
                                 force_plan_start=agent_session.force_plan_start,
                                 current_turn_text=task,
+                                on_result=_keep_execution_result,
                             )
                             while auto_enabled and should_continue_goal_autopilot(agent, agent.last_stop_reason):
                                 if autopilot.budget_exhausted_at(perf_counter()):
@@ -2423,6 +2529,7 @@ async def run_agent(
                                     session_id=logical_session_id,
                                     turn_id=traced_turn.turn_id,
                                     synthetic_continuation=True,
+                                    on_result=_keep_execution_result,
                                 )
                                 after_signature = goal_autopilot_progress_signature(agent.goal)
                                 if should_continue_goal_autopilot(agent, agent.last_stop_reason):
@@ -2459,19 +2566,35 @@ async def run_agent(
                                 file=sys.stderr,
                             )
                     print_stats(agent, session_start)
-                    if json_summary:
-                        waiting_for_user = (
-                            agent.last_stop_reason == StopReason.WAITING_FOR_USER.value
+                    if agent.last_stop_reason == StopReason.WAITING_FOR_USER.value:
+                        print(
+                            f"\n{Colors.YELLOW}⚠️  Task paused waiting for user input; nothing more "
+                            f"will run unattended. Answer with: box-agent --resume "
+                            f"{logical_session_id} --task \"<your answer>\"{Colors.RESET}",
+                            file=sys.stderr,
                         )
+                    execution_result = reported.get("value")
+                    run_status = cli_task_run_status(
+                        ok=ok,
+                        waiting_for_user=agent.last_stop_reason == StopReason.WAITING_FOR_USER.value,
+                        execution_result=execution_result,
+                    )
+                    if run_status in _UNFINISHED_REPORTED_STATUSES:
+                        summary = str((execution_result or {}).get("summary") or "").strip()
+                        print(
+                            f"\n{Colors.YELLOW}⚠️  The agent reported this task as "
+                            f"{run_status}, not completed"
+                            + (f": {summary}" if summary else ".")
+                            + f"{Colors.RESET}",
+                            file=sys.stderr,
+                        )
+                    if json_summary:
                         _json_print({
                             "ok": ok,
                             "error": error,
-                            "runStatus": (
-                                "waiting_for_user"
-                                if waiting_for_user
-                                else ("completed" if ok else "error")
-                            ),
-                            "completed": ok and not waiting_for_user,
+                            "runStatus": run_status,
+                            "completed": run_status == "completed",
+                            "executionResult": _execution_result_summary(execution_result),
                             "workspace": str(workspace_dir),
                             "task": task,
                             "goal": goal_payload(agent.goal),
@@ -2486,7 +2609,7 @@ async def run_agent(
                             "stats": _session_stats(agent, session_start),
                         })
 
-                return 0 if ok else 1
+                return cli_task_exit_code(run_status)
 
             # 9. Setup prompt_toolkit session
             # Command completer

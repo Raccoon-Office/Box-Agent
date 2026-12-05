@@ -343,3 +343,39 @@ async def test_start_preserves_cancellation_of_an_enclosing_host_turn():
     handle = await AgentService().start(RunRequest("run", "session"), session=session)
     assert (await handle.result()).status == "cancelled"
     assert session.cancelled
+
+
+def test_run_result_carries_the_last_accepted_execution_result():
+    """SDK and CLI read the model's own verdict from the shared RunResult."""
+    import json
+
+    from box_agent.events import DoneEvent, ToolCallResult
+    from box_agent.run_result import RunResultCollector
+    from box_agent.events import StopReason
+
+    collector = RunResultCollector("run-1")
+    report = {"type": "execution_result", "version": 1, "outcome": "blocked", "summary": "no browser"}
+    collector.collect(ToolCallResult("c1", "report_execution_result", True, "ok", raw_output=report))
+    # A rejected report never overrides the accepted one.
+    collector.collect(ToolCallResult(
+        "c2", "report_execution_result", False, "", error="invalid",
+        raw_output={"type": "execution_result", "outcome": "completed"},
+    ))
+    # Other tools' raw output is ignored.
+    collector.collect(ToolCallResult("c3", "bash", True, "", raw_output={"type": "artifact"}))
+    collector.collect(DoneEvent(final_content="done", stop_reason=StopReason.END_TURN))
+
+    result = collector.result
+    assert result is not None
+    assert result.execution_result["outcome"] == "blocked"
+    assert json.loads(json.dumps(result.to_dict()))["execution_result"]["summary"] == "no browser"
+
+
+def test_run_result_without_report_has_no_execution_result():
+    from box_agent.events import DoneEvent
+    from box_agent.run_result import RunResultCollector
+    from box_agent.events import StopReason
+
+    collector = RunResultCollector("run-2")
+    collector.collect(DoneEvent(final_content="done", stop_reason=StopReason.END_TURN))
+    assert collector.result.execution_result is None

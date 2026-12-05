@@ -118,6 +118,10 @@ default fits. Do not invent IDs or choose separate family/variant/seed fields.
 Choose one registered layout per page using its role, capacity and media slots.
 An actual chart needs supplied numbers and must fit the collection limits in the index;
 for two categories use chart-data-v1 (minimum 2), not chart-bar-v1 (minimum 3).
+chart-data-v1 takes up to 12 categories but at most 4 series. When one data
+dimension exceeds 4 (for example 5 regions × 4 quarters), put the larger
+dimension on categories and the smaller one as series; transposing is a layout
+choice, never a reason to drop data, change route or ask the user.
 A process preserves ordered stages; a
 responsibility matrix preserves parallel fields. A cover is not a KPI chart just
 because its introduction mentions a number. A qualitative closing can retain its

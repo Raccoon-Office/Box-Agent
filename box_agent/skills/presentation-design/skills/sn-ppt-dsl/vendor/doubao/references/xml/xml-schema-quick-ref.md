@@ -12,6 +12,8 @@
 
 每个元素小节统一按 **描述 → 属性 → 子元素 → 注意事项 → 示例** 的顺序组织。
 
+本地脚本约定：以下 `<SKILL_ROOT>` 指加载 `sn-ppt-dsl` 时返回的绝对 Skill 根目录（包含该技能的 `SKILL.md`），不是项目目录或 `vendor/doubao` 目录。脚本位于其 `vendor/doubao/scripts/` 下；Python 函数接口先把这个绝对目录加入 `sys.path`，再导入 `gen_svg_charts`。
+
 ## 最小示例
 
 ```xml
@@ -476,8 +478,8 @@
 **注意事项**
 
 - **`xmlns` 必写**：否则服务端不识别为 SVG 命名空间，内容被丢弃。
-- **`viewBox` 必给且要包住所有元素**：文字要按 font-size×字符数估算宽度、按 rotate 旋转四角算 bbox 后再决定 viewBox。手写 SVG 时 `from scripts.gen_svg_charts import _wrap_with_auto_viewbox, auto_layout_labels` 分别自动算 viewBox 和多标签避让；生成器输出已内置。
-- **换色走 `palette` 参数，不要用字符串替换**：所有 `make_*(...)` 函数（生成器）都接受 `palette=` 参数，值可以是 name 字符串（如 `'archive_ink'`, `'sapphire_dev_bright'`）也可以是 dict（含 `ink / accent / secondary / bg / muted`，可选 `series`）。想统一 chart 颜色到设计系统时**直接传 palette**，不要手工去 SVG 里 sed。可用 palette 名清单见 `scripts/svg_lib/svg_palettes.py` 里的 `PALETTES` 与 `STYLE_PALETTES` / `STYLE_PALETTES_BRIGHT`；场景对应哪些 palette 见 `style/<scene>.md`。个别 chart 还有专用参数：`make_funnel_classic(primary_rgb=(r,g,b))`、`make_marimekko(accent_rgb=(r,g,b))`、`make_candle(color_convention='cn'|'us')`。
+- **`viewBox` 必给且要包住所有元素**：文字要按 font-size×字符数估算宽度、按 rotate 旋转四角算 bbox 后再决定 viewBox。手写 SVG 时先把 `<SKILL_ROOT>/vendor/doubao/scripts` 加入 `sys.path`，再执行 `from gen_svg_charts import _wrap_with_auto_viewbox, auto_layout_labels`，分别自动算 viewBox 和多标签避让；生成器输出已内置。
+- **换色走 `palette` 参数，不要用字符串替换**：所有 `make_*(...)` 函数（生成器）都接受 `palette=` 参数，值可以是 name 字符串（如 `'archive_ink'`, `'sapphire_dev_bright'`）也可以是 dict（含 `ink / accent / secondary / bg / muted`，可选 `series`）。想统一 chart 颜色到设计系统时**直接传 palette**，不要手工去 SVG 里 sed。可用 palette 名清单见 `<SKILL_ROOT>/vendor/doubao/scripts/svg_lib/svg_palettes.py` 里的 `PALETTES` 与 `STYLE_PALETTES` / `STYLE_PALETTES_BRIGHT`；场景对应哪些 palette 见 `<SKILL_ROOT>/vendor/doubao/references/style/<scene>.md`。个别 chart 还有专用参数：`make_funnel_classic(primary_rgb=(r,g,b))`、`make_marimekko(accent_rgb=(r,g,b))`、`make_candle(color_convention='cn'|'us')`。
 
 **示例**
 
@@ -490,7 +492,11 @@
 </embed>
 ```
 
-**查看范例**：**动手前先跑 `python3 -c "from scripts.gen_svg_charts import chart_help; print(chart_help())"`** 一次拿到全部总览（场景/函数/调用示例/关键坑），或用 `chart_help('sankey')` 拿单张详情。
+**查看范例**：动手前先用以下命令，一次拿到全部总览（场景/函数/调用示例/关键坑）；也可在导入后调用 `chart_help('sankey')` 拿单张详情。最后一个参数替换为实际 Skill 脚本目录，命令可从项目工作目录执行。
+
+```bash
+python -c "import sys; sys.path.insert(0, sys.argv[1]); from gen_svg_charts import chart_help; print(chart_help())" "<SKILL_ROOT>/vendor/doubao/scripts"
+```
 
 #### SVG 高级图硬性契约
 
@@ -505,7 +511,7 @@
    ```
    embed 同步 2:1（推荐 512×256）。SVG 内容坐标不用改。
 3. **数值标签禁用宽松格式化**：禁 `{:g}` / `str(float)` / `repr(float)` 直落 `<text>`（会输出 `16.0090`）；Y 轴按量级选整数步长（5-35 用 5、2200-3000 用 100），数据点固定 `f"{v:.1f}"` 或 `int(round(v))`。
-4. **优先复用生成器**：16 张专业图表全部有对应 `make_*` 函数（见 `gen_svg_charts.py`），一律走生成器；`chart_help()` 拿总览、`chart_help('<slug>')` 拿单张详情；
+4. **优先复用生成器**：16 张专业图表全部有对应 `make_*` 函数（见 `<SKILL_ROOT>/vendor/doubao/scripts/gen_svg_charts.py`），一律走生成器；按上面的绝对目录导入后，`chart_help()` 拿总览、`chart_help('<slug>')` 拿单张详情；
 
 **embed 底缘硬约束**：飞书 960×540 画布页脚线在 y=486，**embed 底缘（topLeftY + height）不得越过 y=476**（保留 10px 呼吸区）。带自身 footer 的图种（percent_grid、ridge 末排）尤其容易超线，建议 `embed_h = min(embed_h_theoretical, 476 - embed_y)` 兜底。
 
@@ -536,7 +542,7 @@
 - **每张 embed 图必配 caption**：孤立铺图 = 图仅装饰、不承载判断。
 - **每页必有来源行**：缺来源 = 数据可信度归零。
 - **主标必为陈述句**：不写"市场分析"，写"5B 市场我们只需 0.024%"。
-- **骨架统一**：一份 deck 里 chart 尽量只用一种 variant，保持视觉一致，每个 variant 的选择可以参考每个具体的 style 中的推荐，骨架变体全清单跑 `python3 -c "from scripts.gen_svg_charts import chart_help; print(chart_help())"` 查看。
+- **骨架统一**：一份 deck 里 chart 尽量只用一种 variant，保持视觉一致，每个 variant 的选择可以参考每个具体的 style 中的推荐，骨架变体全清单按上方「查看范例」的绝对目录导入命令调用 `chart_help()` 查看。
 - **palette选择**：palette 与 slide 背景底色**保持相同或相近**，否则图看着像贴纸。每个 `make_*` 调用**统一传** `palette='xxx'`（下方示例已带），换 palette 就换一个字符串即可。
 - **字号 / 字体**：统一走 `font_family=` 参数，与 slide 正文字体一致。
 - **明亮版**：加 `_bright` 后缀（`archive_ink_bright` 等），accent 更饱和、更适合投屏演示；白底除外（`sapphire_dev_bright` 那种白底提亮会刺眼，不推荐）。
