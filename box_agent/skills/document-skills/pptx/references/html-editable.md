@@ -102,10 +102,12 @@ ${BOX_AGENT_NODE:-node} "$PPTX_SKILL_DIR/scripts/html_to_editable_pptx.js" "$SOU
 ```
 
 If `check_html_export_env.js` reports missing Playwright/Chromium and no host
-renderer is available, ask the user to choose before authoring or exporting:
+renderer is available, non-CLI entries ask the user to choose before authoring or exporting:
 `HTML` keeps the existing source bundle as the deliverable (`index.html +
 deck.json` for controlled decks, `deck.html` for legacy decks); `PPTX` switches
-to native PptxGenJS.
+to native PptxGenJS. For `BOX_AGENT_SKILL_ENTRY=cli`, do not ask: keep the HTML,
+report the PPTX export as blocked, and give the repair step
+`box-agent install-browser`.
 
 The script creates `slides/slide-*.png` preview images for visual QA, loads the
 skill-local `scripts/dom-to-pptx.bundle.js`, temporarily inlines local `<img>`
@@ -136,8 +138,8 @@ Do not install the npm `dom-to-pptx` package for this workflow. The editable
 export must use this skill's bundled `scripts/dom-to-pptx.bundle.js`, which may
 contain local fixes that are not in the published package.
 
-If there is no browser host after the user chose HTML, `dom-to-pptx` cannot run
-from the CLI. Finish and deliver the existing controlled bundle (or the legacy
+If there is no browser host after a non-CLI user chose HTML, `dom-to-pptx` cannot run
+in that process. Finish and deliver the existing controlled bundle (or the legacy
 `deck.html`), report editable PPTX export as `BLOCKED`, and include the
 install/download commands:
 
