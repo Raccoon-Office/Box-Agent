@@ -20,7 +20,7 @@
 **Skill Root Directory**，也是该模块 `SKILL.md` 所在目录。已加载时复用该路径。
 从其他 PPT Skill 定位它时，以当前技能的实际根目录的父目录找到同级
 `sn-ppt-design-tools`，而不是从项目工作目录拼接；独立包以其实际模块名为准。
-命令写为 `python3 "<TOOLS_SKILL_ROOT>/scripts/web_search.py" ...`，将占位符替换为
+命令写为 `python "<TOOLS_SKILL_ROOT>/scripts/web_search.py" ...`，将占位符替换为
 完整路径并保留引号。这个约定不会自动设置 shell 环境变量。
 
 `sn-ppt-design-tools` 随 PPT 整包交付，不检查“是否安装”，也不扫描其他仓库位置。

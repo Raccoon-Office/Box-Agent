@@ -34,7 +34,7 @@ metadata:
 ## 普通搜索
 
 ```bash
-python3 "<TOOLS_SKILL_ROOT>/scripts/web_search.py" "QUERY" --num 10
+python "<TOOLS_SKILL_ROOT>/scripts/web_search.py" "QUERY" --num 10
 ```
 
 配置：
@@ -47,9 +47,9 @@ python3 "<TOOLS_SKILL_ROOT>/scripts/web_search.py" "QUERY" --num 10
 ## 图片搜索与下载
 
 ```bash
-python3 "<TOOLS_SKILL_ROOT>/scripts/image_search.py" "QUERY" --num 10
+python "<TOOLS_SKILL_ROOT>/scripts/image_search.py" "QUERY" --num 10
 
-python3 "<TOOLS_SKILL_ROOT>/scripts/fetch_image.py" \
+python "<TOOLS_SKILL_ROOT>/scripts/fetch_image.py" \
   "https://example.com/image.png" \
   --deck-dir "<DECK_DIR>" \
   --output "assets/image.png" \
@@ -70,7 +70,7 @@ python3 "<TOOLS_SKILL_ROOT>/scripts/fetch_image.py" \
 - 对同一个生图服务串行提交素材请求，避免并发耗尽每秒请求额度（`HTTP 429 / rps exhausted`）；一个请求完成后再提交下一个。批量素材可合成留足间隔的图集后裁切，但必须检查碗沿、筷子等细长物体是否跨格或被截断；辨识性强的食品优先独立构图。
 
 ```bash
-python3 "<TOOLS_SKILL_ROOT>/scripts/image_generate.py" \
+python "<TOOLS_SKILL_ROOT>/scripts/image_generate.py" \
   --prompt-file "<DECK_DIR>/assets/illustration.prompt.txt" \
   --deck-dir "<DECK_DIR>" \
   --output "assets/illustration.png" \
