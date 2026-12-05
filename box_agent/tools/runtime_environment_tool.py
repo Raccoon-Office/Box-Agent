@@ -25,6 +25,19 @@ _ENV_KEYS = frozenset({
 })
 
 
+def _host_env_values(env: dict[str, Any]) -> dict[str, str]:
+    """Keep allowed host values; an SDK the host supplies is classified as hosted.
+
+    Skill scripts read BOX_AGENT_PLAYWRIGHT_SOURCE to keep the client's
+    interactive export recovery, so a runtime refresh must carry it with the
+    SDK path rather than leave a stale standalone (or missing) classification.
+    """
+    values = {k: v for k, v in env.items() if k in _ENV_KEYS and isinstance(v, str)}
+    if values.get("BOX_AGENT_PLAYWRIGHT_MODULE_PATH"):
+        values["BOX_AGENT_PLAYWRIGHT_SOURCE"] = "host"
+    return values
+
+
 def _chromium_failure_summary(result: dict[str, Any]) -> str:
     """Failed tool history retains error only: copy bounded host diagnostics, never env/data."""
     def text(value: Any, limit: int, *, tail: bool = False) -> str:
@@ -165,13 +178,9 @@ class RuntimeEnvironmentTool(Tool):
         result = dict(result)
         env = result.pop("env", None)
         if isinstance(env, dict):
-            self.runtime_env.update({
-                k: v for k, v in env.items() if k in _ENV_KEYS and isinstance(v, str)
-            })
+            self.runtime_env.update(_host_env_values(env))
         if result.get("status") == "ready" and isinstance(env, dict) and self.apply_environment:
-            shell = self.apply_environment({
-                k: v for k, v in env.items() if k in _ENV_KEYS and isinstance(v, str)
-            })
+            shell = self.apply_environment(_host_env_values(env))
             if shell is not None:
                 result["shell"] = shell
         return result
