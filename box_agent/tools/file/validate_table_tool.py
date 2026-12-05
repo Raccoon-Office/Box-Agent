@@ -318,7 +318,11 @@ class ValidateTableTool(ReadTool):
             "Completion also verifies final input state. Provide fields for ALL columns using the task's rules: "
             "text/integer/decimal/date(YYYY-MM-DD)/boolean(true,false)/enum. Required by default; "
             "use nullable=true only when allowed. Decimal is finite and supports minimum/maximum "
-            "as strings and scale. Enum requires explicit values. Schema is locked after a scan, "
+            "as strings and scale. Do not invent bounds or source precision from output formatting. "
+            "For inferred rules, first use dry_run=true to inspect the full original without "
+            "binding a contract; correct mistaken draft rules, then rescan with dry_run=false "
+            "before computation. A draft never satisfies the execution/completion gate. "
+            "Enum requires explicit values. A non-draft schema is locked after a scan, "
             "including failures. Default profile='declared_fields' uses the task's actual rules; "
             "column names never select domain rules. Explicit profile='transaction_v1' for matching "
             "order/refund tasks enforces required IDs, revision integer minimum>=1, amount decimal minimum>=0 scale<=2, "
@@ -358,6 +362,10 @@ class ValidateTableTool(ReadTool):
             "type": "object", "additionalProperties": False,
             "properties": {
                 "path": {"type": "string"},
+                "dry_run": {
+                    "type": "boolean",
+                    "description": "Preview inferred rules over every original row without binding or certifying them. Only input mode, before any committed scan. Fix draft mistakes, then call without dry_run to commit. Existing contracts cannot be replaced this way.",
+                },
                 "profile": {
                     "type": "string", "enum": ["declared_fields", "transaction_v1"],
                     "description": "Explicit domain contract, locked with fields. Default declared_fields follows the user's actual rules. Choose transaction_v1 only for tasks requiring its order/refund constraints, never from column names alone. Omit later calls to inherit.",
@@ -424,15 +432,16 @@ class ValidateTableTool(ReadTool):
     async def execute(self, path: str, fields: dict | None = None, encoding: str = "utf-8-sig",
                       purpose: str | None = None, source_mode: str | None = None,
                       profile: str | None = None, output_fields: dict | None = None,
-                      destination_path: str | None = None) -> ToolResult:
+                      destination_path: str | None = None, dry_run: bool = False) -> ToolResult:
         return await self._validate(path, fields, encoding, purpose=purpose, source_mode=source_mode,
-                                    profile=profile, output_fields=output_fields, destination_path=destination_path)
+                                    profile=profile, output_fields=output_fields, destination_path=destination_path,
+                                    dry_run=dry_run)
 
     async def _validate(self, path: str, fields: dict | None = None, encoding: str = "utf-8-sig",
                         gate: TableCompletionGate | None = None,
                         purpose: str | None = None, source_mode: str | None = None,
                         profile: str | None = None, output_fields: dict | None = None,
-                        destination_path: str | None = None) -> ToolResult:
+                        destination_path: str | None = None, dry_run: bool = False) -> ToolResult:
         try:
             source = self._resolve_file_path(path).resolve()
             if gate is not None and source not in gate.sources:
@@ -448,6 +457,10 @@ class ValidateTableTool(ReadTool):
             selected_mode = source_mode if source_mode is not None else (gate.source_modes.get(source) if gate else None) or "input"
             if selected_mode not in {"input", "edit_target", "replace_target", "delete_target", "move_target"}:
                 raise ValueError("Invalid table source mode")
+            if dry_run and selected_mode != "input":
+                raise ValueError("dry_run is read-only and only supports input validation")
+            if dry_run and gate is not None and source in gate.contracts:
+                return ToolResult(success=False, error="TABLE_CONTRACT_LOCKED: a draft cannot replace a committed contract")
             if gate is not None and source in gate.source_modes and gate.source_modes[source] != selected_mode:
                 return ToolResult(success=False, error="TABLE_SOURCE_MODE_CHANGED: cannot change a file's declared role")
             if selected_mode in {"delete_target", "replace_target", "move_target"} and gate is None:
@@ -500,12 +513,14 @@ class ValidateTableTool(ReadTool):
                     return ToolResult(success=False, error="TABLE_CONTRACT_CHANGED: cannot relax or replace a declared contract")
             allow_edit = False
             if gate is not None:
-                gate.source_modes[source] = selected_mode
-                allow_edit = gate.can_validate_edit(source)
+                if not dry_run:
+                    gate.source_modes[source] = selected_mode
+                allow_edit = gate.can_validate_edit(source) if not dry_run else False
                 denial = await gate.pin(source, allow_edit=allow_edit)
                 if denial:
                     return denial
-                await run_session_write(gate.context.session_log, gate.bind_purpose, selected_purpose)
+                if not dry_run:
+                    await run_session_write(gate.context.session_log, gate.bind_purpose, selected_purpose)
                 if selected_mode == "replace_target" and previous is None:
                     gate.contracts[source] = contract
                     return await run_session_write(gate.context.session_log, gate.prepared_operation, source)
@@ -519,18 +534,22 @@ class ValidateTableTool(ReadTool):
                 "data_valid": receipt.valid if receipt.complete else None,
                 "purpose": selected_purpose,
                 "source_mode": selected_mode,
+                **({"dry_run": True, "contract_bound": False} if dry_run else {}),
             }
             if selected_mode == "move_target":
                 payload["destination_path"] = contract["destination_path"]
             if gate is not None:
                 if receipt.source_sha256 != gate.sources[source] and not allow_edit:
                     return ToolResult(success=False, error="TABLE_SOURCE_CHANGED: scan does not match the original input")
-                await gate.context.arecord("table.validation", {**payload, "contract": contract})
-                gate.contracts.setdefault(source, contract)
-                gate.receipts[source] = receipt
-                if selected_mode != "replace_target":
-                    gate.original_receipts.setdefault(source, receipt)
-                gate.sources[source] = receipt.source_sha256
+                if dry_run:
+                    await gate.context.arecord("table.validation_preview", {**payload, "contract": contract})
+                else:
+                    await gate.context.arecord("table.validation", {**payload, "contract": contract})
+                    gate.contracts.setdefault(source, contract)
+                    gate.receipts[source] = receipt
+                    if selected_mode != "replace_target":
+                        gate.original_receipts.setdefault(source, receipt)
+                    gate.sources[source] = receipt.source_sha256
             summary = json.dumps(payload, ensure_ascii=False)
             return ToolResult(
                 success=receipt.complete, content=summary, raw_output=payload,

@@ -33,7 +33,7 @@ class ReportExecutionResultTool(Tool):
             "Report the final, machine-readable result of the current execution to the "
             "host after the work and verification are finished. Report only observed "
             "changes, checks, limitations, and questions. A completed result requires "
-            "at least one change, passed checks, and criterion evidence; needs_input "
+            "nonempty changes, passed checks, and criteria_evaluations with observed evidence. Checks alone do not replace criteria_evaluations; needs_input "
             "requires at least one question. This result "
             "does not submit, accept, or authorize work in any external team system: the "
             "host owns workflow identity, task versions, context, and submission."
@@ -121,8 +121,10 @@ class ReportExecutionResultTool(Tool):
                     "type": "array",
                     "maxItems": 50,
                     "description": (
-                        "Zero-based evaluations for the host-provided acceptance "
-                        "criteria. Use needs_human when the evidence exists but the "
+                        "For outcome=completed this array MUST NOT be empty: evaluate the actual "
+                        "host/task acceptance criteria in zero-based order with observed evidence. "
+                        "Example: criterion_index=0, status=passed, summary=Output opened and checked, "
+                        "evidence=[result.pptx]. Never invent evidence. Use needs_human when the evidence exists but the "
                         "criterion requires human judgment."
                     ),
                     "items": {
@@ -183,6 +185,15 @@ class ReportExecutionResultTool(Tool):
                 "questions",
             ],
             "additionalProperties": False,
+            "anyOf": [
+                {"properties": {"outcome": {"enum": ["blocked", "needs_input"]}}},
+                {"properties": {
+                    "outcome": {"enum": ["completed"]},
+                    "changes": {"minItems": 1},
+                    "checks": {"minItems": 1},
+                    "criteria_evaluations": {"minItems": 1},
+                }},
+            ],
         }
 
     async def execute(
