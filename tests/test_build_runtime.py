@@ -397,3 +397,48 @@ def test_install_runtime_into_officev3_rejects_installed_version_mismatch(
             officev3_dir,
             expected_version="0.8.82",
         )
+
+
+def test_data_analysis_packages_are_aligned_across_runtime_lists() -> None:
+    try:
+        import tomllib
+    except ImportError:  # Python 3.10
+        import tomli as tomllib
+
+    from box_agent.tools.jupyter_tool import (
+        ALLOWED_RUNTIME_PACKAGES,
+        SANDBOX_DEFAULT_PACKAGES,
+        SandboxEnvironment,
+    )
+
+    project = tomllib.loads((build_runtime.PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    runtime_extras = project["project"]["optional-dependencies"]["runtime"]
+
+    for package_list in (runtime_extras, SANDBOX_DEFAULT_PACKAGES, build_runtime._SANDBOX_BUNDLED_PACKAGES):
+        assert "pyarrow" in package_list
+        pymupdf_entries = [pkg for pkg in package_list if pkg.lower().startswith("pymupdf")]
+        assert pymupdf_entries == ["pymupdf>=1.24.3,<2"]
+
+    assert {"pymupdf", "pyarrow"} <= ALLOWED_RUNTIME_PACKAGES
+    assert SandboxEnvironment._REQUIRED_MODULES["pymupdf"] == "pymupdf>=1.24.3,<2"
+    assert "pyarrow" not in SandboxEnvironment._REQUIRED_MODULES
+
+    full_hidden = set(build_runtime.pyinstaller_hidden_imports(external_python_sandbox=False))
+    full_collect = set(zip(
+        build_runtime.pyinstaller_collect_args(external_python_sandbox=False)[::2],
+        build_runtime.pyinstaller_collect_args(external_python_sandbox=False)[1::2],
+    ))
+    assert {"pyarrow", "pymupdf"} <= full_hidden
+    assert ("--collect-all", "pyarrow") in full_collect
+    assert ("--collect-all", "pymupdf") in full_collect
+
+    slim_hidden = set(build_runtime.pyinstaller_hidden_imports(external_python_sandbox=True))
+    slim_collect = set(zip(
+        build_runtime.pyinstaller_collect_args(external_python_sandbox=True)[::2],
+        build_runtime.pyinstaller_collect_args(external_python_sandbox=True)[1::2],
+    ))
+    slim_exclude = set(build_runtime.pyinstaller_exclude_args(external_python_sandbox=True)[1::2])
+    assert "pyarrow" not in slim_hidden and "pymupdf" not in slim_hidden
+    assert ("--collect-all", "pyarrow") not in slim_collect
+    assert ("--collect-all", "pymupdf") not in slim_collect
+    assert {"pyarrow", "pymupdf"} <= slim_exclude

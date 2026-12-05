@@ -64,6 +64,7 @@ runtime = [
     "seaborn",
     "openpyxl",
     "xlrd",
+    "pyarrow",
     "scikit-learn",
     "python-docx",
     "pypdf",

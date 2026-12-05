@@ -66,9 +66,11 @@ SANDBOX_DEFAULT_PACKAGES = [
     "requests",
     "openpyxl",         # .xlsx support for pandas
     "xlrd",             # .xls support for pandas
+    "pyarrow",          # Parquet support for large tabular files
     "scikit-learn",     # ML/data analysis
     "python-docx",      # Word (.docx) read/write
     "pypdf",            # PDF read/merge/split
+    "pymupdf>=1.24.3,<2",  # PDF text & rasterization
     "pdfplumber",       # PDF table/text extraction
     "reportlab",        # PDF creation
     "python-pptx",      # PowerPoint (.pptx) read/write
@@ -372,7 +374,7 @@ ALLOWED_RUNTIME_PACKAGES: set[str] = {
     # Excel / tabular I/O
     "openpyxl", "xlrd", "xlsxwriter", "pyarrow", "fastparquet", "tabulate",
     # Document processing
-    "python-docx", "pypdf", "pdfplumber", "reportlab", "python-pptx",
+    "python-docx", "pypdf", "pymupdf", "pdfplumber", "reportlab", "python-pptx",
     # Web / scraping
     "requests", "beautifulsoup4", "lxml",
     # Images
@@ -610,6 +612,7 @@ class SandboxEnvironment:
         "sklearn": "scikit-learn",
         "docx": "python-docx",
         "pypdf": "pypdf",
+        "pymupdf": "pymupdf>=1.24.3,<2",
         "pdfplumber": "pdfplumber",
         "reportlab": "reportlab",
         "pptx": "python-pptx",

@@ -169,11 +169,13 @@ EXTERNAL_PYTHON_SANDBOX_HIDDEN_IMPORTS = {
     "seaborn",
     "openpyxl",
     "xlrd",
+    "pyarrow",
     "sklearn",
     "sklearn.cluster",
     "sklearn.linear_model",
     "docx",
     "pypdf",
+    "pymupdf",
     "pdfplumber",
     "reportlab",
     "reportlab.pdfgen",
@@ -198,6 +200,8 @@ EXTERNAL_PYTHON_SANDBOX_COLLECT_ARGS = {
     ("--collect-submodules", "pandas"),
     ("--collect-submodules", "seaborn"),
     ("--collect-submodules", "openpyxl"),
+    ("--collect-all", "pyarrow"),
+    ("--collect-all", "pymupdf"),
     ("--collect-submodules", "sklearn"),
     ("--collect-submodules", "pip"),
 }
@@ -213,9 +217,11 @@ EXTERNAL_PYTHON_SANDBOX_EXCLUDED_MODULES = {
     "seaborn",
     "openpyxl",
     "xlrd",
+    "pyarrow",
     "sklearn",
     "docx",
     "pypdf",
+    "pymupdf",
     "pdfplumber",
     "reportlab",
     "pptx",
@@ -315,12 +321,14 @@ def pyinstaller_hidden_imports(*, external_python_sandbox: bool = False) -> list
         "seaborn",
         "openpyxl",
         "xlrd",
+        "pyarrow",
         "sklearn",
         "sklearn.cluster",
         "sklearn.linear_model",
         # Document processing (runtime extras)
         "docx",  # python-docx imports as 'docx'
         "pypdf",
+        "pymupdf",
         "pdfplumber",
         "reportlab",
         "reportlab.pdfgen",
@@ -367,6 +375,8 @@ def pyinstaller_collect_args(*, external_python_sandbox: bool = False) -> list[s
         ("--collect-submodules", "pandas"),
         ("--collect-submodules", "seaborn"),
         ("--collect-submodules", "openpyxl"),
+        ("--collect-all", "pyarrow"),
+        ("--collect-all", "pymupdf"),
         ("--collect-submodules", "sklearn"),
         ("--collect-submodules", "pip"),
     ]
@@ -1076,7 +1086,7 @@ def _install_portable_python_win(runtime_dir: Path) -> None:
 
 
 # The standalone Windows interpreter runs the kernel and the built-in PDF figure CLI.
-_SANDBOX_BUNDLED_PACKAGES = (*SANDBOX_DEFAULT_PACKAGES, "ipykernel", "pymupdf>=1.24.3,<2")
+_SANDBOX_BUNDLED_PACKAGES = (*SANDBOX_DEFAULT_PACKAGES, "ipykernel")
 
 
 def _install_sandbox_packages_win(python_exe: Path) -> None:
