@@ -60,7 +60,7 @@
 
 ### 客户端响应设备请求
 
-- **桌面路由和执行宿主**（`deviceRpcPeer.ts`、`deviceSubagentHost.ts`）：按[协议映射表](DEVICE_DELEGATION_BACKEND_HANDOFF_CN.md#本轮-acp-报文差异)切换五个执行操作的分派、接单去重和取消处理。同机与跨端共用分派入口。新增桌面侧 `session.wait` 处理。每次只接收本机的一组 targets；校验设备一致、父会话归属及子轮身份，失败时拒绝整组。get 与 wait 复用同一个本机快照读取路径，返回 `source:"device"`。
+- **桌面路由和执行宿主**（`deviceRpcPeer.ts`、`deviceSubagentHost.ts`）：按[协议映射表](DEVICE_DELEGATION_BACKEND_HANDOFF_CN.md#本轮-acp-报文差异)切换五个执行操作的分派、接单去重和取消处理。同机与跨端共用分派入口。新增桌面侧 `session.wait` 处理。每次只接收本机的一组 targets；云路由校验当前账号的设备查看授权及精确子轮身份，失败时拒绝整组。get 与 wait 复用同一个本机快照读取路径，返回 `source:"device"`。
 - **ACP 错误回传**。桌面 RPC 适配层保留 JSON-RPC 错误的 `code/message/data`。已经收到并处理过的指令继续按本机实际结果回包。2c 在桌面收件前确认离线或在转发后失去回执时，分别报告该次投递的状态。
 - **wait 的生命周期**：对 journal 的已提交状态检查就绪，订阅变化时防止检查与订阅之间漏事件（例如先订阅再复查）。终态、等待输入或审批立即返回；业务超时前再读一次完整快照。断线、宿主关闭、超时或响应后释放订阅和定时器，只结束等待。恢复连接时重新注册并补投未确认事件。
 - **异常验收**：模拟客户端仍在线但从不回包、接单后回包丢失、上传中断和 Stop 遇到离线。核对父 loop 能收到工具错误、同一 operationId 只执行一次、子轮终态始终基于桌面证据。再跑同机断开 2c 的用例。报文及截止规则见[ACP 投递错误与发起端截止时间](DEVICE_DELEGATION_BACKEND_HANDOFF_CN.md#acp-投递错误与发起端截止时间)。
@@ -79,7 +79,7 @@
 
 **跨云会话续发。** 云会话 A 创建本机会话 C，同账号云会话 B 在具备当前设备查看和执行授权时，可以向 C 追加工作：C 空闲时启动新轮，C 正在运行时排队注入当前轮。目标设备和 `sessionId` 可来自已授权的 `session_list` / `session_read`，也可来自已有接单回执；不传旧 `turnId`。桌面须另查 C 是当前账号的可用设备委派会话，不能仅凭历史可见或一个本地会话 ID 接单。等待输入、审批等未开放注入的忙碌状态仍返回 `SESSION_BUSY`。
 
-新轮使用 B 的 `parentSessionId`、`parentTurnId` 和新 `operationId`，接单、事件、结果、审批及产物交付均归 B。journal 按轮保留归属，A 的旧轮和晚到事件维持原绑定，不覆盖 C 全部轮次的父会话。get、wait、审批与取件仍按具体子轮校验原父会话。具备同账号设备执行授权的云会话可以按精确 sessionId 和 turnId 取消另一父会话的轮次；取消不转移原轮结果或产物归属。新轮本机补答延续 B 的委派来源。
+新轮使用 B 的 `parentSessionId`、`parentTurnId` 和新 `operationId`，接单、事件、结果、审批及产物交付均归 B。journal 按轮保留归属，A 的旧轮和晚到事件维持原绑定，不覆盖 C 全部轮次的父会话。同账号且具备设备查看授权的云会话可按精确设备、sessionId 和 turnId 查询另一父会话轮次的 get_turn 快照，或用 wait 等待该轮；审批与取件仍按具体子轮校验原父会话。具备同账号设备执行授权的云会话可以按精确 sessionId 和 turnId 取消另一父会话的轮次；查询和取消均不转移原轮结果或产物归属。新轮本机补答延续 B 的委派来源。
 
 **父轮自动续跑。** 接收 `_session/state_update`，按顶层云会话 ID 和 `_meta.turnId` 区分轮次。`update.state` 从 `running` 转为 `idle`，由本轮的 `update.stopReason`、`update.error` 和 `update._meta` 发布终态。前一轮的归档只清理自身状态。普通 v1 prompt 继续由自己的 RPC 回执收尾。普通轮与自主轮的正文和工具均使用 `session/update`，其 `params.update._meta.turnId` 在自主轮中与开始、结束通知中的 `params._meta.turnId` 相同。
 
