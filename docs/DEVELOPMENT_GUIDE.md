@@ -100,7 +100,7 @@ box-agent --deep-think --task "review this repository"
 ### 2.2 Integrated MCP Tools
 
 This project ships a disabled-by-default MCP example configuration at `box_agent/config/mcp-example.json`.
-Run `box-agent install-browser` to install the Playwright Node SDK into the managed Skill tools prefix (`BOX_AGENT_HOME/skill-tools`), download its matching Chromium, and enable the Playwright entry in the user config. When the host does not inject `BOX_AGENT_PLAYWRIGHT_MODULE_PATH` (CLI, Python SDK), Skill subprocesses use that managed SDK, so the PPT HTML→PPTX export also works from the CLI.
+Run `box-agent install-browser` to attempt to install the Playwright Node SDK into the managed Skill tools prefix (`BOX_AGENT_HOME/skill-tools`) and download its matching Chromium. If the SDK install is unavailable or fails, the command falls back to `npx playwright install chromium`; without a host or managed SDK, PPT HTML→PPTX export remains unavailable even if Chromium was installed. After a successful Chromium install, the command attempts to enable the Playwright entry in the user config. Skill subprocesses prefer the host-injected `BOX_AGENT_PLAYWRIGHT_MODULE_PATH` and otherwise use the managed SDK when present, enabling CLI PPT export when the browser runtime is also available.
 Other MCP servers must be enabled explicitly in `~/.box-agent/config/mcp.json`.
 
 #### Tavily - Web Search and Extraction

@@ -1535,3 +1535,91 @@ def test_resumed_cli_uses_log_goal_and_leaves_workspace_goal_unchanged(tmp_path,
         assert cli._load_goal_state(workspace).objective == "workspace goal"
     finally:
         reopened.close()
+
+
+_OUTLINE_CARD = {
+    "question": "是否按此大纲继续？",
+    "decision_kind": "outline_confirmation",
+    "options": [
+        {"id": "approve", "label": "按此大纲继续"},
+        {"id": "revise", "label": "需要修改"},
+    ],
+}
+
+
+def _decide_then_write_llm(card: dict, writes: list[int]):
+    """LLM that asks one decision card, then writes pages if the turn goes on."""
+
+    class _DecideThenWriteLLM:
+        def __init__(self, *args, **kwargs) -> None:
+            self.calls = 0
+
+        async def generate_stream(self, *, messages, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                yield StreamEvent(
+                    type="finish",
+                    finish_reason="tool_use",
+                    tool_calls=[ToolCall(
+                        id="decision-1", type="function",
+                        function=FunctionCall(name="request_user_decision", arguments=card),
+                    )],
+                )
+                return
+            writes.append(self.calls)
+            yield StreamEvent(type="text", delta="Wrote the slides.")
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    return _DecideThenWriteLLM
+
+
+@pytest.mark.parametrize("card,run_status,writes_pages", [
+    # The user asked to confirm the outline personally: no declarations, so the
+    # unattended run must stop before any page is written.
+    (_OUTLINE_CARD, "waiting_for_user", False),
+    # A declared low-risk, reversible choice is the model's to make.
+    ({**_OUTLINE_CARD, "decision_kind": "chart_layout", "risk_level": "low",
+      "reversible": True}, "completed", True),
+])
+def test_cli_task_unattended_decision_waits_only_when_a_person_must_answer(
+    tmp_path: Path, monkeypatch, capsys, card, run_status, writes_pages,
+) -> None:
+    from box_agent.tools.request_user_decision_tool import RequestUserDecisionTool
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("api_key: test\n", encoding="utf-8")
+    workspace = tmp_path / "workspace"
+    config = Config(
+        llm=LLMConfig(api_key="test-key"),
+        agent=AgentConfig(
+            max_steps=4, workspace_dir=str(workspace), enable_memory=False,
+            enable_memory_extraction=False, memory_maintainer_enabled=False,
+            memory_promotion_proposal_enabled=False,
+        ),
+        tools=ToolsConfig(
+            enable_file_tools=False, enable_bash=False, enable_todo=False, enable_plan=False,
+            enable_sub_agent=False, enable_mcp=False, enable_skills=False, allow_full_access=True,
+        ),
+    )
+    writes: list[int] = []
+
+    async def fake_initialize_base_tools(*args, **kwargs):
+        # The CLI wires auto_resolve_defaults=True for --task (see session assembly tests).
+        return [RequestUserDecisionTool(auto_resolve_defaults=True)], None, None, None
+
+    monkeypatch.setattr(cli.Config, "get_default_config_path", staticmethod(lambda: config_path))
+    monkeypatch.setattr(cli.Config, "from_yaml", staticmethod(lambda _path: config))
+    monkeypatch.setattr(cli, "LLMClient", _decide_then_write_llm(card, writes))
+    monkeypatch.setattr(cli, "initialize_base_tools", fake_initialize_base_tools)
+    monkeypatch.setattr(cli, "add_workspace_tools", lambda *args, **kwargs: None)
+
+    exit_code = asyncio.run(cli.run_agent(
+        workspace, task="Make the deck", sandbox_mode=False, verify_api=False,
+        json_summary=True, goal_autopilot_enabled=False,
+    ))
+
+    output = capsys.readouterr().out
+    summary = json.loads(output[output.rfind("\n{") + 1:])
+    assert exit_code == 0
+    assert summary["runStatus"] == run_status
+    assert bool(writes) is writes_pages

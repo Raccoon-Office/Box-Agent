@@ -80,6 +80,9 @@ and do not depend on a CDN. `chart-bar-v1` covers simple rankings, while
 `chart-data-v1` covers animated bar, column, line, area, pie, donut, and radar
 charts. Their editable `deck.json` props are converted to ECharts options at
 runtime and to native PptxGenJS charts during editable PPTX export.
+`chart-data-v1` allows 2–12 categories and at most 4 series: when one dimension
+exceeds 4 (e.g. 5 regions × 4 quarters), make the larger dimension the
+categories and the smaller one the series instead of dropping data or asking.
 
 Default data-display decision:
 
@@ -581,7 +584,9 @@ ${BOX_AGENT_NODE:-node} "$PPTX_SKILL_DIR/scripts/check_html_export_env.js"
 ```
 
 If this reports missing Playwright/Chromium and no host renderer is available,
-follow the route choice in `SKILL.md` before authoring a full deck.
+follow the route choice in `SKILL.md` before authoring a full deck for non-CLI
+entries. For `BOX_AGENT_SKILL_ENTRY=cli`, do not ask for a route choice; keep
+the HTML, report the blocked PPTX export, and give `box-agent install-browser`.
 
 Before export, run the HTML structural self-check with the editable compatibility
 profile:
@@ -667,8 +672,8 @@ export must use this skill's bundled `scripts/dom-to-pptx.bundle.js`, which may
 contain local fixes that are not in the published package.
 
 If the current process has no browser host and Playwright/Chromium cannot be
-installed after the user chose HTML, keep the finished `deck.html` as the
-deliverable and report:
+installed after a non-CLI user chose HTML, keep the finished `deck.html` as
+the deliverable and report:
 
 ```text
 Editable PPTX export: BLOCKED (missing browser host)

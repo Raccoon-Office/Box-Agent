@@ -91,7 +91,7 @@ box-agent goal complete --evidence "uv run pytest tests/ -q passed"
 ### 2.2 已集成的 MCP 工具
 
 项目在 `box_agent/config/mcp-example.json` 中提供默认禁用的 MCP 示例配置。
-运行 `box-agent install-browser` 会把 Playwright Node SDK 装进托管 Skill 工具目录（`BOX_AGENT_HOME/skill-tools`），用它下载匹配版本的 Chromium，并在用户配置中启用 Playwright 入口。宿主没有注入 `BOX_AGENT_PLAYWRIGHT_MODULE_PATH` 时（CLI、Python SDK），Skill 子进程会自动使用这份托管 SDK，PPT 快速模式的 HTML→PPTX 导出因此可以在 CLI 下运行。
+运行 `box-agent install-browser` 会尝试把 Playwright Node SDK 安装到托管 Skill 工具目录（`BOX_AGENT_HOME/skill-tools`），并用它下载匹配版本的 Chromium。SDK 安装不可用或失败时，命令会回退到 `npx playwright install chromium`；即使 Chromium 安装成功，如果宿主和托管目录都没有 SDK，PPT 的 HTML→PPTX 导出仍不可用。Chromium 安装成功后，命令会尝试在用户配置中启用 Playwright 入口。Skill 子进程优先使用宿主注入的 `BOX_AGENT_PLAYWRIGHT_MODULE_PATH`，否则在托管 SDK 存在时使用它；浏览器运行时也可用时，CLI 即可导出 PPT。
 其它 MCP server 需要在 `~/.box-agent/config/mcp.json` 中显式启用。
 
 #### Tavily - 网页搜索与内容抽取

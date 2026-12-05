@@ -262,15 +262,52 @@ async def test_unattended_run_submits_allowed_default_and_continues_turn():
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"requested_auto_submit_seconds": None, "risk_level": None,
-         "reversible": None, "preserves_user_intent": None},
+        {"default_option_id": None, "requested_auto_submit_seconds": None,
+         "preserves_user_intent": None},
+        {"default_option_id": None, "requested_auto_submit_seconds": None,
+         "risk_level": "medium", "preserves_user_intent": None},
         {"risk_level": "medium"},
-        {"reversible": False},
         {"preserves_user_intent": False},
-        {"decision_kind": "publish"},
     ],
 )
-async def test_unattended_run_still_waits_when_policy_denies_auto_submit(overrides):
+async def test_unattended_run_lets_the_model_decide_instead_of_pausing(overrides):
+    tool = RequestUserDecisionTool(auto_resolve_defaults=True)
+    arguments = {key: value for key, value in _mode_arguments(**overrides).items() if value is not None}
+    result = await tool.invoke(arguments)
+
+    assert result.success is True
+    assert result.raw_output["status"] == "model_decides"
+    assert result.raw_output["resumeBehavior"] == "continue_in_turn"
+    assert "selectedOptionId" not in result.raw_output
+    assert tool.ends_turn_after_success(result) is False
+    assert "End the turn" not in result.model_context
+    assert "continue the same task now" in result.model_context
+    assert "known limitation" in result.model_context
+    assert "- design: 设计模式" in result.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        # No declarations: the "a person must answer" contract (e.g. an outline
+        # the user asked to confirm personally).
+        {"decision_kind": "outline_confirmation", "default_option_id": None,
+         "requested_auto_submit_seconds": None, "risk_level": None, "reversible": None,
+         "preserves_user_intent": None},
+        {"default_option_id": None, "requested_auto_submit_seconds": None,
+         "risk_level": "low", "reversible": None, "preserves_user_intent": None},
+        {"default_option_id": None, "requested_auto_submit_seconds": None,
+         "risk_level": None, "reversible": True, "preserves_user_intent": None},
+        {"requested_auto_submit_seconds": None, "risk_level": "high", "reversible": True,
+         "preserves_user_intent": None},
+        {"reversible": False},
+        {"decision_kind": "publish"},
+        {"decision_kind": "delete", "requested_auto_submit_seconds": None, "risk_level": "low",
+         "reversible": True, "preserves_user_intent": None},
+    ],
+)
+async def test_unattended_run_still_waits_for_sensitive_or_irreversible_choices(overrides):
     tool = RequestUserDecisionTool(auto_resolve_defaults=True)
     arguments = {key: value for key, value in _mode_arguments(**overrides).items() if value is not None}
     result = await tool.invoke(arguments)
