@@ -265,6 +265,30 @@ box-agent --resume report-work --task "design"
 ACP and the Python SDK leave `auto_resolve_decisions` off; their hosts render
 the card and own the countdown.
 
+#### Task status and exit code
+
+`RunResult.execution_result` holds the last `report_execution_result` the model
+submitted and the tool accepted in that run (its `raw_output`), or `None`. A
+rejected report (for example `completed` without evidence) never counts. It is
+the model's own verdict; `status` only says how the run ended.
+
+CLI `--task --json` combines both, and the self-report can only downgrade:
+
+| Situation | `runStatus` | `completed` | Exit code |
+|---|---|---|---|
+| Execution error | `error` | false | 1 |
+| Waiting for a user answer | `waiting_for_user` | false | 0 |
+| Model reported `blocked` / `needs_input` | `blocked` / `needs_input` | false | 0 |
+| Otherwise (reported `completed`, or no report) | `completed` | true | 0 |
+
+The last report across goal-autopilot continuations wins. `--json` adds
+`executionResult` with its `outcome`, `summary`, `knownLimitations` and
+`questions` (or `null`), and stderr names the reported status and summary.
+Only an execution error exits non-zero, so a caller's `set -e`, `&&` or CI
+step keeps going with whatever was delivered; read `runStatus` / `completed`
+to tell an unfinished task apart. ACP keeps its existing `_meta.runStatus`; hosts read the same report from the
+tool's `rawOutput`.
+
 `SessionLog.open_or_create(..., prepare_resume=False)` lets shared session
 preparation validate current Skill sources before repairing interrupted calls.
 `SessionOptions.resume_session_log` enables this ordering. CLI restores strictly;

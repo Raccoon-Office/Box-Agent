@@ -228,6 +228,10 @@ class RunResult:
     usage: Mapping[str, int] = field(default_factory=dict)
     artifacts: tuple[Mapping[str, Any], ...] = ()
     error: Mapping[str, Any] | None = None
+    # The last ``report_execution_result`` the model submitted in this run
+    # (its ``raw_output``), or None. ``status`` says how the run ended; this
+    # says whether the model itself judged the task completed or blocked.
+    execution_result: Mapping[str, Any] | None = None
     termination_kind: TerminationKind = field(init=False)
 
     def __post_init__(self) -> None:
@@ -244,6 +248,10 @@ class RunResult:
         )
         if self.error is not None:
             object.__setattr__(self, "error", MappingProxyType(dict(self.error)))
+        if self.execution_result is not None:
+            object.__setattr__(
+                self, "execution_result", MappingProxyType(dict(self.execution_result)),
+            )
 
     def to_dict(self) -> dict[str, Any]:
         """Return the JSON-compatible terminal result."""
