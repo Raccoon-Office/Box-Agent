@@ -59,15 +59,21 @@ function trackRepairProgress(reportDir, deckPath, quality, correctionUsed = fals
   return progress;
 }
 
+// How to hand off once repairs stop. Every stop path uses this, so a missing
+// requested PPTX is always exported (or reported blocked) before any partial.
+function draftEnding(pptxPending) {
+  if (pptxPending) {
+    // The requested PPTX was never produced: a draft only exists once it is exported.
+    return "The requested PPTX has not been produced yet: export the existing HTML draft with the existing-HTML route (check_html_export_env.js, html_to_editable_pptx.js, validate_pptx_package.py). Only when that creates a valid PPTX, report execution outcome partial with the affected pages as known limitations. If that export fails, the requested format was not delivered: report blocked with the export error.";
+  }
+  return "Retain the existing HTML/PPTX as an explicitly degraded editable draft, report execution outcome partial with the affected pages as known limitations, and do not report blocked: the deliverable exists.";
+}
+
 function draftNext(progress, pptxPending) {
   const why = !progress ? "The design correction was already used or failed for this plan."
     : !progress.improving ? "The last repair did not reduce the confirmed defects."
     : `The ${progress.max_rounds} wording repair rounds are used.`;
-  if (pptxPending) {
-    // The requested PPTX was never produced: a draft only exists once it is exported.
-    return `${why} Stop repairing. The requested PPTX has not been produced yet: export the existing HTML draft with the existing-HTML route (check_html_export_env.js, html_to_editable_pptx.js, validate_pptx_package.py). Only when that creates a valid PPTX, report execution outcome partial with the affected pages as known limitations. If that export fails, the requested format was not delivered: report blocked with the export error.`;
-  }
-  return `${why} Stop repairing: retain the existing HTML/PPTX as an explicitly degraded editable draft, report execution outcome partial with the affected pages as known limitations, and do not report blocked: the deliverable exists.`;
+  return `${why} Stop repairing. ${draftEnding(pptxPending)}`;
 }
 
 function correctionNext(quality, correctionUsed = false, progress = null, { pptxPending = false } = {}) {
@@ -78,9 +84,9 @@ function correctionNext(quality, correctionUsed = false, progress = null, { pptx
     return `The design correction was already used; keep the layout. Wording repair round ${progress.round + 1} of ${progress.max_rounds}: shorten or rephrase only the overflowing or truncated text on pages ${pages} with apply_deck_patch.js, keeping meaning, conditions, palette and layout, then finalize again. Continue only while the confirmed defect count keeps falling.`;
   }
   if (progress && !progress.repair_allowed) {
-    return `Wording repairs stopped reducing these defects. Do not patch wording again: run design_plan.js correct design_input.json --pages ${pages} with these visual defects, then accept, apply, refill affected content against the outline and finalize once. If defects remain after that, report partial and retain an explicitly degraded draft.`;
+    return `Wording repairs stopped reducing these defects. Do not patch wording again: run design_plan.js correct design_input.json --pages ${pages} with these visual defects, then accept, apply, refill affected content against the outline and finalize once. If correction is unavailable or fails, stop repairing. ${draftEnding(pptxPending)}`;
   }
-  return `If wording alone can resolve these defects without losing meaning or conditions, apply one content-only patch and finalize again. Otherwise run design_plan.js correct design_input.json --pages ${pages} with these visual defects, then accept, apply, refill affected content against the outline and finalize once. If correction is unavailable, already used, or still fails, follow the next finalization's wording-repair instruction; when it says to stop, report partial and retain an explicitly degraded draft. Do not report completed or visual checks passed.`;
+  return `If wording alone can resolve these defects without losing meaning or conditions, apply one content-only patch and finalize again. Otherwise run design_plan.js correct design_input.json --pages ${pages} with these visual defects, then accept, apply, refill affected content against the outline and finalize once. If correction is unavailable, already used, or still fails, follow the next finalization's wording-repair instruction; when it says to stop, report partial or blocked exactly as its hand-off instruction directs. Do not report completed or visual checks passed.`;
 }
 
 module.exports = { renderQuality, correctionNext, trackRepairProgress, MAX_WORDING_REPAIR_ROUNDS };

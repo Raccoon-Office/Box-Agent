@@ -165,9 +165,16 @@ const r=require(process.argv[2]+'/scripts/render_quality.js');
 const bad={ok:false,issues:[{page:2,kind:'text_overflow',detail:'d'}],affected_pages:[2]};
 const stop={repair_allowed:false,improving:false,max_rounds:3};
 console.log(JSON.stringify({missing:r.correctionNext(bad,true,stop,{pptxPending:true}),
-  delivered:r.correctionNext(bad,true,stop)}));
+  delivered:r.correctionNext(bad,true,stop),
+  // Wording stopped before the design correction was used.
+  preMissing:r.correctionNext(bad,false,stop,{pptxPending:true}),
+  preDelivered:r.correctionNext(bad,false,stop)}));
 ''')
-    assert 'has not been produced' in data['missing']
-    assert 'html_to_editable_pptx.js' in data['missing'] and 'report blocked' in data['missing']
-    assert 'the deliverable exists' not in data['missing']
-    assert 'the deliverable exists' in data['delivered']
+    for missing in (data['missing'], data['preMissing']):
+        assert 'has not been produced' in missing
+        assert 'html_to_editable_pptx.js' in missing and 'report blocked' in missing
+        assert 'the deliverable exists' not in missing
+    for delivered in (data['delivered'], data['preDelivered']):
+        assert 'outcome partial' in delivered and 'the deliverable exists' in delivered
+        assert 'has not been produced' not in delivered
+    assert 'design_plan.js correct' in data['preMissing']
