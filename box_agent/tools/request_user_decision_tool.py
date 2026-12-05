@@ -66,7 +66,9 @@ class RequestUserDecisionTool(Tool):
             "Prefer progress over waiting: when one option safely continues the user's explicit "
             "request, put that recommended option first, set it as the default, and request a "
             "30 second timeout. When the user's preference is unknown and must be chosen by "
-            "the user, omit the default and timeout to wait for a manual response. Calls that "
+            "the user, omit the default, timeout and safety declarations to wait for a manual "
+            "response; in unattended runs, a choice declared low or medium risk and reversible "
+            "without a timeout is made by the model instead of stopping the task. Calls that "
             "request a timeout must supply the default, risk, reversibility, "
             "and intent-preservation declarations; the runtime will deny automatic submission "
             "for sensitive or unsafe choices. If the model can "
@@ -334,13 +336,15 @@ class RequestUserDecisionTool(Tool):
     ) -> bool:
         """Whether an unattended run must stop for a person rather than decide.
 
-        Sensitive kinds, a declared high risk and a declared irreversible choice
-        wait; every other choice is the model's to make so the task keeps going.
+        Omitting the safety declarations is the contract for "a person must
+        answer" (for example an outline the user asked to confirm), so only a
+        non-sensitive choice explicitly declared low/medium risk and reversible
+        is the model's to make; everything else still waits.
         """
         return (
             decision_kind in _FORBIDDEN_AUTO_SUBMIT_KINDS
-            or risk_level == "high"
-            or reversible is False
+            or risk_level not in {"low", "medium"}
+            or reversible is not True
         )
 
     @staticmethod

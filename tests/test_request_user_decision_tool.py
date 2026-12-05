@@ -262,8 +262,10 @@ async def test_unattended_run_submits_allowed_default_and_continues_turn():
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"requested_auto_submit_seconds": None, "risk_level": None,
-         "reversible": None, "preserves_user_intent": None},
+        {"default_option_id": None, "requested_auto_submit_seconds": None,
+         "preserves_user_intent": None},
+        {"default_option_id": None, "requested_auto_submit_seconds": None,
+         "risk_level": "medium", "preserves_user_intent": None},
         {"risk_level": "medium"},
         {"preserves_user_intent": False},
     ],
@@ -288,12 +290,21 @@ async def test_unattended_run_lets_the_model_decide_instead_of_pausing(overrides
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"requested_auto_submit_seconds": None, "risk_level": "high", "reversible": None,
+        # No declarations: the "a person must answer" contract (e.g. an outline
+        # the user asked to confirm personally).
+        {"decision_kind": "outline_confirmation", "default_option_id": None,
+         "requested_auto_submit_seconds": None, "risk_level": None, "reversible": None,
+         "preserves_user_intent": None},
+        {"default_option_id": None, "requested_auto_submit_seconds": None,
+         "risk_level": "low", "reversible": None, "preserves_user_intent": None},
+        {"default_option_id": None, "requested_auto_submit_seconds": None,
+         "risk_level": None, "reversible": True, "preserves_user_intent": None},
+        {"requested_auto_submit_seconds": None, "risk_level": "high", "reversible": True,
          "preserves_user_intent": None},
         {"reversible": False},
         {"decision_kind": "publish"},
-        {"decision_kind": "delete", "requested_auto_submit_seconds": None, "risk_level": None,
-         "reversible": None, "preserves_user_intent": None},
+        {"decision_kind": "delete", "requested_auto_submit_seconds": None, "risk_level": "low",
+         "reversible": True, "preserves_user_intent": None},
     ],
 )
 async def test_unattended_run_still_waits_for_sensitive_or_irreversible_choices(overrides):
