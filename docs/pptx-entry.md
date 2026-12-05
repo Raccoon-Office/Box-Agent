@@ -5,11 +5,15 @@
 | 用户模式 | 内部 Skill | 默认交付 |
 |---|---|---|
 | 快速模式 | `ppt-fast` | 沿用原主题、版式和编辑流程；请求 PPTX 时导出文件 |
-| 设计模式：新建 PPTX | `sn-ppt-design-entry` → `sn-ppt-design-story` → `sn-ppt-dsl` | 0.6.8 原生 PPTX，由写稿模型审阅最终页面 |
+| 设计模式：新建 PPTX | `sn-ppt-design-entry` → `sn-ppt-design-story` → `sn-ppt-dsl` | 0.6.10 原生 PPTX，由写稿模型审阅最终页面 |
 | 设计模式：明确需要静态 HTML 或继续旧网页任务 | `sn-ppt-entry` → `sn-ppt-story` → `sn-ppt-standard` | 静态 HTML 和 PPTX |
 | 设计模式：动态 | `sn-ppt-entry` → `sn-ppt-story` → `sn-ppt-dazzle` | 带动效的 HTML，不是原生 PowerPoint 动画 |
 
-新建 PowerPoint 采用 0.6.8。作者在大纲中确定短标题、主图用途与来源。PDF 附件可以按编号取图，也可以连同图注裁切。项目目录中的逐页 XML 生成 PPTX 后，作者用 `inspect_images` 的 `native` 模式查看实际页面。局部修改后复查受影响的页，交付链接指向当次审过的文件。重发沿用同一链接。冻结来源和客户端适配记录在 `presentation-design/source.json`。
+新建 PowerPoint 采用 0.6.10。作者在大纲中确定短标题、主图用途与来源。PDF 附件可以按编号取图，也可以连同图注裁切。项目目录中的逐页 XML 生成 PPTX 后，作者用 `inspect_images` 的 `native` 模式查看实际页面。局部修改后复查受影响的页，交付链接指向当次审过的文件。重发沿用同一链接。冻结来源和客户端适配记录在 `presentation-design/source.json`。
+
+0.6.10 在同一份研究报告中核对现行事实、来源口径和品牌视觉依据；已下载的 HTML/HTM 可用 Entry 的 `parse_user_docs.py` 提取静态正文。用户未指定页数时，Entry 保持 `page_count=null`，由 Story 按任务确定篇幅；完整推广稿通常从约 20 页起稿，短稿、报告和用户指定页数按各自要求安排，默认不加附录。
+
+Story 在唯一大纲中安排章节、逐页内容与整册设计。采用分章结构时，目录和章节页复用同一章节表的编号、名称与顺序。适合图像表达的封面和章节页优先使用背景图，章节可复用素材；原生半透明或渐变蒙版保护上层文字，重点结论和数据保留原生文本层级。只要求大纲或设计方案时停在 Story，不自动生图或制作 PPTX。
 
 以下 HTML 交付规则适用于明确要求网页或继续既有网页项目的任务。Standard 自带静态页面与 PPTX exporter，
 保留源代码模块结构及字体许可。
