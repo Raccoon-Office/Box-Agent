@@ -1,9 +1,17 @@
-"""Recognize literal PDF dictionary keys in static Python shell payloads.
+"""Recognize Python string literals in shell payloads that are not file paths.
 
-Only reader-derived pypdf/PyPDF2 objects are recognized. Real path strings,
-unknown mappings, shell expansions and programs whose bindings are ambiguous
-remain visible to the existing permission checks. The executed command is
-never changed; callers receive a same-length view for path inspection only.
+Two kinds are masked:
+
+* PDF dictionary keys read from pypdf/PyPDF2 reader-derived objects. Real
+  path strings, unknown mappings, shell expansions and programs whose bindings
+  are ambiguous remain visible to the existing permission checks.
+* Literals whose own syntax rules out a filesystem path: XML/HTML markup
+  (OOXML ``PartName="/ppt/..."`` attributes) and queries passed to ``xpath``. Markup stays visible in any program that
+  can run a shell, start a process or evaluate code, since the literal may
+  reach such a call through a variable.
+
+The executed command is never changed; callers receive a same-length view for
+path inspection only.
 """
 from __future__ import annotations
 
@@ -170,10 +178,110 @@ def _key_spans(code):
         visitor.visit(tree)
     except RecursionError:
         return []
+    return _spans(code, visitor.keys)
+
+
+def _spans(code, nodes):
     lines = code.splitlines(keepends=True)
     def offset(line, column):
         return sum(map(len, lines[:line - 1])) + len(lines[line - 1].encode('utf-8')[:column].decode('utf-8'))
-    return [(offset(n.lineno, n.col_offset), offset(n.end_lineno, n.end_col_offset)) for n in visitor.keys]
+    return [(offset(n.lineno, n.col_offset), offset(n.end_lineno, n.end_col_offset)) for n in nodes]
+
+
+# Methods whose first argument is an XPath query, never a filesystem path.
+# ElementTree ``find*`` is left out: absolute ElementPath queries are invalid
+# there, and other libraries use the same names for real paths (fsspec).
+_QUERY_METHODS = {"xpath"}
+# Names that run a shell, start a process or execute generated code. A program
+# that mentions any of them keeps its markup literals visible, because a
+# literal assigned to a variable may reach such a call later.
+_EXECUTING_NAMES = {"system", "popen", "Popen", "check_call", "check_output", "getoutput",
+                    "getstatusoutput", "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv",
+                    "spawnve", "spawnvp", "spawnvpe", "posix_spawn", "posix_spawnp", "execl",
+                    "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe",
+                    "startfile", "create_subprocess_shell", "create_subprocess_exec",
+                    *_DYNAMIC_CALLS}
+_EXECUTING_MODULES = {"subprocess", "pty", "pexpect", "sh", "plumbum", "importlib", "runpy",
+                      "ctypes", "commands", "multiprocessing", "concurrent"}
+
+
+def _text(node):
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
+def _is_markup(node):
+    if _text(node):
+        return node.value.lstrip().startswith("<")
+    if isinstance(node, ast.JoinedStr) and node.values and _text(node.values[0]):
+        return node.values[0].value.lstrip().startswith("<")
+    return False
+
+
+def _simple_expression(node):
+    if isinstance(node, (ast.Name, ast.Constant)):
+        return True
+    if isinstance(node, ast.Attribute):
+        return _simple_expression(node.value)
+    return isinstance(node, ast.Subscript) and _simple_expression(node.value) and _simple_expression(node.slice)
+
+
+def _may_execute(tree):
+    """Whether the program can hand a string to a shell, a process or eval."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(item.name.split(".")[0] in _EXECUTING_MODULES for item in node.names):
+                return True
+        elif isinstance(node, ast.ImportFrom):
+            if (node.module or "").split(".")[0] in _EXECUTING_MODULES:
+                return True
+            if any(item.name in _EXECUTING_NAMES or item.name == "*" for item in node.names):
+                return True
+        elif isinstance(node, ast.Name) and node.id in _EXECUTING_NAMES:
+            return True
+        elif isinstance(node, ast.Attribute) and node.attr in _EXECUTING_NAMES:
+            return True
+    return False
+
+
+class _NonPathLiterals(ast.NodeVisitor):
+    def __init__(self, markup):
+        self.markup = markup
+        self.literals = []
+
+    def visit_Call(self, node):
+        f = node.func
+        if isinstance(f, ast.Attribute) and f.attr in _QUERY_METHODS and node.args and _text(node.args[0]):
+            self.literals.append(node.args[0])
+        self.generic_visit(node)
+
+    def visit_Constant(self, node):
+        if self.markup and _is_markup(node):
+            self.literals.append(node)
+
+    def visit_JoinedStr(self, node):
+        values = [v.value for v in node.values if isinstance(v, ast.FormattedValue)]
+        if self.markup and _is_markup(node) and all(_simple_expression(v) for v in values):
+            self.literals.append(node)
+            return
+        # Before Python 3.12 the literal parts of an f-string carry the
+        # position of the whole f-string, so only the expressions are visited.
+        for value in values:
+            self.visit(value)
+
+
+def _literal_spans(code):
+    if len(code) > 65536:
+        return []
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError):
+        return []
+    visitor = _NonPathLiterals(markup=not _may_execute(tree))
+    try:
+        visitor.visit(tree)
+    except RecursionError:
+        return []
+    return _spans(code, visitor.literals)
 
 
 def _python_invocation(invocation, inspection):
@@ -225,11 +333,12 @@ def _python_sources(command):
         yield start, command[start:start + end.start()]
 
 
-def mask_python_pdf_keys(command: str) -> str:
-    """Mask only proven PDF dictionary-name literals for path scanners."""
+def mask_python_non_path_literals(command: str) -> str:
+    """Mask Python literals that are proven not to be filesystem paths."""
     if "python" not in command.lower():
         return command
-    spans = [(start + a, start + b) for start, code in _python_sources(command) for a, b in _key_spans(code)]
+    spans = [(start + a, start + b) for start, code in _python_sources(command)
+             for a, b in (*_key_spans(code), *_literal_spans(code))]
     for start, end in sorted(set(spans), reverse=True):
         command = command[:start] + ' ' * (end - start) + command[end:]
     return command

@@ -21,12 +21,12 @@ from .shell_inspection import (
     ShellInvocation,
     ShellRedirection,
     inspect_shell_command,
-    mask_heredoc_bodies,
+    mask_data_heredoc_bodies,
     mask_openssl_subject_args,
     mask_readonly_awk_programs,
     mask_readonly_sed_programs,
 )
-from .python_shell_inspection import mask_python_pdf_keys
+from .python_shell_inspection import mask_python_non_path_literals
 
 from box_agent.user_paths import state_path
 from box_agent.resource_paths import bundled_resource_dir
@@ -1098,7 +1098,7 @@ def _command_has_unsafe_paths(command: str, workspace_dir: str | None) -> bool:
         mask_openssl_subject_args(
             mask_readonly_awk_programs(
                 mask_readonly_sed_programs(
-                    mask_python_pdf_keys(mask_heredoc_bodies(cleaned))
+                    mask_python_non_path_literals(mask_data_heredoc_bodies(cleaned))
                 )
             )
         ),
@@ -1146,7 +1146,7 @@ def detect_scope_escape(
         mask_openssl_subject_args(
             mask_readonly_awk_programs(
                 mask_readonly_sed_programs(
-                    mask_python_pdf_keys(mask_heredoc_bodies(command))
+                    mask_python_non_path_literals(mask_data_heredoc_bodies(command))
                 )
             )
         ),

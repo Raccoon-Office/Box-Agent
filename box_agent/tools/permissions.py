@@ -37,12 +37,12 @@ from .safety import _SED_SUBST_RE as _SAFETY_SED_SUBST_RE
 from .safety import builtin_skill_write_error
 from .shell_inspection import (
     inspect_shell_command,
-    mask_heredoc_bodies,
+    mask_data_heredoc_bodies,
     mask_openssl_subject_args,
     mask_readonly_awk_programs,
     mask_readonly_sed_programs,
 )
-from .python_shell_inspection import mask_python_pdf_keys
+from .python_shell_inspection import mask_python_non_path_literals
 
 if TYPE_CHECKING:
     from box_agent.config import Config
@@ -602,15 +602,16 @@ class GrantStore:
 # Absolute paths: a leading '/' followed by chars that are plausibly part of a
 # real filesystem path. We exclude shell/regex metacharacters (`<>$(){};|&`) so
 # that fragments embedded in `sed`/HTML/redirects do not get mis-extracted as
-# paths (e.g. `/<strong>$1<\/strong>/g`). Backslash is also excluded; real
-# POSIX paths never need a `\X` escape inside the path literal.
+# paths (e.g. `/<strong>$1<\/strong>/g`). Backslash is also excluded except
+# for a shell-escaped space (`Application\ Support`), which stays part of the
+# path and is unescaped after matching.
 #
 # Prefix `["\']` may anchor a path (e.g. `cp "/tmp/a"`), but only when it is
 # an *opening* quote — a closing quote after `"$VAR"` / `"${VAR}"` followed by
 # `/slide-*.png` would otherwise produce a phantom `/slide-*.png` absolute
 # path. The negative lookbehind `(?<![\w}])` enforces that the quote is not
 # preceded by a word char or `}` (variable close).
-_ABS_PATH_RE = re.compile(r'(?:^|\s|(?<![\w}])["\'])(\/[^\s"\'\\<>$(){};|&]+)')
+_ABS_PATH_RE = re.compile(r'(?:^|\s|(?<![\w}])["\'])(\/(?:[^\s"\'\\<>$(){};|&]|\\ )+)')
 _TILDE_PATH_RE = re.compile(r'(?:^|\s|["\';=])(~(?:/[^\s"\'\\;|&]*)?)')
 _HOME_VAR_RE = re.compile(r'\$(?:HOME\b|\{HOME\})((?:/[^\s"\'\\;|&]*)?)')
 _SHELL_PATH_ASSIGNMENT_RE = re.compile(
@@ -898,7 +899,7 @@ def extract_absolute_paths(
     # Strip sed/perl substitution expressions first so the regex bodies don't
     # get mis-parsed as absolute paths (e.g. the `/g` flag at the end of
     # `sed 's|a|b|g'` or the literal `/` delimiters in `s/foo/bar/`).
-    command = mask_heredoc_bodies(command)
+    command = mask_data_heredoc_bodies(command)
     command = expand_inline_shell_path_variables(command, environment=environment)
     # Normalize shell tokens such as `"/abs/root"/slide-*.png` into one
     # quoted path before the quote-aware extractor runs. Otherwise consuming
@@ -914,7 +915,7 @@ def extract_absolute_paths(
         " ",
         mask_openssl_subject_args(
             mask_readonly_awk_programs(
-                mask_readonly_sed_programs(mask_python_pdf_keys(command))
+                mask_readonly_sed_programs(mask_python_non_path_literals(command))
             )
         ),
     )
@@ -951,7 +952,7 @@ def extract_absolute_paths(
     sanitized = _REDIRECT_RE.sub(lambda m: m.group(1) + " ", sanitized)
 
     for m in _ABS_PATH_RE.finditer(sanitized):
-        p = m.group(1).rstrip(";")
+        p = m.group(1).replace("\\ ", " ").rstrip(";")
         if p in ("/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr"):
             continue
         # Drop bare system roots that almost certainly came from shell
