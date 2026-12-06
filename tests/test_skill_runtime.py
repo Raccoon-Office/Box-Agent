@@ -1247,3 +1247,38 @@ def test_prepare_auto_loaded_skills_keeps_builder_injection_hook() -> None:
         "names": ["skill"],
         "include_disabled": True,
     }
+
+
+def test_cli_shell_python_is_available_when_sandbox_disabled(tmp_path: Path) -> None:
+    from box_agent.tools.safety import detect_dangerous_command, trusted_runtime_executable_references
+
+    shell_python = tmp_path / "python-runtime" / "bin" / "python3"
+    _make_executable(shell_python)
+
+    ctx = build_skill_runtime_context(
+        sandbox_mode=False,
+        shell_python_path=shell_python,
+        node_runtime_root=tmp_path / "missing-node",
+    )
+
+    python = ctx.get("python")
+    assert python.status == "available"
+    assert python.provider == "box_agent"
+    assert ctx.env()["BOX_AGENT_PYTHON"] == str(shell_python)
+    assert ctx.env()["BOX_AGENT_PYTHON3"] == str(shell_python)
+    assert "BOX_AGENT_SANDBOX_PYTHON" not in ctx.env()
+    trusted = trusted_runtime_executable_references(ctx.env())
+    assert detect_dangerous_command(
+        "${BOX_AGENT_PYTHON:-python3} --version",
+        trusted_executable_references=trusted,
+    ) is None
+
+
+def test_python_runtime_stays_missing_when_sandbox_disabled_without_shell_python(tmp_path: Path) -> None:
+    ctx = build_skill_runtime_context(
+        sandbox_mode=False,
+        node_runtime_root=tmp_path / "missing-node",
+    )
+    python = ctx.get("python")
+    assert python.status == "missing"
+    assert "BOX_AGENT_PYTHON" not in ctx.env()

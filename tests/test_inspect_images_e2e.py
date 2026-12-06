@@ -272,6 +272,7 @@ async def test_native_eviction_edits_oldest_inspection_in_place_and_replays_iden
     assert receipt.splitlines() == [
         "Image files read:",
         *(str(tmp_path / name) for name in filenames[:5]),
+        "Mode: native image input; this tool produced no OCR or textual descriptions.",
         "See the next message for the image content.",
     ]
     attachment = inspected[index + 1]

@@ -222,7 +222,11 @@ class ImageInspectionTool(Tool):
             blocks = self._content_blocks(images, instruction=normalized_instruction, native=True)
             image_metadata = self._image_metadata(images, detailed=True)
             paths = "\n".join(image["absolute_path"] for image in images)
-            receipt = f"Image files read:\n{paths}\nSee the next message for the image content."
+            receipt = (
+                f"Image files read:\n{paths}\n"
+                "Mode: native image input; this tool produced no OCR or textual descriptions.\n"
+                "See the next message for the image content."
+            )
             return ToolResult(
                 success=True,
                 content=receipt,

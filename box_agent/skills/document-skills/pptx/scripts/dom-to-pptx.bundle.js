@@ -13169,8 +13169,10 @@
               textObj.options.indentLevel = textObj.options.indentLevel || opts.indentLevel;
               textObj.options.paraSpaceBefore = textObj.options.paraSpaceBefore || opts.paraSpaceBefore;
               textObj.options.paraSpaceAfter = textObj.options.paraSpaceAfter || opts.paraSpaceAfter;
-              paragraphPropXml = genXmlParagraphProperties(textObj, false);
-              strSlideXml += paragraphPropXml.replace('<a:pPr></a:pPr>', ''); // IMPORTANT: Empty "pPr" blocks will generate needs-repair/corrupt msg
+              if (idx === 0) {
+                  paragraphPropXml = genXmlParagraphProperties(textObj, false);
+                  strSlideXml += paragraphPropXml.replace('<a:pPr></a:pPr>', ''); // Only one pPr is valid in a paragraph.
+              }
               // C: Inherit any main options (color, fontSize, etc.)
               // NOTE: We only pass the text.options to genXmlTextRun (not the Slide.options),
               // so the run building function cant just fallback to Slide.color, therefore, we need to do that here before passing options below.
@@ -64002,7 +64004,7 @@
         showCatName: ['pie', 'donut'].includes(spec.type) && showValues,
         showPercent: false,
         dataLabelColor: text,
-        dataLabelFormatCode: '0.##',
+        dataLabelFormatCode: spec.series.every(item => item.values.every(Number.isInteger)) ? '0' : '0.##',
         dataLabelPosition: ['bar', 'column'].includes(spec.type) ? 'outEnd' : undefined,
         catAxisLabelFontFace: bodyFont,
         catAxisLabelFontSize: 10,
@@ -64013,11 +64015,12 @@
         catAxisLineColor: border,
         valAxisLineColor: border,
         valGridLine: { color: border, transparency: 35 },
-        chartColors,
+        chartColors: spec.series.length === 1 && ['bar', 'column'].includes(spec.type) && spec.style_profile === 'cool-ordinal'
+          ? [chartColors[0]] : chartColors,
         showCatAxisTitle: false,
         showValAxisTitle: false,
         showBorder: false,
-        varyColors: spec.series.length === 1 && ['bar', 'column'].includes(spec.type),
+        varyColors: spec.series.length === 1 && spec.style_profile !== 'cool-ordinal' && ['bar', 'column'].includes(spec.type),
         showLine: ['line', 'area', 'radar'].includes(spec.type),
         lineSize: spec.reading_mode === 'editorial' ? 1.5 : 2.5,
         showMarker: ['line', 'area'].includes(spec.type),
@@ -64027,6 +64030,22 @@
         barGrouping: spec.stacked === 'on' ? 'stacked' : 'clustered',
         fontFace: displayFont,
       };
+      if (spec.type === 'bar') {
+        options.catAxisOrientation = 'maxMin';
+        options.catAxisCrossesAt = 'max';
+        options.valAxisLabelPos = 'nextTo';
+        const canvas = chartRoot.querySelector('[data-chart-canvas]');
+        const chart = canvas && window.echarts?.getInstanceByDom(canvas);
+        const valueScale = chart?.getModel()?.getComponent('xAxis')?.axis?.scale;
+        const extent = valueScale?.getExtent();
+        if (Array.isArray(extent) && extent.length === 2 && extent.every(Number.isFinite) && extent[1] > extent[0]) {
+          options.valAxisMinVal = extent[0];
+          options.valAxisMaxVal = extent[1];
+          const ticks = valueScale.getTicks();
+          const unit = ticks.length > 1 ? ticks[1].value - ticks[0].value : 0;
+          if (Number.isFinite(unit) && unit > 0) options.valAxisMajorUnit = unit;
+        }
+      }
       Object.keys(options).forEach((key) => {
         if (options[key] === undefined) delete options[key];
       });
@@ -64612,6 +64631,12 @@
             const mb = parseFloat(liStyle.marginBottom) || 0;
             if (mt > 0) ptBefore = mt * 0.75 * config.scale;
             if (mb > 0) ptAfter = mb * 0.75 * config.scale;
+            if (style.display === 'flex' && style.flexDirection === 'column' && index < liChildren.length - 1) {
+              const nextStyle = window.getComputedStyle(liChildren[index + 1]);
+              const gap = (parseFloat(style.rowGap) || 0) + (parseFloat(liStyle.paddingBottom) || 0)
+                + (parseFloat(nextStyle.paddingTop) || 0);
+              ptAfter += gap * 0.75 * config.scale;
+            }
           }
 
           if (ptBefore > 0) parts[0].options.paraSpaceBefore = ptBefore;
@@ -65095,7 +65120,7 @@
             valign: textPayload.valign,
             margin: textPayload.margin,
             rotate: rotation,
-            wrap: true,
+            wrap: !/^(nowrap|pre)$/.test(style.whiteSpace),
             autoFit: true,
             vert: writingModeVert,
           },
@@ -65209,7 +65234,7 @@
             align: textPayload.align,
             valign: textPayload.valign,
             margin: textPayload.margin,
-            wrap: true,
+            wrap: !/^(nowrap|pre)$/.test(style.whiteSpace),
             autoFit: true,
             vert: writingModeVert,
           };

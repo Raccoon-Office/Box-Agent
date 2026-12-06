@@ -89,3 +89,5 @@ def test_word_skill_resolves_simple_creator_for_builtin_loading():
 
     assert "docx" in {skill.name for skill in loader.filter_by_query("介绍一下李白，存到word文件里")}
     assert str(SCRIPT) in loader.get_skill("docx").content
+    for filename in ("default_styles.json", "default_styles.cjs"):
+        assert str(SCRIPT.with_name(filename)) in loader.get_skill("docx").content

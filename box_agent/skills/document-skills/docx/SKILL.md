@@ -54,11 +54,29 @@ You need raw XML access for: comments, complex formatting, document structure, e
 
 ## Creating a new Word document
 
+### Default formatting (simple and advanced documents)
+
+Unless the user supplies a different template or explicit formatting, apply these defaults to every new document. Preserve existing formatting when editing someone else's document.
+
+- Chinese: 宋体 (`eastAsia`); English, Latin characters, and digits: Times New Roman (`ascii` and `hAnsi`). Set both font mappings explicitly, including in headings; a single Latin font name does not set the Chinese font.
+- Body and headings: black (`000000`), no decorative title border or underline. Use size and bold weight for hierarchy.
+- All paragraphs: 1.5 line spacing. Paragraph spacing is in points:
+
+  | Style | Font size | Before / after | Appearance |
+  | --- | --- | --- | --- |
+  | Body | 12 pt | 0 / 6 pt | Regular, left aligned |
+  | Document title | 22 pt | 0 / 18 pt | Bold, centered |
+  | Heading 1 | 16 pt | 18 / 8 pt | Bold, left aligned |
+  | Heading 2 | 14 pt | 12 / 6 pt | Bold, left aligned |
+  | Heading 3–9 | 12 pt | 8 / 4 pt | Bold, left aligned |
+
+The shared specification is `scripts/default_styles.json`. The simple creator applies it automatically. For advanced documents, use `scripts/default_styles.cjs` and include `styles: defaultWordStyles()` in every `new Document(...)`. Pass this helper's expanded absolute path as the first argument to the scratch `.cjs` generation script; the guide loads it with `require(process.argv[2])`. Keep title and heading styles separate from body text, and keep headings with the next paragraph.
+
 ### Simple text documents (default for brief requests)
 
 For a brief introduction, explanation, note, or summary saved to Word, create a concise document with a title and a few paragraphs. Unless the user requests depth or a longer format, aim for 1–2 pages; a short Chinese introduction usually needs about 600–1,000 Chinese characters. Follow explicit length and content requirements instead of this default. Preserve supplied text in full when the user asks to save it to Word.
 
-Use the bundled creator below. It uses the managed Python environment's `python-docx` dependency, creates an A4 document, checks the package and text, and refuses to overwrite an existing output. This route does not require reading `docx-js.md` or writing a generation script.
+Use the bundled creator below. It uses the managed Python environment's `python-docx` dependency, applies the shared formatting defaults to an A4 document, checks the package and text, and refuses to overwrite an existing output. This route does not require reading `docx-js.md` or writing a generation script. If the user requests other typography, use the advanced route and apply the requested overrides.
 
 1. Prepare the requested text directly. For a familiar historical topic, use established facts and qualify genuine uncertainty. Check dependencies or fonts only after an actual failure or when a requested format needs them.
 2. Use `write_file` to save one small UTF-8 JSON file under `$BOX_AGENT_SCRATCH_DIR` (expanded to its absolute path), with this shape:
@@ -83,7 +101,7 @@ Keep the scope proportional to the request. Covers, contents pages, tables, appe
 For requested tables, images, complex layout, or detailed formatting, use **docx-js** and the workflow below. Use the user's requested scope; the tutorial's examples are API references, not a checklist of features to add.
 
 1. **MANDATORY - READ ENTIRE FILE**: Read [`docx-js.md`](docx-js.md) (~500 lines) completely from start to finish. **NEVER set any range limits when reading this file.** Read the full file content for detailed syntax, critical formatting rules, and best practices before proceeding with document creation.
-2. Save CommonJS generation scripts as `.cjs` under `$BOX_AGENT_SCRATCH_DIR` using Document, Paragraph, TextRun components. Use the managed Node command and module paths from the runtime context. The `.cjs` suffix works even when the script path belongs to a package with `"type": "module"`; do not save `require()` examples as `.js` or rename protected workspace files to recover. Use ESM syntax only when deliberately writing an ESM script.
+2. Save CommonJS generation scripts as `.cjs` under `$BOX_AGENT_SCRATCH_DIR` using Document, Paragraph, TextRun components and the shared default style helper above. Use the managed Node command and module paths from the runtime context, with the helper's absolute path as the script's first argument. The `.cjs` suffix works even when the script path belongs to a package with `"type": "module"`; do not save `require()` examples as `.js` or rename protected workspace files to recover. Use ESM syntax only when deliberately writing an ESM script.
 3. Export as .docx using Packer.toBuffer()
 
 ### Temporary files and recovery

@@ -1,0 +1,23 @@
+{
+  "fonts": {
+    "ascii": "Times New Roman",
+    "hAnsi": "Times New Roman",
+    "eastAsia": "宋体",
+    "cs": "Times New Roman"
+  },
+  "color": "000000",
+  "line_spacing": 1.5,
+  "styles": [
+    {"id": "Normal", "name": "Normal", "size_pt": 12, "space_before_pt": 0, "space_after_pt": 6},
+    {"id": "Title", "name": "Title", "size_pt": 22, "space_before_pt": 0, "space_after_pt": 18},
+    {"id": "Heading1", "name": "Heading 1", "size_pt": 16, "space_before_pt": 18, "space_after_pt": 8},
+    {"id": "Heading2", "name": "Heading 2", "size_pt": 14, "space_before_pt": 12, "space_after_pt": 6},
+    {"id": "Heading3", "name": "Heading 3", "size_pt": 12, "space_before_pt": 8, "space_after_pt": 4},
+    {"id": "Heading4", "name": "Heading 4", "size_pt": 12, "space_before_pt": 8, "space_after_pt": 4},
+    {"id": "Heading5", "name": "Heading 5", "size_pt": 12, "space_before_pt": 8, "space_after_pt": 4},
+    {"id": "Heading6", "name": "Heading 6", "size_pt": 12, "space_before_pt": 8, "space_after_pt": 4},
+    {"id": "Heading7", "name": "Heading 7", "size_pt": 12, "space_before_pt": 8, "space_after_pt": 4},
+    {"id": "Heading8", "name": "Heading 8", "size_pt": 12, "space_before_pt": 8, "space_after_pt": 4},
+    {"id": "Heading9", "name": "Heading 9", "size_pt": 12, "space_before_pt": 8, "space_after_pt": 4}
+  ]
+}

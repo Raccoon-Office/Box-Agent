@@ -10,8 +10,17 @@ Save the CommonJS examples in this guide as a `.cjs` script under `$BOX_AGENT_SC
 Assumes docx is already installed globally
 If not installed: `npm install -g docx`
 
+Use the bundled `scripts/default_styles.cjs` helper for every new document. Pass its expanded absolute path from the loaded skill as the first argument to your `.cjs` script, for example:
+
+```bash
+node "$BOX_AGENT_SCRATCH_DIR/create-document.cjs" "/absolute/skill/docx/scripts/default_styles.cjs"
+```
+
+Use the managed Node command and actual helper path from the runtime/skill context. The helper resolves its shared JSON relative to itself, so it works from any workspace, including ESM packages. The examples below read that helper path from `process.argv[2]`.
+
 ```javascript
 const fs = require('node:fs');
+const { defaultWordStyles } = require(process.argv[2]);
 const { Document, Packer, Paragraph, TextRun, Table, TableRow, TableCell, ImageRun, Media, 
         Header, Footer, AlignmentType, PageOrientation, LevelFormat, ExternalHyperlink, 
         InternalHyperlink, TableOfContents, HeadingLevel, BorderStyle, WidthType, TabStopType, 
@@ -19,7 +28,7 @@ const { Document, Packer, Paragraph, TextRun, Table, TableRow, TableCell, ImageR
         FootnoteReferenceRun, Footnote, PageBreak } = require('docx');
 
 // Create & Save
-const doc = new Document({ sections: [{ children: [/* content */] }] });
+const doc = new Document({ styles: defaultWordStyles(), sections: [{ children: [/* content */] }] });
 Packer.toBuffer(doc).then(buffer => fs.writeFileSync("doc.docx", buffer)); // Node.js
 Packer.toBlob(doc).then(blob => { /* download logic */ }); // Browser
 ```
@@ -39,73 +48,62 @@ new Paragraph({
     new TextRun({ text: "Bold", bold: true }),
     new TextRun({ text: "Italic", italics: true }),
     new TextRun({ text: "Underlined", underline: { type: UnderlineType.DOUBLE, color: "FF0000" } }),
-    new TextRun({ text: "Colored", color: "FF0000", size: 28, font: "Arial" }), // Arial default
+    new TextRun({ text: "Colored", color: "FF0000", size: 28 }), // Only when the user requests colored text
     new TextRun({ text: "Highlighted", highlight: "yellow" }),
     new TextRun({ text: "Strikethrough", strike: true }),
     new TextRun({ text: "x2", superScript: true }),
     new TextRun({ text: "H2O", subScript: true }),
     new TextRun({ text: "SMALL CAPS", smallCaps: true }),
     new SymbolRun({ char: "2022", font: "Symbol" }), // Bullet •
-    new SymbolRun({ char: "00A9", font: "Arial" })   // Copyright © - Arial for symbols
+    new SymbolRun({ char: "00A9", font: "Times New Roman" }) // Copyright ©
   ]
 })
 ```
 
 ## Styles & Professional Formatting
 
+The helper and the simple Python creator share `scripts/default_styles.json`. Defaults apply to new documents; explicit user formatting or a supplied template takes priority. When editing an existing document, preserve its styles.
+
+| Style | Size | Before / after | Appearance |
+| --- | --- | --- | --- |
+| Normal | 12 pt | 0 / 6 pt | Regular, left aligned |
+| Title | 22 pt | 0 / 18 pt | Bold, centered |
+| Heading 1 | 16 pt | 18 / 8 pt | Bold, left aligned |
+| Heading 2 | 14 pt | 12 / 6 pt | Bold, left aligned |
+| Heading 3–9 | 12 pt | 8 / 4 pt | Bold, left aligned |
+
+All use 1.5 line spacing, black text, 宋体 for Chinese (`eastAsia`), and Times New Roman for English and digits (`ascii`/`hAnsi`). Titles have no decorative rule or underline. Headings keep their outline levels and stay with the following paragraph. Plain paragraphs, list items, and text in table cells inherit the document defaults unless a specifically requested style overrides them.
+
 ```javascript
+const styles = defaultWordStyles();
+// Only if the user requests an override, change the relevant returned style.
+// Example: styles.default.title.run.size = 48; // 24 pt (docx sizes are half-points)
+
 const doc = new Document({
-  styles: {
-    default: { document: { run: { font: "Arial", size: 24 } } }, // 12pt default
-    paragraphStyles: [
-      // Document title style - override built-in Title style
-      { id: "Title", name: "Title", basedOn: "Normal",
-        run: { size: 56, bold: true, color: "000000", font: "Arial" },
-        paragraph: { spacing: { before: 240, after: 120 }, alignment: AlignmentType.CENTER } },
-      // IMPORTANT: Override built-in heading styles by using their exact IDs
-      { id: "Heading1", name: "Heading 1", basedOn: "Normal", next: "Normal", quickFormat: true,
-        run: { size: 32, bold: true, color: "000000", font: "Arial" }, // 16pt
-        paragraph: { spacing: { before: 240, after: 240 }, outlineLevel: 0 } }, // Required for TOC
-      { id: "Heading2", name: "Heading 2", basedOn: "Normal", next: "Normal", quickFormat: true,
-        run: { size: 28, bold: true, color: "000000", font: "Arial" }, // 14pt
-        paragraph: { spacing: { before: 180, after: 180 }, outlineLevel: 1 } },
-      // Custom styles use your own IDs
-      { id: "myStyle", name: "My Style", basedOn: "Normal",
-        run: { size: 28, bold: true, color: "000000" },
-        paragraph: { spacing: { after: 120 }, alignment: AlignmentType.CENTER } }
-    ],
-    characterStyles: [{ id: "myCharStyle", name: "My Char Style",
-      run: { color: "FF0000", bold: true, underline: { type: UnderlineType.SINGLE } } }]
-  },
+  styles,
   sections: [{
     properties: { page: { margin: { top: 1440, right: 1440, bottom: 1440, left: 1440 } } },
     children: [
-      new Paragraph({ heading: HeadingLevel.TITLE, children: [new TextRun("Document Title")] }), // Uses overridden Title style
-      new Paragraph({ heading: HeadingLevel.HEADING_1, children: [new TextRun("Heading 1")] }), // Uses overridden Heading1 style
-      new Paragraph({ style: "myStyle", children: [new TextRun("Custom paragraph style")] }),
-      new Paragraph({ children: [
-        new TextRun("Normal with "),
-        new TextRun({ text: "custom char style", style: "myCharStyle" })
-      ]})
+      new Paragraph({ heading: HeadingLevel.TITLE, children: [new TextRun("指标说明 / Indicator Notes")] }),
+      new Paragraph({ heading: HeadingLevel.HEADING_1, children: [new TextRun("一、数据来源 / Data Sources")] }),
+      new Paragraph({ children: [new TextRun("正文中文使用宋体，English and 2026 use Times New Roman.")] }),
+      new Paragraph({ heading: HeadingLevel.HEADING_2, children: [new TextRun("1. 数据范围 / Scope")] }),
+      new Paragraph({ children: [new TextRun("Use ordinary paragraphs for body text.")] })
     ]
   }]
 });
 ```
 
-**Professional Font Combinations:**
-- **Arial (Headers) + Arial (Body)** - Most universally supported, clean and professional
-- **Times New Roman (Headers) + Arial (Body)** - Classic serif headers with modern sans-serif body
-- **Georgia (Headers) + Verdana (Body)** - Optimized for screen reading, elegant contrast
-
 **Key Styling Principles:**
-- **Override built-in styles**: Use exact IDs like "Heading1", "Heading2", "Heading3" to override Word's built-in heading styles
+- **Configure built-in styles once**: The helper sets Title and Heading1–6 through `styles.default.title` / `styles.default.heading1` etc.; Normal and Heading7–9 are in `paragraphStyles`. Do not append duplicate Title/Heading1–6 IDs: readers may choose different definitions.
 - **HeadingLevel constants**: `HeadingLevel.HEADING_1` uses "Heading1" style, `HeadingLevel.HEADING_2` uses "Heading2" style, etc.
+- **Deeper headings**: The library exposes HeadingLevel constants for levels 1–6. For levels 7–9, use the helper's corresponding built-in style directly, e.g. `new Paragraph({ style: "Heading7", children: [...] })`; its outline level is already set.
 - **Include outlineLevel**: Set `outlineLevel: 0` for H1, `outlineLevel: 1` for H2, etc. to ensure TOC works correctly
-- **Use custom styles** instead of inline formatting for consistency
-- **Set a default font** using `styles.default.document.run.font` - Arial is universally supported
+- **Use the shared styles** instead of rewriting font, color, and paragraph spacing on each run
+- **Set Chinese and Latin fonts separately**: The helper sets `font: { ascii: "Times New Roman", hAnsi: "Times New Roman", eastAsia: "宋体", cs: "Times New Roman" }` on document defaults and title/heading styles. Do not replace this with a single font string.
 - **Establish visual hierarchy** with different font sizes (titles > headers > body)
 - **Add proper spacing** with `before` and `after` paragraph spacing
-- **Use colors sparingly**: Default to black (000000) and shades of gray for titles and headings (heading 1, heading 2, etc.)
+- **Use black titles and headings** (`000000`); add colored emphasis or other fonts only for an explicit user requirement
 - **Set consistent margins** (1440 = 1 inch is standard)
 
 
@@ -114,6 +112,7 @@ const doc = new Document({
 // Bullets - ALWAYS use the numbering config, NOT unicode symbols
 // CRITICAL: Use LevelFormat.BULLET constant, NOT the string "bullet"
 const doc = new Document({
+  styles: defaultWordStyles(),
   numbering: {
     config: [
       { reference: "bullet-list",
@@ -179,7 +178,7 @@ new Table({
           verticalAlign: VerticalAlign.CENTER,
           children: [new Paragraph({ 
             alignment: AlignmentType.CENTER,
-            children: [new TextRun({ text: "Header", bold: true, size: 22 })]
+            children: [new TextRun({ text: "Header", bold: true })]
           })]
         }),
         new TableCell({
@@ -188,7 +187,7 @@ new Table({
           shading: { fill: "D5E8F0", type: ShadingType.CLEAR },
           children: [new Paragraph({ 
             alignment: AlignmentType.CENTER,
-            children: [new TextRun({ text: "Bullet Points", bold: true, size: 22 })]
+            children: [new TextRun({ text: "Bullet Points", bold: true })]
           })]
         })
       ]
@@ -291,6 +290,7 @@ new Paragraph({
 ## Headers/Footers & Page Setup
 ```javascript
 const doc = new Document({
+  styles: defaultWordStyles(),
   sections: [{
     properties: {
       page: {
@@ -339,8 +339,8 @@ new Paragraph({
 - **CRITICAL: PageBreak must ALWAYS be inside a Paragraph** - standalone PageBreak creates invalid XML that Word cannot open
 - **ALWAYS use ShadingType.CLEAR for table cell shading** - Never use ShadingType.SOLID (causes black background).
 - Measurements in DXA (1440 = 1 inch) | Each table cell needs ≥1 Paragraph | TOC requires HeadingLevel styles only
-- **ALWAYS use custom styles** with Arial font for professional appearance and proper visual hierarchy
-- **ALWAYS set a default font** using `styles.default.document.run.font` - Arial recommended
+- **ALWAYS include `styles: defaultWordStyles()`** for a new document; it shares typography with the simple creator and overrides the library's blue heading defaults
+- **ALWAYS keep explicit Chinese and Latin font mappings** and black title/heading colors unless the user requests a different format
 - **ALWAYS use columnWidths array for tables** + individual cell widths for compatibility
 - **NEVER use unicode symbols for bullets** - always use proper numbering configuration with `LevelFormat.BULLET` constant (NOT the string "bullet")
 - **NEVER use \n for line breaks anywhere** - always use separate Paragraph elements for each line

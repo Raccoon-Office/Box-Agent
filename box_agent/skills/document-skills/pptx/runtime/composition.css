@@ -110,7 +110,8 @@
 }
 
 .composition-frame-edge-top { top: 38px; }
-.composition-frame-edge-bottom { bottom: 38px; transform: scaleX(-1); }
+/* Leave a folio opening in the lower rule rather than drawing through it. */
+.composition-frame-edge-bottom { right: 200px; bottom: 38px; transform: scaleX(-1); }
 
 .composition-window-bar {
   top: 40px;
@@ -2665,17 +2666,11 @@ body[data-deck-composition="product-showcase"][data-deck-composition-variant="an
   grid-template-columns: minmax(0, 1fr);
   gap: 0;
   align-content: start;
-  padding: 34px 154px 44px 118px;
+  padding: 34px 0 44px;
 }
 
 body[data-deck-composition="product-showcase"][data-deck-composition-variant="annotated-flow"] .cards-count-3 .cards-grid:where(:not(.expressive-slide, .expressive-slide *))::before {
-  content: "";
-  position: absolute;
-  left: 82px;
-  top: 48px;
-  bottom: 58px;
-  width: 1px;
-  background: var(--deck-border);
+  display: none;
 }
 
 body[data-deck-composition="product-showcase"][data-deck-composition-variant="annotated-flow"] .cards-count-3 .content-card:where(:not(.expressive-slide, .expressive-slide *)) {
@@ -2692,27 +2687,11 @@ body[data-deck-composition="product-showcase"][data-deck-composition-variant="an
 }
 
 body[data-deck-composition="product-showcase"][data-deck-composition-variant="annotated-flow"] .cards-count-3 .content-card:where(:not(.expressive-slide, .expressive-slide *))::before {
-  content: "";
-  position: absolute;
-  left: -40px;
-  top: 30px;
-  width: 9px;
-  height: 9px;
-  border: 0;
-  border-radius: 0;
-  background: var(--deck-primary);
+  display: none;
 }
 
 body[data-deck-composition="product-showcase"][data-deck-composition-variant="annotated-flow"] .cards-count-3 .content-card:where(:not(.expressive-slide, .expressive-slide *))::after {
   display: none;
-}
-
-body[data-deck-composition="product-showcase"][data-deck-composition-variant="annotated-flow"] .cards-count-3 .content-card:nth-child(2):where(:not(.expressive-slide, .expressive-slide *)) {
-  margin-left: 72px;
-}
-
-body[data-deck-composition="product-showcase"][data-deck-composition-variant="annotated-flow"] .cards-count-3 .content-card:nth-child(3):where(:not(.expressive-slide, .expressive-slide *)) {
-  margin-left: 144px;
 }
 
 body[data-deck-composition="product-showcase"][data-deck-composition-variant="annotated-flow"] .cards-count-3 .card-index:where(:not(.expressive-slide, .expressive-slide *)) {
@@ -2734,6 +2713,7 @@ body[data-deck-composition="product-showcase"][data-deck-composition-variant="an
 
 body[data-deck-composition="product-showcase"][data-deck-composition-variant="annotated-flow"] .cards-count-3 .content-card h3:where(:not(.expressive-slide, .expressive-slide *)),
 body[data-deck-composition="product-showcase"][data-deck-composition-variant="annotated-flow"] .cards-count-3 .card-body:where(:not(.expressive-slide, .expressive-slide *)) {
+  max-width: none;
   margin: 0;
 }
 
@@ -3292,13 +3272,13 @@ body[data-deck-composition="analytical-exhibit"][data-deck-composition-variant="
 }
 
 body[data-deck-composition="analytical-exhibit"][data-deck-composition-variant="evidence-rail"] .composition-exhibit-scale:where(:not(.expressive-slide, .expressive-slide *)) {
-  left: 88px;
-  width: 32px;
-  border-left-width: 3px;
+  left: 40px;
+  width: 20px;
+  border-left-width: 1px;
 }
 
 body[data-deck-composition="analytical-exhibit"][data-deck-composition-variant="evidence-rail"] .composition-exhibit-scale i:where(:not(.expressive-slide, .expressive-slide *)) {
-  width: 28px;
+  width: 18px;
 }
 
 body[data-deck-composition="analytical-exhibit"][data-deck-composition-variant="evidence-rail"] .data-table-wrap:where(:not(.expressive-slide, .expressive-slide *)),

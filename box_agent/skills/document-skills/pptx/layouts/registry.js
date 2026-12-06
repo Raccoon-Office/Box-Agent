@@ -1689,8 +1689,8 @@ function chartProfileAttributes(spec, renderContext = null) {
     && Array.isArray(renderContext.palette.chart)
     ? renderContext.palette.chart.filter(Boolean).slice(0, 4)
     : [];
-  const light = deckChart.length ? deckChart : profile.light;
-  const dark = deckChart.length ? deckChart : profile.dark;
+  const light = deckChart.length ? (renderContext.chartPaletteLight || deckChart) : profile.light;
+  const dark = deckChart.length ? (renderContext.chartPaletteDark || deckChart) : profile.dark;
   return [
     `data-chart-style="${escapeHtml(spec.style_profile)}"`,
     `data-chart-reading-mode="${escapeHtml(spec.reading_mode)}"`,

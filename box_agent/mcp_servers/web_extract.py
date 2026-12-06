@@ -20,6 +20,7 @@ from box_agent.llm.task_budgets import (
     SMALL_TASK_MAX_OUTPUT_TOKENS, require_complete_response,
 )
 from box_agent.tools.base import Tool, ToolResult
+from box_agent.mcp_servers.xiaohongshu import extract_note, note_id_from_url, render_note
 
 
 _SUMMARY_THRESHOLD_CHARS = 5_000
@@ -71,6 +72,7 @@ class _FetchedPage:
     content: str
     final_url: str
     from_cache: bool = False
+    note: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,7 +102,9 @@ class WebExtractTool(Tool):
             "direct HTTP fetching and does not execute JavaScript, open a visible "
             "browser, or interact with page controls. Verification pages return "
             "WEB_VERIFICATION_REQUIRED; continue in an available browser and ask "
-            "the user to take over if human verification is needed."
+            "the user to take over if human verification is needed. Xiaohongshu notes "
+            "include source metadata and an unread-image manifest; inspect the images "
+            "before claiming a complete note summary."
         )
 
     @property
@@ -171,6 +175,17 @@ class WebExtractTool(Tool):
                 success=False,
                 error=f"Web extraction timed out after {_FETCH_TIMEOUT_SECONDS:.0f}s",
             )
+        except LookupError as exc:
+            return ToolResult(
+                success=False,
+                error=(
+                    f"WEB_FETCH_RUNTIME_ERROR: {exc}. This is a local runtime lookup failure, "
+                    "not evidence of a website access restriction. Do not remove share-link "
+                    "parameters or repeat the same request in this process. Restart the host "
+                    "and its web extraction service before retrying; otherwise continue in an "
+                    "available browser only as allowed by Web Access Routing."
+                ),
+            )
         except Exception as exc:  # pragma: no cover - transport errors vary
             return ToolResult(success=False, error=f"Failed to fetch URL: {exc}")
 
@@ -185,7 +200,7 @@ class WebExtractTool(Tool):
         effective_model = (model or "").strip() or _current_model_name(self.llm)
         summarized = False
 
-        if original_chars > _SUMMARY_THRESHOLD_CHARS:
+        if original_chars > _SUMMARY_THRESHOLD_CHARS and result.note is None:
             summary, summary_error = await self._summarize(
                 content,
                 normalized_url,
@@ -226,6 +241,7 @@ class WebExtractTool(Tool):
                 content=cached.content,
                 final_url=cached.final_url,
                 from_cache=True,
+                note=cached.note,
             )
 
         timeout = httpx.Timeout(
@@ -247,11 +263,21 @@ class WebExtractTool(Tool):
             )
             html = response.text
 
-        content = _extract_simple_text(html)
+        note = extract_note(html, final_url)
+        requested_note = note_id_from_url(url)
+        if (
+            (note is None and (requested_note or note_id_from_url(final_url)))
+            or (note is not None and requested_note and note["note_id"] != requested_note)
+        ):
+            raise ValueError(
+                "XIAOHONGSHU_NOTE_UNAVAILABLE: Could not verify the target note in this page. "
+                "Use an available browser to read the note and its images; do not summarize navigation or login text."
+            )
+        content = render_note(note) if note is not None else _extract_simple_text(html)
         if not content:
             raise ValueError("Fetched page contained no extractable text")
 
-        page = _FetchedPage(content=content, final_url=final_url)
+        page = _FetchedPage(content=content, final_url=final_url, note=note)
         self._cache[url] = page
         self._cache.move_to_end(url)
         while len(self._cache) > _CACHE_SIZE:

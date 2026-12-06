@@ -37,6 +37,15 @@
     return;
   }
 
+  // Older saved decks may lack this optional rendering metadata. Keep their
+  // existing fallback while new decks preserve theme colors after editing.
+  let deckRenderContext = null;
+  try {
+    deckRenderContext = JSON.parse(document.getElementById("deck-render-context")?.textContent || "null");
+  } catch (error) {
+    console.warn("Controlled deck rendering metadata is invalid", error);
+  }
+
   let currentIndex = 0;
   let editing = false;
   let revision = 0;
@@ -181,7 +190,7 @@
     if (!layout || typeof layout.render !== "function") return null;
     const template = document.createElement("template");
     const palette = documentModel.design_contract?.palette;
-    const renderContext = palette?.version === 2 ? { palette: palette.tokens, useDeckPalette: true } : null;
+    const renderContext = palette?.version === 2 ? { palette: palette.tokens, useDeckPalette: true } : deckRenderContext;
     template.innerHTML = layout.render(modelSlide, index, documentModel.design, renderContext).trim();
     const element = template.content.firstElementChild;
     return element && element.matches(".slide") ? element : null;

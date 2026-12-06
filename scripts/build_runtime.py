@@ -665,6 +665,33 @@ def _runtime_root_from_extract(extract_dir: Path) -> Path:
     return roots[0]
 
 
+def ensure_lab_runtime_stopped(target_dir: Path, *, platform_name: str) -> None:
+    """Do not replace files that a live frozen process may import lazily."""
+    if not target_dir.exists() or platform_name == "win32":
+        # Windows denies replacing an executable in use; installation rolls back.
+        return
+    column = "comm" if platform_name == "darwin" else "args"
+    try:
+        result = subprocess.run(
+            ["ps", "-axo", f"pid=,{column}="],
+            capture_output=True, text=True, check=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("Cannot check running Lab runtimes; installation stopped") from exc
+    prefix = str(target_dir.resolve()) + os.sep
+    pids = []
+    for line in result.stdout.splitlines():
+        fields = line.strip().split(None, 1)
+        if len(fields) == 2 and fields[0].isdigit() and fields[1].startswith(prefix):
+            pids.append(fields[0])
+    if pids:
+        raise RuntimeError(
+            "Lab runtime is still running (PID " + ", ".join(pids) + "). "
+            "Quit the development client and its Agent services before installing. "
+            "Replacing a live runtime can break lazy imports, including the idna codec."
+        )
+
+
 def install_runtime_into_lab(
     archive_path: Path,
     lab_dir: Path,
@@ -685,6 +712,7 @@ def install_runtime_into_lab(
     platform_name, arch = detect_platform()
     target_dir = desktop_dir / "build-resources" / "box-agent-runtime"
     target_dir.parent.mkdir(parents=True, exist_ok=True)
+    ensure_lab_runtime_stopped(target_dir, platform_name=platform_name)
     with tempfile.TemporaryDirectory(prefix="box-agent-lab-install-") as temp:
         extract_dir = Path(temp)
         try:
@@ -731,6 +759,7 @@ def install_runtime_into_lab(
 
         staging = Path(tempfile.mkdtemp(prefix=".box-agent-runtime-", dir=target_dir.parent))
         backup = target_dir.parent / f".box-agent-runtime-backup-{uuid.uuid4().hex}"
+        published = False
         try:
             shutil.copytree(runtime_root, staging, symlinks=True, dirs_exist_ok=True)
             staged_entry = staging / entry
@@ -739,12 +768,14 @@ def install_runtime_into_lab(
             if target_dir.exists() or target_dir.is_symlink():
                 if target_dir.is_symlink() or not target_dir.is_dir():
                     raise RuntimeError(f"Refusing to replace non-directory runtime: {target_dir}")
+                ensure_lab_runtime_stopped(target_dir, platform_name=platform_name)
                 target_dir.rename(backup)
             staging.rename(target_dir)
+            published = True
             if backup.exists():
                 shutil.rmtree(backup)
         except Exception:
-            if target_dir.exists() and not backup.exists():
+            if published and target_dir.exists() and not backup.exists():
                 shutil.rmtree(target_dir)
             if backup.exists() and not target_dir.exists():
                 backup.rename(target_dir)

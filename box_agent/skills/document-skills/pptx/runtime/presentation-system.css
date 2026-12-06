@@ -61,8 +61,8 @@ body[data-deck-presentation="1"][data-deck-accent="block"] .expressive-slide .op
   color: var(--deck-primary-fill-text);
 }
 body[data-deck-presentation="1"][data-deck-accent="bracket"] .expressive-slide :is(.open-header,.slide-header) {
-  border-left: 5px solid var(--deck-primary);
-  padding-left: 32px;
+  border-left: 0;
+  padding-left: 0;
 }
 body[data-deck-presentation="1"][data-deck-accent="dot"] .expressive-slide :is(.open-header,.slide-header) > :is(.open-label,.eyebrow) {
   border-left: 10px solid var(--deck-primary);
@@ -73,6 +73,13 @@ body[data-deck-presentation="1"][data-deck-voice="bold"] .expressive-slide :is(.
 body[data-deck-presentation="1"] .expressive-slide :is(.open-point,.open-side,.open-action) { border-top-width: var(--presentation-rule); }
 body[data-deck-presentation="1"] .open-comparison-contrast .open-side-right,
 body[data-deck-presentation="1"] .open-points-featured .open-point:first-child { border-top-width: 8px; }
+
+body[data-deck-presentation="1"] .layout-cards .card-index { white-space: nowrap; }
+
+/* Narrative and structured content pages use the same theme header roles. */
+body[data-deck-presentation="1"] .expressive-slide .open-header > .open-title { color: var(--deck-text); }
+body[data-deck-presentation="1"][data-deck-label="pill"] .expressive-slide .open-header > .open-label { display: inline-flex; align-items: center; border-radius: 999px; }
+body[data-deck-presentation="1"][data-deck-label="boxed"] .expressive-slide .open-header > .open-label { border: var(--deck-border-width) solid var(--deck-text); }
 
 /* Sparse parallel concepts are a reading spread, not three tiny paragraphs
    stacked inside a full-height column. Longer items keep the stacked geometry. */
@@ -236,6 +243,7 @@ body[data-deck-presentation="1"][data-deck-composition] .slide .slide-header {
   justify-items: stretch;
   padding-left: 0;
   padding-right: 0;
+  border-left: 0;
   text-align: left;
 }
 body[data-deck-presentation="1"][data-deck-composition] .slide .slide-header .eyebrow {
@@ -260,9 +268,40 @@ body[data-deck-presentation="1"][data-deck-composition] .slide .slide-header .he
   text-align: left;
 }
 body[data-deck-presentation="1"][data-deck-composition] .slide:not(.expressive-slide) .chart-body {
+  margin-left: 0;
   padding-left: 24px;
   padding-right: 24px;
 }
+
+/* One footer position across compositions, below the content rather than
+   sharing a row with chart borders, sources and diagram notes. */
+body[data-deck-presentation="1"][data-deck-composition] .slide > .deck-page {
+  left: auto;
+  right: 88px;
+  bottom: 24px;
+  width: max-content;
+  min-width: 72px;
+  height: 24px;
+  padding: 0;
+  line-height: 1.3;
+  text-align: right;
+}
+body[data-deck-presentation="1"][data-deck-composition] .slide .chart-footer { gap: 48px; }
+body[data-deck-presentation="1"][data-deck-composition] .slide .chart-insight {
+  flex: 1;
+  max-width: none;
+  padding: 0;
+  background: transparent;
+  color: var(--deck-text);
+  font-size: 22px;
+}
+body[data-deck-presentation="1"][data-deck-composition] .slide .chart-source {
+  flex: 0 1 auto;
+  max-width: 36%;
+  padding: 0;
+  font-size: 18px;
+}
+body[data-deck-presentation="1"]:is([data-deck-label="boxed"],[data-deck-label="pill"],[data-deck-label="tape"]) .slide :is(.kpi-label,.comparison-label) { padding: 8px 16px; }
 
 /* Chapter number and copy form one reading group in both compositions. */
 body[data-deck-presentation="1"][data-deck-composition] .layout-section:not(.expressive-slide),
@@ -297,7 +336,10 @@ body[data-deck-presentation="1"][data-deck-composition] .layout-section .section
 body[data-deck-presentation="1"][data-deck-composition] .layout-section .section-number {
   display: block;
   flex: 0 0 auto;
-  min-width: 96px;
+  width: max-content;
+  min-width: 128px;
+  padding: 0;
+  white-space: nowrap;
   font-size: 80px;
   line-height: 1.1;
   font-weight: var(--presentation-heading-weight);

@@ -12697,18 +12697,20 @@ def test_chart_design_profiles_resolve_from_data_semantics(
     assert 'data-chart-reading-mode="glance"' in second
     assert 'data-chart-style="ink-focus"' in third
     assert 'data-chart-reading-mode="glance"' in third
-    assert 'data-chart-palette-light="#173E75,#3769A8,#587DA9,#668AB6"' in first
+    theme = json.loads((SKILL_DIR / "themes" / f"{deck['theme_id']}.json").read_text())
+    assert f'data-chart-palette-light="{theme["palette"]["chart"][0]},' in first
     for markup in (first, second, third):
         light_palette = re.search(r'data-chart-palette-light="([^"]+)"', markup)
         dark_palette = re.search(r'data-chart-palette-dark="([^"]+)"', markup)
         assert light_palette is not None
         assert dark_palette is not None
+        assert 'data-chart-palette-source="deck"' in markup
         assert all(
-            _contrast_ratio(color, "#F7F4E9") >= 3
+            _contrast_ratio(color, theme["palette"]["background"]) >= 3
             for color in light_palette.group(1).split(",")
         )
         assert all(
-            _contrast_ratio(color, "#151619") >= 3
+            _contrast_ratio(color, theme["palette"].get("alt_background", "#151619")) >= 3
             for color in dark_palette.group(1).split(",")
         )
 
@@ -12826,10 +12828,10 @@ console.log(JSON.stringify({
         "gridType": "solid",
     }
     assert payload["glance"] == {
-        "barMaxWidth": 42,
+        "barMaxWidth": 48,
         "radius": [0, 18, 18, 0],
-        "labelSize": 19,
-        "colors": ["#173E75", "#587DA9", "#668AB6"],
+        "labelSize": 24,
+        "colors": ["#173E75", "#173E75", "#173E75"],
     }
 
 

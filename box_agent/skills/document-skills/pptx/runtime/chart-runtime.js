@@ -209,6 +209,7 @@
   function categoryColor(spec, tokens, index) {
     const palette = tokens.palette;
     if (!palette.length) return tokens.primary;
+    if (spec.style_profile === "cool-ordinal") return palette[0];
     if (spec.style_profile === "ink-focus") {
       return index === 0 ? palette[0] : palette[1 + ((index - 1) % (palette.length - 1))];
     }
@@ -230,13 +231,13 @@
     const axisLabel = {
       color: tokens.muted,
       fontFamily: tokens.body,
-      fontSize: editorial ? 16 : 19,
+      fontSize: editorial ? 18 : 20,
       formatter: suffix ? `{value}${suffix}` : "{value}",
     };
     const categoryLabel = {
       color: tokens.text,
       fontFamily: tokens.body,
-      fontSize: editorial ? 16 : 19,
+      fontSize: editorial ? 18 : 20,
       overflow: "truncate",
       width: 230,
     };
@@ -325,6 +326,14 @@
     }
 
     const horizontal = spec.type === "bar";
+    // Reserve the label width actually needed, keeping short categories close
+    // to the plot while retaining the existing cap for long labels.
+    const context = root?.document?.createElement("canvas").getContext("2d");
+    if (context) context.font = `${categoryLabel.fontSize}px ${tokens.body}`;
+    const labelWidth = Math.max(0, ...spec.categories.map(label => context
+      ? context.measureText(label).width
+      : Array.from(label).reduce((width, char) => width + (char.charCodeAt(0) > 255 ? 1 : 0.6), 0) * categoryLabel.fontSize));
+    const categoryInset = Math.max(80, Math.min(250, Math.ceil(labelWidth) + 24));
     const categoryAxis = {
       type: "category",
       data: spec.categories,
@@ -370,7 +379,7 @@
           }
           : undefined,
         areaStyle: spec.type === "area" ? { opacity: 0.13 } : undefined,
-        barMaxWidth: editorial ? (horizontal ? 28 : 44) : (horizontal ? 42 : 64),
+        barMaxWidth: editorial ? (horizontal ? 32 : 56) : (horizontal ? 48 : 88),
         itemStyle: isLine
           ? {
             color: tokens.background,
@@ -385,9 +394,9 @@
         label: {
           show: showValues,
           position: horizontal ? "right" : "top",
-          color: seriesIndex === 0 ? tokens.primary : tokens.text,
+          color: tokens.text,
           fontFamily: tokens.display,
-          fontSize: editorial ? 15 : 19,
+          fontSize: editorial ? 20 : 24,
           fontWeight: editorial ? 600 : 700,
           formatter: endpointLabels
             ? params => {
@@ -403,7 +412,7 @@
     return {
       ...base,
       grid: {
-        left: horizontal ? 250 : 54,
+        left: horizontal ? categoryInset : 64,
         right: showValues ? 78 : 34,
         top: showLegend ? 62 : 28,
         bottom: horizontal ? 32 : 84,
