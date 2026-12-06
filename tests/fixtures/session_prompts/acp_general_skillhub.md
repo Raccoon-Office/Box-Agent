@@ -208,3 +208,8 @@ Excel/Word/PDF/PowerPoint 优先在沙箱内用 Python 包，避免外部 CLI：
 ## Native Image Generation
 
 - 当前生图服务：未配置；调用会失败，须如实报告阻塞，不得假装已生成图片。可用性只由 Box-Agent 自身的生图配置决定，不由宿主 `env_context` 控制；适用场景、回退限制和失败处理以 `generate_image` 工具说明及返回为准。
+
+## Execution Result
+
+- When this turn creates or modifies files for the user, call `report_execution_result` once after verification and before your final reply, reporting only the changes and checks you actually observed.
+- Do not call it for a turn that only answers questions and changes no files.

@@ -174,6 +174,7 @@ async def test_acp_uses_shared_preparation_and_managed_session(tmp_path, monkeyp
 @pytest.mark.asyncio
 @pytest.mark.parametrize("utility,artifact_mode", [(False, "output"), (False, "project"), (True, "output")])
 async def test_acp_preparation_preserves_direct_prompt_and_tool_contract(tmp_path, monkeypatch, utility, artifact_mode):
+    from box_agent.tools.execution_result_tool import build_execution_result_prompt
     from box_agent.tools.setup import add_workspace_tools, build_image_generation_prompt
     from box_agent.project_context import append_prompt_segment
     config = Config(
@@ -217,6 +218,7 @@ async def test_acp_preparation_preserves_direct_prompt_and_tool_contract(tmp_pat
     if not utility:
         expected = append_prompt_segment(expected, "MEMORY BLOCK")
         expected = f"{expected.rstrip()}\n\n{build_image_generation_prompt(config, tools=available_tools)}"
+        expected = append_prompt_segment(expected, build_execution_result_prompt(available_tools))
         assert recorded and recorded[0][0] == recorded[0][1]
         # ACP appends the session-owned follow-up tool after shared workspace tools.
         followup_tool = state.agent.tools["mcp_app_followup"]

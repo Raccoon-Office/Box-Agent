@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Any
 
 from .base import Tool, ToolResult
@@ -20,6 +21,28 @@ def _valid_text(value: Any, max_length: int) -> bool:
     return isinstance(value, str) and 1 <= len(value.strip()) <= max_length
 
 
+EXECUTION_RESULT_TOOL_NAME = "report_execution_result"
+
+
+def build_execution_result_prompt(tools: Collection[str] | None = None) -> str:
+    """Ask for one receipt after a turn that delivers files.
+
+    Without the instruction the receipt is skipped in roughly one of every
+    three to five file-producing turns, and hosts then read the run as an
+    unqualified success. With ``tools`` known and no receipt tool registered
+    nothing is added, so the prompt never names an unavailable tool.
+    """
+    if tools is not None and EXECUTION_RESULT_TOOL_NAME not in tools:
+        return ""
+    return (
+        "## Execution Result\n\n"
+        "- When this turn creates or modifies files for the user, call "
+        f"`{EXECUTION_RESULT_TOOL_NAME}` once after verification and before your final "
+        "reply, reporting only the changes and checks you actually observed.\n"
+        "- Do not call it for a turn that only answers questions and changes no files."
+    )
+
+
 class ReportExecutionResultTool(Tool):
     """Publish the execution facts that a host can bind to its own workflow."""
 
@@ -31,7 +54,7 @@ class ReportExecutionResultTool(Tool):
 
     @property
     def name(self) -> str:
-        return "report_execution_result"
+        return EXECUTION_RESULT_TOOL_NAME
 
     @property
     def description(self) -> str:
