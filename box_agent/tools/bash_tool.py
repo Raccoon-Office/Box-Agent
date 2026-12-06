@@ -252,18 +252,6 @@ def _is_shell_output_redirect_path(command: str, path: str) -> bool:
     )
 
 
-def _is_temp_shell_redirect_path(command: str, path: str) -> bool:
-    """Allow bash-only scratch files written via redirect under temp roots."""
-    return Path(path).name.startswith("box_agent_") and _is_shell_output_redirect_path(
-        command, path
-    )
-
-
-_MUTATING_SHELL_COMMAND_RE = re.compile(
-    r"\b(cp|mv|rsync|tee|dd|install|scp|tar\s+.*-x|sed\s+-i)\b"
-)
-
-
 def _path_requires_write_permission(command: str, path: str) -> bool:
     """Classify one extracted path instead of upgrading the whole command.
 
@@ -272,6 +260,8 @@ def _path_requires_write_permission(command: str, path: str) -> bool:
     remain conservative because their source/destination grammar varies by
     platform and flags.
     """
+    from .permissions import _MUTATING_SHELL_COMMAND_RE
+
     return bool(_MUTATING_SHELL_COMMAND_RE.search(command)) or _is_shell_output_redirect_path(
         command, path
     )
@@ -1907,16 +1897,13 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     )
 
                 for p in dict.fromkeys([*abs_paths, *relative_paths]):
-                    if p not in relative_paths and _is_temp_shell_redirect_path(
-                        permission_command, p,
-                    ):
-                        continue
                     # Classify each concrete path separately. A redirect to
                     # another path (or 2>&1) must not make this path writable.
                     cap = (
                         FILESYSTEM_WRITE
-                        if relative_paths.get(p, False) or _path_requires_write_permission(
-                            permission_command, p,
+                        if (
+                            relative_paths[p] if p in relative_paths
+                            else _path_requires_write_permission(permission_command, p)
                         )
                         else FILESYSTEM_READ
                     )

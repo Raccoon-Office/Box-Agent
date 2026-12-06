@@ -281,10 +281,21 @@ class TestFilesystemWrite:
         assert decision.allowed is False
         assert decision.permission_request is not None  # under home → escalation suggested
 
-    def test_write_os_temp_allowed(self, engine: PermissionEngine):
+    @pytest.mark.parametrize("temp_root", ["/tmp", "/var/tmp"])
+    def test_write_os_temp_allowed(self, engine: PermissionEngine, temp_root: str):
         """Transient shell output under the OS temp root is allowed."""
-        decision = engine.check(FILESYSTEM_WRITE, {"path": "/tmp/box_agent_check.txt"})
+        decision = engine.check(FILESYSTEM_WRITE, {"path": f"{temp_root}/box_agent_check.txt"})
         assert decision.allowed is True
+
+    @pytest.mark.parametrize("temp_root", ["/tmp", "/var/tmp"])
+    @pytest.mark.parametrize("capability", [FILESYSTEM_READ, FILESYSTEM_WRITE])
+    def test_temp_prefix_does_not_allow_nested_user_files(
+        self, engine: PermissionEngine, temp_root: str, capability: str,
+    ):
+        decision = engine.check(
+            capability, {"path": f"{temp_root}/user-files/box_agent_private.txt"},
+        )
+        assert decision.allowed is False
 
     def test_write_application_dir_denied(self, engine: PermissionEngine):
         """Application install roots are probeable but not writable."""
@@ -1020,11 +1031,29 @@ class TestBashPermissionPhase1:
         assert result.success is False
         assert "outside-content" not in result.stdout
 
+    async def test_absolute_redirect_with_temp_prefix_outside_workspace_is_denied(
+        self, workspace: Path,
+    ):
+        outside = workspace.parent / "box_agent_private.txt"
+        outside.write_text("outside-original")
+
+        result = await self._run_bash(
+            f'printf ran > executed.txt; printf changed > "{outside}"',
+            self._make_engine(workspace),
+        )
+
+        assert result.success is False
+        assert "Access denied:" in (result.error or "")
+        assert not (workspace / "executed.txt").exists()
+        assert outside.read_text() == "outside-original"
+
     @pytest.mark.parametrize("command", [
         "cd sub && cat ../inside.txt",
         "cat ./sub/../inside.txt",
         'printf "%s" "../literal-text"',
         "cat <<'EOF'\n../literal-text\nEOF",
+        "sed -n '/inside/p' inside.txt",
+        "awk '/inside/ {print}' inside.txt",
     ])
     async def test_relative_workspace_access_and_literal_text_remain_allowed(
         self, workspace: Path, command: str,
