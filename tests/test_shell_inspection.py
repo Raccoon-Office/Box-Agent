@@ -4,6 +4,7 @@ import pytest
 
 from box_agent.tools.shell_inspection import (
     inspect_shell_command,
+    mask_data_heredoc_bodies,
     mask_heredoc_bodies,
     mask_openssl_subject_args,
     mask_readonly_awk_programs,
@@ -463,6 +464,27 @@ def test_mask_heredoc_bodies_preserves_length_and_header():
     assert "cat > /etc/evil <<'EOF'" in masked
     assert "/^DTSTART:/" not in masked
     assert "echo done" in masked
+
+
+@pytest.mark.parametrize("delimiter", ["'EOF'", '"EOF"', r"\EOF", 'E"OF"'])
+def test_literal_file_heredoc_masks_content_but_preserves_output_and_later_commands(delimiter):
+    command = f"cat > output.txt <<{delimiter}\n/path/in/document\nEOF\ncat /outside/secret"
+    masked = mask_data_heredoc_bodies(command)
+    assert len(masked) == len(command)
+    assert "/path/in/document" not in masked
+    assert "cat > output.txt" in masked
+    assert "cat /outside/secret" in masked
+    assert mask_data_heredoc_bodies(masked) == masked
+
+
+@pytest.mark.parametrize("header", [
+    "python3 - <<'EOF'", "bash <<'EOF'", "cat <<'EOF' | python3 -",
+    "cat > output.txt <<EOF",
+    "cat > >(bash) <<'EOF'", "cat > /dev/stdout <<'EOF' | bash",
+])
+def test_executed_or_expanding_heredoc_payloads_stay_visible(header):
+    command = header + "\n$(cat /outside/secret)\nEOF\n"
+    assert mask_data_heredoc_bodies(command) == command
 
 
 def test_mask_readonly_awk_programs_keeps_operands_and_skips_unsafe():

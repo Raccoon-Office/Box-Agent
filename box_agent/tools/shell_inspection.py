@@ -328,6 +328,71 @@ def mask_heredoc_bodies(command: str) -> str:
     return "".join(masked)
 
 
+_DATA_HEREDOC_WRITERS = {"cat", "tee"}
+_FILE_OUTPUT_OPERATORS = {">", ">>", ">|"}
+
+
+def mask_data_heredoc_bodies(command: str) -> str:
+    """Mask literal heredoc payloads that ``cat``/``tee`` only write to a file.
+
+    Such a payload is file content, not something the command runs or reads,
+    so path scanners may skip it. A payload fed to any other command (an
+    interpreter such as ``python -``, or ``cat`` writing to a pipe) is code
+    or data that is acted on and stays visible. Anything the inspector cannot
+    map exactly is left unchanged.
+    """
+    if "<<" not in command:
+        return command
+    inspection = inspect_shell_command(command)
+    if inspection.ambiguous_regions or inspection.substitutions:
+        return command
+    heredocs = [r for r in inspection.redirections if r.operator in {"<<", "<<-"}]
+    sinks: list[bool] = []
+    for redirect in heredocs:
+        invocation = inspection.invocations[redirect.invocation_index]
+        name = invocation.executable.replace("\\", "/").rsplit("/", 1)[-1]
+        writes_file = any(
+            other.invocation_index == redirect.invocation_index
+            and other.operator in _FILE_OUTPUT_OPERATORS
+            and not other.target.startswith("&")
+            and not other.target.startswith(("/dev/", "/proc/"))
+            for other in inspection.redirections
+        )
+        # Unquoted heredocs can execute substitutions before reaching cat/tee.
+        literal = redirect.raw_target is not None and redirect.raw_target != redirect.target
+        sinks.append(literal and not invocation.indirect and name in _DATA_HEREDOC_WRITERS and writes_file)
+    if not any(sinks):
+        return command
+
+    lines = command.splitlines(keepends=True)
+    masked: list[str] = []
+    pending: list[tuple[str, bool, bool]] = []
+    quote: str | None = None
+    seen = 0
+    for line in lines:
+        if pending:
+            delimiter, strip_tabs, sink = pending[0]
+            candidate = line.rstrip("\r\n")
+            if strip_tabs:
+                candidate = candidate.lstrip("\t")
+            if candidate == delimiter:
+                masked.append(line)
+                pending.pop(0)
+            else:
+                masked.append(_newline_only(line) if sink else line)
+            continue
+        masked.append(line)
+        declarations, quote = _heredoc_declarations(line, initial_quote=quote)
+        for delimiter, strip_tabs in declarations:
+            if seen >= len(sinks):
+                return command
+            pending.append((delimiter, strip_tabs, sinks[seen]))
+            seen += 1
+    if seen != len(sinks):
+        return command
+    return "".join(masked)
+
+
 def _mask_heredoc_bodies(command: str) -> str:
     """Replace heredoc payloads with whitespace while preserving line layout."""
     return mask_heredoc_bodies(command)

@@ -281,10 +281,21 @@ class TestFilesystemWrite:
         assert decision.allowed is False
         assert decision.permission_request is not None  # under home → escalation suggested
 
-    def test_write_os_temp_allowed(self, engine: PermissionEngine):
+    @pytest.mark.parametrize("temp_root", ["/tmp", "/var/tmp"])
+    def test_write_os_temp_allowed(self, engine: PermissionEngine, temp_root: str):
         """Transient shell output under the OS temp root is allowed."""
-        decision = engine.check(FILESYSTEM_WRITE, {"path": "/tmp/box_agent_check.txt"})
+        decision = engine.check(FILESYSTEM_WRITE, {"path": f"{temp_root}/box_agent_check.txt"})
         assert decision.allowed is True
+
+    @pytest.mark.parametrize("temp_root", ["/tmp", "/var/tmp"])
+    @pytest.mark.parametrize("capability", [FILESYSTEM_READ, FILESYSTEM_WRITE])
+    def test_temp_prefix_does_not_allow_nested_user_files(
+        self, engine: PermissionEngine, temp_root: str, capability: str,
+    ):
+        decision = engine.check(
+            capability, {"path": f"{temp_root}/user-files/box_agent_private.txt"},
+        )
+        assert decision.allowed is False
 
     def test_write_application_dir_denied(self, engine: PermissionEngine):
         """Application install roots are probeable but not writable."""
@@ -977,6 +988,133 @@ class TestBashPermissionPhase1:
         eng = self._make_engine(workspace)
         result = await self._run_bash("cat /etc/passwd", eng)
         assert result.success is False
+
+    @pytest.mark.parametrize("command", [
+        "ls -la ..",
+        "cat ../outside.txt",
+        'cat "../outside file.txt"',
+        'P=..; ls "$P"',
+        "cd sub && cat ../../outside.txt",
+        "cd missing; cat ../outside.txt",
+        "cat sub/../../outside.txt",
+        "printf changed > ../outside.txt",
+        "printf changed > ../box_agent_outside.txt",
+        "printf changed | tee ../outside.txt",
+        "bash -c 'cat ../outside.txt'",
+    ])
+    async def test_relative_parent_access_is_denied_before_execution(
+        self, workspace: Path, command: str,
+    ):
+        (workspace / "sub").mkdir()
+        for name in ["outside.txt", "outside file.txt", "box_agent_outside.txt"]:
+            (workspace.parent / name).write_text("outside-original", encoding="utf-8")
+
+        result = await self._run_bash(
+            "printf ran > executed.txt; " + command, self._make_engine(workspace),
+        )
+
+        assert result.success is False
+        assert "Access denied:" in (result.error or "")
+        assert "session_workspace" in (result.error or "")
+        assert not (workspace / "executed.txt").exists()
+        for name in ["outside.txt", "outside file.txt", "box_agent_outside.txt"]:
+            assert (workspace.parent / name).read_text() == "outside-original"
+
+    async def test_relative_symlink_to_outside_is_denied(self, workspace: Path):
+        outside = workspace.parent / "outside"
+        outside.mkdir()
+        (outside / "secret.txt").write_text("outside-content", encoding="utf-8")
+        (workspace / "link").symlink_to(outside, target_is_directory=True)
+
+        result = await self._run_bash("cat ./link/secret.txt", self._make_engine(workspace))
+
+        assert result.success is False
+        assert "outside-content" not in result.stdout
+
+    async def test_absolute_redirect_with_temp_prefix_outside_workspace_is_denied(
+        self, workspace: Path,
+    ):
+        outside = workspace.parent / "box_agent_private.txt"
+        outside.write_text("outside-original")
+
+        result = await self._run_bash(
+            f'printf ran > executed.txt; printf changed > "{outside}"',
+            self._make_engine(workspace),
+        )
+
+        assert result.success is False
+        assert "Access denied:" in (result.error or "")
+        assert not (workspace / "executed.txt").exists()
+        assert outside.read_text() == "outside-original"
+
+    @pytest.mark.parametrize("command", [
+        "cd sub && cat ../inside.txt",
+        "cat ./sub/../inside.txt",
+        'printf "%s" "../literal-text"',
+        "cat <<'EOF'\n../literal-text\nEOF",
+        "sed -n '/inside/p' inside.txt",
+        "awk '/inside/ {print}' inside.txt",
+    ])
+    async def test_relative_workspace_access_and_literal_text_remain_allowed(
+        self, workspace: Path, command: str,
+    ):
+        (workspace / "sub").mkdir()
+        (workspace / "inside.txt").write_text("inside-content", encoding="utf-8")
+
+        result = await self._run_bash(command, self._make_engine(workspace))
+
+        assert result.success is True
+        assert result.stdout.strip() in {"inside-content", "../literal-text"}
+
+    async def test_relative_access_to_explicitly_allowed_directory_succeeds(self, workspace: Path):
+        shared = workspace.parent / "shared"
+        shared.mkdir()
+        (shared / "input.txt").write_text("allowed-content", encoding="utf-8")
+        engine = PermissionEngine(CapabilityPolicy(allowed_directories=(str(shared),)), workspace)
+
+        result = await self._run_bash("cat ../shared/input.txt", engine)
+
+        assert result.success is True
+        assert result.stdout.strip() == "allowed-content"
+
+    async def test_relative_path_uses_shell_cwd_within_the_session_root(self, workspace: Path):
+        from box_agent.tools.bash_tool import BashTool
+
+        (workspace / "sub").mkdir()
+        (workspace / "inside.txt").write_text("inside-content", encoding="utf-8")
+        tool = BashTool(workspace_dir=str(workspace / "sub"), scope_root_dir=str(workspace),
+                        permission_engine=self._make_engine(workspace))
+
+        result = await tool.execute("cat ../inside.txt")
+
+        assert result.success is True
+        assert result.stdout.strip() == "inside-content"
+
+    async def test_relative_variable_redirect_cannot_write_readonly_skill(self, workspace: Path):
+        skills = workspace.parent / "packaged-skills"
+        skills.mkdir()
+        script = skills / "script.py"
+        script.write_text("bundled-original", encoding="utf-8")
+        engine = self._make_engine(workspace)
+        engine._builtin_skills_dir = skills.resolve()
+
+        read = await self._run_bash("cat ../packaged-skills/script.py", engine)
+        write = await self._run_bash('DEST=../packaged-skills/script.py; printf changed > "$DEST"', engine)
+
+        assert read.success is True
+        assert read.stdout.strip() == "bundled-original"
+        assert write.success is False
+        assert "BUILTIN_SKILL_READ_ONLY" in (write.error or "")
+        assert script.read_text() == "bundled-original"
+
+    async def test_legacy_restricted_shell_denies_relative_parent_access(self, workspace: Path):
+        from box_agent.tools.bash_tool import BashTool
+
+        tool = BashTool(workspace_dir=str(workspace), allow_full_access=False, non_interactive=True)
+        result = await tool.execute("ls ..")
+
+        assert result.success is False
+        assert "restricted to workspace" in (result.error or "")
 
     async def test_tilde_path_conservatively_denied(self, workspace: Path):
         """Command with ~ triggers permission engine with proper permission_request.

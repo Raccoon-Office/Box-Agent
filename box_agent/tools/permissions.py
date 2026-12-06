@@ -36,7 +36,8 @@ from box_agent.resource_paths import bundled_resource_dir
 from .safety import _SED_SUBST_RE as _SAFETY_SED_SUBST_RE
 from .safety import builtin_skill_write_error
 from .shell_inspection import (
-    mask_heredoc_bodies,
+    inspect_shell_command,
+    mask_data_heredoc_bodies,
     mask_openssl_subject_args,
     mask_readonly_awk_programs,
     mask_readonly_sed_programs,
@@ -426,12 +427,12 @@ class PermissionEngine:
         ):
             return True
 
-        # Box-Agent scratch files are allowed under OS temp roots without
-        # granting broad access to arbitrary pytest/user temp directories.
+        # Only direct children of OS temp roots are legacy scratch files.
+        # A matching filename inside a user/test directory grants no access.
         if resolved.name.startswith("box_agent_"):
             for temp_dir in (Path("/tmp"), Path("/var/tmp")):
                 try:
-                    if self._is_inside(resolved, temp_dir.resolve()):
+                    if resolved.parent == temp_dir.resolve():
                         return True
                 except (OSError, RuntimeError):
                     continue
@@ -780,6 +781,130 @@ def _classify_quoted_path(body: str, home: str) -> str | None:
     return None
 
 
+_MUTATING_SHELL_COMMAND_RE = re.compile(
+    r"\b(cp|mv|rsync|tee|dd|install|scp|tar\s+.*-x|sed\s+-i)\b"
+)
+
+
+def extract_relative_shell_paths(
+    command: str,
+    workspace_dir: str | Path | None,
+    *,
+    environment: Mapping[str, str] | None = None,
+) -> dict[str, bool]:
+    """Resolve relative operands and record shell path read/write roles.
+
+    Use the shell inspector's quoting, variable and directory-change facts.
+    Absolute operands also retain their invocation's role, so a later mutator
+    does not turn an earlier directory or executable read into a write.
+    This remains a command guard, not a sandbox for arbitrary program code.
+    """
+    initial = Path(workspace_dir or Path.cwd()).resolve()
+    inspection = inspect_shell_command(command, environment=environment)
+    absolute_paths = set(extract_absolute_paths(command, environment=environment))
+    paths: dict[str, bool] = {}
+    directories: dict[tuple[str, ...], tuple[Path, ...]] = {(): (initial,)}
+    # These builtins cannot create a missing directory. Avoid inventing a
+    # successful cd for every missing target when the tree stays unchanged.
+    directory_tree_stable = not inspection.ambiguous_regions and all(
+        not invocation.prefix
+        and invocation.executable.lower() in {
+            "cd", "set-location", "echo", "printf", "pwd", "true", "false",
+            "write-output", "write-host",
+        }
+        for invocation in inspection.invocations
+    )
+
+    def working_directories(changes: tuple[str, ...]) -> tuple[Path, ...]:
+        if changes in directories:
+            return directories[changes]
+        current = (initial,)
+        for change in changes:
+            possible: dict[Path, None] = {}
+            for cwd in current:
+                target = Path(change).expanduser()
+                target = target if target.is_absolute() else cwd / target
+                paths.setdefault(str(target), False)
+                available = target.is_dir() and os.access(target, os.X_OK)
+                if available or not directory_tree_stable:
+                    possible[target.resolve()] = None
+                if not available:
+                    # An earlier command can create it; a failed cd also leaves
+                    # the original cwd active when commands use semicolons.
+                    possible[cwd] = None
+            if len(possible) > 128:
+                raise ValueError(
+                    "Too many uncertain shell directories; use absolute paths or separate commands"
+                )
+            current = tuple(possible)
+        directories[changes] = current
+        return current
+
+    def include(
+        value: str, changes: tuple[str, ...], *, write: bool = False, force: bool = False,
+        absolute: bool = True,
+    ) -> None:
+        if value.startswith("-"):
+            _, equals, value = value.partition("=")
+            if not equals:
+                return
+        if not value or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", value):
+            return
+        path = Path(value)
+        if path.is_absolute():
+            # Preserve the absolute scanner's language-specific exclusions
+            # (sed/awk programs, PDF keys, etc.) when assigning operand roles.
+            if absolute and (force or value in absolute_paths):
+                paths[value] = paths.get(value, False) or write
+            return
+        if value.startswith("~"):
+            return  # Existing absolute-path extraction expands these operands.
+        path_shaped = force or value in {".", ".."} or "/" in value or (
+            os.name == "nt" and "\\" in value
+        )
+        for cwd in working_directories(changes):
+            target = cwd / path
+            if path_shaped or target.is_symlink():
+                key = str(target)
+                paths[key] = paths.get(key, False) or write
+
+    for invocation in inspection.invocations:
+        working_directories(invocation.directory_changes)
+        include(
+            invocation.expand_word(invocation.executable_index, invocation.executable),
+            invocation.directory_changes, absolute=False,
+        )
+        name = Path(invocation.executable).name.lower().removesuffix(".exe")
+        if name in {"echo", "printf", "write-output", "write-host"}:
+            continue  # Their arguments are text; redirections are checked below.
+        changes_directory = name in {"cd", "set-location", "pushd"}
+        writes = not changes_directory and bool(
+            _MUTATING_SHELL_COMMAND_RE.search(invocation.raw_segment)
+        )
+        symbolic_target = None
+        if name == "ln" and any(
+            arg == "--symbolic" or (arg.startswith("-") and not arg.startswith("--") and "s" in arg)
+            for arg in invocation.arguments
+        ):
+            # A symbolic-link target is stored as text relative to the link's
+            # parent, not read relative to the command cwd.
+            symbolic_target = next(
+                (i for i, arg in enumerate(invocation.arguments) if not arg.startswith("-")), None,
+            )
+        for index, argument in enumerate(invocation.arguments):
+            if index == symbolic_target:
+                continue
+            include(
+                invocation.expand_argument(index, argument), invocation.directory_changes,
+                write=writes, force=changes_directory,
+            )
+    for redirect in inspection.redirections:
+        if redirect.operator.endswith("&") and (redirect.target.isdigit() or redirect.target == "-"):
+            continue
+        include(redirect.expand_target(), redirect.directory_changes, write=">" in redirect.operator)
+    return paths
+
+
 def extract_absolute_paths(
     command: str,
     *,
@@ -804,7 +929,7 @@ def extract_absolute_paths(
     # Strip sed/perl substitution expressions first so the regex bodies don't
     # get mis-parsed as absolute paths (e.g. the `/g` flag at the end of
     # `sed 's|a|b|g'` or the literal `/` delimiters in `s/foo/bar/`).
-    command = mask_heredoc_bodies(command)
+    command = mask_data_heredoc_bodies(command)
     command = expand_inline_shell_path_variables(command, environment=environment)
     # Normalize shell tokens such as `"/abs/root"/slide-*.png` into one
     # quoted path before the quote-aware extractor runs. Otherwise consuming
