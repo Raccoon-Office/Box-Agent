@@ -1,9 +1,18 @@
-"""Recognize literal PDF dictionary keys in static Python shell payloads.
+"""Recognize Python string literals in shell payloads that are not file paths.
 
-Only reader-derived pypdf/PyPDF2 objects are recognized. Real path strings,
-unknown mappings, shell expansions and programs whose bindings are ambiguous
-remain visible to the existing permission checks. The executed command is
-never changed; callers receive a same-length view for path inspection only.
+Two kinds are masked:
+
+* PDF dictionary keys read from pypdf/PyPDF2 reader-derived objects. Real
+  path strings, unknown mappings, shell expansions and programs whose bindings
+  are ambiguous remain visible to the existing permission checks.
+* Literals whose own syntax rules out a filesystem path: XML/HTML markup
+  (OOXML ``PartName="/ppt/..."`` attributes), queries passed to
+  ``xpath``/``find*``/``select`` and suffixes appended to an environment
+  variable or the working directory (``os.environ["X"] + "/out.pdf"``).
+  Literals reaching a shell-running call stay visible.
+
+The executed command is never changed; callers receive a same-length view for
+path inspection only.
 """
 from __future__ import annotations
 
@@ -170,10 +179,132 @@ def _key_spans(code):
         visitor.visit(tree)
     except RecursionError:
         return []
+    return _spans(code, visitor.keys)
+
+
+def _spans(code, nodes):
     lines = code.splitlines(keepends=True)
     def offset(line, column):
         return sum(map(len, lines[:line - 1])) + len(lines[line - 1].encode('utf-8')[:column].decode('utf-8'))
-    return [(offset(n.lineno, n.col_offset), offset(n.end_lineno, n.end_col_offset)) for n in visitor.keys]
+    return [(offset(n.lineno, n.col_offset), offset(n.end_lineno, n.end_col_offset)) for n in nodes]
+
+
+# Methods whose first argument is a query (XPath, ElementPath, CSS selector),
+# never a filesystem path.
+_QUERY_METHODS = {"xpath", "find", "findall", "iterfind", "findtext", "select", "select_one"}
+# Calls that hand a string to a shell or to a new process.
+_SHELL_CALLS = {"system", "popen", "run", "call", "check_call", "check_output", "Popen",
+                "getoutput", "getstatusoutput", "spawnl", "spawnlp", "spawnv", "spawnvp",
+                "execl", "execlp", "execv", "execvp", "create_subprocess_shell", "create_subprocess_exec"}
+
+
+def _text(node):
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
+def _is_markup(node):
+    if _text(node):
+        return node.value.lstrip().startswith("<")
+    if isinstance(node, ast.JoinedStr) and node.values and _text(node.values[0]):
+        return node.values[0].value.lstrip().startswith("<")
+    return False
+
+
+def _simple_expression(node):
+    if isinstance(node, (ast.Name, ast.Constant)):
+        return True
+    if isinstance(node, ast.Attribute):
+        return _simple_expression(node.value)
+    return isinstance(node, ast.Subscript) and _simple_expression(node.value) and _simple_expression(node.slice)
+
+
+class _NonPathLiterals(ast.NodeVisitor):
+    def __init__(self, os_module):
+        self.os_module = os_module
+        self.shell_depth = 0
+        self.literals = []
+
+    def record(self, node):
+        if not self.shell_depth:
+            self.literals.append(node)
+
+    def os_attribute(self, node, *names):
+        return (self.os_module and isinstance(node, ast.Attribute) and node.attr in names
+                and isinstance(node.value, ast.Name) and node.value.id == "os")
+
+    def runtime_root(self, node):
+        """Whether *node* evaluates to an environment value or the cwd."""
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return self.runtime_root(node.left)
+        if isinstance(node, ast.Subscript):
+            return self.os_attribute(node.value, "environ")
+        if isinstance(node, ast.Call):
+            f = node.func
+            if isinstance(f, ast.Name) and f.id == "str" and len(node.args) == 1:
+                return self.runtime_root(node.args[0])
+            if isinstance(f, ast.Attribute) and f.attr == "get" and self.os_attribute(f.value, "environ"):
+                return True
+            return self.os_attribute(f, "getenv", "getcwd")
+        return False
+
+    def visit_Call(self, node):
+        f = node.func
+        name = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else None
+        if name in _QUERY_METHODS and isinstance(f, ast.Attribute) and node.args and _text(node.args[0]):
+            self.record(node.args[0])
+        shell = name in _SHELL_CALLS
+        self.shell_depth += shell
+        self.generic_visit(node)
+        self.shell_depth -= shell
+
+    def visit_BinOp(self, node):
+        if (isinstance(node.op, ast.Add) and _text(node.right) and node.right.value.startswith("/")
+                and self.runtime_root(node.left)):
+            self.record(node.right)
+        self.generic_visit(node)
+
+    def visit_Constant(self, node):
+        if _is_markup(node):
+            self.record(node)
+
+    def visit_JoinedStr(self, node):
+        values = [v.value for v in node.values if isinstance(v, ast.FormattedValue)]
+        if _is_markup(node) and all(_simple_expression(v) for v in values):
+            self.record(node)
+            return
+        # Before Python 3.12 the literal parts of an f-string carry the
+        # position of the whole f-string, so only the expressions are visited.
+        for value in values:
+            self.visit(value)
+
+
+def _literal_spans(code):
+    if len(code) > 65536:
+        return []
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError):
+        return []
+    imports_os = rebinds_os = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for item in node.names:
+                imports_os |= item.name.split(".")[0] == "os" and item.asname is None
+                rebinds_os |= item.asname == "os" and item.name != "os"
+        elif isinstance(node, ast.ImportFrom):
+            rebinds_os |= any((item.asname or item.name) == "os" for item in node.names)
+        elif isinstance(node, ast.Name) and node.id == "os" and not isinstance(node.ctx, ast.Load):
+            rebinds_os = True
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            arguments = node.args
+            rebinds_os |= any(a.arg == "os" for a in [*arguments.posonlyargs, *arguments.args,
+                              *arguments.kwonlyargs, arguments.vararg, arguments.kwarg] if a)
+    visitor = _NonPathLiterals(imports_os and not rebinds_os)
+    try:
+        visitor.visit(tree)
+    except RecursionError:
+        return []
+    return _spans(code, visitor.literals)
 
 
 def _python_invocation(invocation, inspection):
@@ -225,11 +356,12 @@ def _python_sources(command):
         yield start, command[start:start + end.start()]
 
 
-def mask_python_pdf_keys(command: str) -> str:
-    """Mask only proven PDF dictionary-name literals for path scanners."""
+def mask_python_non_path_literals(command: str) -> str:
+    """Mask Python literals that are proven not to be filesystem paths."""
     if "python" not in command.lower():
         return command
-    spans = [(start + a, start + b) for start, code in _python_sources(command) for a, b in _key_spans(code)]
+    spans = [(start + a, start + b) for start, code in _python_sources(command)
+             for a, b in (*_key_spans(code), *_literal_spans(code))]
     for start, end in sorted(set(spans), reverse=True):
         command = command[:start] + ' ' * (end - start) + command[end:]
     return command
