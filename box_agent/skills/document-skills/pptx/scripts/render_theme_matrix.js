@@ -76,6 +76,15 @@ function previewDeck(theme, selectedLayouts = layouts) {
         { kicker: "协作", title: "团队共识", body: "记录分歧与决定，为下一次行动做准备。" },
       ],
     });
+    if (layout.id === "heatmap-matrix-v1") Object.assign(props, {
+      rows: [
+        ["供应链", "高", "极高", "极高"],
+        ["系统稳定性", "中", "高", "高"],
+        ["人才储备", "低", "中", "中"],
+        ["日常运营", "无", "低", "低"],
+      ],
+      source: "布局检视用虚构数据",
+    });
     if (layout.id === "closing-next-steps-v1") Object.assign(props, {
       subtitle: "", contact: "",
       actions: [{ label: "明确问题", detail: "" }, { label: "整理证据", detail: "" }, { label: "约定行动", detail: "" }],

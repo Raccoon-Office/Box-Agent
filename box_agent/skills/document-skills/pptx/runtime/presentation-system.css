@@ -136,13 +136,22 @@ body[data-deck-presentation="1"] .open-structured .kpi-card [data-prop-kind="tex
 body[data-deck-presentation="1"] .expressive-slide [data-deck-text-fit="metric"] { min-width: 0; }
 body[data-deck-presentation="1"] .open-structured[data-presentation-density="sparse"] .kpi-value { font-size: 104px; }
 body[data-deck-presentation="1"] .open-structured[data-presentation-density="sparse"] .kpi-label { font-size: 28px; }
-body[data-deck-presentation="1"] .open-structured .cause-tree-stage { grid-template-columns: 360px 64px minmax(0,1fr); padding: 0; }
-body[data-deck-presentation="1"] .open-structured .cause-branches { gap: 24px; }
-body[data-deck-presentation="1"] .open-structured .cause-branch { border: 0; border-left: 3px solid var(--deck-primary); border-radius: 0; background: transparent; padding: 12px 24px; }
-body[data-deck-presentation="1"] .open-structured .cause-branch [data-prop-kind="text"] { margin-top: 8px; }
-body[data-deck-presentation="1"] .open-structured .cause-factors { margin-top: 8px; }
-body[data-deck-presentation="1"] .open-structured .cause-factors [data-prop-kind="text"] { font-size: 22px; line-height: 1.4; margin-top: 4px; padding-bottom: 4px; }
-body[data-deck-presentation="1"] .open-structured .cause-branch > .cause-category { margin-top: 0; padding-bottom: 8px; }
+/* Matrix values and cause branches keep one readable scale in both framings. */
+body[data-deck-presentation="1"][data-deck-composition] .slide:is(.layout-cause-tree,.layout-heatmap-matrix) .slide-header .header-note { padding-bottom: 16px; }
+body[data-deck-presentation="1"] .layout-cause-tree .expressive-content { grid-template-rows: auto minmax(0,1fr) auto; gap: 24px; }
+body[data-deck-presentation="1"] .slide.layout-cause-tree .cause-branch [data-prop-kind="text"] { padding-top: 0; padding-right: 24px; padding-bottom: 12px; }
+body[data-deck-presentation="1"] .slide.cause-count-5 .cause-branch { padding-top: 6px; padding-bottom: 6px; }
+body[data-deck-presentation="1"] .slide.layout-heatmap-matrix .heatmap-cell-value { font-size: 32px; line-height: 1.3; }
+body[data-deck-presentation="1"] .slide.layout-heatmap-matrix[data-presentation-density="dense"] .heatmap-cell-value { font-size: 24px; }
+body[data-deck-presentation="1"] .slide.layout-cause-tree .cause-branch h3 { font-size: 28px; line-height: 1.3; }
+body[data-deck-presentation="1"] .slide.layout-cause-tree .cause-detail { font-size: 22px; line-height: 1.4; }
+body[data-deck-presentation="1"] .slide.layout-cause-tree .cause-factor-text { font-size: 20px; line-height: 1.4; }
+body[data-deck-presentation="1"] .slide.layout-cause-tree.cause-count-5 .cause-branch h3 { font-size: 26px; }
+body[data-deck-presentation="1"] .slide.layout-cause-tree.cause-count-5 .cause-detail { font-size: 20px; }
+body[data-deck-presentation="1"] .slide.layout-cause-tree.cause-count-5 .cause-factor-text { font-size: 18px; }
+body[data-deck-presentation="1"] .slide.layout-cause-tree .cause-problem h3 { font-size: 32px; line-height: 1.3; }
+body[data-deck-presentation="1"] .slide.layout-cause-tree .cause-problem p { font-size: 24px; line-height: 1.4; }
+body[data-deck-presentation="1"] .open-structured .cause-branch { --cause-border-width: 0px; border: 0; border-top: 1px solid var(--deck-border); border-radius: 0; background: transparent; }
 body[data-deck-presentation="1"] .open-structured .property-factsheet-grid { min-height: 0; padding-top: 16px; }
 body[data-deck-presentation="1"] .open-structured .property-metrics { min-height: 0; }
 body[data-deck-presentation="1"] .open-structured .property-metric { min-height: 0; padding: 16px 20px; }

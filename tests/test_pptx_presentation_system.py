@@ -327,3 +327,100 @@ return {subtitles,sections};});console.log(JSON.stringify(result));}finally{awai
             assert abs(section["title"]["left"] - section["subtitle"]["left"]) <= 2, section
         if i < 2:
             assert section["titleSize"] >= 96 and section["numberSize"] >= 64, section
+
+
+@pytest.mark.parametrize("theme_id", ["research-notebook", "block-frame", "product-console", "technical-blueprint", "signal"])
+@pytest.mark.parametrize("composition", ["standard", "open"])
+@pytest.mark.parametrize("frozen", [False, True])
+def test_heatmaps_and_cause_trees_keep_legible_values_and_connected_branches(tmp_path, theme_id, composition, frozen):
+    html = tmp_path / "heatmap-and-causes.html"
+    data = browser_node(r'''
+const fs=require('fs'),{pathToFileURL}=require('url'),root=process.argv[1];
+const core=require(root+'/scripts/deck_spec_core.js'),matrix=require(root+'/scripts/render_theme_matrix.js'),registry=require(root+'/layouts/registry.js'),renderer=require(root+'/scripts/render_deck_html.js');
+const theme=core.getTheme(process.argv[3]),mode=process.argv[4],deck=matrix.previewDeck(theme,['heatmap-matrix-v1','cause-tree-v1'].map(id=>registry.getLayout(id)));
+deck.slides.forEach(s=>s.props.composition=mode);
+if(process.argv[5]==='true')deck.design_contract=require(root+'/scripts/design_contract_core.js').frozenPaletteContract(null,{background:'#FAF9EC',text:'#171715',primary:'#171715',accent:'#741F2A',secondary:'#777269',accent_usage:'sparse'},'heatmap contrast regression',[]);
+Object.assign(deck.slides[0].props,{columns:['风险域','数值','基准'],rows:[['一',0,0],['二',25,0],['三',50,0],['四',75,0],['五',100,0],['六','—',0]]});
+const heatmap=structuredClone(deck.slides[0]);heatmap.id='negative-values';heatmap.props.rows=[['一',-100,0],['二',-75,0],['三',-50,0],['四',-25,0],['五',0,0]];deck.slides.push(heatmap);
+for(const count of [3,5]){const copy=structuredClone(deck.slides[1]);copy.id='branches-'+count;copy.props.causes=Array.from({length:count},(_,i)=>structuredClone(copy.props.causes[i%4]));if(count===5)copy.props.causes.forEach(c=>c.factors.push('验收标准未对齐'));deck.slides.push(copy);}
+const dense=structuredClone(deck.slides[0]);dense.id='full-matrix';dense.props.columns=['风险域','概率','影响','成本','覆盖','优先级'];dense.props.rows=Array.from({length:8},(_,i)=>['风险'+(i+1),...Array.from({length:5},(_,j)=>String((i+j)*10)+'%')]);deck.slides.push(dense);
+const missing=structuredClone(deck.slides[0]);missing.id='missing-values';missing.props.rows=[['一','25',''],['二','75',null]];deck.slides.push(missing);
+fs.writeFileSync(process.argv[2],renderer.renderDocument(deck,theme));
+(async()=>{const browser=await launchBrowser(root);try{const page=await browser.newPage({viewport:{width:1920,height:1080}});await page.goto(pathToFileURL(process.argv[2]).href+'?mode=export');await page.evaluate(async()=>{await document.fonts.ready;await window.__deckTextReady});
+const result=await page.evaluate(()=>{
+const box=e=>{const r=e.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height}};
+const luminance=s=>s.match(/[\d.]+/g).slice(0,3).map(Number).map(c=>c/255).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4).reduce((a,v,i)=>a+v*[.2126,.7152,.0722][i],0);
+const heatmaps=[...document.querySelectorAll('.layout-heatmap-matrix')].map(s=>({header:parseFloat(getComputedStyle(s.querySelector('.heatmap-column-label')).fontSize),legend:parseFloat(getComputedStyle(s.querySelector('.heatmap-legend-label')).fontSize),cells:[...s.querySelectorAll('.heatmap-row .heatmap-cell:nth-child(2)')].map(e=>{const a=luminance(getComputedStyle(e).backgroundColor),b=luminance(getComputedStyle(e.querySelector('span')).color);return {text:e.textContent,level:Number(e.dataset.heatLevel),contrast:(Math.max(a,b)+.05)/(Math.min(a,b)+.05)}})}));
+const trees=[...document.querySelectorAll('.layout-cause-tree')].map(s=>({slide:box(s),problem:box(s.querySelector('.cause-problem')),trunk:box(s.querySelector('.cause-trunk')),branches:[...s.querySelectorAll('.cause-branch')].map(e=>{const line=box(e.querySelector('.cause-branch-line')),rail=box(e.querySelector('.cause-branch-rail'));return {box:box(e),category:box(e.querySelector('.cause-category')),categoryFont:parseFloat(getComputedStyle(e.querySelector('.cause-category')).fontSize),font:parseFloat(getComputedStyle(e.querySelector('h3')).fontSize),lineLeft:line.left,lineWidth:line.width,railLeft:rail.left,railHeight:rail.height,railTop:rail.top,railBottom:rail.bottom}})}));
+return {heatmaps,trees,overflow:[...document.querySelectorAll('[data-deck-text-fit-state="overflow"]')].map(e=>e.textContent)};
+});console.log(JSON.stringify(result));}finally{await browser.close()}})().catch(e=>{console.error(e);process.exit(1)});
+''', html, theme_id, composition, str(frozen).lower())
+    assert not data["overflow"], data["overflow"]
+    assert [cell["text"] for cell in data["heatmaps"][0]["cells"]] == ["0", "25", "50", "75", "100", "—"]
+    assert [cell["level"] for cell in data["heatmaps"][0]["cells"][:5]] == [1, 2, 3, 4, 5]
+    assert [cell["level"] for cell in data["heatmaps"][1]["cells"]] == [1, 2, 3, 4, 5]
+    assert [cell["level"] for cell in data["heatmaps"][3]["cells"]] == [1, 5]
+    for heatmap in data["heatmaps"]:
+        assert heatmap["header"] >= 22 and heatmap["legend"] >= 20, heatmap
+        assert all(cell["contrast"] >= 4.5 for cell in heatmap["cells"]), heatmap["cells"]
+    for tree in data["trees"]:
+        branches = tree["branches"]
+        assert len(branches) in [3, 4, 5]
+        assert max(branch["box"]["left"] for branch in branches) - min(branch["box"]["left"] for branch in branches) < 1, branches
+        assert abs(tree["trunk"]["right"] - branches[0]["railLeft"]) < 3, tree
+        for i, branch in enumerate(branches):
+            assert branch["category"]["height"] <= branch["categoryFont"] * 1.35 + 13, branch
+            assert abs(branch["lineLeft"] - branch["railLeft"]) < 1 and branch["railHeight"] > 0, branch
+            assert abs(branch["lineLeft"] + branch["lineWidth"] - branch["box"]["left"]) < 3, branch
+            assert branch["box"]["bottom"] <= tree["slide"]["bottom"] - 48 and branch["font"] >= 25, branch
+            if i:
+                assert branch["box"]["top"] > branches[i-1]["box"]["bottom"], branches
+                assert branch["railTop"] <= branches[i-1]["railBottom"], branches
+
+
+@pytest.mark.parametrize("composition", ["standard", "open"])
+def test_cause_tree_export_preserves_lines_and_individual_factor_boxes(tmp_path, composition):
+    import io
+    import zipfile
+    from xml.etree import ElementTree as ET
+
+    from PIL import Image
+
+    html = tmp_path / "cause-tree.html"
+    pptx = tmp_path / "cause-tree.pptx"
+    data = browser_node(r'''
+const fs=require('fs'),{pathToFileURL}=require('url'),root=process.argv[1];
+const core=require(root+'/scripts/deck_spec_core.js'),matrix=require(root+'/scripts/render_theme_matrix.js'),registry=require(root+'/layouts/registry.js'),renderer=require(root+'/scripts/render_deck_html.js');
+const theme=core.getTheme('research-notebook'),deck=matrix.previewDeck(theme,[registry.getLayout('cause-tree-v1')]);deck.slides[0].props.composition=process.argv[3];
+fs.writeFileSync(process.argv[2],renderer.renderDocument(deck,theme));
+(async()=>{const b=await launchBrowser(root);try{const page=await b.newPage({viewport:{width:1920,height:1080}});await page.goto(pathToFileURL(process.argv[2]).href+'?mode=export');await page.evaluate(async()=>{await document.fonts.ready;await window.__deckTextReady});
+const data=await page.evaluate(()=>{const origin=document.querySelector('.slide').getBoundingClientRect(),box=e=>{const r=e.getBoundingClientRect();return {left:r.left-origin.left,top:r.top-origin.top,right:r.right-origin.left,bottom:r.bottom-origin.top}};
+return {points:[...document.querySelectorAll('.cause-branch-line,.cause-branch-rail,.cause-factor-dot')].map(e=>{const r=box(e);return {x:(r.left+r.right)/2,y:(r.top+r.bottom)/2,color:getComputedStyle(e).backgroundColor.match(/[\d.]+/g).slice(0,3).map(Number)}}),factors:[...document.querySelectorAll('.cause-factor-text')].map(e=>({text:e.textContent,branch:box(e.closest('.cause-branch'))}))};});
+console.log(JSON.stringify(data));}finally{await b.close()}})().catch(e=>{console.error(e);process.exit(1)});
+''', html, composition)
+    result = run("html_to_editable_pptx.js", html, pptx, "--out", tmp_path / "slides")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(data["points"]) == 16
+    ns = {"p": "http://schemas.openxmlformats.org/presentationml/2006/main", "a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
+    with zipfile.ZipFile(pptx) as archive:
+        images = [Image.open(io.BytesIO(archive.read(name))).convert("RGB") for name in archive.namelist() if name.startswith("ppt/media/") and name.endswith(".png")]
+        background = max(images, key=lambda image: image.width * image.height)
+        for point in data["points"]:
+            x, y = round(point["x"] * background.width / 1920), round(point["y"] * background.height / 1080)
+            # Fractional CSS coordinates antialias at pixel edges. Sample within
+            # one CSS pixel of the midpoint; a missing connector still fails.
+            radius = max(1, round(background.width / 1920))
+            pixels = [background.getpixel((x + dx, y + dy)) for dx in range(-radius, radius + 1) for dy in range(-radius, radius + 1)]
+            assert min(max(abs(a - b) for a, b in zip(pixel, point["color"])) for pixel in pixels) <= 12, point
+        size = ET.fromstring(archive.read("ppt/presentation.xml")).find("p:sldSz", ns)
+        scale = int(size.attrib["cx"]) / 1920
+        slide = ET.fromstring(archive.read("ppt/slides/slide1.xml"))
+        shapes = slide.findall(".//p:sp", ns)
+        for factor in data["factors"]:
+            matches = [shape for shape in shapes if "".join(t.text or "" for t in shape.findall(".//a:t", ns)) == factor["text"]]
+            assert len(matches) == 1, factor["text"]
+            transform = matches[0].find("p:spPr/a:xfrm", ns)
+            off, extent = transform.find("a:off", ns), transform.find("a:ext", ns)
+            top = int(off.attrib["y"]) / scale
+            bottom = top + int(extent.attrib["cy"]) / scale
+            assert top >= factor["branch"]["top"] - 2 and bottom <= factor["branch"]["bottom"] + 2, (factor, top, bottom)

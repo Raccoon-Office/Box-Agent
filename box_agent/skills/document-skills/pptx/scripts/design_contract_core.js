@@ -793,6 +793,7 @@ function mixHex(base, overlay, overlayWeight) {
 
 module.exports = {
   PALETTE_ROLES,
+  mixHex,
   mergePaletteDecision,
   frozenPaletteContract,
   contrastRatio,

@@ -17,6 +17,7 @@ const {
 const {
   paletteWithOverrides,
   readableForeground,
+  mixHex,
   contrastRatio,
 } = require("./design_contract_core.js");
 
@@ -64,6 +65,9 @@ function themeVariables(theme, designContract = null) {
     chartColor(index, cssValue(palette.background)),
     cssValue(palette.text),
   );
+  const heatmapColors = [0.08, 0.28, 0.5, 0.74, 1].map(weight =>
+    mixHex(palette.surface, palette.primary, weight)
+  );
   const lines = [
     ":root {",
     `  --deck-bg: ${cssValue(palette.background)};`,
@@ -98,6 +102,10 @@ function themeVariables(theme, designContract = null) {
     `  --deck-alt-primary: ${themeColor(palette, "alt_primary", cssValue(palette.primary))};`,
     `  --deck-alt-primary-text: ${themeColor(palette, "alt_primary_text", themeColor(palette, "alt_primary", cssValue(palette.primary)))};`,
     `  --deck-alt-accent-text: ${themeColor(palette, "alt_accent_text", cssValue(palette.accent_text))};`,
+    ...heatmapColors.flatMap((color, index) => [
+      `  --deck-heat-${index + 1}: ${color};`,
+      `  --deck-heat-text-${index + 1}: ${readableForeground(color, palette.text)};`,
+    ]),
     `  --deck-chart-1: ${chartColor(0, cssValue(palette.primary))};`,
     `  --deck-chart-2: ${chartColor(1, cssValue(palette.surface_strong))};`,
     `  --deck-chart-3: ${chartColor(2, cssValue(palette.text))};`,

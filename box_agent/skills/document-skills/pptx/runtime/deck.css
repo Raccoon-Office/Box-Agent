@@ -1912,6 +1912,7 @@ body[data-deck-composition] .layout-timeline.timeline-bodyless .timeline-step {
 .layout-swimlane-process,
 .layout-customer-journey,
 .layout-maturity-model,
+.layout-heatmap-matrix,
 .layout-cause-tree {
   display: flex;
   flex-direction: column;
@@ -2181,14 +2182,14 @@ body[data-deck-composition] .layout-timeline.timeline-bodyless .timeline-step {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 330px 72px minmax(0, 1fr);
+  grid-template-columns: 360px 80px minmax(0, 1fr);
   align-items: center;
-  padding: 26px 0 18px;
+  padding: 24px 0;
 }
 
 .cause-problem {
-  padding: 32px 30px;
-  border: 4px solid var(--deck-primary);
+  padding: 32px;
+  border: 2px solid var(--deck-primary);
   border-radius: var(--deck-radius-medium);
   background: var(--deck-primary-soft);
 }
@@ -2196,10 +2197,10 @@ body[data-deck-composition] .layout-timeline.timeline-bodyless .timeline-step {
 .cause-problem-label,
 .cause-category {
   color: var(--deck-primary-text);
-  font-size: 15px;
-  line-height: 1.25;
+  font-size: 20px;
+  line-height: 1.3;
   font-weight: 700;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.04em;
 }
 
 .cause-problem h3 {
@@ -2208,81 +2209,96 @@ body[data-deck-composition] .layout-timeline.timeline-bodyless .timeline-step {
 }
 
 .cause-problem p:last-child {
-  margin-top: 18px;
+  margin-top: 20px;
   color: var(--deck-muted);
-  font-size: 19px;
+  font-size: 24px;
   line-height: 1.4;
 }
 
 .cause-trunk {
-  height: 4px;
+  width: 40px;
+  height: 2px;
   background: var(--deck-primary);
 }
 
 .cause-branches {
   min-width: 0;
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
 }
 
-.cause-count-3 .cause-branches,
-.cause-count-4 .cause-branches {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-
 .cause-branch {
+  --cause-border-width: var(--deck-border-width);
   position: relative;
   min-width: 0;
-  padding: 22px 22px 20px;
+  display: grid;
+  grid-template-columns: 88px minmax(0, 0.6fr) minmax(0, 1.4fr);
+  grid-template-rows: auto auto;
+  gap: 4px 24px;
+  align-content: center;
+  padding: 12px 24px;
   border: var(--deck-border-width) solid var(--deck-border);
   border-radius: var(--deck-radius-small);
-  background: var(--deck-surface);
+  /* Keep captured markers visible beneath editable foreground objects. */
+  background: transparent;
 }
 
-.cause-branch::before {
-  content: "";
+.cause-branch-line,
+.cause-branch-rail {
   position: absolute;
-  left: -18px;
-  top: 50%;
-  width: 18px;
-  height: 2px;
+  left: calc(-40px - var(--cause-border-width));
   background: var(--deck-primary);
 }
 
-.cause-branch h3 {
-  margin-top: 10px;
-  font-size: 25px;
+.cause-branch-line {
+  top: 50%;
+  width: 40px;
+  height: 2px;
 }
 
-.cause-detail {
-  margin-top: 12px;
-  color: var(--deck-muted);
-  font-size: 16px;
-  line-height: 1.35;
+.cause-branch-rail {
+  top: calc(-9px - var(--cause-border-width));
+  bottom: calc(-9px - var(--cause-border-width));
+  width: 2px;
 }
+
+.cause-branch:first-child .cause-branch-rail { top: 50%; }
+.cause-branch:last-child .cause-branch-rail { bottom: 50%; }
+
+.cause-category { grid-column: 1; grid-row: 1 / span 2; align-self: center; }
+.cause-branch h3 { grid-column: 2; grid-row: 1 / span 2; align-self: center; margin: 0; font-size: 28px; }
+.cause-detail { grid-column: 3; grid-row: 1; margin: 0; color: var(--deck-muted); font-size: 22px; line-height: 1.4; }
 
 .cause-factors {
-  margin-top: 14px;
+  grid-column: 3;
+  grid-row: 2;
+  margin: 0;
   display: flex;
-  flex-direction: column;
-  gap: 8px;
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 4px 24px;
 }
 
-.cause-factors li {
-  position: relative;
-  padding-left: 16px;
-  font-size: 15px;
-  line-height: 1.3;
+.cause-factor {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
-.cause-factors li::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 8px;
-  width: 6px;
-  height: 6px;
+.cause-factor-text {
+  min-width: 0;
+  font-size: 20px;
+  line-height: 1.4;
+}
+
+.cause-factor-dot {
+  flex: 0 0 5px;
+  width: 5px;
+  height: 5px;
+  margin-top: 11px;
   border-radius: 50%;
   background: var(--deck-primary);
 }
@@ -3588,7 +3604,7 @@ body[data-deck-composition] .layout-timeline.timeline-bodyless .timeline-step {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  padding: 24px 0 30px;
+  padding: 24px 0 0;
 }
 
 .heatmap-grid {
@@ -3638,17 +3654,18 @@ body[data-deck-composition] .layout-timeline.timeline-bodyless .timeline-step {
   align-items: center;
   min-width: 0;
   border: var(--deck-border-width) solid var(--deck-border);
-  border-radius: 10px;
+  border-radius: 4px;
 }
 
 .heatmap-corner-label,
 .heatmap-column-label {
-  min-height: 46px;
-  padding: 8px 14px;
+  min-height: 56px;
+  padding: 10px 16px;
   color: var(--deck-primary-text);
   font-family: var(--deck-display);
-  font-size: 15px;
-  font-weight: 750;
+  font-size: 24px;
+  line-height: 1.3;
+  font-weight: 700;
   letter-spacing: 0.04em;
 }
 
@@ -3658,15 +3675,18 @@ body[data-deck-composition] .layout-timeline.timeline-bodyless .timeline-step {
 
 .heatmap-column-label {
   justify-content: center;
-  background: var(--deck-surface-strong);
+  border-color: transparent;
+  background: transparent;
   text-align: center;
 }
 
 .heatmap-row-label {
   padding: 0 16px;
-  background: var(--deck-surface);
+  border-color: transparent;
+  border-bottom-color: var(--deck-border);
+  background: transparent;
   color: var(--deck-text);
-  font-size: 18px;
+  font-size: 26px;
   line-height: 1.25;
   font-weight: 700;
 }
@@ -3686,42 +3706,42 @@ body[data-deck-composition] .layout-timeline.timeline-bodyless .timeline-step {
 .heatmap-cell-value {
   color: inherit;
   font-family: var(--deck-display);
-  font-size: 18px;
-  line-height: 1.15;
-  font-weight: 800;
+  font-size: 32px;
+  line-height: 1.3;
+  font-weight: 700;
 }
 
-.heat-level-1 { background: var(--deck-surface-strong); color: var(--deck-muted); }
-.heat-level-2 { background: var(--deck-primary-soft); color: var(--deck-primary-text); }
-.heat-level-3 { background: color-mix(in srgb, var(--deck-primary) 36%, var(--deck-surface)); color: var(--deck-text); }
-.heat-level-4 { background: color-mix(in srgb, var(--deck-primary) 64%, var(--deck-surface)); color: var(--deck-inverse); }
-.heat-level-5 { background: var(--deck-primary); color: var(--deck-inverse); }
+.heat-level-1 { --deck-content-text: var(--deck-heat-text-1); background: var(--deck-heat-1); color: var(--deck-heat-text-1); }
+.heat-level-2 { --deck-content-text: var(--deck-heat-text-2); background: var(--deck-heat-2); color: var(--deck-heat-text-2); }
+.heat-level-3 { --deck-content-text: var(--deck-heat-text-3); background: var(--deck-heat-3); color: var(--deck-heat-text-3); }
+.heat-level-4 { --deck-content-text: var(--deck-heat-text-4); background: var(--deck-heat-4); color: var(--deck-heat-text-4); }
+.heat-level-5 { --deck-content-text: var(--deck-heat-text-5); background: var(--deck-heat-5); color: var(--deck-heat-text-5); }
 
 .heatmap-legend {
   display: flex;
   align-items: center;
   justify-content: flex-end;
   gap: 10px;
-  min-height: 30px;
-  margin-top: 14px;
+  min-height: 36px;
+  margin-top: 16px;
 }
 
 .heatmap-legend-label {
   color: var(--deck-muted);
-  font-size: 14px;
+  font-size: 20px;
   font-weight: 700;
 }
 
 .heatmap-legend-scale {
   display: grid;
-  grid-template-columns: repeat(5, 26px);
+  grid-template-columns: repeat(5, 40px);
   gap: 4px;
 }
 
 .heatmap-legend-scale i {
   display: block;
-  height: 10px;
-  border-radius: 999px;
+  height: 14px;
+  border-radius: 2px;
   border: 1px solid color-mix(in srgb, var(--deck-border) 70%, transparent);
 }
 
@@ -3732,9 +3752,11 @@ body[data-deck-composition] .layout-timeline.timeline-bodyless .timeline-step {
   gap: 48px;
   min-height: 44px;
   margin-top: 8px;
-  padding-top: 12px;
+  padding-top: 16px;
   border-top: var(--deck-border-width) solid var(--deck-border);
 }
+
+.heatmap-footer:has(.heatmap-insight:empty):has(.heatmap-source:empty) { display: none; }
 
 .heatmap-insight {
   max-width: 1000px;

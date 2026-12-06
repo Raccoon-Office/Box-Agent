@@ -1070,15 +1070,19 @@ function renderMaturityModel(slide, index) {
 function renderCauseTree(slide, index) {
   const p = slide.props;
   const causes = (p.causes || []).map((cause, causeIndex) => {
-    const factors = (cause.factors || []).map((factor, factorIndex) => (
-      editableText("li", `causes.${causeIndex}.factors.${factorIndex}`, factor)
-    )).join("\n");
+    const factors = (cause.factors || []).map((factor, factorIndex) => [
+      '<div class="cause-factor" role="listitem">',
+      '<span class="cause-factor-dot" aria-hidden="true"></span>',
+      editableText("p", `causes.${causeIndex}.factors.${factorIndex}`, factor, "cause-factor-text"),
+      "</div>",
+    ].join("\n")).join("\n");
     return [
       `<article class="cause-branch" data-item-index="${causeIndex}">`,
+      '<div class="cause-branch-line" aria-hidden="true"></div><div class="cause-branch-rail" aria-hidden="true"></div>',
       editableText("p", `causes.${causeIndex}.category`, cause.category, "cause-category"),
       editableText("h3", `causes.${causeIndex}.title`, cause.title),
       editableText("p", `causes.${causeIndex}.detail`, cause.detail || "", "cause-detail"),
-      `<ul class="cause-factors">${factors}</ul>`,
+      `<div class="cause-factors" role="list">${factors}</div>`,
       "</article>",
     ].join("\n");
   }).join("\n");
@@ -2105,14 +2109,19 @@ function renderDataTable(slide, index) {
   );
 }
 
+function heatmapNumber(value) {
+  const label = String(value == null ? "" : value).trim();
+  return label ? Number(label.replace(/[%％,，]/g, "")) : NaN;
+}
+
 function heatmapLevel(value, numericRange) {
   const label = String(value == null ? "" : value).trim().toLowerCase();
   if (/(?:极高|严重|关键|critical|urgent|very\s+high)/i.test(label)) return 5;
   if (/(?:较高|高|high)/i.test(label)) return 4;
   if (/(?:中等|中|medium|moderate)/i.test(label)) return 3;
   if (/(?:较低|低|low)/i.test(label)) return 2;
-  if (/(?:无|未发生|none|n\/a|—|-)/i.test(label)) return 1;
-  const numeric = Number(label.replace(/[%％,，]/g, ""));
+  if (/^(?:无|未发生|none|n\/a|—|-)$/i.test(label)) return 1;
+  const numeric = heatmapNumber(value);
   if (!Number.isFinite(numeric) || !numericRange) return 1;
   if (numericRange.max === numericRange.min) return 3;
   return Math.max(1, Math.min(5, Math.ceil(
@@ -2126,7 +2135,7 @@ function renderHeatmapMatrix(slide, index) {
   const rows = p.rows.slice(0, 8);
   const numericValues = rows
     .flatMap(row => row.slice(1, columns.length))
-    .map(value => Number(String(value == null ? "" : value).replace(/[%％,，]/g, "")))
+    .map(heatmapNumber)
     .filter(Number.isFinite);
   const numericRange = numericValues.length
     ? { min: Math.min(...numericValues), max: Math.max(...numericValues) }
@@ -2141,7 +2150,8 @@ function renderHeatmapMatrix(slide, index) {
   ).join("\n");
   const body = rows.map((row, rowIndex) => {
     const cells = columns.map((_, columnIndex) => {
-      const value = row[columnIndex] || "待补充";
+      const raw = row[columnIndex];
+      const value = raw == null || String(raw).trim() === "" ? "待补充" : raw;
       if (columnIndex === 0) {
         return [
           '<div class="heatmap-row-label">',
