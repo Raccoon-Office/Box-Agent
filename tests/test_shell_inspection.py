@@ -2,7 +2,11 @@
 
 import pytest
 
-from box_agent.tools.shell_inspection import inspect_shell_command
+from box_agent.tools.shell_inspection import (
+    inspect_shell_command,
+    mask_heredoc_bodies,
+    mask_readonly_awk_programs,
+)
 
 
 def _executables(command: str) -> list[str]:
@@ -432,3 +436,45 @@ def test_execution_sequence_keeps_substitution_effects_before_following_commands
     assert [invocation.executable for invocation in inspection.invocations] == ["printf", "cd", "printf", "mv"]
     ordered = sorted(inspection.invocations, key=lambda invocation: invocation.sequence_index)
     assert [invocation.executable for invocation in ordered] == ["mv", "printf", "cd", "printf"]
+
+
+def test_double_bracket_conditionals_do_not_split_into_dynamic_executables():
+    inspection = inspect_shell_command(
+        'if [[ "$d" > "$lo" || "$d" == "$lo" ]] && [[ ( "$a" == 1 || "$b" == 2 ) && "$c" == 3 ]]; then echo ok; fi',
+        posix=True,
+    )
+    assert [inv.dynamic_executable_sources for inv in inspection.invocations] == [
+        () for _ in inspection.invocations
+    ]
+    assert "echo" in _executables(
+        'if [[ "$d" > "$lo" || "$d" == "$lo" ]]; then echo ok; fi'
+    )
+
+
+def test_unclosed_double_bracket_still_splits_following_commands():
+    assert "rm" in _executables("[[ a == b; rm -rf /")
+
+
+def test_mask_heredoc_bodies_preserves_length_and_header():
+    command = "cat > /etc/evil <<'EOF'\n// comment\nconst re = /^DTSTART:/;\nEOF\necho done"
+    masked = mask_heredoc_bodies(command)
+    assert len(masked) == len(command)
+    assert "cat > /etc/evil <<'EOF'" in masked
+    assert "/^DTSTART:/" not in masked
+    assert "echo done" in masked
+
+
+def test_mask_readonly_awk_programs_keeps_operands_and_skips_unsafe():
+    readonly_cmd = "awk -F',' '$3 !~ /^[0-9]+$/ {print \"bad\"}' /etc/passwd"
+    masked = mask_readonly_awk_programs(readonly_cmd)
+    assert len(masked) == len(readonly_cmd)
+    assert "/^[0-9]+$/" not in masked
+    assert "/etc/passwd" in masked
+
+    for unsafe_cmd in (
+        "awk 'BEGIN{system(\"cat /etc/passwd\")}'",
+        "awk 'BEGIN{getline x < \"/etc/passwd\"}' ",
+        "awk '{print $0 > \"/etc/evil\"}' summary.csv",
+        "awk '{print $0 | \"cat\"}' summary.csv",
+    ):
+        assert mask_readonly_awk_programs(unsafe_cmd) == unsafe_cmd

@@ -1758,3 +1758,61 @@ async def test_bash_can_create_a_product_link_and_write_through_it_in_one_call(
     assert result.success, result.error
     assert result.permission_request is None
     assert (outside / "created.txt").read_text() == "created"
+
+
+def test_extract_absolute_paths_ignores_heredoc_and_readonly_awk_and_expands_scratch(tmp_path: Path):
+    scratch = tmp_path / "scratch"
+    cmd = (
+        'mkdir -p "$BOX_AGENT_SCRATCH_DIR/solver" && '
+        'cat > "$BOX_AGENT_SCRATCH_DIR/solver/solver.js" <<\'EOF\'\n'
+        "// comment\n"
+        "const re = /^DTSTART:/;\n"
+        "const out = '/solver/result.json';\n"
+        "EOF\n"
+    )
+    paths = extract_absolute_paths(cmd, environment={"BOX_AGENT_SCRATCH_DIR": str(scratch)})
+    assert paths == [f"{scratch}/solver", f"{scratch}/solver/solver.js"]
+
+    awk_safe = "awk -F',' '$3 !~ /^[0-9]+$/ {print \"bad\"}' summary.csv"
+    assert extract_absolute_paths(awk_safe) == []
+
+    awk_outside = "awk -F',' '$3 !~ /^[0-9]+$/ {print $1}' /etc/passwd"
+    assert extract_absolute_paths(awk_outside) == ["/etc/passwd"]
+
+    heredoc_outside = "cat > /etc/evil <<'EOF'\nhello\nEOF"
+    assert extract_absolute_paths(heredoc_outside) == ["/etc/evil"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell test")
+@pytest.mark.asyncio
+async def test_bash_allows_scratch_heredoc_and_awk_regex_under_session_workspace(tmp_path: Path):
+    from box_agent.tools.bash_tool import BashTool
+    from box_agent.tools.skill_scratch import SessionSkillScratch
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "summary.csv").write_text("period,severity,count\ntoday,ERROR,5\n", encoding="utf-8")
+    policy = CapabilityPolicy(
+        filesystem_scope="session_workspace",
+        session_workspace_root=str(ws),
+    )
+    eng = PermissionEngine(policy, workspace_dir=ws)
+    scratch = SessionSkillScratch(ws)
+    tool = BashTool(workspace_dir=str(ws), permission_engine=eng, skill_scratch_dir=scratch)
+
+    heredoc_cmd = (
+        'mkdir -p "$BOX_AGENT_SCRATCH_DIR/solver" && '
+        'cat > "$BOX_AGENT_SCRATCH_DIR/solver/solver.js" <<\'EOF\'\n'
+        "// comment\n"
+        "const re = /^DTSTART:/;\n"
+        "EOF"
+    )
+    res1 = await tool.execute(command=heredoc_cmd)
+    assert res1.success, res1.error
+
+    awk_cmd = "awk -F',' 'NR==1{next} $3 !~ /^[0-9]+$/ {print \"bad\"}' summary.csv"
+    res2 = await tool.execute(command=awk_cmd)
+    assert res2.success, res2.error
+
+    escape_res = await tool.execute(command='cat "$BOX_AGENT_SCRATCH_DIR/../../etc/passwd"')
+    assert escape_res.success is False

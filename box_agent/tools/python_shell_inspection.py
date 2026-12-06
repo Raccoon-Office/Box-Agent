@@ -6,10 +6,9 @@ Two kinds are masked:
   path strings, unknown mappings, shell expansions and programs whose bindings
   are ambiguous remain visible to the existing permission checks.
 * Literals whose own syntax rules out a filesystem path: XML/HTML markup
-  (OOXML ``PartName="/ppt/..."`` attributes), queries passed to
-  ``xpath``/``find*``/``select`` and suffixes appended to an environment
-  variable or the working directory (``os.environ["X"] + "/out.pdf"``).
-  Literals reaching a shell-running call stay visible.
+  (OOXML ``PartName="/ppt/..."`` attributes) and queries passed to ``xpath``. Markup stays visible in any program that
+  can run a shell, start a process or evaluate code, since the literal may
+  reach such a call through a variable.
 
 The executed command is never changed; callers receive a same-length view for
 path inspection only.
@@ -189,13 +188,21 @@ def _spans(code, nodes):
     return [(offset(n.lineno, n.col_offset), offset(n.end_lineno, n.end_col_offset)) for n in nodes]
 
 
-# Methods whose first argument is a query (XPath, ElementPath, CSS selector),
-# never a filesystem path.
-_QUERY_METHODS = {"xpath", "find", "findall", "iterfind", "findtext", "select", "select_one"}
-# Calls that hand a string to a shell or to a new process.
-_SHELL_CALLS = {"system", "popen", "run", "call", "check_call", "check_output", "Popen",
-                "getoutput", "getstatusoutput", "spawnl", "spawnlp", "spawnv", "spawnvp",
-                "execl", "execlp", "execv", "execvp", "create_subprocess_shell", "create_subprocess_exec"}
+# Methods whose first argument is an XPath query, never a filesystem path.
+# ElementTree ``find*`` is left out: absolute ElementPath queries are invalid
+# there, and other libraries use the same names for real paths (fsspec).
+_QUERY_METHODS = {"xpath"}
+# Names that run a shell, start a process or execute generated code. A program
+# that mentions any of them keeps its markup literals visible, because a
+# literal assigned to a variable may reach such a call later.
+_EXECUTING_NAMES = {"system", "popen", "Popen", "check_call", "check_output", "getoutput",
+                    "getstatusoutput", "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv",
+                    "spawnve", "spawnvp", "spawnvpe", "posix_spawn", "posix_spawnp", "execl",
+                    "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe",
+                    "startfile", "create_subprocess_shell", "create_subprocess_exec",
+                    *_DYNAMIC_CALLS}
+_EXECUTING_MODULES = {"subprocess", "pty", "pexpect", "sh", "plumbum", "importlib", "runpy",
+                      "ctypes", "commands", "multiprocessing", "concurrent"}
 
 
 def _text(node):
@@ -218,59 +225,43 @@ def _simple_expression(node):
     return isinstance(node, ast.Subscript) and _simple_expression(node.value) and _simple_expression(node.slice)
 
 
-class _NonPathLiterals(ast.NodeVisitor):
-    def __init__(self, os_module):
-        self.os_module = os_module
-        self.shell_depth = 0
-        self.literals = []
-
-    def record(self, node):
-        if not self.shell_depth:
-            self.literals.append(node)
-
-    def os_attribute(self, node, *names):
-        return (self.os_module and isinstance(node, ast.Attribute) and node.attr in names
-                and isinstance(node.value, ast.Name) and node.value.id == "os")
-
-    def runtime_root(self, node):
-        """Whether *node* evaluates to an environment value or the cwd."""
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            return self.runtime_root(node.left)
-        if isinstance(node, ast.Subscript):
-            return self.os_attribute(node.value, "environ")
-        if isinstance(node, ast.Call):
-            f = node.func
-            if isinstance(f, ast.Name) and f.id == "str" and len(node.args) == 1:
-                return self.runtime_root(node.args[0])
-            if isinstance(f, ast.Attribute) and f.attr == "get" and self.os_attribute(f.value, "environ"):
+def _may_execute(tree):
+    """Whether the program can hand a string to a shell, a process or eval."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(item.name.split(".")[0] in _EXECUTING_MODULES for item in node.names):
                 return True
-            return self.os_attribute(f, "getenv", "getcwd")
-        return False
+        elif isinstance(node, ast.ImportFrom):
+            if (node.module or "").split(".")[0] in _EXECUTING_MODULES:
+                return True
+            if any(item.name in _EXECUTING_NAMES or item.name == "*" for item in node.names):
+                return True
+        elif isinstance(node, ast.Name) and node.id in _EXECUTING_NAMES:
+            return True
+        elif isinstance(node, ast.Attribute) and node.attr in _EXECUTING_NAMES:
+            return True
+    return False
+
+
+class _NonPathLiterals(ast.NodeVisitor):
+    def __init__(self, markup):
+        self.markup = markup
+        self.literals = []
 
     def visit_Call(self, node):
         f = node.func
-        name = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else None
-        if name in _QUERY_METHODS and isinstance(f, ast.Attribute) and node.args and _text(node.args[0]):
-            self.record(node.args[0])
-        shell = name in _SHELL_CALLS
-        self.shell_depth += shell
-        self.generic_visit(node)
-        self.shell_depth -= shell
-
-    def visit_BinOp(self, node):
-        if (isinstance(node.op, ast.Add) and _text(node.right) and node.right.value.startswith("/")
-                and self.runtime_root(node.left)):
-            self.record(node.right)
+        if isinstance(f, ast.Attribute) and f.attr in _QUERY_METHODS and node.args and _text(node.args[0]):
+            self.literals.append(node.args[0])
         self.generic_visit(node)
 
     def visit_Constant(self, node):
-        if _is_markup(node):
-            self.record(node)
+        if self.markup and _is_markup(node):
+            self.literals.append(node)
 
     def visit_JoinedStr(self, node):
         values = [v.value for v in node.values if isinstance(v, ast.FormattedValue)]
-        if _is_markup(node) and all(_simple_expression(v) for v in values):
-            self.record(node)
+        if self.markup and _is_markup(node) and all(_simple_expression(v) for v in values):
+            self.literals.append(node)
             return
         # Before Python 3.12 the literal parts of an f-string carry the
         # position of the whole f-string, so only the expressions are visited.
@@ -285,21 +276,7 @@ def _literal_spans(code):
         tree = ast.parse(code)
     except (SyntaxError, ValueError, RecursionError):
         return []
-    imports_os = rebinds_os = False
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for item in node.names:
-                imports_os |= item.name.split(".")[0] == "os" and item.asname is None
-                rebinds_os |= item.asname == "os" and item.name != "os"
-        elif isinstance(node, ast.ImportFrom):
-            rebinds_os |= any((item.asname or item.name) == "os" for item in node.names)
-        elif isinstance(node, ast.Name) and node.id == "os" and not isinstance(node.ctx, ast.Load):
-            rebinds_os = True
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            arguments = node.args
-            rebinds_os |= any(a.arg == "os" for a in [*arguments.posonlyargs, *arguments.args,
-                              *arguments.kwonlyargs, arguments.vararg, arguments.kwarg] if a)
-    visitor = _NonPathLiterals(imports_os and not rebinds_os)
+    visitor = _NonPathLiterals(markup=not _may_execute(tree))
     try:
         visitor.visit(tree)
     except RecursionError:
