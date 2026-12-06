@@ -547,7 +547,7 @@
       "source_sha256": "5ead74d0963c22b1ec206bdcfe6070c924ff7ae2602c94a6165607cc81ba3824"
     },
     "skills/sn-ppt-standard/scripts/image_cutout.py": {
-      "sha256": "0b5191060c5138760b1026f6ce650faa4b67a2adb076a9867ffc8ce186ad9512",
+      "sha256": "8b2c44678e737cab2adbe78df732abbab4ff052934c1090bcd9ae25ff0a5973d",
       "source_path": "skills/sn-ppt-standard/scripts/image_cutout.py",
       "source_sha256": "cf15ab8ee7cad3fc8202ee125dc893555d60aa9f048405241851f0282c811fa6"
     },
@@ -676,7 +676,8 @@
     "preserve-chat-font-subsets",
     "presentation-font-fallback",
     "image-inspection-question",
-    "svg-pymupdf-rasterizer"
+    "svg-pymupdf-rasterizer",
+    "lazy-opencv-grabcut"
   ],
   "repository": "https://gitlab.sh.sensetime.com/stc-fvg/sensenova-presentation-int.git",
   "revision": "e82cdb296b880a79a50711bc2937bf70b2222dc3",
