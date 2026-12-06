@@ -1,3 +1,6 @@
+import re
+from pathlib import Path
+
 from box_agent import _frozen_runtime_version, __version__
 
 
@@ -5,7 +8,8 @@ def test_source_runtime_keeps_package_version(monkeypatch):
     monkeypatch.delattr("sys.frozen", raising=False)
 
     assert _frozen_runtime_version("1.2.3") == "1.2.3"
-    assert __version__ == "1.0.0"
+    pyproject = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    assert __version__ == re.search(r'^version = "([^"]+)"$', pyproject, re.M).group(1)
 
 
 def test_frozen_runtime_reads_outer_bundle_version(tmp_path, monkeypatch):
