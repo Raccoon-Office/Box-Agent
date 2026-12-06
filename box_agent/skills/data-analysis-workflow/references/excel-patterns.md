@@ -81,12 +81,19 @@ def load_with_detected_header(file_path: str, sheet_name: str | int = 0, require
   ```
 - **Group-wise outliers** (columns whose scale depends on a category, e.g. unit price by product):
   ```python
-  g = df.groupby(group_col)[col]
+  # groupby drops rows whose group key is missing; give them an explicit group
+  # and fall back to whole-column bounds so they are still checked.
+  missing_key = df[group_col].isna()
+  key = df[group_col].astype("object").where(~missing_key, "<missing>")
+  g = df[col].groupby(key)
   q1, q3 = g.transform("quantile", 0.25), g.transform("quantile", 0.75)
+  q1, q3 = q1.where(~missing_key, df[col].quantile(0.25)), q3.where(~missing_key, df[col].quantile(0.75))
   iqr = q3 - q1
   flagged = (df[col] < q1 - 3 * iqr) | (df[col] > q3 + 3 * iqr) | df[col].isin([999999, 9999999, -1])
-  print(flagged.sum(), (df[value_col]).sum(), df.loc[~flagged, value_col].sum())  # impact on totals
+  print(flagged.sum(), missing_key.sum())  # outliers; rows needing a group-key review
+  print(df[value_col].sum(), df.loc[~flagged, value_col].sum())  # impact on totals
   ```
+  Report rows with a missing group key separately; do not silently drop them.
 
 ---
 
