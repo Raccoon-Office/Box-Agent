@@ -72,3 +72,7 @@ Ordinary requests use the shared model-token budget. The desktop guard also chec
 Focused checks: `uv run pytest tests/test_desktop_memory_launch.py tests/test_desktop_memory_attempts.py tests/test_desktop_memory_backend.py tests/test_desktop_memory_inputs.py tests/test_desktop_memory_transport.py tests/test_desktop_memory_visibility.py tests/test_desktop_memory_evidence.py tests/test_desktop_memory_experience.py tests/test_desktop_memory_windows_files.py tests/test_cli_config.py -q`.
 
 POSIX bootstrap checks cover ownership, permissions and links; Windows uses handle-bound private-ACL checks. Portable Win32 test doubles and conditionally skipped native tests do not establish Windows machine acceptance. Source tests do not establish that a packaged desktop runtime was built, installed, restarted, or used by a fresh live task, or that an external host/backend deployment passed end-to-end acceptance.
+
+### Historical search
+
+Use `memory_search(query=...)` for general recall. Check that a candidate supports both the named subject and the requested detail. If the results are empty, conflict, or concern a different subject, try `memory_search(query=..., mode="original")` with the identifying terms. If the evidence still does not support an answer, report the uncertainty. The original lookup requires a general lookup to finish in the same turn, an online cloud binding and a host that supports the `search/original` operation. It does not retry the general route on older hosts.
