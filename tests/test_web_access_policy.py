@@ -129,6 +129,18 @@ def test_routing_contract_prioritizes_explicit_targets_and_preserves_recovery_bo
     assert "WEB_VERIFICATION_REQUIRED" not in policy
 
 
+def test_graphic_note_summaries_require_reading_images_or_declaring_partial_coverage():
+    policy = render_web_access_policy(WEB_TOOLS)
+    assert "图文笔记的总结须核对正文与配图" in policy
+    assert "图片占位符不等于已读图片" in policy
+    assert "未读全时明确覆盖范围" in policy
+    assert "不得把正文未提及说成整篇没有" in policy
+    assert "按图号说明配图新增的信息" in policy
+    assert "覆盖说明须与实际读取和总结内容一致" in policy
+    assert "不能据此判断未读图或效果更差" in policy
+    assert "比较时结合实际图像输入与最终输出核对" in policy
+
+
 @pytest.mark.parametrize("profile", ["acp", "cli", "python"])
 @pytest.mark.parametrize("desktop_tool_available", [False, True])
 @pytest.mark.parametrize("requests", [

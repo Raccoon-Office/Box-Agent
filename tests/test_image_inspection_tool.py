@@ -202,7 +202,11 @@ async def test_inspect_images_native_returns_private_persistable_canonical_block
     assert image_block["source_label"] == str(image)
     assert image_block["source_path"] == str(image.resolve())
     assert image_block["source_file_sha256"] == sha256(_ONE_PIXEL_PNG).hexdigest()
-    assert result.content == f"Image files read:\n{image}\nSee the next message for the image content."
+    assert result.content == (
+        f"Image files read:\n{image}\n"
+        "Mode: native image input; this tool produced no OCR or textual descriptions.\n"
+        "See the next message for the image content."
+    )
     from box_agent.input_images import attachment_context
     attachment = attachment_context(result)
     assert "See the next message for the image content." not in attachment.text
@@ -230,7 +234,9 @@ async def test_native_receipt_and_image_labels_identify_each_file_actually_read(
 
     assert result.success, result.error
     assert result.model_context == result.content == (
-        f"Image files read:\n{first}\n{second}\nSee the next message for the image content."
+        f"Image files read:\n{first}\n{second}\n"
+        "Mode: native image input; this tool produced no OCR or textual descriptions.\n"
+        "See the next message for the image content."
     )
     assert [block["source_label"] for block in result.image_content if block["type"] == "input_image"] == [
         str(first), str(second),

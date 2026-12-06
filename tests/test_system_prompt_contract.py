@@ -103,6 +103,20 @@ def test_system_prompt_separates_source_content_from_search_clues():
     assert "不得声称已读取、打开或核对" in prompt
 
 
+def test_comparisons_distinguish_observations_from_inference_and_unknown_capabilities():
+    prompt = _prompt()
+    assert "仅需总结时不附加评价，未测维度写未知" in prompt
+    assert "对比须对齐工作范围并区分实测、推断与未知" in prompt
+    assert "HTTP 200 不证明完整" in prompt
+    assert "无可比实测，不断言速度、稳定性或能力高低" in prompt
+    assert "封装、最终回答和图片/blob引用不证明底层实现或理解效果" in prompt
+    assert "未见传图记录时，内部传图方式写未知" in prompt
+    assert "耗时说明起止和工作量" in prompt
+    assert "总结中的“没有/未含”等判断须核对相关材料" in prompt
+    assert "区分正文与配图新增信息" in prompt
+    assert "示例不等于实测，数量不证明原因" in prompt
+
+
 def test_system_prompt_requires_source_readback_before_reusing_record_facts():
     prompt = _prompt()
 

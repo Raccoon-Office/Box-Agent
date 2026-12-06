@@ -448,6 +448,19 @@ For example, “open Baidu” uses the managed browser, while “summarize this 
 article URL” prefers `web_extract`. A request to review a new form does not itself
 require the user's system browser; stop before submission when the user owns it.
 
+For Xiaohongshu notes, `web_extract` preserves the note text, page metadata and
+an image URL manifest, preferring detail images over degraded previews. Extraction
+provenance identifies the site-embedded JSON path; the tool still depends on that
+private page structure. The manifest explicitly marks images as unread: download
+them into the task workspace and inspect them before giving a full note summary.
+If any images remain unread, report that coverage rather than treating missing
+text as information absent from the whole note. Method comparisons must separate
+observed steps from inference; a screenshot or HTTP 200 alone proves neither
+complete extraction nor general speed, reliability or capability differences.
+Native image inspection receipts identify pixel delivery and explicitly state
+that the tool produced no text transcription. Descriptions then come from the
+main model; a returned image or blob reference does not mean an image was ignored.
+
 Skills provide execution and evidence procedures for the selected channel.
 Unavailable tools must be discovered or reported, never invented. Recovery may
 select another channel only when it preserves the task and does not replace an
@@ -537,6 +550,13 @@ The runtime communicates via JSON-RPC over stdio. stdout = protocol only, stderr
 macOS runtime archives contain ACP and its internal dependencies. Stable tool
 Python/Node runtimes are host-managed and must match the target architecture;
 they are not bundled into this ACP-only archive.
+
+Quit the Lab development client and its Agent services before `--install-lab`.
+On macOS/Linux the installer checks for running processes before replacement;
+replacing a live PyInstaller runtime can invalidate its cached standard-library
+ZIP offsets and cause errors such as `unknown encoding: idna`. Restarting all
+affected services is required after installation; existing processes do not
+reload the new runtime.
 
 `--mac-all` checks the actual Python process architectures, uses separate build/cache
 directories, and validates every native Mach-O file. Only after both builds pass are
