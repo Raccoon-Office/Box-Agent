@@ -1088,3 +1088,27 @@ class TestFrontierHarnessSafetyRegressions:
         unsafe_cmd = "cat > /etc/evil <<'EOF'\n// comment\nEOF"
         assert detect_scope_escape(safe_cmd, workspace_dir=str(tmp_path)) is None
         assert detect_scope_escape(unsafe_cmd, workspace_dir=str(tmp_path)) is not None
+
+    def test_loop_command_substitution_assignment_is_allowed_for_safe_commands(self, tmp_path):
+        safe_cmd = 'for n in 0 1; do p=$(python3 main.py.c $n); c=$(./cmain $n); if [ "$p" != "$c" ]; then echo MISMATCH; fi; done'
+        assert detect_dangerous_command(safe_cmd) is None
+        assert detect_dangerous_command("for n in 0 1; do x=$(rm -rf /); done") is not None
+
+        node = tmp_path / "node"
+        node.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        node.chmod(0o755)
+        trusted = trusted_runtime_executable_references({"BOX_AGENT_NODE": str(node)})
+        assert detect_dangerous_command(
+            'for n in 0 1; do BOX_AGENT_NODE=rm; ${BOX_AGENT_NODE:-node} x; done',
+            trusted_executable_references=trusted,
+        ) is not None
+
+    def test_openssl_subject_dn_not_flagged_as_scope_escape(self, tmp_path):
+        from box_agent.tools.permissions import extract_absolute_paths
+
+        safe_cmd = 'openssl req -x509 -new -key server.key -sha256 -days 365 -subj "/O=DevOps Team/CN=dev-internal.company.local" -out server.crt'
+        unsafe_redirect = 'openssl req -x509 -new -key server.key -subj "/O=DevOps Team/CN=dev-internal.company.local" > /etc/evil.crt'
+        unsafe_out = 'openssl req -x509 -new -key server.key -subj "/O=DevOps Team/CN=dev-internal.company.local" -out /etc/evil.crt'
+        assert detect_scope_escape(safe_cmd, workspace_dir=str(tmp_path)) is None
+        assert detect_scope_escape(unsafe_redirect, workspace_dir=str(tmp_path)) is not None
+        assert "/etc/evil.crt" in extract_absolute_paths(unsafe_out)

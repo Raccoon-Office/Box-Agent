@@ -765,11 +765,17 @@ def _command_name(value: str) -> str:
 
 def _leading_assignments(words: list[str]) -> dict[str, str]:
     assignments: dict[str, str] = {}
-    for word in words:
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word.casefold() in _CONTROL_PREFIXES:
+            index += 1
+            continue
         if not _ASSIGNMENT_RE.match(word):
             break
         name, value = word.split("=", 1)
         assignments[name] = value
+        index += 1
     return assignments
 
 
@@ -860,9 +866,10 @@ def _expand_env_split_strings(
 
 def _executable_index(words: list[str]) -> int | None:
     index = 0
-    while index < len(words) and _ASSIGNMENT_RE.match(words[index]):
-        index += 1
-    while index < len(words) and words[index].casefold() in _CONTROL_PREFIXES:
+    while index < len(words) and (
+        words[index].casefold() in _CONTROL_PREFIXES
+        or _ASSIGNMENT_RE.match(words[index])
+    ):
         index += 1
     if index >= len(words):
         return None
@@ -1150,6 +1157,8 @@ def inspect_shell_command(
         segment_assignments = _leading_assignments(words)
         known_assignments: dict[str, str] = {}
         for index, word in enumerate(words):
+            if word.casefold() in _CONTROL_PREFIXES:
+                continue
             if not _ASSIGNMENT_RE.match(word):
                 break
             name, value = word.split("=", 1)
@@ -1400,5 +1409,57 @@ def mask_readonly_awk_programs(command: str) -> str:
             and not _AWK_UNSAFE_PROGRAM_RE.search(words[program_index])
         ):
             masked = segment.replace(raw, " " * len(raw), 1)
+            command = command.replace(segment, masked, 1)
+    return command
+
+
+_OPENSSL_SUBJ_RE = re.compile(
+    r"^/(?:[A-Za-z0-9._-]+=(?:[^/\\]|\\.)+)(?:/[A-Za-z0-9._-]+=(?:[^/\\]|\\.)+)*/?$"
+)
+
+
+def mask_openssl_subject_args(command: str) -> str:
+    """Blank literal ``openssl ... -subj "/C=.../O=..."`` DN arguments.
+
+    Preserves exact string length and leaves file operands (``-in``, ``-out``,
+    ``-key``, ``-config``) intact.
+    """
+    for invocation in inspect_shell_command(command).invocations:
+        segment = invocation.raw_segment
+        if (
+            invocation.indirect
+            or invocation.executable.rsplit("/", 1)[-1] != "openssl"
+            or command.count(segment) != 1
+        ):
+            continue
+        words = invocation.words
+        masked = segment
+        index = invocation.executable_index + 1
+        while index < len(words):
+            if words[index] == "-subj" and index + 1 < len(words):
+                value_index = index + 1
+                raw = (
+                    invocation.raw_words[value_index]
+                    if value_index < len(invocation.raw_words)
+                    else None
+                )
+                literal = bool(
+                    raw
+                    and (
+                        (len(raw) > 1 and raw[0] == "'" and raw[-1] == "'" and "'" not in raw[1:-1])
+                        or (len(raw) > 1 and raw[0] == '"' and raw[-1] == '"' and "$" not in raw and "`" not in raw)
+                        or (raw[0] not in {"'", '"'} and "$" not in raw and "`" not in raw)
+                    )
+                )
+                if (
+                    literal
+                    and segment.count(raw) == 1
+                    and _OPENSSL_SUBJ_RE.fullmatch(words[value_index])
+                ):
+                    masked = masked.replace(raw, " " * len(raw), 1)
+                index += 2
+                continue
+            index += 1
+        if masked != segment:
             command = command.replace(segment, masked, 1)
     return command
