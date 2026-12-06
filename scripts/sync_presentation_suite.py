@@ -36,7 +36,8 @@ OVERLAYS = ["metadata.user_visible=false", "metadata.allow_override=false",
             "presentation-progress-without-reconfirmation", "host-playwright-runtime",
             "bounded-image-inspection-recovery", "native-windows-rendering", "workspace-canvas-dimensions",
             "centralized-artifact-metadata", "host-chromium-preparation", "preserve-chat-font-subsets",
-            "presentation-font-fallback", "image-inspection-question", "svg-pymupdf-rasterizer"]
+            "presentation-font-fallback", "image-inspection-question", "svg-pymupdf-rasterizer",
+            "lazy-opencv-grabcut"]
 OUTPUT_DIR = Path(__file__).resolve().parents[1] / "box_agent/skills/presentation-suite"
 LICENSE_INPUT_PATH = "scripts/presentation_suite_licenses/echarts-5.5.0"
 LICENSE_INPUT_DIR = Path(__file__).resolve().parents[1] / LICENSE_INPUT_PATH
@@ -185,6 +186,35 @@ def _svg_pymupdf_rasterizer_overlay(relative: str, data: bytes) -> bytes:
         '        except Exception as exc:\n'
         '            errors.append(f"PyMuPDF {type(exc).__name__}: {exc}")\n'
         '        return [], "SVG rasterizer unavailable: " + "; ".join(errors)\n')
+    return text.encode("utf-8")
+
+
+def _lazy_opencv_grabcut_overlay(relative: str, data: bytes) -> bytes:
+    """Import OpenCV only for GrabCut so inspect and the other cutout modes run without it."""
+    if relative != "skills/sn-ppt-standard/scripts/image_cutout.py":
+        return data
+    text = _replace_once(data.decode("utf-8"),
+        "import tempfile\n\nimport cv2\nimport numpy as np\n",
+        "import tempfile\n\nimport numpy as np\n")
+    text = _replace_once(text,
+        "def _grabcut_alpha(rgb: np.ndarray, subject_box: str | None) -> np.ndarray:\n"
+        "    height, width = rgb.shape[:2]\n",
+        "def _opencv():\n"
+        "    # Only GrabCut needs OpenCV; inspect and the other cutout modes run without it.\n"
+        "    try:\n"
+        "        import cv2\n"
+        "    except ImportError as error:\n"
+        "        raise RuntimeError(\n"
+        "            \"GrabCut needs OpenCV (opencv-python-headless), which is not installed. \"\n"
+        "            \"Use --mode preserve-alpha, checkerboard or flat when they fit, \"\n"
+        "            \"or pick an image with a transparent or plain background.\"\n"
+        "        ) from error\n"
+        "    return cv2\n"
+        "\n"
+        "\n"
+        "def _grabcut_alpha(rgb: np.ndarray, subject_box: str | None) -> np.ndarray:\n"
+        "    cv2 = _opencv()\n"
+        "    height, width = rgb.shape[:2]\n")
     return text.encode("utf-8")
 
 
@@ -460,6 +490,7 @@ def sync_suite(source_checkout: Path, revision: str, output_dir: Path = OUTPUT_D
             data = _presentation_font_fallback_overlay(str(relative), data)
             data = _image_inspection_question_overlay(str(relative), data)
             data = _svg_pymupdf_rasterizer_overlay(str(relative), data)
+            data = _lazy_opencv_grabcut_overlay(str(relative), data)
             if relative.name == "SKILL.md":
                 data = _apply_host_metadata(data)
             target = staged / relative
@@ -629,7 +660,8 @@ def refresh_host_overlays(output_dir: Path) -> dict:
                    "preserve-chat-font-subsets": _preserve_chat_font_subsets_overlay,
                    "presentation-font-fallback": _presentation_font_fallback_overlay,
                    "image-inspection-question": _image_inspection_question_overlay,
-                   "svg-pymupdf-rasterizer": _svg_pymupdf_rasterizer_overlay}
+                   "svg-pymupdf-rasterizer": _svg_pymupdf_rasterizer_overlay,
+                   "lazy-opencv-grabcut": _lazy_opencv_grabcut_overlay}
     pending = OVERLAYS[len(applied):]
     if (provenance.get("name") != BUNDLE_NAME
             or provenance.get("revision") != PINNED_REVISION

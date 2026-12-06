@@ -21,7 +21,6 @@ import os
 from pathlib import Path
 import tempfile
 
-import cv2
 import numpy as np
 from PIL import Image, ImageFilter
 
@@ -234,7 +233,21 @@ def _parse_box(value: str | None, width: int, height: int) -> tuple[int, int, in
     )
 
 
+def _opencv():
+    # Only GrabCut needs OpenCV; inspect and the other cutout modes run without it.
+    try:
+        import cv2
+    except ImportError as error:
+        raise RuntimeError(
+            "GrabCut needs OpenCV (opencv-python-headless), which is not installed. "
+            "Use --mode preserve-alpha, checkerboard or flat when they fit, "
+            "or pick an image with a transparent or plain background."
+        ) from error
+    return cv2
+
+
 def _grabcut_alpha(rgb: np.ndarray, subject_box: str | None) -> np.ndarray:
+    cv2 = _opencv()
     height, width = rgb.shape[:2]
     scale = min(1.0, 1200.0 / max(width, height))
     if scale < 1:
