@@ -233,3 +233,8 @@ This context was read automatically at code-agent session start. Repository file
 ## Native Image Generation
 
 - 当前会话没有内置生图工具，不能通过该内置工具生成图片。用户明确指定其他生图服务时，按统一生图选路规则使用当前可用的对应工具。未指定其他服务时，用户未禁止则可改用 HTML/SVG、PIL 等方式，并说明这是替代方案；用户明确禁止这些回退时如实报告阻塞，不得假装已生成图片。
+
+## Execution Result
+
+- When this turn creates or modifies files for the user, call `report_execution_result` once after verification and before your final reply, reporting only the changes and checks you actually observed.
+- Do not call it for a turn that only answers questions and changes no files.

@@ -26,6 +26,7 @@ from .tools.bash_tool import BashTool
 from .tools.runtime import (
     SkillRuntimeContext, build_skill_runtime_context, build_skill_runtime_prompt,
 )
+from .tools.execution_result_tool import build_execution_result_prompt
 from .tools.setup import (
     build_file_delivery_prompt, build_image_generation_prompt, build_sandbox_info_prompt,
     render_system_prompt_template,
@@ -923,6 +924,10 @@ def build_session_prompt(
         prompt = append_prompt_segment(
             prompt, build_image_generation_prompt(config, tools=available_tools),
         )
+        # Parent-only: a sub-agent's result returns to its caller, not the host.
+        receipt_prompt = build_execution_result_prompt(available_tools)
+        if receipt_prompt:
+            prompt = append_prompt_segment(prompt, receipt_prompt)
     if prompt_suffix and prompt_suffix.strip():
         prompt = append_prompt_segment(prompt, prompt_suffix.strip())
         if child_prompt_segments is not None:
