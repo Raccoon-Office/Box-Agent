@@ -345,8 +345,11 @@ def _normalize_visual_attachment(path, out_dir):
         # cairosvg needs the native cairo library, which the managed desktop
         # Python does not ship; PyMuPDF renders SVG on its own.
         try:
-            import fitz
-            with fitz.open(path) as document:
+            try:
+                import pymupdf
+            except ImportError:
+                import fitz as pymupdf
+            with pymupdf.open(path) as document:
                 document[0].get_pixmap(dpi=144, alpha=True).save(target)
             return [target], ""
         except Exception as exc:

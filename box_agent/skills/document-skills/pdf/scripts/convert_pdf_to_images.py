@@ -10,9 +10,17 @@ import sys
 DPI = 200
 
 
+def _pymupdf():
+    try:
+        import pymupdf
+    except ImportError:
+        import fitz as pymupdf
+    return pymupdf
+
+
 def _pages(pdf_path):
     try:
-        import fitz
+        pymupdf = _pymupdf()
     except ImportError:
         from pdf2image import convert_from_path
 
@@ -20,8 +28,14 @@ def _pages(pdf_path):
         return
     from PIL import Image
 
-    with fitz.open(pdf_path) as document:
+    with pymupdf.open(pdf_path) as document:
         for page in document:
+            # Render the whole MediaBox like pdf2image does by default:
+            # fill_pdf_form_with_annotations.py maps image boxes against the
+            # MediaBox size, so a CropBox-clipped image would shift fields.
+            # The change stays in memory; the source PDF is not written.
+            if page.cropbox != page.mediabox:
+                page.set_cropbox(page.mediabox)
             pixmap = page.get_pixmap(dpi=DPI, alpha=False)
             yield Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
 
