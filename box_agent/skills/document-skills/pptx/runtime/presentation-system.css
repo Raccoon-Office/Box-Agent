@@ -207,3 +207,124 @@ body[data-deck-theme] .slide.background-wash-dark .slide-background::after {
   background: #000000;
   opacity: 0.82;
 }
+
+/* Full-bleed copy follows its image wash, not a theme's inverse token, which
+   can legitimately be dark on a light accent surface. Keep the visual half
+   of the image visible while protecting the complete left-hand copy region. */
+body[data-deck-theme] .slide.has-background:is(.background-wash-light,.background-wash-dark) .image-full-bleed-copy { color: var(--deck-poster-text); }
+body[data-deck-theme] .slide.has-background:is(.background-wash-light,.background-wash-dark) .image-full-bleed-copy > .eyebrow { color: inherit; background: transparent; }
+body[data-deck-theme] .slide.layout-image-full-bleed.background-wash-dark .slide-background::after {
+  background: linear-gradient(90deg, rgba(0,0,0,.88) 0%, rgba(0,0,0,.78) 50%, rgba(0,0,0,.28) 76%, rgba(0,0,0,.14) 100%);
+  opacity: 1;
+}
+
+/* Standard content pages share a left-aligned title. A section label belongs
+   above the title, rather than reserving an empty rail beside the content. */
+body[data-deck-presentation="1"][data-deck-composition] .slide .slide-header {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto auto;
+  row-gap: 12px;
+  justify-items: stretch;
+  padding-left: 0;
+  padding-right: 0;
+  text-align: left;
+}
+body[data-deck-presentation="1"][data-deck-composition] .slide .slide-header .eyebrow {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  justify-self: start;
+}
+body[data-deck-presentation="1"][data-deck-composition] .slide .slide-header h2 {
+  grid-column: 1;
+  grid-row: 2;
+  max-width: 100%;
+  justify-self: stretch;
+  text-align: left;
+}
+body[data-deck-presentation="1"][data-deck-composition] .slide .slide-header .header-note {
+  grid-column: 1;
+  grid-row: 3;
+  width: 100%;
+  max-width: 100%;
+  padding-bottom: 0;
+  align-self: start;
+  text-align: left;
+}
+body[data-deck-presentation="1"][data-deck-composition] .slide:not(.expressive-slide) .chart-body {
+  padding-left: 24px;
+  padding-right: 24px;
+}
+
+/* Chapter number and copy form one reading group in both compositions. */
+body[data-deck-presentation="1"][data-deck-composition] .layout-section:not(.expressive-slide),
+body[data-deck-presentation="1"][data-deck-composition] .layout-section.expressive-slide > .expressive-content {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, auto);
+  align-content: center;
+  align-items: start;
+  gap: 40px;
+}
+body[data-deck-presentation="1"][data-deck-composition] .layout-section .section-index {
+  position: relative;
+  inset: auto;
+  display: flex;
+  flex-direction: row;
+  grid-column: 1;
+  grid-row: 1;
+  align-items: center;
+  justify-content: flex-start;
+  justify-self: stretch;
+  gap: 24px;
+  width: auto;
+  height: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  transform: none;
+}
+body[data-deck-presentation="1"][data-deck-composition] .layout-section .section-number {
+  display: block;
+  flex: 0 0 auto;
+  min-width: 96px;
+  font-size: 80px;
+  line-height: 1.1;
+  font-weight: var(--presentation-heading-weight);
+  color: var(--deck-primary-text);
+}
+body[data-deck-presentation="1"][data-deck-composition] .layout-section .section-line { width: 80px; height: 2px; }
+body[data-deck-presentation="1"][data-deck-composition] .layout-section .section-copy {
+  display: grid;
+  grid-column: 1;
+  grid-row: 2;
+  grid-template-rows: auto minmax(0, auto) auto;
+  gap: 24px;
+  width: 100%;
+  max-width: 1480px;
+  max-height: 680px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  box-shadow: none;
+  transform: none;
+  text-align: left;
+}
+body[data-deck-presentation="1"][data-deck-composition] .layout-section .section-copy .eyebrow { margin: 0; padding: 0; border: 0; font-size: 24px; line-height: 1.35; }
+body[data-deck-presentation="1"][data-deck-composition] .layout-section .section-copy h1 {
+  width: 100%;
+  max-width: 100%;
+  margin: 0;
+  padding: 0;
+  font-size: 128px;
+  line-height: 1.18;
+  font-weight: var(--presentation-heading-weight);
+  text-align: inherit;
+}
+body[data-deck-presentation="1"][data-deck-composition] .layout-section .section-copy .lead { max-width: 1120px; margin: 0; padding: 0; font-size: 32px; line-height: 1.45; }
+body[data-deck-presentation="1"][data-deck-composition] .layout-section .section-mark { display: none; }
+body[data-deck-presentation="1"][data-deck-composition] .layout-section.section-center .section-index { justify-content: center; }
+body[data-deck-presentation="1"][data-deck-composition] .layout-section.section-center .section-line { display: none; }
+body[data-deck-presentation="1"][data-deck-composition] .layout-section.section-center .section-copy { justify-self: center; justify-items: center; text-align: center; }
+body[data-deck-presentation="1"][data-deck-composition]:not(.deck-editing) .layout-section .section-copy .lead:empty { display: none; }

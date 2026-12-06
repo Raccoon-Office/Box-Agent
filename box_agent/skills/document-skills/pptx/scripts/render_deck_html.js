@@ -172,8 +172,10 @@ ${scope} [data-presentation-surface] { --deck-content-text: var(--presentation-i
 ${scope} [data-deck-text-role="body"], ${scope} [data-deck-text-role="lead"] { color: var(--deck-content-text); }
 ${scope}.has-background.background-wash-light .slide-background::after { background: ${p.background}; }
 /* A dark image wash is a separate surface, not the light-page palette. */
-${scope}.layout-image-full-bleed .image-full-bleed-copy { --deck-content-text: ${imageText}; color: ${imageText}; }
-${scope}.layout-image-full-bleed .image-full-bleed-copy :is(h1,.eyebrow,.lead,.image-caption) { color: ${imageText}; }
+${scope}.layout-image-full-bleed:not(.background-wash-light) .image-full-bleed-copy { --deck-content-text: ${imageText}; color: ${imageText}; }
+${scope}.layout-image-full-bleed:not(.background-wash-light) .image-full-bleed-copy :is(h1,.eyebrow,.lead,.image-caption) { color: ${imageText}; }
+${scope}.layout-image-full-bleed.background-wash-light .image-full-bleed-copy { --deck-content-text: ${p.text}; color: ${p.text}; }
+${scope}.layout-image-full-bleed.background-wash-light .image-full-bleed-copy :is(.eyebrow,.lead,.image-caption) { color: ${p.text}; }
 ${scope}.background-wash-dark :is(.open-cover-copy,.cover-copy) { --deck-content-text: ${imageText}; color: ${imageText}; }
 ${scope}.background-wash-dark :is(.open-cover-copy,.cover-copy) :is(h1,p) { color: ${imageText}; }
 `;

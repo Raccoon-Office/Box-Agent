@@ -487,12 +487,9 @@
       ? Math.ceil(thumbnailRail.getBoundingClientRect().width) + 20
       : 0;
     const toolbarHeight = toolbar ? toolbar.getBoundingClientRect().height : 64;
-    const availableWidth = Math.max(320, window.innerWidth - 32 - thumbnailSpace);
+    const availableWidth = Math.max(1, window.innerWidth - 32 - thumbnailSpace);
     const availableHeight = Math.max(240, window.innerHeight - 48 - toolbarHeight - 48);
-    const scale = Math.max(
-      0.25,
-      Math.min(1, availableWidth / 1920, availableHeight / 1080)
-    );
+    const scale = Math.min(1, availableWidth / 1920, availableHeight / 1080);
     const flowGap = 48 - (1080 * (1 - scale));
     document.documentElement.style.setProperty("--deck-editor-scale", String(scale));
     document.documentElement.style.setProperty("--deck-editor-slide-gap", `${flowGap}px`);

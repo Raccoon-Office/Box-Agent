@@ -437,7 +437,7 @@ async function readEditorState(page, viewport) {
               property, color: style[property] });
           }
           const role = element.getAttribute("data-deck-text-role");
-          const imageInk = element.closest(".layout-image-full-bleed .image-full-bleed-copy, .background-wash-dark .open-cover-copy, .background-wash-dark .cover-copy")
+          const imageInk = element.closest(".layout-image-full-bleed:not(.background-wash-light) .image-full-bleed-copy, .background-wash-dark .open-cover-copy, .background-wash-dark .cover-copy")
             ? [fixedPalette.tokens.inverse, fixedPalette.tokens.text, fixedPalette.tokens.background, fixedPalette.tokens.surface]
               .filter(Boolean).sort((a, b) => contrast(b, "#0D0E12") - contrast(a, "#0D0E12"))[0] : null;
           const expectedInk = imageInk || (/^(H1|H2)$/.test(element.tagName) ? fixedPalette.tokens.heading

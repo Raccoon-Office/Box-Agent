@@ -8256,6 +8256,14 @@ body.deck-thumbnails-visible .deck-toolbar {
 }
 
 @media (max-width: 620px) {
+  .deck-toolbar .toolbar-popover-menu,
+  .deck-toolbar .toolbar-popover-bridge { left: auto; right: 0; transform: translateY(6px); }
+  .deck-toolbar .toolbar-popover.is-open .toolbar-popover-menu { transform: translateY(0); }
+  .deck-layout-options { grid-template-columns: minmax(0, 1fr); }
+  .layout-option-name-row { flex-wrap: wrap; }
+  .layout-picker-header { gap: 16px; }
+  .deck-present-controls .present-title { display: none; }
+
   .deck-toolbar .toolbar-edit,
   .deck-toolbar .toolbar-popover-trigger {
     width: 44px;
@@ -8286,6 +8294,13 @@ body.deck-thumbnails-visible .deck-toolbar {
     content: attr(data-compact-label);
     font-size: 15px;
   }
+}
+
+@media (max-width: 420px) {
+  .deck-toolbar { width: calc(100vw - 32px); }
+  .deck-toolbar .toolbar-location { flex-basis: 72px; width: 72px; min-width: 72px; }
+  .deck-toolbar .toolbar-export,
+  .deck-toolbar .toolbar-primary { flex: 1 1 calc(50% - 3px); width: auto; }
 }
 
 .toolbar-current-label,
@@ -8387,7 +8402,8 @@ body.deck-presenting .deck-present-controls {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-width: 430px;
+  width: min(560px, calc(100vw - 32px));
+  min-width: 0;
   padding: 8px;
   border: 1px solid #3B3C40;
   border-radius: 12px;
@@ -8424,7 +8440,7 @@ body.deck-presenting .deck-present-controls {
   grid-template-columns: auto auto auto minmax(0, 1fr);
   align-items: baseline;
   gap: 6px;
-  min-width: 250px;
+  min-width: 0;
   padding: 0 10px;
   color: #B7B7B2;
   font-size: 12px;

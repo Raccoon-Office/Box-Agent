@@ -176,3 +176,154 @@ def test_matrix_rejects_theme_ids_that_escape_its_output_directory():
 const path=require('path'),root=process.argv[1],core=require(path.join(root,'scripts/deck_spec_core.js')),matrix=require(path.join(root,'scripts/render_theme_matrix.js'));const theme=structuredClone(core.getTheme('blue-professional'));theme.id='../outside';console.log(JSON.stringify({issues:matrix.checkContracts([theme])}));
 ''')
     assert any("path separators" in issue for issue in result["issues"])
+
+
+def browser_node(code: str, *args: str) -> dict:
+    return node(r'''
+function launchBrowser(root) {
+  const os=require('os'),path=require('path'),Module=require('module');
+  const prefix=process.env.BOX_AGENT_NODE_PREFIX||process.env.BOX_AGENT_RUNTIME_PREFIX||(process.platform==='darwin'?path.join(os.homedir(),'Library/Application Support/office-raccoon'):process.platform==='win32'?path.join(process.env.APPDATA||os.homedir(),'office-raccoon'):path.join(os.homedir(),'.config/office-raccoon'));
+  process.env.NODE_PATH=[path.join(prefix,'node_modules'),process.env.NODE_PATH].filter(Boolean).join(path.delimiter);Module._initPaths();
+  const host=require(root+'/scripts/playwright_host.js');host.ensurePlaywrightBrowsersPath();
+  const {chromium}=host.loadPlaywright();return chromium.launch(host.chromiumLaunchOptions(chromium,{headless:true}).options);
+}
+''' + code, *args)
+
+
+@pytest.mark.parametrize("theme_id", ["block-frame", "8-bit-orbit", "sketch-whiteboard"])
+@pytest.mark.parametrize("frozen", [False, True])
+def test_full_bleed_washes_keep_copy_readable_and_the_image_visible(tmp_path, theme_id, frozen):
+    from PIL import Image
+
+    html = tmp_path / "image-washes.html"
+    data = browser_node(r'''
+const fs=require('fs'),path=require('path'),{pathToFileURL}=require('url'),root=process.argv[1];
+const core=require(root+'/scripts/deck_spec_core.js'),matrix=require(root+'/scripts/render_theme_matrix.js'),reg=require(root+'/layouts/registry.js'),renderer=require(root+'/scripts/render_deck_html.js');
+const theme=core.getTheme(process.argv[3]),deck=matrix.previewDeck(theme,[reg.getLayout('image-full-bleed-v1')]);
+const image='data:image/svg+xml;base64,'+Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080"><rect width="1920" height="1080" fill="white"/></svg>').toString('base64');
+deck.slides=['wash-light','wash-dark'].map((treatment,i)=>{const s=structuredClone(deck.slides[0]);s.id='slide-'+(i+1);s.background={src:image,alt:'White image tests the darkest ink and wash combination',treatment};return s});
+if(process.argv[4]==='true')deck.design_contract=require(root+'/scripts/design_contract_core.js').frozenPaletteContract(null,{background:'#F4F0E8',text:'#24333A',primary:'#8F1D22',accent:'#B2764A',secondary:'#E3BE58',accent_usage:'sparse'},'image wash regression',[]);
+fs.writeFileSync(process.argv[2],renderer.renderDocument(deck,theme));
+(async()=>{const browser=await launchBrowser(root);try{
+const page=await browser.newPage({viewport:{width:1920,height:1080}});await page.goto(pathToFileURL(process.argv[2]).href+'?mode=export');await page.evaluate(async()=>{await document.fonts.ready;await window.__deckTextReady});
+const colors=await page.locator('#deck-root > .slide').evaluateAll(slides=>slides.map(slide=>[...slide.querySelectorAll('.image-full-bleed-copy :is(h1,.eyebrow,.lead,.image-caption)')].filter(e=>e.textContent.trim()).map(e=>getComputedStyle(e).color.match(/[\d.]+/g).slice(0,3).map(Number))));
+for(let i=0;i<2;i++)await page.locator('#deck-root > .slide').nth(i).screenshot({path:path.join(path.dirname(process.argv[2]),'wash-'+i+'.png')});
+console.log(JSON.stringify({colors}));}finally{await browser.close()}})().catch(e=>{console.error(e);process.exit(1)});
+''', html, theme_id, str(frozen).lower())
+
+    def luminance(rgb):
+        channels = [v / 255 for v in rgb]
+        return sum(weight * (v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4)
+                   for v, weight in zip(channels, [.2126, .7152, .0722]))
+
+    for i, colors in enumerate(data["colors"]):
+        assert colors
+        with Image.open(tmp_path / f"wash-{i}.png") as screenshot:
+            background = screenshot.convert("RGB").getpixel((880, 100))
+            for foreground in colors:
+                levels = sorted([luminance(foreground), luminance(background)])
+                assert (levels[1] + .05) / (levels[0] + .05) >= 4.5
+            if i == 1:
+                assert luminance(screenshot.convert("RGB").getpixel((1700, 100))) > luminance(background) + .2
+    report = tmp_path / "runtime.json"
+    result = run("probe_deck_runtime.js", html, "--report", report)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not json.loads(report.read_text())["editor"]["paletteCompliance"]["failures"]
+
+
+def test_embedded_preview_picker_and_playback_fit_narrow_viewports(tmp_path):
+    html = tmp_path / "embedded.html"
+    data = browser_node(r'''
+const fs=require('fs'),path=require('path'),{pathToFileURL}=require('url'),root=process.argv[1];
+const core=require(root+'/scripts/deck_spec_core.js'),matrix=require(root+'/scripts/render_theme_matrix.js'),reg=require(root+'/layouts/registry.js'),renderer=require(root+'/scripts/render_deck_html.js');
+const theme=core.getTheme('research-notebook'),deck=matrix.previewDeck(theme,[reg.getLayout('cover-hero-v1'),reg.getLayout('cards-grid-v1')]);fs.writeFileSync(process.argv[2],renderer.renderDocument(deck,theme));
+(async()=>{const browser=await launchBrowser(root);try{const page=await browser.newPage();await page.addInitScript(()=>Object.defineProperty(navigator,'webdriver',{configurable:true,get:()=>false}));const results=[];
+for(const width of [320,375,520,1100]){
+await page.setViewportSize({width,height:800});await page.goto(pathToFileURL(process.argv[2]).href);await page.evaluate(async()=>{await document.fonts.ready;await window.__deckTextReady});
+const editor=await page.evaluate(()=>{const r=document.querySelector('#deck-root > .slide').getBoundingClientRect();const t=document.querySelector('.deck-toolbar');return {left:r.left,right:r.right,toolbarOverflow:t.scrollWidth>t.clientWidth+1}});
+await page.locator('[data-toolbar-menu="design"] [data-toolbar-menu-trigger]').click();await page.locator('[data-action="layout"]').click();
+const picker=await page.locator('#deck-layout-picker').evaluate(e=>{const r=e.getBoundingClientRect();return {left:r.left,right:r.right,items:[...e.querySelectorAll('.deck-layout-option')].map(b=>({overflow:b.scrollWidth>b.clientWidth+1,copyWidth:b.querySelector('.layout-option-copy').getBoundingClientRect().width}))}});
+await page.locator('[data-layout-action="close"]').click();await page.locator('[data-action="present"]').click();
+const playback=await page.locator('.deck-present-controls').evaluate(e=>{const r=e.getBoundingClientRect();return {left:r.left,right:r.right,overflow:e.scrollWidth>e.clientWidth+1}});
+results.push({width,editor,picker,playback});await page.locator('[data-present-action="exit"]').click();
+}
+console.log(JSON.stringify({results}));}finally{await browser.close()}})().catch(e=>{console.error(e);process.exit(1)});
+''', html)
+    for result in data["results"]:
+        for region in [result["editor"], result["picker"], result["playback"]]:
+            assert region["left"] >= 0
+            assert region["right"] <= result["width"]
+        assert not result["editor"]["toolbarOverflow"]
+        assert not result["playback"]["overflow"]
+        assert result["picker"]["items"]
+        assert all(not item["overflow"] and item["copyWidth"] >= 70 for item in result["picker"]["items"])
+
+
+@pytest.mark.parametrize("theme_id", ["research-notebook", "block-frame", "product-console", "technical-blueprint", "monochrome"])
+def test_standard_page_titles_and_charts_use_the_content_left_edge(tmp_path, theme_id):
+    html = tmp_path / "standard-spacing.html"
+    data = browser_node(r'''
+const fs=require('fs'),{pathToFileURL}=require('url'),root=process.argv[1];
+const core=require(root+'/scripts/deck_spec_core.js'),matrix=require(root+'/scripts/render_theme_matrix.js'),registry=require(root+'/layouts/registry.js'),renderer=require(root+'/scripts/render_deck_html.js');
+const theme=core.getTheme(process.argv[3]),deck=matrix.previewDeck(theme);
+deck.slides.forEach(s=>{s.props.composition=registry.getLayout(s.layout_id).fields.composition.default;});
+const bar=deck.slides.find(s=>s.layout_id==='chart-bar-v1');bar.props.variant='columns';bar.props.items.forEach((item,i)=>{item.value=String((i+1)*2000)});
+fs.writeFileSync(process.argv[2],renderer.renderDocument(deck,theme));
+(async()=>{const browser=await launchBrowser(root);try{const page=await browser.newPage({viewport:{width:1920,height:1080}});await page.goto(pathToFileURL(process.argv[2]).href+'?mode=export');await page.evaluate(async()=>{await document.fonts.ready;await window.__deckTextReady});
+const result=await page.evaluate(()=>{
+const headers=[...document.querySelectorAll('.slide:not(.expressive-slide) .slide-header')].map(h=>{
+const title=h.querySelector('h2'),label=h.querySelector('.eyebrow');if(!title)return null;
+const t=title.getBoundingClientRect(),r=h.getBoundingClientRect();
+let container=title.parentElement;while(getComputedStyle(container).display==='contents')container=container.parentElement;
+const style=getComputedStyle(container),availableWidth=style.display==='grid'?parseFloat(style.gridTemplateColumns):container.clientWidth-parseFloat(style.paddingLeft)-parseFloat(style.paddingRight);
+return {title:title.textContent,offset:t.left-r.left,width:t.width,availableWidth,labelOffset:label?label.getBoundingClientRect().left-r.left:null,inside:t.right<=r.right+1};}).filter(Boolean);
+const charts=[...document.querySelectorAll('.slide:not(.expressive-slide) .chart-body')].map(body=>{
+const plot=body.querySelector('.chart-plot'),b=body.getBoundingClientRect(),p=plot.getBoundingClientRect();return {left:p.left-b.left,right:b.right-p.right};});
+const frame=document.querySelector('.layout-chart-bar [data-chart-canvas]'),f=frame.getBoundingClientRect();
+const clippedLabels=[...frame.querySelectorAll('svg text')].filter(e=>{const r=e.getBoundingClientRect();return r.left<f.left-1||r.right>f.right+1;}).map(e=>e.textContent);
+return {headers,charts,clippedLabels};});console.log(JSON.stringify(result));}finally{await browser.close()}})().catch(e=>{console.error(e);process.exit(1)});
+''', html, theme_id)
+    assert data["headers"]
+    assert all(0 <= header["offset"] <= 32 and header["inside"] for header in data["headers"]), data["headers"]
+    assert all(header["labelOffset"] is None or abs(header["offset"] - header["labelOffset"]) <= 2 for header in data["headers"])
+    for header in data["headers"]:
+        assert header["width"] + 1 >= header["availableWidth"], header
+    assert data["charts"]
+    assert all(chart["left"] <= 64 and chart["right"] <= 64 for chart in data["charts"]), data["charts"]
+    assert not data["clippedLabels"], data["clippedLabels"]
+
+
+@pytest.mark.parametrize("theme_id", ["research-notebook", "block-frame", "signal", "coral", "product-console"])
+@pytest.mark.parametrize("composition", ["standard", "open"])
+def test_subtitles_and_section_pages_keep_a_continuous_reading_order(tmp_path, theme_id, composition):
+    html = tmp_path / "chapter-and-subtitle.html"
+    data = browser_node(r'''
+const fs=require('fs'),{pathToFileURL}=require('url'),root=process.argv[1];
+const core=require(root+'/scripts/deck_spec_core.js'),matrix=require(root+'/scripts/render_theme_matrix.js'),registry=require(root+'/layouts/registry.js'),renderer=require(root+'/scripts/render_deck_html.js');
+const theme=core.getTheme(process.argv[3]),mode=process.argv[4],chosen=['chart-bar-v1','kpi-grid-v1','timeline-horizontal-v1','section-marker-v1'].map(id=>registry.getLayout(id));
+const deck=matrix.previewDeck(theme,chosen);deck.slides.forEach(s=>{s.props.composition=mode;s.props.subtitle='围绕同一主题，完整呈现关键事实与下一步行动。';});
+const section=deck.slides[3];Object.assign(section.props,{number:'01',eyebrow:'阅读计划',title:'从判断走向行动',alignment:'left'});
+const centered=structuredClone(section);centered.id='centered';centered.props.alignment='center';deck.slides.push(centered);
+const long=structuredClone(section);long.id='long';long.props.title='完整呈现章节信息并明确下一阶段行动'.repeat(4).slice(0,56);long.props.subtitle='保留完整文字，并检验长标题与说明文字在页面中的实际显示效果。'.repeat(5).slice(0,140);deck.slides.push(long);
+fs.writeFileSync(process.argv[2],renderer.renderDocument(deck,theme));
+(async()=>{const browser=await launchBrowser(root);try{const page=await browser.newPage({viewport:{width:1920,height:1080}});await page.goto(pathToFileURL(process.argv[2]).href+'?mode=export');await page.evaluate(async()=>{await document.fonts.ready;await window.__deckTextReady});
+const result=await page.evaluate(()=>{const bounds=e=>{const r=e.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height}};
+const subtitles=[...document.querySelectorAll('.slide-header')].map(h=>{const t=h.querySelector('h2'),s=h.querySelector('.header-note,.lead');return t&&s&&s.textContent.trim()?{title:bounds(t),subtitle:bounds(s)}:null}).filter(Boolean);
+const sections=[...document.querySelectorAll('.layout-section')].map(s=>{const n=s.querySelector('.section-number'),t=s.querySelector('.section-copy h1'),p=s.querySelector('.section-copy .lead'),label=s.querySelector('.section-copy .eyebrow');return {id:s.getAttribute('data-slide-id'),center:s.classList.contains('section-center'),slide:bounds(s),number:bounds(n),title:bounds(t),subtitle:bounds(p),label:bounds(label),numberSize:parseFloat(getComputedStyle(n).fontSize),titleSize:parseFloat(getComputedStyle(t).fontSize),marker:getComputedStyle(s.querySelector('.section-mark')).display,overflow:[...s.querySelectorAll('[data-deck-text-fit-state="overflow"]')].map(e=>e.textContent)}});
+return {subtitles,sections};});console.log(JSON.stringify(result));}finally{await browser.close()}})().catch(e=>{console.error(e);process.exit(1)});
+''', html, theme_id, composition)
+    assert data["subtitles"]
+    for item in data["subtitles"]:
+        assert abs(item["title"]["left"] - item["subtitle"]["left"]) <= 2, item
+        assert item["subtitle"]["top"] >= item["title"]["bottom"] - 1, item
+    assert len(data["sections"]) == 3
+    for i, section in enumerate(data["sections"]):
+        assert not section["overflow"], section
+        assert section["number"]["height"] > 0 and section["number"]["bottom"] <= section["label"]["top"], section
+        assert section["subtitle"]["top"] >= section["title"]["bottom"] - 1, section
+        assert section["marker"] == "none"
+        if not section["center"]:
+            assert abs(section["title"]["left"] - section["number"]["left"]) <= 2, section
+            assert abs(section["title"]["left"] - section["subtitle"]["left"]) <= 2, section
+        if i < 2:
+            assert section["titleSize"] >= 96 and section["numberSize"] >= 64, section
