@@ -213,6 +213,23 @@ def _build_python_runtime(
         )
 
     if not sandbox_mode:
+        if (
+            not getattr(sys, "frozen", False)
+            and shell_python_path is not None
+            and _is_executable_file(str(shell_python_path))
+        ):
+            shell_path = str(shell_python_path)
+            return SkillRuntime(
+                kind="python",
+                status="available",
+                provider="box_agent",
+                executable_path=shell_path,
+                env_vars={
+                    "BOX_AGENT_PYTHON": shell_path,
+                    "BOX_AGENT_PYTHON3": shell_path,
+                },
+                notes=("Shell Python is available; execute_code sandbox is disabled.",),
+            )
         return SkillRuntime(
             kind="python",
             status="missing",

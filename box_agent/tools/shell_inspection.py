@@ -300,8 +300,8 @@ def _heredoc_declarations(
     return tuple(declarations), quote
 
 
-def _mask_heredoc_bodies(command: str) -> str:
-    """Replace heredoc payloads with whitespace while preserving line layout."""
+def mask_heredoc_bodies(command: str) -> str:
+    """Replace heredoc payloads with same-length spaces while preserving lines."""
     lines = command.splitlines(keepends=True)
     masked: list[str] = []
     pending: list[tuple[str, bool]] = []
@@ -326,6 +326,11 @@ def _mask_heredoc_bodies(command: str) -> str:
         pending.extend(declarations)
 
     return "".join(masked)
+
+
+def _mask_heredoc_bodies(command: str) -> str:
+    """Replace heredoc payloads with whitespace while preserving line layout."""
+    return mask_heredoc_bodies(command)
 
 
 def _mask_shell_comments(value: str) -> str:
@@ -618,6 +623,56 @@ def _extract_and_mask_redirections(
     return "".join(chars), tuple(redirections), tuple(ambiguous)
 
 
+def _double_bracket_close(value: str, open_index: int) -> int | None:
+    """Return the index of closing ``]]`` for a bash ``[[ ... ]]`` test, or None.
+
+    Returns None when unclosed or when unquoted statement separators (``;``,
+    single ``|``, single ``&``) appear before ``]]`` so malformed/injected
+    commands still split normally.
+    """
+    quote: str | None = None
+    escaped = False
+    index = open_index + 2
+    while index < len(value):
+        char = value[index]
+        if escaped:
+            escaped = False
+            index += 1
+            continue
+        if char == "\\" and quote != "'":
+            escaped = True
+            index += 1
+            continue
+        if char == "'" and quote != '"':
+            quote = None if quote == "'" else "'"
+            index += 1
+            continue
+        if char == '"' and quote != "'":
+            quote = None if quote == '"' else '"'
+            index += 1
+            continue
+        if quote is None:
+            if char == ";":
+                return None
+            if char in "|&":
+                if index + 1 < len(value) and value[index + 1] == char:
+                    index += 2
+                    continue
+                return None
+            if (
+                value[index : index + 2] == "]]"
+                and (value[index - 1].isspace() or value[index - 1] == ")")
+                and (
+                    index + 2 == len(value)
+                    or value[index + 2].isspace()
+                    or value[index + 2] in ";&|()"
+                )
+            ):
+                return index
+        index += 1
+    return None
+
+
 def _split_shell_segments(value: str) -> tuple[list[tuple[str, int, tuple[int, ...]]], bool]:
     segments: list[tuple[str, int, tuple[int, ...]]] = []
     start = 0
@@ -646,6 +701,17 @@ def _split_shell_segments(value: str) -> tuple[list[tuple[str, int, tuple[int, .
             quote = None if quote == '"' else '"'
             index += 1
             continue
+        if (
+            quote is None
+            and value[index : index + 2] == "[["
+            and (index == 0 or value[index - 1] in " \t\n;&|()")
+            and index + 2 < len(value)
+            and value[index + 2] in " \t\n"
+        ):
+            close_index = _double_bracket_close(value, index)
+            if close_index is not None:
+                index = close_index + 2
+                continue
         if quote is None and char in ";&|\n()":
             paired = index + 1 < len(value) and value[index + 1] == char and char in "&|"
             isolated = pipeline or (char == "|" and not paired)
@@ -1253,5 +1319,86 @@ def mask_readonly_sed_programs(command: str) -> str:
                     and _READONLY_SED_PROGRAM.fullmatch(words[index].strip())):
                 masked = masked.replace(raw, ' ' * len(raw), 1)
         if masked != segment:
+            command = command.replace(segment, masked, 1)
+    return command
+
+
+_AWK_EXECUTABLES = frozenset({"awk", "gawk", "mawk", "nawk"})
+_AWK_VALUE_OPTIONS = frozenset({"-F", "-v", "-W", "--field-separator", "--assign"})
+_AWK_FILE_OPTIONS = frozenset({"-f", "--file"})
+_AWK_BOOL_OPTIONS = frozenset({
+    "--posix", "--traditional", "--non-decimal-data", "--re-interval",
+    "--sandbox", "--bignum", "--characters-as-bytes", "-b", "-c", "-g",
+    "-n", "-P", "-r", "-S", "-t",
+})
+_AWK_UNSAFE_PROGRAM_RE = re.compile(
+    r"\bsystem\s*\(|\bgetline\b|@(?:include|load)\b|>>|(?<![!<>])>(?!=)|(?<!\|)\|(?!\|)"
+)
+
+
+def mask_readonly_awk_programs(command: str) -> str:
+    """Blank literal read-only inline awk programs, keeping file operands intact.
+
+    Preserves exact string length so caller source positions remain aligned.
+    Refuses to mask when ``-f``/``--file`` is used or when the inline program
+    contains external I/O or command execution (``system``, ``getline``,
+    ``@include``, ``@load``, ``>``, ``>>``, or single-pipe ``|``).
+    """
+    for invocation in inspect_shell_command(command).invocations:
+        segment = invocation.raw_segment
+        if (
+            invocation.indirect
+            or invocation.executable.rsplit("/", 1)[-1] not in _AWK_EXECUTABLES
+            or command.count(segment) != 1
+        ):
+            continue
+        words = invocation.words
+        program_index: int | None = None
+        index = invocation.executable_index + 1
+        while index < len(words):
+            word = words[index]
+            if word in _AWK_FILE_OPTIONS or any(word.startswith(opt + "=") for opt in ("--file",)):
+                break
+            if word.startswith("-f") and len(word) > 2:
+                break
+            if word in _AWK_VALUE_OPTIONS:
+                if index + 1 >= len(words):
+                    break
+                index += 2
+                continue
+            if any(word.startswith(opt + "=") for opt in ("--field-separator", "--assign")) or (
+                len(word) > 2 and word[:2] in {"-F", "-v", "-W"}
+            ):
+                index += 1
+                continue
+            if word in _AWK_BOOL_OPTIONS:
+                index += 1
+                continue
+            if word == "--":
+                if index + 1 < len(words):
+                    program_index = index + 1
+                break
+            if word.startswith("-"):
+                break
+            program_index = index
+            break
+        if program_index is None:
+            continue
+        raw = invocation.raw_words[program_index] if program_index < len(invocation.raw_words) else None
+        literal = bool(
+            raw
+            and len(raw) > 1
+            and raw[0] == raw[-1]
+            and (
+                (raw[0] == "'" and "'" not in raw[1:-1])
+                or (raw[0] == '"' and "$" not in raw and "`" not in raw)
+            )
+        )
+        if (
+            literal
+            and segment.count(raw) == 1
+            and not _AWK_UNSAFE_PROGRAM_RE.search(words[program_index])
+        ):
+            masked = segment.replace(raw, " " * len(raw), 1)
             command = command.replace(segment, masked, 1)
     return command

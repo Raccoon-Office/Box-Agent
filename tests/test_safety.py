@@ -1057,3 +1057,34 @@ class TestFileToolsSafety:
         result = await tool.execute(path=str(outside_file), old_str="a", new_str="b")
         assert not result.success
         assert "outside the workspace" in result.error
+
+
+class TestFrontierHarnessSafetyRegressions:
+    """Regression coverage for shell patterns surfaced by FrontierHarness evals."""
+
+    def test_for_loop_with_double_bracket_is_not_flagged_dynamic_executable(self):
+        command = (
+            "for spec in 'today 2025-08-12 2025-08-12'; do\n"
+            "  set -- $spec; period=$1; lo=$2; hi=$3\n"
+            "  if [[ \"$d\" > \"$lo\" || \"$d\" == \"$lo\" ]] && [[ \"$d\" < \"$hi\" || \"$d\" == \"$hi\" ]]; then\n"
+            "    echo \"$period\"\n"
+            "  fi\n"
+            "done"
+        )
+        assert detect_dangerous_command(command) is None
+        assert detect_dangerous_command("[[ a == b; rm -rf /") is not None
+
+    def test_awk_tilde_regex_operator_not_flagged_as_home_dir(self, tmp_path):
+        from box_agent.tools.permissions import extract_absolute_paths
+
+        cmd = "awk -F',' '$3 !~ /^[0-9]+$/ {print \"bad\"}' summary.csv"
+        assert detect_scope_escape(cmd, workspace_dir=str(tmp_path)) is None
+        assert detect_scope_escape("awk '{print $1}' /etc/passwd", workspace_dir=str(tmp_path)) is not None
+        assert "/etc/passwd" in extract_absolute_paths("awk 'BEGIN{system(\"cat /etc/passwd\")}'")
+        assert detect_scope_escape("ls ~/Downloads", workspace_dir=str(tmp_path)) is not None
+
+    def test_heredoc_body_regex_and_comments_do_not_trigger_scope_escape(self, tmp_path):
+        safe_cmd = "cat > solver.js <<'EOF'\n// comment\nconst re = /^DTSTART:/;\nEOF\nnode solver.js"
+        unsafe_cmd = "cat > /etc/evil <<'EOF'\n// comment\nEOF"
+        assert detect_scope_escape(safe_cmd, workspace_dir=str(tmp_path)) is None
+        assert detect_scope_escape(unsafe_cmd, workspace_dir=str(tmp_path)) is not None

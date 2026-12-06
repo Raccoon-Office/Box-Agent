@@ -1854,6 +1854,12 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         ),
                     )
             # 2. Scope control (capability-based or legacy)
+            permission_env = self._subprocess_env
+            if self._skill_scratch_dir is not None:
+                permission_env = {
+                    **(permission_env if permission_env is not None else os.environ),
+                    SKILL_SCRATCH_ENV: str(self._skill_scratch_dir.path),
+                }
             if self._perm:
                 from .permissions import (
                     FILESYSTEM_READ,
@@ -1864,17 +1870,17 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
 
                 permission_command = expand_inline_shell_path_variables(
                     command,
-                    environment=self._subprocess_env,
+                    environment=permission_env,
                 )
                 escape_reason = detect_scope_escape(
                     permission_command,
                     workspace_dir=self.scope_root_dir,
-                    environment=self._subprocess_env,
+                    environment=permission_env,
                 )
 
                 abs_paths = extract_absolute_paths(
                     permission_command,
-                    environment=self._subprocess_env,
+                    environment=permission_env,
                 )
                 log.debug(
                     "bash/perm/extracted paths=%s reason=%s cmd=%r",
@@ -1933,7 +1939,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 escape_reason = detect_scope_escape(
                     command,
                     workspace_dir=self.scope_root_dir,
-                    environment=self._subprocess_env,
+                    environment=permission_env,
                 )
                 if escape_reason:
                     return BashOutputResult(

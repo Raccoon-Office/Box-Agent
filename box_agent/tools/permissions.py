@@ -35,7 +35,11 @@ from box_agent.user_paths import state_path
 from box_agent.resource_paths import bundled_resource_dir
 from .safety import _SED_SUBST_RE as _SAFETY_SED_SUBST_RE
 from .safety import builtin_skill_write_error
-from .shell_inspection import mask_readonly_sed_programs
+from .shell_inspection import (
+    mask_heredoc_bodies,
+    mask_readonly_awk_programs,
+    mask_readonly_sed_programs,
+)
 from .python_shell_inspection import mask_python_pdf_keys
 
 if TYPE_CHECKING:
@@ -694,11 +698,19 @@ def expand_inline_shell_path_variables(
     """
 
     path_vars: dict[str, str] = {}
+    if environment is not None:
+        scratch_dir = environment.get("BOX_AGENT_SCRATCH_DIR")
+        if isinstance(scratch_dir, str) and scratch_dir.strip() and os.path.isabs(scratch_dir):
+            path_vars["BOX_AGENT_SCRATCH_DIR"] = scratch_dir
     home = _resolve_home_dir(environment)
 
     def substitute_known(value: str) -> str:
         for name, resolved in path_vars.items():
-            value = re.sub(rf"\$\{{{re.escape(name)}\}}|\${re.escape(name)}\b", resolved, value)
+            value = re.sub(
+                rf"\$\{{{re.escape(name)}\}}|\${re.escape(name)}\b",
+                lambda _m, r=resolved: r,
+                value,
+            )
         return value
 
     for match in _SHELL_PATH_ASSIGNMENT_RE.finditer(command):
@@ -791,6 +803,7 @@ def extract_absolute_paths(
     # Strip sed/perl substitution expressions first so the regex bodies don't
     # get mis-parsed as absolute paths (e.g. the `/g` flag at the end of
     # `sed 's|a|b|g'` or the literal `/` delimiters in `s/foo/bar/`).
+    command = mask_heredoc_bodies(command)
     command = expand_inline_shell_path_variables(command, environment=environment)
     # Normalize shell tokens such as `"/abs/root"/slide-*.png` into one
     # quoted path before the quote-aware extractor runs. Otherwise consuming
@@ -802,7 +815,12 @@ def extract_absolute_paths(
         ),
         command,
     )
-    sanitized = _SED_SUBST_RE.sub(" ", mask_readonly_sed_programs(mask_python_pdf_keys(command)))
+    sanitized = _SED_SUBST_RE.sub(
+        " ",
+        mask_readonly_awk_programs(
+            mask_readonly_sed_programs(mask_python_pdf_keys(command))
+        ),
+    )
 
     sanitized = _WINDOWS_EXIT_SWITCH_RE.sub(r'\g<prefix> ', sanitized)
 
