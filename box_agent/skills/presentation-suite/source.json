@@ -579,7 +579,7 @@
       "source_sha256": "c9c6e1b0864b628cc09fd5a36d7b28e4765b9ee2a1fe2501c2a927e9bc114a55"
     },
     "skills/sn-ppt-standard/scripts/stage_materials.py": {
-      "sha256": "0bca48250667635af7526cf25dbb27e8ed6cecbf69e4ee71dcbd2aef42d76106",
+      "sha256": "6ebfc1e956ed70c6229d5684a27ca176d3227777798cd8d73974ccc2c67bec1e",
       "source_path": "skills/sn-ppt-standard/scripts/stage_materials.py",
       "source_sha256": "0bca48250667635af7526cf25dbb27e8ed6cecbf69e4ee71dcbd2aef42d76106"
     },
@@ -675,7 +675,8 @@
     "host-chromium-preparation",
     "preserve-chat-font-subsets",
     "presentation-font-fallback",
-    "image-inspection-question"
+    "image-inspection-question",
+    "svg-pymupdf-rasterizer"
   ],
   "repository": "https://gitlab.sh.sensetime.com/stc-fvg/sensenova-presentation-int.git",
   "revision": "e82cdb296b880a79a50711bc2937bf70b2222dc3",

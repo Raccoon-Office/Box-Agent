@@ -36,7 +36,7 @@ OVERLAYS = ["metadata.user_visible=false", "metadata.allow_override=false",
             "presentation-progress-without-reconfirmation", "host-playwright-runtime",
             "bounded-image-inspection-recovery", "native-windows-rendering", "workspace-canvas-dimensions",
             "centralized-artifact-metadata", "host-chromium-preparation", "preserve-chat-font-subsets",
-            "presentation-font-fallback", "image-inspection-question"]
+            "presentation-font-fallback", "image-inspection-question", "svg-pymupdf-rasterizer"]
 OUTPUT_DIR = Path(__file__).resolve().parents[1] / "box_agent/skills/presentation-suite"
 LICENSE_INPUT_PATH = "scripts/presentation_suite_licenses/echarts-5.5.0"
 LICENSE_INPUT_DIR = Path(__file__).resolve().parents[1] / LICENSE_INPUT_PATH
@@ -146,6 +146,45 @@ def _image_inspection_question_overlay(relative: str, data: bytes) -> bytes:
     # The upstream SKILL.md escapes quotes inside the Markdown code span.
     for quotes in ('"', r'\"'):
         text = text.replace(f'inspect_images(strategy={quotes}native{quotes})', "inspect_images")
+    return text.encode("utf-8")
+
+
+def _svg_pymupdf_rasterizer_overlay(relative: str, data: bytes) -> bytes:
+    """Fall back to PyMuPDF for SVG attachments when cairosvg (native cairo) is absent."""
+    if relative != "skills/sn-ppt-standard/scripts/stage_materials.py":
+        return data
+    text = _replace_once(
+        data.decode("utf-8"),
+        '    if ext == "svg":\n'
+        '        try:\n'
+        '            import cairosvg\n'
+        '            target = os.path.join(out_dir, "frame_001.png")\n'
+        '            cairosvg.svg2png(url=path, write_to=target)\n'
+        '            return [target], ""\n'
+        '        except Exception as exc:\n'
+        '            return [], f"SVG rasterizer unavailable: {type(exc).__name__}: {exc}"\n',
+        '    if ext == "svg":\n'
+        '        target = os.path.join(out_dir, "frame_001.png")\n'
+        '        errors = []\n'
+        '        try:\n'
+        '            import cairosvg\n'
+        '            cairosvg.svg2png(url=path, write_to=target)\n'
+        '            return [target], ""\n'
+        '        except Exception as exc:\n'
+        '            errors.append(f"cairosvg {type(exc).__name__}: {exc}")\n'
+        '        # cairosvg needs the native cairo library, which the managed desktop\n'
+        '        # Python does not ship; PyMuPDF renders SVG on its own.\n'
+        '        try:\n'
+        '            try:\n'
+        '                import pymupdf\n'
+        '            except ImportError:\n'
+        '                import fitz as pymupdf\n'
+        '            with pymupdf.open(path) as document:\n'
+        '                document[0].get_pixmap(dpi=144, alpha=True).save(target)\n'
+        '            return [target], ""\n'
+        '        except Exception as exc:\n'
+        '            errors.append(f"PyMuPDF {type(exc).__name__}: {exc}")\n'
+        '        return [], "SVG rasterizer unavailable: " + "; ".join(errors)\n')
     return text.encode("utf-8")
 
 
@@ -420,6 +459,7 @@ def sync_suite(source_checkout: Path, revision: str, output_dir: Path = OUTPUT_D
             data = _preserve_chat_font_subsets_overlay(str(relative), data)
             data = _presentation_font_fallback_overlay(str(relative), data)
             data = _image_inspection_question_overlay(str(relative), data)
+            data = _svg_pymupdf_rasterizer_overlay(str(relative), data)
             if relative.name == "SKILL.md":
                 data = _apply_host_metadata(data)
             target = staged / relative
@@ -588,7 +628,8 @@ def refresh_host_overlays(output_dir: Path) -> dict:
                    "host-chromium-preparation": _host_chromium_preparation_overlay,
                    "preserve-chat-font-subsets": _preserve_chat_font_subsets_overlay,
                    "presentation-font-fallback": _presentation_font_fallback_overlay,
-                   "image-inspection-question": _image_inspection_question_overlay}
+                   "image-inspection-question": _image_inspection_question_overlay,
+                   "svg-pymupdf-rasterizer": _svg_pymupdf_rasterizer_overlay}
     pending = OVERLAYS[len(applied):]
     if (provenance.get("name") != BUNDLE_NAME
             or provenance.get("revision") != PINNED_REVISION
