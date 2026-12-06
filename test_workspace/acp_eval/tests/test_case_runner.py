@@ -43,7 +43,7 @@ def read_json(path: Path) -> dict[str, Any]:
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    return [json.loads(line) for line in path.read_bytes().split(b"\n") if line]
 
 
 def make_fake_repo(root: Path, mode: str) -> Path:
@@ -830,6 +830,28 @@ def test_post_write_validation_detects_corrupt_evidence(
     assert completeness["status"] == "corrupt"
     assert expected_issue in completeness["issues"]
     assert result.completeness_status == "corrupt"
+
+
+def test_valid_unicode_separators_preserve_protocol_and_trace_integrity(tmp_path: Path) -> None:
+    result, attempt, _, _ = run_mode(tmp_path, "unicode-separators")
+
+    assert result.acp_status == "completed"
+    assert result.completeness_status == "complete"
+    assert read_json(attempt / "completeness.json")["issues"] == []
+    assert (attempt / "assistant.txt").read_text() == "first\u0085second\u2028third\u2029last world"
+    trace = read_jsonl(next((attempt / "agent").glob("*.jsonl")))
+    assert trace[0]["text"] == "first\u0085second\u2028third\u2029last"
+    protocol = read_jsonl(attempt / "protocol.jsonl")
+    received = [entry["message"] for entry in protocol if entry["direction"] == "received"]
+    assert read_jsonl(attempt / "acp-stdout.raw") == received
+
+
+def test_process_events_preserve_unicode_separators_inside_json_strings(tmp_path: Path) -> None:
+    event = {"event": "stream.error", "error": "first\u0085second\u2028third\u2029last"}
+    path = tmp_path / "process.jsonl"
+    path.write_text(json.dumps(event, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    assert case_runner_module._process_events(path) == [event]
 
 
 def test_post_write_validation_detects_truncated_protocol_jsonl(

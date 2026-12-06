@@ -729,11 +729,17 @@ async def _run_process(
                           process_recorder, state)
 
 
+def _jsonl_lines(path: Path) -> list[str]:
+    """Read physical LF-delimited records without splitting Unicode content."""
+    with path.open(encoding="utf-8", errors="replace", newline="\n") as stream:
+        return list(stream)
+
+
 def _process_events(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
     events = []
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in _jsonl_lines(path):
         try:
             value = json.loads(line)
         except json.JSONDecodeError:
@@ -757,7 +763,7 @@ def _trace_validation(
     upstream_mismatch = False
     acp_mismatch = False
     for trace in traces:
-        lines = trace.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = _jsonl_lines(trace)
         if not lines:
             invalid = True
         for line in lines:
@@ -810,7 +816,7 @@ def _protocol_validation(
     if not path.exists() or path.stat().st_size == 0:
         return sent, received, ["protocol_jsonl_empty"], False
     invalid = False
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in _jsonl_lines(path):
         try:
             entry = json.loads(line)
         except json.JSONDecodeError:
@@ -836,9 +842,7 @@ def _raw_messages(path: Path) -> tuple[list[dict[str, Any]], bool]:
         return [], True
     invalid = bool(data and not data.endswith(b"\n"))
     messages: list[dict[str, Any]] = []
-    for raw_line in data.splitlines(keepends=True):
-        if not raw_line.endswith(b"\n"):
-            continue
+    for raw_line in data.split(b"\n")[:-1]:
         try:
             value = json.loads(raw_line.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):

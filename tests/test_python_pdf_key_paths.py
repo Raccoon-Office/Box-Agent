@@ -108,3 +108,47 @@ def test_reader_filename_named_resources_is_still_a_real_path():
 def test_unknown_mutations_and_branch_bindings_are_not_trusted(middle):
     code = 'import pypdf\nr=pypdf.PdfReader("input.pdf")\n' + middle + '\nprint(r.pages[0].get("/Resources"))'
     assert '/Resources' in extract_absolute_paths(command(code))
+
+
+def test_data_heredoc_does_not_hide_later_python_file_access(tmp_path):
+    cmd = (
+        "cat > notes.txt <<'DATA'\n/Resources\nDATA\n"
+        + command('print(open("/outside/secret.txt").read())')
+    )
+    paths = extract_absolute_paths(cmd)
+    assert "/Resources" not in paths
+    assert "/outside/secret.txt" in paths
+    assert detect_scope_escape("cat /dev/null\n" + cmd, workspace_dir=str(tmp_path)) is not None
+
+
+def test_expanding_file_heredoc_keeps_substitution_file_access_visible(tmp_path):
+    cmd = "cat > notes.txt <<EOF\n$(cat /outside/secret.txt)\nEOF\n"
+    assert "/outside/secret.txt" in extract_absolute_paths(cmd)
+    assert detect_scope_escape("cat /dev/null\n" + cmd, workspace_dir=str(tmp_path)) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form", ["python-after-data", "substitution", "process-substitution"])
+async def test_heredoc_file_access_is_rejected_before_any_command_runs(tmp_path, form):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    secret = tmp_path / "outside.txt"
+    secret.write_text("OUTSIDE_MUST_NOT_BE_READ")
+    quoted = shlex.quote(str(secret))
+    commands = {
+        "python-after-data": "cat > notes.txt <<'DATA'\n/Resources\nDATA\n"
+            + command(f"print(open({str(secret)!r}).read())"),
+        "substitution": f"cat > notes.txt <<EOF\n$(cat {quoted})\nEOF\n",
+        "process-substitution": f"cat > >(bash) <<'EOF'\ncat {quoted}\nEOF\n",
+    }
+    engine = PermissionEngine(CapabilityPolicy(session_workspace_root=str(workspace)), workspace)
+    tool = BashTool(workspace_dir=str(workspace), permission_engine=engine, non_interactive=True)
+
+    result = await tool.execute(command="printf ran > executed.txt; " + commands[form])
+
+    assert not result.success
+    assert "Access denied:" in result.error
+    assert "OUTSIDE_MUST_NOT_BE_READ" not in result.stdout
+    assert not (workspace / "executed.txt").exists()
+    assert not (workspace / "notes.txt").exists()
+    assert secret.read_text() == "OUTSIDE_MUST_NOT_BE_READ"

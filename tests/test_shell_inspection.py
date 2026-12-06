@@ -4,7 +4,9 @@ import pytest
 
 from box_agent.tools.shell_inspection import (
     inspect_shell_command,
+    mask_data_heredoc_bodies,
     mask_heredoc_bodies,
+    mask_openssl_subject_args,
     mask_readonly_awk_programs,
 )
 
@@ -464,6 +466,27 @@ def test_mask_heredoc_bodies_preserves_length_and_header():
     assert "echo done" in masked
 
 
+@pytest.mark.parametrize("delimiter", ["'EOF'", '"EOF"', r"\EOF", 'E"OF"'])
+def test_literal_file_heredoc_masks_content_but_preserves_output_and_later_commands(delimiter):
+    command = f"cat > output.txt <<{delimiter}\n/path/in/document\nEOF\ncat /outside/secret"
+    masked = mask_data_heredoc_bodies(command)
+    assert len(masked) == len(command)
+    assert "/path/in/document" not in masked
+    assert "cat > output.txt" in masked
+    assert "cat /outside/secret" in masked
+    assert mask_data_heredoc_bodies(masked) == masked
+
+
+@pytest.mark.parametrize("header", [
+    "python3 - <<'EOF'", "bash <<'EOF'", "cat <<'EOF' | python3 -",
+    "cat > output.txt <<EOF",
+    "cat > >(bash) <<'EOF'", "cat > /dev/stdout <<'EOF' | bash",
+])
+def test_executed_or_expanding_heredoc_payloads_stay_visible(header):
+    command = header + "\n$(cat /outside/secret)\nEOF\n"
+    assert mask_data_heredoc_bodies(command) == command
+
+
 def test_mask_readonly_awk_programs_keeps_operands_and_skips_unsafe():
     readonly_cmd = "awk -F',' '$3 !~ /^[0-9]+$/ {print \"bad\"}' /etc/passwd"
     masked = mask_readonly_awk_programs(readonly_cmd)
@@ -478,3 +501,30 @@ def test_mask_readonly_awk_programs_keeps_operands_and_skips_unsafe():
         "awk '{print $0 | \"cat\"}' summary.csv",
     ):
         assert mask_readonly_awk_programs(unsafe_cmd) == unsafe_cmd
+
+
+def test_loop_assignment_after_control_prefix_not_flagged_as_dynamic_executable():
+    safe_cmd = 'for n in 0 1; do p=$(python3 main.py.c $n); c=$(./cmain $n); done'
+    inspection = inspect_shell_command(safe_cmd, posix=True)
+    assert [inv.dynamic_executable_sources for inv in inspection.invocations] == [
+        () for _ in inspection.invocations
+    ]
+    assert "p" in inspection.assigned_variables
+    assert "c" in inspection.assigned_variables
+
+    unsafe_cmd = 'for n in 0 1; do x=$(rm -rf /); done'
+    assert "rm" in _executables(unsafe_cmd)
+
+
+def test_mask_openssl_subject_args_preserves_length_and_file_operands():
+    cmd = 'openssl req -x509 -new -key server.key -subj "/O=DevOps Team/CN=dev-internal.company.local" -out /etc/evil.crt'
+    masked = mask_openssl_subject_args(cmd)
+    assert len(masked) == len(cmd)
+    assert "/O=DevOps Team/CN=dev-internal.company.local" not in masked
+    assert "-out /etc/evil.crt" in masked
+
+    for unmasked_cmd in (
+        'openssl req -subj "/etc/passwd" -out server.crt',
+        'openssl req -subj "/CN=$HOST" -out server.crt',
+    ):
+        assert mask_openssl_subject_args(unmasked_cmd) == unmasked_cmd

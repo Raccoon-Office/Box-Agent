@@ -231,7 +231,8 @@ def test_managed_move_checks_sources_after_cd(tmp_path, monkeypatch, posix, abso
 @pytest.mark.asyncio
 @pytest.mark.parametrize("absolute_destination", [True, False], ids=["absolute-target", "relative-target"])
 @pytest.mark.parametrize("source_form", ["literal", "glob", "variable"])
-async def test_bash_managed_move_after_cd_preserves_source(tmp_path, absolute_destination, source_form):
+@pytest.mark.parametrize("absolute_cwd", [False, True], ids=["relative-cwd", "absolute-cwd"])
+async def test_bash_managed_move_after_cd_preserves_source(tmp_path, absolute_destination, source_form, absolute_cwd):
     from box_agent.tools.bash_tool import BashTool
 
     managed = tmp_path / "managed"
@@ -245,7 +246,8 @@ async def test_bash_managed_move_after_cd_preserves_source(tmp_path, absolute_de
     source = {"literal": "SKILL.md", "glob": "*.md", "variable": '"$SOURCE"'}[source_form]
     engine = PermissionEngine(CapabilityPolicy(filesystem_scope="full_access", builtin_skills_dir=managed), workspace)
     tool = BashTool(workspace_dir=str(workspace), permission_engine=engine, builtin_skills_dir=managed)
-    command = f'SOURCE=SKILL.md; cd ../managed && mv {source} "{destination}"'
+    cwd = str(managed) if absolute_cwd else "../managed"
+    command = f'SOURCE=SKILL.md; cd "{cwd}" && mv {source} "{destination}"'
     denied = await tool.execute(command=command)
     assert not denied.success
     assert "BUILTIN_SKILL_READ_ONLY" in denied.error
@@ -256,7 +258,7 @@ async def test_bash_managed_move_after_cd_preserves_source(tmp_path, absolute_de
     # The same cwd change must still allow a move of ordinary workspace output.
     ordinary = workspace / "notes.txt"
     ordinary.write_text("notes")
-    allowed = await tool.execute(command=f'cd ../managed && mv ../workspace/notes.txt "{output}"')
+    allowed = await tool.execute(command=f'cd "{cwd}" && mv ../workspace/notes.txt "{output}"')
     assert allowed.success, allowed.error
     assert output.read_text() == "notes"
     assert not ordinary.exists()

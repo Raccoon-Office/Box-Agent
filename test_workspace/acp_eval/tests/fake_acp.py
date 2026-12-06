@@ -16,6 +16,7 @@ from typing import Any
 MODES = {
     "multi-turn", "multi-turn-error", "multi-turn-timeout", "multi-turn-wrong-id",
     "normal",
+    "unicode-separators",
     "malformed",
     "timeout",
     "initialize-timeout",
@@ -78,6 +79,8 @@ def write_trace(
         ),
         "turn_id": "",
     }
+    if mode == "unicode-separators":
+        event["text"] = "first\u0085second\u2028third\u2029last"
     trace_path = trace_dir / f"{upstream_session_id}.jsonl"
     if mode == "invalid-trace":
         trace_path.write_bytes(b'{"type":"agent.started"')
@@ -258,7 +261,10 @@ def run(mode: str) -> int:
                     "sessionId": update_session_id,
                     "update": {
                         "sessionUpdate": "agent_message_chunk",
-                        "content": {"type": "text", "text": "hello "},
+                        "content": {"type": "text", "text": (
+                            "first\u0085second\u2028third\u2029last "
+                            if mode == "unicode-separators" else "hello "
+                        )},
                     },
                 },
             }

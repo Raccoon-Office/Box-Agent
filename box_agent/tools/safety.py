@@ -21,7 +21,8 @@ from .shell_inspection import (
     ShellInvocation,
     ShellRedirection,
     inspect_shell_command,
-    mask_heredoc_bodies,
+    mask_data_heredoc_bodies,
+    mask_openssl_subject_args,
     mask_readonly_awk_programs,
     mask_readonly_sed_programs,
 )
@@ -1094,9 +1095,11 @@ def _command_has_unsafe_paths(command: str, workspace_dir: str | None) -> bool:
     # `extract_absolute_paths`).
     cleaned = _SED_SUBST_RE.sub(
         " ",
-        mask_readonly_awk_programs(
-            mask_readonly_sed_programs(
-                mask_python_pdf_keys(mask_heredoc_bodies(cleaned))
+        mask_openssl_subject_args(
+            mask_readonly_awk_programs(
+                mask_readonly_sed_programs(
+                    mask_python_pdf_keys(mask_data_heredoc_bodies(cleaned))
+                )
             )
         ),
     )
@@ -1140,9 +1143,11 @@ def detect_scope_escape(
     # (used by `_extract_path_token`) stay aligned with the original.
     sanitized = _SED_SUBST_RE.sub(
         lambda m: " " * (m.end() - m.start()),
-        mask_readonly_awk_programs(
-            mask_readonly_sed_programs(
-                mask_python_pdf_keys(mask_heredoc_bodies(command))
+        mask_openssl_subject_args(
+            mask_readonly_awk_programs(
+                mask_readonly_sed_programs(
+                    mask_python_pdf_keys(mask_data_heredoc_bodies(command))
+                )
             )
         ),
     )
