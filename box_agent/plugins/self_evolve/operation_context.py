@@ -21,7 +21,12 @@ def experience_section(rows: list[dict]) -> tuple[str, list[dict]]:
     for row in sorted(rows, key=lambda r: (-len(set(r['fact_ids'])), r['observation_id'])):
         items.append(f"- {row['scenario']}{row['content']}")
         included.append({'observation_id': row['observation_id'], 'revision': row['revision']})
-    section = '\n\n## 操作经验\n\n' + '\n'.join(items) if items else ''
+    section = (
+        '\n\n## 操作经验\n\n'
+        '以下经验来自以往操作，请结合当前任务和已有的工具反馈，判断哪些做法可以沿用。\n\n'
+        + '\n'.join(items)
+        if items else ''
+    )
     return section, included
 
 

@@ -5,6 +5,7 @@ import pytest
 from box_agent.agent_session import AgentSession
 from box_agent.events import DoneEvent, StopReason
 from box_agent.plugins.self_evolve import create_runtime
+from box_agent.plugins.self_evolve.models import EXTRACTOR_VERSION
 from box_agent.plugins.self_evolve.skill_delivery import SkillPages
 from box_agent.schema import FunctionCall, LLMResponse, StreamEvent, ToolCall
 from box_agent.session_context import HostBindings, SessionOptions
@@ -70,15 +71,19 @@ class PagedSkillProvider(CapturingProvider):
 
 
 class DemoExperience:
-    observation = {
-        "observation_id": "O-1", "revision": 1, "memory_type": "operation_experience",
-        "entities": ["demo"], "fact_ids": ["F-1"], "scenario": "演示。", "content": "请核对。",
-        "status": "active",
-    }
     long_content = "先核对路径。" * 400
-    observations = [observation, {
-        **observation, "observation_id": "O-2", "revision": 2, "fact_ids": ["F-1", "F-2"], "content": long_content,
-    }]
+
+    def __init__(self, skill_revision):
+        self.entities = ["demo", f"revision:{skill_revision}"]
+        observation = {
+            "observation_id": "O-1", "revision": 1, "memory_type": "operation_experience",
+            "entities": self.entities, "fact_ids": ["F-1"], "scenario": "演示。", "content": "请核对。",
+            "status": "active",
+        }
+        self.observations = [observation, {
+            **observation, "observation_id": "O-2", "revision": 2, "fact_ids": ["F-1", "F-2"],
+            "content": self.long_content,
+        }]
 
     async def directory(self, kind, criteria):
         assert kind == "observations" and criteria["entities"] == ["demo"]
@@ -89,7 +94,11 @@ class DemoExperience:
             assert ids == ["O-1", "O-2"]
             return self.observations
         assert kind == "facts" and ids == ["F-1", "F-2"]
-        return [{"fact_id": fid, "source_qa_id": "qa-1", "status": "active"} for fid in ids]
+        return [
+            {"fact_id": fid, "source_qa_id": "qa-1", "status": "active",
+             "entities": self.entities, "extractor_version": EXTRACTOR_VERSION}
+            for fid in ids
+        ]
 
     async def aclose(self):
         pass
@@ -99,15 +108,18 @@ class DemoExperience:
 @pytest.mark.parametrize("mode", ["assist", "shadow"])
 @pytest.mark.parametrize("tool_name", ["get_skill", "skill_view"])
 async def test_skill_recall_and_delivery_across_pages(tmp_path, monkeypatch, mode, tool_name):
+    loader = loader_at(tmp_path / "skills")
+    skill = loader.get_skill("demo")
+    assert skill is not None
+    skill_revision = sha256(skill.to_prompt().encode()).hexdigest()
     monkeypatch.setattr(
-        "box_agent.plugins.self_evolve.runtime.MemSenseClient", lambda *args, **kwargs: DemoExperience(),
+        "box_agent.plugins.self_evolve.runtime.MemSenseClient", lambda *args, **kwargs: DemoExperience(skill_revision),
     )
     config = session_config(tmp_path, max_steps=4)
     config.plugins["self_evolve"] = {
         "enabled": True, "mode": mode, "state_dir": str(tmp_path / "memory"),
     }
     provider = PagedSkillProvider(tool_name)
-    loader = loader_at(tmp_path / "skills")
     log = SessionLog.create(tmp_path / "sessions", session_id="skill-pages", cwd=tmp_path)
     runtime = create_runtime(learn=False)
     try:
@@ -131,7 +143,10 @@ async def test_skill_recall_and_delivery_across_pages(tmp_path, monkeypatch, mod
     assert [(row["tool_call_id"], [obs["observation_id"] for obs in row["observations"]]) for row in recalls] == [
         ("read-first", ["O-1", "O-2"]), ("read-last", ["O-1", "O-2"]),
     ]
-    section = "\n\n## 操作经验\n\n- 演示。" + DemoExperience.long_content + "\n- 演示。请核对。"
+    section = (
+        "\n\n## 操作经验\n\n以下经验来自以往操作，请结合当前任务和已有的工具反馈，判断哪些做法可以沿用。\n\n"
+        f"- 演示。{DemoExperience.long_content}\n- 演示。请核对。"
+    )
     first = next(message for message in provider.requests[1] if message.tool_call_id == "read-first")
     last = next(message for message in provider.requests[2] if message.tool_call_id == "read-last")
     assert first.role == last.role == "tool"
