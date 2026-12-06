@@ -1866,6 +1866,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     FILESYSTEM_WRITE,
                     expand_inline_shell_path_variables,
                     extract_absolute_paths,
+                    extract_relative_shell_paths,
                 )
 
                 permission_command = expand_inline_shell_path_variables(
@@ -1881,6 +1882,9 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 abs_paths = extract_absolute_paths(
                     permission_command,
                     environment=permission_env,
+                )
+                relative_paths = extract_relative_shell_paths(
+                    permission_command, self.workspace_dir, environment=permission_env,
                 )
                 log.debug(
                     "bash/perm/extracted paths=%s reason=%s cmd=%r",
@@ -1902,14 +1906,18 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         exit_code=1,
                     )
 
-                for p in abs_paths:
-                    if _is_temp_shell_redirect_path(permission_command, p):
+                for p in dict.fromkeys([*abs_paths, *relative_paths]):
+                    if p not in relative_paths and _is_temp_shell_redirect_path(
+                        permission_command, p,
+                    ):
                         continue
                     # Classify each concrete path separately. A redirect to
                     # another path (or 2>&1) must not make this path writable.
                     cap = (
                         FILESYSTEM_WRITE
-                        if _path_requires_write_permission(permission_command, p)
+                        if relative_paths.get(p, False) or _path_requires_write_permission(
+                            permission_command, p,
+                        )
                         else FILESYSTEM_READ
                     )
                     decision = self._perm.check(
@@ -1936,11 +1944,20 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                             permission_request=decision.permission_request,
                         )
             elif not self.allow_full_access:
+                from .permissions import extract_relative_shell_paths
+
                 escape_reason = detect_scope_escape(
                     command,
                     workspace_dir=self.scope_root_dir,
                     environment=permission_env,
                 )
+                boundary = Path(self.scope_root_dir or Path.cwd()).resolve()
+                for path in extract_relative_shell_paths(
+                    command, self.workspace_dir, environment=permission_env,
+                ):
+                    if not Path(path).resolve().is_relative_to(boundary):
+                        escape_reason = "relative path is outside workspace"
+                        break
                 if escape_reason:
                     return BashOutputResult(
                         success=False,
