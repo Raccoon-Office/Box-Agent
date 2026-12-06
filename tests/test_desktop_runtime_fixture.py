@@ -388,6 +388,43 @@ main()
 
 
 @pytest.mark.asyncio
+async def test_relative_parent_denial_preserves_peer_session_over_real_acp():
+    workspace = Path(__file__).resolve().parents[1] / "workspace"
+    workspace.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="relative-scope-", dir=workspace) as directory:
+        root = Path(directory)
+        probe = AcpHostProbe(
+            command=[sys.executable, "-m", "tests.desktop_runtime_fixture"], cwd=root,
+            env={"BOX_AGENT_DESKTOP_TEST_ROOT": str(root), "BOX_AGENT_DESKTOP_TEST_SHELL_EXIT": "1"},
+        )
+        await probe.start()
+        try:
+            await probe.initialize()
+            sessions = []
+            for name in ["first", "peer"]:
+                # Product state is deliberately accessible across sessions;
+                # use independent task files outside that internal directory.
+                cwd = root / "files" / name
+                cwd.mkdir(parents=True)
+                sessions.append(await probe.session_new(cwd=str(cwd), meta={
+                    "permission_mode": "default",
+                    "filesystem_policy": {"session_workspace_root": str(cwd),
+                                          "filesystem_scope": "session_workspace", "allowed_directories": []},
+                }))
+            assert (await probe.session_prompt(sessions[0], "fixture:relative_parent"))["stopReason"] == "end_turn"
+            updates = collect_session_updates(probe.drain_notifications())
+            assert "Access denied:" in message_text_from_updates(updates)
+            assert any(update.get("status") == "failed" for update in updates)
+            assert (await probe.session_prompt(sessions[1], "fixture:normal"))["stopReason"] == "end_turn"
+            assert '"fixture": "normal"' in message_text_from_updates(
+                collect_session_updates(probe.drain_notifications()))
+            assert probe._proc.returncode is None
+            assert not probe._protocol.parse_errors
+        finally:
+            await probe.stop()
+
+
+@pytest.mark.asyncio
 async def test_cancel_running_bash_reaps_child_and_preserves_both_acp_sessions(request):
     from acp import spawn_agent_process, text_block
     import psutil

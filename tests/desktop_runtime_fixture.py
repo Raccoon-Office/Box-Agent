@@ -133,9 +133,12 @@ class FixtureLLM:
                         pass
                 (root / "provider-exited").touch()
             return
-        if mode in {"shell_exit", "shell_wait"}:
+        if mode in {"shell_exit", "shell_wait", "relative_parent"}:
             if not has_results:
-                command = "exit 23" if mode == "shell_exit" else 'python timer.py'
+                command = {
+                    "shell_exit": "exit 23", "shell_wait": "python timer.py",
+                    "relative_parent": "ls -la ..",
+                }[mode]
                 invocation = call("bash", {"command": command}, 0)
                 yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[invocation])
             else:
