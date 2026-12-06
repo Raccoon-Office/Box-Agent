@@ -37,6 +37,7 @@ from .safety import _SED_SUBST_RE as _SAFETY_SED_SUBST_RE
 from .safety import builtin_skill_write_error
 from .shell_inspection import (
     mask_data_heredoc_bodies,
+    mask_openssl_subject_args,
     mask_readonly_awk_programs,
     mask_readonly_sed_programs,
 )
@@ -818,8 +819,10 @@ def extract_absolute_paths(
     )
     sanitized = _SED_SUBST_RE.sub(
         " ",
-        mask_readonly_awk_programs(
-            mask_readonly_sed_programs(mask_python_non_path_literals(command))
+        mask_openssl_subject_args(
+            mask_readonly_awk_programs(
+                mask_readonly_sed_programs(mask_python_non_path_literals(command))
+            )
         ),
     )
 

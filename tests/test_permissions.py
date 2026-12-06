@@ -1816,3 +1816,14 @@ async def test_bash_allows_scratch_heredoc_and_awk_regex_under_session_workspace
 
     escape_res = await tool.execute(command='cat "$BOX_AGENT_SCRATCH_DIR/../../etc/passwd"')
     assert escape_res.success is False
+
+
+def test_extract_absolute_paths_ignores_openssl_subject_dn():
+    safe_cmd = 'openssl req -x509 -new -key server.key -subj "/O=DevOps Team/CN=dev-internal.company.local" -out server.crt'
+    assert extract_absolute_paths(safe_cmd) == []
+
+    unsafe_out = 'openssl req -x509 -new -key server.key -subj "/O=DevOps Team/CN=dev-internal.company.local" -out /etc/evil.crt'
+    assert extract_absolute_paths(unsafe_out) == ["/etc/evil.crt"]
+
+    unsafe_subj = 'openssl req -x509 -new -key server.key -subj "/etc/passwd" -out server.crt'
+    assert extract_absolute_paths(unsafe_subj) == ["/etc/passwd"]

@@ -5,6 +5,7 @@ import pytest
 from box_agent.tools.shell_inspection import (
     inspect_shell_command,
     mask_heredoc_bodies,
+    mask_openssl_subject_args,
     mask_readonly_awk_programs,
 )
 
@@ -478,3 +479,30 @@ def test_mask_readonly_awk_programs_keeps_operands_and_skips_unsafe():
         "awk '{print $0 | \"cat\"}' summary.csv",
     ):
         assert mask_readonly_awk_programs(unsafe_cmd) == unsafe_cmd
+
+
+def test_loop_assignment_after_control_prefix_not_flagged_as_dynamic_executable():
+    safe_cmd = 'for n in 0 1; do p=$(python3 main.py.c $n); c=$(./cmain $n); done'
+    inspection = inspect_shell_command(safe_cmd, posix=True)
+    assert [inv.dynamic_executable_sources for inv in inspection.invocations] == [
+        () for _ in inspection.invocations
+    ]
+    assert "p" in inspection.assigned_variables
+    assert "c" in inspection.assigned_variables
+
+    unsafe_cmd = 'for n in 0 1; do x=$(rm -rf /); done'
+    assert "rm" in _executables(unsafe_cmd)
+
+
+def test_mask_openssl_subject_args_preserves_length_and_file_operands():
+    cmd = 'openssl req -x509 -new -key server.key -subj "/O=DevOps Team/CN=dev-internal.company.local" -out /etc/evil.crt'
+    masked = mask_openssl_subject_args(cmd)
+    assert len(masked) == len(cmd)
+    assert "/O=DevOps Team/CN=dev-internal.company.local" not in masked
+    assert "-out /etc/evil.crt" in masked
+
+    for unmasked_cmd in (
+        'openssl req -subj "/etc/passwd" -out server.crt',
+        'openssl req -subj "/CN=$HOST" -out server.crt',
+    ):
+        assert mask_openssl_subject_args(unmasked_cmd) == unmasked_cmd
