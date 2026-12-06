@@ -27,6 +27,7 @@ from urllib.parse import urlsplit
 
 from ..cache_fingerprint import build_cache_fingerprint
 from ..tools.completion_checks import CompletionChecks, CompletionContext
+from ..tools.execution_result_tool import EXECUTION_RESULT_TOOL_NAME
 from ..config import AgentConfig, OUTPUT_RESERVE_CAP_TOKENS, ToolLimitsConfig
 from ..llm.capabilities import bound_context_token_limit, model_context_window
 from ..context_resources import (
@@ -36,6 +37,7 @@ from ..evidence import (
     extract_http_urls as _http_urls,
 )
 from ..events import (
+    ArtifactEvent,
     AgentEvent,
     ContentEvent,
     DoneEvent,
@@ -1218,6 +1220,7 @@ async def _run_agent_loop_impl(
     if tool_run_context_sink is not None:
         tool_run_context_sink(tool_run_context)
     visible_tool_call_total = 0
+    receipt_tool_exposed = False
     final_summary_guidance_injected = False
     empty_final_answer_retry_injected = False
     verified_evidence_urls: set[str] = set()
@@ -3202,6 +3205,13 @@ async def _run_agent_loop_impl(
                 if isinstance(record, ToolStepSummary):
                     tool_summary = record
                 else:
+                    if isinstance(record, ArtifactEvent) and not receipt_tool_exposed:
+                        # A delivered file is when the prompt asks for a receipt;
+                        # make the deferred tool direct instead of a search away.
+                        receipt_tool_exposed = True
+                        require_receipt = getattr(tool_exposure_manager, "require_local_tools", None)
+                        if callable(require_receipt) and EXECUTION_RESULT_TOOL_NAME in tools:
+                            require_receipt((EXECUTION_RESULT_TOOL_NAME,))
                     yield record
         if cancelled():
             _cleanup_incomplete_messages(messages)
