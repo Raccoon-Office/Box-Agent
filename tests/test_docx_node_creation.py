@@ -38,7 +38,10 @@ def test_commonjs_word_example_preserves_text_inside_an_esm_package(tmp_path):
     script_path = scratch / "create-document.cjs"
     script_path.write_text(script, encoding="utf-8")
 
-    result = subprocess.run([node, str(script_path)], cwd=package, capture_output=True, text=True, timeout=20)
+    result = subprocess.run(
+        [node, str(script_path), str(GUIDE.parent / "scripts/default_styles.cjs")],
+        cwd=package, capture_output=True, text=True, timeout=20,
+    )
 
     assert result.returncode == 0, result.stderr
     assert [p.text for p in docx.Document(output).paragraphs] == expected
