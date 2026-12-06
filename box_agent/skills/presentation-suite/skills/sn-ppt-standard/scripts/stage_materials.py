@@ -334,13 +334,27 @@ def _normalize_visual_attachment(path, out_dir):
         return [path], ""
     os.makedirs(out_dir, exist_ok=True)
     if ext == "svg":
+        target = os.path.join(out_dir, "frame_001.png")
+        errors = []
         try:
             import cairosvg
-            target = os.path.join(out_dir, "frame_001.png")
             cairosvg.svg2png(url=path, write_to=target)
             return [target], ""
         except Exception as exc:
-            return [], f"SVG rasterizer unavailable: {type(exc).__name__}: {exc}"
+            errors.append(f"cairosvg {type(exc).__name__}: {exc}")
+        # cairosvg needs the native cairo library, which the managed desktop
+        # Python does not ship; PyMuPDF renders SVG on its own.
+        try:
+            try:
+                import pymupdf
+            except ImportError:
+                import fitz as pymupdf
+            with pymupdf.open(path) as document:
+                document[0].get_pixmap(dpi=144, alpha=True).save(target)
+            return [target], ""
+        except Exception as exc:
+            errors.append(f"PyMuPDF {type(exc).__name__}: {exc}")
+        return [], "SVG rasterizer unavailable: " + "; ".join(errors)
     try:
         from PIL import Image, ImageSequence
         image = Image.open(path)

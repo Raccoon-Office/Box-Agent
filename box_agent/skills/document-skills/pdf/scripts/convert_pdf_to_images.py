@@ -1,16 +1,48 @@
 import os
 import sys
 
-from pdf2image import convert_from_path
-
 
 # Converts each page of a PDF to a PNG image.
+#
+# PyMuPDF ships with the managed desktop Python; pdf2image (which also needs
+# Poppler's pdftoppm) is only used when PyMuPDF is unavailable.
+
+DPI = 200
+
+
+def _pymupdf():
+    try:
+        import pymupdf
+    except ImportError:
+        import fitz as pymupdf
+    return pymupdf
+
+
+def _pages(pdf_path):
+    try:
+        pymupdf = _pymupdf()
+    except ImportError:
+        from pdf2image import convert_from_path
+
+        yield from convert_from_path(pdf_path, dpi=DPI)
+        return
+    from PIL import Image
+
+    with pymupdf.open(pdf_path) as document:
+        for page in document:
+            # Render the whole MediaBox like pdf2image does by default:
+            # fill_pdf_form_with_annotations.py maps image boxes against the
+            # MediaBox size, so a CropBox-clipped image would shift fields.
+            # The change stays in memory; the source PDF is not written.
+            if page.cropbox != page.mediabox:
+                page.set_cropbox(page.mediabox)
+            pixmap = page.get_pixmap(dpi=DPI, alpha=False)
+            yield Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
 
 
 def convert(pdf_path, output_dir, max_dim=1000):
-    images = convert_from_path(pdf_path, dpi=200)
-
-    for i, image in enumerate(images):
+    count = 0
+    for i, image in enumerate(_pages(pdf_path)):
         # Scale image if needed to keep width/height under `max_dim`
         width, height = image.size
         if width > max_dim or height > max_dim:
@@ -18,12 +50,13 @@ def convert(pdf_path, output_dir, max_dim=1000):
             new_width = int(width * scale_factor)
             new_height = int(height * scale_factor)
             image = image.resize((new_width, new_height))
-        
+
         image_path = os.path.join(output_dir, f"page_{i+1}.png")
         image.save(image_path)
         print(f"Saved page {i+1} as {image_path} (size: {image.size})")
+        count += 1
 
-    print(f"Converted {len(images)} pages to PNG images")
+    print(f"Converted {count} pages to PNG images")
 
 
 if __name__ == "__main__":
