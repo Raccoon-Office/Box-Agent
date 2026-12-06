@@ -37,7 +37,7 @@ from .safety import _SED_SUBST_RE as _SAFETY_SED_SUBST_RE
 from .safety import builtin_skill_write_error
 from .shell_inspection import (
     inspect_shell_command,
-    mask_heredoc_bodies,
+    mask_data_heredoc_bodies,
     mask_openssl_subject_args,
     mask_readonly_awk_programs,
     mask_readonly_sed_programs,
@@ -929,7 +929,7 @@ def extract_absolute_paths(
     # Strip sed/perl substitution expressions first so the regex bodies don't
     # get mis-parsed as absolute paths (e.g. the `/g` flag at the end of
     # `sed 's|a|b|g'` or the literal `/` delimiters in `s/foo/bar/`).
-    command = mask_heredoc_bodies(command)
+    command = mask_data_heredoc_bodies(command)
     command = expand_inline_shell_path_variables(command, environment=environment)
     # Normalize shell tokens such as `"/abs/root"/slide-*.png` into one
     # quoted path before the quote-aware extractor runs. Otherwise consuming
