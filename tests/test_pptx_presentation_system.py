@@ -424,3 +424,257 @@ console.log(JSON.stringify(data));}finally{await b.close()}})().catch(e=>{consol
             top = int(off.attrib["y"]) / scale
             bottom = top + int(extent.attrib["cy"]) / scale
             assert top >= factor["branch"]["top"] - 2 and bottom <= factor["branch"]["bottom"] + 2, (factor, top, bottom)
+
+
+
+@pytest.mark.parametrize("theme_id", ["research-notebook", "impact-field", "product-console", "block-frame", "monochrome", "technical-blueprint"])
+def test_theme_charts_and_page_furniture_leave_content_readable(tmp_path, theme_id):
+    data = browser_node(r"""
+const fs=require('fs'),{pathToFileURL}=require('url'),root=process.argv[1];
+const core=require(root+'/scripts/deck_spec_core.js'),matrix=require(root+'/scripts/render_theme_matrix.js'),reg=require(root+'/layouts/registry.js'),render=require(root+'/scripts/render_deck_html.js');
+(async()=>{const browser=await launchBrowser(root);try{const page=await browser.newPage({viewport:{width:1920,height:1080}}),results=[];
+for(const mode of ['standard','open']){
+ const theme=core.getTheme(process.argv[3]),deck=matrix.previewDeck(theme);
+ if(mode==='standard')deck.slides.forEach(s=>s.props.composition=reg.getLayout(s.layout_id).fields.composition.default);
+ const file=process.argv[2]+'/'+mode+'.html';fs.writeFileSync(file,render.renderDocument(deck,theme));await page.goto(pathToFileURL(file).href+'?mode=export');await page.evaluate(async()=>{await document.fonts.ready;await window.__deckTextReady;await window.__deckDiagramReady;});
+ results.push(await page.evaluate(()=>{
+  const overlaps=(a,b)=>a.left<b.right-1&&a.right>b.left+1&&a.top<b.bottom-1&&a.bottom>b.top+1;
+  const collisions=[],headers=[],labels=[];
+  for(const slide of document.querySelectorAll('#deck-root>.slide')){
+   const footer=slide.querySelector('.deck-page'),f=footer.getBoundingClientRect();
+   for(const e of slide.querySelectorAll('[data-prop-kind="text"],.chart-body,.data-table-wrap,.composition-frame-edge-bottom'))if(e!==footer&&overlaps(f,e.getBoundingClientRect()))collisions.push({page:slide.dataset.slide,field:e.dataset.propPath||e.className});
+   for(const h of slide.querySelectorAll('.slide-header')){const s=getComputedStyle(h),t=h.querySelector('h2');if(t)headers.push({border:parseFloat(s.borderLeftWidth),inset:t.getBoundingClientRect().left-h.getBoundingClientRect().left});}
+   for(const e of slide.querySelectorAll('.kpi-label,.comparison-label')){const s=getComputedStyle(e);if(s.backgroundColor!=='rgba(0, 0, 0, 0)')labels.push(parseFloat(s.paddingLeft));}
+  }
+  const frame=document.querySelector('.layout-chart-bar [data-pptx-chart]'),canvas=frame.querySelector('[data-chart-canvas]'),option=window.echarts.getInstanceByDom(canvas).getOption(),style=getComputedStyle(frame);
+  return {collisions,headers,labels,footer:[...document.querySelectorAll('.deck-page')].filter(e=>e.getBoundingClientRect().width).map(e=>({right:e.closest('.slide').getBoundingClientRect().right-e.getBoundingClientRect().right,bottom:e.closest('.slide').getBoundingClientRect().bottom-e.getBoundingClientRect().bottom})),chart:{inset:option.grid[0].left,palette:frame.dataset.chartPaletteLight.split(','),colors:option.series[0].data.map(d=>d.itemStyle.color),valueColor:option.series[0].label.color,text:style.getPropertyValue('--deck-text').trim()}};
+ }));
+}console.log(JSON.stringify({results}));}finally{await browser.close();}})().catch(e=>{console.error(e);process.exit(1)});
+""", tmp_path, theme_id)
+    for result in data["results"]:
+        assert not result["collisions"], result["collisions"]
+        assert all(h["border"] == 0 or h["inset"] >= 12 for h in result["headers"])
+        assert all(padding >= 8 for padding in result["labels"])
+        assert all(f["right"] == 88 and f["bottom"] == 24 for f in result["footer"])
+        chart = result["chart"]
+        assert 64 <= chart["inset"] <= 120, chart
+        assert len(set(chart["colors"])) == 1 and chart["colors"][0].upper() == chart["palette"][0].upper(), chart
+        assert chart["valueColor"].upper() == chart["text"].upper(), chart
+
+
+def test_chapter_numbers_and_uniform_bars_survive_editable_export(tmp_path):
+    import zipfile
+    from xml.etree import ElementTree as ET
+
+    html, pptx = tmp_path / "chapter-chart.html", tmp_path / "chapter-chart.pptx"
+    data = node(r"""
+const fs=require('fs'),root=process.argv[1],core=require(root+'/scripts/deck_spec_core.js'),matrix=require(root+'/scripts/render_theme_matrix.js'),reg=require(root+'/layouts/registry.js'),render=require(root+'/scripts/render_deck_html.js');
+const theme=core.getTheme('research-notebook'),deck=matrix.previewDeck(theme,['section-marker-v1','section-marker-v1','chart-bar-v1'].map(id=>reg.getLayout(id)));
+deck.slides[0].props.composition='standard';deck.slides[1].props.composition='open';deck.slides.slice(0,2).forEach(s=>s.props.number='01');deck.slides[2].props.composition='standard';
+fs.writeFileSync(process.argv[2],render.renderDocument(deck,theme));console.log(JSON.stringify({color:theme.palette.chart[0].slice(1).toUpperCase(),values:deck.slides[2].props.items.map(i=>String(i.value))}));
+""", html)
+    result = run("html_to_editable_pptx.js", html, pptx, "--out", tmp_path / "slides")
+    assert result.returncode == 0, result.stdout + result.stderr
+    ns = {"p": "http://schemas.openxmlformats.org/presentationml/2006/main", "a": "http://schemas.openxmlformats.org/drawingml/2006/main", "c": "http://schemas.openxmlformats.org/drawingml/2006/chart"}
+    with zipfile.ZipFile(pptx) as archive:
+        scale = int(ET.fromstring(archive.read("ppt/presentation.xml")).find("p:sldSz", ns).attrib["cx"]) / 1920
+        for page in (1, 2):
+            slide = ET.fromstring(archive.read(f"ppt/slides/slide{page}.xml"))
+            numbers = [s for s in slide.findall(".//p:sp", ns)
+                       if "".join(t.text or "" for t in s.findall(".//a:t", ns)) == "01"
+                       and int(s.find(".//a:rPr", ns).attrib["sz"]) > 2000]
+            assert len(numbers) == 1
+            number = numbers[0]
+            assert number.find("p:txBody/a:bodyPr", ns).attrib["wrap"] == "none"
+            assert int(number.find("p:spPr/a:xfrm/a:ext", ns).attrib["cx"]) / scale >= 120
+            assert number.find(".//a:br", ns) is None
+        chart = ET.fromstring(archive.read("ppt/charts/chart1.xml"))
+        colors = {c.attrib["val"] for c in chart.findall(".//c:ser//a:srgbClr", ns)}
+        assert colors == {data["color"]}, colors
+        assert chart.find(".//c:dLbls/c:numFmt", ns).attrib["formatCode"] == "0"
+        assert [v.text for v in chart.findall(".//c:val/c:numRef/c:numCache/c:pt/c:v", ns)] == data["values"]
+
+
+
+def test_theme_chart_colors_survive_layout_edits_and_saved_html(tmp_path):
+    data = browser_node(r"""
+const fs=require('fs'),{pathToFileURL}=require('url'),root=process.argv[1],core=require(root+'/scripts/deck_spec_core.js'),matrix=require(root+'/scripts/render_theme_matrix.js'),reg=require(root+'/layouts/registry.js'),render=require(root+'/scripts/render_deck_html.js');
+const theme=core.getTheme('impact-field'),deck=matrix.previewDeck(theme,[reg.getLayout('chart-bar-v1')]);fs.writeFileSync(process.argv[2]+'/index.html',render.renderDocument(deck,theme));
+(async()=>{const b=await launchBrowser(root);try{const p=await b.newPage({viewport:{width:1920,height:1080}});await p.goto(pathToFileURL(process.argv[2]+'/index.html').href+'?mode=export');await p.evaluate(async()=>{await document.fonts.ready;await window.__deckTextReady});
+const before=await p.locator('[data-pptx-chart]').getAttribute('data-chart-palette-light');const changed=await p.evaluate(()=>window.__deckRuntime.setLayoutOption('variant','columns'));const after=await p.locator('[data-pptx-chart]').getAttribute('data-chart-palette-light');
+const saved=await p.evaluate(()=>window.__deckRuntime.serializeHtml());fs.writeFileSync(process.argv[2]+'/saved.html',saved);await p.goto(pathToFileURL(process.argv[2]+'/saved.html').href+'?mode=export');const changedAgain=await p.evaluate(()=>window.__deckRuntime.setLayoutOption('variant','horizontal'));const reloaded=await p.locator('[data-pptx-chart]').getAttribute('data-chart-palette-light');
+console.log(JSON.stringify({before,after,reloaded,changed,changedAgain}));}finally{await b.close()}})().catch(e=>{console.error(e);process.exit(1)});
+""", tmp_path)
+    assert data["changed"] and data["changedAgain"]
+    assert data["before"] == data["after"] == data["reloaded"]
+
+
+
+@pytest.mark.parametrize("theme_id", ["research-notebook", "impact-field", "product-console", "block-frame", "monochrome", "technical-blueprint"])
+def test_polished_content_keeps_theme_headers_and_reading_groups_consistent(tmp_path, theme_id):
+    data = browser_node(r"""
+const fs=require('fs'),{pathToFileURL}=require('url'),root=process.argv[1],core=require(root+'/scripts/deck_spec_core.js'),matrix=require(root+'/scripts/render_theme_matrix.js'),reg=require(root+'/layouts/registry.js'),render=require(root+'/scripts/render_deck_html.js');
+(async()=>{const b=await launchBrowser(root);try{const p=await b.newPage({viewport:{width:1920,height:1080}}),results=[];
+for(const mode of ['standard','open']){
+ const theme=core.getTheme(process.argv[3]),deck=matrix.previewDeck(theme,['cards-grid-v1','comparison-two-column-v1','kpi-grid-v1','chart-bar-v1','heatmap-matrix-v1','cause-tree-v1'].map(id=>reg.getLayout(id)));deck.slides.forEach(s=>s.props.composition=mode);
+ const long=structuredClone(deck.slides[0]);long.id='long-cards';long.props.items.forEach(i=>i.body='保留完整的说明文字，明确当前事实、具体措施与下一步观察结果。'.repeat(3));deck.slides.push(long);
+ const file=process.argv[2]+'/'+mode+'.html';fs.writeFileSync(file,render.renderDocument(deck,theme));await p.goto(pathToFileURL(file).href+'?mode=export');await p.evaluate(async()=>{await document.fonts.ready;await window.__deckTextReady;await window.__deckDiagramReady;});
+ results.push(await p.evaluate(()=>{
+  const box=e=>{const r=e.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width};};
+  const slides=[...document.querySelectorAll('#deck-root>.slide')];
+  const headers=slides.slice(0,6).map(s=>{const h=s.querySelector('.open-header,.slide-header'),t=h.querySelector('.open-title,h2'),l=h.querySelector('.open-label,.eyebrow'),ts=getComputedStyle(t),ls=getComputedStyle(l);return {color:ts.color,label:{background:ls.backgroundColor,border:ls.border,borderRadius:ls.borderRadius}};});
+  const cards=slides.filter(s=>s.classList.contains('layout-cards')).map(s=>[...s.querySelectorAll('.content-card')].map(e=>({card:box(e),label:box(e.querySelector('.card-kicker')),title:box(e.querySelector('h3')),body:box(e.querySelector('.card-body')),background:getComputedStyle(e).backgroundColor})));
+  const containers=[...document.querySelectorAll('.kpi-card,.comparison-column')].map(e=>({inset:e.querySelector('[data-prop-kind="text"]').getBoundingClientRect().left-e.getBoundingClientRect().left,transform:getComputedStyle(e).transform}));
+  const lists=[...document.querySelectorAll('.open-side')].map(s=>({title:box(s.querySelector('.open-side-title')),item:box(s.querySelector('.open-side-items').firstElementChild)}));
+  const tree=document.querySelector('.layout-cause-tree'),lines=tree&&[...tree.querySelectorAll('.cause-trunk,.cause-branch-line,.cause-branch-rail')].map(e=>getComputedStyle(e).backgroundColor);
+  return {headers,cards,containers,lists,lines,rootBorder:tree&&getComputedStyle(tree.querySelector('.cause-problem')).borderColor,ink:tree&&getComputedStyle(tree).getPropertyValue('--deck-text').trim(),overflow:[...document.querySelectorAll('[data-deck-text-fit-state="overflow"]')].map(e=>e.textContent)};
+ }));
+}console.log(JSON.stringify({results}));}finally{await b.close()}})().catch(e=>{console.error(e);process.exit(1)});
+""", tmp_path, theme_id)
+    standard, opened = data["results"]
+    if theme_id == "research-notebook":
+        assert standard["containers"]
+        assert all(c["inset"] >= 23 and c["transform"] == "none" for c in standard["containers"]), standard["containers"]
+    for header in opened["headers"]:
+        assert header["color"] == opened["headers"][4]["color"], opened["headers"]
+        if theme_id in {"product-console", "block-frame", "technical-blueprint"}:
+            assert header["label"] == opened["headers"][4]["label"], opened["headers"]
+    assert all(abs(l["title"]["left"]-l["item"]["left"]) <= 1 for l in opened["lists"]), opened["lists"]
+    if theme_id == "product-console":
+        assert not standard["overflow"], standard["overflow"]
+        for cards in standard["cards"]:
+            assert max(c["card"]["left"] for c in cards)-min(c["card"]["left"] for c in cards) <= 1, cards
+            assert max(c["card"]["width"] for c in cards)-min(c["card"]["width"] for c in cards) <= 1, cards
+            assert all(c["body"]["right"] <= c["card"]["right"]+1 for c in cards), cards
+    if theme_id == "monochrome":
+        for cards in standard["cards"]:
+            assert cards[0]["background"] == "rgb(26, 26, 22)"
+            assert all(c["label"]["bottom"] <= c["title"]["top"] and abs(c["label"]["left"]-c["title"]["left"]) <= 1 for c in cards), cards
+    if theme_id == "block-frame":
+        for result in data["results"]:
+            assert set(result["lines"]) == {result["rootBorder"]}, result
+            assert result["rootBorder"] == "rgb(0, 0, 0)"
+
+
+def test_editable_comparison_export_keeps_bullets_and_list_spacing(tmp_path):
+    import zipfile
+    from xml.etree import ElementTree as ET
+
+    html, pptx = tmp_path / "comparison.html", tmp_path / "comparison.pptx"
+    data = browser_node(r"""
+const fs=require('fs'),{pathToFileURL}=require('url'),root=process.argv[1],core=require(root+'/scripts/deck_spec_core.js'),matrix=require(root+'/scripts/render_theme_matrix.js'),reg=require(root+'/layouts/registry.js'),render=require(root+'/scripts/render_deck_html.js');
+const theme=core.getTheme('research-notebook'),deck=matrix.previewDeck(theme,['comparison-two-column-v1','comparison-two-column-v1'].map(id=>reg.getLayout(id)));deck.slides[0].props.composition='standard';deck.slides[1].props.composition='open';fs.writeFileSync(process.argv[2],render.renderDocument(deck,theme));
+(async()=>{const b=await launchBrowser(root);try{const p=await b.newPage({viewport:{width:1920,height:1080}});await p.goto(pathToFileURL(process.argv[2]).href+'?mode=export');await p.evaluate(async()=>{await document.fonts.ready;await window.__deckTextReady});const result=await p.evaluate(()=>{const list=document.querySelector('.comparison-column ul'),items=[...document.querySelectorAll('.layout-comparison:not(.expressive-slide) .comparison-column li')];return {gap:(parseFloat(getComputedStyle(list).rowGap)||0)+(parseFloat(getComputedStyle(items[0]).paddingBottom)||0)+(parseFloat(getComputedStyle(items[1]).paddingTop)||0),items:items.map(e=>e.textContent)};});console.log(JSON.stringify(result));}finally{await b.close()}})().catch(e=>{console.error(e);process.exit(1)});
+""", html)
+    result = run("html_to_editable_pptx.js", html, pptx, "--out", tmp_path / "slides")
+    assert result.returncode == 0, result.stdout + result.stderr
+    ns = {"p": "http://schemas.openxmlformats.org/presentationml/2006/main", "a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
+    with zipfile.ZipFile(pptx) as archive:
+        slide = ET.fromstring(archive.read("ppt/slides/slide1.xml"))
+        assert [e.attrib["char"] for e in slide.findall(".//a:buChar", ns)] == ["•"] * len(data["items"])
+        for paragraph in slide.findall(".//a:p", ns):
+            assert len(paragraph.findall("a:pPr", ns)) == 1
+            assert paragraph[0].tag == f"{{{ns['a']}}}pPr"
+        paragraphs = [p for p in slide.findall(".//a:p", ns) if p.find("a:pPr/a:buChar", ns) is not None]
+        assert all(p.find("a:pPr/a:buNone", ns) is None for p in paragraphs)
+        assert ["".join(t.text or "" for t in p.findall(".//a:t", ns)).replace("\u200b", "") for p in paragraphs] == data["items"]
+        scale = int(ET.fromstring(archive.read("ppt/presentation.xml")).find("p:sldSz", ns).attrib["cx"]) / 1920 * 72 / 914400
+        spacing = [float(p.find("a:pPr/a:spcAft/a:spcPts", ns).attrib["val"])/100 for p in paragraphs if p.find("a:pPr/a:spcAft/a:spcPts", ns) is not None]
+        assert len(spacing) == 2 and all(abs(v-data["gap"]*scale) < 0.1 for v in spacing), (spacing, data)
+        opened = ET.fromstring(archive.read("ppt/slides/slide2.xml"))
+        assert not opened.findall(".//a:buChar", ns)
+
+
+
+def test_editable_rich_text_lists_keep_one_paragraph_setting_and_marker_style(tmp_path):
+    import zipfile
+    from xml.etree import ElementTree as ET
+
+    html, pptx = tmp_path / "rich-lists.html", tmp_path / "rich-lists.pptx"
+    html.write_text("""<!doctype html><meta charset="utf-8"><style>
+.slide{width:1920px;height:1080px;box-sizing:border-box;padding:100px;font:32px/1.5 Arial}
+ul,ol{margin:32px 0;padding-left:50px}li::marker{color:#752938;font-size:36px}
+.plain{list-style:none;padding-left:0}
+</style><section class="slide"><p>正文<strong>加粗</strong><span style="color:#244c80">重点</span></p>
+<ul><li><strong>甲</strong>：重要</li><li>乙<span style="color:#244c80">：保留内容</span></li></ul>
+<ol><li>步骤<strong>一</strong></li><li>步骤<span>二</span></li></ol>
+<ul class="plain"><li>无符号<strong>甲</strong></li><li>无符号<span>乙</span></li></ul></section>""", encoding="utf-8")
+    result = run("html_to_editable_pptx.js", html, pptx, "--out", tmp_path / "slides")
+    assert result.returncode == 0, result.stdout + result.stderr
+    ns = {"p": "http://schemas.openxmlformats.org/presentationml/2006/main", "a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
+    with zipfile.ZipFile(pptx) as archive:
+        slide = ET.fromstring(archive.read("ppt/slides/slide1.xml"))
+        paragraphs = slide.findall(".//a:p", ns)
+        for paragraph in paragraphs:
+            assert len(paragraph.findall("a:pPr", ns)) == 1
+            assert paragraph[0].tag == f"{{{ns['a']}}}pPr"
+        bulleted = [p for p in paragraphs if p.find("a:pPr/a:buChar", ns) is not None]
+        assert ["".join(t.text or "" for t in p.findall(".//a:t", ns)).replace("\u200b", "") for p in bulleted] == ["甲：重要", "乙：保留内容"]
+        for paragraph in bulleted:
+            assert paragraph.find("a:pPr/a:buNone", ns) is None
+            marker = paragraph.find("a:r/a:rPr/a:solidFill/a:srgbClr", ns)
+            assert marker is not None and marker.attrib["val"] == "752938"
+        assert len(slide.findall(".//a:buAutoNum", ns)) == 2
+        assert any(p.find("a:pPr/a:buNone", ns) is not None and "无符号" in "".join(t.text or "" for t in p.findall(".//a:t", ns)) for p in paragraphs)
+        assert any(r.find("a:rPr", ns).attrib.get("b") == "1" and r.find("a:t", ns).text == "甲" for r in slide.findall(".//a:r", ns) if r.find("a:rPr", ns) is not None and r.find("a:t", ns) is not None)
+
+
+@pytest.mark.parametrize("theme_id,layout_id,mode", [("monochrome", "cards-grid-v1", "standard"), ("product-console", "comparison-two-column-v1", "open")])
+def test_editable_card_numbers_and_pill_labels_keep_their_alignment(tmp_path, theme_id, layout_id, mode):
+    import zipfile
+    from xml.etree import ElementTree as ET
+
+    html, pptx = tmp_path / "alignment.html", tmp_path / "alignment.pptx"
+    data = node(r"""
+const fs=require('fs'),root=process.argv[1],core=require(root+'/scripts/deck_spec_core.js'),matrix=require(root+'/scripts/render_theme_matrix.js'),reg=require(root+'/layouts/registry.js'),render=require(root+'/scripts/render_deck_html.js');
+const theme=core.getTheme(process.argv[3]),deck=matrix.previewDeck(theme,[reg.getLayout(process.argv[4])]);deck.design=core.resolveDeckDesign(matrix.previewDeck(theme),theme);deck.slides[0].props.composition=process.argv[5];fs.writeFileSync(process.argv[2],render.renderDocument(deck,theme));console.log(JSON.stringify({label:deck.slides[0].props.eyebrow}));
+""", html, theme_id, layout_id, mode)
+    result = run("html_to_editable_pptx.js", html, pptx, "--out", tmp_path / "slides")
+    assert result.returncode == 0, result.stdout + result.stderr
+    ns = {"p": "http://schemas.openxmlformats.org/presentationml/2006/main", "a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
+    with zipfile.ZipFile(pptx) as archive:
+        slide = ET.fromstring(archive.read("ppt/slides/slide1.xml"))
+        shapes = slide.findall(".//p:sp", ns)
+        if theme_id == "monochrome":
+            numbers = [s for s in shapes if "".join(t.text or "" for t in s.findall(".//a:t", ns)) in {"01", "02", "03"} and int(s.find(".//a:rPr", ns).attrib.get("sz", "0")) > 1500]
+            assert len(numbers) == 3
+            assert all(s.find("p:txBody/a:bodyPr", ns).attrib["wrap"] == "none" for s in numbers)
+            assert all(int(s.find("p:spPr/a:xfrm/a:ext", ns).attrib["cx"])/12700 >= 2*int(s.find(".//a:rPr", ns).attrib["sz"])/100 for s in numbers)
+        else:
+            labels = [s for s in shapes if "".join(t.text or "" for t in s.findall(".//a:t", ns)) == data["label"]]
+            assert len(labels) == 1
+            assert labels[0].find("p:spPr/a:prstGeom", ns).attrib["prst"] == "roundRect"
+            assert labels[0].find("p:txBody/a:bodyPr", ns).attrib["anchor"] == "ctr"
+
+
+@pytest.mark.parametrize("series,stacked", [([[82, 64, 47, 31]], "off"), ([[-82, -64, 47, 31]], "off"), ([[82, 64, 47, 31], [21, 42, 36, 18]], "on")])
+def test_editable_horizontal_bar_axes_match_rendered_html(tmp_path, series, stacked):
+    import zipfile
+    from xml.etree import ElementTree as ET
+
+    html, pptx = tmp_path / "horizontal.html", tmp_path / "horizontal.pptx"
+    data = browser_node(r"""
+const fs=require('fs'),{pathToFileURL}=require('url'),root=process.argv[1],core=require(root+'/scripts/deck_spec_core.js'),matrix=require(root+'/scripts/render_theme_matrix.js'),reg=require(root+'/layouts/registry.js'),render=require(root+'/scripts/render_deck_html.js');
+const theme=core.getTheme('product-console'),deck=matrix.previewDeck(theme,[reg.getLayout('chart-data-v1')]),values=JSON.parse(process.argv[3]);Object.assign(deck.slides[0].props,{chart_type:'bar',categories:['甲','乙','丙','丁'],series:values.map((v,i)=>({name:'系列'+i,values:v})),stacked:process.argv[4],composition:'open'});
+// Authored HTML chart specs can contain negative values; exercise that exporter input directly.
+const spec={version:1,type:'bar',categories:deck.slides[0].props.categories,series:deck.slides[0].props.series,stacked:process.argv[4]};
+const encoded=JSON.stringify(spec).replace(/&/g,'&amp;').replace(/"/g,'&quot;');
+fs.writeFileSync(process.argv[2],render.renderDocument(deck,theme).replace(/data-chart-spec="[^"]*"/,`data-chart-spec="${encoded}"`));
+(async()=>{const b=await launchBrowser(root);try{const p=await b.newPage({viewport:{width:1920,height:1080}});await p.goto(pathToFileURL(process.argv[2]).href+'?mode=export');await p.evaluate(async()=>{await document.fonts.ready;await window.__deckTextReady});const axes=await p.evaluate(()=>{const e=document.querySelector('[data-chart-canvas]'),m=window.echarts.getInstanceByDom(e).getModel(),a=m.getComponent('xAxis').axis,s=a.scale,t=s.getTicks();return {extent:s.getExtent(),unit:t[1].value-t[0].value,position:a.position};});console.log(JSON.stringify(axes));}finally{await b.close()}})().catch(e=>{console.error(e);process.exit(1)});
+""", html, json.dumps(series), stacked)
+    assert data["position"] == "bottom"
+    result = run("html_to_editable_pptx.js", html, pptx, "--out", tmp_path / "slides")
+    assert result.returncode == 0, result.stdout + result.stderr
+    ns = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main", "c": "http://schemas.openxmlformats.org/drawingml/2006/chart"}
+    with zipfile.ZipFile(pptx) as archive:
+        chart = ET.fromstring(archive.read("ppt/charts/chart1.xml"))
+        cat = chart.find(".//c:catAx", ns)
+        val = chart.find(".//c:valAx", ns)
+        assert cat.find("c:scaling/c:orientation", ns).attrib["val"] == "maxMin"
+        assert cat.find("c:crosses", ns).attrib["val"] == "autoZero"
+        assert val.find("c:crosses", ns).attrib["val"] == "max"
+        assert val.find("c:axPos", ns).attrib["val"] == "b"
+        assert val.find("c:tickLblPos", ns).attrib["val"] == "nextTo"
+        assert [float(val.find("c:scaling/c:"+key, ns).attrib["val"]) for key in ("min", "max")] == data["extent"]
+        assert float(val.find("c:majorUnit", ns).attrib["val"]) == data["unit"]
+        assert [[float(v.text) for v in s.findall(".//c:val/c:numRef/c:numCache/c:pt/c:v", ns)] for s in chart.findall(".//c:ser", ns)] == series

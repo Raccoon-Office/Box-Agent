@@ -1187,25 +1187,21 @@ body[data-deck-palette-accent-usage="dominant"] .timeline-step:nth-child(even)::
   flex-direction: column;
   gap: 19px;
   margin-top: 32px;
+  padding-left: 30px;
+  list-style-type: disc;
 }
 
 .comparison-column li {
   position: relative;
-  padding-left: 30px;
+  padding-left: 0;
+  list-style-type: disc;
   color: var(--deck-text);
   font-size: 23px;
   line-height: 1.42;
 }
 
-.comparison-column li::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 12px;
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: var(--deck-primary);
+.comparison-column li::marker {
+  color: var(--deck-primary);
 }
 
 .comparison-footer {
@@ -2265,6 +2261,9 @@ body[data-deck-composition] .layout-timeline.timeline-bodyless .timeline-step {
 
 .cause-branch:first-child .cause-branch-rail { top: 50%; }
 .cause-branch:last-child .cause-branch-rail { bottom: 50%; }
+
+body[data-deck-theme="block-frame"] .layout-cause-tree :is(.cause-trunk, .cause-branch-line, .cause-branch-rail) { background: var(--deck-text); }
+body[data-deck-theme="block-frame"] .layout-cause-tree .cause-problem { border-color: var(--deck-text); }
 
 .cause-category { grid-column: 1; grid-row: 1 / span 2; align-self: center; }
 .cause-branch h3 { grid-column: 2; grid-row: 1 / span 2; align-self: center; margin: 0; font-size: 28px; }
@@ -7216,7 +7215,7 @@ body[data-deck-theme="civic-brief"] .data-table th:where(:not(.expressive-slide,
 body[data-deck-theme="research-notebook"] .slide:where(:not(.expressive-slide, .expressive-slide *)) {
   background-color: var(--deck-bg);
   background-image:
-    linear-gradient(90deg, transparent 0 9.5%, color-mix(in srgb, var(--deck-primary) 32%, transparent) 9.5% 9.58%, transparent 9.58%),
+    linear-gradient(90deg, transparent 0 64px, color-mix(in srgb, var(--deck-primary) 24%, transparent) 64px 65px, transparent 65px),
     linear-gradient(color-mix(in srgb, var(--deck-border) 24%, transparent) 1px, transparent 1px);
   background-size: auto, 100% 48px;
 }
@@ -7313,6 +7312,13 @@ body[data-deck-theme="research-notebook"] :is(.card-index, .timeline-marker, .se
   color: var(--deck-primary);
   font-family: var(--deck-label);
 }
+
+body[data-deck-theme="research-notebook"] .slide:not(.expressive-slide) :is(.kpi-card, .comparison-column) {
+  padding-left: 24px;
+  padding-right: 24px;
+}
+
+body[data-deck-theme="research-notebook"] .slide:not(.expressive-slide) .kpi-card { transform: none; }
 
 body[data-deck-theme="research-notebook"] :is(.chart-body, .data-table-wrap, .technical-diagram-stage):where(:not(.expressive-slide, .expressive-slide *)) {
   border: 1px solid var(--deck-text);
@@ -9030,7 +9036,10 @@ body[data-deck-theme-id="monochrome"][data-deck-composition] .layout-cards.cards
   padding: 30px 0 38px;
 }
 
-body[data-deck-theme-id="monochrome"] .cards-count-3 .content-card:where(:not(.expressive-slide, .expressive-slide *)) {
+body[data-deck-theme-id="monochrome"][data-deck-composition] .cards-count-3 .content-card:where(:not(.expressive-slide, .expressive-slide *)) {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
   min-height: 0;
   padding: 46px 30px 34px;
   border: 0;
@@ -9057,6 +9066,7 @@ body[data-deck-theme-id="monochrome"] .cards-count-3 .content-card:where(:not(.e
 }
 
 body[data-deck-theme-id="monochrome"] .cards-count-3 .card-index:where(:not(.expressive-slide, .expressive-slide *)) {
+  min-width: 2em;
   position: static;
   display: block;
   margin-bottom: 96px;
@@ -9065,6 +9075,18 @@ body[data-deck-theme-id="monochrome"] .cards-count-3 .card-index:where(:not(.exp
   line-height: 1;
   font-weight: 500;
   letter-spacing: -0.04em;
+}
+
+body[data-deck-theme-id="monochrome"][data-deck-composition] .cards-count-3 .card-copy:where(:not(.expressive-slide, .expressive-slide *)) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+body[data-deck-theme-id="monochrome"][data-deck-composition] .cards-count-3 .card-copy > :is(.card-kicker, h3, .card-body):where(:not(.expressive-slide, .expressive-slide *)) {
+  display: block;
+  max-width: none;
+  margin: 0;
 }
 
 body[data-deck-theme-id="monochrome"] .cards-count-3 .content-card h3:where(:not(.expressive-slide, .expressive-slide *)) {

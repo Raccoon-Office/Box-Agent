@@ -41,6 +41,18 @@ function parseArgs(argv) {
   return opts;
 }
 
+function chartPaletteForBackground(colors, background, foreground) {
+  const ink = readableForeground(background, foreground);
+  return colors.map(color => {
+    if (contrastRatio(color, background) >= 3) return color;
+    for (let step = 1; step <= 10; step += 1) {
+      const adjusted = mixHex(color, ink, step / 10);
+      if (contrastRatio(adjusted, background) >= 3) return adjusted;
+    }
+    return ink;
+  });
+}
+
 function cssValue(value) {
   return String(value).replace(/[;{}]/g, "").trim();
 }
@@ -318,9 +330,16 @@ function renderDocument(deck, theme) {
   const design = resolveDeckDesign(deck, theme);
   const presentation = presentationSystem.resolveTheme(theme, design.family);
   const effectivePalette = paletteWithOverrides(theme.palette, deck.design_contract);
+  const chartBackgrounds = [effectivePalette.background, effectivePalette.alt_background || effectivePalette.surface_strong];
+  const chartBackground = dark => chartBackgrounds.find(color => (contrastRatio(color, "#000000") < 6.6) === dark)
+    || (dark ? "#151619" : "#F7F4E9");
   const renderContext = {
     palette: effectivePalette,
-    useDeckPalette: Boolean(deck.design_contract && deck.design_contract.palette),
+    useDeckPalette: true,
+    ...(!deck.design_contract?.palette && Array.isArray(effectivePalette.chart) ? {
+      chartPaletteLight: chartPaletteForBackground(effectivePalette.chart, chartBackground(false), effectivePalette.text),
+      chartPaletteDark: chartPaletteForBackground(effectivePalette.chart, chartBackground(true), effectivePalette.alt_text || effectivePalette.text),
+    } : {}),
   };
   const renderedDeck = { ...deck, design };
   const slideHtml = deck.slides.map((slide, index) => {
@@ -405,6 +424,9 @@ function renderDocument(deck, theme) {
     renderToolbar(),
     '  <script type="application/json" id="deck-document">',
     safeJson(renderedDeck),
+    "  </script>",
+    '  <script type="application/json" id="deck-render-context">',
+    safeJson(renderContext),
     "  </script>",
     '  <script data-deck-runtime="presentation-system">',
     safeInlineScript(fs.readFileSync(path.join(SKILL_ROOT, "runtime", "presentation-system.js"), "utf8")),
