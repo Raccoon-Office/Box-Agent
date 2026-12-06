@@ -241,7 +241,8 @@ _DANGEROUS_COMMAND_SCOPE = "dangerous_command"
 
 def _is_shell_output_redirect_path(command: str, path: str) -> bool:
     """Return whether *path* is the target of a shell output redirect."""
-    escaped = re.escape(path)
+    # A space in the extracted path may be written as a shell-escaped `\ `.
+    escaped = re.escape(path).replace(r"\ ", r"(?: |\\ )")
     return (
         re.search(
             rf"(?:^|[\s;|&])\d*>{{1,2}}\s*['\"]?{escaped}"

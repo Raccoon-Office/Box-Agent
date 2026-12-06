@@ -26,7 +26,7 @@ from .shell_inspection import (
     mask_readonly_awk_programs,
     mask_readonly_sed_programs,
 )
-from .python_shell_inspection import mask_python_pdf_keys
+from .python_shell_inspection import mask_python_non_path_literals
 
 from box_agent.user_paths import state_path
 from box_agent.resource_paths import bundled_resource_dir
@@ -1005,9 +1005,9 @@ def _extract_path_token(
 
     # Try POSIX absolute path next
     if path_token is None:
-        abs_match = re.search(r'(/[^\s;|&]*)', matched_text)
+        abs_match = re.search(r'(/(?:\\ |[^\s;|&])*)', matched_text)
         if abs_match:
-            path_token = abs_match.group(1)
+            path_token = abs_match.group(1).replace("\\ ", " ")
 
     # For "cd" specifically, grab the argument directly
     if reason.startswith("cd"):
@@ -1039,7 +1039,7 @@ def _extract_path_token(
 
 # Regex to extract literal absolute paths from a command string.
 # Excludes URL schemes (://path) and protocol-relative (//host) patterns.
-_ABS_PATH_SCAN_RE = re.compile(r'(?<![:/])(/(?!/)[^\s;|&"\']+)')
+_ABS_PATH_SCAN_RE = re.compile(r'(?<![:/])(/(?!/)(?:\\ |[^\s;|&"\'])+)')
 
 # Windows drive-letter absolute path scanner. Must be at a token boundary
 # (start-of-string or shell separator) with a single letter drive so URL
@@ -1098,13 +1098,13 @@ def _command_has_unsafe_paths(command: str, workspace_dir: str | None) -> bool:
         mask_openssl_subject_args(
             mask_readonly_awk_programs(
                 mask_readonly_sed_programs(
-                    mask_python_pdf_keys(mask_data_heredoc_bodies(cleaned))
+                    mask_python_non_path_literals(mask_data_heredoc_bodies(cleaned))
                 )
             )
         ),
     )
     for m in _ABS_PATH_SCAN_RE.finditer(cleaned):
-        p = m.group(1).rstrip(";")
+        p = m.group(1).replace("\\ ", " ").rstrip(";")
         if not _path_is_safe(p, workspace_dir):
             return True
     for m in _WIN_ABS_PATH_SCAN_RE.finditer(cleaned):
@@ -1146,7 +1146,7 @@ def detect_scope_escape(
         mask_openssl_subject_args(
             mask_readonly_awk_programs(
                 mask_readonly_sed_programs(
-                    mask_python_pdf_keys(mask_data_heredoc_bodies(command))
+                    mask_python_non_path_literals(mask_data_heredoc_bodies(command))
                 )
             )
         ),
