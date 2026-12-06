@@ -304,8 +304,10 @@ async def test_unmanaged_catalog_keeps_existing_native_wire(stream, enabled, pre
 @pytest.mark.parametrize("preference", ["level_5", "off"])
 @pytest.mark.parametrize("capability,expected", [
     ({"managed": False, "supported": False, "can_disable": False, "display_levels": []}, "max"),
-    (None, "low"),
-    ({"managed": False}, "low"),
+    # A hosted catalog marks the gateway, which filters native fields for
+    # ordinary models: an unlisted (or malformed) child sends no control.
+    (None, None),
+    ({"managed": False}, None),
 ])
 async def test_switch_to_native_model_preserves_preference_and_respects_catalog(capability, expected, preference):
     async with wire_client(model="parent") as (base, calls):
@@ -316,11 +318,11 @@ async def test_switch_to_native_model_preserves_preference_and_respects_catalog(
         messages = [Message(role="user", content="hello")]
         child = session.for_model("sn-glm-5-3")
         await child.generate(messages, thinking_enabled=True)
-        assert calls[-1]["reasoning_effort"] == expected
+        assert calls[-1].get("reasoning_effort") == expected
         assert "raccoon_thinking_level" not in calls[-1]
         session.bind(base.for_model("sn-glm-5-3"))
         await session.generate(messages, thinking_enabled=True)
-        assert calls[-1]["reasoning_effort"] == expected
+        assert calls[-1].get("reasoning_effort") == expected
         assert "raccoon_thinking_level" not in calls[-1]
         session.bind(base.for_model("parent"))
         await session.generate(messages, thinking_enabled=True)
@@ -338,9 +340,10 @@ async def test_smaller_model_restore_uses_new_preferences_before_and_after_bindi
     tmp_path, preference_key, initial, next_value,
 ):
     async with wire_client(model="gpt-6-astra") as (base, calls):
-        base._client.raccoon_thinking_models = {
-            "gpt-6-astra": CAPABILITY, "gpt-6-small": CAPABILITY,
-        } if preference_key == "raccoon_thinking_level" else {}
+        if preference_key == "raccoon_thinking_level":
+            base._client.raccoon_thinking_models = {
+                "gpt-6-astra": CAPABILITY, "gpt-6-small": CAPABILITY,
+            }
         async with protocol(tmp_path, base) as (request, state_for):
             first = state_for(await request({
                 "session_id": "restore-thinking", preference_key: initial,
@@ -379,3 +382,49 @@ async def test_smaller_model_restore_uses_new_preferences_before_and_after_bindi
                     assert calls[-1]["reasoning_effort"] == "medium"
                 else:
                     assert calls[-1].get("reasoning_effort") != "xhigh"
+
+
+@pytest.mark.parametrize("api_base", [
+    "https://xiaohuanxiong.com/api/web/llm/v2",
+    "https://code-stage.xiaohuanxiong.com/api/web/llm/v2",
+    "https://XiaoHuanXiong.com./api/web/llm/v2",
+])
+@pytest.mark.parametrize("model", ["sn-deepseek-v4-pro", "deepseek-flash", "sn-glm-5-3",
+                                   "sn-kimi-k3", "qwen3", "gemini-2.5-flash", "raccoon-8c4485"])
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("effort", [None, "max"])
+def test_gateway_api_base_without_catalog_sends_no_native_thinking(api_base, model, enabled, effort):
+    from box_agent.llm.openai_client import OpenAIClient
+    client = OpenAIClient(api_key="k", api_base=api_base, model=model)
+    client.reasoning_effort = effort
+    body = client._request_body_params([], None, max_tokens=8192, thinking_enabled=enabled, stream=False)
+    assert not ({"reasoning_effort", "thinking", "enable_thinking", "extra_body",
+                 "raccoon_thinking_level"} & body.keys())
+
+
+@pytest.mark.parametrize("api_base", ["https://api.deepseek.com/v1", "https://notxiaohuanxiong.com/v1",
+                                      "https://xiaohuanxiong.com.evil.example/v1"])
+def test_non_gateway_api_base_keeps_native_thinking(api_base):
+    from box_agent.llm.openai_client import OpenAIClient
+    client = OpenAIClient(api_key="k", api_base=api_base, model="deepseek-chat")
+    body = client._request_body_params([], None, max_tokens=8192, thinking_enabled=False, stream=False)
+    assert body["extra_body"] == {"extra_body": {"thinking": {"type": "disabled"}}}
+
+
+def test_gateway_api_base_with_catalog_uses_unified_level():
+    from box_agent.llm.openai_client import OpenAIClient
+    client = OpenAIClient(api_key="k", api_base="https://xiaohuanxiong.com/api/web/llm/v2", model="m")
+    client.raccoon_thinking_models = {"m": CAPABILITY}
+    client.raccoon_thinking_level = "level_3"
+    body = client._request_body_params([], None, max_tokens=8192, thinking_enabled=True, stream=False)
+    assert body["extra_body"] == {"raccoon_thinking_level": "level_3"}
+    assert "reasoning_effort" not in body
+
+
+def test_gateway_unmanaged_catalog_model_keeps_native_wire():
+    from box_agent.llm.openai_client import OpenAIClient
+    client = OpenAIClient(api_key="k", api_base="https://xiaohuanxiong.com/api/web/llm/v2", model="sn-glm-5-3")
+    client.raccoon_thinking_models = {"sn-glm-5-3": {
+        "managed": False, "supported": False, "can_disable": False, "display_levels": []}}
+    body = client._request_body_params([], None, max_tokens=8192, thinking_enabled=False, stream=False)
+    assert body["reasoning_effort"] == "low"

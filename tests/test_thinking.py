@@ -818,13 +818,13 @@ async def test_model_family_thinking_control_wire_body(
     http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     client = OpenAIClient(
         api_key="k",
-        api_base="https://xiaohuanxiong.com/api/web/llm/v2",
+        api_base="https://inference.example/v1",
         model=model,
     )
     await client.client.close()
     client.client = AsyncOpenAI(
         api_key="k",
-        base_url="https://xiaohuanxiong.com/api/web/llm/v2",
+        base_url="https://inference.example/v1",
         http_client=http_client,
     )
 

@@ -47,8 +47,15 @@ Unsupported models omit the new field. `off` on a model that cannot disable
 thinking becomes `level_1` for that request; the host preserves the saved `off`
 preference. Sparse display levels round upward for presentation only: a saved
 `level_4` still sends `level_4` even when the UI displays the `level_5` label.
-Missing/malformed capabilities disable the new control and retain the old route.
-Special catalogs and custom native profiles retain their native behavior.
+Missing/malformed capabilities disable the new control. Off the Raccoon gateway
+they retain the old native route. On the gateway (an api_base host of
+`xiaohuanxiong.com` or any subdomain, or a hosted profile that attached
+`raccoonThinkingModels`) the request carries no thinking control at all: the
+gateway filters native fields for ordinary models and applies "off if possible,
+otherwise the lowest level". Sending `thinking.type`, `reasoning_effort` or
+`enable_thinking` there was silently dropped, so turning thinking off did not
+reliably turn it off. Special catalogs (explicit unmanaged entries) and custom
+native profiles off the gateway retain their native behavior.
 
 The new and legacy ACP effort fields are mutually exclusive. Invalid values
 (including null), conflicting fields, or a new field without a hosted capability

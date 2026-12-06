@@ -788,17 +788,24 @@ class OpenAIClient(LLMClientBase):
             params.update(stream=True, stream_options={"include_usage": True})
         if tools:
             params["tools"] = self._convert_tools(tools)
-        from .reasoning import normalize_raccoon_thinking, unified_thinking_params
+        from .reasoning import (
+            is_raccoon_gateway, normalize_raccoon_thinking, unified_thinking_params,
+        )
         unified = unified_thinking_params(self, thinking_enabled)
+        capability = normalize_raccoon_thinking(
+            getattr(self, "raccoon_thinking_models", {}).get(self.model)
+        )
+        unmanaged = capability is not None and capability.get("managed") is False
         if unified is not None:
             if unified:
                 # SDK merges this into the HTTP top level (no nested extra_body).
                 params["extra_body"] = unified
+        elif is_raccoon_gateway(self) and not unmanaged:
+            # The gateway filters native thinking fields for ordinary models.
+            # Without catalog metadata no valid level is known, so send none
+            # and let the gateway apply "off, else the lowest level".
+            pass
         else:
-            capability = normalize_raccoon_thinking(
-                getattr(self, "raccoon_thinking_models", {}).get(self.model)
-            )
-            unmanaged = capability is not None and capability.get("managed") is False
             _apply_thinking_params(
                 params, model=self.model,
                 # Explicitly unmanaged models retain native policy even with a
