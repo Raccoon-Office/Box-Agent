@@ -5,7 +5,7 @@ Covers:
 - the in-turn continuation wiring in ``run_agent_loop``: it re-prompts once
   when a reply ends mid-sentence under a normal finish, is bounded by
   ``max_truncation_continuations``, respects the on/off switch, and skips
-  short replies via the completion-token floor.
+  short visible replies even when usage includes hidden reasoning tokens.
 """
 
 import json
@@ -128,11 +128,12 @@ async def _collect(gen):
 
 
 @pytest.mark.asyncio
-async def test_length_continuation_preserves_partial_code_and_runtime_source():
+@pytest.mark.parametrize("finish_reason", ["length", "max_tokens"])
+async def test_length_continuation_preserves_partial_code_and_runtime_source(finish_reason):
     first = "```text\n001 alpha\n002 bet"
     suffix = "a\n```\nDONE"
     llm = MockLLM([
-        LLMResponse(content=first, finish_reason="length", usage=TokenUsage(completion_tokens=512)),
+        LLMResponse(content=first, finish_reason=finish_reason, usage=TokenUsage(completion_tokens=512)),
         LLMResponse(content=suffix, finish_reason="stop"),
     ])
     messages = _msgs()
@@ -245,7 +246,8 @@ async def test_continuation_request_retains_real_tail_on_wire_and_masks_it_in_di
 
 async def test_continues_once_on_suspected_truncation():
     """A mid-sentence stop is re-prompted; the completed reply ends the turn."""
-    llm = MockLLM([_truncated("手里的牌太"), _truncated("薄，难以与阿根廷抗衡。")])
+    first = "球队在阵容深度、比赛经验和临场调整方面都有明显差距，因此面对阿根廷这种顶级强队时，手里的牌太"
+    llm = MockLLM([_truncated(first), _truncated("薄，难以与阿根廷抗衡。")])
     messages = _msgs()
     events = await _collect(
         run_agent_loop(
@@ -277,7 +279,9 @@ async def test_continues_once_on_suspected_truncation():
 
 async def test_continuation_is_bounded():
     """With a cap of 1, a persistently-truncating model is not chased forever."""
-    llm = MockLLM([_truncated("第一段没写完太"), _truncated("第二段也没写完太"), _truncated("第三段太")])
+    first = "The first explanation describes the relevant details but stops in the middle of a"
+    second = " thought, and the continuation also describes several details before stopping at a"
+    llm = MockLLM([_truncated(first), _truncated(second), _truncated("third partial thought")])
     messages = _msgs()
     events = await _collect(
         run_agent_loop(
@@ -298,7 +302,8 @@ async def test_continuation_is_bounded():
 
 
 async def test_disabled_switch_skips_continuation():
-    llm = MockLLM([_truncated("手里的牌太")])
+    text = "The explanation includes the relevant details but stops in the middle of a"
+    llm = MockLLM([_truncated(text)])
     events = await _collect(
         run_agent_loop(
             llm=llm,
@@ -314,10 +319,11 @@ async def test_disabled_switch_skips_continuation():
     assert done.stop_reason == StopReason.END_TURN
 
 
-async def test_short_reply_below_token_floor_not_continued():
-    """A truncated-looking but tiny reply is left alone (avoid chasing noise)."""
+async def test_long_reply_below_token_floor_not_continued():
+    """The token floor still applies once the visible reply is long enough."""
+    text = "The explanation includes the relevant details but stops in the middle of a"
     llm = MockLLM(
-        [_truncated("太", completion_tokens=MIN_TOKENS_FOR_TRUNCATION_CHECK - 1)]
+        [_truncated(text, completion_tokens=MIN_TOKENS_FOR_TRUNCATION_CHECK - 1)]
     )
     events = await _collect(
         run_agent_loop(
@@ -332,6 +338,33 @@ async def test_short_reply_below_token_floor_not_continued():
     assert not [e for e in events if isinstance(e, InjectedMessageEvent)]
     done = [e for e in events if isinstance(e, DoneEvent)][-1]
     assert done.stop_reason == StopReason.END_TURN
+
+
+@pytest.mark.parametrize("text", ["巡检完成", "点検完了", "All checks passed"])
+@pytest.mark.parametrize("finish_reason", ["stop", "end_turn", None])
+@pytest.mark.parametrize("completion_tokens", [65, 4096])
+async def test_short_plain_text_reply_finishes_exactly_despite_high_token_usage(
+    text, finish_reason, completion_tokens, caplog,
+):
+    """Hidden reasoning tokens do not justify extending a short visible answer."""
+    response = _truncated(text, completion_tokens=completion_tokens)
+    response.finish_reason = finish_reason
+    llm = MockLLM([response])
+    messages = [
+        Message(role="system", content="sys"),
+        Message(role="user", content=f"Reply with exactly: {text}"),
+    ]
+
+    events = await _collect(run_agent_loop(
+        llm=llm, messages=messages, tools={}, max_steps=3,
+        truncation_continuation_enabled=True,
+    ))
+
+    assert llm.calls == 1
+    assert not any(isinstance(event, InjectedMessageEvent) for event in events)
+    assert "".join(m.content or "" for m in messages if m.role == "assistant") == text
+    assert [event for event in events if isinstance(event, DoneEvent)][-1].stop_reason == StopReason.END_TURN
+    assert not any(record.getMessage().startswith("suspected_truncation:") for record in caplog.records)
 
 
 async def test_atomic_status_reply_is_not_continued_despite_high_token_usage():
@@ -353,6 +386,30 @@ async def test_atomic_status_reply_is_not_continued_despite_high_token_usage():
     assert done.stop_reason == StopReason.END_TURN
 
 
+async def test_complete_short_reply_does_not_issue_a_continuation_that_would_be_filtered():
+    """A completed answer cannot fail because of an unnecessary extra request."""
+    llm = MockLLM([
+        _truncated("巡检完成", completion_tokens=65),
+        LLMResponse(content="", finish_reason="content_filter"),
+    ])
+    messages = [
+        Message(role="system", content="sys"),
+        Message(role="user", content="只回复「巡检完成」。"),
+    ]
+
+    events = await _collect(run_agent_loop(
+        llm=llm, messages=messages, tools={}, max_steps=3,
+        truncation_continuation_enabled=True,
+    ))
+
+    assert llm.calls == 1
+    assert not any(isinstance(event, InjectedMessageEvent) for event in events)
+    assert "".join(m.content or "" for m in messages if m.role == "assistant") == "巡检完成"
+    done = [event for event in events if isinstance(event, DoneEvent)][-1]
+    assert done.stop_reason == StopReason.END_TURN
+    assert done.final_content == "巡检完成"
+
+
 async def test_short_reply_without_usage_not_continued():
     """Char-count fallback: no usage + short body → not chased as truncation."""
     llm = MockLLM([LLMResponse(content="手里的牌太", finish_reason="stop")])
@@ -371,12 +428,13 @@ async def test_short_reply_without_usage_not_continued():
     assert done.stop_reason == StopReason.END_TURN
 
 
-async def test_long_reply_without_usage_is_continued():
+@pytest.mark.parametrize("usage", [None, TokenUsage(completion_tokens=0)])
+async def test_long_reply_without_usage_is_continued(usage):
     """Char-count fallback: no usage + long mid-sentence body → continued once."""
     long_tail = "这是一段很长的分析" * 6 + "最后停在了半句话这里太"  # >40 chars, no period
     llm = MockLLM(
         [
-            LLMResponse(content=long_tail, finish_reason="stop"),
+            LLMResponse(content=long_tail, finish_reason="stop", usage=usage),
             LLMResponse(content="薄，到此补完。", finish_reason="stop"),
         ]
     )
@@ -397,7 +455,8 @@ async def test_long_reply_without_usage_is_continued():
 
 async def test_clean_ending_not_continued():
     """A normal, well-terminated reply ends the turn without a continuation."""
-    llm = MockLLM([_truncated("分析完毕，以上就是结论。")])
+    text = "The explanation includes all relevant details, and this is the complete conclusion."
+    llm = MockLLM([_truncated(text)])
     events = await _collect(
         run_agent_loop(
             llm=llm,

@@ -299,9 +299,8 @@ def format_runtime_context_update(text: str) -> str:
 # not want to chase those.
 MIN_TOKENS_FOR_TRUNCATION_CHECK: Final[int] = 50
 
-# Character-count fallback for the same "non-trivial reply" gate when the
-# provider omits usage (or reports completion_tokens=0). Production
-# gateways send usage, so this only guards degenerate/no-usage paths.
+# Always require enough visible text: completion usage can include hidden
+# reasoning tokens and must not make a short reply look substantial.
 MIN_CHARS_FOR_TRUNCATION_CHECK: Final[int] = 40
 
 # Trailing characters that count as a *clean* ending — if the text ends
@@ -378,13 +377,15 @@ def looks_like_truncated_output(text: str) -> bool:
 def reply_is_substantial(content_len: int, completion_tokens: int | None) -> bool:
     """Gate truncation handling to non-trivial replies only.
 
-    Prefer the provider's completion-token count; fall back to character
-    length when usage is absent or zero (degenerate / no-usage gateways),
-    so a short reply without usage is not chased as a truncation.
+    Require enough visible text even when completion usage includes hidden
+    reasoning. Apply the token floor when usage is available; otherwise
+    the character floor alone protects short replies.
     """
+    if content_len < MIN_CHARS_FOR_TRUNCATION_CHECK:
+        return False
     if completion_tokens:
         return completion_tokens >= MIN_TOKENS_FOR_TRUNCATION_CHECK
-    return content_len >= MIN_CHARS_FOR_TRUNCATION_CHECK
+    return True
 
 
 def truncation_continuation_text(tail: str) -> str:
