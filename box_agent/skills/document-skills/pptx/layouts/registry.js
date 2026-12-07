@@ -527,8 +527,11 @@ function renderCards(slide, index) {
   const p = slide.props;
   if (p.composition === "open") return renderOpenCards(slide, index);
   const cards = p.items.map((item, itemIndex) => {
+    const ordinalLabel = textValue(item.kicker).match(/^(\d+)(?:\s+|[、．)）]\s*|\.\s+)(.+)$/);
     const kicker = isAutomaticOrdinal(item.kicker, itemIndex)
       ? ""
+      : ordinalLabel && Number(ordinalLabel[1]) === itemIndex + 1
+      ? ordinalLabel[2]
       : item.kicker || "";
     return [
       `<article class="content-card" data-item-index="${itemIndex}">`,

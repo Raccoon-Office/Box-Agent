@@ -203,7 +203,7 @@ input {
   line-height: 1.45;
 }
 
-.deck-page {
+.slide > .deck-page {
   position: absolute;
   z-index: 3;
   right: 92px;
@@ -3777,7 +3777,7 @@ body[data-deck-theme="block-frame"] .layout-cause-tree .cause-problem { border-c
   flex: 1;
   display: flex;
   flex-direction: column;
-  justify-content: center;
+  justify-content: flex-start;
   min-height: 0;
   padding: 38px 0 44px;
 }
@@ -8918,7 +8918,7 @@ body[data-deck-theme-id="consulting-navy"] .layout-cover-editorial .editorial-co
   letter-spacing: -0.045em;
 }
 
-body[data-deck-theme-id="consulting-navy"][data-deck-composition] .layout-cards.cards-count-3 .cards-grid:where(:not(.expressive-slide, .expressive-slide *)) {
+body[data-deck-theme-id="consulting-navy"][data-deck-composition] .layout-cards.cards-count-3:not(.cards-numbered) .cards-grid:where(:not(.expressive-slide, .expressive-slide *)) {
   grid-template-columns: 340px minmax(0, 1fr);
   grid-template-rows: repeat(2, minmax(0, 1fr));
   gap: 18px;
@@ -8936,7 +8936,7 @@ body[data-deck-theme-id="consulting-navy"] .cards-count-3 .content-card:where(:n
   box-shadow: none;
 }
 
-body[data-deck-theme-id="consulting-navy"] .cards-count-3 .content-card:first-child:where(:not(.expressive-slide, .expressive-slide *)) {
+body[data-deck-theme-id="consulting-navy"] .cards-count-3:not(.cards-numbered) .content-card:first-child:where(:not(.expressive-slide, .expressive-slide *)) {
   --deck-text: #FFFFFF;
   --deck-muted: #DCE7F1;
   --deck-primary-text: #FFFFFF;
@@ -8945,7 +8945,7 @@ body[data-deck-theme-id="consulting-navy"] .cards-count-3 .content-card:first-ch
   background: #173B63;
 }
 
-body[data-deck-theme-id="consulting-navy"] .cards-count-3 .content-card:first-child:where(:not(.expressive-slide, .expressive-slide *))::before {
+body[data-deck-theme-id="consulting-navy"] .cards-count-3:not(.cards-numbered) .content-card:first-child:where(:not(.expressive-slide, .expressive-slide *))::before {
   content: "EXECUTIVE\A SUMMARY";
   display: block;
   margin-bottom: 118px;

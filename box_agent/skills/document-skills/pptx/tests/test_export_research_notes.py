@@ -148,7 +148,7 @@ const original = fs.readFileSync;
 fs.readFileSync = function(file, ...args) {
   const value = original.call(this, file, ...args);
   if (String(file).endsWith("dom-to-pptx.bundle.js") && typeof value === "string") {
-    return value.replace("      const slide = pptx.addSlide();", "      const slide = pptx.addSlide({});");
+    return value + String.fromCharCode(10) + '// simulated source-build drift';
   }
   return value;
 };
@@ -157,5 +157,5 @@ fs.readFileSync = function(file, ...args) {
         "Company | Fact | first_party | https://example.com/",
     ]}}, preload=preload)
     assert result.returncode != 0
-    assert "Unsupported dom-to-pptx notes exporter; cannot preserve research sources." in result.stderr
+    assert "Unsupported dom-to-pptx bundle; source-build integrity check failed." in result.stderr
     assert not pptx.exists()

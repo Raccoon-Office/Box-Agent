@@ -12842,7 +12842,12 @@ def test_native_pptx_chart_export_uses_embedded_profile_palette() -> None:
     assert "data-chart-palette-dark" in bundle
     assert "data-chart-palette-light" in bundle
     assert "chartColors," in bundle
-    assert "varyColors: spec.series.length === 1" in bundle
+    assert re.search(
+        r"varyColors:\s*spec\.series\.length === 1\s*&&\s*"
+        r"spec\.style_profile !== 'cool-ordinal'\s*&&\s*"
+        r"\['bar', 'column'\]\.includes\(spec\.type\)",
+        bundle,
+    )
     assert "lineSize: spec.reading_mode === 'editorial' ? 1.5 : 2.5" in bundle
     assert "markerSize: spec.reading_mode === 'editorial' ? 4 : 6" in bundle
 

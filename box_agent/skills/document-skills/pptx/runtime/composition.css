@@ -708,7 +708,7 @@ body[data-deck-composition="institutional-grid"] .layout-project-case.media-left
 
 body[data-deck-composition="institutional-grid"] .chart-body:where(:not(.expressive-slide, .expressive-slide *)),
 body[data-deck-composition="institutional-grid"] .data-table-wrap:where(:not(.expressive-slide, .expressive-slide *)) {
-  margin-left: 304px;
+  margin-left: 0;
 }
 
 body[data-deck-composition="institutional-grid"] .layout-closing:where(:not(.expressive-slide, .expressive-slide *)) {
@@ -774,12 +774,19 @@ body[data-deck-composition="institutional-grid"][data-deck-composition-variant="
   padding-top: 5px;
 }
 
+body[data-deck-composition="institutional-grid"][data-deck-composition-variant="ledger-grid"] .card-copy:where(:not(.expressive-slide, .expressive-slide *)) {
+  display: grid;
+  grid-template-columns: minmax(100px, .3fr) minmax(280px, .8fr) minmax(0, 1.8fr);
+  gap: 24px;
+  align-items: center;
+}
+
 body[data-deck-composition="institutional-grid"][data-deck-composition-variant="ledger-grid"] .card-kicker:where(:not(.expressive-slide, .expressive-slide *)),
 body[data-deck-composition="institutional-grid"][data-deck-composition-variant="ledger-grid"] .content-card h3:where(:not(.expressive-slide, .expressive-slide *)),
 body[data-deck-composition="institutional-grid"][data-deck-composition-variant="ledger-grid"] .card-body:where(:not(.expressive-slide, .expressive-slide *)) {
-  display: inline-block;
+  display: block;
   max-width: none;
-  margin: 0 34px 0 0;
+  margin: 0;
   vertical-align: top;
 }
 

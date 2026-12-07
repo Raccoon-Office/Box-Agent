@@ -110,7 +110,8 @@ def test_export_preserves_wrapped_cjk_table_cell_lines(tmp_path: Path) -> None:
         slide = ET.fromstring(archive.read("ppt/slides/slide1.xml"))
     ns = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
     cell = slide.find(".//a:tbl/a:tr/a:tc", ns)
-    assert cell is not None and len(cell.findall("a:txBody/a:p", ns)) > 1
+    assert cell is not None and len(cell.findall("a:txBody/a:p", ns)) == 1
+    assert cell.findall("a:txBody/a:p/a:br", ns)
     assert "居民签到领取阅读卡浏览主题书台" == "".join(
         text.text or "" for text in cell.findall(".//a:t", ns)
     )

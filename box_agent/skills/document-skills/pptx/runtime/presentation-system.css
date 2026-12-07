@@ -76,6 +76,17 @@ body[data-deck-presentation="1"] .open-points-featured .open-point:first-child {
 
 body[data-deck-presentation="1"] .layout-cards .card-index { white-space: nowrap; }
 
+/* Read-only text needs its complete measured width; editor hit areas must not
+   become extra right/bottom margins in the editable PowerPoint text frame. */
+body[data-deck-presentation="1"][data-deck-composition] .slide :is(.expressive-title,.expressive-tag,.chart-traction-kpi-value,.chart-insight,.chart-source,.table-insight,.table-source) { padding: 0; }
+body[data-deck-presentation="1"][data-deck-composition] .slide .chart-traction-source { padding: 0; max-width: calc(100% - 120px); }
+body[data-deck-presentation="1"] .expressive-slide.layout-cover-editorial .editorial-cover-safe { left: 0; top: 0; width: 100%; height: 100%; min-height: 0; }
+body[data-deck-presentation="1"][data-deck-composition] .cards-numbered.cards-count-3 .content-card { padding-left: 24px; padding-right: 24px; }
+body[data-deck-presentation="1"] :is(.expressive-count-4,.expressive-count-5) .expressive-metric:not(:first-child) .expressive-metric-value { font-size: 64px; }
+body[data-deck-presentation="1"] .layout-data-table:not(.table-gantt) .data-table { table-layout: auto; }
+body[data-deck-presentation="1"] .layout-data-table .data-table:has(tbody tr:nth-child(8)) :is(th,td) { height: auto; padding-top: 10px; padding-bottom: 10px; }
+body[data-deck-presentation="1"] .layout-data-table .data-table:has(tbody tr:nth-child(8)) .data-table-cell-text { min-height: 0; padding: 8px 12px; display: block; }
+
 /* Narrative and structured content pages use the same theme header roles. */
 body[data-deck-presentation="1"] .expressive-slide .open-header > .open-title { color: var(--deck-text); }
 body[data-deck-presentation="1"][data-deck-label="pill"] .expressive-slide .open-header > .open-label { display: inline-flex; align-items: center; border-radius: 999px; }
@@ -147,6 +158,7 @@ body[data-deck-presentation="1"] .open-structured[data-presentation-density="spa
 body[data-deck-presentation="1"][data-deck-composition] .slide:is(.layout-cause-tree,.layout-heatmap-matrix) .slide-header .header-note { padding-bottom: 16px; }
 body[data-deck-presentation="1"] .layout-cause-tree .expressive-content { grid-template-rows: auto minmax(0,1fr) auto; gap: 24px; }
 body[data-deck-presentation="1"] .slide.layout-cause-tree .cause-branch [data-prop-kind="text"] { padding-top: 0; padding-right: 24px; padding-bottom: 12px; }
+body[data-deck-presentation="1"] .slide.layout-cause-tree :is(.cause-category,.cause-problem [data-prop-kind="text"]) { padding: 0; }
 body[data-deck-presentation="1"] .slide.cause-count-5 .cause-branch { padding-top: 6px; padding-bottom: 6px; }
 body[data-deck-presentation="1"] .slide.layout-heatmap-matrix .heatmap-cell-value { font-size: 32px; line-height: 1.3; }
 body[data-deck-presentation="1"] .slide.layout-heatmap-matrix[data-presentation-density="dense"] .heatmap-cell-value { font-size: 24px; }
