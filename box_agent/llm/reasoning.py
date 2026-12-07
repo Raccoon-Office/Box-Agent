@@ -1,5 +1,6 @@
 """Validated, provider-independent session reasoning choices."""
 from typing import Literal, cast
+from urllib.parse import urlparse
 
 ReasoningEffort = Literal["fast", "low", "medium", "high", "xhigh", "max"]
 REASONING_EFFORTS = ("fast", "low", "medium", "high", "xhigh", "max")
@@ -52,14 +53,42 @@ def normalize_raccoon_thinking(value: object) -> dict | None:
     return dict(value)
 
 
+def is_raccoon_gateway(client: object) -> bool:
+    """Whether requests go to the Raccoon gateway, which owns thinking control.
+
+    The gateway filters provider-native thinking fields (``thinking``,
+    ``reasoning_effort``, ``enable_thinking``) for ordinary models and only
+    honours the top-level ``raccoon_thinking_level``. Either a hosted model
+    profile with an ``authFile`` (the only path that attaches the thinking
+    catalog, also used by private deployments) or a ``xiaohuanxiong.com``
+    api_base, including any subdomain, marks it. A plain ``auth_file`` is not
+    a signal: config.yaml always fills in a default path.
+    """
+    if hasattr(client, "raccoon_thinking_models"):
+        return True
+    try:
+        hostname = urlparse(str(getattr(client, "api_base", "") or "")).hostname or ""
+    except ValueError:
+        return False
+    hostname = hostname.lower().rstrip(".")
+    return hostname == "xiaohuanxiong.com" or hostname.endswith(".xiaohuanxiong.com")
+
+
 def unified_thinking_params(client: object, thinking_enabled: bool) -> dict | None:
-    """None means legacy route; an empty dict means unified with backend defaults."""
+    """None means legacy route; an empty dict means unified with backend defaults.
+
+    Thinking off is always sent explicitly as ``off`` (``level_1`` when the
+    catalog says the model cannot disable it), so the gateway never falls back
+    to its old-client default for a request this client meant to keep quiet.
+    """
     capabilities = getattr(client, "raccoon_thinking_models", {})
     capability = normalize_raccoon_thinking(capabilities.get(getattr(client, "model", None)))
     if capability is None or capability.get("managed") is False:
         return None
     level = getattr(client, "raccoon_thinking_level", None)
-    if not thinking_enabled or level is None or not capability["supported"]:
+    if not thinking_enabled:
+        level = "off"
+    elif level is None or not capability["supported"]:
         return {}
     if level == "off" and not capability["can_disable"]:
         level = "level_1"
