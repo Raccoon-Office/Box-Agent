@@ -351,8 +351,12 @@ def _compact_web_search_model_content(
     if save_full is not None:
         try:
             full_path = save_full(model_content)
-        except Exception:  # Saving is best-effort; the excerpt stays usable.
+        except Exception:
             _log.warning("web_search full result save failed", exc_info=True)
+        if full_path is None:
+            # Without the saved copy the omitted text could be lost to the model
+            # when no page-read tool works, so keep the result whole.
+            return model_content
     notice = "Each result's page body (Content) is excerpted; its Summary/Snippet is complete. "
     if full_path is not None:
         notice += (

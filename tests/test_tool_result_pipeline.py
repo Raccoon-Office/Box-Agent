@@ -890,7 +890,8 @@ def test_search_excerpt_full_result_file_does_not_depend_on_web_extract(tmp_path
 
 
 @pytest.mark.parametrize("failure", ["none", "raises"])
-def test_search_excerpt_falls_back_to_page_read_hint_when_save_fails(failure):
+def test_search_excerpt_keeps_result_whole_when_save_fails(failure):
+    """No saved copy and no working page-read tool must not lose page text."""
     from box_agent.tools.web_search_runtime import _compact_web_search_model_content
 
     def save(_text):
@@ -901,10 +902,25 @@ def test_search_excerpt_falls_back_to_page_read_hint_when_save_fails(failure):
     content = json.dumps({"Result": {"WebResults": [
         {"Title": "A", "Url": "https://example.com/a", "Summary": "passage", "Content": "x" * 2000},
     ]}})
-    compacted = json.loads(_compact_web_search_model_content(content, save_full=save))
-    notice = compacted["ExcerptNotice"]
-    assert "saved at" not in notice and "web_extract" in notice
-    assert "chars omitted" in compacted["Result"]["WebResults"][0]["Content"]
+    assert _compact_web_search_model_content(content, save_full=save) == content
+
+
+def test_search_excerpt_save_failure_in_pipeline_gives_model_full_page_text(tmp_path):
+    page = "页面正文" * 1000
+    content = json.dumps({"Result": {"WebResults": [
+        {"Title": "A", "Url": "https://example.com/a", "Summary": "passage", "Content": page},
+    ]}}, ensure_ascii=False)
+    storage = ToolResultStorage(tmp_path)
+    storage.save_full_result = lambda *args, **kwargs: None
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="search-nosave", tool_name="web_search", arguments={},
+        result=ToolResult(success=True, content=content),
+        visible_content=content, visible_error=None, result_storage=storage,
+    ))
+
+    model = json.loads(outcome.tool_message.content)
+    assert model["Result"]["WebResults"][0]["Content"] == page
+    assert "ExcerptNotice" not in model
 
 
 def test_search_without_excerpt_saves_no_extra_file(tmp_path):
