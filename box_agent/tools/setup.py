@@ -939,7 +939,7 @@ def _workspace_tool_registrations(
             allow_full_access=allow_full_access,
             permission_engine=permission_engine,
             relative_root_dir=str(relative_root),
-            native_supported=(image_llm is llm and image_input_support(llm) is not False),
+            native_supported=(image_llm is llm and image_input_support(llm) is True),
             native_capability_llm=llm,
             proxy_llm_resolver=lambda: _image_capable_llm(llm),
         )
