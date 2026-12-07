@@ -130,6 +130,18 @@ Lab 原生 SQLite 保存 ACP ID、产品 ID 和工作区绑定。普通重开直
 
 新增回归入口：`test_user_input_contract.py`、`test_acp_input_restart_stdio.py`；后者在真实 stdio 重启后分别验证 load 回放、resume 无回放及下一轮保留原工具结果。Lab 的 manager、bridge、storage、eventProcessor、inputState 和 `client-supplements.test.mjs` 覆盖按需对账、失败发送阻断、回放事务及补充终态。真实 SDK 子进程测试与真实模型/本地 UI 验收分开记录，云端资源仍为待联调。
 
+## 模型连接错误的可选诊断（2026-12-07）
+
+`errorDetails.category = "connection"` 且未收到 HTTP 状态时，Agent 可附加以下标量字段。原有 `category`、`reason`、`message` 和 `retryable` 保持原语义；这些字段只用于定位，不决定会话结果或重试策略。
+
+| 字段 | 可用值 | 含义 |
+|---|---|---|
+| `connectionReason` | `dns`、`connection_refused`、`tls`、`proxy`、`unknown` | 根据异常链中的明确证据区分 DNS、连接拒绝、TLS 和代理问题；缺少证据、混合原因或超过遍历预算时为 `unknown` |
+| `causeType` | `gaierror`、`ConnectionRefusedError`、`OSError`、`SSLCertVerificationError`、`SSLError`、`ProxyError` | 可选的已知底层异常类型；不输出未知类名 |
+| `causeCode` | `EAI_NONAME`、`EAI_AGAIN`、`EAI_FAIL`、`EAI_NODATA`、`ECONNREFUSED`、`CERTIFICATE_VERIFY_FAILED`、`WRONG_VERSION_NUMBER` | 可选的已知符号错误码；无法安全归一化时省略 |
+
+例如 DNS 失败可附加 `{"connectionReason":"dns","causeType":"gaierror","causeCode":"EAI_NONAME"}`。诊断只输出上述固定标签，不复制异常原文、请求 URL、代理凭据、请求头、证书内容或堆栈。重试包装、显式 cause、未被抑制的 context、已知 httpcore 连接包装中的单一异常参数和异常组按有界预算读取；一条因果链中的明确代理异常优先归为 `proxy`，不同异常组分支不能确认单一原因时为 `unknown`。宿主应兼容旧版缺少这些字段，以及新版出现未知可选值的情况，不能因此拒绝整个失败响应。
+
 ## 长驻进程约束
 
 `stdio_compat.StdioTransport` 实现 SDK 的消息级 transport，SDK 负责 JSON-RPC 路由和回包关联。

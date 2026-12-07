@@ -5211,6 +5211,90 @@ async def test_acp_prompt_exposes_structured_unsupported_model_error(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_acp_connection_cause_reaches_host_without_blocking_another_session(tmp_path):
+    import errno
+
+    import httpx
+    from openai import APIConnectionError
+
+    from tests.test_unified_thinking import protocol
+
+    class ConnectionFailureLLM(DoneLLM):
+        provider = "openai"
+        model = "custom-model"
+
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            if self.calls == 0:
+                self.calls += 1
+                cause = ConnectionRefusedError(
+                    errno.ECONNREFUSED,
+                    "fixture-private-cause https://private.invalid/v1?token=fixture-secret",
+                )
+                raise APIConnectionError(
+                    request=httpx.Request("POST", "https://custom.invalid/v1/chat/completions"),
+                ) from cause
+            async for event in super().generate_stream(messages, tools, **kwargs):
+                yield event
+
+    llm = ConnectionFailureLLM()
+    async with protocol(tmp_path, llm) as (request, state_for):
+        await request({}, method="initialize")
+        failed_session = await request({"session_id": "custom-failure", "session_mode": "general"})
+        failed_state = state_for(failed_session)
+        failed_reply = await request(
+            {}, method="session/prompt", session_id=failed_session["result"]["sessionId"],
+        )
+        failed = failed_reply["result"]
+        message = "无法连接到模型服务。请检查网络或 api_base 地址是否可达。"
+        assert failed["stopReason"] == "end_turn"
+        assert failed["_meta"]["ok"] is False
+        assert failed["_meta"]["completed"] is False
+        assert failed["_meta"]["runStatus"] == "error"
+        assert failed["_meta"]["error"] == message
+        assert failed["_meta"]["errorCategory"] == "connection"
+        assert failed["_meta"]["errorDetails"] == {
+            "source": "llm_provider",
+            "category": "connection",
+            "reason": "connection",
+            "code": None,
+            "type": None,
+            "httpStatus": None,
+            "provider": "openai",
+            "model": "custom-model",
+            "message": message,
+            "retryable": True,
+            "requestId": None,
+            "connectionReason": "connection_refused",
+            "causeType": "ConnectionRefusedError",
+            "causeCode": "ECONNREFUSED",
+        }
+        serialized = json.dumps(failed, ensure_ascii=False)
+        for private_value in ("fixture-private-cause", "private.invalid", "fixture-secret", "custom.invalid"):
+            assert private_value not in serialized
+        previous_history = list(failed_state.agent.session_log.replay().messages)
+        assert any(message.role == "user" and "hello" in message.content for message in previous_history)
+
+        peer_session = await request({"session_id": "independent", "session_mode": "general"})
+        peer_state = state_for(peer_session)
+        peer_reply = await request(
+            {}, method="session/prompt", session_id=peer_session["result"]["sessionId"],
+        )
+        successful = peer_reply["result"]
+        assert llm.calls == 2
+        assert successful["stopReason"] == "end_turn"
+        assert successful["_meta"]["ok"] is True
+        assert successful["_meta"]["completed"] is True
+        assert successful["_meta"].get("error") is None
+        assert "errorDetails" not in successful["_meta"]
+        assert any(
+            message.role == "assistant" and message.content == "done"
+            for message in peer_state.agent.session_log.replay().messages
+        )
+        assert state_for(failed_session) is failed_state
+        assert failed_state.agent.session_log.replay().messages == previous_history
+
+
+@pytest.mark.asyncio
 async def test_acp_emits_skills_usage_raw_output(tmp_path):
     config = Config(
         llm=LLMConfig(api_key="test-key"),
