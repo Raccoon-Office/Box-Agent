@@ -1026,9 +1026,13 @@ def test_export_preserves_leading_html_break_in_text_and_table_cells(tmp_path: P
       p{position:absolute;left:80px;top:80px;width:600px;font:32px/1.4 sans-serif;margin:0}
       table{position:absolute;left:80px;top:300px;width:600px;border-collapse:collapse}
       td{font:30px/1.4 sans-serif;padding:8px}
+      ul{position:absolute;left:80px;top:450px;width:600px;font:28px/1.4 sans-serif;margin:0;padding-left:28px}
+      ol{position:absolute;left:80px;top:650px;width:600px;font:28px/1.4 sans-serif;margin:0;padding-left:28px}
     </style></head><body><section class="slide">
       <p><br>标题</p>
       <table><tr><td><br>单元格</td></tr></table>
+      <ul><li><br>圆点内容</li><li>正常圆点</li></ul>
+      <ol><li><br>编号内容</li><li>正常编号</li></ol>
     </section></body></html>''', encoding="utf-8")
     result = _run_node(EXPORT_SCRIPT_PATH, str(html), str(pptx), "--out", str(tmp_path / "slides"))
     assert result.returncode == 0, result.stdout + result.stderr
@@ -1051,3 +1055,13 @@ def test_export_preserves_leading_html_break_in_text_and_table_cells(tmp_path: P
         assert "br" in children and "r" in children, children
         assert children.index("br") < children.index("r"), children
         assert "".join(t.text or "" for t in paragraphs[0].findall(".//a:t", ns)) == expected_text
+    all_paragraphs = slide.findall(".//p:sp/p:txBody/a:p", ns)
+    for needle, expected_breaks in [("圆点内容", 1), ("正常圆点", 0), ("编号内容", 1), ("正常编号", 0)]:
+        para = next(
+            p for p in all_paragraphs
+            if needle in "".join(t.text or "" for t in p.findall(".//a:t", ns))
+        )
+        children = [child.tag.split("}", 1)[-1] for child in para]
+        assert len(para.findall("a:br", ns)) == expected_breaks, children
+        if expected_breaks:
+            assert children[:4] == ["pPr", "r", "br", "r"], children

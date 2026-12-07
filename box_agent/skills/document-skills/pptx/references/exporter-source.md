@@ -2,7 +2,7 @@
 
 `scripts/dom-to-pptx.bundle.js` 是生成文件，保留在技能内供用户直接导出。
 它的源码在 [Raccoon-Office/dom-to-pptx](https://github.com/Raccoon-Office/dom-to-pptx)，
-本次对应提交为 `dd6897fa39226faa72d039b22efd57905e352e27`。
+本次对应提交为 `2ef164e0091cae26fec4f4ddac2ceff7cf7220a9`。
 源码变更见 [dom-to-pptx PR #1](https://github.com/Raccoon-Office/dom-to-pptx/pull/1) 与 [dom-to-pptx PR #2](https://github.com/Raccoon-Office/dom-to-pptx/pull/2)。
 
 - `src/index.js`：DOM 位置、原生图表、列表间距、备注和换行。

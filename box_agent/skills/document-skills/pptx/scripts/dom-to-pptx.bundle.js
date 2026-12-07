@@ -18460,6 +18460,7 @@
       );
       // B: Start paragraph, loop over lines and add text runs
       line.forEach(function (textObj, idx) {
+        var _a, _b, _c, _d, _e, _f;
         // A: Set line index
         textObj.options._lineIdx = idx;
         // B: Inherit pPr-type options from parent shape's `options`
@@ -18487,18 +18488,50 @@
                   );
                 }) || textObj
               : textObj;
-          paraSource.options.align = paraSource.options.align || opts.align;
-          paraSource.options.lineSpacing =
-            paraSource.options.lineSpacing || opts.lineSpacing;
-          paraSource.options.lineSpacingMultiple =
-            paraSource.options.lineSpacingMultiple || opts.lineSpacingMultiple;
-          paraSource.options.indentLevel =
-            paraSource.options.indentLevel || opts.indentLevel;
-          paraSource.options.paraSpaceBefore =
-            paraSource.options.paraSpaceBefore || opts.paraSpaceBefore;
-          paraSource.options.paraSpaceAfter =
-            paraSource.options.paraSpaceAfter || opts.paraSpaceAfter;
-          paragraphPropXml = genXmlParagraphProperties(paraSource, false);
+          var paraObj =
+            paraSource === textObj
+              ? textObj
+              : __assign(__assign({}, paraSource), {
+                  options: __assign(__assign({}, paraSource.options), {
+                    align:
+                      textObj.options.align ||
+                      ((_a = paraSource.options) === null || _a === void 0
+                        ? void 0
+                        : _a.align) ||
+                      opts.align,
+                    lineSpacing:
+                      textObj.options.lineSpacing ||
+                      ((_b = paraSource.options) === null || _b === void 0
+                        ? void 0
+                        : _b.lineSpacing) ||
+                      opts.lineSpacing,
+                    lineSpacingMultiple:
+                      textObj.options.lineSpacingMultiple ||
+                      ((_c = paraSource.options) === null || _c === void 0
+                        ? void 0
+                        : _c.lineSpacingMultiple) ||
+                      opts.lineSpacingMultiple,
+                    indentLevel:
+                      textObj.options.indentLevel ||
+                      ((_d = paraSource.options) === null || _d === void 0
+                        ? void 0
+                        : _d.indentLevel) ||
+                      opts.indentLevel,
+                    paraSpaceBefore:
+                      textObj.options.paraSpaceBefore ||
+                      ((_e = paraSource.options) === null || _e === void 0
+                        ? void 0
+                        : _e.paraSpaceBefore) ||
+                      opts.paraSpaceBefore,
+                    paraSpaceAfter:
+                      textObj.options.paraSpaceAfter ||
+                      ((_f = paraSource.options) === null || _f === void 0
+                        ? void 0
+                        : _f.paraSpaceAfter) ||
+                      opts.paraSpaceAfter,
+                  }),
+                });
+          paragraphPropXml = genXmlParagraphProperties(paraObj, false);
           strSlideXml += paragraphPropXml.replace('<a:pPr></a:pPr>', '');
         }
         // B.1: Emit soft break after <a:pPr> (including leading <br> runs at idx === 0).
@@ -84323,16 +84356,22 @@
           // To support ::marker styles (color, size) that differ from the text, we create
           // a "dummy" text run at the start of the list item that carries the bullet configuration.
           if (bullet) {
-            const firstPartInfo = parts[0].options;
+            const firstPartInfo = (parts.find((p) => p.text) || parts[0])
+              .options;
+            const {
+              softBreakBefore: _ignoredSoftBreak,
+              breakLine: _ignoredBreakLine,
+              ...baseBulletOptions
+            } = firstPartInfo;
 
             // Create a dummy run. We use a Zero Width Space to ensure it's rendered but invisible.
             // This "run" will hold the bullet and its specific color/size.
             const bulletRun = {
               text: '\u200B',
               options: {
-                ...firstPartInfo, // Inherit base props (fontFace, etc.)
-                color: bullet.color || firstPartInfo.color,
-                fontSize: bullet.fontSize || firstPartInfo.fontSize,
+                ...baseBulletOptions, // Inherit base props (fontFace, etc.) without line-break flags
+                color: bullet.color || baseBulletOptions.color,
+                fontSize: bullet.fontSize || baseBulletOptions.fontSize,
                 bullet: bullet,
               },
             };
