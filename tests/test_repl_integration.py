@@ -200,7 +200,7 @@ async def test_acp_gui_tools_and_worker_isolation_follow_session_mode(
                               prepare=AsyncMock(), driver_command=lambda: [])
     monkeypatch.setattr("box_agent.tools.mcp_loader.get_cua_service", lambda: service)
     try:
-        session = await host.new_session(str(tmp_path), **({"permission_mode": mode} if mode else {}))
+        session = await host.new_session(str(tmp_path), **({"permissionMode": mode} if mode else {}))
         tools = host._sessions[session.sessionId].agent.tools
         expected = {"browser_repl_js", "browser_repl_reset"}
         if cua:
@@ -240,7 +240,7 @@ async def test_acp_missing_gui_dependency_omits_repls_and_can_still_answer(
                               prepare=AsyncMock(), driver_command=lambda: [])
     monkeypatch.setattr("box_agent.tools.mcp_loader.get_cua_service", lambda: service)
     try:
-        session = await host.new_session(str(tmp_path), permission_mode=mode)
+        session = await host.new_session(str(tmp_path), permissionMode=mode)
         state = host._sessions[session.sessionId]
         records = [json.loads(line) for line in state.trace_writer.file_path.read_text().splitlines()]
         reasons = [row["data"]["reason"] for row in records if row["event"] == "repl.unavailable"]

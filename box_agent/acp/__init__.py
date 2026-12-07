@@ -5077,11 +5077,10 @@ class BoxACPAgent:
                     execution_status="cancelled",
                 )
             except Exception as exc:
-                state.task_registry_error = str(exc)
                 log.warn("task_registry/finish_failed", session_id=session_id,
                          task_id=task_id, error=str(exc))
             return PromptResponse(stop_reason="cancelled", field_meta=response_metadata({
-                "turnId": turn_id, "ok": not bool(state.task_registry_error),
+                "turnId": turn_id, "ok": True,
                 "lastStopReason": "cancelled", "runStatus": "cancelled", "completed": False,
             }))
 

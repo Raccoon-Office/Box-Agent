@@ -3646,7 +3646,8 @@ async def test_opt_in_default_turn_id_is_durable_and_unique_after_stopping_and_r
 
 
 @pytest.mark.asyncio
-async def test_targeted_cancel_during_mcp_preparation_finishes_task_registry(tmp_path, monkeypatch):
+@pytest.mark.parametrize("registry_writable", [True, False])
+async def test_targeted_cancel_during_mcp_preparation_reports_cancelled(tmp_path, monkeypatch, registry_writable):
     import json
 
     from acp import text_block
@@ -3683,6 +3684,11 @@ async def test_targeted_cancel_during_mcp_preparation_finishes_task_registry(tmp
         await asyncio.wait_for(preparing.wait(), 5)
         registry = tmp_path / ".box-agent" / "task-registry" / "tasks" / "task-prep.json"
         assert json.loads(registry.read_text(encoding="utf-8"))["execution_status"] == "running"
+        if not registry_writable:
+            def fail_finish(*args, **kwargs):
+                raise OSError("registry unavailable")
+
+            monkeypatch.setattr("box_agent.acp.finish_task", fail_finish)
         try:
             receipt = await adapter.ext_method("device/cancel_turn", {
                 "sessionId": session.session_id, "turnId": "prepare",
@@ -3693,7 +3699,9 @@ async def test_targeted_cancel_during_mcp_preparation_finishes_task_registry(tmp
         response = await asyncio.wait_for(prompt, 5)
         assert response.stop_reason == "cancelled"
         assert response.field_meta["completed"] is False
-        assert json.loads(registry.read_text(encoding="utf-8"))["execution_status"] == "cancelled"
+        assert response.field_meta["ok"] is True
+        if registry_writable:
+            assert json.loads(registry.read_text(encoding="utf-8"))["execution_status"] == "cancelled"
     finally:
         await adapter.aclose()
 

@@ -407,9 +407,9 @@ async def test_relative_parent_denial_preserves_peer_session_over_real_acp():
                 cwd = root / "files" / name
                 cwd.mkdir(parents=True)
                 sessions.append(await probe.session_new(cwd=str(cwd), meta={
-                    "permission_mode": "default",
-                    "filesystem_policy": {"session_workspace_root": str(cwd),
-                                          "filesystem_scope": "session_workspace", "allowed_directories": []},
+                    "permissionMode": "default",
+                    "filesystemPolicy": {"sessionWorkspaceRoot": str(cwd),
+                                          "filesystemScope": "session_workspace", "allowedDirectories": []},
                 }))
             assert (await probe.session_prompt(sessions[0], "fixture:relative_parent"))["stopReason"] == "end_turn"
             updates = collect_session_updates(probe.drain_notifications())
@@ -573,7 +573,7 @@ async def test_next_prompt_and_same_directory_peer_do_not_wait_for_cancelled_pro
 
             async def prompt(session, mode, turn):
                 return await conn.prompt(session_id=session, prompt=[text_block("fixture:" + mode)],
-                                         turn_id=turn)
+                                         turnId=turn)
 
             running = asyncio.create_task(prompt(a, "cancel_stuck_provider", "a-old"))
 
