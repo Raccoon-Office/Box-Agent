@@ -1,7 +1,7 @@
 {
   "format": 1,
   "source_repository": "https://github.com/Raccoon-Office/dom-to-pptx",
-  "source_sha256": "88cfb781a27783035eb3c6dfe05ac21341f782338c17088569dab65c73a8b828",
+  "source_sha256": "5289ab15d58ce5c7095f15157ba347b4a62ce999f82f3b9d6f22da7a1e019951",
   "pptxgenjs_source_commit": "5a30b0f5c75a1b7495202155064e5b8595ecf8f8",
   "fixes": [
     "paragraph-properties",
@@ -13,5 +13,5 @@
     "list-spacing",
     "soft-line-breaks"
   ],
-  "bundle_sha256": "0f655df094bfc26a4976bf81dad6a18e80a29c9f1731fb38a3bc6197bb1a72d7"
+  "bundle_sha256": "d395702385f27585b2ae456028c9303bc6252bd07a40aeef68887e17b26396a3"
 }

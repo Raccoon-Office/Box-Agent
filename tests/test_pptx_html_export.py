@@ -1017,3 +1017,37 @@ resolveExpressiveExportFonts(page).then(value => console.log(JSON.stringify(valu
     report = json.loads(result.stdout)
     assert report["resolved"] == 0
     assert report["warnings"] == ["Actual font resolution unavailable: CDP unavailable"]
+
+
+def test_export_preserves_leading_html_break_in_text_and_table_cells(tmp_path: Path) -> None:
+    html, pptx = tmp_path / "leading-br.html", tmp_path / "leading-br.pptx"
+    html.write_text('''<!doctype html><html><head><meta charset="utf-8"><style>
+      html,body{margin:0}.slide{position:relative;width:1920px;height:1080px;background:white;color:black}
+      p{position:absolute;left:80px;top:80px;width:600px;font:32px/1.4 sans-serif;margin:0}
+      table{position:absolute;left:80px;top:300px;width:600px;border-collapse:collapse}
+      td{font:30px/1.4 sans-serif;padding:8px}
+    </style></head><body><section class="slide">
+      <p><br>标题</p>
+      <table><tr><td><br>单元格</td></tr></table>
+    </section></body></html>''', encoding="utf-8")
+    result = _run_node(EXPORT_SCRIPT_PATH, str(html), str(pptx), "--out", str(tmp_path / "slides"))
+    assert result.returncode == 0, result.stdout + result.stderr
+    with zipfile.ZipFile(pptx) as archive:
+        slide = ET.fromstring(archive.read("ppt/slides/slide1.xml"))
+    ns = {"p": "http://schemas.openxmlformats.org/presentationml/2006/main", "a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
+    shape = next(
+        s for s in slide.findall(".//p:sp", ns)
+        if "".join(t.text or "" for t in s.findall(".//a:t", ns)) == "标题"
+    )
+    cell = slide.find(".//a:tbl/a:tr/a:tc", ns)
+    assert cell is not None
+    for container, expected_text in [(shape.find("p:txBody", ns), "标题"), (cell.find("a:txBody", ns), "单元格")]:
+        assert container is not None
+        paragraphs = container.findall("a:p", ns)
+        assert len(paragraphs) == 1
+        children = [child.tag.split("}", 1)[-1] for child in paragraphs[0]]
+        ppr_indices = [i for i, tag in enumerate(children) if tag == "pPr"]
+        assert len(ppr_indices) <= 1 and (not ppr_indices or ppr_indices[0] == 0), children
+        assert "br" in children and "r" in children, children
+        assert children.index("br") < children.index("r"), children
+        assert "".join(t.text or "" for t in paragraphs[0].findall(".//a:t", ns)) == expected_text
