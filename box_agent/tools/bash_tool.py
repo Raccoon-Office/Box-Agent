@@ -1877,8 +1877,11 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     permission_command,
                     environment=permission_env,
                 )
+                # Keep original quotes and assignment order for operand roles.
+                # The legacy absolute-path scan rewrites variable references
+                # without preserving the shell's expansion context.
                 relative_paths = extract_relative_shell_paths(
-                    permission_command, self.workspace_dir, environment=permission_env,
+                    command, self.workspace_dir, environment=permission_env,
                 )
                 log.debug(
                     "bash/perm/extracted paths=%s reason=%s cmd=%r",

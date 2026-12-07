@@ -836,7 +836,10 @@ def expand_inline_shell_path_variables(
             "",
         )
         expanded = substitute_known(raw_value)
-        expanded = os.path.expanduser(expanded)
+        if expanded == "~" or expanded.startswith("~/"):
+            expanded = home + expanded[1:]
+        else:
+            expanded = os.path.expanduser(expanded)
         if expanded in ("$HOME", "${HOME}"):
             expanded = home
         elif expanded.startswith("$HOME/"):
@@ -1047,6 +1050,10 @@ def extract_relative_shell_paths(
         changes_directory = name in {"cd", "set-location", "pushd"}
         writes = not changes_directory and bool(
             _MUTATING_SHELL_COMMAND_RE.search(invocation.raw_segment)
+            or (
+                executable != invocation.executable
+                and _MUTATING_SHELL_COMMAND_RE.search(" ".join((executable, *invocation.arguments)))
+            )
         )
         symbolic_target = None
         if name == "ln" and any(

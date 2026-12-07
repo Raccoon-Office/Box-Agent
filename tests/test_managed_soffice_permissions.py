@@ -585,6 +585,44 @@ async def test_soffice_tilde_output_keeps_write_role(managed_soffice, protected)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["protected", "outside", "workspace"])
+@pytest.mark.parametrize("use_assignment", [False, True])
+async def test_soffice_tilde_output_uses_subprocess_home(
+    managed_soffice, monkeypatch, scope, use_assignment,
+):
+    f = managed_soffice
+    agent_home_parent = f.root if scope == "workspace" else f.workspace
+    agent_home = agent_home_parent / "agent-home"
+    agent_home.mkdir()
+    child_home = f.workspace if scope == "workspace" else f.root / "child-home"
+    target = child_home / "output"
+    target.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(agent_home))
+    f.tool._subprocess_env["HOME"] = str(child_home)
+    if scope == "protected":
+        policy = f.policy.model_copy(update={"builtin_skills_dir": str(target)})
+        f.tool._perm = PermissionEngine(policy, f.workspace)
+
+    assignment, operand = ('LO_OUT=~/output; ', '"$LO_OUT"') if use_assignment else ("", "~/output")
+    result = await f.tool.execute(
+        command=f'{assignment}"$BOX_AGENT_SOFFICE" --outdir {operand} legacy-deck.ppt',
+    )
+
+    if scope == "workspace":
+        assert result.success, result.error
+        assert result.permission_request is None
+        assert (target / "legacy-deck.pptx").read_text() == "QA1204-PPT-792"
+    else:
+        assert not result.success
+        expected_error = "BUILTIN_SKILL_READ_ONLY" if scope == "protected" else "write to"
+        assert expected_error in result.error
+        if scope == "outside":
+            assert str(target) in result.error
+        assert not f.marker.exists()
+        assert not (target / "legacy-deck.pptx").exists()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("substitution", ['"$(printf %s {name})"', '"`printf %s {name}`"'])
 @pytest.mark.parametrize("operand", ["output", "input"])
 async def test_soffice_command_substitution_path_is_rejected_before_launch(
