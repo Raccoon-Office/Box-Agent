@@ -7067,6 +7067,73 @@ def test_full_bleed_layout_scaffolds_a_required_background_contract(
     assert "primary-visual-focus" in entry["prompt"]
 
 
+def _poster_editorial_cover(tmp_path: Path, *image_args: str) -> tuple[Path, Path]:
+    deck_path = tmp_path / "deck.json"
+    scaffold = _run(
+        "inspect_deck_contract.js", "cover-editorial-v1", *image_args, "--out", str(deck_path),
+    )
+    assert scaffold.returncode == 0, scaffold.stdout + scaffold.stderr
+    return deck_path, tmp_path / "assets" / "generated" / "manifest.json"
+
+
+def _render_poster_and_check_layout(tmp_path: Path, deck_path: Path, manifest_path: Path) -> dict:
+    deck = json.loads(deck_path.read_text(encoding="utf-8"))
+    deck["slides"][0]["props"]["composition"] = "poster"
+    deck_path.write_text(json.dumps(deck, ensure_ascii=False), encoding="utf-8")
+    html_path = tmp_path / "index.html"
+    rendered = _run("render_deck_html.js", str(deck_path), "--out", str(html_path))
+    assert rendered.returncode == 0, rendered.stdout + rendered.stderr
+    assert "expressive-cover" in html_path.read_text(encoding="utf-8")
+    report_path = tmp_path / "image_layout_contract.json"
+    validated = _run(
+        "validate_image_layout_contract.js", str(html_path), str(manifest_path),
+        "--report", str(report_path),
+    )
+    assert validated.returncode == 0, validated.stdout + validated.stderr
+    return json.loads(report_path.read_text(encoding="utf-8"))
+
+
+def test_skipped_cover_background_is_not_checked_against_its_layout_contract(
+    tmp_path: Path,
+) -> None:
+    deck_path, manifest_path = _poster_editorial_cover(tmp_path)
+    entry = json.loads(manifest_path.read_text(encoding="utf-8"))["image_plan"][0]
+    assert entry["decision"] == "skip" and entry["layout_contract"]
+
+    report = _render_poster_and_check_layout(tmp_path, deck_path, manifest_path)
+
+    # A text-only cover places no image, so there is nothing to keep text clear of.
+    assert report["checkedContracts"] == 0
+    assert report["issues"] == [] and report["warnings"] == []
+
+
+def test_poster_editorial_cover_with_generated_background_matches_dom_contract(
+    tmp_path: Path,
+) -> None:
+    deck_path, manifest_path = _poster_editorial_cover(
+        tmp_path, "--image-mode", "creative_image_mode",
+    )
+    entry = json.loads(manifest_path.read_text(encoding="utf-8"))["image_plan"][0]
+    assert entry["decision"] == "generate"
+    Path(entry["output_path"]).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "assets" / "generated" / "slide-01-background.png").write_bytes(
+        base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+    )
+    synced = _run("sync_image_manifest_status.js", str(manifest_path))
+    assert synced.returncode == 0, synced.stdout + synced.stderr
+    patch_path = tmp_path / "deck.patch.json"
+    patch_path.write_text('{"slides":{}}', encoding="utf-8")
+    patched = _run("apply_deck_patch.js", str(deck_path), str(patch_path))
+    assert patched.returncode == 0, patched.stdout + patched.stderr
+
+    report = _render_poster_and_check_layout(tmp_path, deck_path, manifest_path)
+
+    assert report["checkedContracts"] == 1
+    assert report["issues"] == [] and report["warnings"] == []
+
+
 def test_full_bleed_generated_background_binds_and_matches_dom_contract(
     tmp_path: Path,
 ) -> None:

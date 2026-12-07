@@ -116,6 +116,9 @@ async function main() {
       continue;
     }
     if (!contract) continue;
+    // The contract keeps text clear of a placed image. A skipped image places
+    // nothing, so its declared regions have nothing to protect.
+    if (item.decision === "skip") continue;
     if (!contract.slide_size || contract.slide_size.width !== 1920 || contract.slide_size.height !== 1080) {
       issues.push(`slide-${slide}: layout_contract.slide_size must be 1920x1080.`);
     }
