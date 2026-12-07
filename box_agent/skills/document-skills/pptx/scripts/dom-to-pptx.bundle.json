@@ -1,0 +1,17 @@
+{
+  "format": 1,
+  "source_repository": "https://github.com/Raccoon-Office/dom-to-pptx",
+  "source_sha256": "916d2307563d30168b42189fbde6e29ec2247a891360d29261f30881a57da24f",
+  "pptxgenjs_source_commit": "5a30b0f5c75a1b7495202155064e5b8595ecf8f8",
+  "fixes": [
+    "paragraph-properties",
+    "table-row-heights",
+    "unicode-fonts",
+    "slide-notes",
+    "native-chart-axes",
+    "css-nowrap",
+    "list-spacing",
+    "soft-line-breaks"
+  ],
+  "bundle_sha256": "4e33037758a717445eb90e1ad956a9f7445611404615613f73109756e821a241"
+}

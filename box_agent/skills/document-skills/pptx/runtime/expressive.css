@@ -227,7 +227,7 @@ body[data-deck-theme] .expressive-metric:first-child {
   padding-right: 48px;
   border-right: 2px solid var(--deck-border);
 }
-body[data-deck-theme] .expressive-metric:not(:first-child) { grid-column: 2; }
+body[data-deck-theme] .expressive-metric:not(:first-child) { grid-column: 2; justify-content: flex-start; }
 body[data-deck-theme] .expressive-metric-label { font-size: 28px; line-height: 1.25; }
 body[data-deck-theme] .expressive-metric-value {
   font-family: var(--deck-display);

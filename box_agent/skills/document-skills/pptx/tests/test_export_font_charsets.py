@@ -91,7 +91,15 @@ def test_native_runs_and_table_defaults_omit_unverified_charset(exported, scope)
 
 def test_unicode_lines_and_inline_font_choices_survive(exported):
     cell = next(c for c in exported.findall(".//a:tc", NS) if "第一行中文说明" in _text(c))
-    assert [_text(p) for p in cell.findall("a:txBody/a:p", NS)] == ["第一行中文说明", "第二行中文说明"]
+    paragraphs = cell.findall("a:txBody/a:p", NS)
+    assert len(paragraphs) == 1
+    lines = [""]
+    for item in paragraphs[0]:
+        if item.tag == "{" + NS["a"] + "}br":
+            lines.append("")
+        else:
+            lines[-1] += _text(item)
+    assert lines == ["第一行中文说明", "第二行中文说明"]
     paragraph = next(p for p in exported.findall(".//p:sp/p:txBody/a:p", NS) if "CODE_42" in _text(p))
     code = next(r for r in paragraph.findall("a:r", NS) if "CODE_42" in _text(r))
     cjk = next(r for r in paragraph.findall("a:r", NS) if "混合样式" in _text(r))
@@ -105,20 +113,18 @@ def test_unicode_lines_and_inline_font_choices_survive(exported):
 
 @pytest.mark.parametrize("template", ["runProps", "strSlideXml"])
 def test_changed_font_template_fails_clearly(tmp_path, template):
-    # Alter only the vendor integration point in memory, never its file on disk.
+    # Change bundle bytes in memory to exercise the source-build integrity guard.
     preload = tmp_path / "simulate-font-template-drift.cjs"
-    before = template + r' += "<a:latin typeface=\"".concat(opts.fontFace,'
-    after = before.replace(" += ", " += /* vendor drift */ ")
     preload.write_text('''const fs = require("fs");
 const original = fs.readFileSync;
 fs.readFileSync = function(file, ...args) {
   const value = original.call(this, file, ...args);
   if (String(file).endsWith("dom-to-pptx.bundle.js") && typeof value === "string") {
-''' + f"    return value.replace({before!r}, {after!r});\n" + '''  }
+''' + f"    return value + String.fromCharCode(10) + '// simulated {template} drift';\n" + '''  }
   return value;
 };
 ''', encoding="utf-8")
     result, pptx = _export(tmp_path, preload=preload)
     assert result.returncode != 0
-    assert "Unsupported dom-to-pptx font exporter; cannot omit unverified charset hints." in result.stderr
+    assert "Unsupported dom-to-pptx bundle; source-build integrity check failed." in result.stderr
     assert not pptx.exists()

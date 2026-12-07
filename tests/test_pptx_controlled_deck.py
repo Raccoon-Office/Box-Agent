@@ -12842,7 +12842,12 @@ def test_native_pptx_chart_export_uses_embedded_profile_palette() -> None:
     assert "data-chart-palette-dark" in bundle
     assert "data-chart-palette-light" in bundle
     assert "chartColors," in bundle
-    assert "varyColors: spec.series.length === 1" in bundle
+    assert re.search(
+        r"varyColors:\s*spec\.series\.length === 1\s*&&\s*"
+        r"spec\.style_profile !== 'cool-ordinal'\s*&&\s*"
+        r"\['bar', 'column'\]\.includes\(spec\.type\)",
+        bundle,
+    )
     assert "lineSize: spec.reading_mode === 'editorial' ? 1.5 : 2.5" in bundle
     assert "markerSize: spec.reading_mode === 'editorial' ? 4 : 6" in bundle
 
@@ -13076,7 +13081,10 @@ def test_editable_pptx_chart_export_preserves_cjk_font_fallbacks() -> None:
 
     assert "resolvePptxFontFace(style.fontFamily, text)" in bundle
     assert "getTextStyle(nodeStyle, config.scale, textVal)" in bundle
-    assert "const chartText = [...spec.categories" in bundle
+    assert re.search(
+        r"const chartText = \[\s*\.\.\.spec\.categories,\s*\.\.\.spec\.series\.map\(\(item\) => item\.name\),?\s*\]\.join\(' '\)",
+        bundle,
+    )
     assert "legendFontFace: bodyFont" in bundle
     assert "catAxisLabelFontFace: bodyFont" in bundle
 
@@ -13208,7 +13216,7 @@ def test_legacy_near_duplicate_themes_keep_composition_overrides() -> None:
     ) in css
     assert (
         'body[data-deck-theme-id="consulting-navy"][data-deck-composition] '
-        ".layout-cards.cards-count-3 .cards-grid"
+        ".layout-cards.cards-count-3:not(.cards-numbered) .cards-grid"
     ) in css
     assert 'body[data-deck-theme-id="monochrome"] .composition-ledger-rail' in css
     assert (

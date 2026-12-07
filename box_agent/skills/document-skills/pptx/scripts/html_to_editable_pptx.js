@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 const fs = require("fs");
+const { createHash } = require("crypto");
 const { markIntermediate } = require("./artifact_delivery");
 const Module = require("module");
 const os = require("os");
@@ -553,9 +554,9 @@ async function main() {
       index.style.setProperty("width", `${width + 16}px`, "important");
       index.style.setProperty("text-align", "right", "important");
     }
-    // Preserve browser line breaks in simple table cells. Some PPTX viewers
-    // do not wrap CJK table text at the same boundaries as Chromium.
-    for (const cell of document.querySelectorAll(".slide td, .slide th")) {
+    // Preserve browser line breaks in simple table cells and narrow narrative
+    // fields, where native CJK wrapping can otherwise orphan punctuation.
+    for (const cell of document.querySelectorAll(".slide td, .slide th, .slide .cause-problem p, .slide.open-cards .open-title, .slide .chart-traction-insight")) {
       let leaf = cell;
       while (leaf.childNodes.length === 1 && leaf.firstChild.nodeType === Node.ELEMENT_NODE) leaf = leaf.firstChild;
       if (leaf.childNodes.length !== 1 || leaf.firstChild.nodeType !== Node.TEXT_NODE) continue;
@@ -578,50 +579,31 @@ async function main() {
         const tail = node.splitText(split);
         tail.before(document.createElement("br"));
       }
+      if (!cell.matches("td, th")) {
+        leaf.setAttribute("data-pptx-preserve-lines", "true");
+        const rect = leaf.getBoundingClientRect();
+        leaf.style.setProperty("width", `${rect.width}px`, "important");
+        leaf.style.setProperty("height", `${rect.height}px`, "important");
+        leaf.style.setProperty("padding-right", "0", "important");
+        leaf.style.setProperty("white-space", "pre", "important");
+      }
     }
   });
 
-  // The bundled exporter otherwise emits zero-height table rows. Preserve the
-  // browser-measured row heights in the native editable PowerPoint table.
-  // Check the exact integration points so a future bundle update fails closed.
-  let bundle = fs.readFileSync(bundlePath, "utf8");
-  const tablePatches = [
-    ["    const colWidths = [];\n\n    // 1. Calculate Column Widths", "    const colWidths = [];\n    const rowHeights = [];\n\n    // 1. Calculate Column Widths"],
-    ["        rows.push(rowData);\n      }\n    });\n\n    return { rows, colWidths };", "        rows.push(rowData);\n        rowHeights.push(tr.getBoundingClientRect().height * (1 / 96) * scale);\n      }\n    });\n\n    return { rows, colWidths, rowHeights };"],
-    ["            margin: margin,\n\n            rowspan:", "            margin: margin.map(value => value / 72),\n\n            rowspan:"],
-    ["          colW: item.tableData.colWidths, // Essential for correct layout", "          rowH: item.tableData.rowHeights,\n          colW: item.tableData.colWidths, // Essential for correct layout"],
-  ];
-  for (const [before, after] of tablePatches) {
-    if (bundle.split(before).length !== 2) throw new Error("Unsupported dom-to-pptx table exporter; cannot preserve row heights.");
-    bundle = bundle.replace(before, after);
+  // The bundle is generated from the pinned converter and PptxGenJS sources.
+  // Verify the generated companion manifest instead of rewriting vendor code.
+  const bundle = fs.readFileSync(bundlePath, "utf8");
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(path.join(path.dirname(bundlePath), "dom-to-pptx.bundle.json"), "utf8"));
+  } catch (_error) {
+    throw new Error("Unsupported dom-to-pptx bundle; source-build manifest is missing or invalid.");
   }
-  // HTML reads horizontal categories from top to bottom. Native charts
-  // default to bottom to top; reverse only that axis, without sorting data.
-  const chartOrderBefore = `        barDir: spec.type === 'bar' ? 'bar' : 'col',
-        barGrouping:`;
-  const chartOrderAfter = `        barDir: spec.type === 'bar' ? 'bar' : 'col',
-        catAxisOrientation: spec.type === 'bar' ? 'maxMin' : undefined,
-        barGrouping:`;
-  if (bundle.split(chartOrderBefore).length !== 2) throw new Error("Unsupported dom-to-pptx chart exporter; cannot preserve category order.");
-  bundle = bundle.replace(chartOrderBefore, chartOrderAfter);
-  // These vendor charset hints are constants, not properties of the resolved
-  // browser fonts. Omit them so native viewers can choose Unicode glyphs without
-  // an unrelated legacy charset constraint; keep typeface, size and language.
-  const fontCharsetTemplates = [
-    String.raw`runProps += "<a:latin typeface=\"".concat(opts.fontFace, "\" pitchFamily=\"34\" charset=\"0\"/><a:ea typeface=\"").concat(opts.fontFace, "\" pitchFamily=\"34\" charset=\"-122\"/><a:cs typeface=\"").concat(opts.fontFace, "\" pitchFamily=\"34\" charset=\"-120\"/>");`,
-    ...["latin", "ea", "cs"].map(script => String.raw`strSlideXml += "<a:${script} typeface=\"".concat(opts.fontFace, "\" charset=\"0\"/>");`),
-  ];
-  for (const before of fontCharsetTemplates) {
-    if (bundle.split(before).length !== 2) throw new Error("Unsupported dom-to-pptx font exporter; cannot omit unverified charset hints.");
-    bundle = bundle.replace(before, before.replace(/ charset=\\"(?:0|-122|-120)\\"/g, ""));
-  }
-  if (diagnostics.researchNotes || diagnostics.slideNotes.some(Boolean)) {
-    // Attach the deck-level list once, without guessing which fact supports
-    // which slide. Patch only in memory; the generated vendor bundle stays intact.
-    const before = "      const slide = pptx.addSlide();\n      await processSlide(root, slide, pptx, extendedOptions);";
-    const after = "      const slide = pptx.addSlide();\n      const notes = [options._slideNotes?.[pptx.slides.length - 1], pptx.slides.length === 1 ? options._deckResearchNotes : null].filter(Boolean);\n      if (notes.length) slide.addNotes(notes.join(\"\\n\\n\"));\n      await processSlide(root, slide, pptx, extendedOptions);";
-    if (bundle.split(before).length !== 2) throw new Error("Unsupported dom-to-pptx notes exporter; cannot preserve research sources.");
-    bundle = bundle.replace(before, after);
+  const requiredFixes = ["paragraph-properties", "table-row-heights", "unicode-fonts", "slide-notes", "native-chart-axes", "css-nowrap", "list-spacing", "soft-line-breaks"];
+  if (manifest.format !== 1 || !Array.isArray(manifest.fixes)
+      || !requiredFixes.every(fix => manifest.fixes.includes(fix))
+      || manifest.bundle_sha256 !== createHash("sha256").update(bundle).digest("hex")) {
+    throw new Error("Unsupported dom-to-pptx bundle; source-build integrity check failed.");
   }
   await page.addScriptTag({ content: bundle });
 
