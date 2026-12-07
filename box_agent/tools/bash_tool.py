@@ -1911,7 +1911,11 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         )
                         else FILESYSTEM_READ
                     )
-                    decision = self._perm.check(
+                    # A repaired managed executable may need a fresh content
+                    # fingerprint. Only the check runs in this disk worker;
+                    # cancellation must never leave command execution behind.
+                    decision = await asyncio.to_thread(
+                        self._perm.check,
                         capability=cap,
                         resource={"path": p},
                         tool_name="bash",

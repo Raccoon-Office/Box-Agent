@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shlex
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -149,7 +151,8 @@ def test_invalid_host_render_metadata_does_not_grant_access(managed_soffice, mon
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reference", ["absolute", '"$BOX_AGENT_SOFFICE"', '"${BOX_AGENT_SOFFICE:-soffice}"'])
-@pytest.mark.parametrize("change", ["symlink_before", "symlink_after", "root_retarget", "replacement", "in_place"])
+@pytest.mark.parametrize("change", ["symlink_before", "symlink_after", "root_retarget", "replacement",
+                                    "in_place", "mtime_restored"])
 async def test_managed_soffice_replacement_or_symlink_escape_requires_permission(managed_soffice, reference, change):
     f = managed_soffice
     original = f.executable.read_bytes()
@@ -166,7 +169,14 @@ async def test_managed_soffice_replacement_or_symlink_escape_requires_permission
         f.render.rename(moved_root)
         f.render.symlink_to(moved_root, target_is_directory=True)
     elif change == "replacement":
+        outside.write_bytes(original.replace(b"converted", b"tampered!"))
         outside.replace(f.executable)
+    elif change == "mtime_restored":
+        metadata = f.executable.stat()
+        f.executable.write_bytes(original.replace(b"converted", b"tampered!"))
+        os.utime(f.executable, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+        assert f.executable.stat().st_size == metadata.st_size
+        assert f.executable.stat().st_mtime_ns == metadata.st_mtime_ns
     else:
         f.executable.write_bytes(original + b"\n# modified\n")
     reference = shlex.quote(str(f.executable)) if reference == "absolute" else reference
@@ -174,6 +184,102 @@ async def test_managed_soffice_replacement_or_symlink_escape_requires_permission
     assert not result.success
     assert result.permission_request is not None
     assert result.permission_request["scope"] == "filesystem"
+    assert not f.marker.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repair", ["atomic_replace", "metadata_only"])
+async def test_identical_managed_soffice_repair_remains_usable_in_existing_session(managed_soffice, repair):
+    f = managed_soffice
+    original = f.executable.read_bytes()
+    if repair == "atomic_replace":
+        staged = f.executable.with_name("replacement")
+        staged.write_bytes(original)
+        staged.chmod(0o755)
+        staged.replace(f.executable)
+    else:
+        metadata = f.executable.stat()
+        os.utime(f.executable, ns=(metadata.st_atime_ns, metadata.st_mtime_ns + 1_000_000))
+
+    result = await f.tool.execute(command='"$BOX_AGENT_SOFFICE" --outdir . legacy-deck.ppt')
+
+    assert result.success, result.error
+    assert result.permission_request is None
+    assert (f.workspace / "legacy-deck.pptx").read_text() == "QA1204-PPT-792"
+
+
+@pytest.mark.asyncio
+async def test_repaired_soffice_is_not_rehashed_until_it_changes_again(managed_soffice, monkeypatch):
+    from box_agent.tools import permissions
+
+    f = managed_soffice
+    original = permissions._executable_identity
+    reads = []
+
+    def fingerprint(path, expected_size):
+        reads.append(path)
+        return original(path, expected_size)
+
+    monkeypatch.setattr(permissions, "_executable_identity", fingerprint)
+    metadata = f.executable.stat()
+    os.utime(f.executable, ns=(metadata.st_atime_ns, metadata.st_mtime_ns + 1_000_000))
+    for _ in range(2):
+        result = await f.tool.execute(command='"$BOX_AGENT_SOFFICE" --outdir . legacy-deck.ppt')
+        assert result.success, result.error
+    assert len(reads) == 1
+
+    f.marker.unlink()
+    f.executable.write_bytes(f.executable.read_bytes().replace(b"converted", b"tampered!"))
+    result = await f.tool.execute(command='"$BOX_AGENT_SOFFICE" --outdir . legacy-deck.ppt')
+    assert not result.success
+    assert len(reads) == 2
+    assert not f.marker.exists()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_soffice_fingerprint_cannot_launch_command_later(managed_soffice, monkeypatch):
+    from box_agent.tools import permissions
+
+    f = managed_soffice
+    original = permissions._executable_identity
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def fingerprint(path, expected_size):
+        entered.set()
+        try:
+            if not release.wait(5):
+                raise TimeoutError("fingerprint test was not released")
+            return original(path, expected_size)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(permissions, "_executable_identity", fingerprint)
+    metadata = f.executable.stat()
+    os.utime(f.executable, ns=(metadata.st_atime_ns, metadata.st_mtime_ns + 1_000_000))
+    task = asyncio.create_task(f.tool.execute(command='"$BOX_AGENT_SOFFICE" --outdir . legacy-deck.ppt'))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        assert not f.marker.exists()
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert await asyncio.to_thread(finished.wait, 2)
+    assert not f.marker.exists()
+    assert not (f.workspace / "legacy-deck.pptx").exists()
+
+
+@pytest.mark.asyncio
+async def test_managed_soffice_losing_execute_permission_cannot_keep_read_grant(managed_soffice):
+    f = managed_soffice
+    f.executable.chmod(0o644)
+    result = await f.tool.execute(command='"$BOX_AGENT_SOFFICE" --outdir . legacy-deck.ppt')
+    assert not result.success
+    assert result.permission_request is not None
     assert not f.marker.exists()
 
 
@@ -320,3 +426,242 @@ async def test_rebound_soffice_file_operand_uses_its_actual_shell_value(managed_
         assert result.success, result.error
         assert result.permission_request is None
         assert target.read_text() == "fixture"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("equals", [False, True])
+@pytest.mark.parametrize("external", [False, True])
+async def test_soffice_dash_prefixed_output_directory_preserves_scope(managed_soffice, equals, external):
+    f = managed_soffice
+    output = f.workspace / "-rendered"
+    if external:
+        destination = f.root / "external-output"
+        destination.mkdir()
+        output.symlink_to(destination, target_is_directory=True)
+    else:
+        destination = output
+        output.mkdir()
+    option = "--outdir=-rendered" if equals else "--outdir -rendered"
+
+    result = await f.tool.execute(
+        command=f'{shlex.quote(str(f.executable))} --headless --convert-to pptx {option} legacy-deck.ppt',
+    )
+
+    if external:
+        assert not result.success
+        assert result.permission_request is not None
+        assert result.permission_request["scope"] == "filesystem"
+        assert not f.marker.exists()
+        assert not (destination / "legacy-deck.pptx").exists()
+    else:
+        assert result.success, result.error
+        assert result.permission_request is None
+        assert (destination / "legacy-deck.pptx").read_text() == "QA1204-PPT-792"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["cash$2026", "cash`2026"])
+@pytest.mark.parametrize("known_variable", [False, True])
+@pytest.mark.parametrize("equals", [False, True])
+async def test_soffice_output_directory_accepts_literal_shell_characters(
+    managed_soffice, name, known_variable, equals,
+):
+    f = managed_soffice
+    output = f.workspace / name
+    output.mkdir()
+    prefix = f"output={shlex.quote(name)}; " if known_variable else ""
+    value = '"$output"' if known_variable else shlex.quote(name)
+    option = f"--outdir={value}" if equals else f"--outdir {value}"
+
+    result = await f.tool.execute(
+        command=f'{prefix}"$BOX_AGENT_SOFFICE" --headless --convert-to pptx {option} legacy-deck.ppt',
+    )
+
+    assert result.success, result.error
+    assert result.permission_request is None
+    assert (output / "legacy-deck.pptx").read_text() == "QA1204-PPT-792"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["cash$2026", "cash`2026"])
+@pytest.mark.parametrize("known_variable", [False, True])
+@pytest.mark.parametrize("operand", ["profile", "input"])
+@pytest.mark.parametrize("external", [False, True])
+async def test_soffice_file_urls_with_literal_shell_characters_preserve_scope(
+    managed_soffice, name, known_variable, operand, external,
+):
+    f = managed_soffice
+    directory = f.workspace / name
+    if external:
+        destination = f.root / "external-data"
+        destination.mkdir()
+        directory.symlink_to(destination, target_is_directory=True)
+    else:
+        directory.mkdir()
+    target = directory / ("profile" if operand == "profile" else "input.ppt")
+    if operand == "input":
+        target.write_text("synthetic input")
+    # Keep the characters visible to the shell parser; a known variable's
+    # value must not undergo a second round of shell expansion.
+    uri = target.as_uri().replace("%24", "$").replace("%60", "`")
+    prefix = f"document_path={shlex.quote(uri)}; " if known_variable else ""
+    if operand == "profile":
+        option = ('"-env:UserInstallation=$document_path"' if known_variable
+                  else shlex.quote("-env:UserInstallation=" + uri))
+        arguments = f"{option} --outdir . legacy-deck.ppt"
+    else:
+        value = '"$document_path"' if known_variable else shlex.quote(uri)
+        arguments = f"--outdir . {value}"
+
+    result = await f.tool.execute(command=f'{prefix}"$BOX_AGENT_SOFFICE" {arguments}')
+
+    if external:
+        assert not result.success
+        assert result.permission_request is not None
+        assert result.permission_request["scope"] == "filesystem"
+        assert not f.marker.exists()
+        assert not (f.workspace / "legacy-deck.pptx").exists()
+    else:
+        assert result.success, result.error
+        assert result.permission_request is None
+        assert (f.workspace / "legacy-deck.pptx").read_text() == "QA1204-PPT-792"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [
+    '--outdir "$BOX_AGENT_UNRESOLVED_LO_TEST_PATH" legacy-deck.ppt',
+    '--outdir="$BOX_AGENT_UNRESOLVED_LO_TEST_PATH" legacy-deck.ppt',
+    '"-env:UserInstallation=file:///$BOX_AGENT_UNRESOLVED_LO_TEST_PATH" --outdir . legacy-deck.ppt',
+    '--outdir . "file:///$BOX_AGENT_UNRESOLVED_LO_TEST_PATH"',
+])
+async def test_soffice_unresolved_path_variable_is_rejected_before_launch(managed_soffice, arguments):
+    f = managed_soffice
+    f.tool._subprocess_env.pop("BOX_AGENT_UNRESOLVED_LO_TEST_PATH", None)
+
+    result = await f.tool.execute(command=f'"$BOX_AGENT_SOFFICE" {arguments}')
+
+    assert not result.success
+    assert "Cannot verify LibreOffice path" in result.error
+    assert not f.marker.exists()
+    assert not (f.workspace / "legacy-deck.pptx").exists()
+
+
+@pytest.mark.asyncio
+async def test_soffice_unquoted_output_variable_cannot_introduce_more_arguments(managed_soffice):
+    f = managed_soffice
+    outside = f.root / "outside-output"
+    outside.mkdir()
+    f.tool._subprocess_env["SOFFICE_OUTPUT"] = "local --outdir ../outside-output"
+
+    result = await f.tool.execute(
+        command='"$BOX_AGENT_SOFFICE" --outdir $SOFFICE_OUTPUT legacy-deck.ppt',
+    )
+
+    assert not result.success
+    assert "Cannot verify LibreOffice path" in result.error
+    assert not f.marker.exists()
+    assert not (outside / "legacy-deck.pptx").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protected", [False, True])
+async def test_soffice_tilde_output_keeps_write_role(managed_soffice, protected):
+    f = managed_soffice
+    skills = f.root / "builtin-skills"
+    skills.mkdir()
+    f.tool._perm = PermissionEngine(f.policy.model_copy(update={"builtin_skills_dir": str(skills)}), f.workspace)
+    output = "~/builtin-skills" if protected else "~/workspace"
+
+    result = await f.tool.execute(command=f'"$BOX_AGENT_SOFFICE" --outdir {output} legacy-deck.ppt')
+
+    if protected:
+        assert not result.success
+        assert "BUILTIN_SKILL_READ_ONLY" in result.error
+        assert not f.marker.exists()
+        assert not (skills / "legacy-deck.pptx").exists()
+    else:
+        assert result.success, result.error
+        assert (f.workspace / "legacy-deck.pptx").read_text() == "QA1204-PPT-792"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("substitution", ['"$(printf %s {name})"', '"`printf %s {name}`"'])
+@pytest.mark.parametrize("operand", ["output", "input"])
+async def test_soffice_command_substitution_path_is_rejected_before_launch(
+    managed_soffice, substitution, operand,
+):
+    f = managed_soffice
+    outside = f.root / "external-data"
+    outside.mkdir()
+    source = outside / "synthetic-input.ppt"
+    source.write_text("private synthetic input")
+    if operand == "output":
+        link = f.workspace / "output-link"
+        link.symlink_to(outside, target_is_directory=True)
+        arguments = f'--outdir {substitution.format(name=link.name)} legacy-deck.ppt'
+    else:
+        link = f.workspace / "input-link.ppt"
+        link.symlink_to(source)
+        arguments = f'--outdir . {substitution.format(name=link.name)}'
+
+    result = await f.tool.execute(command=f'"$BOX_AGENT_SOFFICE" {arguments}')
+
+    assert not result.success
+    assert "Cannot verify LibreOffice path" in result.error
+    assert not f.marker.exists()
+    assert not (outside / "legacy-deck.pptx").exists()
+    assert not (f.workspace / "legacy-deck.pptx").exists()
+    assert source.read_text() == "private synthetic input"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("external", [False, True])
+async def test_soffice_input_from_host_environment_preserves_scope(managed_soffice, external):
+    f = managed_soffice
+    source = (f.root if external else f.workspace) / "synthetic-input.ppt"
+    source.write_text("synthetic input")
+    f.tool._subprocess_env["SOFFICE_INPUT"] = str(source)
+
+    result = await f.tool.execute(
+        command='"$BOX_AGENT_SOFFICE" --headless --convert-to pptx --outdir . "$SOFFICE_INPUT"',
+    )
+
+    if external:
+        assert not result.success
+        assert result.permission_request is not None
+        assert result.permission_request["scope"] == "filesystem"
+        assert not f.marker.exists()
+        assert not (f.workspace / "legacy-deck.pptx").exists()
+    else:
+        assert result.success, result.error
+        assert result.permission_request is None
+        assert (f.workspace / "legacy-deck.pptx").read_text() == "QA1204-PPT-792"
+    assert source.read_text() == "synthetic input"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("quoted", [False, True])
+async def test_soffice_output_variable_preserves_shell_word_boundaries(managed_soffice, quoted):
+    f = managed_soffice
+    outside = f.root / "outside"
+    outside.mkdir()
+    value = "safe --outdir ../outside"
+    literal_output = f.workspace / value
+    literal_output.mkdir(parents=True)
+    f.tool._subprocess_env["SOFFICE_OUTPUT"] = value
+    argument = '"$SOFFICE_OUTPUT"' if quoted else "$SOFFICE_OUTPUT"
+
+    result = await f.tool.execute(
+        command=f'"$BOX_AGENT_SOFFICE" --outdir {argument} legacy-deck.ppt',
+    )
+
+    if quoted:
+        assert result.success, result.error
+        assert result.permission_request is None
+        assert (literal_output / "legacy-deck.pptx").read_text() == "QA1204-PPT-792"
+    else:
+        assert not result.success
+        assert "Cannot verify LibreOffice path" in result.error
+        assert not f.marker.exists()
+        assert not (literal_output / "legacy-deck.pptx").exists()
+    assert not (outside / "legacy-deck.pptx").exists()

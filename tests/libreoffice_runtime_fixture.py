@@ -2,6 +2,8 @@
 
 import json
 import shlex
+import threading
+import time
 
 from box_agent.schema import StreamEvent
 from tests import desktop_runtime_fixture as fixture
@@ -13,6 +15,48 @@ def main():
 
     def install(acp, root):
         original_install(acp, root)
+
+        if fixture.os.environ.get("BOX_AGENT_DESKTOP_TEST_SOFFICE_HASH_GATE") == "1":
+            from box_agent.tools import permissions
+
+            original_identity = permissions._executable_identity
+            arm = root / "soffice-hash-arm"
+            entered = root / "soffice-hash-entered.json"
+            release = root / "soffice-hash-release"
+
+            def controlled_identity(path, expected_size):
+                # Delay only one explicitly armed fingerprint. The real hash
+                # still executes after release; no permission result is mocked.
+                try:
+                    arm.unlink()
+                except FileNotFoundError:
+                    return original_identity(path, expected_size)
+                ready = entered.with_suffix(".tmp")
+                ready.write_text(json.dumps({
+                    "path": str(path), "thread": threading.current_thread().name,
+                }))
+                ready.replace(entered)
+                released = threading.Event()
+
+                def watch_release():
+                    deadline = time.monotonic() + 15
+                    while time.monotonic() < deadline and not released.is_set():
+                        if release.is_file():
+                            released.set()
+                            return
+                        released.wait(0.01)
+
+                watcher = threading.Thread(target=watch_release, daemon=True)
+                watcher.start()
+                try:
+                    if not released.wait(15):
+                        raise TimeoutError("LibreOffice fingerprint fixture was not released")
+                    return original_identity(path, expected_size)
+                finally:
+                    released.set()
+                    watcher.join(timeout=1)
+
+            permissions._executable_identity = controlled_identity
 
         async def generate(self, messages, tools=None, **kwargs):
             if fixture.scenario.get() != "libreoffice":

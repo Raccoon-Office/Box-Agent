@@ -149,6 +149,9 @@ class ShellInvocation:
     sequence_index: int = field(default=0, compare=False, repr=False)
     directory_changes: tuple[str, ...] = field(default=(), compare=False, repr=False)
     raw_words: tuple[str | None, ...] = field(default=(), compare=False, repr=False)
+    source_words: tuple[str | None, ...] = field(default=(), compare=False, repr=False)
+    resolved_variables: tuple[tuple[str, str], ...] | None = field(default=None, compare=False, repr=False)
+    unresolved_markers: frozenset[str] = field(default=frozenset(), compare=False, repr=False)
 
     @property
     def executable(self) -> str:
@@ -180,6 +183,37 @@ class ShellInvocation:
         # Attached option values, e.g. -tDEST and --target-directory=DEST.
         prefix = word[:len(word) - len(value)] if word.endswith(value) else ""
         return pattern[len(prefix):] if pattern.startswith(prefix) else pattern
+
+    def resolve_argument(self, index: int, value: str) -> str:
+        """Resolve an operand or raise when its shell expansion is not known.
+
+        Unlike ``expand_argument``, this API never returns unresolved parameter
+        expressions or substitution placeholders as if they were literal paths.
+        Values obtained from known variables remain data, without a second expansion.
+        """
+        return self.resolve_word(self.executable_index + 1 + index, value)
+
+    def resolve_word(self, index: int, value: str, *, assignment: bool = False) -> str:
+        """Resolve a command or prefix word under the same strict rules."""
+        sources = self.source_words or self.raw_words
+        raw = sources[index] if 0 <= index < len(sources) else None
+        if raw is None:
+            # Some wrappers and non-POSIX parsers lose the original quoting.
+            # Plain words are still concrete; expansion syntax is unverifiable.
+            if any(char in value for char in "$`*?[") or any(
+                0xE000 <= ord(char) <= 0xF8FF for char in value
+            ):
+                raise ValueError("Cannot resolve shell argument without original quoting")
+            return value
+        known = dict(self.known_variables)
+        variables = known if self.resolved_variables is None else dict(self.resolved_variables)
+        resolved = _expand_script_word(
+            raw, variables, strict=True, unresolved_markers=self.unresolved_markers,
+            assignment=assignment, unresolved_ifs="IFS" in known and "IFS" not in variables,
+        )
+        word = self.words[index]
+        prefix = word[:len(word) - len(value)] if word.endswith(value) else ""
+        return resolved[len(prefix):] if resolved.startswith(prefix) else resolved
 
 
 @dataclass(frozen=True)
@@ -231,9 +265,13 @@ class _ShellScope:
     variables: dict[str, str] = field(repr=False)
     known_variables: dict[str, str] = field(repr=False)
     directory_changes: tuple[str, ...] = field(repr=False)
+    resolved_variables: dict[str, str] = field(default_factory=dict, repr=False)
 
     def child(self) -> _ShellScope:
-        return _ShellScope(dict(self.variables), dict(self.known_variables), self.directory_changes)
+        return _ShellScope(
+            dict(self.variables), dict(self.known_variables), self.directory_changes,
+            dict(self.resolved_variables),
+        )
 
 
 def _newline_only(value: str) -> str:
@@ -891,6 +929,7 @@ def _expand_env_split_strings(
     *,
     posix: bool,
     origins: list[str | None],
+    source_words: list[str | None] | None = None,
 ) -> tuple[list[str], bool]:
     """Expand env -S/--split-string values before wrapper resolution."""
     expanded = list(words)
@@ -924,6 +963,8 @@ def _expand_env_split_strings(
                 return expanded, True
             expanded[option_index : option_index + consumed] = replacement
             origins[option_index : option_index + consumed] = [None] * len(replacement)
+            if source_words is not None:
+                source_words[option_index : option_index + consumed] = [None] * len(replacement)
             break
         index = option_index + 1
     return expanded, False
@@ -1000,9 +1041,12 @@ def _shell_script_indices(invocation: ShellInvocation) -> tuple[int, ...]:
     return ()
 
 
+_RAW_SHELL_WORD_RE = re.compile(r'''(?:[^\s'"\\]|\\[\s\S]|'(?:[^']*)'|"(?:[^"\\]|\\[\s\S])*")+''')
+
+
 def _raw_shell_words(segment: str, words: list[str], *, posix: bool) -> list[str | None]:
     """Retain outer quoting alongside shlex's dequoted argument list."""
-    raw = re.findall(r'''(?:[^\s'"\\]|\\[\s\S]|'(?:[^']*)'|"(?:[^"\\]|\\[\s\S])*")+''', segment)
+    raw = _RAW_SHELL_WORD_RE.findall(segment)
     if posix and len(raw) == len(words) and all(
         _dequote_shell_word(source, posix=True) == word
         for source, word in zip(raw, words)
@@ -1011,8 +1055,14 @@ def _raw_shell_words(segment: str, words: list[str], *, posix: bool) -> list[str
     return [None] * len(words)
 
 
-def _expand_script_word(raw: str, variables: dict[str, str], *, glob_pattern: bool = False) -> str:
+def _expand_script_word(
+    raw: str, variables: dict[str, str], *, glob_pattern: bool = False, strict: bool = False,
+    unresolved_markers: frozenset[str] = frozenset(),
+    assignment: bool = False, unresolved_ifs: bool = False,
+) -> str:
     """Perform the outer shell's quote removal and known parameter expansion."""
+    if strict and any(marker in raw for marker in unresolved_markers):
+        raise ValueError("Cannot resolve shell substitution")
     result: list[str] = []
     quote = ""
     index = 0
@@ -1029,11 +1079,43 @@ def _expand_script_word(raw: str, variables: dict[str, str], *, glob_pattern: bo
                     result.append(glob.escape(following) if glob_pattern else following)
                 index += 2
                 continue
+        if strict and not quote and char == "~" and (
+            index == 0 or (assignment and raw[index - 1] in "=:")
+        ):
+            suffixes = "/:" if assignment else "/"
+            if (index + 1 < len(raw) and raw[index + 1] not in suffixes) or "HOME" not in variables:
+                raise ValueError("Cannot resolve shell home expansion; use an explicit path")
+            result.append(variables["HOME"])
+            index += 1
+            continue
         if quote != "'" and (match := _PARAMETER_EXPANSION_RE.match(raw, index)):
-            value = _expand_known_parameters(match.group(0), variables)
+            expression = match.group(0)
+            if strict:
+                name = expression[2:-1] if expression.startswith("${") else expression[1:]
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) or name not in variables:
+                    raise ValueError("Cannot resolve shell parameter")
+                value = variables[name]
+                if not quote and not assignment and (
+                    unresolved_ifs or variables.get("IFS", " \t\n") != " \t\n"
+                    or not value or any(char in value for char in " \t\n*?[")
+                ):
+                    raise ValueError("Cannot resolve shell field splitting or pathname expansion; quote the argument")
+            else:
+                value = _expand_known_parameters(expression, variables)
             result.append(glob.escape(value) if glob_pattern and quote else value)
             index = match.end()
             continue
+        if strict and quote != "'" and (
+            char == "`" or raw.startswith(("$(", "$'", '$"', "${"), index)
+            or (not quote and raw.startswith(("<(", ">("), index))
+        ):
+            raise ValueError("Cannot resolve shell substitution")
+        if strict and not quote and not assignment and char in "*?[":
+            raise ValueError("Cannot resolve shell pathname expansion; use an explicit path")
+        if strict and not quote and not assignment and char == "{" and re.match(
+            r"\{[^{}]*(?:,|\.\.)[^{}]*\}", raw[index:],
+        ):
+            raise ValueError("Cannot resolve shell brace expansion; use an explicit path")
         result.append(glob.escape(char) if glob_pattern and quote else char)
         index += 1
     return "".join(result)
@@ -1068,11 +1150,14 @@ def _environment_context(
     scope: _ShellScope,
     assignments: dict[str, str],
     known_assignments: dict[str, str],
+    resolved_assignments: dict[str, str],
 ) -> _ShellScope:
     context = _ShellScope(
         {**scope.variables, **assignments},
         {**scope.known_variables, **known_assignments},
         scope.directory_changes,
+        {**{key: value for key, value in scope.resolved_variables.items() if key not in assignments},
+         **resolved_assignments},
     )
     prefix = invocation.prefix
     index = 0
@@ -1091,6 +1176,7 @@ def _environment_context(
             if option in {"-i", "--ignore-environment"}:
                 context.variables.clear()
                 context.known_variables.clear()
+                context.resolved_variables.clear()
                 continue
             if option.startswith("-C") and option != "-C":
                 option_name, equals, value = "-C", "=", option[2:]
@@ -1104,10 +1190,16 @@ def _environment_context(
                 unset = invocation.expand_word(value_index, value)
                 context.variables.pop(unset, None)
                 context.known_variables.pop(unset, None)
+                context.resolved_variables.pop(unset, None)
         while cursor < len(prefix) and _ASSIGNMENT_RE.match(prefix[cursor]):
             name, value = prefix[cursor].split("=", 1)
             context.variables[name] = value
             context.known_variables[name] = invocation.expand_word(cursor, prefix[cursor]).split("=", 1)[1]
+            context.resolved_variables.pop(name, None)
+            try:
+                context.resolved_variables[name] = invocation.resolve_word(cursor, prefix[cursor]).split("=", 1)[1]
+            except ValueError:
+                pass
             cursor += 1
         index = cursor
     return context
@@ -1121,6 +1213,8 @@ def inspect_shell_command(
     _depth: int = 0,
     _variables: dict[str, str] | None = None,
     _known_variables: dict[str, str] | None = None,
+    _resolved_variables: dict[str, str] | None = None,
+    _unresolved_markers: frozenset[str] = frozenset(),
     _directory_changes: tuple[str, ...] = (),
     _sequence: list[int] | None = None,
     _scope: _ShellScope | None = None,
@@ -1142,6 +1236,9 @@ def inspect_shell_command(
 
     shell_text = _mask_shell_comments(_mask_heredoc_bodies(command))
     top_level_text, substitutions, mutating_arithmetic, substitution_positions = _extract_and_mask_substitutions(shell_text)
+    unresolved_markers = _unresolved_markers | frozenset(
+        _substitution_marker(index) for index in range(len(substitutions))
+    )
     command_text, _, redirect_ambiguous = _extract_and_mask_redirections(top_level_text, posix=posix)
     segments, has_control = _split_shell_segments(command_text)
     invocations: list[ShellInvocation] = []
@@ -1153,6 +1250,7 @@ def inspect_shell_command(
         dict(_variables or {}),
         dict(environment or {}) if _known_variables is None else dict(_known_variables),
         _directory_changes,
+        dict(environment or {}) if _resolved_variables is None else dict(_resolved_variables),
     )}
 
     def get_scope(key: tuple[int, ...]) -> _ShellScope:
@@ -1183,6 +1281,8 @@ def inspect_shell_command(
             _depth=_depth + 1,
             _variables=context.variables,
             _known_variables=context.known_variables,
+            _resolved_variables=context.resolved_variables,
+            _unresolved_markers=unresolved_markers,
             _directory_changes=context.directory_changes,
             _sequence=sequence,
             _scope=context if same_shell else None,
@@ -1211,7 +1311,14 @@ def inspect_shell_command(
         if not posix:
             words = _strip_matching_quotes(words)
         origins = _raw_shell_words(segment, words, posix=posix)
-        words, split_string_ambiguous = _expand_env_split_strings(words, posix=posix, origins=origins)
+        source_start = segment_start + len(raw_segment) - len(raw_segment.lstrip())
+        source_words = [
+            shell_text[source_start + match.start():source_start + match.end()]
+            for match in _RAW_SHELL_WORD_RE.finditer(segment)
+        ] if all(origin is not None for origin in origins) else [None] * len(words)
+        words, split_string_ambiguous = _expand_env_split_strings(
+            words, posix=posix, origins=origins, source_words=source_words,
+        )
         if split_string_ambiguous:
             ambiguous.append(segment)
             continue
@@ -1221,6 +1328,7 @@ def inspect_shell_command(
             include_nested(substitution, scope, defer=True)
         segment_assignments = _leading_assignments(words)
         known_assignments: dict[str, str] = {}
+        resolved_assignments: dict[str, str] = {}
         for index, word in enumerate(words):
             if word.casefold() in _CONTROL_PREFIXES:
                 continue
@@ -1228,10 +1336,23 @@ def inspect_shell_command(
                 break
             name, value = word.split("=", 1)
             variables = {**scope.known_variables, **known_assignments}
+            resolved = {
+                **{key: value for key, value in scope.resolved_variables.items() if key not in known_assignments},
+                **resolved_assignments,
+            }
             known_assignments[name] = (
                 _expand_script_word(origins[index], variables).split("=", 1)[1]
                 if origins[index] is not None else _expand_known_parameters(value, variables)
             )
+            resolved_assignments.pop(name, None)
+            if source_words[index] is not None:
+                try:
+                    resolved_assignments[name] = _expand_script_word(
+                        source_words[index], resolved, strict=True, unresolved_markers=unresolved_markers,
+                        assignment=True,
+                    ).split("=", 1)[1]
+                except ValueError:
+                    pass
         executable_index = _executable_index(words)
         redirect_variables = dict(scope.known_variables)
         if executable_index is None:
@@ -1251,6 +1372,9 @@ def inspect_shell_command(
             assigned_variables.update(segment_assignments)
             scope.variables.update(segment_assignments)
             scope.known_variables.update(known_assignments)
+            for name in segment_assignments:
+                scope.resolved_variables.pop(name, None)
+            scope.resolved_variables.update(resolved_assignments)
             continue
         substitution_sources = tuple(
             source for source_index, source in enumerate(substitutions)
@@ -1265,13 +1389,18 @@ def inspect_shell_command(
             sequence_index=next_sequence(),
             directory_changes=scope.directory_changes,
             raw_words=tuple(origins),
+            source_words=tuple(source_words),
+            resolved_variables=tuple(scope.resolved_variables.items()),
+            unresolved_markers=unresolved_markers,
             dynamic_executable_sources=dynamic_executable_sources,
             dynamic_executable_evidence=(
                 _dynamic_executable_evidence(words[executable_index], substitutions, scope.variables)
                 if dynamic_executable_sources else ""
             ),
         )
-        context = _environment_context(invocation, scope, segment_assignments, known_assignments)
+        context = _environment_context(
+            invocation, scope, segment_assignments, known_assignments, resolved_assignments,
+        )
         invocation = replace(invocation, directory_changes=context.directory_changes)
         invocations.append(invocation)
         name = _command_name(invocation.executable)
@@ -1283,6 +1412,16 @@ def inspect_shell_command(
                 scope.variables[variable] = raw_value
                 variable, value = invocation.expand_argument(index, argument).split("=", 1)
                 scope.known_variables[variable] = value
+                scope.resolved_variables.pop(variable, None)
+                try:
+                    scope.resolved_variables[variable] = invocation.resolve_word(
+                        invocation.executable_index + 1 + index, argument, assignment=True,
+                    ).split("=", 1)[1]
+                except ValueError:
+                    pass
+        if name == "unset":
+            for argument in invocation.arguments:
+                scope.resolved_variables.pop(argument, None)
         if name in {"cd", "set-location"} and invocation.arguments:
             scope.directory_changes += (invocation.expand_argument(len(invocation.arguments) - 1, invocation.arguments[-1]),)
         if script_indices := _shell_script_indices(invocation):
@@ -1308,6 +1447,12 @@ def inspect_shell_command(
                 # temporary, while assignments made to other names persist.
                 scope.variables.update({key: value for key, value in context.variables.items() if key not in segment_assignments})
                 scope.known_variables.update({key: value for key, value in context.known_variables.items() if key not in segment_assignments})
+                for key in context.known_variables:
+                    if key not in segment_assignments:
+                        scope.resolved_variables.pop(key, None)
+                scope.resolved_variables.update({
+                    key: value for key, value in context.resolved_variables.items() if key not in segment_assignments
+                })
             if script != source_script and _depth < _MAX_NESTED_SHELL_DEPTH:
                 # Materializing host values must not turn an unresolved dynamic
                 # executable into a trusted literal. Retain only those approval
