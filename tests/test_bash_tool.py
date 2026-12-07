@@ -1539,6 +1539,106 @@ def test_posix_description_uses_injected_python_and_reserved_scratch_directory(m
     assert '"${BOX_AGENT_PYTHON:-python3}" -u -m http.server' not in description
 
 
+@pytest.mark.parametrize("system", ["Darwin", "Linux", "Windows"])
+def test_model_schemas_explain_strings_encoding_only_on_macos(monkeypatch, system):
+    monkeypatch.setattr(bash_tool_module.platform, "system", lambda: system)
+    monkeypatch.setattr(bash_tool_module, "bundled_win_bash", lambda: None)
+    monkeypatch.setattr(bash_tool_module, "_resolve_login_shell", lambda: "/bin/bash")
+    tool = BashTool()
+
+    for description in (
+        tool.to_schema()["description"],
+        tool.to_openai_schema()["function"]["description"],
+    ):
+        if system == "Darwin":
+            assert "macOS system strings" in description
+            assert "-e, -el, -e l or --encoding" in description
+            assert "execute_code or application-managed Python" in description
+            assert "lose Unicode text" in description
+            assert "do not establish document structure or page order" in description
+        else:
+            assert "macOS system strings" not in description
+        assert ("Execute PowerShell commands" in description) == (system == "Windows")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Checks the actual macOS strings implementation")
+@pytest.mark.asyncio
+async def test_macos_strings_failure_keeps_encoding_option_and_diagnostics(tmp_path):
+    source = tmp_path / "text.bin"
+    payload = "Unicode marker \u4e2d\u6587\u65e5\u672c\u8a9e".encode("utf-16le")
+    source.write_bytes(payload)
+
+    result = await BashTool(workspace_dir=str(tmp_path), non_interactive=True).execute(
+        command="/usr/bin/strings -a -e l text.bin | head -10"
+    )
+
+    assert result.success is False
+    assert result.exit_code == 1
+    assert "unknown flag: -e" in result.stderr
+    assert "unknown flag: -e" in result.error
+    assert source.read_bytes() == payload
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Exercises the POSIX converter denial path")
+@pytest.mark.asyncio
+async def test_denied_converter_stays_blocked_while_readonly_text_fallback_runs(tmp_path):
+    from box_agent.runtime import invoke_tool_with_permissions
+    from box_agent.tools.permissions import CapabilityPolicy, GrantStore, PermissionEngine
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    converter = tmp_path / "soffice"
+    side_effect = workspace / "converter-ran"
+    converter.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(side_effect))}\n")
+    converter.chmod(0o755)
+    source = workspace / "source.ppt"
+    payload = b"\x00" + "Fallback marker \u4e2d\u6587\u65e5\u672c\u8a9e".encode("utf-16le") + b"\x00\x00"
+    source.write_bytes(payload)
+    helper = (
+        Path(__file__).resolve().parents[1] / "box_agent" / "skills"
+        / "data-analysis-workflow" / "scripts" / "extract_binary_strings.py"
+    )
+    shutil.copyfile(helper, workspace / "extract_binary_strings.py")
+    permissions = PermissionEngine(
+        CapabilityPolicy(filesystem_scope="session_workspace", session_workspace_root=str(workspace)),
+        workspace,
+        grant_store=GrantStore(),
+    )
+    # Keep the fixture outside the workspace but within the mock user's home,
+    # where the real policy offers a permission request instead of a hard deny.
+    permissions._home_dir = tmp_path.resolve()
+    tool = BashTool(
+        workspace_dir=str(workspace), allow_full_access=False, non_interactive=True,
+        permission_engine=permissions, runtime_env={"BOX_AGENT_PYTHON": sys.executable},
+    )
+
+    class RejectConverter:
+        calls = 0
+
+        async def negotiate(self, request):
+            self.calls += 1
+            return False
+
+    reject = RejectConverter()
+    denied, decision = await invoke_tool_with_permissions(
+        tool, {"command": f"{shlex.quote(str(converter))} --headless source.ppt"},
+        permission_negotiator=reject,
+    )
+    assert denied.success is False
+    assert decision["decision"] == "denied"
+    assert reject.calls == 1
+    assert not side_effect.exists()
+
+    recovered = await tool.execute(
+        command='"$BOX_AGENT_PYTHON" -I -S extract_binary_strings.py source.ppt'
+    )
+    assert recovered.success is True, recovered.error
+    candidates = json.loads(recovered.stdout)["candidates"]
+    assert any(item["text"] == "Fallback marker \u4e2d\u6587\u65e5\u672c\u8a9e" for item in candidates)
+    assert source.read_bytes() == payload
+    assert not side_effect.exists()
+
+
 @pytest.mark.parametrize("platform", ["Windows", "Linux"])
 def test_shell_installation_advice_respects_user_prohibitions(monkeypatch, platform):
     monkeypatch.setattr("platform.system", lambda: platform)

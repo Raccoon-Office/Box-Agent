@@ -4,6 +4,11 @@ Full-deck extraction for slides, tables, embedded chart series, and image-only s
 
 ## Step 0 — Load Presentation (`.pptx` and optional `.ppt`)
 
+For legacy `.ppt`, prefer an already available structured parser or an authorized
+LibreOffice conversion. The conversion below is only for an available, permitted
+converter. If the user denies `soffice`/LibreOffice, stop that conversion: do not
+retry another executable path, alias, wrapper or subprocess to bypass the denial.
+
 ```python
 import shutil
 import subprocess
@@ -29,6 +34,45 @@ def load_pptx(path: str) -> tuple[Presentation, str]:
         p = out_dir / f"{p.stem}.pptx"
     return Presentation(str(p)), str(p)
 ```
+
+### When legacy conversion is unavailable or denied
+
+Use an already available structured parser if it can read the document within the
+current permissions. Do not install a dependency merely for this fallback. When
+only text clues are needed, run the standard-library helper below. On POSIX, use
+the managed Python interpreter exposed as `$BOX_AGENT_PYTHON`. Before executing,
+replace `<Skill Root Directory>` with the exact absolute directory returned by
+`get_skill(skill_name="data-analysis-workflow")` and replace the input placeholder
+with the absolute attachment path. Do not execute these placeholders literally or
+assume the current working directory is the Skill directory.
+
+```bash
+"$BOX_AGENT_PYTHON" "<Skill Root Directory>/scripts/extract_binary_strings.py" "<absolute input.ppt path>"
+```
+
+This is a read-only **candidate recovery** step, not a PowerPoint parser. It scans
+ASCII and UTF-16LE at both byte alignments, deduplicates text, and returns encoding
+and zero-based byte offsets. Defaults bound the input prefix to 4 MiB, output to
+2,000 candidates and 32,768 text characters. The complete ASCII-escaped JSON,
+including metadata and the final newline, is also capped at 40,000 characters so
+the tool can return parseable JSON within the Bash result limit. `input_truncated`,
+`output_truncated` and `truncated` disclose limits. A candidate cut by either
+output budget also has `truncated: true`; if metadata alone exceeds the budget,
+the helper returns an explicit error instead. Missing text in a bounded scan does
+not prove it is absent.
+
+Do not use GNU `strings` encoding flags (`-el`, `-e l`, `--encoding`) on macOS;
+the system `strings` does not support them. Do not substitute plain `strings`
+and claim it covers Unicode text. The Python helper requires no `strings`,
+LibreOffice, `olefile`, or package installation.
+
+Candidates can include metadata, master placeholders, stale edits and binary
+noise. **Neither candidate order nor byte offsets establish slide order or the
+first slide.** A recovered marker is only a text clue. To claim a homepage/first-
+slide marker, obtain slide structure from a working parser or view the slide with
+an authorized renderer. If neither is available, report that the marker was found
+in binary candidates and that its first-slide position remains unverified. Do not
+feed this candidate list into `Presentation(...)` or the structured methods below.
 
 ---
 
