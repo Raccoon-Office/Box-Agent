@@ -83,9 +83,9 @@ async def test_unified_acp_to_top_level_wire(tmp_path, level, stream):
                 await state.session_llm.generate(messages, thinking_enabled=state.thinking_enabled)
             body = calls[-1]
             assert body["model"] == "opaque-business-model-p"
-            assert body.get("raccoon_thinking_level") == level
+            # No host preference means deep think is off: send off explicitly.
+            assert body.get("raccoon_thinking_level") == (level or "off")
             assert not ({"reasoning_effort", "thinking", "enable_thinking", "extra_body", "budget_tokens"} & body.keys())
-            if level is None: assert "raccoon_thinking_level" not in body
             assert not hasattr(base._client, "raccoon_thinking_level")
 
 
@@ -108,12 +108,14 @@ async def test_acp_utility_and_real_context_summary_keep_minimum_policy(tmp_path
             state = state_for(await request({**choice, "utility": True}))
             assert state.thinking_enabled is False
             _ = [e async for e in state.session_llm.generate_stream([Message(role="user", content="title")], thinking_enabled=state.thinking_enabled)]
+            # Utility and summary calls never think: hosted models get explicit off.
+            unified_off = "off" if unified else None
             assert calls[-1].get("reasoning_effort") == expected
-            assert "raccoon_thinking_level" not in calls[-1]
+            assert calls[-1].get("raccoon_thinking_level") == unified_off
             main = state_for(await request(choice))
             assert await _create_summary(main.session_llm, [Message(role="user", content="history")], 1) == "done"
             assert calls[-1].get("reasoning_effort") == expected
-            assert "raccoon_thinking_level" not in calls[-1]
+            assert calls[-1].get("raccoon_thinking_level") == unified_off
 
 
 @pytest.mark.parametrize("effort", [None, "medium", "high", "max"])

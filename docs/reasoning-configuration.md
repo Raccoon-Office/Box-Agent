@@ -22,11 +22,13 @@ ACP carries the original preference, not the main model's derived HTTP value.
 For example, `off` on a required-thinking parent becomes `level_1` only in that
 parent's HTTP request; a child using a disable-capable model still sends `off`.
 Unsupported parent models likewise retain an enabled preference for later child
-models and rebinding. Utility calls continue to omit the unified field.
+models and rebinding. Utility calls do not inherit it; they send explicit `off`.
 
 Ordinary hosted business models use `_meta.raccoon_thinking_level`: `off`,
-`level_1` … `level_5`. An absent preference stays absent, so the business backend
-chooses its default. The desktop reads `models[].params.raccoon_thinking` from
+`level_1` … `level_5`. Whenever a request does not think (deep think off, no
+preference, utility and summary calls), a cataloged model receives explicit
+`off` (`level_1` when `can_disable=false`); the gateway's old-client default is
+not relied on. The desktop reads `models[].params.raccoon_thinking` from
 the ordinary model catalog and freezes the validated per-model capability map
 as `raccoonThinkingModels` in its authenticated model-profile revision. Box-Agent
 uses that profile metadata, never a model-name heuristic or a bare ACP flag, to
@@ -41,9 +43,10 @@ Unmanaged entries require `supported=false`, `can_disable=false`, an empty
 and do not emit a unified field. Hosts hide/disable unified controls without
 claiming that upstream thinking has been disabled, and retain the saved preference.
 Managed unsupported entries instead require `can_disable=true` and
-`default_level=off`; their unified route emits no thinking controls.
+`default_level=off`; their unified route sends `off` when thinking is off and no
+level otherwise.
 
-Unsupported models omit the new field. `off` on a model that cannot disable
+Unsupported models send only `off`. `off` on a model that cannot disable
 thinking becomes `level_1` for that request; the host preserves the saved `off`
 preference. Sparse display levels round upward for presentation only: a saved
 `level_4` still sends `level_4` even when the UI displays the `level_5` label.
@@ -60,7 +63,7 @@ native profiles off the gateway retain their native behavior.
 The new and legacy ACP effort fields are mutually exclusive. Invalid values
 (including null), conflicting fields, or a new field without a hosted capability
 return ACP `-32602 Invalid params` before workspace creation. Utility sessions
-and in-session summaries omit inherited unified levels; native utilities retain
+and in-session summaries send `off` instead of inherited unified levels; native utilities retain
 the endpoint's existing disabled policy. Explicit main-request Fast is evaluated
 by the provider adapter; `thinking_enabled=False` always means the auxiliary/
 legacy disabled policy, without a session-effort override.

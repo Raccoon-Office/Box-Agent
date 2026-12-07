@@ -38,7 +38,7 @@ def test_missing_management_is_backward_compatible_only_for_valid_managed_shape(
     client = SimpleNamespace(model="model", raccoon_thinking_models={"model": cap},
                              raccoon_thinking_level="level_4")
     assert unified_thinking_params(client, True) == {"raccoon_thinking_level": "level_4"}
-    assert unified_thinking_params(client, False) == {}
+    assert unified_thinking_params(client, False) == {"raccoon_thinking_level": "off"}
 
 
 def test_managed_unsupported_suppresses_all_reasoning_parameters():
@@ -47,3 +47,15 @@ def test_managed_unsupported_suppresses_all_reasoning_parameters():
     client = SimpleNamespace(model="model", raccoon_thinking_models={"model": cap},
                              raccoon_thinking_level="level_5")
     assert unified_thinking_params(client, True) == {}
+
+
+def test_thinking_off_is_sent_explicitly_and_respects_can_disable():
+    client = SimpleNamespace(model="model", raccoon_thinking_models={"model": SUPPORTED})
+    assert unified_thinking_params(client, False) == {"raccoon_thinking_level": "off"}
+    cannot = {**SUPPORTED, "can_disable": False, "default_level": "level_1"}
+    client.raccoon_thinking_models = {"model": cannot}
+    assert unified_thinking_params(client, False) == {"raccoon_thinking_level": "level_1"}
+    unsupported = {"managed": True, "supported": False, "can_disable": True,
+                   "display_levels": [], "default_level": "off"}
+    client.raccoon_thinking_models = {"model": unsupported}
+    assert unified_thinking_params(client, False) == {"raccoon_thinking_level": "off"}

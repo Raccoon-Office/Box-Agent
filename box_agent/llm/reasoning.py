@@ -75,13 +75,20 @@ def is_raccoon_gateway(client: object) -> bool:
 
 
 def unified_thinking_params(client: object, thinking_enabled: bool) -> dict | None:
-    """None means legacy route; an empty dict means unified with backend defaults."""
+    """None means legacy route; an empty dict means unified with backend defaults.
+
+    Thinking off is always sent explicitly as ``off`` (``level_1`` when the
+    catalog says the model cannot disable it), so the gateway never falls back
+    to its old-client default for a request this client meant to keep quiet.
+    """
     capabilities = getattr(client, "raccoon_thinking_models", {})
     capability = normalize_raccoon_thinking(capabilities.get(getattr(client, "model", None)))
     if capability is None or capability.get("managed") is False:
         return None
     level = getattr(client, "raccoon_thinking_level", None)
-    if not thinking_enabled or level is None or not capability["supported"]:
+    if not thinking_enabled:
+        level = "off"
+    elif level is None or not capability["supported"]:
         return {}
     if level == "off" and not capability["can_disable"]:
         level = "level_1"
