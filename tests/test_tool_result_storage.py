@@ -2,6 +2,8 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pytest
+
 from box_agent.schema import Message
 from box_agent.tool_result_storage import (
     DEFAULT_MAX_RESULT_SIZE_CHARS,
@@ -393,3 +395,32 @@ def test_resume_budgets_only_unsent_results_across_a_user_injection(tmp_path: Pa
     retry.initialize_history(messages)
     assert retry.enforce_fresh_budget(messages, tools={}).persisted_count == 0
     assert Path(outcome.edits[2]["persistedPath"]).read_text() == unsent.content
+
+
+@pytest.mark.parametrize("submitted", [False, True])
+def test_local_reply_preserves_pending_batch_and_submission_boundary(tmp_path, submitted):
+    from box_agent.injections import InjectionKind, MessageInjection
+    from box_agent.input_preparation import prepare_user_input
+    from box_agent.session_projection import mark_submitted_tool_results
+
+    results = [_message("x" * 16_000, f"call-{i}") for i in range(4)]
+    messages = [Message(role="assistant", content="Read the accepted inputs."), *results]
+    facts, _ = prepare_user_input("blocked phrase", tmp_path, local_reply="Local refusal")
+    MessageInjection(InjectionKind.USER_SUPPLEMENT, "blocked phrase", input_facts=facts).apply(messages)
+    if submitted:
+        mark_submitted_tool_results(reversed(messages))
+        assert all(message._tool_result_submitted for message in results)
+    storage = ToolResultStorage(tmp_path, aggregate_budget=50_000)
+    outcome = storage.enforce_fresh_budget(messages, tools={"bash": _Tool()}, session_id="pending")
+    if submitted:
+        assert outcome.fresh_count == outcome.persisted_count == 0
+        assert messages[1:5] == results
+    else:
+        assert outcome.fresh_count == 4
+        assert outcome.persisted_count >= 1
+        assert outcome.remaining_chars <= 50_000
+        for index, edit in outcome.edits.items():
+            assert Path(edit["persistedPath"]).read_text() == results[index - 1].content
+    # Equal wording alone never turns a real model response into a local reply.
+    messages.append(Message(role="assistant", content="Local refusal"))
+    assert storage.enforce_fresh_budget(messages, tools={}).fresh_count == 0

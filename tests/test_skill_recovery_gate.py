@@ -81,6 +81,20 @@ async def test_new_turn_keeps_visible_methods_and_does_not_require_extra_reads(t
 
 
 @pytest.mark.asyncio
+async def test_refused_supplement_does_not_reselect_a_deferred_skill(tmp_path):
+    from box_agent.injections import InjectionKind, MessageInjection
+
+    _, _, history, gate = compacted(tmp_path)
+    assert gate.defer('analysis', 'Only editing slides').success
+    required = gate._required()
+    MessageInjection(InjectionKind.USER_SUPPLEMENT, 'blocked phrase: use analysis',
+                     input_facts={'policy': {'local_reply': 'Local refusal'}}).apply(history)
+    assert gate._required() == required
+    assert gate.defer('analysis', 'Only editing slides').success
+    assert await gate.check() is None
+
+
+@pytest.mark.asyncio
 async def test_deferral_is_explicit_scoped_to_one_turn_and_not_a_read(tmp_path):
     runtime, references, history, gate = compacted(tmp_path)
     reader = GetSkillTool(runtime.loader)

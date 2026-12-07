@@ -13,6 +13,22 @@ from tests.acp_helpers import acp_params
 from tests.test_acp_history_edit import CaptureLLM, adapter, edit, request
 
 
+def test_local_reply_projection_preserves_audit_without_becoming_a_user_request():
+    from box_agent.input_context import project_user_message
+    from box_agent.schema import Message
+
+    original = Message(role="user", content="refused original", input_facts={
+        "policy": {"local_reply": "Local refusal"}, "context": {"private": "audit only"},
+    })
+    before = deepcopy(original.model_dump())
+    projected = project_user_message(original)
+    assert original.model_dump() == before
+    assert not original.is_user_request and not projected.is_user_request
+    assert projected.source == "runtime" and projected.runtime_kind == "local_reply"
+    assert projected.content == "Local refusal" and projected.input_facts is None
+    assert "audit only" not in str(projected.model_dump())
+
+
 def facts():
     return {
         "input_context": {

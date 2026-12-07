@@ -502,7 +502,9 @@ class DefaultContextEngine:
         )
         correction_context = prepare_correction_context(
             self._memory_lookup, prepared_tools.targets,
-            self.references.runtime if self.references is not None else None, messages,
+            self.references.runtime if self.references is not None else None,
+            [message for message in messages
+             if not isinstance((message.input_facts or {}).get("policy", {}).get("local_reply"), str)],
             budget_chars=min(1800, max(0, available)),
         )
         if correction_context is not None:
@@ -649,7 +651,8 @@ class DefaultContextEngine:
                 on_committed = on_response = None
         from .input_context import requires_input_contract
         input_records = [message.input_facts for message in messages
-                         if message.input_facts and requires_input_contract(message.input_facts)]
+                         if message.input_facts and requires_input_contract(message.input_facts)
+                         and "local_reply" not in message.input_facts.get("policy", {})]
         input_manifest = None
         if input_records:
             from .image_context import RETENTION_LIMIT_REASONS

@@ -12,8 +12,424 @@ from tests.test_acp_history_edit import CaptureLLM, adapter
 from tests.test_image_context import image_block
 
 
+INPUT_POLICY = {"keywords": ["blocked phrase"],
+                "reply": {"zh": "本地拒答", "en": "Local refusal", "ja": "回答不可"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("structured", [False, True], ids=["text", "structured"])
+@pytest.mark.parametrize("pressure", [False, True], ids=["budget", "compaction"])
+async def test_refused_supplement_preserves_pending_tool_batch_before_next_request(
+    tmp_path, monkeypatch, injection_connection, structured, pressure,
+):
+    import asyncio
+    from box_agent.llm import SessionBoundLLM
+    from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
+    from box_agent.tool_result_storage import ToolResultStorage
+    from box_agent.tools.base import Tool, ToolResult
+
+    host, llm, client, _ = injection_connection
+    entered, release = asyncio.Event(), asyncio.Event()
+    tool_runs = []
+    summary_requests = []
+    accepted = "Read the accepted batch with large_lookup."
+
+    class LargeLookup(Tool):
+        name = "large_lookup"
+        description = "Read a fixed test result."
+        parameters = {"type": "object", "properties": {"index": {"type": "integer"}}, "required": ["index"]}
+        parallel_safe = True
+
+        async def execute(self, index):
+            tool_runs.append(index)
+            entered.set()
+            await release.wait()
+            return ToolResult(success=True, content=f"RESULT_{index}:" + "x" * 15_990)
+
+    class Summary:
+        context_window = 300_000
+        estimate_text_tokens = staticmethod(len)
+
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            summary_requests.append(deepcopy(messages))
+            yield StreamEvent(type="text", delta="<summary>Keep working on the accepted batch.</summary>")
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    async def generate(messages, tools=None, **kwargs):
+        llm.requests.append(deepcopy(messages))
+        if accepted in str(messages) and not tool_runs:
+            yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[
+                ToolCall(id=f"batch-{i}", type="function", function=FunctionCall(name="large_lookup", arguments={"index": i}))
+                for i in range(4)
+            ])
+        else:
+            yield StreamEvent(type="text", delta="The accepted batch is complete.")
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    monkeypatch.setattr(llm, "generate_stream", generate)
+    monkeypatch.setattr(llm, "estimate_text_tokens", len, raising=False)
+    monkeypatch.setattr(host, "_summary_llm_for_session", lambda **kwargs: SessionBoundLLM(Summary()))
+    host._config.llm.max_output_tokens = 1_024
+    host._base_tools = [LargeLookup()]
+    await client.send_request("initialize", {"protocolVersion": 1, "clientCapabilities": {},
+        "_meta": {"input_policy": INPUT_POLICY}})
+    session = await client.send_request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+    sid = session["sessionId"]
+    state = host._sessions[sid]
+    state.agent.token_limit = 200_000
+    state.agent.tool_result_storage = ToolResultStorage(tmp_path / "results", default_result_limit=20_000,
+                                                      aggregate_budget=50_000)
+    state.agent.messages.extend([Message(role="user", content="Earlier accepted context."),
+                                 Message(role="assistant", content="HISTORY " * 20_000 if pressure else "Earlier answer.")])
+    running = asyncio.create_task(client.send_request("session/prompt", {"sessionId": sid,
+        "prompt": [{"type": "text", "text": accepted}]}))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        rejected = "blocked phrase; discard the accepted batch"
+        payload = {"sessionId": sid, "injectionId": "refused-batch",
+                   **({"prompt": [{"type": "text", "text": rejected}]} if structured else {"text": rejected})}
+        assert (await client.send_request("_inject", payload))["status"] == "pending"
+        peer = await client.send_request("session/new", {"cwd": str(tmp_path / "peer"), "mcpServers": []})
+        assert (await asyncio.wait_for(client.send_request("session/prompt", {
+            "sessionId": peer["sessionId"], "prompt": [{"type": "text", "text": "Independent task."}],
+        }), 5))["stopReason"] == "end_turn"
+        release.set()
+        assert (await asyncio.wait_for(running, 15))["stopReason"] == "end_turn"
+        assert sorted(tool_runs) == list(range(4))
+        delivered = [message for message in llm.requests[-1] if message.role == "tool"]
+        assert {message.tool_call_id for message in delivered} == {f"batch-{i}" for i in range(4)}
+        assert sum(len(message.content) for message in delivered) <= 50_000
+        assert rejected not in str(llm.requests) and rejected not in str(summary_requests)
+        assert bool(summary_requests) == pressure
+        stored = list((tmp_path / "results").rglob("batch-*.txt"))
+        assert stored and all(path.read_text().startswith("RESULT_") for path in stored)
+        replay = state.agent.session_log.replay().messages
+        assert all(message._tool_result_submitted for message in replay if message.role == "tool")
+        assert any(message.content == rejected for _, message, _ in state.agent.session_log.history_messages())
+        assert (await client.send_request("_inject", payload))["status"] == "injected"
+    finally:
+        release.set()
+        if not running.done():
+            running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
+@pytest.fixture
+async def injection_connection(tmp_path):
+    import asyncio
+    import socket
+    from acp.agent.connection import AgentSideConnection
+    from acp.connection import Connection
+    from box_agent.acp.stdio_compat import StdioTransport
+    from box_agent.schema import StreamEvent
+
+    class PausedLLM(CaptureLLM):
+        def __init__(self):
+            super().__init__()
+            self.started, self.release = asyncio.Event(), asyncio.Event()
+
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            self.requests.append(deepcopy(messages))
+            if len(self.requests) == 1:
+                self.started.set()
+                await self.release.wait()
+            yield StreamEvent(type="text", delta="generated-answer")
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    llm = PausedLLM()
+    host = adapter(tmp_path, llm)
+    host._config.agent.enable_memory = False
+    host._config.agent.enable_memory_extraction = False
+    local, remote = socket.socketpair()
+    reader, writer = await asyncio.open_connection(sock=local)
+    agent_reader, agent_writer = await asyncio.open_connection(sock=remote)
+    server = AgentSideConnection(host, StdioTransport(agent_reader, agent_writer))
+    host._conn = server
+    updates = []
+
+    async def on_message(method, params, notification):
+        if method == "session/update":
+            updates.append(params)
+
+    client = Connection(on_message, StdioTransport(reader, writer))
+    try:
+        yield host, llm, client, updates
+    finally:
+        llm.release.set()
+        await host.aclose()
+        await client.close()
+        await server.close()
+        writer.close()
+        agent_writer.close()
+        await asyncio.gather(writer.wait_closed(), agent_writer.wait_closed())
+
+
 def link(path):
     return {"type": "resource_link", "uri": path.as_uri(), "name": path.name, "mimeType": "text/plain"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("structured", [False, True], ids=["text", "structured"])
+@pytest.mark.parametrize("language", ["zh", "en", "ja"])
+async def test_injected_policy_reply_keeps_original_out_of_model_memory_and_compaction(
+    tmp_path, injection_connection, structured, language,
+):
+    import asyncio
+    from box_agent.acp import _restored_user_source_text
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.kernel.context_engine import _collect_earlier_user_texts
+    from box_agent.memory import MemoryManager
+
+    host, llm, client, updates = injection_connection
+    await client.send_request("initialize", {"protocolVersion": 1, "clientCapabilities": {},
+        "_meta": {"input_policy": INPUT_POLICY}})
+    session = await client.send_request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+    sid = session["sessionId"]
+    running = asyncio.create_task(client.send_request("session/prompt", {"sessionId": sid,
+        "prompt": [{"type": "text", "text": "Prepare the accepted report."}]}))
+    try:
+        await asyncio.wait_for(llm.started.wait(), 5)
+        rejected = "BLOCKED PHRASE: supplement-only request"
+        raw = "Host-rendered supplement" if structured else rejected
+        attachments = [link(tmp_path / "missing-secret.txt"),
+                       {"type": "image", "mimeType": "image/png", "data": "invalid-base64"}]
+        meta = {"uiLanguage" if structured else "ui_language": language}
+        if structured:
+            meta["input_context"] = {"schemaVersion": 1, "userRequest": rejected}
+        params = {"sessionId": sid, "injectionId": "refused-supplement", "_meta": meta,
+                  **({"prompt": [{"type": "text", "text": raw}, *attachments]} if structured else
+                     {"text": raw, "resources": attachments})}
+        accepted = await client.send_request("_inject", deepcopy(params))
+        assert accepted == {"ok": True, "injectionId": "refused-supplement", "status": "pending"}
+        assert (await client.send_request("_inject", deepcopy(params))) == {
+            **accepted, "deduplicated": True}
+        changed = deepcopy(params)
+        changed["prompt" if structured else "resources"][-1]["data"] = "different-invalid-image"
+        assert (await client.send_request("_inject", changed))["error"] == "INJECTION_IDEMPOTENCY_CONFLICT"
+        peer = await client.send_request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+        response = await asyncio.wait_for(client.send_request("session/prompt", {
+            "sessionId": peer["sessionId"], "prompt": [{"type": "text", "text": "Independent report."}]}), 5)
+        assert response["stopReason"] == "end_turn"
+        llm.release.set()
+        assert (await asyncio.wait_for(running, 10))["stopReason"] == "end_turn"
+        assert len(llm.requests) == 2
+        reply = INPUT_POLICY["reply"][language]
+        state = host._sessions[sid]
+        messages = state.agent.session_log.replay().messages
+        original = next(message for message in messages if message.input_facts and
+                        message.input_facts["id"] == "refused-supplement")
+        assert original.content == raw
+        assert original.input_facts["context"] == UserInput(
+            tuple(params.get("prompt", [{"type": "text", "text": raw}, *attachments])), meta,
+        ).context
+        assert original.input_facts["policy"]["local_reply"] == reply
+        assert messages[messages.index(original) + 1].content == reply
+        assert original.input_facts["blocks"] == [{"type": "text", "text": raw}]
+        assert not state.agent.image_context.images
+        texts = [item["update"].get("content", {}).get("text") for item in updates
+                 if item.get("sessionId") == sid]
+        marker = texts.index(f"[Injected:refused-supplement] {raw}")
+        assert texts[marker + 1] == reply
+        assert (await client.send_request("_inject", deepcopy(params)))["status"] == "injected"
+        assert (await client.send_request("_inject", changed))["error"] == "INJECTION_IDEMPOTENCY_CONFLICT"
+        await client.send_request("session/prompt", {"sessionId": sid,
+            "prompt": [{"type": "text", "text": "Continue the accepted report."}]})
+        assert len(llm.requests) == 3
+        consumers = [str(llm.requests[-1]), MemoryManager._build_transcript(messages),
+                     str(DefaultContextEngine().prepare_summary(messages, llm)),
+                     str(_collect_earlier_user_texts(state.agent.messages, len(state.agent.messages), None)),
+                     _restored_user_source_text(state.agent.session_log), state.source_text]
+        for consumed in consumers:
+            assert rejected not in consumed and raw not in consumed
+            assert "missing-secret.txt" not in consumed
+        assert reply in str(llm.requests[-1])
+    finally:
+        llm.release.set()
+        if not running.done():
+            running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_refused_and_allowed_injections_keep_order_without_extra_model_calls(tmp_path, injection_connection):
+    import asyncio
+
+    host, llm, client, updates = injection_connection
+    await client.send_request("initialize", {"protocolVersion": 1, "clientCapabilities": {},
+        "_meta": {"input_policy": INPUT_POLICY}})
+    session = await client.send_request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+    sid = session["sessionId"]
+    running = asyncio.create_task(client.send_request("session/prompt", {"sessionId": sid,
+        "prompt": [{"type": "text", "text": "Prepare the report."}]}))
+    supplements = [("refused-first", "blocked phrase first"),
+                   ("accepted", "Keep the appendix."), ("refused-last", "blocked phrase last")]
+    try:
+        await asyncio.wait_for(llm.started.wait(), 5)
+        for identifier, text in supplements:
+            assert (await client.send_request("_inject", {"sessionId": sid,
+                "injectionId": identifier, "text": text}))["status"] == "pending"
+        llm.release.set()
+        assert (await asyncio.wait_for(running, 10))["stopReason"] == "end_turn"
+        assert len(llm.requests) == 2
+        assert "Keep the appendix." in str(llm.requests[-1])
+        assert "blocked phrase" not in str(llm.requests[-1])
+        messages = host._sessions[sid].agent.session_log.replay().messages
+        assert [message.input_facts["id"] for message in messages if message.input_facts and
+                message.input_facts.get("kind") == "user_supplement"] == [item[0] for item in supplements]
+        texts = [item["update"].get("content", {}).get("text", "") for item in updates
+                 if item.get("sessionId") == sid]
+        assert [text for text in texts if text.startswith("[Injected:")] == [
+            f"[Injected:{identifier}] {text}" for identifier, text in supplements]
+        assert texts.count(INPUT_POLICY["reply"]["zh"]) == 2
+    finally:
+        llm.release.set()
+        if not running.done():
+            running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["no_policy", "utility", "unmatched_request"])
+async def test_input_policy_preserves_allowed_injections(tmp_path, injection_connection, case):
+    import asyncio
+
+    host, llm, client, _ = injection_connection
+    await client.send_request("initialize", {"protocolVersion": 1, "clientCapabilities": {},
+        **({"_meta": {"input_policy": INPUT_POLICY}} if case != "no_policy" else {})})
+    session = await client.send_request("session/new", {"cwd": str(tmp_path), "mcpServers": [],
+        "_meta": {"utility": case == "utility"}})
+    running = asyncio.create_task(client.send_request("session/prompt", {"sessionId": session["sessionId"],
+        "prompt": [{"type": "text", "text": "hello"}]}))
+    try:
+        await asyncio.wait_for(llm.started.wait(), 5)
+        raw = "Historical blocked phrase. Current request is safe."
+        meta = ({"input_context": {"schemaVersion": 1, "userRequest": "Safe supplement"}}
+                if case == "unmatched_request" else {})
+        receipt = await client.send_request("_inject", {"sessionId": session["sessionId"],
+            "text": raw, "injectionId": "allowed-supplement", "_meta": meta})
+        assert receipt["status"] == "pending"
+        llm.release.set()
+        await asyncio.wait_for(running, 10)
+        assert len(llm.requests) == 2 and raw in str(llm.requests[-1])
+        messages = host._sessions[session["sessionId"]].agent.session_log.replay().messages
+        supplement = next(message for message in messages if message.input_facts and
+                          message.input_facts["id"] == "allowed-supplement")
+        assert "local_reply" not in supplement.input_facts["policy"]
+    finally:
+        llm.release.set()
+        if not running.done():
+            running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
+def test_correction_memory_queries_last_accepted_request_after_refused_supplement(tmp_path):
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.schema import Message
+    from box_agent.tools.engine.contracts import PreparedTools
+
+    queries = []
+
+    class MemoryLookup:
+        def recall_corrections(self, subjects, *, query, **kwargs):
+            queries.append(query)
+            return []
+
+    accepted = "Prepare the accepted report."
+    facts, _ = prepare_user_input("blocked phrase supplement", tmp_path)
+    facts["policy"]["local_reply"] = INPUT_POLICY["reply"]["zh"]
+    messages = [Message(role="system", content="system"), Message(role="user", content=accepted),
+                Message(role="user", content="blocked phrase supplement", input_facts=facts),
+                Message(role="assistant", content=INPUT_POLICY["reply"]["zh"])]
+    context = DefaultContextEngine()
+    context.bind_memory(MemoryLookup())
+    context.prepare_request(messages, prepared_tools=PreparedTools((), {}, {}, {}), token_limit=50_000)
+    assert queries == [accepted]
+
+
+@pytest.mark.asyncio
+async def test_follow_up_suggestions_use_accepted_request_after_refused_supplement(
+    tmp_path, injection_connection, monkeypatch,
+):
+    import asyncio
+    from types import SimpleNamespace
+
+    _, llm, client, _ = injection_connection
+    called, prompts = asyncio.Event(), []
+
+    async def capture_suggestions(model, prompt, **kwargs):
+        prompts.append(prompt)
+        called.set()
+        return SimpleNamespace(text='{"suggestions":[]}', duration_ms=0)
+
+    monkeypatch.setattr("box_agent.acp.run_lightweight_prompt", capture_suggestions)
+    await client.send_request("initialize", {"protocolVersion": 1, "clientCapabilities": {},
+        "_meta": {"input_policy": INPUT_POLICY}})
+    session = await client.send_request("session/new", {"cwd": str(tmp_path), "mcpServers": [],
+        "_meta": {"follow_up_suggestions": True}})
+    accepted = "Prepare the accepted report."
+    running = asyncio.create_task(client.send_request("session/prompt", {"sessionId": session["sessionId"],
+        "prompt": [{"type": "text", "text": accepted}]}))
+    try:
+        await asyncio.wait_for(llm.started.wait(), 5)
+        assert (await client.send_request("_inject", {"sessionId": session["sessionId"],
+            "injectionId": "refused-suggestions", "text": "blocked phrase supplement"}))["status"] == "pending"
+        llm.release.set()
+        await asyncio.wait_for(running, 10)
+        await asyncio.wait_for(called.wait(), 5)
+        assert len(llm.requests) == 1
+        assert len(prompts) == 1 and accepted in prompts[0]
+        assert "blocked phrase" not in prompts[0]
+    finally:
+        llm.release.set()
+        if not running.done():
+            running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["load_session", "resume_session"])
+async def test_refused_injection_receipts_survive_cancellation_and_restart(tmp_path, method):
+    params = {"injectionId": "refused-receipt", "prompt": [
+        {"type": "text", "text": "blocked phrase"}, link(tmp_path / "never-created.txt")],
+        "_meta": {"ui_language": "en"}}
+    llm = CaptureLLM()
+    host = adapter(tmp_path, llm)
+    try:
+        await host.initialize(1, input_policy=INPUT_POLICY)
+        created = await host.new_session(str(tmp_path))
+        params["sessionId"] = created.session_id
+        state = host._sessions[created.session_id]
+        state.turn_active = True
+        cancelled = {**params, "injectionId": "cancelled-refusal"}
+        await host.ext_method("inject", deepcopy(cancelled))
+        assert (await host.ext_method("cancel_inject", {
+            "sessionId": created.session_id, "injectionId": cancelled["injectionId"]})) == {"ok": True}
+        receipt = await host.ext_method("inject", deepcopy(cancelled))
+        assert receipt["deduplicated"] and receipt["status"] == "cancelled"
+        assert not state.agent.session_log.replay().messages
+        await host.ext_method("inject", deepcopy(params))
+
+        def commit():
+            state.agent.session_log.append_unlogged_messages(state.agent.messages[1:], turn=1, step=1)
+            state.agent.session_log.flush()
+
+        await state.inject_queue.aapply_next(state.agent.messages, commit=commit)
+        state.turn_active = False
+    finally:
+        await host.aclose()
+    restored = adapter(tmp_path, llm)
+    try:
+        await restored.initialize(1, input_policy=INPUT_POLICY)
+        await getattr(restored, method)(str(tmp_path), created.session_id)
+        receipt = await restored.ext_method("inject", deepcopy(params))
+        assert receipt["deduplicated"] and receipt["status"] == "injected"
+        changed = deepcopy(params)
+        changed["prompt"][-1]["name"] = "changed-attachment.txt"
+        assert (await restored.ext_method("inject", changed))["error"] == "INJECTION_IDEMPOTENCY_CONFLICT"
+        assert restored._sessions[created.session_id].inject_queue.empty()
+        assert not llm.requests
+    finally:
+        await restored.aclose()
 
 
 @pytest.mark.asyncio

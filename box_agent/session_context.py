@@ -4,13 +4,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, TYPE_CHECKING
+from typing import Any, Callable, TYPE_CHECKING, TypedDict
 from uuid import uuid4
 
 from .config import Config
 
 if TYPE_CHECKING:
     from .agent import Agent, AgentRunOptions
+
+
+class AgentIdentity(TypedDict):
+    role: str
+    disclosure: str
 
 
 @dataclass(slots=True)
@@ -73,6 +78,7 @@ class HostBindings:
     extra_tools: list[Any] = field(default_factory=list)
     prompt_suffix: str | None = None
     diagnostics: Callable[[str, dict[str, Any]], Any] | None = None
+    agent_identity: AgentIdentity | None = None
 
 
 @dataclass(slots=True)
@@ -103,4 +109,4 @@ class RunContext:
     run_id: str = field(default_factory=lambda: uuid4().hex)
 
 
-__all__ = ["HostBindings", "RunContext", "SessionContext", "SessionOptions"]
+__all__ = ["AgentIdentity", "HostBindings", "RunContext", "SessionContext", "SessionOptions"]

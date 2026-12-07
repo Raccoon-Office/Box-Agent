@@ -1503,16 +1503,42 @@ async def test_transport_failure_preserves_interaction_outcome_after_reconnect(t
         assert [entry["name"] for entry in calls(record)].count("refresh_flights") == int(dispatched)
 
 
-@pytest.mark.parametrize("content_type,status,loss", [
-    ("Application/JSON; charset=utf-8", 200, "read-error"), ("text/event-stream; charset=UTF-8", 201, "read-error"),
-    ("application/json", 201, "truncated-eof"), ("text/event-stream", 200, "truncated-eof"),
-    ("application/json", 200, "shared-eof"),
+@pytest.mark.parametrize("content_type,status,loss,peer_delay", [
+    ("Application/JSON; charset=utf-8", 200, "read-error", 0), ("text/event-stream; charset=UTF-8", 201, "read-error", 0),
+    ("application/json", 201, "truncated-eof", 0), ("text/event-stream", 200, "truncated-eof", 0),
+    ("application/json", 200, "shared-eof", 0),
+    ("text/event-stream", 200, "truncated-eof", 1.2),
 ])
-async def test_lost_post_body_preserves_receipts_and_connection_state(tmp_path, monkeypatch, content_type, status, loss):
+async def test_lost_post_body_preserves_receipts_and_connection_state(tmp_path, monkeypatch, content_type, status, loss, peer_delay):
     import httpx
 
     reading, release = asyncio.Event(), asyncio.Event()
     received = []
+    expire = None
+    timeout = mcp_loader._timeout
+
+    @asynccontextmanager
+    async def deadline(delay):
+        nonlocal expire
+        if expire is not None:
+            async with timeout(delay):
+                yield
+            return
+        task = asyncio.current_task()
+        fired = False
+
+        def expire_now():
+            nonlocal fired
+            fired = True
+            task.cancel()
+
+        expire = expire_now
+        try:
+            yield
+        except asyncio.CancelledError as error:
+            if fired:
+                raise TimeoutError() from error
+            raise
 
     class InterruptedBody(httpx.AsyncByteStream):
         async def __aiter__(self):
@@ -1521,6 +1547,10 @@ async def test_lost_post_body_preserves_receipts_and_connection_state(tmp_path, 
             await release.wait()
             if loss == "read-error":
                 raise httpx.ReadError("fixture body interrupted")
+
+        async def aclose(self):
+            if expire is not None:
+                expire()
 
     async def peer(req):
         if req.method != "POST":
@@ -1550,11 +1580,15 @@ async def test_lost_post_body_preserves_receipts_and_connection_state(tmp_path, 
     async with environment(tmp_path, monkeypatch) as (host, _, _, _, sid, _):
         monkeypatch.setattr(mcp_loader, "_mcp_http_client_options", lambda _: {"httpx_client_factory": client})
         backend = mcp_loader.MCPServerConnection("flight-fixture", "streamable_http", url="https://fixture.invalid/mcp",
-                                                 execute_timeout=1 if loss == "truncated-eof" else 60)
+                                                 execute_timeout=60)
         assert await backend.connect()
         monkeypatch.setattr(mcp_loader, "_mcp_connections", [backend])
         mcp_loader._replace_server_catalog(backend)
         session = backend.session
+        if loss == "truncated-eof":
+            # Expire after HTTPX closes the truncated body, independent of peer latency.
+            monkeypatch.setattr(mcp_loader, "_timeout", deadline)
+
         def call(value):
             return host.ext_method("mcp/apps/call", request(sid, interactionId=f"body-{value}",
                                    name="refresh_flights", arguments={"previous": value}))
@@ -1562,6 +1596,8 @@ async def test_lost_post_body_preserves_receipts_and_connection_state(tmp_path, 
         first = asyncio.create_task(call(1))
         try:
             await asyncio.wait_for(reading.wait(), 2)
+            if peer_delay:
+                await asyncio.sleep(peer_delay)
             assert (await asyncio.wait_for(call(2), 2))["content"][0]["text"] == "ok"
             release.set()
             if loss == "shared-eof":

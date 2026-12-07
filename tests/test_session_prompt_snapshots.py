@@ -105,7 +105,7 @@ def pinned_environment(monkeypatch):
     monkeypatch.setattr(session_assembly, "build_skill_runtime_prompt", lambda _ctx, **_: SKILL_RUNTIME_MARKER)
 
 
-async def _assemble(name: str, workspace: Path, *, workspace_layout=None, child: bool = False) -> str:
+async def _assemble(name: str, workspace: Path, *, workspace_layout=None, child: bool = False, agent_identity=None) -> str:
     profile, session_mode, utility, sandbox_mode, follow_up, tools = CASES[name]
     config = Config(
         llm=LLMConfig(api_key="test"),
@@ -141,7 +141,7 @@ async def _assemble(name: str, workspace: Path, *, workspace_layout=None, child:
         follow_up_suggestions_enabled=follow_up,
         state={"env_context": env_context, "skill_runtime_context": object()},
     )
-    host = HostBindings(system_prompt=_template() if profile == "acp" else None)
+    host = HostBindings(system_prompt=_template() if profile == "acp" else None, agent_identity=agent_identity)
     resources = SessionResources(context=SessionContext(config=config, options=options, host=host))
     resources.memory_manager = MemoryManager(str(workspace.parent / "memory"))
     resources.memory_manager.write_core("- 姓名：快照用户\n- 偏好：中文回复")
@@ -326,6 +326,25 @@ async def test_relative_workspace_keeps_a_distinct_selected_root(
 
 # What a sub_agent child inherits from the parent prompt of these sessions.
 CHILD_CASES = ("acp_general", "acp_code_agent")
+
+
+@pytest.mark.parametrize("name", ("acp_general", "cli_general", "python_general"))
+async def test_host_identity_reaches_parent_and_child_without_copying_workflow(name, tmp_path, pinned_environment):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    identity = {
+        "role": "你是看山工作台，一款 AI 桌面工作平台。",
+        "disclosure": "可告知用户你是「看山工作台」；不披露底层模型和内部实现。",
+    }
+    parent = await _assemble(name, workspace, agent_identity=identity)
+    child = await _assemble(name, workspace, child=True, agent_identity=identity)
+
+    for prompt in (parent, child):
+        assert identity["disclosure"] in prompt
+        assert "商汤小浣熊" not in prompt and "商汤科技" not in prompt
+        assert "{AGENT_ROLE}" not in prompt and "{IDENTITY_DISCLOSURE}" not in prompt
+    assert identity["role"] in parent and identity["role"] not in child
+    assert "<workflow>" in parent and "<workflow>" not in child
 
 
 @pytest.mark.parametrize("name", CHILD_CASES)

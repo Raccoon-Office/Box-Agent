@@ -308,7 +308,12 @@ async def test_skillhub_search_rejects_sensitive_query_and_second_search() -> No
     ]
 
 
-def test_capability_snapshot_detects_tool_search_in_current_turn() -> None:
+@pytest.mark.parametrize("notice,expected", [
+    (None, True),
+    (Message(role="user", source="runtime", content="Runtime notice"), False),
+    (Message(role="user", source="runtime", runtime_kind="local_reply", content="Local refusal"), True),
+], ids=["no-notice", "runtime-notice", "local-reply-projection"])
+def test_capability_snapshot_detects_tool_search_in_current_turn(notice, expected) -> None:
     user = Message(role="user", content="do this")
     assistant = Message(
         role="assistant",
@@ -326,10 +331,45 @@ def test_capability_snapshot_detects_tool_search_in_current_turn() -> None:
         tools={"tool_search": object(), "search_skillhub": object()},
         messages=[Message(role="system", content="system"), user, assistant, tool_result],
     )
+    if notice is not None:
+        agent.messages.append(notice)
     loader = SimpleNamespace(list_skills=lambda: ["pptx", "data-dashboard"])
 
     snapshot = capability_snapshot(agent, loader)
 
     assert snapshot["tool_search_available"] is True
-    assert snapshot["tool_search_used"] is True
+    assert snapshot["tool_search_used"] is expected
     assert snapshot["skill_names"] == ["data-dashboard", "pptx"]
+
+
+@pytest.mark.asyncio
+async def test_refused_supplement_keeps_local_discovery_until_the_next_request() -> None:
+    from box_agent.injections import InjectionKind, MessageInjection
+
+    agent = SimpleNamespace(tools={"tool_search": object()}, messages=[
+        Message(role="user", content="Review the landscape drawing"),
+        Message(role="assistant", content="", tool_calls=[ToolCall(
+            id="search-1", type="function", function=FunctionCall(name="tool_search", arguments={}),
+        )]),
+        Message(role="tool", content="No matching local capability", tool_call_id="search-1"),
+    ])
+    assert capability_snapshot(agent, None)["tool_search_used"]
+    MessageInjection(InjectionKind.USER_SUPPLEMENT, "blocked phrase",
+                     input_facts={"policy": {"local_reply": "Local refusal"}}).apply(agent.messages)
+    calls = []
+
+    async def searcher(payload):
+        calls.append(payload)
+        return {"status": "empty", "items": []}
+
+    tool = SkillHubSearchTool(searcher, snapshot_provider=lambda: capability_snapshot(agent, None))
+    result = await tool.execute(**_arguments())
+    assert result.success
+    assert len(calls) == 2
+
+    agent.messages.append(Message(role="user", content="Review a different drawing"))
+    tool.reset_turn()
+    result = await tool.execute(**_arguments())
+    assert result.error.startswith("LOCAL_DISCOVERY_REQUIRED:")
+    assert not capability_snapshot(agent, None)["tool_search_used"]
+    assert len(calls) == 2

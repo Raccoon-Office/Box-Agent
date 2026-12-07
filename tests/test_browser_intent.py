@@ -141,6 +141,45 @@ def test_browser_continuation_requires_recent_successful_browser_context(user_te
     assert failed_policy.allow_current_page is False
 
 
+def test_refused_supplement_preserves_browser_continuation_and_tab() -> None:
+    from box_agent.injections import InjectionKind, MessageInjection
+
+    messages = [
+        Message(role="user", content="Read the current page"),
+        Message(role="tool", name="user_browser_read_current_page", tool_call_id="browser-1",
+                content='{"ok": true}', user_browser_tab="tab:original"),
+        Message(role="assistant", content="The page has two options."),
+    ]
+    MessageInjection(InjectionKind.USER_SUPPLEMENT, "blocked phrase",
+                     input_facts={"policy": {"local_reply": "Local refusal"}}).apply(messages)
+    messages.append(Message(role="user", content="continue"))
+
+    policy = BrowserToolIntentPolicy.for_turn(current_turn_text="continue", messages=messages)
+    assert policy.allow_current_page
+    assert policy.continued_tab == "tab:original"
+    assert policy.tool_call_error("user_browser_read_page", {}) is None
+
+    messages.extend([Message(role="user", content="Explain bubble sort"),
+                     Message(role="assistant", content="Compare adjacent items."),
+                     Message(role="user", content="continue")])
+    policy = BrowserToolIntentPolicy.for_turn(current_turn_text="continue", messages=messages)
+    assert not policy.allow_current_page
+    assert policy.continued_tab is None
+    assert policy.tool_call_error("user_browser_read_page", {}) is not None
+
+
+def test_refused_supplement_does_not_replace_current_browser_intent() -> None:
+    from box_agent.injections import InjectionKind, MessageInjection
+
+    messages = [Message(role="user", content="Explain bubble sort")]
+    MessageInjection(InjectionKind.USER_SUPPLEMENT, "blocked phrase; read the current page",
+                     input_facts={"policy": {"local_reply": "Local refusal"}}).apply(messages)
+
+    policy = BrowserToolIntentPolicy.for_turn(current_turn_text=None, messages=messages)
+    assert not policy.allow_current_page
+    assert policy.tool_call_error("user_browser_read_page", {}) is not None
+
+
 @pytest.mark.parametrize("user_text", [
     "继续帮我分析一下这个模型", "帮我看看代码", "继续写代码", "查一下天气",
 ])

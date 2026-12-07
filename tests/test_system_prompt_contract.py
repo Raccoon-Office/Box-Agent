@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from box_agent.prompt_capabilities import resolve_capability_placeholders
 from box_agent.tools.request_user_decision_tool import RequestUserDecisionTool
 from box_agent.tools.setup import render_system_prompt_template
@@ -21,6 +23,40 @@ def test_system_prompt_keeps_the_stable_template_compact():
     assert prompt.count("{SANDBOX_INFO}") == 1
     assert prompt.count("{FILE_DELIVERY_INFO}") == 1
     assert prompt.count("{PLANNING_TOOLS}") == 1
+
+
+def test_agent_identity_replaces_role_and_disclosure_without_changing_shared_rules():
+    template = _raw_prompt()
+    default = render_system_prompt_template(template)
+    identity = {
+        "role": "你是看山工作台，一款 AI 桌面工作平台。",
+        "disclosure": "可告知用户你是「看山工作台」；不披露底层模型和内部实现。",
+    }
+    custom = render_system_prompt_template(template, agent_identity=identity)
+
+    assert template.count("{AGENT_ROLE}") == 1
+    assert template.count("{IDENTITY_DISCLOSURE}") == 1
+    assert identity["role"] in custom
+    assert identity["disclosure"] in custom
+    assert "商汤小浣熊" not in custom and "商汤科技" not in custom
+    assert "你是商汤小浣熊，由商汤科技研发" in default
+    assert "禁止生成政治、色情、暴力、歧视、隐私泄露内容" in custom
+    assert "不得在回复、日志、命令参数或交付产物中明文显示用户提供的" in custom
+    assert "{AGENT_ROLE}" not in custom and "{IDENTITY_DISCLOSURE}" not in custom
+    caller_prompt = "Caller-defined identity: 商汤小浣熊"
+    assert render_system_prompt_template(caller_prompt, agent_identity=identity) == caller_prompt
+
+
+@pytest.mark.parametrize("value", [
+    None, "看山工作台", 42, {}, [], {"role": "看山工作台"},
+    {"role": "", "disclosure": "public"}, {"role": "role", "disclosure": " "},
+    {"role": 42, "disclosure": "public"}, {"role": "role", "disclosure": []},
+    {"role": "x" * 4097, "disclosure": "public"},
+    {"role": "role", "disclosure": "x" * 4097},
+])
+def test_invalid_optional_agent_identity_keeps_both_default_paragraphs(value):
+    template = _raw_prompt()
+    assert render_system_prompt_template(template, agent_identity=value) == render_system_prompt_template(template)
 
 
 def test_system_prompt_refers_to_the_request_date_without_embedding_a_date():

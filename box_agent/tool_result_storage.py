@@ -519,9 +519,9 @@ class ToolResultStorage:
 
         candidates: list[tuple[int, int, Message]] = []
         # User/host injections can follow a tool batch before it is first sent.
-        # The next assistant message marks the end of that batch's eligibility.
+        # Only a model response closes that batch; a local reply has not sent it.
         last_assistant = next(
-            (i for i in range(len(messages) - 1, -1, -1) if messages[i].role == "assistant"), -1,
+            (i for i in range(len(messages) - 1, -1, -1) if messages[i].is_model_response), -1,
         )
         for index in range(last_assistant + 1, len(messages)):
             message = messages[index]

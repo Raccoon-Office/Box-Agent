@@ -243,7 +243,7 @@ class CliRenderer:
                     print(f"   Path: {path}")
                 print(f"   Reason: {reason}")
 
-            case InjectedMessageEvent(content=text, user_visible=user_visible):
+            case InjectedMessageEvent(content=text, user_visible=user_visible, status=status, local_reply=local_reply):
                 if not user_visible:
                     return
                 preview = text[:80] + "..." if len(text) > 80 else text
@@ -251,6 +251,8 @@ class CliRenderer:
                     f"\n{Colors.DIM}💉 Injected:{Colors.RESET} "
                     f"{Colors.BRIGHT_WHITE}{preview}{Colors.RESET}"
                 )
+                if status == "injected" and local_reply is not None:
+                    print(local_reply)
 
             case StepEnd(step=s, elapsed_seconds=el, total_elapsed_seconds=tot):
                 print(

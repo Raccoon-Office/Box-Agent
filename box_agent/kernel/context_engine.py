@@ -905,7 +905,7 @@ def _latest_usage_and_local_delta(
         else api_total_tokens
     )
     if provided_usage > 0 and not require_snapshot and not unmatched_snapshot and not usage_floor:
-        response = next((i for i in reversed(range(len(messages))) if messages[i].role == "assistant"), None)
+        response = next((i for i in reversed(range(len(messages))) if messages[i].is_model_response), None)
         if response is None:
             return None if summary_input else (provided_usage, 0)
         includes_reply = api_total_tokens > (api_prompt_tokens or 0)
@@ -952,13 +952,14 @@ def _select_recent_messages(
     selected_tokens = 0
     groups = list(tool_message_groups(messages, start))
     boundary = _last_compaction_index(messages)
+    # Local replies stay in the suffix but must not displace the latest model/tool round.
     protected_start = next((g.start for g in reversed(groups)
-                            if g.start > boundary and messages[g.start].role == "assistant"), len(messages))
+                            if g.start > boundary and messages[g.start].is_model_response), len(messages))
     cut = len(messages)
     for group in reversed(groups):
         if group.start <= boundary:
             break
-        is_round = messages[group.start].role == "assistant"
+        is_round = messages[group.start].is_model_response
         if is_round and rounds >= _RECENT_GROUP_LIMIT:
             break
         group_tokens = _fallback_context_estimate(messages[group.start:group.stop], None, llm=llm)
@@ -1182,9 +1183,10 @@ async def _fit_compacted_history(
             break
         if original[group.start].role != "assistant":
             continue
+        # Local replies may be trimmed as display messages; they do not count as model rounds.
         cut = group.stop
         earlier_users, earlier_entries, protected = archive()
-        degradation["droppedRounds"] += 1
+        degradation["droppedRounds"] += int(original[group.start].is_model_response)
         history, tokens = await rebuild()
 
     if tokens > target and can_limit_skills:
@@ -1285,7 +1287,7 @@ async def _fit_fallback(
     anchors = [group.start for group in groups if _is_anchor(original[group.start])]
     primary = anchors[-1]
     boundary = _last_compaction_index(original)
-    interactions = [group for group in groups if original[group.start].role == "assistant"]
+    interactions = [group for group in groups if original[group.start].is_model_response]
     after = [group for group in interactions if group.start > primary]
     previous = anchors[-2] if not after and len(anchors) > 1 else None
     candidates = after if previous is None else [g for g in interactions if previous < g.start < primary]
@@ -1443,7 +1445,7 @@ async def _maybe_summarize(
     cut = min(retained_indices, default=len(messages))
     if cut == 1:
         first = next(tool_message_groups(messages, cut))
-        if messages[1].role != "assistant" or any(m.role == "assistant" for m in messages[first.stop:]):
+        if not messages[1].is_model_response or any(m.is_model_response for m in messages[first.stop:]):
             cut = first.stop
 
     if before_summary is not None:
@@ -1717,7 +1719,7 @@ def _is_compaction_metadata(msg: Message) -> bool:
 
 
 def _is_real_user_message(message: Message) -> bool:
-    return message.role == "user" and message.source == "user" and not _is_compaction_metadata(message)
+    return message.is_user_request and not _is_compaction_metadata(message)
 
 
 def _is_anchor(message: Message) -> bool:

@@ -2015,6 +2015,303 @@ class DoneLLM:
         return LLMResponse(content="done", finish_reason="stop")
 
 
+@pytest.fixture
+def policy_agent(tmp_path):
+    config = Config(
+        llm=LLMConfig(api_key="test"),
+        agent=AgentConfig(workspace_dir=str(tmp_path), max_steps=2,
+                          enable_memory=False, enable_memory_extraction=False),
+        tools=ToolsConfig(enable_mcp=False, enable_skills=False, enable_sub_agent=False),
+    )
+    llm = DoneLLM()
+    return BoxACPAgent(DummyConn(), config, llm, [], "system"), llm
+
+
+@pytest.fixture
+async def policy_connection(policy_agent):
+    from acp.agent.connection import AgentSideConnection
+    from acp.connection import Connection
+    from box_agent.acp.stdio_compat import StdioTransport
+
+    host, llm = policy_agent
+    local, remote = socket.socketpair()
+    reader, writer = await asyncio.open_connection(sock=local)
+    agent_reader, agent_writer = await asyncio.open_connection(sock=remote)
+    server = AgentSideConnection(host, StdioTransport(agent_reader, agent_writer))
+    host._conn = server
+
+    async def on_message(method, params, notification):
+        pass
+
+    client = Connection(on_message, StdioTransport(reader, writer))
+    try:
+        yield host, llm, client
+    finally:
+        await host.aclose()
+        await client.close()
+        await server.close()
+        writer.close()
+        agent_writer.close()
+        await asyncio.gather(writer.wait_closed(), agent_writer.wait_closed())
+
+
+@pytest.mark.parametrize("identity", [
+    {"role": "你是看山工作台，一款 AI 桌面工作平台。", "disclosure": "可告知用户你是「看山工作台」；不披露底层模型。"},
+    None, {"unknown": True}, {"role": "看山工作台"},
+])
+async def test_initialize_identity_is_optional_and_keeps_peer_sessions_usable(tmp_path, identity, policy_connection):
+    host, _, client = policy_connection
+    host._system_prompt = (Path(__file__).resolve().parents[1] / "box_agent/config/system_prompt.md").read_text(encoding="utf-8")
+    initialized = await client.send_request("initialize", {
+        "protocolVersion": 1, "clientCapabilities": {},
+        **({"_meta": {"agent_identity": identity}} if identity is not None else {}),
+    })
+    assert initialized["protocolVersion"] == 1
+    custom = isinstance(identity, dict) and "disclosure" in identity
+    expected = identity["disclosure"] if custom else "可告知用户你是「商汤小浣熊」，由商汤科技研发"
+    for session_name in ("first", "peer"):
+        session = await client.send_request("session/new", {
+            "cwd": str(tmp_path), "mcpServers": [], "_meta": {"session_id": session_name},
+        })
+        state = host._sessions[session["sessionId"]]
+        prompt = state.agent.messages[0].content
+        assert expected in prompt
+        if custom:
+            assert identity["role"] in prompt
+            assert "商汤小浣熊" not in prompt and "商汤科技" not in prompt
+        response = await asyncio.wait_for(client.send_request("session/prompt", {
+            "sessionId": session["sessionId"], "prompt": [{"type": "text", "text": "hello"}],
+        }), 5)
+        assert response["stopReason"] == "end_turn"
+    refreshed = host._build_session_prompt(None, workspace=tmp_path)
+    assert expected in refreshed
+
+
+@pytest.mark.parametrize("blocked_text", [
+    "blocked phrase",
+    "Explain blocked phrase\n\nCurrent user question: hello",
+    "blocked phrase\n\n用户问题：hello",
+    "以下是当前会话最近的上下文，请在此基础上继续回答：\n"
+    "用户:\ntext: earlier question\n\n助手:\ngenerate: blocked phrase\n\n用户问题：hello",
+])
+async def test_input_policy_rejects_original_text_without_retaining_it_as_skill_source(tmp_path, blocked_text, policy_connection):
+    host, llm, client = policy_connection
+    await client.send_request("initialize", {
+        "protocolVersion": 1, "clientCapabilities": {},
+        "_meta": {"input_policy": {"keywords": ["blocked phrase"],
+                  "reply": {"zh": "本地拒答", "en": "Local refusal", "ja": "回答不可"}}},
+    })
+    session = await client.send_request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+    sid = session["sessionId"]
+    accepted = "Remember that I prefer CSV reports."
+    await client.send_request("session/prompt", {
+        "sessionId": sid, "prompt": [{"type": "text", "text": accepted}],
+        "_meta": {"turn_id": "accepted"},
+    })
+    attachment = tmp_path / "refused.txt"
+    attachment.write_text("temporary attachment", encoding="utf-8")
+    response = await client.send_request("session/prompt", {
+        "sessionId": sid,
+        "prompt": [{"type": "text", "text": blocked_text},
+                   {"type": "resource_link", "uri": attachment.as_uri(),
+                    "name": attachment.name, "mimeType": "text/plain"}],
+        "_meta": {"turn_id": "refused"},
+    })
+    assert response["stopReason"] == "end_turn"
+    assert llm.calls == 1
+    state = host._sessions[sid]
+    replay = state.agent.session_log.replay()
+    assert replay.messages[-2].content == blocked_text
+    assert replay.messages[-2].input_facts["policy"]["local_reply"] == "本地拒答"
+    assert replay.messages[-1].content == "本地拒答"
+    assert state.agent.session_log.has_committed_input("refused")
+    assert state.source_text == accepted
+    env = state.agent.tools["bash"]._subprocess_env
+    assert base64.b64decode(env["BOX_AGENT_SOURCE_TEXT_B64"]).decode() == accepted
+    assert acp_module._restored_user_source_text(state.agent.session_log) == accepted
+    attachment.unlink()
+    response = await client.send_request("session/prompt", {
+        "sessionId": sid, "prompt": [{"type": "text", "text": "Summarize sales data."}],
+        "_meta": {"turn_id": "followup"},
+    })
+    assert response["stopReason"] == "end_turn"
+    assert llm.calls == 2
+    assert "blocked phrase" not in acp_module._restored_user_source_text(state.agent.session_log)
+    peer = await client.send_request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+    response = await client.send_request("session/prompt", {
+        "sessionId": peer["sessionId"], "prompt": [{"type": "text", "text": "hello"}],
+    })
+    assert response["stopReason"] == "end_turn"
+    assert llm.calls == 3
+
+
+@pytest.mark.parametrize("attachment_kind", ["missing", "existing", "empty_image", "webp_image"])
+@pytest.mark.parametrize("structured", [False, True], ids=["text", "structured"])
+async def test_input_policy_skips_attachment_reads_and_keeps_prompt_receipts(
+    tmp_path, monkeypatch, policy_connection, attachment_kind, structured,
+):
+    from box_agent.api import UserInput
+
+    host, llm, client = policy_connection
+    await client.send_request("initialize", {
+        "protocolVersion": 1, "clientCapabilities": {},
+        "_meta": {"input_policy": {"keywords": ["blocked phrase"],
+                  "reply": {"zh": "本地拒答", "en": "Local refusal", "ja": "回答不可"}}},
+    })
+    session = await client.send_request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+    sid = session["sessionId"]
+    attachment = tmp_path / "refused.txt"
+    if attachment_kind == "existing":
+        attachment.write_text("attachment must not be read", encoding="utf-8")
+    opened = []
+    original_open = Path.open
+
+    def record_open(path, *args, **kwargs):
+        if path == attachment:
+            opened.append(path)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", record_open)
+    text = "Host-rendered request" if structured else "blocked phrase"
+    meta = {"turn_id": "refused-resource"}
+    if structured:
+        meta["input_context"] = {"schemaVersion": 1, "userRequest": "blocked phrase"}
+    prompt = [{"type": "text", "text": text},
+              {"type": "resource_link", "uri": attachment.as_uri(),
+               "name": attachment.name, "mimeType": "text/plain"}]
+    if attachment_kind == "empty_image":
+        prompt[1] = {"type": "image", "mimeType": "image/png", "data": ""}
+    elif attachment_kind == "webp_image":
+        import io
+        from PIL import Image
+
+        image = io.BytesIO()
+        Image.new("RGB", (1, 1)).save(image, format="WEBP")
+        prompt[1] = {"type": "image", "mimeType": "image/webp",
+                     "data": base64.b64encode(image.getvalue()).decode()}
+    params = {"sessionId": sid, "prompt": prompt, "_meta": meta}
+    response = await asyncio.wait_for(client.send_request("session/prompt", params), 5)
+    assert response["stopReason"] == "end_turn"
+    assert llm.calls == 0 and opened == []
+    store = host._sessions[sid].agent.session_log
+    messages = store.replay().messages
+    original = messages[-2]
+    assert original.content == text
+    assert original.input_facts["policy"]["local_reply"] == "本地拒答"
+    assert original.input_facts["blocks"] == [prompt[0]]
+    submitted = UserInput(tuple(prompt), meta, "refused-resource")
+    assert original.input_facts["context"] == submitted.context
+    assert original.input_facts["fingerprint"] == submitted.fingerprint()
+    assert messages[-1].content == "本地拒答"
+    assert store.has_committed_input("refused-resource")
+    assert response["_meta"]["history_revision_id"] == store.current_revision()
+    if attachment_kind == "existing":
+        attachment.unlink()
+    with pytest.raises(RequestError) as duplicate:
+        await client.send_request("session/prompt", params)
+    assert duplicate.value.data["details"] == "TURN_ALREADY_ACCEPTED"
+    changed = {**prompt[1]}
+    changed["name" if changed["type"] == "resource_link" else "data"] = "changed"
+    with pytest.raises(RequestError) as conflict:
+        await client.send_request("session/prompt", {
+            **params, "prompt": [prompt[0], changed],
+        })
+    assert conflict.value.data["details"] == "TURN_IDEMPOTENCY_CONFLICT"
+    assert llm.calls == 0 and opened == []
+    peer = await client.send_request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+    response = await asyncio.wait_for(client.send_request("session/prompt", {
+        "sessionId": peer["sessionId"], "prompt": [{"type": "text", "text": "hello"}],
+    }), 5)
+    assert response["stopReason"] == "end_turn"
+    assert llm.calls == 1
+
+
+@pytest.mark.parametrize("case", ["no_policy", "unmatched", "utility"])
+async def test_input_policy_preserves_attachment_validation(tmp_path, policy_connection, case):
+    host, llm, client = policy_connection
+    policy = {"keywords": ["blocked phrase"],
+              "reply": {"zh": "本地拒答", "en": "Local refusal", "ja": "回答不可"}}
+    await client.send_request("initialize", {
+        "protocolVersion": 1, "clientCapabilities": {},
+        **({"_meta": {"input_policy": policy}} if case != "no_policy" else {}),
+    })
+    session = await client.send_request("session/new", {
+        "cwd": str(tmp_path), "mcpServers": [], "_meta": {"utility": case == "utility"},
+    })
+    attachment = tmp_path / "missing.txt"
+    with pytest.raises(RequestError) as invalid:
+        await client.send_request("session/prompt", {
+            "sessionId": session["sessionId"], "_meta": {"turn_id": "invalid-resource"},
+            "prompt": [{"type": "text", "text": "hello" if case == "unmatched" else "blocked phrase"},
+                       {"type": "resource_link", "uri": attachment.as_uri(),
+                        "name": attachment.name, "mimeType": "text/plain"}],
+        })
+    assert invalid.value.data["details"].startswith("INVALID_INPUT_RESOURCE:")
+    assert llm.calls == 0
+    assert not host._sessions[session["sessionId"]].agent.session_log.has_committed_input("invalid-resource")
+    response = await asyncio.wait_for(client.send_request("session/prompt", {
+        "sessionId": session["sessionId"], "prompt": [{"type": "text", "text": "hello"}],
+    }), 5)
+    assert response["stopReason"] == "end_turn"
+    assert llm.calls == 1
+
+
+@pytest.mark.parametrize("rendered", [
+    "Historical excerpt: blocked phrase. Current request: hello",
+    "以下是当前会话最近的上下文，请在此基础上继续回答：\n"
+    "用户:\ntext: earlier question\n\n助手:\ngenerate: blocked phrase\n\n用户问题：hello",
+    "以下是当前会话最近的上下文，请在此基础上继续回答：\n"
+    "用户：earlier question\n\n助手：blocked phrase\n\n用户任务：hello",
+])
+async def test_input_policy_checks_structured_user_request_without_matching_host_history(tmp_path, policy_agent, rendered):
+    host, llm = policy_agent
+    try:
+        await host.initialize(1, input_policy={"keywords": ["blocked phrase"],
+            "reply": {"zh": "本地拒答", "en": "Local refusal", "ja": "回答不可"}})
+        session = await host.new_session(str(tmp_path))
+        response = await host.prompt(
+            session.session_id, [text_block(rendered)],
+            input_context={"schemaVersion": 1, "userRequest": "hello"},
+        )
+        assert response.stop_reason == "end_turn"
+        assert llm.calls == 1
+        assert host._sessions[session.session_id].source_text == "hello"
+        response = await host.prompt(
+            session.session_id, [text_block("Host-rendered request")],
+            input_context={"schemaVersion": 1, "userRequest": "blocked phrase"},
+        )
+        assert response.stop_reason == "end_turn"
+        assert llm.calls == 1
+        state = host._sessions[session.session_id]
+        assert state.source_text == "hello"
+        rejected = state.agent.session_log.replay().messages[-2]
+        assert rejected.input_facts["context"]["input_context"]["userRequest"] == "blocked phrase"
+        assert rejected.input_facts["policy"]["local_reply"] == "本地拒答"
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.parametrize("policy", [None, {}, {"keywords": []}])
+async def test_missing_or_invalid_input_policy_preserves_default_conversation(tmp_path, policy, policy_agent):
+    from box_agent.memory import MemoryManager
+
+    host, llm = policy_agent
+    try:
+        await host.initialize(1, **({"input_policy": policy} if policy is not None else {}))
+        session = await host.new_session(str(tmp_path))
+        response = await host.prompt(session.session_id, [text_block("blocked phrase")])
+        assert response.stop_reason == "end_turn"
+        assert llm.calls == 1
+        state = host._sessions[session.session_id]
+        assert state.source_text == "blocked phrase"
+        messages = state.agent.session_log.replay().messages
+        assert "blocked phrase" in MemoryManager._build_transcript(messages)
+        assert all("local_reply" not in message.input_facts.get("policy", {})
+                   for message in messages if message.input_facts)
+    finally:
+        await host.aclose()
+
+
 class ImageGenerationLLM(DoneLLM):
     """Invoke the registered image generation tool on the first model step."""
 
