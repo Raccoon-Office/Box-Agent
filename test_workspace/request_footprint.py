@@ -11,7 +11,7 @@ counts differ per tokenizer and local tokenizers need a network download, so
 bytes are the offline gate. Real provider ``prompt_tokens`` come from live
 runs, not from here.
 
-Scope: POSIX tool descriptions (bash describes PowerShell on Windows), MCP and
+Scope: Linux Bash tool descriptions (pinned independently of the host), MCP and
 Skills disabled (their catalogs depend on the machine), memory disabled, no
 image service configured, ripgrep pinned as available (code_agent sessions get
 grep/glob, as with OfficeV3's bundled rg), OpenAI wire format.
@@ -239,8 +239,16 @@ def pinned_runtimes():
 
 
 async def measure(scenarios=SCENARIOS) -> dict:
+    from unittest import mock
+
+    from box_agent.tools import bash_tool
+
+    # Pin only Bash's platform view, leaving host/runtime detection elsewhere
+    # intact. Platform-specific descriptions have their own tool schema tests.
+    platform_view = mock.Mock(wraps=bash_tool.platform)
+    platform_view.system.return_value = "Linux"
     results = {}
-    with pinned_runtimes():
+    with pinned_runtimes(), mock.patch.object(bash_tool, "platform", platform_view):
         for scenario in scenarios:
             with tempfile.TemporaryDirectory() as directory:
                 workspace = Path(directory) / "workspace"

@@ -111,9 +111,32 @@ def test_footprint_does_not_depend_on_installed_managed_runtimes(monkeypatch):
             kind, "available", "box_agent", executable_path=f"/opt/managed/{kind}",
             env_vars={"BOX_AGENT_NODE": "/opt/managed/node"} if kind == "node" else {})
 
+    def missing(kind):
+        return lambda *_args, **_kwargs: runtime.SkillRuntime(kind, "missing", "missing")
+
+    scenario = fp.SCENARIOS[0]
+    monkeypatch.setattr(runtime, "_build_python_runtime", missing("python"))
+    monkeypatch.setattr(runtime, "_build_node_runtime", missing("node"))
+    expected = asyncio.run(fp.measure((scenario,)))
+
     monkeypatch.setattr(runtime, "_build_python_runtime", ready("python"))
     monkeypatch.setattr(runtime, "_build_node_runtime", ready("node"))
-    scenario = fp.SCENARIOS[0]
     report = asyncio.run(fp.measure((scenario,)))
-    expected = json.loads(SNAPSHOT.read_text(encoding="utf-8"))["scenarios"][scenario.name]
-    assert report["scenarios"][scenario.name] == expected
+    assert report == expected
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX footprint baseline")
+@pytest.mark.parametrize("system", ["Darwin", "Linux"])
+def test_footprint_matches_snapshot_across_posix_hosts(monkeypatch, system):
+    import asyncio
+    from types import SimpleNamespace
+
+    from box_agent.tools import bash_tool
+
+    host_platform = SimpleNamespace(system=lambda: system)
+    monkeypatch.setattr(bash_tool, "platform", host_platform)
+    report = asyncio.run(fp.measure())
+    expected = json.loads(SNAPSHOT.read_text(encoding="utf-8"))
+    assert report == expected
+    assert bash_tool.platform is host_platform
+    assert bash_tool.platform.system() == system
