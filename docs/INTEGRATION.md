@@ -127,6 +127,15 @@ SDK 0.12.1 与配套 Lab 的接口、生命周期约束和回归矩阵见
 3. 启用后的会话返回 `_meta.capabilities.connector_discovery_versions = [1]`。
    宿主以此回执决定后续 `session/prompt` 是否发送新快照。
 
+支持多候选卡片的宿主可同时声明 `host_capabilities.connector_recommendation = 1`。
+开启后，`tool_search` 查可执行工具，`search_connectors({queries})` 查宿主连接器目录，
+返回 `search_id` 和最多 10 个候选。模型可用 `suggest_connectors({search_id, connector_ids})`
+提交本轮最近一次搜索中的 1～3 个候选。工具通过 `tool_call_update.rawOutput` 发出
+`connector_action_required` 回执并结束当前轮次。多候选时回执增加 `candidates` 数组，
+每项包含 `connector_id` 和 `action`。宿主在选中一个候选后负责连接、授权及就绪检查。
+跳过整张卡时，宿主可在原有续跑元数据中附带 `skip_connector_ids`，排除该卡全部候选。
+未声明这项能力的宿主继续使用 `tool_search(connector=…)` 的单候选回执。
+
 会话模式以可忽略的 `connectors/discovery-contract` 事件保存在 Session Log；
 完整连接器清单只保存在运行时。已有会话、工具接口 v1、旧宿主和 utility 会话
 保持 legacy 行为，不因后续提供元数据自动升级。新模式会话恢复时需要宿主重新提供

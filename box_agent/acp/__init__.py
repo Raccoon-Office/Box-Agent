@@ -2711,6 +2711,7 @@ class BoxACPAgent:
         execution_result_partial = False
         host_operation_cancellation = False
         connector_discovery_requested = False
+        connector_recommendation_requested = False
         # Lightweight one-shot utility session (e.g. host-side title/tag
         # generation). When set, the session carries no tools, skips memory
         # recall injection, and skips auto memory-extraction — it is a pure
@@ -2777,6 +2778,10 @@ class BoxACPAgent:
                 connector_discovery_requested = (
                     type(host_capabilities.get("connector_discovery")) is int
                     and host_capabilities["connector_discovery"] == 1
+                )
+                connector_recommendation_requested = (
+                    type(host_capabilities.get("connector_recommendation")) is int
+                    and host_capabilities["connector_recommendation"] == 1
                 )
                 runtime_environment_enabled = host_capabilities.get("runtime_environment") == 1
                 execution_result_partial = host_capabilities.get("execution_result_partial") == 1
@@ -3126,7 +3131,10 @@ class BoxACPAgent:
                 ),
             )
             if discovery_mode and connector_discovery_requested and not utility:
-                discovery = ConnectorDiscovery(lambda: selected_connector_ids)
+                discovery = ConnectorDiscovery(
+                    lambda: selected_connector_ids,
+                    recommendation_supported=connector_recommendation_requested,
+                )
                 discovery.update(meta.get("connector_discovery"))
                 return discovery
             return None
@@ -4779,23 +4787,34 @@ class BoxACPAgent:
 
             connector_choice = prompt_meta.get("connector_continuation")
             skipped_connector_id = None
+            skipped_connector_ids = frozenset()
             if isinstance(connector_choice, dict) and _meta_string(connector_choice, "request_id"):
                 connector_id = connector_choice.get("skip_connector_id")
                 if isinstance(connector_id, str) and _CONNECTOR_ID_PATTERN.fullmatch(connector_id):
                     skipped_connector_id = connector_id
+                candidates = connector_choice.get("skip_connector_ids")
+                if isinstance(candidates, list) and len(candidates) <= 3:
+                    skipped_connector_ids = frozenset(
+                        cid for cid in candidates
+                        if isinstance(cid, str) and _CONNECTOR_ID_PATTERN.fullmatch(cid)
+                    )
             component_choice = prompt_meta.get("component_continuation")
             skip_video = (isinstance(component_choice, dict) and bool(_meta_string(component_choice, "request_id"))
                           and component_choice.get("skip_component_id") == "video-generation")
             discovery = getattr(state.agent, "connector_discovery", None)
             if discovery is not None:
-                discovery.update(prompt_meta.get("connector_discovery"),
-                                 skipped_connector_id=skipped_connector_id, ready_only=skip_video)
+                discovery.update(
+                    prompt_meta.get("connector_discovery"),
+                    skipped_connector_id=skipped_connector_id,
+                    skipped_connector_ids=skipped_connector_ids,
+                    ready_only=skip_video,
+                )
                 snapshot = prompt_meta.get("connector_discovery")
                 if state.resume_params and state.resume_params.field_meta.get("connector_discovery") != snapshot:
                     state.remember_binding_change(connector_discovery=snapshot)
             skill_tool = state.agent.tools.get("get_skill")
             if isinstance(skill_tool, GetSkillTool):
-                skill_tool.allow_component_setup = not (skip_video or skipped_connector_id)
+                skill_tool.allow_component_setup = not (skip_video or skipped_connector_id or skipped_connector_ids)
                 skill_tool.skip_video_generation = skip_video
             selected_connector_ids = _connector_ids_from_meta(prompt_meta)
             if selected_connector_ids is not None:

@@ -11,7 +11,8 @@ from box_agent.acp import _connector_skill_is_available
 from box_agent.schema import Message
 from box_agent.session_log import SessionLog
 from box_agent.tools.connector_discovery import (
-    ConnectorDiscovery, PROMPT, RESULT_BUDGET, bind_discovery_mode, parse_snapshot,
+    ConnectorDiscovery, PROMPT, RESULT_BUDGET, SearchConnectorsTool, SuggestConnectorsTool,
+    bind_discovery_mode, parse_snapshot,
 )
 from box_agent.tools.mcp_tool_catalog import MCPToolCatalog
 from box_agent.tools.mcp_tool_search import MCPToolExposureManager, ToolSearchTool
@@ -28,6 +29,52 @@ def entry(connector_id="tmeet", **changes):
 def snapshot(entries=None, *, revision=1, available=True):
     return {"schema_version": 1, "catalog_revision": "catalog-v1", "state_revision": revision,
             "available": available, "entries": [entry()] if entries is None else entries}
+
+
+@pytest.mark.asyncio
+async def test_search_returns_ten_candidates_and_cards_can_use_lower_ranked_matches():
+    entries = [entry(f"meeting-{i:02}", name=f"会议 {i}") for i in range(12)]
+    discovery, legacy_search, _, _ = search_fixture(entries)
+    legacy_result = await legacy_search.execute(query="会议")
+    assert len(json.loads(legacy_result.content)["connector_candidates"]) == 3
+
+    search = SearchConnectorsTool(discovery, frozenset)
+    suggest = SuggestConnectorsTool(discovery, frozenset)
+    result = await search.execute(["会议"])
+    assert not search.ends_turn_after_success(result)
+    payload = json.loads(result.content)
+    ids = [candidate["id"] for candidate in payload["connector_candidates"]]
+    assert ids == [f"meeting-{i:02}" for i in range(10)]
+
+    search_id = payload["search_id"]
+    assert not (await suggest.execute(search_id, ids[:4])).success
+    assert not (await suggest.execute(search_id, ["meeting-10"])).success
+    card = await suggest.execute(search_id, ids[3:6])
+    assert card.success
+    assert [choice["connector_id"] for choice in card.raw_output["candidates"]] == ids[3:6]
+
+
+@pytest.mark.asyncio
+async def test_suggest_connectors_requires_current_search_and_rejects_unlisted_ids():
+    discovery = ConnectorDiscovery(set)
+    catalog = snapshot([entry(), entry("other-meeting", name="其他会议")])
+    discovery.update(catalog)
+    search, suggest = SearchConnectorsTool(discovery, frozenset), SuggestConnectorsTool(discovery, frozenset)
+    first = await search.execute(["会议"])
+    latest = await search.execute(["会议"])
+    assert first.raw_output is None
+    assert not search.ends_turn_after_success(first)
+    stale_id = json.loads(first.content)["search_id"]
+    search_id = json.loads(latest.content)["search_id"]
+    assert not (await suggest.execute(stale_id, ["tmeet"])).success
+    assert not (await suggest.execute(search_id, ["unlisted"])).success
+    assert not (await suggest.execute(search_id, ["tmeet", "tmeet"])).success
+    receipt = await suggest.execute(search_id, ["tmeet"])
+    assert receipt.success and suggest.ends_turn_after_success(receipt)
+    assert receipt.raw_output["connector_id"] == "tmeet"
+    assert not (await suggest.execute(search_id, ["tmeet"])).success
+    discovery.update(catalog)
+    assert not (await suggest.execute(search_id, ["tmeet"])).success
 
 
 def search_fixture(entries=None, *, selected=None, live=None, catalog=None):

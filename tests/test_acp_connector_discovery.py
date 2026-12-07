@@ -35,10 +35,12 @@ def config(tmp_path, interface=2):
     ), tools=ToolsConfig(enable_sub_agent=False, allow_full_access=True))
 
 
-async def create(host, tmp_path, name="session", *, enabled=True, catalog=None, resume=None):
+async def create(host, tmp_path, name="session", *, enabled=True, catalog=None, resume=None, recommendations=False):
     meta = {"selectedConnectorIds": []}
     if enabled:
         meta["hostCapabilities"] = {"connectorDiscovery": 1}
+        if recommendations:
+            meta["hostCapabilities"]["connectorRecommendation"] = 1
         meta["connectorDiscovery"] = snapshot() if catalog is None else catalog
     params = acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta=meta))
     if resume:
@@ -366,6 +368,68 @@ class DiscoveryFlowLLM(CaptureLLM):
         else:
             yield StreamEvent(type="text", delta="已完成。")
             yield StreamEvent(type="finish", finish_reason="stop")
+
+
+class RecommendationLLM(DoneLLM):
+    async def generate_stream(self, messages, tools=None, **kwargs):
+        if messages[-1].role == "user" and "找会议连接器" not in messages[-1].content:
+            yield StreamEvent(type="text", delta="会话仍可回复。")
+            yield StreamEvent(type="finish", finish_reason="stop")
+            return
+        schemas = [tool if isinstance(tool, dict) else tool.to_openai_schema() for tool in tools]
+        assert {"search_connectors", "suggest_connectors"} <= {
+            schema["function"]["name"] for schema in schemas
+        }
+        if messages[-1].role == "user":
+            name, arguments = "search_connectors", {"queries": ["会议"]}
+        else:
+            payload = json.loads(messages[-1].content)
+            name, arguments = "suggest_connectors", {
+                "search_id": payload["search_id"],
+                "connector_ids": ["tmeet", "other-meeting"],
+            }
+        yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[ToolCall(
+            id=name, type="function", function=FunctionCall(name=name, arguments=arguments),
+        )])
+
+@pytest.mark.asyncio
+async def test_connector_recommendation_ends_only_the_request_and_accepts_a_fresh_prompt(tmp_path):
+    llm, conn = RecommendationLLM(), DummyConn()
+    host = BoxACPAgent(conn, config(tmp_path), llm, [], "system")
+    catalog = snapshot([
+        entry(configured=True, enabled=True, status="unauthorized"),
+        entry("other-meeting", name="其他会议"),
+    ])
+    try:
+        first = await create(host, tmp_path, catalog=catalog, recommendations=True)
+        pending = await prompt(host, first.sessionId, "找会议连接器", metadata={"connector_discovery": catalog})
+        assert pending.field_meta["runStatus"] == "waiting_for_user"
+        receipts = [
+            output
+            for notification in conn.updates
+            if isinstance(output := notification.model_dump(by_alias=True)["update"].get("rawOutput"), dict)
+            and output.get("type") == "connector_action_required"
+        ]
+        assert receipts[0]["candidates"] == [
+            {"connector_id": "tmeet", "action": "reauthorize"},
+            {"connector_id": "other-meeting", "action": "connect"},
+        ]
+
+        other = await create(host, tmp_path, "other", recommendations=True)
+        reply = await prompt(host, other.sessionId, "独立会话", metadata={"connector_discovery": catalog})
+        assert reply.field_meta["runStatus"] == "completed"
+        resumed = await prompt(host, first.sessionId, "已跳过，请继续", metadata={
+            "connector_discovery": catalog,
+            "connector_continuation": {
+                "request_id": "choice",
+                "skip_connector_ids": ["tmeet", "other-meeting"],
+            },
+        })
+        assert resumed.field_meta["runStatus"] == "completed"
+        discovery = host._sessions[first.sessionId].agent.connector_discovery
+        assert not discovery.search(["会议"])
+    finally:
+        await host.aclose()
 
 
 @pytest.mark.asyncio

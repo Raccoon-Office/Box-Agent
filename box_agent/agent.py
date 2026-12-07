@@ -486,7 +486,10 @@ def _agent_tool_registrations(
             local_tools_provider=agent.local_tool_exposure.candidate_tools,
             activated_local_tools=agent.activated_local_tools,
             allowed_connector_ids_provider=allowed_connectors,
-            connector_discovery=agent.connector_discovery,
+            connector_discovery=(
+                agent.connector_discovery if agent.connector_discovery is not None
+                and not agent.connector_discovery.recommendation_supported else None
+            ),
             user_mcp_status_provider=get_user_mcp_runtime_statuses if deferred_mcp_loading_enabled else None,
         ),
     }
@@ -611,6 +614,13 @@ class Agent:
                 deferred_mcp=deferred_mcp_loading_enabled,
                 allowed_connector_ids_provider=allowed_connector_ids_provider,
             )
+            discovery = self.connector_discovery
+            if discovery is not None and discovery.recommendation_supported:
+                from .tools.connector_discovery import SearchConnectorsTool, SuggestConnectorsTool
+
+                live_ids = allowed_connector_ids_provider or frozenset
+                self.tools["search_connectors"] = SearchConnectorsTool(discovery, live_ids)
+                self.tools["suggest_connectors"] = SuggestConnectorsTool(discovery, live_ids)
             for name, create_tool in discovery_tools.items():
                 self.tools[name] = create_tool(self, catalog, allowed_connector_ids_provider)
             self.mcp_tool_exposure.model_tool_filter = allowed
@@ -679,9 +689,11 @@ class Agent:
                 hints = [f"{label} → {name}" for name, label in v2_capability_hints(self.tools).items()]
                 if hints:
                     discovery_instructions += "首次使用时用 tool_search 的 tool_names 精确查找：" + "；".join(hints) + "。 "
-            from .tools.connector_discovery import PROMPT as connector_discovery_prompt
+            from .tools.connector_discovery import PROMPT, RECOMMENDATION_PROMPT
             if self.connector_discovery is not None:
-                connector_instructions = connector_discovery_prompt
+                connector_instructions = (
+                    RECOMMENDATION_PROMPT if self.connector_discovery.recommendation_supported else PROMPT
+                )
             else:
                 connector_instructions = (
                     "<connector-status> is host runtime metadata, not a user request; mention it only "
