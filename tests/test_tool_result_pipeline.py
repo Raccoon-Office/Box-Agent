@@ -848,6 +848,29 @@ def test_search_model_copy_excerpts_long_page_text_but_client_keeps_it(tmp_path)
     }
 
 
+def test_list_shaped_search_excerpt_keeps_notice_and_full_result_file(tmp_path):
+    page = "页面正文" * 1000
+    content = json.dumps([
+        {"Title": "Long", "Url": "https://example.com/long", "Summary": "passage", "Content": page},
+        {"Title": "Short", "Url": "https://example.com/short", "Summary": "brief", "Content": "tiny"},
+    ], ensure_ascii=False)
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="search-list", tool_name="web_search", arguments={},
+        result=ToolResult(success=True, content=content),
+        visible_content=content, visible_error=None, result_storage=ToolResultStorage(tmp_path),
+    ))
+
+    model = json.loads(outcome.tool_message.content)
+    long_row, short_row = model["results"]
+    assert "chars omitted" in long_row["Content"] and short_row["Content"] == "tiny"
+    # Citation binding leaves top-level lists as they are; the saved file is
+    # the complete list the model was given.
+    notice = model["ExcerptNotice"]
+    saved = Path(notice.split("is saved at ", 1)[1].split(". Before", 1)[0])
+    assert json.loads(saved.read_text(encoding="utf-8")) == json.loads(content)
+    assert json.loads(outcome.visible_content)[0]["Content"] == page
+
+
 def test_search_excerpt_full_result_file_does_not_depend_on_web_extract(tmp_path):
     """With web_extract disabled the model still has the saved full result."""
     from box_agent.tools.web_search_runtime import _compact_web_search_model_content

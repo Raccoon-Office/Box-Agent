@@ -343,27 +343,30 @@ def _compact_web_search_model_content(
     if not trimmed:
         return model_content
     payload = _with_filtered_search_items(payload, compacted)
-    if isinstance(payload, dict):
-        full_path: Path | None = None
-        if save_full is not None:
-            try:
-                full_path = save_full(model_content)
-            except Exception:  # Saving is best-effort; the excerpt stays usable.
-                _log.warning("web_search full result save failed", exc_info=True)
-        notice = "Each result's page body (Content) is excerpted; its Summary/Snippet is complete. "
-        if full_path is not None:
-            notice += (
-                f"The complete result, with every page body, is saved at {full_path}. "
-                "Before relying on a figure, date or quotation that is not visible here, read the "
-                "fields you need from that file (search it or read a bounded range; do not print "
-                "the whole file), or read the result URL with a page-read tool such as web_extract."
-            )
-        else:
-            notice += (
-                "Read the result URL with a page-read tool such as web_extract before relying on "
-                "a figure, date or quotation that is not visible here."
-            )
-        payload = {**payload, "ExcerptNotice": notice}
+    if not isinstance(payload, dict):
+        # A top-level result list has no place for the notice; wrap it so the
+        # model is still told about the cut and where the complete result is.
+        payload = {"results": payload}
+    full_path: Path | None = None
+    if save_full is not None:
+        try:
+            full_path = save_full(model_content)
+        except Exception:  # Saving is best-effort; the excerpt stays usable.
+            _log.warning("web_search full result save failed", exc_info=True)
+    notice = "Each result's page body (Content) is excerpted; its Summary/Snippet is complete. "
+    if full_path is not None:
+        notice += (
+            f"The complete result, with every page body, is saved at {full_path}. "
+            "Before relying on a figure, date or quotation that is not visible here, read the "
+            "fields you need from that file (search it or read a bounded range; do not print "
+            "the whole file), or read the result URL with a page-read tool such as web_extract."
+        )
+    else:
+        notice += (
+            "Read the result URL with a page-read tool such as web_extract before relying on "
+            "a figure, date or quotation that is not visible here."
+        )
+    payload = {**payload, "ExcerptNotice": notice}
     return json.dumps(payload, ensure_ascii=False)
 
 
