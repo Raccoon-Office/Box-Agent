@@ -51,7 +51,8 @@ def test_native_helper_rejects_invalid_arguments(monkeypatch, capsys, arguments)
         ("win32", False, False),
         ("darwin", True, True),
         ("darwin", False, False),
-        ("linux", True, False),
+        ("linux", True, True),
+        ("linux", False, False),
     ],
 )
 def test_runtime_entry_cold_acp_import_preserves_protocol_validation(

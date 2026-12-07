@@ -16,9 +16,7 @@ from ..config import derive_context_token_limit
 from ..retry import RetryConfig
 from ..schema import LLMProvider, LLMResponse, Message, StreamEvent
 from ..session_trace import emit_session_trace
-from .anthropic_client import AnthropicClient
 from .base import LLMClientBase, closing_llm_stream
-from .openai_client import OpenAIClient
 from .reasoning import ReasoningEffort, parse_reasoning_effort, parse_raccoon_thinking_level
 from .think_tag_splitter import split_inline_think, unwrap_think_tags
 from .token_estimator import estimate_text_tokens
@@ -221,6 +219,8 @@ class LLMClient:
         # Instantiate the appropriate client
         self._client: LLMClientBase
         if provider == LLMProvider.ANTHROPIC:
+            from .anthropic_client import AnthropicClient
+
             self._client = AnthropicClient(
                 api_key=api_key,
                 api_base=api_base,
@@ -233,6 +233,8 @@ class LLMClient:
                 max_request_body_bytes=max_request_body_bytes,
             )
         elif provider == LLMProvider.OPENAI:
+            from .openai_client import OpenAIClient
+
             self._client = OpenAIClient(
                 api_key=api_key,
                 api_base=api_base,
