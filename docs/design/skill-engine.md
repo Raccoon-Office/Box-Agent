@@ -8,6 +8,13 @@
 
 ## 1. 概念与职责
 
+Skill 正文中的脚本命令由 `SkillLoader` 展开路径。`node`、`python`、`python3` 和
+受管的 `"$BOX_AGENT_NODE"` / `"$BOX_AGENT_PYTHON"` 后紧接的现有 `scripts/...`
+文件（可带 `./` 或引号）会转换成带 shell 转义的绝对路径，因此命令可在任务目录执行。
+`"$env:BOX_AGENT_NODE"` / `"$env:BOX_AGENT_PYTHON"` 使用 PowerShell 字面量转义；
+其他上述形式使用 POSIX 转义。解释器变量及后续参数保持不变。缺失脚本、已有绝对路径
+和变量形式的脚本参数不在此规则中改写；这不是通用 shell 解析器，也不授予文件执行权限。
+
 | 概念 | 当前含义 | 不代表什么 |
 | --- | --- | --- |
 | 目录 | 已安装 Skill 的名称、简介、来源、可用状态和分页信息 | 模型已经读过正文 |

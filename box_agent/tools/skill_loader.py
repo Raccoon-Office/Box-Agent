@@ -915,6 +915,32 @@ class SkillLoader:
     def _process_skill_paths(self, content: str, skill_dir: Path) -> str:
         """Replace relative paths in skill content with absolute paths."""
         import re
+        import shlex
+
+        # Shell examples run in the task workspace, not in the Skill directory.
+        # Expand the script argument without changing the trusted interpreter
+        # variable, and quote the native path so spaces/metacharacters stay data.
+        def replace_script_command(match):
+            relative = match.group("quoted") or match.group("bare")
+            script = skill_dir / relative
+            if not script.is_file():
+                return match.group(0)
+            absolute = str(script.resolve())
+            interpreter = match.group("interpreter")
+            quoted = (
+                "'" + absolute.replace("'", "''") + "'"
+                if "$env:" in interpreter
+                else shlex.quote(absolute)
+            )
+            return interpreter + match.group("space") + quoted
+
+        command_pattern = (
+            r'(?<![\w/\\$-])(?P<interpreter>"\$(?:env:)?BOX_AGENT_(?:NODE|PYTHON)"|node|python3?)'
+            r'(?P<space>[ \t]+)'
+            r'''(?:(?P<quote>['"])(?P<quoted>(?:\./)?scripts/[^\r\n]+?)(?P=quote)'''
+            r'|(?P<bare>(?:\./)?scripts/[^\s\x60\x27";|&<>()]+))'
+        )
+        content = re.sub(command_pattern, replace_script_command, content)
 
         def replace_dir_path(match):
             prefix = match.group(1)
