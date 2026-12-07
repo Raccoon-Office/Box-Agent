@@ -195,10 +195,9 @@ async def test_slow_render_fingerprint_does_not_block_existing_peer_session(phas
 
         async def wait_for_hash_entry():
             # Wait for an explicit operation marker, never a guessed delay.
-            async with asyncio.timeout(5):
-                while not entered.is_file():
-                    assert process.returncode is None, probe.stderr_text
-                    await asyncio.sleep(0.01)
+            while not entered.is_file():
+                assert process.returncode is None, probe.stderr_text
+                await asyncio.sleep(0.01)
 
         try:
             await probe.initialize()
@@ -225,7 +224,7 @@ async def test_slow_render_fingerprint_does_not_block_existing_peer_session(phas
             await _send(process, probe._protocol, {
                 "jsonrpc": "2.0", "id": 900, "method": method, "params": params,
             })
-            await wait_for_hash_entry()
+            await asyncio.wait_for(wait_for_hash_entry(), 5)
             assert not release.exists()
             assert not (first_dir / ".soffice-ran").exists()
 
@@ -247,9 +246,13 @@ async def test_slow_render_fingerprint_does_not_block_existing_peer_session(phas
             # available while A is waiting on its independent file read.
             fresh_dir = root / "files/fresh-peer"
             fresh_dir.mkdir()
-            async with asyncio.timeout(3):
+
+            async def start_and_prompt_fresh_peer():
                 fresh = (await probe.request("session/new", session_params(fresh_dir)))["sessionId"]
                 fresh_result = await probe.session_prompt(fresh, "fixture:normal")
+                return fresh, fresh_result
+
+            fresh, fresh_result = await asyncio.wait_for(start_and_prompt_fresh_peer(), 3)
             assert fresh_result["stopReason"] == "end_turn"
             fresh_updates = [note for note in probe.drain_notifications()
                              if note.get("params", {}).get("sessionId") == fresh]
