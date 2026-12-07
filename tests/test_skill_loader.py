@@ -3,6 +3,11 @@ Test Skill Loader
 """
 
 import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -371,6 +376,83 @@ Run the script: python scripts/test_script.py
 
         # Check that script path is converted to absolute
         assert str(skill_dir / "scripts" / "test_script.py") in skill.content
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Executes POSIX shell quoting; PowerShell is checked separately")
+@pytest.mark.parametrize("interpreter", [
+    '"$BOX_AGENT_NODE"', '"$BOX_AGENT_PYTHON"', 'node', 'python', 'python3',
+])
+@pytest.mark.parametrize("argument", [
+    'scripts/check.py', "'scripts/check.py'", '"./scripts/check.py"',
+])
+def test_loaded_script_command_runs_from_task_directory(tmp_path, interpreter, argument):
+    skill_dir = tmp_path / "Application Support" / "O'Brien $HOME `literal`" / "ppt-fast"
+    (skill_dir / "scripts").mkdir(parents=True)
+    script = skill_dir / "scripts/check.py"
+    script.write_text('import sys; print(sys.argv[1])\n')
+    skill_file = skill_dir / "SKILL.md"
+    skill_file.write_text(
+        '---\nname: ppt-fast\ndescription: test\n---\n'
+        f'```bash\n{interpreter} {argument} --invocation\n```\n'
+    )
+    skill = SkillLoader(tmp_path).load_skill(skill_file)
+    assert skill is not None and not skill.broken
+    command = skill.content.splitlines()[1]
+    assert command.startswith(interpreter + " ")
+    # Use Python for the probe regardless of the documented interpreter; this
+    # exercises the generated shell argument without depending on a Node install.
+    executable_command = shlex.quote(sys.executable) + command[len(interpreter):]
+    task_dir = tmp_path / "task"
+    task_dir.mkdir()
+    result = subprocess.run(
+        ["bash", "-c", executable_command], cwd=task_dir,
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "--invocation"
+
+
+def test_managed_powershell_script_path_is_literal(tmp_path):
+    skill_dir = tmp_path / "O'Brien $HOME" / "ppt-fast"
+    (skill_dir / "scripts").mkdir(parents=True)
+    script = skill_dir / "scripts/check.js"
+    script.write_text("// check\n")
+    command = '& "$env:BOX_AGENT_NODE" scripts/check.js --invocation uuid'
+    output = SkillLoader(tmp_path)._process_skill_paths(command, skill_dir)
+    expected = "'" + str(script.resolve()).replace("'", "''") + "'"
+    assert output == '& "$env:BOX_AGENT_NODE" ' + expected + ' --invocation uuid'
+
+
+@pytest.mark.skipif(os.name == "nt" or not shutil.which("node"), reason="Requires POSIX Bash and Node")
+def test_managed_node_status_command_executes_with_quoted_script_filename(tmp_path):
+    skill_dir = tmp_path / "Application Support" / "ppt-fast"
+    (skill_dir / "scripts").mkdir(parents=True)
+    script = skill_dir / "scripts/native status.js"
+    script.write_text('console.log(JSON.stringify(process.argv.slice(2)));\n')
+    command = '"$BOX_AGENT_NODE" "scripts/native status.js" --invocation fresh-uuid'
+    output = SkillLoader(tmp_path)._process_skill_paths(command, skill_dir)
+    task_dir = tmp_path / "task"
+    task_dir.mkdir()
+    result = subprocess.run(
+        ["bash", "-c", output], cwd=task_dir,
+        env={**os.environ, "BOX_AGENT_NODE": shutil.which("node")},
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == ["--invocation", "fresh-uuid"]
+
+
+def test_script_expansion_preserves_missing_absolute_and_non_command_paths(tmp_path):
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts/check.js").write_text("// check\n")
+    content = '\n'.join([
+        '"$BOX_AGENT_NODE" scripts/missing.js',
+        '"$BOX_AGENT_NODE" /already/absolute/check.js',
+        '"$BOX_AGENT_NODE" "$SCRIPT_PATH"',
+        'mynode scripts/check.js',
+        'path/node scripts/check.js',
+    ])
+    assert SkillLoader(tmp_path)._process_skill_paths(content, tmp_path) == content
 
 
 def test_skill_to_prompt_includes_root_directory():
