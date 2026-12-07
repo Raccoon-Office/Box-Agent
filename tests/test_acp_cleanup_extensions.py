@@ -36,7 +36,7 @@ async def test_cleanup_extensions_and_force_close_use_real_sdk_wire_names():
             assert init["_meta"]["session_cancel_recovery"]["ping"] == 1
             assert (await probe.request("_session/ping", {"nonce": "wire-1"}))["nonce"] == "wire-1"
             session = await probe.session_new(cwd=str(files))
-            await probe.session_prompt(session, "normal", meta={"turn_id": "wire-turn"})
+            await probe.session_prompt(session, "normal", meta={"turnId": "wire-turn"})
             await probe.notify("session/cancel", {"sessionId": session})
             closed = await probe.request("session/close", {
                 "sessionId": session, "_meta": {"force": True, "turn_id": "wire-turn"},
@@ -139,7 +139,7 @@ async def test_old_cleanup_retry_survives_two_replacements_and_busy_new_turn(tmp
             assert repeated["status"] == "complete"
             assert host._sessions[session.session_id] is newest
         assert any(n.get("cleanup_failed") for n in notices)
-        assert {n["turn_id"] for n in notices if n.get("cleanup_complete")} == {"t1", "t2"}
+        assert {n["turnId"] for n in notices if n.get("cleanup_complete")} == {"t1", "t2"}
         with pytest.raises(RequestError):
             await host.ext_method("session/retry_cleanup", {
                 "sessionId": "foreign", "turn_id": "t1",

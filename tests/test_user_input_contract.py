@@ -176,6 +176,7 @@ async def test_injected_policy_reply_keeps_original_out_of_model_memory_and_comp
 ):
     import asyncio
     from box_agent.acp import _restored_user_source_text
+    from box_agent.acp.wire_fields import request_metadata
     from box_agent.context_input import DefaultContextEngine
     from box_agent.kernel.context_engine import _collect_earlier_user_texts
     from box_agent.memory import MemoryManager
@@ -193,9 +194,9 @@ async def test_injected_policy_reply_keeps_original_out_of_model_memory_and_comp
         raw = "Host-rendered supplement" if structured else rejected
         attachments = [link(tmp_path / "missing-secret.txt"),
                        {"type": "image", "mimeType": "image/png", "data": "invalid-base64"}]
-        meta = {"uiLanguage" if structured else "ui_language": language}
+        meta = {"uiLanguage": language}
         if structured:
-            meta["input_context"] = {"schemaVersion": 1, "userRequest": rejected}
+            meta["inputContext"] = {"schemaVersion": 1, "userRequest": rejected}
         params = {"sessionId": sid, "injectionId": "refused-supplement", "_meta": meta,
                   **({"prompt": [{"type": "text", "text": raw}, *attachments]} if structured else
                      {"text": raw, "resources": attachments})}
@@ -220,7 +221,7 @@ async def test_injected_policy_reply_keeps_original_out_of_model_memory_and_comp
                         message.input_facts["id"] == "refused-supplement")
         assert original.content == raw
         assert original.input_facts["context"] == UserInput(
-            tuple(params.get("prompt", [{"type": "text", "text": raw}, *attachments])), meta,
+            tuple(params.get("prompt", [{"type": "text", "text": raw}, *attachments])), request_metadata(meta),
         ).context
         assert original.input_facts["policy"]["local_reply"] == reply
         assert messages[messages.index(original) + 1].content == reply
@@ -303,7 +304,7 @@ async def test_input_policy_preserves_allowed_injections(tmp_path, injection_con
     try:
         await asyncio.wait_for(llm.started.wait(), 5)
         raw = "Historical blocked phrase. Current request is safe."
-        meta = ({"input_context": {"schemaVersion": 1, "userRequest": "Safe supplement"}}
+        meta = ({"inputContext": {"schemaVersion": 1, "userRequest": "Safe supplement"}}
                 if case == "unmatched_request" else {})
         receipt = await client.send_request("_inject", {"sessionId": session["sessionId"],
             "text": raw, "injectionId": "allowed-supplement", "_meta": meta})
@@ -365,7 +366,7 @@ async def test_follow_up_suggestions_use_accepted_request_after_refused_suppleme
     await client.send_request("initialize", {"protocolVersion": 1, "clientCapabilities": {},
         "_meta": {"input_policy": INPUT_POLICY}})
     session = await client.send_request("session/new", {"cwd": str(tmp_path), "mcpServers": [],
-        "_meta": {"follow_up_suggestions": True}})
+        "_meta": {"followUpSuggestions": True}})
     accepted = "Prepare the accepted report."
     running = asyncio.create_task(client.send_request("session/prompt", {"sessionId": session["sessionId"],
         "prompt": [{"type": "text", "text": accepted}]}))
@@ -391,7 +392,7 @@ async def test_follow_up_suggestions_use_accepted_request_after_refused_suppleme
 async def test_refused_injection_receipts_survive_cancellation_and_restart(tmp_path, method):
     params = {"injectionId": "refused-receipt", "prompt": [
         {"type": "text", "text": "blocked phrase"}, link(tmp_path / "never-created.txt")],
-        "_meta": {"ui_language": "en"}}
+        "_meta": {"uiLanguage": "en"}}
     llm = CaptureLLM()
     host = adapter(tmp_path, llm)
     try:

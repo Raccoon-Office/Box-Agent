@@ -2100,7 +2100,7 @@ async def test_input_policy_rejects_original_text_without_retaining_it_as_skill_
     accepted = "Remember that I prefer CSV reports."
     await client.send_request("session/prompt", {
         "sessionId": sid, "prompt": [{"type": "text", "text": accepted}],
-        "_meta": {"turn_id": "accepted"},
+        "_meta": {"turnId": "accepted"},
     })
     attachment = tmp_path / "refused.txt"
     attachment.write_text("temporary attachment", encoding="utf-8")
@@ -2109,7 +2109,7 @@ async def test_input_policy_rejects_original_text_without_retaining_it_as_skill_
         "prompt": [{"type": "text", "text": blocked_text},
                    {"type": "resource_link", "uri": attachment.as_uri(),
                     "name": attachment.name, "mimeType": "text/plain"}],
-        "_meta": {"turn_id": "refused"},
+        "_meta": {"turnId": "refused"},
     })
     assert response["stopReason"] == "end_turn"
     assert llm.calls == 1
@@ -2126,7 +2126,7 @@ async def test_input_policy_rejects_original_text_without_retaining_it_as_skill_
     attachment.unlink()
     response = await client.send_request("session/prompt", {
         "sessionId": sid, "prompt": [{"type": "text", "text": "Summarize sales data."}],
-        "_meta": {"turn_id": "followup"},
+        "_meta": {"turnId": "followup"},
     })
     assert response["stopReason"] == "end_turn"
     assert llm.calls == 2
@@ -2145,6 +2145,7 @@ async def test_input_policy_skips_attachment_reads_and_keeps_prompt_receipts(
     tmp_path, monkeypatch, policy_connection, attachment_kind, structured,
 ):
     from box_agent.api import UserInput
+    from box_agent.acp.wire_fields import request_metadata
 
     host, llm, client = policy_connection
     await client.send_request("initialize", {
@@ -2167,9 +2168,9 @@ async def test_input_policy_skips_attachment_reads_and_keeps_prompt_receipts(
 
     monkeypatch.setattr(Path, "open", record_open)
     text = "Host-rendered request" if structured else "blocked phrase"
-    meta = {"turn_id": "refused-resource"}
+    meta = {"turnId": "refused-resource"}
     if structured:
-        meta["input_context"] = {"schemaVersion": 1, "userRequest": "blocked phrase"}
+        meta["inputContext"] = {"schemaVersion": 1, "userRequest": "blocked phrase"}
     prompt = [{"type": "text", "text": text},
               {"type": "resource_link", "uri": attachment.as_uri(),
                "name": attachment.name, "mimeType": "text/plain"}]
@@ -2193,12 +2194,12 @@ async def test_input_policy_skips_attachment_reads_and_keeps_prompt_receipts(
     assert original.content == text
     assert original.input_facts["policy"]["local_reply"] == "本地拒答"
     assert original.input_facts["blocks"] == [prompt[0]]
-    submitted = UserInput(tuple(prompt), meta, "refused-resource")
+    submitted = UserInput(tuple(prompt), request_metadata(meta), "refused-resource")
     assert original.input_facts["context"] == submitted.context
     assert original.input_facts["fingerprint"] == submitted.fingerprint()
     assert messages[-1].content == "本地拒答"
     assert store.has_committed_input("refused-resource")
-    assert response["_meta"]["history_revision_id"] == store.current_revision()
+    assert response["_meta"]["historyRevisionId"] == store.current_revision()
     if attachment_kind == "existing":
         attachment.unlink()
     with pytest.raises(RequestError) as duplicate:
@@ -2235,7 +2236,7 @@ async def test_input_policy_preserves_attachment_validation(tmp_path, policy_con
     attachment = tmp_path / "missing.txt"
     with pytest.raises(RequestError) as invalid:
         await client.send_request("session/prompt", {
-            "sessionId": session["sessionId"], "_meta": {"turn_id": "invalid-resource"},
+            "sessionId": session["sessionId"], "_meta": {"turnId": "invalid-resource"},
             "prompt": [{"type": "text", "text": "hello" if case == "unmatched" else "blocked phrase"},
                        {"type": "resource_link", "uri": attachment.as_uri(),
                         "name": attachment.name, "mimeType": "text/plain"}],
@@ -2265,14 +2266,14 @@ async def test_input_policy_checks_structured_user_request_without_matching_host
         session = await host.new_session(str(tmp_path))
         response = await host.prompt(
             session.session_id, [text_block(rendered)],
-            input_context={"schemaVersion": 1, "userRequest": "hello"},
+            inputContext={"schemaVersion": 1, "userRequest": "hello"},
         )
         assert response.stop_reason == "end_turn"
         assert llm.calls == 1
         assert host._sessions[session.session_id].source_text == "hello"
         response = await host.prompt(
             session.session_id, [text_block("Host-rendered request")],
-            input_context={"schemaVersion": 1, "userRequest": "blocked phrase"},
+            inputContext={"schemaVersion": 1, "userRequest": "blocked phrase"},
         )
         assert response.stop_reason == "end_turn"
         assert llm.calls == 1

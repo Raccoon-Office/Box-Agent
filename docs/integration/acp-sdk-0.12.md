@@ -92,7 +92,7 @@ Agent 最多保留最近使用的 8 个可回收空闲会话，回收时释放�
 
 SDK 自动去掉一个前导下划线；回调名不要再加 `_`。这两个扩展不经过 `_bound_session` 或活跃轮 busy 检查。ping 不执行模型、工具、文件读写或会话恢复。retry 只访问原 `(sessionId, turn_id)` 及宿主身份的退役记录；并发重复调用共用一次有界尝试，不访问新轮。未知或非所属记录返回 `UNKNOWN_CANCELLED_TURN`。未完成记录不因新轮建立而删除，完成后仅保留有上限的轻量回执。
 
-`cancelled` 表示逻辑执行结束；`cleanup_pending: true` 仍需保护旧资源可能写入的文件。后续 `session_info_update._meta` 带 `turn_id` 和 `cleanup_complete: true`，或 `cleanup_failed: true, cleanup_retryable: true, cleanup_error_code: RESOURCE_CLEANUP_UNCONFIRMED`。清理失败落入已有诊断日志，不写已关闭的 Session Log。完成状态不能被迟到的 pending/failed 撤销；宿主按来源 child/启动代次、会话、轮次核对。未声明能力时不发送新扩展，不把不支持方法当成共享进程故障。
+`cancelled` 表示逻辑执行结束；`cleanup_pending: true` 仍需保护旧资源可能写入的文件。后续 `session_info_update._meta` 带 `turnId` 和 `cleanup_complete: true`，或 `cleanup_failed: true, cleanup_retryable: true, cleanup_error_code: RESOURCE_CLEANUP_UNCONFIRMED`。清理失败落入已有诊断日志，不写已关闭的 Session Log。完成状态不能被迟到的 pending/failed 撤销；宿主按来源 child/启动代次、会话、轮次核对。未声明能力时不发送新扩展，不把不支持方法当成共享进程故障。
 
 旧连接已退役时，可在新连接恢复聊天绑定；文件保护另行等待资源退出确认。POSIX 的 Bash、Python 工具可建立独立进程组，因此 Agent 本体或其进程组退出不能单独证明这些工具退出。缺少完整证据时保留旧 writer 的文件保护；Windows 外层 Job 的成员全部退出可作为完整进程树证据。迟到的旧进程确认只作用于该进程拥有的记录。
 首轮标题生成任务完成后，会话才可参与空闲回收。设备委派发送超时、结果未知且无在途请求时，会话可以回收。同一 Agent 连接中的迟到设备回执可以重新打开原日志，父轮自然结束时仍沿用发起该委派的组织处理续跑。

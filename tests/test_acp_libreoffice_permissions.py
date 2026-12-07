@@ -69,9 +69,9 @@ async def test_render_tool_permission_preserves_document_scope_and_peer_session(
 
         async def session(cwd):
             return await probe.session_new(cwd=str(cwd), meta={
-                "permission_mode": "default",
-                "filesystem_policy": {"filesystem_scope": "session_workspace",
-                                      "session_workspace_root": str(cwd), "allowed_directories": []},
+                "permissionMode": "default",
+                "filesystemPolicy": {"filesystemScope": "session_workspace",
+                                      "sessionWorkspaceRoot": str(cwd), "allowedDirectories": []},
             })
 
         try:
@@ -176,9 +176,9 @@ async def test_slow_render_fingerprint_does_not_block_existing_peer_session(phas
 
         def session_params(cwd):
             return {"cwd": str(cwd), "mcpServers": [], "_meta": {
-                "permission_mode": "default",
-                "filesystem_policy": {"filesystem_scope": "session_workspace",
-                                      "session_workspace_root": str(cwd), "allowed_directories": []},
+                "permissionMode": "default",
+                "filesystemPolicy": {"filesystemScope": "session_workspace",
+                                      "sessionWorkspaceRoot": str(cwd), "allowedDirectories": []},
             }}
 
         async def read_until_response(request_id):

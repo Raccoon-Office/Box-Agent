@@ -117,13 +117,13 @@ async def test_refused_edit_returns_revision_for_next_edit(tmp_path, with_missin
                                       "name": attachment.name, "mimeType": "text/plain"})
         refused = await host.prompt(**revised)
         assert refused.stop_reason == "end_turn"
-        assert refused.field_meta["history_revision_id"] == "t2"
+        assert refused.field_meta["historyRevisionId"] == "t2"
         assert len(llm.requests) == 1
 
         result = await host.prompt(**acp_params(request(
-            session, "updated-question", "t3", edit("t2", refused.field_meta["history_revision_id"]),
+            session, "updated-question", "t3", edit("t2", refused.field_meta["historyRevisionId"]),
         )))
-        assert result.field_meta["history_revision_id"] == "t3"
+        assert result.field_meta["historyRevisionId"] == "t3"
         assert len(llm.requests) == 2
         assert "updated-question" in str(llm.requests[-1])
         assert "blocked phrase" not in str(llm.requests[-1])

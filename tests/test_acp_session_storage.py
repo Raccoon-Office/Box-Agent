@@ -899,7 +899,7 @@ async def test_refused_input_survives_restart_without_entering_restored_sources(
     host = adapter(tmp_path, llm)
     try:
         await host.initialize(1, input_policy=policy)
-        session = await host.new_session(str(tmp_path), session_id="refused-history")
+        session = await host.new_session(str(tmp_path))
         if accepted:
             await host.prompt(**acp_params(request(session, accepted, "accepted")))
         calls = len(llm.requests)
@@ -932,7 +932,7 @@ async def test_refused_input_survives_restart_without_entering_restored_sources(
         assert state.source_text == accepted
         env = state.agent.tools["bash"]._subprocess_env
         assert base64.b64decode(env.get("BOX_AGENT_SOURCE_TEXT_B64", "")).decode() == accepted
-        await restored.prompt(session.session_id, [{"type": "text", "text": "Continue with the report."}], turn_id="followup")
+        await restored.prompt(session.session_id, [{"type": "text", "text": "Continue with the report."}], turnId="followup")
         assert len(llm.requests) == calls + 1
         assert "blocked phrase" not in str(llm.requests[-1])
     finally:

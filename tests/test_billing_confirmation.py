@@ -267,7 +267,7 @@ async def test_acp_hosted_image_http_requests_overlap_after_approval(tmp_path, m
         request = kwargs["tool_call"]
         prompt = prompts[len(permission_ids)]
         permission_ids.append(request.tool_call_id)
-        assert request.raw_input["requested_scope"] == "image_generation"
+        assert request.raw_input["requestedScope"] == "image_generation"
         if prompt == waiting:
             last_check.set()
             try:
