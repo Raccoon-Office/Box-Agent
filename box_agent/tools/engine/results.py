@@ -192,7 +192,13 @@ def process_tool_result(
         )
         if model_content == visible_content:
             # Client refs and the stored raw payload stay complete.
-            model_content = _compact_web_search_model_content(model_content)
+            model_content = _compact_web_search_model_content(
+                model_content,
+                save_full=lambda text: pipeline_input.result_storage.save_full_result(
+                    text, pipeline_input.tool_call_id,
+                    session_id=pipeline_input.session_id, label="full",
+                ),
+            )
         # Delivery can replace the JSON or append a file receipt to it.
         if pipeline_input.user_visible:
             web_search_payload = _web_search_payload_for_delivery(visible_content)

@@ -6,6 +6,8 @@ import hashlib
 import json
 import logging
 import re
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Final
 from urllib.parse import urlsplit
 
@@ -306,8 +308,16 @@ _WEB_SEARCH_PASSAGE_KEYS: Final[tuple[str, ...]] = ("Summary", "summary", "Snipp
 _WEB_SEARCH_MODEL_PAGE_BODY_CHARS: Final[int] = 300
 
 
-def _compact_web_search_model_content(model_content: str) -> str:
-    """Shorten per-result page bodies in the model's copy of a search result."""
+def _compact_web_search_model_content(
+    model_content: str,
+    save_full: Callable[[str], Path | None] | None = None,
+) -> str:
+    """Shorten per-result page bodies in the model's copy of a search result.
+
+    ``save_full`` stores the complete result when something is cut, so the
+    model can read omitted text from that file even when web_extract is
+    disabled, fails, or summarises a long page.
+    """
     try:
         payload = json.loads(model_content)
     except (json.JSONDecodeError, TypeError):
@@ -334,14 +344,26 @@ def _compact_web_search_model_content(model_content: str) -> str:
         return model_content
     payload = _with_filtered_search_items(payload, compacted)
     if isinstance(payload, dict):
-        payload = {
-            **payload,
-            "ExcerptNotice": (
-                "Each result's page body (Content) is excerpted; its Summary/Snippet is complete. "
+        full_path: Path | None = None
+        if save_full is not None:
+            try:
+                full_path = save_full(model_content)
+            except Exception:  # Saving is best-effort; the excerpt stays usable.
+                _log.warning("web_search full result save failed", exc_info=True)
+        notice = "Each result's page body (Content) is excerpted; its Summary/Snippet is complete. "
+        if full_path is not None:
+            notice += (
+                f"The complete result, with every page body, is saved at {full_path}. "
+                "Before relying on a figure, date or quotation that is not visible here, read the "
+                "fields you need from that file (search it or read a bounded range; do not print "
+                "the whole file), or read the result URL with a page-read tool such as web_extract."
+            )
+        else:
+            notice += (
                 "Read the result URL with a page-read tool such as web_extract before relying on "
                 "a figure, date or quotation that is not visible here."
-            ),
-        }
+            )
+        payload = {**payload, "ExcerptNotice": notice}
     return json.dumps(payload, ensure_ascii=False)
 
 

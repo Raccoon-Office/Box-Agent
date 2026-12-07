@@ -315,6 +315,15 @@ class ToolResultStorage:
     def initialize_history(self, messages: list[Message]) -> None:
         """Compatibility hook for store plugins. Freshness follows the message order."""
 
+    def save_full_result(self, text: str, tool_call_id: str, *, session_id: str, label: str) -> Path | None:
+        """Save a complete result whose model copy omits parts, for on-demand reads."""
+        session = _safe_path_segment(session_id or self._default_session_id, "local")
+        identifier = _safe_path_segment(f"{tool_call_id}-{label}", "tool-result")
+        try:
+            return _save_result_text(self.root_dir / session / "tool-results" / f"{identifier}.json", text)
+        except OSError:
+            return None
+
     def prepare_delivery(
         self,
         *,
