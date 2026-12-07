@@ -148,6 +148,19 @@ B 在 ACP `initialize` 的 `params._meta.deviceApprovalRelay` 传 `true`。云 H
 | 用户点击云端 Stop | 云端以点击时的父轮 ID 发 `_device/cancel_turn`。桌面收到的取消是 `session.cancel`，只操作指定设备、会话和子轮。若正处于异步准备阶段，也须挡住随后发送的 ACP prompt |
 | 产物和历史 | 文件上报使用 `result.artifactRefs`。首轮本机委派输入的 `source` 为 `runtime`，人工补答为 `user`。云父轮以 `device/wake` 记录待消费的结果批次，以 `device/wake_started` 记录该轮已接纳，组装模型请求时生成指令。恢复和游标回放保留该轮的助手输出和工具结果，界面没有对应的用户气泡 |
 
+## 委派卡片最新状态接入
+
+Box-Agent 新增可选 `_session/device_state_update`。本节是桌面配合事项，桌面实现不在本仓库内；后端持久化及历史返回也须配套上线。完整字段和报文见[委派卡片状态同步 v1](DEVICE_DELEGATION_BACKEND_HANDOFF_CN.md#委派卡片状态同步-v1)。
+
+1. 在支持的云会话 new/load/resume 元数据中传 `device:{version:1,stateUpdates:1}`，并检查回执 `_meta.capabilities.deviceStateUpdateVersions`。旧 Box 或未接入的后端保持旧工具快照展示，不应仅因缺少新协议而阻止对话。
+2. 接收通知后，以云会话、operationId 和 `(deviceId, sessionId, turnId)` 定位原委派卡片，归属 `update.parentTurnId`，不能归入当前正在输出的父轮。已有卡片尚无 operationId 时可用完整三元身份关联原 start/send 回执，不能只用子会话 ID。
+3. 实时通知和后端历史返回共用同一个 reducer。按 `revision` 合并新协议完整快照；同版本幂等，旧版本不得覆盖新版本，缺失的 approval 必须清除。保留设备 seq 与终态不倒退规则。新协议的 revision 和旧工具快照的 seq 是两种序号，不能直接比较；更高设备 seq 的旧查询可作为兼容观测，但不能清除新协议中的审批处理记录。
+4. 任务状态和审批处理结果分开展示：有当前未处理审批时显示“等待授权”；拒绝一次读取后收到 running，显示“执行中”，以 `approvalDecision` 补充本次拒绝；收到任务终态后显示真实结果。`deliveryStatus:pending` 不能冒充执行端已应用，`applied` 才是确认。同一审批已 applied、但下一条设备状态尚未到达时，显示“已处理，等待设备更新”，不要继续要求用户授权，也不要推断任务已经 running。已应用旧审批但正在等待新的 approvalRequestId 时，仍须展示新审批；仅点击按钮不能把整个任务写成“已拒绝”。kind 为 reject_once/reject_always 才按拒绝解释，自定义 optionId 和缺少 kind 的旧记录不能靠字符串猜测。
+5. 关闭会话、重启客户端或换设备后，从后端历史恢复状态；Box 的 load/resume 回放用于同步和补齐。历史编辑结束后也会补发仍有效任务的最新状态，发送失败会后台重试，因此可能收到重复通知。`replay:true` 不降低状态优先级；不存在全量列表结束标记，不得因暂未收到某项快照就删除卡片。切换历史分支时按父轮可见性及 historyRevisionId 丢弃失效卡片。
+6. 遇到 `statusOnly:true` 时仅显示允许公开的最小状态，清除原有审批详情；不要从旧工具结果补回被撤销的内容。通知不含任务正文或产物内容，继续使用现有结果及取件路径。
+
+新增可见文案需遵循客户端简体中文、英文、日文及主题规范。验收至少覆盖：读取拒绝但任务继续、随后成功/失败、连续审批、Windows 等待超时后晚到结果、父轮已结束、另一台设备重开、重复/乱序、旧工具快照兼容和历史编辑。只更新点击窗口的内存状态不算完成。
+
 ## 5. 联调与验收
 
 1. **桌面基础响应**。在已安装该分支依赖的 `apps/office-desktop` 运行 `pnpm desktop:test:device`。核对账号切换、待答、拒绝/过期审批、取消期间无额外 ACP prompt，以及同账号跨云会话续发空闲 C 和向运行中的 C 注入补充消息；补充消息的成功回执须晚于实际注入，旧轮结果和事件仍回旧父会话。覆盖有执行授权时跨父会话精确取消、跨账号或缺授权时拒绝、其他忙碌状态返回 `SESSION_BUSY`。桌面显示名、通知和历史页用真实登录账号验收。

@@ -251,6 +251,87 @@ Box-Agent 发出的每条 `session/update` 用 `params.sessionId` 标识正在�
 
 注册回执及事件的 `recorded:true` 是逐跳确认。审批经标准 `session/request_permission` 向观看端请求决定，再经 `_device/request` 下发执行端；两段 JSON-RPC 各自配对。审批等待与点击均不另开模型轮。父轮已经自然结束时，子任务终态由云 Harness 决定是否触发续跑。
 
+## 委派卡片状态同步 v1
+
+本节为 Box-Agent 新增的可选输出协议。Box-Agent 负责从 Session Log 的已确认委派记录生成快照；后端和桌面的接入仍需分别实现，不能将本节视为已上线的整链能力。
+
+### 协商与报文
+
+支持设备委派的会话在 new/load/resume 回执的 `_meta.capabilities.deviceStateUpdateVersions` 中声明 `[1]`。宿主在创建或恢复时传入以下元数据，才启用通知；未传、类型错误或未知版本均保持旧行为，不影响委派执行：
+
+```json
+{"device":{"version":1,"stateUpdates":1}}
+```
+
+运行中 resume 可以显式更新该订阅；省略 `device` 时保留当前订阅。冷恢复需再次传入。通知由 Box-Agent 发往宿主，方法为 `_session/device_state_update`，没有 RPC id，也不要求业务 ACK：
+
+```json
+{
+  "jsonrpc":"2.0",
+  "method":"_session/device_state_update",
+  "params":{
+    "version":1,
+    "sessionId":"cloud-1",
+    "_meta":{"turnId":"parent-original","historyRevisionId":"initial","replay":false},
+    "update":{
+      "operationId":"start-01",
+      "parentTurnId":"parent-original",
+      "deviceId":"installation-a",
+      "sessionId":"local-01",
+      "turnId":"child-turn-01",
+      "seq":3,
+      "revision":128,
+      "status":"running",
+      "complete":false,
+      "approvalDecision":{
+        "approvalRequestId":"approval-01",
+        "outcome":"selected",
+        "optionId":"reject-file",
+        "kind":"reject_once",
+        "deliveryStatus":"applied"
+      }
+    }
+  }
+}
+```
+
+顶层 `sessionId` 是云父会话，仍按现有路由映射到业务会话 ID；`update.sessionId/turnId` 是设备子轮，不得递归替换。`_meta.turnId` 与 `update.parentTurnId` 指向原派发父轮，即使该轮已经结束、当前正在运行另一个父轮，也不改绑。
+
+| 字段 | 语义 |
+| --- | --- |
+| `operationId` + 三个子轮身份字段 | 原 start/send 的关联身份；通知只覆盖已绑定子轮，尚无完整身份的派发中、投递未知或拒单仍由旧工具结果展示 |
+| `status` / `complete` | `accepted/running/waiting_approval/waiting_input/succeeded/failed/cancelled/interrupted`；`complete` 仅表示终态，不表示成功 |
+| `seq` | 执行设备序号，不因云端审批选择、通知重试或回放而递增 |
+| `revision` | 云 Session Log 中对应 `device/state` 记录的持久序号；按同一云会话及 operation 比较，可能跳号，重启不归零。审批事实可在相同设备 seq 下得到更高 revision |
+| `approval` | 当前审批描述，沿用已有 `approvalRequestId/title/expiresAt/options`；不再等待该审批时从完整快照中移除 |
+| `approvalDecision` | 最近一次云端记录的用户选择，与任务状态独立。`outcome` 为 `selected/cancelled`；selected 带 `optionId`，新记录带 ACP option `kind`。不能假设自定义 optionId 的文字就是决定语义 |
+| `approvalDecision.deliveryStatus` | `pending` 仅代表选择已持久化、应用结果未确认；`applied` 表示执行端明确回了 `applied:true`。后续 running 可能先于该回执到达，不能提前伪造 applied |
+| `deliveryStatus` | 可选的产物交付状态，不能覆盖任务本身的终态 |
+| `statusOnly` | 授权撤销等场景下的最小终态；此时不附带审批或其他内容 |
+
+快照不包含工具参数、结果正文、内部乱序缓冲、授权/取消控制字段等。旧日志可能只有 optionId，没有 kind；不要把未知旧 optionId 猜成允许或拒绝。执行设备本地处理、过期等未通过云端记录的决定，可能只有任务状态变化而没有 `approvalDecision`，不能据此编造拒绝记录。
+
+### 发送、恢复与顺序
+
+- 每次公开状态变化，先写入并 flush Session Log，再异步发送；无需模型再次调用 get/wait，也不需要启动一个模型轮。
+- 只发布已通过身份、顺序校验的状态。乱序缓冲中的未来终态不会提前显示；旧事件不能使终态倒退。相同 operation 的待发送状态合并为最新快照，**此通知不是每一次状态变化的审计流水**。
+- load、冷 resume、运行中 resume，以及带游标的历史回放，会补发当前有效历史中的最新快照，`_meta.replay:true`。游标回放也包含游标之前发起但仍需更新的有效委派。不会为此执行设备工具、重发审批或调用模型；正常 resume 原有的恢复执行策略仍独立生效。
+- 回放的 `revision` 来自已有日志，不因为回放本身增加。已从有效历史移除的委派不再发布；人工 Stop 仍保留该任务的真实晚到状态，不因停止自动唤醒而隐藏它。
+- 历史编辑期间暂缓卡片通知，设备事件仍按原规则落日志并回执。编辑结束、有效历史协调完成后，异步补发保留任务的最新快照（`replay:true`，使用当前 `historyRevisionId`）；被删除的任务不补发。提交历史修订前失败的编辑也会补发原历史的状态；若修订已提交但运行时恢复失败，则等会话成功 load/resume 后再恢复通知。
+- 消费者应按身份合并完整快照，以 revision 去重并拒绝回退；缺失的可选字段代表清除，不能深合并保留旧 approval。不要用 replay 标记降低快照优先级，也不能用“本次没收到某任务”推断删除；历史分支切换需结合原父轮可见性和 historyRevisionId。
+- 单次通知发送上限 5 秒；发送失败不会撤销事件收件 ACK 或阻塞其他会话。每个 operation 最多保留一项待发标记，失败任务移到队尾，保留同任务的新状态和其他任务的待发项。发送循环从 0.25 秒开始指数退避，间隔最高 8 秒，发送成功后重置退避；每次尝试重新读取最新有效快照。会话保持开启且订阅有效时持续重试，无需新的设备事件或人工 resume。通知可能重复，消费者须按身份及 revision 幂等处理。
+- 恢复接口等待发送有 5 秒预算；预算耗尽后后台仍继续重试，回执不代表所有快照已投递。历史编辑后的补发不等待发送完成。关闭会话会取消发送与退避任务；重启后的待发状态由 Session Log 在 load/resume 时重建。本协议没有业务 ACK，传输调用成功不等于后端数据库已提交，后端仍必须持久化并保证存储消费可重试。
+
+### 后端配合项（本仓库未实现）
+
+1. 复用现有 Agent 扩展通知转发与顶层会话 ID 映射。客户端 `_device/event` 只是设备到 Box 的输入；Redis stdin 中转记录及其 recorded 回执都不是卡片历史。
+2. 在存储消费者中显式处理 `_session/device_state_update`。现有 `StorageHook.AgentNotifyExtension` 只专门处理父轮 `_session/state_update`，其他扩展即使能转发也不会自动落库。
+3. 按已认证账号、云会话、原父轮、operation 和子轮身份，幂等保存最新公开快照。以 revision 防止重复或旧事件覆盖；允许父轮完成后更新，不能要求它仍是 active turn。不要通过伪造模型输出或改写旧工具结果完成持久化。
+4. 历史 messages 接口返回与可见父轮关联的最新状态；可评估使用专用历史项，或独立状态集合。状态应在数据库提交后才推进存储消费者 ACK，数据库失败需保持可重试。保留账号、历史分支、归档与删除边界。
+5. 新后端兼容未知可选字段与旧 Box/客户端。后端和客户端均具备接入能力后再开启 stateUpdates。已有会话由 Box load/resume 从日志补发；若仅剩旧工具快照而没有新状态来源，只能标注最后观测状态，不能根据文本猜测终态。
+
+验收覆盖：拒绝读取后继续运行/随后成功或失败、下一项审批、等待超时后晚到终态、父轮结束/Stop 后的通知、跨父轮不串卡、重复/乱序、重启与换设备、历史编辑，以及授权撤销的 statusOnly。桌面展示规则见[客户端交接](DEVICE_DELEGATION_CLIENT_HANDOFF_CN.md#委派卡片最新状态接入)。
+
 ## 3. 可靠投递和隔离
 
 | 生产场景 | 2c 要实现的行为 |

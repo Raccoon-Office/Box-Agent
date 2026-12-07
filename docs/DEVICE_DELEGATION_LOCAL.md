@@ -76,6 +76,49 @@ The parent durably records accepted events in Session Log before returning `{"re
 
 Recovery restores delegation identities, parent turn associations, stop intent, latest sequence, status, and cancellation request identities from Session Log when the session is reopened with the capability enabled. Recovery keeps device start requests out of replay and can schedule pending cloud wake intents. A start acceptance that arrives after its parent stopped triggers cancellation of the original child turn; it cannot target a later child turn.
 
+### Optional host card state updates
+
+New/load/resume responses for device-enabled sessions advertise
+`_meta.capabilities.deviceStateUpdateVersions: [1]`. Opt in with
+`_meta.device: {"version":1,"stateUpdates":1}` to receive the additive
+`_session/device_state_update` notification. Omitted, malformed or unsupported
+versions retain the previous behavior. This notification does not replace
+device-to-parent `_device/event` requests or their receipts.
+
+The notification contains a full public `update` snapshot with the original
+`parentTurnId`, `operationId`, device/child identity, device `seq`, durable
+`revision`, task `status`, `complete`, and optional approval/decision information.
+It excludes task arguments, result contents and internal buffers. Only bound
+child operations are published. The cloud log revision orders approval changes
+that share a device sequence; do not increment device seq for a cloud-side click.
+Applied permission decisions do not imply that the task failed or finished.
+
+Snapshots publish after durable writes, without another model/tool call.
+Pending sends coalesce by operation. Load and resume, including running resume
+and cursor replay, resend effective latest snapshots with `_meta.replay:true`
+and their saved revisions. Historical parent ownership is retained, and removed
+history operations are excluded. A stopped parent's late terminal state remains
+visible even when automatic model continuation is suppressed.
+History edits temporarily suppress notifications; after reconciliation, retained
+cards are queued again with the current history revision. Removed operations stay
+excluded. An edit failing before its revision commits republishes the unchanged
+history; a failed runtime restoration after commit requires successful load/resume.
+
+Each send and the recovery wait are bounded to five seconds. Failed sends retain
+the latest state per operation and move that operation behind other queued cards.
+The sender retries with exponential backoff from 0.25 seconds up to 8 seconds,
+resetting the delay after a successful send. Retries read fresh effective snapshots
+and continue in the background while the session and subscription remain active,
+even after the recovery wait expires. Closing the session cancels sends and backoff;
+load/resume reconstructs snapshots from Session Log. Consumers must handle duplicate
+notifications. There is no business ACK, so transport success does not prove database
+commit. The backend must
+persist these notifications and expose them in history: generic extension
+forwarding alone does not provide durable card recovery. Backend and desktop
+changes are separate deliverables. See the [wire contract and backend checklist](
+DEVICE_DELEGATION_BACKEND_HANDOFF_CN.md#委派卡片状态同步-v1) and
+[desktop checklist](DEVICE_DELEGATION_CLIENT_HANDOFF_CN.md#委派卡片最新状态接入).
+
 ### Routing in Box-Agent and the independent mock
 
 Only cross-device discovery (`list`) produces a business result at the router. The destination desktop answers all other tool operations. The router retains authorization, routing and per-hop event receipts. A caller that already has a cloudFileRef can use it directly.

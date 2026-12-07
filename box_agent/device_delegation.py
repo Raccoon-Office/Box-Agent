@@ -60,6 +60,9 @@ RPC_TIMEOUT_SECONDS = 10
 CANCEL_RETRY_INITIAL_SECONDS = 0.25
 CANCEL_RETRY_MAX_SECONDS = 8
 CANCEL_RETRY_CONCURRENCY = 4
+STATE_UPDATE_TIMEOUT_SECONDS = 5
+STATE_UPDATE_RETRY_INITIAL_SECONDS = 0.25
+STATE_UPDATE_RETRY_MAX_SECONDS = 8
 IDENTITY_FIELDS = ("deviceId", "sessionId", "turnId")
 SNAPSHOT_FIELDS = (*IDENTITY_FIELDS, "status", "seq", "deviceOnline", "source",
                    "observedAt", "stale", "currentStatus", "deliveryStatus", "approval", "inputRequest")
@@ -355,11 +358,18 @@ class DeviceDelegations:
         turn_id: Callable[[], str], session_log: SessionLog | None = None, *,
         cwd: str | None = None,
         ask_permission: Callable[[str, str, dict], Awaitable[str | None]] | None = None,
+        notify_state: Callable[[dict[str, Any], bool], Awaitable[None]] | None = None,
     ) -> None:
         self.session_id = session_id
         self.workspace_id = cloud_workspace_id(cwd)
         self.request = request
         self.ask_permission = ask_permission
+        self.notify_state = notify_state
+        self._state_revisions: dict[str, int] = {}
+        # Coalesce by operation: a slow host must not accumulate every progress frame.
+        self._state_updates: dict[str, bool] = {}
+        self._state_update_task: asyncio.Task | None = None
+        self._record_sequence = -1
         self.grant_turn = ""
         self.source_device_id = ""
         self.ask_grant: Callable[[str, str, str], Awaitable[bool]] | None = None
@@ -397,12 +407,14 @@ class DeviceDelegations:
         self.recovery_wakes: set[str] = set()
         if session_log:
             events = session_log.events
-            for item in events:
+            for index, item in enumerate(events):
+                self._record_sequence = item.get("seq", index)
                 if item["type"] == "device/state":
                     data = item["data"]
                     record = deepcopy(data)
                     record["status"] = canonical_status(record["status"])
                     self._index_record(record)
+                    self._state_revisions[record["operationId"]] = self._record_sequence
                 elif item["type"] == "device/offered":
                     self.offered[item["data"]["digest"]] = item["data"]["targets"]
                 elif item["type"] == "device/ended":
@@ -502,10 +514,13 @@ class DeviceDelegations:
                 self.superseded_wakes.add(predecessor)
                 self.recovery_wakes.add(data["turnId"])
 
-    def _record(self, kind: str, data: dict[str, Any]) -> None:
+    def _record(self, kind: str, data: dict[str, Any]) -> int:
+        event = None
         if self.log:
-            self.log.append(kind, deepcopy(data), ignorable=True)
+            event = self.log.append(kind, deepcopy(data), ignorable=True)
             self.log.flush()
+        self._record_sequence = event["seq"] if event is not None else self._record_sequence + 1
+        return self._record_sequence
 
     def end(self, turn: str) -> None:
         if turn and turn not in self.stopped_turns and turn not in self.ended_turns:
@@ -683,8 +698,94 @@ class DeviceDelegations:
         return (*injections, injection)
 
     def save(self, record: dict[str, Any]) -> None:
-        self._record("device/state", record)
+        op = record["operationId"]
+        previous = self._public_state(self.operations.get(op, {}))
+        revision = self._record("device/state", record)
         self._index_record(record)
+        self._state_revisions[op] = revision
+        if self._public_state(record) != previous:
+            self._queue_state_update(op, replay=False)
+
+    @staticmethod
+    def _public_state(record: dict[str, Any]) -> dict[str, Any] | None:
+        """Expose card state, never buffered frames, task arguments or result contents."""
+        if (not all(record.get(key) for key in (*IDENTITY_FIELDS, "operationId", "parentTurnId"))
+                or record.get("status") in {None, "requesting", "unknown_delivery", "rejected"}
+                or record.get("receiptVerificationRequired")):
+            return None
+        fields = (*IDENTITY_FIELDS, "operationId", "parentTurnId", "seq", "status")
+        snapshot = {key: deepcopy(record[key]) for key in fields}
+        snapshot["complete"] = record["status"] in TERMINAL
+        if record.get("statusOnly"):
+            return {**snapshot, "statusOnly": True}
+        for key in ("approval", "deliveryStatus"):
+            if key in record:
+                snapshot[key] = deepcopy(record[key])
+        choice = record.get("approvalChoice")
+        if isinstance(choice, dict) and choice.get("id") and "decision" in choice:
+            decision = choice["decision"]
+            snapshot["approvalDecision"] = {
+                "approvalRequestId": choice["id"],
+                "outcome": "cancelled" if decision is None else "selected",
+                "deliveryStatus": "applied" if record.get("approvalApplied") == choice["id"] else "pending",
+            }
+            if decision is not None:
+                snapshot["approvalDecision"]["optionId"] = decision
+                if choice.get("kind"):
+                    snapshot["approvalDecision"]["kind"] = choice["kind"]
+        return snapshot
+
+    def state_snapshot(self, operation_id: str) -> dict[str, Any] | None:
+        if operation_id in self.discarded_operations:
+            return None
+        snapshot = self._public_state(self.operations.get(operation_id, {}))
+        if snapshot is not None:
+            snapshot["revision"] = self._state_revisions[operation_id]
+        return snapshot
+
+    def _queue_state_update(self, op: str, *, replay: bool) -> None:
+        if self.closed or self.notify_state is None or self.state_snapshot(op) is None:
+            return
+        self._state_updates[op] = replay
+        if self._state_update_task is None:
+            self._state_update_task = asyncio.create_task(self._send_state_updates(), name="device-state-updates")
+            self._track(self._state_update_task)
+
+    async def _send_state_updates(self) -> None:
+        delay = STATE_UPDATE_RETRY_INITIAL_SECONDS
+        try:
+            while self._state_updates and not self.closed and self.notify_state is not None:
+                op = next(iter(self._state_updates))
+                replay = self._state_updates.pop(op)
+                snapshot = self.state_snapshot(op)
+                if snapshot is None:
+                    continue
+                try:
+                    await asyncio.wait_for(self.notify_state(snapshot, replay), STATE_UPDATE_TIMEOUT_SECONDS)
+                except Exception as exc:
+                    # Keep newer queued state and move this operation behind other cards.
+                    # Retries read the latest committed snapshot, never the failed frame.
+                    logging.getLogger(__name__).warning("Device state notification failed (%s)", type(exc).__name__)
+                    latest_replay = self._state_updates.pop(op, replay)
+                    self._state_updates[op] = latest_replay
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, STATE_UPDATE_RETRY_MAX_SECONDS)
+                else:
+                    delay = STATE_UPDATE_RETRY_INITIAL_SECONDS
+        finally:
+            self._state_update_task = None
+
+    def queue_state_replay(self) -> None:
+        """Queue effective cards after reconnect or a completed history edit."""
+        for op in self.operations:
+            self._queue_state_update(op, replay=True)
+
+    async def replay_states(self) -> None:
+        """Replay committed cards without executing tools, approvals or the model."""
+        self.queue_state_replay()
+        if self._state_update_task is not None:
+            # Bound load/resume even if the transport stalls; the session owns the sender.
+            await asyncio.wait((self._state_update_task,), timeout=STATE_UPDATE_TIMEOUT_SECONDS)
 
     def restore_approvals(self) -> None:
         if self.ask_permission:
@@ -701,7 +802,11 @@ class DeviceDelegations:
         if active:
             if active[0] == approval_id:
                 return
-            active[1].cancel()
+            # A newer device state can arrive before the apply_decision response.
+            # Retain an already submitted choice's acknowledgement, but never retry
+            # it once current() is false. Shutdown still cancels all tracked tasks.
+            if record.get("approvalChoice", {}).get("id") != active[0]:
+                active[1].cancel()
             self._approval_tasks.pop(op)
         if not approval_id or record.get("cancelRequested") or record.get("approvalApplied") == approval_id:
             return
@@ -740,6 +845,9 @@ class DeviceDelegations:
                 if decision is not None and decision not in offered_ids:
                     return
                 choice = {"id": approval_id, "decision": decision}
+                if decision is not None:
+                    choice["kind"] = next(item["kind"] for item in approval_options(approval)
+                                          if item["optionId"] == decision)
                 async with session_write_lock(self.log):
                     if not current():
                         return
@@ -765,7 +873,7 @@ class DeviceDelegations:
                     if reply.get("applied") is not True:
                         raise ValueError("invalid device approval acknowledgement")
                     async with session_write_lock(self.log):
-                        if current():
+                        if self.operations[op].get("approvalChoice", {}).get("id") == approval_id:
                             self.save({**self.operations[op], "approvalApplied": approval_id})
                     return
                 await asyncio.sleep(min(delay, max(0, deadline - clock())))
@@ -1568,6 +1676,7 @@ class DeviceDelegations:
 
     async def aclose(self) -> None:
         self.closed = True
+        self._state_updates.clear()
         tasks = tuple(self.pending)
         for task in tasks:
             task.cancel()
