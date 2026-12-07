@@ -3346,6 +3346,7 @@ class BoxACPAgent:
                     lambda: state.current_turn_id if state.turn_active and not state.cancelled else "",
                     agent.session_log, cwd=params.cwd,
                 )
+                self._configure_device_state_updates(session_id, state, meta)
                 if agent.session_log is not None:
                     for event in reversed(agent.session_log._active_events()):
                         if event["type"] == "surface/reset":
@@ -3464,6 +3465,8 @@ class BoxACPAgent:
                 "execution_result_partial_versions": [1],
             }
             response_meta["history_revision_id"] = session_log.current_revision() if session_log else "initial"
+            if state.device_delegations is not None:
+                response_meta["capabilities"]["deviceStateUpdateVersions"] = [1]
             if skillhub_search_enabled:
                 response_meta["capabilities"]["skillhub_search_versions"] = [
                     SKILLHUB_SEARCH_CAPABILITY_VERSION
@@ -3645,6 +3648,10 @@ class BoxACPAgent:
         }
         if state.device_expert_id is not None:
             response_meta["deviceExpert"] = {"id": state.device_expert_id}
+        if "device" in meta:
+            self._configure_device_state_updates(session_id, state, meta)
+        if state.device_delegations is not None:
+            await state.device_delegations.replay_states()
         return ResumeSessionResponse(field_meta=response_meta)
 
     @_with_request_org
@@ -3672,6 +3679,8 @@ class BoxACPAgent:
             state.device_delegations.retry_stopped_cancellations()
             self._enable_device_approvals(state)
             self._schedule_device_wake(session_id, state)
+            if replay_from is None:
+                await state.device_delegations.replay_states()
         if replay_from is not None:
             return ResumeSessionResponse(field_meta={
                 **(response.field_meta or {}), "replayed": True, "replayFromTurnId": replay_from,
@@ -3869,6 +3878,8 @@ class BoxACPAgent:
                                  duration_ms=round((perf_counter() - started) * 1000))
                     if sent % 32 == 0:
                         await asyncio.sleep(0)
+            if state.device_delegations is not None:
+                await state.device_delegations.replay_states()
         except BaseException:
             try:
                 await self._mcp_apps.close_session(session_id)
@@ -4399,6 +4410,36 @@ class BoxACPAgent:
         finally:
             state.turn_active = False
 
+    def _configure_device_state_updates(self, session_id: str, state: SessionState, meta: dict) -> None:
+        broker = state.device_delegations
+        if broker is None:
+            return
+        device = meta.get("device")
+        version = device.get("stateUpdates") if isinstance(device, dict) else None
+        broker.notify_state = (
+            partial(self._notify_device_state, session_id, state)
+            if _device_enabled(meta) and type(version) is int and version == 1
+            and callable(getattr(self._conn, "ext_notification", None))
+            else None
+        )
+        if state.resume_params is not None and "device" in meta:
+            state.resume_params.field_meta["device"] = dict(device) if isinstance(device, dict) else device
+
+    async def _notify_device_state(self, session_id: str, state: SessionState, snapshot: dict, replay: bool) -> None:
+        if (state.device_wake_closed or state._history_edit_in_progress or state._history_restore_failed
+                or self._sessions.get(session_id) is not state):
+            return
+        # The sender may have yielded while history or a newer device state committed.
+        snapshot = state.device_delegations.state_snapshot(snapshot["operationId"])
+        if snapshot is None:
+            return
+        session_log = state.agent.session_log
+        await self._conn.ext_notification("session/device_state_update", {
+            "version": 1, "sessionId": session_id, "update": snapshot,
+            "_meta": {"turnId": snapshot["parentTurnId"], "replay": replay,
+                      "historyRevisionId": session_log.current_revision() if session_log else "initial"},
+        })
+
     def _enable_device_approvals(self, state: SessionState) -> None:
         broker = state.device_delegations
         if self._device_approval_relay and broker is not None:
@@ -4614,6 +4655,10 @@ class BoxACPAgent:
             raise
         finally:
             state._history_edit_in_progress = False
+            if state.device_delegations is not None and not state._history_restore_failed:
+                # Notifications suppressed during the edit must be reconsidered only
+                # after reconciliation has removed operations from discarded history.
+                state.device_delegations.queue_state_replay()
             self._schedule_device_wake(params.session_id, state)
 
     async def _prompt_for_session(
