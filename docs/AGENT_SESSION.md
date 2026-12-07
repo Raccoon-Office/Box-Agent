@@ -285,7 +285,7 @@ the requested deliverables exist but named quality defects remain after repair
 outside the agent's control (environment, permission, data, a required output).
 ACP sends `partial` only to hosts that declare
 `session/new._meta.hostCapabilities.executionResultPartial: 1` (the response
-advertises `capabilities.executionResultPartialVersions: [1]`). For other
+advertises `_meta.capabilities.executionResultPartialVersions: [1]`). For other
 hosts the same receipt goes out as `outcome: "blocked"` with `partial: true`, so
 an older host still reads its changes, checks and known limitations.
 
