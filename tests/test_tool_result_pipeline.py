@@ -803,6 +803,43 @@ def test_search_citations_match_model_and_events_across_repeated_local_ranks(tmp
     assert all(tag.startswith("ref_web_") for tag in tags)
 
 
+def test_search_model_copy_excerpts_long_page_text_but_client_keeps_it(tmp_path):
+    from box_agent.events import WebSearchEvent
+
+    summary = "相关段落" * 400
+    page = "页面正文" * 1000
+    content = json.dumps({"Result": {"WebResults": [
+        {"Title": "Long", "Url": "https://example.com/long", "Snippet": "short snippet",
+         "Summary": summary, "Content": page},
+        {"Title": "Body only", "Url": "https://example.com/body", "Content": page},
+        {"Title": "Short", "Url": "https://example.com/short", "Summary": "brief", "Content": page[:200]},
+    ]}, "SearchStatus": "ok"}, ensure_ascii=False)
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="search-long", tool_name="web_search", arguments={},
+        result=ToolResult(success=True, content=content),
+        visible_content=content, visible_error=None, result_storage=ToolResultStorage(tmp_path),
+    ))
+
+    model = json.loads(outcome.tool_message.content)
+    long_row, body_row, short_row = model["Result"]["WebResults"]
+    # Without a passage the page body is the only text, so it stays whole.
+    assert body_row["Content"] == page
+    assert long_row["Summary"] == summary
+    assert long_row["Content"].startswith(page[:300]) and "chars omitted" in long_row["Content"]
+    assert len(long_row["Content"]) < 350
+    assert long_row["Snippet"] == "short snippet"
+    assert short_row["Summary"] == "brief" and short_row["Content"] == page[:200]
+    assert long_row["reference_tag"].startswith("ref_web_")
+    assert "web_extract" in model["ExcerptNotice"]
+
+    visible_row = json.loads(outcome.visible_content)["Result"]["WebResults"][0]
+    assert visible_row["Summary"] == summary and visible_row["Content"] == page
+    event = next(event for event in outcome.events if isinstance(event, WebSearchEvent))
+    assert {ref["url"] for ref in event.payload["refs"]} == {
+        "https://example.com/long", "https://example.com/body", "https://example.com/short",
+    }
+
+
 @pytest.mark.parametrize("passage_size", [64, MAX_TOOL_RESULT_BYTES], ids=["inline-refs", "compact-refs"])
 def test_search_refs_survive_structured_result_externalization(tmp_path, passage_size):
     from box_agent.events import WebSearchEvent

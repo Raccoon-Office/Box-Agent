@@ -34,6 +34,7 @@ from ..file_result_adapter import (
 )
 from ..web_search_runtime import (
     _bind_web_search_citations,
+    _compact_web_search_model_content,
     _dedupe_web_search_content,
     _extract_web_search_payload,
     _log_web_search_model_results,
@@ -189,6 +190,9 @@ def process_tool_result(
         visible_content, model_content = _bind_web_search_citations(
             visible_content, model_content,
         )
+        if model_content == visible_content:
+            # Client refs and the stored raw payload stay complete.
+            model_content = _compact_web_search_model_content(model_content)
         # Delivery can replace the JSON or append a file receipt to it.
         if pipeline_input.user_visible:
             web_search_payload = _web_search_payload_for_delivery(visible_content)
