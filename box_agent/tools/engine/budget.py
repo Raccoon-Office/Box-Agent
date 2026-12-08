@@ -33,6 +33,7 @@ from .convergence import (
     is_local_url,
     is_visual_deliverable_path,
     match_verified_deliverables,
+    resolve_deliverable_path,
     snapshot_preexisting_workspace_images,
 )
 
@@ -72,6 +73,7 @@ class ToolBudgetState:
     closeout_reserve_guidance_injected: bool = False
     deliverable_verified_since_write: dict[str, bool] = field(default_factory=dict)
     deliverable_repair_rounds: dict[str, int] = field(default_factory=dict)
+    deliverable_signatures: dict[str, tuple[int, int]] = field(default_factory=dict)
     deliverable_convergence_notified: set[str] = field(default_factory=set)
     pending_deliverable_guidance: list[str] = field(default_factory=list)
     last_touched_deliverable: str | None = None
@@ -110,6 +112,43 @@ class ToolBudgetState:
         self.known_input_paths.discard(norm_path)
         self.input_file_signatures.pop(norm_path, None)
         self.preexisting_images.pop(norm_path, None)
+
+    def observe_generated_files(
+        self, changed_files: Mapping[Path, tuple[int, int]], *, workspace_dir: str,
+    ) -> None:
+        """Consume files corroborated by this call's output and a workspace change."""
+        for path, signature in changed_files.items():
+            target = resolve_deliverable_path(str(path), workspace_dir)
+            if target is not None and is_visual_deliverable_path(target):
+                self._record_deliverable_write(target, workspace_dir, signature)
+
+    def _record_deliverable_write(
+        self, target: str, workspace_dir: str | None,
+        signature: tuple[int, int] | None = None,
+    ) -> None:
+        self.record_generated_path(target)
+        signature = signature if signature is not None else file_signature(Path(target))
+        if signature is not None:
+            if self.deliverable_signatures.get(target) == signature:
+                return
+            self.deliverable_signatures[target] = signature
+        self.last_touched_deliverable = target
+        if target not in self.deliverable_verified_since_write:
+            self.deliverable_verified_since_write[target] = False
+            self.deliverable_repair_rounds[target] = 0
+        elif self.deliverable_verified_since_write[target]:
+            rounds = self.deliverable_repair_rounds.get(target, 0) + 1
+            self.deliverable_repair_rounds[target] = rounds
+            self.deliverable_verified_since_write[target] = False
+            if (rounds > DELIVERABLE_REPAIR_ROUND_LIMIT
+                    and target not in self.deliverable_convergence_notified):
+                self.deliverable_convergence_notified.add(target)
+                self.pending_deliverable_guidance.append(
+                    deliverable_repair_convergence_guidance(
+                        deliverable_display_name(target, workspace_dir), rounds,
+                        has_publish_artifact=self.has_publish_artifact,
+                    )
+                )
 
     def record_chat_reference_paths(self, paths: Iterable[Path]) -> None:
         """Seed untouched image files from session chat references as input assets."""
@@ -250,6 +289,8 @@ class ToolBudgetState:
         arguments: Mapping[str, Any],
         *,
         workspace_dir: str | None = None,
+        inspection_paths: tuple[str, ...] = (),
+        allow_fallback: bool = True,
     ) -> None:
         hints = extract_qa_target_hints(
             tool_name,
@@ -261,11 +302,31 @@ class ToolBudgetState:
             for path, was_verified in self.deliverable_verified_since_write.items()
             if not was_verified
         ]
-        matched = match_verified_deliverables(
-            unverified,
-            hints,
-            last_touched_deliverable=self.last_touched_deliverable,
-        )
+        if inspection_paths:
+            matched = []
+            for inspected in inspection_paths:
+                if inspected in self.deliverable_verified_since_write:
+                    if inspected in unverified:
+                        matched.append(inspected)
+                    continue
+                # A batch can contain both an exact output and another
+                # deliverable's preview. Resolve each independently; an
+                # unknown or ambiguous image must not check an unrelated file.
+                preview = Path(inspected)
+                candidates = match_verified_deliverables(
+                    self.deliverable_verified_since_write,
+                    (preview.name.casefold(), preview.stem.casefold()),
+                    allow_fallback=False,
+                )
+                if len(candidates) == 1 and candidates[0] in unverified:
+                    matched.extend(candidates)
+        else:
+            matched = match_verified_deliverables(
+                unverified,
+                hints,
+                last_touched_deliverable=self.last_touched_deliverable,
+                allow_fallback=allow_fallback,
+            )
         for path in matched:
             self.deliverable_verified_since_write[path] = True
             rounds = self.deliverable_repair_rounds.get(path, 0)
@@ -289,6 +350,7 @@ class ToolBudgetState:
         result: Any,
         *,
         workspace_dir: str | None = None,
+        allow_render_check: bool = True,
     ) -> None:
         """Update post-deliverable QA/repair and external blocked-domain state."""
         self._ensure_workspace_baseline(workspace_dir)
@@ -328,46 +390,11 @@ class ToolBudgetState:
             tool_name, arguments, result, workspace_dir=workspace_dir
         )
         if target is not None:
-            self.record_generated_path(target)
-            self.last_touched_deliverable = target
-            if target not in self.deliverable_verified_since_write:
-                self.deliverable_verified_since_write[target] = False
-                self.deliverable_repair_rounds[target] = 0
-            elif self.deliverable_verified_since_write[target]:
-                rounds = self.deliverable_repair_rounds.get(target, 0) + 1
-                self.deliverable_repair_rounds[target] = rounds
-                self.deliverable_verified_since_write[target] = False
-                if (
-                    rounds > DELIVERABLE_REPAIR_ROUND_LIMIT
-                    and target not in self.deliverable_convergence_notified
-                ):
-                    self.deliverable_convergence_notified.add(target)
-                    self.pending_deliverable_guidance.append(
-                        deliverable_repair_convergence_guidance(
-                            deliverable_display_name(target, workspace_dir),
-                            rounds,
-                            has_publish_artifact=self.has_publish_artifact,
-                        )
-                    )
+            self._record_deliverable_write(target, workspace_dir)
             return
 
         if not bool(getattr(result, "success", False)):
             return
-
-        if self.visual_deliverable_count() == 0 and tool_name == "inspect_images":
-            raw_paths = arguments.get("image_paths") or arguments.get("paths")
-            if isinstance(raw_paths, list):
-                resolved_ws = (
-                    Path(workspace_dir).expanduser().resolve(strict=False)
-                    if workspace_dir
-                    else None
-                )
-                for item in raw_paths:
-                    if isinstance(item, str) and item.strip():
-                        cand = Path(item.strip()).expanduser()
-                        if not cand.is_absolute() and resolved_ws is not None:
-                            cand = resolved_ws / cand
-                        self._record_input_path(str(cand.resolve(strict=False)))
 
         if not self.deliverable_verified_since_write:
             return
@@ -390,7 +417,8 @@ class ToolBudgetState:
             )
             if non_input_paths:
                 self._mark_deliverables_verified(
-                    tool_name, arguments, workspace_dir=workspace_dir
+                    tool_name, arguments, workspace_dir=workspace_dir,
+                    inspection_paths=non_input_paths,
                 )
             return
 
@@ -411,11 +439,12 @@ class ToolBudgetState:
             )
             return
 
-        if tool_name in {"bash", "execute_code"}:
+        if tool_name in {"bash", "execute_code"} and allow_render_check:
             code_or_cmd = str(
                 arguments.get("command") or arguments.get("code") or ""
             ).casefold()
             if any(snippet in code_or_cmd for snippet in _RENDER_CHECK_SNIPPETS):
                 self._mark_deliverables_verified(
-                    tool_name, arguments, workspace_dir=workspace_dir
+                    tool_name, arguments, workspace_dir=workspace_dir,
+                    allow_fallback=False,
                 )
