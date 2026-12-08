@@ -343,10 +343,12 @@ async def test_long_reply_below_token_floor_not_continued():
 @pytest.mark.parametrize("text", ["巡检完成", "点検完了", "All checks passed"])
 @pytest.mark.parametrize("finish_reason", ["stop", "end_turn", None])
 @pytest.mark.parametrize("completion_tokens", [65, 4096])
+@pytest.mark.parametrize("padding", ["", " " * 40, "\n" * 40, "\t \n" * 20])
 async def test_short_plain_text_reply_finishes_exactly_despite_high_token_usage(
-    text, finish_reason, completion_tokens, caplog,
+    text, finish_reason, completion_tokens, padding, caplog,
 ):
     """Hidden reasoning tokens do not justify extending a short visible answer."""
+    text = padding + text + padding
     response = _truncated(text, completion_tokens=completion_tokens)
     response.finish_reason = finish_reason
     llm = MockLLM([response])
