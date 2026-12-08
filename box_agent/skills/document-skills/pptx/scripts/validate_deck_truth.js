@@ -489,6 +489,9 @@ const PERFORMANCE_DIRECTION_GROUPS = Object.freeze([
   /降|减|缩短|节省|下滑|decrease|saved|reduced|fell/i,
 ]);
 
+// "并未增加0.27小时" denies the result; it cannot anchor "提升0.27小时".
+const NEGATED_DIRECTION_RE = /(?:不|未|无|非|没有|并未|尚未|not|no|without)[^。；;，,\n]{0,6}(?:增|扩大|翻倍|提升|提高|上升|降|减|缩短|节省|下滑|growth|grew|increase|improved|rose|decrease|saved|reduced|fell)/i;
+
 function performanceDirectionIndexes(text) {
   return PERFORMANCE_DIRECTION_GROUPS
     .map((pattern, index) => pattern.test(String(text || "")) ? index : -1)
@@ -509,10 +512,11 @@ function isNumberAnchoredPerformanceParaphrase(text, facts) {
   const tokens = numberTokens(text);
   if (!tokens.some(isDistinctiveClaimNumber)) return false;
   const directions = performanceDirectionIndexes(text);
-  if (!directions.length) return false;
+  if (!directions.length || NEGATED_DIRECTION_RE.test(text)) return false;
   const candidateTokens = [...researchSemanticTokens(text)]
     .filter(token => !performanceDirectionIndexes(token).length);
   return facts.some(fact => {
+    if (NEGATED_DIRECTION_RE.test(String(fact || "").split(/\s+\|\s+/u, 1)[0])) return false;
     if (!tokens.every(token => isNumberSourceBacked(token, [fact]))) return false;
     const factDirections = new Set(performanceDirectionIndexes(fact));
     if (!directions.every(direction => factDirections.has(direction))) return false;
@@ -532,10 +536,17 @@ function performanceClauses(text) {
 function isCalendarMonthToken(text, token) {
   const numeric = Number(token);
   if (!Number.isInteger(numeric) || numeric < 1 || numeric > 12 || token.endsWith("%")) return false;
-  const value = String(text || "").normalize("NFKC");
-  const occurrences = value.match(new RegExp(`(?<![\\d.])0?${numeric}(?![\\d.])`, "g")) || [];
-  const months = value.match(new RegExp(`(?<![\\d.])0?${numeric}\\s*月`, "g")) || [];
-  return occurrences.length > 0 && occurrences.length === months.length;
+  // Count every written form that normalizes to this token ("12", "12.0",
+  // "1,2" aside); exempt it only when each one is an integer "N月".
+  const value = String(text || "").replace(/[，、]/gu, " ").normalize("NFKC");
+  let occurrences = 0;
+  let months = 0;
+  for (const match of value.matchAll(/(\d+(?:,\d{3})*(?:\.\d+)?)(%?)(\s*月)?/g)) {
+    if (match[2] || Number(match[1].replace(/,/g, "")) !== numeric) continue;
+    occurrences += 1;
+    if (match[3] && /^\d+$/.test(match[1])) months += 1;
+  }
+  return occurrences > 0 && occurrences === months;
 }
 
 function requireStrictSourceBacked(value, fieldPath, normalizedSources, issues) {
@@ -1459,12 +1470,19 @@ function validateSourceBoundDeck(deck) {
         && isSourceSemanticPerformanceParaphrase(entry.text, sourceFacts);
       const assumptionBackedPerformance = hasDisclosedAuthorizedAssumptions
         && !SOURCE_ONLY_PERFORMANCE_RE.test(entry.text);
-      const isPerformanceTextBacked = text => isSourceBacked(text, normalizedSources)
-        || isResearchBacked(text, slideResearchFacts)
-        || (!strictSourceOnly && isNumberAnchoredPerformanceParaphrase(text, claimFacts));
       // A caveat clause such as "累计规模不能替代项目回报" needs no source;
-      // only the clauses that state a result do.
+      // only the clauses that state a result do. The number-anchored match
+      // is applied per clause, so one sourced figure cannot cover another
+      // clause's unsourced result.
       const clauses = performanceClauses(entry.text);
+      const isPerformanceTextBacked = (text, allowNumberAnchor = true) =>
+        isSourceBacked(text, normalizedSources)
+        || isResearchBacked(text, slideResearchFacts)
+        || (
+          allowNumberAnchor
+          && !strictSourceOnly
+          && isNumberAnchoredPerformanceParaphrase(text, claimFacts)
+        );
       const clauseBackedPerformance = clauses.length > 1 && clauses.every(clause =>
         !PERFORMANCE_RE.test(clause)
         || isNegatedPerformanceClaim(clause)
@@ -1472,7 +1490,7 @@ function validateSourceBoundDeck(deck) {
       );
       if (
         requiresPerformanceBacking(entry.text)
-        && !isPerformanceTextBacked(entry.text)
+        && !isPerformanceTextBacked(entry.text, clauses.length <= 1)
         && !clauseBackedPerformance
         && !shortConceptBacked
         && !semanticSourceBackedPerformance

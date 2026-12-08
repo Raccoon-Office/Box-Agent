@@ -9946,6 +9946,8 @@ def test_truth_validator_accepts_researched_results_reworded_with_caveats_and_mo
         ("insight", "平均时长同比下降约0.27小时", "performance/award/publication claim"),
         ("subtitle", "累计规模不能替代回报；营收同比增长63%", "performance/award/publication claim"),
         ("source", "12家企业参与｜政策截至12月", 'numeric claim "12"'),
+        ("source", "政策截至12月｜投资12.0亿元", 'numeric claim "12"'),
+        ("insight", "平均时长同比提升约0.27小时；项目转化率已提升", "performance/award/publication claim"),
     ],
 )
 def test_truth_validator_still_warns_for_unmatched_reworded_results(
@@ -9953,6 +9955,28 @@ def test_truth_validator_still_warns_for_unmatched_reworded_results(
 ) -> None:
     warnings = _truth_warnings_for_table(tmp_path, {field: text})
     assert any(f".{field}:" in w and message in w for w in warnings), warnings
+
+
+def test_truth_validator_does_not_anchor_results_on_negated_facts(tmp_path: Path) -> None:
+    deck_path = tmp_path / "deck.json"
+    scaffold = _run(
+        "inspect_deck_contract.js",
+        "table-data-v1",
+        "--research-fact",
+        "平均时长并未增加0.27小时 | 国家能源局",
+        "--out",
+        str(deck_path),
+    )
+    assert scaffold.returncode == 0, scaffold.stdout + scaffold.stderr
+    deck = json.loads(deck_path.read_text(encoding="utf-8"))
+    deck["slides"][0]["props"]["insight"] = "平均时长同比提升约0.27小时"
+    deck_path.write_text(json.dumps(deck, ensure_ascii=False), encoding="utf-8")
+    result = _run("validate_deck_truth.js", str(deck_path))
+    assert result.returncode == 0, result.stdout + result.stderr
+    warnings = json.loads(result.stdout.split("\nDeck truth validation:", 1)[0])["warnings"]
+    assert any(
+        ".insight:" in w and "performance/award/publication claim" in w for w in warnings
+    ), warnings
 
 
 def test_truth_validator_warns_but_allows_generic_ranking_wording(
