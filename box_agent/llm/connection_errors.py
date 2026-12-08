@@ -21,11 +21,11 @@ except AttributeError:  # Python 3.10: AnyIO uses the installed exceptiongroup b
         from exceptiongroup import BaseExceptionGroup as _GROUP_TYPE
     except ImportError:
         _GROUP_TYPE = ()
-_DNS_CODES = {
-    getattr(socket, name): name
-    for name in ("EAI_NONAME", "EAI_AGAIN", "EAI_FAIL", "EAI_NODATA")
-    if hasattr(socket, name)
-}
+_DNS_CODES: dict[int, str] = {}
+for _dns_name in ("EAI_NONAME", "EAI_AGAIN", "EAI_FAIL", "EAI_NODATA"):
+    if hasattr(socket, _dns_name):
+        # Windows aliases EAI_NODATA to EAI_NONAME; keep the canonical name.
+        _DNS_CODES.setdefault(getattr(socket, _dns_name), _dns_name)
 _TLS_CODES = frozenset({"CERTIFICATE_VERIFY_FAILED", "WRONG_VERSION_NUMBER"})
 
 

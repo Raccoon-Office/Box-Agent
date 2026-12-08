@@ -138,7 +138,7 @@ Lab 原生 SQLite 保存 ACP ID、产品 ID 和工作区绑定。普通重开直
 |---|---|---|
 | `connectionReason` | `dns`、`connection_refused`、`tls`、`proxy`、`unknown` | 根据异常链中的明确证据区分 DNS、连接拒绝、TLS 和代理问题；缺少证据、混合原因或超过遍历预算时为 `unknown` |
 | `causeType` | `gaierror`、`ConnectionRefusedError`、`OSError`、`SSLCertVerificationError`、`SSLError`、`ProxyError` | 可选的已知底层异常类型；不输出未知类名 |
-| `causeCode` | `EAI_NONAME`、`EAI_AGAIN`、`EAI_FAIL`、`EAI_NODATA`、`ECONNREFUSED`、`CERTIFICATE_VERIFY_FAILED`、`WRONG_VERSION_NUMBER` | 可选的已知符号错误码；无法安全归一化时省略 |
+| `causeCode` | `EAI_NONAME`、`EAI_AGAIN`、`EAI_FAIL`、`EAI_NODATA`、`ECONNREFUSED`、`CERTIFICATE_VERIFY_FAILED`、`WRONG_VERSION_NUMBER` | 可选的已知符号错误码；无法安全归一化时省略。`EAI_NODATA` 与 `EAI_NONAME` 数值相同时归一为 `EAI_NONAME` |
 
 例如 DNS 失败可附加 `{"connectionReason":"dns","causeType":"gaierror","causeCode":"EAI_NONAME"}`。诊断只输出上述固定标签，不复制异常原文、请求 URL、代理凭据、请求头、证书内容或堆栈。重试包装、显式 cause、未被抑制的 context、已知 httpcore 连接包装中的单一异常参数和异常组按有界预算读取；一条因果链中的明确代理异常优先归为 `proxy`，不同异常组分支不能确认单一原因时为 `unknown`。宿主应兼容旧版缺少这些字段，以及新版出现未知可选值的情况，不能因此拒绝整个失败响应。
 

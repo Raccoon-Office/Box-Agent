@@ -974,7 +974,8 @@ def test_only_known_socket_and_tls_symbols_are_emitted():
     for symbol in ("EAI_NONAME", "EAI_AGAIN", "EAI_FAIL", "EAI_NODATA"):
         if hasattr(socket, symbol):
             details = structured_llm_error(_sdk_connection_error(socket.gaierror(getattr(socket, symbol), "private")))
-            assert details["causeCode"] == symbol
+            expected = "EAI_NONAME" if getattr(socket, symbol) == socket.EAI_NONAME else symbol
+            assert details["causeCode"] == expected
     cause = socket.gaierror(123456, _PRIVATE_CONNECTION_TEXT)
     details = structured_llm_error(_sdk_connection_error(cause))
     assert details["connectionReason"] == "dns" and "causeCode" not in details
@@ -988,6 +989,23 @@ def test_only_known_socket_and_tls_symbols_are_emitted():
     cause.winerror = 10061
     details = structured_llm_error(_sdk_connection_error(cause))
     assert details["causeType"] == "OSError" and details["causeCode"] == "ECONNREFUSED"
+
+
+@pytest.mark.parametrize("nodata_code", [11001, 11004], ids=["alias", "distinct"])
+def test_dns_codes_preserve_canonical_noname_and_distinct_nodata(monkeypatch, nodata_code):
+    import runpy
+
+    from box_agent.llm import connection_errors
+
+    with monkeypatch.context() as constants:
+        constants.setattr(socket, "EAI_NONAME", 11001)
+        constants.setattr(socket, "EAI_NODATA", nodata_code, raising=False)
+        # Load an isolated namespace so the simulated platform does not replace
+        # the diagnostics module used by other tests or background tasks.
+        diagnose = runpy.run_path(connection_errors.__file__)["connection_error_details"]
+        assert diagnose(socket.gaierror(11001, "private"))["causeCode"] == "EAI_NONAME"
+        expected = "EAI_NONAME" if nodata_code == 11001 else "EAI_NODATA"
+        assert diagnose(socket.gaierror(nodata_code, "private"))["causeCode"] == expected
 
 
 @pytest.mark.parametrize("status", [400, 401, 403, 404, 429, 500])
