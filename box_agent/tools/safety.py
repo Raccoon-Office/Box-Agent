@@ -17,6 +17,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .shell_inspection import (
+    UNRESOLVED_DIRECTORY,
     ShellInspection,
     ShellInvocation,
     ShellRedirection,
@@ -68,8 +69,9 @@ def builtin_skill_command_write_error(
     This is a command guard, not an OS sandbox for arbitrary external programs.
     File-tool writes are checked separately against their resolved target.
     """
-    inspection = inspect_shell_command(command, environment=os.environ if environment is None else environment)
     initial_cwd = workspace or Path.cwd()
+    environment = {**(os.environ if environment is None else environment), "PWD": str(initial_cwd)}
+    inspection = inspect_shell_command(command, environment=environment)
     invalidated_directories: set[Path] = set()
 
     def directory_may_change(path: Path) -> bool:
@@ -87,6 +89,8 @@ def builtin_skill_command_write_error(
     def working_directories(changes: tuple[str, ...]) -> tuple[Path, ...] | None:
         directories = (initial_cwd,)
         for change in changes:
+            if change == UNRESOLVED_DIRECTORY:
+                return None
             possible: dict[Path, None] = {}
             for cwd in directories:
                 candidate = Path(change).expanduser()
@@ -109,6 +113,23 @@ def builtin_skill_command_write_error(
         return directories
 
     skills_root = (skills_root or BUILTIN_SKILLS_ROOT).resolve()
+    if any(
+        "BOX_AGENT_SOFFICE" in invocation.executable
+        or Path(invocation.expand_word(invocation.executable_index, invocation.executable)).name.lower().removesuffix(".exe")
+        in {"soffice", "libreoffice"}
+        or invocation.expand_word(invocation.executable_index, invocation.executable) == environment.get("BOX_AGENT_SOFFICE")
+        for invocation in inspection.invocations
+    ):
+        # Reuse the same output roles even when full access has no permission engine.
+        from .permissions import extract_relative_shell_paths
+
+        try:
+            paths = extract_relative_shell_paths(command, initial_cwd, environment=environment)
+        except ValueError as exc:
+            return str(exc)
+        for path, write in paths.items():
+            if write and (error := builtin_skill_write_error(Path(path), skills_root)):
+                return error
     events = sorted(
         (*inspection.invocations, *inspection.redirections),
         key=lambda event: event.sequence_index,

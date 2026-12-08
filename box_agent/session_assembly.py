@@ -296,7 +296,8 @@ async def prepare_tools(resources: SessionResources) -> None:
                   ))
         if not policy.session_workspace_root:
             policy = policy.model_copy(update={"session_workspace_root": str(context.workspace)})
-        permission_engine = build_permission_engine(
+        permission_engine = await asyncio.to_thread(
+            build_permission_engine,
             policy, context.workspace, grant_store=grant_store,
         )
     if resources.skill_loader is not None:

@@ -28,6 +28,184 @@ def test_command_parameter_bindings_follow_assignment_order():
     assert second.expand_known_parameters(second.arguments[-1]) == "/second/file"
 
 
+@pytest.mark.parametrize("operand, expected", [
+    ("'budget$2027'", "budget$2027"),
+    (r"budget\$2027", "budget$2027"),
+    (r'"budget\$2027"', "budget$2027"),
+    ("'budget`2027'", "budget`2027"),
+    (r"budget\`2027", "budget`2027"),
+    (r'"budget\`2027"', "budget`2027"),
+    ("'$(printf unsafe)'", "$(printf unsafe)"),
+    ("'<(printf unsafe)'", "<(printf unsafe)"),
+    ('"$HOST"', "path$literal`data"),
+    ('"${HOST}/file"', "path$literal`data/file"),
+])
+def test_strict_arguments_preserve_literal_shell_characters(operand, expected):
+    inspection = inspect_shell_command(
+        f"soffice --outdir {operand}", posix=True,
+        environment={"HOST": "path$literal`data"},
+    )
+    invocation = inspection.invocations[0]
+    assert invocation.resolve_argument(1, invocation.arguments[1]) == expected
+
+
+@pytest.mark.parametrize("operand", [
+    '"$UNKNOWN"', '"${UNKNOWN}/path"', '"${HOST:-fallback}"',
+    '"$(printf target)"', '$(printf target)', '`printf target`',
+    '<(printf target)', '>(cat)', '"$((1 + 1))"', '$((1))',
+])
+def test_strict_arguments_reject_unknown_expansions_and_substitutions(operand):
+    inspection = inspect_shell_command(f"soffice --outdir {operand}", posix=True)
+    invocation = inspection.invocations[0]
+    with pytest.raises(ValueError):
+        invocation.resolve_argument(1, invocation.arguments[1])
+
+
+@pytest.mark.parametrize("assignments", [
+    'OUT="$UNKNOWN";',
+    'OUT="${UNKNOWN}/path"; UNKNOWN=now-known;',
+    'OUT="$(printf target)";',
+    'OUT=`printf target`;',
+    'OUT="$UNKNOWN"; COPY="$OUT"; OUT="$COPY";',
+    'export OUT="$UNKNOWN";',
+    'OUT=safe; OUT="$UNKNOWN";',
+    'OUT=safe; unset OUT;',
+])
+def test_strict_arguments_do_not_trust_unresolved_local_bindings(assignments):
+    inspection = inspect_shell_command(f'{assignments} soffice --outdir "$OUT"', posix=True)
+    invocation = next(item for item in inspection.invocations if item.executable == "soffice")
+    with pytest.raises(ValueError):
+        invocation.resolve_argument(1, invocation.arguments[1])
+
+
+@pytest.mark.parametrize("assignments", [
+    "OUT='budget$2027`literal';",
+    "ROOT='budget$2027`literal'; OUT=\"$ROOT\";",
+    "export OUT='budget$2027`literal';",
+    "OUT='budget$2027`literal'; OUT=\"$OUT\";",
+    "OUT='budget$2027`literal' OUT=\"$OUT\";",
+])
+def test_strict_argument_bindings_do_not_expand_literal_values_twice(assignments):
+    inspection = inspect_shell_command(f'{assignments} soffice --outdir "$OUT"', posix=True)
+    invocation = next(item for item in inspection.invocations if item.executable == "soffice")
+    assert invocation.resolve_argument(1, invocation.arguments[1]) == "budget$2027`literal"
+
+
+@pytest.mark.parametrize("prefix", ['OUT="$UNKNOWN"', 'env OUT="$UNKNOWN"', 'env -i', 'env -u OUT'])
+def test_strict_argument_bindings_follow_nested_environment_changes(prefix):
+    inspection = inspect_shell_command(
+        prefix + " bash -c 'soffice --outdir \"$OUT\"'", posix=True,
+        environment={"OUT": "host-value"},
+    )
+    invocation = next(item for item in inspection.invocations if item.executable == "soffice")
+    with pytest.raises(ValueError):
+        invocation.resolve_argument(1, invocation.arguments[1])
+
+
+def test_strict_resolution_does_not_change_best_effort_expansion():
+    invocation = inspect_shell_command('OUT="$UNKNOWN"; soffice --outdir "$OUT"', posix=True).invocations[0]
+    assert invocation.expand_argument(1, invocation.arguments[1]) == "$UNKNOWN"
+    with pytest.raises(ValueError):
+        invocation.resolve_argument(1, invocation.arguments[1])
+
+
+@pytest.mark.parametrize("operand", [
+    r'"C:\Users\Example\Report.ppt"',
+    r'''"C:\Users\John's files\Report.ppt"''',
+])
+def test_strict_arguments_keep_plain_non_posix_file_paths(operand):
+    invocation = inspect_shell_command(f"soffice --outdir {operand}", posix=False).invocations[0]
+    assert invocation.resolve_argument(1, invocation.arguments[1]) == operand[1:-1]
+
+
+@pytest.mark.parametrize("operand", ['"$(printf target)"', '<(printf target)'])
+def test_strict_embedded_arguments_reject_masked_substitution_markers(operand):
+    inspection = inspect_shell_command(f"find . -exec soffice --outdir {operand} \\;", posix=True)
+    invocation = next(item for item in inspection.invocations if item.executable == "soffice")
+    with pytest.raises(ValueError):
+        invocation.resolve_argument(1, invocation.arguments[1])
+
+
+@pytest.mark.parametrize("value", ["out --outdir ../outside", "out\tfile", "out\nfile", "*", "a?b", "[ab]", ""])
+def test_strict_arguments_reject_unquoted_expansion_that_can_change_argument_count(value):
+    invocation = inspect_shell_command(
+        "soffice --outdir $OUT input.ppt", posix=True, environment={"OUT": value},
+    ).invocations[0]
+    with pytest.raises(ValueError):
+        invocation.resolve_argument(1, invocation.arguments[1])
+
+
+@pytest.mark.parametrize("prefix", ["IFS=/;", "IFS=;", 'IFS="$UNKNOWN";'])
+def test_strict_arguments_reject_unquoted_parameters_with_nondefault_or_unknown_ifs(prefix):
+    invocation = inspect_shell_command(
+        prefix + "soffice --outdir $OUT input.ppt", posix=True, environment={"OUT": "ordinary/path"},
+    ).invocations[0]
+    with pytest.raises(ValueError):
+        invocation.resolve_argument(1, invocation.arguments[1])
+
+
+@pytest.mark.parametrize("operand", ["*", "out?", "out[ab]", "{out,--outdir,../outside}", "out{1..3}"])
+def test_strict_arguments_require_explicit_paths_for_unquoted_path_expansions(operand):
+    invocation = inspect_shell_command(f"soffice --outdir {operand}", posix=True).invocations[0]
+    with pytest.raises(ValueError):
+        invocation.resolve_argument(1, invocation.arguments[1])
+
+
+@pytest.mark.parametrize("operand, expected", [
+    ('"$OUT"', "out --outdir ../outside*"),
+    ("'*'", "*"), ('"?"', "?"), (r"out\*", "out*"),
+    (r"\[ab\]", "[ab]"),
+    ("'{out,--outdir,../outside}'", "{out,--outdir,../outside}"),
+])
+def test_strict_arguments_keep_quoted_and_escaped_field_or_glob_characters(operand, expected):
+    invocation = inspect_shell_command(
+        f"soffice --outdir {operand}", posix=True,
+        environment={"OUT": "out --outdir ../outside*"},
+    ).invocations[0]
+    assert invocation.resolve_argument(1, invocation.arguments[1]) == expected
+
+
+@pytest.mark.parametrize("assignment", ["OUT=$HOST;", "export OUT=$HOST;"])
+def test_strict_bindings_do_not_apply_field_splitting_to_shell_assignments(assignment):
+    inspection = inspect_shell_command(
+        assignment + 'soffice --outdir "$OUT"', posix=True,
+        environment={"HOST": "space and * literal"},
+    )
+    invocation = next(item for item in inspection.invocations if item.executable == "soffice")
+    assert invocation.resolve_argument(1, invocation.arguments[1]) == "space and * literal"
+
+
+@pytest.mark.parametrize("operand, expected", [
+    ("~", "/home/example user"), ("~/out", "/home/example user/out"),
+    ("'~/out'", "~/out"), ('"~/out"', "~/out"), (r"\~/out", "~/out"),
+])
+def test_strict_arguments_expand_only_unquoted_home_prefixes(operand, expected):
+    invocation = inspect_shell_command(
+        f"soffice --outdir {operand}", posix=True, environment={"HOME": "/home/example user"},
+    ).invocations[0]
+    assert invocation.resolve_argument(1, invocation.arguments[1]) == expected
+
+
+@pytest.mark.parametrize("operand, environment", [
+    ("~other/out", {"HOME": "/home/example"}), ("~+/out", {"HOME": "/home/example"}),
+    ("~-/out", {"HOME": "/home/example"}), ("~:out", {"HOME": "/home/example"}), ("~/out", {}),
+])
+def test_strict_arguments_reject_unproven_home_expansions(operand, environment):
+    invocation = inspect_shell_command(
+        f"soffice --outdir {operand}", posix=True, environment=environment,
+    ).invocations[0]
+    with pytest.raises(ValueError):
+        invocation.resolve_argument(1, invocation.arguments[1])
+
+
+def test_strict_assignment_home_expansion_is_frozen_before_later_changes():
+    invocation = inspect_shell_command(
+        'OUT=~/out; HOME=/later; soffice --outdir "$OUT"', posix=True,
+        environment={"HOME": "/home/example user"},
+    ).invocations[0]
+    assert invocation.resolve_argument(1, invocation.arguments[1]) == "/home/example user/out"
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_environment_parameter_bindings_are_not_in_inspection_repr(nested):
     command = 'cp input "$DEST"'

@@ -780,7 +780,15 @@ async def test_shared_prompt_slot_respects_local_and_disabled_sessions(tmp_path,
             assert "原有本地记忆" in snapshot.content and not history_snapshots(session.agent.messages)
         else:
             assert "--- MEMORY START ---" not in result
-        assert not memory_http.calls
+        if mode == "memsense":
+            # 启用 MemSense 的新会话会后台预载核心文件，不依赖装配过程是否让出事件循环。
+            await asyncio.wait_for(session.memory_runtime._warm_task, 3)
+            assert sorted(memory_http.calls, key=lambda item: item[1]["path"]) == [
+                ("/v1/memory/files/read", {"tenant_id": "default", "user_id": "default", "path": path})
+                for path in ("memory://memory.md", "memory://user.md")
+            ]
+        else:
+            assert not memory_http.calls
     finally:
         await session.aclose()
 

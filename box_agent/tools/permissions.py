@@ -21,13 +21,17 @@ permission_request payload format (canonical, matches box-agent-permissions.md):
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
+import stat
 import sys
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel
 
@@ -36,6 +40,7 @@ from box_agent.resource_paths import bundled_resource_dir
 from .safety import _SED_SUBST_RE as _SAFETY_SED_SUBST_RE
 from .safety import builtin_skill_write_error
 from .shell_inspection import (
+    UNRESOLVED_DIRECTORY,
     inspect_shell_command,
     mask_data_heredoc_bodies,
     mask_openssl_subject_args,
@@ -53,6 +58,71 @@ log = logging.getLogger(__name__)
 FILESYSTEM_READ = "filesystem.read"
 FILESYSTEM_WRITE = "filesystem.write"
 MEMORY_OPENCLAW_IMPORT = "memory.openclaw_import"
+
+
+@dataclass(frozen=True)
+class _ManagedSoffice:
+    root: Path
+    root_target: Path
+    executable: Path
+    target: Path
+    identity: tuple[int, int, int, int, int]
+    digest: bytes
+
+
+def _file_identity(value: os.stat_result) -> tuple[int, int, int, int, int]:
+    return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
+
+
+def _executable_identity(path: Path, expected_size: int) -> tuple[tuple[int, int, int, int, int], bytes]:
+    """Fingerprint a stable regular file without following a replacement link."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as source:
+        before = os.fstat(source.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_size != expected_size:
+            raise ValueError("Managed executable changed while being checked")
+        digest = hashlib.sha256()
+        remaining = before.st_size
+        while remaining:
+            chunk = source.read(min(remaining, 65536))
+            if not chunk:
+                raise ValueError("Managed executable changed while being checked")
+            digest.update(chunk)
+            remaining -= len(chunk)
+        identity = _file_identity(before)
+        if identity != _file_identity(os.fstat(source.fileno())) or identity != _file_identity(path.stat()):
+            raise ValueError("Managed executable changed while being checked")
+        return identity, digest.digest()
+
+
+def _managed_soffice_from_environment(home: Path) -> _ManagedSoffice | None:
+    """Capture only the host's managed LibreOffice executable, never a directory grant."""
+    raw_root = os.environ.get("BOX_AGENT_RENDER_RUNTIME")
+    raw_executable = os.environ.get("BOX_AGENT_SOFFICE")
+    if not raw_root or not raw_executable:
+        return None
+    try:
+        root, executable = Path(raw_root), Path(raw_executable)
+        if not root.is_absolute() or not executable.is_absolute():
+            return None
+        root = Path(os.path.abspath(root))
+        executable = Path(os.path.abspath(executable))
+        root_target, target = root.resolve(strict=True), executable.resolve(strict=True)
+        if (
+            not root_target.is_dir()
+            or home.is_relative_to(root_target)
+            or root_target == root_target.parent
+            or not executable.is_relative_to(root)
+            or not target.is_relative_to(root_target)
+        ):
+            return None
+        metadata = target.stat()
+        if not stat.S_ISREG(metadata.st_mode) or not os.access(executable, os.X_OK):
+            return None
+        identity, digest = _executable_identity(target, metadata.st_size)
+        return _ManagedSoffice(root, root_target, executable, target, identity, digest)
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 class CapabilityPolicy(BaseModel):
@@ -154,8 +224,8 @@ class PermissionDecision(BaseModel):
 class PermissionEngine:
     """Capability-based permission enforcement.
 
-    Immutable after construction. Takes a frozen CapabilityPolicy
-    and a workspace_dir. Never mutated in place.
+    Takes a frozen CapabilityPolicy and a workspace_dir. Policy is never
+    mutated in place; verified executable metadata is cached separately.
     """
 
     def __init__(
@@ -207,6 +277,10 @@ class PermissionEngine:
             if raw and Path(raw).is_absolute():
                 product_roots.append(Path(raw))
         self._product_dirs = self._resolve_product_dirs(product_roots)
+        self._managed_soffice = _managed_soffice_from_environment(self._home_dir)
+        self._managed_soffice_verified_identity = (
+            self._managed_soffice.identity if self._managed_soffice else None
+        )
 
         # Built-in Skill write protection takes precedence over product
         # directory grants, using the canonical root and requested target.
@@ -266,6 +340,37 @@ class PermissionEngine:
                 return True
         return False
 
+    def _is_managed_soffice_read(self, path: Path, resolved: Path) -> bool:
+        runtime = self._managed_soffice
+        if runtime is None:
+            return False
+        try:
+            # A same-package repair can replace the file at the same path.
+            # Accept only the original trusted bytes, never a new target/content.
+            matches_path = (
+                Path(os.path.abspath(path)) == runtime.executable
+                and resolved == runtime.target
+                and runtime.root.resolve(strict=True) == runtime.root_target
+                and runtime.executable.resolve(strict=True) == runtime.target
+                and os.access(runtime.executable, os.X_OK)
+            )
+            if not matches_path:
+                return False
+            current = runtime.target.stat()
+            if not stat.S_ISREG(current.st_mode):
+                return False
+            if _file_identity(current) == self._managed_soffice_verified_identity:
+                return True
+            identity, digest = _executable_identity(runtime.target, runtime.identity[2])
+            if digest != runtime.digest:
+                return False
+            # Keep the original trusted digest while remembering an identical
+            # replacement, so later calls do not hash the same bytes again.
+            self._managed_soffice_verified_identity = identity
+            return True
+        except (OSError, RuntimeError, ValueError):
+            return False
+
     @property
     def policy(self) -> CapabilityPolicy:
         return self._policy
@@ -311,6 +416,13 @@ class PermissionEngine:
         if operation == "write" and self._builtin_skills_dir:
             if error := builtin_skill_write_error(resolved, self._builtin_skills_dir):
                 return PermissionDecision(allowed=False, reason=error)
+
+        if (
+            operation == "read"
+            and tool_name == "bash"
+            and self._is_managed_soffice_read(path, resolved)
+        ):
+            return PermissionDecision(allowed=True)
 
         if tool_name == "bash" and self._is_bash_product_path(path):
             return PermissionDecision(allowed=True)
@@ -544,7 +656,9 @@ class GrantStore:
         ``target`` should already be resolved by the caller (the engine does
         this before querying the grant store).
         """
-        for d in self._session_dirs:
+        # Checks may run in a disk worker while the session records a grant.
+        # Iterate snapshots rather than live sets that another thread mutates.
+        for d in tuple(self._session_dirs):
             if target == d:
                 return True
             try:
@@ -552,7 +666,7 @@ class GrantStore:
                 return True
             except ValueError:
                 pass
-        for d in self._prompt_dirs:
+        for d in tuple(self._prompt_dirs):
             if target == d:
                 return True
             try:
@@ -723,7 +837,10 @@ def expand_inline_shell_path_variables(
             "",
         )
         expanded = substitute_known(raw_value)
-        expanded = os.path.expanduser(expanded)
+        if expanded == "~" or expanded.startswith("~/"):
+            expanded = home + expanded[1:]
+        else:
+            expanded = os.path.expanduser(expanded)
         if expanded in ("$HOME", "${HOME}"):
             expanded = home
         elif expanded.startswith("$HOME/"):
@@ -786,6 +903,48 @@ _MUTATING_SHELL_COMMAND_RE = re.compile(
     r"\b(cp|mv|rsync|tee|dd|install|scp|tar\s+.*-x|sed\s+-i)\b"
 )
 
+_SOFFICE_REFERENCES = frozenset({
+    "$BOX_AGENT_SOFFICE", "${BOX_AGENT_SOFFICE}",
+    "${BOX_AGENT_SOFFICE:-soffice}", "${BOX_AGENT_SOFFICE:-libreoffice}",
+})
+
+
+def _expand_soffice_fallback(
+    word: str, expanded: str, raw_word: str | None, known_variables: tuple[tuple[str, str], ...],
+) -> str:
+    # The shell inspector already preserves quoting and local assignments for
+    # ordinary references. Only its unsupported, exact host fallback needs
+    # resolving here, using bindings from this invocation, never ambient env.
+    if word.startswith("${BOX_AGENT_SOFFICE:-") and expanded == word:
+        if raw_word in {word, f'"{word}"'}:
+            return dict(known_variables).get("BOX_AGENT_SOFFICE") or word.split(":-", 1)[1][:-1]
+        if raw_word is None:
+            raise ValueError("Cannot verify LibreOffice path: unknown shell quoting")
+    return expanded
+
+
+def _soffice_path_argument(value: str) -> str:
+    """Decode LibreOffice's local file URLs without exempting them from scope checks."""
+    if any(char in value for char in ("\x00", "\r", "\n", "\t")):
+        raise ValueError("Cannot verify LibreOffice path: unresolved or invalid path argument")
+    if value.lower().startswith("file:"):
+        uri = urlsplit(value)
+        if (
+            uri.netloc.lower() not in {"", "localhost"}
+            or uri.query
+            or uri.fragment
+            or re.search(r"%(?![0-9a-fA-F]{2})", uri.path)
+        ):
+            raise ValueError("Cannot verify LibreOffice path: expected a local file URL")
+        value = unquote(uri.path, errors="strict")
+        if os.name == "nt" and re.match(r"^/[A-Za-z]:/", value):
+            value = value[1:]
+        if not Path(value).is_absolute() or any(char in value for char in ("\x00", "\r", "\n", "\t")):
+            raise ValueError("Cannot verify LibreOffice path: expected an absolute local file URL")
+    elif re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", value):
+        raise ValueError("Cannot verify LibreOffice path: expected a filesystem path")
+    return value
+
 
 def extract_relative_shell_paths(
     command: str,
@@ -801,6 +960,7 @@ def extract_relative_shell_paths(
     This remains a command guard, not a sandbox for arbitrary program code.
     """
     initial = Path(workspace_dir or Path.cwd()).resolve()
+    environment = {**(os.environ if environment is None else environment), "PWD": str(initial)}
     inspection = inspect_shell_command(command, environment=environment)
     absolute_paths = set(extract_absolute_paths(command, environment=environment))
     paths: dict[str, bool] = {}
@@ -823,7 +983,7 @@ def extract_relative_shell_paths(
         for change in changes:
             possible: dict[Path, None] = {}
             for cwd in current:
-                target = Path(change).expanduser()
+                target = Path(change)
                 target = target if target.is_absolute() else cwd / target
                 paths.setdefault(str(target), False)
                 available = target.is_dir() and os.access(target, os.X_OK)
@@ -843,9 +1003,9 @@ def extract_relative_shell_paths(
 
     def include(
         value: str, changes: tuple[str, ...], *, write: bool = False, force: bool = False,
-        absolute: bool = True,
+        absolute: bool = True, path_operand: bool = False,
     ) -> None:
-        if value.startswith("-"):
+        if value.startswith("-") and not path_operand:
             _, equals, value = value.partition("=")
             if not equals:
                 return
@@ -858,7 +1018,7 @@ def extract_relative_shell_paths(
             if absolute and (force or value in absolute_paths):
                 paths[value] = paths.get(value, False) or write
             return
-        if value.startswith("~"):
+        if value.startswith("~") and not path_operand:
             return  # Existing absolute-path extraction expands these operands.
         path_shaped = force or value in {".", ".."} or "/" in value or (
             os.name == "nt" and "\\" in value
@@ -871,16 +1031,33 @@ def extract_relative_shell_paths(
 
     for invocation in inspection.invocations:
         working_directories(invocation.directory_changes)
+        executable = invocation.expand_word(invocation.executable_index, invocation.executable)
+        soffice_reference = invocation.executable in _SOFFICE_REFERENCES
+        if soffice_reference:
+            raw = invocation.raw_words[invocation.executable_index] if invocation.raw_words else None
+            executable = _expand_soffice_fallback(
+                invocation.executable, executable, raw, invocation.known_variables,
+            )
         include(
-            invocation.expand_word(invocation.executable_index, invocation.executable),
-            invocation.directory_changes, absolute=False,
+            executable, invocation.directory_changes,
+            absolute=soffice_reference, force=soffice_reference,
         )
         name = Path(invocation.executable).name.lower().removesuffix(".exe")
+        soffice_name = Path(executable).name.lower().removesuffix(".exe")
+        soffice = soffice_reference or soffice_name in {"soffice", "libreoffice"} or (
+            environment is not None and executable == environment.get("BOX_AGENT_SOFFICE")
+        )
+        if soffice and UNRESOLVED_DIRECTORY in invocation.directory_changes:
+            raise ValueError("Cannot verify LibreOffice path: unresolved working directory; use a separate Bash call")
         if name in {"echo", "printf", "write-output", "write-host"}:
             continue  # Their arguments are text; redirections are checked below.
         changes_directory = name in {"cd", "set-location", "pushd"}
         writes = not changes_directory and bool(
             _MUTATING_SHELL_COMMAND_RE.search(invocation.raw_segment)
+            or (
+                executable != invocation.executable
+                and _MUTATING_SHELL_COMMAND_RE.search(" ".join((executable, *invocation.arguments)))
+            )
         )
         symbolic_target = None
         if name == "ln" and any(
@@ -892,17 +1069,62 @@ def extract_relative_shell_paths(
             symbolic_target = next(
                 (i for i, arg in enumerate(invocation.arguments) if not arg.startswith("-")), None,
             )
+        soffice_output = False
+        soffice_outdir = False
         for index, argument in enumerate(invocation.arguments):
             if index == symbolic_target:
                 continue
+            expanded = invocation.expand_argument(index, argument)
+            soffice_argument = argument in _SOFFICE_REFERENCES
+            if soffice_argument:
+                word_index = invocation.executable_index + 1 + index
+                raw = invocation.raw_words[word_index] if word_index < len(invocation.raw_words) else None
+                expanded = _expand_soffice_fallback(argument, expanded, raw, invocation.known_variables)
+            if soffice:
+                try:
+                    expanded = invocation.resolve_argument(index, argument)
+                except ValueError as exc:
+                    raise ValueError("Cannot verify LibreOffice path: unresolved shell argument") from exc
+                previous = (
+                    invocation.expand_argument(index - 1, invocation.arguments[index - 1])
+                    if index else None
+                )
+                output = previous in {"--outdir", "-outdir"} or expanded.startswith(("--outdir=", "-outdir="))
+                profile = expanded.startswith("-env:UserInstallation=")
+                file_url = expanded.lower().startswith("file:")
+                if output or profile or file_url:
+                    value = (
+                        expanded.split("=", 1)[1]
+                        if profile or expanded.startswith(("--outdir=", "-outdir=")) else expanded
+                    )
+                    if output:
+                        soffice_outdir = bool(value)
+                    include(
+                        _soffice_path_argument(value), invocation.directory_changes,
+                        write=output or profile, force=True, path_operand=True,
+                    )
+                    continue
+                if expanded in {"--convert-to", "-convert-to", "--print-to-file", "-print-to-file"}:
+                    soffice_output = True
             include(
-                invocation.expand_argument(index, argument), invocation.directory_changes,
-                write=writes, force=changes_directory,
+                expanded, invocation.directory_changes,
+                write=writes,
+                force=changes_directory or soffice_argument or (soffice and Path(expanded).is_absolute()),
+                path_operand=soffice and not expanded.startswith("-"),
             )
+        if soffice_output and not soffice_outdir:
+            # Both batch modes write to the invocation's cwd without --outdir.
+            include(".", invocation.directory_changes, write=True, force=True)
     for redirect in inspection.redirections:
         if redirect.operator.endswith("&") and (redirect.target.isdigit() or redirect.target == "-"):
             continue
-        include(redirect.expand_target(), redirect.directory_changes, write=">" in redirect.operator)
+        target = redirect.expand_target()
+        soffice_target = redirect.target in _SOFFICE_REFERENCES
+        if soffice_target:
+            target = _expand_soffice_fallback(
+                redirect.target, target, redirect.raw_target, redirect.known_variables,
+            )
+        include(target, redirect.directory_changes, write=">" in redirect.operator, force=soffice_target)
     return paths
 
 

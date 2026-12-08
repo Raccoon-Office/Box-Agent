@@ -2827,7 +2827,10 @@ class BoxACPAgent:
                     fs_meta if isinstance(fs_meta, dict) else None,
                 )
 
-                perm_engine = build_permission_engine(
+                # Managed executable verification reads disk; keep it off the
+                # shared ACP loop so another session can still start or reply.
+                perm_engine = await asyncio.to_thread(
+                    build_permission_engine,
                     effective_policy,
                     workspace,
                     grant_store=grant_store,
@@ -2846,7 +2849,8 @@ class BoxACPAgent:
                     builtin_skills_dir=managed_builtin_skills_dir(self._config),
                 )
                 effective_policy = fallback_policy
-                perm_engine = build_permission_engine(
+                perm_engine = await asyncio.to_thread(
+                    build_permission_engine,
                     fallback_policy,
                     workspace,
                     grant_store=grant_store,

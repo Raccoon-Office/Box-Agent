@@ -27,7 +27,16 @@ from box_agent.tools.permissions import (
     PermissionEngine,
     expand_inline_shell_path_variables,
     extract_absolute_paths,
+    extract_relative_shell_paths,
 )
+
+
+def test_mutating_executable_from_inline_variable_preserves_write_role(workspace):
+    paths = extract_relative_shell_paths(
+        'COPY=/usr/bin/cp; "$COPY" input.txt ./output.txt',
+        workspace,
+    )
+    assert paths[str(workspace / "output.txt")] is True
 
 
 # ── Fixtures ──────────────────────────────────────────────────

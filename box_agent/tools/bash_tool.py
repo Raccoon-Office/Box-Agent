@@ -1848,7 +1848,10 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         ),
                     )
             # 2. Scope control (capability-based or legacy)
-            permission_env = self._subprocess_env
+            permission_env = {
+                **(os.environ if self._subprocess_env is None else self._subprocess_env),
+                "PWD": str(self.workspace_dir or Path.cwd()),
+            }
             if self._skill_scratch_dir is not None:
                 permission_env = {
                     **(permission_env if permission_env is not None else os.environ),
@@ -1877,8 +1880,11 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     permission_command,
                     environment=permission_env,
                 )
+                # Keep original quotes and assignment order for operand roles.
+                # The legacy absolute-path scan rewrites variable references
+                # without preserving the shell's expansion context.
                 relative_paths = extract_relative_shell_paths(
-                    permission_command, self.workspace_dir, environment=permission_env,
+                    command, self.workspace_dir, environment=permission_env,
                 )
                 log.debug(
                     "bash/perm/extracted paths=%s reason=%s cmd=%r",
@@ -1911,7 +1917,11 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         )
                         else FILESYSTEM_READ
                     )
-                    decision = self._perm.check(
+                    # A repaired managed executable may need a fresh content
+                    # fingerprint. Only the check runs in this disk worker;
+                    # cancellation must never leave command execution behind.
+                    decision = await asyncio.to_thread(
+                        self._perm.check,
                         capability=cap,
                         resource={"path": p},
                         tool_name="bash",
