@@ -44,6 +44,14 @@ Keep targeted iteration on direct pytest commands, which stay serial by default:
 uv run pytest tests/test_web_extract.py -q
 ```
 
+Timing-sensitive fixtures wait for child-process readiness before starting the
+behavior's deadline, and heartbeat tests use events and controlled clocks.
+MCP close-timeout overrides apply only to the deliberately stalled phase.
+The real output-kernel test isolates its sandbox, package directory and session
+state; FIFO and kernel failures report phases and stacks without extending the
+five-second write or 30-second kernel-setup deadlines. These changes do not
+alter product timeout policies or reduce partial-result and cleanup assertions.
+
 On the same macOS ARM64 checkout, the serial baseline was 576.17 seconds and the
 four-worker run was 180.83 seconds, both with 9,238 passed and 305 skipped. These
 are local measurements; platform/dependency skips and host load affect results.

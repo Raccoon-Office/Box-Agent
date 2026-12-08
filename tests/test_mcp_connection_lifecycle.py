@@ -437,15 +437,16 @@ async def test_cancelled_disconnect_does_not_interrupt_sdk_cleanup(sdk_connectio
 async def test_close_timeout_retains_owner_until_cleanup_finishes(sdk_connection, monkeypatch):
     conn, state = sdk_connection
     state.closing, state.release_close = asyncio.Event(), asyncio.Event()
-    monkeypatch.setattr(mcp_loader, "_MCP_CONNECTION_CLOSE_TIMEOUT", 0.02)
     assert await conn.connect()
     try:
-        with pytest.raises(TimeoutError, match="cleanup"):
-            await conn.disconnect()
-        with pytest.raises(TimeoutError, match="cleanup"):
-            await conn.connect()
-        assert len(state.owners) == 1
-        assert state.transports == 1
+        with monkeypatch.context() as stalled_close:
+            stalled_close.setattr(mcp_loader, "_MCP_CONNECTION_CLOSE_TIMEOUT", 0.02)
+            with pytest.raises(TimeoutError, match="cleanup"):
+                await conn.disconnect()
+            with pytest.raises(TimeoutError, match="cleanup"):
+                await conn.connect()
+            assert len(state.owners) == 1
+            assert state.transports == 1
     finally:
         state.release_close.set()
         await conn.disconnect()
@@ -1112,18 +1113,19 @@ async def test_network_recovery_reports_failure_when_old_transport_cleanup_times
     mcp_loader._record_status(conn.name, "connected")
     owner = conn._connection_task
     state.closing, state.release_close = asyncio.Event(), asyncio.Event()
-    monkeypatch.setattr(mcp_loader, "_MCP_CONNECTION_CLOSE_TIMEOUT", .05)
     notices = []
 
     def notify():
         notices.append(mcp_loader._mcp_status[conn.name].state)
 
     try:
-        conn._invalidate_session("MCP HTTP stream closed")
-        await asyncio.wait_for(state.closing.wait(), 2)
-        assert await mcp_loader.update_mcp_network_state(True, notify) == 0
-        assert notices == ["failed"]
-        assert not owner.done()
+        with monkeypatch.context() as stalled_close:
+            stalled_close.setattr(mcp_loader, "_MCP_CONNECTION_CLOSE_TIMEOUT", .05)
+            conn._invalidate_session("MCP HTTP stream closed")
+            await asyncio.wait_for(state.closing.wait(), 2)
+            assert await mcp_loader.update_mcp_network_state(True, notify) == 0
+            assert notices == ["failed"]
+            assert not owner.done()
         state.release_close.set()
         await asyncio.wait_for(asyncio.shield(owner), 2)
         assert await mcp_loader.update_mcp_network_state(True, notify) == 0
@@ -1223,16 +1225,19 @@ async def test_shutdown_joins_the_unpublished_handshake_after_a_card_times_out(r
 async def test_card_can_retry_after_cancelled_handshake_finishes_closing(recovery_transport, monkeypatch):
     conn, state, _, _ = recovery_transport
     monkeypatch.setattr(mcp_loader, "_build_connection", lambda _: conn)
-    monkeypatch.setattr(mcp_loader, "_MCP_CONNECTION_CLOSE_TIMEOUT", .05)
     state.stall, state.closing, state.release_close = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    attempt = asyncio.create_task(mcp_loader.reconnect_mcp_server(conn.name))
     try:
-        await asyncio.wait_for(state.stall.wait(), 2)
-        owner = conn._connection_task
-        attempt.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(attempt, 2)
-        assert not owner.done()
+        # Only the deliberately blocked startup needs the short close budget.
+        # Normal reconnect/shutdown must use the production cleanup deadline.
+        with monkeypatch.context() as startup:
+            startup.setattr(mcp_loader, "_MCP_CONNECTION_CLOSE_TIMEOUT", .05)
+            attempt = asyncio.create_task(mcp_loader.reconnect_mcp_server(conn.name))
+            await asyncio.wait_for(state.stall.wait(), 2)
+            owner = conn._connection_task
+            attempt.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(attempt, 2)
+            assert not owner.done()
         state.release_close.set()
         await asyncio.wait_for(asyncio.shield(owner), 2)
         state.stall = None
@@ -1241,6 +1246,8 @@ async def test_card_can_retry_after_cancelled_handshake_finishes_closing(recover
     finally:
         state.release_close.set()
         await mcp_loader.cleanup_mcp_connections()
+
+    assert state.transports == 0
 
 
 async def test_cancelled_global_cleanup_keeps_unfinished_connections_for_retry(monkeypatch):
