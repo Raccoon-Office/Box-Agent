@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import time
@@ -67,13 +68,19 @@ def save(case, records=None, suffix=""):
     return file
 
 
-def run(case, marker=None):
+def run(case, marker=None, *, script=SCRIPT, node_platform=None):
     if not NODE:
         pytest.skip("Node.js is required")
     env = {**os.environ, "BOX_AGENT_HOME": str(case["home"]),
            "BOX_AGENT_WORKSPACE_DIR": str(case["workspace"])}
+    arguments = [str(NODE), str(script), "--invocation", marker or case["marker"]]
+    if node_platform is not None:
+        arguments = [str(NODE), "-e", (
+            "Object.defineProperty(process, 'platform', {value: process.argv[1]});"
+            "console.log(JSON.stringify(require(process.argv[2]).inspect(process.argv[3])));"
+        ), node_platform, str(script), marker or case["marker"]]
     result = subprocess.run(
-        [str(NODE), str(SCRIPT), "--invocation", marker or case["marker"]],
+        arguments,
         cwd=case["workspace"], env=env, capture_output=True, text=True, timeout=20, check=False,
     )
     assert result.returncode == 0, result.stderr
@@ -81,6 +88,105 @@ def run(case, marker=None):
     assert "PRIVATE_SYSTEM" not in result.stdout
     assert "PRIVATE_MESSAGE" not in result.stdout
     return json.loads(result.stdout)
+
+
+@pytest.fixture
+def quoted_case(case):
+    from box_agent.tools.skill_loader import SkillLoader
+
+    root = case["workspace"].parent
+    workspace = root / "task O'Brien $HOME `literal`"
+    case["workspace"].rename(workspace)
+    case["workspace"] = workspace.resolve()
+    case["records"][0]["cwd"] = str(case["workspace"])
+    skill = root / "skill O'Brien $HOME `literal`"
+    script = skill / "scripts" / SCRIPT.name
+    script.parent.mkdir(parents=True)
+    shutil.copyfile(SCRIPT, script)
+    case["script"] = script.resolve()
+    case["commands"], case["script_tokens"], case["interpreters"] = {}, {}, {}
+    loader = SkillLoader(root)
+    for shell, interpreter in (("posix", '"$BOX_AGENT_NODE"'), ("powershell", '"$env:BOX_AGENT_NODE"')):
+        command = loader._process_skill_paths(
+            f'{interpreter} scripts/{SCRIPT.name} --invocation {case["marker"]}', skill,
+        )
+        case["interpreters"][shell] = interpreter
+        case["script_tokens"][shell] = command.removeprefix(interpreter + " ").removesuffix(
+            f' --invocation {case["marker"]}',
+        )
+        case["commands"][shell] = ("& " if shell == "powershell" else "") + command
+    cwd = str(case["workspace"])
+    case["cwd_tokens"] = {"posix": shlex.quote(cwd), "powershell": "'" + cwd.replace("'", "''") + "'"}
+    return case
+
+
+@pytest.mark.parametrize("node_platform", ["darwin", "win32"])
+@pytest.mark.parametrize("shell", ["posix", "powershell"])
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("directory_prefix", [False, True])
+def test_loaded_status_binds_in_each_shell_on_each_node_platform(
+    quoted_case, node_platform, shell, native, directory_prefix,
+):
+    case = quoted_case
+    if not native:
+        case["records"][3]["data"]["header"]["tools"] = [tool("bash")]
+    command = case["commands"][shell]
+    if directory_prefix:
+        cwd = case["cwd_tokens"][shell]
+        command = (f"cd {cwd} && " if shell == "posix"
+                   else f"Set-Location -LiteralPath {cwd} -ErrorAction Stop; ") + command
+    case["records"][-1]["data"]["arguments"]["command"] = command
+    file = save(case)
+    before = file.read_bytes()
+    result = run(case, script=case["script"], node_platform=node_platform)
+    assert result["status"] == ("present" if native else "absent")
+    assert result["call_id"] == "call-current"
+    assert result["session_id"] == case["records"][0]["id"]
+    assert file.read_bytes() == before
+    assert list(case["workspace"].iterdir()) == []
+
+
+@pytest.mark.parametrize("node_platform", ["darwin", "win32"])
+@pytest.mark.parametrize("shell", ["posix", "powershell"])
+@pytest.mark.parametrize("defect", ["script_quotes", "directory_prefix", "call_operator", "extra_argument", "following_command"])
+def test_cross_shell_or_extended_status_commands_cannot_bind(quoted_case, node_platform, shell, defect):
+    case = quoted_case
+    command = case["commands"][shell]
+    if defect == "script_quotes":
+        other = "powershell" if shell == "posix" else "posix"
+        command = command.replace(case["script_tokens"][shell], case["script_tokens"][other], 1)
+    elif defect == "directory_prefix":
+        cwd = case["cwd_tokens"][shell]
+        command = (f"Set-Location -LiteralPath {cwd} -ErrorAction Stop; " if shell == "posix"
+                   else f"cd {cwd} && ") + command
+    elif defect == "call_operator":
+        command = "& " + command if shell == "posix" else command.removeprefix("& ")
+    else:
+        command += " --extra" if defect == "extra_argument" else " && echo done"
+    case["records"][-1]["data"]["arguments"]["command"] = command
+    file = save(case)
+    before = file.read_bytes()
+    assert run(case, script=case["script"], node_platform=node_platform)["status"] == "unknown"
+    assert file.read_bytes() == before
+    assert list(case["workspace"].iterdir()) == []
+
+
+@pytest.mark.parametrize(("shell", "interpreter", "call_operator"), [
+    ("posix", "node", False), ("posix", "path", False),
+    ("powershell", "node", False), ("powershell", "node", True), ("powershell", "path", True),
+])
+def test_literal_node_commands_bind_with_valid_shell_invocation(quoted_case, shell, interpreter, call_operator):
+    case = quoted_case
+    executable = "node"
+    if interpreter == "path":
+        executable = subprocess.check_output([str(NODE), "-p", "process.execPath"], text=True).strip()
+        executable = shlex.quote(executable) if shell == "posix" else "'" + executable.replace("'", "''") + "'"
+    command = case["commands"][shell].replace(case["interpreters"][shell], executable, 1)
+    if not call_operator:
+        command = command.removeprefix("& ")
+    case["records"][-1]["data"]["arguments"]["command"] = command
+    save(case)
+    assert run(case, script=case["script"], node_platform="win32")["status"] == "present"
 
 
 def test_present_receipt_is_bound_to_current_call_and_does_not_write(case):
