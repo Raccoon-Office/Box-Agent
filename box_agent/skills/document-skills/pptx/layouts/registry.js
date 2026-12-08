@@ -413,7 +413,7 @@ function compositionHtml(content, design) {
   ].join("\n");
 }
 
-function slideFrame(slide, index, layoutClass, content, framing = "theme") {
+function slideFrame(slide, index, layoutClass, content, framing = "theme", contentRegion = "") {
   if (framing === "theme" && slide.props.composition === "open") {
     framing = "canvas";
     layoutClass += " expressive-slide open-structured";
@@ -435,7 +435,9 @@ function slideFrame(slide, index, layoutClass, content, framing = "theme") {
     `<section class="slide ${layoutClass} has-composition-html${backgroundClass}" data-slide="${slideNumber}" data-slide-id="${escapeHtml(slide.id)}" data-layout-id="${escapeHtml(slide.layout_id)}" data-composition-template="${framing === "canvas" ? "canvas" : composition.template}" data-presentation-density="${activePresentation?.density || "regular"}" data-presentation-items="${activePresentation?.briefItems ? "brief" : activePresentation?.shortItems ? "short" : "long"}"${backgroundOrigin}>`,
     backgroundHtml,
     `  <div class="deck-page" aria-hidden="true">${slideNumber}</div>`,
-    framing === "canvas" ? `<div class="expressive-content">${content}</div>` : compositionHtml(content, composition),
+    framing === "canvas"
+      ? `<div class="expressive-content"${contentRegion ? ` data-layout-region="${escapeHtml(contentRegion)}"` : ""}>${content}</div>`
+      : compositionHtml(content, composition),
     "</section>",
   ].join("\n");
 }
@@ -1374,7 +1376,7 @@ function preferredTextSize(value, profile) {
   return stops.find(([limit]) => length <= limit)[1];
 }
 
-function renderExpressiveCover(slide, index) {
+function renderExpressiveCover(slide, index, contentRegion = "") {
   const p = slide.props;
   const size = preferredTextSize(p.title, "cover");
   const tags = (p.tags || []).map((tag, i) =>
@@ -1396,7 +1398,7 @@ function renderExpressiveCover(slide, index) {
     `<div class="expressive-tags">${tags}</div>`,
     '</div>',
     editableText("p", "meta", p.meta || "", "expressive-footer"),
-  ].join("\n"), "canvas");
+  ].join("\n"), "canvas", contentRegion);
 }
 
 function renderExpressiveImage(slide, index, project = false) {
@@ -1574,7 +1576,8 @@ function renderOpenClosing(slide, index) {
 
 function renderEditorialCover(slide, index) {
   const p = slide.props;
-  if (p.composition === "poster") return renderExpressiveCover(slide, index);
+  // The poster keeps the background contract's text region on its content area.
+  if (p.composition === "poster") return renderExpressiveCover(slide, index, "editorial-cover-safe");
   const titleLength = Array.from(String(p.title || "").trim()).length;
   const titleFit = titleLength > 30
     ? "editorial-title-long"
