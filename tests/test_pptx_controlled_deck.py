@@ -9947,6 +9947,128 @@ def test_truth_validator_warns_for_extra_observed_result_in_coverage_paraphrase(
     assert any("performance/award/publication claim" in warning for warning in warnings)
 
 
+ENERGY_STORAGE_FACTS = (
+    "截至2026年9月底1.67亿千瓦/4.35亿千瓦时，同比增长63% | 国家能源局",
+    "2026年前三季度等效利用约915小时；9月底时长2.61小时，同比约增0.27小时 | 国家能源局",
+)
+
+
+def _truth_warnings_for_table(tmp_path: Path, props: dict) -> list[str]:
+    deck_path = tmp_path / "deck.json"
+    args = ["inspect_deck_contract.js", "table-data-v1"]
+    for fact in ENERGY_STORAGE_FACTS:
+        args += ["--research-fact", fact]
+    scaffold = _run(*args, "--out", str(deck_path))
+    assert scaffold.returncode == 0, scaffold.stdout + scaffold.stderr
+    deck = json.loads(deck_path.read_text(encoding="utf-8"))
+    deck["slides"][0]["props"].update(props)
+    deck_path.write_text(json.dumps(deck, ensure_ascii=False), encoding="utf-8")
+    result = _run("validate_deck_truth.js", str(deck_path))
+    assert result.returncode == 0, result.stdout + result.stderr
+    return json.loads(result.stdout.split("\nDeck truth validation:", 1)[0])["warnings"]
+
+
+def test_truth_validator_accepts_researched_results_reworded_with_caveats_and_months(
+    tmp_path: Path,
+) -> None:
+    warnings = _truth_warnings_for_table(
+        tmp_path,
+        {
+            "subtitle": "截至9月底累计装机同比增长63%；累计规模不能替代项目回报。",
+            "insight": "平均时长同比提升约0.27小时",
+            "source": "数据截至2026年9月｜政策截至12月",
+        },
+    )
+    flagged = [w for w in warnings if any(
+        field in w for field in (".subtitle:", ".insight:", ".source:")
+    )]
+    assert flagged == []
+
+
+@pytest.mark.parametrize(
+    ("field", "text", "message"),
+    [
+        ("insight", "营收同比增长63%", "performance/award/publication claim"),
+        ("insight", "平均时长同比下降约0.27小时", "performance/award/publication claim"),
+        ("subtitle", "累计规模不能替代回报；营收同比增长63%", "performance/award/publication claim"),
+        ("source", "12家企业参与｜政策截至12月", 'numeric claim "12"'),
+        ("source", "政策截至12月｜投资12.0亿元", 'numeric claim "12"'),
+        ("insight", "平均时长同比提升约0.27小时；项目转化率已提升", "performance/award/publication claim"),
+        ("insight", "9月底时长同比提升约0.27亿元", "performance/award/publication claim"),
+        ("source", "工期12月", 'numeric claim "12"'),
+    ],
+)
+def test_truth_validator_still_warns_for_unmatched_reworded_results(
+    tmp_path: Path, field: str, text: str, message: str
+) -> None:
+    warnings = _truth_warnings_for_table(tmp_path, {field: text})
+    assert any(f".{field}:" in w and message in w for w in warnings), warnings
+
+
+def test_truth_validator_does_not_anchor_results_on_negated_facts(tmp_path: Path) -> None:
+    deck_path = tmp_path / "deck.json"
+    scaffold = _run(
+        "inspect_deck_contract.js",
+        "table-data-v1",
+        "--research-fact",
+        "平均时长并未增加0.27小时 | 国家能源局",
+        "--out",
+        str(deck_path),
+    )
+    assert scaffold.returncode == 0, scaffold.stdout + scaffold.stderr
+    deck = json.loads(deck_path.read_text(encoding="utf-8"))
+    deck["slides"][0]["props"]["insight"] = "平均时长同比提升约0.27小时"
+    deck_path.write_text(json.dumps(deck, ensure_ascii=False), encoding="utf-8")
+    result = _run("validate_deck_truth.js", str(deck_path))
+    assert result.returncode == 0, result.stdout + result.stderr
+    warnings = json.loads(result.stdout.split("\nDeck truth validation:", 1)[0])["warnings"]
+    assert any(
+        ".insight:" in w and "performance/award/publication claim" in w for w in warnings
+    ), warnings
+
+
+TWO_RESULT_FACT = (
+    "苹果公司 | 中国市场用户同比增长63%，美国市场用户同比下降20% | first_party | https://example.com"
+)
+
+
+@pytest.mark.parametrize(
+    ("fact", "text", "warns"),
+    [
+        ("苹果公司 | 用户同比增长63% | first_party | https://example.com", "苹果公司用户同比提升63%", False),
+        ("苹果公司 | 用户并未增长63% | first_party | https://example.com", "苹果公司用户同比提升63%", True),
+        ("苹果公司 | 用户同比增长63% | first_party | https://example.com", "苹果公司营收同比提升63%", True),
+        (TWO_RESULT_FACT, "苹果公司中国市场用户同比增长63%", False),
+        (TWO_RESULT_FACT, "苹果公司美国市场用户同比下降20%", False),
+        (TWO_RESULT_FACT, "苹果公司美国市场用户同比提升63%", True),
+        (TWO_RESULT_FACT, "苹果公司中国市场用户同比下降63%", True),
+    ],
+)
+def test_truth_validator_reads_canonical_fact_claims_for_reworded_results(
+    tmp_path: Path, fact: str, text: str, warns: bool
+) -> None:
+    deck_path = tmp_path / "deck.json"
+    scaffold = _run(
+        "inspect_deck_contract.js",
+        "table-data-v1",
+        "--research-fact",
+        fact,
+        "--out",
+        str(deck_path),
+    )
+    assert scaffold.returncode == 0, scaffold.stdout + scaffold.stderr
+    deck = json.loads(deck_path.read_text(encoding="utf-8"))
+    deck["slides"][0]["props"]["insight"] = text
+    deck_path.write_text(json.dumps(deck, ensure_ascii=False), encoding="utf-8")
+    result = _run("validate_deck_truth.js", str(deck_path))
+    assert result.returncode == 0, result.stdout + result.stderr
+    warnings = json.loads(result.stdout.split("\nDeck truth validation:", 1)[0])["warnings"]
+    flagged = any(
+        ".insight:" in w and "performance/award/publication claim" in w for w in warnings
+    )
+    assert flagged is warns, warnings
+
+
 def test_truth_validator_warns_but_allows_generic_ranking_wording(
     tmp_path: Path,
 ) -> None:

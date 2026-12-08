@@ -482,6 +482,190 @@ function isSourceSemanticPerformanceParaphrase(text, sourceFacts) {
   });
 }
 
+// Increase/decrease wording. A number-anchored paraphrase must keep the
+// fact's direction: "同比提升0.27小时" restates "同比约增0.27小时".
+const PERFORMANCE_DIRECTION_GROUPS = Object.freeze([
+  /增|扩大|翻倍|提升|提高|上升|growth|grew|increase|improved|rose/i,
+  /降|减|缩短|节省|下滑|decrease|saved|reduced|fell/i,
+]);
+
+// "并未增加0.27小时" denies the result; it cannot anchor "提升0.27小时".
+const NEGATED_DIRECTION_RE = /(?:不|未|无|非|没有|并未|尚未|not|no|without)[^。；;，,\n]{0,6}(?:增|扩大|翻倍|提升|提高|上升|降|减|缩短|节省|下滑|growth|grew|increase|improved|rose|decrease|saved|reduced|fell)/i;
+
+function performanceDirectionIndexes(text) {
+  return PERFORMANCE_DIRECTION_GROUPS
+    .map((pattern, index) => pattern.test(String(text || "")) ? index : -1)
+    .filter(index => index >= 0);
+}
+
+function isDistinctiveClaimNumber(token) {
+  if (token.endsWith("%") || token.includes(".")) return true;
+  const numeric = Number(token);
+  return Number.isFinite(numeric) && numeric > 31 && !CALENDAR_YEAR_TOKEN_RE.test(token);
+}
+
+// The statement part of a research fact. A canonical fact is
+// "entity | claim | source type | URL"; a plain one is "claim | source".
+// Negation, numbers, units and topic words are all read from this text.
+function anchorFactText(fact) {
+  const parsed = parseCanonicalResearchFact(fact);
+  if (parsed) return `${parsed.entity} ${parsed.claim}`;
+  return String(fact || "").split(/\s+\|\s+/u, 1)[0];
+}
+
+// Each number with the unit written right after it: "0.27小时" -> 小时,
+// "63%" -> %, "1.67亿千瓦" -> 亿千瓦.
+function numberUnits(text) {
+  const value = String(text || "").replace(/[，、]/gu, " ").normalize("NFKC");
+  return [...value.matchAll(/(\d+(?:,\d{3})*(?:\.\d+)?)(%?)\s*([\p{Script=Han}A-Za-z]{0,4})/gu)]
+    .map(match => {
+      const numeric = Number(match[1].replace(/,/g, ""));
+      return {
+        token: `${Number.isFinite(numeric) ? numeric : match[1]}${match[2] ? "%" : ""}`,
+        unit: match[2] ? "%" : match[3],
+      };
+    });
+}
+
+function unitsCompatible(left, right) {
+  return !left || !right || left.startsWith(right) || right.startsWith(left);
+}
+
+// The metric a direction word describes: the word just before it, past
+// 同比/环比/约 ("平均时长同比提升" -> 时长, "营收同比增长" -> 营收). Empty
+// when a number, unit or punctuation comes first ("…千瓦时，同比增长").
+function directionSubject(text) {
+  const value = String(text || "").normalize("NFKC");
+  const index = PERFORMANCE_DIRECTION_GROUPS
+    .map(pattern => value.search(pattern))
+    .filter(position => position >= 0)
+    .sort((a, b) => a - b)[0];
+  if (index === undefined) return "";
+  const prefix = value.slice(0, index)
+    .replace(/(?:同比|环比|较上年|较去年|约|大约|累计|分别|均|\s)+$/u, "");
+  if (!prefix || !/\p{Script=Han}$/u.test(prefix)) return "";
+  if (/\d\s*\p{Script=Han}{0,3}$/u.test(prefix)) return "";
+  // The last two Han characters name the metric well enough ("装机",
+  // "时长", "营收", "用户") without relying on a word segmenter.
+  const tail = prefix.match(/\p{Script=Han}{1,2}$/u);
+  return tail ? normalizeText(tail[0]) : "";
+}
+
+// A short result restatement is that fact reworded, not a new performance
+// claim, when one fact gives all its numbers in the same units, has the same
+// non-negated direction, describes the same metric, and shares a topic word.
+// A fact can report several results: "中国市场用户同比增长63%，美国市场用户同比
+// 下降20%". Split it into result units, each ending at a clause with a
+// direction word (clauses before it, such as "截至9月底1.67亿千瓦", belong to
+// it), so a number, direction and metric are taken from the same result.
+function factResultUnits(fact) {
+  const parsed = parseCanonicalResearchFact(fact);
+  const entity = parsed ? parsed.entity : "";
+  const claim = parsed ? parsed.claim : anchorFactText(fact);
+  const units = [];
+  let pending = [];
+  String(claim || "")
+    .split(/[，,；;。]+/u)
+    .map(clause => clause.trim())
+    .filter(Boolean)
+    .forEach(clause => {
+      pending.push(clause);
+      if (performanceDirectionIndexes(clause).length) {
+        units.push(pending.join("，"));
+        pending = [];
+      }
+    });
+  if (pending.length) {
+    if (units.length) units[units.length - 1] += `，${pending.join("，")}`;
+    else units.push(pending.join("，"));
+  }
+  return units.map(unit => entity ? `${entity} ${unit}` : unit);
+}
+
+function isResultUnitAnchor(unit, otherUnits, claim) {
+  const { tokens, units, directions, subject, candidateTokens } = claim;
+  if (NEGATED_DIRECTION_RE.test(unit)) return false;
+  if (!tokens.every(token => isNumberSourceBacked(token, [unit]))) return false;
+  const unitNumbers = numberUnits(unit);
+  if (!units.every(({ token, unit: written }) => unitNumbers.some(item =>
+    item.token === token && unitsCompatible(written, item.unit)
+  ))) return false;
+  const unitDirections = new Set(performanceDirectionIndexes(unit));
+  if (!directions.every(direction => unitDirections.has(direction))) return false;
+  // A different named metric ("营收" vs "用户") is a different claim.
+  if (subject && !normalizeText(unit).includes(subject) && directionSubject(unit)) {
+    return false;
+  }
+  const unitTokens = researchSemanticTokens(unit);
+  // A word the fact uses only for another result ("美国" when the number
+  // belongs to "中国市场") means the slide describes that other result.
+  const otherTokens = new Set(otherUnits.flatMap(other => [...researchSemanticTokens(other)]));
+  if (candidateTokens.some(token => otherTokens.has(token) && !unitTokens.has(token))) {
+    return false;
+  }
+  return candidateTokens.some(token => unitTokens.has(token));
+}
+
+// A short result restatement is that fact reworded, not a new performance
+// claim, when one result in one fact gives all its numbers in the same
+// units, has the same non-negated direction, describes the same metric, and
+// shares a topic word.
+function isNumberAnchoredPerformanceParaphrase(text, facts) {
+  if (SOURCE_ONLY_PERFORMANCE_RE.test(text)) return false;
+  const tokens = numberTokens(text);
+  if (!tokens.some(isDistinctiveClaimNumber)) return false;
+  const directions = performanceDirectionIndexes(text);
+  if (!directions.length || NEGATED_DIRECTION_RE.test(text)) return false;
+  const claim = {
+    tokens,
+    units: numberUnits(text),
+    directions,
+    subject: directionSubject(text),
+    candidateTokens: [...researchSemanticTokens(text)]
+      .filter(token => !performanceDirectionIndexes(token).length),
+  };
+  return facts.some(fact => {
+    const units = factResultUnits(fact);
+    return units.some((unit, index) => isResultUnitAnchor(
+      unit,
+      units.filter((_, other) => other !== index),
+      claim
+    ));
+  });
+}
+
+function performanceClauses(text) {
+  return String(text || "")
+    .split(/[。！？!?；;]+/u)
+    .map(clause => clause.trim())
+    .filter(Boolean);
+}
+
+// Date context around "N月": "截至12月", "2026年9月", "12月底". "工期12月"
+// is a duration and stays a numeric claim.
+const MONTH_DATE_PREFIX_RE = /(?:年|截至|截止|至|于|在|自|从|到|和|及|与|或|、|~|～|-|—|–|\||｜|\/)\s*$/u;
+const MONTH_DATE_SUFFIX_RE = /^\s*(?:底|初|末|中旬|上旬|下旬|份|\d{1,2}\s*日)/u;
+
+// "12月" in "政策截至12月" is a date, not a measured value.
+function isCalendarMonthToken(text, token) {
+  const numeric = Number(token);
+  if (!Number.isInteger(numeric) || numeric < 1 || numeric > 12 || token.endsWith("%")) return false;
+  // Count every written form that normalizes to this token ("12", "12.0",
+  // "1,2" aside); exempt it only when each one is an integer "N月".
+  const value = String(text || "").replace(/[，、]/gu, " ").normalize("NFKC");
+  let occurrences = 0;
+  let months = 0;
+  for (const match of value.matchAll(/(\d+(?:,\d{3})*(?:\.\d+)?)(%?)(\s*月)?/g)) {
+    if (match[2] || Number(match[1].replace(/,/g, "")) !== numeric) continue;
+    occurrences += 1;
+    if (!match[3] || !/^\d+$/.test(match[1])) continue;
+    const before = value.slice(0, match.index);
+    const after = value.slice(match.index + match[0].length);
+    if (MONTH_DATE_PREFIX_RE.test(before) || MONTH_DATE_SUFFIX_RE.test(after)) months += 1;
+  }
+  return occurrences > 0 && occurrences === months;
+}
+
 function requireStrictSourceBacked(value, fieldPath, normalizedSources, issues) {
   if (typeof value !== "string" || isHonestPlaceholder(value)) return;
   if (!isSourceBacked(value, normalizedSources)) {
@@ -1375,6 +1559,7 @@ function validateSourceBoundDeck(deck) {
         if (
           !sourceBackedNumber
           && !assumptionBackedNumber
+          && !isCalendarMonthToken(entry.text, token)
           && !isStructuralNumber(
             entry,
             token,
@@ -1402,10 +1587,28 @@ function validateSourceBoundDeck(deck) {
         && isSourceSemanticPerformanceParaphrase(entry.text, sourceFacts);
       const assumptionBackedPerformance = hasDisclosedAuthorizedAssumptions
         && !SOURCE_ONLY_PERFORMANCE_RE.test(entry.text);
+      // A caveat clause such as "累计规模不能替代项目回报" needs no source;
+      // only the clauses that state a result do. The number-anchored match
+      // is applied per clause, so one sourced figure cannot cover another
+      // clause's unsourced result.
+      const clauses = performanceClauses(entry.text);
+      const isPerformanceTextBacked = (text, allowNumberAnchor = true) =>
+        isSourceBacked(text, normalizedSources)
+        || isResearchBacked(text, slideResearchFacts)
+        || (
+          allowNumberAnchor
+          && !strictSourceOnly
+          && isNumberAnchoredPerformanceParaphrase(text, claimFacts)
+        );
+      const clauseBackedPerformance = clauses.length > 1 && clauses.every(clause =>
+        !PERFORMANCE_RE.test(clause)
+        || isNegatedPerformanceClaim(clause)
+        || isPerformanceTextBacked(clause)
+      );
       if (
         requiresPerformanceBacking(entry.text)
-        && !isSourceBacked(entry.text, normalizedSources)
-        && !isResearchBacked(entry.text, slideResearchFacts)
+        && !isPerformanceTextBacked(entry.text, clauses.length <= 1)
+        && !clauseBackedPerformance
         && !shortConceptBacked
         && !semanticSourceBackedPerformance
         && !assumptionBackedPerformance
