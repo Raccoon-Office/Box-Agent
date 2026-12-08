@@ -5268,7 +5268,7 @@ async def test_acp_connection_cause_reaches_host_without_blocking_another_sessio
     llm = ConnectionFailureLLM()
     async with protocol(tmp_path, llm) as (request, state_for):
         await request({}, method="initialize")
-        failed_session = await request({"session_id": "custom-failure", "session_mode": "general"})
+        failed_session = await request({"sessionMode": "general"})
         failed_state = state_for(failed_session)
         failed_reply = await request(
             {}, method="session/prompt", session_id=failed_session["result"]["sessionId"],
@@ -5303,7 +5303,7 @@ async def test_acp_connection_cause_reaches_host_without_blocking_another_sessio
         previous_history = list(failed_state.agent.session_log.replay().messages)
         assert any(message.role == "user" and "hello" in message.content for message in previous_history)
 
-        peer_session = await request({"session_id": "independent", "session_mode": "general"})
+        peer_session = await request({"sessionMode": "general"})
         peer_state = state_for(peer_session)
         peer_reply = await request(
             {}, method="session/prompt", session_id=peer_session["result"]["sessionId"],
