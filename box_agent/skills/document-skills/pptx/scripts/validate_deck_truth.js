@@ -621,9 +621,26 @@ function factResultUnits(fact) {
   return units.map(unit => entity ? `${entity} ${unit}` : unit);
 }
 
+// The base a change is measured against: 同比 (year on year) and 环比
+// (period on period) are different results even with the same number.
+const COMPARISON_BASES = Object.freeze([
+  /同比|较上年|较去年|year[- ]on[- ]year|\byoy\b/iu,
+  /环比|较上月|较上季|month[- ]on[- ]month|quarter[- ]on[- ]quarter|\bmom\b|\bqoq\b/iu,
+]);
+
+function comparisonBaseIndexes(text) {
+  return COMPARISON_BASES
+    .map((pattern, index) => pattern.test(String(text || "")) ? index : -1)
+    .filter(index => index >= 0);
+}
+
 function isResultUnitAnchor(unit, otherUnits, claim) {
-  const { tokens, units, directions, subject, candidateTokens, namesMetric } = claim;
+  const { tokens, units, directions, bases, subject, candidateTokens, namesMetric } = claim;
   if (NEGATED_DIRECTION_RE.test(unit)) return false;
+  // "环比增长63%" is not "同比增长63%"; a base the slide states must be the
+  // fact's base.
+  const unitBases = new Set(comparisonBaseIndexes(unit));
+  if (!bases.every(base => unitBases.has(base))) return false;
   if (!tokens.every(token => isNumberSourceBacked(token, [unit]))) return false;
   const unitNumbers = numberUnits(unit);
   if (!units.every(({ token, unit: written }) => unitNumbers.some(item =>
@@ -665,6 +682,7 @@ function isNumberAnchoredPerformanceParaphrase(text, facts) {
     tokens,
     units: numberUnits(text),
     directions,
+    bases: comparisonBaseIndexes(text),
     subject: directionSubject(text),
     namesMetric: namesResultMetric(text),
     candidateTokens: [...researchSemanticTokens(text)]
@@ -692,6 +710,8 @@ function performanceClauses(text) {
 // is a duration and stays a numeric claim.
 const MONTH_DATE_PREFIX_RE = /(?:年|截至|截止|至|于|在|自|从|到|和|及|与|或|、|~|～|-|—|–|\||｜|\/)\s*$/u;
 const MONTH_DATE_SUFFIX_RE = /^\s*(?:底|初|末|中旬|上旬|下旬|份|\d{1,2}\s*[日号])/u;
+// "工期10月30日" and "历时3月10天" give a length of time, not a date.
+const DURATION_PREFIX_RE = /(?:工期|历时|用时|耗时|为期|持续|周期|时长|期限|需时|共计|合计)\s*$/u;
 
 // "12月" in "政策截至12月" and "30" in "7月30日" are dates, not measured
 // values.
@@ -711,12 +731,17 @@ function isCalendarDateToken(text, token) {
     const before = value.slice(0, match.index);
     const after = value.slice(match.index + match[0].length);
     if (!match[3]) {
-      if (/(?:^|[^\d.])(?:[1-9]|1[0-2])\s*月\s*$/u.test(before) && /^\s*[日号]/u.test(after)) {
+      const monthBefore = before.match(/(?:^|[^\d.])((?:[1-9]|1[0-2])\s*月\s*)$/u);
+      if (
+        monthBefore
+        && /^\s*[日号]/u.test(after)
+        && !DURATION_PREFIX_RE.test(before.slice(0, before.length - monthBefore[1].length))
+      ) {
         dates += 1;
       }
       continue;
     }
-    if (numeric > 12) continue;
+    if (numeric > 12 || DURATION_PREFIX_RE.test(before)) continue;
     if (MONTH_DATE_PREFIX_RE.test(before) || MONTH_DATE_SUFFIX_RE.test(after)) dates += 1;
   }
   return occurrences > 0 && occurrences === dates;
