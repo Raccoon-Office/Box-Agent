@@ -74,10 +74,12 @@ def main():
                     ) for message in messages if message.role == "user"
                 )
                 args = next(json.loads(line) for line in content.splitlines() if line.startswith('{"input":'))
-                command = shlex.join([
+                arguments = [
                     fixture.os.environ["BOX_AGENT_SOFFICE"], "--headless", "--convert-to", "pptx",
-                    "--outdir", args["output"], args["input"],
-                ])
+                ]
+                if not args.get("default_output"):
+                    arguments.extend(["--outdir", args["output"]])
+                command = shlex.join([*arguments, args["input"]])
                 invocation = fixture.call("bash", {"command": command}, 0)
                 invocation.id = call_id
                 yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[invocation])

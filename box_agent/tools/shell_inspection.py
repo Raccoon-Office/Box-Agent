@@ -9,14 +9,17 @@ belong to another language and are never scanned as top-level shell commands.
 from __future__ import annotations
 
 import glob
+import os
 import platform
 import re
 import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 
 _ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+UNRESOLVED_DIRECTORY = "\ue000unresolved-cwd\ue001"
 _PARAMETER_EXPANSION_RE = re.compile(
     r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[^}\n]+\}|[@*#?$!0-9_-])"
 )
@@ -272,6 +275,30 @@ class _ShellScope:
             dict(self.variables), dict(self.known_variables), self.directory_changes,
             dict(self.resolved_variables),
         )
+
+
+def _change_shell_directory(
+    scope: _ShellScope, target: str, *, physical: bool = False, cdpath: str | None = None,
+) -> None:
+    previous = scope.resolved_variables.get("PWD")
+    if target != UNRESOLVED_DIRECTORY:
+        # resolve_word already handled shell tilde expansion; quoted tildes are data.
+        if (not os.path.isabs(target) and (cdpath or scope.known_variables.get("CDPATH"))
+                and target not in {".", ".."} and not target.startswith(("./", "../"))):
+            target = UNRESOLVED_DIRECTORY
+        if target != UNRESOLVED_DIRECTORY and previous:
+            path = os.path.join(previous, target)
+            target = str(Path(path).resolve()) if physical else os.path.abspath(path)
+    scope.directory_changes += (target,)
+    for name in ("PWD", "OLDPWD"):
+        scope.known_variables.pop(name, None)
+        scope.resolved_variables.pop(name, None)
+    if (target != UNRESOLVED_DIRECTORY and os.path.isabs(target)
+            and Path(target).is_dir() and os.access(target, os.X_OK)):
+        value = str(Path(target).resolve()) if physical else target
+        scope.known_variables["PWD"] = scope.resolved_variables["PWD"] = value
+        if previous:
+            scope.known_variables["OLDPWD"] = scope.resolved_variables["OLDPWD"] = previous
 
 
 def _newline_only(value: str) -> str:
@@ -1185,7 +1212,11 @@ def _environment_context(
                 value = prefix[cursor]
                 cursor += 1
             if option_name in {"-C", "--chdir"}:
-                context.directory_changes += (invocation.expand_word(value_index, value),)
+                try:
+                    target = invocation.resolve_word(value_index, value)
+                except ValueError:
+                    target = UNRESOLVED_DIRECTORY
+                _change_shell_directory(context, target, physical=True)
             elif option_name in {"-u", "--unset"}:
                 unset = invocation.expand_word(value_index, value)
                 context.variables.pop(unset, None)
@@ -1422,8 +1453,26 @@ def inspect_shell_command(
         if name == "unset":
             for argument in invocation.arguments:
                 scope.resolved_variables.pop(argument, None)
-        if name in {"cd", "set-location"} and invocation.arguments:
-            scope.directory_changes += (invocation.expand_argument(len(invocation.arguments) - 1, invocation.arguments[-1]),)
+        if name in {"cd", "set-location", "pushd", "popd"}:
+            arguments = invocation.arguments
+            operands = [i for i, value in enumerate(arguments) if value not in {"--", "-L", "-P"}]
+            target = UNRESOLVED_DIRECTORY
+            if not operands and name == "cd":
+                target = context.resolved_variables.get("HOME", UNRESOLVED_DIRECTORY)
+            elif len(operands) == 1 and name != "popd":
+                try:
+                    target = invocation.resolve_argument(operands[0], arguments[operands[0]])
+                    if target == "-" and name == "cd":
+                        target = context.resolved_variables.get("OLDPWD", UNRESOLVED_DIRECTORY)
+                    elif (target.startswith("-") and "--" not in arguments) or (
+                        name == "pushd" and re.fullmatch(r"[+-][0-9]+", target)
+                    ):
+                        target = UNRESOLVED_DIRECTORY
+                except ValueError:
+                    pass
+            _change_shell_directory(
+                scope, target, physical="-P" in arguments, cdpath=context.known_variables.get("CDPATH"),
+            )
         if script_indices := _shell_script_indices(invocation):
             def script_with(variables: dict[str, str]) -> str:
                 parts = []

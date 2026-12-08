@@ -161,6 +161,7 @@ the current file, not a snapshot; existing model-context budgets still apply.
 - **Standalone Runtime**: PyInstaller binary bundles Python + all dependencies. No external Python needed — download and run
 - **Cross-session Memory**: Persistent memory lets the agent retain key information across conversations
 - **Safety Layer**: Dangerous command detection, workspace scope control, auto-backup before file modifications. Interactive permission negotiation for out-of-workspace access (CLI prompts user, ACP sends reverse RPC to host)
+- **Document conversion permissions**: The host can provide a managed LibreOffice entry through `BOX_AGENT_RENDER_RUNTIME` and `BOX_AGENT_SOFFICE`; input and output paths still follow session permissions. Without `--outdir`, `--convert-to` and `--print-to-file` require write access to the current directory. Built-in Skill directories remain read-only. Convert within the workspace or use `--outdir` for a workspace or authorized directory.
 - **Planning Snapshots**: Structured plan tool for rendering objective, scope, steps, verification, and risks in host UIs
 - **Task Tracking**: Built-in todo tool for multi-step task decomposition and progress tracking
 

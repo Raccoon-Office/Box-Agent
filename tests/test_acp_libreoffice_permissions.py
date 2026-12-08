@@ -18,7 +18,8 @@ from acp_eval.transport import _send
 
 @pytest.mark.skipif(os.name == "nt", reason="The executable fixture uses a POSIX shell script")
 @pytest.mark.parametrize("external_input", [False, True])
-async def test_render_tool_permission_preserves_document_scope_and_peer_session(external_input):
+@pytest.mark.parametrize("default_output", [False, True])
+async def test_render_tool_permission_preserves_document_scope_and_peer_session(external_input, default_output):
     workspace = Path(__file__).resolve().parents[1] / "workspace"
     workspace.mkdir(exist_ok=True)
     with TemporaryDirectory(prefix="libreoffice-acp-", dir=workspace) as directory:
@@ -78,7 +79,9 @@ async def test_render_tool_permission_preserves_document_scope_and_peer_session(
             first = await session(first_dir)
             probe.drain_notifications()
             original_pid = process.pid
-            prompt = "fixture:libreoffice\n" + json.dumps({"input": str(source), "output": str(first_dir)})
+            prompt = "fixture:libreoffice\n" + json.dumps({
+                "input": str(source), "output": str(first_dir), "default_output": default_output,
+            })
             await _send(process, probe._protocol, {
                 "jsonrpc": "2.0", "id": 900, "method": "session/prompt",
                 "params": {"sessionId": first, "prompt": [{"type": "text", "text": prompt}]},

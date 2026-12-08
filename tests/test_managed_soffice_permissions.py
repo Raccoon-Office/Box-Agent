@@ -38,8 +38,8 @@ def managed_soffice(tmp_path, monkeypatch):
         "out=.\n"
         "while [ $# -gt 0 ]; do\n"
         "  case \"$1\" in\n"
-        "    --outdir) shift; out=$1 ;;\n"
-        "    --outdir=*) out=${1#--outdir=} ;;\n"
+        "    --outdir|-outdir) shift; out=$1 ;;\n"
+        "    --outdir=*|-outdir=*) out=${1#*=} ;;\n"
         "  esac\n"
         "  shift\n"
         "done\n"
@@ -81,7 +81,173 @@ async def test_managed_soffice_converts_workspace_input_without_permission_promp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("option", ["--outdir", '"$option"', '"${option}"'])
+@pytest.mark.parametrize("reference", ['"$BOX_AGENT_SOFFICE"', '"${BOX_AGENT_SOFFICE:-soffice}"'])
+@pytest.mark.parametrize("destination", ["workspace", "child", "authorized", "external", "builtin", "symlink"])
+async def test_soffice_default_output_preserves_directory_write_scope(
+    managed_soffice, reference, destination,
+):
+    f = managed_soffice
+    skills = f.root / "builtin-skills"
+    skills.mkdir()
+    outside = f.root / "outside"
+    outside.mkdir()
+    child = f.workspace / "converted"
+    child.mkdir()
+    link = f.workspace / "skill-link"
+    link.symlink_to(skills, target_is_directory=True)
+    output = {
+        "workspace": f.workspace, "child": child, "authorized": outside,
+        "external": outside, "builtin": skills, "symlink": link,
+    }[destination]
+    allowed = destination in {"workspace", "child", "authorized"}
+    sentinel = output / "legacy-deck.pptx"
+    sentinel.write_text("keep original")
+    policy = f.policy.model_copy(update={
+        "builtin_skills_dir": str(skills),
+        "allowed_directories": (str(outside),) if destination == "authorized" else (),
+    })
+    f.tool._perm = PermissionEngine(policy, f.workspace)
+
+    result = await f.tool.execute(command=(
+        f'cd {shlex.quote(str(output))} && {reference} --headless --convert-to pptx '
+        f'{shlex.quote(str(f.workspace / "legacy-deck.ppt"))}'
+    ))
+
+    if allowed:
+        assert result.success, result.error
+        assert result.permission_request is None
+        assert sentinel.read_text() == "QA1204-PPT-792"
+    else:
+        assert not result.success
+        if destination in {"builtin", "symlink"}:
+            assert "BUILTIN_SKILL_READ_ONLY" in result.error
+        else:
+            assert result.permission_request is not None
+        assert sentinel.read_text() == "keep original"
+        assert not f.marker.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("option", ["--outdir", "--outdir="])
+async def test_soffice_explicit_workspace_output_allows_read_only_cwd(managed_soffice, option):
+    f = managed_soffice
+    skills = f.root / "builtin-skills"
+    skills.mkdir()
+    f.tool._perm = PermissionEngine(
+        f.policy.model_copy(update={"builtin_skills_dir": str(skills)}), f.workspace,
+    )
+    separator = "" if option.endswith("=") else " "
+    result = await f.tool.execute(command=(
+        f'cd {shlex.quote(str(skills))} && "$BOX_AGENT_SOFFICE" --headless --convert-to pptx '
+        f'{option}{separator}{shlex.quote(str(f.workspace))} '
+        f'{shlex.quote(str(f.workspace / "legacy-deck.ppt"))}'
+    ))
+    assert result.success, result.error
+    assert result.permission_request is None
+    assert (f.workspace / "legacy-deck.pptx").read_text() == "QA1204-PPT-792"
+    assert not (skills / "legacy-deck.pptx").exists()
+
+
+@pytest.mark.parametrize("arguments", [
+    "--convert-to pptx legacy-deck.ppt",
+    '"$mode" pptx legacy-deck.ppt',
+    "--print-to-file legacy-deck.ppt",
+    "-convert-to pptx legacy-deck.ppt",
+    "-print-to-file legacy-deck.ppt",
+    '--convert-to pptx --outdir="" legacy-deck.ppt',
+    '--convert-to pptx --outdir output --outdir="" legacy-deck.ppt',
+])
+def test_soffice_implicit_output_directory_is_a_write(managed_soffice, arguments):
+    f = managed_soffice
+    paths = extract_relative_shell_paths(
+        f'mode=--convert-to; "$BOX_AGENT_SOFFICE" {arguments}', f.workspace,
+        environment={"BOX_AGENT_SOFFICE": str(f.executable)},
+    )
+    assert paths[str(f.workspace)] is True
+
+
+@pytest.mark.parametrize("arguments", ["--version", "--help", "--cat legacy-deck.ppt"])
+def test_soffice_read_only_modes_do_not_require_cwd_write(managed_soffice, arguments):
+    f = managed_soffice
+    paths = extract_relative_shell_paths(
+        f'cd {shlex.quote(str(f.render))} && "$BOX_AGENT_SOFFICE" {arguments}', f.workspace,
+        environment={"BOX_AGENT_SOFFICE": str(f.executable)},
+    )
+    assert paths[str(f.render)] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prelude", [
+    'pushd "$SKILLS"', 'cd', 'cd -P', 'HOME="$SKILLS" cd',
+    'cd -P "$BOX_AGENT_WORKSPACE_DIR/skill-child/.."',
+    'cd "~"',
+    'cd "$SKILLS" && cd "$BOX_AGENT_WORKSPACE_DIR" && cd -',
+    'cd "$(printf %s "$SKILLS")"',
+])
+@pytest.mark.parametrize("output", ["", "--outdir .", '--outdir "$PWD"'])
+async def test_soffice_directory_changes_cannot_overwrite_builtin_skills(
+    managed_soffice, prelude, output,
+):
+    f = managed_soffice
+    skills = f.root / "builtin-skills"
+    skills.mkdir()
+    (skills / "child").mkdir()
+    (f.workspace / "skill-child").symlink_to(skills / "child", target_is_directory=True)
+    (f.workspace / "~").symlink_to(skills, target_is_directory=True)
+    sentinel = skills / "legacy-deck.pptx"
+    sentinel.write_text("keep original")
+    home = f.workspace if prelude == 'cd "~"' else skills
+    f.tool._subprocess_env.update(HOME=str(home), SKILLS=str(skills), PWD=str(f.workspace))
+    f.tool._builtin_skills_dir = skills
+    f.tool._perm = PermissionEngine(
+        f.policy.model_copy(update={"builtin_skills_dir": str(skills)}), f.workspace,
+    )
+    result = await f.tool.execute(command=(
+        f'{prelude} && "$BOX_AGENT_SOFFICE" --headless --convert-to pptx {output} '
+        f'{shlex.quote(str(f.workspace / "legacy-deck.ppt"))}'
+    ))
+    assert not result.success
+    assert "BUILTIN_SKILL_READ_ONLY" in result.error or "Cannot verify LibreOffice path" in result.error
+    assert sentinel.read_text() == "keep original"
+    assert not f.marker.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prelude", ["", 'cd "$BOX_AGENT_WORKSPACE_DIR/converted" && '])
+async def test_soffice_pwd_output_uses_actual_session_cwd(managed_soffice, prelude):
+    f = managed_soffice
+    child = f.workspace / "converted"
+    child.mkdir()
+    f.tool._subprocess_env["PWD"] = str(f.root / "stale-parent-cwd")
+    result = await f.tool.execute(command=(
+        f'{prelude}"$BOX_AGENT_SOFFICE" --convert-to pptx --outdir "$PWD" '
+        f'{shlex.quote(str(f.workspace / "legacy-deck.ppt"))}'
+    ))
+    assert result.success, result.error
+    assert result.permission_request is None
+    assert ((child if prelude else f.workspace) / "legacy-deck.pptx").read_text() == "QA1204-PPT-792"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output", ["", "--outdir ."])
+async def test_soffice_full_access_preserves_builtin_skill_read_only(managed_soffice, output):
+    f = managed_soffice
+    skills = f.root / "builtin-skills"
+    skills.mkdir()
+    f.tool._builtin_skills_dir = skills
+    f.tool._perm = None
+    f.tool.allow_full_access = True
+    result = await f.tool.execute(command=(
+        f'cd {shlex.quote(str(skills))} && "$BOX_AGENT_SOFFICE" --convert-to pptx {output} '
+        f'{shlex.quote(str(f.workspace / "legacy-deck.ppt"))}'
+    ))
+    assert not result.success
+    assert "BUILTIN_SKILL_READ_ONLY" in result.error
+    assert not f.marker.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("option", ["--outdir", "-outdir", '"$option"', '"${option}"'])
 @pytest.mark.parametrize("protected", [False, True])
 async def test_soffice_output_option_preserves_builtin_skill_write_protection(
     managed_soffice, option, protected,

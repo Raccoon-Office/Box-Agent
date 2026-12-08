@@ -1848,7 +1848,10 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         ),
                     )
             # 2. Scope control (capability-based or legacy)
-            permission_env = self._subprocess_env
+            permission_env = {
+                **(os.environ if self._subprocess_env is None else self._subprocess_env),
+                "PWD": str(self.workspace_dir or Path.cwd()),
+            }
             if self._skill_scratch_dir is not None:
                 permission_env = {
                     **(permission_env if permission_env is not None else os.environ),

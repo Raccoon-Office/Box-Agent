@@ -40,6 +40,7 @@ from box_agent.resource_paths import bundled_resource_dir
 from .safety import _SED_SUBST_RE as _SAFETY_SED_SUBST_RE
 from .safety import builtin_skill_write_error
 from .shell_inspection import (
+    UNRESOLVED_DIRECTORY,
     inspect_shell_command,
     mask_data_heredoc_bodies,
     mask_openssl_subject_args,
@@ -959,6 +960,7 @@ def extract_relative_shell_paths(
     This remains a command guard, not a sandbox for arbitrary program code.
     """
     initial = Path(workspace_dir or Path.cwd()).resolve()
+    environment = {**(os.environ if environment is None else environment), "PWD": str(initial)}
     inspection = inspect_shell_command(command, environment=environment)
     absolute_paths = set(extract_absolute_paths(command, environment=environment))
     paths: dict[str, bool] = {}
@@ -981,7 +983,7 @@ def extract_relative_shell_paths(
         for change in changes:
             possible: dict[Path, None] = {}
             for cwd in current:
-                target = Path(change).expanduser()
+                target = Path(change)
                 target = target if target.is_absolute() else cwd / target
                 paths.setdefault(str(target), False)
                 available = target.is_dir() and os.access(target, os.X_OK)
@@ -1045,6 +1047,8 @@ def extract_relative_shell_paths(
         soffice = soffice_reference or soffice_name in {"soffice", "libreoffice"} or (
             environment is not None and executable == environment.get("BOX_AGENT_SOFFICE")
         )
+        if soffice and UNRESOLVED_DIRECTORY in invocation.directory_changes:
+            raise ValueError("Cannot verify LibreOffice path: unresolved working directory; use a separate Bash call")
         if name in {"echo", "printf", "write-output", "write-host"}:
             continue  # Their arguments are text; redirections are checked below.
         changes_directory = name in {"cd", "set-location", "pushd"}
@@ -1065,6 +1069,8 @@ def extract_relative_shell_paths(
             symbolic_target = next(
                 (i for i, arg in enumerate(invocation.arguments) if not arg.startswith("-")), None,
             )
+        soffice_output = False
+        soffice_outdir = False
         for index, argument in enumerate(invocation.arguments):
             if index == symbolic_target:
                 continue
@@ -1083,25 +1089,32 @@ def extract_relative_shell_paths(
                     invocation.expand_argument(index - 1, invocation.arguments[index - 1])
                     if index else None
                 )
-                output = previous == "--outdir" or expanded.startswith("--outdir=")
+                output = previous in {"--outdir", "-outdir"} or expanded.startswith(("--outdir=", "-outdir="))
                 profile = expanded.startswith("-env:UserInstallation=")
                 file_url = expanded.lower().startswith("file:")
                 if output or profile or file_url:
                     value = (
                         expanded.split("=", 1)[1]
-                        if profile or expanded.startswith("--outdir=") else expanded
+                        if profile or expanded.startswith(("--outdir=", "-outdir=")) else expanded
                     )
+                    if output:
+                        soffice_outdir = bool(value)
                     include(
                         _soffice_path_argument(value), invocation.directory_changes,
                         write=output or profile, force=True, path_operand=True,
                     )
                     continue
+                if expanded in {"--convert-to", "-convert-to", "--print-to-file", "-print-to-file"}:
+                    soffice_output = True
             include(
                 expanded, invocation.directory_changes,
                 write=writes,
                 force=changes_directory or soffice_argument or (soffice and Path(expanded).is_absolute()),
                 path_operand=soffice and not expanded.startswith("-"),
             )
+        if soffice_output and not soffice_outdir:
+            # Both batch modes write to the invocation's cwd without --outdir.
+            include(".", invocation.directory_changes, write=True, force=True)
     for redirect in inspection.redirections:
         if redirect.operator.endswith("&") and (redirect.target.isdigit() or redirect.target == "-"):
             continue
