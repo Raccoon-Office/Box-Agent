@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+import jsonschema
 
 from box_agent.tools.skill_loader import SkillLoader
 from tests.pptx_test_support import skip_unavailable_pptx_runtime
@@ -3527,6 +3528,51 @@ def test_deck_contract_scaffolds_ordered_repeated_layouts_once(tmp_path: Path) -
     assert forced_reset.returncode == 1
     assert "Refusing --force reset because downstream deck artifacts" in forced_reset.stderr
     assert deck_path.read_text(encoding="utf-8") == original_deck
+
+
+def test_long_research_deck_keeps_all_per_page_evidence(tmp_path: Path) -> None:
+    outline_path = tmp_path / "outline.json"
+    outline = _write_outline(outline_path, page_count=30)
+    for slide in outline["slides"]:
+        slide["evidence"] = [
+            f"页面{slide['page']}证据{index} | Example | https://example.com/page-{slide['page']}/fact-{index}"
+            for index in range(3)
+        ]
+    outline_path.write_text(json.dumps(outline, ensure_ascii=False), encoding="utf-8")
+    deck_path = tmp_path / "deck.json"
+
+    result = _run(
+        "inspect_deck_contract.js", *(["cards-grid-v1"] * 30),
+        "--outline", str(outline_path), "--out", str(deck_path),
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    deck = json.loads(deck_path.read_text(encoding="utf-8"))
+    assert len(deck["slides"]) == 30
+    assert deck["truth_contract"]["research_facts"] == [
+        entry for slide in outline["slides"] for entry in slide["evidence"]
+    ]
+    schema = json.loads((SKILL_DIR / "references" / "deck-spec.schema.json").read_text(encoding="utf-8"))
+    jsonschema.validate(
+        deck["truth_contract"]["research_facts"],
+        schema["properties"]["truth_contract"]["properties"]["research_facts"],
+    )
+
+
+@pytest.mark.parametrize("invalid_fact", ["too_many", "too_long"])
+def test_research_evidence_still_has_bounded_count_and_entry_size(tmp_path: Path, invalid_fact) -> None:
+    deck_path = tmp_path / "deck.json"
+    scaffolded = _run("inspect_deck_contract.js", "cards-grid-v1", "--out", str(deck_path))
+    assert scaffolded.returncode == 0, scaffolded.stdout + scaffolded.stderr
+    deck = json.loads(deck_path.read_text(encoding="utf-8"))
+    deck["truth_contract"]["research_facts"] = (
+        [f"证据{index} | Example | https://example.com/{index}" for index in range(81)]
+        if invalid_fact == "too_many" else ["证" * 281]
+    )
+    deck_path.write_text(json.dumps(deck, ensure_ascii=False), encoding="utf-8")
+    checked = _run("validate_deck_spec.js", str(deck_path))
+    assert checked.returncode != 0
+    assert ("expected at most 80" if invalid_fact == "too_many" else "exceeds 280") in checked.stdout + checked.stderr
 
 
 def test_scaffold_binds_outline_pages_and_imports_public_research_evidence(

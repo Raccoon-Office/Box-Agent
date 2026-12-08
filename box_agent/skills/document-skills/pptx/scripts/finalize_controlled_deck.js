@@ -6,7 +6,7 @@ const path = require("path");
 const { spawnSync } = require("child_process");
 const { createHash } = require("crypto");
 
-const { resolveArtifactPath } = require("./deck_spec_core.js");
+const { assertDistinctArtifactPaths, resolveArtifactPath } = require("./deck_spec_core.js");
 const { reconcileReadyManifestMedia } = require("./apply_deck_patch.js");
 const { renderQuality, correctionNext, trackRepairProgress } = require("./render_quality.js");
 
@@ -468,9 +468,10 @@ function main() {
   const pptxPath = opts.requirePptx
     ? resolveArtifactPath(opts.pptx || path.join(path.dirname(outputPath), `${path.parse(outputPath).name}.pptx`))
     : null;
-  const canonicalPath = file => fs.existsSync(file) ? fs.realpathSync(file) : path.resolve(file);
-  if (pptxPath && [deckPath, outputPath].some(file => canonicalPath(file) === canonicalPath(pptxPath))) {
-    throw new Error("PPTX output must differ from the source deck and HTML output");
+  assertDistinctArtifactPaths(deckPath, outputPath, "HTML output");
+  if (pptxPath) {
+    assertDistinctArtifactPaths(deckPath, pptxPath, "PPTX output");
+    assertDistinctArtifactPaths(outputPath, pptxPath, "PPTX output");
   }
   const artifactRoot = path.dirname(deckPath);
   const manifestPath = opts.manifest
@@ -582,15 +583,19 @@ function main() {
     console.warn(`Image layout contract inspection skipped: ${error.message}`);
   }
 
-  const exported = pptxPath
-    ? exportRequiredPptx(outputPath, pptxPath, deck.slides.length, reportDir)
-    : { error: null, previews: [] };
-  const exportError = exported.error;
   const quality = renderQuality(htmlReport, runtimeReport);
   reports.quality = path.join(reportDir, "render_quality.json");
   const used = correctionAlreadyUsed(reportDir, deckPath);
   const repairProgress = trackRepairProgress(reportDir, deckPath, quality, used);
-  const qualityNext = correctionNext(quality, used, repairProgress, { pptxPending: Boolean(exportError) });
+  // Keep the previous delivery intact while another bounded repair is needed.
+  // Once repairs stop, still export the final draft with its known limitations.
+  const exportDeferred = Boolean(pptxPath && !quality.ok && (!used || repairProgress?.repair_allowed));
+  const exported = pptxPath && !exportDeferred
+    ? exportRequiredPptx(outputPath, pptxPath, deck.slides.length, reportDir)
+    : { error: null, previews: [] };
+  const exportError = exported.error;
+  const pptxPending = Boolean(exportError || exportDeferred);
+  const qualityNext = correctionNext(quality, used, repairProgress, { pptxPending });
   writeJson(reports.quality, { ...quality, advisory: false,
     correction_required: !quality.ok && !used, repair_progress: repairProgress, next: qualityNext });
   if (!quality.ok) {
@@ -616,19 +621,20 @@ function main() {
     ? imageReport.blockingIssues
     : [];
   const degraded = degradedStages.length > 0 || !quality.ok;
-  const deliveryStatus = exportError ? "partial" : blockingImageIssues.length > 0
+  const deliveryStatus = pptxPending ? "partial" : blockingImageIssues.length > 0
     ? "incomplete"
     : degraded ? "degraded" : "complete";
   const { publishArtifact } = require("./artifact_delivery.js");
   publishArtifact(outputPath);
-  if (pptxPath && !exportError) publishArtifact(pptxPath);
+  if (pptxPath && !pptxPending) publishArtifact(pptxPath);
   const payload = {
     ok: !exportError && quality.ok,
     stage: exportError ? "pptx" : !quality.ok ? "render_quality" : "complete",
     blocking: Boolean(exportError || !quality.ok),
     deck: deckPath,
     html: outputPath,
-    pptx: exportError ? null : pptxPath,
+    pptx: pptxPending ? null : pptxPath,
+    pptx_export_deferred: exportDeferred,
     requested_format: opts.requirePptx ? "pptx" : "html",
     source_previews: exported.previews,
     preview_source: exported.previews.length ? "html" : null,

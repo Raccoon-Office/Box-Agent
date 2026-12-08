@@ -1,5 +1,7 @@
 """Page citations are not quantitative claims; timelines are structured displays."""
+import base64
 import json
+import os
 import subprocess
 
 import pytest
@@ -8,6 +10,56 @@ from tests.test_pptx_controlled_deck import _write_outline, NODE, SCRIPTS_DIR
 
 pytestmark = pytest.mark.skipif(NODE is None, reason="Node.js is required for outline validation")
 SCRIPT = SCRIPTS_DIR / "validate_outline.js"
+
+
+@pytest.mark.parametrize(('prompt_text', 'page_count', 'accepted'), [
+    ('', 1, True),
+    ('', 2, True),
+    ('第1页：服务对象。第2页：办理流程。请保留原顺序。', 2, True),
+    ('制作不超过10页的PPT', 8, True),
+    ('制作不超过10页的PPT', 11, False),
+    ('制作至少5页的PPT', 6, True),
+    ('制作至少5页的PPT', 4, False),
+    ('最多十页', 9, True),
+    ('不超过2页', 1, True),
+    ('不超过2页', 2, True),
+    ('不超过2页', 3, False),
+    ('资料原文共120页，请提炼成一份汇报PPT。', 8, True),
+    ('Make at most 10 slides', 8, True),
+    ('Make at least 5 slides', 6, True),
+    ('至少5页，不超过10页', 11, False),
+    ('制作5页PPT', 5, True),
+    ('制作5页PPT', 4, False),
+    ('制作5-10页PPT', 8, True),
+    ('制作5-10页PPT', 11, False),
+    ('制作30-50页PPT', 41, False),
+    ('制作50页PPT', 50, False),
+])
+def test_outline_honors_page_bounds_without_padding_short_material(
+    tmp_path, prompt_text, page_count, accepted,
+):
+    path = tmp_path / 'outline.json'
+    _write_outline(path, page_count=page_count, source_mode='user_provided')
+    env = {**os.environ, 'BOX_AGENT_SOURCE_TEXT_B64': base64.b64encode(prompt_text.encode()).decode()}
+    result = subprocess.run([NODE, str(SCRIPT), str(path)], env=env, capture_output=True, text=True)
+    report = json.loads(result.stdout)
+    assert report['ok'] is accepted, result.stdout + result.stderr
+    assert result.returncode == (0 if accepted else 1)
+
+
+@pytest.mark.parametrize(('page_count', 'options', 'message'), [
+    (2, ['--min-slides', '3'], 'expected at least 3'),
+    (41, ['--max-slides', '50'], 'expected at most 40'),
+])
+def test_explicit_options_preserve_minimum_and_global_capacity(tmp_path, page_count, options, message):
+    path = tmp_path / 'outline.json'
+    _write_outline(path, page_count=page_count, source_mode='user_provided')
+    result = subprocess.run(
+        [NODE, str(SCRIPT), str(path), *options],
+        env={**os.environ, 'BOX_AGENT_SOURCE_TEXT_B64': ''}, capture_output=True, text=True,
+    )
+    assert result.returncode == 1
+    assert message in result.stdout
 
 
 @pytest.mark.parametrize('visual', ['横向时间轴', '渠道变迁时间线'])

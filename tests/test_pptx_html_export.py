@@ -71,6 +71,99 @@ def _last_json_object(output: str) -> dict:
     return json.loads(payload)
 
 
+@pytest.mark.parametrize("filename", ["deck#1.html", "deck%23.html"])
+def test_special_characters_in_paths_preserve_self_check_and_editable_export(tmp_path, filename):
+    root = tmp_path / "C# 课程"
+    root.mkdir()
+    html, pptx = root / filename, root / "result.pptx"
+    html.write_text('''<html><head><style>
+      html,body{margin:0}.slide{position:relative;width:1920px;height:1080px;background:white;color:black}
+      h1{position:absolute;left:80px;top:80px;font:48px Arial}
+    </style></head><body><section class="slide"><h1>Preserved content</h1></section></body></html>''')
+    checked = _run_node(SELF_CHECK_SCRIPT_PATH, str(html), "--report", str(root / "qa.json"))
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+    exported = _run_node(EXPORT_SCRIPT_PATH, str(html), str(pptx), "--out", str(root / "slides"))
+    assert exported.returncode == 0, exported.stdout + exported.stderr
+    with zipfile.ZipFile(pptx) as archive:
+        assert b"Preserved content" in archive.read("ppt/slides/slide1.xml")
+
+
+@pytest.mark.parametrize("script", [RENDER_SCRIPT_PATH, FINALIZE_SCRIPT_PATH, EXPORT_SCRIPT_PATH])
+@pytest.mark.parametrize("alias", ["same", "symlink", "hardlink"])
+def test_outputs_cannot_overwrite_source_files(tmp_path, script, alias):
+    source = tmp_path / ("input.html" if script == EXPORT_SCRIPT_PATH else "deck.json")
+    if script == EXPORT_SCRIPT_PATH:
+        source.write_text('<html><body><section class="slide" style="width:1920px;height:1080px">Keep source</section></body></html>')
+    else:
+        scaffolded = _run_node(INSPECT_SCRIPT_PATH, "cards-grid-v1", "--out", str(source))
+        assert scaffolded.returncode == 0, scaffolded.stdout + scaffolded.stderr
+    target = source if alias == "same" else tmp_path / ("alias" + source.suffix)
+    if alias != "same":
+        try:
+            if alias == "symlink":
+                target.symlink_to(source)
+            else:
+                os.link(source, target)
+        except OSError as error:
+            pytest.skip(f"{alias} is unavailable: {error}")
+    before = source.read_bytes()
+    args = ([str(source), str(target), "--out", str(tmp_path / "slides")]
+            if script == EXPORT_SCRIPT_PATH else [str(source), "--out", str(target)])
+    result = _run_node(script, *args)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert source.read_bytes() == before
+    assert "output must differ" in result.stderr.lower()
+
+
+def test_twelve_row_table_exports_all_rows_within_the_editable_slide(tmp_path: Path) -> None:
+    deck_path, html, pptx = tmp_path / "deck.json", tmp_path / "table.html", tmp_path / "table.pptx"
+    scaffolded = _run_node(INSPECT_SCRIPT_PATH, "table-data-v1", "--out", str(deck_path))
+    assert scaffolded.returncode == 0, scaffolded.stdout + scaffolded.stderr
+    deck = json.loads(deck_path.read_text(encoding="utf-8"))
+    deck["theme_id"] = "consulting-navy"
+    deck["slides"][0]["props"].update(
+        eyebrow="表格", title="容量检查", subtitle="", insight="", source="", composition="open",
+        columns=["甲", "乙", "丙"], rows=[[str(index), "乙", "丙"] for index in range(1, 13)],
+    )
+    deck_path.write_text(json.dumps(deck, ensure_ascii=False), encoding="utf-8")
+    rendered = _run_node(RENDER_SCRIPT_PATH, str(deck_path), "--out", str(html))
+    assert rendered.returncode == 0, rendered.stdout + rendered.stderr
+    exported = _run_node(EXPORT_SCRIPT_PATH, str(html), str(pptx), "--out", str(tmp_path / "slides"))
+    assert exported.returncode == 0, exported.stdout + exported.stderr
+    ns = {"p": "http://schemas.openxmlformats.org/presentationml/2006/main",
+          "a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
+    with zipfile.ZipFile(pptx) as archive:
+        slide = ET.fromstring(archive.read("ppt/slides/slide1.xml"))
+        size = ET.fromstring(archive.read("ppt/presentation.xml")).find("p:sldSz", ns)
+    frame = next(item for item in slide.findall(".//p:graphicFrame", ns) if item.find(".//a:tbl", ns) is not None)
+    rows = frame.findall(".//a:tbl/a:tr", ns)
+    assert len(rows) == 13
+    assert [row.find("a:tc", ns).find(".//a:t", ns).text for row in rows[1:]] == [str(index) for index in range(1, 13)]
+    top = int(frame.find("p:xfrm/a:off", ns).get("y"))
+    assert top + sum(int(row.get("h")) for row in rows) <= int(size.get("cy"))
+
+
+def test_finalizer_rejects_new_outputs_aliased_through_a_parent_symlink(tmp_path):
+    deck_path = tmp_path / "deck.json"
+    scaffolded = _run_node(INSPECT_SCRIPT_PATH, "cards-grid-v1", "--out", str(deck_path))
+    assert scaffolded.returncode == 0, scaffolded.stdout + scaffolded.stderr
+    output_dir = tmp_path / "outputs"
+    output_dir.mkdir()
+    alias_dir = tmp_path / "alias"
+    try:
+        alias_dir.symlink_to(output_dir, target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"Directory symlinks are unavailable: {error}")
+    html, pptx = output_dir / "index.html", alias_dir / "index.html"
+    before = deck_path.read_bytes()
+    result = _run_node(FINALIZE_SCRIPT_PATH, str(deck_path), "--out", str(html),
+                       "--require-pptx", "--pptx", str(pptx))
+    assert result.returncode != 0
+    assert "output must differ" in result.stderr.lower()
+    assert not html.exists() and not pptx.exists()
+    assert deck_path.read_bytes() == before
+
+
 def test_editable_table_preserves_distinct_browser_row_heights(tmp_path: Path) -> None:
     html, pptx = tmp_path / "table.html", tmp_path / "table.pptx"
     html.write_text('''<html><head><style>

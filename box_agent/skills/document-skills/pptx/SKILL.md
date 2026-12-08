@@ -744,6 +744,10 @@ to make the status pass. Report the remaining issue and finish.
 A design-plan deck does not require a second semantic reviewer; the report records
 that post-content model review was not performed. Program QA still runs normally.
 For a requested PPT/PPTX, add `--require-pptx --pptx output.pptx` to this command.
+While another bounded repair is required, the finalizer defers conversion and
+returns `pptx: null` with `pptx_export_deferred: true`; it keeps any previous
+PPTX untouched. Follow `next` and finalize the repaired HTML. Conversion runs
+when quality passes or the remaining repairs end in a final degraded draft.
 It exports and checks the current deck before reporting the PPTX path. Without
 these flags it delivers HTML only. An export failure keeps the HTML, returns a
 nonzero exit status and reports `delivery_status: partial`; it is not a completed

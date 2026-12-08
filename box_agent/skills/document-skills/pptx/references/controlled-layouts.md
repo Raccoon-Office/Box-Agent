@@ -87,6 +87,9 @@ large images in `assets/`.
 `truth_contract.source_facts` contains only verbatim user/source facts.
 `truth_contract.research_facts` contains factual statements captured after an
 actual external research step and is forbidden for strict source-only requests.
+The research-fact budget scales with the deck's page count (80 entries per
+page, up to 40 pages); each entry still has a 280-character limit. Keep every
+distinct per-page citation rather than dropping evidence to fit a deck-wide cap.
 Both buckets are immutable to content patches. If the user explicitly
 authorizes illustrative data, store it separately in
 `truth_contract.assumptions`; every affected slide must visibly say `假设` or

@@ -6,6 +6,7 @@ const Module = require("module");
 const os = require("os");
 const path = require("path");
 const { fileURLToPath, pathToFileURL } = require("url");
+const { assertDistinctArtifactPaths } = require("./deck_spec_core.js");
 const {
   chromiumLaunchOptions,
   loadPlaywright,
@@ -268,6 +269,7 @@ async function main() {
   const htmlPath = path.resolve(opts.html);
   const pptxPath = path.resolve(opts.pptx);
   const outDir = path.resolve(opts.out);
+  assertDistinctArtifactPaths(htmlPath, pptxPath, "PPTX output");
 
   if (!fs.existsSync(htmlPath)) {
     console.error(`HTML file not found: ${htmlPath}`);
@@ -303,7 +305,7 @@ async function main() {
     deviceScaleFactor: 1,
   });
 
-  await page.goto(`file://${htmlPath}`, { waitUntil: "domcontentloaded" });
+  await page.goto(pathToFileURL(htmlPath).href, { waitUntil: "domcontentloaded" });
   await page.waitForLoadState("networkidle", { timeout: 10000 }).catch(() => {});
   await page.evaluate(() => document.fonts && document.fonts.ready);
 
@@ -337,7 +339,7 @@ async function main() {
     await page.exposeFunction("__writePptxBase64", base64 => {
       fs.writeFileSync(pptxPath, Buffer.from(base64, "base64"));
     });
-    await page.goto(`file://${htmlPath}`, { waitUntil: "domcontentloaded" });
+    await page.goto(pathToFileURL(htmlPath).href, { waitUntil: "domcontentloaded" });
     await page.waitForLoadState("networkidle", { timeout: 10000 }).catch(() => {});
     await page.evaluate(() => document.fonts && document.fonts.ready);
   } else {

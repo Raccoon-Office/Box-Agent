@@ -175,7 +175,7 @@ function publishArtifact(filename, workspace) {
   writeMetadata(filename, { type: "artifact" }, workspace);
 }
 
-module.exports = { declareScope, markIntermediate, publishArtifact, writeMetadata };
+module.exports = { canonicalArtifactPath: canonical, declareScope, markIntermediate, publishArtifact, writeMetadata };
 
 if (require.main === module) {
   const [action, ...files] = process.argv.slice(2);

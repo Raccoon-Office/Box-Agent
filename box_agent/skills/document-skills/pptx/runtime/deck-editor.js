@@ -379,6 +379,7 @@
       "move-down": currentIndex >= allSlides.length - 1,
       delete: allSlides.length <= 1,
       "add-slide": allSlides.length >= 40 || !layoutRegistry,
+      duplicate: allSlides.length >= 40,
       layout: !layoutRegistry,
       adjust: !layoutRegistry || !hasLayoutControls,
     };
@@ -1618,13 +1619,17 @@
   }
 
   function duplicateCurrent() {
+    if (documentModel.slides.length >= 40) {
+      showToast("一套演示最多 40 页");
+      return;
+    }
     const allSlides = slides();
     const source = allSlides[currentIndex];
     const sourceModel = documentModel.slides[currentIndex];
     if (!source || !sourceModel) return;
     const clone = source.cloneNode(true);
     const cloneModel = deepClone(sourceModel);
-    cloneModel.id = `${sourceModel.id}-copy-${Date.now().toString(36)}`;
+    cloneModel.id = createSlideId();
     clone.setAttribute("data-slide-id", cloneModel.id);
     source.after(clone);
     documentModel.slides.splice(currentIndex + 1, 0, cloneModel);

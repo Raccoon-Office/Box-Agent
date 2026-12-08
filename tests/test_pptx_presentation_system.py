@@ -213,6 +213,65 @@ fs.writeFileSync(process.argv[2],render.renderDocument(deck,theme));console.log(
     assert overflow == []
 
 
+@pytest.mark.parametrize(("theme_id", "composition", "variant"), [
+    ("technical-blueprint", "open", "ledger"),
+    ("consulting-navy", "open", "comparison"),
+    ("technical-blueprint", "standard", "ledger"),
+    ("consulting-navy", "standard", "comparison"),
+    ("block-frame", "standard", "ledger"),
+    ("block-frame", "open", "comparison"),
+    ("factory-floor", "standard", "gantt"),
+    ("tasting-menu", "open", "ledger"),
+])
+def test_maximum_short_table_rows_fit_without_losing_content(tmp_path, theme_id, composition, variant):
+    html_path = tmp_path / "table.html"
+    data = browser_node(r'''
+const fs=require('fs'),path=require('path'),{pathToFileURL}=require('url'),root=process.argv[1];
+const core=require(root+'/scripts/deck_spec_core.js'),matrix=require(root+'/scripts/render_theme_matrix.js'),reg=require(root+'/layouts/registry.js'),render=require(root+'/scripts/render_deck_html.js');
+const theme=core.getTheme(process.argv[3]),deck=matrix.previewDeck(theme,[reg.getLayout('table-data-v1')]);
+Object.assign(deck.slides[0].props,{eyebrow:'表格',title:'容量检查',subtitle:'保留全部十二行数据。',insight:'每行均为独立记录，不得删除。',source:'来源：用户提供的模拟资料',composition:process.argv[4],variant:process.argv[5],columns:['甲','乙','丙'],rows:Array.from({length:12},()=>['甲','乙','丙'])});
+const validation=core.validateAndNormalizeDeck(deck);if(!validation.ok)throw Error(validation.issues.join('\n'));
+fs.writeFileSync(process.argv[2],render.renderDocument(deck,theme));
+(async()=>{const b=await launchBrowser(root);try{const p=await b.newPage({viewport:{width:1920,height:1080}});
+ await p.goto(pathToFileURL(process.argv[2]).href+'?mode=export');await p.evaluate(()=>window.__deckTextReady);
+ console.log(JSON.stringify(await p.evaluate(()=>{const s=document.querySelector('#deck-root>.slide'),r=s.getBoundingClientRect(),rows=[...s.querySelectorAll('tbody tr')];return {rowCount:rows.length,cells:rows.map(row=>row.textContent),bottom:rows.at(-1).getBoundingClientRect().bottom-r.top,height:r.height}})));
+}finally{await b.close()}})().catch(e=>{console.error(e);process.exit(1)});
+''', html_path, theme_id, composition, variant)
+    assert data["rowCount"] == 12
+    assert all("".join(text.split()) == "甲乙丙" for text in data["cells"])
+    assert data["bottom"] <= data["height"], data
+    qa = tmp_path / "qa.json"
+    checked = run("html_self_check.js", html_path, "--dom-to-pptx", "--report", qa)
+    report = json.loads(qa.read_text())
+    overflow = [item for item in report["issues"] + report["warnings"]
+                if "overflow" in item or "outside the slide" in item]
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+    assert not overflow, overflow
+
+
+def test_duplicating_at_the_page_limit_preserves_a_valid_saved_deck(tmp_path):
+    data = browser_node(r'''
+const fs=require('fs'),path=require('path'),{pathToFileURL}=require('url'),root=process.argv[1];
+const core=require(root+'/scripts/deck_spec_core.js'),matrix=require(root+'/scripts/render_theme_matrix.js'),reg=require(root+'/layouts/registry.js'),render=require(root+'/scripts/render_deck_html.js');
+const theme=core.getTheme('consulting-navy'),deck=matrix.previewDeck(theme,Array.from({length:39},()=>reg.getLayout('cards-grid-v1'))),html=path.join(process.argv[2],'index.html');
+deck.slides[0].id='s'.repeat(64);
+fs.writeFileSync(html,render.renderDocument(deck,theme));
+(async()=>{const b=await launchBrowser(root);try{const p=await b.newPage({viewport:{width:1440,height:900}});
+ await p.addInitScript(()=>Object.defineProperty(navigator,'webdriver',{configurable:true,get:()=>false}));
+ await p.goto(pathToFileURL(html).href);await p.evaluate(()=>window.__deckTextReady);
+ await p.locator('[data-toolbar-menu]').filter({has:p.locator('[data-action="duplicate"]')}).locator('[data-toolbar-menu-trigger]').click();
+ const duplicate=p.locator('[data-action="duplicate"]');await duplicate.click();
+ const after=await p.evaluate(()=>window.__deckRuntime.getDocument().slides.length),disabled=await duplicate.isDisabled();
+ await duplicate.evaluate(button=>{button.disabled=false;button.click()});
+ const guarded=await p.evaluate(()=>window.__deckRuntime.getDocument().slides.length),saved=path.join(process.argv[2],'saved.html');
+ fs.writeFileSync(saved,await p.evaluate(()=>window.__deckRuntime.serializeHtml()));await p.goto(pathToFileURL(saved).href);await p.evaluate(()=>window.__deckTextReady);
+ const reopened=await p.evaluate(()=>window.__deckRuntime.getDocument());
+ console.log(JSON.stringify({after,disabled,guarded,reopened:reopened.slides.length,valid:core.validateAndNormalizeDeck(reopened).ok}));
+}finally{await b.close()}})().catch(e=>{console.error(e);process.exit(1)});
+''', tmp_path)
+    assert data == {"after": 40, "disabled": True, "guarded": 40, "reopened": 40, "valid": True}
+
+
 def test_future_theme_inherits_geometry_colors_and_sketch_without_id_css(tmp_path):
     html_path = tmp_path / "future.html"
     data = node(r'''

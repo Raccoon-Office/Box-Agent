@@ -2,6 +2,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const { canonicalArtifactPath } = require("./artifact_delivery.js");
 
 const TRUTH_TEXT_MAX_CHARACTERS = 280;
 
@@ -127,6 +128,16 @@ function presentationDirectory() {
 function resolveArtifactPath(filePath) {
   if (path.isAbsolute(filePath)) return path.resolve(filePath);
   return path.resolve(presentationDirectory(), filePath);
+}
+
+function assertDistinctArtifactPaths(sourcePath, outputPath, label) {
+  let sameFile = canonicalArtifactPath(sourcePath) === canonicalArtifactPath(outputPath);
+  if (!sameFile && fs.existsSync(sourcePath) && fs.existsSync(outputPath)) {
+    const source = fs.statSync(sourcePath, { bigint: true });
+    const output = fs.statSync(outputPath, { bigint: true });
+    sameFile = source.dev === output.dev && source.ino === output.ino;
+  }
+  if (sameFile) throw new Error(`${label} must differ from the source file: ${sourcePath}`);
 }
 
 function isPlainObject(value) {
@@ -284,7 +295,7 @@ function normalizeTruthTextList(value, fieldPath, maxEntries, issues) {
   return normalized;
 }
 
-function validateAndNormalizeTruthContract(value, fieldPath, issues) {
+function validateAndNormalizeTruthContract(value, fieldPath, issues, slideCount) {
   if (value === undefined) return null;
   if (!isPlainObject(value)) {
     issues.push(`${fieldPath}: expected object`);
@@ -309,7 +320,7 @@ function validateAndNormalizeTruthContract(value, fieldPath, issues) {
   const normalizedResearchFacts = normalizeTruthTextList(
     hasResearchFacts ? value.research_facts : [],
     `${fieldPath}.research_facts`,
-    80,
+    80 * Math.max(1, Math.min(40, slideCount)),
     issues
   );
   const normalizedAssumptions = normalizeTruthTextList(
@@ -799,7 +810,8 @@ function validateAndNormalizeDeck(spec) {
   const normalizedTruthContract = validateAndNormalizeTruthContract(
     spec.truth_contract,
     "truth_contract",
-    issues
+    issues,
+    spec.slides.length
   );
   const normalizedDesign = theme
     ? validateAndNormalizeDeckDesign(spec.design, theme, issues, warnings)
@@ -1010,6 +1022,7 @@ module.exports = {
   MANIFEST_PATH,
   SKILL_ROOT,
   TRUTH_TEXT_MAX_CHARACTERS,
+  assertDistinctArtifactPaths,
   buildManifest,
   createDeckDesign,
   getLayout,

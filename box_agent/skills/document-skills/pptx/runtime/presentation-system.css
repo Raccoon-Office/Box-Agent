@@ -84,8 +84,10 @@ body[data-deck-presentation="1"] .expressive-slide.layout-cover-editorial .edito
 body[data-deck-presentation="1"][data-deck-composition] .cards-numbered.cards-count-3 .content-card { padding-left: 24px; padding-right: 24px; }
 body[data-deck-presentation="1"] :is(.expressive-count-4,.expressive-count-5) .expressive-metric:not(:first-child) .expressive-metric-value { font-size: 64px; }
 body[data-deck-presentation="1"] .layout-data-table:not(.table-gantt) .data-table { table-layout: auto; }
-body[data-deck-presentation="1"] .layout-data-table .data-table:has(tbody tr:nth-child(8)) :is(th,td) { height: auto; padding-top: 10px; padding-bottom: 10px; }
+/* The text span owns dense-row padding; adding it to the cell again clips 12-row tables. */
+body[data-deck-presentation="1"] .layout-data-table .data-table:has(tbody tr:nth-child(8)) :is(th,td) { height: auto; padding-top: 0; padding-bottom: 0; }
 body[data-deck-presentation="1"] .layout-data-table .data-table:has(tbody tr:nth-child(8)) .data-table-cell-text { min-height: 0; padding: 8px 12px; display: block; }
+body[data-deck-presentation="1"] .layout-data-table .data-table:has(tbody tr:nth-child(10)) .data-table-cell-text { padding-top: 4px; padding-bottom: 4px; }
 
 /* Narrative and structured content pages use the same theme header roles. */
 body[data-deck-presentation="1"] .expressive-slide .open-header > .open-title { color: var(--deck-text); }

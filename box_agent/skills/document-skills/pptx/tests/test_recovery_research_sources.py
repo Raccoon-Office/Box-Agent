@@ -295,9 +295,9 @@ def test_changed_canonical_behind_same_id_does_not_export_old_bound_fact(case):
     assert all((root / name).read_bytes() == value for name, value in frozen.items())
 
 
-def test_research_contract_limit_does_not_destroy_the_recovery_artifact(case):
+def test_recovery_preserves_selected_research_beyond_the_old_deck_wide_limit(case):
     root, outline, facts = case
-    # The outline accepts more selected references than the existing deck bucket.
+    # Per-page evidence must survive the recovery route as well as normal scaffolding.
     selected = [{**facts[0], "id": f"fact-guide-{index}",
                  "source_url": f"https://example.com/guide/{index}",
                  "canonical": f"Example Lab | Public guide | first_party | https://example.com/guide/{index}"}
@@ -311,5 +311,7 @@ def test_research_contract_limit_does_not_destroy_the_recovery_artifact(case):
     prepare(root)
     assert json.loads((root / "qa/outline_check.json").read_text())["ok"]
     report, deck = recovery(root)
-    assert Path(report["primary_artifact"]).exists() and sources(deck) == []
-    assert any("research" in warning.lower() and "80" in warning for warning in report["warnings"])
+    assert Path(report["primary_artifact"]).exists()
+    assert sources(deck) == [fact["canonical"] for fact in selected]
+    assert not any("omitted" in warning.lower() and "research" in warning.lower()
+                   for warning in report["warnings"])
