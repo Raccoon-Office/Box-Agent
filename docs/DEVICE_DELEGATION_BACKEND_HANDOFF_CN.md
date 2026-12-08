@@ -253,7 +253,7 @@ Box-Agent 发出的每条 `session/update` 用 `params.sessionId` 标识正在�
 
 ## 委派卡片状态同步 v1
 
-本节为 Box-Agent 新增的可选输出协议。Box-Agent 负责从 Session Log 的已确认委派记录生成快照；后端和桌面的接入仍需分别实现，不能将本节视为已上线的整链能力。
+本节为可选输出协议。Box-Agent 从 Session Log 的已确认委派记录生成快照；2c 和桌面需按下述契约配套部署。源码及自动化测试通过不代表三端运行包已更新或真实跨设备验收通过。
 
 ### 协商与报文
 
@@ -262,6 +262,8 @@ Box-Agent 发出的每条 `session/update` 用 `params.sessionId` 标识正在�
 ```json
 {"device":{"version":1,"stateUpdates":1}}
 ```
+
+2c 在 initialize 回执 `_meta.deviceStatePersistenceVersions:[1]` 中声明能够持久化及恢复卡片。桌面仅在该声明存在时请求 `stateUpdates:1`，随后检查 Box 会话回执的 `deviceStateUpdateVersions`；缺失任一能力均保持旧工具回执展示。恢复回包之前到达的卡片先暂存，确认能力后才分发。
 
 运行中 resume 可以显式更新该订阅；省略 `device` 时保留当前订阅。冷恢复需再次传入。通知由 Box-Agent 发往宿主，方法为 `_session/device_state_update`，没有 RPC id，也不要求业务 ACK：
 
@@ -300,7 +302,7 @@ Box-Agent 发出的每条 `session/update` 用 `params.sessionId` 标识正在�
 | 字段 | 语义 |
 | --- | --- |
 | `operationId` + 三个子轮身份字段 | 原 start/send 的关联身份；通知只覆盖已绑定子轮，尚无完整身份的派发中、投递未知或拒单仍由旧工具结果展示 |
-| `status` / `complete` | `accepted/running/waiting_approval/waiting_input/succeeded/failed/cancelled/interrupted`；`complete` 仅表示终态，不表示成功 |
+| `status` / `complete` | `accepted/running/waiting_approval/waiting_input/unknown/succeeded/failed/cancelled/interrupted`；`complete` 仅表示终态，不表示成功 |
 | `seq` | 执行设备序号，不因云端审批选择、通知重试或回放而递增 |
 | `revision` | 云 Session Log 中对应 `device/state` 记录的持久序号；按同一云会话及 operation 比较，可能跳号，重启不归零。审批事实可在相同设备 seq 下得到更高 revision |
 | `approval` | 当前审批描述，沿用已有 `approvalRequestId/title/expiresAt/options`；不再等待该审批时从完整快照中移除 |
@@ -314,21 +316,24 @@ Box-Agent 发出的每条 `session/update` 用 `params.sessionId` 标识正在�
 ### 发送、恢复与顺序
 
 - 每次公开状态变化，先写入并 flush Session Log，再异步发送；无需模型再次调用 get/wait，也不需要启动一个模型轮。
+- 新派发在日志中记录 `startReceiptPending`，早于接单回执到达的 running/终态先落盘，不公开。正常接受且身份一致后一次发布最新状态；明确拒绝或身份冲突不发布。进程在接单确认前重启时保留此屏障；若原派发被显式重试，则复用原 operationId 确认（load/resume 不自动重发派发，不能据此声称该窗口的卡片已自动恢复）；不凭早到事件在恢复时合成成功接单。传输明确为 unknown 且已有可信事件的既有接单确认规则仍保留。
+- 本节的接单确认标记控制卡片发布，不增加用户审批、决定发送或重试的准入条件。审批继续使用原有恢复、过期、停止和决定 ACK 规则；状态订阅开关不改变这些行为。派发拒绝后的模型调度，以及进程在接单确认前退出后的自动确认机制，属于独立执行语义，不在本次状态同步修复范围内。
 - 只发布已通过身份、顺序校验的状态。乱序缓冲中的未来终态不会提前显示；旧事件不能使终态倒退。相同 operation 的待发送状态合并为最新快照，**此通知不是每一次状态变化的审计流水**。
 - load、冷 resume、运行中 resume，以及带游标的历史回放，会补发当前有效历史中的最新快照，`_meta.replay:true`。游标回放也包含游标之前发起但仍需更新的有效委派。不会为此执行设备工具、重发审批或调用模型；正常 resume 原有的恢复执行策略仍独立生效。
 - 回放的 `revision` 来自已有日志，不因为回放本身增加。已从有效历史移除的委派不再发布；人工 Stop 仍保留该任务的真实晚到状态，不因停止自动唤醒而隐藏它。
 - 历史编辑期间暂缓卡片通知，设备事件仍按原规则落日志并回执。编辑结束、有效历史协调完成后，异步补发保留任务的最新快照（`replay:true`，使用当前 `historyRevisionId`）；被删除的任务不补发。提交历史修订前失败的编辑也会补发原历史的状态；若修订已提交但运行时恢复失败，则等会话成功 load/resume 后再恢复通知。
 - 消费者应按身份合并完整快照，以 revision 去重并拒绝回退；缺失的可选字段代表清除，不能深合并保留旧 approval。不要用 replay 标记降低快照优先级，也不能用“本次没收到某任务”推断删除；历史分支切换需结合原父轮可见性和 historyRevisionId。
 - 单次通知发送上限 5 秒；发送失败不会撤销事件收件 ACK 或阻塞其他会话。每个 operation 最多保留一项待发标记，失败任务移到队尾，保留同任务的新状态和其他任务的待发项。发送循环从 0.25 秒开始指数退避，间隔最高 8 秒，发送成功后重置退避；每次尝试重新读取最新有效快照。会话保持开启且订阅有效时持续重试，无需新的设备事件或人工 resume。通知可能重复，消费者须按身份及 revision 幂等处理。
-- 恢复接口等待发送有 5 秒预算；预算耗尽后后台仍继续重试，回执不代表所有快照已投递。历史编辑后的补发不等待发送完成。关闭会话会取消发送与退避任务；重启后的待发状态由 Session Log 在 load/resume 时重建。本协议没有业务 ACK，传输调用成功不等于后端数据库已提交，后端仍必须持久化并保证存储消费可重试。
+- 运行中 resume 采样当前轮状态后直接回包，卡片补发在后台，不因慢发送延后一个已采样的 running 回执。load/冷 resume 的补发最多等待 5 秒；预算耗尽后后台仍继续重试，回执不代表所有快照已投递。历史编辑后的补发不等待发送完成。通知重试不计入真实设备工作的 pending，不阻止空闲回收；关闭或回收会话会取消发送与退避任务；重启后的待发状态由 Session Log 在 load/resume 时重建。本协议没有业务 ACK，传输调用成功不等于后端数据库已提交，后端仍必须持久化并保证存储消费可重试。
 
-### 后端配合项（本仓库未实现）
+### 2c 与桌面落地契约
 
-1. 复用现有 Agent 扩展通知转发与顶层会话 ID 映射。客户端 `_device/event` 只是设备到 Box 的输入；Redis stdin 中转记录及其 recorded 回执都不是卡片历史。
-2. 在存储消费者中显式处理 `_session/device_state_update`。现有 `StorageHook.AgentNotifyExtension` 只专门处理父轮 `_session/state_update`，其他扩展即使能转发也不会自动落库。
-3. 按已认证账号、云会话、原父轮、operation 和子轮身份，幂等保存最新公开快照。以 revision 防止重复或旧事件覆盖；允许父轮完成后更新，不能要求它仍是 active turn。不要通过伪造模型输出或改写旧工具结果完成持久化。
-4. 历史 messages 接口返回与可见父轮关联的最新状态；可评估使用专用历史项，或独立状态集合。状态应在数据库提交后才推进存储消费者 ACK，数据库失败需保持可重试。保留账号、历史分支、归档与删除边界。
-5. 新后端兼容未知可选字段与旧 Box/客户端。后端和客户端均具备接入能力后再开启 stateUpdates。已有会话由 Box load/resume 从日志补发；若仅剩旧工具快照而没有新状态来源，只能标注最后观测状态，不能根据文本猜测终态。
+1. `relay_gateway.go` 沿用扩展通知转发，仅替换顶层云 `sessionId`；`update.sessionId/turnId` 原样保留。普通工具更新仍接受当前轮校验，不借用 `session/update` 更新历史卡片。
+2. `StorageHook.AgentNotifyExtension` 专门处理本通知，经账号和会话路由校验后，在原会话事务中调用 `SaveACPDeviceState`。存储消费者仅在数据库提交成功后 ACK；失败保留 Redis 投递并重试。
+3. 复用 `cloud_sessions_items` 的独立 `type:"device_state"` 项，`turn_id` 为原 parentTurnId，`payload` 是完整 update。itemId 由 parentTurnId、operationId、设备子轮三元组共同生成；owner 和云会话参与数据库唯一键。仅更高 revision 替换 payload，同 revision 幂等，不改写旧工具结果、父轮状态或 B 的执行快照。无需新增数据库表或迁移。
+4. 历史 messages 响应在可见父轮对象新增 `device_states:[完整 update,...]`，包括已结束父轮；数据库 `device_state` 项不混入 HTTP 普通 `items`，避免旧客户端将未知类型显示成原始协议。未包含快照时省略此字段。沿用 `repo_cloud_session.go` 的分支分页和软删除边界；未知父轮的无效通知丢弃，不阻塞其他会话。`statusOnly:true` 落库及展示均清除审批等细节。
+5. 桌面主进程独立分发 `device-state`；控制器按 parentTurnId 更新原卡，不触碰当前请求的气泡和忙闲状态。实时与 HTTP 历史共用完整快照合并，revision 排序，seq 单独防回退；同 seq 的 pending→applied 仍生效。历史没有新快照时沿用 start/wait/get 结果。
+6. 先部署支持持久化的后端与支持通知的 Box，再部署开启协商的桌面。旧 Box/后端不满足协商时继续旧行为；历史数据不靠文本推断终态。现存运行包必须单独更新、重启、验收。
 
 验收覆盖：拒绝读取后继续运行/随后成功或失败、下一项审批、等待超时后晚到终态、父轮结束/Stop 后的通知、跨父轮不串卡、重复/乱序、重启与换设备、历史编辑，以及授权撤销的 statusOnly。桌面展示规则见[客户端交接](DEVICE_DELEGATION_CLIENT_HANDOFF_CN.md#委派卡片最新状态接入)。
 

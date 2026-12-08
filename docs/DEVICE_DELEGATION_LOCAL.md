@@ -180,3 +180,19 @@ A terminal result can carry `permissionIssue: {code, message}` alongside its sta
 ## Waiting for user input on the device
 
 A `waiting_input` event can include `inputRequest: {"question":"Which project code should I use?"}`. The status and optional question are available through get, wait and runtime device context. Later state changes clear the question. If the parent turn has already ended, it can wake to relay the question. The user supplies the answer in the device session.
+
+### 跨仓库委派状态自动化联调
+
+三端基线：Box `e626dc23`、2c `7c6950f98`、桌面 `f9cf12ab8`，以下验收针对各基线上的配套源码改动，本地提交不代表三端已部署。以下串联同一组真实 ACP 通知，保留 parentTurnId、operationId、子轮身份和 revision；模型与执行设备为确定性夹具，数据库为隔离 PostgreSQL，不代表已安装桌面或物理跨设备验收。
+
+1. Box：设置 `BOX_DEVICE_STATE_CAPTURE=/tmp/device-state-chain-box.json`，运行 `uv run pytest tests/test_device_state_updates.py -k real_acp_late -q`。A 委派结束后 B 保持运行，拒绝 A 子任务一次审批、设备先报 running 再确认 applied，最终成功；无 wait/get。
+2. 2c：设置同一 `BOX_DEVICE_STATE_CAPTURE` 及隔离库 `CLOUD_SESSION_TEST_DSN`，运行 `go test -mod=vendor ./internal/data/cloudsessiontest -run '^TestDeviceStateStreamChain$' -count=1 -v`。真实存储消费者首写失败后重投，提交后 ACK，导出同路径加 `.history.json`。
+3. 桌面：设置 `BOX_DEVICE_STATE_CAPTURE`，运行 `node node_modules/vitest/vitest.mjs run --config vitest.runtime.config.ts tests/unit/client/cloudConversationRenderer.spec.ts -t 'captured Box'`。两份独立控制器分别接实时事件和全新历史，检查 A 只有一张卡且拒绝已确认、B 不变。
+
+另跑 Box preflight、后端 `TestDeviceState`、桌面协议/历史/卡片回归。真实双设备验收仍需三端部署后沿用相同用例记录实际 SHA 与任务身份。
+
+收敛前源码验证（2026-12-08）：Box 相关回归 350 通过；后端 ACP、历史 HTTP 兼容性、隔离 PostgreSQL 两组状态测试通过；桌面协议/控制器/授权回归 830 通过，卡片投影与展示 17 通过，消息内卡片 2 通过，双 TypeScript 检查通过。历史响应使用父轮独立 `device_states` 字段，普通 `items` 不含数据库内部 `device_state` 行；旧客户端不会显示原始协议，只有快照而没有工具回执的新客户端也能显示原父轮卡片。
+
+范围收敛后的当前验证（2026-12-08）：移除后来追加的审批接单屏障，审批处理、恢复、模型注入及唤醒判断保持分支原有实现；新增真实 ACP resume 的订阅开/关与接单标记兼容测试 4 项通过，Box 相关回归合计 345 项通过。桌面保留观察者通知修复，服务与快照合并复查 326 项通过；后端逐文件校验与上述已通过版本一致，复用其定向结果。接单确认前进程退出后，卡片发布仍等待原派发确认，load/resume 不自动重发任务；该极端窗口的自动确认恢复未在本轮实现。
+
+完整 Box preflight 未通过：主套件 15,974 通过、418 跳过、20 失败（视频依赖、模型配置/登录、旧 Skill 缓存目录），未进入后续离线评估及构建；其中视频失败在干净基线复现，模型用例在无本地配置的基线跳过。后端既有 RunningHistory 测试在干净基线同样失败；桌面扩大消息视图检查有 3 个既有样式类断言失败，恢复基线组件仍可复现。以上不计入本次定向通过结果，也不代表完整 PR gate 已通过。尚未构建、安装或重启宿主；自动化使用合成设备和模型，仍需真实双设备验收。
