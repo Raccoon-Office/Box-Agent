@@ -1560,6 +1560,9 @@ Use only application-managed Python, Node and Git. Follow local_environment shel
 If the user forbids installation, avoid provisioning, including automatic downloads by npx/uvx. Read-only version/import/location probes remain allowed. Use existing capabilities or report the blocker.
 Read text with read_file; use glob/grep when available or search_files for routine searches. Use bash rg only for specialized operations such as exact counts. List one level with {listing}.
 Do not commit, push, amend, rebase, stash, reset, clean, overwrite uncommitted work, force, skip hooks or change git config without explicit request."""
+        if not self.is_windows and platform.system() == "Darwin":
+            description += """
+Host platform: macOS. System strings does not support GNU encoding options: -e, -el, -e l or --encoding. Do not use these options with macOS system strings. For UTF-16LE binary text, use execute_code or application-managed Python to read bytes and decode the required encoding. Simply removing the encoding option can lose Unicode text; raw string candidates do not establish document structure or page order."""
         if powershell:
             return description
         return description + """

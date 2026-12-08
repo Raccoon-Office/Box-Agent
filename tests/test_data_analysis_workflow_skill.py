@@ -171,3 +171,18 @@ def test_large_excel_reference_helpers_execute_cleanly_including_csv_fallback(tm
     assert written == str(out_xlsx)
     reloaded = pd.read_excel(out_xlsx, sheet_name="Result")
     assert len(reloaded) == 12
+
+
+def test_legacy_ppt_summary_query_discovers_candidate_recovery_reference():
+    loader, skill = _load_skill()
+    query = "将四份合成资料汇总成一份 Word，逐文件标明实际内容及校验码，CSV 保留三行明细、总额和 done 小计，旧 PPT 保留首页标记"
+    assert loader.filter_by_query(query)[0].name == "data-analysis-workflow"
+    reference = SKILL_DIR / "references" / "ppt-analysis.md"
+    assert str(reference) in skill.content
+    instructions = reference.read_text(encoding="utf-8")
+    helpers = re.findall(r'"<Skill Root Directory>/(scripts/[a-z_]+\.py)"', instructions)
+    assert helpers == ["scripts/extract_binary_strings.py"]
+    assert (SKILL_DIR / helpers[0]).is_file()
+    assert '"$BOX_AGENT_PYTHON" "<Skill Root Directory>/' in instructions
+    assert 'get_skill(skill_name="data-analysis-workflow")' in instructions
+    assert "exact absolute directory" in instructions
