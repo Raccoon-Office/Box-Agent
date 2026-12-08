@@ -492,6 +492,16 @@ const PERFORMANCE_DIRECTION_GROUPS = Object.freeze([
 // "并未增加0.27小时" denies the result; it cannot anchor "提升0.27小时".
 const NEGATED_DIRECTION_RE = /(?:不|未|无|非|没有|并未|尚未|not|no|without)[^。；;，,\n]{0,6}(?:增|扩大|翻倍|提升|提高|上升|降|减|缩短|节省|下滑|growth|grew|increase|improved|rose|decrease|saved|reduced|fell)/i;
 
+// Words that say who reported a result, not which metric it is:
+// "官方披露同比增长61%" names no metric.
+const RESULT_ATTRIBUTION_WORDS = Object.freeze([
+  "官方", "披露", "公布", "发布", "通报", "报道", "表示", "据悉", "根据", "显示",
+]);
+const RESULT_ATTRIBUTION_SUFFIX_RE = new RegExp(
+  `(?:${[...RESULT_ATTRIBUTION_WORDS, "据", "称"].join("|")})+$`,
+  "u"
+);
+
 function performanceDirectionIndexes(text) {
   return PERFORMANCE_DIRECTION_GROUPS
     .map((pattern, index) => pattern.test(String(text || "")) ? index : -1)
@@ -541,8 +551,13 @@ function directionSubject(text) {
     .filter(position => position >= 0)
     .sort((a, b) => a - b)[0];
   if (index === undefined) return "";
-  const prefix = value.slice(0, index)
-    .replace(/(?:同比|环比|较上年|较去年|约|大约|累计|分别|均|\s)+$/u, "");
+  let prefix = value.slice(0, index);
+  for (let previous = null; previous !== prefix;) {
+    previous = prefix;
+    prefix = prefix
+      .replace(/(?:同比|环比|较上年|较去年|约|大约|累计|分别|均|\s)+$/u, "")
+      .replace(RESULT_ATTRIBUTION_SUFFIX_RE, "");
+  }
   if (!prefix || !/\p{Script=Han}$/u.test(prefix)) return "";
   if (/\d\s*\p{Script=Han}{0,3}$/u.test(prefix)) return "";
   // The last two Han characters name the metric well enough ("装机",
@@ -603,6 +618,11 @@ function isResultUnitAnchor(unit, otherUnits, claim) {
   if (candidateTokens.some(token => otherTokens.has(token) && !unitTokens.has(token))) {
     return false;
   }
+  // A clause that names no metric ("官方披露同比增长61%") takes its metric
+  // from the slide around it; the matching number, unit and direction in
+  // one result are the anchor. A named metric ("营收同比增长61%") still
+  // needs a shared word, even when the segmenter leaves it no token.
+  if (!candidateTokens.length && !subject) return true;
   return candidateTokens.some(token => unitTokens.has(token));
 }
 
@@ -622,7 +642,8 @@ function isNumberAnchoredPerformanceParaphrase(text, facts) {
     directions,
     subject: directionSubject(text),
     candidateTokens: [...researchSemanticTokens(text)]
-      .filter(token => !performanceDirectionIndexes(token).length),
+      .filter(token => !performanceDirectionIndexes(token).length)
+      .filter(token => !RESULT_ATTRIBUTION_WORDS.includes(token)),
   };
   return facts.some(fact => {
     const units = factResultUnits(fact);
@@ -646,24 +667,33 @@ function performanceClauses(text) {
 const MONTH_DATE_PREFIX_RE = /(?:年|截至|截止|至|于|在|自|从|到|和|及|与|或|、|~|～|-|—|–|\||｜|\/)\s*$/u;
 const MONTH_DATE_SUFFIX_RE = /^\s*(?:底|初|末|中旬|上旬|下旬|份|\d{1,2}\s*日)/u;
 
-// "12月" in "政策截至12月" is a date, not a measured value.
-function isCalendarMonthToken(text, token) {
+// "12月" in "政策截至12月" and "30" in "7月30日" are dates, not measured
+// values.
+function isCalendarDateToken(text, token) {
   const numeric = Number(token);
-  if (!Number.isInteger(numeric) || numeric < 1 || numeric > 12 || token.endsWith("%")) return false;
+  if (!Number.isInteger(numeric) || numeric < 1 || numeric > 31 || token.endsWith("%")) return false;
   // Count every written form that normalizes to this token ("12", "12.0",
-  // "1,2" aside); exempt it only when each one is an integer "N月".
+  // "1,2" aside); exempt it only when each one is an integer "N月" in date
+  // context or the day in "M月N日".
   const value = String(text || "").replace(/[，、]/gu, " ").normalize("NFKC");
   let occurrences = 0;
-  let months = 0;
+  let dates = 0;
   for (const match of value.matchAll(/(\d+(?:,\d{3})*(?:\.\d+)?)(%?)(\s*月)?/g)) {
     if (match[2] || Number(match[1].replace(/,/g, "")) !== numeric) continue;
     occurrences += 1;
-    if (!match[3] || !/^\d+$/.test(match[1])) continue;
+    if (!/^\d+$/.test(match[1])) continue;
     const before = value.slice(0, match.index);
     const after = value.slice(match.index + match[0].length);
-    if (MONTH_DATE_PREFIX_RE.test(before) || MONTH_DATE_SUFFIX_RE.test(after)) months += 1;
+    if (!match[3]) {
+      if (/(?:^|[^\d.])(?:[1-9]|1[0-2])\s*月\s*$/u.test(before) && /^\s*[日号]/u.test(after)) {
+        dates += 1;
+      }
+      continue;
+    }
+    if (numeric > 12) continue;
+    if (MONTH_DATE_PREFIX_RE.test(before) || MONTH_DATE_SUFFIX_RE.test(after)) dates += 1;
   }
-  return occurrences > 0 && occurrences === months;
+  return occurrences > 0 && occurrences === dates;
 }
 
 function requireStrictSourceBacked(value, fieldPath, normalizedSources, issues) {
@@ -1559,7 +1589,7 @@ function validateSourceBoundDeck(deck) {
         if (
           !sourceBackedNumber
           && !assumptionBackedNumber
-          && !isCalendarMonthToken(entry.text, token)
+          && !isCalendarDateToken(entry.text, token)
           && !isStructuralNumber(
             entry,
             token,

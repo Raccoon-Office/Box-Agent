@@ -9986,6 +9986,22 @@ def test_truth_validator_accepts_researched_results_reworded_with_caveats_and_mo
 
 
 @pytest.mark.parametrize(
+    ("field", "text"),
+    [
+        ("insight", "同期规模4.35亿千瓦时；官方披露同比增长63%"),
+        ("insight", "同比增长63%"),
+        ("source", "来源：国家能源局2026年10月30日发布会"),
+        ("source", "数据截至12月31号"),
+    ],
+)
+def test_truth_validator_accepts_unnamed_metric_results_and_day_dates(
+    tmp_path: Path, field: str, text: str
+) -> None:
+    warnings = _truth_warnings_for_table(tmp_path, {field: text})
+    assert [w for w in warnings if f".{field}:" in w] == []
+
+
+@pytest.mark.parametrize(
     ("field", "text", "message"),
     [
         ("insight", "营收同比增长63%", "performance/award/publication claim"),
@@ -9996,6 +10012,11 @@ def test_truth_validator_accepts_researched_results_reworded_with_caveats_and_mo
         ("insight", "平均时长同比提升约0.27小时；项目转化率已提升", "performance/award/publication claim"),
         ("insight", "9月底时长同比提升约0.27亿元", "performance/award/publication claim"),
         ("source", "工期12月", 'numeric claim "12"'),
+        ("insight", "官方披露同比增长64%", "performance/award/publication claim"),
+        ("insight", "官方披露营收同比增长63%", "performance/award/publication claim"),
+        ("insight", "官方披露同比下降63%", "performance/award/publication claim"),
+        ("source", "工期30日", 'numeric claim "30"'),
+        ("source", "10月30日发布｜工期30日", 'numeric claim "30"'),
     ],
 )
 def test_truth_validator_still_warns_for_unmatched_reworded_results(
