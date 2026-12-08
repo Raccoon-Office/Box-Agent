@@ -1250,8 +1250,9 @@ async def test_grep_discovered_paths_do_not_follow_replaced_symlinks(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("discovery", ["idle", "busy"])
+@pytest.mark.parametrize("ready_newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
 async def test_grep_searches_pending_candidates_before_discovery_times_out(
-    tmp_path: Path, discovery: str
+    tmp_path: Path, discovery: str, ready_newline: bytes
 ) -> None:
     after_candidate = (
         "    while True:\n"
@@ -1260,7 +1261,7 @@ async def test_grep_searches_pending_candidates_before_discovery_times_out(
     )
     script = (
         "import sys, time, json\n"
-        "print('READY', file=sys.stderr, flush=True)\n"
+        f"sys.stderr.buffer.write({b'READY' + ready_newline!r}); sys.stderr.buffer.flush()\n"
         "if '--files' in sys.argv:\n"
         "    sys.stdout.write('src/app.py\\0'); sys.stdout.flush()\n"
         + after_candidate +
@@ -1280,7 +1281,8 @@ async def test_grep_searches_pending_candidates_before_discovery_times_out(
             process, error = await spawn(cwd=tmp_path, args=args)
             assert error is None and process is not None
             processes[phase] = process
-            assert await asyncio.wait_for(process.stderr.readline(), 10) == b"READY\n"
+            ready = await asyncio.wait_for(process.stderr.readline(), 10)
+            assert ready in (b"READY\n", b"READY\r\n")
 
         async def ready_spawn(*, cwd, args):
             phase = "discovery" if "--files" in args else "search"
