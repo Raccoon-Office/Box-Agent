@@ -143,12 +143,14 @@ def test_twelve_row_table_exports_all_rows_within_the_editable_slide(tmp_path: P
     assert top + sum(int(row.get("h")) for row in rows) <= int(size.get("cy"))
 
 
-def test_finalizer_rejects_new_outputs_aliased_through_a_parent_symlink(tmp_path):
+@pytest.mark.parametrize("existing_directory", [True, False])
+def test_finalizer_rejects_new_outputs_aliased_through_a_parent_symlink(tmp_path, existing_directory):
     deck_path = tmp_path / "deck.json"
     scaffolded = _run_node(INSPECT_SCRIPT_PATH, "cards-grid-v1", "--out", str(deck_path))
     assert scaffolded.returncode == 0, scaffolded.stdout + scaffolded.stderr
     output_dir = tmp_path / "outputs"
-    output_dir.mkdir()
+    if existing_directory:
+        output_dir.mkdir()
     alias_dir = tmp_path / "alias"
     try:
         alias_dir.symlink_to(output_dir, target_is_directory=True)
@@ -162,6 +164,65 @@ def test_finalizer_rejects_new_outputs_aliased_through_a_parent_symlink(tmp_path
     assert "output must differ" in result.stderr.lower()
     assert not html.exists() and not pptx.exists()
     assert deck_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("chain", [False, True])
+def test_finalizer_rejects_dangling_output_alias_before_writing_html(tmp_path, chain):
+    deck_path, html, pptx = tmp_path / "deck.json", tmp_path / "index.html", tmp_path / "alias.pptx"
+    scaffolded = _run_node(INSPECT_SCRIPT_PATH, "cards-grid-v1", "--out", str(deck_path))
+    assert scaffolded.returncode == 0, scaffolded.stdout + scaffolded.stderr
+    try:
+        if chain:
+            intermediate = tmp_path / "intermediate.html"
+            intermediate.symlink_to(html.name)
+            pptx.symlink_to(intermediate.name)
+        else:
+            pptx.symlink_to(html.name)
+    except OSError as error:
+        pytest.skip(f"File symlinks are unavailable: {error}")
+    before = deck_path.read_bytes()
+    result = _run_node(FINALIZE_SCRIPT_PATH, str(deck_path), "--out", str(html),
+                       "--require-pptx", "--pptx", str(pptx))
+    assert result.returncode != 0
+    assert "output must differ" in result.stderr.lower()
+    assert not html.exists() and not pptx.exists()
+    assert pptx.is_symlink() and deck_path.read_bytes() == before
+
+
+def test_renderer_keeps_valid_dangling_output_symlinks(tmp_path):
+    deck_path, html, alias = tmp_path / "deck.json", tmp_path / "index.html", tmp_path / "alias.html"
+    scaffolded = _run_node(INSPECT_SCRIPT_PATH, "cards-grid-v1", "--out", str(deck_path))
+    assert scaffolded.returncode == 0, scaffolded.stdout + scaffolded.stderr
+    try:
+        alias.symlink_to(html.name)
+    except OSError as error:
+        pytest.skip(f"File symlinks are unavailable: {error}")
+    before = deck_path.read_bytes()
+    result = _run_node(RENDER_SCRIPT_PATH, str(deck_path), "--out", str(alias))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert alias.is_symlink() and "class=\"slide" in html.read_text()
+    assert deck_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("chain", [False, True])
+def test_renderer_rejects_cyclic_output_links_without_hanging(tmp_path, chain):
+    deck_path, alias = tmp_path / "deck.json", tmp_path / "alias.html"
+    scaffolded = _run_node(INSPECT_SCRIPT_PATH, "cards-grid-v1", "--out", str(deck_path))
+    assert scaffolded.returncode == 0, scaffolded.stdout + scaffolded.stderr
+    try:
+        if chain:
+            intermediate = tmp_path / "intermediate.html"
+            intermediate.symlink_to(alias.name)
+            alias.symlink_to(intermediate.name)
+        else:
+            alias.symlink_to(alias.name)
+    except OSError as error:
+        pytest.skip(f"File symlinks are unavailable: {error}")
+    before = deck_path.read_bytes()
+    result = subprocess.run([NODE, str(RENDER_SCRIPT_PATH), str(deck_path), "--out", str(alias)],
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode != 0 and "symbolic links" in result.stderr.lower()
+    assert alias.is_symlink() and deck_path.read_bytes() == before
 
 
 def test_editable_table_preserves_distinct_browser_row_heights(tmp_path: Path) -> None:

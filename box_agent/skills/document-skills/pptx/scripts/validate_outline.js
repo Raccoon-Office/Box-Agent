@@ -14,11 +14,11 @@ const {
 
 const PAGE_TOKEN_SOURCE = "(?:\\d{1,2}|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九])";
 const PAGE_RANGE_RE = new RegExp(
-  `(?<![第\\d])(${PAGE_TOKEN_SOURCE})\\s*(?:-|~|～|—|–|至|到)\\s*(${PAGE_TOKEN_SOURCE})\\s*(?:页|pages?|slides?)`,
+  `(?<![第\\d零〇一二两三四五六七八九十百千万亿])(${PAGE_TOKEN_SOURCE})\\s*(?:-|~|～|—|–|至|到)\\s*(${PAGE_TOKEN_SOURCE})\\s*(?:页|pages?|slides?)`,
   "i"
 );
 const PAGE_COUNT_RE = new RegExp(
-  `(?<![第\\d])(${PAGE_TOKEN_SOURCE})\\s*(?:页|pages?|slides?)`,
+  `(?<![第\\d零〇一二两三四五六七八九十百千万亿])(${PAGE_TOKEN_SOURCE})\\s*(?:页|pages?|slides?)`,
   "i"
 );
 const POSITIONAL_PAGE_SPAN_RE = new RegExp(
