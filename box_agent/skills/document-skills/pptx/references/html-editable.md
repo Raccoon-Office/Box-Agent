@@ -12,6 +12,11 @@ skill-bundled `scripts/dom-to-pptx.bundle.js`.
 This is the optional editable-PPTX export path for controlled or legacy HTML
 decks; it is not required for the default controlled HTML delivery.
 
+Keep the source deck, rendered HTML and exported PPTX at distinct paths. The
+render/finalize/export commands reject outputs that name the same source file,
+including symbolic links and hard links. Local paths may contain spaces, `#`
+or `%`; pass the literal filesystem path to these commands.
+
 If final `.pptx` output is expected, run the browser export environment
 preflight before writing the full HTML deck. If Playwright/Chromium and host
 renderer are missing, tell the user this blocks HTML-to-editable-PPTX export and

@@ -6,10 +6,18 @@ const { createHash, randomUUID } = require("crypto");
 
 // Resolve the existing prefix too, so nonexistent preview outputs and symlinked
 // output directories use the same canonical identity as Python's Path.resolve.
-function canonical(filename) {
+function canonical(filename, seenLinks = new Set()) {
   let current = path.resolve(filename);
   const missing = [];
   while (!fs.existsSync(current)) {
+    if (isSymbolicLink(current)) {
+      if (seenLinks.has(current) || seenLinks.size >= 40) {
+        throw new Error(`Too many symbolic links while resolving artifact path: ${filename}`);
+      }
+      seenLinks.add(current);
+      const target = path.resolve(path.dirname(current), fs.readlinkSync(current));
+      return path.join(canonical(target, seenLinks), ...missing);
+    }
     const parent = path.dirname(current);
     if (parent === current) break;
     missing.unshift(path.basename(current));
@@ -175,7 +183,7 @@ function publishArtifact(filename, workspace) {
   writeMetadata(filename, { type: "artifact" }, workspace);
 }
 
-module.exports = { declareScope, markIntermediate, publishArtifact, writeMetadata };
+module.exports = { canonicalArtifactPath: canonical, declareScope, markIntermediate, publishArtifact, writeMetadata };
 
 if (require.main === module) {
   const [action, ...files] = process.argv.slice(2);

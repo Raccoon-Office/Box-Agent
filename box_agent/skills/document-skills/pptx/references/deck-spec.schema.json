@@ -123,8 +123,8 @@
         },
         "research_facts": {
           "type": "array",
-          "description": "Externally researched factual statements captured before scaffolding. Forbidden when the user requests strict source-only output.",
-          "maxItems": 80,
+          "description": "Externally researched factual statements captured before scaffolding. Runtime also limits this list to 80 entries per deck page (up to 40 pages). Forbidden when the user requests strict source-only output.",
+          "maxItems": 3200,
           "items": {
             "type": "string",
             "minLength": 1,

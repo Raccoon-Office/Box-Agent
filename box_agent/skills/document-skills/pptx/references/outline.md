@@ -10,6 +10,8 @@ evidence explicit before visual layout starts without overriding user intent.
 
 ## Decision Gate
 
+The controlled route supports 1–40 pages, including short one- or two-page
+decks. Treat “at most” and “at least” as bounds, not exact counts.
 Create `outline.json` for every new controlled deck request. When the user's
 prompt already contains a page-by-page breakdown with titles, content, and
 order, preserve it as a direct traceability mapping rather than expanding or

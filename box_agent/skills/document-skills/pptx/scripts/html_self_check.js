@@ -3,6 +3,7 @@ const fs = require("fs");
 const Module = require("module");
 const os = require("os");
 const path = require("path");
+const { pathToFileURL } = require("url");
 const {
   chromiumLaunchOptions,
   loadPlaywright,
@@ -923,7 +924,7 @@ async function main() {
     viewport: probeViewport,
     deviceScaleFactor: 2,
   });
-  await page.goto(`file://${htmlPath}`, { waitUntil: "domcontentloaded" });
+  await page.goto(pathToFileURL(htmlPath).href, { waitUntil: "domcontentloaded" });
   await page.waitForLoadState("networkidle", { timeout: 10000 }).catch(() => {});
   await page.evaluate(() => document.fonts && document.fonts.ready);
   await waitForDiagramLayout(page);

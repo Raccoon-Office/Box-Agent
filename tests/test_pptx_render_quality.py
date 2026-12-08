@@ -1,5 +1,6 @@
 """Regressions from the minimal Forbidden City brief in the desktop client."""
 import json
+import os
 import re
 
 import pytest
@@ -109,6 +110,64 @@ console.log(JSON.stringify({plan,error}));
 ''')
     assert '中轴递进' in data['plan']['slides'][0]['subject_expression']
     assert 'subject_expression' in data['error']
+
+
+@pytest.mark.parametrize(('bad_quality', 'correction_used', 'previous_failure', 'export_expected'), [
+    (True, False, False, False),
+    (True, True, False, False),
+    (True, False, True, False),
+    (True, True, True, True),
+    (False, False, False, True),
+])
+def test_finalizer_defers_export_during_repairs_but_keeps_terminal_draft_delivery(
+    tmp_path, bad_quality, correction_used, previous_failure, export_expected,
+):
+    deck_path, _ = render_case(tmp_path, ['cards-grid-v1'])
+    qa = tmp_path / 'qa'
+    qa.mkdir(exist_ok=True)
+    if correction_used:
+        (qa / 'design_delivery.json').write_text(json.dumps({
+            'status': 'degraded', 'terminal': True, 'deck': str(deck_path),
+        }))
+    if previous_failure:
+        (qa / 'render_quality_progress.json').write_text(json.dumps({
+            'deck': str(deck_path),
+            'phase': 'after_design_correction' if correction_used else 'before_design_correction',
+            'issue_counts': [1],
+        }))
+    preload = tmp_path / 'quality-stages.cjs'
+    preload.write_text(r'''
+const fs=require('fs'),path=require('path'),cp=require('child_process'),original=cp.spawnSync;
+cp.spawnSync=function(command,args,options){
+ if(args[0].endsWith('probe_deck_runtime.js')){
+  const failures=process.env.PPT_TEST_BAD_QUALITY==='1'?[{slide:1,element:'h2',ratio:1.25,text:'Unreadable copy'}]:[];
+  const report={ok:true,issues:[],warnings:[],editor:{componentContrast:{failureCount:failures.length,failures}}};
+  fs.writeFileSync(args[args.indexOf('--report')+1],JSON.stringify(report));
+  return {status:0,stdout:JSON.stringify(report),stderr:''};
+ }
+ if(args[0].endsWith('html_to_editable_pptx.js')){
+  fs.writeFileSync(path.join(path.dirname(args[1]),'export-called.txt'),'called');
+  fs.writeFileSync(args[2],'controlled-export');
+  return {status:0,stdout:JSON.stringify({pptx:args[2],bytes:fs.statSync(args[2]).size,slideCount:1}),stderr:''};
+ }
+ return original.call(this,command,args,options);
+};
+''')
+    pptx = tmp_path / 'index.pptx'
+    pptx.write_bytes(b'previous delivery')
+    result = _run('finalize_controlled_deck.js', str(deck_path), '--out',
+                  str(tmp_path / 'index.html'), '--require-pptx',
+                  env={**os.environ, 'NODE_OPTIONS': f'--require={preload}',
+                       'PPT_TEST_BAD_QUALITY': '1' if bad_quality else '0'})
+    report = json.loads(result.stdout.strip().splitlines()[-1])
+    assert (tmp_path / 'export-called.txt').exists() is export_expected
+    assert report['pptx'] == (str(pptx) if export_expected else None)
+    assert pptx.read_bytes() == (b'controlled-export' if export_expected else b'previous delivery')
+    assert report.get('pptx_export_deferred', False) is (not export_expected)
+    assert report['ok'] is (not bad_quality)
+    assert result.returncode == (1 if bad_quality else 0)
+    if not export_expected:
+        assert report['delivery_status'] == 'partial'
 
 
 def test_wording_repair_continues_while_defects_fall_then_hands_off_a_partial_draft(tmp_path):

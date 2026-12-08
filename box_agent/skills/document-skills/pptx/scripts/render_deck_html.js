@@ -8,6 +8,7 @@ const presentationSystem = require("../runtime/presentation-system.js");
 const { escapeHtml, getLayout } = require("../layouts/registry.js");
 const {
   SKILL_ROOT,
+  assertDistinctArtifactPaths,
   getTheme,
   readJson,
   resolveArtifactPath,
@@ -455,6 +456,8 @@ function renderDocument(deck, theme) {
 
 function main() {
   const opts = parseArgs(process.argv.slice(2));
+  const outputPath = resolveArtifactPath(opts.out);
+  assertDistinctArtifactPaths(resolveArtifactPath(opts.deck), outputPath, "HTML output");
   const source = readJson(opts.deck);
   const result = validateAndNormalizeDeck(source);
   if (!result.ok) {
@@ -463,7 +466,6 @@ function main() {
   }
   const theme = getTheme(result.normalized.theme_id);
   const html = renderDocument(result.normalized, theme);
-  const outputPath = resolveArtifactPath(opts.out);
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   fs.writeFileSync(outputPath, html, "utf8");
   console.log(

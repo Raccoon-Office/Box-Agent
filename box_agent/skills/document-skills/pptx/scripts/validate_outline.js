@@ -14,11 +14,11 @@ const {
 
 const PAGE_TOKEN_SOURCE = "(?:\\d{1,2}|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九])";
 const PAGE_RANGE_RE = new RegExp(
-  `(?<!第)(${PAGE_TOKEN_SOURCE})\\s*(?:-|~|～|—|–|至|到)\\s*(${PAGE_TOKEN_SOURCE})\\s*(?:页|pages?|slides?)`,
+  `(?<![第\\d零〇一二两三四五六七八九十百千万亿])(${PAGE_TOKEN_SOURCE})\\s*(?:-|~|～|—|–|至|到)\\s*(${PAGE_TOKEN_SOURCE})\\s*(?:页|pages?|slides?)`,
   "i"
 );
 const PAGE_COUNT_RE = new RegExp(
-  `(?<!第)(${PAGE_TOKEN_SOURCE})\\s*(?:页|pages?|slides?)`,
+  `(?<![第\\d零〇一二两三四五六七八九十百千万亿])(${PAGE_TOKEN_SOURCE})\\s*(?:页|pages?|slides?)`,
   "i"
 );
 const POSITIONAL_PAGE_SPAN_RE = new RegExp(
@@ -67,9 +67,24 @@ function explicitPageCountContract(sourceText) {
     const maximum = parsePageToken(range[2]);
     if (minimum && maximum && minimum <= maximum) return { minimum, maximum };
   }
-  const exact = requestText.match(PAGE_COUNT_RE);
-  const count = exact ? parsePageToken(exact[1]) : null;
-  return count ? { minimum: count, maximum: count } : null;
+  let minimum = 1;
+  let maximum = 40;
+  let bounded = false;
+  for (const match of requestText.matchAll(new RegExp(PAGE_COUNT_RE.source, "gi"))) {
+    const count = parsePageToken(match[1]);
+    if (!count) continue;
+    const before = requestText.slice(0, match.index);
+    const after = requestText.slice(match.index + match[0].length);
+    const upper = /(?:不超过|不得超过|最多|至多|不多于|at most|no more than|up to)\s*$/i.test(before)
+      || /^\s*(?:以内|以下|之内)/.test(after);
+    const lower = /(?:至少|最少|不少于|不低于|at least|no fewer than|not less than)\s*$/i.test(before)
+      || /^\s*以上/.test(after);
+    if (!upper && !lower) return { minimum: count, maximum: count };
+    if (upper) maximum = Math.min(maximum, count);
+    if (lower) minimum = Math.max(minimum, count);
+    bounded = true;
+  }
+  return bounded ? { minimum, maximum } : null;
 }
 
 function outlineBulletCount(slide) {
@@ -116,7 +131,7 @@ function parseArgs(argv) {
   if (argv.length < 1) usage();
   const opts = {
     outlinePath: argv[0],
-    minSlides: 3,
+    minSlides: 1,
     maxSlides: 40,
     minSlidesExplicit: false,
     maxSlidesExplicit: false,
@@ -1141,6 +1156,7 @@ function main() {
     if (!opts.minSlidesExplicit) opts.minSlides = pageCountContract.minimum;
     if (!opts.maxSlidesExplicit) opts.maxSlides = pageCountContract.maximum;
   }
+  opts.maxSlides = Math.min(opts.maxSlides, 40);
   opts.verifiedResearch = readPresentationHandoff(opts.researchHandoff);
   const { outline, resolved } = readOutline(opts.outlinePath);
   const evidenceBinding = bindEvidenceReferences(outline, opts.verifiedResearch);
