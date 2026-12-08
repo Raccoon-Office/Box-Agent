@@ -915,10 +915,50 @@ class SkillLoader:
     def _process_skill_paths(self, content: str, skill_dir: Path) -> str:
         """Replace relative paths in skill content with absolute paths."""
         import re
+        import shlex
+
+        def resolve_script_path(relative, *, file_only=False):
+            try:
+                script = (skill_dir / relative).resolve()
+                if not script.is_relative_to(skill_dir.resolve()):
+                    return None
+                if script.is_file() if file_only else script.exists():
+                    return script
+            except (OSError, RuntimeError):
+                pass
+            return None
+
+        # Shell examples run in the task workspace, not in the Skill directory.
+        # Expand the script argument without changing the trusted interpreter
+        # variable, and quote the native path so spaces/metacharacters stay data.
+        def replace_script_command(match):
+            relative = match.group("quoted") or match.group("bare")
+            script = resolve_script_path(relative, file_only=True)
+            if script is None:
+                return match.group(0)
+            absolute = str(script)
+            interpreter = match.group("interpreter")
+            quoted = (
+                "'" + absolute.replace("'", "''") + "'"
+                if "$env:" in interpreter
+                else shlex.quote(absolute)
+            )
+            return interpreter + match.group("space") + quoted
+
+        command_pattern = (
+            r'(?<![\w/\\$-])(?P<interpreter>"\$(?:env:)?BOX_AGENT_(?:NODE|PYTHON)"|node|python3?)'
+            r'(?P<space>[ \t]+)'
+            r'''(?:(?P<quote>['"])(?P<quoted>(?:\./)?scripts/[^\r\n]+?)(?P=quote)'''
+            r'|(?P<bare>(?:\./)?scripts/[^\s\x60\x27";|&<>()]+))'
+        )
+        content = re.sub(command_pattern, replace_script_command, content)
 
         def replace_dir_path(match):
             prefix = match.group(1)
             rel_path = match.group(2)
+            if rel_path.startswith("scripts/"):
+                script = resolve_script_path(rel_path)
+                return f"{prefix}{script}" if script is not None else match.group(0)
             abs_path = skill_dir / rel_path
             if abs_path.exists():
                 return f"{prefix}{abs_path}"

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "box_agent_version": "1.0.6",
-  "generated_at": "2026-12-08T02:54:02Z",
+  "generated_at": "2026-12-08T06:52:58Z",
   "skills": [
     {
       "name": "browser-use",

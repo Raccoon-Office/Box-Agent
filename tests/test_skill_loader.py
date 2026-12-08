@@ -3,6 +3,11 @@ Test Skill Loader
 """
 
 import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -370,7 +375,126 @@ Run the script: python scripts/test_script.py
         assert skill is not None
 
         # Check that script path is converted to absolute
-        assert str(skill_dir / "scripts" / "test_script.py") in skill.content
+        assert str((skill_dir / "scripts" / "test_script.py").resolve()) in skill.content
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Executes POSIX shell quoting; PowerShell is checked separately")
+@pytest.mark.parametrize("interpreter", [
+    '"$BOX_AGENT_NODE"', '"$BOX_AGENT_PYTHON"', 'node', 'python', 'python3',
+])
+@pytest.mark.parametrize("argument", [
+    'scripts/check.py', "'scripts/check.py'", '"./scripts/check.py"',
+])
+def test_loaded_script_command_runs_from_task_directory(tmp_path, interpreter, argument):
+    skill_dir = tmp_path / "Application Support" / "O'Brien $HOME `literal`" / "ppt-fast"
+    (skill_dir / "scripts").mkdir(parents=True)
+    script = skill_dir / "scripts/check.py"
+    script.write_text('import sys; print(sys.argv[1])\n')
+    skill_file = skill_dir / "SKILL.md"
+    skill_file.write_text(
+        '---\nname: ppt-fast\ndescription: test\n---\n'
+        f'```bash\n{interpreter} {argument} --invocation\n```\n'
+    )
+    skill = SkillLoader(tmp_path).load_skill(skill_file)
+    assert skill is not None and not skill.broken
+    command = skill.content.splitlines()[1]
+    assert command.startswith(interpreter + " ")
+    # Use Python for the probe regardless of the documented interpreter; this
+    # exercises the generated shell argument without depending on a Node install.
+    executable_command = shlex.quote(sys.executable) + command[len(interpreter):]
+    task_dir = tmp_path / "task"
+    task_dir.mkdir()
+    result = subprocess.run(
+        ["bash", "-c", executable_command], cwd=task_dir,
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "--invocation"
+
+
+def test_managed_powershell_script_path_is_literal(tmp_path):
+    skill_dir = tmp_path / "O'Brien $HOME" / "ppt-fast"
+    (skill_dir / "scripts").mkdir(parents=True)
+    script = skill_dir / "scripts/check.js"
+    script.write_text("// check\n")
+    command = '& "$env:BOX_AGENT_NODE" scripts/check.js --invocation uuid'
+    output = SkillLoader(tmp_path)._process_skill_paths(command, skill_dir)
+    expected = "'" + str(script.resolve()).replace("'", "''") + "'"
+    assert output == '& "$env:BOX_AGENT_NODE" ' + expected + ' --invocation uuid'
+
+
+@pytest.mark.skipif(os.name == "nt" or not shutil.which("node"), reason="Requires POSIX Bash and Node")
+def test_managed_node_status_command_executes_with_quoted_script_filename(tmp_path):
+    skill_dir = tmp_path / "Application Support" / "ppt-fast"
+    (skill_dir / "scripts").mkdir(parents=True)
+    script = skill_dir / "scripts/native status.js"
+    script.write_text('console.log(JSON.stringify(process.argv.slice(2)));\n')
+    command = '"$BOX_AGENT_NODE" "scripts/native status.js" --invocation fresh-uuid'
+    output = SkillLoader(tmp_path)._process_skill_paths(command, skill_dir)
+    task_dir = tmp_path / "task"
+    task_dir.mkdir()
+    result = subprocess.run(
+        ["bash", "-c", output], cwd=task_dir,
+        env={**os.environ, "BOX_AGENT_NODE": shutil.which("node")},
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == ["--invocation", "fresh-uuid"]
+
+
+def test_script_expansion_preserves_missing_absolute_and_non_command_paths(tmp_path):
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts/check.js").write_text("// check\n")
+    content = '\n'.join([
+        '"$BOX_AGENT_NODE" scripts/missing.js',
+        '"$BOX_AGENT_NODE" /already/absolute/check.js',
+        '"$BOX_AGENT_NODE" "$SCRIPT_PATH"',
+        'mynode scripts/check.js',
+        'path/node scripts/check.js',
+    ])
+    assert SkillLoader(tmp_path)._process_skill_paths(content, tmp_path) == content
+
+
+@pytest.mark.parametrize("resource", ["parent", "external_symlink", "cyclic_symlink"])
+def test_skill_load_keeps_outside_or_unresolvable_script_references_unchanged(tmp_path, resource):
+    skill_dir = tmp_path / "skill"
+    (skill_dir / "scripts").mkdir(parents=True)
+    outside = tmp_path / "outside.py"
+    outside.write_text("# outside the Skill\n")
+    relative = "scripts/../../outside.py"
+    if resource != "parent":
+        link = skill_dir / "scripts" / "link.py"
+        try:
+            link.symlink_to(outside if resource == "external_symlink" else link.name)
+        except (OSError, NotImplementedError):
+            pytest.skip("Symbolic links are not available")
+        relative = "scripts/link.py"
+    content = "\n".join([
+        f"node {relative}", f"python {relative}", f"python3 './{relative}'",
+        f'"$BOX_AGENT_NODE" "{relative}"', f'& "$env:BOX_AGENT_PYTHON" "{relative}"',
+        f"`{relative}`",
+    ])
+    skill_file = skill_dir / "SKILL.md"
+    skill_file.write_text("---\nname: local-scripts\ndescription: test\n---\n" + content)
+    skill = SkillLoader(tmp_path).load_skill(skill_file)
+    assert skill is not None and not skill.broken
+    assert skill.content.strip() == content
+
+
+def test_script_symlink_within_skill_still_expands(tmp_path):
+    skill_dir = tmp_path / "skill"
+    (skill_dir / "scripts").mkdir(parents=True)
+    target = skill_dir / "helper.py"
+    target.write_text("# still inside the Skill\n")
+    link = skill_dir / "scripts" / "link.py"
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symbolic links are not available")
+    command = "python scripts/link.py --probe"
+    assert SkillLoader(tmp_path)._process_skill_paths(command, skill_dir) == (
+        "python " + shlex.quote(str(target.resolve())) + " --probe"
+    )
 
 
 def test_skill_to_prompt_includes_root_directory():
@@ -846,3 +970,56 @@ def test_missing_manifest_keeps_previously_valid_empty_allowlist(tmp_path):
     (builtin / "_manifest.json").unlink()
     assert loader.maybe_reload()
     assert loader.list_skills() == []
+
+
+@pytest.mark.skipif(os.name == "nt" or not shutil.which("node"), reason="Requires POSIX Bash and Node")
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("suffix", ["", " && echo done", " --extra"])
+def test_loaded_status_command_binds_only_exact_pending_invocation(tmp_path, native, suffix):
+    import hashlib
+    import time
+    import uuid
+
+    skill_dir = tmp_path / "O'Brien $HOME `literal`" / "pptx"
+    script = skill_dir / "scripts/native_delegation_status.js"
+    script.parent.mkdir(parents=True)
+    source = Path(__file__).resolve().parents[1] / "box_agent/skills/document-skills/pptx/scripts" / script.name
+    shutil.copyfile(source, script)
+    workspace = tmp_path / "task"
+    workspace.mkdir()
+    home = tmp_path / "runtime"
+    marker, session_id = str(uuid.uuid4()), str(uuid.uuid4())
+    now = int(time.time() * 1000)
+    command = SkillLoader(tmp_path)._process_skill_paths(
+        f'"$BOX_AGENT_NODE" scripts/{script.name} --invocation {marker}', skill_dir,
+    )
+    names = ["bash", "sub_agent"] if native else ["bash"]
+    records = [
+        {"type": "session", "version": 1, "id": session_id, "cwd": str(workspace)},
+        {"type": "request/header", "seq": 1, "time": now, "data": {
+            "turn": 1, "step": 1, "header": {"tools": [
+                {"name": name, "input_schema": {"type": "object"}} for name in names
+            ]},
+        }},
+        {"type": "tool/call", "seq": 2, "time": now, "data": {
+            "turn": 1, "step": 1, "callId": "call-current", "name": "bash",
+            "arguments": {"command": command + suffix},
+        }},
+    ]
+    log = home / "sessions" / hashlib.sha256(session_id.encode()).hexdigest() / "session.jsonl"
+    log.parent.mkdir(parents=True)
+    log.write_text("".join(json.dumps(row) + "\n" for row in records))
+    before = log.read_bytes()
+    result = subprocess.run(
+        ["bash", "-c", command], cwd=workspace,
+        env={**os.environ, "BOX_AGENT_NODE": shutil.which("node"), "BOX_AGENT_HOME": str(home),
+             "BOX_AGENT_WORKSPACE_DIR": str(workspace)},
+        capture_output=True, text=True, timeout=20, check=True,
+    )
+    receipt = json.loads(result.stdout)
+    assert receipt["status"] == ("unknown" if suffix else "present" if native else "absent")
+    if not suffix:
+        assert receipt["call_id"] == "call-current"
+        assert receipt["session_id"] == session_id
+    assert log.read_bytes() == before
+    assert list(workspace.iterdir()) == []

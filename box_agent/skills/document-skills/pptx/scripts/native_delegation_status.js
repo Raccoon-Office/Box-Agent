@@ -23,26 +23,36 @@ function canonical(value) {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
-function shellTokens(value) {
+function shellTokens(value, shell) {
   const tokens = [];
   if (!/[\s'"`$;&|<>\\]/.test(value)) tokens.push(value);
-  if (!value.includes("'")) tokens.push(`'${value}'`);
-  if (!/["`$]/.test(value)) tokens.push(`"${value}"`);
-  return tokens;
+  const doubleQuoteUnsafe = shell === "powershell" ? /["`$]/ : /["`$]|\\(?:[\\\n]|$)/;
+  if (!doubleQuoteUnsafe.test(value)) tokens.push(`"${value}"`);
+  // Windows can run Git Bash or PowerShell; quote by command grammar, not OS.
+  tokens.push("'" + value.replace(/'/g, shell === "powershell" ? "''" : "'\"'\"'") + "'");
+  return [...new Set(tokens)];
 }
 
 function invocationCommands(marker) {
-  const nodes = ['"$BOX_AGENT_NODE"', '"$env:BOX_AGENT_NODE"', "node", ...shellTokens(process.execPath)];
-  const scripts = shellTokens(path.resolve(__filename));
-  const prefixes = [""];
-  for (const cwd of shellTokens(process.cwd())) {
-    prefixes.push(`cd ${cwd} && `, `Set-Location -LiteralPath ${cwd} -ErrorAction Stop; `);
-  }
   const commands = new Set();
-  for (const prefix of prefixes) for (const node of nodes) for (const script of scripts) {
-    for (const key of shellTokens(marker)) {
-      commands.add(`${prefix}${node} ${script} --invocation ${key}`);
-      commands.add(`${prefix}& ${node} ${script} --invocation ${key}`);
+  for (const shell of ["posix", "powershell"]) {
+    const powershell = shell === "powershell";
+    const nodes = [powershell ? '"$env:BOX_AGENT_NODE"' : '"$BOX_AGENT_NODE"',
+      "node", ...shellTokens(process.execPath, shell)];
+    const scripts = shellTokens(path.resolve(__filename), shell);
+    const prefixes = [""];
+    for (const cwd of shellTokens(process.cwd(), shell)) {
+      prefixes.push(powershell
+        ? `Set-Location -LiteralPath ${cwd} -ErrorAction Stop; ` : `cd ${cwd} && `);
+    }
+    for (const prefix of prefixes) for (const node of nodes) for (const script of scripts) {
+      for (const key of shellTokens(marker, shell)) {
+        const invocation = `${node} ${script} --invocation ${key}`;
+        if (!powershell || (!node.startsWith("'") && !node.startsWith('"'))) {
+          commands.add(prefix + invocation);
+        }
+        if (powershell) commands.add(`${prefix}& ${invocation}`);
+      }
     }
   }
   return commands;
