@@ -13,8 +13,9 @@ import shutil
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from contextvars import copy_context
 from copy import deepcopy
 from dataclasses import dataclass
@@ -87,12 +88,22 @@ async def run_session_io(operation: Callable[..., _T], /, *args: Any, **kwargs: 
     return result
 
 
+@asynccontextmanager
+async def session_write_lock(store: object) -> AsyncIterator[None]:
+    """Serialize a log transaction with its worker writes."""
+    if isinstance(store, SessionLog):
+        async with store._write_lock:
+            yield
+    else:
+        yield
+
+
 async def run_session_write(store: object, operation: Callable[..., _T], /, *args: Any, **kwargs: Any) -> _T:
     """Run file work in order for this log and wait for its durability barrier."""
     if not isinstance(store, SessionLog):
         # Custom synchronous stores keep their original calling convention.
         return operation(*args, **kwargs)
-    async with store._write_lock:
+    async with session_write_lock(store):
         return await run_session_io(operation, *args, **kwargs)
 
 
@@ -440,6 +451,7 @@ class SessionLog:
         self.undispatched_header_seq: int | None = None
         self._durable_event_count = len(events)
         self._surface: list[tuple[int, Message]] = []
+        self._surface_without_legacy_wakes: list[tuple[int, Message]] | None = None
         self._surface_cursor: int | None = None if events else 0
         self._surface_compaction_format: int | None = None
         self._handle = handle
@@ -516,6 +528,18 @@ class SessionLog:
         return any(event["type"] == "user/message" and
                    (event["data"].get("input_facts") or {}).get("id") == input_id
                    for event in self._active_events(through_seq=self._durable_event_count - 1))
+
+    def has_committed_device_wake(self, turn_id: str) -> bool:
+        """Recognize an admitted wake independently of user input."""
+        from .session_history import device_wake_turn_id
+
+        admitted = False
+        for event in self._active_events(through_seq=self._durable_event_count - 1):
+            if event["type"] == "surface/reset":
+                admitted = False
+            elif device_wake_turn_id(event["type"], event["data"]) == turn_id:
+                admitted = True
+        return admitted
 
     def has_turn_binding(self, turn_id: str) -> bool:
         """Check request idempotency without copying unrelated history."""
@@ -1005,6 +1029,14 @@ class SessionLog:
             raise ValueError("model round must be a nonnegative integer")
         self._message_metadata(message)["modelRound"] = round_number
 
+    def mark_runtime_input_receipts(
+        self, message: Message, receipts: dict[str, dict[str, int]],
+    ) -> None:
+        """Commit request receipts in the same log record as the assistant response."""
+        if message.role != "assistant":
+            raise ValueError("runtime input receipts require an assistant message")
+        self._message_metadata(message)["runtimeInputReceipts"] = deepcopy(receipts)
+
     def _append_message_event(
         self, event_type: str, data: dict[str, Any], *, message: Message,
         surface_op: str | dict[str, Any], source_event_seqs: list[int] | None = None,
@@ -1252,36 +1284,50 @@ class SessionLog:
         return appended
 
     def _surface_nodes(self) -> list[tuple[int, Message]]:
-        end = len(self._events)
-        if self._surface_cursor == end:
-            return self._surface
-        if self._surface_cursor is None:
-            surface: list[tuple[int, Message]] = []
-            events = self._active_events()
-            compaction_format = None
-        else:
-            surface = self._surface
-            events = self._events[self._surface_cursor:end]
-            compaction_format = self._surface_compaction_format
+        from .session_history import legacy_device_wake_id
 
-        # A partial refresh after corruption must not be reused.
-        self._surface_cursor = None
-        for event in events:
-            compaction_format = _compaction_format(event, compaction_format)
-            if event["type"] == "surface/reset":
-                surface.clear()
-            elif event["type"] in _SURFACE_MESSAGE_TYPES:
-                _apply_surface_message(surface, event, compaction_format=compaction_format)
-        self._surface = surface
-        self._surface_cursor = end
-        self._surface_compaction_format = compaction_format
-        return surface
+        end = len(self._events)
+        if self._surface_cursor != end:
+            has_legacy_wake = self._surface_cursor is not None and self._surface_without_legacy_wakes is not None
+            if self._surface_cursor is None:
+                surface: list[tuple[int, Message]] = []
+                events = self._active_events()
+                compaction_format = None
+            else:
+                surface = self._surface
+                events = self._events[self._surface_cursor:end]
+                compaction_format = self._surface_compaction_format
+
+            # A partial refresh after corruption must not be reused.
+            self._surface_cursor = None
+            for event in events:
+                compaction_format = _compaction_format(event, compaction_format)
+                if event["type"] == "surface/reset":
+                    surface.clear()
+                    has_legacy_wake = False
+                elif event["type"] in _SURFACE_MESSAGE_TYPES:
+                    message = _apply_surface_message(surface, event, compaction_format=compaction_format)
+                    has_legacy_wake = has_legacy_wake or bool(
+                        legacy_device_wake_id(message.source, message.input_facts)
+                    )
+            self._surface = surface
+            # Keep the raw legacy nodes available to resolve recorded compaction ranges.
+            self._surface_without_legacy_wakes = (
+                [(seq, message) for seq, message in surface
+                 if not legacy_device_wake_id(message.source, message.input_facts)]
+                if has_legacy_wake else None
+            )
+            self._surface_cursor = end
+            self._surface_compaction_format = compaction_format
+        return self._surface if self._surface_without_legacy_wakes is None else self._surface_without_legacy_wakes
 
     def history_messages(
         self, *, events: list[dict[str, Any]] | None = None,
         checkpoint: Callable[[], None] | None = None,
     ) -> list[tuple[int, Message, dict[str, Any]]]:
         """Replay original effective history, excluding model compaction copies."""
+        from .session_history import device_wake_turn_id
+
         history = []
         compaction_format = None
         if events is None:
@@ -1297,7 +1343,7 @@ class SessionLog:
                   and event.get("surfaceOp") == "append" and not data.get("surfaceDerived")):
                 data = deepcopy(data)
                 payload = data if kind == "user/message" else data["message"]
-                if payload.get("compaction_node") is None:
+                if payload.get("compaction_node") is None and not device_wake_turn_id(kind, data):
                     history.append((event["seq"], Message.model_validate(payload), data))
         return history
 
@@ -1515,6 +1561,8 @@ class SessionLog:
             raise SessionLogRevisionCorrupted("invalid history revision") from exc
 
     def replay(self, *, through_seq: int | None = None) -> SessionProjection:
+        from .session_history import legacy_device_wake_id
+
         surface: list[tuple[int, Message]] = []
         goal: dict[str, Any] | None = None
         plan: dict[str, Any] | None = None
@@ -1645,7 +1693,8 @@ class SessionLog:
             if event_type in _SURFACE_MESSAGE_TYPES:
                 message = _apply_surface_message(surface, event, compaction_format=compaction_format)
                 _restore_context_usage(message, data.get("contextUsage"))
-        messages = [message for _, message in surface]
+        messages = [message for _, message in surface
+                    if not legacy_device_wake_id(message.source, message.input_facts)]
         latest_snapshot_seen = False
         for message in reversed(messages):
             if message.usage is not None and message.usage._request_snapshot is not None:

@@ -58,6 +58,15 @@ class SessionImageStore:
 
     def __init__(self, directory: Path) -> None:
         self.directory = Path(directory)
+        if os.name == "nt":
+            absolute = os.path.abspath(directory)
+            # A digest filename adds a separator, 64 hex digits and ".png".
+            # Keep contentRef relative; use the extended path only for file I/O.
+            if (len(absolute.encode("utf-16-le", "surrogatepass")) // 2 + 69 >= 260
+                    and not absolute.startswith(("\\\\?\\", "\\\\.\\"))):
+                self.directory = Path(
+                    "\\\\?\\UNC\\" + absolute[2:] if absolute.startswith("\\\\") else "\\\\?\\" + absolute
+                )
 
     def path_for(self, reference: Mapping[str, Any]) -> Path:
         """Return the archive path identified by canonical session metadata."""

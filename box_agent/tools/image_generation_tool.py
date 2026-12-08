@@ -24,9 +24,11 @@ from box_agent.auth import (
     ensure_hosted_auth_ready,
     is_private_service_url,
     read_hosted_auth_snapshot,
+    resolve_request_org,
     refresh_hosted_auth_token_if_needed,
     should_attach_auth_header,
 )
+from box_agent.client_info import apply_cloud_billing_header
 from box_agent.llm.debug_logging import (
     log_image_generation_error_meta,
     log_image_generation_request,
@@ -885,7 +887,7 @@ class GenerateImageTool(Tool):
             or current.request_token != token
         ):
             raise HostedAuthRequiredError("登录账号或组织已变更，请重新发起操作")
-        org_code = current.org_code
+        org_code = resolve_request_org(current.org_code)
         if org_code:
             headers["X-Org-Code"] = org_code
         headers = bearer_auth_headers(token, headers, url=endpoint)
@@ -1037,7 +1039,7 @@ class GenerateImageTool(Tool):
         timeout = self.timeout if self.timeout is not None else float(os.environ.get(_TIMEOUT_ENV, _DEFAULT_TIMEOUT))
         async with httpx.AsyncClient(
             timeout=timeout, follow_redirects=True,
-            event_hooks={"request": [self._check_request_cancellation]},
+            event_hooks={"request": [self._check_request_cancellation, apply_cloud_billing_header]},
         ) as client:
             headers, auth = await self._request_headers(approved_auth=approved_auth)
             request = client.build_request(
@@ -1099,7 +1101,7 @@ class GenerateImageTool(Tool):
         endpoint = _derive_edit_endpoint(self.endpoint or "")
         async with httpx.AsyncClient(
             timeout=timeout, follow_redirects=True,
-            event_hooks={"request": [self._check_request_cancellation]},
+            event_hooks={"request": [self._check_request_cancellation, apply_cloud_billing_header]},
         ) as client:
             headers, auth = await self._request_headers(endpoint, approved_auth=approved_auth)
             request = client.build_request(

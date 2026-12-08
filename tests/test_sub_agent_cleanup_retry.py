@@ -63,7 +63,7 @@ async def test_acp_retirement_retries_failed_child_cleanup_and_reports_confirmat
     assert control.cleanup_confirmed
     host._conn.session_update.assert_awaited_once()
     assert host._conn.session_update.call_args.kwargs["update"].field_meta == {
-        "turn_id": "old-turn", "cleanup_complete": True,
+        "turnId": "old-turn", "cleanup_complete": True,
     }
 
 

@@ -58,7 +58,7 @@ async def test_successful_retirement_retry_clears_only_its_resource_failure(
         else:
             assert id(old) not in host._failed_cancelled_cleanup
             assert len(notices) == 1
-            assert notices[0]["update"].field_meta["turn_id"] == "old-turn"
+            assert notices[0]["update"].field_meta["turnId"] == "old-turn"
         assert (await prompt(host, a, "continued", "next-turn")).stop_reason == "end_turn"
     finally:
         await host.aclose()

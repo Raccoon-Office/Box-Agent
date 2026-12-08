@@ -1,6 +1,7 @@
 """Prepared file links reach the model; bad references never consume a turn."""
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,7 +20,8 @@ def link(path: Path, **fields):
 
 
 def test_all_files_keep_names_and_encoded_paths_without_duplicate_entries(tmp_path):
-    paths = [tmp_path / f"资料 {index}%#?.csv" for index in range(9)]
+    punctuation = "%#" if os.name == "nt" else "%#?"
+    paths = [tmp_path / f"资料 {index}{punctuation}.csv" for index in range(9)]
     for path in paths:
         path.write_text("id,value\n1,37\n")
     files = normalize_file_inputs([*[link(path) for path in paths], link(paths[0])], tmp_path)
@@ -83,8 +85,8 @@ async def test_model_receives_complete_file_facts_and_user_text_unchanged(tmp_pa
         session = await host.new_session(**acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={"session_id": "file-test"})))
         text = "Compare all files. <desktop_response_format>literal</desktop_response_format>"
         await host.prompt(session_id=session.session_id, prompt=[{"type": "text", "text": text},
-                          *[link(path) for path in paths]], turn_id="files",
-                          input_context={"schemaVersion": 1, "userRequest": text})
+                          *[link(path) for path in paths]], turnId="files",
+                          inputContext={"schemaVersion": 1, "userRequest": text})
         model_text = next(str(message.content) for message in llm.requests[0] if message.role == "user")
         facts, _ = json.JSONDecoder().raw_decode(model_text[model_text.index('{"files":'):])
         assert [item["name"] for item in facts["files"]] == [path.name for path in paths]

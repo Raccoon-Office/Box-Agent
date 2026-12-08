@@ -280,7 +280,7 @@ async def test_request_cleanup_preserves_interleaved_sessions_and_host_permissio
             cwd = str(root / "profile/workspaces/test")
             handles = {}
             for product in ("a", "b", "c", "d"):
-                handles[product] = await probe.session_new(cwd=cwd, meta={"session_id": product})
+                handles[product] = await probe.session_new(cwd=cwd)
                 response = await probe.session_prompt(handles[product], f"fixture:normal seed-{product}")
                 assert response["stopReason"] == "end_turn"
 
@@ -298,7 +298,7 @@ async def test_request_cleanup_preserves_interleaved_sessions_and_host_permissio
             }))["ok"]
             state = await probe.ext_request("fixture_rpc_state")
             assert state["outgoing_requests"] == 2
-            assert set(state["sessions"]) == {"a", "b", "c", "d"}
+            assert set(state["sessions"]) == set(handles.values())
 
             # Complete in reverse order; approval must reach D, cancellation A.
             option = next(o["optionId"] for o in permission_d["params"]["options"]
@@ -323,18 +323,18 @@ async def test_request_cleanup_preserves_interleaved_sessions_and_host_permissio
 
             for index in range(12):
                 product = ("a", "b", "c", "d")[index % 4]
-                old = handles[product]
-                handles[product] = await probe.session_new(cwd=cwd, meta={
-                    "session_id": product, "fixture_payload": "x" * (256 * 1024),
+                await probe.request("session/resume", {
+                    "sessionId": handles[product], "cwd": cwd, "mcpServers": [],
+                    "_meta": {"fixture_payload": "x" * (256 * 1024)},
                 })
-                assert handles[product] == old
                 response = await probe.session_prompt(handles[product], f"fixture:normal resumed-{product}")
                 assert response["stopReason"] == "end_turn"
 
             state = await probe.ext_request("fixture_rpc_state")
             assert len(state["sessions"]) == 4
-            for product, session in state["sessions"].items():
-                assert session["handle"] == handles[product]
+            for product, handle in handles.items():
+                session = state["sessions"][handle]
+                assert session["handle"] == handle
                 assert any(f"seed-{product}" in text for text in session["users"])
                 assert any(f"resumed-{product}" in text for text in session["users"])
                 assert not any(f"seed-{peer}" in text for peer in handles if peer != product
@@ -407,9 +407,9 @@ async def test_relative_parent_denial_preserves_peer_session_over_real_acp():
                 cwd = root / "files" / name
                 cwd.mkdir(parents=True)
                 sessions.append(await probe.session_new(cwd=str(cwd), meta={
-                    "permission_mode": "default",
-                    "filesystem_policy": {"session_workspace_root": str(cwd),
-                                          "filesystem_scope": "session_workspace", "allowed_directories": []},
+                    "permissionMode": "default",
+                    "filesystemPolicy": {"sessionWorkspaceRoot": str(cwd),
+                                          "filesystemScope": "session_workspace", "allowedDirectories": []},
                 }))
             assert (await probe.session_prompt(sessions[0], "fixture:relative_parent"))["stopReason"] == "end_turn"
             updates = collect_session_updates(probe.drain_notifications())
@@ -573,7 +573,7 @@ async def test_next_prompt_and_same_directory_peer_do_not_wait_for_cancelled_pro
 
             async def prompt(session, mode, turn):
                 return await conn.prompt(session_id=session, prompt=[text_block("fixture:" + mode)],
-                                         turn_id=turn)
+                                         turnId=turn)
 
             running = asyncio.create_task(prompt(a, "cancel_stuck_provider", "a-old"))
 
@@ -702,13 +702,14 @@ async def test_desktop_fixture_shutdown_settles_inflight_session_creation(phase,
         try:
             await probe.initialize()
             params = {"cwd": str(root / "profile/workspaces/test"), "mcpServers": []}
-            # Also cover the first anonymous session: it has no product-ID reservation.
-            meta = {"session_id": "shutdown-product"} if existing else {}
+            method = "session/new"
             if existing:
-                await probe.request("session/new", {**params, "_meta": meta})
+                created = await probe.request(method, params)
+                params["sessionId"] = created["sessionId"]
+                method = "session/resume"
             await _send(process, probe._protocol, {
-                "jsonrpc": "2.0", "id": 900, "method": "session/new",
-                "params": {**params, "_meta": {**meta, "fixture_block_binding": True}},
+                "jsonrpc": "2.0", "id": 900, "method": method,
+                "params": {**params, "_meta": {"fixture_block_binding": True}},
             })
 
             async def wait_for_binding():

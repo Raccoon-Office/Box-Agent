@@ -10,9 +10,9 @@ SDK 包版本与 ACP 线协议版本是两回事：`initialize.protocolVersion` 
   接收 SDK 展开的参数；反向调用使用 `session_update`、`request_permission`、`ext_method`。
 - 标准 JSON 字段仍为 `protocolVersion`、`sessionId`、`stopReason`、`toolCallId`、`optionId` 等。
   私有方法在 wire 上只有一个 `_` 前缀；传给 SDK `ext_method` 时不加此前缀。
-- 宿主身份扩展改为 `_meta.host_client_info`。标准 `clientInfo` 保持原义。
+- 宿主身份扩展改为 `_meta.hostClientInfo`。标准 `clientInfo` 保持原义。
   SDK 将 `_meta` 合并到方法参数，旧扩展名 `client_info` 会覆盖标准参数，因此两端同时改名。
-  每轮 `turn_id`、历史编辑、模型绑定、宿主能力和会话恢复等现有元数据继续传递。
+  Box 管理的请求字段按线上拼写发送，如 `turnId`、`historyEdit.targetTurnId` 和 `hostCapabilities`。工具参数和第三方数据按各自的 schema 传递。
 - 能力声明为 `loadSession: true`、`sessionCapabilities.resume: {}` 及图片输入。支持工作区内的 `resource_link`；
   不包含音频、云端上传或跨机器 URI 转换。
   当界面与 Agent 不在同一机器时，本地 `file://` 不会自动成为云电脑可读文件；
@@ -74,11 +74,13 @@ Lab 真实 SDK 子进程测试使用 9 个中文/空格/特殊字符同名文件
 
 `request/context.inputContext.phase=candidate` 表示准备候选；`PreparedContext.on_committed` 复核版本并写 `input/adopted`。有效响应前不静默换版本，必需图片超出预算或丢失时明确阻止模型调用。摘要压缩保留原始展示历史及资源引用，现有资源存储不因移出模型上下文而删除图片；此变更不新增垃圾回收。摘要计算成本为 O(文件总字节数)，按 1 MiB 流式读取；约束仅覆盖声明的输入资源，不快照整个工作区。
 
-稳定 ACP ID 为 `acp-v1-` 加产品会话 ID 的 base64url 编码。`session/load` 只打开既有日志，按原有效历史顺序回放 user/assistant/tool 更新，再返回成功；不调用模型、不执行工具、不重新上传附件。回放 `_meta` 包含 `replay`、`eventId`、`turnId`，补充带 `inputKind`/`inputId`，回放中断关闭 writer。
+新会话由 Agent 分配 UUIDv7，宿主保存成功响应中的 `sessionId`。升级前保存的 `acp-v1-…` 句柄继续用于恢复原日志。`session/load` 只打开既有日志，按原有效历史顺序回放 user/assistant/tool 更新，再返回成功；不调用模型、不执行工具、不重新上传附件。回放 `_meta` 包含 `replay`、`eventId`、`turnId`，补充带 `inputKind`/`inputId`，回放中断关闭 writer。
 
-`session/resume` 接受与 load 相同的会话参数，共用既有日志、身份、工作区及并发校验，但不发送历史 `session/update`。响应保留 `_meta.history_revision_id` 等会话元数据，下一次 prompt 使用原模型上下文。宿主按 `sessionCapabilities.resume` 和 `sessionCapabilities.close` 检查能力。SDK 0.12.1 的服务端连接须开启 `use_unstable_protocol` 才能路由这两个方法。
+`session/resume` 接受与 load 相同的会话参数，共用既有日志、身份、工作区及并发校验，但不发送历史 `session/update`。响应保留 `_meta.historyRevisionId` 等会话元数据，下一次 prompt 使用原模型上下文。宿主按 `sessionCapabilities.resume` 和 `sessionCapabilities.close` 检查能力。SDK 0.12.1 的服务端连接须开启 `use_unstable_protocol` 才能路由这两个方法。
 
-Agent 最多保留最近使用的 8 个可回收空闲会话，回收时释放日志和写锁，历史保存在原工作区绑定的日志中。正在运行、等待审批或持有临时授权等状态的会话继续驻留。支持恢复的宿主可在创建或恢复时传入 `_meta.idle_session_resume: true`。收到 `-32012` 且 `error.data.code` 为 `SESSION_RESUME_REQUIRED` 表示本次操作尚未执行，宿主可核对当前账户与会话归属，使用原 ID、工作区和授权恢复，然后发送该次操作。超时和断线没有这项保证。对于旧宿主或绑定在运行中已改变的会话，Agent 在当前连接保留恢复参数并按需打开既有日志。宿主可调用幂等的 `session/close` 释放空闲会话及恢复参数，忙碌会话返回 `SESSION_BUSY`。关闭失败时保留该会话的写入所有权，宿主可再次显式关闭以重试；回收或恢复失败不要求停止或重启 Agent。
+普通 resume 遇到同一进程内仍在准备、执行、取消或收尾的原任务时，校验原工作区后直接返回成功，保留原任务、日志写锁和生效配置，不应用新的模型、授权或 org。此时响应 `_meta` 带回原会话能力、适用的 `deviceExpert` 标记，以及 `historyRevisionId`、原 `turnId` 和 `runStatus: "running"`。成功只表示连接原运行任务，不代表任务完成或历史已补齐；带游标回放、load 及其他并发保护保持原行为。
+
+Agent 最多保留最近使用的 8 个可回收空闲会话，回收时释放日志和写锁，历史保存在原工作区绑定的日志中。正在运行、等待审批或持有临时授权等状态的会话继续驻留。支持恢复的宿主可在创建或恢复时传入 `_meta.idleSessionResume: true`。收到 `-32012` 且 `error.data.code` 为 `SESSION_RESUME_REQUIRED` 表示本次操作尚未执行，宿主可核对当前账户与会话归属，使用原 ID、工作区和授权恢复，然后发送该次操作。超时和断线没有这项保证。对于旧宿主或绑定在运行中已改变的会话，Agent 在当前连接保留恢复参数并按需打开既有日志。宿主可调用幂等的 `session/close` 释放空闲会话及恢复参数，忙碌会话返回 `SESSION_BUSY`。关闭失败时保留该会话的写入所有权，宿主可再次显式关闭以重试；回收或恢复失败不要求停止或重启 Agent。
 
 
 取消恢复能力在 initialize 的 `_meta.session_cancel_recovery` 中协商：`protocol_version: 1`、`ping: 1`、`retry_cleanup: 1`、`cleanup_status: 1`。支持时，`session/close` 可带 `force: true, turn_id` 对当前已取消轮做有界逻辑退役；它仍受会话生命周期检查约束，不能用来重试旧轮资源清理。
@@ -90,13 +92,14 @@ Agent 最多保留最近使用的 8 个可回收空闲会话，回收时释放�
 
 SDK 自动去掉一个前导下划线；回调名不要再加 `_`。这两个扩展不经过 `_bound_session` 或活跃轮 busy 检查。ping 不执行模型、工具、文件读写或会话恢复。retry 只访问原 `(sessionId, turn_id)` 及宿主身份的退役记录；并发重复调用共用一次有界尝试，不访问新轮。未知或非所属记录返回 `UNKNOWN_CANCELLED_TURN`。未完成记录不因新轮建立而删除，完成后仅保留有上限的轻量回执。
 
-`cancelled` 表示逻辑执行结束；`cleanup_pending: true` 仍需保护旧资源可能写入的文件。后续 `session_info_update._meta` 带 `turn_id` 和 `cleanup_complete: true`，或 `cleanup_failed: true, cleanup_retryable: true, cleanup_error_code: RESOURCE_CLEANUP_UNCONFIRMED`。清理失败落入已有诊断日志，不写已关闭的 Session Log。完成状态不能被迟到的 pending/failed 撤销；宿主按来源 child/启动代次、会话、轮次核对。未声明能力时不发送新扩展，不把不支持方法当成共享进程故障。
+`cancelled` 表示逻辑执行结束；`cleanup_pending: true` 仍需保护旧资源可能写入的文件。后续 `session_info_update._meta` 带 `turnId` 和 `cleanup_complete: true`，或 `cleanup_failed: true, cleanup_retryable: true, cleanup_error_code: RESOURCE_CLEANUP_UNCONFIRMED`。清理失败落入已有诊断日志，不写已关闭的 Session Log。完成状态不能被迟到的 pending/failed 撤销；宿主按来源 child/启动代次、会话、轮次核对。未声明能力时不发送新扩展，不把不支持方法当成共享进程故障。
 
 旧连接已退役时，可在新连接恢复聊天绑定；文件保护另行等待资源退出确认。POSIX 的 Bash、Python 工具可建立独立进程组，因此 Agent 本体或其进程组退出不能单独证明这些工具退出。缺少完整证据时保留旧 writer 的文件保护；Windows 外层 Job 的成员全部退出可作为完整进程树证据。迟到的旧进程确认只作用于该进程拥有的记录。
+首轮标题生成任务完成后，会话才可参与空闲回收。设备委派发送超时、结果未知且无在途请求时，会话可以回收。同一 Agent 连接中的迟到设备回执可以重新打开原日志，父轮自然结束时仍沿用发起该委派的组织处理续跑。
 
 恢复中的 prompt 保留其轮次 ID；带 `cancelReason: user` 和 `turnId` 的取消只作用于匹配轮次，迟到的旧轮取消不会丢弃新输入。恢复或编辑历史后，Skill 的用户原文来源从有效 Session Log 重建，保留原始用户事实，不混入助手输出、自动续跑提示、压缩摘要或已丢弃历史，并保持既有长度上限。显式关闭还会停止该会话拥有的 Python 内核；停止失败时保留失败内核与会话所有权供重试，其他会话的内核和对话继续可用。
 
-对于仍绑定会话的 `session/prompt` 结构化错误，Agent 只在确认该会话没有在途执行或清理后附加 `error.data.session_writes_stopped: true`；宿主可将准确匹配的请求视为远端结束，但仍需等本地清理后才解除写入保护。未确认时不附加该字段，保留 busy 等既有错误结构；宿主收到显式 `false` 时也继续保护。普通 JSON-RPC error 只代表对应请求已返回，不能据此推断旧任务也已停止；例如历史修订冲突可发生在取消旧轮之前。旧 runtime 缺少此字段时，宿主保留原有窄范围兼容规则。
+对于仍绑定会话的 `session/prompt` 结构化错误，Agent 只在确认该会话没有在途执行或清理后附加 `error.data.sessionWritesStopped: true`；宿主可将准确匹配的请求视为远端结束，但仍需等本地清理后才解除写入保护。未确认时不附加该字段，保留 busy 等既有错误结构；宿主收到显式 `false` 时也继续保护。普通 JSON-RPC error 只代表对应请求已返回，不能据此推断旧任务也已停止；例如历史修订冲突可发生在取消旧轮之前。旧 runtime 缺少此字段时，宿主保留原有窄范围兼容规则。
 
 两个恢复入口对未知、错目录、损坏、活跃会话均失败，失败不得降级创建。旧 `sess-*` 或仅产品 ID 的原生绑定先派生稳定 ID，再通过所选恢复入口核验日志存在、身份及工作区。load/resume 请求的 `_meta` 不携带 `session_id`，避免 SDK 将其覆盖到顶层会话参数。
 
@@ -113,20 +116,20 @@ Lab 原生 SQLite 保存 ACP ID、产品 ID 和工作区绑定。普通重开直
 以下 `/workspace` 表示已授权的会话工作区，文件须已由宿主准备。省略普通传输元数据。
 
 ```json
-{"method":"session/prompt","params":{"sessionId":"acp-v1-ZGVtbw","prompt":[{"type":"text","text":"核对表格"},{"type":"resource_link","uri":"file:///workspace/input.csv","name":"input.csv"}],"_meta":{"turn_id":"t1"}}}
-{"method":"session/prompt","params":{"sessionId":"acp-v1-ZGVtbw","prompt":[{"type":"resource_link","uri":"file:///workspace/input.csv","name":"input.csv"}],"_meta":{"turn_id":"t2"}}}
-{"method":"session/prompt","params":{"sessionId":"acp-v1-ZGVtbw","prompt":[{"type":"text","text":"读图"},{"type":"resource_link","uri":"file:///workspace/image.png","name":"image.png","mimeType":"image/png"}],"_meta":{"turn_id":"t3"}}}
+{"method":"session/prompt","params":{"sessionId":"acp-v1-ZGVtbw","prompt":[{"type":"text","text":"核对表格"},{"type":"resource_link","uri":"file:///workspace/input.csv","name":"input.csv"}],"_meta":{"turnId":"t1"}}}
+{"method":"session/prompt","params":{"sessionId":"acp-v1-ZGVtbw","prompt":[{"type":"resource_link","uri":"file:///workspace/input.csv","name":"input.csv"}],"_meta":{"turnId":"t2"}}}
+{"method":"session/prompt","params":{"sessionId":"acp-v1-ZGVtbw","prompt":[{"type":"text","text":"读图"},{"type":"resource_link","uri":"file:///workspace/image.png","name":"image.png","mimeType":"image/png"}],"_meta":{"turnId":"t3"}}}
 {"method":"_inject","params":{"sessionId":"acp-v1-ZGVtbw","injectionId":"supp-1","prompt":[{"type":"text","text":"也看这份"},{"type":"resource_link","uri":"file:///workspace/refund.csv","name":"refund.csv"}]}}
 {"result":{"ok":true,"injectionId":"supp-1","status":"pending"}}
-{"method":"session/prompt","params":{"sessionId":"acp-v1-ZGVtbw","prompt":[{"type":"text","text":"仅核对文字，移除原附件"}],"_meta":{"turn_id":"t4","history_edit":{"target_turn_id":"t3","expected_revision_id":"initial"}}}}
+{"method":"session/prompt","params":{"sessionId":"acp-v1-ZGVtbw","prompt":[{"type":"text","text":"仅核对文字，移除原附件"}],"_meta":{"turnId":"t4","historyEdit":{"targetTurnId":"t3","expectedRevisionId":"initial"}}}}
 {"method":"session/load","params":{"sessionId":"acp-v1-ZGVtbw","cwd":"/workspace","mcpServers":[]}}
 {"method":"session/update","params":{"sessionId":"acp-v1-ZGVtbw","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"核对表格"},"_meta":{"replay":true,"eventId":"7:0","turnId":"t1","turnStatus":"complete"}}}}
 {"result":{"_meta":{"replayed":true}}}
 {"method":"session/resume","params":{"sessionId":"acp-v1-ZGVtbw","cwd":"/workspace","mcpServers":[]}}
-{"result":{"_meta":{"history_revision_id":"initial"}}}
+{"result":{"_meta":{"historyRevisionId":"initial"}}}
 ```
 
-普通/仅附件/图片和编辑请求最终返回标准 `stopReason`，原字段与工具通知继续保留。load 的所有回放更新先于其成功响应；resume 无回放，示例响应省略其他会话元数据，实际 history_revision_id 使用当前日志版本。内联图片示例用标准 `{"type":"image","mimeType":"image/png","data":"<base64>"}` 替换图片 link；证据和诊断材料不得包含该正文。
+普通/仅附件/图片和编辑请求最终返回标准 `stopReason`，原字段与工具通知继续保留。load 的所有回放更新先于其成功响应；resume 无回放，示例响应省略其他会话元数据，实际 historyRevisionId 使用当前日志版本。内联图片示例用标准 `{"type":"image","mimeType":"image/png","data":"<base64>"}` 替换图片 link；证据和诊断材料不得包含该正文。
 
 新增回归入口：`test_user_input_contract.py`、`test_acp_input_restart_stdio.py`；后者在真实 stdio 重启后分别验证 load 回放、resume 无回放及下一轮保留原工具结果。Lab 的 manager、bridge、storage、eventProcessor、inputState 和 `client-supplements.test.mjs` 覆盖按需对账、失败发送阻断、回放事务及补充终态。真实 SDK 子进程测试与真实模型/本地 UI 验收分开记录，云端资源仍为待联调。
 

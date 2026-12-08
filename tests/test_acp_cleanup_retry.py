@@ -70,7 +70,7 @@ async def test_history_seal_retry_keeps_original_detached_browser(tmp_path, monk
         assert control.cleanup_confirmed
         assert id(old) not in host._failed_cancelled_cleanup
         assert len(notices) == 1
-        assert notices[0]["update"].field_meta["turn_id"] == "old-turn"
+        assert notices[0]["update"].field_meta["turnId"] == "old-turn"
         assert (await prompt(host, a, "after cleanup", "a-last")).stop_reason == "end_turn"
     finally:
         await host.aclose()
@@ -127,7 +127,7 @@ async def test_background_cleanup_retries_are_bounded_and_do_not_block_chats(tmp
         assert attempts == (4 if always_fail else 2), "Exhausted retries must not restart on chat activity"
         if not always_fail:
             assert len(notices) == 1
-            assert notices[0]["update"].field_meta["turn_id"] == "old-turn"
+            assert notices[0]["update"].field_meta["turnId"] == "old-turn"
     finally:
         teardown = True
         await host.aclose()

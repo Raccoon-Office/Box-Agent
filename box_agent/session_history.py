@@ -11,6 +11,21 @@ if TYPE_CHECKING:
     from .agent import Agent
 
 
+def legacy_device_wake_id(source: str | None, facts: dict[str, Any] | None) -> str | None:
+    if source == "runtime" and facts and facts.get("kind") == "device_wake":
+        return facts.get("id")
+    return None
+
+
+def device_wake_turn_id(kind: str, data: dict[str, Any]) -> str | None:
+    """Identify an admitted wake, including the legacy runtime user record."""
+    if kind == "device/wake_started":
+        return data.get("turnId")
+    if kind == "user/message":
+        return legacy_device_wake_id(data.get("source"), data.get("input_facts"))
+    return None
+
+
 def prompt_fingerprint(prompt: Any, context: dict[str, Any] | None = None) -> str:
     value = [block if isinstance(block, dict) else block.model_dump(mode="json")
              for block in prompt]

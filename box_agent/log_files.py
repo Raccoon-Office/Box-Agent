@@ -26,6 +26,27 @@ def make_private_log_dir(path: Path) -> None:
 
 
 def _private_log_descriptor(path: str, flags: int) -> int:
+    if os.name == "nt":
+        import msvcrt
+
+        from .desktop_memory.windows_files import WindowsFileAPI, validate_private_acl
+
+        api = WindowsFileAPI()
+        user = api.user_sid()
+        handle = api.open_log(path, exclusive=bool(flags & os.O_EXCL), user=user)
+        try:
+            info = api.info(handle)
+            if info.attributes & (stat.FILE_ATTRIBUTE_REPARSE_POINT | stat.FILE_ATTRIBUTE_DIRECTORY) or info.links != 1:
+                raise PermissionError("Diagnostic destination must be a regular file with one link")
+            try:
+                validate_private_acl(*api.security(handle), user)
+            except (OSError, ValueError) as exc:
+                raise PermissionError("Could not verify a private diagnostic file ACL") from exc
+            # open_osfhandle transfers ownership to the returned CRT descriptor.
+            return msvcrt.open_osfhandle(handle, flags & (os.O_APPEND | os.O_BINARY) | os.O_WRONLY)
+        except BaseException:
+            api.close(handle)
+            raise
     try:
         descriptor = os.open(
             path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), 0o600,
@@ -44,18 +65,6 @@ def _private_log_descriptor(path: str, flags: int) -> int:
             if stat.S_IMODE(info.st_mode) & 0o077:
                 # Older readers can keep using an open descriptor after chmod.
                 raise PermissionError("Diagnostic file has group or other permissions")
-        elif os.name == "nt":
-            # The CRT ignores POSIX mode bits on Windows. Check the inherited
-            # ACL on the actual open file before passing it to a writer.
-            import msvcrt
-
-            from .desktop_memory.windows_files import WindowsFileAPI, validate_private_acl
-
-            api = WindowsFileAPI()
-            try:
-                validate_private_acl(*api.security(msvcrt.get_osfhandle(descriptor)), api.user_sid())
-            except (OSError, ValueError) as exc:
-                raise PermissionError("Could not verify a private diagnostic file ACL") from exc
     except BaseException:
         os.close(descriptor)
         raise

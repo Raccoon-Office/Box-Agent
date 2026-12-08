@@ -43,6 +43,9 @@ def run_agent_loop(**kwargs: Any) -> AsyncIterator[AgentEvent]:
         session_id=kwargs.get(
             "session_id", parent_context.session_id if parent_context is not None else "",
         ),
+        turn_id=kwargs.get(
+            "turn_id", parent_context.turn_id if parent_context is not None else "",
+        ),
     )
 
 

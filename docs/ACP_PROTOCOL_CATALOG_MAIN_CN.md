@@ -1,5 +1,7 @@
 # Box-Agent ACP 双向协议总表（PR #250 固定版本）
 
+本表记录 PR #250 的固定协议。接入 #291 时，创建与恢复按[会话集成说明](INTEGRATION.md#创建与恢复产品会话)执行，JSON-RPC 请求参见[线上字段示例](integration/acp-sdk-0.12.md#协议示例)。设备协作分支的增量约定见[按轮归档与字段命名](DEVICE_DELEGATION_BACKEND_HANDOFF_CN.md#按轮归档与字段命名)。实时和回放更新统一携带 `params.update._meta.turnId`。
+
 核对日期：2026-11-06。基线由 main `a8a87c5c` 更新至 PR #250 **`9f0db4746fd9fba08adbe5580811bab946b6f069`**；客户端核对 MR !1170 `d8b36a01235574cfda750e9209a8ddada3354fe3`。此处不声明 PR 已合入 main。SDK 声明为 `agent-client-protocol==0.12.1`，ACP `protocolVersion` 为整数 `1`。
 
 本文覆盖当前 Box-Agent 实际注册/调用的协议入口、回包、通知、元数据及内置工具结构化输出。使用 Git 中的固定 PR 提交内容，不含当前工作区未提交的切云实现。参数表以代码消费为准；SDK 接受但业务没有消费的字段另行标注。
@@ -99,8 +101,18 @@ Session Log 的有效 user/message 同时保存原文字段和 `input_facts`：s
 
 入口缩写：I=initialize，N=session/new，P=session/prompt，J=_inject，L=_llm/prompt。session/load 复用会话配置读取，但不在 _meta 传 session_id（见2.2）。私有请求的 `_meta` 是 params 内显式对象。下面是当前业务使用范围，不代表把所有字段塞到所有入口都有效。精确读取位置、别名和默认值见[附录第 1 节](ACP_PROTOCOL_SOURCE_APPENDIX_CN.md)。
 
+计费身份通过请求的 `_meta.org` 传入：非空 ASCII 组织代码表示组织；`null`、省略 `org` 或省略整个 `_meta` 均表示个人。
+组织通过实际计费 HTTP 请求的 `X-Org-Code` 传递；个人请求清除该头，不回退到 `auth.json.office_identity`。组织计费调用方必须明确传组织代码。
+身份仅作用于本次请求及其派生调用，不保存为会话默认值；客户端停止旧任务、切换登录身份后，已有会话下一次 prompt 使用新请求的 org。
+主模型、辅助模型、子任务、图片和受信 MCP 调用继承当前请求身份，重试保持相同 org。
+`_inject` 不改变已运行轮次的身份。取消、查询及其他纯控制操作不校验 org；组织字段缺失或非法不阻止取消。
+执行入口显式传入空字符串、非字符串且非 null、非 ASCII 或含控制字符的值，返回请求级 `-32602 / INVALID_ORG`，不触发个人计费回退。
+现有个人 token 鉴权、非 ACP 调用的登录文件读取、服务地址和自定义 API Key 边界保持不变；后端负责组织权限和额度校验。
+私有部署在已配置的私有服务边界内同样校验和传递 org，缺省或 null 时清除组织头。私有部署不计费由服务端策略决定，传递 org 不代表启用计费，`org=null` 也不是免计费开关。Agent 不新增跳过原有费用确认的分支；远程 MCP 会话追踪头继续沿用私有部署不自动添加的规则。
+
 | 方向 / 入口 | 功能 | 当前参数 | 示例 `_meta` 片段 | 应使用参数 / 状态 |
 |---|---|---|---|---|
+| U / I,N,P,L、load/resume、mcp/apps/call | 请求计费身份 | `org:string\|null` | `{"org":"team-a"}` / `{"org":null}` | 缺省或 null 均为个人；不继承登录文件或历史会话组织 |
 | U / I,N,L | 宿主身份 | `host_client_info:{name,platform,version,os_version/osVersion,channel,device_id/deviceId}` | `{"host_client_info":{"name":"raccoon-lab","platform":"windows","version":"1.0.0"}}` | 保留新名；旧 `client_info` 已被替换，标准 `clientInfo` 是另一字段 |
 | U / I,N,P,L | 模型绑定 | `llm_binding/llmBinding`：`source:builtin/profile,model,version?,profileId/profile_id?,profileRevision/profile_revision?,routingMode/routing_mode?,maxTokens/max_tokens?,contextWindow/context_window?,autoRouting/auto_routing?` | `{"llm_binding":{"source":"builtin","model":"model-name"}}` | 保留；profile 要求 version=2、profileId、profileRevision 和 routingMode:auto/manual。不得改用未实现的标准 set_config_option |
 | U / N | 产品会话身份 | `session_id:string` | `{"session_id":"chat-a"}` | 迁移为稳定 ACP ID 映射及 load；这是日志身份，不是 prompt 的 ACP句柄 |
@@ -116,7 +128,7 @@ Session Log 的有效 user/message 同时保存原文字段和 `input_facts`：s
 | U / N | 工作区布局 | `workspace_layout/workspaceLayout` | `{"workspace_layout":{}}` | 当前仅按已有解析器处理；废弃产物根字段不授予访问权限 |
 | U / N | 专家/专家团队 | `expert`、`expert_team/expertTeam`，profile/team/packageSnapshot/skillBindings 结构见附录 | `{"expert":{"id":"e-a","name":"分析专家","role":"分析"}}` | 保留当前；不能仅靠 name 推断权限 |
 | U / N | 宿主反向能力 | `host_capabilities/hostCapabilities`：runtime_environment=1；skillhub_search/skillhubSearch、skillhub_install/skillhubInstall 为1或 `{version:1}` | `{"host_capabilities":{"runtime_environment":1,"skillhub_search":1,"skillhub_install":1}}` | 保留；install 还依赖 search 能力 |
-| U / N | 执行回执 partial | `host_capabilities.execution_result_partial`：`1` 表示宿主能解析 `report_execution_result` 的 `outcome: "partial"`；`session/new` 响应通告 `capabilities.execution_result_partial_versions:[1]` | `{"host_capabilities":{"execution_result_partial":1}}` | 新增；未声明时 partial 草稿以 `outcome: "blocked"` 加 `partial: true` 发送，交付引用、检查与 knownLimitations 不变 |
+| U / N | 执行回执 partial | `hostCapabilities.executionResultPartial`：`1` 表示宿主能解析 `report_execution_result` 的 `outcome: "partial"`；`session/new` 响应通告 `_meta.capabilities.executionResultPartialVersions:[1]` | `{"hostCapabilities":{"executionResultPartial":1}}` | 新增；未声明时 partial 草稿以 `outcome: "blocked"` 加 `partial: true` 发送，交付引用、检查与 knownLimitations 不变 |
 | U / N | 后续问题推荐 | `follow_up_suggestions/followUpSuggestions:boolean` | `{"follow_up_suggestions":true}` | 保留 |
 | U / N,P | 强制计划 | `force_plan_start/forcePlanStart:boolean` | `{"forcePlanStart":true}` | 保留显式动作语义 |
 | U / N | 计划审批默认 | `require_plan_approval/requirePlanApproval:boolean` | `{"requirePlanApproval":true}` | 保留，后续执行控制单列治理 |
@@ -264,6 +276,7 @@ image_refs 的字段：`imageId` 必填，`contentRef,sha256,media_type,messageS
 
 | 方向 | 功能 / sessionUpdate | 当前协议参数 | 示例 update | 应使用参数 |
 |---|---|---|---|---|
+| D通知 | 会话自动标题 `session_info_update` | `title: string`，`_meta.turnId` 为提供标题来源的用户轮 ID | `{"sessionUpdate":"session_info_update","title":"季度营收分析","_meta":{"turnId":"t-1"}}` | 按外层 `params.sessionId` 更新标题，本地由桌面客户端保存，云端由 2c 保存。用户手动改名优先。通知无需回包 |
 | D通知 | 助手正文 `agent_message_chunk` | `content:TextContent,_meta.messageDisplay?` | `{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"结果"}}` | 同一outputId的片段按到达顺序追加；仅对快照与流式正文的重复展示做对齐，见6.1 |
 | D通知 | 思考 `agent_thought_chunk` | `content:TextContent` | `{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"正在分析"}}` | 保留，不能当最终回答 |
 | D通知 | 工具开始 `tool_call` | `toolCallId,title,kind,status?,rawInput,_meta?`；常用kind=execute | `{"sessionUpdate":"tool_call","toolCallId":"c1","title":"read_file","kind":"execute","rawInput":{"path":"a.txt"},"_meta":{"tool_name":"read_file","task_id":"task-a","turn_id":"t-1"}}` | 保留，工具参数随工具Schema变化 |
@@ -271,6 +284,12 @@ image_refs 的字段：`imageId` 必填，`contentRef,sha256,media_type,messageS
 | D通知 | load 历史回放 | `user_message_chunk/agent_message_chunk/tool_call/tool_call_update`；update._meta 见2.2 | `{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"原提问"},"_meta":{"replay":true,"eventId":"7:0","turnId":"t1","turnStatus":"complete"}}` | 缓冲后提交；不触发实时动作，不混用流式正文去重规则 |
 
 有些结构化更新使用合成 toolCallId，并没有对应真实工具开始事件，例如 llm-output、agent-progress、turn-usage。客户端应允许独立更新；工具 `user_visible=false` 不直接展示，但可参与用量/技能事件。InjectedMessageEvent不是新的标准上行消息，实际展示由下面的文本marker承担。
+
+本地和云端 Box-Agent 都在首条普通用户请求入日志后异步生成标题。恢复指令保留这次命名机会。只有附件时使用附件显示名，图片可以使用图片标签。标题模型调用失败时可用用户原文生成简短标题。
+
+ACP 标题是会话元数据，通知中的 `_meta.turnId` 指向提供标题来源的用户轮。生成中断时，`resume` 根据该轮的输入事实补生成；已有结果从 Session Log 重发。只读 `load` 可以重发已有结果。重绑期间提前到达的标题在绑定成功后交付。旧日志沿用原有标题。
+
+桌面客户端将通知中的标题保存到本地会话记录，并保留用户手动设置的标题。云会话收到通知后，客户端读取 2c 会话列表中的标题，按请求顺序合并结果。如果通知先于标题入库，客户端会重试读取。跨端手动改名以 2c 保存的值为准。
 
 ### 6.1 正文片段、完整快照与补写的消费规则
 

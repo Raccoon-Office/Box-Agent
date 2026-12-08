@@ -52,6 +52,8 @@ wire contract:
 - [MCP Apps and session recovery](integration/mcp-apps.md): host integration,
   ordinary MCP tool session recovery and status notifications (`mcp_loader.py`,
   ACP MCP status handling).
+- [Expert packages / 专家与专家团云端接入](integration/expert-packages.md): download
+  references, capability negotiation, dependency errors, and runtime release checks.
 - [Artifact protocol](ARTIFACT_PROTOCOL.md): generated file discovery and host
   rendering.
 - [Action Hint protocol](ACTION_HINT_PROTOCOL.md): model-generated navigation

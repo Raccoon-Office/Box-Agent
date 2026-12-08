@@ -6,6 +6,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
@@ -14,6 +15,7 @@ from ..base import (
     EventEmittingTool, Tool, ToolInvocationContext, ToolResult,
     current_tool_cancel_checker, tool_cancellation_requested,
 )
+from ..permissions import approval_turn_id, capture_permission_requests
 from ..delegated_budget import current_budgets
 from ..schema_validation import validate_tool_arguments, ToolSchemaValidationError
 from ..chat_references import bind_chat_references
@@ -27,6 +29,25 @@ if TYPE_CHECKING:
 _log = logging.getLogger("box_agent.core")
 
 MAX_TOOL_PERMISSION_RETRIES: Final[int] = 4
+
+
+class _BoundPermission(dict):
+    """In-process proof that the executing tool encountered this local policy gate."""
+
+    def __init__(self, request: dict, tool: Tool, arguments: dict[str, Any]) -> None:
+        super().__init__(request)
+        self._request = deepcopy(request)
+        self._tool = tool
+        self._arguments = deepcopy(arguments)
+        self._turn = approval_turn_id()
+
+    def matches(self, tool: Tool, arguments: dict[str, Any]) -> bool:
+        return (self._tool is tool and self._arguments == arguments
+                and self._turn == approval_turn_id() and self == self._request)
+
+
+def _matches_bound_permission(request: dict, tool: Tool | None, arguments: dict[str, Any]) -> bool:
+    return isinstance(request, _BoundPermission) and request.matches(tool, arguments)
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +71,10 @@ async def invoke_tool_once(
     context = context or ToolInvocationContext()
     if isinstance(tool, Tool):
         arguments = tool.normalize_arguments(arguments)
+    if (approval_turn_id() and approved_permission_request is not None
+            and not _matches_bound_permission(approved_permission_request, tool, arguments)):
+        context.budget_charge.release_unexecuted()
+        return ToolResult(success=False, error="Device approval does not match the tool invocation.")
     for gate in context.capability_gates:
         check = getattr(gate, "check_invocation", None)
         if check is None:
@@ -76,6 +101,8 @@ async def invoke_tool_once(
             return tool._invalid_arguments_result(issues)
         denied, allowed_deletions = await guard.acheck(tool.name, arguments, approved_permission_request)
         if denied is not None:
+            if approval_turn_id() and denied.permission_request:
+                denied.permission_request = _BoundPermission(denied.permission_request, tool, arguments)
             denied._invocation_rejected = True
             context.budget_charge.release_unexecuted()
             return denied
@@ -112,11 +139,14 @@ async def invoke_tool_once(
     except BaseException:
         context.budget_charge.release_unexecuted()
         raise
-    with bind_chat_references(guard, allowed_deletions):
+    with bind_chat_references(guard, allowed_deletions), capture_permission_requests() as issued:
         if isinstance(tool, EventEmittingTool) or getattr(tool, "uses_invocation_context", False):
             result = await tool.invoke(arguments, context=context)
         else:
             result = await tool.invoke(arguments)
+    if issued is not None and result.permission_request:
+        result.permission_request = (_BoundPermission(result.permission_request, tool, arguments)
+                                     if result.permission_request in issued else None)
     if guard is not None and allowed_deletions:
         await run_session_write(getattr(guard, "log", None), guard.deleted, allowed_deletions)
     if result.permission_request or result._invocation_rejected:
@@ -255,6 +285,9 @@ async def stream_tool_permission_chain(
         and result.permission_request
     ):
         permission_request = result.permission_request
+        if approval_turn_id() and not _matches_bound_permission(permission_request, tool, arguments):
+            result = result.model_copy(update={"permission_request": None})
+            break
         request_key = json.dumps(
             permission_request,
             sort_keys=True,

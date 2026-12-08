@@ -33,6 +33,7 @@ from tests.test_desktop_memory_evidence import CREDENTIAL_SAMPLES
 from tests.test_memory_backends import set_memory_date
 from tests.test_session_plugins import RecordingLLM
 from tests.acp_helpers import acp_params
+from tests.private_files import private_bootstrap
 
 
 async def wait_for_context(session):
@@ -50,13 +51,9 @@ async def wait_for_context(session):
 @pytest.fixture
 def host(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
-    private = tmp_path / "private"
-    private.mkdir(mode=0o700)
-    path = private / "bootstrap.json"
     bootstrap = {"protocol": 2, "base_url": "http://127.0.0.1:49125/memory/v2", "token": secrets.token_urlsafe(32),
                  "control_token": secrets.token_urlsafe(32), "identity_epoch": str(uuid.uuid4()), "profile_id": str(uuid.uuid4())}
-    path.write_text(json.dumps(bootstrap))
-    path.chmod(0o600)
+    path = private_bootstrap(tmp_path, bootstrap)
     state = SimpleNamespace(bootstrap=bootstrap, path=path, calls=[], reads={}, active=set(), source="cloud", generation=1,
                             online=True, automatic=True, before=None, qa_release=None,
                             sections={key: {"content": key + "-unique-data", "revision": key + "-v1", "status": "ok"}
@@ -1698,8 +1695,8 @@ async def test_desktop_acp_trace_preserves_input_output_and_errors(tmp_path, mon
                 await adapter.prompt(**acp_params(request))
         else:
             await adapter.prompt(**acp_params(request))
-            assert canary in state.agent.session_log.path.read_text()
-        records = [json.loads(line) for line in state.trace_writer.file_path.read_text().splitlines()]
+            assert canary in state.agent.session_log.path.read_text(encoding="utf-8")
+        records = [json.loads(line) for line in state.trace_writer.file_path.read_text(encoding="utf-8").splitlines()]
         input_record = next(row for row in records if row['event'] == 'turn.input')
         assert input_record['data']['content'] == canary
         assert input_record['turn_id'] == 'trace-turn'
@@ -1797,8 +1794,7 @@ async def test_desktop_acp_trace_correlates_recall_tools_model_rounds_and_qa(tmp
     process = backend(host)
     adapter = BoxACPAgent(DummyConn(), config, model, [TraceTool()], "BASE", memory_manager=process)
     try:
-        opened = await adapter.new_session(**acp_params(SimpleNamespace(
-            cwd=str(tmp_path), field_meta={"session_id": "trace-session"})))
+        opened = await adapter.new_session(cwd=str(tmp_path))
         state = adapter._sessions[opened.sessionId]
         original_refresh = state.memory_runtime.refresh
 
@@ -1837,14 +1833,14 @@ async def test_desktop_acp_trace_correlates_recall_tools_model_rounds_and_qa(tmp
         experience, = [row for row in records if row["event"] == "llm.request"
                        and row["data"]["call_kind"] == "memory_experience"]
         experience_reply = by_call[experience["llm_call_id"]]
-        assert experience["session_id"] == experience_reply["session_id"] == "trace-session"
+        assert experience["session_id"] == experience_reply["session_id"] == opened.sessionId
         assert experience["turn_id"] == experience_reply["turn_id"] == "event"
         assert experience["data"]["messages"][1]["content"] == job.prompt
         assert json.loads(experience_reply["data"]["content"]) == job.proposal
         assert all(row["event"] != "caller.after_prompt" for row in records)
         assert next(row for row in records if row["event"] == "turn.input")["data"]["content"] == "Run the trace fixture."
         for request, response, actual in zip(requests, responses, provider.requests):
-            assert request["session_id"] == response["session_id"] == "trace-session"
+            assert request["session_id"] == response["session_id"] == opened.sessionId
             assert request["turn_id"] == response["turn_id"] == "trace-turn"
             assert request["llm_call_id"] == response["llm_call_id"]
             expected = []

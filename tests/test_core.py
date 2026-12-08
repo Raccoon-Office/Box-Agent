@@ -23,6 +23,7 @@ from box_agent.core import (
     text_requests_plan_start,
 )
 from box_agent.core import FINAL_SUMMARY_TOOL_CALL_THRESHOLD as _FS_THRESHOLD
+from box_agent.injections import InjectionManager
 from box_agent.loop_guards import repeated_stream_pattern
 from box_agent.runtime import run_agent_loop
 from box_agent.events import (
@@ -5493,10 +5494,16 @@ async def test_content_filter_does_not_execute_buffered_tool_calls():
     ])
     echo = CountingEchoTool()
     messages = _msgs()
+    consumed = []
+    injections = InjectionManager()
+    injections.model_response_receipts = lambda _: {"device": {"child-turn": 1}}
+    injections.on_model_commit = consumed.append
     events = await collect(run_agent_loop(
         llm=llm, messages=messages, tools={"echo": echo}, max_steps=2,
+        inject_queue=injections,
     ))
 
+    assert consumed == []
     assert echo.calls == 0
     assert llm._idx == 1
     output = next(e for e in events if isinstance(e, LLMOutputEvent))
@@ -6371,16 +6378,16 @@ def test_artifact_envelope_shape(tmp_path):
     assert env["type"] == "artifact"
     assert env["kind"] == "spreadsheet"
     assert env["filename"] == "report.xlsx"
-    assert env["rel_path"] == "reports/report.xlsx"
-    assert Path(env["abs_path"]) == f
+    assert env["relPath"] == "reports/report.xlsx"
+    assert Path(env["absPath"]) == f
     assert env["uri"].startswith("file://")
     assert env["size"] == 4
     assert env["sha256"]
-    assert env["produced_at"]
-    assert env["tool_call_id"] == "tc-1"
+    assert env["producedAt"]
+    assert env["toolCallId"] == "tc-1"
     assert "output_dir" not in env
-    assert env["session_id"] == "office-session-1"
     assert env["sessionId"] == "office-session-1"
+    assert "session_id" not in env
     # canonical schema only — no legacy aliases
     assert "artifact_type" not in env
     assert "path" not in env
@@ -6438,8 +6445,8 @@ def test_roadmap_artifact_envelope_includes_controlled_metadata(tmp_path):
 
     env = _artifact_envelope(_make_artifact("tc-roadmap", html, tmp_path), str(output))
 
-    assert env["layout_id"] == "roadmap-swimlane-v1"
-    assert env["edit_mode"] == "editable"
+    assert env["layoutId"] == "roadmap-swimlane-v1"
+    assert env["editMode"] == "editable"
     assert "artifact_version" not in env
     assert "diagnostics" not in env
 
@@ -6455,8 +6462,8 @@ def test_roadmap_artifact_envelope_includes_controlled_metadata(tmp_path):
     same_version = _artifact_envelope(
         _make_artifact("tc-roadmap-same-version", html, tmp_path), str(output)
     )
-    assert same_version["layout_id"] == "roadmap-swimlane-v1"
-    assert same_version["edit_mode"] == "editable"
+    assert same_version["layoutId"] == "roadmap-swimlane-v1"
+    assert same_version["editMode"] == "editable"
 
     html.write_text(
         trusted_html.replace(
@@ -6475,8 +6482,8 @@ def test_roadmap_artifact_envelope_includes_controlled_metadata(tmp_path):
     unsupported = _artifact_envelope(
         _make_artifact("tc-roadmap-unsupported", html, tmp_path), str(output)
     )
-    assert unsupported["layout_id"] == "roadmap-swimlane-v1"
-    assert unsupported["edit_mode"] == "read_only"
+    assert unsupported["layoutId"] == "roadmap-swimlane-v1"
+    assert unsupported["editMode"] == "read_only"
 
     html.write_text(
         trusted_html.replace("</main>", '<a href="https://example.test">link</a></main>'),
@@ -6485,8 +6492,8 @@ def test_roadmap_artifact_envelope_includes_controlled_metadata(tmp_path):
     navigable = _artifact_envelope(
         _make_artifact("tc-roadmap-navigable", html, tmp_path), str(output)
     )
-    assert "layout_id" not in navigable
-    assert "edit_mode" not in navigable
+    assert "layoutId" not in navigable
+    assert "editMode" not in navigable
 
 
 def test_roadmap_artifact_layout_rejects_self_declared_metadata(tmp_path):
@@ -6518,8 +6525,8 @@ def test_roadmap_artifact_layout_rejects_self_declared_metadata(tmp_path):
 
     env = _artifact_envelope(_make_artifact("tc-roadmap", html, tmp_path), str(output))
 
-    assert "layout_id" not in env
-    assert "edit_mode" not in env
+    assert "layoutId" not in env
+    assert "editMode" not in env
 
 
 def test_roadmap_artifact_layout_rejects_spoofed_or_invalid_html(tmp_path):
@@ -6551,10 +6558,10 @@ def test_roadmap_artifact_layout_rejects_spoofed_or_invalid_html(tmp_path):
         _make_artifact("tc-invalid", invalid, tmp_path), str(output)
     )
 
-    assert "layout_id" not in spoofed_env
-    assert "layout_id" not in invalid_env
-    assert "edit_mode" not in spoofed_env
-    assert "edit_mode" not in invalid_env
+    assert "layoutId" not in spoofed_env
+    assert "layoutId" not in invalid_env
+    assert "editMode" not in spoofed_env
+    assert "editMode" not in invalid_env
 
 
 # ── Summarization (_maybe_summarize / _create_summary) ───────

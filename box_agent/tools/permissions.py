@@ -25,7 +25,11 @@ import logging
 import os
 import re
 import sys
+from collections import deque
 from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -53,6 +57,44 @@ log = logging.getLogger(__name__)
 FILESYSTEM_READ = "filesystem.read"
 FILESYSTEM_WRITE = "filesystem.write"
 MEMORY_OPENCLAW_IMPORT = "memory.openclaw_import"
+
+
+_approval_turn: ContextVar[str | None] = ContextVar("device_approval_turn", default=None)
+
+
+@contextmanager
+def scoped_device_approval_turn(turn_id: str | None):
+    token = _approval_turn.set(turn_id)
+    try:
+        yield
+    finally:
+        _approval_turn.reset(token)
+
+
+def approval_turn_id() -> str | None:
+    return _approval_turn.get()
+
+
+# Network tool results cannot attest to a host permission decision. Capture requests
+# issued by local policy during this invocation, including checks run via to_thread.
+_issued_permissions: ContextVar[deque[dict] | None] = ContextVar("issued_permissions", default=None)
+
+
+@contextmanager
+def capture_permission_requests():
+    issued = deque(maxlen=16) if approval_turn_id() else None
+    token = _issued_permissions.set(issued)
+    try:
+        yield issued
+    finally:
+        _issued_permissions.reset(token)
+
+
+def local_permission_request(request: dict) -> dict:
+    issued = _issued_permissions.get()
+    if issued is not None and request not in issued:
+        issued.append(deepcopy(request))
+    return request
 
 
 class CapabilityPolicy(BaseModel):
@@ -308,7 +350,7 @@ class PermissionEngine:
         except (OSError, RuntimeError, ValueError):
             return PermissionDecision(allowed=False, reason=f"Access denied: cannot resolve {path}")
 
-        if operation == "write" and self._builtin_skills_dir:
+        if operation == "write":
             if error := builtin_skill_write_error(resolved, self._builtin_skills_dir):
                 return PermissionDecision(allowed=False, reason=error)
 
@@ -333,7 +375,6 @@ class PermissionEngine:
             return PermissionDecision(allowed=True)
 
         escalation = self._compute_escalation(resolved, scope, requested_path=path)
-
         if escalation is None:
             log.warning(
                 "permission/denied path=%s resolved=%s scope=%s op=%s reason=no-escalation",
@@ -354,16 +395,18 @@ class PermissionEngine:
         return PermissionDecision(
             allowed=False,
             reason=f"Access denied: {operation} to {path} is outside {scope}.",
-            permission_request={
+            permission_request=local_permission_request({
                 "type": "permission_request",
                 "scope": "filesystem",
                 "requested_scope": escalation,
                 "path": str(path),
+                "grant_directory": str(resolved if resolved.is_dir() else resolved.parent),
+                "operation": operation,
                 "reason": f"Path is outside {scope}",
                 "temporary_supported": True,
                 "persistent_supported": True,
                 "persistent_label": "始终允许此目录",
-            },
+            }),
         )
 
     def _compute_escalation(
@@ -418,13 +461,9 @@ class PermissionEngine:
         if any(self._is_inside(resolved, root) for root in self._product_dirs):
             return True
 
-        # Packaged built-in skills are executable product resources rather
-        # than user data. Bash may read them, but never write them.
-        if (
-            operation == "read"
-            and self._builtin_skills_dir is not None
-            and self._is_inside(resolved, self._builtin_skills_dir)
-        ):
+        # Packaged Skills are readable product data, never task output.
+        # Downloaded expert caches already belong to BOX_AGENT_HOME above.
+        if operation == "read" and self._builtin_skills_dir is not None and self._is_inside(resolved, self._builtin_skills_dir):
             return True
 
         # Only direct children of OS temp roots are legacy scratch files.
@@ -474,14 +513,14 @@ class PermissionEngine:
         return PermissionDecision(
             allowed=False,
             reason="OpenClaw memory import is disabled by officev3 policy.",
-            permission_request={
+            permission_request=local_permission_request({
                 "type": "permission_request",
                 "scope": "memory",
                 "requested_scope": "openclaw_import",
                 "reason": "OpenClaw memory import is disabled",
                 "temporary_supported": True,
                 "persistent_supported": True,
-            },
+            }),
         )
 
 class GrantStore:
@@ -586,6 +625,8 @@ class GrantStore:
             try:
                 resolved = Path(path).expanduser().resolve()
                 directory = resolved if resolved.is_dir() else resolved.parent
+                if "grant_directory" in request and str(directory) != request["grant_directory"]:
+                    return False
                 self.add_filesystem_dir_grant(directory, grant_scope)
             except (OSError, RuntimeError, ValueError):
                 return False

@@ -112,7 +112,7 @@ async def test_promoted_intermediate_reaches_cli_and_acp(tmp_path, capsys):
     assert event.description == "Requested image"
     CliRenderer().render(event)
     assert "review.png" in capsys.readouterr().out
-    assert _artifact_envelope(event)["rel_path"] == "review.png"
+    assert _artifact_envelope(event)["relPath"] == "review.png"
     assert file.read_bytes() == b"image"
     assert read_metadata(metadata_path(file))["type"] == "artifact"
     # File-owned publication survives a fresh tool instance and later discovery.
