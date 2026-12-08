@@ -4471,18 +4471,16 @@ class BoxACPAgent:
                                 device_name: str, permission: str) -> bool:
         from acp.schema import AllowedOutcome, PermissionOption, ToolCallUpdate
 
-        execute = permission == "execute"
+        if permission != "execute":
+            raise ValueError("unsupported device authorization")
         if language == "en":
-            action = "run tasks" if execute else "view sessions"
-            title = f'Allow the cloud agent to {action} on "{device_name}"?'
+            title = f'Allow the cloud agent to view sessions and run tasks on "{device_name}"?'
             grant, decline = "Enable for this account and continue", "Not now"
         elif language == "ja":
-            action = "タスクを実行" if execute else "セッションを閲覧"
-            title = f"クラウドから「{device_name}」で{action}することを許可しますか？"
+            title = f"クラウドから「{device_name}」のセッションを閲覧し、タスクを実行することを許可しますか？"
             grant, decline = "このアカウントで有効にして続ける", "今回は許可しない"
         else:
-            action = "执行任务" if execute else "查看会话"
-            title = f"允许云端在「{device_name}」上{action}？"
+            title = f"允许云端查看「{device_name}」上的会话并执行任务？"
             grant, decline = "为此账号持续开启并继续", "这次不开启"
         reply = await self._conn.request_permission(
             session_id=session_id,

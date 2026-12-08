@@ -21,7 +21,7 @@
 | 登录、切账号、退出 | 主进程建立和回收 WS，注册本机稳定 ID、机器名和能力。路由凭据绑定登录账号，切换时先关闭旧连接。未配置或账号不匹配时保持普通客户端行为 | `runtime/electron/main/client/startClientHost.ts`、`runtime/electron/main/device/startDeviceRouter.ts`、`deviceRpcPeer.ts`。生产联调需与 2c 确定地址、设备凭据签发、更新和撤销 |
 | 接单、派发、停止 | host 持久化接单后即可返回；driver 通过现有 BoxAgentManager 驱动本地 ACP。新子会话使用客户端默认工作区（默认目录名 `RaccoonWork`），相同会话后续 send 沿用绑定；没有必填 workspaceId | `runtime/electron/main/device/deviceSubagentHost.ts`、`deviceBoxAgentDriver.ts`、`runtime/electron/main/agent/boxAgentManager.ts` |
 | 桌面历史、用户补答 | 本机已登录账号可见委派会话。入口保留只读历史，底部 DecisionCard 支持回答或取消。补答之后的流式消息和普通本地续跑共用历史写入 | `registerConversationHandlers.ts`、`decisionResolution.ts`、`decisionContinuation.ts` 均在 `runtime/electron/main/client/conversation/` 下 |
-| 云端查询本地历史 | 经已认证云入口和设备查看授权后，`session.list`、`session.read` 复用本机可用历史；可见性不作为续发或控制旧轮的授权 | `runtime/electron/main/device/deviceSessionHistory.ts`、`runtime/electron/main/localChatStorage/repository.ts` |
+| 云端查询本地历史 | 经已认证云入口和设备执行授权后，`session.list`、`session.read` 复用本机可用历史；历史可见性本身不授予续发或控制旧轮的权利 | `runtime/electron/main/device/deviceSessionHistory.ts`、`runtime/electron/main/localChatStorage/repository.ts` |
 | 子轮产物取件 | 从本地 ACP 产物登记信息生成取件 ID。需要云端文件时复用桌面云文件服务上传，在文件服务确认后上报云端引用 | `runtime/electron/main/device/deviceArtifacts.ts`、`runtime/electron/main/client/cloud-files/service.ts` |
 | 远端用户审批 | 桌面保留正在等待的本地 ACP 权限请求，收到有权用户的决定后回填原请求。B 复用云会话审批卡，云 Harness 将决定发回 A。正式 2c 部署需验证身份与路由 | `runtime/electron/main/device/devicePermission.ts`、`deviceSubagentHost.ts`；[后端方法与路由](DEVICE_DELEGATION_BACKEND_HANDOFF_CN.md) |
 
@@ -60,7 +60,7 @@
 
 ### 客户端响应设备请求
 
-- **桌面路由和执行宿主**（`deviceRpcPeer.ts`、`deviceSubagentHost.ts`）：按[协议映射表](DEVICE_DELEGATION_BACKEND_HANDOFF_CN.md#本轮-acp-报文差异)切换五个执行操作的分派、接单去重和取消处理。同机与跨端共用分派入口。新增桌面侧 `session.wait` 处理。每次只接收本机的一组 targets；云路由校验当前账号的设备查看授权及精确子轮身份，失败时拒绝整组。get 与 wait 复用同一个本机快照读取路径，返回 `source:"device"`。
+- **桌面路由和执行宿主**（`deviceRpcPeer.ts`、`deviceSubagentHost.ts`）：按[协议映射表](DEVICE_DELEGATION_BACKEND_HANDOFF_CN.md#本轮-acp-报文差异)切换五个执行操作的分派、接单去重和取消处理。同机与跨端共用分派入口。新增桌面侧 `session.wait` 处理。每次只接收本机的一组 targets；云路由校验当前账号的设备执行授权及精确子轮身份，失败时拒绝整组。get 与 wait 复用同一个本机快照读取路径，返回 `source:"device"`。
 - **ACP 错误回传**。桌面 RPC 适配层保留 JSON-RPC 错误的 `code/message/data`。已经收到并处理过的指令继续按本机实际结果回包。2c 在桌面收件前确认离线或在转发后失去回执时，分别报告该次投递的状态。
 - **wait 的生命周期**：对 journal 的已提交状态检查就绪，订阅变化时防止检查与订阅之间漏事件（例如先订阅再复查）。终态、等待输入或审批立即返回；业务超时前再读一次完整快照。断线、宿主关闭、超时或响应后释放订阅和定时器，只结束等待。恢复连接时重新注册并补投未确认事件。
 - **异常验收**：模拟客户端仍在线但从不回包、接单后回包丢失、上传中断和 Stop 遇到离线。核对父 loop 能收到工具错误、同一 operationId 只执行一次、子轮终态始终基于桌面证据。再跑同机断开 2c 的用例。报文及截止规则见[ACP 投递错误与发起端截止时间](DEVICE_DELEGATION_BACKEND_HANDOFF_CN.md#acp-投递错误与发起端截止时间)。
@@ -77,9 +77,9 @@
 
 桌面路由使用当前登录账号及设备绑定核对目标；同机与跨端均沿用桌面对外的子会话 ID。ACP 反向请求外层 `params.sessionId` 属于 A，`params.args.sessionId` 指向 B，桌面负责映射 B 的实际 ACP 会话。查轮次、等待和取消使用接单回执中的真实设备、子会话和子轮 ID。查询能力与执行授权分别校验；同机也只开放当前授权范围。验收时断开 2c，验证同机接单、等待和事件回执仍可完成；指定其他设备时不得误投本机。
 
-**跨云会话续发。** 云会话 A 创建本机会话 C，同账号云会话 B 在具备当前设备查看和执行授权时，可以向 C 追加工作：C 空闲时启动新轮，C 正在运行时排队注入当前轮。目标设备和 `sessionId` 可来自已授权的 `session_list` / `session_read`，也可来自已有接单回执；不传旧 `turnId`。桌面须另查 C 是当前账号的可用设备委派会话，不能仅凭历史可见或一个本地会话 ID 接单。等待输入、审批等未开放注入的忙碌状态仍返回 `SESSION_BUSY`。
+**跨云会话续发。** 云会话 A 创建本机会话 C，同账号云会话 B 在具备当前设备执行授权时，可以向 C 追加工作：C 空闲时启动新轮，C 正在运行时排队注入当前轮。目标设备和 `sessionId` 可来自已授权的 `session_list` / `session_read`，也可来自已有接单回执；不传旧 `turnId`。桌面须另查 C 是当前账号的可用设备委派会话，不能仅凭历史可见或一个本地会话 ID 接单。等待输入、审批等未开放注入的忙碌状态仍返回 `SESSION_BUSY`。
 
-新轮使用 B 的 `parentSessionId`、`parentTurnId` 和新 `operationId`，接单、事件、结果、审批及产物交付均归 B。journal 按轮保留归属，A 的旧轮和晚到事件维持原绑定，不覆盖 C 全部轮次的父会话。同账号且具备设备查看授权的云会话可按精确设备、sessionId 和 turnId 查询另一父会话轮次的 get_turn 快照，或用 wait 等待该轮；审批与取件仍按具体子轮校验原父会话。具备同账号设备执行授权的云会话可以按精确 sessionId 和 turnId 取消另一父会话的轮次；查询和取消均不转移原轮结果或产物归属。新轮本机补答延续 B 的委派来源。
+新轮使用 B 的 `parentSessionId`、`parentTurnId` 和新 `operationId`，接单、事件、结果、审批及产物交付均归 B。journal 按轮保留归属，A 的旧轮和晚到事件维持原绑定，不覆盖 C 全部轮次的父会话。同账号且具备设备执行授权的云会话可按精确设备、sessionId 和 turnId 查询另一父会话轮次的 get_turn 快照，或用 wait 等待该轮；审批与取件仍按具体子轮校验原父会话。具备同账号设备执行授权的云会话可以按精确 sessionId 和 turnId 取消另一父会话的轮次；查询和取消均不转移原轮结果或产物归属。新轮本机补答延续 B 的委派来源。
 
 **父轮自动续跑。** 接收 `_session/state_update`，按顶层云会话 ID 和 `_meta.turnId` 区分轮次。`update.state` 从 `running` 转为 `idle`，由本轮的 `update.stopReason`、`update.error` 和 `update._meta` 发布终态。前一轮的归档只清理自身状态。普通 v1 prompt 继续由自己的 RPC 回执收尾。普通轮与自主轮的正文和工具均使用 `session/update`，其 `params.update._meta.turnId` 在自主轮中与开始、结束通知中的 `params._meta.turnId` 相同。
 
@@ -134,7 +134,7 @@ B 在 ACP `initialize` 的 `params._meta.deviceApprovalRelay` 传 `true`。云 H
 
 ### 历史可见范围与分页
 
-云入口校验调用身份和设备查看授权后，`session.list`、`session.read` 复用本机可用历史，不以当前父云会话的 journal 子会话清单作为唯一范围。`session.list` 每页调用存储层 `listSessions`，线上只传 `args.cursor` 和 `args.limit`。存储层的 `deviceSessionScope` 是可选内部参数；未传 ID 范围时，不应把该路径描述成已逐条执行所属账号过滤。本轮续发改造不扩大历史接口的范围。
+云入口校验调用身份和设备执行授权后，`session.list`、`session.read` 复用本机可用历史，不以当前父云会话的 journal 子会话清单作为唯一范围。`session.list` 每页调用存储层 `listSessions`，线上只传 `args.cursor` 和 `args.limit`。存储层的 `deviceSessionScope` 是可选内部参数；未传 ID 范围时，不应把该路径描述成已逐条执行所属账号过滤。本轮续发改造不扩大历史接口的范围。
 
 `session.read` 检查本地记录存在且可用后读取历史；`session.send` 的账号、设备委派来源和执行授权检查独立完成。委派输入通过 `inputSource:"runtime"`、`inputKind:"device_delegation"` 及 `deviceDelegation` 标识该轮来源，返回的 `turnId` 取该委派的 `runId`。同一 C 的不同委派轮可分别来源于 A、B。普通消息和缺少来源信息的旧记录沿用存储的 `turn_id`。本地会话访问入口执行基础鉴权后追加设备账号检查；Agent Bridge 的独立入口执行完整鉴权。
 
