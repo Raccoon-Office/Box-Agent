@@ -71,6 +71,43 @@ def _last_json_object(output: str) -> dict:
     return json.loads(payload)
 
 
+@pytest.mark.parametrize("change", ["crlf", "hash-mismatch", "missing-hash"])
+def test_editable_export_does_not_require_a_matching_bundle_hash(tmp_path: Path, change: str) -> None:
+    skill = tmp_path / "pptx"
+    shutil.copytree(SCRIPTS_DIR.parent, skill, ignore=shutil.ignore_patterns("node_modules", "__pycache__"))
+    scripts = skill / "scripts"
+    bundle = scripts / "dom-to-pptx.bundle.js"
+    manifest_path = bundle.with_suffix(".json")
+    if change == "crlf":
+        bundle.write_bytes(bundle.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+    else:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if change == "hash-mismatch":
+            manifest["bundle_sha256"] = "0" * 64
+        else:
+            manifest.pop("bundle_sha256")
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    html, pptx = tmp_path / "deck.html", tmp_path / "export.pptx"
+    html.write_text('''<!doctype html><html><head><meta charset="utf-8"><style>
+      body{margin:0}.slide{position:relative;width:1920px;height:1080px;background:white}
+      h1{position:absolute;left:80px;top:80px;font:48px Arial}
+    </style></head><body><section class="slide"><h1>Editable export</h1></section></body></html>''', encoding="utf-8")
+    if NODE is None:
+        pytest.skip("Node.js is required for HTML/PPTX export tests")
+    result = subprocess.run(
+        [str(NODE), str(scripts / EXPORT_SCRIPT_PATH.name), str(html), str(pptx),
+         "--out", str(tmp_path / "slides")],
+        capture_output=True, text=True, check=False, timeout=60,
+    )
+    skip_unavailable_pptx_runtime(result)
+    assert result.returncode == 0, result.stdout + result.stderr
+    with zipfile.ZipFile(pptx) as archive:
+        slide = ET.fromstring(archive.read("ppt/slides/slide1.xml"))
+    assert [node.text for node in slide.findall(
+        ".//{http://schemas.openxmlformats.org/drawingml/2006/main}t"
+    )] == ["Editable export"]
+
+
 @pytest.mark.parametrize("filename", ["deck#1.html", "deck%23.html"])
 def test_special_characters_in_paths_preserve_self_check_and_editable_export(tmp_path, filename):
     root = tmp_path / "C# 课程"
