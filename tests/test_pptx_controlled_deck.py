@@ -10014,6 +10014,7 @@ def test_truth_validator_accepts_unnamed_metric_results_and_day_dates(
         ("source", "工期12月", 'numeric claim "12"'),
         ("insight", "官方披露同比增长64%", "performance/award/publication claim"),
         ("insight", "官方披露营收同比增长63%", "performance/award/publication claim"),
+        ("insight", "营收（同比增长63%）", "performance/award/publication claim"),
         ("insight", "官方披露同比下降63%", "performance/award/publication claim"),
         ("source", "工期30日", 'numeric claim "30"'),
         ("source", "10月30日发布｜工期30日", 'numeric claim "30"'),

@@ -502,6 +502,30 @@ const RESULT_ATTRIBUTION_SUFFIX_RE = new RegExp(
   "u"
 );
 
+const PERFORMANCE_DIRECTION_ANY_RE = new RegExp(
+  PERFORMANCE_DIRECTION_GROUPS.map(pattern => pattern.source).join("|"),
+  "giu"
+);
+const RESULT_ATTRIBUTION_ANY_RE = new RegExp(
+  [...RESULT_ATTRIBUTION_WORDS, "据", "称"].join("|"),
+  "gu"
+);
+
+// Whether a result clause names what it measures. Strip numbers with their
+// units, direction words, 同比/约-style qualifiers and attribution words;
+// any word left ("营收" in "营收（同比增长63%）") is a named metric.
+// "官方披露同比增长61%" names none.
+function namesResultMetric(text) {
+  const rest = String(text || "")
+    .normalize("NFKC")
+    .replace(/\d+(?:[,.]\d+)*\s*(?:%|[\p{Script=Han}A-Za-z]{0,4})/gu, " ")
+    .replace(/增长|增加|增幅|增速|下降|降低|降幅|减少|减幅/gu, " ")
+    .replace(PERFORMANCE_DIRECTION_ANY_RE, " ")
+    .replace(/同比|环比|较上年|较去年|大约|约|累计|分别|均|达到|达|至|为/gu, " ")
+    .replace(RESULT_ATTRIBUTION_ANY_RE, " ");
+  return /[\p{Script=Han}A-Za-z]/u.test(rest);
+}
+
 function performanceDirectionIndexes(text) {
   return PERFORMANCE_DIRECTION_GROUPS
     .map((pattern, index) => pattern.test(String(text || "")) ? index : -1)
@@ -598,7 +622,7 @@ function factResultUnits(fact) {
 }
 
 function isResultUnitAnchor(unit, otherUnits, claim) {
-  const { tokens, units, directions, subject, candidateTokens } = claim;
+  const { tokens, units, directions, subject, candidateTokens, namesMetric } = claim;
   if (NEGATED_DIRECTION_RE.test(unit)) return false;
   if (!tokens.every(token => isNumberSourceBacked(token, [unit]))) return false;
   const unitNumbers = numberUnits(unit);
@@ -620,9 +644,10 @@ function isResultUnitAnchor(unit, otherUnits, claim) {
   }
   // A clause that names no metric ("官方披露同比增长61%") takes its metric
   // from the slide around it; the matching number, unit and direction in
-  // one result are the anchor. A named metric ("营收同比增长61%") still
-  // needs a shared word, even when the segmenter leaves it no token.
-  if (!candidateTokens.length && !subject) return true;
+  // one result are the anchor. A named metric ("营收同比增长61%",
+  // "营收（同比增长63%）") still needs a shared word, even when the
+  // segmenter leaves it no token.
+  if (!namesMetric) return true;
   return candidateTokens.some(token => unitTokens.has(token));
 }
 
@@ -641,6 +666,7 @@ function isNumberAnchoredPerformanceParaphrase(text, facts) {
     units: numberUnits(text),
     directions,
     subject: directionSubject(text),
+    namesMetric: namesResultMetric(text),
     candidateTokens: [...researchSemanticTokens(text)]
       .filter(token => !performanceDirectionIndexes(token).length)
       .filter(token => !RESULT_ATTRIBUTION_WORDS.includes(token)),
