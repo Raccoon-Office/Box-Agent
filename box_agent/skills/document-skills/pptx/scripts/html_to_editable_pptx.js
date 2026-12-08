@@ -591,20 +591,8 @@ async function main() {
     }
   });
 
-  // The bundle is generated from the pinned converter and PptxGenJS sources.
-  // Check the companion manifest's compatibility contract without hashing the bundle.
+  // Load the packaged converter directly and report actual loading or export errors.
   const bundle = fs.readFileSync(bundlePath, "utf8");
-  let manifest;
-  try {
-    manifest = JSON.parse(fs.readFileSync(path.join(path.dirname(bundlePath), "dom-to-pptx.bundle.json"), "utf8"));
-  } catch (_error) {
-    throw new Error("Unsupported dom-to-pptx bundle; source-build manifest is missing or invalid.");
-  }
-  const requiredFixes = ["paragraph-properties", "table-row-heights", "unicode-fonts", "slide-notes", "native-chart-axes", "css-nowrap", "list-spacing", "soft-line-breaks"];
-  if (manifest.format !== 1 || !Array.isArray(manifest.fixes)
-      || !requiredFixes.every(fix => manifest.fixes.includes(fix))) {
-    throw new Error("Unsupported dom-to-pptx bundle; source-build compatibility check failed.");
-  }
   await page.addScriptTag({ content: bundle });
 
   const exportResult = await page.evaluate(
