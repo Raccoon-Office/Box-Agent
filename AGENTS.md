@@ -1,5 +1,10 @@
 # Repository Guidelines
 
+## 开发原则
+
+- 默认信任项目自行打包、随产品发布的内部文件。不要无依据地假设其版本错误、内容损坏或被篡改，不要额外增加运行时哈希校验、版本清单比对等执行门禁。资源与版本的一致性应在测试、构建和发布阶段保证；实际加载或执行失败后，再按具体错误处理。
+- 实现 Agent 执行逻辑时，以持续推进任务为默认行为，不要随意增加提前结束、全局退出或终止任务的分支。
+
 ## Project Structure & Module Organization
 
 `box_agent/` contains the application code: `agent.py` drives the execution loop, `cli.py` exposes the CLI, `llm/` wraps model providers, `tools/` holds built-in tools, `acp/` hosts the ACP server, and `config/` stores example config files. `tests/` contains the automated test suite, with files such as `test_agent.py` and `test_mcp.py`. `examples/` provides runnable demos, while `docs/` and `docs/assets/` hold contributor-facing documentation and images. Treat `workspace/` as runtime scratch space, not committed source.
