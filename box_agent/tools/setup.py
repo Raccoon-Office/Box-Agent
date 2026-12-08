@@ -894,7 +894,10 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
     # Public declarative decision surface for built-in and user-provided Skills.
     # The host owns rendering; this trusted tool validates any requested timeout.
     # Unattended runs resolve policy-allowed timeout defaults in-turn.
-    tools.append(RequestUserDecisionTool(auto_resolve_defaults=auto_resolve_decisions))
+    tools.append(RequestUserDecisionTool(
+        auto_resolve_defaults=auto_resolve_decisions,
+        defaults_only=skill_entry == "acp",
+    ))
     _out(f"{Colors.GREEN}✅ Loaded user-decision request tool{Colors.RESET}")
 
     # Host-neutral execution receipt. External workflow identity, task context,
