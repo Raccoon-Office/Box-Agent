@@ -1,7 +1,7 @@
 # 用户决策协议
 
 `request_user_decision` 是内置工作流和用户 Skill 共用的公共声明式决策能力。
-Skill 只提供文本与稳定选项 ID；宿主负责渲染，Box-Agent 运行时负责超时策略。
+Skill 只提供文本与稳定选项 ID；交互宿主负责渲染、计时和续跑，Box-Agent 运行时负责校验超时策略。
 Skill 不能通过该协议注入自定义 UI。
 
 只有 2-6 个选项会实质改变用户可见的交付范围、格式或内容方向时才使用该工具。
@@ -46,6 +46,51 @@ Skill 不能通过该协议注入自定义 UI。
 就不应弹卡；如果确需展示选择，但其中一个选项能安全延续用户的明确请求，应将其设为
 默认项并申请 15-30 秒超时。只有没有明确安全默认项或涉及敏感决策时才保持纯人工选择。
 “技术上可执行”本身不足以自动提交，默认路径还必须低风险、可回退并保持用户意图。
+
+## ACP 根据宿主身份选择默认交互方式
+
+ACP 新建、重新绑定和跨进程恢复会话时，复用既有的
+`_meta.host_client_info.platform` 判断缺省模式。当前连接的 `initialize` 或本次会话请求
+携带 `desktop-` 开头的平台标识时，默认 `interactive`，保留宿主的确认卡和倒计时。
+Raccoon 桌面客户端已发送该标识，无需新增配置；不会仅凭标准 `clientInfo.name` 或
+计划审批开关推断有没有界面。不完整的会话身份不能遮蔽连接初始化时已有的桌面身份。
+
+没有桌面身份声明的 ACP 默认 `auto_default`，无需点击或补发确认文本。
+这不是通用的 UI 探测：自定义有界面宿主应声明桌面平台，或明确指定 `interactive`。
+`initialize._meta.user_decision_defaults.versions` 包含 `1` 表示支持该能力；旧 runtime
+需要更新才能使用此默认行为。显式会话配置优先于上述缺省判断，例如：
+
+```json
+{
+  "method": "session/new",
+  "params": {
+    "cwd": "/absolute/workspace",
+    "mcpServers": [],
+    "_meta": {"user_decision_mode": "interactive"}
+  }
+}
+```
+
+请求提供该字段时，创建及恢复回执返回实际采用的 `_meta.user_decision_mode`；
+省略时按宿主身份选择模式，并保持原回执格式。显式 `auto_default` 也被接受；
+未知或类型错误的值降级为 `interactive`，轻量 `utility` 会话不启用自动决策。
+该模式是会话级配置，不接受通过 `session/prompt` 临时切换。恢复时使用本次请求的配置，
+不继承旧日志中的模式。连接初始化已声明桌面身份时，恢复无需重复声明；只在会话请求
+中声明身份的宿主应在恢复时继续提供身份或显式模式。宿主使用显式自动模式时，需要
+正确处理下述已解决事件。
+
+启用后，`request_user_decision` 仅对 `autoSubmit.allowed=true` 且默认选项有效的请求，
+立即在当前执行轮次采用默认项，不等待真实倒计时、不需要点击或补发文本。
+例如 PPT 制作模式和大纲确认可在同一个 `session/prompt` 内连续完成。
+工具事件记录 `status=auto_submitted`、`selectedOptionId` 及 `resumeBehavior=continue_in_turn`；
+已有 `trigger=timeout` 表示采用自动默认策略，不代表用户点击，也不代表等待了对应秒数。
+宿主不得为这些已解决的事件再次显示等待卡或补发确认。
+
+没有默认项、未申请超时、用户要求亲自确认而省略安全声明、或运行时拒绝自动提交时，
+仍返回 `waiting_for_user`。该模式不启用 CLI 的“由模型自选”回退，也不影响缺必要信息、
+权限、收费、发布、删除等等待；取消仍由原 ACP 取消流程处理。
+`autoApprovePlan` 等计划审批开关不控制此模式。是否完成仍以实际执行回执为准，
+自动选择不代表 PPTX 已生成或验收通过。
 
 ## 宿主回传
 

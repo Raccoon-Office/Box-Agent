@@ -2009,6 +2009,7 @@ class BoxACPAgent:
         skills = self._skills_meta()
         response_meta: dict[str, Any] = {
             "raccoon_thinking": {"protocol_version": 1},
+            "user_decision_defaults": {"versions": [1]},
             "connector_discovery": {"versions": [1]},
             "session_replay": {"protocol_version": 1},
             "history_import": {"protocol_version": 1},
@@ -2552,6 +2553,7 @@ class BoxACPAgent:
         require_plan_approval = False
         initial_goal_request: dict[str, Any] | None = None
         follow_up_suggestions_enabled = False
+        auto_resolve_decisions = True
         skillhub_search_enabled = False
         skillhub_install_enabled = False
         runtime_environment_enabled = False
@@ -2581,6 +2583,16 @@ class BoxACPAgent:
                 meta.get("execution_profile")
             )
             utility = bool(meta.get("utility", False))
+            # Existing desktop hosts declare their platform at initialize and/or
+            # session binding. Partial session metadata must not hide that UI.
+            desktop_host = any(
+                info is not None and info.platform.startswith("desktop-")
+                for info in (client_info, self._client_info)
+            )
+            default_decision_mode = "interactive" if desktop_host else "auto_default"
+            auto_resolve_decisions = (
+                not utility and meta.get("user_decision_mode", default_decision_mode) == "auto_default"
+            )
             raccoon_thinking_level = meta.get("raccoon_thinking_level")
             if utility:
                 deep_think = False
@@ -3038,6 +3050,7 @@ class BoxACPAgent:
                     process_owner_id=f"acp-runtime-{uuid4().hex}",
                     workspace_layout=_normalize_workspace_layout(meta.get("workspace_layout") or meta.get("workspaceLayout") if isinstance(meta, dict) else None),
                     follow_up_suggestions_enabled=follow_up_suggestions_enabled,
+                    auto_resolve_decisions=auto_resolve_decisions,
                 ),
                 host=HostBindings(
                     llm_client=session_llm, summary_llm=summary_llm,
@@ -3211,6 +3224,10 @@ class BoxACPAgent:
                 "execution_result_partial_versions": [1],
             }
             response_meta["history_revision_id"] = session_log.current_revision() if session_log else "initial"
+            if "user_decision_mode" in meta:
+                response_meta["user_decision_mode"] = (
+                    "auto_default" if auto_resolve_decisions else "interactive"
+                )
             if skillhub_search_enabled:
                 response_meta["capabilities"]["skillhub_search_versions"] = [
                     SKILLHUB_SEARCH_CAPABILITY_VERSION

@@ -718,9 +718,9 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
         bypass_dangerous_command_approval: Skip dangerous-command approval for
             an explicitly trusted full-access session.
         session_mode: Optional mode used to expose mode-specific tools.
-        auto_resolve_decisions: If True, no host renders decision cards, so
-            ``request_user_decision`` submits policy-allowed timeout defaults
-            in-turn instead of ending the run.
+        auto_resolve_decisions: If True, ``request_user_decision`` submits
+            policy-allowed timeout defaults in-turn instead of ending the run
+            to wait for host interaction.
         skill_entry: Session profile (``"cli"``, ``"acp"``, ...). Only
             ``"cli"`` changes Skill script behavior; see
             ``build_skill_execution_env``.
@@ -894,7 +894,10 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
     # Public declarative decision surface for built-in and user-provided Skills.
     # The host owns rendering; this trusted tool validates any requested timeout.
     # Unattended runs resolve policy-allowed timeout defaults in-turn.
-    tools.append(RequestUserDecisionTool(auto_resolve_defaults=auto_resolve_decisions))
+    tools.append(RequestUserDecisionTool(
+        auto_resolve_defaults=auto_resolve_decisions,
+        defaults_only=skill_entry == "acp",
+    ))
     _out(f"{Colors.GREEN}✅ Loaded user-decision request tool{Colors.RESET}")
 
     # Host-neutral execution receipt. External workflow identity, task context,

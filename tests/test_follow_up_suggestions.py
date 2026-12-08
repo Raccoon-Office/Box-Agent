@@ -899,7 +899,13 @@ async def test_acp_does_not_mix_follow_up_suggestions_with_user_decision(tmp_pat
         "system",
     )
     session = await agent.new_session(
-        **acp_params(SimpleNamespace(cwd=str(tmp_path), field_meta={"follow_up_suggestions": True}))
+        **acp_params(SimpleNamespace(
+            cwd=str(tmp_path),
+            field_meta={
+                "follow_up_suggestions": True,
+                "host_client_info": {"platform": "desktop-macos-arm64"},
+            },
+        ))
     )
 
     response = await agent.prompt(

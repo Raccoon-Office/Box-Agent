@@ -27,8 +27,9 @@ class SessionOptions:
     memory_user_id: str | None = field(default=None, kw_only=True)
     sandbox_mode: bool = False
     non_interactive: bool = True
-    # No host renders decision cards (CLI ``--task``): submit policy-allowed
-    # timeout defaults immediately instead of ending the run unanswered.
+    # CLI ``--task`` and headless ACP submit policy-allowed timeout defaults
+    # immediately; desktop ACP keeps host interaction. ACP remains defaults-only;
+    # CLI may also delegate declared reversible choices.
     # Keyword-only so existing positional callers keep their argument order.
     auto_resolve_decisions: bool = field(default=False, kw_only=True)
     session_mode: str | None = None

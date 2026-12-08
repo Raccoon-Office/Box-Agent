@@ -119,6 +119,38 @@ class FixtureLLM:
         results = [message for message in messages if message.role == "tool"]
         has_results = bool(results)
         mode = scenario.get()
+        if mode in {"decision_defaults", "decision_manual", "decision_cancel"}:
+            completed = {message.tool_call_id for message in results}
+            if ("fixture-request_user_decision-0" not in completed
+                    or "fixture-request_user_decision-1" not in completed):
+                outline = "fixture-request_user_decision-0" in completed
+                default = "approve" if outline else "design"
+                arguments = {
+                    "question": "Continue with the outline?" if outline else "Select a mode",
+                    "decision_kind": "outline_confirmation" if outline else "presentation_mode",
+                    "options": [{"id": default, "label": default},
+                                {"id": "revise" if outline else "fast", "label": "alternative"}],
+                    "default_option_id": default,
+                    "requested_auto_submit_seconds": 60 if outline else 30,
+                    "risk_level": "low", "reversible": True, "preserves_user_intent": True,
+                }
+                if outline and mode == "decision_manual":
+                    for key in ("default_option_id", "requested_auto_submit_seconds",
+                                "risk_level", "reversible", "preserves_user_intent"):
+                        arguments.pop(key)
+                invocation = call("request_user_decision", arguments, int(outline))
+            elif "fixture-fixture_count-2" not in completed:
+                if mode == "decision_cancel":
+                    root = Path(os.environ["BOX_AGENT_DESKTOP_TEST_ROOT"])
+                    (root / "decision-ready").touch()
+                    await asyncio.Event().wait()
+                invocation = call("fixture_count", {"n": 2}, 2)
+            else:
+                yield StreamEvent(type="text", delta="DECISION_WORKFLOW_COMPLETED")
+                yield StreamEvent(type="finish", finish_reason="stop")
+                return
+            yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[invocation])
+            return
         if mode == "cancel_stuck_provider":
             root = Path(os.environ["BOX_AGENT_DESKTOP_TEST_ROOT"])
             (root / "provider-started").touch()

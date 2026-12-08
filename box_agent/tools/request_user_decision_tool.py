@@ -36,12 +36,13 @@ class RequestUserDecisionTool(Tool):
 
     ends_turn_on_success = True
 
-    def __init__(self, *, auto_resolve_defaults: bool = False) -> None:
+    def __init__(self, *, auto_resolve_defaults: bool = False, defaults_only: bool = False) -> None:
         super().__init__()
-        # Unattended entry points (CLI ``--task``) have no host to render the
+        # Unattended entry points have no host to render the
         # card or run its countdown. There, a decision whose timeout default the
         # policy already allows is resolved immediately instead of ending the run.
         self._auto_resolve_defaults = auto_resolve_defaults
+        self._defaults_only = defaults_only
 
     @property
     def name(self) -> str:
@@ -53,6 +54,16 @@ class RequestUserDecisionTool(Tool):
 
     @property
     def description(self) -> str:
+        unattended_policy = (
+            "response; in unattended runs, a choice declared low or medium risk and reversible "
+            "without a timeout is made by the model instead of stopping the task. "
+        )
+        if self._auto_resolve_defaults and self._defaults_only:
+            unattended_policy = (
+                "response. This session uses automatic defaults only: a policy-allowed "
+                "timeout default is submitted immediately in this turn; a missing or denied "
+                "default still waits for a person, never a model-selected alternative. "
+            )
         return (
             "Pause the current task for one finite, user-visible decision whose options "
             "materially change the deliverable, scope, format, or other user-facing "
@@ -67,8 +78,7 @@ class RequestUserDecisionTool(Tool):
             "request, put that recommended option first, set it as the default, and request a "
             "30 second timeout. When the user's preference is unknown and must be chosen by "
             "the user, omit the default, timeout and safety declarations to wait for a manual "
-            "response; in unattended runs, a choice declared low or medium risk and reversible "
-            "without a timeout is made by the model instead of stopping the task. Calls that "
+            f"{unattended_policy}Calls that "
             "request a timeout must supply the default, risk, reversibility, "
             "and intent-preservation declarations; the runtime will deny automatic submission "
             "for sensitive or unsafe choices. If the model can "
@@ -303,10 +313,14 @@ class RequestUserDecisionTool(Tool):
 
         if self._auto_resolve_defaults and auto_submit.get("allowed") is True:
             return self._auto_resolved_result(payload, normalized_options, normalized_default)
-        if self._auto_resolve_defaults and not self._must_wait_unattended(
-            decision_kind=normalized_kind,
-            risk_level=normalized_risk,
-            reversible=reversible,
+        if (
+            self._auto_resolve_defaults
+            and not self._defaults_only
+            and not self._must_wait_unattended(
+                decision_kind=normalized_kind,
+                risk_level=normalized_risk,
+                reversible=reversible,
+            )
         ):
             return self._model_decides_result(payload, normalized_options)
 
