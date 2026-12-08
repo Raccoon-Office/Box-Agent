@@ -1250,8 +1250,9 @@ async def test_grep_discovered_paths_do_not_follow_replaced_symlinks(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("discovery", ["idle", "busy"])
+@pytest.mark.parametrize("ready_newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
 async def test_grep_searches_pending_candidates_before_discovery_times_out(
-    tmp_path: Path, discovery: str
+    tmp_path: Path, discovery: str, ready_newline: bytes
 ) -> None:
     after_candidate = (
         "    while True:\n"
@@ -1260,6 +1261,7 @@ async def test_grep_searches_pending_candidates_before_discovery_times_out(
     )
     script = (
         "import sys, time, json\n"
+        f"sys.stderr.buffer.write({b'READY' + ready_newline!r}); sys.stderr.buffer.flush()\n"
         "if '--files' in sys.argv:\n"
         "    sys.stdout.write('src/app.py\\0'); sys.stdout.flush()\n"
         + after_candidate +
@@ -1269,14 +1271,40 @@ async def test_grep_searches_pending_candidates_before_discovery_times_out(
     )
     tool = fake_rg_tool(GrepTool, tmp_path, script, timeout_seconds=1.0)
 
-    result = await tool.execute(pattern="needle", include="src*/**/*.py")
+    # This case checks batch flushing while discovery is still active. Prepare
+    # both interpreters before starting its unchanged one-second search budget.
+    spawn = tool._spawn
+    processes = {}
+    requested = []
+    try:
+        for phase, args in (("discovery", ["--files"]), ("search", ["--json"])):
+            process, error = await spawn(cwd=tmp_path, args=args)
+            assert error is None and process is not None
+            processes[phase] = process
+            ready = await asyncio.wait_for(process.stderr.readline(), 10)
+            assert ready in (b"READY\n", b"READY\r\n")
 
-    assert result.success is True
-    assert result.raw_output["returned_matches"] == 1
-    assert result.raw_output["truncated"] is True
-    assert "timed out" in result.content
-    assert len(tool.spawned) == 2
-    assert all(process.returncode is not None for process in tool.spawned)
+        async def ready_spawn(*, cwd, args):
+            phase = "discovery" if "--files" in args else "search"
+            assert phase not in requested
+            if phase == "search":
+                assert processes["discovery"].returncode is None
+            requested.append(phase)
+            return processes[phase], None
+
+        tool._spawn = ready_spawn
+        result = await tool.execute(pattern="needle", include="src*/**/*.py")
+
+        assert result.success is True
+        assert result.raw_output["returned_matches"] == 1
+        assert result.raw_output["truncated"] is True
+        assert "timed out" in result.content
+        assert requested == ["discovery", "search"]
+        assert len(tool.spawned) == 2
+        assert all(process.returncode is not None for process in tool.spawned)
+    finally:
+        for process in tool.spawned:
+            await tool._stop_process(process)
 
 
 @pytest.mark.asyncio

@@ -325,16 +325,45 @@ def test_acp_receipts_carry_session_task_and_turn():
 
 @pytest.mark.skipif(not hasattr(os, 'mkfifo'), reason='POSIX FIFO')
 def test_native_write_replaces_fifo_without_blocking_for_optional_evidence(tmp_path):
+    import select
     import subprocess
     target = tmp_path / 'output.txt'
     os.mkfifo(target)
-    source = (
-        'import asyncio; from box_agent.tools.file_tools import WriteTool; '
-        f'result = asyncio.run(WriteTool(workspace_dir={str(tmp_path)!r}).invoke('
-        "{'path':'output.txt','content':'own'})); "
-        "assert result.success, result.error; assert 'file_changes' not in (result.raw_output or {})"
-    )
-    subprocess.run([sys.executable, '-c', source], check=True, timeout=5)
+    source = textwrap.dedent(f"""
+        import faulthandler, sys, time
+        started = time.monotonic()
+        def phase(name):
+            print(f'fifo: {{name}} at {{time.monotonic() - started:.3f}}s', file=sys.stderr, flush=True)
+        faulthandler.dump_traceback_later(18)
+        phase('import-start')
+        import asyncio
+        from box_agent.tools.file_tools import WriteTool
+        faulthandler.cancel_dump_traceback_later()
+        phase('import-ready')
+        print('READY', flush=True)
+        assert sys.stdin.readline() == 'RUN\\n'
+        faulthandler.dump_traceback_later(4)
+        phase('write-start')
+        result = asyncio.run(WriteTool(workspace_dir={str(tmp_path)!r}).invoke(
+            {{'path': 'output.txt', 'content': 'own'}}))
+        phase('write-finished')
+        assert result.success, result.error
+        assert 'file_changes' not in (result.raw_output or {{}})
+        faulthandler.cancel_dump_traceback_later()
+    """)
+    child = subprocess.Popen([sys.executable, '-c', source], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, text=True)
+    try:
+        # Cold imports have a separate startup bound. The FIFO write itself
+        # keeps its original five-second limit and reports its stack if stuck.
+        assert select.select([child.stdout], [], [], 20)[0], 'FIFO child import timed out'
+        assert child.stdout.readline() == 'READY\n'
+        child.communicate('RUN\n', timeout=5)
+        assert child.returncode == 0
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.communicate(timeout=5)
     assert target.read_text() == 'own'
 
 

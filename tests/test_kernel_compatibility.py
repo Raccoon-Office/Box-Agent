@@ -386,7 +386,20 @@ async def test_runtime_core_facade_reads_monkeypatched_timing_defaults(
 ) -> None:
     """Runtime's Core facade reads timing defaults at first iteration."""
     import box_agent.core as core
+    from box_agent.kernel import stream_controller
     from box_agent.runtime import run_agent_loop
+    from box_agent.tools.engine import scheduler
+
+    clock_ms = 0
+    tool_started, release_tool = asyncio.Event(), asyncio.Event()
+    provider_wait_seen = False
+    tool_waits = []
+
+    def clock():
+        return clock_ms / 1000
+
+    monkeypatch.setattr(stream_controller, "perf_counter", clock)
+    monkeypatch.setattr(scheduler, "perf_counter", clock)
 
     class SlowTool(Tool):
         @property
@@ -402,12 +415,15 @@ async def test_runtime_core_facade_reads_monkeypatched_timing_defaults(
             return {"type": "object", "properties": {}}
 
         async def execute(self) -> ToolResult:
-            await asyncio.sleep(0.012)
+            tool_started.set()
+            await release_tool.wait()
             return ToolResult(success=True, content="tool complete")
 
     class TimedLLM:
         def __init__(self) -> None:
             self.calls = 0
+            self.stalled_at = None
+            self.stale_elapsed = None
 
         async def generate(self, **_kwargs):
             raise AssertionError("this fixture must not need context summarization")
@@ -415,7 +431,6 @@ async def test_runtime_core_facade_reads_monkeypatched_timing_defaults(
         async def generate_stream(self, **_kwargs):
             self.calls += 1
             if self.calls == 1:
-                await asyncio.sleep(0.012)
                 yield StreamEvent(
                     type="finish",
                     finish_reason="tool",
@@ -429,8 +444,9 @@ async def test_runtime_core_facade_reads_monkeypatched_timing_defaults(
                 )
                 return
             if self.calls == 2:
-                # Model a stalled provider, independently of timer scheduling.
+                self.stalled_at = clock()
                 await asyncio.Event().wait()
+            self.stale_elapsed = clock() - self.stalled_at
             yield StreamEvent(type="text", delta="recovered")
             yield StreamEvent(type="finish", finish_reason="stop")
 
@@ -443,10 +459,20 @@ async def test_runtime_core_facade_reads_monkeypatched_timing_defaults(
     real_wait = asyncio.wait
 
     async def wait_with_coalesced_wakeups(tasks, **kwargs):
-        if coalesced_wakeups and llm.calls == 2:
-            # Reproduce a busy event loop where data and timer wake together.
-            await asyncio.sleep(0.08)
-        return await real_wait(tasks, **kwargs)
+        nonlocal clock_ms
+        done, pending = await real_wait(tasks, **kwargs)
+        if not done:
+            if tool_started.is_set() and not release_tool.is_set():
+                tool_waits.append(kwargs["timeout"])
+                assert kwargs["timeout"] == pytest.approx(0.005)
+            if llm.calls == 2:
+                assert kwargs["timeout"] <= 0.005 + 1e-9
+            # Advance the observed liveness clocks, not real wall time. Hold
+            # the tool until its heartbeat is consumed and first observe a
+            # provider heartbeat before modeling a delayed/coalesced wakeup.
+            delayed_provider = coalesced_wakeups and llm.calls == 2 and provider_wait_seen
+            clock_ms += 80 if delayed_provider else 5
+        return done, pending
 
     monkeypatch.setattr(asyncio, "wait", wait_with_coalesced_wakeups)
     event_stream = run_agent_loop(
@@ -462,7 +488,22 @@ async def test_runtime_core_facade_reads_monkeypatched_timing_defaults(
     monkeypatch.setattr(core, "TOOL_ACTIVITY_INTERVAL_SECONDS", 0.005)
     monkeypatch.setattr(core, "LLM_PROVIDER_STALE_SECONDS", 0.025)
 
-    events = [event async for event in event_stream]
+    async def collect_events():
+        nonlocal provider_wait_seen
+        events = []
+        async for event in event_stream:
+            events.append(event)
+            if isinstance(event, LLMActivityEvent):
+                if event.payload.get("phase") == "tool_running":
+                    release_tool.set()
+                elif event.payload.get("phase") == "provider_wait" and llm.calls == 2:
+                    provider_wait_seen = True
+        return events
+
+    try:
+        events = await asyncio.wait_for(collect_events(), 5)
+    finally:
+        release_tool.set()
 
     activity_phases = {
         event.payload.get("phase")
@@ -474,7 +515,12 @@ async def test_runtime_core_facade_reads_monkeypatched_timing_defaults(
     )
 
     assert {"provider_wait", "tool_running"} <= activity_phases
+    assert tool_waits
     assert llm.calls == 3
+    if coalesced_wakeups:
+        assert llm.stale_elapsed == pytest.approx(0.085)
+    else:
+        assert 0.025 - 1e-9 <= llm.stale_elapsed <= 0.030 + 1e-9
     assert visible_content == "recovered"
 
 

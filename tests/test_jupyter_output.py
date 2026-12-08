@@ -199,16 +199,53 @@ def test_capture_memory_does_not_grow_with_total_stream_size(tmp_path):
             tracemalloc.stop()
 
 
-async def test_real_kernel_large_print_is_recoverable_and_next_call_keeps_state(tmp_path, monkeypatch):
+async def test_real_kernel_large_print_is_recoverable_and_next_call_keeps_state(
+    tmp_path, tmp_path_factory, monkeypatch,
+):
     import sys
+    import time
 
     from box_agent.tools.engine.artifact_results import _snapshot_workspace
     from box_agent.tools.file.read_tool import ReadTool
+    from box_agent.tools import jupyter_tool
     from box_agent.tools.jupyter_tool import JupyterSandboxTool, SandboxEnvironment
+
+    state_dir = tmp_path_factory.mktemp("output-kernel-state")
+    monkeypatch.setattr(jupyter_tool, "SANDBOX_BASE_DIR", state_dir / "sandbox")
+    monkeypatch.setattr(jupyter_tool, "RUNTIME_PACKAGES_DIR", state_dir / "packages")
+    monkeypatch.setattr(JupyterSandboxTool, "_sessions", {})
+    monkeypatch.setattr(JupyterSandboxTool, "_retired_sessions", {})
+    monkeypatch.setattr(JupyterSandboxTool, "_sandbox_env", None)
+    monkeypatch.setattr(JupyterSandboxTool, "_sandbox_env_key", None)
 
     async def skip_default_package_verification(self, on_progress=None):
         pass
 
+    execute = JupyterKernelSession.execute
+    started = time.monotonic()
+    execution_count = 0
+
+    def execute_with_diagnostics(self, code, timeout=60):
+        nonlocal execution_count
+        phase = "setup" if execution_count == 0 else f"execution-{execution_count}"
+        execution_count += 1
+        print(f"output-kernel: {phase} start at {time.monotonic() - started:.3f}s",
+              file=sys.stderr, flush=True)
+        if phase == "setup":
+            # Keep the real setup and its 30-second deadline. A cold-font or
+            # other kernel stall should leave a stack before that deadline.
+            assert timeout == 30
+            code = (
+                "import faulthandler, sys\n"
+                "faulthandler.dump_traceback_later(25, file=sys.__stderr__)\n"
+                + code + "\nfaulthandler.cancel_dump_traceback_later()\n"
+            )
+        result = execute(self, code, timeout)
+        print(f"output-kernel: {phase} end at {time.monotonic() - started:.3f}s; "
+              f"error={result[2]!r}; alive={self.is_alive()}", file=sys.stderr, flush=True)
+        return result
+
+    monkeypatch.setattr(JupyterKernelSession, "execute", execute_with_diagnostics)
     # Use the test runner's existing interpreter/ipykernel; do not install or
     # prepare a user runtime as part of this source-level integration test.
     monkeypatch.setattr(SandboxEnvironment, "_verify_packages", skip_default_package_verification)
@@ -216,6 +253,7 @@ async def test_real_kernel_large_print_is_recoverable_and_next_call_keeps_state(
         workspace_dir=str(tmp_path), runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable},
         process_owner_id="output-regression",
     )
+    assert tool._get_sandbox_env().base_dir == state_dir / "sandbox"
     try:
         result = await tool.execute(
             "counter = 17\nprint('HEAD\\n' + '中文\\\\x00\\n' * 400000 + 'TAIL')",
@@ -252,3 +290,4 @@ async def test_real_kernel_large_print_is_recoverable_and_next_call_keeps_state(
         assert [event.filename for event in events] == ["report.pdf"]
     finally:
         await tool.shutdown_owned_sessions()
+    assert not tool._sessions and not tool._retired_sessions

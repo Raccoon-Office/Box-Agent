@@ -1,6 +1,7 @@
 """Exercise the four material CLIs with a legacy stdout and an offline provider."""
 
 import base64
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -9,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 from threading import Thread
+from urllib.parse import urlsplit
 
 from PIL import Image
 import pytest
@@ -37,10 +39,22 @@ def local_provider():
             self.wfile.write(png.getvalue())
 
         def do_POST(self):
+            # Drain the request before closing an HTTP/1.0 response. An unread
+            # body can turn the close into a reset, even after a logged 200.
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length < 0:
+                    raise ValueError("Negative content length")
+                json.loads(self.rfile.read(length))
+            except ValueError:
+                self.send_error(400, "Invalid JSON body")
+                return
+            payload = json.dumps(responses[self.path]).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
-            self.wfile.write(json.dumps(responses[self.path]).encode("utf-8"))
+            self.wfile.write(payload)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
@@ -50,6 +64,20 @@ def local_provider():
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_local_provider_rejects_incomplete_json_body(local_provider):
+    service, _ = local_provider
+    address = urlsplit(service)
+    connection = HTTPConnection(address.hostname, address.port, timeout=5)
+    try:
+        connection.request("POST", "/images", body=b'{"q":',
+                           headers={"Content-Type": "application/json"})
+        response = connection.getresponse()
+        response.read()
+        assert response.status == 400
+    finally:
+        connection.close()
 
 
 @pytest.mark.parametrize("tool", ["web_search", "image_search", "image_generate", "fetch_image"])
