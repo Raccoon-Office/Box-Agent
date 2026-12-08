@@ -44,10 +44,10 @@ TOOL_NAMES = {
 }
 CAPABILITY_GROUPS = {"session.history", "session.execute", "artifact.upload"}
 GRANT_REQUIREMENTS = {
-    "session.list": ("view", "session.history"),
-    "session.read": ("view", "session.history"),
-    "session.get_turn": ("view", "session.execute"),
-    "session.wait": ("view", "session.execute"),
+    "session.list": ("execute", "session.history"),
+    "session.read": ("execute", "session.history"),
+    "session.get_turn": ("execute", "session.execute"),
+    "session.wait": ("execute", "session.execute"),
     "session.start": ("execute", "session.execute"),
     "session.send": ("execute", "session.execute"),
     "session.cancel": ("execute", "session.execute"),
@@ -949,7 +949,7 @@ class DeviceDelegations:
         def denied(message: str) -> RequestError:
             return RequestError(-32003, message, {"deviceId": device_id, "permission": permission, "delivery": "not_sent"})
 
-        def inspect(row: dict[str, Any], *, confirm: bool = False) -> tuple[bool, str]:
+        def inspect(row: dict[str, Any]) -> tuple[bool, str]:
             check_turn()
             if row.get("online") is False:
                 raise RequestError(-32004, "DEVICE_OFFLINE", {"deviceId": device_id, "delivery": "not_sent"})
@@ -963,14 +963,11 @@ class DeviceDelegations:
             if not isinstance(grants, dict) or type(grants.get(permission)) is not bool:
                 raise ValueError("DEVICE_AUTHORIZATION_UNAVAILABLE")
             name = row.get("deviceName")
-            allowed = grants[permission]
-            if permission == "execute" and (confirm or "view" in grants):
-                allowed = allowed and grants.get("view") is True
-            return allowed, name if isinstance(name, str) and name.strip() else device_id
+            return grants[permission], name if isinstance(name, str) and name.strip() else device_id
 
-        async def read(*, confirm: bool = False) -> tuple[bool, str]:
+        async def read() -> tuple[bool, str]:
             row = await self._grant_device(device_id, asyncio.get_running_loop().time() + RPC_TIMEOUT_SECONDS)
-            return inspect(row, confirm=confirm)
+            return inspect(row)
 
         async with self._grant_locks.setdefault(device_id, asyncio.Lock()):
             check_turn()
@@ -993,12 +990,10 @@ class DeviceDelegations:
                 finally:
                     self._grant_cards.pop(card, None)
                 check_turn()
-                granted, _ = await read(confirm=True)
+                granted, _ = await read()
                 if not granted:
                     raise denied("DEVICE_GRANT_NOT_APPLIED")
             self._used_grants.add(key)
-            if permission == "execute":
-                self._used_grants.add((device_id, "view"))
 
     async def start(self, device_id: str, instruction: str, *,
                     session_id: str | None = None, artifact_delivery: str | None = None,
@@ -1826,12 +1821,12 @@ class DeviceTool(Tool):
         )
         return {
             "list": (
-                "Discover registered device names, online state, capabilities and view/execute authorization. "
+                "Discover registered device names, online state, capabilities and execute authorization. "
                 "Select by the exact deviceName. isCurrent marks the desktop that submitted this prompt. "
                 "Older directories may return only deviceId. "
                 "Follow nextCursor for more devices."
             ),
-            "session.list": "List device session history with cursor pagination; the host can request view access.",
+            "session.list": "List device session history with cursor pagination; the host can request execute access.",
             "session.read": "Read one page of authorized device session messages; follow nextCursor for remaining history.",
             "session.start": (
                 "Start a task on a device and return acceptance immediately. First use device_list to discover "

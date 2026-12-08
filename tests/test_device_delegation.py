@@ -48,7 +48,7 @@ async def test_cloud_expert_turn_uses_current_device_and_reuses_child_session(tm
             requests.append((method, payload))
             if payload["operation"] == "list":
                 return {"devices": [{"deviceId": "current-device", "online": True,
-                         "authorization": {"execute": True, "view": True},
+                         "authorization": {"execute": True},
                          "capabilities": ["session.execute", "session.history"]}]}
             assert payload["deviceId"] == "current-device"
             if payload["operation"] == "session.wait":
@@ -131,7 +131,7 @@ async def test_cloud_expert_waits_without_spinning_on_local_interaction(tmp_path
             nonlocal waits
             if payload["operation"] == "list":
                 return {"devices": [{"deviceId": "d", "online": True,
-                         "authorization": {"execute": True, "view": True},
+                         "authorization": {"execute": True},
                          "capabilities": ["session.execute", "session.history"]}]}
             if payload["operation"] == "session.wait":
                 waits += 1
@@ -222,7 +222,7 @@ async def test_cloud_expert_waits_for_local_terminal_result(tmp_path, status):
         async def ext_method(self, method, payload):
             if payload["operation"] == "list":
                 return {"devices": [{"deviceId": "d", "online": True,
-                         "authorization": {"execute": True, "view": True},
+                         "authorization": {"execute": True},
                          "capabilities": ["session.execute", "session.history"]}]}
             if payload["operation"] == "session.wait":
                 waits.append(payload)
@@ -274,23 +274,26 @@ async def test_cloud_expert_waits_for_local_terminal_result(tmp_path, status):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome,expected", [
     ("decline", "DEVICE_PERMISSION_DENIED"), ("uncommitted", "DEVICE_GRANT_NOT_APPLIED"),
-    ("execute_without_view", "DEVICE_GRANT_NOT_APPLIED"), ("offline", "DEVICE_OFFLINE"),
+    ("granted", None), ("offline", "DEVICE_OFFLINE"),
     ("unsupported", "DEVICE_CAPABILITY_UNAVAILABLE"),
 ])
-async def test_missing_device_grant_never_dispatches_or_reprompts_on_retry(outcome, expected):
+async def test_device_execute_grant_controls_dispatch_without_reprompting_on_rejection(outcome, expected):
     calls, cards = [], []
     row = {"deviceId": "d", "online": outcome != "offline",
            "capabilities": [] if outcome == "unsupported" else ["session.execute"],
-           "authorization": {"execute": False, "view": False}}
+           "authorization": {"execute": False}}
 
     async def request(method, payload):
         calls.append(payload["operation"])
+        if payload["operation"] == "session.send":
+            assert outcome == "granted"
+            return {"deviceId": "d", "sessionId": "s", "turnId": "child", "status": "accepted"}
         assert payload["operation"] == "list"
         return {"devices": [row]}
 
     async def approve(device, name, permission):
         cards.append((device, permission))
-        if outcome == "execute_without_view":
+        if outcome == "granted":
             row["authorization"]["execute"] = True
         return outcome != "decline"
 
@@ -299,14 +302,17 @@ async def test_missing_device_grant_never_dispatches_or_reprompts_on_retry(outco
     tool = DeviceTool(broker, "session.send")
     args = {"deviceId": "d", "sessionId": "s", "instruction": "continue"}
     result = await tool.invoke(args)
-    assert not result.success and expected in result.error
-    assert not (await tool.invoke(args)).success
+    if outcome == "granted":
+        assert result.success
+    else:
+        assert not result.success and expected in result.error
+        assert not (await tool.invoke(args)).success
     assert cards == ([] if outcome in {"offline", "unsupported"} else [("d", "execute")])
-    assert set(calls) == {"list"}
+    assert set(calls) == ({"list", "session.send"} if outcome == "granted" else {"list"})
 
 
 @pytest.mark.asyncio
-async def test_parallel_history_reads_share_one_view_grant_for_the_exact_paginated_device():
+async def test_parallel_history_reads_share_one_execute_grant_for_the_exact_paginated_device():
     cards, reads = [], []
     granted = False
 
@@ -315,7 +321,7 @@ async def test_parallel_history_reads_share_one_view_grant_for_the_exact_paginat
             if "cursor" not in payload["args"]:
                 return {"devices": [], "nextCursor": "page2"}
             return {"devices": [{"deviceId": "A", "deviceName": "Work", "online": True,
-                                 "authorization": {"view": granted, "execute": False},
+                                 "authorization": {"execute": granted},
                                  "capabilities": ["session.history"]}]}
         assert payload["deviceId"] == "A" and payload["operation"] == "session.read"
         reads.append(payload["args"]["sessionId"])
@@ -333,10 +339,42 @@ async def test_parallel_history_reads_share_one_view_grant_for_the_exact_paginat
     results = await asyncio.gather(*(DeviceTool(broker, "session.read").invoke(
         {"deviceId": "A", "sessionId": session}) for session in ("s1", "s2")))
     assert all(result.success for result in results)
-    assert cards == [("A", "Work", "view")] and reads == ["s1", "s2"]
+    assert cards == [("A", "Work", "execute")] and reads == ["s1", "s2"]
     granted = False
     assert not (await DeviceTool(broker, "session.read").invoke({"deviceId": "A", "sessionId": "s3"})).success
     assert len(cards) == 1 and len(reads) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation,capability", [
+    ("session.list", "session.history"),
+    ("session.read", "session.history"),
+    ("session.get_turn", "session.execute"),
+    ("session.wait", "session.execute"),
+])
+async def test_device_reads_require_execute_and_reject_new_reads_after_revocation(operation, capability):
+    row = {"deviceId": "d", "online": True, "capabilities": [capability],
+           "authorization": {"execute": True}}
+    cards = []
+
+    async def request(method, payload):
+        assert payload["operation"] == "list"
+        return {"devices": [row]}
+
+    async def approve(device, name, permission):
+        cards.append(permission)
+        return False
+
+    broker = DeviceDelegations("parent", request, lambda: "turn")
+    broker.bind_grant_turn("turn", "d", approve)
+    await broker.check_grant(operation, "d")
+    assert not cards
+
+    row["authorization"]["execute"] = False
+    with pytest.raises(RequestError) as denied:
+        await broker.check_grant(operation, "d")
+    assert denied.value.data == {"deviceId": "d", "permission": "execute", "delivery": "not_sent"}
+    assert not cards
 
 
 @pytest.mark.asyncio
@@ -1154,7 +1192,7 @@ async def test_stdio_parent_emits_id_bearing_device_request_and_acknowledges_eve
             await send({"id": card["id"], "result": {"outcome": {"outcome": "selected", "optionId": "grant"}}})
             verified = await until(lambda m: m.get("method") == "_device/request")
             assert verified["params"]["operation"] == "list"
-            directory["devices"][0]["authorization"] = {"execute": True, "view": True}
+            directory["devices"][0]["authorization"] = {"execute": True}
             await send({"id": verified["id"], "result": directory})
         request = await until(lambda m: m.get("method") == "_device/request")
         assert "id" in request
@@ -1284,7 +1322,7 @@ async def test_events_before_acceptance_preserve_terminal_state_and_reject_late_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation,arguments,response", [
-    ("list", {"cursor": "page-1", "limit": 2}, {"devices": [{"deviceId": "view-only", "online": False, "capabilities": ["session.history"], "authorization": {"view": True, "execute": False}}], "nextCursor": "page-2"}),
+    ("list", {"cursor": "page-1", "limit": 2}, {"devices": [{"deviceId": "history-only", "online": False, "capabilities": ["session.history"], "authorization": {"execute": False}}], "nextCursor": "page-2"}),
     ("session.list", {"deviceId": "d", "cursor": "p1", "limit": 1}, {"sessions": [{"sessionId": "s", "title": "authorized", "workspaceDir": "/original", "status": "idle"}], "nextCursor": "p2"}),
     ("session.read", {"deviceId": "d", "sessionId": "s", "limit": 1}, {"sessionId": "s", "messages": [{"role": "user", "content": "hello", "turnId": "t"}], "nextCursor": "p2"}),
     ("session.get_turn", target(), {**target(), "status": "running", "deviceOnline": True, "source": "device", "observedAt": "2026-11-18T10:00:00Z", "seq": 1}),
