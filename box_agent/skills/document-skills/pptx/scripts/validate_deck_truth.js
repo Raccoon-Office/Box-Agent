@@ -482,6 +482,62 @@ function isSourceSemanticPerformanceParaphrase(text, sourceFacts) {
   });
 }
 
+// Increase/decrease wording. A number-anchored paraphrase must keep the
+// fact's direction: "同比提升0.27小时" restates "同比约增0.27小时".
+const PERFORMANCE_DIRECTION_GROUPS = Object.freeze([
+  /增|扩大|翻倍|提升|提高|上升|growth|grew|increase|improved|rose/i,
+  /降|减|缩短|节省|下滑|decrease|saved|reduced|fell/i,
+]);
+
+function performanceDirectionIndexes(text) {
+  return PERFORMANCE_DIRECTION_GROUPS
+    .map((pattern, index) => pattern.test(String(text || "")) ? index : -1)
+    .filter(index => index >= 0);
+}
+
+function isDistinctiveClaimNumber(token) {
+  if (token.endsWith("%") || token.includes(".")) return true;
+  const numeric = Number(token);
+  return Number.isFinite(numeric) && numeric > 31 && !CALENDAR_YEAR_TOKEN_RE.test(token);
+}
+
+// A short result restatement whose numbers all come from one fact, with the
+// same direction and at least one shared topic word besides that direction,
+// is that fact reworded, not a new performance claim.
+function isNumberAnchoredPerformanceParaphrase(text, facts) {
+  if (SOURCE_ONLY_PERFORMANCE_RE.test(text)) return false;
+  const tokens = numberTokens(text);
+  if (!tokens.some(isDistinctiveClaimNumber)) return false;
+  const directions = performanceDirectionIndexes(text);
+  if (!directions.length) return false;
+  const candidateTokens = [...researchSemanticTokens(text)]
+    .filter(token => !performanceDirectionIndexes(token).length);
+  return facts.some(fact => {
+    if (!tokens.every(token => isNumberSourceBacked(token, [fact]))) return false;
+    const factDirections = new Set(performanceDirectionIndexes(fact));
+    if (!directions.every(direction => factDirections.has(direction))) return false;
+    const factTokens = researchSemanticTokens(fact);
+    return candidateTokens.some(token => factTokens.has(token));
+  });
+}
+
+function performanceClauses(text) {
+  return String(text || "")
+    .split(/[。！？!?；;]+/u)
+    .map(clause => clause.trim())
+    .filter(Boolean);
+}
+
+// "12月" in "政策截至12月" is a date, not a measured value.
+function isCalendarMonthToken(text, token) {
+  const numeric = Number(token);
+  if (!Number.isInteger(numeric) || numeric < 1 || numeric > 12 || token.endsWith("%")) return false;
+  const value = String(text || "").normalize("NFKC");
+  const occurrences = value.match(new RegExp(`(?<![\\d.])0?${numeric}(?![\\d.])`, "g")) || [];
+  const months = value.match(new RegExp(`(?<![\\d.])0?${numeric}\\s*月`, "g")) || [];
+  return occurrences.length > 0 && occurrences.length === months.length;
+}
+
 function requireStrictSourceBacked(value, fieldPath, normalizedSources, issues) {
   if (typeof value !== "string" || isHonestPlaceholder(value)) return;
   if (!isSourceBacked(value, normalizedSources)) {
@@ -1375,6 +1431,7 @@ function validateSourceBoundDeck(deck) {
         if (
           !sourceBackedNumber
           && !assumptionBackedNumber
+          && !isCalendarMonthToken(entry.text, token)
           && !isStructuralNumber(
             entry,
             token,
@@ -1402,10 +1459,21 @@ function validateSourceBoundDeck(deck) {
         && isSourceSemanticPerformanceParaphrase(entry.text, sourceFacts);
       const assumptionBackedPerformance = hasDisclosedAuthorizedAssumptions
         && !SOURCE_ONLY_PERFORMANCE_RE.test(entry.text);
+      const isPerformanceTextBacked = text => isSourceBacked(text, normalizedSources)
+        || isResearchBacked(text, slideResearchFacts)
+        || (!strictSourceOnly && isNumberAnchoredPerformanceParaphrase(text, claimFacts));
+      // A caveat clause such as "累计规模不能替代项目回报" needs no source;
+      // only the clauses that state a result do.
+      const clauses = performanceClauses(entry.text);
+      const clauseBackedPerformance = clauses.length > 1 && clauses.every(clause =>
+        !PERFORMANCE_RE.test(clause)
+        || isNegatedPerformanceClaim(clause)
+        || isPerformanceTextBacked(clause)
+      );
       if (
         requiresPerformanceBacking(entry.text)
-        && !isSourceBacked(entry.text, normalizedSources)
-        && !isResearchBacked(entry.text, slideResearchFacts)
+        && !isPerformanceTextBacked(entry.text)
+        && !clauseBackedPerformance
         && !shortConceptBacked
         && !semanticSourceBackedPerformance
         && !assumptionBackedPerformance
