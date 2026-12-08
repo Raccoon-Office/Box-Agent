@@ -47,10 +47,12 @@ Skill 不能通过该协议注入自定义 UI。
 默认项并申请 15-30 秒超时。只有没有明确安全默认项或涉及敏感决策时才保持纯人工选择。
 “技术上可执行”本身不足以自动提交，默认路径还必须低风险、可回退并保持用户意图。
 
-## 无界面的 ACP 自动默认模式
+## ACP 默认自动采用安全默认项
 
-评测执行器等不提供交互界面的宿主，可以在创建会话时显式启用自动默认模式。
-先确认 `initialize._meta.user_decision_defaults.versions` 包含 `1`，再发送：
+ACP 新建、重新绑定和跨进程恢复会话时，默认使用 `auto_default`，
+无需宿主传参、点击 UI 或补发确认文本。`initialize._meta.user_decision_defaults.versions`
+包含 `1` 表示支持该能力；旧 runtime 需要更新才能使用此默认行为。
+需要保留确认卡和宿主倒计时的客户端，应在创建或恢复会话时显式指定 `interactive`：
 
 ```json
 {
@@ -58,16 +60,16 @@ Skill 不能通过该协议注入自定义 UI。
   "params": {
     "cwd": "/absolute/workspace",
     "mcpServers": [],
-    "_meta": {"user_decision_mode": "auto_default"}
+    "_meta": {"user_decision_mode": "interactive"}
   }
 }
 ```
 
 请求提供该字段时，创建回执返回实际采用的 `_meta.user_decision_mode`；
-值为 `auto_default` 才代表已启用。未提供字段的旧宿主保持原回执格式。
-省略、未知或类型错误的值均保持 `interactive`；普通客户端默认不变。
-该模式是会话级配置，不接受通过 `session/prompt` 临时开启。重新绑定或跨进程恢复会话时，
-宿主仍需明确提供该配置；未提供时恢复为交互模式。
+省略时采用 `auto_default`，并保持原回执格式。显式 `auto_default` 也被接受；
+未知或类型错误的值降级为 `interactive`，轻量 `utility` 会话不启用自动决策。
+该模式是会话级配置，不接受通过 `session/prompt` 临时切换。恢复时使用本次请求的配置，
+不继承上次的显式选择；需要交互的宿主必须在恢复请求中继续指定 `interactive`。
 
 启用后，`request_user_decision` 仅对 `autoSubmit.allowed=true` 且默认选项有效的请求，
 立即在当前执行轮次采用默认项，不等待真实倒计时、不需要点击或补发文本。
@@ -79,7 +81,7 @@ Skill 不能通过该协议注入自定义 UI。
 没有默认项、未申请超时、用户要求亲自确认而省略安全声明、或运行时拒绝自动提交时，
 仍返回 `waiting_for_user`。该模式不启用 CLI 的“由模型自选”回退，也不影响缺必要信息、
 权限、收费、发布、删除等等待；取消仍由原 ACP 取消流程处理。
-`autoApprovePlan` 等计划审批开关不启用此模式。是否完成仍以实际执行回执为准，
+`autoApprovePlan` 等计划审批开关不控制此模式。是否完成仍以实际执行回执为准，
 自动选择不代表 PPTX 已生成或验收通过。
 
 ## 宿主回传

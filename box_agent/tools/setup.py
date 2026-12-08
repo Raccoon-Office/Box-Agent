@@ -718,9 +718,9 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
         bypass_dangerous_command_approval: Skip dangerous-command approval for
             an explicitly trusted full-access session.
         session_mode: Optional mode used to expose mode-specific tools.
-        auto_resolve_decisions: If True, no host renders decision cards, so
-            ``request_user_decision`` submits policy-allowed timeout defaults
-            in-turn instead of ending the run.
+        auto_resolve_decisions: If True, ``request_user_decision`` submits
+            policy-allowed timeout defaults in-turn instead of ending the run
+            to wait for host interaction.
         skill_entry: Session profile (``"cli"``, ``"acp"``, ...). Only
             ``"cli"`` changes Skill script behavior; see
             ``build_skill_execution_env``.

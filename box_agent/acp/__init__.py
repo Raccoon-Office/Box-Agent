@@ -2553,7 +2553,7 @@ class BoxACPAgent:
         require_plan_approval = False
         initial_goal_request: dict[str, Any] | None = None
         follow_up_suggestions_enabled = False
-        auto_resolve_decisions = False
+        auto_resolve_decisions = True
         skillhub_search_enabled = False
         skillhub_install_enabled = False
         runtime_environment_enabled = False
@@ -2584,7 +2584,7 @@ class BoxACPAgent:
             )
             utility = bool(meta.get("utility", False))
             auto_resolve_decisions = (
-                not utility and meta.get("user_decision_mode") == "auto_default"
+                not utility and meta.get("user_decision_mode", "auto_default") == "auto_default"
             )
             raccoon_thinking_level = meta.get("raccoon_thinking_level")
             if utility:

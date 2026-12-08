@@ -1,4 +1,4 @@
-"""ACP hosts may explicitly opt into policy-approved defaults without a UI."""
+"""ACP uses policy-approved defaults unless the host requests interaction."""
 
 import asyncio
 import json
@@ -87,15 +87,19 @@ def decisions(conn):
 
 
 @pytest.mark.asyncio
-async def test_auto_default_acp_completes_both_choices_in_one_prompt(tmp_path):
+@pytest.mark.parametrize("meta", [None, {}, {"autoApprovePlan": True},
+                                   {"user_decision_mode": "auto_default"}])
+async def test_acp_completes_both_choices_in_one_prompt_by_default(tmp_path, meta):
     host, conn, model = make_host(tmp_path)
     try:
         initialized = await host.initialize(protocol_version=1)
-        session = await new_session(host, {"user_decision_mode": "auto_default"})
+        session = (await host.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta=None)))
+                   if meta is None else await new_session(host, meta))
         response = await prompt(host, session.sessionId)
         assert response.field_meta["runStatus"] == "completed"
         assert initialized.field_meta["user_decision_defaults"]["versions"] == [1]
-        assert session.field_meta["user_decision_mode"] == "auto_default"
+        if meta and "user_decision_mode" in meta:
+            assert session.field_meta["user_decision_mode"] == "auto_default"
         assert len(model.requests) == 4
         resolved = {item["decisionKind"]: item for item in decisions(conn)}
         assert set(resolved) == {"presentation_mode", "outline_confirmation"}
@@ -109,10 +113,11 @@ async def test_auto_default_acp_completes_both_choices_in_one_prompt(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("meta", [{}, {"autoApprovePlan": True},
+@pytest.mark.parametrize("meta", [
     {"user_decision_mode": "interactive"}, {"user_decision_mode": "unknown"},
-    {"user_decision_mode": True}, {"user_decision_mode": {"mode": "auto_default"}}])
-async def test_acp_keeps_interactive_decisions_unless_explicitly_enabled(tmp_path, meta):
+    {"user_decision_mode": None}, {"user_decision_mode": True},
+    {"user_decision_mode": {"mode": "auto_default"}}])
+async def test_acp_keeps_explicit_interaction_and_invalid_modes_interactive(tmp_path, meta):
     host, conn, model = make_host(tmp_path)
     try:
         session = await new_session(host, meta)
@@ -137,7 +142,7 @@ async def test_acp_keeps_interactive_decisions_unless_explicitly_enabled(tmp_pat
 async def test_auto_default_acp_still_waits_without_a_policy_allowed_default(tmp_path, overrides):
     host, conn, model = make_host(tmp_path, DecisionWorkflowLLM(overrides))
     try:
-        session = await new_session(host, {"user_decision_mode": "auto_default"})
+        session = await new_session(host, {})
         response = await prompt(host, session.sessionId)
         assert response.field_meta["runStatus"] == "waiting_for_user"
         assert len(model.requests) == 2
@@ -161,22 +166,23 @@ async def test_real_stdio_auto_defaults_preserve_manual_waits_and_cancellation()
         try:
             initialized = await probe.initialize()
             assert initialized["_meta"]["user_decision_defaults"]["versions"] == [1]
-            interactive = await probe.session_new(cwd=str(cwd), meta={"session_id": "interactive"})
+            interactive = await probe.session_new(cwd=str(cwd),
+                meta={"session_id": "interactive", "user_decision_mode": "interactive"})
             automatic = await probe.session_new(cwd=str(cwd),
-                meta={"session_id": "automatic", "user_decision_mode": "auto_default"})
+                meta={"session_id": "automatic"})
             waiting = await probe.session_prompt(interactive, "fixture:decision_defaults")
             assert waiting["_meta"]["runStatus"] == "waiting_for_user"
             completed = await probe.session_prompt(automatic, "fixture:decision_defaults")
             assert completed["_meta"]["runStatus"] == "completed"
             manual = await probe.session_new(cwd=str(cwd),
-                meta={"session_id": "manual", "user_decision_mode": "auto_default"})
+                meta={"session_id": "manual"})
             waiting = await probe.session_prompt(manual, "fixture:decision_manual")
             assert waiting["_meta"]["runStatus"] == "waiting_for_user"
             results = [json.loads(line) for line in (root / "results.jsonl").read_text().splitlines()]
             assert [result["executions"] for result in results] == [[],
                 [{"tool": "fixture_count", "n": 2}], []]
             cancellable = await probe.session_new(cwd=str(cwd),
-                meta={"session_id": "cancellable", "user_decision_mode": "auto_default"})
+                meta={"session_id": "cancellable"})
             running = asyncio.create_task(probe.session_prompt(cancellable, "fixture:decision_cancel"))
 
             async def wait_until_both_defaults_resolved():
@@ -188,7 +194,7 @@ async def test_real_stdio_auto_defaults_preserve_manual_waits_and_cancellation()
             cancelled = await running
             assert cancelled["stopReason"] == "cancelled"
             peer = await probe.session_new(cwd=str(cwd),
-                meta={"session_id": "after-cancel", "user_decision_mode": "auto_default"})
+                meta={"session_id": "after-cancel"})
             completed = await probe.session_prompt(peer, "fixture:decision_defaults")
             assert completed["_meta"]["runStatus"] == "completed"
             results = [json.loads(line) for line in (root / "results.jsonl").read_text().splitlines()]
@@ -198,20 +204,24 @@ async def test_real_stdio_auto_defaults_preserve_manual_waits_and_cancellation()
 
 
 @pytest.mark.asyncio
-async def test_rebinding_requires_the_host_to_explicitly_enable_defaults_again(tmp_path):
+@pytest.mark.parametrize("restore_method", ["resume_session", "load_session"])
+async def test_rebinding_uses_auto_defaults_unless_interaction_is_requested(tmp_path, restore_method):
     host, conn, model = make_host(tmp_path)
     try:
-        session = await new_session(host, {"session_id": "rebind", "user_decision_mode": "auto_default"})
+        session = await new_session(host, {"session_id": "rebind"})
         assert (await prompt(host, session.sessionId)).field_meta["runStatus"] == "completed"
-        restored = await host.resume_session(cwd=str(tmp_path), session_id=session.sessionId)
-        assert restored.field_meta.get("user_decision_mode", "interactive") == "interactive"
+        restore = getattr(host, restore_method)
+        await restore(cwd=str(tmp_path), session_id=session.sessionId)
         model.prefix = "resumed-"
+        assert (await prompt(host, session.sessionId)).field_meta["runStatus"] == "completed"
+        restored = await restore(cwd=str(tmp_path), session_id=session.sessionId,
+                                 user_decision_mode="interactive")
+        assert restored.field_meta["user_decision_mode"] == "interactive"
+        model.prefix = "interactive-"
         assert (await prompt(host, session.sessionId)).field_meta["runStatus"] == "waiting_for_user"
         assert decisions(conn)[-1]["status"] == "waiting"
-        restored = await host.resume_session(cwd=str(tmp_path), session_id=session.sessionId,
-                                             user_decision_mode="auto_default")
-        assert restored.field_meta["user_decision_mode"] == "auto_default"
-        model.prefix = "enabled-"
+        await restore(cwd=str(tmp_path), session_id=session.sessionId)
+        model.prefix = "default-"
         assert (await prompt(host, session.sessionId)).field_meta["runStatus"] == "completed"
     finally:
         await host.aclose()
@@ -228,7 +238,7 @@ async def test_auto_default_does_not_answer_missing_facts(tmp_path):
 
     host, conn, _ = make_host(tmp_path, MissingInputLLM())
     try:
-        session = await new_session(host, {"user_decision_mode": "auto_default"})
+        session = await new_session(host, {})
         assert (await prompt(host, session.sessionId)).field_meta["runStatus"] == "waiting_for_user"
         assert any(getattr(update.update, "rawOutput", {}).get("type") == "user_input_request"
                    for update in conn.updates if isinstance(getattr(update.update, "rawOutput", None), dict))

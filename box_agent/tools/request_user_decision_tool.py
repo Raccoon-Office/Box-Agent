@@ -60,7 +60,7 @@ class RequestUserDecisionTool(Tool):
         )
         if self._auto_resolve_defaults and self._defaults_only:
             unattended_policy = (
-                "response. This host opted into automatic defaults only: a policy-allowed "
+                "response. This session uses automatic defaults only: a policy-allowed "
                 "timeout default is submitted immediately in this turn; a missing or denied "
                 "default still waits for a person, never a model-selected alternative. "
             )
