@@ -783,6 +783,13 @@ design acceptance; use the existing HTML delivery procedure above for that case.
 Do not change route for convenience. Direct PPTX line geometry must use
 nonnegative width/height.
 
+For list edits, preserve existing parent-child relationships, nesting levels and
+relative order unless the user explicitly asks to change them. Insert a new
+same-level item after the target item's entire subtree, before the next item at
+the same or shallower level (or at the list end). Reopen the saved output and
+compare each original item's parent, level and relative order with the input;
+checking only that the new text exists and has matching indentation is insufficient.
+
 For optional Archify diagrams, read `references/archify-diagrams.md`; use its
 bundled runtime without installation. Its embedded diagram is an image. Keep
 `technical-diagram-v1` for editable nodes/edges in HTML; PPTX receives a scalable
