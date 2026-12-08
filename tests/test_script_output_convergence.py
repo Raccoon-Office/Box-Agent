@@ -1,0 +1,432 @@
+"""Script output provenance reaches repair guidance without stopping work."""
+
+from __future__ import annotations
+
+import asyncio
+from copy import deepcopy
+from dataclasses import replace
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from box_agent.core import run_agent_loop
+from box_agent.composition import compose_default_kernel_services
+from box_agent.events import ArtifactEvent, DoneEvent, ToolCallResult
+from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
+from box_agent.kernel.loop import AgentLoopKernel
+from box_agent.tools.base import Tool, ToolResult
+from box_agent.tools.engine.budget import ToolBudgetState
+from box_agent.tools.engine.convergence import file_signature
+from box_agent.tools.engine.engine import DefaultToolEngine
+from box_agent.tools.image_inspection_tool import ImageInspectionTool
+
+
+class ScriptedLLM:
+    model = "test-vision"
+    capabilities = {"image_input": True}
+    max_output_tokens = 1024
+
+    def __init__(self, responses):
+        self.responses = iter(responses)
+        self.requests = []
+
+    async def generate_stream(self, *, messages, **kwargs):
+        self.requests.append(deepcopy(messages))
+        response = next(self.responses)
+        if isinstance(response, (ToolCall, list)):
+            yield StreamEvent(type="finish", finish_reason="tool_calls",
+                              tool_calls=response if isinstance(response, list) else [response])
+        else:
+            yield StreamEvent(type="text", delta=response)
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+
+class ScriptTool(Tool):
+    """Execute a fixture generator and return ordinary stdout or owned output evidence."""
+
+    description = "Run the fixture generator."
+
+    def __init__(self, name, root, *, parallel_safe=False, handler=None):
+        self._name = name
+        self.root = root
+        self.parallel_safe = parallel_safe
+        self.handler = handler
+
+    @property
+    def name(self):
+        return self._name
+
+    @property
+    def parameters(self):
+        return {"type": "object", "properties": {
+            "version": {"type": "integer"}, "command": {"type": "string"}, "code": {"type": "string"},
+        }, "required": ["version"]}
+
+    async def execute(self, version, command=None, code=None):
+        if self.handler is not None:
+            return await self.handler(version)
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, str(self.root / "draw.py"), str(version),
+            cwd=self.root, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await process.communicate()
+        if process.returncode:
+            return ToolResult(success=False, error=stderr.decode() or "Generator failed.")
+        if self.name == "execute_code":
+            # Jupyter can retain the complete tool-owned stdout separately from
+            # its short model-visible result. Exercise that real discovery seam.
+            evidence = self.root / ".box-agent" / "stdout.txt"
+            evidence.parent.mkdir(exist_ok=True)
+            evidence.write_bytes(stdout)
+            result = ToolResult(success=True, content="Generator finished.")
+            result._artifact_evidence_files = (evidence,)
+            return result
+        return ToolResult(success=True, content=stdout.decode())
+
+
+def call(name, index, **arguments):
+    return ToolCall(id=f"{name}-{index}", type="function", function=FunctionCall(name=name, arguments=arguments))
+
+
+def budget():
+    return ToolBudgetState(tool_call_limits={}, max_tool_calls=None,
+                          max_delegated_tool_calls=None, search_files_empty_result_limit=3)
+
+
+async def run_with_engine(llm, tools, root, input_messages=None):
+    engine = DefaultToolEngine(tools=tools)
+    services = replace(compose_default_kernel_services({"llm": llm, "tools": tools}), tool_engine=engine)
+    events = [event async for event in AgentLoopKernel(
+        _services=services,
+        messages=input_messages or [Message(role="user", content="Run the fixture.")],
+        workspace_dir=str(root), max_steps=30,
+    ).run()]
+    return engine, events
+
+
+def write_generator(root):
+    (root / "draw.py").write_text(
+        "from pathlib import Path\nimport sys\nfrom PIL import Image\n"
+        "version = int(sys.argv[1])\n"
+        "if version >= 0:\n"
+        "    Image.new('RGB', (80, 60), (version * 20 % 256, 0, 0)).save('scheme.png')\n"
+        "print(Path('scheme.png').resolve())\n"
+        "if version == 99: raise SystemExit(1)\n"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["bash", "execute_code"])
+@pytest.mark.parametrize("parallel_safe", [False, True], ids=["serial", "parallel"])
+async def test_script_repairs_reach_next_request_and_work_can_continue(tmp_path, tool_name, parallel_safe):
+    write_generator(tmp_path)
+    responses = []
+    for version in range(6):
+        responses.extend([
+            call(tool_name, version, version=version),
+            call("inspect_images", version, image_paths=["scheme.png"], instruction="Check for missing content.", strategy="native"),
+        ])
+    responses.append("Delivered after the remaining corrections.")
+    llm = ScriptedLLM(responses)
+    inspector = ImageInspectionTool(llm, workspace_dir=str(tmp_path), native_supported=True)
+    events = [event async for event in run_agent_loop(
+        llm=llm, tools={tool_name: ScriptTool(tool_name, tmp_path, parallel_safe=parallel_safe),
+                        "inspect_images": inspector},
+        messages=[Message(role="user", content="Draw the fixture and correct concrete defects.")],
+        workspace_dir=str(tmp_path), max_steps=20,
+    )]
+
+    assert any(isinstance(event, ArtifactEvent) and event.rel_path == "scheme.png" for event in events)
+    first_guidance = next((index for index, request in enumerate(llm.requests)
+                           if any(isinstance(message.content, str) and "轮检验与修补" in message.content
+                                  for message in request)), None)
+    assert first_guidance is not None
+    assert first_guidance < len(llm.requests) - 2
+    results = [event for event in events if isinstance(event, ToolCallResult)]
+    assert len(results) == 12 and all(event.success for event in results)
+    assert events[-1].stop_reason == "end_turn"
+    assert any(isinstance(event, DoneEvent) and "remaining corrections" in event.final_content for event in events)
+
+
+def test_inspecting_an_unattributed_new_image_does_not_make_it_a_user_input(tmp_path):
+    state = budget()
+    state.sync_user_messages([], workspace_dir=str(tmp_path))
+    image = tmp_path / "new-image.png"
+    image.write_bytes(b"new file; no producer evidence")
+    state.observe_completed_call("inspect_images", {"image_paths": [str(image)]},
+                                 SimpleNamespace(success=True), workspace_dir=str(tmp_path))
+    assert str(image) not in state.known_input_paths
+    assert str(image) not in state.generated_paths
+    assert not state.deliverable_verified_since_write
+
+
+def test_genuine_user_image_remains_protected(tmp_path):
+    state = budget()
+    image = tmp_path / "reference.png"
+    image.write_bytes(b"user image")
+    state.sync_user_messages([Message(role="user", content=f"Analyze {image}")], workspace_dir=str(tmp_path))
+    for _ in range(6):
+        state.observe_completed_call("inspect_images", {"image_paths": [str(image)]},
+                                     SimpleNamespace(success=True), workspace_dir=str(tmp_path))
+    assert str(image) in state.known_input_paths
+    assert not state.deliverable_verified_since_write
+    assert not state.pending_deliverable_guidance
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel_safe", [False, True], ids=["serial", "parallel"])
+async def test_printing_an_unchanged_input_path_does_not_claim_a_write(tmp_path, parallel_safe):
+    image = tmp_path / "reference.png"
+    image.write_bytes(b"original input")
+
+    async def reference(version):
+        return ToolResult(success=True, content="[reference.png]")
+
+    llm = ScriptedLLM([call("bash", index, version=index) for index in range(4)] + ["Done."])
+    engine, events = await run_with_engine(llm, {"bash": ScriptTool(
+        "bash", tmp_path, parallel_safe=parallel_safe, handler=reference,
+    )}, tmp_path, [Message(role="user", content=f"Read {image}")])
+    assert any(isinstance(event, ArtifactEvent) for event in events)
+    assert str(image) in engine._budget.known_input_paths
+    assert str(image) not in engine._budget.generated_paths
+    assert not engine._budget.deliverable_verified_since_write
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel_safe", [False, True], ids=["serial", "parallel"])
+@pytest.mark.parametrize("existing", [False, True], ids=["new-file", "revision"])
+async def test_waiting_script_does_not_claim_another_tasks_output(tmp_path, parallel_safe, existing):
+    output = tmp_path / "report.html"
+    if existing:
+        output.write_text("old revision")
+    waiting, produced = asyncio.Event(), asyncio.Event()
+
+    async def wait(version):
+        waiting.set()
+        await produced.wait()
+        return ToolResult(success=True, content="No output files.")
+
+    async def produce(version):
+        await waiting.wait()
+        output.write_text("new revision produced by this call")
+        produced.set()
+        return ToolResult(success=True, content=f"Written {output}")
+
+    async def run(handler):
+        llm = ScriptedLLM([call("bash", 1, version=1), "Done."])
+        return await run_with_engine(llm, {"bash": ScriptTool(
+            "bash", tmp_path, parallel_safe=parallel_safe, handler=handler,
+        )}, tmp_path)
+
+    (waiter, _), (producer, _) = await asyncio.wait_for(asyncio.gather(run(wait), run(produce)), timeout=5)
+    assert str(output) not in waiter._budget.generated_paths
+    assert not waiter._budget.deliverable_verified_since_write
+    assert str(output) in producer._budget.deliverable_verified_since_write
+
+
+@pytest.mark.asyncio
+async def test_repeated_readonly_script_results_do_not_count_as_repairs(tmp_path):
+    write_generator(tmp_path)
+    responses = []
+    for index, version in enumerate([0, -1, -1, -1, -1, -1]):
+        responses.extend([
+            call("bash", index, version=version),
+            call("inspect_images", index, image_paths=["scheme.png"], instruction="Check the fixture.", strategy="native"),
+        ])
+    llm = ScriptedLLM(responses + ["Done."])
+    engine, _ = await run_with_engine(llm, {
+        "bash": ScriptTool("bash", tmp_path),
+        "inspect_images": ImageInspectionTool(llm, workspace_dir=str(tmp_path), native_supported=True),
+    }, tmp_path)
+    target = str(tmp_path / "scheme.png")
+    assert engine._budget.deliverable_verified_since_write[target]
+    assert engine._budget.deliverable_repair_rounds[target] == 0
+    assert not any(isinstance(message.content, str) and "轮检验与修补" in message.content
+                   for request in llm.requests for message in request)
+
+
+@pytest.mark.asyncio
+async def test_failed_script_output_stays_unknown_until_successful_recovery(tmp_path):
+    write_generator(tmp_path)
+    llm = ScriptedLLM([
+        call("bash", 0, version=99),
+        call("inspect_images", 0, image_paths=["scheme.png"], instruction="Check partial output.", strategy="native"),
+        call("bash", 1, version=1),
+        call("inspect_images", 1, image_paths=["scheme.png"], instruction="Check recovered output.", strategy="native"),
+        "Recovered and delivered.",
+    ])
+    engine, events = await run_with_engine(llm, {
+        "bash": ScriptTool("bash", tmp_path),
+        "inspect_images": ImageInspectionTool(llm, workspace_dir=str(tmp_path), native_supported=True),
+    }, tmp_path)
+    target = str(tmp_path / "scheme.png")
+    results = [event for event in events if isinstance(event, ToolCallResult)]
+    assert not results[0].success
+    assert all(result.success for result in results[1:])
+    assert target not in engine._budget.known_input_paths
+    assert engine._budget.deliverable_verified_since_write[target]
+    assert engine._budget.deliverable_repair_rounds[target] == 0
+    assert events[-1].stop_reason == "end_turn"
+
+
+def test_exact_inspection_and_unchanged_output_do_not_touch_another_deliverable(tmp_path):
+    state = budget()
+    first, second = tmp_path / "first.png", tmp_path / "second.png"
+    for target in (first, second):
+        target.write_bytes(b"initial image")
+    signatures = {target: file_signature(target) for target in (first, second)}
+    state.observe_generated_files(signatures, workspace_dir=str(tmp_path))
+    for _ in range(6):
+        state.observe_completed_call("inspect_images", {"image_paths": [str(first)]},
+                                     SimpleNamespace(success=True), workspace_dir=str(tmp_path))
+        state.observe_generated_files({first: signatures[first]}, workspace_dir=str(tmp_path))
+    assert state.deliverable_verified_since_write[str(first)]
+    assert not state.deliverable_verified_since_write[str(second)]
+    assert state.deliverable_repair_rounds[str(first)] == 0
+    first.write_bytes(b"corrected first image")
+    state.observe_generated_files({first: file_signature(first)}, workspace_dir=str(tmp_path))
+    assert state.deliverable_repair_rounds[str(first)] == 1
+    assert state.deliverable_repair_rounds[str(second)] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["bash", "execute_code"])
+@pytest.mark.parametrize("parallel_safe", [False, True], ids=["serial", "parallel"])
+@pytest.mark.parametrize("independent_check", [False, True], ids=["generation-only", "inspect-then-edit"])
+async def test_render_words_in_a_generator_do_not_count_as_independent_checks(
+    tmp_path, tool_name, parallel_safe, independent_check,
+):
+    write_generator(tmp_path)
+    arguments = ({"command": "xelatex scheme.tex"} if tool_name == "bash"
+                 else {"code": "Image.open('scheme.png')"})
+    responses = [call(tool_name, index, version=index, **arguments) for index in range(4)]
+    llm = ScriptedLLM([])
+    if independent_check:
+        responses.extend([
+            call("inspect_images", 0, image_paths=["scheme.png"], instruction="Check the fixture.", strategy="native"),
+            call(tool_name, 4, version=4, **arguments),
+        ])
+    llm.responses = iter(responses + ["Done."])
+    engine, events = await run_with_engine(llm, {
+        tool_name: ScriptTool(tool_name, tmp_path, parallel_safe=parallel_safe),
+        "inspect_images": ImageInspectionTool(llm, workspace_dir=str(tmp_path), native_supported=True),
+    }, tmp_path)
+    target = str(tmp_path / "scheme.png")
+    assert engine._budget.deliverable_repair_rounds[target] == int(independent_check)
+    assert not engine._budget.deliverable_verified_since_write[target]
+    assert not any(isinstance(message.content, str) and "轮检验与修补" in message.content
+                   for request in llm.requests for message in request)
+    assert events[-1].stop_reason == "end_turn"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["bash", "execute_code"])
+@pytest.mark.parametrize("earlier_tool", ["read_file", "failed-script"])
+@pytest.mark.parametrize("output_kind", ["ordinary", "long-text"])
+async def test_parallel_display_dedup_does_not_hide_a_successful_producers_write(
+    tmp_path, tool_name, earlier_tool, output_kind,
+):
+    write_generator(tmp_path)
+    generator = ScriptTool(tool_name, tmp_path)
+
+    async def handler(version):
+        if version == 0:
+            return ToolResult(success=earlier_tool == "read_file", content="[scheme.png]",
+                              error=None if earlier_tool == "read_file" else "Script failed.")
+        result = await generator.execute(version)
+        if output_kind == "long-text":
+            result.content = "diagnostic output\n" * 45000 + str(tmp_path / "scheme.png") + "\n" + "more output\n" * 45000
+            result._artifact_evidence_files = ()
+        return result
+
+    first_name = "read_file" if earlier_tool == "read_file" else tool_name
+    tools = {name: ScriptTool(name, tmp_path, parallel_safe=True, handler=handler)
+             for name in {tool_name, first_name}}
+    llm = ScriptedLLM([[call(first_name, 0, version=0), call(tool_name, 1, version=1)], "Done."])
+    engine, events = await run_with_engine(llm, tools, tmp_path)
+    target = str(tmp_path / "scheme.png")
+    assert target in engine._budget.generated_paths
+    assert engine._budget.deliverable_repair_rounds[target] == 0
+    assert not engine._budget.deliverable_verified_since_write[target]
+    assert any(isinstance(event, ArtifactEvent) and event.abs_path == target for event in events)
+    if output_kind == "long-text":
+        producer = next(event for event in events if isinstance(event, ToolCallResult)
+                        and event.tool_call_id == f"{tool_name}-1")
+        target_is_hidden = target not in producer.content
+        assert target_is_hidden
+    assert events[-1].stop_reason == "end_turn"
+
+
+def test_mixed_exact_and_derived_inspections_track_both_targets(tmp_path):
+    state = budget()
+    first, slide = tmp_path / "first.png", tmp_path / "slide_02.html"
+    for target in (first, slide):
+        target.write_bytes(b"initial content")
+    state.observe_generated_files({target: file_signature(target) for target in (first, slide)},
+                                  workspace_dir=str(tmp_path))
+    ok = SimpleNamespace(success=True)
+    state.observe_completed_call("inspect_images", {"image_paths": [str(first)]}, ok, workspace_dir=str(tmp_path))
+    state.observe_completed_call("inspect_images", {"image_paths": [str(first), "renders/slide_02.png"]},
+                                 ok, workspace_dir=str(tmp_path))
+    assert state.deliverable_verified_since_write[str(first)]
+    assert state.deliverable_verified_since_write[str(slide)]
+    slide.write_bytes(b"corrected slide content")
+    state.observe_generated_files({slide: file_signature(slide)}, workspace_dir=str(tmp_path))
+    assert state.deliverable_repair_rounds[str(slide)] == 1
+    assert state.deliverable_repair_rounds[str(first)] == 0
+
+
+def test_unmatched_or_ambiguous_inspection_does_not_check_a_pending_output(tmp_path):
+    state = budget()
+    targets = [tmp_path / "first.png", tmp_path / "slide.html", tmp_path / "slide.pdf"]
+    for target in targets:
+        target.write_bytes(b"initial content")
+    state.observe_generated_files({target: file_signature(target) for target in targets}, workspace_dir=str(tmp_path))
+    state.observe_completed_call("inspect_images", {"image_paths": ["unknown.png", "renders/slide.png"]},
+                                 SimpleNamespace(success=True), workspace_dir=str(tmp_path))
+    assert not any(state.deliverable_verified_since_write.values())
+    # A previous inspection of one same-stem file does not disambiguate which
+    # source this preview belongs to.
+    state.deliverable_verified_since_write[str(targets[1])] = True
+    state.observe_completed_call("inspect_images", {"image_paths": ["renders/slide.png"]},
+                                 SimpleNamespace(success=True), workspace_dir=str(tmp_path))
+    assert not state.deliverable_verified_since_write[str(targets[2])]
+
+
+@pytest.mark.parametrize("tool_name", ["bash", "execute_code"])
+def test_rendering_another_output_does_not_check_the_pending_file(tmp_path, tool_name):
+    state = budget()
+    first = tmp_path / "first.png"
+    first.write_bytes(b"first output")
+    state.observe_generated_files({first: file_signature(first)}, workspace_dir=str(tmp_path))
+    argument = "command" if tool_name == "bash" else "code"
+    state.observe_completed_call(tool_name, {argument: "soffice --headless --convert-to pdf second.docx"},
+                                 SimpleNamespace(success=True, raw_output=None), workspace_dir=str(tmp_path))
+    assert not state.deliverable_verified_since_write[str(first)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel_safe", [False, True], ids=["serial", "parallel"])
+@pytest.mark.parametrize("unknown_reason", ["incomplete-scan", "intermediate-output"])
+async def test_unproven_or_intermediate_script_outputs_do_not_become_deliverables(
+    tmp_path, monkeypatch, parallel_safe, unknown_reason,
+):
+    if unknown_reason == "incomplete-scan":
+        monkeypatch.setattr("box_agent.tools.engine.engine._snapshot_workspace_signatures", lambda *_: None)
+    target = tmp_path / "scheme.png"
+
+    async def produce(version):
+        target.write_bytes(b"generated image")
+        return ToolResult(success=True, content="[scheme.png]", raw_output=(
+            {"type": "intermediate_asset", "path": str(target)}
+            if unknown_reason == "intermediate-output" else None
+        ))
+
+    llm = ScriptedLLM([call("bash", 0, version=0, command="Image.open('scheme.png')"), "Done."])
+    engine, events = await run_with_engine(llm, {"bash": ScriptTool(
+        "bash", tmp_path, parallel_safe=parallel_safe, handler=produce,
+    )}, tmp_path)
+    assert not engine._budget.deliverable_verified_since_write
+    assert not engine._budget.deliverable_repair_rounds
+    assert events[-1].stop_reason == "end_turn"

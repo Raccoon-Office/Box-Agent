@@ -307,6 +307,7 @@ def _detect_changed_files(
     workspace_dir: str,
     *,
     content: str = "",
+    changed_paths: set[Path] | None = None,
 ) -> list[ArtifactEvent]:
     """Report changed files only when this tool returned their exact paths.
 
@@ -350,9 +351,13 @@ def _detect_changed_files(
             or file_path.suffix == ".tmp"
         ):
             continue
-        if str(file_path.resolve()) in already_emitted:
-            continue
         if is_intermediate(file_path, fingerprints, workspace_dir):
+            continue
+        # Display deduplication must not hide this call's corroborated output
+        # from bookkeeping (another parallel result may mention the same file).
+        if changed_paths is not None:
+            changed_paths.add(file_path)
+        if str(file_path.resolve()) in already_emitted:
             continue
         artifacts.append(_make_artifact(tool_call_id, file_path, ws))
     return artifacts
@@ -472,6 +477,8 @@ def _detect_artifacts_in_chunks(
     pre_files: dict[Path, tuple[int, int]] | None = None,
     post_files: dict[Path, tuple[int, int]] | None = None,
     already_emitted: set[str] | None = None,
+    *,
+    changed_paths: set[Path] | None = None,
 ) -> list[ArtifactEvent]:
     emitted = set(already_emitted or ())
     artifacts: list[ArtifactEvent] = []
@@ -529,6 +536,7 @@ def _detect_artifacts_in_chunks(
             found.extend(_detect_changed_files(
                 tool_call_id, pre_files, matching,
                 emitted | {artifact.abs_path for artifact in found}, workspace_dir, content=window,
+                changed_paths=changed_paths,
             ))
         for artifact in found:
             if artifact.abs_path not in emitted:
@@ -544,10 +552,13 @@ def _detect_text_artifacts(
     pre_files: dict[Path, tuple[int, int]] | None = None,
     post_files: dict[Path, tuple[int, int]] | None = None,
     already_emitted: set[str] | None = None,
+    *,
+    changed_paths: set[Path] | None = None,
 ) -> list[ArtifactEvent]:
     chunks = (text[offset:offset + 65536] for offset in range(0, len(text), 65536))
     return _detect_artifacts_in_chunks(
         tool_call_id, tool_name, chunks, workspace_dir, pre_files, post_files, already_emitted,
+        changed_paths=changed_paths,
     )
 
 
@@ -556,6 +567,8 @@ def _detect_file_artifacts(
     pre_files: dict[Path, tuple[int, int]] | None = None,
     post_files: dict[Path, tuple[int, int]] | None = None,
     already_emitted: set[str] | None = None,
+    *,
+    changed_paths: set[Path] | None = None,
 ) -> list[ArtifactEvent]:
     """Scan tool-owned complete output in bounded overlapping text windows."""
     emitted = set(already_emitted or ())
@@ -578,6 +591,7 @@ def _detect_file_artifacts(
                 found = _detect_artifacts_in_chunks(
                     tool_call_id, tool_name, iter(lambda: stream.read(65536), ""),
                     workspace_dir, pre_files, post_files, emitted,
+                    changed_paths=changed_paths,
                 )
                 artifacts.extend(found)
                 emitted.update(artifact.abs_path for artifact in found)

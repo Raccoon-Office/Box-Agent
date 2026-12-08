@@ -217,6 +217,11 @@ def deliverable_target_path(
     else:
         return None
 
+    return resolve_deliverable_path(raw_path, workspace_dir)
+
+
+def resolve_deliverable_path(raw_path: Any, workspace_dir: str | None = None) -> str | None:
+    """Normalize a proven output path and exclude inputs, helpers, and staging."""
     if not isinstance(raw_path, str) or not raw_path.strip():
         return None
     path_str = raw_path.strip()
@@ -717,6 +722,7 @@ def match_verified_deliverables(
     hints: tuple[str, ...],
     *,
     last_touched_deliverable: str | None = None,
+    allow_fallback: bool = True,
 ) -> list[str]:
     """Select which unverified deliverables a QA step actually verified."""
     candidates = list(unverified_paths)
@@ -736,6 +742,8 @@ def match_verified_deliverables(
                 matched.append(path)
         if matched:
             return matched
+    if not allow_fallback:
+        return []
     if len(candidates) == 1:
         return candidates
     if last_touched_deliverable in candidates:

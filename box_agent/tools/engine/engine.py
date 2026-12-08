@@ -425,6 +425,29 @@ class DefaultToolEngine:
         if self._references is not None:
             await run_session_write(self._context.session_log, self._references.retain, Path(artifact.abs_path))
 
+    def _observe_script_result(
+        self, call: ToolCallRecord, result: ToolResult, paths: set[Path],
+        before: dict[Path, tuple[int, int]] | None,
+        after: dict[Path, tuple[int, int]] | None,
+    ) -> None:
+        if not call.executed or call.name not in {"bash", "execute_code"}:
+            return
+        changed = {}
+        if result.success and before is not None and after is not None:
+            for path in paths:
+                signature = after.get(path)
+                if signature is not None and before.get(path) != signature:
+                    changed[path] = signature
+        intermediate = (result.raw_output or {}).get("type") == "intermediate_asset"
+        if changed and not intermediate:
+            self._budget.observe_generated_files(changed, workspace_dir=self._context.workspace_dir)
+        # Observe after discovery so render words in a generator cannot count
+        # that same invocation as both an independent check and a repair.
+        self._budget.observe_completed_call(
+            call.name, call.arguments, result, workspace_dir=self._context.workspace_dir,
+            allow_render_check=(before is not None and after is not None and not changed and not intermediate),
+        )
+
     async def _finish_call(self, call: ToolCallRecord, result: ToolResult,
                            prepared: PreparedTools, control: ToolStepControl,
                            summary: ToolStepSummary, search: SearchBatch,
@@ -502,12 +525,13 @@ class DefaultToolEngine:
                 self._budget.record_generated_path(
                     str(call.screenshot_target.resolve(strict=False))
                 )
-            self._budget.observe_completed_call(
-                call.name,
-                call.arguments,
-                result,
-                workspace_dir=context.workspace_dir,
-            )
+            if call.name not in {"bash", "execute_code"}:
+                self._budget.observe_completed_call(
+                    call.name,
+                    call.arguments,
+                    result,
+                    workspace_dir=context.workspace_dir,
+                )
         if call.name == "search_files":
             if search_files_result_is_empty(result):
                 self._budget.search_files_consecutive_empty_results += 1
@@ -565,6 +589,7 @@ class DefaultToolEngine:
                 hook_rejection=call.hook_rejection,
             ))
         artifacts = []
+        after = None
         temporary = (result.raw_output or {}).get("temporary") is True
         if self._options.artifact_detection_enabled and result.success and context.workspace_dir and not temporary:
             if content == result.content:
@@ -614,6 +639,11 @@ class DefaultToolEngine:
                 )
                 artifacts.extend(extra)
                 emitted_paths.update(artifact.abs_path for artifact in extra)
+        if not call.parallel:
+            self._observe_script_result(
+                call, result, {Path(artifact.abs_path) for artifact in artifacts},
+                call.before_files, after,
+            )
         # Commit retention before exposing either the structured result or its
         # artifact events. A consumer may render a file from either channel.
         if self._references is not None and call.user_visible and result.success and not temporary:
@@ -745,12 +775,15 @@ class DefaultToolEngine:
                         yield self._event(record, control.step)
             emitted = set()
             artifact_results = {}
+            observed_paths = {}
+            after = None
             # The first parallel batch finishes before the permission UI opens;
             # follow-up permission chains retain input order and no batch timer.
             for call in parallel:
                 result = results.get(call.call_id, ToolResult(
                     success=False, content="", error="Tool execution interrupted — no result returned.",
                 ))
+                call_artifacts = []
                 async with aclosing(self._finish_call(call, result, prepared, control, summary, search, emitted)) as events:
                     async for event in events:
                         if isinstance(event, ToolCallResult):
@@ -761,34 +794,52 @@ class DefaultToolEngine:
                                     call.artifact_evidence_files,
                                     call.artifact_evidence_text,
                                     call.name,
+                                    call_artifacts,
                                 )
+                        elif isinstance(event, ArtifactEvent):
+                            call_artifacts.append(event)
                         yield event
             if self._options.artifact_detection_enabled and context.workspace_dir:
                 after = _snapshot_workspace_signatures(context.workspace_dir)
-                for call_id, (content, evidence_files, evidence_text, tool_name) in artifact_results.items():
+                for call_id, (content, evidence_files, evidence_text, tool_name, call_artifacts) in artifact_results.items():
+                    changed_paths = observed_paths.setdefault(call_id, set())
                     for artifact in _detect_changed_files(
                         call_id, before, after, emitted, context.workspace_dir, content=content,
+                        changed_paths=changed_paths,
                     ):
                         emitted.add(artifact.abs_path)
+                        call_artifacts.append(artifact)
                         await self._retain_displayed_file(artifact)
                         yield artifact
                     extra = _detect_file_artifacts(
                         call_id, tool_name, evidence_files,
                         context.workspace_dir, before, after, emitted,
+                        changed_paths=changed_paths,
                     )
                     for artifact in extra:
                         emitted.add(artifact.abs_path)
+                        call_artifacts.append(artifact)
                         await self._retain_displayed_file(artifact)
                         yield artifact
                     if evidence_text:
                         extra = _detect_text_artifacts(
                             call_id, tool_name, evidence_text,
                             context.workspace_dir, before, after, emitted,
+                            changed_paths=changed_paths,
                         )
                         for artifact in extra:
                             emitted.add(artifact.abs_path)
+                            call_artifacts.append(artifact)
                             await self._retain_displayed_file(artifact)
                             yield artifact
+                    changed_paths.update(Path(artifact.abs_path) for artifact in call_artifacts)
+            for call in parallel:
+                if call.execution_result is not None:
+                    self._observe_script_result(
+                        call, call.execution_result,
+                        observed_paths.get(call.call_id, set()) if outcomes.get(call.call_id) else set(),
+                        before, after,
+                    )
             if context.is_cancelled():
                 return
         for index, call in enumerate(serial_after_hooks):
