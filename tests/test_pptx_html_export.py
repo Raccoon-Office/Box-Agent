@@ -73,7 +73,7 @@ def _last_json_object(output: str) -> dict:
 
 @pytest.mark.parametrize("change", [
     "crlf", "hash-mismatch", "missing-hash", "missing-manifest",
-    "invalid-manifest", "format-mismatch", "missing-fix-record",
+    "invalid-manifest", "bom-manifest", "format-mismatch", "missing-fix-record",
 ])
 def test_editable_export_uses_converter_without_manifest_checks(tmp_path: Path, change: str) -> None:
     skill = tmp_path / "pptx"
@@ -87,6 +87,8 @@ def test_editable_export_uses_converter_without_manifest_checks(tmp_path: Path, 
         manifest_path.unlink()
     elif change == "invalid-manifest":
         manifest_path.write_text("{invalid JSON", encoding="utf-8")
+    elif change == "bom-manifest":
+        manifest_path.write_bytes(b"\xef\xbb\xbf" + manifest_path.read_bytes())
     else:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if change == "hash-mismatch":
@@ -119,7 +121,7 @@ def test_editable_export_uses_converter_without_manifest_checks(tmp_path: Path, 
     )] == ["Editable export"]
 
 
-@pytest.mark.parametrize("failure", ["missing", "execution-error"])
+@pytest.mark.parametrize("failure", ["missing", "missing-api", "execution-error"])
 def test_editable_export_reports_actual_converter_errors(tmp_path: Path, failure: str) -> None:
     skill = tmp_path / "pptx"
     shutil.copytree(SCRIPTS_DIR.parent, skill, ignore=shutil.ignore_patterns("node_modules", "__pycache__"))
@@ -128,6 +130,9 @@ def test_editable_export_reports_actual_converter_errors(tmp_path: Path, failure
     if failure == "missing":
         bundle.unlink()
         expected_error = "Missing bundled converter:"
+    elif failure == "missing-api":
+        bundle.write_text("// This script does not provide the converter API.\n", encoding="utf-8")
+        expected_error = "dom-to-pptx browser API was not loaded."
     else:
         bundle.write_text(
             "window.domToPptx = { exportToPptx: async () => { "

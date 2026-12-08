@@ -140,8 +140,8 @@ def test_only_valid_strings_export_and_code_like_text_stays_inert(tmp_path):
     assert "Skipped 8 invalid research_facts entries" in result.stderr
 
 
-def test_changed_bundle_fails_clearly_instead_of_losing_research(tmp_path):
-    # Simulate vendor drift in memory; never modify the generated bundle file.
+def test_bundle_comment_changes_preserve_research_notes(tmp_path):
+    # Change only a comment in memory; the available converter must still run.
     preload = tmp_path / "simulate-bundle-drift.cjs"
     preload.write_text('''const fs = require("fs");
 const original = fs.readFileSync;
@@ -153,9 +153,8 @@ fs.readFileSync = function(file, ...args) {
   return value;
 };
 ''', encoding="utf-8")
-    result, pptx = _export(tmp_path, {"truth_contract": {"research_facts": [
-        "Company | Fact | first_party | https://example.com/",
-    ]}}, preload=preload)
-    assert result.returncode != 0
-    assert "Unsupported dom-to-pptx bundle; source-build integrity check failed." in result.stderr
-    assert not pptx.exists()
+    fact = "Company | Fact | first_party | https://example.com/"
+    result, pptx = _export(tmp_path, {"truth_contract": {"research_facts": [fact]}}, preload=preload)
+    notes, slides = _notes_and_slides(result, pptx)
+    assert notes == [HEADER + "\n\n" + fact, ""]
+    assert slides == ["正文 1", "正文 2"]
