@@ -1,3 +1,7 @@
+# Preserve repository bytes by default, regardless of a contributor's core.autocrlf.
+# Hash-verified resources must survive both checkout and staging unchanged.
+* -text
+
 *.sh text eol=lf
 # The frozen upstream manifest is verified by its published SHA-256.
 tests/fixtures/ppt_design_0_6_8_release.json -text
