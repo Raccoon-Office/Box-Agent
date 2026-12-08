@@ -133,6 +133,10 @@ def install_ppt_design_dependencies(runtime_dir: Path, plat: str, arch: str) -> 
 def assemble_runtime_resources(project_root: Path, runtime_dir: Path, plat: str, arch: str) -> None:
     """Stage clean Skill sources, then install the renderer for the target platform."""
     copy_runtime_resources(project_root, runtime_dir)
+    bundle = runtime_dir / "skills/document-skills/pptx/scripts/dom-to-pptx.bundle.js"
+    manifest = json.loads(bundle.with_suffix(".json").read_text(encoding="utf-8"))
+    if _sha256_file(bundle) != manifest["bundle_sha256"]:
+        raise RuntimeError(f"PPTX export bundle SHA-256 mismatch: {bundle}")
     install_ppt_design_dependencies(runtime_dir, plat, arch)
 
 

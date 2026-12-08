@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,12 @@ def source_tree(root: Path) -> Path:
     (config / "auth.json").write_text("private authentication")
     skills = root / "box_agent/skills"
     skills.mkdir()
+    bundle = skills / "document-skills/pptx/scripts/dom-to-pptx.bundle.js"
+    bundle.parent.mkdir(parents=True)
+    bundle.write_bytes(b"fixture\n")
+    bundle.with_suffix(".json").write_text(
+        json.dumps({"bundle_sha256": hashlib.sha256(bundle.read_bytes()).hexdigest()})
+    )
     (skills / "_manifest.json").write_text('{"skills": []}')
     for relative in (
         "example/SKILL.md", "example/references/input.txt",
@@ -46,7 +53,7 @@ def payload(root: Path, version: str) -> Path:
 
 
 def files(root: Path) -> dict[str, bytes]:
-    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
 def test_resource_copy_preserves_skill_assets_without_local_dependencies_or_credentials(tmp_path):
@@ -85,6 +92,15 @@ def test_windows_packaging_rejects_npm_success_without_the_native_renderer(tmp_p
     monkeypatch.setattr(build_runtime.subprocess, "run", lambda cmd, **kwargs: CompletedProcess(cmd, 0))
     with pytest.raises(RuntimeError, match="@img/sharp-win32-x64"):
         build_runtime.install_ppt_design_dependencies(tmp_path, "win32", "x64")
+
+
+@pytest.mark.parametrize("platform", ["win32", "darwin", "linux"])
+def test_runtime_assembly_rejects_changed_pptx_bundle_bytes(tmp_path, platform):
+    project = source_tree(tmp_path / "source")
+    bundle = project / "box_agent/skills/document-skills/pptx/scripts/dom-to-pptx.bundle.js"
+    bundle.write_bytes(b"fixture\r\n")
+    with pytest.raises(RuntimeError, match="PPTX export bundle SHA-256 mismatch"):
+        build_runtime.assemble_runtime_resources(project, tmp_path / "runtime", platform, "x64")
 
 
 @pytest.mark.parametrize("target", ["linux-x64", "darwin-arm64"])

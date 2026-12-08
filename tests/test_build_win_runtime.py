@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -25,6 +26,12 @@ def resource_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         (config / name).write_text("new resource " + name, encoding="utf-8")
     skills = project / "box_agent/skills"
     skills.mkdir()
+    bundle = skills / "document-skills/pptx/scripts/dom-to-pptx.bundle.js"
+    bundle.parent.mkdir(parents=True)
+    bundle.write_bytes(b"fixture\n")
+    bundle.with_suffix(".json").write_text(
+        json.dumps({"bundle_sha256": hashlib.sha256(bundle.read_bytes()).hexdigest()})
+    )
     (skills / "_manifest.json").write_text('{"skills": []}', encoding="utf-8")
     (skills / "SKILL.md").write_text("new Skill", encoding="utf-8")
     renderer = project / "box_agent" / RENDERER

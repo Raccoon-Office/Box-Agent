@@ -1,5 +1,7 @@
 *.sh text eol=lf
 # The frozen upstream manifest is verified by its published SHA-256.
 tests/fixtures/ppt_design_0_6_8_release.json -text
+# The PPTX exporter checks the exact bytes against dom-to-pptx.bundle.json.
+box_agent/skills/document-skills/pptx/scripts/dom-to-pptx.bundle.js -text
 # Preserve upstream whitespace in the vendored presentation sources.
 box_agent/skills/presentation-design/skills/sn-ppt-dsl/vendor/doubao/** -text whitespace=-blank-at-eol,-blank-at-eof linguist-vendored
