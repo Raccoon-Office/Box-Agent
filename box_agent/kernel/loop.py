@@ -2499,7 +2499,7 @@ async def _run_agent_loop_impl(
             and response.finish_reason in (None, "stop", "end_turn")
             and response.content
             and reply_is_substantial(
-                len(response.content),
+                len(response.content.strip()),
                 response.usage.completion_tokens if response.usage else None,
             )
             and looks_like_truncated_output(response.content)
@@ -2981,7 +2981,7 @@ async def _run_agent_loop_impl(
                 and response.finish_reason in (None, "stop", "end_turn")
                 and response.content.strip()
                 and reply_is_substantial(
-                    len(response.content),
+                    len(response.content.strip()),
                     response.usage.completion_tokens if response.usage else None,
                 )
                 and looks_like_truncated_output(response.content)
