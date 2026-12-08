@@ -3651,7 +3651,9 @@ class BoxACPAgent:
         if "device" in meta:
             self._configure_device_state_updates(session_id, state, meta)
         if state.device_delegations is not None:
-            await state.device_delegations.replay_states()
+            # No await after sampling the live turn: a slow card transport must
+            # not return a stale running receipt after the prompt has finished.
+            state.device_delegations.queue_state_replay()
         return ResumeSessionResponse(field_meta=response_meta)
 
     @_with_request_org

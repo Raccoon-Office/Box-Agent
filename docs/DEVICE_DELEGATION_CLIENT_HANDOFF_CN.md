@@ -152,8 +152,9 @@ B 在 ACP `initialize` 的 `params._meta.deviceApprovalRelay` 传 `true`。云 H
 
 Box-Agent 新增可选 `_session/device_state_update`。本节是桌面配合事项，桌面实现不在本仓库内；后端持久化及历史返回也须配套上线。完整字段和报文见[委派卡片状态同步 v1](DEVICE_DELEGATION_BACKEND_HANDOFF_CN.md#委派卡片状态同步-v1)。
 
-1. 在支持的云会话 new/load/resume 元数据中传 `device:{version:1,stateUpdates:1}`，并检查回执 `_meta.capabilities.deviceStateUpdateVersions`。旧 Box 或未接入的后端保持旧工具快照展示，不应仅因缺少新协议而阻止对话。
-2. 接收通知后，以云会话、operationId 和 `(deviceId, sessionId, turnId)` 定位原委派卡片，归属 `update.parentTurnId`，不能归入当前正在输出的父轮。已有卡片尚无 operationId 时可用完整三元身份关联原 start/send 回执，不能只用子会话 ID。
+1. 先检查 2c initialize 回执 `_meta.deviceStatePersistenceVersions:[1]`，再在支持的云会话 new/load/resume 元数据中传 `device:{version:1,stateUpdates:1}`，并检查回执 `_meta.capabilities.deviceStateUpdateVersions`。旧 Box 或未接入的后端保持旧工具快照展示，不应仅因缺少新协议而阻止对话。
+   已经观察该云会话的客户端可接收既有合法 v1 通知：仍检查后端能力、版本、字段及当前账号/会话观察关系，但不要求观察者先取得控制权或成功 resume。主动启用 Box 发布仍遵守上述能力协商。resume 因占用失败时，仍在观察的客户端应合并期间收到的最新快照；仅观察者取消观察、连接已关闭或账号切换后不转发缓存。
+2. HTTP 历史每个可见父轮的 `device_states` 数组包含完整 update，与实时扩展共用合并函数。已有父轮助手消息上展示卡片；仅有快照时创建该父轮的稳定卡片容器。该字段与普通 `items` 分开，旧客户端忽略未知字段，仍展示原工具回执。接收通知后，以云会话、operationId 和 `(deviceId, sessionId, turnId)` 定位原委派卡片，归属 `update.parentTurnId`，不能归入当前正在输出的父轮。已有卡片尚无 operationId 时可用完整三元身份关联原 start/send 回执，不能只用子会话 ID。
 3. 实时通知和后端历史返回共用同一个 reducer。按 `revision` 合并新协议完整快照；同版本幂等，旧版本不得覆盖新版本，缺失的 approval 必须清除。保留设备 seq 与终态不倒退规则。新协议的 revision 和旧工具快照的 seq 是两种序号，不能直接比较；更高设备 seq 的旧查询可作为兼容观测，但不能清除新协议中的审批处理记录。
 4. 任务状态和审批处理结果分开展示：有当前未处理审批时显示“等待授权”；拒绝一次读取后收到 running，显示“执行中”，以 `approvalDecision` 补充本次拒绝；收到任务终态后显示真实结果。`deliveryStatus:pending` 不能冒充执行端已应用，`applied` 才是确认。同一审批已 applied、但下一条设备状态尚未到达时，显示“已处理，等待设备更新”，不要继续要求用户授权，也不要推断任务已经 running。已应用旧审批但正在等待新的 approvalRequestId 时，仍须展示新审批；仅点击按钮不能把整个任务写成“已拒绝”。kind 为 reject_once/reject_always 才按拒绝解释，自定义 optionId 和缺少 kind 的旧记录不能靠字符串猜测。
 5. 关闭会话、重启客户端或换设备后，从后端历史恢复状态；Box 的 load/resume 回放用于同步和补齐。历史编辑结束后也会补发仍有效任务的最新状态，发送失败会后台重试，因此可能收到重复通知。`replay:true` 不降低状态优先级；不存在全量列表结束标记，不得因暂未收到某项快照就删除卡片。切换历史分支时按父轮可见性及 historyRevisionId 丢弃失效卡片。

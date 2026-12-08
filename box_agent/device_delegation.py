@@ -711,6 +711,7 @@ class DeviceDelegations:
         """Expose card state, never buffered frames, task arguments or result contents."""
         if (not all(record.get(key) for key in (*IDENTITY_FIELDS, "operationId", "parentTurnId"))
                 or record.get("status") in {None, "requesting", "unknown_delivery", "rejected"}
+                or record.get("startReceiptPending")
                 or record.get("receiptVerificationRequired")):
             return None
         fields = (*IDENTITY_FIELDS, "operationId", "parentTurnId", "seq", "status")
@@ -749,7 +750,6 @@ class DeviceDelegations:
         self._state_updates[op] = replay
         if self._state_update_task is None:
             self._state_update_task = asyncio.create_task(self._send_state_updates(), name="device-state-updates")
-            self._track(self._state_update_task)
 
     async def _send_state_updates(self) -> None:
         delay = STATE_UPDATE_RETRY_INITIAL_SECONDS
@@ -1153,7 +1153,7 @@ class DeviceDelegations:
             raise ValueError("multiple unconfirmed device dispatches match this request")
         record = deepcopy(matching[0]) if matching else None
         is_retry = record is not None
-        if record is not None and (receipt := self._known_receipt(record)):
+        if record is not None and not record.get("startReceiptPending") and (receipt := self._known_receipt(record)):
             return receipt, True
         if record is None:
             record = {"operationId": uuid4().hex, "deviceId": device_id,
@@ -1170,6 +1170,7 @@ class DeviceDelegations:
         op = record["operationId"]
         if "turnId" not in record:
             record["status"] = "requesting"
+        record["startReceiptPending"] = True
         self.save(record)
         return {
             "version": 1, "sessionId": self.session_id, "deviceId": device_id,
@@ -1223,6 +1224,7 @@ class DeviceDelegations:
         if record["status"] == "requesting":
             record["status"] = "accepted"
         record.pop("receiptVerificationRequired", None)
+        record.pop("startReceiptPending", None)
         self.save(record)
         self.retry_stopped_cancellation(op)
         return {**result, "operationId": op}
@@ -1234,12 +1236,19 @@ class DeviceDelegations:
         delivery = _delivery_problem(error, record["deviceId"])
         if not rejected and delivery and delivery["delivery"] == "unknown":
             if receipt := self._known_receipt(record):
+                confirmed = dict(record)
+                confirmed.pop("startReceiptPending", None)
+                self.save(confirmed)
                 return receipt
         refused = rejected or _is_definite_rejection(error)
         updated = dict(record)
         if invalid_receipt or refused:
             # An event cannot overrule a refusal or resolve conflicting identities.
             updated["receiptVerificationRequired"] = True
+        else:
+            # The dispatch attempt has settled without a contradictory receipt.
+            # A later trusted event may still resolve unknown delivery.
+            updated.pop("startReceiptPending", None)
         if record["status"] == "requesting" and "turnId" not in record:
             not_sent = delivery is not None and delivery["delivery"] == "not_sent"
             # A refusal for this attempt cannot rule out an earlier acceptance.
@@ -1678,6 +1687,8 @@ class DeviceDelegations:
         self.closed = True
         self._state_updates.clear()
         tasks = tuple(self.pending)
+        if self._state_update_task is not None:
+            tasks += (self._state_update_task,)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

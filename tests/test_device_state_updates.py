@@ -32,9 +32,59 @@ async def no_request(*args):
 
 
 async def drain(broker):
-    while broker.pending:
-        await asyncio.wait_for(asyncio.gather(*broker.pending), 2)
+    while broker.pending or broker._state_update_task is not None:
+        tasks = set(broker.pending)
+        if broker._state_update_task is not None:
+            tasks.add(broker._state_update_task)
+        await asyncio.wait_for(asyncio.gather(*tasks), 2)
         await asyncio.sleep(0)  # Let tracked-task completion callbacks remove finished tasks.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("subscribed", [False, True])
+@pytest.mark.parametrize("receipt_pending", [False, True])
+async def test_card_subscription_preserves_existing_approval_resume(tmp_path, subscribed, receipt_pending):
+    from acp.schema import AllowedOutcome, RequestPermissionResponse
+
+    cards, requests = [], []
+    conn = Connection()
+
+    async def ask(**kwargs):
+        cards.append(kwargs["session_id"])
+        return RequestPermissionResponse(outcome=AllowedOutcome(outcome="selected", option_id="read-once"))
+
+    async def request(method, params):
+        assert method == "device/request" and params["operation"] == "permission.apply_decision"
+        requests.append(params)
+        return {"applied": True}
+
+    conn.request_permission = ask
+    conn.ext_method = request
+    meta = {"device": {"version": 1, **({"stateUpdates": 1} if subscribed else {})}}
+    app = open_adapter(tmp_path, conn)
+    try:
+        sid = (await app.new_session(str(tmp_path), [], **meta)).session_id
+        broker = app._sessions[sid].device_delegations
+        # Persist an approval before restart, including the publication-only pending flag.
+        broker.save(accepted(status="waiting_approval", seq=1, approval=approval(),
+                             **({"startReceiptPending": True} if receipt_pending else {})))
+        await app.aclose()
+        app = open_adapter(tmp_path, conn)
+        await app.initialize(1, deviceApprovalRelay=True)
+        await app.resume_session(str(tmp_path), sid, **meta)
+        broker = app._sessions[sid].device_delegations
+        await drain(broker)
+        assert cards == [sid], "Card publication must not add a new approval admission rule"
+        assert len(requests) == 1
+        assert requests[0]["operationId"] == "approval-1"
+        assert requests[0]["args"]["outcome"] == {"outcome": "selected", "optionId": "read-once"}
+        assert broker.operations["op"]["approvalApplied"] == "approval-1"
+        # Reopening again must reuse the recorded decision, without redispatching the task.
+        await app.resume_session(str(tmp_path), sid, **meta)
+        await drain(app._sessions[sid].device_delegations)
+        assert cards == [sid] and len(requests) == 1
+    finally:
+        await app.aclose()
 
 
 @pytest.mark.asyncio
@@ -261,7 +311,8 @@ async def test_resume_wait_is_bounded_and_background_retry_delivers_after_recove
         broker.save(accepted(status="succeeded", seq=1))
         broker.notify_state = notify
         await asyncio.wait_for(broker.replay_states(), 0.5)
-        assert not updates and broker.pending
+        assert not updates and broker._state_update_task is not None
+        assert not broker.pending
         available.set()
         await asyncio.wait_for(delivered.wait(), 1)
         await drain(broker)
@@ -514,6 +565,7 @@ async def test_acp_replays_latest_card_with_original_parent_and_stable_revision(
             state.turn_active = True
             await app.resume_session(str(tmp_path), sid, **metadata)
             state.turn_active = False
+            await drain(broker)
         else:
             await app.aclose()
             app = open_adapter(tmp_path, conn)
@@ -640,3 +692,300 @@ asyncio.run(main())
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['reject', 'conflict', 'accept'])
+async def test_early_running_is_not_published_until_start_receipt_is_confirmed(tmp_path, outcome):
+    updates = []
+    entered, release = asyncio.Event(), asyncio.Event()
+    operation = None
+
+    async def notify(snapshot, replay):
+        updates.append(snapshot)
+
+    async def request(method, params):
+        nonlocal operation
+        operation = params['operationId']
+        entered.set()
+        await release.wait()
+        if outcome == 'reject':
+            return {'accepted': False}
+        return {**IDENTITY, 'turnId': 'conflicting' if outcome == 'conflict' else 'child-turn',
+                'status': 'accepted'}
+
+    log = SessionLog.create(tmp_path / 'logs', session_id='saved', cwd=tmp_path)
+    broker = DeviceDelegations('cloud', request, lambda: 'original-parent', log, notify_state=notify)
+    starting = asyncio.create_task(broker.start('desktop', 'work'))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        broker.event(event(1, 'running') | {'event': {**event(1, 'running')['event'], 'operationId': operation}})
+        await broker.replay_states()
+        assert updates == []
+        assert broker.state_snapshot(operation) is None
+        release.set()
+        if outcome == 'conflict':
+            with pytest.raises(ValueError, match='identity mismatch'):
+                await starting
+        else:
+            await starting
+        await drain(broker)
+        if outcome == 'accept':
+            assert len(updates) == 1 and updates[0]['status'] == 'running'
+        else:
+            assert updates == []
+    finally:
+        release.set()
+        await asyncio.gather(starting, return_exceptions=True)
+        await broker.aclose()
+        log.close()
+    log = SessionLog.open(tmp_path / 'logs', session_id='saved', cwd=tmp_path)
+    restored = DeviceDelegations('cloud', no_request, lambda: '', log, notify_state=notify)
+    try:
+        await restored.replay_states()
+        assert len(updates) == (2 if outcome == 'accept' else 0)
+    finally:
+        await restored.aclose()
+        log.close()
+
+
+@pytest.mark.asyncio
+async def test_running_resume_returns_before_stalled_cards_and_real_prompt_completion(tmp_path):
+    from acp import text_block
+    from box_agent.schema import StreamEvent
+    entered, finish, sending, release = (asyncio.Event() for _ in range(4))
+    conn = Connection()
+    app = open_adapter(tmp_path, conn)
+
+    async def generate(*args, **kwargs):
+        entered.set()
+        await finish.wait()
+        yield StreamEvent(type='text', delta='done')
+        yield StreamEvent(type='finish', finish_reason='stop')
+
+    async def notify(*args):
+        sending.set()
+        await release.wait()
+
+    prompt = None
+    try:
+        sid = (await app.new_session(str(tmp_path), [], device={'version': 1, 'stateUpdates': 1})).session_id
+        state = app._sessions[sid]
+        state.agent.llm.generate_stream = generate
+        state.device_delegations.save(accepted(status='succeeded'))
+        await drain(state.device_delegations)
+        conn.ext_notification = notify
+        prompt = asyncio.create_task(app.prompt(sid, [text_block('hello')], turnId='real-parent'))
+        await asyncio.wait_for(entered.wait(), 2)
+        resumed = await asyncio.wait_for(app.resume_session(str(tmp_path), sid), .5)
+        assert resumed.field_meta['runStatus'] == 'running'
+        await asyncio.wait_for(sending.wait(), 1)
+        finish.set()
+        assert (await asyncio.wait_for(prompt, 3)).stop_reason == 'end_turn'
+        # There is no delayed running response after this terminal response.
+        release.set()
+        await drain(state.device_delegations)
+    finally:
+        finish.set()
+        release.set()
+        if prompt:
+            await asyncio.gather(prompt, return_exceptions=True)
+        await app.aclose()
+
+
+@pytest.mark.asyncio
+async def test_failed_terminal_notifications_allow_idle_retirement_and_log_recovery(tmp_path, monkeypatch):
+    monkeypatch.setenv('BOX_AGENT_HOME', str(tmp_path))
+    attempted = asyncio.Event()
+    conn = Connection()
+    app = open_adapter(tmp_path, conn)
+    app._MAX_IDLE_SESSIONS = 1
+
+    async def fail(*args):
+        attempted.set()
+        raise OSError('unavailable')
+
+    try:
+        sid = (await app.new_session(str(tmp_path), [], device={'version': 1, 'stateUpdates': 1},
+                                     idleSessionResume=True)).session_id
+        broker = app._sessions[sid].device_delegations
+        conn.ext_notification = fail
+        broker.save(accepted(status='succeeded'))
+        expected = broker.state_snapshot('op')
+        await asyncio.wait_for(attempted.wait(), 2)
+        assert not broker.has_live_work()
+        await app.new_session(str(tmp_path))
+        await asyncio.gather(*tuple(app._retirements.values()))
+        assert sid not in app._sessions
+        assert broker._state_update_task is None
+        conn.ext_notification = Connection.ext_notification.__get__(conn)
+        await app.resume_session(str(tmp_path), sid, device={'version': 1, 'stateUpdates': 1})
+        assert conn.updates[-1][1]['update'] == expected
+        assert conn.updates[-1][1]['_meta']['replay']
+    finally:
+        await app.aclose()
+
+
+@pytest.mark.asyncio
+async def test_restarted_unconfirmed_early_event_retries_same_start_before_publishing(tmp_path):
+    log = SessionLog.create(tmp_path / 'logs', session_id='saved', cwd=tmp_path)
+    broker = DeviceDelegations('cloud', no_request, lambda: 'original-parent', log)
+    payload, _ = broker._prepare_start('desktop', 'work', 'original-parent', None, None)
+    op = payload['operationId']
+    broker.event({'version': 1, 'sessionId': 'cloud', 'event': {**IDENTITY, 'operationId': op, 'seq': 1, 'status': 'running'}})
+    await broker.aclose()
+    log.close()
+    requests, updates = [], []
+
+    async def request(method, params):
+        requests.append(params)
+        return {**IDENTITY, 'status': 'accepted'}
+
+    async def notify(snapshot, replay):
+        updates.append(snapshot)
+
+    log = SessionLog.open(tmp_path / 'logs', session_id='saved', cwd=tmp_path)
+    broker = DeviceDelegations('cloud', request, lambda: 'original-parent', log, notify_state=notify)
+    try:
+        await broker.replay_states()
+        assert updates == []
+        await broker.start('desktop', 'work')
+        await drain(broker)
+        assert len(requests) == 1 and requests[0]['operationId'] == op
+        assert len(updates) == 1 and updates[0]['status'] == 'running'
+    finally:
+        await broker.aclose()
+        log.close()
+
+
+@pytest.mark.asyncio
+async def test_real_acp_late_approval_card_keeps_original_parent_while_next_prompt_runs(tmp_path, monkeypatch):
+    import json
+    import os
+    import sys
+    from pathlib import Path
+
+    monkeypatch.setenv('BOX_AGENT_HOME', str(tmp_path / 'home'))
+    release = tmp_path / 'release-b'
+    script = f'''
+import asyncio
+from pathlib import Path
+from examples.device_parent_demo import DeterministicLLM, main
+from box_agent.schema import StreamEvent
+original = DeterministicLLM.generate_stream
+async def generate(self, messages, tools=None, **kwargs):
+    users = [m for m in messages if m.role == 'user']
+    if any('hold-B' in str(m.content) for m in users):
+        yield StreamEvent(type='text', delta='B is working')
+        while not Path({str(release)!r}).exists():
+            await asyncio.sleep(.01)
+        yield StreamEvent(type='finish', finish_reason='stop')
+        return
+    async for event in original(self, messages, tools=tools, **kwargs):
+        yield event
+DeterministicLLM.generate_stream = generate
+asyncio.run(main())
+'''
+    proc = await asyncio.create_subprocess_exec(sys.executable, '-c', script,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    frames = []
+
+    async def write(frame):
+        proc.stdin.write((json.dumps({'jsonrpc': '2.0', **frame}) + '\n').encode())
+        await proc.stdin.drain()
+
+    async def send(identifier, method, params):
+        await write({'id': identifier, 'method': method, 'params': params})
+
+    async def receive(predicate):
+        async def read():
+            while True:
+                for frame in frames:
+                    if predicate(frame):
+                        return frame
+                line = await proc.stdout.readline()
+                assert line, (await proc.stderr.read()).decode(errors='replace')
+                frames.append(json.loads(line))
+        return await asyncio.wait_for(read(), 10)
+
+    def card(frame, status=None, applied=False):
+        update = frame.get('params', {}).get('update', {})
+        return (frame.get('method') == '_session/device_state_update'
+                and (status is None or update.get('status') == status)
+                and (not applied or update.get('approvalDecision', {}).get('deliveryStatus') == 'applied'))
+
+    try:
+        await send(1, 'initialize', {'protocolVersion': 1, '_meta': {'deviceApprovalRelay': True}})
+        assert 'result' in await receive(lambda f: f.get('id') == 1)
+        await send(2, 'session/new', {'cwd': str(tmp_path), 'mcpServers': [],
+                                    '_meta': {'device': {'version': 1, 'stateUpdates': 1}}})
+        sid = (await receive(lambda f: f.get('id') == 2))['result']['sessionId']
+        await send(3, 'session/prompt', {'sessionId': sid, '_meta': {'turnId': 'A'},
+            'prompt': [{'type': 'text', 'text': json.dumps({'deviceId': 'desktop', 'instruction': 'read'})}]})
+        listing = await receive(lambda f: f.get('method') == '_device/request' and f['params']['operation'] == 'list')
+        await write({'id': listing['id'], 'result': {'devices': [{'deviceId': 'desktop', 'deviceName': 'Desktop', 'online': True, 'capabilities': ['session.execute'], 'authorization': {'execute': True, 'view': True}}], 'nextCursor': None}})
+        start = await receive(lambda f: f.get('method') == '_device/request' and f['params']['operation'] == 'session.start')
+        assert start['params']['operation'] == 'session.start'
+        identity = {**IDENTITY, 'operationId': start['params']['operationId']}
+        await write({'id': start['id'], 'result': {**IDENTITY, 'status': 'accepted'}})
+        assert (await receive(lambda f: f.get('id') == 3))['result']['stopReason'] == 'end_turn'
+        await receive(card)
+        await send(4, 'session/prompt', {'sessionId': sid, '_meta': {'turnId': 'B'},
+                                       'prompt': [{'type': 'text', 'text': 'hold-B'}]})
+        await receive(lambda f: f.get('method') == 'session/update'
+                      and f['params'].get('update', {}).get('sessionUpdate') == 'agent_message_chunk'
+                      and f['params']['update']['content'].get('text') == 'B is working')
+        await send(5, '_device/event', {'version': 1, 'sessionId': sid,
+            'event': {**identity, 'seq': 1, 'status': 'waiting_approval', 'approval': approval()}})
+        permission = await receive(lambda f: f.get('method') == 'session/request_permission')
+        await write({'id': permission['id'], 'result': {'outcome': {'outcome': 'selected', 'optionId': 'reject-file'}}})
+        apply = await receive(lambda f: f.get('method') == '_device/request' and f['params']['operation'] == 'permission.apply_decision')
+        await send(6, '_device/event', {'version': 1, 'sessionId': sid,
+                                      'event': {**identity, 'seq': 2, 'status': 'running'}})
+        await receive(lambda f: f.get('id') == 6)
+        await write({'id': apply['id'], 'result': {'applied': True}})
+        await receive(lambda f: card(f, 'running', True))
+        await send(7, '_device/event', {'version': 1, 'sessionId': sid,
+                                      'event': {**identity, 'seq': 3, 'status': 'succeeded'}})
+        final = await receive(lambda f: card(f, 'succeeded', True))
+        assert final['params']['update']['parentTurnId'] == 'A'
+        assert not any(f.get('id') == 4 and ('result' in f or 'error' in f) for f in frames)
+        assert [f['params']['operation'] for f in frames if f.get('method') == '_device/request'] == ['list', 'session.start', 'permission.apply_decision']
+        # Optional cross-repository acceptance artifact contains only synthetic data.
+        if capture := os.environ.get('BOX_DEVICE_STATE_CAPTURE'):
+            Path(capture).write_text(json.dumps({'agentSessionId': sid, 'updates': [f for f in frames if card(f)]}))
+        release.touch()
+        assert (await receive(lambda f: f.get('id') == 4))['result']['stopReason'] == 'end_turn'
+    finally:
+        release.touch()
+        proc.stdin.close()
+        try:
+            await asyncio.wait_for(proc.wait(), 5)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+
+
+@pytest.mark.asyncio
+async def test_late_event_after_unknown_delivery_can_publish_without_repeating_start():
+    from acp import RequestError
+    updates, requests = [], []
+
+    async def request(method, params):
+        requests.append(params)
+        raise RequestError(-32008, 'delivery unknown', {'deviceId': 'desktop', 'delivery': 'unknown'})
+
+    async def notify(snapshot, replay):
+        updates.append(snapshot)
+
+    broker = DeviceDelegations('cloud', request, lambda: 'original-parent', notify_state=notify)
+    try:
+        with pytest.raises(RequestError):
+            await broker.start('desktop', 'work')
+        op = requests[0]['operationId']
+        broker.event({'version': 1, 'sessionId': 'cloud', 'event': {**IDENTITY, 'operationId': op, 'seq': 1, 'status': 'running'}})
+        await drain(broker)
+        assert updates[-1]['status'] == 'running'
+        assert len(requests) == 1
+    finally:
+        await broker.aclose()
