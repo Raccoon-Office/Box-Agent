@@ -116,3 +116,27 @@ def test_standalone_cli_preserves_unicode_in_results_and_image_paths(tool, tmp_p
         assert Path(result["output"]).read_bytes() == png
         with Image.open(result["inspect"]) as view:
             assert view.format == "JPEG"
+
+
+def test_local_provider_waits_for_complete_post_body(local_provider):
+    import select
+
+    service, _ = local_provider
+    url = urlsplit(service)
+    connection = HTTPConnection(url.hostname, url.port, timeout=5)
+    body = json.dumps({"query": LABEL}).encode("utf-8")
+    try:
+        connection.putrequest("POST", "/images")
+        connection.putheader("Content-Length", str(len(body)))
+        connection.endheaders()
+        connection.send(body[:1])
+        # The fixture must not respond/close while the client is still sending.
+        readable, _, _ = select.select([connection.sock], [], [], 0.2)
+        early_response = bool(readable)
+        connection.send(body[1:])
+        response = connection.getresponse()
+        assert response.status == 200
+        assert json.loads(response.read())["images"][0]["title"] == LABEL
+        assert not early_response, "provider closed/responded before consuming the POST body"
+    finally:
+        connection.close()
