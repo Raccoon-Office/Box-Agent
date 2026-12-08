@@ -928,3 +928,56 @@ def test_missing_manifest_keeps_previously_valid_empty_allowlist(tmp_path):
     (builtin / "_manifest.json").unlink()
     assert loader.maybe_reload()
     assert loader.list_skills() == []
+
+
+@pytest.mark.skipif(os.name == "nt" or not shutil.which("node"), reason="Requires POSIX Bash and Node")
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("suffix", ["", " && echo done", " --extra"])
+def test_loaded_status_command_binds_only_exact_pending_invocation(tmp_path, native, suffix):
+    import hashlib
+    import time
+    import uuid
+
+    skill_dir = tmp_path / "O'Brien $HOME `literal`" / "pptx"
+    script = skill_dir / "scripts/native_delegation_status.js"
+    script.parent.mkdir(parents=True)
+    source = Path(__file__).resolve().parents[1] / "box_agent/skills/document-skills/pptx/scripts" / script.name
+    shutil.copyfile(source, script)
+    workspace = tmp_path / "task"
+    workspace.mkdir()
+    home = tmp_path / "runtime"
+    marker, session_id = str(uuid.uuid4()), str(uuid.uuid4())
+    now = int(time.time() * 1000)
+    command = SkillLoader(tmp_path)._process_skill_paths(
+        f'"$BOX_AGENT_NODE" scripts/{script.name} --invocation {marker}', skill_dir,
+    )
+    names = ["bash", "sub_agent"] if native else ["bash"]
+    records = [
+        {"type": "session", "version": 1, "id": session_id, "cwd": str(workspace)},
+        {"type": "request/header", "seq": 1, "time": now, "data": {
+            "turn": 1, "step": 1, "header": {"tools": [
+                {"name": name, "input_schema": {"type": "object"}} for name in names
+            ]},
+        }},
+        {"type": "tool/call", "seq": 2, "time": now, "data": {
+            "turn": 1, "step": 1, "callId": "call-current", "name": "bash",
+            "arguments": {"command": command + suffix},
+        }},
+    ]
+    log = home / "sessions" / hashlib.sha256(session_id.encode()).hexdigest() / "session.jsonl"
+    log.parent.mkdir(parents=True)
+    log.write_text("".join(json.dumps(row) + "\n" for row in records))
+    before = log.read_bytes()
+    result = subprocess.run(
+        ["bash", "-c", command], cwd=workspace,
+        env={**os.environ, "BOX_AGENT_NODE": shutil.which("node"), "BOX_AGENT_HOME": str(home),
+             "BOX_AGENT_WORKSPACE_DIR": str(workspace)},
+        capture_output=True, text=True, timeout=20, check=True,
+    )
+    receipt = json.loads(result.stdout)
+    assert receipt["status"] == ("unknown" if suffix else "present" if native else "absent")
+    if not suffix:
+        assert receipt["call_id"] == "call-current"
+        assert receipt["session_id"] == session_id
+    assert log.read_bytes() == before
+    assert list(workspace.iterdir()) == []

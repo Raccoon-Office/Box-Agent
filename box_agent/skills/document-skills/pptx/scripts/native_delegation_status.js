@@ -28,7 +28,12 @@ function shellTokens(value) {
   if (!/[\s'"`$;&|<>\\]/.test(value)) tokens.push(value);
   if (!value.includes("'")) tokens.push(`'${value}'`);
   if (!/["`$]/.test(value)) tokens.push(`"${value}"`);
-  return tokens;
+  // Match SkillLoader's literal quoting without parsing or evaluating commands.
+  // Adjacent POSIX quotes and doubled PowerShell apostrophes are distinct.
+  tokens.push(process.platform === "win32"
+    ? "'" + value.replace(/'/g, "''") + "'"
+    : "'" + value.replace(/'/g, "'\"'\"'") + "'");
+  return [...new Set(tokens)];
 }
 
 function invocationCommands(marker) {
