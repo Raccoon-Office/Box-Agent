@@ -47,12 +47,18 @@ Skill 不能通过该协议注入自定义 UI。
 默认项并申请 15-30 秒超时。只有没有明确安全默认项或涉及敏感决策时才保持纯人工选择。
 “技术上可执行”本身不足以自动提交，默认路径还必须低风险、可回退并保持用户意图。
 
-## ACP 默认自动采用安全默认项
+## ACP 根据宿主身份选择默认交互方式
 
-ACP 新建、重新绑定和跨进程恢复会话时，默认使用 `auto_default`，
-无需宿主传参、点击 UI 或补发确认文本。`initialize._meta.user_decision_defaults.versions`
-包含 `1` 表示支持该能力；旧 runtime 需要更新才能使用此默认行为。
-需要保留确认卡和宿主倒计时的客户端，应在创建或恢复会话时显式指定 `interactive`：
+ACP 新建、重新绑定和跨进程恢复会话时，复用既有的
+`_meta.host_client_info.platform` 判断缺省模式。当前连接的 `initialize` 或本次会话请求
+携带 `desktop-` 开头的平台标识时，默认 `interactive`，保留宿主的确认卡和倒计时。
+Raccoon 桌面客户端已发送该标识，无需新增配置；不会仅凭标准 `clientInfo.name` 或
+计划审批开关推断有没有界面。不完整的会话身份不能遮蔽连接初始化时已有的桌面身份。
+
+没有桌面身份声明的 ACP 默认 `auto_default`，无需点击或补发确认文本。
+这不是通用的 UI 探测：自定义有界面宿主应声明桌面平台，或明确指定 `interactive`。
+`initialize._meta.user_decision_defaults.versions` 包含 `1` 表示支持该能力；旧 runtime
+需要更新才能使用此默认行为。显式会话配置优先于上述缺省判断，例如：
 
 ```json
 {
@@ -65,11 +71,13 @@ ACP 新建、重新绑定和跨进程恢复会话时，默认使用 `auto_defaul
 }
 ```
 
-请求提供该字段时，创建回执返回实际采用的 `_meta.user_decision_mode`；
-省略时采用 `auto_default`，并保持原回执格式。显式 `auto_default` 也被接受；
+请求提供该字段时，创建及恢复回执返回实际采用的 `_meta.user_decision_mode`；
+省略时按宿主身份选择模式，并保持原回执格式。显式 `auto_default` 也被接受；
 未知或类型错误的值降级为 `interactive`，轻量 `utility` 会话不启用自动决策。
 该模式是会话级配置，不接受通过 `session/prompt` 临时切换。恢复时使用本次请求的配置，
-不继承上次的显式选择；需要交互的宿主必须在恢复请求中继续指定 `interactive`。
+不继承旧日志中的模式。连接初始化已声明桌面身份时，恢复无需重复声明；只在会话请求
+中声明身份的宿主应在恢复时继续提供身份或显式模式。宿主使用显式自动模式时，需要
+正确处理下述已解决事件。
 
 启用后，`request_user_decision` 仅对 `autoSubmit.allowed=true` 且默认选项有效的请求，
 立即在当前执行轮次采用默认项，不等待真实倒计时、不需要点击或补发文本。

@@ -1,4 +1,4 @@
-"""ACP uses policy-approved defaults unless the host requests interaction."""
+"""Desktop hosts retain interaction; headless ACP uses allowed defaults."""
 
 import asyncio
 import json
@@ -8,6 +8,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
+
+from acp.schema import Implementation
 
 from box_agent.acp import BoxACPAgent
 from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
@@ -84,6 +86,99 @@ def decisions(conn):
     return [update.update.rawOutput for update in conn.updates
             if isinstance(getattr(update.update, "rawOutput", None), dict)
             and update.update.rawOutput.get("type") == "user_decision_request"]
+
+
+DESKTOP_INFO = {"name": "@raccoon/office-desktop", "platform": "desktop-macos-arm64",
+                "version": "v1.3.0", "channel": "official"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["desktop-macos-arm64", "desktop-windows-x64", "desktop-linux-x64"])
+@pytest.mark.parametrize("location", ["session", "initialize", "partial_session"])
+async def test_desktop_hosts_keep_interaction_without_new_flags(tmp_path, platform, location):
+    host, conn, model = make_host(tmp_path)
+    info = {**DESKTOP_INFO, "platform": platform}
+    try:
+        meta = {"autoApprovePlan": True}
+        if location == "session":
+            meta["host_client_info"] = info
+        else:
+            await host.initialize(protocol_version=1, host_client_info=info)
+            if location == "partial_session":
+                meta["host_client_info"] = {"name": "session-without-platform"}
+        session = await new_session(host, meta)
+        response = await prompt(host, session.sessionId, {"user_decision_mode": "auto_default"})
+        assert response.field_meta["runStatus"] == "waiting_for_user"
+        assert len(model.requests) == 1
+        assert decisions(conn)[-1]["status"] == "waiting"
+        assert "user_decision_mode" not in session.field_meta
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_desktop_host_keeps_both_manual_choices_and_continues_after_replies(tmp_path):
+    host, conn, model = make_host(tmp_path)
+    try:
+        await host.initialize(protocol_version=1, host_client_info=DESKTOP_INFO)
+        session = await new_session(host, {})
+        response = await prompt(host, session.sessionId)
+        for kind, call_id, selected in [("presentation_mode", "mode-choice", "design"),
+                                        ("outline_confirmation", "outline-choice", "approve")]:
+            assert response.field_meta["runStatus"] == "waiting_for_user"
+            decision = decisions(conn)[-1]
+            assert decision["decisionKind"] == kind
+            assert decision["status"] == "waiting"
+            response = await prompt(host, session.sessionId, {"user_decision": {
+                "request_id": decision["requestId"], "tool_call_id": call_id,
+                "decision_kind": kind, "selected_option_id": selected, "trigger": "user"}})
+        assert response.field_meta["runStatus"] == "completed"
+        assert len(model.requests) == 4
+        assert not any(item["status"] == "auto_submitted" for item in decisions(conn))
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode, expected", [("auto_default", "completed"), ("interactive", "waiting_for_user")])
+async def test_explicit_session_mode_overrides_desktop_default(tmp_path, mode, expected):
+    host, _, _ = make_host(tmp_path)
+    try:
+        await host.initialize(protocol_version=1, host_client_info=DESKTOP_INFO)
+        session = await new_session(host, {"user_decision_mode": mode})
+        assert (await prompt(host, session.sessionId)).field_meta["runStatus"] == expected
+        assert session.field_meta["user_decision_mode"] == mode
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore_method", ["resume_session", "load_session"])
+async def test_desktop_connection_keeps_interaction_when_restoring_without_metadata(tmp_path, restore_method):
+    host, conn, model = make_host(tmp_path)
+    try:
+        await host.initialize(protocol_version=1, host_client_info=DESKTOP_INFO)
+        session = await new_session(host, {"session_id": "desktop-restored"})
+        assert (await prompt(host, session.sessionId)).field_meta["runStatus"] == "waiting_for_user"
+        await getattr(host, restore_method)(cwd=str(tmp_path), session_id=session.sessionId)
+        model.prefix = "restored-"
+        assert (await prompt(host, session.sessionId)).field_meta["runStatus"] == "waiting_for_user"
+        assert decisions(conn)[-1]["status"] == "waiting"
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_standard_acp_program_name_does_not_imply_a_desktop_ui(tmp_path):
+    host, _, _ = make_host(tmp_path)
+    try:
+        await host.initialize(protocol_version=1,
+                              client_info=Implementation(name="@raccoon/office-desktop", version="1.3.0"))
+        session = await new_session(host, {"host_client_info": {"name": "@raccoon/office-desktop",
+                                                              "platform": "server-linux-x64"}})
+        assert (await prompt(host, session.sessionId)).field_meta["runStatus"] == "completed"
+    finally:
+        await host.aclose()
 
 
 @pytest.mark.asyncio
@@ -167,7 +262,7 @@ async def test_real_stdio_auto_defaults_preserve_manual_waits_and_cancellation()
             initialized = await probe.initialize()
             assert initialized["_meta"]["user_decision_defaults"]["versions"] == [1]
             interactive = await probe.session_new(cwd=str(cwd),
-                meta={"session_id": "interactive", "user_decision_mode": "interactive"})
+                meta={"session_id": "interactive", "host_client_info": DESKTOP_INFO})
             automatic = await probe.session_new(cwd=str(cwd),
                 meta={"session_id": "automatic"})
             waiting = await probe.session_prompt(interactive, "fixture:decision_defaults")

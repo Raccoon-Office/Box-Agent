@@ -2583,8 +2583,15 @@ class BoxACPAgent:
                 meta.get("execution_profile")
             )
             utility = bool(meta.get("utility", False))
+            # Existing desktop hosts declare their platform at initialize and/or
+            # session binding. Partial session metadata must not hide that UI.
+            desktop_host = any(
+                info is not None and info.platform.startswith("desktop-")
+                for info in (client_info, self._client_info)
+            )
+            default_decision_mode = "interactive" if desktop_host else "auto_default"
             auto_resolve_decisions = (
-                not utility and meta.get("user_decision_mode", "auto_default") == "auto_default"
+                not utility and meta.get("user_decision_mode", default_decision_mode) == "auto_default"
             )
             raccoon_thinking_level = meta.get("raccoon_thinking_level")
             if utility:
