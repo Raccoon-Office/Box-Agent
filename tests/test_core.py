@@ -4963,7 +4963,7 @@ def test_web_search_normalization_reranks_before_storage_policy():
 
 
 @pytest.mark.asyncio
-async def test_web_search_result_below_storage_threshold_stays_exact():
+async def test_web_search_result_below_storage_threshold_keeps_rows_and_excerpts_page_text():
     tool_call = ToolCall(
         id="web-large",
         type="function",
@@ -4988,7 +4988,7 @@ async def test_web_search_result_below_storage_threshold_stays_exact():
     visible_result = next(
         e for e in events if isinstance(e, ToolCallResult) and e.tool_call_id == "web-large"
     )
-    assert "RAW_SEARCH_BODY_" in visible_result.content
+    assert "RAW_SEARCH_BODY_" + ("x" * 15_000) in visible_result.content
 
     assert len(llm.message_calls) >= 2
     tool_message = next(
@@ -4996,8 +4996,12 @@ async def test_web_search_result_below_storage_threshold_stays_exact():
         for m in llm.message_calls[1]
         if m.role == "tool" and m.name == "web_search" and m.tool_call_id == "web-large"
     )
-    assert tool_message.content == visible_result.content
+    # The client keeps the provider body; the model keeps every row with an excerpt.
     assert "RAW_SEARCH_BODY_" in tool_message.content
+    assert "chars omitted" in tool_message.content
+    assert "https://example.gov/policy" in tool_message.content
+    assert "A concise summary of the policy." in tool_message.content
+    assert len(tool_message.content) < 2_000  # 15k body excerpted
 
 
 @pytest.mark.asyncio

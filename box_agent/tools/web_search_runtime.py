@@ -6,6 +6,8 @@ import hashlib
 import json
 import logging
 import re
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Final
 from urllib.parse import urlsplit
 
@@ -293,6 +295,83 @@ def _bind_web_search_citations(visible_content: str, model_content: str) -> tupl
         for ref in refs
     ]
     return visible, model_content + "\n\n" + json.dumps(citation_data, ensure_ascii=False)
+
+
+# Providers may return each result's whole page body (``Content``) next to the
+# query-relevant ``Summary``/``Snippet`` passage. Kept verbatim, three searches
+# added ~100k tokens to every later request of a research turn. The model copy
+# keeps every row and its passage unchanged, and only shortens the page body
+# when such a passage exists; web_extract reads the full page. The
+# client-visible payload stays complete.
+_WEB_SEARCH_PAGE_BODY_KEYS: Final[tuple[str, ...]] = ("Content", "content")
+_WEB_SEARCH_PASSAGE_KEYS: Final[tuple[str, ...]] = ("Summary", "summary", "Snippet", "snippet")
+_WEB_SEARCH_MODEL_PAGE_BODY_CHARS: Final[int] = 300
+
+
+def _compact_web_search_model_content(
+    model_content: str,
+    save_full: Callable[[str], Path | None] | None = None,
+) -> str:
+    """Shorten per-result page bodies in the model's copy of a search result.
+
+    ``save_full`` stores the complete result when something is cut, so the
+    model can read omitted text from that file even when web_extract is
+    disabled, fails, or summarises a long page.
+    """
+    try:
+        payload = json.loads(model_content)
+    except (json.JSONDecodeError, TypeError):
+        return model_content
+    items = _candidate_search_items(payload)
+    if not items:
+        return model_content
+    compacted: list[dict[str, Any]] = []
+    trimmed = False
+    limit = _WEB_SEARCH_MODEL_PAGE_BODY_CHARS
+    for item in items:
+        updated = dict(item)
+        has_passage = any(
+            isinstance(updated.get(key), str) and updated[key].strip()
+            for key in _WEB_SEARCH_PASSAGE_KEYS
+        )
+        for key in _WEB_SEARCH_PAGE_BODY_KEYS if has_passage else ():
+            value = updated.get(key)
+            if isinstance(value, str) and len(value) > limit:
+                updated[key] = value[:limit].rstrip() + f"…[+{len(value) - limit} chars omitted]"
+                trimmed = True
+        compacted.append(updated)
+    if not trimmed:
+        return model_content
+    payload = _with_filtered_search_items(payload, compacted)
+    if not isinstance(payload, dict):
+        # A top-level result list has no place for the notice; wrap it so the
+        # model is still told about the cut and where the complete result is.
+        payload = {"results": payload}
+    full_path: Path | None = None
+    if save_full is not None:
+        try:
+            full_path = save_full(model_content)
+        except Exception:
+            _log.warning("web_search full result save failed", exc_info=True)
+        if full_path is None:
+            # Without the saved copy the omitted text could be lost to the model
+            # when no page-read tool works, so keep the result whole.
+            return model_content
+    notice = "Each result's page body (Content) is excerpted; its Summary/Snippet is complete. "
+    if full_path is not None:
+        notice += (
+            f"The complete result, with every page body, is saved at {full_path}. "
+            "Before relying on a figure, date or quotation that is not visible here, read the "
+            "fields you need from that file (search it or read a bounded range; do not print "
+            "the whole file), or read the result URL with a page-read tool such as web_extract."
+        )
+    else:
+        notice += (
+            "Read the result URL with a page-read tool such as web_extract before relying on "
+            "a figure, date or quotation that is not visible here."
+        )
+    payload = {**payload, "ExcerptNotice": notice}
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def _short_tool_text(value: Any, limit: int = 180) -> str:

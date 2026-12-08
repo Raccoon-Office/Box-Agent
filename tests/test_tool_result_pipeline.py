@@ -803,6 +803,137 @@ def test_search_citations_match_model_and_events_across_repeated_local_ranks(tmp
     assert all(tag.startswith("ref_web_") for tag in tags)
 
 
+def test_search_model_copy_excerpts_long_page_text_but_client_keeps_it(tmp_path):
+    from box_agent.events import WebSearchEvent
+
+    summary = "相关段落" * 400
+    page = "页面正文" * 1000
+    content = json.dumps({"Result": {"WebResults": [
+        {"Title": "Long", "Url": "https://example.com/long", "Snippet": "short snippet",
+         "Summary": summary, "Content": page},
+        {"Title": "Body only", "Url": "https://example.com/body", "Content": page},
+        {"Title": "Short", "Url": "https://example.com/short", "Summary": "brief", "Content": page[:200]},
+    ]}, "SearchStatus": "ok"}, ensure_ascii=False)
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="search-long", tool_name="web_search", arguments={},
+        result=ToolResult(success=True, content=content),
+        visible_content=content, visible_error=None, result_storage=ToolResultStorage(tmp_path),
+    ))
+
+    model = json.loads(outcome.tool_message.content)
+    long_row, body_row, short_row = model["Result"]["WebResults"]
+    # Without a passage the page body is the only text, so it stays whole.
+    assert body_row["Content"] == page
+    assert long_row["Summary"] == summary
+    assert long_row["Content"].startswith(page[:300]) and "chars omitted" in long_row["Content"]
+    assert len(long_row["Content"]) < 350
+    assert long_row["Snippet"] == "short snippet"
+    assert short_row["Summary"] == "brief" and short_row["Content"] == page[:200]
+    assert long_row["reference_tag"].startswith("ref_web_")
+    notice = model["ExcerptNotice"]
+    assert "web_extract" in notice
+    # The omitted text stays recoverable without any page-read tool: the
+    # notice names a file holding the complete result the model was given.
+    saved = Path(notice.split("is saved at ", 1)[1].split(". Before", 1)[0])
+    assert saved.parent == tmp_path / saved.parent.parent.name / "tool-results"
+    saved_rows = json.loads(saved.read_text(encoding="utf-8"))["Result"]["WebResults"]
+    assert saved_rows[0]["Content"] == page and saved_rows[0]["Summary"] == summary
+    assert saved_rows[0]["reference_tag"] == long_row["reference_tag"]
+
+    visible_row = json.loads(outcome.visible_content)["Result"]["WebResults"][0]
+    assert visible_row["Summary"] == summary and visible_row["Content"] == page
+    event = next(event for event in outcome.events if isinstance(event, WebSearchEvent))
+    assert {ref["url"] for ref in event.payload["refs"]} == {
+        "https://example.com/long", "https://example.com/body", "https://example.com/short",
+    }
+
+
+def test_list_shaped_search_excerpt_keeps_notice_and_full_result_file(tmp_path):
+    page = "页面正文" * 1000
+    content = json.dumps([
+        {"Title": "Long", "Url": "https://example.com/long", "Summary": "passage", "Content": page},
+        {"Title": "Short", "Url": "https://example.com/short", "Summary": "brief", "Content": "tiny"},
+    ], ensure_ascii=False)
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="search-list", tool_name="web_search", arguments={},
+        result=ToolResult(success=True, content=content),
+        visible_content=content, visible_error=None, result_storage=ToolResultStorage(tmp_path),
+    ))
+
+    model = json.loads(outcome.tool_message.content)
+    long_row, short_row = model["results"]
+    assert "chars omitted" in long_row["Content"] and short_row["Content"] == "tiny"
+    # Citation binding leaves top-level lists as they are; the saved file is
+    # the complete list the model was given.
+    notice = model["ExcerptNotice"]
+    saved = Path(notice.split("is saved at ", 1)[1].split(". Before", 1)[0])
+    assert json.loads(saved.read_text(encoding="utf-8")) == json.loads(content)
+    assert json.loads(outcome.visible_content)[0]["Content"] == page
+
+
+def test_search_excerpt_full_result_file_does_not_depend_on_web_extract(tmp_path):
+    """With web_extract disabled the model still has the saved full result."""
+    from box_agent.tools.web_search_runtime import _compact_web_search_model_content
+
+    page = "正文" * 2000
+    content = json.dumps({"Result": {"WebResults": [
+        {"Title": "A", "Url": "https://example.com/a", "Summary": "passage", "Content": page},
+    ]}}, ensure_ascii=False)
+    storage = ToolResultStorage(tmp_path)
+    compacted = json.loads(_compact_web_search_model_content(
+        content,
+        save_full=lambda text: storage.save_full_result(text, "call-1", session_id="s", label="full"),
+    ))
+    saved = tmp_path / "s" / "tool-results" / "call-1-full.json"
+    assert str(saved) in compacted["ExcerptNotice"]
+    assert json.loads(saved.read_text(encoding="utf-8"))["Result"]["WebResults"][0]["Content"] == page
+
+
+@pytest.mark.parametrize("failure", ["none", "raises"])
+def test_search_excerpt_keeps_result_whole_when_save_fails(failure):
+    """No saved copy and no working page-read tool must not lose page text."""
+    from box_agent.tools.web_search_runtime import _compact_web_search_model_content
+
+    def save(_text):
+        if failure == "raises":
+            raise OSError("disk full")
+        return None
+
+    content = json.dumps({"Result": {"WebResults": [
+        {"Title": "A", "Url": "https://example.com/a", "Summary": "passage", "Content": "x" * 2000},
+    ]}})
+    assert _compact_web_search_model_content(content, save_full=save) == content
+
+
+def test_search_excerpt_save_failure_in_pipeline_gives_model_full_page_text(tmp_path):
+    page = "页面正文" * 1000
+    content = json.dumps({"Result": {"WebResults": [
+        {"Title": "A", "Url": "https://example.com/a", "Summary": "passage", "Content": page},
+    ]}}, ensure_ascii=False)
+    storage = ToolResultStorage(tmp_path)
+    storage.save_full_result = lambda *args, **kwargs: None
+    outcome = process_tool_result(ToolResultPipelineInput(
+        messages=[], tool_call_id="search-nosave", tool_name="web_search", arguments={},
+        result=ToolResult(success=True, content=content),
+        visible_content=content, visible_error=None, result_storage=storage,
+    ))
+
+    model = json.loads(outcome.tool_message.content)
+    assert model["Result"]["WebResults"][0]["Content"] == page
+    assert "ExcerptNotice" not in model
+
+
+def test_search_without_excerpt_saves_no_extra_file(tmp_path):
+    from box_agent.tools.web_search_runtime import _compact_web_search_model_content
+
+    content = json.dumps({"Result": {"WebResults": [
+        {"Title": "A", "Url": "https://example.com/a", "Summary": "passage", "Content": "short"},
+    ]}})
+    calls = []
+    assert _compact_web_search_model_content(content, save_full=calls.append) == content
+    assert calls == []
+
+
 @pytest.mark.parametrize("passage_size", [64, MAX_TOOL_RESULT_BYTES], ids=["inline-refs", "compact-refs"])
 def test_search_refs_survive_structured_result_externalization(tmp_path, passage_size):
     from box_agent.events import WebSearchEvent
