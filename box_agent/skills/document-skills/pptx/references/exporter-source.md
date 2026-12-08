@@ -27,7 +27,8 @@ pnpm build
 
 将 `dist/dom-to-pptx.bundle.js` 和 `dist/dom-to-pptx.bundle.json` **一起**复制到
 Box-Agent 的 `box_agent/skills/document-skills/pptx/scripts/`。
-HTML 导出入口会校验两者是否配套；缺少清单、功能标记或脚本哈希不匹配时明确报错。
+脚本与清单的配套关系由仓库测试和构建流程校验。
+HTML 导出入口直接加载已存在的转换器，不以清单、功能标记或脚本哈希差异阻断导出；实际加载或执行失败时返回具体错误。
 清单中的 `source_sha256` 覆盖转换器源码、保留的 PptxGenJS 源码、构建配置和锁文件。
 构建不记录本机绝对路径，连续两次构建的脚本与清单应完全一致。
 

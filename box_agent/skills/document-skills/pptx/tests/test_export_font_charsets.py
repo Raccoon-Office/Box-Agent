@@ -112,8 +112,8 @@ def test_unicode_lines_and_inline_font_choices_survive(exported):
 
 
 @pytest.mark.parametrize("template", ["runProps", "strSlideXml"])
-def test_changed_font_template_fails_clearly(tmp_path, template):
-    # Change bundle bytes in memory to exercise the source-build integrity guard.
+def test_bundle_comment_changes_preserve_font_properties(tmp_path, template):
+    # Harmless comment changes must not prevent native Unicode/font export.
     preload = tmp_path / "simulate-font-template-drift.cjs"
     preload.write_text('''const fs = require("fs");
 const original = fs.readFileSync;
@@ -125,6 +125,13 @@ fs.readFileSync = function(file, ...args) {
 };
 ''', encoding="utf-8")
     result, pptx = _export(tmp_path, preload=preload)
-    assert result.returncode != 0
-    assert "Unsupported dom-to-pptx bundle; source-build integrity check failed." in result.stderr
-    assert not pptx.exists()
+    assert result.returncode == 0, result.stdout + result.stderr
+    with zipfile.ZipFile(pptx) as archive:
+        slide = ET.fromstring(archive.read("ppt/slides/slide1.xml"))
+    fonts = [font for script in ("latin", "ea", "cs") for font in slide.findall(f".//a:{script}", NS)]
+    assert len(fonts) >= 9
+    assert all(font.get("typeface") and "," not in font.get("typeface") for font in fonts)
+    assert all("charset" not in font.attrib for font in fonts)
+    assert "字体交接中性样例 / Mixed script" in _text(slide)
+    latin_cell = next(cell for cell in slide.findall(".//a:tc", NS) if _text(cell) == "Record 123")
+    assert _face(latin_cell.find("a:txBody/a:p/a:r", NS)) == "Arial"

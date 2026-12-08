@@ -71,6 +71,93 @@ def _last_json_object(output: str) -> dict:
     return json.loads(payload)
 
 
+@pytest.mark.parametrize("change", [
+    "crlf", "hash-mismatch", "missing-hash", "missing-manifest",
+    "invalid-manifest", "bom-manifest", "format-mismatch", "missing-fix-record",
+])
+def test_editable_export_uses_converter_without_manifest_checks(tmp_path: Path, change: str) -> None:
+    skill = tmp_path / "pptx"
+    shutil.copytree(SCRIPTS_DIR.parent, skill, ignore=shutil.ignore_patterns("node_modules", "__pycache__"))
+    scripts = skill / "scripts"
+    bundle = scripts / "dom-to-pptx.bundle.js"
+    manifest_path = bundle.with_suffix(".json")
+    if change == "crlf":
+        bundle.write_bytes(bundle.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+    elif change == "missing-manifest":
+        manifest_path.unlink()
+    elif change == "invalid-manifest":
+        manifest_path.write_text("{invalid JSON", encoding="utf-8")
+    elif change == "bom-manifest":
+        manifest_path.write_bytes(b"\xef\xbb\xbf" + manifest_path.read_bytes())
+    else:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if change == "hash-mismatch":
+            manifest["bundle_sha256"] = "0" * 64
+        elif change == "missing-hash":
+            manifest.pop("bundle_sha256")
+        elif change == "format-mismatch":
+            manifest["format"] = 999
+        elif change == "missing-fix-record":
+            manifest["fixes"].remove("soft-line-breaks")
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    html, pptx = tmp_path / "deck.html", tmp_path / "export.pptx"
+    html.write_text('''<!doctype html><html><head><meta charset="utf-8"><style>
+      body{margin:0}.slide{position:relative;width:1920px;height:1080px;background:white}
+      h1{position:absolute;left:80px;top:80px;font:48px Arial}
+    </style></head><body><section class="slide"><h1>Editable export</h1></section></body></html>''', encoding="utf-8")
+    if NODE is None:
+        pytest.skip("Node.js is required for HTML/PPTX export tests")
+    result = subprocess.run(
+        [str(NODE), str(scripts / EXPORT_SCRIPT_PATH.name), str(html), str(pptx),
+         "--out", str(tmp_path / "slides")],
+        capture_output=True, text=True, check=False, timeout=60,
+    )
+    skip_unavailable_pptx_runtime(result)
+    assert result.returncode == 0, result.stdout + result.stderr
+    with zipfile.ZipFile(pptx) as archive:
+        slide = ET.fromstring(archive.read("ppt/slides/slide1.xml"))
+    assert [node.text for node in slide.findall(
+        ".//{http://schemas.openxmlformats.org/drawingml/2006/main}t"
+    )] == ["Editable export"]
+
+
+@pytest.mark.parametrize("failure", ["missing", "missing-api", "execution-error"])
+def test_editable_export_reports_actual_converter_errors(tmp_path: Path, failure: str) -> None:
+    skill = tmp_path / "pptx"
+    shutil.copytree(SCRIPTS_DIR.parent, skill, ignore=shutil.ignore_patterns("node_modules", "__pycache__"))
+    scripts = skill / "scripts"
+    bundle = scripts / "dom-to-pptx.bundle.js"
+    if failure == "missing":
+        bundle.unlink()
+        expected_error = "Missing bundled converter:"
+    elif failure == "missing-api":
+        bundle.write_text("// This script does not provide the converter API.\n", encoding="utf-8")
+        expected_error = "dom-to-pptx browser API was not loaded."
+    else:
+        bundle.write_text(
+            "window.domToPptx = { exportToPptx: async () => { "
+            "throw new Error('Converter execution failed'); } };",
+            encoding="utf-8",
+        )
+        expected_error = "Converter execution failed"
+    html, pptx = tmp_path / "deck.html", tmp_path / "export.pptx"
+    html.write_text('''<!doctype html><html><head><meta charset="utf-8"><style>
+      body{margin:0}.slide{position:relative;width:1920px;height:1080px;background:white}
+      h1{position:absolute;left:80px;top:80px;font:48px Arial}
+    </style></head><body><section class="slide"><h1>Editable export</h1></section></body></html>''', encoding="utf-8")
+    if NODE is None:
+        pytest.skip("Node.js is required for HTML/PPTX export tests")
+    result = subprocess.run(
+        [str(NODE), str(scripts / EXPORT_SCRIPT_PATH.name), str(html), str(pptx),
+         "--out", str(tmp_path / "slides")],
+        capture_output=True, text=True, check=False, timeout=60,
+    )
+    skip_unavailable_pptx_runtime(result)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert expected_error in result.stderr
+    assert not pptx.exists()
+
+
 @pytest.mark.parametrize("filename", ["deck#1.html", "deck%23.html"])
 def test_special_characters_in_paths_preserve_self_check_and_editable_export(tmp_path, filename):
     root = tmp_path / "C# 课程"
