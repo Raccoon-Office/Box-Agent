@@ -9981,12 +9981,21 @@ def test_truth_validator_does_not_anchor_results_on_negated_facts(tmp_path: Path
     ), warnings
 
 
+TWO_RESULT_FACT = (
+    "苹果公司 | 中国市场用户同比增长63%，美国市场用户同比下降20% | first_party | https://example.com"
+)
+
+
 @pytest.mark.parametrize(
     ("fact", "text", "warns"),
     [
         ("苹果公司 | 用户同比增长63% | first_party | https://example.com", "苹果公司用户同比提升63%", False),
         ("苹果公司 | 用户并未增长63% | first_party | https://example.com", "苹果公司用户同比提升63%", True),
         ("苹果公司 | 用户同比增长63% | first_party | https://example.com", "苹果公司营收同比提升63%", True),
+        (TWO_RESULT_FACT, "苹果公司中国市场用户同比增长63%", False),
+        (TWO_RESULT_FACT, "苹果公司美国市场用户同比下降20%", False),
+        (TWO_RESULT_FACT, "苹果公司美国市场用户同比提升63%", True),
+        (TWO_RESULT_FACT, "苹果公司中国市场用户同比下降63%", True),
     ],
 )
 def test_truth_validator_reads_canonical_fact_claims_for_reworded_results(

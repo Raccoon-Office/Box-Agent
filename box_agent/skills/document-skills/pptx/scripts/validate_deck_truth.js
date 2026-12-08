@@ -554,34 +554,83 @@ function directionSubject(text) {
 // A short result restatement is that fact reworded, not a new performance
 // claim, when one fact gives all its numbers in the same units, has the same
 // non-negated direction, describes the same metric, and shares a topic word.
+// A fact can report several results: "中国市场用户同比增长63%，美国市场用户同比
+// 下降20%". Split it into result units, each ending at a clause with a
+// direction word (clauses before it, such as "截至9月底1.67亿千瓦", belong to
+// it), so a number, direction and metric are taken from the same result.
+function factResultUnits(fact) {
+  const parsed = parseCanonicalResearchFact(fact);
+  const entity = parsed ? parsed.entity : "";
+  const claim = parsed ? parsed.claim : anchorFactText(fact);
+  const units = [];
+  let pending = [];
+  String(claim || "")
+    .split(/[，,；;。]+/u)
+    .map(clause => clause.trim())
+    .filter(Boolean)
+    .forEach(clause => {
+      pending.push(clause);
+      if (performanceDirectionIndexes(clause).length) {
+        units.push(pending.join("，"));
+        pending = [];
+      }
+    });
+  if (pending.length) {
+    if (units.length) units[units.length - 1] += `，${pending.join("，")}`;
+    else units.push(pending.join("，"));
+  }
+  return units.map(unit => entity ? `${entity} ${unit}` : unit);
+}
+
+function isResultUnitAnchor(unit, otherUnits, claim) {
+  const { tokens, units, directions, subject, candidateTokens } = claim;
+  if (NEGATED_DIRECTION_RE.test(unit)) return false;
+  if (!tokens.every(token => isNumberSourceBacked(token, [unit]))) return false;
+  const unitNumbers = numberUnits(unit);
+  if (!units.every(({ token, unit: written }) => unitNumbers.some(item =>
+    item.token === token && unitsCompatible(written, item.unit)
+  ))) return false;
+  const unitDirections = new Set(performanceDirectionIndexes(unit));
+  if (!directions.every(direction => unitDirections.has(direction))) return false;
+  // A different named metric ("营收" vs "用户") is a different claim.
+  if (subject && !normalizeText(unit).includes(subject) && directionSubject(unit)) {
+    return false;
+  }
+  const unitTokens = researchSemanticTokens(unit);
+  // A word the fact uses only for another result ("美国" when the number
+  // belongs to "中国市场") means the slide describes that other result.
+  const otherTokens = new Set(otherUnits.flatMap(other => [...researchSemanticTokens(other)]));
+  if (candidateTokens.some(token => otherTokens.has(token) && !unitTokens.has(token))) {
+    return false;
+  }
+  return candidateTokens.some(token => unitTokens.has(token));
+}
+
+// A short result restatement is that fact reworded, not a new performance
+// claim, when one result in one fact gives all its numbers in the same
+// units, has the same non-negated direction, describes the same metric, and
+// shares a topic word.
 function isNumberAnchoredPerformanceParaphrase(text, facts) {
   if (SOURCE_ONLY_PERFORMANCE_RE.test(text)) return false;
   const tokens = numberTokens(text);
   if (!tokens.some(isDistinctiveClaimNumber)) return false;
   const directions = performanceDirectionIndexes(text);
   if (!directions.length || NEGATED_DIRECTION_RE.test(text)) return false;
-  const units = numberUnits(text);
-  const subject = directionSubject(text);
-  const candidateTokens = [...researchSemanticTokens(text)]
-    .filter(token => !performanceDirectionIndexes(token).length);
+  const claim = {
+    tokens,
+    units: numberUnits(text),
+    directions,
+    subject: directionSubject(text),
+    candidateTokens: [...researchSemanticTokens(text)]
+      .filter(token => !performanceDirectionIndexes(token).length),
+  };
   return facts.some(fact => {
-    const factText = anchorFactText(fact);
-    if (NEGATED_DIRECTION_RE.test(factText)) return false;
-    if (!tokens.every(token => isNumberSourceBacked(token, [factText]))) return false;
-    const factUnits = numberUnits(factText);
-    if (!units.every(({ token, unit }) => factUnits.some(item =>
-      item.token === token && unitsCompatible(unit, item.unit)
-    ))) return false;
-    const factDirections = new Set(performanceDirectionIndexes(factText));
-    if (!directions.every(direction => factDirections.has(direction))) return false;
-    // A different named metric ("营收" vs "用户") is a different claim.
-    if (
-      subject
-      && !normalizeText(factText).includes(subject)
-      && directionSubject(factText)
-    ) return false;
-    const factTokens = researchSemanticTokens(factText);
-    return candidateTokens.some(token => factTokens.has(token));
+    const units = factResultUnits(fact);
+    return units.some((unit, index) => isResultUnitAnchor(
+      unit,
+      units.filter((_, other) => other !== index),
+      claim
+    ));
   });
 }
 
