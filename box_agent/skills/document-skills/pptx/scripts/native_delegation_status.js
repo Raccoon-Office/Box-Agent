@@ -26,7 +26,7 @@ function canonical(value) {
 function shellTokens(value, shell) {
   const tokens = [];
   if (!/[\s'"`$;&|<>\\]/.test(value)) tokens.push(value);
-  const doubleQuoteUnsafe = shell === "powershell" ? /["`$]/ : /["`$\\]/;
+  const doubleQuoteUnsafe = shell === "powershell" ? /["`$]/ : /["`$]|\\(?:[\\\n]|$)/;
   if (!doubleQuoteUnsafe.test(value)) tokens.push(`"${value}"`);
   // Windows can run Git Bash or PowerShell; quote by command grammar, not OS.
   tokens.push("'" + value.replace(/'/g, shell === "powershell" ? "''" : "'\"'\"'") + "'");

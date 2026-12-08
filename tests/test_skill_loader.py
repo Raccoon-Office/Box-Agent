@@ -375,7 +375,7 @@ Run the script: python scripts/test_script.py
         assert skill is not None
 
         # Check that script path is converted to absolute
-        assert str(skill_dir / "scripts" / "test_script.py") in skill.content
+        assert str((skill_dir / "scripts" / "test_script.py").resolve()) in skill.content
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Executes POSIX shell quoting; PowerShell is checked separately")
@@ -453,6 +453,48 @@ def test_script_expansion_preserves_missing_absolute_and_non_command_paths(tmp_p
         'path/node scripts/check.js',
     ])
     assert SkillLoader(tmp_path)._process_skill_paths(content, tmp_path) == content
+
+
+@pytest.mark.parametrize("resource", ["parent", "external_symlink", "cyclic_symlink"])
+def test_skill_load_keeps_outside_or_unresolvable_script_references_unchanged(tmp_path, resource):
+    skill_dir = tmp_path / "skill"
+    (skill_dir / "scripts").mkdir(parents=True)
+    outside = tmp_path / "outside.py"
+    outside.write_text("# outside the Skill\n")
+    relative = "scripts/../../outside.py"
+    if resource != "parent":
+        link = skill_dir / "scripts" / "link.py"
+        try:
+            link.symlink_to(outside if resource == "external_symlink" else link.name)
+        except (OSError, NotImplementedError):
+            pytest.skip("Symbolic links are not available")
+        relative = "scripts/link.py"
+    content = "\n".join([
+        f"node {relative}", f"python {relative}", f"python3 './{relative}'",
+        f'"$BOX_AGENT_NODE" "{relative}"', f'& "$env:BOX_AGENT_PYTHON" "{relative}"',
+        f"`{relative}`",
+    ])
+    skill_file = skill_dir / "SKILL.md"
+    skill_file.write_text("---\nname: local-scripts\ndescription: test\n---\n" + content)
+    skill = SkillLoader(tmp_path).load_skill(skill_file)
+    assert skill is not None and not skill.broken
+    assert skill.content.strip() == content
+
+
+def test_script_symlink_within_skill_still_expands(tmp_path):
+    skill_dir = tmp_path / "skill"
+    (skill_dir / "scripts").mkdir(parents=True)
+    target = skill_dir / "helper.py"
+    target.write_text("# still inside the Skill\n")
+    link = skill_dir / "scripts" / "link.py"
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symbolic links are not available")
+    command = "python scripts/link.py --probe"
+    assert SkillLoader(tmp_path)._process_skill_paths(command, skill_dir) == (
+        "python " + shlex.quote(str(target.resolve())) + " --probe"
+    )
 
 
 def test_skill_to_prompt_includes_root_directory():

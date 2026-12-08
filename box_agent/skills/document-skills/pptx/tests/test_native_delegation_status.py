@@ -189,6 +189,67 @@ def test_literal_node_commands_bind_with_valid_shell_invocation(quoted_case, she
     assert run(case, script=case["script"], node_platform="win32")["status"] == "present"
 
 
+@pytest.mark.parametrize("node_platform", ["darwin", "win32"])
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("directory_prefix", [False, True])
+def test_git_bash_double_quotes_preserve_single_backslash_paths(
+    case, node_platform, native, directory_prefix,
+):
+    root = case["workspace"].parent
+    workspace = root / ("O'Brien task" if os.name == "nt" else r"C:\Users\O'Brien task")
+    case["workspace"].rename(workspace)
+    case["workspace"] = workspace.resolve()
+    case["records"][0]["cwd"] = str(case["workspace"])
+    skill = root / ("O'Brien skill" if os.name == "nt" else r"D:\a\O'Brien skill")
+    script = skill / "scripts" / SCRIPT.name
+    script.parent.mkdir(parents=True)
+    shutil.copyfile(SCRIPT, script)
+    script = script.resolve()
+    if not native:
+        case["records"][3]["data"]["header"]["tools"] = [tool("bash")]
+    command = f'"$BOX_AGENT_NODE" "{script}" --invocation {case["marker"]}'
+    if directory_prefix:
+        command = f'cd "{case["workspace"]}" && ' + command
+    case["records"][-1]["data"]["arguments"]["command"] = command
+    file = save(case)
+    before = file.read_bytes()
+    expected = "present" if native else "absent"
+    assert run(case, script=script, node_platform=node_platform)["status"] == expected
+    if os.name != "nt" and shutil.which("bash"):
+        result = subprocess.run(
+            ["bash", "-c", command], cwd=case["workspace"], capture_output=True,
+            text=True, timeout=20, check=False,
+            env={**os.environ, "BOX_AGENT_HOME": str(case["home"]),
+                 "BOX_AGENT_WORKSPACE_DIR": str(case["workspace"]), "BOX_AGENT_NODE": str(NODE)},
+        )
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["status"] == expected
+    assert file.read_bytes() == before
+    assert list(case["workspace"].iterdir()) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Requires POSIX filenames containing literal backslashes")
+@pytest.mark.parametrize("directory", [r"double\\slash", "trailing\\"])
+def test_git_bash_double_quotes_cannot_bind_when_backslashes_change_the_path(case, directory):
+    workspace = case["workspace"].parent / directory
+    case["workspace"].rename(workspace)
+    case["workspace"] = workspace.resolve()
+    case["records"][0]["cwd"] = str(case["workspace"])
+    invocation = f'"$BOX_AGENT_NODE" "{SCRIPT}" --invocation {case["marker"]}'
+    case["records"][-1]["data"]["arguments"]["command"] = (
+        f"cd {shlex.quote(str(case['workspace']))} && " + invocation
+    )
+    file = save(case)
+    assert run(case, node_platform="win32")["status"] == "present"
+    case["records"][-1]["data"]["arguments"]["command"] = (
+        f'cd "{case["workspace"]}" && ' + invocation
+    )
+    save(case)
+    before = file.read_bytes()
+    assert run(case, node_platform="win32")["status"] == "unknown"
+    assert file.read_bytes() == before
+
+
 def test_present_receipt_is_bound_to_current_call_and_does_not_write(case):
     file = save(case)
     before = file.read_bytes()
