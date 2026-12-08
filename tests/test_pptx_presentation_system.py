@@ -153,6 +153,66 @@ console.log(JSON.stringify({short,stable,long:s.measureContent(props,layout.fiel
     assert data["stable"]
 
 
+TABLE_ROWS = [
+    ["电网侧", "现有装机占比超50%", "系统需求、顶峰能力"],
+    ["电网侧独立储能", "2030约1.4亿千瓦目标", "地方清单与容量收入"],
+    ["新能源基地", "2030约5000万—6000万千瓦目标", "消纳与通道可靠容量"],
+    ["创新应用", "园区、绿电直连、虚拟电厂", "用能协同与交易"],
+    ["工商业储能", "峰谷价差与需量管理", "电价政策与负荷"],
+]
+TABLE_PROPS = {
+    "eyebrow": "应用场景", "title": "电网侧核心，创新场景扩容",
+    "subtitle": "存量占比与2030规划目标分列，不能相加。",
+    "columns": ["场景", "已知方向或目标", "投资核验重点"],
+    "insight": "以需求和可调度能力决定部署，不以规划值替代项目经济性。",
+    "source": "来源：国家能源局政策解读", "variant": "comparison", "composition": "open",
+}
+
+
+def test_short_tables_with_four_or_more_rows_are_not_sparse():
+    """The sparse table scale fits three rows; more short rows must not use it."""
+    data = node(r'''
+const path=require('path'),root=process.argv[1],r=require(path.join(root,'layouts/registry.js')),s=require(path.join(root,'runtime/presentation-system.js'));
+const layout=r.getLayout('table-data-v1'),base=JSON.parse(process.argv[2]),rows=JSON.parse(process.argv[3]);
+console.log(JSON.stringify([3,4,5].map(n=>s.measureContent({...base,rows:rows.slice(0,n)},layout.fields,layout.id))));
+''', json.dumps(TABLE_PROPS, ensure_ascii=False), json.dumps(TABLE_ROWS, ensure_ascii=False))
+    three, four, five = data
+    assert three["density"] == "sparse"
+    assert four["characters"] <= 240 and five["characters"] <= 240
+    assert four["density"] != "sparse" and five["density"] != "sparse"
+
+
+def test_short_heatmap_with_four_rows_keeps_its_density():
+    """The multi-row rule is for the data table's scale only; heatmaps are unchanged."""
+    data = node(r'''
+const path=require('path'),root=process.argv[1],r=require(path.join(root,'layouts/registry.js')),s=require(path.join(root,'runtime/presentation-system.js'));
+const layout=r.getLayout('heatmap-matrix-v1'),props=r.createEditorProps(layout.id);
+const three=s.measureContent(props,layout.fields,layout.id);
+const four=s.measureContent({...props,rows:[...props.rows,["风险四","待补充","待补充","待补充"]]},layout.fields,layout.id);
+console.log(JSON.stringify({three,four}));
+''')
+    assert data["three"]["density"] == "sparse"
+    assert data["four"]["density"] == "sparse"
+
+
+@pytest.mark.parametrize("row_count", [3, 4, 5])
+def test_open_table_rows_fit_without_overflow(tmp_path, row_count):
+    html_path = tmp_path / "table.html"
+    node(r'''
+const fs=require('fs'),path=require('path'),root=process.argv[1],core=require(path.join(root,'scripts/deck_spec_core.js')),matrix=require(path.join(root,'scripts/render_theme_matrix.js')),reg=require(path.join(root,'layouts/registry.js')),render=require(path.join(root,'scripts/render_deck_html.js'));
+const theme=core.getTheme('consulting-navy'),deck=matrix.previewDeck(theme,[reg.getLayout('table-data-v1')]);
+deck.slides[0].props={...deck.slides[0].props,...JSON.parse(process.argv[3]),rows:JSON.parse(process.argv[4])};
+fs.writeFileSync(process.argv[2],render.renderDocument(deck,theme));console.log('{}');
+''', html_path, json.dumps(TABLE_PROPS, ensure_ascii=False), json.dumps(TABLE_ROWS[:row_count], ensure_ascii=False))
+    qa = tmp_path / "qa.json"
+    result = run("html_self_check.js", html_path, "--dom-to-pptx", "--report", qa)
+    if not qa.exists():
+        skip_unavailable_pptx_runtime(result)
+    report = json.loads(qa.read_text())
+    overflow = [m for m in report.get("issues", []) + report.get("warnings", []) if "overflow" in m]
+    assert overflow == []
+
+
 def test_future_theme_inherits_geometry_colors_and_sketch_without_id_css(tmp_path):
     html_path = tmp_path / "future.html"
     data = node(r'''
