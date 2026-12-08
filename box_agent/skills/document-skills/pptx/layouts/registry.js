@@ -4404,7 +4404,7 @@ layouts.forEach(layout => {
     const previousProps = activeProps;
     activeCompositionDesign = normalizedCompositionDesign(design);
     activeFields = layout.fields;
-    activePresentation = presentationSystem?.measureContent(slide.props, layout.fields);
+    activePresentation = presentationSystem?.measureContent(slide.props, layout.fields, layout.id);
     activeProps = slide.props;
     try {
       return renderLayout(slide, index, design, renderContext);

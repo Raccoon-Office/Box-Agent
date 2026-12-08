@@ -174,12 +174,25 @@ def test_short_tables_with_four_or_more_rows_are_not_sparse():
     data = node(r'''
 const path=require('path'),root=process.argv[1],r=require(path.join(root,'layouts/registry.js')),s=require(path.join(root,'runtime/presentation-system.js'));
 const layout=r.getLayout('table-data-v1'),base=JSON.parse(process.argv[2]),rows=JSON.parse(process.argv[3]);
-console.log(JSON.stringify([3,4,5].map(n=>s.measureContent({...base,rows:rows.slice(0,n)},layout.fields))));
+console.log(JSON.stringify([3,4,5].map(n=>s.measureContent({...base,rows:rows.slice(0,n)},layout.fields,layout.id))));
 ''', json.dumps(TABLE_PROPS, ensure_ascii=False), json.dumps(TABLE_ROWS, ensure_ascii=False))
     three, four, five = data
     assert three["density"] == "sparse"
     assert four["characters"] <= 240 and five["characters"] <= 240
     assert four["density"] != "sparse" and five["density"] != "sparse"
+
+
+def test_short_heatmap_with_four_rows_keeps_its_density():
+    """The multi-row rule is for the data table's scale only; heatmaps are unchanged."""
+    data = node(r'''
+const path=require('path'),root=process.argv[1],r=require(path.join(root,'layouts/registry.js')),s=require(path.join(root,'runtime/presentation-system.js'));
+const layout=r.getLayout('heatmap-matrix-v1'),props=r.createEditorProps(layout.id);
+const three=s.measureContent(props,layout.fields,layout.id);
+const four=s.measureContent({...props,rows:[...props.rows,["风险四","待补充","待补充","待补充"]]},layout.fields,layout.id);
+console.log(JSON.stringify({three,four}));
+''')
+    assert data["three"]["density"] == "sparse"
+    assert data["four"]["density"] == "sparse"
 
 
 @pytest.mark.parametrize("row_count", [3, 4, 5])
