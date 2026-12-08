@@ -2,6 +2,12 @@
 
 from types import SimpleNamespace
 
+import builtins
+import errno
+import json
+import socket
+import ssl
+
 import httpx
 import pytest
 
@@ -663,3 +669,363 @@ def test_non_context_request_size_errors_do_not_imply_overflow(message, status, 
     assert "actualInputTokens" not in details
     assert "contextWindowTokens" not in details
     assert "inputLimitTokens" not in details
+
+
+_PRIVATE_CONNECTION_TEXT = (
+    'https://user:fixture-password@model.invalid/v1?api_key=fixture-api-secret '
+    'Authorization=Bearer fixture-bearer-secret Cookie=session=fixture-cookie-secret'
+)
+_CONNECTION_FIELDS = {"connectionReason", "causeType", "causeCode"}
+
+
+def _sdk_connection_error(cause=None, provider="openai"):
+    if provider == "anthropic":
+        from anthropic import APIConnectionError
+    else:
+        from openai import APIConnectionError
+    error = APIConnectionError(request=httpx.Request("POST", "https://model.invalid/v1"))
+    error.__cause__ = cause
+    return error
+
+
+def _transport_connection_error(cause):
+    import httpcore
+
+    core_error = httpcore.ConnectError(_PRIVATE_CONNECTION_TEXT)
+    core_error.__cause__ = cause
+    transport_error = httpx.ConnectError(_PRIVATE_CONNECTION_TEXT)
+    transport_error.__cause__ = core_error
+    return transport_error
+
+
+def _connection_fixture(case):
+    if case == "dns":
+        return socket.gaierror(socket.EAI_NONAME, _PRIVATE_CONNECTION_TEXT), {
+            "connectionReason": "dns", "causeType": "gaierror", "causeCode": "EAI_NONAME",
+        }
+    if case == "connection_refused":
+        return ConnectionRefusedError(errno.ECONNREFUSED, _PRIVATE_CONNECTION_TEXT), {
+            "connectionReason": "connection_refused", "causeType": "ConnectionRefusedError",
+            "causeCode": "ECONNREFUSED",
+        }
+    if case == "tls":
+        return ssl.SSLCertVerificationError(1, _PRIVATE_CONNECTION_TEXT), {
+            "connectionReason": "tls", "causeType": "SSLCertVerificationError",
+            "causeCode": "CERTIFICATE_VERIFY_FAILED",
+        }
+    if case == "proxy":
+        error = httpx.ProxyError(_PRIVATE_CONNECTION_TEXT)
+        error.__cause__ = socket.gaierror(socket.EAI_NONAME, _PRIVATE_CONNECTION_TEXT)
+        return error, {"connectionReason": "proxy", "causeType": "ProxyError"}
+    return Exception(_PRIVATE_CONNECTION_TEXT), {"connectionReason": "unknown"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+@pytest.mark.parametrize("case", ["dns", "connection_refused", "tls", "proxy", "unknown"])
+async def test_sdk_connection_causes_are_distinguished_without_exporting_credentials(provider, case):
+    cause, expected = _connection_fixture(case)
+    calls = 0
+
+    async def reject(request):
+        nonlocal calls
+        calls += 1
+        raise _transport_connection_error(cause)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reject), trust_env=False) as http_client:
+        if provider == "openai":
+            from openai import AsyncOpenAI, APIConnectionError
+
+            client = AsyncOpenAI(api_key="fixture-api-secret", max_retries=0, http_client=http_client)
+            operation = client.chat.completions.create(
+                model="fixture-model", messages=[{"role": "user", "content": "hello"}],
+            )
+        else:
+            from anthropic import AsyncAnthropic, APIConnectionError
+
+            client = AsyncAnthropic(api_key="fixture-api-secret", max_retries=0, http_client=http_client)
+            operation = client.messages.create(
+                model="fixture-model", max_tokens=1, messages=[{"role": "user", "content": "hello"}],
+            )
+        with pytest.raises(APIConnectionError) as caught:
+            await operation
+    assert calls == 1
+    details = structured_llm_error(caught.value, provider=provider, model="fixture-model")
+    assert {key: details[key] for key in _CONNECTION_FIELDS if key in details} == expected
+    assert details["category"] == details["reason"] == "connection"
+    assert details["message"] == humanize_llm_error(caught.value)
+    assert details["retryable"] is True
+    assert details["httpStatus"] is None and details["requestId"] is None
+    assert not any(token in json.dumps(details) for token in (
+        "fixture-password", "fixture-api-secret", "fixture-bearer-secret", "fixture-cookie-secret",
+        "model.invalid", "Authorization", "Cookie", "traceback", "__cause__",
+    ))
+
+
+@pytest.mark.parametrize("wrapper", [
+    lambda exc: RetryExhaustedError(exc, attempts=2),
+    lambda exc: StreamInterrupted(exc, partial_text="completed output"),
+])
+def test_connection_diagnostics_traverse_retry_and_stream_wrappers(wrapper):
+    cause, expected = _connection_fixture("connection_refused")
+    details = structured_llm_error(wrapper(_sdk_connection_error(_transport_connection_error(cause))))
+    assert {key: details[key] for key in _CONNECTION_FIELDS} == expected
+
+
+def test_connection_diagnostics_respect_explicit_and_suppressed_context():
+    cause, expected = _connection_fixture("dns")
+    stale_context, _ = _connection_fixture("proxy")
+    error = _sdk_connection_error(cause)
+    error.__context__ = stale_context
+    details = structured_llm_error(error)
+    assert {key: details[key] for key in _CONNECTION_FIELDS} == expected
+
+    error.__cause__ = None
+    error.__suppress_context__ = True
+    details = structured_llm_error(error)
+    assert details["connectionReason"] == "unknown"
+    assert "causeType" not in details and "causeCode" not in details
+    error.__suppress_context__ = False
+    details = structured_llm_error(error)
+    assert details["connectionReason"] == "proxy" and details["causeType"] == "ProxyError"
+
+
+@pytest.mark.parametrize("kind", ["same", "mixed", "unknown", "same_reason_different_code"])
+def test_anyio_multi_address_exception_group_does_not_pick_an_arbitrary_cause(kind):
+    import httpcore
+
+    group_type = getattr(builtins, "ExceptionGroup", None)
+    if group_type is None:
+        group_type = pytest.importorskip("exceptiongroup").ExceptionGroup
+    if kind == "same_reason_different_code":
+        causes = [socket.gaierror(socket.EAI_NONAME, "private"), socket.gaierror(socket.EAI_AGAIN, "private")]
+        expected = {"connectionReason": "dns", "causeType": "gaierror"}
+    else:
+        first, expected = _connection_fixture("connection_refused")
+        second, _ = _connection_fixture("connection_refused" if kind == "same" else "dns" if kind == "mixed" else "unknown")
+        causes = [first, second]
+        if kind != "same":
+            expected = {"connectionReason": "unknown"}
+    # This is the concrete AnyIO -> httpcore -> httpx -> SDK shape for multiple IPs.
+    anyio_error = OSError("All connection attempts failed")
+    anyio_error.__cause__ = group_type("multiple connection attempts failed", causes)
+    details = structured_llm_error(_sdk_connection_error(_transport_connection_error(anyio_error)))
+    assert {key: details[key] for key in _CONNECTION_FIELDS if key in details} == expected
+
+    proxy = httpcore.ProxyError(_PRIVATE_CONNECTION_TEXT)
+    proxy.__cause__ = anyio_error
+    details = structured_llm_error(_sdk_connection_error(_transport_connection_error(proxy)))
+    assert details["connectionReason"] == "proxy"
+    assert details["causeType"] == "ProxyError" and "causeCode" not in details
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["dns", "connection_refused"])
+async def test_real_http_transport_preserves_dns_and_multi_address_refusal_evidence(monkeypatch, case):
+    from openai import AsyncOpenAI, APIConnectionError
+
+    lookups = []
+    connects = []
+
+    def getaddrinfo(*args, **kwargs):
+        lookups.append(args)
+        if case == "dns":
+            raise socket.gaierror(socket.EAI_NONAME, _PRIVATE_CONNECTION_TEXT)
+        return [
+            (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("::1", 443, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", 443)),
+        ]
+
+    def connect(sock, address):
+        connects.append(address)
+        raise ConnectionRefusedError(errno.ECONNREFUSED, _PRIVATE_CONNECTION_TEXT)
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    async with httpx.AsyncClient(trust_env=False) as http_client:
+        client = AsyncOpenAI(
+            api_key="fixture-secret", base_url="https://model.invalid/v1", max_retries=0,
+            http_client=http_client,
+        )
+        with pytest.raises(APIConnectionError) as caught:
+            await client.chat.completions.create(model="fixture", messages=[{"role": "user", "content": "hello"}])
+    assert lookups
+    assert len(connects) == (2 if case == "connection_refused" else 0)
+    details = structured_llm_error(caught.value)
+    _, expected = _connection_fixture(case)
+    assert {key: details[key] for key in _CONNECTION_FIELDS} == expected
+    assert "fixture-secret" not in json.dumps(details)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["tls", "proxy"])
+async def test_real_http_transport_preserves_tls_and_proxy_evidence(monkeypatch, case):
+    import anyio
+    import anyio.streams.tls
+    from openai import AsyncOpenAI, APIConnectionError
+
+    connections = []
+    tls_attempts = []
+
+    class Stream:
+        def extra(self, attribute, default=None):
+            return default
+
+        async def send(self, item):
+            pass
+
+        async def receive(self, max_bytes):
+            return b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"
+
+        async def aclose(self):
+            pass
+
+    async def connect_tcp(*args, **kwargs):
+        connections.append((args, kwargs))
+        return Stream()
+
+    async def wrap_tls(*args, **kwargs):
+        tls_attempts.append((args, kwargs))
+        raise ssl.SSLCertVerificationError(1, _PRIVATE_CONNECTION_TEXT)
+
+    monkeypatch.setattr(anyio, "connect_tcp", connect_tcp)
+    monkeypatch.setattr(anyio.streams.tls.TLSStream, "wrap", wrap_tls)
+    async with httpx.AsyncClient(
+        trust_env=False, **({"proxy": "http://proxy.invalid"} if case == "proxy" else {}),
+    ) as http_client:
+        client = AsyncOpenAI(
+            api_key="fixture-secret", base_url="https://model.invalid/v1", max_retries=0,
+            http_client=http_client,
+        )
+        with pytest.raises(APIConnectionError) as caught:
+            await client.chat.completions.create(model="fixture", messages=[{"role": "user", "content": "hello"}])
+    assert len(connections) == 1
+    assert len(tls_attempts) == (1 if case == "tls" else 0)
+    details = structured_llm_error(caught.value)
+    _, expected = _connection_fixture(case)
+    assert {key: details[key] for key in _CONNECTION_FIELDS if key in details} == expected
+    assert "fixture-secret" not in json.dumps(details)
+
+
+def test_only_known_httpcore_single_exception_arguments_bypass_suppressed_context():
+    import httpcore
+
+    cause, expected = _connection_fixture("dns")
+    wrapper = httpcore.ConnectError(cause)
+    wrapper.__context__ = cause
+    wrapper.__suppress_context__ = True
+    details = structured_llm_error(_sdk_connection_error(wrapper))
+    assert {key: details[key] for key in _CONNECTION_FIELDS} == expected
+    # A true explicit cause wins over a stale exception argument.
+    wrapper.__cause__, expected = _connection_fixture("connection_refused")
+    details = structured_llm_error(_sdk_connection_error(wrapper))
+    assert {key: details[key] for key in _CONNECTION_FIELDS} == expected
+    for wrapper in (Exception(cause), httpx.ConnectError(cause), httpcore.ConnectError(cause, cause)):
+        wrapper.__context__ = cause
+        wrapper.__suppress_context__ = True
+        details = structured_llm_error(_sdk_connection_error(wrapper))
+        assert details["connectionReason"] == "unknown"
+
+
+def test_connection_diagnostics_bound_cyclic_deep_and_wide_exception_graphs():
+    error = _sdk_connection_error()
+    cause = Exception("Connection error")
+    cause.__cause__ = cause
+    error.__cause__ = cause
+    assert structured_llm_error(error)["connectionReason"] == "unknown"
+
+    cause, _ = _connection_fixture("dns")
+    for _ in range(40):
+        wrapper = Exception("private")
+        wrapper.__cause__ = cause
+        cause = wrapper
+    error.__cause__ = cause
+    details = structured_llm_error(error)
+    assert details["connectionReason"] == "unknown"
+    assert not (_CONNECTION_FIELDS - {"connectionReason"}) & details.keys()
+
+    group_type = getattr(builtins, "ExceptionGroup", None)
+    if group_type is None:
+        group_type = pytest.importorskip("exceptiongroup").ExceptionGroup
+    error.__cause__ = group_type("private", [ConnectionRefusedError("private") for _ in range(1000)])
+    assert structured_llm_error(error)["connectionReason"] == "unknown"
+
+
+def test_unknown_cause_names_text_and_attributes_never_become_connection_metadata():
+    class PrivateException(Exception):
+        @property
+        def last_exception(self):
+            raise ValueError("fixture-secret")
+
+        def __str__(self):
+            raise AssertionError("connection diagnostics must not stringify causes")
+
+    PrivateException.__name__ = "fixture-secret-class-name"
+    cause = PrivateException("ECONNREFUSED CERTIFICATE_VERIFY_FAILED proxy " + "private" * 100_000)
+    cause.code = "EAI_NONAME"
+    cause.headers = {"Authorization": "fixture-secret"}
+    details = structured_llm_error(_sdk_connection_error(cause))
+    assert details["connectionReason"] == "unknown"
+    assert not (_CONNECTION_FIELDS - {"connectionReason"}) & details.keys()
+    assert "fixture-secret" not in json.dumps(details)
+
+
+def test_only_known_socket_and_tls_symbols_are_emitted():
+    for symbol in ("EAI_NONAME", "EAI_AGAIN", "EAI_FAIL", "EAI_NODATA"):
+        if hasattr(socket, symbol):
+            details = structured_llm_error(_sdk_connection_error(socket.gaierror(getattr(socket, symbol), "private")))
+            expected = "EAI_NONAME" if getattr(socket, symbol) == socket.EAI_NONAME else symbol
+            assert details["causeCode"] == expected
+    cause = socket.gaierror(123456, _PRIVATE_CONNECTION_TEXT)
+    details = structured_llm_error(_sdk_connection_error(cause))
+    assert details["connectionReason"] == "dns" and "causeCode" not in details
+    for reason in ("CERTIFICATE_VERIFY_FAILED", "WRONG_VERSION_NUMBER", _PRIVATE_CONNECTION_TEXT * 10_000):
+        cause = ssl.SSLError(1, _PRIVATE_CONNECTION_TEXT)
+        cause.reason = reason
+        details = structured_llm_error(_sdk_connection_error(cause))
+        assert details["connectionReason"] == "tls" and details["causeType"] == "SSLError"
+        assert details.get("causeCode") == (reason if len(reason) < 64 else None)
+    cause = OSError(_PRIVATE_CONNECTION_TEXT)
+    cause.winerror = 10061
+    details = structured_llm_error(_sdk_connection_error(cause))
+    assert details["causeType"] == "OSError" and details["causeCode"] == "ECONNREFUSED"
+
+
+@pytest.mark.parametrize("nodata_code", [11001, 11004], ids=["alias", "distinct"])
+def test_dns_codes_preserve_canonical_noname_and_distinct_nodata(monkeypatch, nodata_code):
+    import runpy
+
+    from box_agent.llm import connection_errors
+
+    with monkeypatch.context() as constants:
+        constants.setattr(socket, "EAI_NONAME", 11001)
+        constants.setattr(socket, "EAI_NODATA", nodata_code, raising=False)
+        # Load an isolated namespace so the simulated platform does not replace
+        # the diagnostics module used by other tests or background tasks.
+        diagnose = runpy.run_path(connection_errors.__file__)["connection_error_details"]
+        assert diagnose(socket.gaierror(11001, "private"))["causeCode"] == "EAI_NONAME"
+        expected = "EAI_NONAME" if nodata_code == 11001 else "EAI_NODATA"
+        assert diagnose(socket.gaierror(nodata_code, "private"))["causeCode"] == expected
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 429, 500])
+def test_http_provider_errors_do_not_gain_connection_diagnostics(status):
+    from openai import APIStatusError
+
+    response = httpx.Response(status, request=httpx.Request("POST", "https://model.invalid/v1"))
+    error = APIStatusError("connection error", response=response, body=None)
+    error.__cause__ = ConnectionRefusedError(errno.ECONNREFUSED, "irrelevant context")
+    details = structured_llm_error(error)
+    assert not _CONNECTION_FIELDS & details.keys()
+    assert details["message"] == humanize_llm_error(error)
+    assert details["httpStatus"] == status
+
+
+def test_sdk_timeouts_keep_their_existing_category_without_connection_metadata():
+    from openai import APITimeoutError
+
+    error = APITimeoutError(request=httpx.Request("POST", "https://model.invalid/v1"))
+    error.__cause__ = httpx.ConnectTimeout(_PRIVATE_CONNECTION_TEXT)
+    details = structured_llm_error(error)
+    assert details["category"] == "timeout"
+    assert not _CONNECTION_FIELDS & details.keys()

@@ -445,6 +445,10 @@ def structured_llm_error(
         "retryable": retryable,
         "requestId": request_id,
     }
+    if friendly.category == "connection" and details["httpStatus"] is None:
+        from .connection_errors import connection_error_details
+
+        details.update(connection_error_details(exc))
     if friendly.category == "context_length":
         counts = _context_length_counts(_build_haystack(root))
         if counts is not None:
