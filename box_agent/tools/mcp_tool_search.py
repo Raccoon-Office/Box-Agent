@@ -237,6 +237,31 @@ class ToolSearchTool(Tool):
             tuple[str, str], tuple[tuple[tuple[str, int], ...], str]
         ] = {}
         self._seen_server_instructions: set[tuple[str, str]] = set()
+        self._deferred_local_directory = ""
+
+    def set_deferred_local_directory(self, tools: Iterable[Tool]) -> None:
+        """Capture a bounded name/purpose index before freezing the request schemas."""
+        lines = []
+        remaining = _TOOL_CATALOG_BUDGET_CHARS
+        omitted = 0
+        for tool in sorted(tools, key=lambda tool: tool.name):
+            purpose = " ".join(tool.description.split())
+            if len(purpose) > _TOOL_PURPOSE_CHARS:
+                purpose = purpose[:_TOOL_PURPOSE_CHARS - 1] + "…"
+            line = f"{tool.name}: {purpose}"
+            if len(line) + 1 > remaining:
+                omitted += 1
+                continue
+            lines.append(line)
+            remaining -= len(line) + 1
+        self._deferred_local_directory = ""
+        if lines:
+            self._deferred_local_directory = (
+                "\n\nInitial deferred local tools (names and purposes only; schemas are not loaded):\n"
+                + "\n".join(lines)
+            )
+        if omitted:
+            self._deferred_local_directory += f"\n{omitted} more local tools are searchable by capability."
 
     def _entry_is_allowed(self, entry) -> bool:
         if not mcp_tool_allows(entry.tool, "model"):
@@ -410,7 +435,18 @@ class ToolSearchTool(Tool):
     @property
     def description(self) -> str:
         if self._stable_manager is not None:
-            return "Search allowed tools. Returned complete schemas and tool_ref values may be used with call_tool on the next model step."
+            return (
+                "Search allowed tools before invoking deferred capabilities. "
+                "When the name is known, use tool_names with exact names; "
+                "otherwise use queries with short capability terms. "
+                "Returned complete input_schema and tool_ref values may be used with call_tool "
+                "on the next model step: pass tool_ref and arguments_json matching input_schema. "
+                "Do not call deferred names directly or guess their parameters. "
+                "This search does not execute the target. The initial directory is a discovery hint; "
+                "current availability and permissions are checked at discovery and execution. "
+                "Tools not listed here can still be searched."
+                + self._deferred_local_directory
+            )
         return (
             "Search allowed local utilities and the connected deferred MCP catalog "
             "by capability. Local utilities include file append, diagnostics, "

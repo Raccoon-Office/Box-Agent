@@ -54,11 +54,21 @@ def prepare_tools(
 
         tool_exposure._stable_visibility = visible_name if is_tool_visible is not None else None
         if tool_exposure._stable_direct is None:
-            tool_exposure._stable_direct = {
-                tool.name: (tool, ToolDefinitionView.from_tool(tool)) for tool in candidates_by_name.values()
+            direct_tools = {
+                tool.name: tool for tool in candidates_by_name.values()
                 if getattr(tool, "mcp_tool_id", None) is None
                 and (tool.name not in V2_DISCOVERABLE_LOCAL_NAMES or getattr(tool, "_model_exposure_direct", False))
                 and tool.name not in _BROWSER_CONTEXT_TOOLS
+            }
+            if tool_exposure._search_tool is not None:
+                tool_exposure._search_tool.set_deferred_local_directory(
+                    tool for name, tool in candidates_by_name.items()
+                    if name not in direct_tools and getattr(tool, "mcp_tool_id", None) is None
+                    and tool_exposure.is_model_tool_allowed(tool)
+                    and (is_tool_visible is None or is_tool_visible(tool))
+                )
+            tool_exposure._stable_direct = {
+                name: (tool, ToolDefinitionView.from_tool(tool)) for name, tool in direct_tools.items()
             }
         direct = {name: pair for name, pair in tool_exposure._stable_direct.items()
                   if tool_exposure.is_model_tool_allowed(pair[0])}

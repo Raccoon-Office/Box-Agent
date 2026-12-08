@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from box_agent.acp import _connector_skill_is_available
-from box_agent.schema import Message
+from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
 from box_agent.session_log import SessionLog
 from box_agent.tools.connector_discovery import (
     ConnectorDiscovery, PROMPT, RESULT_BUDGET, SearchConnectorsTool, SuggestConnectorsTool,
@@ -29,6 +29,76 @@ def entry(connector_id="tmeet", **changes):
 def snapshot(entries=None, *, revision=1, available=True):
     return {"schema_version": 1, "catalog_revision": "catalog-v1", "state_revision": revision,
             "available": available, "entries": [entry()] if entries is None else entries}
+
+
+@pytest.mark.asyncio
+async def test_recommendation_tools_are_discovered_then_routed_and_end_turn(tmp_path):
+    from box_agent.agent import Agent
+    from box_agent.skill_runtime import SkillRuntime
+    from box_agent.tools.skill_loader import SkillLoader
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    class Model:
+        model = "offline-connectors"
+        max_output_tokens = 512
+
+        def __init__(self):
+            self.requests = []
+
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            self.requests.append([tool.to_schema() for tool in tools or ()])
+            step = len(self.requests)
+            assert step <= 4, "The connector card must end this turn."
+            if step == 1:
+                name, arguments = "get_skill", {"skill_name": "recommend-connectors"}
+            elif step == 2:
+                name, arguments = "tool_search", {"tool_names": ["search_connectors", "suggest_connectors"]}
+            else:
+                loaded = next(m for m in messages if m.role == "tool" and m.tool_call_id == "step-2")
+                definitions = {item["name"]: item for item in json.loads(loaded.content)["activated"]}
+                target = "search_connectors" if step == 3 else "suggest_connectors"
+                if step == 3:
+                    params = {"queries": ["会议"]}
+                else:
+                    searched = next(m for m in messages if m.role == "tool" and m.tool_call_id == "step-3")
+                    candidates = json.loads(searched.content)
+                    params = {"search_id": candidates["search_id"],
+                              "connector_ids": [candidates["connector_candidates"][0]["id"]]}
+                name, arguments = "call_tool", {
+                    "tool_ref": definitions[target]["tool_ref"],
+                    "arguments_json": json.dumps(params, ensure_ascii=False),
+                }
+            yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[ToolCall(
+                id=f"step-{step}", type="function", function=FunctionCall(name=name, arguments=arguments),
+            )])
+
+    discovery = ConnectorDiscovery(set, recommendation_supported=True)
+    discovery.update(snapshot())
+    model = Model()
+    skill_path = Path(__file__).resolve().parents[1] / "box_agent/skills/recommend-connectors"
+    loader = SkillLoader(sources=[(skill_path, "user")])
+    loader.discover_skills()
+    agent = Agent(llm_client=model, system_prompt="BASE", tools=[GetSkillTool(loader)],
+                  skill_runtime=SkillRuntime(loader), workspace_dir=str(tmp_path),
+                  connector_discovery=discovery, deferred_mcp_loading_enabled=False,
+                  tool_interface_version=2, max_steps=5)
+    agent.add_user_message("想约个线上会议")
+    events = [event async for event in agent.run_events()]
+    assert len(model.requests) == 4
+    assert any(m.role == "tool" and m.tool_call_id == "step-1" and m.content for m in agent.messages)
+    assert all(request == model.requests[0] for request in model.requests)
+    definitions = {schema["name"]: schema for schema in model.requests[0]}
+    assert "search_connectors" not in definitions and "suggest_connectors" not in definitions
+    description = definitions["tool_search"]["description"]
+    assert "search_connectors: Search the desktop connector directory" in description
+    assert "suggest_connectors: Show one desktop card" in description
+    assert "tool_names" in description and "arguments_json" in description
+    receipts = [event.raw_output for event in events
+                if isinstance(getattr(event, "raw_output", None), dict)
+                and event.raw_output.get("type") == "connector_action_required"]
+    assert receipts and receipts[-1]["wait_for_user"] is True
+    assert receipts[-1]["connector_id"] == "tmeet"
+    assert discovery.recommendation_submitted
 
 
 @pytest.mark.asyncio
@@ -75,6 +145,26 @@ async def test_suggest_connectors_requires_current_search_and_rejects_unlisted_i
     assert not (await suggest.execute(search_id, ["tmeet"])).success
     discovery.update(catalog)
     assert not (await suggest.execute(search_id, ["tmeet"])).success
+
+
+@pytest.mark.asyncio
+async def test_skipped_card_can_be_recommended_with_new_search_on_later_user_turn():
+    discovery = ConnectorDiscovery(set, recommendation_supported=True)
+    catalog = snapshot()
+    discovery.update(catalog)
+    search, suggest = SearchConnectorsTool(discovery, frozenset), SuggestConnectorsTool(discovery, frozenset)
+    first = json.loads((await search.execute(["会议"])).content)
+    assert (await suggest.execute(first["search_id"], ["tmeet"])).success
+    discovery.update(catalog, skipped_connector_ids=frozenset({"tmeet"}))
+    skipped = json.loads((await search.execute(["会议"])).content)
+    assert skipped["connector_candidates"] == []
+    # A fresh user prompt carries no skip continuation metadata.
+    discovery.update(catalog)
+    assert not (await suggest.execute(first["search_id"], ["tmeet"])).success
+    latest = json.loads((await search.execute(["会议"])).content)
+    assert latest["search_id"] != first["search_id"]
+    card = await suggest.execute(latest["search_id"], ["tmeet"])
+    assert card.success and card.raw_output["wait_for_user"] is True
 
 
 def search_fixture(entries=None, *, selected=None, live=None, catalog=None):

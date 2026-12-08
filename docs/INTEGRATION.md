@@ -128,6 +128,13 @@ SDK 0.12.1 与配套 Lab 的接口、生命周期约束和回归矩阵见
    宿主以此回执决定后续 `session/prompt` 是否发送新快照。
 
 支持多候选卡片的宿主可同时声明 `host_capabilities.connector_recommendation = 1`。
+新模式的 `search_connectors` 和 `suggest_connectors` 是延迟本地工具，首轮不提供其完整 schema。
+`tool_search.description` 提供初始允许的延迟本地工具名和简短用途索引，不包含参数定义；
+单项用途最多 160 字符，条目累计最多 8,000 字符，未列出的工具仍可搜索。
+该索引随首轮工具定义固定；后续发现与执行仍检查当前可用范围，不以索引授予权限。
+模型先用 `tool_search({tool_names: ["search_connectors", "suggest_connectors"]})`
+取得 `input_schema` 和 `tool_ref`，下一模型步再通过
+`call_tool({tool_ref, arguments_json})` 调用，不能直接调用延迟工具名。
 开启后，`tool_search` 查可执行工具，`search_connectors({queries})` 查宿主连接器目录，
 返回 `search_id` 和最多 10 个候选。模型可用 `suggest_connectors({search_id, connector_ids})`
 提交本轮最近一次搜索中的 1～3 个候选。工具通过 `tool_call_update.rawOutput` 发出

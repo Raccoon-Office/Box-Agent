@@ -28,6 +28,11 @@ PROMPT = (
 )
 RECOMMENDATION_PROMPT = (
     "Use <connector-status> for account state, and tool_search to find callable tools. "
+    "If get_skill is available, read recommend-connectors before recommending connectors or "
+    "showing a missed recommendation again, even if it is absent from the short Skill catalog. "
+    "If that Skill is unavailable, continue using the tool definitions and these rules. "
+    "search_connectors and suggest_connectors are deferred tools: load their schemas with "
+    "tool_search using tool_names, then invoke them through call_tool with the returned tool_ref. "
     "If a task needs an external capability and available tools do not cover it, call "
     "search_connectors before answering or offering a substitute. Use short capability "
     "terms, keep any platform named by the user, and try one alternate wording if empty. "
@@ -36,7 +41,10 @@ RECOMMENDATION_PROMPT = (
     "If SEKO is unavailable, offer another route. Load HyperFrames only on the chosen local route. "
     "If the user needs to connect, enable, reauthorize or select a connector, call "
     "suggest_connectors with the latest search_id and one to three exact candidate IDs "
-    "for the same task step. Only the user may take the setup action."
+    "for the same task step. Only the user may take the setup action. "
+    "After a skip or timeout, do not repeat that card in the automatic continuation. "
+    "If the user later asks to see a missed card again, search afresh and submit a new card; "
+    "do not reuse an old search_id or treat the earlier skip as a permanent refusal."
 )
 _ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _TRANSITIONAL = {"configuring", "authorizing", "connecting", "cancelling", "disconnecting"}
@@ -410,9 +418,15 @@ class SuggestConnectorsTool(Tool):
     name = "suggest_connectors"
     description = (
         "Show one desktop card for one to three alternatives for the same task step. "
-        "Use exact connector IDs from the latest search_connectors result. "
-        "The user chooses one connector to set up or select. This ends the current turn "
-        "while the desktop waits for the user's choice."
+        "Pass the latest search_connectors search_id and exact candidate IDs in connector_ids; "
+        "combine all alternatives in one call. The user chooses one connector to set up or select. "
+        "Submit at most one successful card per turn; do not call in parallel or batch with actions "
+        "that depend on the user's choice. Success submits structured card data and ends this turn; "
+        "it does not confirm connection or authorization. The desktop handles the card and countdown; "
+        "do not wait or poll. In the automatic continuation after a skip, timeout, or cancellation, "
+        "do not repeat candidates in text or submit the same card again. If the user later asks to "
+        "show a missed card again, run search_connectors afresh and use its new search_id and IDs; "
+        "use already-ready capabilities directly."
     )
     parameters = {
         "type": "object",
