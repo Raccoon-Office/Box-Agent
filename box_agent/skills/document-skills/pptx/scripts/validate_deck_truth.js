@@ -691,7 +691,7 @@ function performanceClauses(text) {
 // Date context around "N月": "截至12月", "2026年9月", "12月底". "工期12月"
 // is a duration and stays a numeric claim.
 const MONTH_DATE_PREFIX_RE = /(?:年|截至|截止|至|于|在|自|从|到|和|及|与|或|、|~|～|-|—|–|\||｜|\/)\s*$/u;
-const MONTH_DATE_SUFFIX_RE = /^\s*(?:底|初|末|中旬|上旬|下旬|份|\d{1,2}\s*日)/u;
+const MONTH_DATE_SUFFIX_RE = /^\s*(?:底|初|末|中旬|上旬|下旬|份|\d{1,2}\s*[日号])/u;
 
 // "12月" in "政策截至12月" and "30" in "7月30日" are dates, not measured
 // values.

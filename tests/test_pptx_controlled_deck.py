@@ -9992,6 +9992,7 @@ def test_truth_validator_accepts_researched_results_reworded_with_caveats_and_mo
         ("insight", "同比增长63%"),
         ("source", "来源：国家能源局2026年10月30日发布会"),
         ("source", "数据截至12月31号"),
+        ("source", "国家能源局10月30号发布会"),
     ],
 )
 def test_truth_validator_accepts_unnamed_metric_results_and_day_dates(
