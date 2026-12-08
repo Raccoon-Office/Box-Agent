@@ -504,23 +504,83 @@ function isDistinctiveClaimNumber(token) {
   return Number.isFinite(numeric) && numeric > 31 && !CALENDAR_YEAR_TOKEN_RE.test(token);
 }
 
-// A short result restatement whose numbers all come from one fact, with the
-// same direction and at least one shared topic word besides that direction,
-// is that fact reworded, not a new performance claim.
+// The statement part of a research fact. A canonical fact is
+// "entity | claim | source type | URL"; a plain one is "claim | source".
+// Negation, numbers, units and topic words are all read from this text.
+function anchorFactText(fact) {
+  const parsed = parseCanonicalResearchFact(fact);
+  if (parsed) return `${parsed.entity} ${parsed.claim}`;
+  return String(fact || "").split(/\s+\|\s+/u, 1)[0];
+}
+
+// Each number with the unit written right after it: "0.27小时" -> 小时,
+// "63%" -> %, "1.67亿千瓦" -> 亿千瓦.
+function numberUnits(text) {
+  const value = String(text || "").replace(/[，、]/gu, " ").normalize("NFKC");
+  return [...value.matchAll(/(\d+(?:,\d{3})*(?:\.\d+)?)(%?)\s*([\p{Script=Han}A-Za-z]{0,4})/gu)]
+    .map(match => {
+      const numeric = Number(match[1].replace(/,/g, ""));
+      return {
+        token: `${Number.isFinite(numeric) ? numeric : match[1]}${match[2] ? "%" : ""}`,
+        unit: match[2] ? "%" : match[3],
+      };
+    });
+}
+
+function unitsCompatible(left, right) {
+  return !left || !right || left.startsWith(right) || right.startsWith(left);
+}
+
+// The metric a direction word describes: the word just before it, past
+// 同比/环比/约 ("平均时长同比提升" -> 时长, "营收同比增长" -> 营收). Empty
+// when a number, unit or punctuation comes first ("…千瓦时，同比增长").
+function directionSubject(text) {
+  const value = String(text || "").normalize("NFKC");
+  const index = PERFORMANCE_DIRECTION_GROUPS
+    .map(pattern => value.search(pattern))
+    .filter(position => position >= 0)
+    .sort((a, b) => a - b)[0];
+  if (index === undefined) return "";
+  const prefix = value.slice(0, index)
+    .replace(/(?:同比|环比|较上年|较去年|约|大约|累计|分别|均|\s)+$/u, "");
+  if (!prefix || !/\p{Script=Han}$/u.test(prefix)) return "";
+  if (/\d\s*\p{Script=Han}{0,3}$/u.test(prefix)) return "";
+  // The last two Han characters name the metric well enough ("装机",
+  // "时长", "营收", "用户") without relying on a word segmenter.
+  const tail = prefix.match(/\p{Script=Han}{1,2}$/u);
+  return tail ? normalizeText(tail[0]) : "";
+}
+
+// A short result restatement is that fact reworded, not a new performance
+// claim, when one fact gives all its numbers in the same units, has the same
+// non-negated direction, describes the same metric, and shares a topic word.
 function isNumberAnchoredPerformanceParaphrase(text, facts) {
   if (SOURCE_ONLY_PERFORMANCE_RE.test(text)) return false;
   const tokens = numberTokens(text);
   if (!tokens.some(isDistinctiveClaimNumber)) return false;
   const directions = performanceDirectionIndexes(text);
   if (!directions.length || NEGATED_DIRECTION_RE.test(text)) return false;
+  const units = numberUnits(text);
+  const subject = directionSubject(text);
   const candidateTokens = [...researchSemanticTokens(text)]
     .filter(token => !performanceDirectionIndexes(token).length);
   return facts.some(fact => {
-    if (NEGATED_DIRECTION_RE.test(String(fact || "").split(/\s+\|\s+/u, 1)[0])) return false;
-    if (!tokens.every(token => isNumberSourceBacked(token, [fact]))) return false;
-    const factDirections = new Set(performanceDirectionIndexes(fact));
+    const factText = anchorFactText(fact);
+    if (NEGATED_DIRECTION_RE.test(factText)) return false;
+    if (!tokens.every(token => isNumberSourceBacked(token, [factText]))) return false;
+    const factUnits = numberUnits(factText);
+    if (!units.every(({ token, unit }) => factUnits.some(item =>
+      item.token === token && unitsCompatible(unit, item.unit)
+    ))) return false;
+    const factDirections = new Set(performanceDirectionIndexes(factText));
     if (!directions.every(direction => factDirections.has(direction))) return false;
-    const factTokens = researchSemanticTokens(fact);
+    // A different named metric ("营收" vs "用户") is a different claim.
+    if (
+      subject
+      && !normalizeText(factText).includes(subject)
+      && directionSubject(factText)
+    ) return false;
+    const factTokens = researchSemanticTokens(factText);
     return candidateTokens.some(token => factTokens.has(token));
   });
 }
@@ -531,6 +591,11 @@ function performanceClauses(text) {
     .map(clause => clause.trim())
     .filter(Boolean);
 }
+
+// Date context around "N月": "截至12月", "2026年9月", "12月底". "工期12月"
+// is a duration and stays a numeric claim.
+const MONTH_DATE_PREFIX_RE = /(?:年|截至|截止|至|于|在|自|从|到|和|及|与|或|、|~|～|-|—|–|\||｜|\/)\s*$/u;
+const MONTH_DATE_SUFFIX_RE = /^\s*(?:底|初|末|中旬|上旬|下旬|份|\d{1,2}\s*日)/u;
 
 // "12月" in "政策截至12月" is a date, not a measured value.
 function isCalendarMonthToken(text, token) {
@@ -544,7 +609,10 @@ function isCalendarMonthToken(text, token) {
   for (const match of value.matchAll(/(\d+(?:,\d{3})*(?:\.\d+)?)(%?)(\s*月)?/g)) {
     if (match[2] || Number(match[1].replace(/,/g, "")) !== numeric) continue;
     occurrences += 1;
-    if (match[3] && /^\d+$/.test(match[1])) months += 1;
+    if (!match[3] || !/^\d+$/.test(match[1])) continue;
+    const before = value.slice(0, match.index);
+    const after = value.slice(match.index + match[0].length);
+    if (MONTH_DATE_PREFIX_RE.test(before) || MONTH_DATE_SUFFIX_RE.test(after)) months += 1;
   }
   return occurrences > 0 && occurrences === months;
 }
