@@ -2,13 +2,16 @@
 
 import asyncio
 import json
+from contextlib import closing
 from unittest.mock import AsyncMock
 
 import pytest
 
 from box_agent.core import run_agent_loop
-from box_agent.events import ArtifactEvent, ToolCallResult, ToolCallStart
+from box_agent.events import ArtifactEvent, DoneEvent, StopReason, ToolCallResult, ToolCallStart
 from box_agent.hooks import BaseHook
+from box_agent.kernel.hook_types import ResultTextDecision
+from box_agent.plugins.hooks import HookSpec
 from box_agent.run_control import RunControl
 from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
 from box_agent.session_log import SessionLog
@@ -171,6 +174,115 @@ async def test_hook_serial_image_batch_flushes_calls_and_finishes_started_calls_
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         log.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_at", ["pending_image", "result_hook", "first_result_delivered"])
+async def test_cancelled_hosted_batch_preserves_completed_image_results(tmp_path, monkeypatch, cancel_at):
+    from tests.test_hook_plugins import plugin
+
+    for name in ("BOX_AGENT_IMAGE_GENERATION_API_KEY", "BOX_AGENT_IMAGE_GEN_API_KEY", "RACCOON_PRIVATE_DEPLOYMENT"):
+        monkeypatch.delenv(name, raising=False)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({"access_token": "fixture", "office_identity": "fixture-team"}))
+    sessions = tmp_path / "sessions"
+    session_id = "image-cancel-results"
+    control = RunControl()
+    first_finished, second_requested, hook_started = (asyncio.Event() for _ in range(3))
+    first_result_text = ""
+
+    async def request_image(*, prompt, **kwargs):
+        if prompt == "second":
+            second_requested.set()
+            if cancel_at == "pending_image":
+                await asyncio.Future()
+        return prompt.encode(), "image/png"
+
+    async def result_hook(_context):
+        if cancel_at == "first_result_delivered":
+            return ResultTextDecision.keep()
+        hook_started.set()
+        await asyncio.Future()
+
+    tool = GenerateImageTool(
+        workspace_dir=str(workspace), endpoint="https://xiaohuanxiong.com/images/gen",
+        api_key="", auth_file=str(auth_file),
+    )
+    execute = tool.execute
+
+    async def track_image_result(**kwargs):
+        nonlocal first_result_text
+        result = await execute(**kwargs)
+        if result.success and kwargs["prompt"] == "first":
+            first_result_text = result.content
+            first_finished.set()
+        return result
+
+    monkeypatch.setattr(tool, "_request_image", request_image)
+    monkeypatch.setattr(tool, "execute", track_image_result)
+    monkeypatch.setattr("box_agent.tools.image_generation_tool.apply_text_watermark", lambda data, *a, **k: (data, {}))
+    plugins = (plugin([HookSpec("filter_result", ("tool.after_execution",), "result_text", result_hook)]),)
+    arguments = [
+        {"prompt": prompt, "output_path": f"{prompt}.png", "publish_artifact": True}
+        for prompt in ("first", "second")
+    ]
+    llm = CallsThenDone(tool.name, arguments)
+    consent = AsyncMock(return_value=True)
+
+    with closing(SessionLog.create(sessions, session_id=session_id, cwd=workspace)) as log:
+        async def run():
+            events = []
+            async for event in run_agent_loop(
+                llm=llm, tools={tool.name: tool}, plugins=plugins,
+                messages=[Message(role="user", content="Generate two images")],
+                session_log=log, session_turn=1, workspace_dir=str(workspace), max_steps=2,
+                run_control=control, is_cancelled=lambda: control.cancelled,
+            ):
+                events.append(event)
+                if (cancel_at == "first_result_delivered" and isinstance(event, ToolCallResult)
+                        and event.tool_call_id == "call-0"):
+                    control.request_cancel()
+            return events
+
+        token = confirmation.set(consent)
+        try:
+            task = asyncio.create_task(run())
+        finally:
+            confirmation.reset(token)
+        try:
+            await asyncio.wait_for(first_finished.wait(), 5)
+            await asyncio.wait_for(second_requested.wait(), 5)
+            if cancel_at == "result_hook":
+                await asyncio.wait_for(hook_started.wait(), 5)
+            if cancel_at != "first_result_delivered":
+                control.request_cancel()
+            events = await asyncio.wait_for(task, 5)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    expected = [True, cancel_at != "pending_image"]
+    assert consent.await_count == 2
+    assert llm.requests == 1
+    assert isinstance(events[-1], DoneEvent) and events[-1].stop_reason == StopReason.CANCELLED
+    assert [(event.tool_call_id, event.success) for event in events if isinstance(event, ToolCallResult)] == [
+        ("call-0", expected[0]), ("call-1", expected[1]),
+    ]
+    assert (workspace / "first.png").read_bytes() == b"first"
+    assert (workspace / "second.png").exists() == expected[1]
+    with closing(SessionLog.open(sessions, session_id=session_id, cwd=workspace)) as log:
+        results = [event["data"] for event in log.events if event["type"] == "tool/result"]
+        assert [entry["message"]["tool_call_id"] for entry in results] == ["call-0", "call-1"]
+        assert [entry["result"]["success"] for entry in results] == expected
+        first = results[0]
+        assert first["result"]["rawOutput"]["filename"] == "first.png"
+        if cancel_at == "first_result_delivered":
+            assert first["result"]["content"] == first_result_text
+        else:
+            assert first_result_text not in first["result"]["content"]
+            assert first["message"]["content"] == first["result"]["content"]
 
 
 @pytest.mark.asyncio
