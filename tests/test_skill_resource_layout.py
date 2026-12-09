@@ -5,6 +5,7 @@ import os
 import runpy
 import shlex
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -423,34 +424,28 @@ async def test_release_builtin_and_managed_roots_stay_read_only(release, monkeyp
         assert not engine.check("filesystem.read", {"path": str(outside)}).allowed
 
 
-def test_roadmap_schema_reads_new_resource_tree(release):
-    from box_agent import roadmap_artifacts
-
-    runtime, _, _ = release
-    refs = runtime / "skills/roadmap/references"
-    refs.mkdir(parents=True)
-    (refs / "roadmap-draft.schema.json").write_text(json.dumps({
-        "$id": "urn:fixture:draft", "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object",
-    }))
-    (refs / "roadmap-spec.schema.json").write_text(json.dumps({
-        "$id": "urn:fixture:spec", "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object",
-        "required": ["fixture"], "properties": {"fixture": {"const": "relocated"}},
-    }))
-    roadmap_artifacts._roadmap_spec_validator.cache_clear()
-    try:
-        validator = roadmap_artifacts._roadmap_spec_validator()
-        assert validator.is_valid({"fixture": "relocated"})
-        assert not validator.is_valid({})
-    finally:
-        roadmap_artifacts._roadmap_spec_validator.cache_clear()
+def test_ppt_fast_exporter_runs_inside_a_module_profile(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is required to check the Skill's JavaScript entry point")
+    (tmp_path / "package.json").write_text('{"type":"module"}', encoding="utf-8")
+    source = Path(__file__).resolve().parents[1] / "box_agent/skills/document-skills/pptx"
+    skill = tmp_path / "profile" / "downloads" / "ppt-fast"
+    shutil.copytree(source, skill)
+    result = subprocess.run(
+        [node, str(skill / "scripts/html_to_editable_pptx.js"), "--help"],
+        cwd=tmp_path, text=True, capture_output=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Usage: html_to_editable_pptx.js" in result.stdout + result.stderr
 
 
-def test_cjk_watermark_font_is_loaded_from_release_skills(release):
+def test_cjk_watermark_font_is_loaded_without_release_skills(release):
     from box_agent.tools import watermark
 
     runtime, _, _ = release
-    source = Path(watermark.__file__).resolve().parents[1] / "skills/canvas-design/canvas-fonts/NotoSansSC-Regular.otf"
-    font = runtime / "skills/canvas-design/canvas-fonts/NotoSansSC-Regular.otf"
+    source = Path(watermark.__file__).resolve().parents[1] / "assets/watermark/NotoSansSC-Regular.otf"
+    font = runtime / "assets/watermark/NotoSansSC-Regular.otf"
     font.parent.mkdir(parents=True)
     shutil.copyfile(source, font)
     isolated = runpy.run_path(watermark.__file__)

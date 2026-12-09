@@ -76,6 +76,10 @@ _RUNTIME_CONFIG_FILES = frozenset({
     "system_prompt.md", "analysis_prompt.md", "code_prompt.md",
     "memory_block_default.md", "memory_block_memsense.md",
 })
+_RUNTIME_ASSET_FILES = (
+    "watermark/NotoSansSC-Regular.otf",
+    "watermark/NotoSansSC-OFL.txt",
+)
 _RUNTIME_RESOURCE_JUNK = frozenset({
     "node_modules", "__pycache__", ".git", ".venv", "venv", ".pytest_cache",
     ".DS_Store", "Thumbs.db",
@@ -85,7 +89,7 @@ _RUNTIME_RESOURCE_JUNK = frozenset({
 def copy_runtime_resources(project_root: Path, runtime_dir: Path) -> None:
     """Publish resource data beside bin/, excluding developer/local state."""
     package = project_root / "box_agent"
-    for name in ("skills", "config"):
+    for name in ("skills", "config", "assets"):
         source = package / name
         if source.is_symlink() or not source.is_dir():
             raise RuntimeError(f"Runtime resource source is missing or redirected: {source}")
@@ -103,7 +107,11 @@ def copy_runtime_resources(project_root: Path, runtime_dir: Path) -> None:
             return omitted
 
         shutil.copytree(source, runtime_dir / name, ignore=ignored)
-    required_files = ("skills/_manifest.json", *(f"config/{name}" for name in sorted(_RUNTIME_CONFIG_FILES)))
+    required_files = (
+        "skills/_manifest.json",
+        *(f"config/{name}" for name in sorted(_RUNTIME_CONFIG_FILES)),
+        *(f"assets/{name}" for name in _RUNTIME_ASSET_FILES),
+    )
     for required in required_files:
         if not (runtime_dir / required).is_file():
             raise RuntimeError(f"Runtime resource is missing: {required}")

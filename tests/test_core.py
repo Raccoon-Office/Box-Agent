@@ -6444,6 +6444,19 @@ def test_roadmap_artifact_envelope_includes_controlled_metadata(tmp_path):
     assert "diagnostics" not in env
 
     trusted_html = html.read_text(encoding="utf-8")
+    before, document = trusted_html.split('id="deck-document">\n', 1)
+    payload, after = document.split("</script>", 1)
+    spec = json.loads(payload)
+    spec["optional_export_metadata"] = {"source": "test"}
+    html.write_text(
+        f'{before}id="deck-document">\n{json.dumps(spec)}\n</script>{after}',
+        encoding="utf-8",
+    )
+    extended = _artifact_envelope(
+        _make_artifact("tc-roadmap-extended", html, tmp_path), str(output)
+    )
+    assert extended["edit_mode"] == "editable"
+
     html.write_text(
         trusted_html.replace(
             'data-roadmap-runtime="editor">',

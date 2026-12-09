@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-_RESOURCE_DIRECTORIES = frozenset({"skills", "config"})
+_RESOURCE_DIRECTORIES = frozenset({"skills", "config", "assets"})
 
 
 def bundled_resource_dir(name: str, *, package_dir: Path | None = None) -> Path:
