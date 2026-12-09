@@ -142,6 +142,10 @@ Lab 原生 SQLite 保存 ACP ID、产品 ID 和工作区绑定。普通重开直
 
 例如 DNS 失败可附加 `{"connectionReason":"dns","causeType":"gaierror","causeCode":"EAI_NONAME"}`。诊断只输出上述固定标签，不复制异常原文、请求 URL、代理凭据、请求头、证书内容或堆栈。重试包装、显式 cause、未被抑制的 context、已知 httpcore 连接包装中的单一异常参数和异常组按有界预算读取；一条因果链中的明确代理异常优先归为 `proxy`，不同异常组分支不能确认单一原因时为 `unknown`。宿主应兼容旧版缺少这些字段，以及新版出现未知可选值的情况，不能因此拒绝整个失败响应。
 
+## 工具来源元数据
+
+现有 `tool_call._meta` 透传 `tool_name`、`tool_id`、`server_name`、任务和轮次信息。可见子代理工具开始时的 `sub_agent_progress` 额外携带原工具调用 ID 与来源；不增加子代理命令参数。MCP App 快照返回 `serverName`，打开快照本身不代表业务调用。字段为可选业务元数据，旧客户端可忽略；不增加专用埋点通知、采集队列或执行钩子。客户端后台按可见业务调用开始计数，不依赖结果或区分成功、失败、拒绝与取消，不展开 Agent 内部重试或 REPL 子动作。
+
 ## 长驻进程约束
 
 `stdio_compat.StdioTransport` 实现 SDK 的消息级 transport，SDK 负责 JSON-RPC 路由和回包关联。

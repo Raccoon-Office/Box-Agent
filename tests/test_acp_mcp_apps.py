@@ -268,6 +268,7 @@ async def test_app_workflow_guidance_reaches_model_without_changing_card_result(
         observation = next(m for m in llm.requests[-1] if m.role == 'tool' and m.tool_call_id == 'flights-original')
         assert observation.content == '125 flights available.'
         snapshot = await host.ext_method('mcp/apps/snapshot', request(session_id))
+        assert snapshot['serverName'] == 'flight-fixture'
         assert snapshot['result']['content'] == [{'type': 'text', 'text': '125 flights available.'}]
         assert MCP_APP_MODEL_GUIDANCE not in snapshot['tool']['description']
         assert 'not-for-model-context' not in str(llm.requests)

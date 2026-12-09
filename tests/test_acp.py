@@ -4751,6 +4751,9 @@ async def test_mcp_configuration_and_eager_tool_use_keep_receiving_status_update
     )))
     assert response.stopReason == "end_turn"
     assert llm.calls == 3
+    if tool_name == "remote_echo":
+        starts = [item.update for item in agent._conn.updates if getattr(item.update, "sessionUpdate", None) == "tool_call"]
+        assert any(update.field_meta.get("server_name") == "demo" for update in starts)
 
 
 @pytest.mark.asyncio
@@ -9852,7 +9855,7 @@ async def test_acp_sub_agent_progress_has_stable_grouping_fields(tmp_path):
     assert {item["sub_agent_id"] for item in progress}
     # Short distinct label is forwarded for host-side rendering.
     assert all(item["title"] == "file probe" for item in progress)
-    assert any(item["event"] == "tool_start" and item["tool_name"] == "read_file" for item in progress), str(llm.tool_sets) + json.dumps(progress, ensure_ascii=False)
+    assert any(item["event"] == "tool_start" and item["tool_name"] == "read_file" and item.get("tool_call_id") for item in progress), str(llm.tool_sets) + json.dumps(progress, ensure_ascii=False)
     assert any(item["event"] == "llm_output" and item["content"] == "child summary" for item in progress)
 
 
