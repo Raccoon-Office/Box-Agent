@@ -140,7 +140,9 @@ class Message(BaseModel):
     })
     role: str  # "system", "user", "assistant", "tool"
     source: Literal["user", "runtime"] = Field(default="user", exclude=True)
-    runtime_kind: Literal["skill_catalog", "tool_descriptions", "compaction_notice"] | None = None
+    # Local replies keep the assistant role for host history. Persist their
+    # origin so replay cannot mistake them for model requests or responses.
+    runtime_kind: Literal["skill_catalog", "tool_descriptions", "compaction_notice", "local_reply"] | None = None
     content: str | list[dict[str, Any]]  # Can be string or list of content blocks
     thinking: str | None = None  # Extended thinking content for assistant messages
     tool_calls: list[ToolCall] | None = None
@@ -190,6 +192,17 @@ class Message(BaseModel):
     # without persisting them in durable traces. Excluded from serialization so
     # this remains an internal observability directive.
     trace_redact_content: bool = Field(default=False, exclude=True)
+
+    @property
+    def is_model_response(self) -> bool:
+        """Only model responses establish an inference-round boundary."""
+        return self.role == "assistant" and self.runtime_kind != "local_reply"
+
+    @property
+    def is_user_request(self) -> bool:
+        """Refused inputs remain auditable but cannot supply task authority."""
+        return (self.role == "user" and self.source == "user" and self.runtime_kind != "local_reply"
+                and not isinstance((self.input_facts or {}).get("policy", {}).get("local_reply"), str))
 
     # Store these projection positions in __dict__ so they survive copies
     # without affecting Pydantic message equality or serialized model fields.

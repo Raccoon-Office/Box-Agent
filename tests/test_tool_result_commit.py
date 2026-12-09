@@ -9,6 +9,36 @@ from box_agent.tool_result_storage import ToolResultStorage
 from box_agent.tools.base import ToolResult
 
 
+def test_submitted_results_before_local_reply_stay_stable_after_cancel_and_reopen(tmp_path):
+    from contextlib import closing
+    from box_agent.schema import FunctionCall, ToolCall
+    from box_agent.session_log import SessionLog
+
+    call = ToolCall(id="pending", type="function", function=FunctionCall(name="read_file", arguments={}))
+    messages = [Message(role="assistant", content="", tool_calls=[call]),
+                Message(role="tool", tool_call_id=call.id, name="read_file", content="x" * 60_000),
+                Message(role="user", content="blocked phrase", input_facts={
+                    "kind": "user_supplement", "policy": {"local_reply": "Local refusal"},
+                }),
+                Message(role="assistant", content="Local refusal", runtime_kind="local_reply")]
+    with closing(SessionLog.create(tmp_path, session_id="submitted-local", cwd=tmp_path)) as log:
+        log.append("turn/start", {"turn": 1})
+        log.append_unlogged_messages(messages, turn=1, step=1)
+        assert not log.replay().messages[1]._tool_result_submitted
+        log.append("request/header", {"turn": 1, "step": 2})
+        log.append("turn/end", {"turn": 1, "reason": {"kind": "aborted"}})
+        log.flush()
+    with closing(SessionLog.open(tmp_path, session_id="submitted-local", cwd=tmp_path)) as log:
+        restored = log.replay().messages
+        assert restored[1]._tool_result_submitted
+        assert not restored[-1].is_model_response
+        outcome = ToolResultStorage(tmp_path / "results", aggregate_budget=50_000).enforce_fresh_budget(
+            restored, tools={}, session_id="submitted-local",
+        )
+        assert outcome.fresh_count == outcome.persisted_count == 0
+        assert restored[1].content == "x" * 60_000
+
+
 def test_private_image_payload_reaches_committer_without_public_serialization(tmp_path):
     from box_agent.api.run import _json_value
 

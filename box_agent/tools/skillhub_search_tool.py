@@ -474,7 +474,9 @@ def capability_snapshot(agent: Any, skill_loader: Any | None) -> dict[str, Any]:
     tool_names = sorted(str(name) for name in getattr(agent, "tools", {}))
     tool_search_used = False
     for message in reversed(getattr(agent, "messages", [])):
-        if getattr(message, "role", "") == "user":
+        # Keep the existing runtime-notice boundary; only refusals are transparent.
+        if message.is_user_request or (message.role == "user" and message.source == "runtime"
+                                       and message.runtime_kind != "local_reply"):
             break
         for tool_call in getattr(message, "tool_calls", None) or ():
             function = getattr(tool_call, "function", None)

@@ -697,8 +697,9 @@ class ChatReferences:
     def _user_request(self) -> str:
         if self._authority is not None:
             return self._authority._user_request()
+        # A refused supplement neither grants deletion nor revokes an accepted request.
         for message in reversed(self.messages):
-            if getattr(message, "role", "") == "user" and getattr(message, "source", "user") == "user":
+            if message.is_user_request:
                 content = message.content
                 if isinstance(content, str):
                     return content

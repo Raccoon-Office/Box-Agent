@@ -16,8 +16,9 @@ from .schema import Message
 
 def mark_submitted_tool_results(newest_first: Iterable[Message]) -> None:
     """Close the pending tool batch at a main request, even without an assistant reply."""
+    # A local reply is not evidence that preceding tool results reached the model.
     for message in newest_first:
-        if message.role == "assistant":
+        if message.is_model_response:
             break
         if message.role == "tool":
             message._tool_result_submitted = True

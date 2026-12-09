@@ -48,6 +48,7 @@ from .user_paths import state_path
 
 if TYPE_CHECKING:
     from .plugins.builtins import SessionResources
+    from .session_context import AgentIdentity
 
 
 def _prepared(resources: SessionResources) -> bool:
@@ -478,6 +479,7 @@ async def prepare_prompt(resources: SessionResources) -> None:
         memory_block=memory_block,
         prompt_suffix=host.prompt_suffix,
         available_tools=available_tools,
+        agent_identity=host.agent_identity,
     )
 
     repl_notice = resources.state.pop("repl_unavailable_notice", None)
@@ -726,7 +728,10 @@ def _child_prompt_template(template: str) -> str:
 
     packaged = (Config.get_bundled_config_dir() / "system_prompt.md").read_text(encoding="utf-8")
     template = template.replace(SKILL_SLOT_SENTINEL, "{SKILLS_METADATA}")
-    if template in (packaged, packaged.replace("{SKILLS_METADATA}", "")):
+    # Older copies of the default template have the default identity filled in.
+    packaged = render_system_prompt_template(packaged, current_date="{{.CurrentDate}}")
+    candidate = render_system_prompt_template(template, current_date="{{.CurrentDate}}")
+    if candidate in (packaged, packaged.replace("{SKILLS_METADATA}", "")):
         template = template[template.index("## Working Guidelines\n"):]
         start = template.index("<workflow>\n")
         end = template.index("</workflow>", start) + len("</workflow>")
@@ -755,6 +760,7 @@ def _compose_session_prompt(
     shell_name: str | None = None,
     child_prompt_segments: list[str] | None = None,
     skill_sourcing_provided: bool = False,
+    agent_identity: AgentIdentity | None = None,
 ) -> str:
     """Template plus the ordered session overlays shared by every adapter.
 
@@ -776,7 +782,7 @@ def _compose_session_prompt(
         template = template.replace("{SKILLS_METADATA}", "")
     def render_base(text: str) -> str:
         return compose_prompt_segments(
-            resolve_capability_placeholders(render_system_prompt_template(text), available_tools,
+            resolve_capability_placeholders(render_system_prompt_template(text, agent_identity=agent_identity), available_tools,
                                            skill_sourcing_provided=skill_sourcing_provided),
             replacements={
                 "{SANDBOX_INFO}": build_sandbox_info_prompt(
@@ -886,6 +892,7 @@ def build_session_prompt(
     available_tools: frozenset[str] | None = None,
     shell_name: str | None = None,
     child_prompt_segments: list[str] | None = None,
+    agent_identity: AgentIdentity | None = None,
 ) -> str:
     """The one system-prompt builder for CLI, ACP and Python SDK sessions."""
     from .tools.skillhub_search_tool import SKILL_SOURCE_DISCOVERY_PROMPT
@@ -909,6 +916,7 @@ def build_session_prompt(
         shell_name=shell_name,
         child_prompt_segments=child_prompt_segments,
         skill_sourcing_provided=SKILL_SOURCE_DISCOVERY_PROMPT in (prompt_suffix or ""),
+        agent_identity=agent_identity,
     )
     from .memory import ExternalMemoryBackend, MEMORY_CONTEXT_SLOT, place_memory_block, uses_memory_history
 
@@ -948,6 +956,7 @@ def build_acp_session_prompt(
     enable_general_directory_policy: bool = False,
     follow_up_suggestions_enabled: bool = False,
     available_tools: frozenset[str] | None = None,
+    agent_identity: AgentIdentity | None = None,
 ) -> str:
     """Compatibility view: the ACP overlays without memory/image/suffix tails."""
     return _compose_session_prompt(
@@ -964,6 +973,7 @@ def build_acp_session_prompt(
         follow_up_suggestions_enabled=follow_up_suggestions_enabled,
         host_ui_hints=True,
         available_tools=available_tools,
+        agent_identity=agent_identity,
     )
 
 

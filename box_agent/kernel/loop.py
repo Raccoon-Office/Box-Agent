@@ -1467,6 +1467,14 @@ async def _run_agent_loop_impl(
             return result, None
         return result, await publish_compaction(result)
 
+    async def apply_local_replies(step):
+        while isinstance(inject_queue, InjectionManager) and inject_queue.has_local_reply():
+            _, event = await inject_queue.aapply_next(
+                messages, commit=(lambda: checkpoint_messages(step)) if session_log is not None else None,
+                cancelled=cancelled, session_log=session_log,
+            )
+            yield event
+
     # One extra iteration lets the model answer the step-budget wrap-up notice.
     for step in range(max_steps + 1):
         step_budget_exhausted = step == max_steps
@@ -1505,7 +1513,8 @@ async def _run_agent_loop_impl(
                     if injection is None:
                         continue
                     injected_event = injection.apply(messages)
-                if injection.kind is InjectionKind.USER_SUPPLEMENT and injected_event.status == "injected":
+                if (injection.kind is InjectionKind.USER_SUPPLEMENT and injected_event.status == "injected"
+                        and injected_event.local_reply is None):
                     await completion_checks.include_inputs(
                         tools, CompletionContext(tuple(messages), cancelled, session_log, turn_id,
                                                  resume_scope=messages,
@@ -2980,6 +2989,8 @@ async def _run_agent_loop_impl(
 
             # Check inject queue — if messages are pending, continue
             # the loop so the LLM sees them on the next iteration.
+            async for event in apply_local_replies(step):
+                yield event
             if inject_queue and not inject_queue.empty():
                 elapsed = perf_counter() - step_start
                 total = perf_counter() - run_start
@@ -3084,6 +3095,8 @@ async def _run_agent_loop_impl(
             # model judge is asked whether the answer stopped early.
             # Re-enter the cancellation/queue handlers before ending the turn,
             # so input that arrived with the final answer reaches the next step.
+            async for event in apply_local_replies(step):
+                yield event
             if cancelled() or (inject_queue is not None and not inject_queue.empty()):
                 elapsed = perf_counter() - step_start
                 total = perf_counter() - run_start
@@ -3103,6 +3116,8 @@ async def _run_agent_loop_impl(
             # completion claim or a serialized tool result.
             # A budget wrap-up reports partial work; it does not claim completion.
             completion_issues = [] if step_budget_exhausted else await completion_checks.check()
+            async for event in apply_local_replies(step):
+                yield event
             if cancelled() or (inject_queue is not None and not inject_queue.empty()):
                 continue
             if completion_issues:

@@ -371,6 +371,7 @@ class InjectedMessageEvent:
     # 老调用方可以不传此字段；消费者不得通过解析提示词正文猜测注入类型。
     kind: str | None = None
     status: str = "injected"
+    local_reply: str | None = field(default=None, repr=False, compare=False)
 
 
 # ── Memory promotion proposal ───────────────────────────────────

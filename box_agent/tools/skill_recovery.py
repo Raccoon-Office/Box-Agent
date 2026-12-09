@@ -76,7 +76,8 @@ class SkillRecoveryGate:
         messages = (self.context.resume_scope if isinstance(self.context.resume_scope, list)
                     else self.context.messages)
         user_input = next((str(message.content) for message in reversed(messages)
-                           if message.role == "user" and message.source != "runtime"), "")
+                           if message.role == "user" and message.source != "runtime"
+                           and not isinstance((message.input_facts or {}).get("policy", {}).get("local_reply"), str)), "")
         required.update(record.name for record in runtime.read_facts if record.name in user_input)
         if runtime.loader is not None and required:
             names = [name for name in required if name not in runtime.state.reads

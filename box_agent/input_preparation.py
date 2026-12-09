@@ -18,10 +18,19 @@ from .input_resources import normalize_file_inputs
 
 def prepare_user_input(
     value: str | UserInput, workspace_dir: str | Path, permission_engine=None,
+    *, local_reply: str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     value = UserInput.text(value) if isinstance(value, str) else value
     if not isinstance(value, UserInput):
         raise TypeError("input must be a string or UserInput")
+    if local_reply is not None:
+        record, images = prepare_user_input(
+            UserInput.text(value.user_text, input_id=value.input_id), workspace_dir,
+        )
+        record["context"] = deepcopy(value.context)
+        record["fingerprint"] = value.fingerprint()
+        record["policy"]["local_reply"] = local_reply
+        return record, images
     files = normalize_file_inputs(list(value.blocks), workspace_dir, permission_engine)
     if sum(block["type"] == "image" for block in value.blocks) + sum(
         item.get("mimeType", "").startswith("image/") for item in files

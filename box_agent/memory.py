@@ -1683,10 +1683,12 @@ class MemoryManager:
 
     @staticmethod
     def _build_transcript(messages: list[Message], *, max_chars_per_msg: int = 2000) -> str:
-        """Build a transcript without system or runtime-injected user messages."""
+        """Exclude system, runtime user messages and locally refused originals."""
         parts: list[str] = []
         for msg in messages:
             if msg.role == "system" or (msg.role == "user" and msg.source == "runtime"):
+                continue
+            if msg.input_facts and isinstance(msg.input_facts.get("policy", {}).get("local_reply"), str):
                 continue
             text = msg.content if isinstance(msg.content, str) else str(msg.content)
             parts.append(f"{msg.role.capitalize()}: {text[:max_chars_per_msg]}")

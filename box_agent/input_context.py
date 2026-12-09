@@ -175,6 +175,12 @@ def project_user_message(message):
     record = message.input_facts
     if not record:
         return message
+    local_reply = record.get("policy", {}).get("local_reply")
+    if isinstance(local_reply, str):
+        # Change only the provider projection. Clearing facts without changing
+        # source would make this refusal a new user-task anchor during compaction.
+        return message.model_copy(update={"content": local_reply, "input_facts": None,
+                                          "source": "runtime", "runtime_kind": "local_reply"})
     from .turn_hints import turn_hints
     from .loop_guards import format_injected_message
 

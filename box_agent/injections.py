@@ -79,12 +79,17 @@ class MessageInjection:
         messages.append(Message(
             role="user", source=self.source, content=formatted, input_facts=deepcopy(self.input_facts),
         ))
+        local_reply = (self.input_facts or {}).get("policy", {}).get("local_reply")
+        if isinstance(local_reply, str):
+            # Preserve the reply in history without closing the pending model/tool round.
+            messages.append(Message(role="assistant", content=local_reply, runtime_kind="local_reply"))
         return InjectedMessageEvent(
             content=self.content,
             # 透传已有语义，不改变注入的正文、来源或用户可见性。
             kind=self.kind.value,
             injection_id=self.injection_id,
             user_visible=from_user if self.user_visible is None else self.user_visible,
+            local_reply=local_reply if isinstance(local_reply, str) else None,
         )
 
 
@@ -125,7 +130,7 @@ class InjectionStatus(Enum):
     DISCARDED = "discarded"
 
 
-def submit_user_input(value, *, agent, queue, active=True):
+def submit_user_input(value, *, agent, queue, active=True, local_reply=None):
     """Prepare once, with receipt lookup before touching mutable resources."""
     from .api.input import UserInput
     from .input_preparation import prepare_user_input
@@ -152,7 +157,8 @@ def submit_user_input(value, *, agent, queue, active=True):
     if not value.user_text and not any(block["type"] != "text" for block in value.blocks):
         raise ValueError("empty_text")
     record, images = prepare_user_input(value, agent.workspace_dir,
-                                       getattr(agent, "_input_permission_engine", None))
+                                       getattr(agent, "_input_permission_engine", None),
+                                       local_reply=local_reply)
     record.update(id=identifier, kind="user_supplement")
     queue.submit(MessageInjection(InjectionKind.USER_SUPPLEMENT, value.user_text,
                                   identifier, input_facts=record, input_images=tuple(images)))
@@ -177,6 +183,12 @@ class InjectionManager(asyncio.Queue[Any]):
 
     def status(self, injection_id: str) -> InjectionStatus | None:
         return self._statuses.get(injection_id)
+
+    def has_local_reply(self) -> bool:
+        injection = parse_queued_injection(self._queue[0]) if self._queue else None
+        return injection is not None and isinstance(
+            (injection.input_facts or {}).get("policy", {}).get("local_reply"), str,
+        )
 
     def terminal_receipts(self):
         return [(identifier, status.value) for identifier, status in self._statuses.items()

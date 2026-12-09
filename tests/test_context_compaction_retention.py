@@ -36,6 +36,55 @@ def test_recent_window_counts_assistant_rounds_and_charges_tokens():
     assert context_engine._fallback_context_estimate(retained, None) <= 15_000
 
 
+@pytest.mark.parametrize("count", [1, 7])
+def test_local_replies_do_not_replace_the_newest_model_round(tmp_path, count):
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.injections import InjectionKind, MessageInjection
+    from box_agent.input_preparation import prepare_user_input
+
+    history = [Message(role="system", content="system"), Message(role="user", content="Accepted task"),
+               *_tool_round(0, "x" * 60_000)]
+    for _ in range(count):
+        facts, _ = prepare_user_input("blocked phrase", tmp_path, local_reply="Local refusal")
+        MessageInjection(InjectionKind.USER_SUPPLEMENT, "blocked phrase", input_facts=facts).apply(history)
+    projected = DefaultContextEngine().project_history(history)
+    retained, indices = context_engine._select_recent_messages(projected, token_limit=1_000)
+    assert {2, 3} <= indices
+    assert any(message.role == "tool" and message.content == "x" * 60_000 for message in retained)
+    assert [message.content for message in projected if context_engine._is_real_user_message(message)] == ["Accepted task"]
+    assert "blocked phrase" not in str(projected)
+
+
+@pytest.mark.asyncio
+async def test_local_reply_does_not_replace_the_accepted_task_in_fallback(tmp_path):
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.injections import InjectionKind, MessageInjection
+    from box_agent.input_preparation import prepare_user_input
+
+    history = [Message(role="system", content="system"),
+               Message(role="user", content="CRITICAL_ACCEPTED_TASK"),
+               Message(role="assistant", content="Accepted answer")]
+    facts, _ = prepare_user_input("blocked phrase", tmp_path, local_reply="Local refusal")
+    MessageInjection(InjectionKind.USER_SUPPLEMENT, "blocked phrase", input_facts=facts).apply(history)
+    projected = DefaultContextEngine().project_history(history)
+    compacted, *_ = await context_engine._fit_fallback(
+        projected, llm=None, target=10_000, budget_tools=None,
+        calibration=None, session_log=None, log_hint="",
+    )
+    assert "CRITICAL_ACCEPTED_TASK" in str(compacted)
+    assert "blocked phrase" not in str(compacted)
+
+
+def test_legacy_usage_delta_includes_results_before_a_local_reply():
+    history = [Message(role="assistant", content="Working"),
+               Message(role="tool", tool_call_id="result", content="x" * 60_000)]
+    baseline = context_engine._latest_usage_and_local_delta(history, None, api_total_tokens=150, api_prompt_tokens=100)
+    history.append(Message(role="assistant", content="Local refusal", runtime_kind="local_reply"))
+    measured, delta = context_engine._latest_usage_and_local_delta(history, None, api_total_tokens=150, api_prompt_tokens=100)
+    assert measured == baseline[0]
+    assert delta >= baseline[1] > 0
+
+
 class _SummaryProvider:
     context_window = 64_000
 

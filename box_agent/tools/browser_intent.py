@@ -222,8 +222,9 @@ def has_human_browser_handoff_intent(user_text: str | None) -> bool:
 
 
 def _previous_turn(messages: Sequence[Message]) -> Sequence[Message]:
+    # Refused supplements do not start a new task or sever the current browser continuation.
     user_indices = [index for index, message in enumerate(messages)
-                    if message.role == "user" and message.source == "user"]
+                    if message.is_user_request]
     return messages[user_indices[-2] + 1 : user_indices[-1]] if len(user_indices) >= 2 else ()
 
 
@@ -246,7 +247,7 @@ def has_recent_successful_browser_context(messages: Sequence[Message]) -> bool:
 
 def _latest_user_text(messages: Sequence[Message]) -> str:
     for message in reversed(messages):
-        if message.role != "user" or message.source != "user":
+        if not message.is_user_request:
             continue
         if isinstance(message.content, str):
             return message.content

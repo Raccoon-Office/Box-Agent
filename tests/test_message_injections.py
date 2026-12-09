@@ -64,7 +64,7 @@ def test_injection_type_selects_framing_source_and_visibility(kind):
     assert "source" not in message.model_dump()
     assert asdict(event) == {
         "content": content, "injection_id": "receipt-1", "kind": kind.value,
-        "user_visible": kind is InjectionKind.USER_SUPPLEMENT, "status": "injected",
+        "user_visible": kind is InjectionKind.USER_SUPPLEMENT, "status": "injected", "local_reply": None,
     }
     if kind is InjectionKind.USER_SUPPLEMENT:
         assert message.source == "user"

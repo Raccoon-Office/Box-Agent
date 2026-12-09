@@ -70,6 +70,7 @@ def test_acp_session_prompt_builder_preserves_overlay_order(monkeypatch, tmp_pat
 
     agent = object.__new__(BoxACPAgent)
     agent._system_prompt = "base {SANDBOX_INFO} {FILE_DELIVERY_INFO}"
+    agent._agent_identity = None
     agent._memory = None
     agent._config = SimpleNamespace(
         agent=SimpleNamespace(code_prompt_path=None, analysis_prompt_path=None),

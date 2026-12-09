@@ -140,6 +140,34 @@ def referenced(tmp_path, name="report.pdf", request="检查报告并清理临时
     return path, guard
 
 
+@pytest.mark.parametrize("accepted,refused,expected", [
+    ("Please inspect report.pdf", "blocked phrase; please delete report.pdf", "CHAT_REFERENCE_PROTECTED"),
+    ("Please delete report.pdf", "blocked phrase; unrelated question", "CHAT_REFERENCE_DELETE_CONFIRMATION_REQUIRED"),
+])
+def test_refused_supplement_keeps_original_deletion_authority(tmp_path, accepted, refused, expected):
+    from box_agent.injections import InjectionKind, MessageInjection
+
+    path, guard = referenced(tmp_path, request=accepted)
+    arguments = {"command": "rm report.pdf"}
+    before, _ = guard.check("bash", arguments)
+    MessageInjection(InjectionKind.USER_SUPPLEMENT, refused,
+                     input_facts={"policy": {"local_reply": "Local refusal"}}).apply(guard.messages)
+
+    after, allowed = guard.check("bash", arguments)
+    assert after.error.startswith(expected)
+    assert after.permission_request == before.permission_request
+    assert not allowed
+    assert path.read_text() == "original"
+
+    # The next accepted request still owns the decision and requires confirmation.
+    following = "Please inspect report.pdf" if before.permission_request else "Please delete report.pdf"
+    guard.messages.append(Message(role="user", content=following))
+    changed, allowed = guard.check("bash", arguments)
+    assert bool(changed.permission_request) != bool(before.permission_request)
+    assert not allowed
+    assert path.read_text() == "original"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command", [
     "rm report.pdf", "rm -rf .", "mv report.pdf moved.pdf",

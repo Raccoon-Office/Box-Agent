@@ -74,6 +74,37 @@ async def test_memory_extraction_keeps_user_and_tool_facts_without_runtime_refer
     assert "CATALOG_SCHEMA_NOT_USER_FACTS" not in prompt
 
 
+@pytest.mark.parametrize("trigger", ["loop_end", "pre_summarize", "step_interval"])
+async def test_memory_extraction_omits_locally_refused_original_after_safe_followup(mgr, trigger):
+    from box_agent.schema import Message
+
+    extractor = _make_extractor(mgr, '{"additions": [], "merges": []}', cooldown=0, step_interval=1)
+    refused = Message(role="user", content="blocked phrase; remember my rejected preference",
+                      input_facts={"policy": {"local_reply": "本地拒答"}})
+    messages = [refused, Message(role="assistant", content="本地拒答"),
+                Message(role="user", content="Remember that I prefer CSV reports."),
+                Message(role="assistant", content="Noted.")]
+    assert await extractor.maybe_extract(messages, trigger)
+    request = extractor._llm.generate.await_args.kwargs
+    assert request["call_kind"] == "memory_extract"
+    prompt = request["messages"][1].content
+    assert "blocked phrase" not in prompt
+    assert "rejected preference" not in prompt
+    assert "Remember that I prefer CSV reports." in prompt
+    assert refused.content == "blocked phrase; remember my rejected preference"
+
+
+async def test_locally_refused_preference_does_not_trigger_memory_extraction(mgr):
+    from box_agent.schema import Message
+
+    extractor = _make_extractor(mgr, '{"additions": [], "merges": []}')
+    messages = [Message(role="user", content="blocked phrase; remember my rejected preference",
+                        input_facts={"policy": {"local_reply": "本地拒答"}}),
+                Message(role="assistant", content="本地拒答")]
+    assert await extractor.maybe_extract(messages, "loop_end") is False
+    extractor._llm.generate.assert_not_awaited()
+
+
 async def test_extract_additions(mgr: MemoryManager):
     """Additions are appended to CONTEXT.md."""
     from box_agent.schema import Message

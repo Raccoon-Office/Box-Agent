@@ -1041,6 +1041,8 @@ class Agent:
         """Prepare facts without publishing images before cancellation is checked."""
         if message.input_facts is None:
             return
+        if isinstance(message.input_facts.get("policy", {}).get("local_reply"), str):
+            return
         images, eligible = await self._prepare_input_attachments(message.input_facts, list(injection.input_images))
         if images:
             def accept_images():
@@ -1114,7 +1116,8 @@ class Agent:
         if type(model_round) is not int or model_round < 0:
             raise ValueError("invalid continuation model round")
         for message in messages:
-            seeded = Message(role=message.role, content=message.content)
+            seeded = Message(role=message.role, content=message.content,
+                             input_facts=deepcopy(message.input_facts))
             refs = deepcopy(list(message.image_refs))
             if refs:
                 if self.session_log is None:

@@ -84,7 +84,8 @@ from box_agent.payload_privacy import (
     private_payload_scope,
     redact_diagnostic_text,
 )
-from box_agent.session_context import HostBindings, SessionOptions
+from box_agent.session_context import AgentIdentity, HostBindings, SessionOptions
+from box_agent.input_policy import InputPolicy, normalize_input_policy, record_input_reply
 from box_agent.session_prompts import GENERAL_DIRECTORY_ORGANIZATION_PROMPT
 from box_agent.session_assembly import create_application_runtime
 from box_agent.agent_service import AgentService
@@ -118,6 +119,7 @@ from box_agent.tools.setup import (
     build_sandbox_info_prompt,
     initialize_base_tools,
     render_system_prompt_template,
+    normalize_agent_identity,
     # Retained as module-level compatibility hooks; MCP reconciliation now
     # delegates through ``MCPRuntimeController`` below.
     sync_mcp_tool_list,
@@ -1453,6 +1455,8 @@ def _restored_user_source_text(store: SessionLog, stop: Event | None = None) -> 
         if seq not in user_inputs:
             continue
         facts = message.input_facts
+        if facts and isinstance(facts.get("policy", {}).get("local_reply"), str):
+            continue
         context = facts.get("context", {}) if facts else {}
         text = ("\n".join(block["text"] for block in facts["blocks"] if block["type"] == "text")
                 if facts else message.content if isinstance(message.content, str) else "")
@@ -1508,6 +1512,8 @@ class BoxACPAgent:
         self._lite_llm = lite_llm or llm
         self._base_tools = base_tools
         self._system_prompt = system_prompt
+        self._agent_identity: AgentIdentity | None = None
+        self._input_policy: InputPolicy | None = None
         self._sessions: dict[str, SessionState] = {}
         self._retirements: dict[str, asyncio.Task[None]] = {}
         self._cancelled_session_cleanup: set[asyncio.Task[None]] = set()
@@ -1996,6 +2002,10 @@ class BoxACPAgent:
         log.info("initialize", message="ACP initialize request received")
         if isinstance(meta, dict):
             self._client_info = ClientInfo.from_meta(meta.get("host_client_info"))
+        self._agent_identity = normalize_agent_identity(meta.get("agent_identity"))
+        self._input_policy = normalize_input_policy(meta.get("input_policy"))
+        if meta.get("input_policy") is not None and self._input_policy is None:
+            log.warn("initialize/input_policy", message="Ignoring invalid optional input_policy metadata")
         self._default_llm_binding = _normalize_llm_binding(meta)
         self._start_memory_bootstrap()
         kwargs: dict[str, Any] = dict(
@@ -3055,6 +3065,7 @@ class BoxACPAgent:
                 host=HostBindings(
                     llm_client=session_llm, summary_llm=summary_llm,
                     base_tools=self._base_tools, system_prompt=self._system_prompt,
+                    agent_identity=self._agent_identity,
                     memory_manager=self._memory, hooks=self._hooks,
                     skill_loader=session_skill_loader, mcp_task=self._mcp_task,
                     skill_task=self._skill_task, session_log=session_log,
@@ -3528,7 +3539,8 @@ class BoxACPAgent:
         if "workspace_layout" in kwargs:
             kwargs["workspace_layout"] = _normalize_workspace_layout(kwargs["workspace_layout"])
         return build_acp_session_prompt(
-            self._config, self._system_prompt, self._memory, session_mode, **kwargs,
+            self._config, self._system_prompt, self._memory, session_mode,
+            agent_identity=self._agent_identity, **kwargs,
         )
 
     def _has_officev3_policy(self) -> bool:
@@ -3683,9 +3695,9 @@ class BoxACPAgent:
         edit = meta.get("history_edit")
         if state._history_edit_in_progress:
             raise _session_busy_error(session_id)
-        # Validate references before cancelling an edited turn, revising history,
-        # binding its ID, or running any tool. This synchronous preflight does not
-        # yield between session lookup and the existing request guards.
+        # Validate input and identity before cancelling an edited turn, revising
+        # history, binding its ID, or running any tool. Local replies prepare only
+        # text; accepted requests also validate their resources before mutation.
         if meta.get("cloudHandoff") is True:
             params.prompt = [text_block(cloud_handoff_instruction(
                 "", state.agent.workspace_dir,
@@ -3706,7 +3718,15 @@ class BoxACPAgent:
                     raise RequestError(-32011, error, {"code": error,
                         "history_revision_id": state.agent.session_log.current_revision()})
                 raise ValueError(error)
-        prepared_input, _ = prepare_user_input(input_value, state.agent.workspace_dir, state.permission_engine)
+        # Hosts supply the original request via input_context.userRequest. Do not
+        # split on user-authored history labels: that would let a prompt evade policy.
+        policy_reply = (self._input_policy.reply_for(
+            original_request(input_value.user_text, context),
+            _meta_string(meta, "ui_language", "uiLanguage").lower(),
+        ) if self._input_policy is not None and not state.utility_session else None)
+        prepared_input, _ = prepare_user_input(
+            input_value, state.agent.workspace_dir, state.permission_engine, local_reply=policy_reply,
+        )
         context = prepared_input["context"]
         if edit is not None:
             try:
@@ -3956,7 +3976,7 @@ class BoxACPAgent:
 
     async def _prompt_for_session(
         self, params: PromptRequest, session_id: str, state: SessionState, turn_id: str, context: dict[str, Any],
-        prepared_input: dict[str, Any] | None = None,
+        prepared_input: dict[str, Any],
     ) -> PromptResponse:
         self._config_for_session(state)
 
@@ -3971,7 +3991,8 @@ class BoxACPAgent:
             pending_suggestions.cancel()
         state.follow_up_suggestions_task = None
         state.wrap_up_requested = False
-        prompt_images = _prompt_image_blocks(params.prompt)
+        policy_reply = prepared_input["policy"].get("local_reply")
+        prompt_images = _prompt_image_blocks(params.prompt) if policy_reply is None else []
         user_text = "\n".join(
             block.get("text", "") if isinstance(block, dict) else getattr(block, "text", "")
             for block in params.prompt
@@ -3989,7 +4010,8 @@ class BoxACPAgent:
             if "input_context" not in context and not state.source_text.strip()
             else plan_detection_text
         )
-        _bind_user_source_text(state, source_binding_text)
+        if policy_reply is None:
+            _bind_user_source_text(state, source_binding_text)
         cloud_handoff = prompt_meta.get("cloudHandoff") is True
         if not state.utility_session:
             from box_agent.tools.skill_tool import GetSkillTool
@@ -4150,6 +4172,10 @@ class BoxACPAgent:
                 continuation is not None
                 and continuation.product_session_id == state.upstream_session_id
             ):
+                if self._input_policy is not None and not state.utility_session:
+                    continuation = self._input_policy.apply_to_continuation(
+                        continuation, state.agent.workspace_dir, ui_language,
+                    )
                 if any(message.image_refs for message in continuation.messages):
                     destination_log = state.agent.session_log
                     if destination_log is None:
@@ -4214,6 +4240,15 @@ class BoxACPAgent:
                     )
             state.continuation_applied = True
         state.turn_counter += 1
+        if policy_reply is not None:
+            await run_session_write(
+                state.agent.session_log, record_input_reply, state.agent, prepared_input, policy_reply,
+            )
+            state.current_turn_id = turn_id
+            await self._send(session_id, update_agent_message(text_block(policy_reply)))
+            return PromptResponse(stop_reason="end_turn", field_meta={
+                "history_revision_id": state.agent.session_log.current_revision() if state.agent.session_log else "initial",
+            })
         provided_turn_id = _meta_string(prompt_meta, "turn_id", "turnId")
         provided_task_id = normalize_task_id(
             prompt_meta.get("task_id") or prompt_meta.get("taskId")
@@ -5212,9 +5247,13 @@ class BoxACPAgent:
                 if not isinstance(blocks, list) or (structured and "resources" in params):
                     raise ValueError("INVALID_INPUT_BLOCKS")
                 value = UserInput(tuple(blocks), params.get("_meta") or {}, injection_id)
+                local_reply = (self._input_policy.reply_for(
+                    original_request(value.user_text, value.context),
+                    _meta_string(params.get("_meta") or {}, "ui_language", "uiLanguage").lower(),
+                ) if self._input_policy is not None and not state.utility_session else None)
                 from box_agent.injections import submit_user_input
                 return submit_user_input(value, agent=state.agent, queue=state.inject_queue,
-                                         active=state.turn_active)
+                                         active=state.turn_active, local_reply=local_reply)
             except (ValueError, TypeError) as exc:
                 return {"error": str(exc), "injectionId": injection_id}
         if method == "cancel_inject":
@@ -6454,7 +6493,8 @@ class BoxACPAgent:
             latest_user_request = ""
             for message in reversed(agent.messages):
                 if (message.role == "user" and message.source != "runtime"
-                        and isinstance(message.content, str)):
+                        and isinstance(message.content, str)
+                        and not isinstance((message.input_facts or {}).get("policy", {}).get("local_reply"), str)):
                     latest_user_request = message.content
                     break
             task = asyncio.create_task(
@@ -6905,7 +6945,7 @@ class BoxACPAgent:
                             # Don't return yet — let the loop consume the subsequent DoneEvent
                             # so the async generator is properly exhausted.
 
-                        case InjectedMessageEvent(content=text, injection_id=injection_id, user_visible=user_visible, status=status):
+                        case InjectedMessageEvent(content=text, injection_id=injection_id, user_visible=user_visible, status=status, local_reply=local_reply):
                             if status != "injected":
                                 update = update_agent_message(text_block(""))
                                 update.field_meta = {"inputStatus": {"injectionId": injection_id, "status": status}}
@@ -6927,6 +6967,8 @@ class BoxACPAgent:
                                 session_id,
                                 update_agent_message(text_block(_injected_marker(text, injection_id))),
                             )
+                            if local_reply is not None:
+                                await self._send(session_id, update_agent_message(text_block(local_reply)))
 
                         case StepEnd(step=s, elapsed_seconds=el, total_elapsed_seconds=tot):
                             log.debug("step/end", session_id=session_id, step=s, duration_ms=int(el * 1000), total_ms=int(tot * 1000))

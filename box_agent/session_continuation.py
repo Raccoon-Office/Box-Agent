@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from copy import deepcopy
 import logging
 import os
@@ -27,6 +27,7 @@ class ContinuationMessage:
     role: str
     content: str
     image_refs: tuple[dict[str, Any], ...] = ()
+    input_facts: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,7 +278,7 @@ def import_continuation_images(
             if not ref.get("active", True) or ref.get("evicted", False):
                 ref["eligible"] = False
             references.append(ref)
-        imported.append(ContinuationMessage(message.role, message.content, tuple(references)))
+        imported.append(replace(message, image_refs=tuple(references)))
     return ImportedContinuation(tuple(imported), projection.model_round)
 
 

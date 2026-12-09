@@ -259,15 +259,21 @@ For a self-bounded tool that supplies `persistence_content`, the body is labeled
 ### Aggregate fresh-result budget
 
 Before preparing the next main request, the kernel budgets eligible tool results
-after the last assistant message in the current projection. An injected user
-message leaves those results eligible. If cancellation, a step limit, or an
+after the last model response in the current projection. Injected user messages
+and local replies leave those results eligible. If cancellation, a step limit, or an
 ends-turn tool stops the loop after tool execution, the next turn or resumed
-session checks that same tail. A subsequent assistant message closes the batch.
+session checks that same tail. A subsequent model response closes the batch.
 If a main request was already recorded and processing stopped before its
 assistant reply, replay uses the `request/header` sequence to recognize the
 tool messages already covered by that request. Their text stays stable even
 if disk writes recover or the budget shrinks on retry. In-memory sessions
 carry the same boundary on the submitted messages.
+
+Local policy replies retain the assistant role for display, but carry
+`runtime_kind="local_reply"` in the Session Log. They do not establish a model
+round or close a pending tool batch. Refused user inputs remain auditable;
+their sanitized runtime projections are not task anchors for compaction and
+do not replace the accepted request used by tool authorization or discovery.
 
 The durable `tool_result_budget_exempt` flag preserves selected semantic
 projections, tool-bounded results supplied with a complete payload, and final

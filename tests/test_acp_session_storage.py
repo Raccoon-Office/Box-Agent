@@ -820,6 +820,61 @@ async def test_reopening_preserves_only_effective_user_source_facts(tmp_path, mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["load_session", "resume_session"])
+@pytest.mark.parametrize("accepted_first", [False, True])
+async def test_refused_input_survives_restart_without_entering_restored_sources(tmp_path, monkeypatch, method, accepted_first):
+    import base64
+    from box_agent.memory import MemoryManager
+
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    policy = {"keywords": ["blocked phrase"],
+              "reply": {"zh": "本地拒答", "en": "Local refusal", "ja": "回答不可"}}
+    accepted = "Remember that I prefer CSV reports." if accepted_first else ""
+    llm = CaptureLLM()
+    host = adapter(tmp_path, llm)
+    try:
+        await host.initialize(1, input_policy=policy)
+        session = await host.new_session(str(tmp_path), session_id="refused-history")
+        if accepted:
+            await host.prompt(**acp_params(request(session, accepted, "accepted")))
+        calls = len(llm.requests)
+        await host.prompt(**acp_params(request(session, "blocked phrase", "refused")))
+        assert len(llm.requests) == calls
+    finally:
+        await host.aclose()
+
+    restored = adapter(tmp_path, llm)
+    updates = []
+
+    async def update(session_id, update, **meta):
+        updates.append(update.model_dump(by_alias=True, exclude_none=True))
+
+    restored._conn.session_update = update
+    try:
+        await restored.initialize(1, input_policy=policy)
+        meta = {"replayFromTurnId": "refused"} if method == "resume_session" else {}
+        await getattr(restored, method)(str(tmp_path), session.session_id, **meta)
+        assert len(llm.requests) == calls
+        assert any(item.get("content", {}).get("text") == "blocked phrase" for item in updates)
+        assert any(item.get("content", {}).get("text") == "本地拒答" for item in updates)
+        state = restored._sessions[session.session_id]
+        replay = state.agent.session_log.replay().messages
+        refused = next(message for message in replay if message.input_facts and
+                       message.input_facts["id"] == "refused")
+        assert refused.content == "blocked phrase"
+        assert refused.input_facts["policy"]["local_reply"] == "本地拒答"
+        assert "blocked phrase" not in MemoryManager._build_transcript(replay)
+        assert state.source_text == accepted
+        env = state.agent.tools["bash"]._subprocess_env
+        assert base64.b64decode(env.get("BOX_AGENT_SOURCE_TEXT_B64", "")).decode() == accepted
+        await restored.prompt(session.session_id, [{"type": "text", "text": "Continue with the report."}], turn_id="followup")
+        assert len(llm.requests) == calls + 1
+        assert "blocked phrase" not in str(llm.requests[-1])
+    finally:
+        await restored.aclose()
+
+
+@pytest.mark.asyncio
 async def test_real_kernel_close_failure_keeps_writer_and_peer_usable_over_acp(tmp_path, monkeypatch):
     from acp.agent.connection import AgentSideConnection
     from acp.connection import Connection

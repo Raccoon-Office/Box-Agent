@@ -99,6 +99,40 @@ async def test_first_turn_and_repeated_edits_use_exact_prefix(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_missing_attachment", [False, True])
+async def test_refused_edit_returns_revision_for_next_edit(tmp_path, with_missing_attachment):
+    llm = CaptureLLM()
+    host = adapter(tmp_path, llm)
+    try:
+        await host.initialize(1, input_policy={
+            "keywords": ["blocked phrase"],
+            "reply": {"zh": "本地拒答", "en": "Local refusal", "ja": "回答不可"},
+        })
+        session = await host.new_session(str(tmp_path))
+        await host.prompt(**acp_params(request(session, "original-question", "t1")))
+        revised = acp_params(request(session, "blocked phrase", "t2", edit("t1")))
+        if with_missing_attachment:
+            attachment = tmp_path / "missing.txt"
+            revised["prompt"].append({"type": "resource_link", "uri": attachment.as_uri(),
+                                      "name": attachment.name, "mimeType": "text/plain"})
+        refused = await host.prompt(**revised)
+        assert refused.stop_reason == "end_turn"
+        assert refused.field_meta["history_revision_id"] == "t2"
+        assert len(llm.requests) == 1
+
+        result = await host.prompt(**acp_params(request(
+            session, "updated-question", "t3", edit("t2", refused.field_meta["history_revision_id"]),
+        )))
+        assert result.field_meta["history_revision_id"] == "t3"
+        assert len(llm.requests) == 2
+        assert "updated-question" in str(llm.requests[-1])
+        assert "blocked phrase" not in str(llm.requests[-1])
+        assert "original-question" not in str(llm.requests[-1])
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
 async def test_edit_excludes_future_compaction_and_restores_goal_plan_todos(tmp_path):
     llm = CaptureLLM()
     host = adapter(tmp_path, llm)
