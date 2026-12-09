@@ -167,7 +167,7 @@ def _refresh_lock(auth_file: Path) -> asyncio.Lock:
     return locks.setdefault(str(auth_file.resolve()), asyncio.Lock())
 
 
-def _write_auth_state(path: Path, data: Mapping[str, Any]) -> None:
+def _write_auth_state(path: Path, data: Mapping[str, Any], *, previous_auth: HostedAuthSnapshot) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
     try:
@@ -176,6 +176,8 @@ def _write_auth_state(path: Path, data: Mapping[str, Any]) -> None:
             encoding="utf-8",
         )
         os.chmod(temp_path, 0o600)
+        # The desktop can switch accounts while a refresh response is in flight.
+        previous_auth.require_unchanged(read_hosted_auth_snapshot(path))
         os.replace(temp_path, path)
     finally:
         try:
@@ -342,9 +344,10 @@ async def refresh_hosted_auth_token_if_needed(
     an ``exp`` inside the five-minute refresh window activates the refresh flow.
     Pass ``force=True`` to refresh even when the local JWT has not expired yet
     (e.g. after the provider rejected the token with 401 / 200003).
-    With an expected snapshot, reject credentials replaced while waiting for
-    the lock or during the refresh. Active bindings follow a verified refresh
-    of their credentials, including a refresh started by another caller.
+    An expected snapshot is checked before and after waiting for the lock.
+    Before writing new credentials, verify the login used for the refresh is
+    still current. Active bindings follow that verified refresh, including
+    one started by another caller.
     """
     refresh_url = _xiaohuanxiong_refresh_url(api_base)
     path, state = _read_auth_state(auth_file)
@@ -439,10 +442,8 @@ async def refresh_hosted_auth_token_if_needed(
         next_state["access_token"] = next_access_token
         if next_refresh_token:
             next_state["refresh_token"] = next_refresh_token
+        _write_auth_state(path, next_state, previous_auth=previous_auth)
         active_binding = _hosted_auth_bindings.get(binding_key)
-        if expected_auth is not None or active_binding is not None:
-            previous_auth.require_unchanged(read_hosted_auth_snapshot(path))
-        _write_auth_state(path, next_state)
         refreshed_auth = _hosted_auth_snapshot(next_state)
         # Carry forward only authorizations that match the login this refresh used.
         for binding in (active_binding, expected_auth):
