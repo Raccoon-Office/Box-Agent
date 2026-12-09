@@ -18,7 +18,7 @@ class SkillVersion(NamedTuple):
     def from_reference(cls, ref: dict) -> 'SkillVersion | None':
         if not valid_text(ref.get('name'), 512):
             return None
-        revision = ref.get('revision')
+        revision = ref.get('base_revision')
         if not isinstance(revision, str) or not re.fullmatch(r'[0-9a-f]{64}', revision):
             revision = None
         return cls(ref['name'], revision)

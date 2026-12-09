@@ -1,214 +1,163 @@
-"""Explicit withdrawal, direct Fact correction, and recoverable forgetting."""
+"""Correction, withdrawal and recoverable forgetting in the local user store."""
 
 import inspect
-import json
 
-from .client import MemSenseError
-from .consolidator import pick_record
-from .models import EvidenceRejected, canonical, check_refs, digest, valid_text
+from box_agent.session_log import run_session_io
+
+from .models import EvidenceRejected, check_refs, digest, valid_text
 
 
 class MemoryLifecycle:
     def __init__(self, runtime):
         self.runtime = runtime
-        self.store = runtime.store
-        self.remote = runtime.remote.storage if runtime.remote else None
+        self.store, self.records = runtime.store, runtime.records
 
-    def require_remote(self):
-        if not self.remote:
-            raise EvidenceRejected('memsense_base_url_required')
+    def _disable(self, oid, reason, key):
+        receipt = self.store.workflow(key)
+        if receipt:
+            return receipt
+        for doc in self.records.documents():
+            history = doc["observations"].get(oid)
+            if not history:
+                continue
+            old = history[-1]
+            changed = old["status"] != "disabled" or old["status_reason"] != reason
+            if changed:
+                history.append({**old, "revision": old["revision"] + 1, "status": "disabled",
+                                "superseded_by": None, "status_reason": reason, "change_reason": reason})
+                self.records.save(doc)
+            receipt = {"items": [{"observation_id": oid, "revision": history[-1]["revision"], "changed": changed}]}
+            self.store.save_workflow(key, receipt)
+            return receipt
+        raise EvidenceRejected("observation_unavailable")
 
     async def disable(self, oid, reason, *, identity):
-        self.require_remote()
         if not valid_text(reason, None):
-            raise ValueError('disable reason must be nonempty valid text')
-        async with self.runtime.delivery_lock, self.store.user_lock():
-            self.runtime.revoke()
-            for attempt in range(3):
-                rows = await self.remote.get('observations', [oid])
-                if not rows:
-                    raise EvidenceRejected('observation_unavailable')
-                old = rows[0]
-                record = {**pick_record(old), 'status': 'disabled', 'status_reason': reason, 'superseded_by': None}
-                try:
-                    result = await self.remote.write('observations/save', {'operations': [{
-                        'operation': 'update', 'expected_revision': old['revision'], 'reason': reason, 'record': record}]}, identity=identity)
-                    await self.remote.get('observations', [oid])
-                    return result
-                except MemSenseError as error:
-                    if not error.conflict:
-                        raise
-            raise EvidenceRejected('withdrawal_concurrent_changes')
-
-    async def invalidate(self, fact_ids, reason, *, identity, replacement_fact_ids=()):
-        self.require_remote()
-        fact_ids, replacement_fact_ids = list(fact_ids), list(replacement_fact_ids)
-        check_refs(fact_ids, required=True)
-        check_refs(replacement_fact_ids)
-        if not valid_text(reason, 1000) or set(fact_ids) & set(replacement_fact_ids):
-            raise ValueError('explicit invalidation reason and distinct replacement Facts required')
-        key = 'invalidation:' + digest(identity, fact_ids, reason, replacement_fact_ids)
-        state = self.store.workflow(key) or {'identity': identity, 'fact_ids': list(fact_ids), 'reason': reason,
-                 'replacement_fact_ids': list(replacement_fact_ids), 'affected': [], 'cursor': None,
-                 'first_done': False, 'pages_complete': False, 'status': 'pending'}
-        self.store.save_workflow(key, state)
-        self.runtime.revoke()
+            raise ValueError("disable reason must be nonempty valid text")
         async with self.store.user_lock():
-            return await self.resume_invalidation(key, state)
+            result = await run_session_io(self._disable, oid, reason, "disable:" + digest(oid, reason, identity))
+            await self.runtime.sync_skills()
+            return result
 
-    async def resume_invalidation(self, key, state):
-        body = {'fact_ids': state['fact_ids'], 'reason': state['reason'],
-                'replacement_fact_ids': state['replacement_fact_ids'], 'limit': 200}
-        if not state['first_done'] and not self.store.operation_started('facts/invalidate', state['identity'], body):
-            replacements = await self.remote.get('facts', state['replacement_fact_ids'])
-            if (len(replacements) != len(state['replacement_fact_ids'])
-                    or any(f['status'] != 'active' for f in replacements)):
-                raise EvidenceRejected('replacement_fact_not_active')
-            self.store.check_publish(facts=replacements)
-        if not state['pages_complete']:
-            while True:
-                if not state['first_done']:
-                    for replacement in state['replacement_fact_ids']:
-                        self.store.link('fact', replacement, [('correction', fid) for fid in state['fact_ids']])
-                    data = await self.remote.write('facts/invalidate', body, identity=state['identity'])
-                    self.store.add_barriers(('evidence', fid) for fid in state['fact_ids'])
-                    self.runtime.revoke()
-                else:
-                    data = await self.remote.post('facts/invalidate', {'cursor': state['cursor'], 'limit': 200})
-                state['first_done'] = True
-                state['affected'] = sorted(set(state['affected']) | set(data['affected_observation_ids']))
-                state['cursor'] = data.get('next_cursor')
-                state['pages_complete'] = not data.get('has_more')
-                self.store.save_workflow(key, state)
-                if state['pages_complete']:
-                    break
-                if not state['cursor']:
-                    raise EvidenceRejected('invalidation_cursor_missing')
-        self.store.add_barriers(('evidence', fid) for fid in state['fact_ids'])
-        state.pop('reviewed', None)
-        state['status'] = 'completed'
+    def _invalidate(self, key, state):
+        docs = list(self.records.documents())
+        ids, replacements = set(state["fact_ids"]), state["replacement_fact_ids"]
+        facts = {fid: f for doc in docs for fid, f in doc["facts"].items()}
+        if not ids.issubset(facts):
+            raise EvidenceRejected("fact_unavailable")
+        if any(fid not in facts or not self.store.fact_usable(facts[fid]) for fid in replacements):
+            raise EvidenceRejected("replacement_fact_not_active")
         self.store.save_workflow(key, state)
-        self.runtime.revoke()
+        self.store.add_barriers(("evidence", fid) for fid in ids)
+        affected = set(state.get("affected", ()))
+        for doc in docs:
+            changed = False
+            for fid in ids.intersection(doc["facts"]):
+                fact = doc["facts"][fid]
+                fact.update(status="invalidated", status_reason=state["reason"], replacement_fact_ids=replacements)
+                self.store.index_fact(fact)
+                changed = True
+            for oid, history in doc["observations"].items():
+                old = history[-1]
+                if ids.intersection(old["fact_ids"]):
+                    affected.add(oid)
+                    if old["status"] == "active":
+                        history.append({**old, "revision": old["revision"] + 1, "status": "pending_review",
+                                        "status_reason": state["reason"], "change_reason": state["reason"]})
+                        changed = True
+            if changed:
+                self.records.save(doc)
+        state["affected"] = sorted(affected)
         return state
 
-    async def forget(self, targets, *, identity, coverage_confirmed=False, source_cleanup=None):
-        if not targets or any(set(t) != {'record_type', 'record_id'} or t['record_type'] not in
-                              {'fact', 'observation'} or not isinstance(t['record_id'], str) for t in targets):
-            raise ValueError('explicit forget targets required')
-        # A missing service must not prevent installing the durable local barrier.
-        iid = self.store.begin_forget(targets, identity=identity, coverage_confirmed=coverage_confirmed)
-        self.runtime.revoke()
-        progress = next(p for p in self.store.forget_intents() if p['intent_id'] == iid)
-        if not self.remote:
-            progress['error'] = 'memsense_base_url_required'
-            self.store.save_forget(progress)
-            return progress
-        return await self.resume_forget(progress, source_cleanup=source_cleanup)
+    async def _finish_invalidation(self, key, state):
+        if state["status"] != "completed":
+            await run_session_io(self._invalidate, key, state)
+            await self.runtime.sync_skills()
+            state["status"] = "completed"
+            await run_session_io(self.store.save_workflow, key, state)
+        return state
 
-    async def _inventory_history(self):
-        # Existing get can enumerate CURRENT IDs. Only explicitly numbered
-        # revisions are read; no invented history/filter.fact_ids fields.
-        rows = await self.remote.directory('observations', {'status': 'all'})
-        for row in rows:
-            self.store.index_observation(row)
-            for revision in range(1, row['revision']):
-                history = await self.remote.get('observations', [row['observation_id']], revision=revision)
-                if not history:
-                    raise EvidenceRejected('forget_history_incomplete')
-        for fact in await self.remote.directory('facts', {'status': 'all'}):
-            self.store.index_fact(fact)
+    async def invalidate(self, fact_ids, reason, *, identity, replacement_fact_ids=()):
+        ids, replacements = list(fact_ids), list(replacement_fact_ids)
+        check_refs(ids, required=True)
+        check_refs(replacements)
+        if not valid_text(reason, 1000) or set(ids).intersection(replacements):
+            raise ValueError("distinct replacements and a reason are required")
+        key = "invalidation:" + digest(identity, ids, replacements, reason)
+        async with self.store.user_lock():
+            state = self.store.workflow(key) or {"status": "pending", "fact_ids": ids, "reason": reason,
+                                                 "replacement_fact_ids": replacements}
+            return await self._finish_invalidation(key, state)
 
-    async def _resolve_uncertain(self):
-        # A write sent before the barrier may already have committed remotely.
-        # Its full identifier relationships and possible merge edges are indexed
-        # before this point. Do not replay an old content write during forgetting.
-        for operation in self.store.uncertain():
-            payload = json.loads(operation['payload']) if operation['payload'] else {}
-            for op in payload.get('operations', []):
-                self.store.index_observation({**op['record'], 'revision': max(1, op['expected_revision'])})
-            for fact in payload.get('items', []) if operation['route'] == 'facts/save' else []:
+    def _remove_records(self, progress):
+        docs = list(self.records.documents())
+        for doc in docs:
+            for fact in doc["facts"].values():
                 self.store.index_fact(fact)
+            for history in doc["observations"].values():
+                for row in history:
+                    self.store.index_observation(row)
+        targets = self.store.expand(progress["targets"])
+        self.store.add_barriers((t["record_type"], t["record_id"]) for t in targets)
+        progress["targets"] = targets
+        self.store.save_forget(progress)
+        for doc in docs:
+            changed = False
+            for target in targets:
+                field = "facts" if target["record_type"] == "fact" else "observations"
+                if doc[field].pop(target["record_id"], None) is not None:
+                    changed = True
+            if changed:
+                self.records.save(doc)
+        sources = self.store.scrub(targets)
+        progress["sources"] = sorted(set(progress["sources"]).union(sources))
+        progress["deleted"] = targets
+        progress["anti_relearn"] = "blocked_for_original_sources_and_retained_evidence"
+        self.store.save_forget(progress)
 
-    async def resume_forget(self, progress, *, source_cleanup=None):
-        self.runtime.revoke()
-        try:
-            async with self.store.user_lock():
-                await self._resolve_uncertain()
-                await self._inventory_history()
-                while True:
-                    progress['targets'] = self.store.expand(progress['targets'] + progress['deleted'])
-                    self.store.add_barriers((t['record_type'], t['record_id']) for t in progress['targets'])
-                    # Keep every batch identity and fixed-result paging cursor.
-                    batch = next((b for b in progress['batches'] if not b['complete']), None)
-                    if batch is None:
-                        submitted = {canonical(t) for t in progress['submitted']}
-                        todo = [t for t in progress['targets'] if canonical(t) not in submitted]
-                        if not todo:
-                            break
-                        batch = {'targets': todo[:200], 'identity': progress['intent_id'] + ':' + str(len(progress['batches'])),
-                                 'cursor': None, 'first_done': False, 'complete': False}
-                        progress['batches'].append(batch)
-                        self.store.save_forget(progress)
-                    while not batch['complete']:
-                        if not batch['first_done']:
-                            data = await self.remote.write('records/forget', {'targets': batch['targets'], 'limit': 200},
-                                                           identity=batch['identity'], allow_forget=True)
-                        else:
-                            data = await self.remote.post('records/forget', {'cursor': batch['cursor'], 'limit': 200})
-                        for target in data['deleted']:
-                            if target not in progress['deleted']:
-                                progress['deleted'].append(target)
-                        batch['first_done'] = True
-                        batch['cursor'] = data.get('next_cursor')
-                        batch['complete'] = not data.get('has_more')
-                        batch['completion'] = data.get('completion')
-                        batch['missing_targets'] = data.get('missing_targets', [])
-                        if batch['complete']:
-                            progress['submitted'].extend(t for t in batch['targets'] if t not in progress['submitted'])
-                        elif not batch['cursor']:
-                            raise EvidenceRejected('forget_cursor_missing')
-                        self.store.save_forget(progress)
-                # Explicit targets, including merge keepers, must be unreadable.
-                for kind, plural in [('fact', 'facts'), ('observation', 'observations')]:
-                    ids = [t['record_id'] for t in progress['targets'] if t['record_type'] == kind]
-                    if await self.remote.get(plural, ids):
-                        raise EvidenceRejected('forget_readback_not_empty')
-                progress['online'] = 'completed_for_expanded_targets'
-                sources = self.store.scrub(progress['targets'] + progress['deleted'])
-                progress['sources'] = sorted(set(progress['sources']) | set(sources))
-                progress['local'] = 'derived_cleaned_raw_source_pending' if progress['sources'] else 'cleaned'
-                if source_cleanup is not None and progress['sources']:
-                    # The host owns the sole Session Log writer. It may perform
-                    # authorized redaction without corrupting an active log. The
-                    # callback must return explicit completion for each QA locator.
-                    locators = [j['locator'] for j in self.store.jobs() if j['qa_id'] in progress['sources']]
-                    ack = source_cleanup(locators)
-                    ack = await ack if inspect.isawaitable(ack) else ack
-                    if isinstance(ack, dict) and all(ack.get(q) is True for q in progress['sources']):
-                        progress['local'] = 'cleaned'
-                progress['anti_relearn'] = 'blocked_for_original_sources_and_retained_evidence'
-                limitations = []
-                if not progress['coverage_confirmed']:
-                    limitations.append('external_writers_or_unindexed_copies_not_confirmed')
-                if progress['local'] != 'cleaned':
-                    limitations.append('host_session_log_redaction_required')
-                progress['limitations'] = limitations
-                progress['status'] = 'pending' if limitations else 'completed'
-                progress.pop('error', None)
-                self.store.save_forget(progress)
-                self.runtime.context.emit('self_evolve.forget_progress', **progress)
-                return progress
-        except Exception as error:
-            progress['error'] = self.runtime.diagnose('forget', error)
-            progress['status'] = 'pending'
-            self.store.save_forget(progress)
+    async def _finish_forget(self, progress, source_cleanup=None):
+        if progress["status"] == "completed":
             return progress
+        if not progress.get("derived_cleaned"):
+            await run_session_io(self._remove_records, progress)
+            await self.runtime.sync_skills()
+            progress["derived_cleaned"] = True
+        sources = progress["sources"]
+        if progress["local"] != "cleaned":
+            progress["local"] = "derived_cleaned_raw_source_pending" if sources else "cleaned"
+        if sources and source_cleanup:
+            locators = [j["locator"] for j in await run_session_io(self.store.jobs) if j["qa_id"] in sources]
+            ack = source_cleanup(locators)
+            ack = await ack if inspect.isawaitable(ack) else ack
+            if isinstance(ack, dict) and all(ack.get(qa) is True for qa in sources):
+                progress["local"] = "cleaned"
+        limitations = []
+        if progress["local"] != "cleaned":
+            limitations.append("host_session_log_redaction_required")
+        if not progress["coverage_confirmed"]:
+            limitations.append("external_writers_or_unindexed_copies_not_confirmed")
+        progress.update(status="pending" if limitations else "completed", limitations=limitations)
+        await run_session_io(self.store.save_forget, progress)
+        return progress
 
-    async def correct_fact(self, fact_id, *, replacement_fact_ids=(), reason, identity):
-        """Invalidate an explicit erroneous Fact after its replacements are saved."""
-        self.require_remote()
-        rows = await self.remote.get('facts', [fact_id])
-        if not rows:
-            raise EvidenceRejected('correction_original_fact_missing')
-        return await self.invalidate([fact_id], reason, identity=identity,
-                                     replacement_fact_ids=replacement_fact_ids)
+    async def forget(self, targets, *, identity, coverage_confirmed=False, source_cleanup=None):
+        if not targets or any(set(t) != {"record_type", "record_id"} or t["record_type"] not in {"fact", "observation"}
+                              or not valid_text(t["record_id"], 512) for t in targets):
+            raise ValueError("explicit forget targets required")
+        iid = await run_session_io(self.store.begin_forget, targets, identity=identity,
+                                   coverage_confirmed=coverage_confirmed)
+        async with self.store.user_lock():
+            progress = next(p for p in self.store.forget_intents() if p["intent_id"] == iid)
+            if coverage_confirmed:
+                progress["coverage_confirmed"] = True
+            return await self._finish_forget(progress, source_cleanup)
+
+    async def recover(self):
+        async with self.store.user_lock():
+            for progress in await run_session_io(self.store.forget_intents):
+                if not progress.get("derived_cleaned"):
+                    await self._finish_forget(progress)
+            for key, state in await run_session_io(self.store.workflows, "invalidation:"):
+                if state.get("status") == "pending":
+                    await self._finish_invalidation(key, state)

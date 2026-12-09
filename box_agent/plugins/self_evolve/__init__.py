@@ -1,4 +1,4 @@
-"""Contextual Fact/Observation learning with MemSense (explicit opt-in)."""
+"""Contextual Fact/Observation learning in local Skill records (explicit opt-in)."""
 
 from .bootstrap import create_runtime
 from .config import SelfEvolveConfig

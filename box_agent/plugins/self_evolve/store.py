@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import json
 import os
 import sqlite3
@@ -22,9 +21,7 @@ class ExperienceStore:
                 CREATE TABLE IF NOT EXISTS jobs (
                     qa_id TEXT PRIMARY KEY, locator TEXT NOT NULL, state TEXT NOT NULL,
                     snapshot TEXT, progress TEXT NOT NULL DEFAULT '{}', error TEXT, attempts INTEGER NOT NULL DEFAULT 0);
-                CREATE TABLE IF NOT EXISTS operations (
-                    op_id TEXT PRIMARY KEY, route TEXT NOT NULL, fingerprint TEXT NOT NULL,
-                    payload TEXT, state TEXT NOT NULL, receipt TEXT);
+                CREATE TABLE IF NOT EXISTS sources (path TEXT PRIMARY KEY, cursor TEXT);
                 CREATE TABLE IF NOT EXISTS links (
                     owner_type TEXT, owner_id TEXT, dep_type TEXT, dep_id TEXT,
                     PRIMARY KEY(owner_type,owner_id,dep_type,dep_id));
@@ -58,20 +55,52 @@ class ExperienceStore:
             db.close()
 
     @asynccontextmanager
-    async def user_lock(self):
+    async def user_lock(self, name: str = "learning"):
         # All projects/processes of this user share this file and journal.
-        fd = os.open(str(self.path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+        fd = os.open(str(self.path) + "." + name + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
         try:
             while True:
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
-                except BlockingIOError:
+                except (BlockingIOError, PermissionError):
                     await asyncio.sleep(0.05)
             yield
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
+
+    def watch(self, path: Path) -> None:
+        with self.db() as db:
+            db.execute("INSERT OR IGNORE INTO sources(path) VALUES (?)", (str(path),))
+
+    def sources(self) -> dict:
+        with self.db() as db:
+            return {row[0]: json.loads(row[1]) if row[1] else None
+                    for row in db.execute("SELECT path,cursor FROM sources ORDER BY rowid")}
+
+    def enqueue_closed(self, path: str, previous: dict | None, boundary: dict, turns) -> bool:
+        # Advancing the source cursor and assigning FIFO positions are one transaction.
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT cursor FROM sources WHERE path=?", (path,)).fetchone()
+            cursor = json.loads(row[0]) if row and row[0] else None
+            if cursor != previous:
+                return False
+            db.executemany("INSERT OR IGNORE INTO jobs(qa_id,locator,state) VALUES (?,?,'pending')",
+                           [(turn.job["qa_id"], canonical(turn.job)) for turn in turns])
+            db.execute("UPDATE sources SET cursor=? WHERE path=?", (canonical(boundary), path))
+            return True
+
+    def next_job(self) -> dict | None:
+        with self.db() as db:
+            row = db.execute("SELECT qa_id FROM jobs WHERE state NOT IN "
+                             "('completed','redacted','failed') ORDER BY rowid LIMIT 1").fetchone()
+        return self.job(row[0]) if row else None
 
     def enqueue(self, locator: dict) -> None:
         with self.db() as db:
@@ -132,45 +161,9 @@ class ExperienceStore:
         with self.db() as db:
             db.execute('INSERT OR IGNORE INTO copies VALUES (?,?)', (source_id, copy_id))
 
-    def prepare(self, route: str, identity: str, body: dict, merges=()) -> str:
-        op_id = 'se-' + digest(self.scope.key, route, identity, body)
-        deps = []
-        if route == 'facts/save':
-            deps = [('fact', f['fact_id']) for f in body['items']]
-        elif route == 'observations/save':
-            for operation in body['operations']:
-                row = operation['record']
-                deps.extend([('observation', row['observation_id']), *[('fact', f) for f in row['fact_ids']]])
-        elif route == 'facts/invalidate':
-            deps = [('fact', f) for f in [*body['fact_ids'], *body['replacement_fact_ids']]]
+    def barriers(self) -> set[tuple[str, str]]:
         with self.db() as db:
-            db.execute("INSERT OR IGNORE INTO operations VALUES (?,?,?,?,?,NULL)",
-                       (op_id, route, digest(body), canonical(body), 'prepared'))
-            db.executemany('INSERT OR IGNORE INTO links VALUES (?,?,?,?)',
-                           [('operation', op_id, k, i) for k, i in deps])
-            for old, keeper in merges:
-                db.execute("INSERT OR IGNORE INTO merges VALUES (?,?,?,0)", (old, keeper, op_id))
-        return op_id
-
-    def operation_started(self, route: str, identity: str, body: dict) -> bool:
-        op_id = 'se-' + digest(self.scope.key, route, identity, body)
-        with self.db() as db:
-            row = db.execute('SELECT state FROM operations WHERE op_id=?', (op_id,)).fetchone()
-        return bool(row and row[0] in {'sent', 'uncertain', 'confirmed'})
-
-    def operation_state(self, op_id: str, state: str, receipt=None) -> None:
-        # Receipts retain only identifiers/status/counts; a confirmed operation's
-        # original business payload is no longer needed for network recovery.
-        with self.db() as db:
-            db.execute("UPDATE operations SET state=?,receipt=?,payload=CASE WHEN ? IN "
-                       "('confirmed','conflict','cancelled') THEN NULL ELSE payload END WHERE op_id=?",
-                       (state, canonical(receipt) if receipt is not None else None, state, op_id))
-            if state == 'confirmed':
-                db.execute("UPDATE merges SET confirmed=1 WHERE op_id=?", (op_id,))
-
-    def uncertain(self) -> list[dict]:
-        with self.db() as db:
-            return [dict(r) for r in db.execute("SELECT * FROM operations WHERE state IN ('prepared','sent','uncertain')")]
+            return {tuple(r) for r in db.execute("SELECT kind,id FROM barriers")}
 
     def add_barriers(self, pairs) -> None:
         with self.db() as db:
@@ -181,7 +174,7 @@ class ExperienceStore:
             return db.execute("SELECT 1 FROM barriers WHERE kind=? AND id=?", (kind, identifier)).fetchone() is not None
 
     def pending_forget(self) -> bool:
-        return any(r['status'] != 'completed' for r in self.forget_intents())
+        return any(not r.get('derived_cleaned') for r in self.forget_intents())
 
     def fact_usable(self, fact: dict) -> bool:
         return (fact['status'] == 'active' and not any(self.blocked(kind, value) for kind, value in (
@@ -207,24 +200,13 @@ class ExperienceStore:
             if reason:
                 raise EvidenceRejected(reason)
 
-    def publishable_observations(self, rows) -> list[dict]:
-        if self.pending_forget():
-            return []
-        with self.db() as db:
-            barriers = {(row['kind'], row['id']) for row in db.execute('SELECT kind,id FROM barriers')}
-
-        def blocked(kind, identifier):
-            return (kind, identifier) in barriers
-
-        return [row for row in rows if self.observation_barrier(row, blocked) is None]
-
     def begin_forget(self, targets: list[dict], *, identity: str, coverage_confirmed=False) -> str:
         intent_id = 'forget-' + digest(self.scope.key, identity, targets)
         # This durable intent is the cross-process barrier BEFORE acquiring the
         # long-lived user lock or doing any remote I/O.
         value = {'intent_id': intent_id, 'status': 'pending', 'targets': targets,
-                 'submitted': [], 'deleted': [], 'batches': [], 'sources': [],
-                 'coverage_confirmed': coverage_confirmed, 'online': 'pending',
+                 'deleted': [], 'sources': [],
+                 'coverage_confirmed': coverage_confirmed,
                  'local': 'pending', 'anti_relearn': 'blocked', 'backups': 'externally_managed'}
         with self.db() as db:
             db.execute("INSERT OR IGNORE INTO forgetting VALUES (?,?)", (intent_id, canonical(value)))
@@ -262,7 +244,7 @@ class ExperienceStore:
         return [{'record_type': k, 'record_id': i} for k, i in sorted(pairs)]
 
     def scrub(self, targets: list[dict]) -> list[str]:
-        """Purge derived bodies; retain unrelated same-QA remote Facts."""
+        """Purge derived bodies; retain unrelated same-QA Facts."""
         pairs = {(t['record_type'], t['record_id']) for t in targets}
         evidence, qas = set(), set()
         with self.db() as db:
@@ -279,7 +261,7 @@ class ExperienceStore:
                            [('evidence', f) for f in evidence] + [('qa', q) for q in qas] + list(pairs))
             # No second raw transcript is stored here. Snapshots/proposals that
             # mixed an affected source are removed in full; unrelated authoritative
-            # Facts remain remote. Tombstones stop re-extracting this old source.
+            # Facts remain in their JSON file. Tombstones stop re-extracting this old source.
             for row in db.execute('SELECT qa_id,snapshot,progress FROM jobs').fetchall():
                 serialized = (row['snapshot'] or '') + row['progress']
                 if row['qa_id'] in qas or any(i in serialized for _, i in pairs | {('fact', f) for f in evidence}):
@@ -290,24 +272,9 @@ class ExperienceStore:
                 if any(i in row['value'] for _, i in pairs | {('fact', f) for f in evidence} | {('qa', q) for q in qas}):
                     db.execute('UPDATE meta SET value=? WHERE key=?',
                                (canonical({'status': 'redacted'}), row['key']))
-            for kind, identifier in pairs | {('fact', f) for f in evidence}:
-                db.execute("UPDATE operations SET payload=NULL,receipt=NULL,state='cancelled' WHERE op_id IN "
-                           "(SELECT owner_id FROM links WHERE owner_type='operation' AND dep_type=? AND dep_id=?)",
-                           (kind, identifier))
-            # Scope-wide pending writes may contain a semantic copy. Cancellation
-            # is conservative; unrelated jobs can be retried from their source.
-            db.execute("UPDATE operations SET payload=NULL,receipt=NULL,state='cancelled' "
-                       "WHERE state IN ('prepared','sent','uncertain')")
         with self.db() as db:
             db.execute('VACUUM')
         return sorted(qas)
-
-    def statistics(self) -> dict:
-        with self.db() as db:
-            return {'qa_states': dict(db.execute('SELECT state,COUNT(*) FROM jobs GROUP BY state')),
-                    'operation_states': dict(db.execute('SELECT state,COUNT(*) FROM operations GROUP BY state')),
-                    'operations_by_route': dict(db.execute('SELECT route,COUNT(*) FROM operations GROUP BY route')),
-                    'merge_edges': db.execute('SELECT COUNT(*) FROM merges').fetchone()[0]}
 
     def workflow(self, key: str):
         with self.db() as db:
@@ -318,31 +285,6 @@ class ExperienceStore:
         with self.db() as db:
             db.execute('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                        (key, canonical(value)))
-
-    def record_deliveries(self, qa_id: str, rows: list[dict], delivery_ref: dict) -> None:
-        if not rows:
-            return
-        key = 'deliveries:' + qa_id
-        value = self.workflow(key) or {'status': 'recorded', 'items': [], 'fact_ids': []}
-        if value['status'] == 'redacted':
-            raise EvidenceRejected('forgotten_delivery')
-        by_revision = {(r['observation_id'], r['revision']): r for r in value['items']}
-        for row in rows:
-            ref = {key: row[key] for key in ('observation_id', 'revision')}
-            snapshot = by_revision.get((ref['observation_id'], ref['revision']))
-            if snapshot is None:
-                snapshot = {**ref, 'application_qa_id': qa_id,
-                            'source_semantics': 'skill_entity_match', 'delivery_refs': []}
-                value['items'].append(snapshot)
-            snapshot['delivery_refs'].append(delivery_ref)
-        self.save_workflow(key, value)
-
-    def associate_delivery_facts(self, qa_id: str, fact_ids: list[str]) -> None:
-        key = 'deliveries:' + qa_id
-        value = self.workflow(key)
-        if value and value['status'] != 'redacted':
-            value['fact_ids'] = fact_ids
-            self.save_workflow(key, value)
 
     def workflows(self, prefix: str):
         with self.db() as db:
