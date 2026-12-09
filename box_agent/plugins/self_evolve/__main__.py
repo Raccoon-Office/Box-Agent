@@ -67,30 +67,19 @@ async def pilot(args: argparse.Namespace) -> dict:
             os.environ.update({key: "1" for key in recording_env})
             debug_token = set_llm_debug_sink(lambda value: record("provider-wire.jsonl", value))
         config = Config.from_yaml(args.config) if args.config else Config.load()
-        plugin = {**config.plugins.get("self_evolve", {}), "enabled": True, "mode": args.mode}
-        if args.no_learn:
-            plugin["learn"] = False
-        if args.base_url:
-            plugin["base_url"] = args.base_url
-        if args.headers_env:
-            plugin["headers_env"] = args.headers_env
+        plugin = {**config.plugins.get("self_evolve", {}), "enabled": True}
         if args.state_dir:
             plugin["state_dir"] = str(Path(args.state_dir).expanduser().resolve())
         config.plugins["self_evolve"] = plugin
-        config.agent.enable_memory = True
         if getattr(args, "memory_dir", None):
             config.agent.memory_dir = str(Path(args.memory_dir).expanduser().resolve())
-        if not plugin.get("learn", True):
-            config.agent.enable_memory_extraction = False
-            config.agent.memory_maintainer_enabled = False
-            config.agent.memory_promotion_proposal_enabled = False
         for name in ("tenant", "user"):
             value = getattr(args, name)
             if value is not None:
                 setattr(config.agent, "memory_" + name + "_id", value)
         workspace = Path(args.workspace or config.agent.workspace_dir).expanduser().resolve()
         workspace.mkdir(parents=True, exist_ok=True)
-        application = create_runtime(learn=not args.no_learn)
+        application = create_runtime()
         log_root = directory / "sessions" if directory else default_session_root()
         log = (SessionLog.open(log_root, session_id=session_id, cwd=workspace) if args.resume else
                SessionLog.create(log_root, session_id=session_id, cwd=workspace, origin="self-evolve-cli"))
@@ -110,7 +99,7 @@ async def pilot(args: argparse.Namespace) -> dict:
             runtime=application,
             host=HostBindings(session_log=log, output=print, diagnostics=diagnostic))
         experience = session.plugin_session.activation.registry.require(ExperienceRuntime)
-        summary.update(learn=experience.learn, mode=experience.config.mode,
+        summary.update(experience_dir=str(experience.directory),
                        scope=dataclasses.asdict(experience.scope), workspace=str(workspace),
                        session_log=str(log.path), trace=str(trace.file_path),
                        model=config.llm.model, provider=config.llm.provider,
@@ -189,8 +178,6 @@ async def pilot(args: argparse.Namespace) -> dict:
         try:
             if experience is not None and experience.store is not None:
                 summary["learning_job_count"] = len(experience.store.jobs())
-                summary["recall_initialized"] = experience.recall is not None
-                summary["remote_calls"] = dict(experience.remote.counts) if experience.remote else {}
             if log is not None:
                 log.close()
         finally:
@@ -221,8 +208,6 @@ def main() -> int:
     parser.add_argument("prompt")
     parser.add_argument("--config")
     parser.add_argument("--workspace")
-    parser.add_argument("--base-url")
-    parser.add_argument("--headers-env", help="Environment variable containing MemSense request headers")
     parser.add_argument("--state-dir")
     parser.add_argument("--memory-dir", help="Directory for ordinary memory, independent of experience state")
     parser.add_argument("--auto-select-first", action="store_true",
@@ -232,9 +217,7 @@ def main() -> int:
     parser.add_argument("--session-id")
     parser.add_argument("--resume", action="store_true", help="Append a user turn to the existing --session-id")
     parser.add_argument("--record-dir", help="Write complete native sessions, traces, events and provider diagnostics")
-    parser.add_argument("--no-learn", action="store_true", help="Recall experience without learning from this run")
     parser.add_argument("--json", action="store_true", help="Print the execution summary after the response")
-    parser.add_argument("--mode", choices=("observe", "shadow", "assist"), default="observe")
     args = parser.parse_args()
     if args.resume and not args.session_id:
         parser.error("--resume requires --session-id")
