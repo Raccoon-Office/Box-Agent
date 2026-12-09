@@ -121,6 +121,7 @@ class DefaultContextEngine:
         self._system_without_memory: Message | None = None
         self._local_memory_refresh = None
         self._input_guard: ModelInputGuard | None = None
+        self._request_image_count_limit: int | None = None
         self.references: SkillReferenceContext | None = None
         self.prepared_tools: PreparedTools | None = None
         self._history: list[Message] = []
@@ -157,6 +158,11 @@ class DefaultContextEngine:
     def bind_model(self, llm: Any, *, thinking_enabled: bool = False) -> None:
         self.llm = llm
         self.thinking_enabled = thinking_enabled
+        self._request_image_count_limit = None
+
+    def limit_request_images(self, limit: int) -> None:
+        """Use the provider's reported limit for the rest of this run."""
+        self._request_image_count_limit = limit
 
     def commit_response(self, message: Message) -> None:
         if self.image_context is not None:
@@ -610,7 +616,7 @@ class DefaultContextEngine:
             prepare_images = self.image_context.preview if defer_image_changes else self.image_context.prepare
             image_projection = prepare_images(
                 provider_messages, llm=self.llm, tools=list(prepared_tools.definitions),
-                thinking_enabled=self.thinking_enabled,
+                thinking_enabled=self.thinking_enabled, max_image_count=self._request_image_count_limit,
             )
             provider_messages = image_projection.messages
             if image_projection.removals:

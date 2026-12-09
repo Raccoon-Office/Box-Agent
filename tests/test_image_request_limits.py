@@ -315,3 +315,101 @@ async def test_proxy_rejection_is_actionable_and_remote_413_is_not_retried(tmp_p
                                   response=httpx.Response(413))
     assert classify_llm_error(error).category == "request_body_too_large"
     assert not is_retryable_llm_error(error)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rejection", ["count", "smaller_count", "unrelated"])
+async def test_image_count_rejection_retries_current_step_with_recent_images(tmp_path, rejection):
+    from contextlib import closing
+
+    from box_agent.events import DoneEvent, ErrorEvent, StopReason
+    from box_agent.llm.llm_wrapper import LLMClient
+    from box_agent.schema import LLMProvider
+    from box_agent.session_log import SessionLog
+    from box_agent.tools.base import Tool, ToolResult
+    from tests.test_image_context import image_block, make_agent, run
+
+    requests = []
+    tool_runs = []
+
+    class VideoFrames(Tool):
+        name = "read_video"
+        description = "Load six test frames."
+        parameters = {"type": "object", "properties": {}}
+
+        async def execute(self, **kwargs):
+            tool_runs.append(self.name)
+            return ToolResult(
+                success=True, content="The transcript has timestamps.",
+                image_content=[image_block((index, 0, 0)) for index in range(48, 54)],
+                image_source="image_inspect",
+            )
+
+    def handle(request):
+        body = json.loads(request.content)
+        if not body.get("stream"):
+            return reply('{"continue": false}')
+        requests.append(body)
+        if len(requests) == 4:
+            return reply(stream=True, tools=[{
+                "index": 0, "id": "read-video-1", "type": "function",
+                "function": {"name": "read_video", "arguments": "{}"},
+            }])
+        count = len(image_blocks(body))
+        limit = 49 if rejection == "smaller_count" and len(requests) > 5 else 50
+        if count > limit:
+            message = ("Invalid request field." if rejection == "unrelated"
+                       else f"image num {count} exceeds limit {limit}")
+            return httpx.Response(400, json={"error": {
+                "code": "400", "message": message, "type": "invalid_request_error",
+            }})
+        return reply(stream=True)
+
+    llm = LLMClient(api_key="test", provider=LLMProvider.OPENAI,
+                    api_base="https://example.test/v1", model="vision")
+    llm.capabilities = {"image_input": True}
+    await llm.aclose()
+    async with AsyncOpenAI(api_key="test", base_url=llm.api_base, max_retries=0,
+                           http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle))) as client:
+        llm._client.client = client
+        with closing(SessionLog.create(tmp_path / "sessions", session_id="count-limit", cwd=tmp_path)) as log:
+            agent = make_agent(tmp_path, llm, log, tools=[VideoFrames()])
+            for start in range(0, 48, 16):
+                agent.add_user_message("Inspect these images.", image_content=[
+                    image_block((index, 0, 0)) for index in range(start, start + 16)
+                ])
+                await run(agent)
+            agent.add_user_message("Read the current video.")
+            events = [event async for event in agent.run_events()]
+            restored = log.replay()
+            assert len(restored.images) == 54
+            assert all((log.path.parent / reference["contentRef"]).is_file() for reference in restored.images)
+            reported_limits = [event["data"]["imageContext"] for event in log.events
+                               if event["type"] == "request/context"
+                               and event["data"].get("imageContext", {}).get("imageCountLimit") == 50]
+
+    fatal = [event for event in events if isinstance(event, ErrorEvent) and event.is_fatal]
+    assert tool_runs == ["read_video"]
+    counts = [len(image_blocks(body)) for body in requests]
+    if rejection == "unrelated":
+        assert counts == [16, 32, 48, 48, 54]
+        assert len(fatal) == 1
+        return
+
+    assert counts == [16, 32, 48, 48, 54, 50]
+    assert reported_limits and reported_limits[-1]["requestSize"]["image_count"] == 50
+    assert [ref["imageId"] for ref in reported_limits[-1]["selected"]] == [
+        ref["imageId"] for ref in restored.images[4:]
+    ]
+    assert image_blocks(requests[-1]) == image_blocks(requests[-2])[4:]
+    assert any("The transcript has timestamps." in str(message["content"])
+               for message in requests[-1]["messages"] if message["role"] == "tool")
+    done = [event.stop_reason for event in events if isinstance(event, DoneEvent)]
+    if rejection == "count":
+        assert not fatal
+        assert done[-1] == StopReason.END_TURN
+        assert all(ref["delivered"] for ref in restored.images[-6:])
+    else:
+        assert len(fatal) == 1
+        assert done[-1] == StopReason.ERROR
+        assert all(not ref["delivered"] for ref in restored.images[-6:])

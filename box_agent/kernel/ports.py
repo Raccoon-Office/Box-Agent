@@ -395,6 +395,9 @@ class ContextEnginePort(Protocol):
     An optional ``total_input_tokens`` reports the complete cost used by the
     request guard, including schemas, references, images and reserved input.
     Older results omit it; Kernel then estimates their projected messages.
+    Contexts may also support a run-local image count limit via
+    limit_request_images(limit) and report the wire image count in the prepared
+    image manifest. This lets a rejected step retry its projection.
 
     Implementations may add ``abind_history`` and ``aprepare_request`` async
     variants for source I/O. The Kernel prefers them while preserving the

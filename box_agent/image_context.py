@@ -30,7 +30,10 @@ from .schema import Message
 
 _IMAGE_BLOCK_TYPES = {"input_image", "image", "image_url"}
 _REQUEST_LIMIT_NOTE = "[Media removed: request limit."
-RETENTION_LIMIT_REASONS = frozenset({"provider_body_limit", "encoded_byte_budget", "round_limit"})
+_PROVIDER_IMAGE_COUNT_LIMIT = "provider_image_count_limit"
+RETENTION_LIMIT_REASONS = frozenset({
+    "provider_body_limit", _PROVIDER_IMAGE_COUNT_LIMIT, "encoded_byte_budget", "round_limit",
+})
 _REREAD_GUIDANCE = (
     "This makes room for newer images. Re-reading resends the retained images and can push others out. "
     "Re-read only the specific images you still need."
@@ -89,7 +92,7 @@ def _is_native_inspection(message: Message) -> bool:
 
 
 def _removal_order(
-    refs: list[dict[str, Any]], messages: list[Message],
+    refs: list[dict[str, Any]], messages: list[Message], *, oldest_first: bool = False,
 ) -> tuple[deque[_ImageKey], dict[_ImageKey, int]]:
     """Interleave dated occurrences and inline images, then prioritize their sources."""
     positions = {}
@@ -109,6 +112,11 @@ def _removal_order(
                 # Lower bound for the wire size. Unknown encodings need full preflight.
                 data = block.get("data")
                 sizes[position] = len(data) if isinstance(data, str) else 0
+    if oldest_first and refs:
+        # Some tool snapshots live in an overlay instead of an inline reference.
+        for index, message in enumerate(messages):
+            for image_id in message._image_ids:
+                positions.setdefault(image_id, (index, 0))
     ordered = []
     for ref in refs:
         image_id = ref["imageId"]
@@ -124,7 +132,9 @@ def _removal_order(
             priorities[image_id] = 2 if source == "user_upload" else 1
         sizes[image_id] = ref.get("base64Bytes", 0)
     ordered.extend(inline)
-    return deque(sorted(ordered, key=priorities.__getitem__)), sizes
+    if not oldest_first:
+        ordered.sort(key=priorities.__getitem__)
+    return deque(ordered), sizes
 
 
 def _render_images(
@@ -173,6 +183,17 @@ def _render_images(
             message = message.model_copy(update={"content": content, "trace_redact_content": True})
         result.append(message)
     return result, rendered
+
+
+def limit_projected_image_count(messages: list[Message], limit: int) -> list[Message]:
+    """Omit the oldest image blocks from an already projected request."""
+    oldest, _ = _removal_order([], messages, oldest_first=True)
+    excess = len(oldest) - limit
+    if excess <= 0:
+        return messages
+    removed = {oldest.popleft() for _ in range(excess)}
+    limited, _ = _render_images(messages, {}, {}, removed, text_only=False)
+    return limited
 
 
 @dataclass(frozen=True)
@@ -318,7 +339,7 @@ class ImageContext:
     def _notice(self, ref: dict[str, Any], reason: str) -> str:
         source_label = ref.get("sourceLabel")
         label = source_label or ref.get("contentRef") or ref["imageId"]
-        if reason == "provider_body_limit":
+        if reason in ("provider_body_limit", _PROVIDER_IMAGE_COUNT_LIMIT):
             source_path = self._resolve_inspect_source_path(ref)
             if source_path is not None:
                 label = str(source_path)
@@ -493,7 +514,8 @@ class ImageContext:
         return sequences, calls, images
 
     def prepare(self, messages: list[Message], *, llm: Any = None, tools: Any = None,
-                thinking_enabled: bool = False, purpose: str = "main") -> ImageProjection:
+                thinking_enabled: bool = False, purpose: str = "main",
+                max_image_count: int | None = None) -> ImageProjection:
         from .kernel.context_engine import _fallback_context_estimate, _is_summary_marker
 
         request_round = self.model_round + 1
@@ -568,11 +590,11 @@ class ImageContext:
                 evict(ref, "model_does_not_support_images" if image_support is False
                       else "model_image_support_unknown")
 
-        def omit_for_size(ref: dict[str, Any]) -> None:
+        def omit_for_limit(ref: dict[str, Any], reason: str = "provider_body_limit") -> None:
             if purpose == "summary":
-                excluded.append({"imageId": ref["imageId"], "reason": "provider_body_limit"})
+                excluded.append({"imageId": ref["imageId"], "reason": reason})
             else:
-                evict(ref, "provider_body_limit")
+                evict(ref, reason)
 
         # Stable age across edited continuations; equal rounds keep registration order.
         candidates.sort(key=lambda ref: ref.get("createdRound", request_round))
@@ -596,7 +618,7 @@ class ImageContext:
             if isinstance(key, tuple):
                 raw_removed.add(key)
             else:
-                omit_for_size(available_refs.pop(key))
+                omit_for_limit(available_refs.pop(key))
 
         hydrated = {}
         for ref in available_refs.values():
@@ -674,6 +696,15 @@ class ImageContext:
                                       trace_redact_content=True)
                     for position, blocks in positions.items()}
 
+        def remove_image(key: _ImageKey, reason: str) -> None:
+            if isinstance(key, tuple):
+                raw_removed.add(key)
+            else:
+                ref, _ = hydrated.pop(key)
+                omit_for_limit(ref, reason)
+                if purpose != "summary":
+                    removals[key] = self._notice(ref, reason)
+
         preflight = getattr(llm, "preflight_image_request", None)
         metrics = None
         blocked = None
@@ -697,6 +728,20 @@ class ImageContext:
                         metrics.close()
                     metrics = None
             if metrics is not None:
+                image_count = metrics.get("image_count")
+                if max_image_count is not None and type(image_count) is int and image_count > max_image_count:
+                    oldest, _ = _removal_order(
+                        [ref for ref, _ in hydrated.values()], messages, oldest_first=True,
+                    )
+                    to_remove = [key for key in oldest if key not in raw_removed][:image_count - max_image_count]
+                    if not to_remove:
+                        blocked = "The complete model request exceeds the provider image count limit."
+                        break
+                    removed = set(to_remove)
+                    for key in to_remove:
+                        remove_image(key, _PROVIDER_IMAGE_COUNT_LIMIT)
+                    victims = deque(key for key in victims if key not in removed)
+                    continue
                 body_bytes = metrics.get("required_body_bytes", metrics.get("body_bytes", 0))
                 fits = metrics.get("fits", True) and body_bytes <= MAX_IMAGE_CONTEXT_BODY_BYTES
             elif candidates or raw_images:
@@ -714,14 +759,7 @@ class ImageContext:
             if not victims:
                 blocked = "The complete model request exceeds the provider body-size limit after all images were removed."
                 break
-            key = victims.popleft()
-            if isinstance(key, tuple):
-                raw_removed.add(key)
-            else:
-                ref, _ = hydrated.pop(key)
-                omit_for_size(ref)
-                if purpose != "summary":
-                    removals[key] = self._notice(ref, "provider_body_limit")
+            remove_image(victims.popleft(), "provider_body_limit")
 
         selected = [{key: ref[key] for key in (
             "imageId", "contentRef", "sha256", "media_type", "width", "height", "base64Bytes",
@@ -731,6 +769,8 @@ class ImageContext:
                     "evicted": evicted, "excluded": excluded}
         if metrics is not None:
             manifest["requestSize"] = metrics
+        if max_image_count is not None:
+            manifest["imageCountLimit"] = max_image_count
         if self._notices:
             manifest["notices"] = list(self._notices.values())
             manifest["noticeImageIds"] = list(self._notices)

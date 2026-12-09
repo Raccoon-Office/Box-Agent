@@ -16,6 +16,7 @@ from uuid import uuid4
 from ..cache_fingerprint import sha256_fingerprint
 from ..config import OUTPUT_RESERVE_CAP_TOKENS
 from ..events import CompactionDegradation, ErrorEvent
+from ..image_context import limit_projected_image_count
 from ..llm.capabilities import image_input_support, model_context_window
 from ..llm.base import closing_llm_stream
 from ..llm.error_messages import client_error_details
@@ -331,6 +332,7 @@ async def _create_summary(
     on_request: Callable[[list[Message]], None] | None = None,
     input_estimate: _SummaryInputEstimate | None = None,
     prefix_local_tokens: int | None = None,
+    max_image_count: int | None = None,
 ) -> str:
     """Append one instruction to the exact history so provider KV cache survives."""
 
@@ -366,6 +368,8 @@ async def _create_summary(
                 summary_messages = list(await run_session_write(
                     session_log, summary_projector, summary_messages, summary_llm,
                 ))
+            if max_image_count is not None:
+                summary_messages = limit_projected_image_count(summary_messages, max_image_count)
         else:
             summary_messages[instruction_index] = instruction
 
@@ -387,7 +391,8 @@ async def _create_summary(
             # Without a projector, removing a group subtracts exactly its local cost.
             # A projector may change overlays after each cut and must run again.
             raise _SummaryInputBudgetExceeded(
-                overflow_message, input_limit, local_tokens if summary_projector is None else None,
+                overflow_message, input_limit,
+                local_tokens if summary_projector is None and max_image_count is None else None,
             )
         if window is None:
             break
@@ -1482,9 +1487,12 @@ async def _maybe_summarize(
     head_truncated = False
     omitted_seqs: set[int] = set()
     summary_input: tuple[int, int] | None = None
+    last_summary_request: list[Message] = []
+    summary_image_count_limit = None
 
     def record_summary_input(source: list[Message]) -> None:
-        nonlocal summary_input
+        nonlocal summary_input, last_summary_request
+        last_summary_request = source
         seqs = [m._surface_seq for m in source if m._surface_seq is not None]
         summary_input = (min(seqs), max(seqs)) if seqs else None
 
@@ -1496,6 +1504,7 @@ async def _maybe_summarize(
     checking_trimmed_source = False
     mode = "summary"
     while True:
+        last_summary_request = []
         try:
             summary_calls += 1
             summary = await _create_summary(
@@ -1506,6 +1515,7 @@ async def _maybe_summarize(
                 tools=summary_tools, client_is_capped=True, calibration=calibration,
                 on_request=record_summary_input, input_estimate=input_estimate,
                 prefix_local_tokens=prefix_local_tokens if summary_retries == 0 else None,
+                max_image_count=summary_image_count_limit,
             )
             if not summary.strip():
                 raise _SummaryOutputInvalid("summary provider returned empty content")
@@ -1515,6 +1525,12 @@ async def _maybe_summarize(
             if local_overflow:
                 summary_calls -= 1  # No provider request was sent.
             details = client_error_details(exc, summary_client)
+            limit = details.get("imageCountLimit")
+            if (summary_image_count_limit is None and type(limit) is int
+                    and limit_projected_image_count(last_summary_request, limit) is not last_summary_request):
+                summary_image_count_limit = limit
+                summary_retries += 1
+                continue
             input_overflow = local_overflow or details["category"] == "context_length"
             if not local_overflow and input_overflow and type(actual := details.get("actualInputTokens")) is int:
                 input_estimate.record_reported_input(actual)

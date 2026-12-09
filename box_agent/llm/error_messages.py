@@ -52,6 +52,8 @@ _REQUEST_BODY_LIMIT_TOKENS = (
     "request_body_too_large", "request body too large", "request body exceeds",
     "payload too large", "request entity too large",
 )
+_IMAGE_COUNT_LIMIT_PATTERN = re.compile(r"image num ([0-9]{1,9}) exceeds limit ([0-9]{1,9})", re.IGNORECASE)
+_IMAGE_COUNT_LIMIT_MESSAGE = "本次请求的图片张数超过模型上限。请减少图片后重试。"
 _REQUEST_BODY_LIMIT_MESSAGE = "本次请求超过接口大小限制。请减少每次查看的图片，或缩小单张图片的查看范围。"
 _RATE_LIMIT_MESSAGE = "请求过于频繁，已触发服务限流（429）。请稍候片刻再重试。"
 _GATEWAY_CHAT_PATHS = ("/api/web/llm/v2/chat/completions", "/api/desktop/llm/v1/chat/completions")
@@ -216,6 +218,19 @@ def _context_length_counts(haystack: str) -> tuple[int | None, int, str] | None:
     return None
 
 
+def _image_count_rejection(exc: BaseException) -> tuple[int, int] | None:
+    if _safe_http_status_code(exc) != 400:
+        return None
+    body = _safe_attr(exc, "body")
+    error = body.get("error", body) if isinstance(body, dict) else None
+    message = error.get("message") if isinstance(error, dict) else _safe_attr(exc, "message")
+    if isinstance(message, str) and (match := _IMAGE_COUNT_LIMIT_PATTERN.fullmatch(message.strip())):
+        count, limit = map(int, match.groups())
+        if count > limit:
+            return count, limit
+    return None
+
+
 def classify_llm_error(exc: BaseException) -> FriendlyError:
     """Return a :class:`FriendlyError` for ``exc``.
 
@@ -246,6 +261,8 @@ def classify_llm_error(exc: BaseException) -> FriendlyError:
         haystack = ""
 
     try:
+        if _image_count_rejection(root) is not None:
+            return FriendlyError(_IMAGE_COUNT_LIMIT_MESSAGE, "image_count_limit")
         if _safe_http_status_code(root) == 413:
             explicit_body_limit = any(token in haystack for token in _REQUEST_BODY_LIMIT_TOKENS)
             explicit_context_limit = _context_length_counts(haystack) is not None or any(
@@ -449,6 +466,8 @@ def structured_llm_error(
         from .connection_errors import connection_error_details
 
         details.update(connection_error_details(exc))
+    if friendly.category == "image_count_limit" and (rejection := _image_count_rejection(root)) is not None:
+        details["actualImageCount"], details["imageCountLimit"] = rejection
     if friendly.category == "context_length":
         counts = _context_length_counts(_build_haystack(root))
         if counts is not None:
@@ -499,6 +518,7 @@ def _error_code_from_body(body: object) -> int | str | None:
 # (Mirrors the classifier categories in ``_RULES``.)
 _NON_RETRYABLE_CATEGORIES: frozenset[str] = frozenset({
     "request_body_too_large",
+    "image_count_limit",
     "content_filter",
     "auth",
     "permission",
