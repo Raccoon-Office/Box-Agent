@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -13,7 +12,7 @@ from box_agent.session_log import KNOWN_EVENT_TYPES
 
 from .attribution import SkillVersion
 from .models import Scope, digest
-from .skill_usage import SKILL_TOOLS, SkillUsage
+from .skill_usage import SkillUsage
 from .tool_evidence import original_event
 
 
@@ -35,17 +34,19 @@ class LogReader:
         self.allow_unowned = allow_unowned
 
     def _scan(self, path: str | Path, cursor: dict | None = None, *,
-              limit: int | None = None) -> tuple[list[ClosedTurn], dict]:
+              limit: int | None = None, attribution: bool = True,
+              collect_after: int | None = None) -> tuple[list[ClosedTurn], dict]:
         path = Path(path).resolve()
         source_id, prefix = digest(str(path)), hashlib.sha256()
         turns, events = [], []
-        skills = SkillUsage(path) if limit is None else None
+        skills = SkillUsage() if attribution else None
         last_read = None
         step_skills = {}
         active, latest_user = None, None
         ownership = {}
         scope_valid = True
         prior_position = cursor["position"] if cursor else 0
+        threshold = prior_position if collect_after is None else collect_after
         cursor_seen = prior_position == 0
         with path.open("rb") as handle:
             line = handle.readline(8_000_001)
@@ -101,7 +102,7 @@ class LogReader:
                     ownership = data
                     if data.get("scope") != self.scope.__dict__:
                         if skills is not None and not self.allow_unowned:
-                            skills = SkillUsage(path)
+                            skills = SkillUsage()
                             last_read = None
                             step_skills = {}
                         if active is not None:
@@ -109,9 +110,9 @@ class LogReader:
                 if skills is not None and (self.allow_unowned or ownership.get("scope") in (None, self.scope.__dict__)):
                     if kind == "tool/call" and active is not None and original_event(event):
                         step_skills.setdefault(data['step'], last_read)
-                    for use in skills.observe(event, selected=None):
-                        if use.kind in SKILL_TOOLS:
-                            last_read = use.skill
+                    use = skills.observe(event)
+                    if use is not None:
+                        last_read = use
                 if kind == "turn/start":
                     if active is not None or type(data.get("turn")) is not int:
                         raise InvalidSource("invalid turn start")
@@ -131,9 +132,10 @@ class LogReader:
                     e["type"] == "user/message" and e["data"].get("message", e["data"]).get("source", "user") == "user"
                     for e in events)
                 owned = (ownership.get("scope") == self.scope.__dict__
+                         and ownership.get("backend") == "local-json"
                          and ownership.get("external_qa") is True and ownership.get("turn") == active
                          and scope_valid)
-                if public and (owned or self.allow_unowned) and position > prior_position:
+                if public and (owned or self.allow_unowned) and position > threshold:
                     job = {**boundary, "path": str(path), "session_id": header["id"], "turn": active,
                            "start_seq": events[0]["seq"], "end_seq": event["seq"],
                            "scope": self.scope.__dict__,
@@ -151,55 +153,23 @@ class LogReader:
     def scan(self, path: str | Path, cursor: dict | None = None) -> list[ClosedTurn]:
         return self._scan(path, cursor)[0]
 
-    def register_activation(self, path: str | Path, store, *, gate=lambda: True) -> None:
-        path = Path(path).resolve()
-        source_id = digest(str(path))
-        if store.activation(source_id) is not None or store.cursor(source_id) is not None:
-            return
-        with path.open("rb") as handle:
-            line = handle.readline(8_000_001)
-            try:
-                header = json.loads(line)
-            except (ValueError, UnicodeDecodeError) as error:
-                raise InvalidSource("invalid session header") from error
-            if (not isinstance(header, dict) or not line.endswith(b"\n") or header.get("type") != "session"
-                    or header.get("version") != 1 or not header.get("id")):
-                raise InvalidSource("unsupported session header")
-            stat = os.fstat(handle.fileno())
-            store.register_activation(source_id, digest(header, stat.st_dev, stat.st_ino), stat.st_size, gate=gate)
+    def collect(self, path: str, store) -> None:
+        while True:
+            cursor = store.sources()[path]
+            turns, boundary = self._scan(path, cursor)
+            boundary["scope_key"] = self.scope.key
+            if boundary == cursor or store.enqueue_closed(path, cursor, boundary, turns):
+                return
 
     def read_job(self, job: dict[str, Any]) -> ClosedTurn:
-        # Check the saved prefix even if later turns have been appended.
-        self.validate_job(job)
-        for turn in self.scan(job["path"]):
+        # A later run may already be appending to this log. Only the queued
+        # durable prefix can supply evidence or attribution for this QA.
+        turns, _ = self._scan(job["path"], {**job, "scope_key": self.scope.key}, limit=job["position"],
+                              attribution=True, collect_after=job["position"] - 1)
+        for turn in reversed(turns):
             if turn.job["job_id"] == job["job_id"] and turn.job["prefix_hash"] == job["prefix_hash"]:
                 return turn
         raise InvalidSource("queued closed turn unavailable")
 
     def validate_job(self, job: dict[str, Any]) -> None:
-        self._scan(job["path"], {**job, "scope_key": self.scope.key}, limit=job["position"])
-
-    def activate(self, path: str | Path, store, *, gate=lambda: True) -> None:
-        source_id = digest(str(Path(path).resolve()))
-        cursor = store.cursor(source_id)
-        if cursor is not None:
-            self._scan(path, cursor)
-            return
-        self.register_activation(path, store, gate=gate)
-        activation = store.activation(source_id)
-        _, end = self._scan(path, limit=activation["position"])
-        if end["generation"] != activation["generation"] or Path(path).stat().st_size < activation["position"]:
-            raise InvalidSource("activation source replaced or truncated")
-        # Existing closed QAs are context only, including unowned pre-plugin logs.
-        store.enqueue(**end, jobs=[], previous_position=None, gate=gate)
-
-    def collect(self, path: str | Path, store, *, gate=lambda: True) -> int:
-        source_id = digest(str(Path(path).resolve()))
-        cursor = store.cursor(source_id)
-        if cursor is None:
-            self.activate(path, store, gate=gate)
-            return 0
-        turns, end = self._scan(path, cursor)
-        if end["position"] > cursor["position"]:
-            store.enqueue(**end, jobs=[t.job for t in turns], previous_position=cursor["position"], gate=gate)
-        return len(turns)
+        self._scan(job["path"], {**job, "scope_key": self.scope.key}, limit=job["position"], attribution=False)
