@@ -327,6 +327,8 @@ class ToolEngine:
     async def invoke_parallel(
         self,
         requests: Sequence[ToolInvocationRequest],
+        *,
+        wait_for_host_approval: bool = False,
     ) -> AsyncIterator[ToolEngineRecord]:
         """Run a bounded batch and retain all completed sibling results."""
         event_queue: asyncio.Queue[Any] = asyncio.Queue()
@@ -334,7 +336,8 @@ class ToolEngine:
         web_search_semaphore = asyncio.Semaphore(self._web_search_concurrency)
         state = ToolExecutionState(last_activity_at=perf_counter())
 
-        timeout_seconds = self._batch_timeout_seconds
+        # A trusted hosted image batch uses per-request approval and HTTP timeouts.
+        timeout_seconds = None if wait_for_host_approval else self._batch_timeout_seconds
         windows: dict[int, ParallelToolWindow] = {}
         timed_out_invocations: set[int] = set()
         timeout_deadline = None

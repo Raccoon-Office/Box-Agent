@@ -226,6 +226,21 @@ class HostedAuthSnapshot:
             raise HostedAuthRequiredError("登录账号或组织已变更，请重新发起操作")
 
 
+@dataclass
+class HostedAuthBinding:
+    """An active authorization that follows a verified refresh of its credentials."""
+
+    snapshot: HostedAuthSnapshot
+
+    def require_unchanged(self, current: HostedAuthSnapshot) -> None:
+        self.snapshot.require_unchanged(current)
+
+
+_hosted_auth_bindings: weakref.WeakValueDictionary[
+    tuple[asyncio.AbstractEventLoop, Path], HostedAuthBinding
+] = weakref.WeakValueDictionary()
+
+
 def _hosted_auth_snapshot(data: Mapping[str, Any]) -> HostedAuthSnapshot:
     token = _auth_token_from_state(data)
     return HostedAuthSnapshot(
@@ -242,6 +257,20 @@ def read_hosted_auth_snapshot(auth_file: str | Path | None) -> HostedAuthSnapsho
     return _hosted_auth_snapshot(data)
 
 
+def bind_hosted_auth(auth_file: str | Path | None) -> HostedAuthBinding:
+    """Share proved credential rotations while hosted invocations are still active."""
+    path, data = _read_auth_state(auth_file)
+    snapshot = _hosted_auth_snapshot(data)
+    if path is None:
+        return HostedAuthBinding(snapshot)
+    key = (asyncio.get_running_loop(), path.resolve())
+    binding = _hosted_auth_bindings.get(key)
+    if binding is None or binding.snapshot != snapshot:
+        binding = HostedAuthBinding(snapshot)
+        _hosted_auth_bindings[key] = binding
+    return binding
+
+
 def read_auth_org_code(auth_file: str | Path | None) -> str:
     """Read the current desktop team identity; personal sessions have no org."""
     return read_hosted_auth_snapshot(auth_file).org_code
@@ -254,7 +283,7 @@ async def ensure_hosted_auth_ready(
     explicit_token: str = "",
     now: int | None = None,
     http_client: httpx.AsyncClient | None = None,
-    expected_auth: HostedAuthSnapshot | None = None,
+    expected_auth: HostedAuthSnapshot | HostedAuthBinding | None = None,
 ) -> str:
     """Fail fast when a hosted xiaohuanxiong request has nothing to authenticate with.
 
@@ -305,7 +334,7 @@ async def refresh_hosted_auth_token_if_needed(
     http_client: httpx.AsyncClient | None = None,
     force: bool = False,
     rejected_token: str | None = None,
-    expected_auth: HostedAuthSnapshot | None = None,
+    expected_auth: HostedAuthSnapshot | HostedAuthBinding | None = None,
 ) -> str:
     """Refresh a near-expiry xiaohuanxiong.com login token and return it.
 
@@ -410,6 +439,10 @@ async def refresh_hosted_auth_token_if_needed(
         if expected_auth is not None:
             expected_auth.require_unchanged(read_hosted_auth_snapshot(path))
         _write_auth_state(path, next_state)
+        if isinstance(expected_auth, HostedAuthBinding):
+            # The refresh used the bound credentials and the file still matched
+            # them before the write. Other holders can now use these new credentials.
+            expected_auth.snapshot = _hosted_auth_snapshot(next_state)
         return next_access_token
 
 

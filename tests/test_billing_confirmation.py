@@ -1,12 +1,18 @@
 import asyncio
+import base64
+import json
+from io import BytesIO
+from time import perf_counter, time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from acp.schema import RequestPermissionResponse
+from PIL import Image
 
 from box_agent.acp.billing import BillingConfirmation
 from box_agent.run_control import RunControl
+from box_agent.schema import FunctionCall, StreamEvent, ToolCall
 from box_agent.tools.billing import confirmation
 from box_agent.tools.image_generation_tool import GenerateImageTool
 from box_agent.tools.base import ToolResult
@@ -181,6 +187,217 @@ async def test_acp_image_permission_waits_and_finishes_in_same_turn_with_full_ac
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await agent._sessions[session.sessionId].aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", [
+    "complete", "cancel", "account_change", "account_change_during_refresh",
+    "refresh_after_401", "refresh_before_send", "image_failure",
+])
+async def test_acp_hosted_image_http_requests_overlap_after_approval(tmp_path, monkeypatch, scenario):
+    from tests.test_acp import (
+        BoxACPAgent, DummyConn, DoneLLM, Config, AgentConfig, ToolsConfig,
+        LLMConfig, ImageGenerationConfig, acp_params,
+    )
+
+    prompts = [f"image-{index}" for index in range(7)]
+    denied, waiting = prompts[1], prompts[-1]
+    expected_outputs = set(prompts) - {denied}
+    failed = prompts[2] if scenario == "image_failure" else None
+    if failed is not None:
+        expected_outputs.remove(failed)
+    approved, permission_ids = set(), []
+    last_check, approve_last, permission_cancelled = (asyncio.Event() for _ in range(3))
+    saturation, release, earlier_finished = (asyncio.Event() for _ in range(3))
+    over_limit = asyncio.Event()
+    arrivals, completions = {}, {}
+    connections = set()
+    refresh_requests = []
+    rejected_for_refresh = set()
+    peak = 0
+
+    def expiring_token(seconds):
+        claims = base64.urlsafe_b64encode(json.dumps({"exp": int(time()) + seconds}).encode())
+        return "fixture." + claims.decode().rstrip("=") + ".signature"
+
+    old_token = expiring_token(60) if scenario == "refresh_before_send" else "fixture-token"
+    new_token = expiring_token(3600)
+    retry_on_401 = scenario in {"refresh_after_401", "account_change_during_refresh"}
+    refresh_enabled = retry_on_401 or scenario == "refresh_before_send"
+    replacement_auth = {"access_token": "other-token", "office_identity": "fixture-team"}
+
+    class ImageBatchLLM(DoneLLM):
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            if self.calls:
+                async for event in super().generate_stream(messages, tools, **kwargs):
+                    yield event
+                return
+            self.calls += 1
+            yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
+                ToolCall(id=prompt, type="function", function=FunctionCall(
+                    name="generate_image", arguments={"prompt": prompt, "output_path": f"{prompt}.png"},
+                ))
+                for prompt in prompts
+            ])
+
+    async def permission(**kwargs):
+        request = kwargs["tool_call"]
+        prompt = prompts[len(permission_ids)]
+        permission_ids.append(request.tool_call_id)
+        assert request.raw_input["requested_scope"] == "image_generation"
+        if prompt == waiting:
+            last_check.set()
+            try:
+                await approve_last.wait()
+            except asyncio.CancelledError:
+                permission_cancelled.set()
+                raise
+        if prompt != denied:
+            approved.add(prompt)
+        return RequestPermissionResponse.model_validate({
+            "outcome": {"outcome": "selected", "optionId": "reject" if prompt == denied else "approve"},
+        })
+
+    png = BytesIO()
+    Image.new("RGB", (64, 64), "gold").save(png, format="PNG")
+    body = png.getvalue()
+
+    async def reply(writer, status, content_type, payload):
+        writer.write(
+            f"HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {len(payload)}\r\n"
+            "Connection: close\r\n\r\n".encode() + payload
+        )
+        await writer.drain()
+
+    async def image_service(reader, writer):
+        nonlocal peak
+        connection = asyncio.current_task()
+        connections.add(connection)
+        try:
+            headers = await reader.readuntil(b"\r\n\r\n")
+            request_line = headers.split(b"\r\n", 1)[0]
+            length = next(int(line.split(b":", 1)[1]) for line in headers.splitlines()
+                          if line.lower().startswith(b"content-length:"))
+            payload = json.loads(await reader.readexactly(length))
+            if request_line.startswith(b"POST /api/web/auth/v1/refresh "):
+                assert refresh_enabled
+                assert payload == {"refresh_token": "fixture-refresh"}
+                refresh_requests.append(payload)
+                await last_check.wait()
+                if scenario == "account_change_during_refresh":
+                    auth_file.write_text(json.dumps(replacement_auth))
+                await reply(writer, "200 OK", "application/json", json.dumps({"data": {
+                    "access_token": new_token, "refresh_token": "fixture-refresh-rotated",
+                }}).encode())
+                return
+            prompt = payload["prompt"]
+            assert prompt in approved
+            uses_old_token = f"Authorization: Bearer {old_token}\r\n".encode() in headers
+            if not (retry_on_401 and uses_old_token):
+                expected_token = new_token if refresh_enabled else old_token
+                assert f"Authorization: Bearer {expected_token}\r\n".encode() in headers
+            arrivals.setdefault(prompt, perf_counter())
+            peak = max(peak, len(arrivals) - len(completions))
+            if peak == 3:
+                saturation.set()
+            if peak > 3:
+                over_limit.set()
+            await release.wait()
+            if retry_on_401 and uses_old_token:
+                rejected_for_refresh.add(prompt)
+                await reply(writer, "401 Unauthorized", "application/json", b"{}")
+                return
+            if prompt == failed:
+                await reply(writer, "503 Service Unavailable", "application/json", b"{}")
+            else:
+                await reply(writer, "200 OK", "image/png", body)
+            completions[prompt] = perf_counter()
+            if set(completions) == set(prompts) - {denied, waiting}:
+                earlier_finished.set()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            connections.discard(connection)
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.delenv("RACCOON_PRIVATE_DEPLOYMENT", raising=False)
+    for name in ("BOX_AGENT_IMAGE_GENERATION_API_KEY", "BOX_AGENT_IMAGE_GEN_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({
+        "access_token": old_token, "refresh_token": "fixture-refresh", "office_identity": "fixture-team",
+    }))
+    async with await asyncio.start_server(image_service, "127.0.0.1", 0) as server:
+        origin = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        monkeypatch.setenv("BOX_AGENT_LOCAL_GATEWAY_ORIGIN", origin)
+        endpoint = f"{origin}/v1/images/generations"
+        conn = DummyConn()
+        conn.request_permission = permission
+        config = Config(
+            llm=LLMConfig(api_key="test", auth_file=str(auth_file)),
+            agent=AgentConfig(max_steps=3, workspace_dir=str(tmp_path)),
+            tools=ToolsConfig(enable_sub_agent=False, enable_mcp=False, enable_skills=False),
+            image_generation=ImageGenerationConfig(endpoint=endpoint, auth_file=str(auth_file)),
+        )
+        agent = BoxACPAgent(conn, config, ImageBatchLLM(), [], "system")
+        session = await agent.new_session(**acp_params(SimpleNamespace(
+            cwd=str(tmp_path), field_meta={"permission_mode": "full_access"},
+        )))
+        task = asyncio.create_task(agent.prompt(**acp_params(SimpleNamespace(
+            sessionId=session.sessionId, prompt=[{"text": "draw seven images"}],
+            field_meta={"turn_id": "image-batch"},
+        ))))
+        try:
+            await asyncio.wait_for(saturation.wait(), 5)
+            await asyncio.wait_for(last_check.wait(), 5)
+            assert len(set(permission_ids)) == len(prompts)
+            assert len(approved) == 5
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(over_limit.wait(), 0.15)
+            assert len(arrivals) == 3 and not completions
+            in_flight = set(arrivals)
+            if scenario == "cancel":
+                await agent.cancel(session.sessionId)
+                assert (await asyncio.wait_for(task, 5)).stopReason == "cancelled"
+                assert permission_cancelled.is_set()
+                assert set(arrivals) == in_flight
+                assert not list(tmp_path.glob("image-*.png"))
+            elif scenario == "account_change":
+                # Changing accounts inside the same organization still invalidates earlier approvals.
+                auth_file.write_text(json.dumps(replacement_auth))
+                release.set()
+                approve_last.set()
+                assert (await asyncio.wait_for(task, 5)).stopReason == "end_turn"
+                assert set(arrivals) == set(completions) == in_flight
+                assert {path.stem for path in tmp_path.glob("image-*.png")} == in_flight
+            elif scenario == "account_change_during_refresh":
+                release.set()
+                approve_last.set()
+                assert (await asyncio.wait_for(task, 5)).stopReason == "end_turn"
+                assert set(arrivals) == rejected_for_refresh == in_flight
+                assert not list(tmp_path.glob("image-*.png"))
+                assert len(refresh_requests) == 1
+                assert json.loads(auth_file.read_text()) == replacement_auth
+            else:
+                release.set()
+                await asyncio.wait_for(earlier_finished.wait(), 5)
+                assert waiting not in arrivals
+                approve_last.set()
+                assert (await asyncio.wait_for(task, 5)).stopReason == "end_turn"
+                assert set(arrivals) == set(completions) == set(prompts) - {denied}
+                assert peak == 3
+                assert max(sorted(arrivals.values())[:3]) < min(completions.values())
+                assert {path.stem for path in tmp_path.glob("image-*.png")} == expected_outputs
+                assert len(refresh_requests) == int(refresh_enabled)
+                if scenario == "refresh_after_401":
+                    assert rejected_for_refresh == in_flight
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            for connection in tuple(connections):
+                connection.cancel()
+            await asyncio.gather(*connections, return_exceptions=True)
+            await agent._sessions[session.sessionId].aclose()
 
 
 @pytest.mark.asyncio

@@ -1,14 +1,20 @@
 """Each logical call retains its own final arguments and execution facts."""
 
+import asyncio
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 
 from box_agent.core import run_agent_loop
-from box_agent.events import ArtifactEvent, ToolCallResult
+from box_agent.events import ArtifactEvent, ToolCallResult, ToolCallStart
 from box_agent.hooks import BaseHook
+from box_agent.run_control import RunControl
 from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
+from box_agent.session_log import SessionLog
 from box_agent.tools.base import Tool, ToolResult
+from box_agent.tools.billing import confirmation
+from box_agent.tools.image_generation_tool import GenerateImageTool
 from box_agent.tools.output_capture import OutputCapture
 
 
@@ -28,6 +34,143 @@ class CallsThenDone:
         else:
             yield StreamEvent(type="text", delta="Done.")
             yield StreamEvent(type="finish", finish_reason="stop")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dependency", ["same_output", "reference", "hook_reference"])
+async def test_hosted_images_with_file_dependencies_run_in_order(tmp_path, monkeypatch, dependency):
+    initial_output = tmp_path / "base.png"
+    edited_output = "base.png" if dependency == "same_output" else "edited.png"
+    arguments = [{"prompt": "first", "output_path": "base"}, {"prompt": "second", "output_path": edited_output}]
+    if dependency == "reference":
+        arguments[1]["reference_images"] = ["base.png"]
+    hook_calls = []
+
+    class AddReference(BaseHook):
+        async def on_tool_start(self, **kwargs):
+            args = kwargs["arguments"]
+            hook_calls.append(args["prompt"])
+            return {**args, "reference_images": ["base.png"]} if args["prompt"] == "second" else args
+
+    first_requested, finish_first, second_requested = (asyncio.Event() for _ in range(3))
+
+    async def request_image(*, prompt, **kwargs):
+        if prompt == "first":
+            first_requested.set()
+            await finish_first.wait()
+        else:
+            second_requested.set()
+            assert initial_output.read_bytes() == b"first"
+        return prompt.encode(), "image/png"
+
+    tool = GenerateImageTool(
+        workspace_dir=str(tmp_path), endpoint="https://xiaohuanxiong.com/images/gen", api_key="",
+    )
+    monkeypatch.setattr(tool, "_request_image", request_image)
+    monkeypatch.setattr(tool, "_request_image_edit", request_image)
+    monkeypatch.setattr("box_agent.tools.image_generation_tool.apply_text_watermark", lambda data, *a, **k: (data, {}))
+
+    async def run():
+        return [event async for event in run_agent_loop(
+            llm=CallsThenDone(tool.name, arguments), tools={tool.name: tool},
+            messages=[Message(role="user", content="Generate two images")],
+            hooks=[AddReference()] if dependency == "hook_reference" else [],
+            workspace_dir=str(tmp_path), max_steps=2,
+        )]
+
+    consent = AsyncMock(return_value=True)
+    token = confirmation.set(consent)
+    try:
+        task = asyncio.create_task(run())
+    finally:
+        confirmation.reset(token)
+    try:
+        await asyncio.wait_for(first_requested.wait(), 3)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(second_requested.wait(), 0.15)
+        finish_first.set()
+        events = await asyncio.wait_for(task, 3)
+        assert [event.success for event in events if isinstance(event, ToolCallResult)] == [True, True]
+        assert (tmp_path / edited_output).read_bytes() == b"second"
+        assert consent.await_count == 2
+        if dependency == "hook_reference":
+            assert hook_calls == ["first", "second"]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_hook_serial_image_batch_flushes_calls_and_finishes_started_calls_on_cancel(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    log = SessionLog.create(tmp_path / "sessions", session_id="image-cancel", cwd=workspace)
+    control = RunControl()
+    first_requested = asyncio.Event()
+    durable_calls = []
+    traced_parallel = {}
+
+    def trace(event, *, tool_call_id, data, **kwargs):
+        if event == "tool.request":
+            traced_parallel[tool_call_id] = data.get("parallel", False)
+
+    monkeypatch.setattr("box_agent.tools.engine.engine.emit_session_trace", trace)
+
+    class AddReference(BaseHook):
+        async def on_tool_start(self, **kwargs):
+            args = kwargs["arguments"]
+            if args["prompt"] == "image-1":
+                return {**args, "reference_images": ["image-0.png"]}
+            return args
+
+    async def request_image(*, prompt, **kwargs):
+        assert prompt == "image-0"
+        durable_calls.extend(
+            event["data"]["callId"]
+            for event in log.events[:log._durable_event_count] if event["type"] == "tool/call"
+        )
+        first_requested.set()
+        await asyncio.Future()
+
+    tool = GenerateImageTool(
+        workspace_dir=str(workspace), endpoint="https://xiaohuanxiong.com/images/gen", api_key="",
+    )
+    monkeypatch.setattr(tool, "_request_image", request_image)
+    monkeypatch.setattr(tool, "_request_image_edit", AsyncMock(side_effect=AssertionError("Unexpected image edit")))
+    args = [{"prompt": f"image-{index}", "output_path": f"image-{index}.png"} for index in range(3)]
+
+    async def run():
+        return [event async for event in run_agent_loop(
+            llm=CallsThenDone(tool.name, args), tools={tool.name: tool},
+            messages=[Message(role="user", content="Generate three images")],
+            hooks=[AddReference()], session_log=log, session_turn=1, max_steps=2,
+            workspace_dir=str(workspace), run_control=control, is_cancelled=lambda: control.cancelled,
+        )]
+
+    consent = AsyncMock(return_value=True)
+    token = confirmation.set(consent)
+    try:
+        task = asyncio.create_task(run())
+    finally:
+        confirmation.reset(token)
+    try:
+        await asyncio.wait_for(first_requested.wait(), 3)
+        control.request_cancel()
+        events = await asyncio.wait_for(task, 3)
+        started = [event.tool_call_id for event in events if isinstance(event, ToolCallStart)]
+        results = [event for event in events if isinstance(event, ToolCallResult)]
+        assert started == ["call-0", "call-1", "call-2"]
+        assert durable_calls == started
+        assert traced_parallel == dict.fromkeys(started, False)
+        assert [event.tool_call_id for event in results] == started
+        assert all(not event.success and "cancelled" in event.error.lower() for event in results)
+        assert sum(event["type"] == "tool/result" for event in log.events) == len(started)
+        assert consent.await_count == 1
+        tool._request_image_edit.assert_not_awaited()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        log.close()
 
 
 @pytest.mark.asyncio
