@@ -11,6 +11,7 @@ from acp.schema import RequestPermissionResponse
 from PIL import Image
 
 from box_agent.acp.billing import BillingConfirmation
+from box_agent.auth import HostedAuthRequiredError, refresh_hosted_auth_token_if_needed
 from box_agent.run_control import RunControl
 from box_agent.schema import FunctionCall, StreamEvent, ToolCall
 from box_agent.tools.billing import confirmation
@@ -192,7 +193,8 @@ async def test_acp_image_permission_waits_and_finishes_in_same_turn_with_full_ac
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", [
     "complete", "cancel", "account_change", "account_change_during_refresh",
-    "refresh_after_401", "refresh_before_send", "image_failure",
+    "refresh_after_401", "refresh_before_send", "refresh_from_other_call",
+    "account_change_during_other_refresh", "image_failure",
 ])
 async def test_acp_hosted_image_http_requests_overlap_after_approval(tmp_path, monkeypatch, scenario):
     from tests.test_acp import (
@@ -223,7 +225,10 @@ async def test_acp_hosted_image_http_requests_overlap_after_approval(tmp_path, m
     old_token = expiring_token(60) if scenario == "refresh_before_send" else "fixture-token"
     new_token = expiring_token(3600)
     retry_on_401 = scenario in {"refresh_after_401", "account_change_during_refresh"}
-    refresh_enabled = retry_on_401 or scenario == "refresh_before_send"
+    refresh_from_other_call = scenario in {"refresh_from_other_call", "account_change_during_other_refresh"}
+    change_during_refresh = scenario in {"account_change_during_refresh", "account_change_during_other_refresh"}
+    refresh_enabled = retry_on_401 or scenario == "refresh_before_send" or refresh_from_other_call
+    expected_token = new_token if refresh_enabled and not refresh_from_other_call else old_token
     replacement_auth = {"access_token": "other-token", "office_identity": "fixture-team"}
 
     class ImageBatchLLM(DoneLLM):
@@ -284,7 +289,7 @@ async def test_acp_hosted_image_http_requests_overlap_after_approval(tmp_path, m
                 assert payload == {"refresh_token": "fixture-refresh"}
                 refresh_requests.append(payload)
                 await last_check.wait()
-                if scenario == "account_change_during_refresh":
+                if change_during_refresh:
                     auth_file.write_text(json.dumps(replacement_auth))
                 await reply(writer, "200 OK", "application/json", json.dumps({"data": {
                     "access_token": new_token, "refresh_token": "fixture-refresh-rotated",
@@ -294,7 +299,6 @@ async def test_acp_hosted_image_http_requests_overlap_after_approval(tmp_path, m
             assert prompt in approved
             uses_old_token = f"Authorization: Bearer {old_token}\r\n".encode() in headers
             if not (retry_on_401 and uses_old_token):
-                expected_token = new_token if refresh_enabled else old_token
                 assert f"Authorization: Bearer {expected_token}\r\n".encode() in headers
             arrivals.setdefault(prompt, perf_counter())
             peak = max(peak, len(arrivals) - len(completions))
@@ -356,20 +360,33 @@ async def test_acp_hosted_image_http_requests_overlap_after_approval(tmp_path, m
                 await asyncio.wait_for(over_limit.wait(), 0.15)
             assert len(arrivals) == 3 and not completions
             in_flight = set(arrivals)
+            if refresh_from_other_call:
+                refresh = refresh_hosted_auth_token_if_needed(
+                    endpoint, auth_file, force=True, rejected_token=old_token,
+                )
+                if change_during_refresh:
+                    with pytest.raises(HostedAuthRequiredError, match="登录账号或组织已变更"):
+                        await refresh
+                else:
+                    assert await refresh == new_token
+                    expected_token = new_token
             if scenario == "cancel":
                 await agent.cancel(session.sessionId)
                 assert (await asyncio.wait_for(task, 5)).stopReason == "cancelled"
                 assert permission_cancelled.is_set()
                 assert set(arrivals) == in_flight
                 assert not list(tmp_path.glob("image-*.png"))
-            elif scenario == "account_change":
+            elif scenario in {"account_change", "account_change_during_other_refresh"}:
                 # Changing accounts inside the same organization still invalidates earlier approvals.
-                auth_file.write_text(json.dumps(replacement_auth))
+                if not change_during_refresh:
+                    auth_file.write_text(json.dumps(replacement_auth))
                 release.set()
                 approve_last.set()
                 assert (await asyncio.wait_for(task, 5)).stopReason == "end_turn"
                 assert set(arrivals) == set(completions) == in_flight
                 assert {path.stem for path in tmp_path.glob("image-*.png")} == in_flight
+                assert len(refresh_requests) == int(refresh_from_other_call)
+                assert json.loads(auth_file.read_text()) == replacement_auth
             elif scenario == "account_change_during_refresh":
                 release.set()
                 approve_last.set()

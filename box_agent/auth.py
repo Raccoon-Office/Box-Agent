@@ -343,7 +343,8 @@ async def refresh_hosted_auth_token_if_needed(
     Pass ``force=True`` to refresh even when the local JWT has not expired yet
     (e.g. after the provider rejected the token with 401 / 200003).
     With an expected snapshot, reject credentials replaced while waiting for
-    the lock or while the refresh request is in flight.
+    the lock or during the refresh. Active bindings follow a verified refresh
+    of their credentials, including a refresh started by another caller.
     """
     refresh_url = _xiaohuanxiong_refresh_url(api_base)
     path, state = _read_auth_state(auth_file)
@@ -366,9 +367,10 @@ async def refresh_hosted_auth_token_if_needed(
     async with _refresh_lock(path):
         # Another request may have refreshed the shared auth file while waiting.
         _, state = _read_auth_state(path)
+        previous_auth = _hosted_auth_snapshot(state)
         if expected_auth is not None:
-            expected_auth.require_unchanged(_hosted_auth_snapshot(state))
-        current_token = _auth_token_from_state(state)
+            expected_auth.require_unchanged(previous_auth)
+        current_token = previous_auth.token
         if force and current_token and current_token != rejected_token:
             return current_token
         expiry = _jwt_expiry(current_token)
@@ -380,12 +382,13 @@ async def refresh_hosted_auth_token_if_needed(
         ):
             return current_token
 
-        refresh_token = _coerce_token(state.get("refresh_token"))
+        refresh_token = previous_auth.refresh_token
         if not refresh_token:
             if force:
                 raise HostedAuthRequiredError("登录态已过期，请重新登录")
             return current_token
 
+        binding_key = (asyncio.get_running_loop(), path.resolve())
         owns_client = http_client is None
         client = http_client or httpx.AsyncClient(timeout=AUTH_REFRESH_TIMEOUT_SECONDS)
         try:
@@ -436,13 +439,15 @@ async def refresh_hosted_auth_token_if_needed(
         next_state["access_token"] = next_access_token
         if next_refresh_token:
             next_state["refresh_token"] = next_refresh_token
-        if expected_auth is not None:
-            expected_auth.require_unchanged(read_hosted_auth_snapshot(path))
+        active_binding = _hosted_auth_bindings.get(binding_key)
+        if expected_auth is not None or active_binding is not None:
+            previous_auth.require_unchanged(read_hosted_auth_snapshot(path))
         _write_auth_state(path, next_state)
-        if isinstance(expected_auth, HostedAuthBinding):
-            # The refresh used the bound credentials and the file still matched
-            # them before the write. Other holders can now use these new credentials.
-            expected_auth.snapshot = _hosted_auth_snapshot(next_state)
+        refreshed_auth = _hosted_auth_snapshot(next_state)
+        # Carry forward only authorizations that match the login this refresh used.
+        for binding in (active_binding, expected_auth):
+            if isinstance(binding, HostedAuthBinding) and binding.snapshot == previous_auth:
+                binding.snapshot = refreshed_auth
         return next_access_token
 
 
