@@ -1314,3 +1314,34 @@ async def test_only_a_reported_total_window_clamps_later_output(tmp_path, overfl
     else:
         # An input-only limit says nothing about output room.
         assert retried in (None, 30_000)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reject_again", [False, True])
+async def test_summary_retries_with_newest_images_without_removing_history(reject_again):
+    from tests.test_image_context import image_block, image_blocks
+
+    class ImageLimitError(Exception):
+        status_code = 400
+
+        def __init__(self, count, limit):
+            super().__init__("Image count exceeded")
+            self.body = {"message": f"image num {count} exceeds limit {limit}"}
+
+    errors = [ImageLimitError(4, 3)]
+    if reject_again:
+        errors.append(ImageLimitError(3, 2))
+    provider = _Summary(errors)
+    history = _history(size=12)
+    pictures = [image_block((index, 0, 0)) for index in range(4)]
+    for index, picture in zip((1, 4, 7, -1), pictures):
+        history[index].content = [{"type": "text", "text": history[index].content}, picture]
+    original = [message.model_dump() for message in history]
+
+    outcome = await context_engine._maybe_summarize(provider, history, 20_000, 0, False, force=True)
+
+    assert outcome.mode == ("error" if reject_again else "summary")
+    assert outcome.summary_calls == 2 and outcome.summary_retries == 1
+    assert [image_blocks(request) for request in provider.requests] == [pictures, pictures[1:]]
+    assert "Original request 0" in str(provider.requests[1][1].content)
+    assert [message.model_dump() for message in history] == original

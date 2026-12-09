@@ -1881,6 +1881,8 @@ async def _run_agent_loop_impl(
         advance_step = False
         requested_output_boost, pending_output_boost = pending_output_boost, None
         reactive_request_retry = 0
+        retried_image_count = False
+        projection_input_limit = token_limit
         while True:
             request_overlay_tokens = pending_transient_followup_tokens if transient_message is not None else 0
             skill_references = ()
@@ -2292,10 +2294,28 @@ async def _run_agent_loop_impl(
                     break
                 error_details = client_error_details(exc, llm, chat=not call_kind)
                 error_code = error_details.get("code")
+                if isinstance(exc, StreamInterrupted):
+                    generated_output |= bool(exc.partial_text or exc.partial_thinking)
+                if error_details["category"] == "image_count_limit":
+                    error_code = "IMAGE_COUNT_LIMIT_EXCEEDED"
+                    if cancelled():
+                        yield await cancellation_done_event()
+                        return
+                    limit = error_details.get("imageCountLimit")
+                    count = ((image_manifest or {}).get("requestSize") or {}).get("image_count")
+                    limit_images = getattr(context_engine, "limit_request_images", None)
+                    if (not generated_output and not retried_image_count and callable(limit_images)
+                            and type(count) is int and type(limit) is int and count > limit):
+                        limit_images(limit)
+                        projection = await prepare_request(messages, input_limit=projection_input_limit)
+                        retry_manifest = getattr(projection, "image_context", None) or {}
+                        retry_count = (retry_manifest.get("requestSize") or {}).get("image_count")
+                        if not projection.blocked_reason and type(retry_count) is int and retry_count <= limit:
+                            retried_image_count = True
+                            yield ProgressEvent(step=step + 1, content="图片数量超过模型上限，正在减少图片后继续。")
+                            continue
                 if error_details["category"] == "context_length":
                     error_code = "CONTEXT_INPUT_BUDGET_EXCEEDED"
-                    if isinstance(exc, StreamInterrupted):
-                        generated_output |= bool(exc.partial_text or exc.partial_thinking)
                     if cancelled():
                         yield await cancellation_done_event()
                         return
@@ -2360,7 +2380,8 @@ async def _run_agent_loop_impl(
                         if result.messages is not None and not result.blocked:
                             append_tool_descriptions(messages)
                             if context_engine is not None:
-                                projection = await prepare_request(messages, input_limit=reactive_input_limit)
+                                projection_input_limit = reactive_input_limit
+                                projection = await prepare_request(messages, input_limit=projection_input_limit)
                             if context_engine is None or not projection.blocked_reason:
                                 reactive_request_retry = reactive_compaction_attempts
                                 continue

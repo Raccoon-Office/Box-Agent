@@ -614,6 +614,25 @@ def test_context_error_reports_actual_input_and_window_without_counting_requeste
     assert other not in details
 
 
+@pytest.mark.parametrize(("message", "status", "expected"), [
+    ("image num 54 exceeds limit 50", 400, (54, 50)),
+    ("image num 1 exceeds limit 0", 400, (1, 0)),
+    ("image num 50 exceeds limit 50", 400, None),
+    ("image num 54 exceeds limit -1", 400, None),
+    ("image num 54 exceeds limit 50", 500, None),
+    ("Invalid field: image num 54 exceeds limit 50", 400, None),
+])
+def test_image_count_recovery_requires_an_explicit_http_400_limit(message, status, expected):
+    error = _FakeAPIError("request failed", status_code=status, body={"error": {"message": message}})
+    details = structured_llm_error(error)
+    if expected is None:
+        assert "imageCountLimit" not in details
+    else:
+        assert details["category"] == "image_count_limit"
+        assert (details["actualImageCount"], details["imageCountLimit"]) == expected
+        assert details["retryable"] is False
+
+
 @pytest.mark.parametrize(("message", "key", "limit"), [
     ("Range of input length should be [1, 129024]", "inputLimitTokens", 129_024),
     ("`inputs` tokens + `max_new_tokens` must be <= 32768", "contextWindowTokens", 32_768),
