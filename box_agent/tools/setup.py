@@ -183,58 +183,46 @@ def build_sandbox_info_prompt(
     if tools is not None and "execute_code" not in tools:
         return ""
     location_line = (
-        "沙箱有独立 `sys.executable`，cwd 是当前会话工作目录；"
-        "存盘路径由当前任务和用户要求决定，不要默认创建或使用 `output/` 目录；"
-        "禁写 `/mnt/data/`、`sandbox:` 前缀。"
+        "存盘路径按任务决定，不要默认创建或使用 `output/` 目录，禁写 `/mnt/data/`、`sandbox:` 前缀。"
     )
     if file_delivery_included:
         location_line += "上传文件按「附件定位」规则读取。"
     elif tools is not None and "search_files" not in tools:
-        location_line += "读取用户上传文件时优先使用 host 提供的完整路径，缺少路径时请求确认，不猜测目录层级。"
+        location_line += "读取上传文件时优先使用 host 提供的完整路径，缺少路径时请求确认，不猜测目录层级。"
     else:
         location_line += (
-            "读取用户上传文件时优先原样使用 host "
-            "在当前消息中提供的完整路径；若仅有文件名，或完整路径返回 `FileNotFoundError` / "
-            "`No such file or directory`，不要猜测 `../` 层级；直接调用 `search_files`，以 "
-            "`File Access Context` 中的 `Current workspace` 为 `path`、原文件名为 `pattern`、"
-            "`target=\"files\"` 精确定位，找到唯一结果后，将搜索 `path` 与返回的相对路径"
-            "拼接为绝对路径再重试；无结果或有多个同名结果时停止并请用户确认。"
+            "读取上传文件时优先原样使用 host 提供的完整路径；只有文件名或路径报 `FileNotFoundError` 时，"
+            "不要猜测 `../` 层级，调用 `search_files`（`path` 为 Current workspace，`pattern` 为原文件名，"
+            "`target=\"files\"`）定位，将搜索 `path` 与返回的相对路径拼接为绝对路径再重试；无结果或多个同名结果时请用户确认。"
         )
 
-    prompt = f"""
-## Python Sandbox (execute_code)
-
-Python 代码通过 `execute_code` 在**隔离 Jupyter kernel** 中运行，和 host Python 独立：
-
-- **运行位置**：{location_line}
-- **状态持久**：同会话内变量、import、已加载数据保留到下一次调用；无需等待其他工具结果的读取、计算、生成和核验可在一次调用中按依赖顺序完成，需要外部结果或发现错误时再分步，不为分步本身增加调用。
-- **预装包**：pandas、numpy、matplotlib、seaborn、scikit-learn、openpyxl、xlrd、python-docx、pypdf、pdfplumber、reportlab、python-pptx、beautifulsoup4、lxml、pillow、requests、pyyaml、python-dateutil、chardet + 标准库——**不要重装**，会拖慢首次执行。
-- **装新包**：仅在确认缺失时安装，并确认目标解释器。kernel 可用时，可在 `execute_code` 内用 `%pip install <pkg>`；使用 shell 时，应通过目标解释器的 `-m pip` 安装，不能假定其他环境的包会被当前 kernel 使用。
-- **用 execute_code**：数据分析、可视化、CSV/Excel/JSON/图片读写、Word/PDF/PPT 处理、多步计算、需保留状态的脚本。
-- **单次代码大小**：每次 `execute_code(code=...)` 控制在 {MAX_EXECUTE_CODE_CHARS} 字符以内；大脚本/模板/数据要预先分段执行，最后再读取校验；不要等到 `EXECUTE_CODE_TOO_LARGE` 后才拆，也不要把大段内容塞进一个工具参数。生成静态内容（共享样式/HTML/CSS/JS/JSON manifest/base64/生成文件正文）时，除非必须用 Python 处理，否则不要把正文塞进 `execute_code`。
-- **大文件落盘**：小文件用 `write_file(path, content)` 一次写完；若预计单次模型输出容纳不下，就对同一路径按顺序调用 `write_file`，首块用 `chunk_index=0, final=false`，后续逐次递增索引，最后一块用 `final=true`。每个生成块建议不超过 {RECOMMENDED_WRITE_FILE_CHUNK_CHARS:,} 字符。禁止把文件正文、heredoc 或 base64 载荷塞进 `bash`；最后用 `read_file` 读回校验；只有版式本身是验收项、或已激活的格式 Skill 要求视觉检查时，才渲染成图片检查。
-- **必须执行**：用户要求“用/使用/运行 Python”得到一个具体结果（如生成随机数、计算数值、处理数据/文件、运行脚本）时，必须实际运行 Python 并返回真实执行结果；可使用 `execute_code` 或可用的 shell Python，不限定执行入口；不要只给代码示例。只有用户明确问“怎么写/示例代码/解释代码”时才只返回代码。
-- **用 bash**：仓库代码编辑、测试/构建、系统命令、git——与沙箱无关。
-
-### 文档处理优先级
-
-Excel/Word/PDF/PowerPoint 优先在沙箱内用 Python 包，避免外部 CLI：
-
-- **Excel**：`pandas`+`openpyxl` 读写，`xlrd` 读 `.xls`；仅公式重算才考虑 LibreOffice。
-- **Word**：`python-docx` 读写；写入后用 `python-docx` 按文档实际结构读回核对一次（正文段落之外，含表格等写入的内容）。生成器已有回执覆盖对应内容且文件未改时复用，不另做相同回读；回执未覆盖的表格、格式或页数等要求仍须核验。不要转成图片或截图检查，除非用户要求版式；含修订（插入/删除标记）的文档 `python-docx` 读不全，改用 `pandoc --track-changes=all` 读回核对，pandoc 不可用时直接读 `word/document.xml` 中的 `w:ins`/`w:del`，都无法确认就在交付中注明修订未核对；跨格式转换也用 `pandoc`。
-- **PDF**：`pypdf`（合并/拆分）、`pdfplumber`（文本/表格抽取）、`reportlab`（生成）。
-- **PowerPoint**：`python-pptx` 可用于读取、抽取、检查和编辑；复杂创作任务优先遵循已激活的格式 Skill。
-
-**Skill vs Sandbox**：数据抽取/格式转换/表格处理 → 沙箱；复杂版式/OOXML 精操作/模板化生成/公式重算 → 先加载 skill。
-"""
-    if tools is not None:
-        lines = prompt.splitlines(keepends=True)
-        if not {"write_file", "read_file"} <= set(tools):
-            lines = [line for line in lines if not line.startswith("- **大文件落盘**")]
-        if "bash" not in tools:
-            lines = [line for line in lines if not line.startswith("- **用 bash**")]
-        prompt = "".join(lines)
-    return prompt
+    bash = tools is None or "bash" in tools
+    lines = [
+        "",
+        "## Python Sandbox (execute_code)",
+        "",
+        "`execute_code` 在**隔离 Jupyter kernel** 中运行（独立 `sys.executable`，cwd 为当前会话工作目录，状态跨调用保留），"
+        "用于数据分析、可视化、文件与 Office 文档处理和多步计算"
+        + ("；仓库代码、测试构建、系统命令和 git 用 `bash`。" if bash else "。"),
+        "",
+        f"- **运行位置**：{location_line}",
+        "- **预装包**：pandas、numpy、matplotlib、seaborn、scikit-learn、openpyxl、xlrd、python-docx、pypdf、"
+        "pdfplumber、reportlab、python-pptx、beautifulsoup4、lxml、pillow、requests 等已预装，**不要重装**；"
+        "确认缺失才在 kernel 内 `%pip install`（shell 中用目标解释器的 `-m pip`）。",
+        f"- **调用粒度**：单次代码不超过 {MAX_EXECUTE_CODE_CHARS} 字符，大脚本提前分段；"
+        "不依赖外部结果的读取、计算、生成和核验在一次调用中按依赖顺序完成。",
+        "- **大文件落盘**：静态正文（HTML/CSS/JS/JSON/base64 等）不要塞进 `execute_code` 或 `bash`，用 `write_file` 写入"
+        f"（过长时按工具说明分块，每块不超过 {RECOMMENDED_WRITE_FILE_CHUNK_CHARS:,} 字符），写完用 `read_file` 读回校验。",
+        "- **必须执行**：用户要求“用/运行 Python”得到具体结果时，必须实际运行并返回真实结果"
+        "（可用 `execute_code` 或可用的 shell Python），不要只给代码示例。",
+        "- **文档**：Word 写后用 `python-docx` 按实际结构（含表格）读回核对一次，含修订时用 "
+        "`pandoc --track-changes=all`（不可用时读 `word/document.xml` 的 `w:ins`/`w:del`，仍无法确认就注明修订未核对）；除非用户要求版式，不转图片检查。"
+        "复杂版式、OOXML 精操作、模板化生成或公式重算先加载对应格式 Skill。",
+        "",
+    ]
+    if tools is not None and not {"write_file", "read_file"} <= set(tools):
+        lines = [line for line in lines if not line.startswith("- **大文件落盘**")]
+    return "\n".join(lines)
 
 
 
@@ -251,44 +239,33 @@ def build_file_delivery_prompt(tools: Collection[str] | None = None) -> str:
     # Turn/runtime semantics and cleanup live in the bash ``lifetime``
     # parameter; the system prompt only routes previews away from file://.
     preview_guidance = (
-        "\n- **本地 HTML 预览**：Playwright MCP 不要打开 `file://`。用 bash 后台运行 "
+        "\n- **本地 HTML 预览**：不要用浏览器打开 `file://`；用 bash 后台运行 "
         "`${BOX_AGENT_PYTHON:-python3} -u -m http.server 0 "
-        f"--bind 127.0.0.1 --directory {preview_directory}`，从 `bash_output` 读取实际端口后访问 "
-        "`http://127.0.0.1:<port>/...`；`lifetime` 按 bash 参数说明选择。"
+        f"--bind 127.0.0.1 --directory {preview_directory}`，从 `bash_output` 读端口后访问 "
+        "`http://127.0.0.1:<port>/...`。"
     )
     prompt = (
-        "- **目录**：bash、文件工具、" + ("`generate_image`、" if image else "") + "视觉检查和 Python 沙箱的相对路径"
-        "均从当前会话工作目录开始。交付物位置由用户要求和当前任务决定；不要默认创建或使用 `output/`，"
-        "也不要写到 `~/.box-agent/` 等内部目录。\n"
-        "- **命名与覆盖**：遵循现有项目约定；独立产物使用简短、语义明确的名称。"
-        "仅在任务明确需要时覆盖目标文件，不重命名或覆盖无关文件。\n"
-        "- **附件定位**：优先原样使用 host 提供的完整路径；若仅有文件名，或完整路径返回 "
-        "`FileNotFoundError` / `No such file or directory`，不要猜测 `../` 层级；调用 "
-        "`search_files`，以 `File Access Context` 中的 `Current workspace` 为 `path`、"
-        "原文件名为 `pattern`、`target=\"files\"` 精确定位。将搜索 `path` 与返回的相对路径"
-        "拼接为绝对路径再重试；无结果或有多个同名结果时停止并请用户确认。\n"
-        "- **桌面交付**：按文件在任务中的交付用途而非文件名或扩展名判断。生成并验证后，"
-        "需要把尚未发布的文件作为独立交付结果时调用 `publish_artifact`；可登记多个。"
-        "脚本生成自包含的单文件交付物时，可先用 `publish_artifact(action=\"begin\", path=最终路径)` 获取 staging_path，"
-        "生成并验证该临时文件后用返回的 write_id 调用 commit；最终路径不变，提交凭证确认归属；依赖相对资源目录的 HTML 或多文件构建器继续原有生成和发布流程。"
-        + ("构建器已登记的成品和 `generate_image(publish_artifact=True)` 已发布，无需重复登记。"
-           if image else "构建器已登记的成品已发布，无需重复登记。")
-        + "大纲、补丁、素材、QA 或可复现源文件等配套文件即使要求保留或在最终回复中提及，"
-        "也不调用 `publish_artifact`；保留文件并说明位置。若用户将其中某个文件作为另一项"
-        "独立交付结果，则也应登记。"
-        "完成后说明文件名和工作目录内相对位置即可；CLI 与宿主以共享 ArtifactEvent 展示文件。\n"
-        "- **多文件交付**：用户需要单一下载包时才将多文件打包为 ZIP，"
-        "例如 `zip -r bundle.zip 文件1 文件2`。"
+        "- **目录**：所有工具" + ("（含 `generate_image`）" if image else "") + "的相对路径均从当前会话工作目录开始。"
+        "交付物位置由用户要求和任务决定；不要默认创建或使用 `output/`，也不写到 `~/.box-agent/` 等内部目录。"
+        "独立产物用简短语义化名称，不覆盖或重命名无关文件。\n"
+        "- **附件定位**：优先原样使用 host 提供的完整路径；只有文件名或路径报 `FileNotFoundError` 时，"
+        "不要猜测 `../` 层级，调用 `search_files`（`path` 为 Current workspace，`pattern` 为原文件名，"
+        "`target=\"files\"`）定位，将搜索 `path` 与返回的相对路径拼接为绝对路径再重试；无结果或多个同名结果时请用户确认。\n"
+        "- **桌面交付**：生成并验证后，按交付用途（而非扩展名）对尚未发布的独立交付文件调用 `publish_artifact`（可多个）。"
+        + ("构建器已登记的成品和 `generate_image(publish_artifact=True)` 已发布，无需重复登记；"
+           if image else "构建器已登记的成品已发布，无需重复登记；")
+        + "大纲、补丁、素材、QA、源文件等配套文件不登记，保留并说明位置。"
+        "完成后说明文件名和工作目录内相对位置即可；用户需要单一下载包时才打包 ZIP。"
         + (preview_guidance if background_shell else "")
     )
     if tools is not None:
         lines = prompt.splitlines(keepends=True)
         if "search_files" not in tools:
             lines = [line for line in lines if not line.startswith("- **附件定位**")]
-            lines.insert(2, "- **附件定位**：使用 host 提供的完整路径；路径缺失或读取失败时请用户确认，不猜测目录层级。\n")
+            lines.insert(1, "- **附件定位**：使用 host 提供的完整路径；路径缺失或读取失败时请用户确认，不猜测目录层级。\n")
         if "publish_artifact" not in tools:
             lines = [line for line in lines if not line.startswith("- **桌面交付**")]
-            lines.insert(3, "- **桌面交付**：说明已验证文件的位置；缺少登记能力时不要声称已发布。\n")
+            lines.insert(2, "- **桌面交付**：说明已验证文件的位置；缺少登记能力时不要声称已发布。\n")
         prompt = "".join(lines)
     return prompt
 
@@ -319,10 +296,8 @@ def build_image_generation_prompt(
     if tools is not None and "generate_image" not in tools:
         return (
             "## Native Image Generation\n\n"
-            "- 当前会话没有内置生图工具，不能通过该内置工具生成图片。"
-            "用户明确指定其他生图服务时，按统一生图选路规则使用当前可用的对应工具。"
-            "未指定其他服务时，用户未禁止则可改用 HTML/SVG、PIL 等方式，"
-            "并说明这是替代方案；用户明确禁止这些回退时如实报告阻塞，不得假装已生成图片。"
+            "- 当前会话没有内置生图工具。用户明确指定其他生图服务时，按统一生图选路规则使用当前可用的对应工具；"
+            "未指定时，用户未禁止则可改用 HTML/SVG、PIL 等方式并说明是替代方案，否则如实报告阻塞，不得假装已生成图片。"
         )
     configured = image_generation_service_configured(config, env)
     status = (
@@ -334,8 +309,8 @@ def build_image_generation_prompt(
     # handling live in the generate_image description and results.
     return (
         "## Native Image Generation\n\n"
-        f"- 当前生图服务：{status}。可用性只由 Box-Agent 自身的生图配置决定，不由宿主 `env_context` 控制；"
-        "适用场景、回退限制和失败处理以 `generate_image` 工具说明及返回为准。"
+        f"- 当前生图服务：{status}（只由 Box-Agent 自身配置决定，不由宿主 `env_context` 控制）；"
+        "适用场景、回退和失败处理以 `generate_image` 工具说明及返回为准。"
     )
 
 

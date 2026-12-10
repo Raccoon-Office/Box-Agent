@@ -14,16 +14,10 @@ DOCUMENT_SELECTION_PROMPT = """Document selection capability:
 - If the tools cannot reliably edit or preservation cannot be verified, do not overwrite. Explain the specific blocker and inspection/attempt, provide suggested text where possible, and state that it was not saved. Otherwise verify the saved change and report the specific edit and save result."""
 
 GENERAL_DIRECTORY_ORGANIZATION_PROMPT = """## General Task Directory Organization
-- 保持当前会话工作目录（cwd）不变。你创建的任务子目录只是文件组织行为，不是新的 workspace。
-- 在写入独立任务的产物前，先查看 cwd 的顶层结构。修改现有项目时直接在项目树中的合适位置工作，不要另建任务目录。
-- 目录选择遵循 File & Bash Operations 的规则，不要使用固定文件数量阈值。
-- 目录通常是 cwd 的直接子目录，使用简短、语义明确的名称。创建前检查同名路径；只在确认属于同一任务时复用，否则添加简短后缀，禁止覆盖无关内容。
-- **不主动整理他人文件**：不得因“重复、旧版、目录整洁”移动、归档或删除归属不明的文件。
-- **同内容不代表同任务**：其他会话即使需求完全相同，其文件也不能自动认作自己的旧版本。
-- **追问继续原产物**：修改、补充、继续执行，沿用当前会话已明确操作的文件。
-- 用户明确指定输出目录或文件路径时优先遵循用户路径，只要工具权限允许。
-- 目录以任务为生命周期：相关追问继续复用；用户切换到无关任务时重新判断。上下文摘要应保留当前任务采用的目录；若恢复后该信息缺失，重新检查目录，不要自动移动或合并已有文件。
-- PPT 和深度研究任务必须显式把选定目录的绝对路径传给 Skill 或脚本；若未创建独立目录，则显式使用 cwd。不要依赖隐式 output root 或输出目录环境变量。"""
+- 用户指定输出路径时优先遵循；修改现有项目时直接在项目树的合适位置工作。新建任务目录名称简短语义化；同名路径只在确认属于同一任务时复用，否则加后缀，禁止覆盖无关内容。
+- **不主动整理他人文件**：不因“重复、旧版、整洁”移动、归档或删除归属不明的文件；**同内容不代表同任务**，其他会话的文件不是自己的旧版本。
+- **追问继续原产物**：沿用当前会话已操作的文件和目录；切换无关任务时重新判断；上下文恢复后目录信息缺失就重新检查，不自动移动或合并。
+- PPT 和深度研究任务必须显式把选定目录（或 cwd）的绝对路径传给 Skill 或脚本，不依赖隐式 output root。"""
 
 
 _MEMORY_MIN_CHARS = 30
@@ -116,15 +110,14 @@ def build_action_hints_prompt(
     rules: list[str] = []
     if memory_scarce:
         rules.append(
-            '- 用户问候、自我介绍、问"你是谁/你能做什么"等关系建立类话题，且当前对用户了解很少时 → '
-            '使用 `"tab": "onboarding"`，引导用户去"个人记忆"页完善信息。'
+            '- 用户问候、自我介绍、问"你是谁/你能做什么"且当前对用户了解很少时 → '
+            '`"tab": "onboarding"`，引导用户去"个人记忆"页完善信息。'
         )
     if playwright_unavailable:
         rules.append(
-            "- 用户提出不依赖当前真实浏览器状态的自动化测试、截图、网络检查、批量网页操作等需求，"
-            '但当前会话没有可用的 Playwright 工具时 → 使用 `"tab": "browser-tools"`，引导用户启用 Playwright。'
-            "若需求依赖当前页、登录态或内网，且 Browser REPL 的 user 模式可用，"
-            "应直接使用用户浏览器，不要仅因受管浏览器缺失就输出该提示。"
+            "- 用户需要不依赖真实浏览器状态的自动化测试、截图、网络检查、批量网页操作，"
+            '但当前会话没有可用的 Playwright 工具时 → `"tab": "browser-tools"`，引导用户启用 Playwright。'
+            "需求依赖当前页、登录态或内网且 Browser REPL 的 user 模式可用时，直接用用户浏览器，不要仅因受管浏览器缺失就输出该提示。"
         )
 
     if not rules:
@@ -132,25 +125,14 @@ def build_action_hints_prompt(
 
     return (
         "## 用户引导提示 (Action Hint)\n"
-        "当用户的当前问题真正契合下述场景时，在你的回复末尾追加一个 `action_hint` 围栏块。"
-        "前端会解析它并渲染为可点击链接，引导用户打开对应的设置页。\n\n"
-        "### 格式契约\n"
-        "只接受下面这种三反引号 `action_hint` 围栏（不要用 XML 标签）：\n"
-        f"{_HINT_FORMAT_BLOCK}\n\n"
-        "### 触发场景（仅以下场景启用）\n"
+        "仅当用户的当前问题真正契合下列场景时，在回复正文之后追加一个 `action_hint` 围栏块；"
+        "前端会把它渲染为打开设置页的链接。格式：\n"
+        f"{_HINT_FORMAT_BLOCK}\n"
         + "\n".join(rules)
-        + "\n\n"
-        "### 约束\n"
-        "- 必须使用三个反引号包裹的 ```action_hint``` 代码围栏，"
-        "禁止使用 `<action_hint>...</action_hint>` 这类 XML/HTML 标签包裹，"
-        "否则前端无法识别。\n"
-        "- 开始围栏这一行只能写 ```action_hint，不要在同一行追加 `{...}` 或其他内容；"
-        "JSON 必须从下一行开始。\n"
-        "- 一次回复最多输出一个 `action_hint` 块。\n"
-        "- 块内必须是合法 JSON，且 `tab` 字段必须取自上述列表；"
-        "`display_text` 必须是一行短文案，不要包含换行符。\n"
-        "- 用户语境不契合时不要输出，避免打扰。\n"
-        "- 正文先正常回答用户的问题，再追加这个块；不要把它放在正文中间。"
+        + "\n"
+        "- 约束：必须用三反引号 ```action_hint``` 围栏，禁止用 `<action_hint>` 等 XML/HTML 标签；"
+        "开始行只写 ```action_hint，不要在同一行追加内容，JSON 必须从下一行开始且合法；`tab` 只取上述值，"
+        "`display_text` 是一行短文案，不要包含换行符；一次回复最多一个块；语境不契合时不要输出。"
     )
 
 

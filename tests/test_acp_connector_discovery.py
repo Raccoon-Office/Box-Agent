@@ -62,7 +62,7 @@ async def test_initialize_and_session_negotiation_keep_legacy_fallback(tmp_path,
         await prompt(host, session.sessionId, metadata={"connector_discovery": snapshot()})
         messages = llm.requests[-1]["messages"]
         request = json.dumps(messages, ensure_ascii=False)
-        assert ("Search or call only connected connectors" in request) is not expected
+        assert ("use only connected connectors" in request) is not expected
         assert ("For videos, short videos or storyboard stories, suggest SEKO Canvas" in request) is expected
         assert ("unless the user chose otherwise" in request) is expected
         assert "<connector-status>" in messages[0]["content"]
@@ -80,7 +80,7 @@ async def test_discovery_model_request_has_bounded_status_and_setup_guidance(tmp
         await prompt(host, session.sessionId, metadata={"connector_discovery": snapshot()})
         system = llm.requests[-1]["messages"][0]["content"]
         _, separator, tail = system.partition(
-            "capability instead of expecting all schemas to appear at once. "
+            "do not claim a server is connected until a runtime update confirms it. "
         )
         assert separator, "Expected the connector guidance after the shared tool guidance"
         guidance = tail.split("\n\n", 1)[0]

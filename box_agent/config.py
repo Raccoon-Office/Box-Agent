@@ -323,6 +323,8 @@ class AgentConfig(BaseModel):
     image_context: ImageContextConfig = Field(default_factory=ImageContextConfig)
     system_prompt_path: str = "system_prompt.md"
     analysis_prompt_path: str = "analysis_prompt.md"
+    # Deprecated and ignored: code_agent shares system_prompt.md and loads the
+    # bundled ``code-engineering`` Skill on demand. Kept so old configs still load.
     code_prompt_path: str = "code_prompt.md"
     # Memory
     enable_memory: bool = True
@@ -829,7 +831,7 @@ class Config(BaseModel):
             if configured.is_file():
                 return configured
             # Only immutable packaged prompt resources may fall back, never credentials/config/MCP.
-            if filename in {"system_prompt.md", "analysis_prompt.md", "code_prompt.md"}:
+            if filename in {"system_prompt.md", "analysis_prompt.md"}:
                 bundled = cls.get_bundled_config_dir() / filename
                 if bundled.is_file():
                     return bundled
@@ -906,7 +908,7 @@ class Config(BaseModel):
 
 
 # Prompt templates a user may override in ~/.box-agent/config (or BOX_AGENT_HOME).
-PROMPT_TEMPLATE_FILES = ("system_prompt.md", "analysis_prompt.md", "code_prompt.md")
+PROMPT_TEMPLATE_FILES = ("system_prompt.md", "analysis_prompt.md")
 _PROMPT_PLACEHOLDER = re.compile(r"\{[A-Z][A-Z_]{2,}\}|\{\{\.[A-Za-z]+\}\}")
 _warned_prompt_overrides: set[tuple[str, int, str]] = set()
 

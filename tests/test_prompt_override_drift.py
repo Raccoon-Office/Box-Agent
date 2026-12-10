@@ -49,13 +49,13 @@ def test_outdated_override_is_used_but_reported_once(override_home, capsys):
 
 
 def test_editing_the_override_reports_again(override_home, capsys):
-    target = override_home / "code_prompt.md"
+    target = override_home / "analysis_prompt.md"
     target.write_text("no placeholders\n", encoding="utf-8")
-    Config.find_config_file("code_prompt.md")
+    Config.find_config_file("analysis_prompt.md")
     target.write_text("still none, edited\n", encoding="utf-8")
     import os
     os.utime(target, ns=(target.stat().st_atime_ns, target.stat().st_mtime_ns + 1_000_000))
-    Config.find_config_file("code_prompt.md")
+    Config.find_config_file("analysis_prompt.md")
 
     assert capsys.readouterr().err.count("prompt override") == 2
 
@@ -83,7 +83,6 @@ def test_doctor_reports_outdated_override(override_home):
 @pytest.mark.parametrize('filename,attr', [
     ('system_prompt.md', 'system_prompt_path'),
     ('analysis_prompt.md', 'analysis_prompt_path'),
-    ('code_prompt.md', 'code_prompt_path'),
 ])
 @pytest.mark.parametrize('absolute', [False, True])
 def test_configured_template_path_is_checked(override_home, capsys, filename, attr, absolute):

@@ -122,18 +122,17 @@ def test_data_analysis_prompt_includes_plot_contract_and_general_prompt_does_not
     )
     analysis_prompt = agent._build_session_prompt("data_analysis", workspace=tmp_path)
 
-    assert "多文件交付" in general_prompt
-    assert "zip -r bundle.zip" in general_prompt
+    assert "用户需要单一下载包时才打包 ZIP" in general_prompt
     assert "Interactive Chart Data Output" not in general_prompt
     assert "<!--PLOT_DATA:" not in general_prompt
 
-    assert "多文件交付" in analysis_prompt
+    assert "用户需要单一下载包时才打包 ZIP" in analysis_prompt
     assert "Interactive Chart Data Output" in analysis_prompt
     assert "<!--PLOT_DATA:" in analysis_prompt
     assert "sandbox:/mnt/data/<filename>" in analysis_prompt
 
 
-def test_code_agent_prompt_includes_software_engineering_contract(tmp_path):
+def test_code_agent_shares_the_general_prompt_and_routes_to_the_engineering_skill(tmp_path):
     llm = _TrackingLLM(mode_label="general")
     agent, _ = _make_agent(tmp_path, llm)
     agent._system_prompt = Path("box_agent/config/system_prompt.md").read_text(encoding="utf-8")
@@ -144,24 +143,16 @@ def test_code_agent_prompt_includes_software_engineering_contract(tmp_path):
         workspace=tmp_path,
     )
 
-    assert "Software Engineering Mode (code_agent)" not in general_prompt
-    assert "Software Engineering Mode (code_agent)" in code_prompt
-    assert "只知文件名或扩展名时用 `glob`" in code_prompt
-    assert "查找符号或内容时用 `grep`" in code_prompt
-    assert "不可用时回退到 `search_files`" in code_prompt
-    assert "用 `bash` 工具按当前 shell 的语法运行只读、非递归的目录命令" in code_prompt
-    assert "Get-ChildItem" not in code_prompt
-    assert '`glob("*")`' in code_prompt
-    assert '`pattern="*"` 代替目录列表' in code_prompt
-    assert "代码工作区就是交付位置" in code_prompt
-    assert "不要默认创建或使用 `output/`" in code_prompt
-    assert "`git diff`/`git status` 失败不能当作已确认" in code_prompt
-    assert "JS 引用的 id/selector 与 HTML 一致" in code_prompt
-    assert "引用具体函数或代码片段时" in code_prompt
-    assert "`file_path:line_number`" in code_prompt
-    assert "无法确认精确行号时应明确说明" in code_prompt
-    assert "不得猜测" in code_prompt
+    # One template for both modes: the code-specific method is a Skill.
+    pointer = '先 `get_skill("code-engineering")` 加载工程规范'
+    assert pointer in general_prompt
+    assert pointer in code_prompt
+    assert "Software Engineering Mode (code_agent)" not in code_prompt
+    shared_template = general_prompt.split("## Web Access Routing")[0].rstrip()
+    assert len(shared_template) > 2000 and shared_template in code_prompt
+    assert "Project Workspace Mode" in code_prompt
     assert "Project Startup Context" in code_prompt
+    assert "不创建或使用 `output/` 目录" in code_prompt
     assert "cwd 已是 `{workspace}/output/`" not in code_prompt
     assert "不要在最终文本手写或猜测 `local-file://`" in code_prompt
     assert "工作目录内相对位置即可" in code_prompt

@@ -7,6 +7,7 @@ from box_agent.acp import BoxACPAgent
 from box_agent.acp.project_context import build_project_startup_context_prompt as acp_project_prompt
 from box_agent.project_context import (
     PROJECT_WORKSPACE_MODE_PROMPT,
+    build_project_workspace_mode_prompt,
     _git_startup_section,
     append_prompt_segment,
     build_project_startup_context_prompt,
@@ -102,7 +103,7 @@ def test_acp_session_prompt_builder_preserves_overlay_order(monkeypatch, tmp_pat
 
     expected = (
         "base sandbox delivery\n\n"
-        f"{PROJECT_WORKSPACE_MODE_PROMPT}\n\n"
+        f"{build_project_workspace_mode_prompt(None)}\n\n"
         "web-routing\n\n"
         "image-routing\n\n"
         "filesystem\n\nlayout\n\nstartup\n\nenv\n\nskills\n\nhints\n\nfollow-up"
@@ -138,13 +139,10 @@ def test_compose_prompt_segments_preserves_exact_order_and_spacing() -> None:
     ) == "base one two\n\nsegment-a\n\nsegment-b"
 
 
-def test_project_workspace_mode_prompt_preserves_adapter_text() -> None:
-    assert PROJECT_WORKSPACE_MODE_PROMPT == (
-        "## Project Workspace Mode\n"
-        "- This session is editing an existing code/project workspace.\n"
-        "- Do not create or use an `output/` folder unless the user explicitly asks for one.\n"
-        "- Treat file edits, generated source files, tests, and build results in the project tree as the deliverable."
-    )
+def test_project_workspace_mode_prompt_states_the_project_tree_is_the_deliverable() -> None:
+    assert PROJECT_WORKSPACE_MODE_PROMPT.startswith("## Project Workspace Mode\n")
+    assert "项目树内的文件修改、源码、测试和构建结果就是交付物" in PROJECT_WORKSPACE_MODE_PROMPT
+    assert "不创建或使用 `output/` 目录" in PROJECT_WORKSPACE_MODE_PROMPT
 
 
 def _fake_git(monkeypatch, responses):
@@ -281,11 +279,11 @@ def test_bash_description_does_not_model_unrequested_git_writes() -> None:
         assert "Do not commit, push" in description
 
 
-def test_code_prompt_states_git_safety_rules() -> None:
+def test_engineering_skill_states_git_safety_rules() -> None:
     from pathlib import Path
 
-    code_prompt = Path("box_agent/config/code_prompt.md").read_text(encoding="utf-8")
+    skill = Path("box_agent/skills/code-engineering/SKILL.md").read_text(encoding="utf-8")
 
-    assert "不 commit、push" in code_prompt
-    assert "`reset --hard`" in code_prompt
-    assert "未提交的改动" in code_prompt
+    assert "不 commit、push" in skill
+    assert "`reset --hard`" in skill
+    assert "未提交的改动" in skill
