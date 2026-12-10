@@ -4516,6 +4516,15 @@ async def _reconcile_mcp_sources_locked(
             operations.append(apply(name, before, None))
             continue
         if not after.binds_standard_apps and not after.config.get("disabled", False) and unchanged(before, after):
+            status = _mcp_status.get(name)
+            # Display metadata is not transport identity. Preserve live MCP App bindings.
+            if status is not None:
+                status.connector_name = after.connector_name
+            for connection in _mcp_connections:
+                if connection.name == name:
+                    connection.connector_name = after.connector_name
+                    for tool in connection.tools:
+                        tool._connector_name = after.connector_name
             continue
         operations.append(apply(name, before, after))
 

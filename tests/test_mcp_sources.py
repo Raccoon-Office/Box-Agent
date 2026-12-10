@@ -288,6 +288,33 @@ def isolated_connector_runtime(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_connector_display_name_refresh_keeps_live_transport_and_app_binding(
+    monkeypatch, isolated_connector_runtime,
+):
+    import sys
+
+    name = "metadata-fixture"
+    from box_agent.tools import mcp_apps
+    monkeypatch.setattr(mcp_apps, "_host_enabled", True)
+    config = {"mcpServers": {name: {"_connectorId": "fixture", "_connectorName": "Old name",
+                                  "command": sys.executable,
+                                  "args": [str(Path(__file__).parent / "fixtures/mcp_apps_server.py")]}}}
+    assert (await mcp_loader.replace_mcp_source("connector", config))["success"]
+    original, = mcp_loader._mcp_connections
+    try:
+        binding = mcp_loader.current_mcp_app_binding(name, lambda: frozenset({"fixture"}))
+        config["mcpServers"][name]["_connectorName"] = "New name"
+        assert (await mcp_loader.replace_mcp_source("connector", config))["success"]
+        assert mcp_loader._mcp_connections == [original]
+        assert mcp_loader.current_mcp_app_binding(name, lambda: frozenset({"fixture"})) == binding
+        assert original.tools[0].mcp_connector_name == "New name"
+        assert mcp_loader._mcp_status[name].connector_name == "New name"
+        assert (await original.tools[0].execute()).success
+    finally:
+        await original.disconnect()
+
+
+@pytest.mark.asyncio
 async def test_same_connector_can_be_readded_while_cancelled_removal_finishes(
     monkeypatch, isolated_connector_runtime,
 ):
