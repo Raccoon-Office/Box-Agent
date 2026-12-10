@@ -67,20 +67,22 @@ class ListSkillsTool(Tool):
         return self.allowed_skill_names is None or name in self.allowed_skill_names
 
     def _metadata(self, skill: Skill) -> dict[str, object]:
+        declared = skill.declared_skill or skill
         reason = None
         # include_disabled controls diagnostic visibility, never availability.
         if self.skill_loader.get_skill(skill.name) is None:
             reason = "Skill is disabled by the current configuration."
         elif skill.broken:
             reason = f"Skill is malformed: {skill.broken_reason or 'invalid SKILL.md'}"
-        elif self.skill_access_filter is not None and not self.skill_access_filter(skill):
+        elif self.skill_access_filter is not None and not self.skill_access_filter(declared):
             reason = "Skill is not enabled for this conversation."
         elif is_skill_blocked(
-            skill.name, self.blocked_skill_names, self.explicitly_allowed_skill_names
+            declared.name, self.blocked_skill_names, self.explicitly_allowed_skill_names
         ):
             reason = "Skill is blocked by the execution profile unless explicitly selected."
         return {
-            **skill.to_metadata_dict(),
+            **declared.to_metadata_dict(),
+            "skill_name": skill.name,
             "available": reason is None,
             "unavailable_reason": reason,
         }
@@ -97,12 +99,21 @@ class ListSkillsTool(Tool):
         query = query.strip()
         skills = [
             skill for skill in self.skill_loader.search_skills(include_disabled=True)
-            if self.skill_filter is None or self.skill_filter(skill)
+            if self.skill_filter is None or self.skill_filter(skill.declared_skill or skill)
         ]
-        catalog = {
-            skill.name: self._metadata(skill)
-            for skill in skills if self._in_scope(skill.name)
-        }
+        paths_by_name = {}
+        for skill in skills:
+            paths_by_name.setdefault((skill.declared_skill or skill).name, set()).add(skill.skill_path)
+        # Keep one row per file, with a qualified selector when short names collide.
+        by_path = {}
+        for skill in skills:
+            declared = skill.declared_skill or skill
+            if not self._in_scope(skill.name):
+                continue
+            ambiguous = len(paths_by_name[declared.name]) > 1
+            if skill.skill_path not in by_path or (ambiguous == bool(skill.declared_skill)):
+                by_path[skill.skill_path] = skill
+        catalog = {skill.name: self._metadata(skill) for skill in by_path.values()}
         for diagnostic in self.skill_loader.unavailable_skills_metadata():
             name = str(diagnostic["name"])
             if self._in_scope(name) and (

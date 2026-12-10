@@ -229,6 +229,7 @@ class Skill:
     broken_reason: Optional[str] = None
     instruction_digest: Optional[str] = None
     _plugin_path: Path | None = field(default=None, repr=False, compare=False)
+    declared_skill: Optional["Skill"] = field(default=None, repr=False, compare=False)
 
     @property
     def user_visible(self) -> bool:
@@ -1190,6 +1191,7 @@ class SkillLoader:
     def _discover_skills(self) -> List[Skill]:
         loaded: Dict[str, Skill] = {}
         all_skills: Dict[str, Skill] = {}
+        connector_names: dict[str, dict[Path, Skill]] = {}
         sources = [
             replace(entry, bound_skill_paths=dict(entry.bound_skill_paths), unavailable_skills={})
             for entry in self._sources
@@ -1310,6 +1312,20 @@ class SkillLoader:
                     reserved_override_count += 1
                     continue
 
+                if skill.source == "connector":
+                    # Take ownership from the install root even if a nested Skill
+                    # directory is itself named "connector-...".
+                    location = skill_file.absolute()
+                    root = entry.directory.absolute()
+                    for parent in (root, root.parent / "skill-versions"):
+                        if location.is_relative_to(parent):
+                            directory = location.relative_to(parent).parts[0]
+                            if directory.startswith("connector-"):
+                                skill.owner_id = directory.removeprefix("connector-")
+                            break
+                if skill.source == "connector":
+                    selector = f"connector:{skill.owner_id or ''}:{skill.name}"
+                    connector_names.setdefault(selector, {})[skill_file] = skill
                 all_skills[skill.name] = skill
                 if bound_package_skill:
                     selected_bound_names.add(skill.name)
@@ -1327,6 +1343,17 @@ class SkillLoader:
             # backward compatibility with older tests/debug code that may read it.
             entry.signature = signature
             entry.last_mtime = max((mtime for _, mtime, _ in entry.signature), default=0) / 1_000_000_000
+
+        # Qualified names remain stable when a package publishes a new immutable version.
+        for name, files in connector_names.items():
+            for path, skill in files.items():
+                selector = name
+                if len(files) > 1 or selector in all_skills:
+                    selector += "#" + sha256(str(path).encode()).hexdigest()[:16]
+                qualified = replace(skill, name=selector, declared_skill=skill)
+                all_skills[selector] = qualified
+                if not skill.disabled and skill.name not in disabled_skill_names:
+                    loaded[selector] = qualified
 
         if self._market_skill_bindings:
             from .skillhub_install_tool import is_installed_market_skill
@@ -1413,6 +1440,11 @@ class SkillLoader:
         """
         if entry.directory == self._standard_plugin_skills:
             return projected_skill_files(entry.directory)
+        if entry.source == "connector":
+            try:
+                return self._connector_skill_files(entry.directory)
+            except (OSError, RuntimeError):
+                return []
         if (
             entry.source == "builtin"
             and entry.manifest_names is not None
@@ -1431,6 +1463,55 @@ class SkillLoader:
         except OSError as exc:
             _warn(f"⚠️  Could not finish scanning skill source {entry.directory}: {exc}.")
         return paths
+
+    @staticmethod
+    def _connector_skill_files(root: Path) -> List[Path]:
+        """Resolve the desktop's active receipts without walking inactive version trees."""
+        files: List[Path] = []
+        managed: set[Path] = set()
+        base = root.resolve(strict=True)
+        receipts = root / ".installations"
+        if receipts.resolve() != base / ".installations":
+            return []
+        for receipt in receipts.glob("*.json"):
+            connector_id = receipt.stem
+            if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", connector_id):
+                continue
+            directory = f"connector-{connector_id}"
+            managed.add(root / directory)
+            try:
+                if receipt.is_symlink():
+                    continue
+                record = json.loads(receipt.read_bytes())
+                if not isinstance(record, dict) or record.get("connectorId") != connector_id:
+                    continue
+                entries = [item for item in record.get("entries", [])
+                           if isinstance(item, dict) and item.get("scope") == "connector"]
+                if len(entries) != 1 or entries[0].get("directory") != directory:
+                    continue
+                revision = entries[0].get("revision")
+                if revision is None:
+                    selected = base / directory
+                elif isinstance(revision, str) and re.fullmatch(
+                    r"v-[a-zA-Z0-9._-]{1,32}-[a-f0-9]{32}(?:-[a-f0-9-]{36})?", revision
+                ):
+                    selected = base.parent / "skill-versions" / directory / revision
+                else:
+                    continue
+                if selected.resolve(strict=True) == selected:
+                    files.extend(p for p in selected.rglob("SKILL.md") if p.resolve() == p)
+            except (OSError, ValueError, TypeError, RuntimeError):
+                # A damaged or concurrently removed receipt must not reactivate a retired copy.
+                continue
+        # Pre-receipt connector installations and manually provided connector sources.
+        for child in root.iterdir():
+            if child.name.startswith(".") or child in managed or child.resolve() != base / child.name:
+                continue
+            if child.is_dir():
+                files.extend(child.rglob("SKILL.md"))
+            elif child.name == "SKILL.md":
+                files.append(child)
+        return files
 
     @staticmethod
     def _is_skill_file(path: Path) -> bool:
@@ -1781,7 +1862,7 @@ class SkillLoader:
         scored: List[Tuple[int, Skill]] = []
         for skill in skill_pool.values():
             try:
-                name_overlap = len(query_tokens & _tokenize(skill.name))
+                name_overlap = len(query_tokens & _tokenize((skill.declared_skill or skill).name))
                 if skill.broken:
                     # Diagnostics must not match unrelated query words.
                     score = name_overlap * 5
@@ -1799,7 +1880,10 @@ class SkillLoader:
                 continue
             if score > 0:
                 scored.append((score, skill))
-        scored.sort(key=lambda item: (-item[0], item[1].name))
+        scored.sort(key=lambda item: (
+            -item[0], (item[1].declared_skill or item[1]).name,
+            bool(item[1].declared_skill), item[1].name,
+        ))
         return [skill for _, skill in scored]
 
     def filter_by_query(
