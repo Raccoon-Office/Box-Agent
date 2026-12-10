@@ -1,0 +1,68 @@
+# HyperFrames 工程与渲染
+
+## 先选运行环境
+
+小浣熊提供托管的 HyperFrames 时，读取会话里的 `hyperframes-video` 技能，沿用宿主的模板、Node.js、浏览器和 FFmpeg。已有工程仍要核对本轮视觉与素材要求。新建时可以从 `HYPERFRAMES_TEMPLATE_DIR` 复制模板。该变量已经指向模板根目录。
+
+在项目目录内使用宿主包装器。根据当前镜头选帧率和输出路径。
+
+```sh
+"$BOX_AGENT_NODE" "$HYPERFRAMES_RUNNER_PATH" inspect .
+"$BOX_AGENT_NODE" "$HYPERFRAMES_RUNNER_PATH" render . --strict --fps 30 --quality high --output ./film.mp4
+"${HYPERFRAMES_FFPROBE_PATH:-ffprobe}" -v error -count_frames -select_streams v:0 -show_entries stream=width,height,avg_frame_rate,duration,nb_read_frames -of json ./film.mp4
+"${HYPERFRAMES_FFMPEG_PATH:-ffmpeg}" -v error -xerror -i ./film.mp4 -f null -
+```
+
+按包装器返回的 `final_output` 找实际成片。托管工具不可用时，按宿主规则处理具体故障。独立环境已有可用 HyperFrames 时，沿用工程固定的版本和浏览器，使用该版本支持的项目检查和严格渲染命令。交给用户的工程记录可用的工具版本，字体、图片、脚本、音频用项目相对路径，第三方素材按许可分发。
+
+## 一个可以定位到任意帧的入口
+
+下例为 2 秒横屏片段。把时长、画幅、图层替换为任务所需，保持根合成、媒体加载和时间轴约定。示例用模板里的 GSAP 和当前任务的 `assets/subject.png`。
+
+```html
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>HyperFrames 片段</title>
+  <script src="./vendor/gsap.min.js"></script>
+  <style>
+    body { margin: 0; }
+    #main { position: relative; width: 1280px; height: 720px; overflow: hidden; background: #17232e; }
+    #subject {
+      position: absolute; left: 50%; top: 50%; translate: -50% -50%;
+      max-width: 60%; max-height: 90%;
+    }
+  </style>
+</head>
+<body>
+  <main id="main" data-composition-id="main" data-start="0"
+    data-width="1280" data-height="720" data-duration="2" data-fps="30">
+    <img id="subject" class="clip" src="./assets/subject.png" alt=""
+      data-start="0" data-duration="2" data-track-index="0">
+  </main>
+  <script>
+    const timeline = gsap.timeline({ paused: true });
+    timeline.fromTo("#subject", { x: -48, opacity: 0 }, {
+      x: 0, opacity: 1, duration: 0.6, ease: "power2.out", immediateRender: false
+    }, 0);
+    timeline.to({}, { duration: 2 }, 0);
+    window.__timelines = window.__timelines || {};
+    window.__timelines.main = timeline;
+    window.hyperframesReady = Promise.all([
+      document.fonts.ready,
+      ...Array.from(document.images, image => image.decode())
+    ]);
+    window.seekHyperframes = async time => { timeline.pause(time); };
+  </script>
+</body>
+</html>
+```
+
+同一个时间点应始终得到同一帧。使用暂停的时间轴和绝对时序，程序化姿态按时间求值。图片、字体、视频等素材按实际路径载入并等它们就绪。图片在 CSS、SVG 或 Canvas 里引用时也要纳入加载检查。独立图层可以直接放进合成，结构复杂的镜头可以做成子合成再排进根时间轴。音视频片段用 HyperFrames 的开始时间、时长和轨道属性来安排。
+
+## 看实际导出的画面
+
+从预览挑一个关键风格帧，从草稿挑运动发生前、中、后的三帧。对照需求先看主体、光线和构图，再查时序。出最终片后，重新从最终 MP4 抽帧，核对版式和中文字幕。严格检查、解码和视觉核对都完成后再交付。发现错色、素材缺失或画面偏离参考时，改对应的素材和合成后复看。用能回答问题的关键帧就够了。
+
+将可编辑工程解压到新目录，核对入口、引用路径和素材。有条件时用解压后的副本导出。工程里留源码、可分发字体、素材、参数与运行说明。最终视频可在工程 ZIP 之外单独交付。
