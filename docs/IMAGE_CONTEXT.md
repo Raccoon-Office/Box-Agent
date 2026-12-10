@@ -3,8 +3,8 @@
 The CLI, ACP and Python Agent use the same image policy. OpenAI and Anthropic
 requests can contain up to 30,000,000 bytes of serialized UTF-8 JSON, including
 messages, tool definitions, image data and provider framing. A lower configured
-gateway limit also applies. With no explicit retention limits, the number of
-images and elapsed inference rounds do not trigger eviction. Explicit
+gateway limit also applies. The default policy for previously seen native
+inspections limits which pixels are sent again, as described below. Explicit
 `agent.image_context.keep_rounds` and `max_encoded_bytes` settings still enforce
 their round and encoded-image-byte limits, including configurations created
 before this change. Neither limit is set by default. Administrators can remove
@@ -59,6 +59,16 @@ is later overwritten. Reading the same path again creates a new message with
 its own question and snapshot. Both versions can appear together in a model
 request.
 
+A native inspection can keep its pixels for one more model round after the
+first accepted response confirms delivery. Previously seen inspection images
+have a shared budget of 2,000,000 Base64 bytes for that round. The batch is
+represented by stable text at its original position when it exceeds this
+budget or passes that round. The text keeps the original question and identifies the
+earlier image so the model can re-read it when visual detail is needed. The
+image references and snapshots remain in the session archive. Retries and
+summaries do not advance the first delivery round. User uploads, video frames,
+and other tool images follow their existing retention policy.
+
 Legacy native inspection overlays also stay after their original complete tool
 batch. Private occurrence IDs survive message copies, budget rewrites and
 Session Log replay. Reused call IDs cannot move an image to a newer step; an
@@ -99,7 +109,11 @@ CUA operation.
 `inspect_images` reads local PNG, JPEG, and WebP files. It decodes WebP as PNG
 in memory for both native and proxy inspection, preserving transparency and
 leaving the source file intact. Animated WebP is inspected using its first
-frame.
+frame. For a broad look at a photo or artwork, the caller can set
+`overview=true`. The tool uses a JPEG viewing copy when an opaque PNG can be
+encoded at the same prepared dimensions with fewer bytes. The inspection
+archive stores the exact view used by the model. For fine text, screenshots,
+line art, or pixel details, use the default image input.
 
 Without an explicit legacy strategy, `inspect_images` checks the current
 main-model capability on every invocation:

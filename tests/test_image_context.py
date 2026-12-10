@@ -355,6 +355,58 @@ async def test_discarded_requests_and_retries_do_not_consume_image_round(tmp_pat
     log.close()
 
 
+@pytest.mark.asyncio
+async def test_seen_native_inspection_becomes_a_stable_reference_across_recovery(tmp_path):
+    class LocalWork(Tool):
+        name = "local_work"
+        description = "Continue working from the earlier inspection."
+        parameters = {"type": "object", "properties": {"step": {"type": "integer"}}}
+
+        async def execute(self, step):
+            return ToolResult(success=True, content=f"Completed step {step}.")
+
+    wallpaper = tmp_path / "wallpaper.png"
+    wallpaper.write_bytes(base64.b64decode(image_block()["data"]))
+    inspection = call("inspect_images")
+    inspection.function.arguments = {"image_paths": [wallpaper.name], "question": "What color is it?"}
+    work = [call("local_work", index) for index in (2, 3)]
+    for index, item in enumerate(work, 1):
+        item.function.arguments = {"step": index}
+    logs = tmp_path / "sessions"
+    with closing(SessionLog.create(logs, session_id="native-retention", cwd=tmp_path)) as log:
+        llm = RecordingLLM([inspection, "stale", *work, "The wallpaper was red."], log)
+        tool = ImageInspectionTool(llm, workspace_dir=str(tmp_path), native_supported=True)
+        agent = make_agent(tmp_path, llm, log, tools=[tool, LocalWork()])
+        agent.add_user_message("Inspect and continue.", image_content=[image_block("blue")])
+        await run(agent)
+
+        assert [len(image_blocks(request)) for request in llm.requests] == [1, 2, 2, 2, 1]
+        last_ref = next(m for m in llm.requests[-1] if m.name == "inspect_images" and m.role == "user")
+        assert "What color is it?" in str(last_ref.content)
+        assert str(wallpaper) in str(last_ref.content)
+        assert not image_blocks([last_ref])
+        ref = next(r for r in log.replay().images if r.get("toolName") == "inspect_images")
+        assert ref["delivered"] and not ref["evicted"]
+        assert ref["firstDeliveredRound"] == 2
+        assert (log.path.parent / ref["contentRef"]).read_bytes() == wallpaper.read_bytes()
+        assert any(any(b.get("type") == "input_image_reference" for b in message.content)
+                   for message in log.replay().messages
+                   if message.name == "inspect_images" and isinstance(message.content, list))
+
+    reread = call("inspect_images", 4)
+    reread.function.arguments = {"image_paths": [wallpaper.name], "question": "Confirm the detail."}
+    with closing(SessionLog.open(logs, session_id="native-retention", cwd=tmp_path)) as log:
+        llm = RecordingLLM([reread, "Confirmed."], log)
+        tool = ImageInspectionTool(llm, workspace_dir=str(tmp_path), native_supported=True)
+        agent = make_agent(tmp_path, llm, log, tools=[tool])
+        agent.add_user_message("Check the wallpaper again.")
+        await run(agent)
+        assert [len(image_blocks(request)) for request in llm.requests] == [1, 2]
+        for request in llm.requests:
+            restored_ref = next(m for m in request if m.name == "inspect_images" and m.role == "user")
+            assert restored_ref.content == last_ref.content
+
+
 @pytest.mark.parametrize("source", ["user_upload", "image_inspect", "cua"])
 def test_occurrences_share_file_but_are_independently_charged_oldest_first(tmp_path, source):
     block = image_block()
