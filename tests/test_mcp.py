@@ -211,6 +211,7 @@ async def test_streamable_http_mcp1_passes_transport_configuration(monkeypatch):
         timeout=0,
         sse_read_timeout=0,
         auth=None,
+        httpx_client_factory=None,
     ):
         captured.update(
             url=url,
@@ -218,6 +219,7 @@ async def test_streamable_http_mcp1_passes_transport_configuration(monkeypatch):
             timeout=timeout,
             sse_read_timeout=sse_read_timeout,
             auth=auth,
+            httpx_client_factory=httpx_client_factory,
         )
         yield ("read", "write", lambda: None)
 
@@ -237,6 +239,7 @@ async def test_streamable_http_mcp1_passes_transport_configuration(monkeypatch):
     finally:
         await conn.exit_stack.aclose()
 
+    assert callable(captured.pop("httpx_client_factory"))
     assert captured == {
         "url": "https://example.com/mcp",
         "headers": {"X-Test": "one"},

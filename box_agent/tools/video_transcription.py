@@ -18,6 +18,8 @@ from uuid import uuid4
 
 from websockets.asyncio.client import connect
 
+from box_agent.network_tls import websocket_tls_options
+
 from .base import ToolInvocationRejected, check_tool_cancellation
 
 
@@ -158,7 +160,8 @@ async def transcribe_pcm(
     async def exchange() -> dict[str, Any]:
         async with connect(config.url, additional_headers=config.headers(),
                            compression=None, open_timeout=15, close_timeout=5,
-                           max_size=_MAX_RESPONSE_BYTES) as socket:
+                           max_size=_MAX_RESPONSE_BYTES,
+                           **websocket_tls_options(config.url)) as socket:
             await socket.send(_packet(json.dumps({
                 "user": {"uid": "box-agent-read-video"},
                 "audio": {"format": "pcm", "codec": "raw", "rate": 16000,

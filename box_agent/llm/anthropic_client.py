@@ -9,8 +9,10 @@ from time import monotonic
 from typing import Any
 
 import anthropic
+from anthropic._constants import DEFAULT_CONNECTION_LIMITS
 
 from ..auth import is_private_service_url
+from ..network_tls import async_http_client, build_ssl_context
 from ..retry import RetryConfig, StreamInterrupted, async_retry, is_retryable_stream_error
 from ..schema import FunctionCall, LLMResponse, Message, StreamEvent, TokenUsage, ToolCall
 from ..tools.argument_limits import (
@@ -157,14 +159,18 @@ class AnthropicClient(LLMClientBase):
         self.max_request_body_bytes = min(max_request_body_bytes or MAX_IMAGE_CONTEXT_BODY_BYTES,
                                           MAX_IMAGE_CONTEXT_BODY_BYTES)
 
+        private_service = is_private_service_url(api_base)
         # Initialize Anthropic async client
         self.client = anthropic.AsyncAnthropic(
             base_url=api_base,
             api_key=api_key,
             timeout=timeout,
             http_client=(
-                anthropic.DefaultAsyncHttpxClient(follow_redirects=False)
-                if is_private_service_url(api_base) else None
+                async_http_client(
+                    factory=anthropic.DefaultAsyncHttpxClient, follow_redirects=not private_service,
+                    limits=DEFAULT_CONNECTION_LIMITS,
+                )
+                if private_service or build_ssl_context() is not None else None
             ),
         )
 

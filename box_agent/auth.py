@@ -17,6 +17,7 @@ from uuid import uuid4
 
 import httpx
 
+from box_agent.network_tls import async_http_client
 from box_agent.user_paths import configured_box_agent_home, state_path
 
 AUTH_TOKEN_ENV_VARS = (
@@ -393,7 +394,7 @@ async def refresh_hosted_auth_token_if_needed(
 
         binding_key = (asyncio.get_running_loop(), path.resolve())
         owns_client = http_client is None
-        client = http_client or httpx.AsyncClient(timeout=AUTH_REFRESH_TIMEOUT_SECONDS)
+        client = http_client or async_http_client(timeout=AUTH_REFRESH_TIMEOUT_SECONDS)
         try:
             response = await client.post(
                 refresh_url,

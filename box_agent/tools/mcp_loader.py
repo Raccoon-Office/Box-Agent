@@ -101,6 +101,7 @@ from box_agent.auth import (
 )
 from box_agent.client_info import should_attach_client_headers
 from box_agent.config import MCPConfig
+from box_agent.network_tls import async_http_client, build_ssl_context
 
 from .base import Tool, ToolInvocationContext, ToolResult
 from .browser_runtime_scope import (
@@ -718,7 +719,7 @@ async def _ask_server_to_exit(port: int, timeout: float = 2.0) -> bool:
     """Use upstream's ``/killkillkill`` endpoint; returns True when it answered."""
     url = f"http://{_MULTIPLEX_LOOPBACK_HOST}:{port}/killkillkill"
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with async_http_client(timeout=timeout) as client:
             response = await client.get(url)
     except Exception:  # noqa: BLE001
         return False
@@ -1677,13 +1678,25 @@ class MCPTool(Tool):
                     ) from error
 
 
+def _mcp_http_client(
+    headers: dict[str, str] | None = None,
+    timeout: httpx.Timeout | None = None,
+    auth: httpx.Auth | None = None,
+) -> httpx.AsyncClient:
+    if build_ssl_context() is None:
+        return create_mcp_http_client(headers=headers, timeout=timeout, auth=auth)
+    return async_http_client(
+        headers=headers, timeout=timeout if timeout is not None else httpx.Timeout(30.0),
+        auth=auth, follow_redirects=True,
+    )
+
+
 def _private_mcp_http_client(
     headers: dict[str, str] | None = None,
     timeout: httpx.Timeout | None = None,
     auth: httpx.Auth | None = None,
 ) -> httpx.AsyncClient:
     """Keep every private MCP request within the configured service boundary."""
-    from mcp.shared._httpx_utils import create_mcp_http_client
 
     async def check_url(request: httpx.Request) -> None:
         # SSE endpoint events can change the POST URL without an HTTP redirect.
@@ -1692,7 +1705,7 @@ def _private_mcp_http_client(
                 "MCP request is outside the private service boundary", request=request
             )
 
-    client = create_mcp_http_client(headers=headers, timeout=timeout, auth=auth)
+    client = _mcp_http_client(headers=headers, timeout=timeout, auth=auth)
     client.follow_redirects = False
     client.event_hooks["request"].append(check_url)
     return client
@@ -1727,7 +1740,7 @@ async def _attach_mcp_session_header(request) -> None:
 
 
 def _session_mcp_http_client(**kwargs):
-    client = create_mcp_http_client(**kwargs)
+    client = _mcp_http_client(**kwargs)
     client.event_hooks.setdefault("request", []).append(_attach_mcp_session_header)
     return client
 
@@ -1737,6 +1750,8 @@ def _mcp_http_client_options(url: str | None) -> dict:
         return {"httpx_client_factory": _private_mcp_http_client}
     if _should_attach_mcp_session_header(url or ""):
         return {"httpx_client_factory": _session_mcp_http_client}
+    if build_ssl_context() is not None:
+        return {"httpx_client_factory": _mcp_http_client}
     return {}
 
 

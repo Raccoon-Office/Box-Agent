@@ -11,6 +11,8 @@ import sys
 import tarfile
 import time
 import urllib.request
+
+from box_agent.network_tls import build_ssl_context
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -1036,7 +1038,7 @@ def _download_url(url: str, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".tmp")
     try:
-        with urllib.request.urlopen(url, timeout=120) as response, tmp.open("wb") as f:
+        with urllib.request.urlopen(url, timeout=120, context=build_ssl_context()) as response, tmp.open("wb") as f:
             shutil.copyfileobj(response, f)
         os.replace(tmp, dest)
     finally:
