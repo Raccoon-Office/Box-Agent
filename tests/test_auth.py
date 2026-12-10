@@ -21,8 +21,10 @@ from box_agent.auth import (
     HostedAuthRefreshError,
     HostedAuthRequiredError,
     bearer_auth_headers,
+    bind_hosted_auth,
     ensure_hosted_auth_ready,
     read_auth_token_file,
+    read_hosted_auth_snapshot,
     refresh_hosted_auth_token_if_needed,
     resolve_auth_token,
     should_attach_auth_header,
@@ -245,6 +247,66 @@ async def test_refresh_hosted_auth_token_deduplicates_concurrent_requests(
 
     assert results == [next_access_token, next_access_token]
     assert request_count == 1
+
+
+@pytest.mark.asyncio
+async def test_refresh_of_switched_account_does_not_carry_forward_earlier_approval(
+    tmp_path: Path,
+) -> None:
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({
+        "access_token": "first-access", "refresh_token": "first-refresh", "office_identity": "same-team",
+    }), encoding="utf-8")
+    approved_auth = bind_hosted_auth(auth_file)
+    auth_file.write_text(json.dumps({
+        "access_token": "second-access", "refresh_token": "second-refresh", "office_identity": "same-team",
+    }), encoding="utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content) == {"refresh_token": "second-refresh"}
+        return httpx.Response(200, json={"data": {"access_token": "second-access-renewed"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        assert await refresh_hosted_auth_token_if_needed(
+            "https://xiaohuanxiong.com", auth_file, force=True, http_client=client,
+        ) == "second-access-renewed"
+
+    with pytest.raises(HostedAuthRequiredError, match="登录账号或组织已变更"):
+        approved_auth.require_unchanged(read_hosted_auth_snapshot(auth_file))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("release_binding", [False, True], ids=["no-binding", "binding-released"])
+async def test_ordinary_refresh_preserves_account_switched_during_request(
+    tmp_path: Path, release_binding: bool,
+) -> None:
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({
+        "access_token": "first-access", "refresh_token": "first-refresh", "office_identity": "same-team",
+    }), encoding="utf-8")
+    switched_state = {
+        "access_token": "second-access", "refresh_token": "second-refresh", "office_identity": "same-team",
+    }
+    binding = bind_hosted_auth(auth_file) if release_binding else None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal binding
+        assert json.loads(request.content) == {"refresh_token": "first-refresh"}
+        assert (binding is not None) == release_binding
+        auth_file.write_text(json.dumps(switched_state), encoding="utf-8")
+        binding = None
+        return httpx.Response(200, json={"data": {
+            "access_token": "first-access-renewed", "refresh_token": "first-refresh-renewed",
+        }})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(HostedAuthRequiredError, match="登录账号或组织已变更"):
+            await refresh_hosted_auth_token_if_needed(
+                "https://xiaohuanxiong.com", auth_file, force=True, http_client=client,
+            )
+
+    assert json.loads(auth_file.read_text(encoding="utf-8")) == switched_state
+    assert not list(tmp_path.glob(".auth.json.*.tmp"))
 
 
 @pytest.mark.asyncio

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -15,7 +16,7 @@ from typing import Any
 from ...events import AgentEvent, ArtifactEvent, LLMActivityEvent, ToolCallResult, ToolCallStart
 from ...artifact_publication import apply_delivery_policy
 from ..chat_references import ChatReferences
-from ...kernel.hook_types import HookContext, ResultText, copy_data
+from ...kernel.hook_types import HookContext, ResultText, ResultTextResolution, copy_data
 from ...loop_guards import (
     FINAL_SUMMARY_EXCLUDED_TOOLS,
     delegated_tool_call_budget_wrapup_text,
@@ -37,6 +38,7 @@ from ..file_change_receipts import persist_file_change
 from ..delegated_budget import DelegatedBudget, current_budgets
 from ..bash_tool import BashTool
 from ..file_tools import WriteTool
+from ..image_generation_tool import GenerateImageTool
 from ..browser_result_adapter import (
     _prepare_browser_snapshot_output, _prepare_browser_screenshot_output,
     _persist_browser_snapshot_output, _persist_browser_screenshot_output,
@@ -294,9 +296,11 @@ class DefaultToolEngine:
             self._recovery, call.name, call.arguments, context.workspace_dir,
         )
 
-    async def _start_call(self, call: ToolCallRecord, prepared: PreparedTools,
-                          control: ToolStepControl, summary: ToolStepSummary,
-                          search: SearchBatch) -> AsyncIterator[AgentEvent]:
+    async def _start_call(
+        self, call: ToolCallRecord, prepared: PreparedTools,
+        control: ToolStepControl, summary: ToolStepSummary, search: SearchBatch,
+        *, allow_hosted_image_approval: bool = False,
+    ) -> AsyncIterator[AgentEvent]:
         context = self._context
         path_error = self._prepare_paths(call)
         intent_error = context.policy_error(call.name, call.arguments)
@@ -361,10 +365,15 @@ class DefaultToolEngine:
         if call.allowed and call.target is not None:
             # Hooks can add interactive capabilities to an otherwise parallel call.
             # Reclassify before dispatch using the final, validated arguments.
-            if call.parallel and call.target.invocation_may_require_user_input(call.arguments):
+            if (call.parallel and not allow_hosted_image_approval
+                    and call.target.invocation_may_require_user_input(call.arguments)):
                 call.parallel = False
             await run_session_write(context.session_log, context.record_call, call, control.step)
         call.started_at = perf_counter()
+        if not allow_hosted_image_approval:
+            self._trace_call_request(call, control.step)
+
+    def _trace_call_request(self, call: ToolCallRecord, step: int) -> None:
         trace = {
             "tool_name": call.name, "tool_id": call.tool_id, "server_name": call.server_name,
             "arguments": call.arguments, "allowed_to_execute": call.allowed,
@@ -372,7 +381,7 @@ class DefaultToolEngine:
         }
         if call.parallel:
             trace["parallel"] = True
-        emit_session_trace("tool.request", turn_id=context.turn_id, step=control.step,
+        emit_session_trace("tool.request", turn_id=self._context.turn_id, step=step,
                            tool_call_id=call.call_id, data=trace)
 
     def _hook_context(self, call: ToolCallRecord, step: int, event: str, **payload: Any) -> HookContext:
@@ -448,10 +457,12 @@ class DefaultToolEngine:
             allow_render_check=(before is not None and after is not None and not changed and not intermediate),
         )
 
-    async def _finish_call(self, call: ToolCallRecord, result: ToolResult,
-                           prepared: PreparedTools, control: ToolStepControl,
-                           summary: ToolStepSummary, search: SearchBatch,
-                           emitted_paths: set) -> AsyncIterator[AgentEvent]:
+    async def _finish_call(
+        self, call: ToolCallRecord, result: ToolResult,
+        prepared: PreparedTools, control: ToolStepControl,
+        summary: ToolStepSummary, search: SearchBatch, emitted_paths: set,
+        *, skip_result_hooks: bool = False, preserve_result_on_cancel: bool = False,
+    ) -> AsyncIterator[AgentEvent]:
         context = self._context
         self._log_result(call, result)
         if not result.success and result.permission_request:
@@ -545,19 +556,44 @@ class DefaultToolEngine:
                 summary.completed_turn_ending_tool = call.name
         content, error = result.content, result.error
         text_resolution = None
-        if context.hook_dispatch is not None:
-            text_resolution = await context.hook_dispatch.after_tool(
-                self._hook_context(
-                    call, control.step, "tool.after_execution", executed=call.executed,
-                    success=result.success, user_visible=call.user_visible,
-                ), ResultText(content, error),
+        result_control = context.run_control if preserve_result_on_cancel else None
+
+        def result_hook_scope():
+            task = asyncio.current_task()
+            if result_control is None or result_control.cancelled or task is None:
+                return nullcontext()
+            # Interrupt a waiting hook while the batch still owns result recording.
+            return result_control.own_invocations(lambda: result_control.cancel_task(task, result_control))
+
+        hooks_interrupted = preserve_result_on_cancel and context.is_cancelled()
+        if not skip_result_hooks and not hooks_interrupted:
+            try:
+                with result_hook_scope():
+                    if context.hook_dispatch is not None:
+                        text_resolution = await context.hook_dispatch.after_tool(
+                            self._hook_context(
+                                call, control.step, "tool.after_execution", executed=call.executed,
+                                success=result.success, user_visible=call.user_visible,
+                            ), ResultText(content, error),
+                        )
+                    elif context.hooks.hooks and call.user_visible:
+                        content, error = await context.hooks.fire_tool_result(
+                            tool_call_id=call.call_id, tool_name=call.name, success=result.success,
+                            content=content, error=error,
+                        )
+            except asyncio.CancelledError:
+                if not preserve_result_on_cancel or not context.is_cancelled():
+                    raise
+                hooks_interrupted = True
+        if not skip_result_hooks and hooks_interrupted:
+            # Record the execution outcome without publishing text the hook did not clear.
+            cancelled_text = (
+                ResultText("Image generated before cancellation.") if result.success
+                else ResultText("", "Tool result processing was cancelled.")
             )
+            text_resolution = ResultTextResolution(cancelled_text, suppressed=True, modified=True)
+        if text_resolution is not None:
             content, error = text_resolution.text.content, text_resolution.text.error
-        elif context.hooks.hooks and call.user_visible:
-            content, error = await context.hooks.fire_tool_result(
-                tool_call_id=call.call_id, tool_name=call.name, success=result.success,
-                content=content, error=error,
-            )
         hook_text_modified = bool(text_resolution and text_resolution.modified)
         outcome = await run_session_write(context.session_log, process_tool_result, ToolResultPipelineInput(
             messages=context.messages, tool_call_id=call.call_id, tool_name=call.name,
@@ -580,14 +616,19 @@ class DefaultToolEngine:
             self._tool_exposure.record_search_result(call.call_id, result.content)
         self._search.record_result(outcome, search)
         if context.hook_dispatch is not None and not context.is_cancelled():
-            await context.hook_dispatch.observe(self._hook_context(
-                call, control.step, "tool.finished", executed=call.executed,
-                success=result.success, user_visible=call.user_visible,
-                content=outcome.visible_content, error=outcome.visible_error,
-                suppressed=bool(text_resolution and text_resolution.suppressed),
-                hook_source=text_resolution.source if text_resolution else None,
-                hook_rejection=call.hook_rejection,
-            ))
+            try:
+                with result_hook_scope():
+                    await context.hook_dispatch.observe(self._hook_context(
+                        call, control.step, "tool.finished", executed=call.executed,
+                        success=result.success, user_visible=call.user_visible,
+                        content=outcome.visible_content, error=outcome.visible_error,
+                        suppressed=bool(text_resolution and text_resolution.suppressed),
+                        hook_source=text_resolution.source if text_resolution else None,
+                        hook_rejection=call.hook_rejection,
+                    ))
+            except asyncio.CancelledError:
+                if not preserve_result_on_cancel or not context.is_cancelled():
+                    raise
         artifacts = []
         after = None
         temporary = (result.raw_output or {}).get("temporary") is True
@@ -673,6 +714,16 @@ class DefaultToolEngine:
             finally:
                 self._active_calls = None
 
+    @staticmethod
+    def _parallel_hosted_image_tool(calls: list[ToolCallRecord]) -> GenerateImageTool | None:
+        tool = calls[0].target if len(calls) > 1 else None
+        if not isinstance(tool, GenerateImageTool) or not tool.parallel_safe or tool.ends_turn_on_success:
+            return None
+        if any(call.target is not tool or _model_history_placeholder_argument(call.name, call.arguments)
+               for call in calls):
+            return None
+        return tool if tool.can_parallelize_hosted_batch([call.arguments for call in calls]) else None
+
     async def _execute_calls(self, prepared: PreparedTools, calls: list[ToolCall],
                              control: ToolStepControl) -> AsyncIterator[AgentEvent | ToolStepSummary]:
         context = self._context
@@ -708,15 +759,18 @@ class DefaultToolEngine:
                 unique.append(call)
         if duplicates:
             _log.info("tool/dedupe skipped=%d unique=%d", len(duplicates), len(unique))
+        hosted_image_tool = self._parallel_hosted_image_tool(unique)
         turn_boundary = any(
             getattr(call.target, "ends_turn_on_success", False)
             or (call.target is not None and call.target.invocation_may_require_user_input(call.arguments))
             for call in unique
         )
+        allow_hosted_image_approval = hosted_image_tool is not None
+        can_parallelize = not turn_boundary or allow_hosted_image_approval
         search_batch = self._options.web_search_concurrency > 1 and all(call.name == "web_search" for call in unique)
         serial, parallel = [], []
         for call in unique:
-            call.parallel = not turn_boundary and not _model_history_placeholder_argument(call.name, call.arguments) and (
+            call.parallel = can_parallelize and not _model_history_placeholder_argument(call.name, call.arguments) and (
                 call.target is not None and (
                     (call.name == "web_search" and search_batch) or getattr(call.target, "parallel_safe", False)
                 )
@@ -724,20 +778,34 @@ class DefaultToolEngine:
             (parallel if call.parallel else serial).append(call)
         outcomes: dict[str, bool] = {}
 
-        async def finish_serial(call: ToolCallRecord) -> AsyncIterator[AgentEvent]:
-            # A reclassified call can wait for a preceding parallel batch. Take
-            # its artifact snapshot only once that batch has actually finished.
-            if (self._options.artifact_detection_enabled and call.allowed
-                    and call.user_visible and context.workspace_dir):
-                call.before_files = _snapshot_workspace_signatures(context.workspace_dir)
-            result = ToolResult(success=False, content="", error="Tool execution interrupted — no result returned.")
-            async with aclosing(self._scheduler.invoke_serial(self._request(call, prepared))) as records:
-                async for record in records:
-                    if isinstance(record, ToolInvocationCompleted):
-                        result = record.result
-                    else:
-                        yield self._event(record, control.step)
-            async with aclosing(self._finish_call(call, result, prepared, control, summary, search, set())) as events:
+        async def finish_serial(
+            call: ToolCallRecord, *, cancelled_before_invocation: bool = False,
+        ) -> AsyncIterator[AgentEvent]:
+            if cancelled_before_invocation:
+                result = ToolResult(success=False, error="Tool execution cancelled before invocation.")
+            else:
+                # A reclassified call can wait for a preceding parallel batch.
+                if (self._options.artifact_detection_enabled and call.allowed
+                        and call.user_visible and context.workspace_dir):
+                    call.before_files = _snapshot_workspace_signatures(context.workspace_dir)
+                result = ToolResult(success=False, error="Tool execution interrupted — no result returned.")
+                async with aclosing(self._scheduler.invoke_serial(self._request(call, prepared))) as records:
+                    async for record in records:
+                        if isinstance(record, ToolInvocationCompleted):
+                            result = record.result
+                        else:
+                            yield self._event(record, control.step)
+            skip_result_hooks = cancelled_before_invocation
+            if not cancelled_before_invocation and (
+                allow_hosted_image_approval and context.is_cancelled() and not result.success
+            ):
+                # Finish with a safe cancellation message if result hooks can no longer run.
+                result = ToolResult(success=False, error="Tool execution cancelled before completion.")
+                skip_result_hooks = True
+            async with aclosing(self._finish_call(
+                call, result, prepared, control, summary, search, set(), skip_result_hooks=skip_result_hooks,
+                preserve_result_on_cancel=allow_hosted_image_approval,
+            )) as events:
                 async for event in events:
                     if isinstance(event, ToolCallResult):
                         outcomes[call.call_id] = event.success
@@ -752,53 +820,79 @@ class DefaultToolEngine:
             if context.is_cancelled():
                 return
         serial_after_hooks = []
+        prestarted_serial_count = 0
         if parallel:
             before = (_snapshot_workspace_signatures(context.workspace_dir)
                       if self._options.artifact_detection_enabled and context.workspace_dir else None)
             for index, call in enumerate(parallel):
-                async for event in self._start_call(call, prepared, control, summary, search):
+                async for event in self._start_call(
+                    call, prepared, control, summary, search,
+                    allow_hosted_image_approval=allow_hosted_image_approval,
+                ):
                     yield event
                 if not call.parallel:
                     # Keep the prepared prefix parallel. This call has already
                     # run its Hook; leave later calls unstarted until it finishes.
                     serial_after_hooks = parallel[index:]
+                    prestarted_serial_count = 1
                     parallel = parallel[:index]
                     break
+            if hosted_image_tool is not None and not hosted_image_tool.can_parallelize_hosted_batch(
+                [call.arguments for call in parallel if call.allowed],
+            ):
+                # A Hook can introduce a shared file or change the approval path.
+                serial_after_hooks, parallel = parallel, []
+                prestarted_serial_count = len(serial_after_hooks)
+                for call in serial_after_hooks:
+                    call.parallel = False
+                # These calls were recorded as parallel and are still buffered.
+                await run_session_write(context.session_log, context.flush_calls)
+            if allow_hosted_image_approval:
+                for call in parallel or serial_after_hooks:
+                    self._trace_call_request(call, control.step)
         if parallel:
             await run_session_write(context.session_log, context.flush_calls)
             results = {}
-            async with aclosing(self._scheduler.invoke_parallel([self._request(call, prepared) for call in parallel])) as records:
-                async for record in records:
-                    if isinstance(record, ToolBatchCompleted):
-                        results = {outcome.call_id: outcome.result for outcome in record.outcomes}
-                    else:
-                        yield self._event(record, control.step)
             emitted = set()
             artifact_results = {}
             observed_paths = {}
             after = None
-            # The first parallel batch finishes before the permission UI opens;
-            # follow-up permission chains retain input order and no batch timer.
-            for call in parallel:
-                result = results.get(call.call_id, ToolResult(
-                    success=False, content="", error="Tool execution interrupted — no result returned.",
-                ))
-                call_artifacts = []
-                async with aclosing(self._finish_call(call, result, prepared, control, summary, search, emitted)) as events:
-                    async for event in events:
-                        if isinstance(event, ToolCallResult):
-                            outcomes[call.call_id] = event.success
-                            if call.user_visible and not (event.raw_output or {}).get("temporary"):
-                                artifact_results[call.call_id] = (
-                                    event.content,
-                                    call.artifact_evidence_files,
-                                    call.artifact_evidence_text,
-                                    call.name,
-                                    call_artifacts,
-                                )
-                        elif isinstance(event, ArtifactEvent):
-                            call_artifacts.append(event)
-                        yield event
+            async with aclosing(self._scheduler.invoke_parallel(
+                [self._request(call, prepared) for call in parallel],
+                wait_for_host_approval=allow_hosted_image_approval,
+            )) as records:
+                async for record in records:
+                    if isinstance(record, ToolBatchCompleted):
+                        results = {outcome.call_id: outcome.result for outcome in record.outcomes}
+                        if allow_hosted_image_approval:
+                            # Keep scheduler cancellation ownership until every image has a result record.
+                            break
+                    else:
+                        yield self._event(record, control.step)
+                # Keep the input order when committing results and building history.
+                for call in parallel:
+                    result = results.get(call.call_id, ToolResult(
+                        success=False, content="", error="Tool execution interrupted — no result returned.",
+                    ))
+                    call_artifacts = []
+                    async with aclosing(self._finish_call(
+                        call, result, prepared, control, summary, search, emitted,
+                        preserve_result_on_cancel=allow_hosted_image_approval,
+                    )) as events:
+                        async for event in events:
+                            if isinstance(event, ToolCallResult):
+                                outcomes[call.call_id] = event.success
+                                if call.user_visible and not (event.raw_output or {}).get("temporary"):
+                                    artifact_results[call.call_id] = (
+                                        event.content,
+                                        call.artifact_evidence_files,
+                                        call.artifact_evidence_text,
+                                        call.name,
+                                        call_artifacts,
+                                    )
+                            elif isinstance(event, ArtifactEvent):
+                                call_artifacts.append(event)
+                            yield event
             if self._options.artifact_detection_enabled and context.workspace_dir:
                 after = _snapshot_workspace_signatures(context.workspace_dir)
                 for call_id, (content, evidence_files, evidence_text, tool_name, call_artifacts) in artifact_results.items():
@@ -843,15 +937,18 @@ class DefaultToolEngine:
             if context.is_cancelled():
                 return
         for index, call in enumerate(serial_after_hooks):
+            cancelled = context.is_cancelled()
             call.parallel = False
-            if index:
+            if index >= prestarted_serial_count:
+                if cancelled:
+                    break
                 async for event in self._start_call(call, prepared, control, summary, search):
                     yield event
-            async with aclosing(finish_serial(call)) as events:
+            async with aclosing(finish_serial(call, cancelled_before_invocation=cancelled)) as events:
                 async for event in events:
                     yield event
-            if context.is_cancelled():
-                return
+        if context.is_cancelled():
+            return
         for duplicate, source in duplicates:
             duplicate_events = await run_session_write(
                 context.session_log, self._finish_duplicate, duplicate, source,

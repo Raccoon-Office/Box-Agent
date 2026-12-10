@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -9,18 +10,24 @@ import math
 import mimetypes
 import os
 import re
+from collections.abc import Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping
+from unicodedata import normalize
 from urllib.parse import urlsplit, urlunsplit
+from weakref import WeakValueDictionary
 
 import httpx
 
 from box_agent.artifact_publication import delivery_scope, write_metadata
 from box_agent.auth import (
+    HostedAuthBinding,
     HostedAuthRequiredError,
     HostedAuthSnapshot,
     _xiaohuanxiong_refresh_url,
     bearer_auth_headers,
+    bind_hosted_auth,
     ensure_hosted_auth_ready,
     is_private_service_url,
     read_hosted_auth_snapshot,
@@ -48,6 +55,8 @@ _API_KEY_ENV = ("BOX_AGENT_IMAGE_GENERATION_API_KEY", "BOX_AGENT_IMAGE_GEN_API_K
 _TIMEOUT_ENV = "BOX_AGENT_IMAGE_GENERATION_TIMEOUT"
 _MAX_DIM_ENV = "BOX_AGENT_IMAGE_MAX_DIM"
 _DEFAULT_TIMEOUT = 120.0
+_MAX_HOSTED_REQUESTS = 3
+_hosted_request_slots: WeakValueDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakValueDictionary()
 _MIN_IMAGE_DIMENSION = 1024
 _DEFAULT_MAX_IMAGE_DIMENSION = 1024
 _MIN_OPENAI_IMAGE_PIXELS = _MIN_IMAGE_DIMENSION * _MIN_IMAGE_DIMENSION
@@ -102,6 +111,19 @@ _NO_SERVICE_SWITCH = (
     " Do not switch to Seko or another image service unless the user explicitly selected it "
     "for this image task; a rejected or failed request must not be routed around."
 )
+
+
+def _hosted_image_slots() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    slots = _hosted_request_slots.get(loop)
+    if slots is None:
+        slots = asyncio.Semaphore(_MAX_HOSTED_REQUESTS)
+        _hosted_request_slots[loop] = slots
+    return slots
+
+
+def _comparison_path(path: Path) -> Path:
+    return Path(normalize("NFC", str(path.resolve())).casefold())
 
 
 def _is_large_image_service(endpoint: str | None, model: str | None) -> bool:
@@ -469,6 +491,38 @@ class GenerateImageTool(Tool):
         endpoint = _derive_edit_endpoint(self.endpoint) if editing else self.endpoint
         return confirmation.get() is not None and self._requires_billing(endpoint)
 
+    def can_parallelize_hosted_batch(self, calls: Sequence[dict[str, Any]]) -> bool:
+        """Only share a batch when no call needs another call's files or file access grant."""
+        outputs: set[Path] = set()
+        references: set[Path] = set()
+        try:
+            for arguments in calls:
+                if not self.invocation_may_require_user_input(arguments):
+                    return False
+                output = self._resolve_output_path(arguments["output_path"])
+                if self._check_write_permission(output) is not None:
+                    return False
+                destinations = {self._ensure_extension(output, mime) for mime in _MIME_EXTENSIONS}
+                paths = {_comparison_path(path) for path in destinations}
+                if outputs & paths:
+                    return False
+                outputs.update(paths)
+                for destination in destinations:
+                    if destination.exists() and destination.stat().st_nlink > 1:
+                        return False
+
+                for reference in arguments.get("reference_images") or ():
+                    references.add(_comparison_path(self._resolve_readable_path(reference)))
+                    relative = Path(reference).expanduser()
+                    if not relative.is_absolute():
+                        # This candidate can take precedence over the current workspace reference.
+                        references.add(_comparison_path(self.output_dir / relative))
+        except (KeyError, TypeError, ValueError, OSError, RuntimeError):
+            return False
+        return not (outputs & references) and all(
+            outputs.isdisjoint(path.parents) for path in outputs
+        )
+
     @property
     def name(self) -> str:
         return "generate_image"
@@ -658,9 +712,13 @@ class GenerateImageTool(Tool):
                 except ValueError as exc:
                     return ToolResult(success=False, error=str(exc))
             endpoint = _derive_edit_endpoint(self.endpoint) if edit_requested else self.endpoint
+            has_host_confirmation = confirmation.get() is not None
             approved_auth = None
             if self._requires_billing(endpoint):
-                approved_auth = read_hosted_auth_snapshot(self.auth_file)
+                approved_auth = (
+                    bind_hosted_auth(self.auth_file) if has_host_confirmation
+                    else read_hosted_auth_snapshot(self.auth_file)
+                )
                 approved = await confirm_billing("image_generation")
                 if not approved:
                     return ToolResult(
@@ -675,24 +733,26 @@ class GenerateImageTool(Tool):
                             + _NO_SERVICE_SWITCH
                         ),
                     )
-            check_tool_cancellation()
-            if edit_requested:
-                image_bytes, mime_type = await self._request_image_edit(
-                    prompt=prompt,
-                    size=size,
-                    style=style,
-                    negative_prompt=negative_prompt,
-                    reference_paths=reference_paths,
-                    approved_auth=approved_auth,
-                )
-            else:
-                image_bytes, mime_type = await self._request_image(
-                    prompt=prompt,
-                    size=size,
-                    style=style,
-                    negative_prompt=negative_prompt,
-                    approved_auth=approved_auth,
-                )
+            slots = _hosted_image_slots() if approved_auth is not None and has_host_confirmation else nullcontext()
+            async with slots:
+                check_tool_cancellation()
+                if edit_requested:
+                    image_bytes, mime_type = await self._request_image_edit(
+                        prompt=prompt,
+                        size=size,
+                        style=style,
+                        negative_prompt=negative_prompt,
+                        reference_paths=reference_paths,
+                        approved_auth=approved_auth,
+                    )
+                else:
+                    image_bytes, mime_type = await self._request_image(
+                        prompt=prompt,
+                        size=size,
+                        style=style,
+                        negative_prompt=negative_prompt,
+                        approved_auth=approved_auth,
+                    )
 
             target = self._ensure_extension(target, mime_type)
             if publish_artifact is None:
@@ -862,8 +922,9 @@ class GenerateImageTool(Tool):
         return path
 
     async def _request_headers(
-        self, endpoint: str | None = None, *, approved_auth: HostedAuthSnapshot | None = None,
-    ) -> tuple[dict[str, str | bytes], HostedAuthSnapshot | None]:
+        self, endpoint: str | None = None, *,
+        approved_auth: HostedAuthSnapshot | HostedAuthBinding | None = None,
+    ) -> tuple[dict[str, str | bytes], HostedAuthSnapshot | HostedAuthBinding | None]:
         endpoint = endpoint or self.endpoint
         headers = {
             "Accept": "application/json, image/*",
@@ -880,7 +941,9 @@ class GenerateImageTool(Tool):
         else:
             token = ""
         current = read_hosted_auth_snapshot(self.auth_file)
-        if approved_auth is not None and (
+        if isinstance(approved_auth, HostedAuthBinding):
+            approved_auth.require_unchanged(current)
+        elif approved_auth is not None and (
             current.office_identity != approved_auth.office_identity
             or current.request_token != token
         ):
@@ -889,6 +952,8 @@ class GenerateImageTool(Tool):
         if org_code:
             headers["X-Org-Code"] = org_code
         headers = bearer_auth_headers(token, headers, url=endpoint)
+        if hosted and isinstance(approved_auth, HostedAuthBinding):
+            return headers, approved_auth
         return headers, current if hosted else None
 
     @staticmethod
@@ -897,9 +962,13 @@ class GenerateImageTool(Tool):
 
     async def _send_with_hosted_auth_retry(
         self, client: httpx.AsyncClient, request: httpx.Request,
-        auth: HostedAuthSnapshot | None,
+        auth: HostedAuthSnapshot | HostedAuthBinding | None,
     ) -> httpx.Response:
         url = str(request.url)
+        if isinstance(auth, HostedAuthBinding):
+            binding, auth = auth, auth.snapshot
+        else:
+            binding = None
         can_retry = auth is not None and bool(auth.token) and bool(_xiaohuanxiong_refresh_url(url))
         if can_retry:
             # Buffer multipart bodies so an edit can be replayed exactly once.
@@ -907,7 +976,14 @@ class GenerateImageTool(Tool):
         for attempt in range(2):
             check_tool_cancellation()
             if auth is not None:
-                auth.require_unchanged(read_hosted_auth_snapshot(self.auth_file))
+                current = read_hosted_auth_snapshot(self.auth_file)
+                if binding is not None:
+                    binding.require_unchanged(current)
+                    auth = current
+                    if auth.request_token:
+                        request.headers["Authorization"] = f"Bearer {auth.request_token}"
+                else:
+                    auth.require_unchanged(current)
             # 私有请求不能通过重定向把令牌或图片内容发送到信任范围之外。
             response = await client.send(
                 request, follow_redirects=not is_private_service_url(url),
@@ -933,7 +1009,7 @@ class GenerateImageTool(Tool):
             check_tool_cancellation()
             token = await refresh_hosted_auth_token_if_needed(
                 url, self.auth_file, force=True,
-                rejected_token=auth.token, expected_auth=auth,
+                rejected_token=auth.token, expected_auth=binding or auth,
             )
             current = read_hosted_auth_snapshot(self.auth_file)
             if current.token != token or current.office_identity != auth.office_identity:
@@ -1026,7 +1102,7 @@ class GenerateImageTool(Tool):
         size: str,
         style: str | None,
         negative_prompt: str | None,
-        approved_auth: HostedAuthSnapshot | None = None,
+        approved_auth: HostedAuthSnapshot | HostedAuthBinding | None = None,
     ) -> tuple[bytes, str]:
         payload: dict[str, Any] = {
             "model": self.model,
@@ -1077,7 +1153,7 @@ class GenerateImageTool(Tool):
         style: str | None,
         negative_prompt: str | None,
         reference_paths: list[Path],
-        approved_auth: HostedAuthSnapshot | None = None,
+        approved_auth: HostedAuthSnapshot | HostedAuthBinding | None = None,
     ) -> tuple[bytes, str]:
         files: list[tuple[str, tuple[str, bytes, str]]] = []
         file_log_entries: list[dict[str, Any]] = []

@@ -167,7 +167,7 @@ def _refresh_lock(auth_file: Path) -> asyncio.Lock:
     return locks.setdefault(str(auth_file.resolve()), asyncio.Lock())
 
 
-def _write_auth_state(path: Path, data: Mapping[str, Any]) -> None:
+def _write_auth_state(path: Path, data: Mapping[str, Any], *, previous_auth: HostedAuthSnapshot) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
     try:
@@ -176,6 +176,8 @@ def _write_auth_state(path: Path, data: Mapping[str, Any]) -> None:
             encoding="utf-8",
         )
         os.chmod(temp_path, 0o600)
+        # The desktop can switch accounts while a refresh response is in flight.
+        previous_auth.require_unchanged(read_hosted_auth_snapshot(path))
         os.replace(temp_path, path)
     finally:
         try:
@@ -226,6 +228,21 @@ class HostedAuthSnapshot:
             raise HostedAuthRequiredError("登录账号或组织已变更，请重新发起操作")
 
 
+@dataclass
+class HostedAuthBinding:
+    """An active authorization that follows a verified refresh of its credentials."""
+
+    snapshot: HostedAuthSnapshot
+
+    def require_unchanged(self, current: HostedAuthSnapshot) -> None:
+        self.snapshot.require_unchanged(current)
+
+
+_hosted_auth_bindings: weakref.WeakValueDictionary[
+    tuple[asyncio.AbstractEventLoop, Path], HostedAuthBinding
+] = weakref.WeakValueDictionary()
+
+
 def _hosted_auth_snapshot(data: Mapping[str, Any]) -> HostedAuthSnapshot:
     token = _auth_token_from_state(data)
     return HostedAuthSnapshot(
@@ -242,6 +259,20 @@ def read_hosted_auth_snapshot(auth_file: str | Path | None) -> HostedAuthSnapsho
     return _hosted_auth_snapshot(data)
 
 
+def bind_hosted_auth(auth_file: str | Path | None) -> HostedAuthBinding:
+    """Share proved credential rotations while hosted invocations are still active."""
+    path, data = _read_auth_state(auth_file)
+    snapshot = _hosted_auth_snapshot(data)
+    if path is None:
+        return HostedAuthBinding(snapshot)
+    key = (asyncio.get_running_loop(), path.resolve())
+    binding = _hosted_auth_bindings.get(key)
+    if binding is None or binding.snapshot != snapshot:
+        binding = HostedAuthBinding(snapshot)
+        _hosted_auth_bindings[key] = binding
+    return binding
+
+
 def read_auth_org_code(auth_file: str | Path | None) -> str:
     """Read the current desktop team identity; personal sessions have no org."""
     return read_hosted_auth_snapshot(auth_file).org_code
@@ -254,7 +285,7 @@ async def ensure_hosted_auth_ready(
     explicit_token: str = "",
     now: int | None = None,
     http_client: httpx.AsyncClient | None = None,
-    expected_auth: HostedAuthSnapshot | None = None,
+    expected_auth: HostedAuthSnapshot | HostedAuthBinding | None = None,
 ) -> str:
     """Fail fast when a hosted xiaohuanxiong request has nothing to authenticate with.
 
@@ -305,7 +336,7 @@ async def refresh_hosted_auth_token_if_needed(
     http_client: httpx.AsyncClient | None = None,
     force: bool = False,
     rejected_token: str | None = None,
-    expected_auth: HostedAuthSnapshot | None = None,
+    expected_auth: HostedAuthSnapshot | HostedAuthBinding | None = None,
 ) -> str:
     """Refresh a near-expiry xiaohuanxiong.com login token and return it.
 
@@ -313,8 +344,10 @@ async def refresh_hosted_auth_token_if_needed(
     an ``exp`` inside the five-minute refresh window activates the refresh flow.
     Pass ``force=True`` to refresh even when the local JWT has not expired yet
     (e.g. after the provider rejected the token with 401 / 200003).
-    With an expected snapshot, reject credentials replaced while waiting for
-    the lock or while the refresh request is in flight.
+    An expected snapshot is checked before and after waiting for the lock.
+    Before writing new credentials, verify the login used for the refresh is
+    still current. Active bindings follow that verified refresh, including
+    one started by another caller.
     """
     refresh_url = _xiaohuanxiong_refresh_url(api_base)
     path, state = _read_auth_state(auth_file)
@@ -337,9 +370,10 @@ async def refresh_hosted_auth_token_if_needed(
     async with _refresh_lock(path):
         # Another request may have refreshed the shared auth file while waiting.
         _, state = _read_auth_state(path)
+        previous_auth = _hosted_auth_snapshot(state)
         if expected_auth is not None:
-            expected_auth.require_unchanged(_hosted_auth_snapshot(state))
-        current_token = _auth_token_from_state(state)
+            expected_auth.require_unchanged(previous_auth)
+        current_token = previous_auth.token
         if force and current_token and current_token != rejected_token:
             return current_token
         expiry = _jwt_expiry(current_token)
@@ -351,12 +385,13 @@ async def refresh_hosted_auth_token_if_needed(
         ):
             return current_token
 
-        refresh_token = _coerce_token(state.get("refresh_token"))
+        refresh_token = previous_auth.refresh_token
         if not refresh_token:
             if force:
                 raise HostedAuthRequiredError("登录态已过期，请重新登录")
             return current_token
 
+        binding_key = (asyncio.get_running_loop(), path.resolve())
         owns_client = http_client is None
         client = http_client or httpx.AsyncClient(timeout=AUTH_REFRESH_TIMEOUT_SECONDS)
         try:
@@ -407,9 +442,13 @@ async def refresh_hosted_auth_token_if_needed(
         next_state["access_token"] = next_access_token
         if next_refresh_token:
             next_state["refresh_token"] = next_refresh_token
-        if expected_auth is not None:
-            expected_auth.require_unchanged(read_hosted_auth_snapshot(path))
-        _write_auth_state(path, next_state)
+        _write_auth_state(path, next_state, previous_auth=previous_auth)
+        active_binding = _hosted_auth_bindings.get(binding_key)
+        refreshed_auth = _hosted_auth_snapshot(next_state)
+        # Carry forward only authorizations that match the login this refresh used.
+        for binding in (active_binding, expected_auth):
+            if isinstance(binding, HostedAuthBinding) and binding.snapshot == previous_auth:
+                binding.snapshot = refreshed_auth
         return next_access_token
 
 
