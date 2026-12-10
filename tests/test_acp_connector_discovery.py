@@ -377,16 +377,22 @@ class RecommendationLLM(DoneLLM):
             yield StreamEvent(type="finish", finish_reason="stop")
             return
         schemas = [tool if isinstance(tool, dict) else tool.to_openai_schema() for tool in tools]
-        assert {"search_connectors", "suggest_connectors"} <= {
+        assert not {"search_connectors", "suggest_connectors"} & {
             schema["function"]["name"] for schema in schemas
         }
         if messages[-1].role == "user":
-            name, arguments = "search_connectors", {"queries": ["会议"]}
+            name, arguments = "tool_search", {"tool_names": ["search_connectors", "suggest_connectors"]}
         else:
             payload = json.loads(messages[-1].content)
-            name, arguments = "suggest_connectors", {
-                "search_id": payload["search_id"],
-                "connector_ids": ["tmeet", "other-meeting"],
+            schema_result = next(message for message in reversed(messages)
+                                 if message.role == "tool" and message.name == "tool_search")
+            refs = {item["name"]: item["tool_ref"] for item in json.loads(schema_result.content)["activated"]}
+            target = "search_connectors" if "activated" in payload else "suggest_connectors"
+            target_args = {"queries": ["会议"]} if target == "search_connectors" else {
+                "search_id": payload["search_id"], "connector_ids": ["tmeet", "other-meeting"],
+            }
+            name, arguments = "call_tool", {
+                "tool_ref": refs[target], "arguments_json": json.dumps(target_args),
             }
         yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[ToolCall(
             id=name, type="function", function=FunctionCall(name=name, arguments=arguments),

@@ -45,7 +45,7 @@ def make():
 
 
 @pytest.mark.asyncio
-async def test_initial_deferred_directory_is_scoped_and_keeps_request_schema_stable():
+async def test_deferred_tools_remain_scoped_without_purposes_in_request_schema():
     catalog, manager, search, engine = make()
     remote = Remote()
     catalog.replace_server("crm", [remote])
@@ -58,7 +58,7 @@ async def test_initial_deferred_directory_is_scoped_and_keeps_request_schema_sta
     visible = lambda name: name != "memory_write" and (name != "memory_search" or allowed["value"])
     before = engine.prepare_tools(is_tool_visible=visible)
     description = next(tool.description for tool in before.definitions if tool.name == "tool_search")
-    assert "memory_search: Purpose of memory_search" in description
+    assert "memory_search: Purpose of memory_search" not in description
     assert "memory_read:" not in description and "memory_write:" not in description
     assert "remote_lookup:" not in description
     result = await search.execute(tool_names=["memory_search"])
@@ -71,19 +71,15 @@ async def test_initial_deferred_directory_is_scoped_and_keeps_request_schema_sta
 
 
 @pytest.mark.asyncio
-async def test_tools_omitted_from_bounded_directory_remain_exactly_searchable(monkeypatch):
-    from box_agent.tools import mcp_tool_search
-
-    monkeypatch.setattr(mcp_tool_search, "_TOOL_CATALOG_BUDGET_CHARS", 190)
+async def test_deferred_tools_remain_exactly_searchable_without_directory():
     _, _, search, engine = make()
     for name in ("memory_search", "memory_write"):
         tool = BrowserTool()
         tool.name, tool.description = name, "purpose " * 100
         engine._tools[name] = tool
     engine.prepare_tools(is_tool_visible=lambda name: name != BrowserTool.name)
-    assert "memory_search:" in search.description
+    assert "memory_search:" not in search.description
     assert "memory_write:" not in search.description
-    assert "1 more local tools are searchable" in search.description
     result = await search.execute(tool_names=["memory_write"])
     found = json.loads(result.content)["activated"]
     assert len(found) == 1 and found[0]["name"] == "memory_write"

@@ -99,8 +99,8 @@ async def test_recommendation_tools_are_discovered_then_routed_and_end_turn(tmp_
     definitions = {schema["name"]: schema for schema in model.requests[0]}
     assert "search_connectors" not in definitions and "suggest_connectors" not in definitions
     description = definitions["tool_search"]["description"]
-    assert "search_connectors: Search the desktop connector directory" in description
-    assert "suggest_connectors: Show one desktop card" in description
+    assert "search_connectors:" not in description
+    assert "suggest_connectors:" not in description
     assert "tool_names" in description and "arguments_json" in description
     receipts = [event.raw_output for event in events
                 if isinstance(getattr(event, "raw_output", None), dict)

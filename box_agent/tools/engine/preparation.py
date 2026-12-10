@@ -60,13 +60,6 @@ def prepare_tools(
                 and (tool.name not in V2_DISCOVERABLE_LOCAL_NAMES or getattr(tool, "_model_exposure_direct", False))
                 and tool.name not in _BROWSER_CONTEXT_TOOLS
             }
-            if tool_exposure._search_tool is not None:
-                tool_exposure._search_tool.set_deferred_local_directory(
-                    tool for name, tool in candidates_by_name.items()
-                    if name not in direct_tools and getattr(tool, "mcp_tool_id", None) is None
-                    and tool_exposure.is_model_tool_allowed(tool)
-                    and (is_tool_visible is None or is_tool_visible(tool))
-                )
             tool_exposure._stable_direct = {
                 name: (tool, ToolDefinitionView.from_tool(tool)) for name, tool in direct_tools.items()
             }
