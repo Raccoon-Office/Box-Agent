@@ -490,6 +490,9 @@ async def test_real_acp_waits_at_receipt_and_uses_fresh_selection_on_resume(
         })
         assert final.field_meta["runStatus"] == "completed"
         assert tool.calls == 1 and llm.step == 5
+        completed = [notification.model_dump(by_alias=True)["update"] for notification in conn.updates]
+        assert any(update.get("status") == "completed" and update.get("_meta", {}).get("server_name") == server
+                   for update in completed)
         final_request = llm.requests[-1]
         user_text = [message["content"] for message in final_request["messages"] if message["role"] == "user"]
         assert sum(task_text in str(content) for content in user_text) == 1

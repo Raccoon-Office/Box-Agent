@@ -7814,6 +7814,11 @@ class BoxACPAgent:
                             app_marker = self._mcp_apps.marker(state, tid)
                             if app_marker is not None:
                                 result_update.field_meta = {"mcpApp": app_marker}
+                            if server_name:
+                                result_update.field_meta = {
+                                    **(result_update.field_meta or {}),
+                                    "tool_name": tname, "server_name": server_name,
+                                }
                             if (tname == "mcp_app_followup" and ok and isinstance(raw_output, dict)
                                     and raw_output.get("type") == "mcp_app_followup"):
                                 result_update.field_meta = {
