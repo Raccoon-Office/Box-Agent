@@ -333,6 +333,9 @@ async def _create_summary(
     input_estimate: _SummaryInputEstimate | None = None,
     prefix_local_tokens: int | None = None,
     max_image_count: int | None = None,
+    reported_input_limit: int | None = None,
+    reported_window: int | None = None,
+    reported_limit_headroom: int = REQUEST_INPUT_HEADROOM_TOKENS,
 ) -> str:
     """Append one instruction to the exact history so provider KV cache survives."""
 
@@ -348,8 +351,21 @@ async def _create_summary(
     summary_llm = llm if client_is_capped else cap_auxiliary_client(llm, output_tokens)
     if input_estimate is None:
         input_estimate = _SummaryInputEstimate(summary_llm, calibration, require_snapshot=False)
-    window = model_context_window(summary_llm)
+    declared_window = model_context_window(summary_llm)
     supports_override = accepts_request_output_tokens(summary_llm)
+    # The session budget is a fallback for a client without a declared window.
+    input_limit = input_token_limit if declared_window is None else None
+    usable_window = None if declared_window is None else declared_window - REQUEST_INPUT_HEADROOM_TOKENS
+    if reported_window is not None:
+        cap = reported_window - reported_limit_headroom
+        usable_window = cap if usable_window is None else min(usable_window, cap)
+    if reported_input_limit is not None:
+        cap = reported_input_limit - reported_limit_headroom
+        input_limit = cap if input_limit is None else min(input_limit, cap)
+    if usable_window is not None:
+        minimum = min(SMALL_TASK_MAX_OUTPUT_TOKENS, output_tokens) if supports_override else output_tokens
+        cap = usable_window - minimum
+        input_limit = cap if input_limit is None else min(input_limit, cap)
     budget_tools = {tool.name: tool for tool in tools} if tools else None
     request_output = output_tokens
     summary_messages: list[Message] = []
@@ -373,30 +389,20 @@ async def _create_summary(
         else:
             summary_messages[instruction_index] = instruction
 
-        if window is None and input_token_limit is None:
-            break
         local_tokens = None
         if prefix_local_tokens is not None:
             local_tokens = prefix_local_tokens + _local_message_tokens(instruction, context_text_counter(input_estimate.llm))
         input_tokens, local_tokens = input_estimate.estimate(summary_messages, budget_tools, local_tokens=local_tokens)
-        if window is None:
-            assert input_token_limit is not None
-            input_limit = input_token_limit
-            overflow_message = "Summary request exceeds the safe input budget"
-        else:
-            minimum = min(SMALL_TASK_MAX_OUTPUT_TOKENS, output_tokens) if supports_override else output_tokens
-            input_limit = window - REQUEST_INPUT_HEADROOM_TOKENS - minimum
-            overflow_message = "Summary input leaves insufficient output room in the context window"
-        if input_tokens > input_limit:
+        if input_limit is not None and input_tokens > input_limit:
             # Without a projector, removing a group subtracts exactly its local cost.
             # A projector may change overlays after each cut and must run again.
             raise _SummaryInputBudgetExceeded(
-                overflow_message, input_limit,
+                "Summary request exceeds the safe input budget", input_limit,
                 local_tokens if summary_projector is None and max_image_count is None else None,
             )
-        if window is None:
+        if usable_window is None:
             break
-        room = window - input_tokens - REQUEST_INPUT_HEADROOM_TOKENS
+        room = usable_window - input_tokens
         if request_output <= room:
             break
         request_output = room
@@ -1491,6 +1497,8 @@ async def _maybe_summarize(
     summary_input: tuple[int, int] | None = None
     last_summary_request: list[Message] = []
     summary_image_count_limit = None
+    reported_input_limit = None
+    reported_window = None
 
     def record_summary_input(source: list[Message]) -> None:
         nonlocal summary_input, last_summary_request
@@ -1518,6 +1526,9 @@ async def _maybe_summarize(
                 on_request=record_summary_input, input_estimate=input_estimate,
                 prefix_local_tokens=prefix_local_tokens if summary_retries == 0 else None,
                 max_image_count=summary_image_count_limit,
+                reported_input_limit=reported_input_limit, reported_window=reported_window,
+                # The final independent attempt can use the reported hard limits directly.
+                reported_limit_headroom=0 if summary_path == "independent" else REQUEST_INPUT_HEADROOM_TOKENS,
             )
             if not summary.strip():
                 raise _SummaryOutputInvalid("summary provider returned empty content")
@@ -1534,8 +1545,13 @@ async def _maybe_summarize(
                 summary_retries += 1
                 continue
             input_overflow = local_overflow or details["category"] == "context_length"
-            if not local_overflow and input_overflow and type(actual := details.get("actualInputTokens")) is int:
-                input_estimate.record_reported_input(actual)
+            if not local_overflow and input_overflow:
+                if type(actual := details.get("actualInputTokens")) is int:
+                    input_estimate.record_reported_input(actual)
+                if type(cap := details.get("inputLimitTokens")) is int:
+                    reported_input_limit = min(reported_input_limit or cap, cap)
+                if type(window := details.get("contextWindowTokens")) is int:
+                    reported_window = min(reported_window or window, window)
             if not (input_overflow or isinstance(exc, (_SummaryOutputInvalid, _SummaryOutputTruncated))):
                 failure = ErrorEvent(
                     message=str(details["message"]), is_fatal=True, exception=exc,
