@@ -330,7 +330,7 @@ def _validate_external_payload(runtime_dir: Path) -> None:
 def _replace_exe_only_payload(runtime_dir: Path, target: Path) -> None:
     """Replace the versioned executable and resources together; retain stable tools."""
     _validate_external_payload(runtime_dir)
-    names = ("bin", "skills", "config", "manifest.json", "VERSION")
+    names = ("bin", "skills", "config", "assets", "manifest.json", "VERSION")
     target.parent.mkdir(parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix=".box-agent-payload-", dir=target.parent))
     preserve_backup = False

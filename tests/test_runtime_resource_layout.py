@@ -33,11 +33,18 @@ def source_tree(root: Path) -> Path:
         path = skills / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("fixture " + relative)
+    for relative in build_runtime._RUNTIME_ASSET_FILES:
+        path = root / "box_agent/assets" / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("fixture " + relative)
     return root
 
 
 def payload(root: Path, version: str) -> Path:
-    for relative in ("bin/box-agent-acp.exe", "skills/_manifest.json", "config/config-example.yaml"):
+    for relative in (
+        "bin/box-agent-acp.exe", "skills/_manifest.json", "config/config-example.yaml",
+        *(f"assets/{name}" for name in build_runtime._RUNTIME_ASSET_FILES),
+    ):
         file = root / relative
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(version)
@@ -66,6 +73,8 @@ def test_resource_copy_preserves_skill_assets_without_local_dependencies_or_cred
     assert copied["config/config-example.yaml"] == b"bundled config-example.yaml"
     assert copied["config/memory_block_default.md"] == b"bundled memory_block_default.md"
     assert copied["config/memory_block_memsense.md"] == b"bundled memory_block_memsense.md"
+    for name in build_runtime._RUNTIME_ASSET_FILES:
+        assert copied[f"assets/{name}"] == (project / "box_agent/assets" / name).read_bytes()
     assert (project / "box_agent/skills/example/node_modules/dependency/private.txt").is_file()
 
 
@@ -136,6 +145,8 @@ def test_runtime_assembly_keeps_config_and_skills_beside_bin(tmp_path, monkeypat
         names = handle.getnames()
     assert "box-agent-runtime/skills/example/scripts/helper.py" in names
     assert "box-agent-runtime/config/system_prompt.md" in names
+    assert "box-agent-runtime/assets/watermark/NotoSansSC-Regular.otf" in names
+    assert "box-agent-runtime/assets/watermark/NotoSansSC-OFL.txt" in names
     assert "box-agent-runtime/bin/_internal/box_agent/mcp_servers/native/panel_keyboard.swift" in names
     assert not any("node_modules" in name or "__pycache__" in name for name in names)
     assert not any("bin/_internal/box_agent/skills" in name or "bin/_internal/box_agent/config" in name for name in names)
@@ -185,6 +196,8 @@ def test_windows_exe_only_replaces_bin_and_resources_together_and_keeps_stable_t
     build_win_runtime._install_to(source, target, True)
 
     assert (target / "bin/box-agent-acp.exe").read_text() == "new"
+    for name in build_runtime._RUNTIME_ASSET_FILES:
+        assert (target / "assets" / name).read_text() == "new"
     assert (target / "skills/_manifest.json").read_text() == "new"
     assert (target / "config/config-example.yaml").read_text() == "new"
     assert not (target / "skills/stale.md").exists()
@@ -200,12 +213,12 @@ def test_windows_exe_only_publish_failure_restores_old_bin_resources_and_version
     before = files(target)
     rename = Path.rename
 
-    def fail_config(self, destination):
-        if self.name == "config" and self.parent.name == "new":
-            raise OSError("simulated config publication failure")
+    def fail_manifest(self, destination):
+        if self.name == "manifest.json" and self.parent.name == "new":
+            raise OSError("simulated manifest publication failure")
         return rename(self, destination)
 
-    monkeypatch.setattr(Path, "rename", fail_config)
+    monkeypatch.setattr(Path, "rename", fail_manifest)
     with pytest.raises(OSError, match="publication failure"):
         build_win_runtime._replace_exe_only_payload(source, target)
     assert files(target) == before

@@ -27,6 +27,10 @@ def resource_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     skills.mkdir()
     (skills / "_manifest.json").write_text('{"skills": []}', encoding="utf-8")
     (skills / "SKILL.md").write_text("new Skill", encoding="utf-8")
+    for relative in build_runtime._RUNTIME_ASSET_FILES:
+        source = project / "box_agent/assets" / relative
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("program data", encoding="utf-8")
     renderer = project / "box_agent" / RENDERER
     renderer.mkdir(parents=True)
     (renderer / "package-lock.json").write_text("{}", encoding="utf-8")

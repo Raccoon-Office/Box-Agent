@@ -2,12 +2,14 @@
 name: hyperframes-video
 description: HyperFrames MP4/GIF videos; motion graphics; explainer clips; 视频、短片、动图、动画成片。
 keywords: [video, videos, animation, mp4, gif, hyperframes, motion-graphics, explainer-clip, 视频, 动画, 短片, 动图]
-related_skills: [html-templates]
+related_skills: [html-templates, hyperframes-video-director]
 ---
 
 # HyperFrames Video
 
 Use the host-provided HyperFrames runtime for video deliverables when it is available in the environment context.
+
+For original or redesigned videos, load `hyperframes-video-director` when available for shot design, asset selection, and motion. Follow this skill for host runtime commands and existing-page capture.
 
 ## Non-Negotiables
 

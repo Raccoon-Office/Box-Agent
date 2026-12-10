@@ -1,16 +1,10 @@
-"""Roadmap-specific validation for controlled HTML artifact metadata."""
+"""Recognize the format and editing protocol of a Roadmap HTML artifact."""
 
 from __future__ import annotations
 
 import json
 import re
-from functools import lru_cache
 from pathlib import Path
-
-from jsonschema import Draft202012Validator
-from referencing import Registry, Resource
-
-from .resource_paths import bundled_resource_dir
 
 _HTML_ARTIFACT_METADATA_LIMIT = 16 * 1024 * 1024
 _ROADMAP_LAYOUT_ID = "roadmap-swimlane-v1"
@@ -39,24 +33,6 @@ _ROADMAP_JSON_SCRIPT_IDS = frozenset(
         "roadmap-editor-metadata",
     }
 )
-
-
-@lru_cache(maxsize=1)
-def _roadmap_spec_validator() -> Draft202012Validator:
-    references = (
-        bundled_resource_dir("skills", package_dir=Path(__file__).resolve().parent)
-        / "roadmap" / "references"
-    )
-    draft_schema = json.loads(
-        (references / "roadmap-draft.schema.json").read_text(encoding="utf-8")
-    )
-    spec_schema = json.loads(
-        (references / "roadmap-spec.schema.json").read_text(encoding="utf-8")
-    )
-    registry = Registry().with_resource(
-        draft_schema["$id"], Resource.from_contents(draft_schema)
-    )
-    return Draft202012Validator(spec_schema, registry=registry)
 
 
 def _attribute_value(attributes: str, name: str) -> str | None:
@@ -192,9 +168,12 @@ def roadmap_metadata_for_html_artifact(abs_file: Path, size: int) -> tuple[str, 
         return "", ""
     try:
         document = json.loads(sources[0])
-        if supported:
-            _roadmap_spec_validator().validate(document)
-    except Exception:
+    except (ValueError, RecursionError):
+        return "", ""
+    if not isinstance(document, dict):
+        return "", ""
+    # The Roadmap's own contract checks the contents when generating or editing it.
+    if supported and (document.get("kind") != "roadmap-spec" or document.get("schema_version") != 1):
         return "", ""
     return layout_id, "editable" if supported else "read_only"
 
