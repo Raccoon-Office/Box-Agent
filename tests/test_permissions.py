@@ -1974,3 +1974,59 @@ def test_extract_absolute_paths_ignores_openssl_subject_dn():
 
     unsafe_subj = 'openssl req -x509 -new -key server.key -subj "/etc/passwd" -out server.crt'
     assert extract_absolute_paths(unsafe_subj) == ["/etc/passwd"]
+
+
+class TestAttachmentFileGrants:
+    def test_exact_files_survive_prompt_reset_but_never_grant_parent_or_siblings(self, tmp_path):
+        from box_agent.tools.permissions import GrantStore
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        selected = tmp_path / "selected.txt"
+        sibling = tmp_path / "sibling.txt"
+        selected.write_text("selected")
+        sibling.write_text("private")
+        store = GrantStore()
+        policy = CapabilityPolicy(filesystem_scope="session_workspace", session_workspace_root=str(ws))
+        engine = PermissionEngine(policy, ws, grant_store=store)
+        store.replace_attachment_files([str(selected)])
+        store.clear_prompt_grants()
+        for capability in (FILESYSTEM_READ, FILESYSTEM_WRITE):
+            assert engine.check(capability, {"path": str(selected)}).allowed
+            for other in (sibling, tmp_path, tmp_path / "new.txt"):
+                assert not engine.check(capability, {"path": str(other)}).allowed
+        separate = PermissionEngine(policy, ws, grant_store=GrantStore())
+        assert not separate.check(FILESYSTEM_READ, {"path": str(selected)}).allowed
+        store.replace_attachment_files([])
+        assert not engine.check(FILESYSTEM_WRITE, {"path": str(selected)}).allowed
+
+    def test_missing_directory_symlink_and_hardlink_cannot_expand_file_grant(self, tmp_path):
+        from box_agent.tools.permissions import GrantStore
+        file = tmp_path / "file.txt"
+        other = tmp_path / "other.txt"
+        file.write_text("file")
+        other.write_text("other")
+        store = GrantStore()
+        store.replace_attachment_files([str(file), str(tmp_path), str(tmp_path / "missing")])
+        assert store.has_attachment_file_grant(file)
+        assert not store.has_attachment_file_grant(tmp_path)
+        file.unlink()
+        file.symlink_to(other)
+        assert not store.has_attachment_file_grant(file)
+        assert not store.has_attachment_file_grant(other)
+        file.unlink()
+        file.hardlink_to(other)
+        store.replace_attachment_files([str(file)])
+        assert not store.has_attachment_file_grant(file)
+
+
+    def test_attachment_admission_does_not_do_disk_io_and_invalid_snapshot_keeps_existing_grants(self, tmp_path, monkeypatch):
+        from box_agent.tools.permissions import GrantStore
+        selected = tmp_path / "selected.txt"
+        selected.write_text("selected")
+        store = GrantStore()
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "stat", lambda *a, **kw: pytest.fail("metadata admission must not block on disk"))
+            store.replace_attachment_files([str(selected)])
+        with pytest.raises(ValueError, match="INVALID_ATTACHMENT_FILE_GRANTS"):
+            store.replace_attachment_files(["relative/file.txt"])
+        assert store.has_attachment_file_grant(selected)

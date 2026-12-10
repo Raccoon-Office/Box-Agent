@@ -427,6 +427,9 @@ class PermissionEngine:
         if tool_name == "bash" and self._is_bash_product_path(path):
             return PermissionDecision(allowed=True)
 
+        if self._grant_store and self._grant_store.has_attachment_file_grant(resolved):
+            return PermissionDecision(allowed=True)
+
         # Directory-level grants take precedence over scope checks. These are
         # recorded by the negotiator after the user approves a permission
         # request; subsequent reads under the granted directory must succeed
@@ -617,12 +620,13 @@ class GrantStore:
         self._prompt_grants: set[tuple[str, str]] = set()
         self._session_dirs: set[Path] = set()
         self._prompt_dirs: set[Path] = set()
+        self._attachment_files: frozenset[Path] = frozenset()
 
     # ── capability-style grants ──
 
     @property
     def has_session_grants(self) -> bool:
-        return bool(self._session_grants or self._session_dirs)
+        return bool(self._session_grants or self._session_dirs or self._attachment_files)
 
     def has_grant(self, scope: str, requested_scope: str) -> bool:
         key = (scope, requested_scope)
@@ -635,6 +639,31 @@ class GrantStore:
             self._session_grants.add(key)
         else:
             self._prompt_grants.add(key)
+
+    def replace_attachment_files(self, paths: object) -> None:
+        """Trusted host snapshot of exact session-owned attachments, never directories."""
+        if not isinstance(paths, list) or len(paths) > 10000:
+            raise ValueError("INVALID_ATTACHMENT_FILE_GRANTS")
+        checked: set[Path] = set()
+        for value in paths:
+            if not isinstance(value, str) or not value or len(value) > 16384:
+                raise ValueError("INVALID_ATTACHMENT_FILE_GRANTS")
+            target = Path(value)
+            if not target.is_absolute():
+                raise ValueError("INVALID_ATTACHMENT_FILE_GRANTS")
+            # Admission only parses host metadata. Disk validation belongs to
+            # the protected read/write, not the shared ACP event loop.
+            checked.add(target)
+        self._attachment_files = frozenset(checked)
+
+    def has_attachment_file_grant(self, target: Path) -> bool:
+        if target not in self._attachment_files:
+            return False
+        try:
+            info = target.stat()
+            return target.resolve(strict=True) == target and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+        except (OSError, RuntimeError, ValueError):
+            return False
 
     # ── filesystem directory grants ──
 
