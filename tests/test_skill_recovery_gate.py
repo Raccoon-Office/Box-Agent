@@ -204,6 +204,41 @@ async def test_disabled_completion_checks_do_not_bind_recovery_gate(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("next_action", ["finish", "write_file", "supplement", "invalid_report"])
+async def test_compaction_after_reporting_only_skips_recovery_for_final_text(tmp_path, next_action):
+    from box_agent.tools.execution_result_tool import ReportExecutionResultTool
+
+    runtime, references, history = skill_context(tmp_path)
+    read(references, history, "slides")
+    gate = SkillRecoveryGate.create(checkpoint(history, references))
+    invocation = ToolInvocationContext(capability_gates=(gate,))
+    report = {"outcome": "partial", "summary": "Slides exported",
+              "changes": [{"kind": "document", "reference": "deck.pptx", "summary": "Exported slides"}],
+              "checks": [{"name": "PPTX export", "status": "passed", "summary": "File written"}],
+              "criteria_evaluations": [{"criterion_index": 0, "status": "passed", "summary": "Slides exported",
+                                        "evidence": ["deck.pptx"]}],
+              "known_limitations": ["Visual review is pending"], "questions": []}
+    if next_action == "invalid_report":
+        report.pop("known_limitations")
+    result = await invoke_tool_once(ReportExecutionResultTool(), report, invocation)
+    assert result.success == (next_action != "invalid_report")
+
+    summary = Message(role="user", source="runtime", content="Slides exported.")
+    history[:] = references.compact_history(history, [history[0], summary], budget_tokens=0)
+    assert "slides" in gate.missing()
+    if next_action == "finish":
+        assert await gate.check() is None
+    else:
+        if next_action == "write_file":
+            issue = await gate.check_invocation("write_file", {})
+            assert issue.code == "SKILL_RECOVERY_REQUIRED"
+        if next_action == "supplement":
+            history.append(Message(role="user", content="Change the slides"))
+            await gate.include_inputs(checkpoint(history, references))
+        assert (await gate.check()).code == "SKILL_RECOVERY_REQUIRED"
+
+
+@pytest.mark.asyncio
 async def test_completion_requests_all_missing_skills_in_one_response(tmp_path):
     from box_agent.agent import Agent
     from box_agent.schema import FunctionCall, LLMResponse, ToolCall
