@@ -104,6 +104,10 @@
       "path": "presentation-suite/skills/sn-ppt-tools/SKILL.md"
     },
     {
+      "name": "recommend-connectors",
+      "path": "recommend-connectors/SKILL.md"
+    },
+    {
       "name": "research-synthesis",
       "path": "research-synthesis/SKILL.md"
     },
