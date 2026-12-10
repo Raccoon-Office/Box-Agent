@@ -466,8 +466,10 @@ def _assert_schema_contract(tools, profile):
             properties["overview"] = {
                 "type": "boolean",
                 "description": (
-                    "Use when all images are photos or artwork and only color or composition matters. "
-                    "Opaque PNGs may use a smaller JPEG. Keep the default for screenshots, text and fine details."
+                    "Omit for ordinary inspection, including clear text. Native inspection uses a "
+                    "smaller same-size JPEG view of opaque PNGs when possible. "
+                    "Set false for exact pixels or to reread text that is unclear in a preview. "
+                    "Set true to opt into JPEG previews for proxy inspection."
                 ),
             }
         if tool.name == "tool_search":

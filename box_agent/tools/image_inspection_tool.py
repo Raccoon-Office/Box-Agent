@@ -129,8 +129,10 @@ class ImageInspectionTool(Tool):
                 "overview": {
                     "type": "boolean",
                     "description": (
-                        "Use when all images are photos or artwork and only color or composition matters. "
-                        "Opaque PNGs may use a smaller JPEG. Keep the default for screenshots, text and fine details."
+                        "Omit for ordinary inspection, including clear text. Native inspection uses a "
+                        "smaller same-size JPEG view of opaque PNGs when possible. "
+                        "Set false for exact pixels or to reread text that is unclear in a preview. "
+                        "Set true to opt into JPEG previews for proxy inspection."
                     ),
                 },
                 "strategy": {
@@ -169,10 +171,10 @@ class ImageInspectionTool(Tool):
 
     async def execute(
         self, image_paths: list[str], instruction: str = "", strategy: str | None = None,
-        *, question: str | None = None, overview: bool = False,
+        *, question: str | None = None, overview: bool | None = None,
     ) -> ToolResult:
         """Select a mode unless a compatible caller explicitly chose a recipient."""
-        if not isinstance(overview, bool):
+        if overview is not None and not isinstance(overview, bool):
             return self._error("IMAGE_INPUT_INVALID", "overview must be a boolean")
         native = self._native_input_supported()
         if strategy is not None:
@@ -182,11 +184,13 @@ class ImageInspectionTool(Tool):
             if strategy == "native" and not native:
                 return self._error("IMAGE_NATIVE_UNSUPPORTED", "the active main model is not known to accept image input")
             native = strategy == "native"
+        if not native and overview is None:
+            overview = False
         return await self.inspect(image_paths, question if question is not None else instruction,
                                   native=native, overview=overview)
 
     async def inspect(
-        self, image_paths: list[str], instruction: str, *, native: bool, overview: bool = False,
+        self, image_paths: list[str], instruction: str, *, native: bool, overview: bool | None = False,
     ) -> ToolResult:
         """Inspect authorized local images using the caller's resolved runtime mode."""
         if not image_paths or len(image_paths) > _MAX_IMAGES:
@@ -239,8 +243,14 @@ class ImageInspectionTool(Tool):
             receipt = (
                 f"Image files read:\n{paths}\n"
                 "Mode: native image input; this tool produced no OCR or textual descriptions.\n"
-                "See the next message for the image content."
             )
+            previews = [str(image["index"]) for image in images if image["jpeg_preview"]]
+            if previews:
+                receipt += (
+                    f"JPEG previews were used for images {', '.join(previews)} in the order above. "
+                    "For fine text or exact pixels, reread the needed file with overview=false.\n"
+                )
+            receipt += "See the next message for the image content."
             return ToolResult(
                 success=True,
                 content=receipt,
@@ -371,7 +381,7 @@ class ImageInspectionTool(Tool):
         image_paths: list[str],
         *,
         max_long_edge: int = _MAX_LONG_EDGE_PX,
-        overview: bool = False,
+        overview: bool | None = False,
     ) -> list[dict[str, Any]]:
         images: list[dict[str, Any]] = []
         total_bytes = 0
@@ -402,7 +412,7 @@ class ImageInspectionTool(Tool):
         index: int,
         remaining_bytes: int,
         max_long_edge: int = _MAX_LONG_EDGE_PX,
-        overview: bool = False,
+        overview: bool | None = False,
     ) -> dict[str, Any]:
         from .mcp_result_hooks import read_persisted_mcp_image
 
@@ -461,7 +471,8 @@ class ImageInspectionTool(Tool):
                         mime_type,
                         max_long_edge=max_long_edge,
                     )
-                if overview and mime_type == "image/png" and not has_transparency(normalized):
+                preview_allowed = image_format == "PNG" if overview is None else overview
+                if preview_allowed and mime_type == "image/png" and not has_transparency(normalized):
                     try:
                         jpeg, width, height = encode_view_image(
                             normalized, "image/jpeg", max_long_edge=max_long_edge, quality=_JPEG_QUALITY,
@@ -484,6 +495,7 @@ class ImageInspectionTool(Tool):
             "resolved_path": os.path.normcase(str(file_path.resolve(strict=False))),
             "raw_sha256": sha256(raw).hexdigest(),
             "mime_type": mime_type,
+            "jpeg_preview": image_format != "JPEG" and mime_type == "image/jpeg",
             "data": base64.b64encode(encoded).decode("ascii"),
             "source_bytes": len(raw),
             "source_pixels": source_pixels,

@@ -109,11 +109,11 @@ CUA operation.
 `inspect_images` reads local PNG, JPEG, and WebP files. It decodes WebP as PNG
 in memory for both native and proxy inspection, preserving transparency and
 leaving the source file intact. Animated WebP is inspected using its first
-frame. For a broad look at a photo or artwork, the caller can set
-`overview=true`. The tool uses a JPEG viewing copy when an opaque PNG can be
-encoded at the same prepared dimensions with fewer bytes. The inspection
-archive stores the exact view used by the model. For fine text, screenshots,
-line art, or pixel details, use the default image input.
+frame. Native `inspect_images` calls use a JPEG viewing copy for opaque PNGs
+when it is smaller at the same prepared dimensions. The inspection archive
+stores the exact view used by the model. Set `overview=false` to keep the
+prepared original for fine text, line art, or exact pixel inspection. Proxy
+calls can opt into JPEG previews with `overview=true`.
 
 Without an explicit legacy strategy, `inspect_images` checks the current
 main-model capability on every invocation:

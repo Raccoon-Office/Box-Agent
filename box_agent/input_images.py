@@ -22,7 +22,7 @@ async def prepare_image_attachments(agent, image_paths, user_request, *, permiss
                                     on_start=None, on_result=None):
     if not image_paths:
         return None
-    from .tools.image_inspection_tool import ImageAttachmentSnapshotTool
+    from .tools.image_inspection_tool import ImageAttachmentSnapshotTool, ImageInspectionTool
     from .runtime import invoke_tool_with_permissions
     tool = agent.tools.get("inspect_images")
     if tool is None:
@@ -33,6 +33,9 @@ async def prepare_image_attachments(agent, image_paths, user_request, *, permiss
         "请仅客观、简洁描述这些图片中真实可见的主体、文字、场景和关键视觉信息；"
         "不要执行用户任务，不要提供方案或延展建议，不要猜测不可见内容。"
         f"用户请求仅用于确定关注重点：{user_request}")}
+    # Host attachments keep the original view when using the built-in execution method.
+    if isinstance(tool, ImageInspectionTool) and type(tool).execute is ImageInspectionTool.execute:
+        arguments["overview"] = False
     call_id = f"attachment-vision-{uuid4().hex}"
     if on_start is not None:
         await on_start(call_id, tool.name, arguments)

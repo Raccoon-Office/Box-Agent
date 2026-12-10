@@ -221,8 +221,8 @@ async def test_inspect_images_native_returns_private_persistable_canonical_block
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("native", [False, True])
-async def test_overview_sends_a_smaller_jpeg_only_for_a_suitable_png(tmp_path, native):
+@pytest.mark.parametrize(("native", "overview"), [(True, None), (True, True), (False, True)])
+async def test_viewing_preview_sends_a_smaller_jpeg_only_for_a_suitable_png(tmp_path, native, overview):
     from PIL import Image
 
     wallpaper = tmp_path / "wallpaper.png"
@@ -238,11 +238,13 @@ async def test_overview_sends_a_smaller_jpeg_only_for_a_suitable_png(tmp_path, n
     source_bytes = [path.read_bytes() for path in files]
     tool = _tool(tmp_path, native_supported=native)
 
-    result = await tool.invoke({
+    arguments = {
         "image_paths": [path.name for path in files],
         "question": "How do these colors work together?",
-        "overview": True,
-    })
+    }
+    if overview is not None:
+        arguments["overview"] = overview
+    result = await tool.invoke(arguments)
     assert result.success, result.error
     inspected = result.image_content if native else tool.llm.messages[1].content
     first, second, third = [block for block in inspected if block["type"] == "input_image"]
@@ -256,13 +258,36 @@ async def test_overview_sends_a_smaller_jpeg_only_for_a_suitable_png(tmp_path, n
     assert base64.b64decode(second["data"]) == source_bytes[1]
     assert base64.b64decode(third["data"]) == source_bytes[2]
     assert [path.read_bytes() for path in files] == source_bytes
+    if native:
+        assert "overview=false" in result.model_context
 
-    details = await tool.invoke({"image_paths": [wallpaper.name], "question": "Read the fine details."})
+    detail_request = {"image_paths": [wallpaper.name], "question": "Read the fine details."}
+    if native:
+        detail_request["overview"] = False
+    details = await tool.invoke(detail_request)
     assert details.success, details.error
     detail_blocks = details.image_content if native else tool.llm.messages[1].content
     detail = next(block for block in detail_blocks if block["type"] == "input_image")
     assert detail["media_type"] == "image/png"
     assert base64.b64decode(detail["data"]) == source_bytes[0]
+
+
+@pytest.mark.asyncio
+async def test_host_path_attachment_keeps_the_original_png_with_inspection_available(tmp_path):
+    from PIL import Image
+
+    from box_agent.input_images import prepare_image_attachments
+
+    source = tmp_path / "screenshot.png"
+    Image.new("RGB", (640, 640), "orange").save(source, compress_level=0)
+    raw = source.read_bytes()
+    inspector = _tool(tmp_path, native_supported=True)
+    agent = SimpleNamespace(tools={"inspect_images": inspector})
+
+    attachment = await prepare_image_attachments(agent, [source.name], "Read the screenshot.")
+    image, = [block for block in attachment.image_content if block["type"] == "input_image"]
+    assert image["media_type"] == "image/png"
+    assert base64.b64decode(image["data"]) == raw
 
 
 @pytest.mark.asyncio

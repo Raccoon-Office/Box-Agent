@@ -101,8 +101,11 @@ def _tool_call(call_id, name, arguments, *, index=0):
     }}]
 
 
-def _call(call_id, paths, question, *, index=0):
-    return _tool_call(call_id, "inspect_images", {"image_paths": paths, "question": question}, index=index)
+def _call(call_id, paths, question, *, index=0, overview=None):
+    arguments = {"image_paths": paths, "question": question}
+    if overview is not None:
+        arguments["overview"] = overview
+    return _tool_call(call_id, "inspect_images", arguments, index=index)
 
 
 def _png(color, size=8):
@@ -230,8 +233,8 @@ async def test_native_hard_limit_edits_oldest_inspection_before_replay_window_en
     upload = _png("blue", 128)
     first_question = "Read five pages."
     provider.steps.extend([
-        _call("first", filenames[:5], first_question),
-        _call("last", filenames[5:], "Read the next page."),
+        _call("first", filenames[:5], first_question, overview=False),
+        _call("last", filenames[5:], "Read the next page.", overview=False),
         "Page five has a green legend.",
         "I still have the written findings.",
     ])
@@ -359,7 +362,9 @@ async def test_fully_evicted_seen_inspection_starts_with_question_and_keeps_abso
     chart = _png("green", 128)
     path.write_bytes(chart)
     upload = _png("blue", 128)
-    provider.steps.extend([_call("chart", ["charts/sales.png"], question), "It is green.", "Done."])
+    provider.steps.extend([
+        _call("chart", ["charts/sales.png"], question, overview=False), "It is green.", "Done.",
+    ])
     llm = _model(provider, vision=True, max_request_body_bytes=95_000)
     try:
         with closing(SessionLog.create(tmp_path / "logs", session_id="seen", cwd=tmp_path)) as log:
@@ -479,7 +484,7 @@ async def test_large_seen_inspection_batch_uses_references_on_the_next_wire_requ
         (tmp_path / name).write_bytes(data)
     assert sum(len(base64.b64encode(data)) for data in originals) > 2_000_000
     provider.steps.extend([
-        _call("inspect-batch", paths, "Compare the two colors."),
+        _call("inspect-batch", paths, "Compare the two colors.", overview=False),
         "The first image is red and the second is blue.",
         "I continued from those findings.",
         "I finished the work.",
@@ -573,8 +578,8 @@ async def test_same_batch_inspections_identify_unseen_images_on_their_own_runtim
         (tmp_path / name).write_bytes(png)
     questions = ["What is shown in the first pair?", "What is shown in the second pair?"]
     provider.steps.append([
-        *_call("first", paths[:2], questions[0]),
-        *_call("second", paths[2:], questions[1], index=1),
+        *_call("first", paths[:2], questions[0], overview=False),
+        *_call("second", paths[2:], questions[1], index=1, overview=False),
     ])
     llm = _model(provider, vision=True, max_request_body_bytes=95_000)
     try:
@@ -606,6 +611,39 @@ async def test_same_batch_inspections_identify_unseen_images_on_their_own_runtim
         for path in paths:
             assert (str(tmp_path / path) in note) == (path in omitted)
         _assert_unseen_notice(note)
+
+
+@pytest.mark.asyncio
+async def test_native_preview_defaults_to_jpeg_and_can_reread_the_original_png(tmp_path, provider):
+    raw = _png("orange", 640)
+    path = tmp_path / "badge.png"
+    path.write_bytes(raw)
+    provider.steps.extend([
+        _call("preview", [path.name], "What color is the badge?"),
+        "It is orange.",
+        _call("exact", [path.name], "Check the exact pixels.", overview=False),
+        "I checked the original.",
+    ])
+    llm = _model(provider, vision=True)
+    try:
+        with closing(SessionLog.create(tmp_path / "logs", session_id="preview", cwd=tmp_path)) as log:
+            agent = _agent(tmp_path, llm, log)
+            agent.add_user_message("Look at the badge.")
+            await _run(agent)
+            agent.add_user_message("Read the exact pixels.")
+            await _run(agent)
+    finally:
+        await llm.aclose()
+
+    _, preview, _, exact = [request["messages"] for request in provider.main]
+    view, = _urls(preview)
+    assert view.startswith("data:image/jpeg;base64,")
+    with Image.open(io.BytesIO(base64.b64decode(view.split(",", 1)[1]))) as received:
+        assert received.size == (640, 640)
+    assert any("overview=false" in _text(m) for m in preview if m["role"] == "tool")
+    assert _urls(exact) == [_wire_url(raw)]
+    assert provider.sizes[1] < provider.sizes[3]
+    assert path.read_bytes() == raw
 
 
 @pytest.mark.asyncio
