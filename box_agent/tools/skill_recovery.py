@@ -119,7 +119,11 @@ class SkillRecoveryGate:
         return CompletionIssue(
             "SKILL_RECOVERY_REQUIRED",
             f"Previously read Skill instructions are missing from the current context: {names}. "
-            "Before executing or completing work, call get_skill for each relevant method and follow its pages. "
+            "Call get_skill for each relevant method. Group independent reads in the same response "
+            "when the shared read budget allows. "
+            "If earlier reads use up the budget (SKILL_CONTEXT_BUDGET), split the remaining reads into "
+            "smaller batches and retry each failed read at its original offset in a later response. "
+            "Follow any next_offset with the returned revision before resuming work. "
             "Do not reconstruct a method or its deliverables from the summary. For an unrelated method only, "
             "call get_skill with skill_name and not_needed_reason explaining why this turn does not use it. "
             "After rereading, check all required outputs, including audit receipts and sidecar files.",
