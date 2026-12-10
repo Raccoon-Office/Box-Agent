@@ -11,7 +11,7 @@ from box_agent.acp import _connector_skill_is_available
 from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
 from box_agent.session_log import SessionLog
 from box_agent.tools.connector_discovery import (
-    ConnectorDiscovery, PROMPT, RESULT_BUDGET, SearchConnectorsTool, SuggestConnectorsTool,
+    ConnectorDiscovery, PROMPT, RECOMMENDATION_PROMPT, RESULT_BUDGET, SearchConnectorsTool, SuggestConnectorsTool,
     bind_discovery_mode, parse_snapshot,
 )
 from box_agent.tools.mcp_tool_catalog import MCPToolCatalog
@@ -44,8 +44,11 @@ async def test_recommendation_tools_are_discovered_then_routed_and_end_turn(tmp_
 
         def __init__(self):
             self.requests = []
+            self.first_system_prompt = None
 
         async def generate_stream(self, messages, tools=None, **kwargs):
+            if self.first_system_prompt is None:
+                self.first_system_prompt = "\n".join(m.content for m in messages if m.role == "system")
             self.requests.append([tool.to_schema() for tool in tools or ()])
             step = len(self.requests)
             assert step <= 4, "The connector card must end this turn."
@@ -85,6 +88,12 @@ async def test_recommendation_tools_are_discovered_then_routed_and_end_turn(tmp_
     agent.add_user_message("想约个线上会议")
     events = [event async for event in agent.run_events()]
     assert len(model.requests) == 4
+    # Check the model actually receives the new routing policy, not just a changed constant.
+    assert RECOMMENDATION_PROMPT in model.first_system_prompt
+    assert "proactively call search_connectors" in model.first_system_prompt
+    assert "not merely by whether a general-purpose tool exists" in model.first_system_prompt
+    assert "use them without introducing unnecessary setup" in model.first_system_prompt
+    assert "before using web search, a browser, scripts" not in model.first_system_prompt
     assert any(m.role == "tool" and m.tool_call_id == "step-1" and m.content for m in agent.messages)
     assert all(request == model.requests[0] for request in model.requests)
     definitions = {schema["name"]: schema for schema in model.requests[0]}
