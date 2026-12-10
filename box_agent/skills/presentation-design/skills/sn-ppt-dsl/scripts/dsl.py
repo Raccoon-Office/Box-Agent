@@ -17,7 +17,7 @@ from contextlib import suppress
 from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
-from render_scratch import pending_file
+from render_scratch import fontconfig_env, pending_file
 
 ROOT = Path(__file__).resolve().parents[1]
 VENDOR = ROOT / "vendor" / "doubao"
@@ -229,9 +229,8 @@ def run_renderer(payload: dict, output: Path | None) -> dict:
         source.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         command = [find_node(), str(ROOT / "scripts" / "render.mjs"), str(source)]
         command += [str(output)] if output else ["--check"]
-        env = os.environ.copy()
-        env["FONTCONFIG_FILE"] = str(ROOT / "assets" / "fonts" / "fonts.conf")
-        result = subprocess.run(command, text=True, capture_output=True, timeout=180, env=env)
+        with fontconfig_env() as env:
+            result = subprocess.run(command, text=True, capture_output=True, timeout=180, env=env)
         if result.returncode:
             raise DeckError(result.stderr.strip() or result.stdout.strip() or "本地编译失败")
         return json.loads(result.stdout)
