@@ -13,11 +13,12 @@ from .tools.safety import validate_path_in_workspace
 
 def normalize_file_inputs(
     prompt: list[Any], workspace_dir: str | Path, permission_engine=None,
+    *, allow_full_access: bool = False,
 ) -> list[dict[str, Any]]:
     """Validate all links before accepting input; tools recheck access when reading.
 
-    Only files already inside the bound session workspace are references. A URI
-    is neither an upload instruction nor a grant to another session's files.
+    Files outside the bound workspace require the session's existing read
+    authorization. A URI is neither an upload instruction nor a permission grant.
     """
     files = []
     seen: set[Path] = set()
@@ -47,7 +48,8 @@ def normalize_file_inputs(
             path = Path(decoded)
             if not path.is_absolute() or ".." in path.parts:
                 raise ValueError("invalid_path")
-            if validate_path_in_workspace(path, Path(workspace_dir)):
+            if (permission_engine is None and not allow_full_access
+                    and validate_path_in_workspace(path, Path(workspace_dir))):
                 raise ValueError("outside_session_workspace")
             path = path.resolve(strict=True)
             info = path.stat()
@@ -96,11 +98,13 @@ def normalize_file_inputs(
     return files
 
 
-def verify_input_versions(files: list[dict[str, Any]], workspace_dir: str | Path, permission_engine=None) -> None:
+def verify_input_versions(files: list[dict[str, Any]], workspace_dir: str | Path, permission_engine=None,
+                          *, allow_full_access: bool = False) -> None:
     """Check a not-yet-adopted input without changing its accepted identity."""
     links = [{"type": "resource_link", **item} for item in files]
     try:
-        current = normalize_file_inputs(links, workspace_dir, permission_engine)
+        current = normalize_file_inputs(links, workspace_dir, permission_engine,
+                                        allow_full_access=allow_full_access)
     except ValueError as exc:
         raise ValueError("INPUT_RESOURCE_VERSION_UNAVAILABLE") from exc
     if len(current) != len(files) or any(a.get("version") != b.get("version") for a, b in zip(current, files)):
