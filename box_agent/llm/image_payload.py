@@ -153,7 +153,7 @@ def _decode(url: str) -> Any | None:
         return None
 
 
-def _has_transparency(image: Any) -> bool:
+def has_transparency(image: Any) -> bool:
     return (("A" in image.getbands() or "transparency" in image.info)
             and image.convert("RGBA").getchannel("A").getextrema()[0] < 255)
 
@@ -202,7 +202,7 @@ def prepare_image_request(params: dict[str, Any], max_body_bytes: int) -> tuple[
         # Largest first avoids re-encoding small images after enough space was freed.
         for index in sorted(range(len(images)), key=lambda i: len(original_urls[i]), reverse=True):
             decoded = _decode(original_urls[index])
-            if decoded is not None and not _has_transparency(decoded):
+            if decoded is not None and not has_transparency(decoded):
                 if replace(index, decoded, "image/jpeg", max(decoded.size)):
                     return prepared, stats
 
@@ -210,7 +210,7 @@ def prepare_image_request(params: dict[str, Any], max_body_bytes: int) -> tuple[
         if len(images) == 1:
             decoded = _decode(original_urls[0])
             if decoded is not None:
-                media_type = ("image/png" if _has_transparency(decoded) or decoded.mode not in _JPEG_SAFE_MODES
+                media_type = ("image/png" if has_transparency(decoded) or decoded.mode not in _JPEG_SAFE_MODES
                               else "image/jpeg")
                 edge = max(decoded.size)
                 while edge > MIN_VIEW_LONG_EDGE:

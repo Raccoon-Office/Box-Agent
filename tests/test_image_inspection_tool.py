@@ -221,6 +221,51 @@ async def test_inspect_images_native_returns_private_persistable_canonical_block
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True])
+async def test_overview_sends_a_smaller_jpeg_only_for_a_suitable_png(tmp_path, native):
+    from PIL import Image
+
+    wallpaper = tmp_path / "wallpaper.png"
+    transparent = tmp_path / "transparent.png"
+    tiny = tmp_path / "tiny.png"
+    original = Image.effect_noise((512, 768), 45).convert("RGB")
+    original.save(wallpaper)
+    alpha = original.convert("RGBA")
+    alpha.putalpha(160)
+    alpha.save(transparent)
+    Image.new("RGB", (8, 8), "white").save(tiny)
+    files = [wallpaper, transparent, tiny]
+    source_bytes = [path.read_bytes() for path in files]
+    tool = _tool(tmp_path, native_supported=native)
+
+    result = await tool.invoke({
+        "image_paths": [path.name for path in files],
+        "question": "How do these colors work together?",
+        "overview": True,
+    })
+    assert result.success, result.error
+    inspected = result.image_content if native else tool.llm.messages[1].content
+    first, second, third = [block for block in inspected if block["type"] == "input_image"]
+    assert first["media_type"] == "image/jpeg"
+    view = base64.b64decode(first["data"])
+    assert len(view) < len(source_bytes[0])
+    with Image.open(io.BytesIO(view)) as decoded:
+        assert decoded.format == "JPEG"
+        assert decoded.size == original.size
+    assert second["media_type"] == third["media_type"] == "image/png"
+    assert base64.b64decode(second["data"]) == source_bytes[1]
+    assert base64.b64decode(third["data"]) == source_bytes[2]
+    assert [path.read_bytes() for path in files] == source_bytes
+
+    details = await tool.invoke({"image_paths": [wallpaper.name], "question": "Read the fine details."})
+    assert details.success, details.error
+    detail_blocks = details.image_content if native else tool.llm.messages[1].content
+    detail = next(block for block in detail_blocks if block["type"] == "input_image")
+    assert detail["media_type"] == "image/png"
+    assert base64.b64decode(detail["data"]) == source_bytes[0]
+
+
+@pytest.mark.asyncio
 async def test_native_receipt_and_image_labels_identify_each_file_actually_read(tmp_path):
     session_dir = tmp_path / "slides"
     session_dir.mkdir()
@@ -287,7 +332,7 @@ async def test_inspect_images_sends_webp_as_png(
 
 
 @pytest.mark.asyncio
-async def test_schema_exposes_only_paths_and_question_and_legacy_arguments_work_under_guard(tmp_path):
+async def test_schema_exposes_overview_and_legacy_arguments_work_under_guard(tmp_path):
     from box_agent.tools.base import ToolInvocationContext
     from box_agent.tools.engine.execution import invoke_tool_once
 
@@ -298,8 +343,9 @@ async def test_schema_exposes_only_paths_and_question_and_legacy_arguments_work_
 
     (tmp_path / "slide.png").write_bytes(_ONE_PIXEL_PNG)
     tool = _tool(tmp_path, native_supported=True)
-    assert set(tool.to_schema()["input_schema"]["properties"]) == {"image_paths", "question"}
-    assert set(tool.to_openai_schema()["function"]["parameters"]["properties"]) == {"image_paths", "question"}
+    options = {"image_paths", "question", "overview"}
+    assert set(tool.to_schema()["input_schema"]["properties"]) == options
+    assert set(tool.to_openai_schema()["function"]["parameters"]["properties"]) == options
     result = await invoke_tool_once(
         tool, {"image_paths": ["slide.png"], "instruction": "Describe it.", "strategy": "proxy"},
         ToolInvocationContext(chat_references=Guard()),

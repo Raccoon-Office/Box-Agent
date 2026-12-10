@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from box_agent.llm.capabilities import image_input_support
 from box_agent.input_images import MAX_INPUT_IMAGES, NATIVE_IMAGE_PROMPT
-from box_agent.llm.image_payload import RequestBodyTooLargeError
+from box_agent.llm.image_payload import RequestBodyTooLargeError, encode_view_image, has_transparency
 from box_agent.llm.task_budgets import (
     LONG_TASK_MAX_OUTPUT_TOKENS, SMALL_TASK_MAX_OUTPUT_TOKENS,
     cap_auxiliary_client, require_complete_response,
@@ -126,6 +126,13 @@ class ImageInspectionTool(Tool):
                     "maxLength": 8000,
                     "description": "Question or task about the images.",
                 },
+                "overview": {
+                    "type": "boolean",
+                    "description": (
+                        "Use when all images are photos or artwork and only color or composition matters. "
+                        "Opaque PNGs may use a smaller JPEG. Keep the default for screenshots, text and fine details."
+                    ),
+                },
                 "strategy": {
                     "type": "string", "enum": ["proxy", "native"],
                     "description": "Legacy explicit image recipient; omitted calls use runtime selection.",
@@ -155,13 +162,18 @@ class ImageInspectionTool(Tool):
     async def _invoke_validated(
         self, arguments: dict[str, Any], *, context: ToolInvocationContext | None,
     ) -> ToolResult:
-        return await self.execute(arguments["image_paths"], arguments["question"], strategy=arguments.get("strategy"))
+        options = {"strategy": arguments.get("strategy")}
+        if "overview" in arguments:
+            options["overview"] = arguments["overview"]
+        return await self.execute(arguments["image_paths"], arguments["question"], **options)
 
     async def execute(
         self, image_paths: list[str], instruction: str = "", strategy: str | None = None,
-        *, question: str | None = None,
+        *, question: str | None = None, overview: bool = False,
     ) -> ToolResult:
         """Select a mode unless a compatible caller explicitly chose a recipient."""
+        if not isinstance(overview, bool):
+            return self._error("IMAGE_INPUT_INVALID", "overview must be a boolean")
         native = self._native_input_supported()
         if strategy is not None:
             if not isinstance(strategy, str) or strategy.strip().lower() not in {"proxy", "native"}:
@@ -171,9 +183,11 @@ class ImageInspectionTool(Tool):
                 return self._error("IMAGE_NATIVE_UNSUPPORTED", "the active main model is not known to accept image input")
             native = strategy == "native"
         return await self.inspect(image_paths, question if question is not None else instruction,
-                                  native=native)
+                                  native=native, overview=overview)
 
-    async def inspect(self, image_paths: list[str], instruction: str, *, native: bool) -> ToolResult:
+    async def inspect(
+        self, image_paths: list[str], instruction: str, *, native: bool, overview: bool = False,
+    ) -> ToolResult:
         """Inspect authorized local images using the caller's resolved runtime mode."""
         if not image_paths or len(image_paths) > _MAX_IMAGES:
             return self._error(
@@ -207,7 +221,7 @@ class ImageInspectionTool(Tool):
                 return self._error("IMAGE_INPUT_UNSUPPORTED", self._unsupported_error)
 
         try:
-            images = self._load_images(image_paths)
+            images = self._load_images(image_paths, overview=overview)
         except _PermissionRequired as exc:
             return ToolResult(
                 success=False,
@@ -250,7 +264,9 @@ class ImageInspectionTool(Tool):
                 return ToolResult(success=False, error="Image inspection cancelled.")
             if last_timeout is not None:
                 try:
-                    candidate_images = self._load_images(image_paths, max_long_edge=_RETRY_LONG_EDGE_PX)
+                    candidate_images = self._load_images(
+                        image_paths, max_long_edge=_RETRY_LONG_EDGE_PX, overview=overview,
+                    )
                 except ValueError:
                     return self._provider_error(last_timeout)
             messages = [
@@ -355,6 +371,7 @@ class ImageInspectionTool(Tool):
         image_paths: list[str],
         *,
         max_long_edge: int = _MAX_LONG_EDGE_PX,
+        overview: bool = False,
     ) -> list[dict[str, Any]]:
         images: list[dict[str, Any]] = []
         total_bytes = 0
@@ -365,6 +382,7 @@ class ImageInspectionTool(Tool):
                 index=index,
                 remaining_bytes=_MAX_TOTAL_IMAGE_BYTES - total_bytes,
                 max_long_edge=max_long_edge,
+                overview=overview,
             )
             total_bytes += image["source_bytes"]
             total_pixels += image["source_pixels"]
@@ -384,6 +402,7 @@ class ImageInspectionTool(Tool):
         index: int,
         remaining_bytes: int,
         max_long_edge: int = _MAX_LONG_EDGE_PX,
+        overview: bool = False,
     ) -> dict[str, Any]:
         from .mcp_result_hooks import read_persisted_mcp_image
 
@@ -442,6 +461,17 @@ class ImageInspectionTool(Tool):
                         mime_type,
                         max_long_edge=max_long_edge,
                     )
+                if overview and mime_type == "image/png" and not has_transparency(normalized):
+                    try:
+                        jpeg, width, height = encode_view_image(
+                            normalized, "image/jpeg", max_long_edge=max_long_edge, quality=_JPEG_QUALITY,
+                        )
+                    except (OSError, ValueError):
+                        pass  # The prepared PNG is still usable.
+                    else:
+                        if len(jpeg) < len(encoded):
+                            encoded, encoded_width, encoded_height = jpeg, width, height
+                            mime_type = "image/jpeg"
         except ValueError:
             raise
         except Exception:
@@ -658,6 +688,12 @@ class ImageAttachmentSnapshotTool(ImageInspectionTool):
     @property
     def name(self) -> str:
         return "read_image_attachment"
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        parameters = super().parameters
+        parameters["properties"].pop("overview")
+        return parameters
 
     async def execute(self, image_paths: list[str], instruction: str,
                       strategy: str | None = None) -> ToolResult:
