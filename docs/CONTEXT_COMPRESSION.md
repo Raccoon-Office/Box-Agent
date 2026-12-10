@@ -605,7 +605,7 @@ Each compaction starts with one shared-prefix request and allows three shared re
 
 | Failure | Next action |
 | --- | --- |
-| Local input preflight or provider `context_length` | Remove the oldest eligible message group and check the remaining output room using the calibrated change in projected input. Stop at the first group boundary that fits. Keep tool calls with their results and preserve system messages, all real users, previous summaries and compaction metadata. If the provider rejects an input that passed preflight, drop one group and preflight again. |
+| Local input preflight or provider `context_length` | Trim the oldest eligible groups using the calibrated change in projected input. Keep tool calls with their results and preserve system messages, all real users, previous summaries and compaction metadata. After a rejection, preflight subsequent requests against the tightest limits observed during this compaction. An input ceiling reserves 1,024 tokens for request overhead. A total window also reserves room for the requested output. Continue trimming and reprojecting locally until the request fits. |
 | Output limit reached before a complete summary | Ask for a complete rewrite including the closing tag. Quote the previous limit and the actual token allowance for this request. |
 | Tool call, ambiguous tags, empty or malformed summary | Append the strict format reminder. A single complete nonempty block is accepted on a length finish even if it has surrounding text. |
 | Connection, timeout, 429, 5xx, authentication, permission or other provider error | The model client applies its retry policy. The kernel ends the turn with the ordinary structured provider error. The prior message surface stays active. |
