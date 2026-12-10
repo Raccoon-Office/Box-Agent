@@ -470,7 +470,7 @@ class McpAppsACP:
                 self._assert_current(session_id, state)
             session_id, state, snapshot, binding = self._resolve(params, opening=method == "mcp/apps/snapshot")
             if method == "mcp/apps/snapshot":
-                result = {"version": VERSION, "resourceUri": snapshot["resourceUri"], "tool": snapshot["tool"],
+                result = {"version": VERSION, "resourceUri": snapshot["resourceUri"], "serverName": snapshot["serverName"], "tool": snapshot["tool"],
                           "arguments": snapshot["arguments"], "result": snapshot["result"]}
                 if params.get("retryConnection") is True and used_connection_retry:
                     result["retryConnectionUsed"] = True

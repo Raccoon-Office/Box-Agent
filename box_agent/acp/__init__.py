@@ -6790,6 +6790,8 @@ class BoxACPAgent:
                             )
                             start_update.field_meta = {
                                 "tool_name": name,
+                                "tool_id": tool_id,
+                                "server_name": server_name,
                                 "task_id": task_context.task_id,
                                 "turn_id": task_context.turn_id,
                             }
@@ -7064,6 +7066,7 @@ class BoxACPAgent:
                                 case ToolCallStartEvent(tool_name=name):
                                     progress["event"] = "tool_start"
                                     progress["tool_name"] = name
+                                    progress.update(tool_call_id=inner.tool_call_id, tool_id=inner.tool_id, server_name=inner.server_name)
                                 case ToolCallResultEvent(tool_name=name, success=ok, raw_output=child_output):
                                     progress["event"] = "tool_result"
                                     progress["tool_name"] = name
