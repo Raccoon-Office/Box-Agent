@@ -335,6 +335,7 @@ async def _create_summary(
     max_image_count: int | None = None,
     reported_input_limit: int | None = None,
     reported_window: int | None = None,
+    reported_limit_headroom: int = REQUEST_INPUT_HEADROOM_TOKENS,
 ) -> str:
     """Append one instruction to the exact history so provider KV cache survives."""
 
@@ -350,18 +351,20 @@ async def _create_summary(
     summary_llm = llm if client_is_capped else cap_auxiliary_client(llm, output_tokens)
     if input_estimate is None:
         input_estimate = _SummaryInputEstimate(summary_llm, calibration, require_snapshot=False)
-    window = model_context_window(summary_llm)
+    declared_window = model_context_window(summary_llm)
     supports_override = accepts_request_output_tokens(summary_llm)
     # The session budget is a fallback for a client without a declared window.
-    input_limit = input_token_limit if window is None else None
+    input_limit = input_token_limit if declared_window is None else None
+    usable_window = None if declared_window is None else declared_window - REQUEST_INPUT_HEADROOM_TOKENS
     if reported_window is not None:
-        window = min(window or reported_window, reported_window)
+        cap = reported_window - reported_limit_headroom
+        usable_window = cap if usable_window is None else min(usable_window, cap)
     if reported_input_limit is not None:
-        cap = reported_input_limit - REQUEST_INPUT_HEADROOM_TOKENS
+        cap = reported_input_limit - reported_limit_headroom
         input_limit = cap if input_limit is None else min(input_limit, cap)
-    if window is not None:
+    if usable_window is not None:
         minimum = min(SMALL_TASK_MAX_OUTPUT_TOKENS, output_tokens) if supports_override else output_tokens
-        cap = window - REQUEST_INPUT_HEADROOM_TOKENS - minimum
+        cap = usable_window - minimum
         input_limit = cap if input_limit is None else min(input_limit, cap)
     budget_tools = {tool.name: tool for tool in tools} if tools else None
     request_output = output_tokens
@@ -397,9 +400,9 @@ async def _create_summary(
                 "Summary request exceeds the safe input budget", input_limit,
                 local_tokens if summary_projector is None and max_image_count is None else None,
             )
-        if window is None:
+        if usable_window is None:
             break
-        room = window - input_tokens - REQUEST_INPUT_HEADROOM_TOKENS
+        room = usable_window - input_tokens
         if request_output <= room:
             break
         request_output = room
@@ -1524,6 +1527,8 @@ async def _maybe_summarize(
                 prefix_local_tokens=prefix_local_tokens if summary_retries == 0 else None,
                 max_image_count=summary_image_count_limit,
                 reported_input_limit=reported_input_limit, reported_window=reported_window,
+                # The final independent attempt can use the reported hard limits directly.
+                reported_limit_headroom=0 if summary_path == "independent" else REQUEST_INPUT_HEADROOM_TOKENS,
             )
             if not summary.strip():
                 raise _SummaryOutputInvalid("summary provider returned empty content")

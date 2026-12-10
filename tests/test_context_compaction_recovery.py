@@ -302,6 +302,56 @@ async def test_next_summary_request_fits_reported_limit_after_multiple_group_cut
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["input", "window"])
+@pytest.mark.parametrize("fits", [True, False])
+async def test_final_independent_summary_uses_reported_limit(kind, fits):
+    provider = _Summary()
+    provider.max_output_tokens = 16_000
+    history = _history(rounds=6, size=350)
+    history[0] = Message(role="system", content="system rules " * 1600)
+    instruction = context_engine._summary_request(provider.max_output_tokens)
+
+    def input_tokens(messages):
+        return context_engine._fallback_context_estimate(messages, None, llm=provider)
+
+    # Even after all old tool exchanges have been cut, the independent request
+    # is within one safety margin of the limit. Only the shared request still
+    # carries the long system prompt.
+    independent = [
+        Message(role="system", content=context_engine._INDEPENDENT_SUMMARY_SYSTEM),
+        Message(role="user", source="runtime", content=context_engine._SUMMARY_TRUNCATION_MARKER),
+        *(message for message in history if message.role == "user"),
+        Message(role="user", source="runtime", content=instruction + context_engine._SUMMARY_FORMAT_RETRY),
+    ]
+    limit = input_tokens(independent) + (100 if fits else -100)
+    actual = input_tokens([*history, Message(role="user", source="runtime", content=instruction)])
+    if kind == "window":
+        limit += context_engine.SMALL_TASK_MAX_OUTPUT_TOKENS
+        error = (f"`inputs` tokens + `max_new_tokens` must be <= {limit}. "
+                 f"Given: {actual} `inputs` tokens and 16000 `max_new_tokens`")
+    else:
+        error = f"`inputs` must have less than {limit} tokens. Given: {actual}"
+    provider.outcomes.append(_ContextOverflow(error))
+
+    result = await context_engine._maybe_summarize(provider, history, 50_000, 0, False, force=True)
+
+    assert result.summary_calls == len(provider.requests) == (2 if fits else 1)
+    if fits:
+        assert result.mode == "summary" and result.summary_path == "independent"
+        sent = provider.requests[-1]
+        assert sent[:-1] == independent[:-1]
+        assert provider.request_options[-1]["tools"] is None
+        reserved = provider.request_options[-1]["max_output_tokens"]
+        if kind == "window":
+            assert context_engine.SMALL_TASK_MAX_OUTPUT_TOKENS <= reserved < 16_000
+            assert input_tokens(sent) + reserved <= limit
+        else:
+            assert reserved == 16_000 and input_tokens(sent) < limit
+    else:
+        assert result.mode == "fallback" and result.summary_path == "deterministic"
+
+
+@pytest.mark.asyncio
 async def test_unusable_reported_input_limit_skips_independent_send_and_expires_after_compaction():
     provider = _Summary([_ContextOverflow("maximum input length is 1024 tokens")])
     history = _history()
