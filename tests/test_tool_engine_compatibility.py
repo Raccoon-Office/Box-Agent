@@ -463,6 +463,15 @@ def _assert_schema_contract(tools, profile):
         if tool.name == "inspect_images":
             properties = entry["schema"]["input_schema"]["properties"]
             properties["question"] = properties.pop("instruction")
+            properties["overview"] = {
+                "type": "boolean",
+                "description": (
+                    "Omit for ordinary inspection, including clear text. Native inspection uses a "
+                    "smaller same-size JPEG view of opaque PNGs when possible. "
+                    "Set false for exact pixels or to reread text that is unclear in a preview. "
+                    "Set true to opt into JPEG previews for proxy inspection."
+                ),
+            }
         if tool.name == "tool_search":
             entry["schema"] = _CONNECTOR_SEARCH_SCHEMA
         if tool.name == "get_skill":
