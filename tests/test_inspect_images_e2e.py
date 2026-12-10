@@ -208,7 +208,7 @@ async def test_legacy_explicit_recipient_is_preserved_at_the_provider_boundary(t
     first, after = provider.main
     schema = next(tool["function"]["parameters"] for tool in first["tools"]
                   if tool["function"]["name"] == "inspect_images")
-    assert set(schema["properties"]) == {"image_paths", "question"}
+    assert set(schema["properties"]) == {"image_paths", "question", "overview"}
     if strategy == "proxy":
         proxy, = provider.proxy
         assert _urls(proxy["messages"]) == [_wire_url(raw)]
@@ -222,9 +222,7 @@ async def test_legacy_explicit_recipient_is_preserved_at_the_provider_boundary(t
 
 
 @pytest.mark.asyncio
-async def test_native_eviction_edits_oldest_inspection_in_place_and_replays_identical_prefix(
-    tmp_path, provider,
-):
+async def test_native_hard_limit_edits_oldest_inspection_before_replay_window_ends(tmp_path, provider):
     filenames = [f"page-{i}.png" for i in range(6)]
     pages = [_png((i, 128, 0), 128) for i in range(6)]
     for name, png in zip(filenames, pages):
@@ -232,8 +230,9 @@ async def test_native_eviction_edits_oldest_inspection_in_place_and_replays_iden
     upload = _png("blue", 128)
     first_question = "Read five pages."
     provider.steps.extend([
-        _call("first", filenames[:5], first_question), "Page zero has a green legend.",
-        _call("last", filenames[5:], "Read the next page."), "Page five has a green legend.",
+        _call("first", filenames[:5], first_question),
+        _call("last", filenames[5:], "Read the next page."),
+        "Page five has a green legend.",
         "I still have the written findings.",
     ])
     logs = tmp_path / "logs"
@@ -242,8 +241,6 @@ async def test_native_eviction_edits_oldest_inspection_in_place_and_replays_iden
         with closing(SessionLog.create(logs, session_id="native", cwd=tmp_path)) as log:
             agent = _agent(tmp_path, llm, log)
             agent.add_user_message(_upload("Compare these pages with my original.", upload))
-            await _run(agent)
-            agent.add_user_message("Open one more page.")
             await _run(agent)
             assert log.replay().messages == agent.messages[1:]
             edits = [e["surfaceOp"] for e in log.events if isinstance(e.get("surfaceOp"), dict)]
@@ -261,12 +258,11 @@ async def test_native_eviction_edits_oldest_inspection_in_place_and_replays_iden
         await llm.aclose()
 
     assert not provider.proxy
-    initial, inspected, before_overflow, after_overflow, resumed = [r["messages"] for r in provider.main]
+    initial, inspected, after_overflow, resumed = [r["messages"] for r in provider.main]
     assert _urls(initial) == [_wire_url(upload)]
     assert _urls(inspected) == [_wire_url(png) for png in (upload, *pages[:5])]
     assert len(_urls(inspected)) == 6
     assert max(provider.sizes) <= 449_000
-    assert before_overflow[:len(inspected)] == inspected
     index = next(i for i, m in enumerate(inspected) if m.get("tool_call_id") == "first")
     receipt = inspected[index]["content"]
     assert receipt.splitlines() == [
@@ -287,7 +283,13 @@ async def test_native_eviction_edits_oldest_inspection_in_place_and_replays_iden
     assert note.startswith(NATIVE_PROMPT + first_question)
     assert f"You have already seen this image: {tmp_path / filenames[0]}." in note
     assert _urls(after_overflow) == [_wire_url(png) for png in (upload, *pages[1:])]
-    assert resumed[:len(after_overflow)] == after_overflow
+    assert resumed[:index + 1] == after_overflow[:index + 1]
+    assert _urls(resumed) == [_wire_url(upload), _wire_url(pages[5])]
+    resumed_note = _text(resumed[index + 1])
+    assert first_question in resumed_note
+    assert all(str(tmp_path / name) in resumed_note for name in filenames[:5])
+    assert "You have already seen this image" in resumed_note
+    assert "Earlier visual inspection" in resumed_note
 
 
 @pytest.mark.asyncio
@@ -321,6 +323,7 @@ async def test_rewriting_and_reinspecting_a_file_preserves_each_native_message_t
             assert replay.messages[:len(original_history)] == original_history
             assert [m.tool_call_id for m in replay.messages if m.source == "runtime"
                     and m.name == "inspect_images"] == ["original", "updated"]
+            assert [(log.path.parent / ref["contentRef"]).read_bytes() for ref in replay.images] == [blue, red]
         with closing(SessionLog.open(logs, session_id="versions", cwd=tmp_path)) as restored:
             assert restored.replay().messages == replay.messages
             continued = _agent(tmp_path, llm, restored)
@@ -333,14 +336,19 @@ async def test_rewriting_and_reinspecting_a_file_preserves_each_native_message_t
     first = next(i for i, m in enumerate(original) if m.get("tool_call_id") == "original") + 1
     assert original[first]["role"] == "user" and _text(original[first]) == NATIVE_PROMPT + original_question
     assert _urls([original[first]]) == [_wire_url(blue)]
-    for request in (recall, before_reread, updated, resumed):
-        assert request[:len(original)] == original
-    assert _urls(recall) == _urls(before_reread) == [_wire_url(blue)]
+    assert recall[:len(original)] == original
+    assert _urls(recall) == [_wire_url(blue)]
+    assert before_reread[:first] == original[:first]
+    assert not _urls(before_reread)
+    old_reference = _text(before_reread[first])
+    assert original_question in old_reference and str(path) in old_reference
+    assert updated[:len(before_reread)] == before_reread
     second = next(i for i, m in enumerate(updated) if m.get("tool_call_id") == "updated") + 1
     assert updated[second]["role"] == "user" and _text(updated[second]) == NATIVE_PROMPT + new_question
     assert _urls([updated[second]]) == [_wire_url(red)]
-    assert _urls(updated) == [_wire_url(blue), _wire_url(red)]
+    assert _urls(updated) == [_wire_url(red)]
     assert resumed[:len(updated)] == updated
+    assert "It was blue." in [_text(message) for message in resumed if message["role"] == "assistant"]
 
 
 @pytest.mark.asyncio
@@ -461,6 +469,48 @@ async def test_first_request_identifies_unseen_images_on_the_original_upload(tmp
         assert f"upload #{number} ({log.path.parent / unseen['contentRef']})" in note
     assert replay.images[-1]["contentRef"] not in note
     _assert_unseen_notice(note)
+
+
+@pytest.mark.asyncio
+async def test_large_seen_inspection_batch_uses_references_on_the_next_wire_request(tmp_path, provider):
+    paths = ["red.png", "blue.png"]
+    originals = [_png(color, 640) for color in ("red", "blue")]
+    for name, data in zip(paths, originals):
+        (tmp_path / name).write_bytes(data)
+    assert sum(len(base64.b64encode(data)) for data in originals) > 2_000_000
+    provider.steps.extend([
+        _call("inspect-batch", paths, "Compare the two colors."),
+        "The first image is red and the second is blue.",
+        "I continued from those findings.",
+        "I finished the work.",
+    ])
+    llm = _model(provider, vision=True)
+    try:
+        with closing(SessionLog.create(tmp_path / "logs", session_id="seen-batch", cwd=tmp_path)) as log:
+            agent = _agent(tmp_path, llm, log)
+            for prompt in ("Read the images.", "Continue working.", "Finish writing."):
+                agent.add_user_message(prompt)
+                await _run(agent)
+
+            first, delivered, after_budget, later = [request["messages"] for request in provider.main]
+            assert not _urls(first)
+            assert _urls(delivered) == [_wire_url(data) for data in originals]
+            assert not _urls(after_budget) and not _urls(later)
+            index = next(i for i, message in enumerate(delivered) if _urls([message]))
+            reference = _text(after_budget[index])
+            assert _text(later[index]) == reference
+            assert "Compare the two colors." in reference
+            assert all(str(tmp_path / path) in reference for path in paths)
+            assert "The first image is red and the second is blue." in [
+                _text(message) for message in after_budget if message["role"] == "assistant"
+            ]
+            assert provider.sizes[1] - provider.sizes[2] > 2_000_000
+            replay = log.replay()
+            assert len(replay.images) == 2
+            assert all(ref["delivered"] and ref["active"] for ref in replay.images)
+            assert all((log.path.parent / ref["contentRef"]).is_file() for ref in replay.images)
+    finally:
+        await llm.aclose()
 
 
 @pytest.mark.asyncio

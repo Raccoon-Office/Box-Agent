@@ -31,6 +31,8 @@ from .schema import Message
 _IMAGE_BLOCK_TYPES = {"input_image", "image", "image_url"}
 _REQUEST_LIMIT_NOTE = "[Media removed: request limit."
 _PROVIDER_IMAGE_COUNT_LIMIT = "provider_image_count_limit"
+_INSPECTION_REPLAY_LIMIT = "inspection_replay_limit"
+_INSPECTION_REPLAY_BYTES = 2_000_000
 RETENTION_LIMIT_REASONS = frozenset({
     "provider_body_limit", _PROVIDER_IMAGE_COUNT_LIMIT, "encoded_byte_budget", "round_limit",
 })
@@ -339,6 +341,9 @@ class ImageContext:
     def _notice(self, ref: dict[str, Any], reason: str) -> str:
         source_label = ref.get("sourceLabel")
         label = source_label or ref.get("contentRef") or ref["imageId"]
+        if reason == _INSPECTION_REPLAY_LIMIT:
+            return (f"[Earlier visual inspection: {label}. Use any recorded findings from that snapshot. "
+                    "Re-open the file with inspect_images only if you need to see its current contents.]")
         if reason in ("provider_body_limit", _PROVIDER_IMAGE_COUNT_LIMIT):
             source_path = self._resolve_inspect_source_path(ref)
             if source_path is not None:
@@ -513,6 +518,24 @@ class ImageContext:
             return {}, {}, {}
         return sequences, calls, images
 
+    def _seen_inspection_references(
+        self, candidates: list[dict[str, Any]], linked: set[str],
+    ) -> dict[str, str]:
+        """Keep a confirmed inspection batch for one more round if the batch fits."""
+        seen = [
+            ref for ref in candidates
+            if ref["imageId"] in linked and ref.get("source") == "image_inspect"
+            and ref.get("toolName") == "inspect_images" and ref.get("delivered")
+            and type(ref.get("firstDeliveredRound")) is int
+        ]
+        recent = [ref for ref in seen if ref["firstDeliveredRound"] == self.model_round]
+        recent_bytes = sum(ref.get("base64Bytes", _INSPECTION_REPLAY_BYTES + 1) for ref in recent)
+        kept = {ref["imageId"] for ref in recent} if recent_bytes <= _INSPECTION_REPLAY_BYTES else set()
+        return {
+            ref["imageId"]: self._notice(ref, _INSPECTION_REPLAY_LIMIT)
+            for ref in seen if ref["imageId"] not in kept
+        }
+
     def prepare(self, messages: list[Message], *, llm: Any = None, tools: Any = None,
                 thinking_enabled: bool = False, purpose: str = "main",
                 max_image_count: int | None = None) -> ImageProjection:
@@ -604,6 +627,11 @@ class ImageContext:
                 ref = candidates.pop(0)
                 encoded_bytes -= ref.get("base64Bytes", 0)
                 evict(ref, "encoded_byte_budget")
+        replay_references = self._seen_inspection_references(candidates, linked)
+        if replay_references:
+            candidates = [ref for ref in candidates if ref["imageId"] not in replay_references]
+            excluded.extend({"imageId": image_id, "reason": _INSPECTION_REPLAY_LIMIT}
+                            for image_id in replay_references)
         victims, sizes = _removal_order(candidates, messages)
         available_refs = {ref["imageId"]: ref for ref in candidates}
         raw_images = {key for key in sizes if isinstance(key, tuple)}
@@ -711,7 +739,7 @@ class ImageContext:
         while True:
             image_messages = overlays()
             rendered_history, rendered_images = _render_images(
-                messages, hydrated, removals, raw_removed,
+                messages, hydrated, {**replay_references, **removals}, raw_removed,
                 text_only=image_support is not True,
             )
             provider_messages = []
@@ -800,6 +828,7 @@ class ImageContext:
         for ref in self.images:
             if ref["imageId"] in self._selected:
                 ref["delivered"] = True
+                ref.setdefault("firstDeliveredRound", next_round)
             if ref["imageId"] in self._notice_ids:
                 ref["noticeDelivered"] = True
         self._notices.clear()

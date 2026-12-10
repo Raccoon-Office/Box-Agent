@@ -463,6 +463,13 @@ def _assert_schema_contract(tools, profile):
         if tool.name == "inspect_images":
             properties = entry["schema"]["input_schema"]["properties"]
             properties["question"] = properties.pop("instruction")
+            properties["overview"] = {
+                "type": "boolean",
+                "description": (
+                    "Use when all images are photos or artwork and only color or composition matters. "
+                    "Opaque PNGs may use a smaller JPEG. Keep the default for screenshots, text and fine details."
+                ),
+            }
         if tool.name == "tool_search":
             entry["schema"] = _CONNECTOR_SEARCH_SCHEMA
         if tool.name == "get_skill":
