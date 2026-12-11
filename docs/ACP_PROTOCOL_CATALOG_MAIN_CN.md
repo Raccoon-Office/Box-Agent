@@ -57,12 +57,18 @@
 | 方向 / 功能 | 当前字段和限制 | 示例块 | 应使用参数 |
 |---|---|---|---|
 | U / 用户文字 | `type:"text",text:string`；有序块保存在 input_facts；纯文字视图以换行连接 text | `{"type":"text","text":"分析报表"}` | 保留 text 原文；统一有序块持久化，不将派生资料写回原文 |
-| U / 已准备文件 | `type:"resource_link",uri,name,mimeType?,title?,size?`；只读取当前工作区可读普通文件；最多 520 links；大小以实际 stat 为准 | `{"type":"resource_link","uri":"file:///workspace/sales.csv","name":"销售.csv","mimeType":"text/csv","size":128}` | 保留标准 link；共享层生成 SHA-256 版本；云资源联调暂缓 |
+| U / 已准备文件 | `type:"resource_link",uri,name,mimeType?,title?,size?`；读取会话有权访问的普通文件，包括已授权的工作区外原件；最多 520 links；大小以实际 stat 为准 | `{"type":"resource_link","uri":"file:///workspace/sales.csv","name":"销售.csv","mimeType":"text/csv","size":128}` | 保留标准 link 和原路径，不复制原件；共享层生成 SHA-256 版本；云资源联调暂缓 |
 | U / 内联图片 | `type:"image",data:Base64,mimeType,uri?`；当前转换读取 data 与 MIME，不能将 uri-only 当作已支持 | `{"type":"image","mimeType":"image/png","data":"<替换为有效PNG的Base64>"}` | 保留标准 image，共享资源准备已实现；示例 data 是说明占位，不能直接发送 |
 | U / 旧图片路径 | `_meta.image_attachment_paths`，别名 `imageAttachmentPaths`，最多取 6 条 | `{"image_attachment_paths":["/workspace/a.png"]}` | 新生产者迁移到 image 或图片 resource_link，避免重复发送；图片 link 已复用共享视觉准备，Lab 每个图片附件仅发送一个 link |
 | U / 其他 SDK 内容 | `resource`、`audio` 等不是本实现已完成的业务输入 | 不提供可执行示例 | 本期不把它们列为支持能力，后续按需接入 |
 
-文件拒绝远程 authority、非 file scheme、query/fragment、非法编码、父目录、工作区外路径、符号链接逃逸、硬链接及非普通文件；检查 PermissionEngine。URI/name 长度上限分别 16384/1024，title≤1024，MIME≤256。资源不是上传指令或额外授权。原始跨类型块顺序保存在 input_facts.blocks；模型投影是派生视图，不承诺与原始块一一同形。
+文件拒绝远程 authority、非 file scheme、query/fragment、非法编码、父目录、硬链接及非普通文件。受限会话按 PermissionEngine 检查真实目标路径，工作区外原件需要宿主单文件授权、已有目录授权或策略允许，符号链接不能绕过目标权限；明确启用 `unrestricted_filesystem` / `full_access` 的会话沿用现有文件系统访问模式。无权限引擎且未启用无限制访问时仍限于工作区。附件准备、补充输入、版本复核和模型采纳使用同一会话权限；版本变化或授权撤销会拒绝尚未采纳的输入。URI/name 长度上限分别 16384/1024，title≤1024，MIME≤256。资源 link 本身不是上传指令或额外授权，不因选中一个文件自动授权其目录；工具写回仍受原有写权限检查。原始跨类型块顺序保存在 input_facts.blocks；模型投影是派生视图，不承诺与原始块一一同形。
+
+可信宿主可在 `session/prompt` 和 `_inject` 的 `_meta.attachment_file_grants` 提供当前会话原件绝对路径清单（最多 10000 项）。提供时原子替换该会话的附件授权快照；空数组撤销附件授权，缺省保留旧宿主行为。授权只匹配确切普通文件，读写时复核真实路径、类型和链接数，不授权父目录、相邻文件或其他会话；不覆盖内置技能写保护及其他操作保护。注册仅解析元数据，不在 ACP 协议事件循环批量读取磁盘。清单由桌面主进程从会话归属记录产生，渲染端同名字段被丢弃；恢复会话及后续消息由宿主重发清单，URI、正文或模型输出均不能产生授权。完整权限模式继续沿用用户既有选择。
+
+模型写回原件前的乐观并发检查（2026-12-11）：单文件授权与读取版本分开保存，重新准备输入元数据不刷新模型读取版本。读取后记录文件身份与内容摘要，内置 write_file/append_file/edit_file/staged_file_write 在实际提交前比较；分段事务固定开始版本，读取新版不能继续提交旧事务。execute_code 复用 Python 文件操作保护，在打开原件写入时比较版本；常见 bash 写入在执行前检查。缺失或变化返回 ATTACHMENT_EXTERNAL_CHANGED，未读取返回 ATTACHMENT_READ_REQUIRED，不申请目录权限；提示先告知用户并读取最新版本后重新编辑。Python/脚本写入后下次保存需重新读取。检测及哈希在工具工作线程运行，不增加协议全局阻断；完整权限模式也保留原件冲突检查。这是乐观检查，不是任意外部脚本的操作系统级原子锁。本轮为源码测试，尚未构建/安装新运行时或完成真实模型验收。
+
+2026-12-10 macOS arm64 验收：单文件授权、撤销、未选邻居拒绝、跨会话隔离、失效文件及链接边界均有自动回归。配套 `apps/office-desktop/tests/probes/attachment-reference-live.mjs --model-config <config.yaml> [--model-auth <auth.json>]` 使用已安装冻结运行时，在标准权限、无额外目录授权且拒绝所有权限升级请求时完成真实模型原地写回；未授权与撤销后的输入拒绝，同进程第二会话仍正常回复。原生 DOCX/XLSX 编辑保存、TXT/DOCX/XLSX/PNG 移动后的预览/发送拒绝及删除附件/会话保留源文件均通过。源码模式可传 `--runtime-executable <Box-Agent/.venv/bin/box-agent-acp>`。开发客户端已重启，主窗口标准权限下真实模型写回和历史原件预览通过；三语缺失态及取消编辑/禁用重发实机检查见桌面功能清单。未发布，未覆盖其他平台。
 
 ### 2.2 稳定会话身份与 load 消费规则
 

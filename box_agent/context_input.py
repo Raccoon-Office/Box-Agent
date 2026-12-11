@@ -107,6 +107,8 @@ class DefaultContextEngine:
         token_calibration: ContextTokenCalibration | None = None,
         compaction_state: ContextCompactionState | None = None,
         memory_owner: Any = None,
+        input_permission_engine: Any = None,
+        input_allow_full_access: bool = False,
     ) -> None:
         self._system_prompt_projector = system_prompt_projector
         self.image_context = image_context
@@ -117,6 +119,8 @@ class DefaultContextEngine:
         self.compaction_state = compaction_state if compaction_state is not None else ContextCompactionState()
         self._memory_lookup = None
         self._memory_owner = memory_owner
+        self._input_permission_engine = input_permission_engine
+        self._input_allow_full_access = input_allow_full_access
         self._memory_history = None
         self._system_without_memory: Message | None = None
         self._local_memory_refresh = None
@@ -669,7 +673,9 @@ class DefaultContextEngine:
             ]}
             try:
                 for record in pending:
-                    verify_input_versions(record["context"].get("files", []), record["workspace"])
+                    verify_input_versions(record["context"].get("files", []), record["workspace"],
+                                          self._input_permission_engine,
+                                          allow_full_access=self._input_allow_full_access)
                     selected_images = {item["imageId"] for item in
                                        (image_projection.manifest.get("selected", []) if image_projection else [])}
                     if any(ref.get("eligible", True) and ref["imageId"] not in selected_images
@@ -685,7 +691,9 @@ class DefaultContextEngine:
 
                 def commit_inputs() -> None:
                     for record in pending:
-                        verify_input_versions(record["context"].get("files", []), record["workspace"])
+                        verify_input_versions(record["context"].get("files", []), record["workspace"],
+                                              self._input_permission_engine,
+                                              allow_full_access=self._input_allow_full_access)
                     if commit_previous is not None:
                         commit_previous()
                     for record in pending:

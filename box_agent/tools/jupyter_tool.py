@@ -204,7 +204,7 @@ async def _start_sandbox_kernel(
         raise RuntimeError(f"Sandbox kernel startup failed: {exc}") from exc
 
 
-def _kernel_write_guard_setup_code(workspace: Path, reference_policy=None, command_guard="") -> str:
+def _kernel_write_guard_setup_code(workspace: Path, reference_policy=None, command_guard="", attachment_versions=None) -> str:
     """Build kernel code that confines user writes to artifact/internal roots."""
     roots = (
         workspace.resolve(),
@@ -214,9 +214,12 @@ def _kernel_write_guard_setup_code(workspace: Path, reference_policy=None, comma
     )
     encoded_roots = json.dumps([str(root) for root in roots])
     protected, allowed_deletions = reference_policy or ([], [])
+    from .kernel_attachment_guard import kernel_attachment_setup
+    attachment_setup = kernel_attachment_setup(attachment_versions)
     return f"""
 import os as _box_guard_os
 import sys as _box_guard_sys
+{attachment_setup}
 if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
     def _box_agent_audit_path(path, directory=-1):
         if directory in (-1, None):
@@ -246,6 +249,8 @@ if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
         if not isinstance(raw_path, str):
             return True
         resolved = _box_guard_os.path.realpath(_box_guard_os.path.abspath(raw_path))
+        if resolved in getattr(_box_guard_sys, "_box_attachment_versions", {{}}):
+            return True
         for root in getattr(_box_guard_sys, "_box_agent_write_roots", ()):
             try:
                 if _box_guard_os.path.commonpath((resolved, root)) == root:
@@ -255,6 +260,7 @@ if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
         return False
 
     def _box_agent_require_writable(path, operation="write"):
+        _box_attachment_check(path, True)
         if not _box_agent_path_is_writable(path):
             raise PermissionError(
                 "EXECUTE_CODE_WRITE_OUTSIDE_WORKSPACE: writes are limited to "
@@ -306,6 +312,8 @@ if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
             )
             if writes:
                 _box_agent_require_writable(args[0])
+            else:
+                _box_attachment_check(args[0], False)
         elif event == "os.mkdir" and args:
             path = _box_agent_audit_path(args[0], args[2] if len(args) > 2 else -1)
             if not _box_agent_path_is_writable(path):
@@ -348,18 +356,31 @@ def _execute_with_kernel_write_guard(
     timeout: int,
     reference_policy=None,
     scratch_dir: str | None = None,
+    attachment_versions=None,
 ) -> tuple[str, list[str], Optional[str]]:
+    guard_disabled = False
     try:
-        setup = _kernel_write_guard_setup_code(session.workspace, reference_policy)
+        setup = _kernel_write_guard_setup_code(session.workspace, reference_policy, attachment_versions=attachment_versions)
         if scratch_dir is not None and scratch_dir != session.sandbox_env.runtime_env.get(SKILL_SCRATCH_ENV):
             # A cleanup handoff can retire the directory inherited at kernel startup.
             setup += f"\n_box_guard_os.environ[{SKILL_SCRATCH_ENV!r}] = {scratch_dir!r}\n"
         setup_result = session.execute(setup, timeout=min(timeout, 10))
         if setup_result[2] is not None:
             return setup_result
-        return session.execute(code, timeout)
+        snapshot = {key: attachment_versions.observed.get(key) for key in attachment_versions.selected} if attachment_versions else {}
+        result = session.execute(code, timeout)
+        if attachment_versions and snapshot:
+            from .kernel_attachment_guard import KERNEL_ATTACHMENT_STATE, accept_kernel_versions
+            if result[2] == KERNEL_EXEC_TIMEOUT:
+                state = ("", [], result[2])
+            else:
+                state = session.execute(_KERNEL_WRITE_GUARD_DISABLE_CODE + KERNEL_ATTACHMENT_STATE, timeout=5)
+                guard_disabled = True
+            accept_kernel_versions(attachment_versions, snapshot, state)
+        return result
     finally:
-        session.execute(_KERNEL_WRITE_GUARD_DISABLE_CODE, timeout=5)
+        if not guard_disabled:
+            session.execute(_KERNEL_WRITE_GUARD_DISABLE_CODE, timeout=5)
 
 # Whitelist of pip package names allowed for on-demand installation in
 # frozen/runtime mode.  Packages NOT in this set are rejected with a clear
@@ -2002,7 +2023,7 @@ class JupyterSandboxTool(Tool):
     ) -> tuple[str, list[str], Optional[str]]:
         if isinstance(session, JupyterKernelSession):
             scratch_dir = self.runtime_env.get(SKILL_SCRATCH_ENV) if self._skill_scratch_dir is not None else None
-            return _execute_with_kernel_write_guard(session, code, timeout, reference_policy, scratch_dir)
+            return _execute_with_kernel_write_guard(session, code, timeout, reference_policy, scratch_dir, getattr(self, "_attachment_versions", None))
         return session.execute(code, timeout)
 
     @property

@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import pytest
 from acp.schema import ResourceContentBlock
 
-from box_agent.input_resources import normalize_file_inputs
+from box_agent.input_resources import normalize_file_inputs, verify_input_versions
+from box_agent.tools.permissions import CapabilityPolicy, GrantStore, PermissionEngine
 from box_agent.injections import InjectionManager
 from tests.acp_helpers import acp_params
 from tests.test_acp_history_edit import CaptureLLM, adapter, edit, request
@@ -70,6 +71,141 @@ def test_permission_policy_and_actual_open_are_both_required(tmp_path, monkeypat
 def test_resource_count_limit_does_not_silently_drop_files(tmp_path):
     with pytest.raises(ValueError, match="too_many_files"):
         normalize_file_inputs([link(tmp_path / "a")] * 521, tmp_path)
+
+
+def test_external_original_requires_session_authorization_and_keeps_its_path(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = tmp_path / "original.csv"
+    source.write_text("original")
+    grants = GrantStore()
+    engine = PermissionEngine(CapabilityPolicy(), workspace, grant_store=grants)
+    with pytest.raises(ValueError, match="permission_denied"):
+        normalize_file_inputs([link(source)], workspace, engine)
+    grants.add_filesystem_dir_grant(tmp_path, "prompt")
+    files = normalize_file_inputs([link(source)], workspace, engine)
+    assert files[0]["path"] == str(source.resolve())
+    assert files[0]["uri"] == source.as_uri()
+    assert list(workspace.iterdir()) == []
+    verify_input_versions(files, workspace, engine)
+    source.write_text("changed")
+    with pytest.raises(ValueError, match="INPUT_RESOURCE_VERSION_CHANGED"):
+        verify_input_versions(files, workspace, engine)
+    grants.clear_prompt_grants()
+    with pytest.raises(ValueError, match="INPUT_RESOURCE_VERSION_UNAVAILABLE"):
+        verify_input_versions(files, workspace, engine)
+
+
+def test_external_links_cannot_escape_authorized_directory_or_bypass_file_checks(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    selected = tmp_path / "selected"
+    selected.mkdir()
+    outside = tmp_path / "unselected.txt"
+    outside.write_text("private")
+    escape = selected / "escape.txt"
+    escape.symlink_to(outside)
+    hard = selected / "hard.txt"
+    hard.hardlink_to(outside)
+    engine = PermissionEngine(CapabilityPolicy(allowed_directories=(str(selected),)), workspace)
+    for file in (outside, escape, hard, selected, selected / "missing.txt"):
+        with pytest.raises(ValueError, match="INVALID_INPUT_RESOURCE"):
+            normalize_file_inputs([link(file)], workspace, engine)
+
+
+@pytest.mark.parametrize("mode", ["default", "unrestricted_filesystem", "full_access"])
+@pytest.mark.asyncio
+async def test_external_original_reaches_model_only_in_authorized_session(tmp_path, mode):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = tmp_path / "original.txt"
+    source.write_text("source content")
+    llm = CaptureLLM()
+    host = adapter(workspace, llm)
+    try:
+        allowed = await host.new_session(**acp_params(SimpleNamespace(
+            cwd=str(workspace), field_meta={"session_id": "external-authorized",
+                "permission_mode": mode,
+                "filesystem_policy": {"allowed_directories": [str(tmp_path)]}},
+        )))
+        denied = await host.new_session(**acp_params(SimpleNamespace(
+            cwd=str(workspace), field_meta={"session_id": "external-denied", "permission_mode": "default"},
+        )))
+        with pytest.raises(ValueError, match="permission_denied"):
+            await host.prompt(session_id=denied.session_id, prompt=[link(source)], turn_id="retry")
+        assert not llm.requests
+        await host.prompt(session_id=allowed.session_id, prompt=[link(source)], turn_id="accepted")
+        assert str(source) in str(llm.requests[-1])
+        assert source.read_text() == "source content"
+        assert not (workspace / source.name).exists()
+        await host.prompt(session_id=denied.session_id,
+                          prompt=[{"type": "text", "text": "still usable"}], turn_id="retry")
+        assert "still usable" in str(llm.requests[-1])
+    finally:
+        await host.aclose()
+
+
+def test_external_reference_rechecks_permission_at_model_adoption(tmp_path):
+    from box_agent.api.input import UserInput
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.input_preparation import prepare_user_input
+    from box_agent.schema import Message
+    from box_agent.tools.engine.preparation import prepare_tools
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = tmp_path / "original.txt"
+    source.write_text("original")
+    grants = GrantStore()
+    grants.add_filesystem_dir_grant(tmp_path, "prompt")
+    permission = PermissionEngine(CapabilityPolicy(), workspace, grant_store=grants)
+    facts, _ = prepare_user_input(UserInput((link(source),)), workspace, permission)
+    context = DefaultContextEngine(input_permission_engine=permission)
+    context.configure_run()
+    messages = [Message(role="user", content="read", input_facts=facts)]
+    projection = context.prepare_request(messages, prepared_tools=prepare_tools([]), token_limit=20000)
+    assert projection.blocked_reason is None
+    assert projection.on_committed is not None
+    grants.clear_prompt_grants()
+    with pytest.raises(ValueError, match="INPUT_RESOURCE_VERSION_UNAVAILABLE"):
+        projection.on_committed()
+    denied = context.prepare_request(messages, prepared_tools=prepare_tools([]), token_limit=20000)
+    assert denied.blocked_reason == "INPUT_RESOURCE_VERSION_UNAVAILABLE"
+
+
+def test_unrestricted_reference_still_checks_file_identity_and_versions(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = tmp_path / "original.txt"
+    source.write_text("original")
+    files = normalize_file_inputs([link(source)], workspace, allow_full_access=True)
+    verify_input_versions(files, workspace, allow_full_access=True)
+    source.write_text("new content")
+    with pytest.raises(ValueError, match="INPUT_RESOURCE_VERSION_CHANGED"):
+        verify_input_versions(files, workspace, allow_full_access=True)
+    duplicate = tmp_path / "hard.txt"
+    duplicate.hardlink_to(source)
+    with pytest.raises(ValueError, match="not_a_regular_owned_file"):
+        normalize_file_inputs([link(source)], workspace, allow_full_access=True)
+
+
+def test_supplement_inherits_unrestricted_session_access_without_granting_other_sessions(tmp_path):
+    from box_agent.api.input import UserInput
+    from box_agent.injections import submit_user_input
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = tmp_path / "original.txt"
+    source.write_text("original")
+    value = UserInput((link(source),), input_id="supplement")
+    agent = SimpleNamespace(workspace_dir=workspace, session_log=None,
+                            _input_allow_full_access=True)
+    queue = InjectionManager()
+    assert submit_user_input(value, agent=agent, queue=queue)["status"] == "pending"
+    assert queue.get_nowait().input_facts["context"]["files"][0]["path"] == str(source)
+    restricted = SimpleNamespace(workspace_dir=workspace, session_log=None)
+    with pytest.raises(ValueError, match="outside_session_workspace"):
+        submit_user_input(value, agent=restricted, queue=InjectionManager())
 
 
 @pytest.mark.asyncio

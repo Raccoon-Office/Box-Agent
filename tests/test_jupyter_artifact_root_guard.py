@@ -98,3 +98,127 @@ async def test_execute_code_blocks_parent_writes_and_allows_cwd_writes(
             assert (session_root / "research/result.txt").read_text(encoding="utf-8") == "source"
     finally:
         await JupyterSandboxTool.shutdown_all()
+
+
+@pytest.mark.asyncio
+async def test_original_file_conflict_and_exact_file_scope(tmp_path, monkeypatch):
+    from box_agent.tools.attachment_versions import AttachmentVersions
+
+    async def skip_packages(self, _on_progress=None):
+        return None
+
+    monkeypatch.setattr(SandboxEnvironment, "_verify_packages", skip_packages)
+    workspace = tmp_path / "session"
+    workspace.mkdir()
+    kernel_tmp = tmp_path / "kernel-tmp"
+    kernel_tmp.mkdir()
+    monkeypatch.setattr("box_agent.tools.jupyter_tool.tempfile.gettempdir", lambda: str(kernel_tmp))
+    original = tmp_path / "original.txt"
+    original.write_text("before")
+    sibling = tmp_path / "sibling.txt"
+    sibling.write_text("keep")
+    versions = AttachmentVersions()
+    versions.replace([str(original)])
+    tool = JupyterSandboxTool(
+        workspace_dir=str(workspace),
+        runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable, "TMPDIR": str(kernel_tmp), "TEMP": str(kernel_tmp), "TMP": str(kernel_tmp)},
+    )
+    tool._attachment_versions = versions
+
+    async def run(code):
+        return await tool.execute(code=code, session_id="original-guard")
+
+    try:
+        required = await run(f"from pathlib import Path\np = Path({str(original)!r})\np.write_text('blind')")
+        assert not required.success
+        assert "ATTACHMENT_READ_REQUIRED" in required.error
+        assert original.read_text() == "before"
+        read = await run("print(p.read_text())")
+        assert read.success, read.error
+        assert str(original) in versions.observed
+        original.write_text("external")
+        blocked = await run("p.write_text('stale')")
+        assert not blocked.success
+        assert "ATTACHMENT_EXTERNAL_CHANGED" in blocked.error
+        assert original.read_text() == "external"
+        refreshed = await run("print(p.read_text())")
+        assert refreshed.success, refreshed.error
+        saved = await run("p.write_text('updated')")
+        assert saved.success, saved.error
+        assert original.read_text() == "updated"
+        assert str(original) not in versions.observed
+        denied = await run(f"Path({str(sibling)!r}).write_text('wrong')")
+        assert not denied.success
+        assert "EXECUTE_CODE_WRITE_OUTSIDE_WORKSPACE" in denied.error
+        assert sibling.read_text() == "keep"
+        versions.replace([])
+        revoked = await run("p.write_text('revoked')")
+        assert not revoked.success
+        assert "EXECUTE_CODE_WRITE_OUTSIDE_WORKSPACE" in revoked.error
+        assert original.read_text() == "updated"
+    finally:
+        await JupyterSandboxTool.shutdown_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["docx", "xlsx"])
+async def test_office_original_save_detects_external_changes(tmp_path, monkeypatch, kind):
+    from box_agent.tools.attachment_versions import AttachmentVersions
+
+    async def skip_packages(self, _on_progress=None):
+        return None
+
+    monkeypatch.setattr(SandboxEnvironment, "_verify_packages", skip_packages)
+    workspace = tmp_path / "session"
+    workspace.mkdir()
+    kernel_tmp = tmp_path / "kernel-tmp"
+    kernel_tmp.mkdir()
+    monkeypatch.setattr("box_agent.tools.jupyter_tool.tempfile.gettempdir", lambda: str(kernel_tmp))
+    original = tmp_path / f"original.{kind}"
+    if kind == "docx":
+        Document = pytest.importorskip("docx").Document
+        def create(value):
+            document = Document()
+            document.add_paragraph(value)
+            document.save(original)
+        load = f"from docx import Document\ndoc = Document({str(original)!r})"
+        change = "doc.paragraphs[0].text = 'agent'"
+        def content():
+            return Document(original).paragraphs[0].text
+    else:
+        openpyxl = pytest.importorskip("openpyxl")
+        Workbook, load_workbook = openpyxl.Workbook, openpyxl.load_workbook
+        def create(value):
+            document = Workbook()
+            document.active["A1"] = value
+            document.save(original)
+        load = f"from openpyxl import load_workbook\ndoc = load_workbook({str(original)!r})"
+        change = "doc.active['A1'] = 'agent'"
+        def content():
+            return load_workbook(original).active["A1"].value
+    load = f"import tempfile\ntempfile.tempdir = {str(kernel_tmp)!r}\n" + load
+    create("before")
+    versions = AttachmentVersions()
+    versions.replace([str(original)])
+    tool = JupyterSandboxTool(
+        workspace_dir=str(workspace),
+        runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable, "TMPDIR": str(kernel_tmp), "TEMP": str(kernel_tmp), "TMP": str(kernel_tmp)},
+    )
+    tool._attachment_versions = versions
+
+    async def run(code):
+        return await tool.execute(code=code, session_id=f"office-{kind}")
+
+    try:
+        loaded = await run(load)
+        assert loaded.success, loaded.error
+        create("external")
+        stale = await run(f"{change}\ndoc.save({str(original)!r})")
+        assert not stale.success
+        assert "ATTACHMENT_EXTERNAL_CHANGED" in stale.error
+        assert content() == "external"
+        saved = await run(f"{load}\n{change}\ndoc.save({str(original)!r})")
+        assert saved.success, saved.error
+        assert content() == "agent"
+    finally:
+        await JupyterSandboxTool.shutdown_all()

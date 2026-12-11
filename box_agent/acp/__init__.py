@@ -3724,8 +3724,11 @@ class BoxACPAgent:
             original_request(input_value.user_text, context),
             _meta_string(meta, "ui_language", "uiLanguage").lower(),
         ) if self._input_policy is not None and not state.utility_session else None)
+        if "attachment_file_grants" in meta and state.grant_store:
+            state.grant_store.replace_attachment_files(meta["attachment_file_grants"])
         prepared_input, _ = prepare_user_input(
             input_value, state.agent.workspace_dir, state.permission_engine, local_reply=policy_reply,
+            allow_full_access=getattr(state.agent, "_input_allow_full_access", False),
         )
         context = prepared_input["context"]
         if edit is not None:
@@ -4551,7 +4554,10 @@ class BoxACPAgent:
         input_value = UserInput(tuple(params.prompt), context,
                                 _meta_string(prompt_meta, "turn_id", "turnId") or None)
         if prepared_input is None:
-            prepared_input, _ = prepare_user_input(input_value, state.agent.workspace_dir, state.permission_engine)
+            prepared_input, _ = prepare_user_input(
+                input_value, state.agent.workspace_dir, state.permission_engine,
+                allow_full_access=getattr(state.agent, "_input_allow_full_access", False),
+            )
         prepared_input["policy"] = {"ui_language": ui_language,
                                     "user_decision_response": user_decision_response,
                                     "turn_hints": not state.utility_session}
@@ -5246,6 +5252,9 @@ class BoxACPAgent:
                 ]
                 if not isinstance(blocks, list) or (structured and "resources" in params):
                     raise ValueError("INVALID_INPUT_BLOCKS")
+                host_meta = params.get("_meta") or {}
+                if "attachment_file_grants" in host_meta and state.grant_store:
+                    state.grant_store.replace_attachment_files(host_meta["attachment_file_grants"])
                 value = UserInput(tuple(blocks), params.get("_meta") or {}, injection_id)
                 local_reply = (self._input_policy.reply_for(
                     original_request(value.user_text, value.context),

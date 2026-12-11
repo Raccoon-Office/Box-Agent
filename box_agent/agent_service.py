@@ -128,7 +128,8 @@ class AgentService:
 
             value = request.user_input or UserInput.text(request.user_message, input_id=request.run_id)
             record, images = prepare_user_input(value, session.agent.workspace_dir,
-                                                getattr(session, "permission_engine", None))
+                                                getattr(session, "permission_engine", None),
+                                                allow_full_access=getattr(session.agent, "_input_allow_full_access", False))
             record["policy"]["turn_hints"] = not (
                 getattr(session, "utility_session", False)
                 or request.metadata.get("synthetic_continuation") is True

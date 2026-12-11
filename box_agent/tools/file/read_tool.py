@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import codecs
 import hashlib
 import math
@@ -207,6 +208,8 @@ class ReadTool(Tool):
     def _validate_readable_file(
         self, file_path: Path, requested_path: str, *, text_only: bool = True,
     ) -> ToolResult | None:
+        from ..attachment_versions import guard_unrestricted_tool
+        guard_unrestricted_tool(self, file_path, write=False)
         if self._perm:
             decision = self._perm.check(
                 capability="filesystem.read",
@@ -395,7 +398,7 @@ class ReadTool(Tool):
         try:
             offset, limit = _normalize_read_pagination(offset, limit)
             file_path = self._resolve_file_path(path)
-            validation_error = self._validate_readable_file(file_path, path)
+            validation_error = await asyncio.to_thread(self._validate_readable_file, file_path, path)
             if validation_error:
                 return validation_error
 

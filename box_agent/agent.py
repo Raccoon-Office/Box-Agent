@@ -983,7 +983,8 @@ class Agent:
         value = UserInput.text(content) if isinstance(content, str) else content
         if input_facts is None:
             input_facts, images = prepare_user_input(value, self.workspace_dir,
-                                                    getattr(self, "_input_permission_engine", None))
+                                                    getattr(self, "_input_permission_engine", None),
+                                                    allow_full_access=getattr(self, "_input_allow_full_access", False))
             image_content = [*images, *(image_content or [])]
         image_content, eligible = await self._prepare_input_attachments(input_facts, image_content or [])
         image_context_eligible = image_context_eligible and eligible
@@ -1000,7 +1001,8 @@ class Agent:
         from .input_images import prepare_image_attachments
         from .input_resources import verify_input_versions
         verify_input_versions(record["context"].get("files", []), self.workspace_dir,
-                              getattr(self, "_input_permission_engine", None))
+                              getattr(self, "_input_permission_engine", None),
+                              allow_full_access=getattr(self, "_input_allow_full_access", False))
         paths = resource_image_paths(record)
         if not paths or "image_result" in record:
             return images, True
@@ -1040,7 +1042,8 @@ class Agent:
         value = UserInput.text(content) if isinstance(content, str) else content
         if input_facts is None:
             input_facts, inline_images = prepare_user_input(value, self.workspace_dir,
-                                                           getattr(self, "_input_permission_engine", None))
+                                                           getattr(self, "_input_permission_engine", None),
+                                                           allow_full_access=getattr(self, "_input_allow_full_access", False))
             image_content = [*inline_images, *(image_content or [])]
         from .input_preparation import resource_image_paths
         if resource_image_paths(input_facts) and "image_result" not in input_facts:
@@ -1505,7 +1508,11 @@ class Agent:
                                                 initial_context_transition=transition,
                                                 token_calibration=self._context_token_calibration,
                                                 compaction_state=self._context_compaction_state,
-                                                memory_owner=self),
+                                                memory_owner=self,
+                                                input_permission_engine=getattr(
+                                                    self, "_input_permission_engine", None),
+                                                input_allow_full_access=getattr(
+                                                    self, "_input_allow_full_access", False)),
             current_turn_text=effective_options.current_turn_text,
             context_resource_ledger=self.context_resource_ledger,
             context_resource_dedup_enabled=self.context_resource_dedup_enabled,
