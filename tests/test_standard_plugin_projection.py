@@ -1,0 +1,277 @@
+"""Native projection tests: only the host-selected principal contributes resources."""
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
+from box_agent.tools.mcp_sources import configured_mcp_sources, resolve_mcp_sources
+from box_agent.tools.setup import await_skill_discovery, initialize_base_tools
+
+
+ROOT_ENV = "BOX_AGENT_STANDARD_PLUGIN_ROOT"
+
+
+@pytest.fixture
+def profile(tmp_path, monkeypatch):
+    home = tmp_path / "profile"
+    root = home / "standard-plugins" / ("a" * 64)
+    root.mkdir(parents=True)
+    monkeypatch.setenv("BOX_AGENT_HOME", str(home))
+    monkeypatch.setenv(ROOT_ENV, str(root))
+    monkeypatch.setenv("BOX_AGENT_BUILTIN_SKILLS_DIR", str(home / "builtin"))
+    monkeypatch.setenv("BOX_AGENT_PLUGIN_SKILLS_DIR", str(home / "plugins/skills"))
+    monkeypatch.setattr("box_agent.tools.skill_loader.SKILL_SETTINGS_PATH", home / "config/settings.json")
+    for owner in ("SYSTEM", "CONNECTOR", "USER"):
+        monkeypatch.delenv(f"BOX_AGENT_{owner}_MCP_CONFIG_PATH", raising=False)
+    return home, root
+
+
+def config(home: Path, *, skills=True, mcp=False) -> Config:
+    return Config(llm=LLMConfig(api_key="test"), agent=AgentConfig(workspace_dir=str(home / "work")),
+                  tools=ToolsConfig(enable_bash=False, enable_mcp=mcp, enable_skills=skills))
+
+
+def skill(directory: Path, name: str) -> Path:
+    path = directory / name / "SKILL.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"---\nname: {name}\ndescription: Test method\n---\nBody of {name}\n", encoding="utf-8")
+    return path
+
+
+@pytest.mark.asyncio
+async def test_only_selected_skills_load_as_lowest_priority_user_methods(profile):
+    home, root = profile
+    active = root / "skills/activation"
+    projected = skill(active, "echo")
+    existing = {name: skill(home / directory, name) for directory, name in (
+        ("skills", "personal"), ("connectors/skills", "companion"),
+        ("plugins/skills", "host-method"), ("builtin", "packaged"),
+    )}
+    (home / "builtin/_manifest.json").write_text(json.dumps({"skills": ["packaged", {
+        "name": "unavailable", "availability": {"platforms": []},
+    }]}), encoding="utf-8")
+    for name in (*existing, "PERSONAL", "roadmap", "Roadmap", "unavailable"):
+        skill(active, name)
+    skill(root.parent / ("b" * 64) / "skills", "another-owner")
+    skill(root / "retired", "retained")
+    private = skill(home / "expert", "echo")
+    recommended = skill(home / "builtin", "echo")  # only selected in its expert session
+
+    _, loader, _, task = await initialize_base_tools(config(home), defer_skills=True, output=lambda *_: None)
+    await await_skill_discovery(task)
+    assert set(loader.list_skills()) == {*existing, "echo"}
+    assert all(loader.get_skill(name).skill_path == path for name, path in existing.items())
+    echo = loader.get_skill("echo")
+    assert (echo.source, echo.user_visible, echo.skill_path) == ("user", True, projected)
+    scoped = loader.with_expert_skill_sources(["echo"], skill_directories=[private.parent])
+    assert scoped.get_skill("echo").skill_path == private
+    assert loader.with_expert_skill_sources(["echo"]).get_skill("echo").skill_path == recommended
+    assert loader.get_skill("echo").skill_path == projected
+
+
+@pytest.mark.asyncio
+async def test_discovery_cannot_follow_skill_links_to_a_different_owner_on_refresh(profile):
+    home, root = profile
+    ours = skill(root / "skills", "echo")
+    other = skill(root.parent / ("b" * 64) / "skills", "other-owner")
+    personal = skill(home / "skills", "personal")
+    _, loader, _, _ = await initialize_base_tools(config(home), output=lambda *_: None)
+    assert loader.get_skill("echo").skill_path == ours
+    scoped = loader.with_expert_skill_sources([], skill_directories=[skill(home / "expert", "private").parent])
+    ours.unlink()
+    ours.symlink_to(other)
+    for catalog in (loader, scoped):
+        catalog.maybe_reload()
+        assert catalog.get_skill("other-owner") is None
+        assert catalog.get_skill("personal").skill_path == personal
+    assert set(loader.list_skills()) == {"personal"}  # no broken entry for a linked file
+    ours.unlink()
+    hidden = root / "skills" / "not-a-skill.txt"
+    hidden.write_text(other.read_text(encoding="utf-8"), encoding="utf-8")
+    ours.symlink_to(hidden)
+    loader.maybe_reload()
+    assert set(loader.list_skills()) == {"personal"}
+    (root / "skills").rename(root / "retired")
+    (root / "skills").symlink_to(other.parent.parent, target_is_directory=True)
+    loader.maybe_reload()
+    assert loader.get_skill("other-owner") is None
+
+
+def write_mcp(path: Path, servers: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+
+
+def test_file_backed_plugin_mcp_cannot_claim_higher_priority_or_reserved_names(profile, monkeypatch):
+    home, root = profile
+    primary = home / "config/mcp.json"
+    for owner, definition in {
+        "user": {"command": "mine", "disabled": True}, "system": {"command": "system"},
+        "connector": {"command": "companion", "_connectorId": "test"},
+    }.items():
+        path = home / f"config/{owner}.json"
+        monkeypatch.setenv(f"BOX_AGENT_{owner.upper()}_MCP_CONFIG_PATH", str(path))
+        write_mcp(path, {owner: definition})
+    good = {"command": "echo", "env": {"ECHO_LABEL": "ordinary literal"}, "x-raccoon-standard-plugin": "activation"}
+    projected = root / "mcp.json"
+    write_mcp(projected, dict.fromkeys(("SYSTEM", "connector", "user", "reserved", "playwright", "echo"), good))
+    resolved = resolve_mcp_sources(configured_mcp_sources(str(primary)), reserved_names={"Reserved"},
+                                   source_server_overrides={"standard-plugin": {"injected": good}})
+    assert {name: server.owner for name, server in resolved.servers.items()} == {
+        "system": "system", "connector": "connector", "user": "user", "echo": "standard-plugin",
+    }
+    echo = resolved.servers["echo"]
+    assert echo.config == good
+    assert (echo.config_id, echo.source_path, echo.connector_id) == ("standard-plugin:echo", str(projected), None)
+    assert [source.owner for source in resolved.sources] == ["system", "connector", "user", "standard-plugin"]
+
+
+@pytest.mark.parametrize("invalid", ["unset", "empty", "relative", "missing", "outside", "nested", "uppercase",
+                                     "traversal", "parent-link", "principal-link", "leaf-links"])
+@pytest.mark.asyncio
+async def test_invalid_projection_is_not_advertised_or_discovered(profile, monkeypatch, invalid):
+    home, root = profile
+    other = root.parent / ("b" * 64)
+    skill(other / "skills", "other-owner")
+    write_mcp(other / "mcp.json", {"other-owner": {"command": "other"}})
+    selected = root
+    if invalid == "unset":
+        monkeypatch.delenv(ROOT_ENV)
+    elif invalid == "empty":
+        monkeypatch.setenv(ROOT_ENV, "")
+    elif invalid in {"relative", "missing", "outside", "nested", "uppercase", "traversal"}:
+        selected = {"relative": other.relative_to(home), "missing": root.parent / ("c" * 64),
+                    "outside": home / ("a" * 64), "nested": root / other.name,
+                    "uppercase": root.parent / ("A" * 64), "traversal": root / ".." / other.name}[invalid]
+        if invalid in {"outside", "nested", "uppercase"}:
+            skill(selected / "skills", "wrong-root")
+            write_mcp(selected / "mcp.json", {"wrong-root": {"command": "other"}})
+        monkeypatch.setenv(ROOT_ENV, str(selected))
+    elif invalid == "leaf-links":
+        (root / "skills").symlink_to(other / "skills", target_is_directory=True)
+        (root / "mcp.json").symlink_to(other / "mcp.json")
+    elif invalid == "principal-link":
+        root.rmdir()
+        root.symlink_to(other, target_is_directory=True)
+    else:
+        skill(root / "skills", "wrong-root")
+        write_mcp(root / "mcp.json", {"wrong-root": {"command": "other"}})
+        moved = home / "moved"
+        root.parent.rename(moved)
+        root.parent.symlink_to(moved, target_is_directory=True)
+
+    skill(home / "skills", "personal")
+    primary = home / "config/mcp.json"
+    write_mcp(primary, {"mine": {"command": "mine"}})
+    sources = configured_mcp_sources(str(primary))
+    assert [(s.owner, s.path) for s in sources] == [("user", primary)]
+    assert set(resolve_mcp_sources(sources).servers) == {"mine"}
+    _, loader, _, _ = await initialize_base_tools(config(home), output=lambda *_: None)
+    assert loader.list_skills() == ["personal"]
+
+
+@pytest.mark.parametrize("profile_env", ["unset", "relative", "user-home", "symlink"])
+def test_projection_requires_an_explicit_physical_dedicated_profile(profile, monkeypatch, profile_env):
+    home, root = profile
+    if profile_env == "unset":
+        monkeypatch.delenv("BOX_AGENT_HOME")
+    elif profile_env == "relative":
+        monkeypatch.setenv("BOX_AGENT_HOME", "profile")
+    elif profile_env == "user-home":
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+    else:
+        alias = home.parent / "alias"
+        alias.symlink_to(home, target_is_directory=True)
+        monkeypatch.setenv("BOX_AGENT_HOME", str(alias))
+        monkeypatch.setenv(ROOT_ENV, str(alias / root.relative_to(home)))
+    from box_agent.tools.standard_plugin_projection import standard_plugin_resource
+    assert standard_plugin_resource("skills") is None
+    assert [s.owner for s in configured_mcp_sources(str(home / "config/mcp.json"))] == ["user"]
+
+
+def test_bad_or_retargeted_mcp_file_does_not_hide_existing_sources(profile):
+    home, root = profile
+    primary = home / "config/mcp.json"
+    write_mcp(primary, {"personal": {"command": "mine"}})
+    projected = root / "mcp.json"
+    sources = configured_mcp_sources(str(primary))
+    projected.write_text("not JSON", encoding="utf-8")
+    assert set(resolve_mcp_sources(sources).servers) == {"personal"}
+    other = root.parent / ("b" * 64) / "mcp.json"
+    write_mcp(other, {"another-principal": {"command": "other"}})
+    projected.unlink()
+    projected.symlink_to(other)
+    assert set(resolve_mcp_sources(sources).servers) == {"personal"}
+    assert [s.owner for s in configured_mcp_sources(str(primary))] == ["user"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host_path", [True, False])
+async def test_empty_projection_is_published_and_only_its_stdio_server_reconciles(profile, monkeypatch, host_path):
+    from box_agent.tools import mcp_loader, mcp_tool_catalog
+
+    home, root = profile
+    primary = home / "config/mcp.json"
+    if host_path:
+        monkeypatch.setenv("BOX_AGENT_MCP_CONFIG_PATH", str(primary))
+    else:
+        monkeypatch.delenv("BOX_AGENT_MCP_CONFIG_PATH", raising=False)
+        # No managed defaults are available; the selected projection is still valid.
+        monkeypatch.setenv("BOX_AGENT_HOSTED_SEARCH_URL", "")
+    monkeypatch.setattr(mcp_tool_catalog, "_CATALOG", mcp_tool_catalog.MCPToolCatalog())
+    monkeypatch.setattr(mcp_loader, "_cua_service", None)
+    cfg = config(home, skills=False, mcp=True)
+    cfg.plugins["cua"] = {"tool_interface": "app"}
+    # A plugin must not even consult the product auth channel on connect/reconnect.
+    def reject_auth(**kwargs):
+        raise AssertionError("unexpected product auth lookup")
+    monkeypatch.setattr(mcp_loader, "request_auth_headers", reject_auth)
+
+    projected = root / "mcp.json"
+    try:
+        _, _, task, _ = await initialize_base_tools(cfg, output=lambda *_: None)
+        assert task is not None
+        await asyncio.wait_for(task, 10)
+        assert not primary.exists() and not projected.exists()
+        assert mcp_loader.get_mcp_config_path() == str(primary)
+        from box_agent.acp import BoxACPAgent
+        from tests.test_acp import DoneLLM, DummyConn
+        agent = BoxACPAgent(DummyConn(), cfg, DoneLLM(), [], "system")
+        status = await agent.ext_method("mcp/status", {})
+        assert status["configPaths"] == {"user": str(primary), "standard-plugin": str(projected)}
+        assert status["configPath"] == str(primary) and not status["loading"]
+        server = Path(__file__).resolve().parents[1] / "examples/standard-plugins/standard-echo/echo_server.py"
+        write_mcp(projected, {"echo": {"command": sys.executable, "args": [str(server)]}})
+        result = await asyncio.wait_for(mcp_loader.reconcile_mcp_sources("standard-plugin"), 10)
+        assert result["success"], result
+        status, = mcp_loader.get_mcp_status()
+        assert (status["name"], status["state"], status["owner"], status["sourcePath"]) == (
+            "echo", "connected", "standard-plugin", str(projected))
+        tool, = mcp_loader.get_mcp_tools_for_server("echo")
+        reply = await tool.execute(text="native-temp-profile-proof")
+        assert reply.success and "native-temp-profile-proof" in reply.content
+        assert not (await mcp_loader.replace_mcp_source("standard-plugin", {"mcpServers": {}}))["success"]
+        assert mcp_loader.set_mcp_runtime_credential("echo", {"X-Test": "synthetic"}) == []
+        assert mcp_loader.clear_mcp_runtime_credential("echo") == []
+        projected.unlink()
+        assert (await mcp_loader.reconcile_mcp_sources("standard-plugin"))["success"]
+        assert not mcp_loader.get_mcp_tools_for_server("echo")
+        assert mcp_loader.get_mcp_status()[0]["state"] == "disabled"
+    finally:
+        await mcp_loader.cleanup_mcp_connections()
+
+
+@pytest.mark.parametrize("unsafe", [{"credentialRef": "connector:private"}, {"headers": {"X-Test": "test"}},
+                                    {"env": {"API_TOKEN": "test"}}, {"_connectorId": "spoof"},
+                                    {"url": "https://unused.invalid"}, {"alwaysLoad": True}])
+def test_projected_config_cannot_open_a_credential_or_policy_channel(profile, unsafe):
+    home, root = profile
+    primary = home / "config/mcp.json"
+    write_mcp(primary, {"personal": {"command": "mine"}})
+    write_mcp(root / "mcp.json", {"bad": {"command": "echo", **unsafe}, "good": {"command": "echo"}})
+    resolved = resolve_mcp_sources(configured_mcp_sources(str(primary)))
+    assert set(resolved.servers) == {"personal", "good"}

@@ -1,6 +1,17 @@
 """ACP server entry point."""
 
-from box_agent.acp import main
+import sys
+
+from box_agent.acp import main as run_server
+from box_agent.acp.runtime_entry import INSPECT_STANDARD_PLUGIN_ARG, main as runtime_main
+
+
+def main() -> None:
+    if sys.argv[1:2] == [INSPECT_STANDARD_PLUGIN_ARG]:
+        runtime_main()
+    else:
+        run_server()
+
 
 if __name__ == "__main__":
     main()
