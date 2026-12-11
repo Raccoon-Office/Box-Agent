@@ -1,0 +1,32 @@
+{
+  "request_user_decision": [
+    {
+      "path": [
+        "description"
+      ],
+      "before": "Pause the current task for one finite, user-visible decision whose options materially change the deliverable, scope, format, or other user-facing outcome. Do not use this for internal implementation choices: choose those yourself. Do not use it for missing facts; use request_user_input instead. Do not use this tool for command-execution or image-generation/editing authorization; call the operation tool and let its runtime handle approval. Clarify unresolved content, targets, or scope only. Provide 2-6 concise options with stable IDs. You may request a timeout default only when it preserves the user's stated intent, is low-risk, and is reversible. Prefer progress over waiting: when one option safely continues the user's explicit request, put that recommended option first, set it as the default, and request a 30 second timeout. When the user's preference is unknown and must be chosen by the user, omit the default, timeout and safety declarations to wait for a manual response; in unattended runs, a choice declared low or medium risk and reversible without a timeout is made by the model instead of stopping the task. Calls that request a timeout must supply the default, risk, reversibility, and intent-preservation declarations; the runtime will deny automatic submission for sensitive or unsafe choices. If the model can choose a safe path without changing the user-visible outcome, do not call this tool. The runtime decides whether automatic submission is actually allowed. After calling this tool, end the turn and do not repeat the options in Markdown.",
+      "after": "Pause for one finite, user-visible decision whose options materially change the deliverable, scope, format, or other user-facing outcome. Not for internal implementation choices (choose those yourself), missing facts (use request_user_input), or command-execution or image-generation/editing authorization (call the operation tool and let its runtime handle approval). Clarify unresolved content, targets, or scope only. If a safe path does not change the user-visible outcome, do not call this tool. Provide 2-6 concise options with stable IDs. Prefer progress over waiting: when one option safely continues the user's explicit request, put it first, set it as the default and request a 30 second timeout. A timeout default is allowed only when it preserves the user's stated intent, is low-risk and reversible, and must come with the default, risk, reversibility and intent-preservation declarations; the runtime decides whether automatic submission is allowed and denies it for sensitive or unsafe choices. When the user's preference is unknown and must be chosen by the user, omit the default, timeout and safety declarations to wait for a manual response; in unattended runs, a choice declared low or medium risk and reversible without a timeout is made by the model instead of stopping the task. After calling this tool, end the turn and do not repeat the options in Markdown."
+    }
+  ],
+  "report_execution_result": [
+    {
+      "path": [
+        "description"
+      ],
+      "before": "Report the final, machine-readable result of the current execution to the host after the work and verification are finished. Report only observed changes, checks, limitations, and questions. A completed result requires nonempty changes, passed checks, and criteria_evaluations with observed evidence. Checks alone do not replace criteria_evaluations. Use partial when the requested deliverables exist and are usable but some quality checks still fail after repair: it requires at least one change and a known limitation naming what remains. Use blocked only when the work cannot continue without something outside the agent's control (missing environment, permission, data, or a required output that could not be produced). needs_input requires at least one question. This result does not submit, accept, or authorize work in any external team system: the host owns workflow identity, task versions, context, and submission.",
+      "after": "After the work and verification are finished, report the machine-readable result to the host: only observed changes, checks, limitations, and questions. completed requires nonempty changes, passed checks, and criteria_evaluations with observed evidence; checks alone do not replace criteria_evaluations. partial: the requested deliverables exist and are usable but some quality checks still fail after repair; requires a change and a known limitation naming what remains. blocked: only when work cannot continue without something outside the agent's control (missing environment, permission, data, or a required output that could not be produced). needs_input requires a question. This does not submit, accept, or authorize work in any external team system: the host owns workflow identity, task versions, context, and submission."
+    }
+  ],
+  "execute_code": [
+    {
+      "path": [
+        "input_schema",
+        "properties",
+        "code",
+        "description"
+      ],
+      "before": "Python code to execute. Keep this under 8,000 characters. For large generated static content such as HTML/CSS/JS, shared styles, JSON manifests, templates, base64, or file bodies, do not inline the body in execute_code; use ordered write_file chunks using chunk_index/final unless Python processing is actually required. Reads may use allowed input paths, but durable writes are confined to the session cwd. Variables and functions from previous calls in the same session are available. Use %pip install <pkg> to install packages.",
+      "after": "Python code to execute. Keep this under 8,000 characters. For large generated static content such as HTML/CSS/JS, shared styles, JSON manifests, templates, base64, or file bodies, do not inline the body in execute_code; use ordered write_file chunks using chunk_index/final unless Python processing is actually required. Use %pip install <pkg> to install packages."
+    }
+  ]
+}
