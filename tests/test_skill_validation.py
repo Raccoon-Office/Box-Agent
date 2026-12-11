@@ -12,6 +12,7 @@ from box_agent.context_input import DefaultContextEngine
 from box_agent.schema import Message
 from box_agent.skill_context import SkillReferenceContext
 from box_agent.skill_dependencies import SkillDependencyError
+from box_agent.skill_paths import BUILTIN_SKILLS_ENV
 from box_agent.skill_runtime import SkillRuntime
 from box_agent.tools.engine.preparation import prepare_tools
 from box_agent.tools.base import ToolInvocationContext
@@ -124,6 +125,56 @@ async def test_next_request_observes_source_and_dependency_changes(tmp_path, cha
     else:
         assert "OLD_METHOD" not in str(next_request.messages)
         assert not next_request.references
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selected", [False, True])
+async def test_desktop_builtin_update_keeps_the_method_already_in_the_current_turn(tmp_path, monkeypatch, selected):
+    monkeypatch.setenv(BUILTIN_SKILLS_ENV, str(tmp_path))
+
+    def publish(directory, body):
+        path = write_skill(tmp_path / directory, body=body)
+        manifest = tmp_path / "_manifest.json"
+        staged = manifest.with_suffix(".tmp")
+        staged.write_text(json.dumps({
+            "desktopManaged": True,
+            "skills": [{"name": "demo", "path": path.relative_to(tmp_path).as_posix()}],
+        }))
+        staged.replace(manifest)
+        return path
+
+    old_path = publish("initial", "OLD_METHOD")
+    loader = SkillLoader(sources=[(tmp_path, "builtin")], skill_settings_path=tmp_path / "settings.json")
+    runtime = SkillRuntime(loader, append_only_context=True)
+    runtime.begin_turn()
+    engine = DefaultContextEngine()
+    engine.configure_run(skill_engine=runtime, session_store=None)
+    messages = [Message(role="user", content="Continue the task")]
+    reader = SkillReferenceContext(runtime)
+    if selected:
+        runtime.select(["demo"])
+        first = await prepare(engine, messages)
+        assert first.on_committed is not None
+        first.on_committed()
+        messages.extend(first.materialized_skill_messages)
+    else:
+        old = reader.read("demo")
+        assert old.success
+        messages.append(Message(role="tool", name="get_skill", tool_call_id="first", content=old.model_context))
+
+    new_path = publish("current", "NEW_METHOD")
+    updated = await prepare(engine, messages)
+    assert updated.blocked_reason is None
+    assert not updated.materialized_skill_messages
+    assert "OLD_METHOD" in str(updated.messages)
+    assert "OLD_METHOD" in old_path.read_text()
+
+    new = await GetSkillTool(loader).invoke(
+        {"skill_name": "demo"}, context=ToolInvocationContext(skill_reader=reader.read),
+    )
+    assert new.success
+    assert "NEW_METHOD" in new.model_context
+    assert new.raw_output["skill_reference"]["path"] == str(new_path)
 
 
 @pytest.mark.asyncio

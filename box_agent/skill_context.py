@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterable
 from typing import Any, Callable
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from .kernel.context_engine import (
 from .llm.token_estimator import estimate_text_tokens
 from .schema import Message
 from .skill_dependencies import SkillDependencyError
+from .skill_paths import BUILTIN_SKILLS_ENV
 from .tools.base import ToolResult
 
 REFERENCE_START = "[Skill reference]\n"
@@ -695,6 +697,11 @@ class SkillReferenceContext:
             staged_deliveries.append((snapshot, metadata, reason))
 
         user_index = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].role == "user"), None)
+        turn_start = next((i + 1 for i in range(len(original_messages) - 1, -1, -1)
+                           if original_messages[i].role == "user" and original_messages[i].source == "user"), 0)
+        turn_messages = original_messages[turn_start:]
+        host_builtin_catalog = BUILTIN_SKILLS_ENV in os.environ
+        retained_skills = set()
         for previous in facts:
             name = previous.name
             try:
@@ -702,6 +709,15 @@ class SkillReferenceContext:
             except SkillDependencyError as exc:
                 diagnostics.append(f"Skill '{name}' is no longer available: {exc}. Previous text is historical, not an active method.")
                 continue
+            if (host_builtin_catalog and previous.source == skill.source == "builtin"
+                    and name not in self.runtime.restoring_names):
+                # A complete method already visible in this turn needs no new delivery.
+                lines = previous.prompt.splitlines(keepends=True)
+                covered = visible_ranges(turn_messages, name=name, revision=previous.revision,
+                                         lines=lines, source=previous.source, path=previous.path)
+                if len(covered) == len(lines):
+                    retained_skills.add(name)
+                    continue
             if (sha256(skill.to_prompt().encode()).hexdigest() != previous.revision
                     or previous.source != skill.source or previous.path != str(skill.skill_path or "")):
                 diagnostics.append(f"Skill '{name}' changed. Read its current revision before using it; previous text is historical.")
@@ -732,9 +748,10 @@ class SkillReferenceContext:
                 else:
                     diagnostics.append(f"{head}{tail}")
         if user_index is not None:
-            selected = tuple(dict.fromkeys((*self.runtime.selected_names, *self.runtime.restoring_names)))
             pending = []
-            for name in selected:
+            for name in dict.fromkeys((*self.runtime.selected_names, *self.runtime.restoring_names)):
+                if name in retained_skills:
+                    continue
                 try:
                     current = self.runtime.resolve_reference(name)
                 except SkillDependencyError:
