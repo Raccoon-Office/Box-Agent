@@ -92,10 +92,13 @@ def async_http_client(*, factory=None, **options) -> httpx.AsyncClient:
 
 
 def websocket_tls_options(url: str) -> dict[str, ssl.SSLContext]:
-    context = build_ssl_context()
-    if context is None:
+    # websockets uses Python's additive system and OpenSSL trust configuration.
+    # Preserve that policy for explicit CA paths on both ends of a proxy tunnel.
+    if not windows_trust_enabled() or _has_explicit_ca():
         return {}
     from websockets.uri import get_proxy, parse_uri
+
+    context = _windows_trust()[0]
 
     uri = parse_uri(url)
     proxy = get_proxy(uri)

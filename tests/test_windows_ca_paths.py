@@ -1,6 +1,8 @@
 """Controlled TLS handshakes through the model SDK and MCP transport."""
 
 import datetime as dt
+import hashlib
+import io
 import ipaddress
 import json
 import select
@@ -8,8 +10,10 @@ import socket
 import ssl
 import sys
 import threading
+import zipfile
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import URLError
 
 import httpx
 import openai
@@ -51,8 +55,7 @@ def chain():
     return root, intermediate
 
 
-@contextmanager
-def endpoint(tmp_path, chain, case, *, tunnel_port=None):
+def server_context(tmp_path, chain, case):
     _, intermediate = chain
     parent = None if case == "unknown" else intermediate
     key, leaf = issue("test server", parent, expired=case == "expired", wrong_host=case == "wrong-name")
@@ -64,6 +67,12 @@ def endpoint(tmp_path, chain, case, *, tunnel_port=None):
                                           serialization.NoEncryption()))
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(certificate, private)
+    return context
+
+
+@contextmanager
+def endpoint(tmp_path, chain, case, *, tunnel_port=None, body=b"mcp"):
+    context = server_context(tmp_path, chain, case)
     seen = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -94,7 +103,7 @@ def endpoint(tmp_path, chain, case, *, tunnel_port=None):
             self.wfile.write(data)
 
         def do_GET(self):
-            self.reply(b"mcp", "text/plain")
+            self.reply(body, "text/plain")
 
         def do_POST(self):
             self.rfile.read(int(self.headers.get("Content-Length", 0)))
@@ -282,3 +291,74 @@ async def test_explicit_ca_applies_to_both_https_proxy_and_origin(
                         await client.get(url + "/mcp")
                     assert not requests
             assert bool(tunnels) == allow_proxy
+
+
+@pytest.fixture
+def model_only_ca(tmp_path, monkeypatch):
+    path = tmp_path / "model-only.pem"
+    path.write_bytes(issue("model-only", ca=True)[1].public_bytes(serialization.Encoding.PEM))
+    monkeypatch.setenv("SSL_CERT_FILE", str(path))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows trust-store integration")
+@pytest.mark.parametrize("consumer", ["cua", "runtime"])
+@pytest.mark.parametrize("case", ["valid", "unknown"])
+def test_native_downloads_keep_windows_trust_with_model_only_ca(
+    consumer, case, tmp_path, chain, windows_fixture_ca, model_only_ca, monkeypatch
+):
+    from box_agent.tools import cua_install, runtime
+
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as contents:
+        contents.writestr("cua-driver.exe", b"fixture driver")
+    payload = archive.getvalue()
+    install_dir = tmp_path / "driver"
+    monkeypatch.setenv("RACCOON_CUA_RESOURCE_DIR", str(install_dir))
+    # Exercise the real download, digest and extraction. Never execute the fixture.
+    monkeypatch.setattr(cua_install, "verify", lambda driver: None)
+    with endpoint(tmp_path, chain, case, body=payload) as (url, requests):
+        monkeypatch.setattr(cua_install, "release", lambda base: (url, hashlib.sha256(payload).hexdigest()))
+        destination = tmp_path / "runtime.zip"
+
+        def download():
+            if consumer == "cua":
+                return cua_install.install_cua().read_bytes()
+            runtime._download_url(url, destination)
+            return destination.read_bytes()
+
+        if case == "valid":
+            assert download() == (b"fixture driver" if consumer == "cua" else payload)
+            assert requests == ["/"]
+        else:
+            with pytest.raises(URLError) as error:
+                download()
+            assert isinstance(error.value.reason, ssl.SSLCertVerificationError)
+            assert not (install_dir / "current.json").exists()
+            assert not destination.exists()
+            assert requests == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows trust-store integration")
+@pytest.mark.parametrize("case", ["valid", "unknown"])
+@pytest.mark.asyncio
+async def test_native_websocket_keeps_windows_trust_with_model_only_ca(
+    case, tmp_path, chain, windows_fixture_ca, model_only_ca
+):
+    from websockets.asyncio.client import connect
+    from websockets.asyncio.server import serve
+
+    async def reply(socket):
+        await socket.send("asr fixture")
+
+    async with serve(reply, "127.0.0.1", 0, ssl=server_context(tmp_path, chain, case)) as server:
+        url = f"wss://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+
+        async def receive():
+            async with connect(url, **network_tls.websocket_tls_options(url)) as socket:
+                return await socket.recv()
+
+        if case == "valid":
+            assert await receive() == "asr fixture"
+        else:
+            with pytest.raises(ssl.SSLCertVerificationError):
+                await receive()

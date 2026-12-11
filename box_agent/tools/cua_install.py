@@ -15,9 +15,7 @@ import tarfile
 import tempfile
 import time
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, HTTPSHandler, build_opener
-
-from box_agent.network_tls import build_ssl_context
+from urllib.request import HTTPRedirectHandler, build_opener
 from uuid import uuid4
 import zipfile
 
@@ -171,9 +169,7 @@ def install_cua(*, archive: Path | None = None, manifest: Path | None = None,
         digest = hashlib.sha256()
         downloaded = 0
         deadline = time.monotonic() + 300
-        context = build_ssl_context()
-        handlers = [HTTPSHandler(context=context)] if context is not None else []
-        with build_opener(HttpsRedirect(), *handlers).open(url, timeout=30) as response, archive.open("xb") as output:
+        with build_opener(HttpsRedirect()).open(url, timeout=30) as response, archive.open("xb") as output:
             if urlsplit(response.url).scheme != "https":
                 raise ValueError("CUA download redirected outside HTTPS")
             while chunk := response.read(1024 * 1024):
