@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import unicodedata
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from html import escape
 from typing import Any
 from uuid import uuid4
@@ -15,6 +16,7 @@ from .base import Tool, ToolResult
 
 VERSION = 1
 RESULT_BUDGET = 2400
+MARKET_SEARCH_TIMEOUT = 3.0
 PROMPT = (
     "Host <connector-status> is for connector tasks/status questions. Latest replaces older; "
     "unavailable invalidates. Status is not selection or access; use fresh tool results. "
@@ -147,11 +149,14 @@ class ConnectorDiscovery:
     """Per-session catalog and receipts, refreshed only from trusted host metadata."""
 
     def __init__(self, selected: Callable[[], set[str]], *, host_supported: bool = True,
-                 recommendation_supported: bool = False):
+                 recommendation_supported: bool = False,
+                 market_search: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None):
         self._selected = selected
         self.host_supported = host_supported
         self.recommendation_supported = recommendation_supported
-        self.recommendation_search: tuple[str, frozenset[str]] | None = None
+        self.market_search = market_search
+        self.recommendation_search: tuple[str, dict[str, dict[str, Any]]] | None = None
+        self.search_generation = 0
         self.recommendation_submitted = False
         self.available = False
         self.state_revision = 0
@@ -167,6 +172,7 @@ class ConnectorDiscovery:
 
     def update(self, value: Any, *, skipped_connector_id: str | None = None,
                skipped_connector_ids: frozenset[str] = frozenset(), ready_only: bool = False) -> None:
+        self.search_generation += 1
         self.recommendation_search = None
         self.recommendation_submitted = False
         self.skipped_connector_id = skipped_connector_id
@@ -229,8 +235,8 @@ class ConnectorDiscovery:
                     and entry["configured"] and entry["enabled"] and entry["execution_ready"]
                     and entry["status"] == "connected")
 
-    def action(self, entry: dict[str, Any], live_mcp_ids: frozenset[str]) -> str | None:
-        if (not self.available or entry["status"] == "unknown"
+    def action(self, entry: dict[str, Any], live_mcp_ids: frozenset[str], *, fresh: bool = False) -> str | None:
+        if ((not self.available and not fresh) or entry["status"] == "unknown"
                 or entry.get("reason_code", "").upper().startswith("UNSUPPORTED")):
             return "recheck"
         if entry["status"] in _TRANSITIONAL:
@@ -272,6 +278,52 @@ class ConnectorDiscovery:
             if score:
                 ranked.append((score, entry["id"], entry))
         return [entry for _, _, entry in sorted(ranked, key=lambda item: (-item[0], item[1]))[:limit]]
+
+    async def recommendation_matches(
+        self, queries: list[str], live_ids: frozenset[str],
+    ) -> list[dict[str, Any]] | None:
+        local = self.search(queries, live_ids, limit=len(self.entries)) if self.available else []
+        fallback = local[:10] if self.available else None
+        if self.market_search is None:
+            return fallback
+        request = asyncio.ensure_future(self.market_search(queries))
+        try:
+            done, _ = await asyncio.wait({request}, timeout=MARKET_SEARCH_TIMEOUT)
+            if not done:
+                return fallback
+            response = request.result()
+            snapshot = parse_snapshot(response["snapshot"])
+            excluded = response.get("excluded_ids", [])
+            if (not snapshot["available"] or len(snapshot["entries"]) > 30 or not isinstance(excluded, list)
+                    or len(excluded) > 256 or any(not isinstance(i, str) or not _ID.fullmatch(i) for i in excluded)):
+                return fallback
+        except Exception:
+            return fallback
+        finally:
+            if not request.done():
+                # The reverse RPC may need to notify the desktop after our deadline.
+                request.cancel()
+                request.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        blocked = set(self.skipped_connector_ids).union(excluded)
+        if self.ready_only:
+            blocked.update(e["id"] for e in snapshot["entries"] if self.action(e, live_ids, fresh=True) is not None)
+        remote = {e["id"]: e for e in snapshot["entries"] if e["id"] not in blocked}
+        local = [e for e in local if e["id"] not in blocked]
+        if not remote:
+            return local[:10]
+        terms = {_normalize(q.strip()) for q in queries}
+        configured = {e["id"]: remote.get(e["id"], e) for e in local if e["configured"]}
+        merged = {**configured, **remote}
+
+        def exact(e: dict[str, Any]) -> bool:
+            return _normalize(e["id"]) in terms or _normalize(e["name"]) in terms
+
+        # Reserve space for configured matches even if the market fills its result page.
+        exact_ids = [i for i, e in merged.items() if exact(e)]
+        reserved = list(dict.fromkeys([*exact_ids, *configured]))[:10]
+        chosen = set((reserved + [i for i in remote if i not in reserved])[:10])
+        order = dict.fromkeys([*exact_ids, *remote, *configured])
+        return [merged[i] for i in order if i in chosen]
 
     def _description(self, entry: dict[str, Any]) -> dict[str, Any]:
         description = {"id": entry["id"], "name": entry["name"], "kind": entry["kind"],
@@ -402,17 +454,24 @@ class SearchConnectorsTool(Tool):
 
     async def execute(self, queries: list[str]) -> ToolResult:
         discovery = self.discovery
+        discovery.search_generation += 1
+        generation = discovery.search_generation
         discovery.recommendation_search = None
-        if not discovery.available:
+        if not discovery.available and discovery.market_search is None:
             return ToolResult(success=False, error="The desktop connector directory is unavailable.")
         if not isinstance(queries, list) or not 1 <= len(queries) <= 3 or any(
             not isinstance(q, str) or not q.strip() or len(q) > 128 for q in queries
         ):
             return ToolResult(success=False, error="Supply one to three short connector queries.")
         live_ids = self.live_ids()
+        matches = await discovery.recommendation_matches(queries, live_ids)
+        if generation != discovery.search_generation:
+            return ToolResult(success=False, error="A newer connector search or turn superseded this request.")
+        if matches is None:
+            return ToolResult(success=False, error="The desktop connector directory is unavailable.")
         candidates = []
-        for entry in discovery.search(queries, live_ids, limit=10):
-            action = discovery.action(entry, live_ids)
+        for entry in matches:
+            action = discovery.action(entry, live_ids, fresh=True)
             candidate = {
                 **discovery._description(entry),
                 "status": "ready" if action is None else entry["status"],
@@ -422,7 +481,7 @@ class SearchConnectorsTool(Tool):
                 candidate["skills"] = entry["skills"][:3]
             candidates.append(candidate)
         search_id = uuid4().hex
-        discovery.recommendation_search = (search_id, frozenset(item["id"] for item in candidates))
+        discovery.recommendation_search = (search_id, {entry["id"]: entry for entry in matches})
         return ToolResult(success=True, content=_json({
             "search_id": search_id,
             "connector_candidates": candidates,
@@ -471,7 +530,7 @@ class SuggestConnectorsTool(Tool):
     async def execute(self, search_id: str, connector_ids: list[str]) -> ToolResult:
         discovery = self.discovery
         search = discovery.recommendation_search
-        if not discovery.available or discovery.recommendation_submitted:
+        if (not discovery.available and search is None) or discovery.recommendation_submitted:
             return ToolResult(success=False, error="A new connector card is unavailable in this turn.")
         if (
             search is None or search_id != search[0]
@@ -483,7 +542,7 @@ class SuggestConnectorsTool(Tool):
         live_ids = self.live_ids()
         choices = []
         for cid in connector_ids:
-            action = discovery.action(discovery.entries[cid], live_ids)
+            action = discovery.action(search[1][cid], live_ids, fresh=True)
             if action is None:
                 return ToolResult(success=False, error=f"{cid} is ready. Use tool_search for its business tools.")
             choices.append({"connector_id": cid, "action": action})

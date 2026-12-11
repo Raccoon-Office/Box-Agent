@@ -2711,6 +2711,7 @@ class BoxACPAgent:
         host_operation_cancellation = False
         connector_discovery_requested = False
         connector_recommendation_requested = False
+        connector_search_enabled = False
         # Lightweight one-shot utility session (e.g. host-side title/tag
         # generation). When set, the session carries no tools, skips memory
         # recall injection, and skips auto memory-extraction — it is a pure
@@ -2778,6 +2779,8 @@ class BoxACPAgent:
                     type(host_capabilities.get("connector_discovery")) is int
                     and host_capabilities["connector_discovery"] == 1
                 )
+                connector_search_enabled = (type(host_capabilities.get("connector_search")) is int
+                                            and host_capabilities["connector_search"] == 1)
                 connector_recommendation_requested = (
                     type(host_capabilities.get("connector_recommendation")) is int
                     and host_capabilities["connector_recommendation"] == 1
@@ -3130,9 +3133,16 @@ class BoxACPAgent:
                 ),
             )
             if discovery_mode and connector_discovery_requested and not utility:
+                async def search_market(queries: list[str]) -> dict[str, Any]:
+                    return await self._request_host_tool(
+                        "session/connector_search", {"sessionId": session_id, "queries": queries},
+                        cancellable=host_operation_cancellation,
+                    )
+
                 discovery = ConnectorDiscovery(
                     lambda: selected_connector_ids,
                     recommendation_supported=connector_recommendation_requested,
+                    market_search=search_market if connector_search_enabled else None,
                 )
                 discovery.update(meta.get("connector_discovery"))
                 return discovery

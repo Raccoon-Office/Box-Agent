@@ -1,6 +1,8 @@
 """Host catalog discovery stays separate from execution and model context."""
 
+import asyncio
 import json
+from unittest.mock import AsyncMock
 from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
@@ -106,6 +108,103 @@ async def test_recommendation_tools_are_discovered_then_routed_and_end_turn(tmp_
     assert receipts and receipts[-1]["wait_for_user"] is True
     assert receipts[-1]["connector_id"] == "tmeet"
     assert discovery.recommendation_submitted
+
+
+@pytest.mark.asyncio
+async def test_live_search_recovers_local_binding_and_offers_new_second_candidate():
+    expired = entry("flomo", name="flomo", configured=True, status="unauthorized")
+    new = entry("mubu", name="幕布")
+    market = AsyncMock(return_value={"snapshot": snapshot([new])})
+    discovery = ConnectorDiscovery(set, market_search=market)
+    discovery.update(snapshot([expired]))
+    found = await SearchConnectorsTool(discovery, frozenset).execute(["flomo", "幕布"])
+    result = json.loads(found.content)
+    assert [(x["id"], x["action"]) for x in result["connector_candidates"]] == [
+        ("flomo", "reauthorize"), ("mubu", "connect"),
+    ]
+    card = await SuggestConnectorsTool(discovery, frozenset).execute(result["search_id"], ["flomo", "mubu"])
+    assert card.raw_output["candidates"][1] == {"connector_id": "mubu", "action": "connect"}
+    assert "mubu" not in discovery.entries and not discovery.permitted("mubu")
+    market.assert_awaited_once_with(["flomo", "幕布"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [OSError("offline"), {"status": "unavailable"}, {"snapshot": {"invalid": True}},
+                                   {"snapshot": snapshot([])}])
+async def test_live_search_falls_back_to_snapshot_on_failure_or_empty(reply):
+    market = AsyncMock(side_effect=reply) if isinstance(reply, Exception) else AsyncMock(return_value=reply)
+    discovery = ConnectorDiscovery(set, market_search=market)
+    discovery.update(snapshot([entry("flomo", name="flomo", configured=True, status="unauthorized")]))
+    result = await SearchConnectorsTool(discovery, frozenset).execute(["flomo"])
+    assert json.loads(result.content)["connector_candidates"][0]["action"] == "reauthorize"
+
+
+@pytest.mark.asyncio
+async def test_first_turn_can_search_a_ready_host_after_an_unavailable_initial_snapshot():
+    discovery = ConnectorDiscovery(set, market_search=AsyncMock(return_value={"snapshot": snapshot([entry("mubu")])}))
+    discovery.update(None)
+    found = await SearchConnectorsTool(discovery, frozenset).execute(["幕布"])
+    result = json.loads(found.content)
+    assert result["connector_candidates"][0]["action"] == "connect"
+    card = await SuggestConnectorsTool(discovery, frozenset).execute(result["search_id"], ["mubu"])
+    assert card.raw_output["action"] == "connect"
+    assert not discovery.available and not discovery.permitted("mubu")
+
+
+@pytest.mark.asyncio
+async def test_ready_only_uses_newer_status_and_empty_market_is_a_valid_result():
+    previous = entry("flomo", name="flomo", configured=True, enabled=True, execution_ready=True, status="connected")
+    market = AsyncMock(return_value={"snapshot": snapshot([{**previous, "status": "unauthorized", "execution_ready": False}])})
+    discovery = ConnectorDiscovery(lambda: {"flomo"}, market_search=market)
+    discovery.update(snapshot([previous]), ready_only=True)
+    search = SearchConnectorsTool(discovery, lambda: frozenset({"flomo"}))
+    assert json.loads((await search.execute(["flomo"])).content)["connector_candidates"] == []
+    discovery.update(None)
+    market.return_value = {"snapshot": snapshot([])}
+    assert json.loads((await search.execute(["unknown"])).content)["connector_candidates"] == []
+
+
+@pytest.mark.asyncio
+async def test_market_timeout_returns_local_result_while_host_cleans_up(monkeypatch):
+    monkeypatch.setattr("box_agent.tools.connector_discovery.MARKET_SEARCH_TIMEOUT", 0.02)
+    cleanup = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def slow(queries):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await cleanup.wait()
+            finished.set()
+
+    discovery = ConnectorDiscovery(set, market_search=slow)
+    discovery.update(snapshot([entry("flomo", name="flomo")]))
+    try:
+        result = await asyncio.wait_for(SearchConnectorsTool(discovery, frozenset).execute(["flomo"]), 1)
+        assert json.loads(result.content)["connector_candidates"][0]["id"] == "flomo"
+    finally:
+        cleanup.set()
+        await asyncio.wait_for(finished.wait(), 1)
+
+
+@pytest.mark.asyncio
+async def test_live_search_does_not_reoffer_blocked_items_or_overwrite_a_new_turn():
+    market = AsyncMock(return_value={"snapshot": snapshot([]), "excluded_ids": ["flomo"]})
+    discovery = ConnectorDiscovery(set, market_search=market)
+    discovery.update(snapshot([entry("flomo", name="flomo")]))
+    tool = SearchConnectorsTool(discovery, frozenset)
+    assert not json.loads((await tool.execute(["flomo"])).content)["connector_candidates"]
+    pending = asyncio.Event()
+    async def delayed(queries):
+        await pending.wait()
+        return {"snapshot": snapshot([entry("mubu", name="幕布")])}
+    discovery.market_search = delayed
+    old = asyncio.create_task(tool.execute(["幕布"]))
+    await asyncio.sleep(0)
+    discovery.update(snapshot([], revision=2))
+    pending.set()
+    assert not (await old).success
+    assert discovery.recommendation_search is None
 
 
 @pytest.mark.asyncio
