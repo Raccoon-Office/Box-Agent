@@ -595,11 +595,18 @@ class SubAgentTool(EventEmittingTool):
             f"Budget: `{json.dumps(spec.budget.to_dict(), ensure_ascii=False, sort_keys=True)}`"
         )
         if self._parent_system_prompt:
+            from ..project_context import resolve_code_engineering_pointer
+
+            # get_skill in a child serves only assigned Skills (_scope_skill_tools).
+            parent_prompt = resolve_code_engineering_pointer(
+                self._parent_system_prompt,
+                skill_readable="code-engineering" in bundle.resolved_skill_names,
+            )
             system_parts.append(
                 "## Inherited parent system prompt\n"
                 "These instructions define the parent agent's current behavior, "
                 "safety, workspace, permission, and output boundaries.\n\n"
-                f"{self._parent_system_prompt}"
+                f"{parent_prompt}"
             )
 
         user_content = f"## Delegated task\n{spec.task}"
