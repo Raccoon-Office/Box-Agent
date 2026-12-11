@@ -11,7 +11,7 @@ from acp.client.connection import ClientSideConnection
 
 from box_agent.acp.stdio_compat import StdioTransport
 from box_agent.schema import FunctionCall, StreamEvent, ToolCall
-from tests.test_acp_mcp_apps import environment, request
+from tests.test_acp_mcp_apps import FlightsLLM, StableFlightsLLM, environment, request
 from tests.test_acp_mcp_app_followup import public_result
 
 
@@ -194,6 +194,33 @@ async def test_completed_and_display_only_cards_do_not_start_waits(tmp_path, mon
         assert model.actions[0]["disposition"] == disposition
         assert not host._mcp_apps.observations.watches
         assert not host._mcp_apps.observations.resolved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interface_version", [1, 2])
+async def test_card_from_an_error_result_still_receives_the_followup_tool(tmp_path, monkeypatch, interface_version):
+    """An App call can fail and still render a card; the follow-up tool must reach the model."""
+    async with environment(tmp_path, monkeypatch, interface_version=interface_version) as (
+        host, _, _, backend, _, _,
+    ):
+        # A fresh conversation: no earlier turn has delivered mcp_app_followup.
+        fresh = tmp_path / "fresh"
+        fresh.mkdir()
+        session_id = (await host.new_session(str(fresh))).session_id
+        state = host._sessions[session_id]
+        state.agent.max_steps = 12
+        model = StableFlightsLLM() if interface_version == 2 else FlightsLLM()
+        state.agent.llm = model
+        async def call_tool(*args, **kwargs):
+            result = public_result("failed")
+            result.isError = True
+            return result
+        monkeypatch.setattr(backend.session, "call_tool", call_tool)
+        reply = await asyncio.wait_for(host.prompt(session_id, [{"type": "text", "text": "Find flights"}]), 5)
+        stops = [m for m in state.agent.messages if m.role == "tool" and m.tool_call_id == "flights-display-only"]
+        assert reply.field_meta["ok"], reply.field_meta
+        assert [json.loads(m.content)["status"] for m in stops] == ["stopped"]
+        assert len(model.requests) == model.initial_request_count
 
 
 @pytest.mark.asyncio

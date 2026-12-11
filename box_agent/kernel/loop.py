@@ -3260,8 +3260,8 @@ async def _run_agent_loop_impl(
             raise RuntimeError("Tool engine ended without a step summary")
         step_made_progress = tool_summary.made_progress
         require_triggered = getattr(tool_exposure_manager, "require_local_tools", None)
-        if callable(require_triggered) and tool_summary.successful_targets:
-            triggered = triggered_local_tools(tool_summary.successful_targets, tools)
+        if callable(require_triggered) and tool_summary.executed_targets:
+            triggered = triggered_local_tools(tool_summary.executed_targets, tools)
             if triggered:
                 require_triggered(triggered)
         visible_tool_call_total += tool_summary.visible_calls

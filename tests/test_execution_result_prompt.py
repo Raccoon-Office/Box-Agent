@@ -89,8 +89,12 @@ async def test_answer_without_files_keeps_the_receipt_tool_deferred(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_in_place_shell_edit_also_makes_the_receipt_tool_direct(tmp_path):
-    """bash can change files without an ArtifactEvent; the receipt still arrives next step."""
+@pytest.mark.parametrize("command", [
+    "printf 'y = 2\\n' >> app.py",
+    "printf 'y = 2\\n' >> app.py && exit 1",  # changed the file, then failed
+])
+async def test_in_place_shell_edit_also_makes_the_receipt_tool_direct(tmp_path, command):
+    """bash can change files without an ArtifactEvent, even when it then fails; the receipt still arrives."""
     from box_agent.agent import Agent
     from box_agent.tools.bash_tool import BashTool
 
@@ -98,7 +102,7 @@ async def test_in_place_shell_edit_also_makes_the_receipt_tool_direct(tmp_path):
     llm = _ToolRecordingLLM([
         LLMResponse(content="editing", finish_reason="tool", tool_calls=[ToolCall(
             id="b1", type="function",
-            function=FunctionCall(name="bash", arguments={"command": "printf 'y = 2\\n' >> app.py"}),
+            function=FunctionCall(name="bash", arguments={"command": command}),
         )]),
         LLMResponse(content="done", finish_reason="stop"),
     ])
@@ -110,6 +114,7 @@ async def test_in_place_shell_edit_also_makes_the_receipt_tool_direct(tmp_path):
     events = [event async for event in agent.run_events()]
 
     assert not any(isinstance(event, ArtifactEvent) for event in events)
+    assert (tmp_path / "app.py").read_text() == "x = 1\ny = 2\n"
     assert EXECUTION_RESULT_TOOL_NAME not in llm.offered[0]
     assert EXECUTION_RESULT_TOOL_NAME in llm.offered[1]
 

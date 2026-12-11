@@ -55,13 +55,17 @@ SKILL_TOOL_HINTS: Mapping[str, frozenset[str]] = {
 }
 
 
-# Tools that can change the workspace. After one succeeds, the turn may owe the
+# Tools that can change the workspace. After one runs (even if it fails), the turn may owe the
 # host an execution receipt (ArtifactEvent alone misses in-place shell edits).
 WORKSPACE_MUTATING_TOOLS = frozenset({"write_file", "edit_file", "append_file", "bash", "execute_code"})
 
 
 def triggered_local_tools(targets: Iterable[Tool], available: Mapping[str, Tool]) -> tuple[str, ...]:
     """Situational tools a completed step makes necessary for the next request.
+
+    ``targets`` are the tools that actually ran, whether or not they succeeded:
+    a failing command can still have changed files, and an App tool can return
+    an error together with a card the model must then follow up on.
 
     Delivered through the normal required-tool path, so the model can call them
     without a tool_search round and the request prefix stays stable.
