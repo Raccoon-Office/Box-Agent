@@ -37,7 +37,7 @@ OVERLAYS = ["metadata.user_visible=false", "metadata.allow_override=false",
             "bounded-image-inspection-recovery", "native-windows-rendering", "workspace-canvas-dimensions",
             "centralized-artifact-metadata", "host-chromium-preparation", "preserve-chat-font-subsets",
             "presentation-font-fallback", "image-inspection-question", "svg-pymupdf-rasterizer",
-            "lazy-opencv-grabcut"]
+            "lazy-opencv-grabcut", "project-font-sources"]
 OUTPUT_DIR = Path(__file__).resolve().parents[1] / "box_agent/skills/presentation-suite"
 LICENSE_INPUT_PATH = "scripts/presentation_suite_licenses/echarts-5.5.0"
 LICENSE_INPUT_DIR = Path(__file__).resolve().parents[1] / LICENSE_INPUT_PATH
@@ -60,6 +60,7 @@ _windows_compat_overlay = runpy.run_path(str(RUNTIME_INPUT_DIR / "windows_compat
 _canvas_dimensions_overlay = runpy.run_path(str(RUNTIME_INPUT_DIR / "canvas_dimensions.py"))["apply"]
 _centralized_metadata_overlay = runpy.run_path(str(RUNTIME_INPUT_DIR / "centralized_artifact_metadata.py"))["apply"]
 _host_chromium_preparation_overlay = runpy.run_path(str(RUNTIME_INPUT_DIR / "host_chromium_preparation.py"))["apply"]
+_project_fonts_overlay = runpy.run_path(str(RUNTIME_INPUT_DIR / "project_fonts.py"))["apply"]
 _presentation_font_fallback_overlay = runpy.run_path(str(RUNTIME_INPUT_DIR / "font_fallback.py"))["apply"]
 
 _image_inspection_recovery_overlay = runpy.run_path(
@@ -491,6 +492,7 @@ def sync_suite(source_checkout: Path, revision: str, output_dir: Path = OUTPUT_D
             data = _image_inspection_question_overlay(str(relative), data)
             data = _svg_pymupdf_rasterizer_overlay(str(relative), data)
             data = _lazy_opencv_grabcut_overlay(str(relative), data)
+            data = _project_fonts_overlay(str(relative), data)
             if relative.name == "SKILL.md":
                 data = _apply_host_metadata(data)
             target = staged / relative
@@ -661,7 +663,8 @@ def refresh_host_overlays(output_dir: Path) -> dict:
                    "presentation-font-fallback": _presentation_font_fallback_overlay,
                    "image-inspection-question": _image_inspection_question_overlay,
                    "svg-pymupdf-rasterizer": _svg_pymupdf_rasterizer_overlay,
-                   "lazy-opencv-grabcut": _lazy_opencv_grabcut_overlay}
+                   "lazy-opencv-grabcut": _lazy_opencv_grabcut_overlay,
+                   "project-font-sources": _project_fonts_overlay}
     pending = OVERLAYS[len(applied):]
     if (provenance.get("name") != BUNDLE_NAME
             or provenance.get("revision") != PINNED_REVISION

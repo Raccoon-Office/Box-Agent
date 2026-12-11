@@ -6,6 +6,7 @@ import os
 import posixpath
 import shutil
 import subprocess
+import sys
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -119,6 +120,36 @@ def test_editable_export_uses_converter_without_manifest_checks(tmp_path: Path, 
     assert [node.text for node in slide.findall(
         ".//{http://schemas.openxmlformats.org/drawingml/2006/main}t"
     )] == ["Editable export"]
+
+
+def test_project_font_is_embedded_in_the_editable_pptx(tmp_path, monkeypatch):
+    from box_agent.assets import project_fonts
+
+    pytest.importorskip("fontTools")
+    if NODE is None:
+        pytest.skip("Node.js is required for HTML/PPTX export")
+    monkeypatch.setenv("BOX_AGENT_PROJECT_FONTS", project_fonts.__file__)
+    monkeypatch.setenv("BOX_AGENT_WORKSPACE_DIR", str(tmp_path))
+    monkeypatch.setenv("BOX_AGENT_PYTHON", sys.executable)
+    source = SCRIPTS_DIR.parent / "examples" / "controlled-deck" / "deck.json"
+    deck = json.loads(source.read_text(encoding="utf-8"))
+    deck["slides"] = deck["slides"][:1]
+    spec = tmp_path / "deck.json"
+    spec.write_text(json.dumps(deck, ensure_ascii=False), encoding="utf-8")
+    html, pptx = tmp_path / "deck.html", tmp_path / "deck.pptx"
+    rendered = _run_node(RENDER_SCRIPT_PATH, str(spec), "--out", str(html))
+    assert rendered.returncode == 0, rendered.stderr
+    assert 'style data-project-fonts' in html.read_text(encoding="utf-8")
+    exported = _run_node(EXPORT_SCRIPT_PATH, str(html), str(pptx),
+                         "--out", str(tmp_path / "previews"), "--bg-capture", "never")
+    assert exported.returncode == 0, exported.stdout + exported.stderr
+    with zipfile.ZipFile(pptx) as archive:
+        presentation = ET.fromstring(archive.read("ppt/presentation.xml"))
+        slide = ET.fromstring(archive.read("ppt/slides/slide1.xml"))
+        fonts = presentation.findall(".//{*}embeddedFont/{*}font")
+        assert any((font.get("typeface") or "").startswith("Project Font body ") for font in fonts)
+        assert any(entry.startswith("ppt/fonts/") and entry.endswith(".fntdata") for entry in archive.namelist())
+        assert any(node.text for node in slide.findall(".//{*}t"))
 
 
 @pytest.mark.parametrize("failure", ["missing", "missing-api", "execution-error"])

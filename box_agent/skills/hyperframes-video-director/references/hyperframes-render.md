@@ -13,6 +13,8 @@
 "${HYPERFRAMES_FFMPEG_PATH:-ffmpeg}" -v error -xerror -i ./film.mp4 -f null -
 ```
 
+新建含文字的工程时，先用 BOX_AGENT_PROJECT_FONTS 和托管 Python 生成字体 CSS。提供实际字幕与标题文字供裁剪，载入生成的 CSS 后给文字容器加 project-font class，严格检查可以按字体族名找到本地声明。只交 MP4 的临时工程可使用 --css --render-only；交可编辑工程时使用 --css，让可分发字体跟工程走。
+
 按包装器返回的 `final_output` 找实际成片。托管工具不可用时，按宿主规则处理具体故障。独立环境已有可用 HyperFrames 时，沿用工程固定的版本和浏览器，使用该版本支持的项目检查和严格渲染命令。交给用户的工程记录可用的工具版本，字体、图片、脚本、音频用项目相对路径，第三方素材按许可分发。
 
 ## 一个可以定位到任意帧的入口

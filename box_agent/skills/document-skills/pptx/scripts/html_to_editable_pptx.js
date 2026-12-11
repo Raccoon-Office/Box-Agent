@@ -611,7 +611,22 @@ async function main() {
       }
       const slideElements = Array.from(document.querySelectorAll(slideSelector));
       const diagramElements = document.querySelectorAll(diagramSelector);
+      // The controlled deck resolves and authorizes these local fonts at creation.
+      // The converter's auto-detection skips data URLs, so supply them explicitly.
+      const fonts = [];
+      for (const style of document.querySelectorAll("style[data-project-fonts]")) {
+        for (const rule of style.sheet?.cssRules || []) {
+          if (rule.type !== CSSRule.FONT_FACE_RULE) continue;
+          const name = rule.style.getPropertyValue("font-family").replace(/^["']|["']$/g, "");
+          const src = rule.style.getPropertyValue("src");
+          const match = src.match(/url\(["']?(data:font\/(woff|otf|ttf);base64,[A-Za-z0-9+/=]+)["']?\)/);
+          if (name && match && !fonts.some(font => font.name === name)) {
+            fonts.push({ name, url: match[1] + "#." + match[2] });
+          }
+        }
+      }
       const blob = await api.exportToPptx(slideElements, {
+        fonts,
         fileName,
         skipDownload: true,
         autoEmbedFonts: true,

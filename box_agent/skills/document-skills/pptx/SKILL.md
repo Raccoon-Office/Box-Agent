@@ -912,6 +912,13 @@ reports above are sufficient for an HTML-only delivery; PPTX structural QA is
 sufficient for an exported `.pptx`. Do not call `render_pptx.py` for visual
 judgment on every deck.
 
+New HTML authored outside the controlled renderer uses the same project fonts.
+When BOX_AGENT_PROJECT_FONTS is available, generate CSS with the managed Python,
+--css and --text-file containing slide text, chart labels and annotations.
+Include it in a style element with the data-project-fonts attribute and use
+the generated --font-sans for text and charts. Only approved fonts are carried
+into portable HTML and editable PPTX exports.
+
 A request for a preview, thumbnail, contact sheet or rendered file is an
 output request, not by itself a request for visual quality judgment. Reuse the
 finalizer's `source_previews` (labeled `preview_source: "html"`) for the optional

@@ -72,6 +72,7 @@ print(f"Sheets: {sheet_rows}, total_rows={total_rows}")
 - **Inspect schema safely**: `pd.read_excel(file_path, sheet_name=target_sheet, nrows=20)` (never full-load just to inspect columns).
 - **Clean & aggregate**: handle merged cells (`ffill()`), headerless/multi-row headers, spaces in column names, numeric/unit normalization, and IQR outliers (see `references/excel-patterns.md`). On large DataFrames, use vectorized operations (`np.where`, boolean masks, `groupby().agg()`), never `df.apply(lambda...)` or `df.iterrows()`.
 - **Numeric plausibility gate (before any total)**: for every amount/price/quantity/rate column, flag values outside robust bounds *within comparable groups* (per product/category/unit; a whole-column IQR hides outliers when groups differ in scale) and sentinel values such as `999999`, `-1`, `0`. Print the flagged row count and the key totals with and without them, then state in the deliverable whether they were excluded, kept or capped. If a growth/decline or margin finding is driven by flagged rows, say so instead of attributing it to business causes.
+- **Chart fonts**: apply the local font setup in the first section of the Excel patterns reference before figure layout or export.
 - **Export paths**: put temporary caches/intermediates in `tempfile.gettempdir()` or `$BOX_AGENT_SCRATCH_DIR`; write requested output files to relative paths in the active workspace and verify sheet names/row counts before finishing.
 
 ---

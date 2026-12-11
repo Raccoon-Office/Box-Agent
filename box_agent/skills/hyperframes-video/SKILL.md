@@ -96,6 +96,15 @@ cp -R "$HYPERFRAMES_TEMPLATE_DIR"/. hyperframes-video/
 ```
 
 3. Edit the copied HTML/CSS/JS for the user's creative brief. Keep all `data-*` composition fields and timeline registration intact. For the first successful render, favor a compact 4-6 scene composition that can be written as one complete file.
+For a new composition with text, use BOX_AGENT_PROJECT_FONTS when available. Run the helper with the
+managed Python, --css and --text-file pointing to the actual titles and subtitles. Use --project for a
+video with its own font directory within a larger workspace. Add --render-only for an MP4-only
+intermediate composition; editable projects use approved fonts selected by --css.
+Load the generated CSS after the template CSS, add the project-font class to the body or text root,
+and include document.fonts.ready in hyperframesReady. This class uses literal family names so the
+managed strict linter can match the font-face declarations. In standalone authoring use a local
+font-face and the same readiness check. Choose the font before laying out the scenes.
+
 4. Run checks from inside the project folder:
 
 ```bash

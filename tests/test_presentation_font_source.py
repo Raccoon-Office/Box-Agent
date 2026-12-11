@@ -273,3 +273,31 @@ def test_export_skips_unmapped_private_alias_and_keeps_plain_fonts(node_exporter
     (tmp_path / "fonts.pptx").unlink()
     families = _export(node_exporter, tmp_path, "Deck-missing", fallback='"Courier New"')
     assert "Courier New" in families and "Deck-missing" not in families
+
+
+def test_standard_ppt_prefers_authorized_matching_face_in_configured_directory(font_module, tmp_path, monkeypatch):
+    from box_agent.assets import project_fonts
+
+    folder = tmp_path / "项目字体"
+    folder.mkdir()
+    source = folder / "正文.ttf"
+    shutil.copyfile(SUITE / "fonts/NotoSansSC.ttf", source)
+    font = {
+        "id": "body",
+        "source_path": "项目字体/正文.ttf",
+        "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+    }
+    (tmp_path / "materials").mkdir()
+    _config(tmp_path, [font])
+    config = tmp_path / "materials/font-config.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "font_dir": folder.name}), encoding="utf-8")
+    monkeypatch.setenv("BOX_AGENT_PROJECT_FONTS", project_fonts.__file__)
+    monkeypatch.setattr(shutil, "which", lambda name: "/test/pyftsubset")
+
+    def subset_stub(tool, path, target, *args):
+        target.write_bytes(b"known face from " + str(path).encode())
+
+    monkeypatch.setitem(font_module["_stage_family_faces"].__globals__, "_subset", subset_stub)
+    font_module["bundle_fonts"](tmp_path, ":root {--font-sans: 'Noto Sans SC'}", ["<p>季度报告</p>"])
+    manifest = json.loads((tmp_path / "assets/fonts/manifest.json").read_text())
+    assert any(face["source_path"] == font["source_path"] and face["user_authorized"] for face in manifest["faces"])

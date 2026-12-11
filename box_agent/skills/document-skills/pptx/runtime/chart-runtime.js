@@ -511,10 +511,19 @@
   }
 
   if (root && root.document) {
-    if (root.document.readyState === "loading") {
-      root.document.addEventListener("DOMContentLoaded", mount, { once: true });
-    } else {
+    const mountWithFonts = async () => {
+      if (root.document.fonts && root.document.querySelector("style[data-project-fonts]")) {
+        const body = root.getComputedStyle(root.document.body);
+        const family = body.getPropertyValue("--deck-body");
+        await root.document.fonts.load("16px " + family, "中文 0123456789").catch(() => {});
+        await root.document.fonts.ready;
+      }
       mount();
+    };
+    if (root.document.readyState === "loading") {
+      root.document.addEventListener("DOMContentLoaded", mountWithFonts, { once: true });
+    } else {
+      void mountWithFonts();
     }
   }
 

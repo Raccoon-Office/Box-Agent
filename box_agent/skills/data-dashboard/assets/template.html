@@ -93,6 +93,7 @@ table.t tbody tr:hover{background:var(--surface-2)}
 }
 /* DASHBOARD_FRAGMENT:EXTRA_CSS */
 </style>
+<style id="project-fonts"></style>
 </head>
 <body>
 
@@ -150,7 +151,6 @@ const theme = {
   valueAxis:    { axisLine: { lineStyle: { color: getCss('--border') } }, axisLabel: { color: getCss('--text-dim') }, splitLine: { lineStyle: { color: getCss('--border') } } },
 };
 function getCss(v){ return getComputedStyle(document.documentElement).getPropertyValue(v).trim(); }
-echarts.registerTheme('app', theme);
 
 /* ========== 3. Formatters ========== */
 const fmt = {
@@ -223,12 +223,22 @@ function showPage(id){
   window.scrollTo(0, 0);
 }
 document.querySelectorAll('.sidebar nav a[data-page]').forEach(a => {
-  a.addEventListener('click', e => { e.preventDefault(); showPage(a.dataset.page); });
+  a.addEventListener('click', e => { e.preventDefault(); void dashboardReady.then(() => showPage(a.dataset.page)); });
 });
 
 /* ========== 8. Boot ========== */
-/* DASHBOARD_FRAGMENT:INITIAL_PAGE */
-showPage('P1');
+const dashboardReady = (async () => {
+  if (document.fonts) {
+    const family = getComputedStyle(document.body).fontFamily;
+    await document.fonts.load(`400 16px ${family}`, '中文 0123456789').catch(console.warn);
+    await document.fonts.ready;
+  }
+  echarts.registerTheme('app', theme);
+})();
+void dashboardReady.then(() => {
+  /* DASHBOARD_FRAGMENT:INITIAL_PAGE */
+  showPage('P1');
+});
 </script>
 </body>
 </html>

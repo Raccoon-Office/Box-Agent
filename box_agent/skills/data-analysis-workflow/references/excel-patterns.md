@@ -4,36 +4,27 @@ Common patterns for messy spreadsheets, cross-sheet aggregation, CJK plotting, a
 
 ## 1. Cross-Platform CJK Matplotlib Font Setup
 
-Never run `fc-list`, `find`, or `pip install` to hunt for fonts. Use this cross-platform fallback chain:
+Use the project font helper after adding chart text and before layout or export. It reads
+the project's configured font directory (default: the project's fonts/ folder), then the
+bundled fonts. It uses the chosen file directly for titles, axes, legends and annotations.
+If the helper is unavailable on a standalone installation, use its installed system CJK
+font stack. Font selection does not require a download.
 
 ```python
 import os
-import matplotlib
+import runpy
 import matplotlib.pyplot as plt
-import matplotlib.font_manager as fm
 
-_FONT_CANDIDATES = [
-    # macOS
-    "/System/Library/Fonts/PingFang.ttc",
-    "/System/Library/Fonts/STHeiti Light.ttc",
-    "/Library/Fonts/Arial Unicode.ttf",
-    # Windows
-    "C:/Windows/Fonts/msyh.ttc",
-    "C:/Windows/Fonts/simhei.ttf",
-    # Linux
-    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    os.path.expanduser("~/.fonts/SimHei.ttf"),
-]
-for _font_path in _FONT_CANDIDATES:
-    if os.path.exists(_font_path):
-        fm.fontManager.addfont(_font_path)
-        matplotlib.rcParams["font.family"] = fm.FontProperties(fname=_font_path).get_name()
-        break
+# Use the figure created by the analysis code.
+fig = plt.gcf()
+font_helper = os.environ.get("BOX_AGENT_PROJECT_FONTS")
+if font_helper:
+    apply_font = runpy.run_path(font_helper)["apply_matplotlib_font"]
+    apply_font(fig)
 else:
-    plt.rcParams["font.sans-serif"] = ["PingFang SC", "Microsoft YaHei", "SimHei", "WenQuanYi Zen Hei", "DejaVu Sans"]
-
-matplotlib.rcParams["axes.unicode_minus"] = False
+    plt.rcParams["font.sans-serif"] = ["PingFang SC", "Microsoft YaHei", "SimHei", "Noto Sans CJK SC", "DejaVu Sans"]
+fig.tight_layout()
+fig.savefig("chart.png", dpi=180)
 ```
 
 ---

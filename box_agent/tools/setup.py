@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Mapping, Optional
 
 from box_agent.config import Config, ToolLimitsConfig
+from box_agent.resource_paths import bundled_resource_dir
 from box_agent.session_context import AgentIdentity
 from box_agent.skill_paths import (
     bundled_gui_skill_dirs,
@@ -741,6 +742,13 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
     runtime_env = build_skill_execution_env(
         runtime_context, **({"entry": skill_entry} if skill_entry else {}),
     )
+    # The sandbox kernel chdirs into the workspace, so project_fonts.py falls
+    # back to cwd there; only shell tools get the explicit workspace variable.
+    font_env = {
+        "BOX_AGENT_PROJECT_FONTS": str(bundled_resource_dir("assets") / "project_fonts.py"),
+    }
+    runtime_env.update(font_env)
+    runtime_env["BOX_AGENT_WORKSPACE_DIR"] = str(workspace_dir.resolve())
     # Each tool set owns its cleanup boundary, including CLI sessions without
     # a process owner. Other sessions may keep using the same workspace.
     skill_scratch_dir = SessionSkillScratch(workspace_dir)
@@ -912,7 +920,7 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
     if sandbox_mode:
         sandbox_tool = JupyterSandboxTool(
             workspace_dir=str(workspace_dir),
-            runtime_env=runtime_context.env(),
+            runtime_env={**runtime_context.env(), **font_env},
             process_owner_id=process_owner_id,
             skill_scratch_dir=skill_scratch_dir,
         )
