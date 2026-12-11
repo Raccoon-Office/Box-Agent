@@ -3,6 +3,8 @@
 Run with the repository Python: python tests/fixtures/mcp_apps_agent.py
 --state-dir /tmp/mcp-apps-acceptance. It uses the real BoxACPAgent and MCP stdio
 transport. No model endpoint, user configuration, or login token is loaded.
+With --hold-active-turn, the card-producing turn and refresh tool wait until
+<state-dir>/release exists, so the client can exercise in-flight requests.
 """
 import argparse
 import asyncio
@@ -30,8 +32,9 @@ class FixtureModel:
     model = "offline-mcp-apps-fixture"
     max_output_tokens = 2048
 
-    def __init__(self):
+    def __init__(self, release=None):
         self.requests = []
+        self.release = release
 
     async def generate_stream(self, messages, tools=None, **kwargs):
         self.requests.append(deepcopy(messages))
@@ -44,7 +47,10 @@ class FixtureModel:
             call = ToolCall(id="flights-original", type="function", function=FunctionCall(
                 name="call_tool", arguments={"tool_ref": target["tool_ref"],
                     "arguments_json": json.dumps({"date": "2026-11-20"})}))
-        elif len(self.requests) == 3:
+        elif next((m.tool_call_id for m in reversed(messages) if m.role == "tool"), None) == "flights-original":
+            # Only the turn that just produced the card waits, never a peer prompt.
+            while self.release is not None and not self.release.exists():
+                await asyncio.sleep(.05)
             call = ToolCall(id="flights-display-only", type="function", function=FunctionCall(
                 name="mcp_app_followup", arguments={"action": "stop", "tool_call_id": "flights-original",
                     "disposition": "display_only", "reason": "The requested flight list is complete; no booking was requested."}))
@@ -55,7 +61,7 @@ class FixtureModel:
         yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[call])
 
 
-async def run(state_dir):
+async def run(state_dir, *, hold_active_turn=False):
     state_dir.mkdir(parents=True, exist_ok=True)
     workspace = state_dir / "workspace"
     workspace.mkdir(exist_ok=True)
@@ -63,10 +69,14 @@ async def run(state_dir):
     os.environ["BOX_AGENT_SESSION_TRACE_ENABLED"] = "0"
     for key in ("BOX_AGENT_USER_MCP_CONFIG_PATH", "BOX_AGENT_SYSTEM_MCP_CONFIG_PATH", "BOX_AGENT_CONNECTOR_MCP_CONFIG_PATH"):
         os.environ.pop(key, None)
+    release = state_dir / "release" if hold_active_turn else None
+    server_env = {"MCP_APPS_FIXTURE_LOG": os.environ.get("MCP_APPS_FIXTURE_LOG", str(state_dir / "calls.jsonl"))}
+    if release:
+        server_env["MCP_APPS_FIXTURE_RELEASE_REFRESH"] = str(release)
     config_path = state_dir / "mcp.json"
     config_path.write_text(json.dumps({"mcpServers": {"flight-fixture": {
         "command": sys.executable, "args": [str(Path(__file__).with_name("mcp_apps_server.py"))],
-        "env": {"MCP_APPS_FIXTURE_LOG": os.environ.get("MCP_APPS_FIXTURE_LOG", str(state_dir / "calls.jsonl"))},
+        "env": server_env,
     }}}), encoding="utf-8")
     config = Config(llm=LLMConfig(api_key="fixture-unused"),
         agent=AgentConfig(workspace_dir=str(workspace), max_steps=4, enable_memory=False),
@@ -84,7 +94,7 @@ async def run(state_dir):
 
     def create(conn):
         nonlocal adapter
-        adapter = BoxACPAgent(conn, config, FixtureModel(), [], "You are a test flight assistant.",
+        adapter = BoxACPAgent(conn, config, FixtureModel(release), [], "You are a test flight assistant.",
                               mcp_task=task)
         return adapter
 
@@ -107,12 +117,13 @@ async def run(state_dir):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--state-dir", type=Path)
+    parser.add_argument("--hold-active-turn", action="store_true")
     args = parser.parse_args()
     if args.state_dir is not None:
-        asyncio.run(run(args.state_dir.resolve()))
+        asyncio.run(run(args.state_dir.resolve(), hold_active_turn=args.hold_active_turn))
     else:
         with tempfile.TemporaryDirectory(prefix="mcp-apps-agent-") as directory:
-            asyncio.run(run(Path(directory)))
+            asyncio.run(run(Path(directory), hold_active_turn=args.hold_active_turn))
 
 
 if __name__ == "__main__":

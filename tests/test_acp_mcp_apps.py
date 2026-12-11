@@ -1148,6 +1148,83 @@ async def test_offline_agent_fixture_uses_real_acp_stdio_for_app_operations(tmp_
 
 
 @pytest.mark.asyncio
+async def test_active_turn_app_over_stdio_is_bound_to_its_session_and_cancellable(tmp_path):
+    from acp import spawn_agent_process, text_block
+
+    cards = asyncio.Queue()
+
+    class Client(Connection):
+        async def session_update(self, session_id, update, **meta):
+            if marker := (update.field_meta or {}).get("mcpApp"):
+                cards.put_nowait((session_id, update.tool_call_id, marker["resourceUri"]))
+
+    async with spawn_agent_process(
+        Client(), sys.executable, str(FIXTURE.with_name("mcp_apps_agent.py")),
+        "--state-dir", str(tmp_path), "--hold-active-turn",
+        transport_kwargs={"stderr": None},
+    ) as (client, _):
+        async def exercise():
+            await client.initialize(protocol_version=PROTOCOL_VERSION)
+            while True:
+                status = await client.ext_method("mcp/status", {})
+                if any(s["name"] == "flight-fixture" and s["state"] == "connected" for s in status["servers"]):
+                    break
+                await asyncio.sleep(.05)
+            cwd = str(tmp_path / "workspace")
+            owner = (await client.new_session(cwd)).session_id
+            peer = (await client.new_session(cwd)).session_id
+            turn = asyncio.create_task(client.prompt(owner, [text_block("Find flights")]))
+            pending = [turn]
+            try:
+                sid, tool_call_id, uri = await cards.get()
+                assert (sid, tool_call_id) == (owner, "flights-original")
+                card = {"sessionId": sid, "toolCallId": tool_call_id}
+                snapshot = await client.ext_method("mcp/apps/snapshot", card)
+                assert snapshot["tool"]["name"] == "list_flights" and snapshot["resourceUri"] == uri
+                assert snapshot["arguments"] == {"date": "2026-11-20"}
+                assert snapshot["result"]["structuredContent"]["revision"] == 1
+                resource = await client.ext_method("mcp/apps/resource", {**card, "uri": uri})
+                assert resource["resolvedResourceUri"] == resource["contents"][0]["uri"] == uri
+                assert resource["contents"][0]["mimeType"] == "text/html;profile=mcp-app"
+                assert "<!doctype html>" in resource["contents"][0]["text"]
+
+                cancel = {"sessionId": sid, "interactionId": "view-1:refresh"}
+                params = {**card, **cancel, "name": "refresh_flights", "arguments": {"previous": 1}}
+                action = asyncio.create_task(client.ext_method("mcp/apps/call", params))
+                pending.append(action)
+                record = tmp_path / "calls.jsonl"
+                while not any(row["name"] == "refresh_flights" for row in calls(record)):
+                    await asyncio.sleep(.05)
+
+                for method, payload in (("snapshot", card), ("resource", {**card, "uri": uri}), ("call", params)):
+                    for wrong_binding in ({"sessionId": peer}, {"toolCallId": "discover-flights"}):
+                        with pytest.raises(RequestError, match="MCP_APP_SNAPSHOT_UNAVAILABLE"):
+                            await client.ext_method(f"mcp/apps/{method}", {**payload, **wrong_binding})
+                assert await client.ext_method("mcp/apps/cancel", {**cancel, "sessionId": peer}) == {"cancelled": False}
+                reply = await client.prompt(peer, [text_block("Reply while the first call waits")])
+                assert reply.stop_reason == "end_turn" and reply.field_meta["ok"]
+                assert not turn.done() and not action.done()
+
+                assert await client.ext_method("mcp/apps/cancel", cancel) == {"cancelled": True}
+                with pytest.raises(RequestError, match="MCP_APP_OUTCOME_UNKNOWN"):
+                    await action
+                with pytest.raises(RequestError, match="MCP_APP_OUTCOME_UNKNOWN"):
+                    await client.ext_method("mcp/apps/call", params)
+                assert not turn.done()
+                (tmp_path / "release").touch()
+                reply = await turn
+                assert reply.stop_reason == "end_turn" and reply.field_meta["ok"]
+                assert [row["name"] for row in calls(record)] == ["list_flights", "refresh_flights"]
+            finally:
+                (tmp_path / "release").touch()
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        await asyncio.wait_for(exercise(), 30)
+
+
+@pytest.mark.asyncio
 async def test_session_rebind_cancels_app_work_before_closing_its_log(tmp_path, monkeypatch):
     async with environment(tmp_path, monkeypatch) as (host, conn, llm, backend, session_id, record):
         await host.ext_method('mcp/apps/snapshot', request(session_id))

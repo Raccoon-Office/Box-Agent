@@ -74,6 +74,10 @@ async def call_tool(name, arguments):
     if record:
         with Path(record).open("a", encoding="utf-8") as stream:
             stream.write(json.dumps({"name": name, "arguments": arguments, "revision": revision}) + "\n")
+    release = os.environ.get("MCP_APPS_FIXTURE_RELEASE_REFRESH")
+    if name == "refresh_flights" and release:
+        while not Path(release).exists():
+            await asyncio.sleep(.05)
     if os.environ.get("MCP_APPS_FIXTURE_EXIT_AFTER_TOOL") == name:
         os._exit(0)  # The peer accepted the call but cannot deliver its reply.
     flights = [{"id": index, "airline": ["Cathay Pacific", "United", "Air Canada", "ANA"][index % 4],
