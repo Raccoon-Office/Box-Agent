@@ -154,32 +154,52 @@ def generate_preview(
     return f"{head}{marker}{tail}", True
 
 
-# A tool may put short, essential usage rules in a top-level JSON string field
-# with this name. When a large result is saved and previewed, that field is
-# kept whole and only the rest of the result is shortened.
-PINNED_PREVIEW_FIELD = "guide"
+# A tool may opt in (``Tool.preview_pinned_field``) to keep one short top-level
+# JSON string field whole when its large result is saved and previewed, e.g. the
+# usage rules of a follow-up receipt. Only that tool's results are affected.
 PINNED_PREVIEW_MAX_CHARS = 4_000
+
+
+def _pinned_split(content: str, field: str | None) -> tuple[str, str] | None:
+    """Return (pinned text, remaining JSON) when ``content`` pins ``field``."""
+
+    if not field or not content.lstrip().startswith("{"):
+        return None
+    try:
+        value = json.loads(content)
+    except (ValueError, RecursionError):
+        return None
+    pinned = value.get(field) if isinstance(value, dict) else None
+    if not isinstance(pinned, str) or not pinned or len(pinned) > PINNED_PREVIEW_MAX_CHARS:
+        return None
+    rest = json.dumps({key: item for key, item in value.items() if key != field}, ensure_ascii=False)
+    return f"{field} (kept whole):\n{pinned}\n\nResult:\n", rest
 
 
 def generate_pinned_preview(
     content: str,
     max_chars: int = PREVIEW_SIZE_CHARS,
+    *,
+    field: str | None = None,
+    total_limit: int | None = None,
 ) -> tuple[str, bool]:
-    """Like generate_preview, but keep a top-level pinned guide field whole."""
+    """Preview ``content``, keeping an opted-in pinned field whole.
 
-    if len(content) <= max_chars or not content.lstrip().startswith("{"):
-        return generate_preview(content, max_chars)
-    try:
-        value = json.loads(content)
-    except (ValueError, RecursionError):
-        return generate_preview(content, max_chars)
-    pinned = value.get(PINNED_PREVIEW_FIELD) if isinstance(value, dict) else None
-    if not isinstance(pinned, str) or not pinned or len(pinned) > PINNED_PREVIEW_MAX_CHARS:
-        return generate_preview(content, max_chars)
-    rest = json.dumps({key: item for key, item in value.items() if key != PINNED_PREVIEW_FIELD},
-                      ensure_ascii=False)
+    ``max_chars`` bounds the previewed result part. ``total_limit``, when given,
+    bounds the whole preview including the pinned text; if the pinned text does
+    not fit, the plain head/tail preview is used so budgets are never exceeded.
+    """
+
+    split = _pinned_split(content, field) if len(content) > max_chars else None
+    if split is None:
+        return generate_preview(content, max_chars if total_limit is None else min(max_chars, total_limit))
+    prefix, rest = split
+    if total_limit is not None:
+        if total_limit - len(prefix) < 1:
+            return generate_preview(content, total_limit)
+        max_chars = min(max_chars, total_limit - len(prefix))
     preview, _ = generate_preview(rest, max_chars)
-    return f"{PINNED_PREVIEW_FIELD} (kept whole):\n{pinned}\n\nResult:\n{preview}", True
+    return prefix + preview, True
 
 
 def build_persisted_output(
@@ -530,6 +550,7 @@ class ToolResultStorage:
             model_content,
             message.tool_call_id,
             session_id=session_id,
+            pinned_field=getattr(tool, "preview_pinned_field", None),
         )
         if persisted is None:
             return message
@@ -571,8 +592,10 @@ class ToolResultStorage:
                 break
             required_reduction = remaining_chars - self.aggregate_budget
             target_replacement_size = max(1, size - required_reduction)
+            pinned_field = getattr(tools.get(message.name or ""), "preview_pinned_field", None)
             persisted = self._persist_content(
                 message.content, message.tool_call_id or "tool-result", session_id=session_id,
+                pinned_field=pinned_field,
             )
             if persisted is None:
                 continue
@@ -596,7 +619,10 @@ class ToolResultStorage:
                 )
                 serialized = _content_text(message.content)
                 assert serialized is not None  # Persisted above.
-                preview, has_more = generate_pinned_preview(serialized[0], preview_limit)
+                # The pinned text counts toward this budget, not on top of it.
+                preview, has_more = generate_pinned_preview(
+                    serialized[0], preview_limit, field=pinned_field, total_limit=preview_limit,
+                )
                 replacement = build_persisted_output(
                     replace(persisted, preview=preview, has_more=has_more),
                     preview_label=f"Preview (head + tail, up to {_format_size(preview_limit)})",
@@ -626,6 +652,7 @@ class ToolResultStorage:
         *,
         session_id: str,
         model_content: str | list[dict[str, Any]] | None = None,
+        pinned_field: str | None = None,
     ) -> PersistedToolResult | None:
         serialized = _content_text(content)
         if serialized is None:
@@ -644,7 +671,7 @@ class ToolResultStorage:
             return None
         projected = _content_text(model_content) if model_content is not None else None
         if projected is None:
-            preview, has_more = generate_pinned_preview(content_text)
+            preview, has_more = generate_pinned_preview(content_text, field=pinned_field)
         else:
             preview, has_more = projected[0], False
         return PersistedToolResult(

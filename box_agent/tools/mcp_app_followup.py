@@ -517,6 +517,8 @@ class McpAppFollowupTool(Tool):
     uses_invocation_context = True
     cancel_on_agent_cancel = True
     max_result_size_chars = 64 * 1024
+    # Keep the start receipt's watch guide whole when a large receipt is saved.
+    preview_pinned_field = "guide"
 
     def __init__(self, request: Callable[[dict[str, Any], ToolInvocationContext | None], Awaitable[dict[str, Any]]],
                  pending: Callable[[], list[str]],
@@ -589,8 +591,8 @@ class McpAppFollowupTool(Tool):
             result = await self.request(arguments, context)
             if arguments.get("action") == "start" and isinstance(result, dict) and result.get("watch_id"):
                 # Progressive disclosure: these rules only matter once a watch exists.
-                # A top-level "guide" stays whole in the preview if result storage
-                # saves a large receipt (tool_result_storage.PINNED_PREVIEW_FIELD).
+                # The guide stays whole if result storage saves a large receipt
+                # (preview_pinned_field below).
                 result = {"guide": FOLLOWUP_WATCH_GUIDE, **result}
             followup = None
             if isinstance(result.get("tool_call_id"), str) and result.get("status"):

@@ -796,14 +796,48 @@ async def test_start_guide_survives_large_card_results(tmp_path, padding):
         store.close_session("session")
 
 
-def test_pinned_preview_falls_back_to_plain_head_and_tail():
+def test_pinned_preview_needs_an_opted_in_field_and_respects_its_limit():
     from box_agent.tool_result_storage import PINNED_PREVIEW_MAX_CHARS, generate_pinned_preview, generate_preview
 
     body = {"data": "x" * 10000}
     pinned = json.dumps({"guide": "Read observation and additional_observations together.", **body})
-    preview, more = generate_pinned_preview(pinned, 1000)
+    # Not opted in: a top-level guide is ordinary data.
+    assert generate_pinned_preview(pinned, 1000) == generate_preview(pinned, 1000)
+    preview, more = generate_pinned_preview(pinned, 1000, field="guide")
     assert more and preview.startswith("guide (kept whole):\nRead observation and additional_observations together.")
+    # A total limit counts the pinned text; when it cannot fit, the plain preview is used.
+    assert len(generate_pinned_preview(pinned, 1000, field="guide", total_limit=300)[0]) <= 300
+    assert generate_pinned_preview(pinned, 1000, field="guide", total_limit=40) == generate_preview(pinned, 40)
     for content in ("not json " * 2000, json.dumps(body), json.dumps({"guide": "g" * (PINNED_PREVIEW_MAX_CHARS + 1), **body}),
                     json.dumps([{"guide": "g"}, "x" * 10000])):
-        assert generate_pinned_preview(content, 1000) == generate_preview(content, 1000)
-    assert generate_pinned_preview('{"guide": "g"}', 1000) == ('{"guide": "g"}', False)
+        assert generate_pinned_preview(content, 1000, field="guide") == generate_preview(content, 1000)
+    assert generate_pinned_preview('{"guide": "g"}', 1000, field="guide") == ('{"guide": "g"}', False)
+
+
+def _fresh_batch(name, count, guide_chars, data_chars):
+    from box_agent.schema import Message
+
+    return [Message(role="tool", name=name, tool_call_id=f"{name}-{index}", content=json.dumps(
+        {"guide": "g" * guide_chars, "data": f"{index}-" + "d" * data_chars})) for index in range(count)]
+
+
+@pytest.mark.parametrize("pinned_tool", [False, True])
+@pytest.mark.parametrize(("guide_chars", "data_chars"), [(2600, 5400), (3000, 2600), (3500, 1500)])
+def test_batch_budget_counts_pinned_guides_and_ignores_other_tools(tmp_path, pinned_tool, guide_chars, data_chars):
+    """16 fresh results over a 50,000-char budget: a pinned guide never pushes the batch past it."""
+    from types import SimpleNamespace
+
+    from box_agent.tool_result_storage import ToolResultStorage
+
+    tool = (McpAppFollowupTool(lambda *_: None, lambda: []) if pinned_tool
+            else SimpleNamespace(name="plain_lookup"))
+    # A guide longer than the data used to make the saved preview as large as the
+    # original, so the batch stayed above budget (53,030 / 59,958 chars here).
+    messages = _fresh_batch(tool.name, 16, guide_chars=guide_chars, data_chars=data_chars)
+    storage = ToolResultStorage(tmp_path / "results", aggregate_budget=50_000)
+    outcome = storage.enforce_fresh_budget(messages, tools={tool.name: tool}, session_id="batch")
+    total = sum(len(message.content) for message in messages)
+    assert outcome.persisted_count and total <= 50_000 and outcome.remaining_chars == total
+    if not pinned_tool:
+        # Ordinary tools keep the plain head/tail preview, even with a top-level "guide".
+        assert not any("guide (kept whole)" in message.content for message in messages)
