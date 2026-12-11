@@ -154,6 +154,34 @@ def generate_preview(
     return f"{head}{marker}{tail}", True
 
 
+# A tool may put short, essential usage rules in a top-level JSON string field
+# with this name. When a large result is saved and previewed, that field is
+# kept whole and only the rest of the result is shortened.
+PINNED_PREVIEW_FIELD = "guide"
+PINNED_PREVIEW_MAX_CHARS = 4_000
+
+
+def generate_pinned_preview(
+    content: str,
+    max_chars: int = PREVIEW_SIZE_CHARS,
+) -> tuple[str, bool]:
+    """Like generate_preview, but keep a top-level pinned guide field whole."""
+
+    if len(content) <= max_chars or not content.lstrip().startswith("{"):
+        return generate_preview(content, max_chars)
+    try:
+        value = json.loads(content)
+    except (ValueError, RecursionError):
+        return generate_preview(content, max_chars)
+    pinned = value.get(PINNED_PREVIEW_FIELD) if isinstance(value, dict) else None
+    if not isinstance(pinned, str) or not pinned or len(pinned) > PINNED_PREVIEW_MAX_CHARS:
+        return generate_preview(content, max_chars)
+    rest = json.dumps({key: item for key, item in value.items() if key != PINNED_PREVIEW_FIELD},
+                      ensure_ascii=False)
+    preview, _ = generate_preview(rest, max_chars)
+    return f"{PINNED_PREVIEW_FIELD} (kept whole):\n{pinned}\n\nResult:\n{preview}", True
+
+
 def build_persisted_output(
     result: PersistedToolResult,
     *,
@@ -568,7 +596,7 @@ class ToolResultStorage:
                 )
                 serialized = _content_text(message.content)
                 assert serialized is not None  # Persisted above.
-                preview, has_more = generate_preview(serialized[0], preview_limit)
+                preview, has_more = generate_pinned_preview(serialized[0], preview_limit)
                 replacement = build_persisted_output(
                     replace(persisted, preview=preview, has_more=has_more),
                     preview_label=f"Preview (head + tail, up to {_format_size(preview_limit)})",
@@ -616,7 +644,7 @@ class ToolResultStorage:
             return None
         projected = _content_text(model_content) if model_content is not None else None
         if projected is None:
-            preview, has_more = generate_preview(content_text)
+            preview, has_more = generate_pinned_preview(content_text)
         else:
             preview, has_more = projected[0], False
         return PersistedToolResult(

@@ -589,7 +589,9 @@ class McpAppFollowupTool(Tool):
             result = await self.request(arguments, context)
             if arguments.get("action") == "start" and isinstance(result, dict) and result.get("watch_id"):
                 # Progressive disclosure: these rules only matter once a watch exists.
-                result = {**result, "guide": FOLLOWUP_WATCH_GUIDE}
+                # A top-level "guide" stays whole in the preview if result storage
+                # saves a large receipt (tool_result_storage.PINNED_PREVIEW_FIELD).
+                result = {"guide": FOLLOWUP_WATCH_GUIDE, **result}
             followup = None
             if isinstance(result.get("tool_call_id"), str) and result.get("status"):
                 followup = {"type": "mcp_app_followup", "toolCallId": result["tool_call_id"],

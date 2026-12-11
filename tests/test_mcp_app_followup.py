@@ -761,3 +761,49 @@ async def test_watch_rules_arrive_with_start_instead_of_every_request():
     stopped = json.loads((await tool.invoke(
         {"action": "stop", "tool_call_id": "card", "disposition": "final", "reason": "done"})).content)
     assert "guide" not in stopped
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("padding", [0, 70000])
+async def test_start_guide_survives_large_card_results(tmp_path, padding):
+    """The watch guide reaches the model whole; only the card result part is previewed."""
+    store = McpAppObservations()
+    store.observe("session", "card", "get_batch", {}, large_batch_result(("running",) * 4, padding=padding))
+
+    async def request(arguments, context):
+        return store.receipt(store.start("session", arguments["tool_call_id"], compare_paths=batch_paths()))
+
+    tool = McpAppFollowupTool(request, lambda: [])
+    try:
+        args = {"action": "start", "tool_call_id": "card"}
+        result = await tool.invoke(args)
+        outcome = process_tool_result(ToolResultPipelineInput(
+            messages=[], tool_call_id="guided-start", tool_name=tool.name, arguments=args,
+            result=result, visible_content=result.content, visible_error=None,
+            result_storage=ToolResultStorage(tmp_path), tool=tool, session_id="session",
+        ))
+        if padding:
+            assert outcome.model_content.startswith("<persisted-output>")
+            assert module.FOLLOWUP_WATCH_GUIDE in outcome.model_content  # every rule, including the last ones
+            assert '"watch_id"' in outcome.model_content  # the head of the receipt is still previewed
+            saved = Path(re.search(r"Full output saved to: ([^\n]+)", outcome.model_content).group(1))
+            payload = json.loads(saved.read_text())
+            assert len(saved.read_text()) > 70000
+        else:
+            payload = json.loads(outcome.model_content)
+        assert payload["guide"] == module.FOLLOWUP_WATCH_GUIDE and payload["watch_id"]
+    finally:
+        store.close_session("session")
+
+
+def test_pinned_preview_falls_back_to_plain_head_and_tail():
+    from box_agent.tool_result_storage import PINNED_PREVIEW_MAX_CHARS, generate_pinned_preview, generate_preview
+
+    body = {"data": "x" * 10000}
+    pinned = json.dumps({"guide": "Read observation and additional_observations together.", **body})
+    preview, more = generate_pinned_preview(pinned, 1000)
+    assert more and preview.startswith("guide (kept whole):\nRead observation and additional_observations together.")
+    for content in ("not json " * 2000, json.dumps(body), json.dumps({"guide": "g" * (PINNED_PREVIEW_MAX_CHARS + 1), **body}),
+                    json.dumps([{"guide": "g"}, "x" * 10000])):
+        assert generate_pinned_preview(content, 1000) == generate_preview(content, 1000)
+    assert generate_pinned_preview('{"guide": "g"}', 1000) == ('{"guide": "g"}', False)
