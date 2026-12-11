@@ -258,7 +258,7 @@ from ..tools.base import (
     ToolResult,
 )
 from ..tools.argument_limits import RECOMMENDED_GENERATED_BODY_CHARS
-from ..tools.browser_intent import BrowserToolIntentPolicy
+from ..tools.browser_intent import BrowserToolIntentPolicy, current_browser_intent
 from ..tool_result_storage import ToolResultStorage
 from ..turn_policy import (
     text_is_short_non_task_reply,
@@ -913,9 +913,8 @@ async def _run_agent_loop_impl(
         if injected is not None:
             yield injected
 
-    browser_intent_policy = BrowserToolIntentPolicy.for_turn(
-        current_turn_text=current_turn_text,
-        messages=messages,
+    browser_intent_policy = current_browser_intent() or BrowserToolIntentPolicy.for_turn(
+        current_turn_text=current_turn_text, messages=messages, session_store=session_log,
     )
 
     api_total_tokens = 0

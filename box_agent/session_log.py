@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, TypeVar
 from uuid import uuid4
 
+from .browser_target import UserBrowserTarget
 from .schema import Message
 from .schema.schema import RequestUsageSnapshot
 from .session_projection import SessionProjection, mark_submitted_tool_results
@@ -431,10 +432,14 @@ class SessionLog:
         self._memory_preloads: dict[tuple[str, str], tuple[str | None, str]] = {}
         self._memory_attempt_keys: set[str] = set()
         self._valid_attempt_index = True
+        self._browser_target = UserBrowserTarget()
+        self._browser_compaction_format: int | None = None
         for event in events:
             self._index_event(event)
             if event["type"] == "request/header":
                 self._share_request_header(event)
+        if "history/revise" in self._event_types:
+            self._restore_browser_target()
         self._staging_lock = threading.Lock()
         self._staged: list[tuple[str, dict[str, Any], Future]] = []
         self.undispatched_header_seq: int | None = None
@@ -540,6 +545,7 @@ class SessionLog:
     def _index_event(self, event: dict[str, Any]) -> None:
         kind = event["type"]
         self._event_types.add(kind)
+        self._index_browser_event(event)
         if kind == "memory/session-preload":
             data = event["data"]
             backend, session = data.get("backend"), data.get("session_id")
@@ -553,6 +559,57 @@ class SessionLog:
                 self._memory_attempt_keys.add(key)
             else:
                 self._valid_attempt_index = False
+
+    @property
+    def user_browser_tab(self) -> str | None:
+        """The current session target, updated with the committed tool receipts."""
+        return self._browser_target.tab
+
+    def _index_browser_event(self, event: dict[str, Any]) -> None:
+        kind, data = event["type"], event["data"]
+        self._browser_compaction_format = _compaction_format(event, self._browser_compaction_format)
+        if kind == "surface/reset":
+            self._browser_target = UserBrowserTarget()
+        elif kind in ("turn/start", "turn/end"):
+            self._browser_target.clear_pending_calls()
+        elif kind == "tool/call":
+            self._browser_target.record_call(
+                data.get("callId"), data.get("name"), data.get("arguments"), dispatched=True,
+            )
+        elif (kind in ("assistant/message", "tool/result") and self._browser_compaction_format != 1
+              and event.get("surfaceOp") == "append" and not data.get("surfaceDerived")):
+            message = data.get("message")
+            if not isinstance(message, dict) or message.get("compaction_node") is not None:
+                return
+            if kind == "assistant/message":
+                # The actual tool/call supersedes this declaration before execution.
+                calls = message.get("tool_calls")
+                if not isinstance(calls, list):
+                    return
+                for call in calls:
+                    function = call.get("function") if isinstance(call, dict) else None
+                    if isinstance(function, dict):
+                        self._browser_target.record_call(
+                            call.get("id"), function.get("name"), function.get("arguments"), dispatched=False,
+                        )
+            elif message.get("role") == "tool":
+                self._browser_target.record_result(
+                    message.get("name"), message.get("tool_call_id"), message.get("user_browser_tab"),
+                    message.get("content"), data,
+                )
+
+    def _restore_browser_target(self) -> None:
+        # A revision discards a suffix, including its browser operations.
+        self._browser_target = UserBrowserTarget()
+        self._browser_compaction_format = None
+        try:
+            events = self._active_events()
+        except SessionLogRevisionCorrupted:
+            # Leave revision validation to replay. Do not allow an unbound browser read.
+            self._browser_target.tab = ""
+            return
+        for event in events:
+            self._index_browser_event(event)
 
     def memory_preload(self, backend: str, session: str) -> tuple[str | None, str] | None:
         """The first recorded snapshot is indexed during mandatory log open, including empty text."""
@@ -936,6 +993,7 @@ class SessionLog:
         if event_type == "history/revise":
             # Revisions can restore nodes removed by earlier replacements.
             self._surface_cursor = None
+            self._restore_browser_target()
         return dict(event)
 
     def flush(self) -> None:

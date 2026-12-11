@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from dataclasses import fields, replace
 from typing import TYPE_CHECKING, Any
 
+from .browser_target import UserBrowserTarget
 from .events import AgentEvent, ContentEvent, DoneEvent, InjectedMessageEvent, StepStart, ToolCallStart
 from .hooks import HookBus, HookManager, HookRegistration, LegacyHookAdapter, HookConfigError
 from .dsml_fallback import DsmlToolCallRecoveryHook
@@ -26,6 +27,7 @@ from .plugins.host import PluginActivation, PluginCleanupError, PluginHost
 from .plugins.hooks import HookOwner, HookProviderPort
 from .session_log import run_session_io, run_session_write
 from .tools.chat_references import retain_scratch_chat_references
+from .tools.browser_intent import scoped_browser_intent
 
 if TYPE_CHECKING:
     from .tools.engine.call_contracts import ToolRunContext
@@ -51,23 +53,24 @@ _SERVICE_OWNED_RUN_ARGUMENTS = frozenset(
     }
 )
 
-_TOOL_RUN_CONTEXT_SINK: ContextVar[Callable[[ToolRunContext], None] | None] = ContextVar(
-    "tool_run_context_sink", default=None,
+_AGENT_RUN_BINDINGS: ContextVar[tuple[Callable[[ToolRunContext], None], UserBrowserTarget | None] | None] = ContextVar(
+    "agent_run_bindings", default=None,
 )
 
 
 async def with_tool_run_context_sink(
     events: AsyncGenerator[AgentEvent, None], sink: Callable[[ToolRunContext], None],
+    memory_browser_target: UserBrowserTarget | None = None,
 ) -> AsyncIterator[AgentEvent]:
-    """Pass an internal observer through the stable loop entry point."""
+    """Pass the owning Agent's private state through the stable loop entry point."""
     async with aclosing(events):
-        token = _TOOL_RUN_CONTEXT_SINK.set(sink)
+        token = _AGENT_RUN_BINDINGS.set((sink, memory_browser_target))
         try:
             first = await anext(events)
         except StopAsyncIteration:
             return
         finally:
-            _TOOL_RUN_CONTEXT_SINK.reset(token)
+            _AGENT_RUN_BINDINGS.reset(token)
         yield first
         async for event in events:
             yield event
@@ -429,10 +432,10 @@ async def run_agent_loop_with_default_services(
     runtime_defaults: Any,
 ) -> AsyncIterator[AgentEvent]:
     """Bind run hooks to default or borrowed managed capabilities, then run the kernel."""
-    tool_run_context_sink = _TOOL_RUN_CONTEXT_SINK.get()
+    tool_run_context_sink, memory_browser_target = _AGENT_RUN_BINDINGS.get() or (None, None)
     if tool_run_context_sink is not None:
         # A plugin may start a nested run during activation.
-        _TOOL_RUN_CONTEXT_SINK.set(None)
+        _AGENT_RUN_BINDINGS.set(None)
 
     managed_services = run_arguments.get("kernel_services")
     if managed_services is not None:
@@ -537,7 +540,12 @@ async def run_agent_loop_with_default_services(
             _runtime_defaults=runtime_defaults,
             **kernel_arguments,
         )
-        events = kernel.run()
+        events = scoped_browser_intent(
+            kernel.run(), messages=run_arguments.get("messages") or [],
+            current_turn_text=run_arguments.get("current_turn_text"),
+            session_log=services.session_store, tools=services.tool_catalog.values(),
+            memory_target=memory_browser_target if services.session_store is session_log else None,
+        )
         async for event in events:
             if workspace:
                 if isinstance(event, ContentEvent) and not event._header and event.content:

@@ -218,7 +218,8 @@ Navigation in the same Page preserves the binding; closing and replacing it
 invalidates the old handle even at the same URL. On StableTabIdentityUnavailable
 or AmbiguousTab, use the compatible managed_browser_tabs inventory and managed
 tools with its fresh index. Do not use the rejected handle for input. A stock
-backend cannot support fixed handles or newTab; current is explicitly floating.
+backend cannot support fixed handles or newTab. The 'current' handle follows the active page.
+After a focus change, check the page and take a fresh snapshot before using refs.
 
 Use `await tab.back(); await tab.getState();` to return through this tab's
 history. Read the snapshot before picking the next ref.
@@ -284,19 +285,22 @@ nonzero viewport, scroll, observe and use the new ref before the next click.
 """ if mode == "managed" else """
 For active-tab work, bind `browser.getTab('current')`. Use `tab.getState()` for
 a snapshot and `tab.fill(ref, text)` for an editable field. Use
-`await tab.click(ref)` without click options in user mode. Rebind the active
-tab and verify page identity after navigation or a focus change.
+`await tab.click(ref)` without click options in user mode. The 'current' handle
+stays bound to the original tab when focus changes. On `tab_mismatch`, ask the
+user to return to the original tab if available. Do not retry on another tab
+or replay input automatically.
 When asked to open a URL, use `await browser.openAndRead(url);` directly on the user browser.
 It opens a new active tab and returns its Gateway extraction in one call. Use the returned
 URL, title and body directly. This result does not assign `tab`. If the user also requested an authorized interaction, run only `tab = await browser.getTab('current');` in the next cell. Check the URL and title in that snapshot. If they match the intended page, use the target's fresh ref in the following cell; otherwise stop and ask. The compatibility method `tab.goto(url)` also opens
 a new tab. On `url_mismatch`, report the redirect and ask before reading
 the active page. For a current-page request compare the binding snapshot with the expected
-URL and title first. If they differ, stop and ask before reading the body.
+URL and title first. If they differ, skip the body read and ask whether to
+open the requested URL in a new tab.
 
 For the current page's article or body, use `await tab.readText();` in a new cell
 after binding `tab = await browser.getTab('current');`. It takes no arguments
 and displays and returns the Gateway extraction. Check its `url` and `title`
-before using the content because the current handle follows the active tab.
+before using the content; the runtime checks the bound tab before dispatch.
 `mode: 'full'` provides `content`. If the Gateway returns `mode: 'chunked'`,
 only the outline and available summary hint are shown. Report any partial
 coverage indicated by `truncated` or `qualityWarning`. If the connector is
@@ -332,8 +336,8 @@ Keep temporary names in local scope. Inspect partial effects before resuming a f
 
 Keep using tab across cells. Reassign an existing name only to change the binding.
 Each new snapshot replaces earlier refs, including one produced by getTab on the
-same page. After click, fill, goto or a change of active page, observe again and
-pick the next ref from the new snapshot. The 'current' handle follows the active page.
+same page. After click, fill or goto, observe again and pick the next ref from
+the new snapshot.
 Click and fill take only observed opaque r_ refs as targets. Click/fill return undefined.
 App APIs and dedicated submit are unavailable.
 Do not use click to bypass a required submit authorization.

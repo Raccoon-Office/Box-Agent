@@ -52,6 +52,7 @@ from .schema import Message
 from .session_log import SessionLog, SessionLogReplayError, run_session_write
 from .session_projection import SessionProjection
 from .tools.base import Tool, ToolResult, build_tool_name_index
+from .tools.browser_intent import initial_browser_target
 from .tools.local_tool_exposure import LocalToolExposurePolicy, v2_capability_hints
 from .tools.mcp_tool_catalog import MCPToolCatalog, get_mcp_tool_catalog
 from .tools.mcp_tool_search import (
@@ -693,6 +694,7 @@ class Agent:
             self.tools["goal_read"] = _GoalReadTool(self)
             self.tools["goal_write"] = _GoalWriteTool(self)
         self.session_log = session_log
+        self._memory_browser_target = None
         self.image_context = ImageContext(session_log, image_context, restore=False)
         self._pending_skill_restore: list[dict[str, Any]] = []
         self._skill_persistence_pending = False
@@ -720,6 +722,7 @@ class Agent:
         """Restore durable session facts without writing new history."""
         self._pending_skill_restore = []
         self.messages[:] = [self.messages[0], *projection.messages]
+        self._memory_browser_target = None
         self._pending_tool_restore_notice = self.mcp_tool_exposure is not None and any(
             message.name == "tool_descriptions" or
             bool(message.tool_calls)
@@ -1304,6 +1307,7 @@ class Agent:
             self.session_log.append("surface/reset", {"reason": "agent.clear_history"})
             self.session_log.flush()
         del self.messages[1:]
+        self._memory_browser_target = None
         self.image_context.reset()
         self.context_resource_ledger.rotate_epoch()
         return removed
@@ -1451,6 +1455,8 @@ class Agent:
             self.active_tool_run_context = context
             self.tool_run_context_generation += 1
 
+        if self._memory_browser_target is None and not hasattr(self.session_log, "user_browser_tab"):
+            self._memory_browser_target = initial_browser_target(self.messages, self.session_log)
         transition = effective_options.initial_context_transition
         run_arguments = dict(
             llm=effective_options.llm,
@@ -1515,6 +1521,7 @@ class Agent:
             session_turn=session_turn,
             completion_checks_enabled=effective_options.completion_checks_enabled,
             _tool_run_context_sink=bind_tool_run_context,
+            _memory_browser_target=self._memory_browser_target,
         )
         if effective_options.kernel_services is not None:
             run_arguments["kernel_services"] = effective_options.kernel_services

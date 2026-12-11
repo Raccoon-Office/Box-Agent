@@ -20,6 +20,7 @@ from ..base import (
     ParallelToolWindow,
     Tool,
     ToolInvocationContext,
+    ToolInterruptionReceipt,
     ToolResult,
     bind_parallel_tool_window,
     bind_tool_cancellation,
@@ -170,6 +171,15 @@ class ToolEngine:
             error=f"Tool execution failed: {detail}\n\nTraceback:\n{trace}",
         )
 
+    @staticmethod
+    def _with_interruption_receipt(
+        request: ToolInvocationRequest,
+    ) -> tuple[ToolInvocationRequest, ToolInterruptionReceipt]:
+        receipt = ToolInterruptionReceipt()
+        context = replace(request.invocation_context or ToolInvocationContext(),
+                          interruption_receipt=receipt)
+        return replace(request, invocation_context=context), receipt
+
     async def _invoke_with_optional_events(
         self,
         request: ToolInvocationRequest,
@@ -287,6 +297,7 @@ class ToolEngine:
             yield ToolInvocationCompleted(request.call_id, 0, request.immediate_result)
             return
 
+        request, receipt = self._with_interruption_receipt(request)
         emits_events = isinstance(self._tools[request.tool_name], EventEmittingTool)
         queue = asyncio.Queue() if emits_events else None
         state = ToolExecutionState(last_activity_at=perf_counter())
@@ -322,6 +333,8 @@ class ToolEngine:
                     result = self._failed_result(exc)
             if task in interrupted and result.success:
                 result = self._cancelled_result(timed_out=False, timeout_seconds=None)
+            if task in interrupted:
+                result = receipt.capture(result)
         yield ToolInvocationCompleted(request.call_id, 0, result)
 
     async def invoke_parallel(
@@ -332,6 +345,9 @@ class ToolEngine:
     ) -> AsyncIterator[ToolEngineRecord]:
         """Run a bounded batch and retain all completed sibling results."""
         event_queue: asyncio.Queue[Any] = asyncio.Queue()
+        prepared = [self._with_interruption_receipt(request) for request in requests]
+        requests = tuple(request for request, _ in prepared)
+        receipts = tuple(receipt for _, receipt in prepared)
         parallel_semaphore = asyncio.Semaphore(max(1, self._max_parallel_tools))
         web_search_semaphore = asyncio.Semaphore(self._web_search_concurrency)
         state = ToolExecutionState(last_activity_at=perf_counter())
@@ -510,6 +526,11 @@ class ToolEngine:
                     timeout_result = windows[index].timeout_result
                     if timeout_result is not None:
                         outcome = replace(outcome, result=timeout_result(task.done()))
+                if not outcome.result.success and (
+                    not task.done() or task.cancelled() or task in self._cancelled_invocations
+                    or index in timed_out_invocations
+                ):
+                    outcome = replace(outcome, result=receipts[index].capture(outcome.result))
                 outcomes_by_id[outcome.call_id] = outcome
 
             for index, request in enumerate(requests):

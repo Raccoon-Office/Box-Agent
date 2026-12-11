@@ -49,6 +49,10 @@ class ReplTool(Tool):
                            "required": required, "additionalProperties": False}
 
     @property
+    def user_browser_target_invalidator(self):
+        return self.runtime.invalidate_user_target if self.capability == "browser" else None
+
+    @property
     def transient_followup_allowed(self) -> bool:
         if self.capability != "cua" or self.reset or self.runtime.cua_service is None:
             return False
