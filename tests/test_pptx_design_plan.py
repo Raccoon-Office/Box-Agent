@@ -196,6 +196,14 @@ def test_explicit_portfolio_style_sends_relevant_design_candidates(design_case, 
     assert set(brief["content_files"]) <= required
     assert brief["theme_catalog_files"] and brief["layout_catalog_files"]
     assert not (set(brief["theme_catalog_files"] + brief["layout_catalog_files"]) & required)
+    theme_catalog = {
+        theme["id"]: theme
+        for file in brief["theme_catalog_files"]
+        for theme in json.loads(Path(file).read_text())
+    }
+    for theme in themes:
+        index_entry = theme_catalog[theme["id"]]
+        assert {field: theme[field] for field in index_entry} == index_entry
 
 
 def test_validated_design_scaffolds_exact_choices_without_parent_catalog(design_case):
@@ -635,6 +643,7 @@ def test_brief_is_bounded_and_details_are_loaded_only_when_needed(design_case):
     assert len(layouts) == len(data["catalog"]["layouts"])
     details = {theme["id"]: theme for theme in data["catalog"]["themes"]}
     for theme in themes:
+        assert theme["mood_keywords"] == details[theme["id"]].get("selection", {}).get("mood_keywords", [])
         assert theme["traits"] == {
             key: details[theme["id"]]["visual_traits"][key]
             for key in ("canvas", "heading", "shadow", "display_font", "body_font")

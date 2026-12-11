@@ -109,18 +109,23 @@ function writeInput(file, input, root) {
     hard_requirements: slide.hard_requirements,
     quantitative_evidence_count: outlineQuantitativeEvidenceCount(slide, input.outline.source_mode),
   })));
-  const themeIndex = directory.themes.map(theme => ({
+  const themeIndexEntry = theme => ({
     id: theme.id,
     description: theme.description,
     mood_keywords: theme.selection?.mood_keywords || [],
     traits: Object.fromEntries(["canvas", "heading", "shadow", "display_font", "body_font"].map(key => [key, theme.visual_traits?.[key]])),
     fit: theme.selection?.industry_fit || [],
-  }));
+  });
+  const themeIndex = directory.themes.map(themeIndexEntry);
   const layoutIndex = directory.layouts.map(layout => ({
     id: layout.id, label: layout.label, roles: layout.roles,
     visual_options: layout.visual_options,
   }));
-  const themeFiles = packets("themes", shortlist?.themes || themeIndex);
+  // Candidate records extend the same index entries with the full design contract.
+  const themes = shortlist
+    ? shortlist.themes.map(theme => ({ ...theme, ...themeIndexEntry(theme) }))
+    : themeIndex;
+  const themeFiles = packets("themes", themes);
   const layoutFiles = packets("layouts", shortlist?.layouts || layoutIndex);
   const catalogFiles = shortlist ? {
     theme_catalog_files: packets("catalog-themes", themeIndex).map(item => item.path),
