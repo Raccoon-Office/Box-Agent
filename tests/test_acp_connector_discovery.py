@@ -2,6 +2,7 @@
 
 import json
 from copy import deepcopy
+from html import escape
 from types import SimpleNamespace
 
 import pytest
@@ -165,8 +166,8 @@ async def test_acp_injects_picker_and_seko_states_and_supersedes_changed_snapsho
         content = user_content("第一轮")
         assert "<connector-status>" in content
         assert "mubu 幕布: unauthorized" in content.splitlines()
-        assert "dida 滴答清单: connected" in content.splitlines()
-        assert "off 已关闭: connected" in content.splitlines()
+        assert "dida 滴答清单: not-selected" in content.splitlines()
+        assert "off 已关闭: disabled" in content.splitlines()
         assert "pending 正在连接: connecting" in content
         assert "seko Seko 画布: disconnected" in content.splitlines()
         assert "仅市场可见" not in content
@@ -187,7 +188,7 @@ async def test_acp_injects_picker_and_seko_states_and_supersedes_changed_snapsho
         await prompt(host, session.sessionId, "选中滴答", metadata={
             "connector_discovery": catalog, "selected_connector_ids": ["dida"],
         })
-        assert "dida 滴答清单: connected" in user_content("选中滴答").splitlines()
+        assert "dida 滴答清单: connected — 管理会议、录制和纪要。" in user_content("选中滴答").splitlines()
         assert "pending 正在连接" not in user_content("选中滴答")
         assert discovery.permitted("dida")
 
@@ -205,25 +206,35 @@ async def test_acp_injects_picker_and_seko_states_and_supersedes_changed_snapsho
 
 
 @pytest.mark.asyncio
-async def test_named_or_newly_selected_service_is_visible_with_unchanged_connection_state(tmp_path):
+async def test_named_service_reports_one_effective_state_per_turn(tmp_path, monkeypatch):
     llm = CaptureLLM()
     host = BoxACPAgent(DummyConn(), config(tmp_path), llm, [], "system")
-    item = entry("panpan", name="判判", description="查询学校作业与测评数据", kind="mcp",
+    item = entry("panpan", name="判判", description="查询<作业>及测评" * 10, kind="mcp",
                  skills=[], configured=True, enabled=True, status="connected", execution_ready=True)
     catalog = snapshot([item])
     try:
         session = await create(host, tmp_path, catalog=catalog, recommendations=True)
-        for selected, question in [([], "用判判查作业编号 123"), (["panpan"], "班级作业有哪些？"), ([], "继续")]:
+        live = set()
+        monkeypatch.setattr(acp_module, "_connected_connector_ids", lambda ids: frozenset(live.intersection(ids)))
+        for selected, running, question, expected in [
+            ([], True, "用判判查作业编号 123", "not-selected"),
+            (["panpan"], False, "查班级作业", "error"),
+            (["panpan"], True, "班级作业有哪些？", "connected — " + escape(item["description"][:60])),
+            ([], True, "继续", "not-selected"),
+        ]:
+            live.clear()
+            if running:
+                live.add("panpan")
             await prompt(host, session.sessionId, question, metadata={
                 "connector_discovery": catalog, "selected_connector_ids": selected,
             })
             messages = llm.requests[-1]["messages"]
             system = messages[0]["content"]
             assert "prefer its connector over general-purpose tools" in system
-            assert "search the connector directory first with search_connectors" in system
+            assert "Discover search_connectors and suggest_connectors" in system
             current = next(m["content"] for m in reversed(messages) if m["role"] == "user")
-            assert question in current and "panpan 判判: connected" in current
-            assert ("Selected for this chat: panpan" in current) == bool(selected)
+            assert question in current
+            assert current.endswith(f"<connector-status>\npanpan 判判: {expected}\n</connector-status>")
     finally:
         await host.aclose()
 

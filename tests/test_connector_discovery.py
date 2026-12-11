@@ -90,7 +90,7 @@ async def test_recommendation_tools_are_discovered_then_routed_and_end_turn(tmp_
     assert len(model.requests) == 4
     # Check the model actually receives the new routing policy, not just a changed constant.
     assert RECOMMENDATION_PROMPT in model.first_system_prompt
-    assert "search the connector directory first with search_connectors" in model.first_system_prompt
+    assert "Discover search_connectors and suggest_connectors" in model.first_system_prompt
     assert "tool_search(connector=<id>)" in model.first_system_prompt
     assert any(m.role == "tool" and m.tool_call_id == "step-1" and m.content for m in agent.messages)
     assert all(request == model.requests[0] for request in model.requests)
@@ -213,7 +213,7 @@ def test_discovery_snapshot_is_detached_and_revision_failures_invalidate_readine
     assert discovery.permitted("tmeet")
     for bad in [snapshot(revision=0), snapshot(revision=1), {"schema_version": 1}]:
         discovery.update(bad)
-        assert not discovery.available and not discovery.prompt_statuses()
+        assert not discovery.available and not discovery.prompt_statuses(frozenset)
         assert not discovery.permitted("tmeet")
     discovery.update({**snapshot([entry(configured=True, enabled=True, status="connected",
                                        execution_ready=True)]), "state_revision": 2})

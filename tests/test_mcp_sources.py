@@ -1197,7 +1197,7 @@ async def test_partial_connector_removal_keeps_remaining_healthy_server_availabl
     assert mcp_loader._mcp_status["removed"].state == "disabled"
     assert mcp_loader._mcp_connections == [connections[1]]
     assert _connected_connector_ids({"law"}) == frozenset({"law"})
-    assert _connector_status_context({"law"}) == "<connector-status>\nSelected for this chat: law\nlaw law: connected\n</connector-status>"
+    assert _connector_status_context({"law"}) == "<connector-status>\nlaw law: connected\n</connector-status>"
     del mcp_loader._mcp_status["kept"]
     assert _connected_connector_ids({"law"}) == frozenset()
 

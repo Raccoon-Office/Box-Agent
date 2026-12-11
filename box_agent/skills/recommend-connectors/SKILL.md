@@ -1,13 +1,13 @@
 ---
 name: recommend-connectors
-description: Find and recommend connectors (MCP) first for a named service or tasks involving records or actions in an external system. Use a matching selected, ready connector directly. Also use for connection, enablement, reauthorization, retry, selection, or showing a missed card again.
+description: Discover and recommend connectors (MCP) for a named service or external business task when a matching connector is unavailable. Guide setup, recovery, and redisplay of a missed card.
 metadata:
   version: 0.1.0
 ---
 
 # Recommend Connectors
 
-Honor the user's choice of source. When a selected connector covers the request, discover and invoke its business tool or use its associated CLI Skill, even if the user did not repeat the service name. Otherwise, for a named service or a task involving an external system's records or actions, search the directory before using general-purpose tools. If setup is needed, offer the matching connector.
+Preserve the user's requested source. Use connected capabilities directly. For a missing or unready connector, search the directory before offering a substitute.
 
 ## Workflow
 
@@ -27,6 +27,7 @@ Honor the user's choice of source. When a selected connector covers the request,
 
 - Successful submission ends the turn; the client displays the card. Do not wait or poll for the countdown.
 - Let the user initiate setup from the card. Submission does not mean the connector is connected or authorized.
+- For an uninstalled cloud connector with `action: connect`, use the same card. The client downloads the package after the user accepts.
 - Do not replace the card with a text list.
 - If no relevant candidates are found, continue with another source only if it meets the user's requirements. If a required source is unavailable, explain which part needs access.
 - After a skip, timeout, or cancellation, do not repeat the same candidates in the automatic continuation. If the user later asks to show the card again, search afresh and use the new `search_id`; use ready capabilities directly.

@@ -27,23 +27,15 @@ PROMPT = (
     "Only users may connect, authorize or select; no setup via other tools."
 )
 RECOMMENDATION_PROMPT = (
-    "Use <connector-status> for account state, and tool_search to find callable tools. "
-    "If get_skill is available, read recommend-connectors before recommending connectors or "
-    "showing a missed recommendation again, even if it is absent from the short Skill catalog. "
-    "If that Skill is unavailable, continue using the tool definitions and these rules. "
-    "search_connectors and suggest_connectors are deferred tools: load their schemas with "
-    "tool_search using tool_names, then invoke them through call_tool with the returned tool_ref. "
-    "For a named service or work with an external system's records or actions, use a matching "
-    "selected, ready connector directly (its MCP tool or associated CLI Skill). Otherwise search "
-    "the connector directory first with search_connectors, using the requested platform name or "
-    "short capability terms. Try one alternate wording if empty. If action is null, use the "
-    "ready capability directly. If no match is available, use another source only when it meets "
-    "the user's source requirements. "
+    "If the required connector is missing or needs setup or recovery, read recommend-connectors "
+    "with get_skill when available, including for a missed card. Discover search_connectors and "
+    "suggest_connectors with tool_search(tool_names=...) and invoke them via call_tool. Search by "
+    "the requested service or capability. Use a ready match directly. For setup, submit one card "
+    "with the latest search_id and up to three exact candidate IDs for the same step. For an "
+    "uninstalled cloud connector (action=connect), the client downloads it after the user's choice. "
+    "Use another source only if it meets the user's requirements. "
     "For videos and storyboards, search SEKO Canvas first unless the user chose another route. "
     "If SEKO is unavailable, offer another route. Load HyperFrames only on the chosen local route. "
-    "If the user needs to connect, enable, reauthorize or select a connector, call "
-    "suggest_connectors with the latest search_id and one to three exact candidate IDs "
-    "for the same task step. Only the user may take the setup action. "
     "After a skip or timeout, do not repeat that card in the automatic continuation. "
     "If the user later asks to see a missed card again, search afresh and submit a new card; "
     "do not reuse an old search_id or treat the earlier skip as a permanent refusal."
@@ -200,18 +192,33 @@ class ConnectorDiscovery:
         self.catalog_revision = snapshot["catalog_revision"]
         self.entries = {entry["id"]: entry for entry in snapshot["entries"]}
 
-    def prompt_statuses(self) -> tuple[tuple[str, str, str], ...]:
-        """Expose the chat picker's connectors and SEKO from this turn's host snapshot."""
+    def prompt_statuses(self, live_ids: Callable[[], frozenset[str]]) -> tuple[tuple[str, str, str], ...]:
+        """Render one effective state per visible connector, with a short purpose only when usable."""
         if not self.available:
             return ()
         selected = self._selected()
+        live_mcp_ids = None
         rows = []
         for entry in self.entries.values():
             connector_id = entry["id"]
+            if connector_id in self.skipped_connector_ids:
+                continue
             if connector_id != "seko" and not entry["configured"] and connector_id not in selected:
                 continue
             name = escape(" ".join(entry["name"].splitlines()), quote=False)
-            rows.append((connector_id, name, entry["status"]))
+            if live_mcp_ids is None and entry["kind"] == "mcp" and self.permitted(connector_id):
+                live_mcp_ids = live_ids()
+            action = self.action(entry, live_mcp_ids or frozenset())
+            state = {
+                None: "connected", "connect": "disconnected", "enable": "disabled",
+                "reauthorize": "unauthorized", "select": "not-selected", "retry": "error",
+                "recheck": "unknown", "wait": entry["status"],
+            }[action]
+            if action is None:
+                purpose = " ".join(entry["description"].split())[:60].rstrip()
+                if purpose:
+                    state += " — " + escape(purpose, quote=False)
+            rows.append((connector_id, name, state))
         return tuple(rows)
 
     def permitted(self, connector_id: str) -> bool:
@@ -370,7 +377,7 @@ class SearchConnectorsTool(Tool):
     description = (
         "Search the desktop connector directory by capability or exact platform name. "
         "Use this read-only directory first for a requested service or external system's data "
-        "or actions when no matching selected connector is ready. Preserve the requested source. "
+        "or actions when no matching connector is ready. Preserve the requested source. "
         "Also use to connect, enable, reauthorize, "
         "retry, or select a known connector. Includes previously configured or authorized "
         "connectors; current status and action determine what is needed. Returns up to ten "

@@ -703,10 +703,9 @@ class Agent:
             system_prompt = (
                 f"{system_prompt.rstrip()}\n\n## Discoverable tools\n"
                 "When the user names a service or asks for data or actions in an external system, "
-                "prefer its connector over general-purpose tools. A relevant connector selected "
-                "for this chat is the preferred source even if the user does not repeat its name. "
-                "For a selected MCP connector, discover its tools with tool_search(connector=<id>) "
-                "and invoke the matching tool when ready. Honor the requested source if it is unavailable. "
+                "prefer its connector over general-purpose tools. For a relevant connected MCP "
+                "connector in <connector-status>, use tool_search(connector=<id>) and invoke the matching "
+                "business tool even if the user did not name the service. For CLI connectors use their Skill. "
                 "Use `tool_search` for local utilities (file append, diagnostics, plans, goals, memory, "
                 "scheduling, integrations) and connected deferred MCP capabilities the visible tools lack. "
                 f"{discovery_instructions}Search one short capability or exact tool name per query; "

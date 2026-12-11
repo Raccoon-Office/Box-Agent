@@ -1496,8 +1496,6 @@ def _connector_status_context(
     if connector_status_unavailable:
         return _UNAVAILABLE_CONNECTOR_STATUS
     lines = ["<connector-status>"]
-    if selected_connector_ids:
-        lines.append("Selected for this chat: " + ", ".join(sorted(selected_connector_ids)))
     if connector_statuses is not None:
         lines.extend(
             f"{connector_id} {connector_name}: {status}"
@@ -4877,7 +4875,8 @@ class BoxACPAgent:
                 if discovery is None or discovery.available:
                     host_connector_status = _connector_status_context(
                         state.selected_connector_ids,
-                        discovery.prompt_statuses() if discovery is not None else state.connector_statuses,
+                        discovery.prompt_statuses(lambda: _connected_connector_ids(state.selected_connector_ids))
+                        if discovery is not None else state.connector_statuses,
                         discovery is None and state.connector_status_unavailable,
                     )
             except Exception as exc:
