@@ -8,6 +8,24 @@ partial prompts require the fuller narrative/evidence planning described below.
 The goal is to make the storyline, per-slide message, visual intent, and
 evidence explicit before visual layout starts without overriding user intent.
 
+## Direct-writing example for supplied pages
+
+Map the supplied page list directly, using `source_mode: "user_provided"`. Keep
+the order, provided facts and exact requirements. Use visible placeholders for
+required missing private facts. Put deck-wide style and palette requirements in
+`design_requirements` and exact per-page constraints in that page's
+`hard_requirements` as separate verbatim excerpts.
+
+Record each requested generated image in its own page's `visual`, for example
+`"visual": "AI 生成的横向项目缩略图"` or
+`"visual": "AI-generated landscape project thumbnail"`. Keep the requested pages
+and image count. The default `auto` image mode uses these page-specific cues.
+An explicitly selected deck-wide creative mode is a separate scaffold option.
+
+Write the outline once. For direct deck production, run `design_plan.js prepare`
+to validate and enter design. For outline-only work or independent content
+review, use the standalone validation described below.
+
 ## Decision Gate
 
 The controlled route supports 1–40 pages, including short one- or two-page
@@ -310,7 +328,7 @@ not supply it; reserve visible `待补充` for genuinely required missing fields
         "Keep bullets parallel in structure and length"
       ],
       "layout": "cover | section | comparison | dashboard | timeline | matrix | chart | cards | closing",
-      "visual": "Main chart/card/composition to build",
+      "visual": "Main chart/card/composition to build, such as AI 生成的横向项目缩略图 when requested",
       "evidence": ["Public-research claim | source name | https://actual-source.example/page; use [] for non-evidence slides"],
       "notes": "Speaker intent, caveats, or visible assumption disclosure"
     }
@@ -449,13 +467,17 @@ preserve any explicit user order or page count. The registry lives in
 
 ## Validation
 
-Run:
+For a user-provided outline going directly into deck production, use
+`design_plan.js prepare` to validate and prepare design in one step. For an
+outline-only delivery or a copy awaiting standalone content review, run:
 
 ```bash
 ${BOX_AGENT_NODE:-node} scripts/validate_outline.js outline.json --report qa/outline_check.json
 ```
 
-The validator checks structure, required fields and page numbering. With a
+The validator checks structure, required fields, page numbering and verbatim
+`hard_requirements` when the original request is available. Keep each quote in
+its own array item and fix the reported fields together. With a
 research handoff, verified reference identity and entity binding are hard checks;
 source gaps and unsupported numbers enter the bounded repair/degradation flow.
 Fix reference errors before treating a claim as unavailable. In repair flow,

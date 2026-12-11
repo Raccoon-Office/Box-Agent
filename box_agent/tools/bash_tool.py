@@ -1012,7 +1012,7 @@ class BashTool(Tool):
             _DEFAULT_TOOLS_CONFIG.bash_default_timeout_seconds
         ),
         max_timeout_seconds: int = _DEFAULT_TOOLS_CONFIG.bash_max_timeout_seconds,
-        pptx_sync_script_provider: Callable[[], Path | None] | None = None,
+        pptx_sync_script_provider: Callable[[], Path | tuple[Path, ...] | None] | None = None,
         builtin_skills_dir: Path | None = None,
         skill_scratch_dir: SessionSkillScratch | None = None,
     ):

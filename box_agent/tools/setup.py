@@ -753,6 +753,15 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
     # a process owner. Other sessions may keep using the same workspace.
     skill_scratch_dir = SessionSkillScratch(workspace_dir)
     if config.tools.enable_bash:
+        def pptx_sync_scripts() -> tuple[Path, ...] | Path | None:
+            relative_path = "scripts/sync_image_manifest_status.js"
+            if builtin_skills_dir is None:
+                return skill_loader.get_bound_expert_resource("pptx", relative_path)
+            return tuple(
+                script for name in ("ppt-fast", "pptx")
+                if (script := skill_loader.get_trusted_skill_resource(name, relative_path)) is not None
+            )
+
         sandbox_venv_path = None
         if sandbox_mode and not getattr(sys, "frozen", False):
             sandbox_venv_path = str(SandboxEnvironment().venv_dir)
@@ -766,14 +775,7 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
             runtime_env=runtime_env,
             skill_scratch_dir=skill_scratch_dir,
             builtin_skills_dir=builtin_skills_dir,
-            pptx_sync_script_provider=(
-                lambda: (
-                    skill_loader.get_trusted_skill_resource if builtin_skills_dir is not None
-                    else skill_loader.get_bound_expert_resource
-                )(
-                    "pptx", "scripts/sync_image_manifest_status.js"
-                )
-            ) if skill_loader is not None else None,
+            pptx_sync_script_provider=pptx_sync_scripts if skill_loader is not None else None,
             process_owner_id=process_owner_id,
             bypass_dangerous_command_approval=bypass_dangerous_command_approval,
             default_timeout_seconds=config.tools.bash_default_timeout_seconds,

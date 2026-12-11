@@ -21,7 +21,7 @@ const DASHBOARD_RE = /(?:数据看板|管理看板|管理驾驶舱|运营驾驶�
 const KPI_RE = /(?:KPI|指标卡|metrics?\s*(?:grid|board))/i;
 const PROJECT_CASE_RE = /(?:精选项目|项目案例|客户案例|案例研究|case\s*study|portfolio\s+project)/i;
 const PROJECT_CASE_MEDIA_RE = /(?:缩略图|项目(?:图片|视觉)|案例(?:图片|视觉)|hero|thumbnail|mockup|样机)/i;
-const PROJECT_CASE_METRICS_RE = /(?:关键数字|数字指标(?:卡)?|项目指标|成果指标|metrics?)/i;
+const PROJECT_CASE_METRICS_RE = /(?:关键数字|一组数字|数字指标(?:卡)?|项目指标|成果指标|metrics?)/i;
 const GANTT_RE = /(?:甘特(?:图|计划)?|gantt(?:\s*(?:chart|plan|schedule))?)/i;
 const TIMELINE_RE = /(?:时间轴|路线图|里程碑|节点串联|timeline|roadmap)/i;
 const PROCESS_RE = /(?:三段式|四段式|能力路径|演进路径|流程路径|[一二三四五六七八九十\d]+步流程|流程图|process\s*flow|journey)/i;
@@ -617,6 +617,7 @@ module.exports = {
   expectedVisualItemContract,
   outlineHasPlottableChartEvidence,
   outlineHasQuantitativeEvidence,
+  outlineQuantitativeEvidenceCount,
   outlineIntentRecord,
   validateOutlineVisualCardinality,
 };

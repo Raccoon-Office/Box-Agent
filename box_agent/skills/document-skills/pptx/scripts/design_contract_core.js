@@ -151,7 +151,7 @@ function inferStyleOverrides(value) {
   if (/(?:不要|避免|禁用)(?:不规则网格|马赛克网格|mosaic)|(?:no|without)\s+(?:irregular\s+grid|mosaic)/i.test(text)) {
     overrides.irregular_grid = "off";
   }
-  if (/(?:不要|避免|禁用|去掉)(?:阴影|投影)|(?:no|without)\s+(?:shadow|drop[- ]shadow)/i.test(text)) {
+  if (/(?:不要|避免|禁用|禁止|去掉)(?:阴影|投影)|(?:no|without)\s+(?:shadow|drop[- ]shadow)/i.test(text)) {
     overrides.shadow = "off";
   }
   if (/(?:不要|避免|禁用|去掉)(?:纹理|底纹|网点)|(?:no|without)\s+(?:texture|pattern)/i.test(text)) {
@@ -555,6 +555,26 @@ function slideContract(slide) {
   };
 }
 
+function validateOutlineRequirements(slides, sourceText = "") {
+  const source = sourceText.replace(/\s/g, "");
+  const issues = [];
+  const requirements = slides.map((slide, index) => {
+    const value = slide?.hard_requirements;
+    if (value == null || value === "") return [];
+    const items = Array.isArray(value) ? value : [value];
+    const field = `outline.slides.${index}.hard_requirements`;
+    items.forEach((item, position) => {
+      if (typeof item !== "string" || !item.trim()
+        || (sourceText && !source.includes(item.replace(/\s/g, "")))) {
+        const target = Array.isArray(value) ? `${field}.${position}` : field;
+        issues.push(`${target}: must quote the actual user request verbatim`);
+      }
+    });
+    return items;
+  });
+  return { requirements, issues };
+}
+
 function inferDesignContract(context, outlineSlides = []) {
   const mergedPalette = inferPaletteContract(context);
   const sourcePalette = inferPaletteContract({
@@ -807,6 +827,7 @@ module.exports = {
   readableForeground,
   slideContract,
   validateAndNormalizeDesignContract,
+  validateOutlineRequirements,
   visualKind,
   withModelPaletteContract,
 };

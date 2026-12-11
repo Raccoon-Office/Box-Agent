@@ -1,5 +1,6 @@
 """Independent design handoff, immutable AI choices, and seed-free documents."""
 
+import base64
 import json
 import hashlib
 import time
@@ -120,6 +121,89 @@ def design_case(tmp_path, monkeypatch):
 
 def scaffold(root):
     return run("inspect_deck_contract.js", "--design-plan", "design_plan.json", "--out", "deck.json", cwd=root)
+
+
+def test_first_outline_check_reports_every_unquoted_page_requirement(design_case, monkeypatch):
+    root, outline, _, _ = design_case
+    source = "制作三页演示，使用粗黑描边和无圆角。第二页用暖白底。"
+    monkeypatch.setenv("BOX_AGENT_SOURCE_TEXT_B64", base64.b64encode(source.encode()).decode())
+    outline["slides"][0]["hard_requirements"] = ["粗黑描边；无圆角"]
+    outline["slides"][1]["hard_requirements"] = "暖白为底"
+    write(root / "outline.json", outline)
+
+    checked = run("validate_outline.js", "outline.json", cwd=root)
+    summary = json.loads(checked.stdout)
+    assert checked.returncode != 0
+    assert not summary["ok"]
+    assert any("slides.0.hard_requirements.0" in item for item in summary["issues"])
+    assert any("slides.1.hard_requirements" in item for item in summary["issues"])
+
+    prepared = run("design_plan.js", "prepare", "outline.json", cwd=root)
+    repair = json.loads(prepared.stdout)
+    assert repair["status"] == "outline_needs_fixes"
+    assert len(repair["issues"]) == 2
+
+    outline["slides"][0]["hard_requirements"] = ["粗黑描边", "无圆角"]
+    outline["slides"][1]["hard_requirements"] = "暖白底"
+    write(root / "outline.json", outline)
+    prepared = run("design_plan.js", "prepare", "outline.json", cwd=root)
+    assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+    assert json.loads(prepared.stdout)["designer_brief"]
+
+
+@pytest.mark.parametrize("conflicting_shadow", [False, True])
+def test_explicit_portfolio_style_sends_relevant_design_candidates(design_case, monkeypatch, conflicting_shadow):
+    root, outline, _, _ = design_case
+    source = "做三页 NOON Studio 独立设计工作室年终作品集，米白底、粗黑描边、无圆角、neo-brutalism。"
+    if conflicting_shadow:
+        source += "使用 block-frame，禁止阴影。"
+        outline["design_requirements"] = {"theme_id": "block-frame"}
+    monkeypatch.setenv("BOX_AGENT_SOURCE_TEXT_B64", base64.b64encode(source.encode()).decode())
+    # The outline can summarize its subject without preserving the user's style terms.
+    outline["deck_goal"] = "解释产品功能、使用场景和团队交付情况"
+    outline["slides"][0].update(title="封面", layout="cover")
+    outline["slides"][1].update(
+        title="精选项目", layout="cards", visual="缩略图 + 一句话定位 + 一组数字", message="交付 28 个项目",
+    )
+    outline["slides"][2].update(title="下一步行动", layout="closing")
+    write(root / "outline.json", outline)
+
+    prepared = run("design_plan.js", "prepare", "outline.json", cwd=root)
+    assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+    handoff = json.loads(prepared.stdout)
+    task = handoff["designer_task"]
+    assert task["required_tools"] == ["read_file", "search_files"]
+    assert task["budget"] == {"max_steps": 24, "max_tool_calls": 48}
+    assert handoff["designer_brief"] in task["task"]
+    assert str(SKILL / "references/design-role.md") in task["task"]
+    assert "Do not return image_plan" in task["task"]
+    assert source not in task["task"]
+    brief = json.loads(Path(handoff["designer_brief"]).read_text())
+    themes = [theme for file in brief["theme_index_files"] for theme in json.loads(Path(file).read_text())]
+    layouts = [layout for file in brief["layout_index_files"] for layout in json.loads(Path(file).read_text())]
+    if conflicting_shadow:
+        assert "theme_catalog_files" not in brief
+        assert len(themes) > 3 and any(theme["id"] == "block-frame" for theme in themes)
+        return
+    assert themes[0]["id"] == "block-frame" and len(themes) <= 3
+    assert themes[0]["visual_traits"] and themes[0]["presets"]
+    assert {"cover-hero-v1", "project-case-study-v1", "closing-next-steps-v1"} <= {layout["id"] for layout in layouts}
+    assert len(layouts) < 15
+    assert all("media_slots" in layout for layout in layouts)
+    pages = [page for file in brief["content_files"] for page in json.loads(Path(file).read_text())]
+    assert [page["quantitative_evidence_count"] for page in pages] == [0, 1, 0]
+    required = {item["path"] for item in brief["required_read_files"]}
+    assert set(brief["content_files"]) <= required
+    assert brief["theme_catalog_files"] and brief["layout_catalog_files"]
+    assert not (set(brief["theme_catalog_files"] + brief["layout_catalog_files"]) & required)
+    theme_catalog = {
+        theme["id"]: theme
+        for file in brief["theme_catalog_files"]
+        for theme in json.loads(Path(file).read_text())
+    }
+    for theme in themes:
+        index_entry = theme_catalog[theme["id"]]
+        assert {field: theme[field] for field in index_entry} == index_entry
 
 
 def test_validated_design_scaffolds_exact_choices_without_parent_catalog(design_case):
@@ -467,6 +551,40 @@ def test_main_cannot_replace_an_accepted_design_or_use_legacy_scaffold(design_ca
     assert "Main-agent visual overrides" in legacy.stderr
 
 
+@pytest.mark.parametrize("field", ["image_plan", "acquire_via"])
+def test_accept_ignores_only_the_extra_slide_image_plan(design_case, field):
+    root, outline, _, original = design_case
+    outline["tone"] = "Different confirmed visual direction"
+    write(root / "outline.json", outline)
+    prepared = run("design_plan.js", "prepare", "outline.json", cwd=root)
+    assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+    briefing = json.loads(prepared.stdout)
+    slides = [
+        {"layout_id": slide["layout_id"], "visual_options": slide["visual_options"],
+         field: {"decision": "generate", "acquire_via": "ai", "output_path": "unexpected.png"}}
+        for slide in original["slides"]
+    ]
+    sid = record_response(root, {"theme_id": original["theme_id"], "reason": original["reason"], "slides": slides})
+
+    accepted = run("design_plan.js", "accept", "design_input.json", cwd=root)
+    if field == "acquire_via":
+        assert accepted.returncode != 0
+        assert "acquire_via: unknown field" in accepted.stderr
+        return
+
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+    report = json.loads(accepted.stdout)
+    assert report["source_session"] == sid and report["attempts"] == 1
+    assert any("image_plan" in message for message in report["warnings"])
+    assert not Path(briefing["designer_brief"]).with_name("correction.json").exists()
+    saved = json.loads((root / "design_plan.json").read_text())
+    assert saved["slides"] == original["slides"]
+    result = scaffold(root)
+    assert result.returncode == 0, result.stdout + result.stderr
+    manifest = json.loads((root / "assets/generated/manifest.json").read_text())
+    assert all(row["output_path"] != "unexpected.png" for row in manifest["image_plan"])
+
+
 def test_wrong_workspace_or_unread_brief_is_not_accepted(design_case):
     root, outline, _, _ = design_case
     outline["tone"] = "新的视觉方向"
@@ -525,6 +643,7 @@ def test_brief_is_bounded_and_details_are_loaded_only_when_needed(design_case):
     assert len(layouts) == len(data["catalog"]["layouts"])
     details = {theme["id"]: theme for theme in data["catalog"]["themes"]}
     for theme in themes:
+        assert theme["mood_keywords"] == details[theme["id"]].get("selection", {}).get("mood_keywords", [])
         assert theme["traits"] == {
             key: details[theme["id"]]["visual_traits"][key]
             for key in ("canvas", "heading", "shadow", "display_font", "body_font")
@@ -676,7 +795,6 @@ def test_verbatim_user_geometry_remains_a_hard_constraint(design_case, monkeypat
 
 @pytest.mark.parametrize("verbatim", [True, False])
 def test_hard_requirement_list_checks_each_item_against_user_request(design_case, monkeypatch, verbatim):
-    import base64
     root, outline, _, _ = design_case
     source = "请做三页演示，第1页必须使用金字塔结构，颜色使用蓝色。"
     monkeypatch.setenv("BOX_AGENT_SOURCE_TEXT_B64", base64.b64encode(source.encode()).decode())
@@ -685,9 +803,16 @@ def test_hard_requirement_list_checks_each_item_against_user_request(design_case
     ]
     write(root / "outline.json", outline)
     prepared = run("design_plan.js", "prepare", "outline.json", cwd=root)
-    assert (prepared.returncode == 0) == verbatim, prepared.stdout + prepared.stderr
-    if not verbatim:
-        assert "must quote the actual user request verbatim" in prepared.stderr
+    assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+    response = json.loads(prepared.stdout)
+    if verbatim:
+        assert response["ok"] and response["designer_brief"]
+    else:
+        assert not response["ok"] and response["status"] == "outline_needs_fixes"
+        assert "designer_brief" not in response
+        assert response["issues"] == [
+            "outline.slides.0.hard_requirements.1: must quote the actual user request verbatim",
+        ]
 
 
 def test_response_import_accepts_one_json_object_wrapped_in_prose(design_case):
