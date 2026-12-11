@@ -27,10 +27,11 @@ PROMPT = (
     "Only users may connect, authorize or select; no setup via other tools."
 )
 RECOMMENDATION_PROMPT = (
-    "If the required connector is missing or needs setup or recovery, read recommend-connectors "
-    "with get_skill when available, including for a missed card. Discover search_connectors and "
-    "suggest_connectors with tool_search(tool_names=...) and invoke them via call_tool. Search by "
-    "the requested service or capability. Use a ready match directly. For setup, submit one card "
+    "Use the latest host <connector-status>. For missing connectors, setup, recovery or missed cards, "
+    "read recommend-connectors with get_skill if available, even if the short Skill catalog omits it. "
+    "Discover search_connectors and suggest_connectors with tool_search(tool_names=...) and invoke "
+    "them via call_tool. Search by service or capability. If no candidates are returned, retry once "
+    "with alternate terms, preserving any requested source. Use a ready match directly. For setup, submit one card "
     "with the latest search_id and up to three exact candidate IDs for the same step. For an "
     "uninstalled cloud connector (action=connect), the client downloads it after the user's choice. "
     "Use another source only if it meets the user's requirements. "
