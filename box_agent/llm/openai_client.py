@@ -18,7 +18,7 @@ from openai import AsyncOpenAI, BadRequestError, DefaultAsyncHttpxClient
 from openai._constants import DEFAULT_CONNECTION_LIMITS
 
 from ..auth import is_private_service_url
-from ..network_tls import async_http_client, build_ssl_context
+from ..network_tls import async_http_client, windows_trust_enabled
 from ..payload_privacy import redact_diagnostic_text
 from ..retry import RetryConfig, StreamInterrupted, async_retry, is_retryable_stream_error
 from ..schema import FunctionCall, LLMResponse, Message, StreamEvent, TokenUsage, ToolCall
@@ -754,7 +754,7 @@ class OpenAIClient(LLMClientBase):
                     factory=DefaultAsyncHttpxClient, follow_redirects=not private_service,
                     limits=DEFAULT_CONNECTION_LIMITS,
                 )
-                if private_service or build_ssl_context() is not None else None
+                if private_service or windows_trust_enabled() else None
             ),
         )
         if is_gateway_chat_url(f"{api_base.rstrip('/')}/chat/completions"):

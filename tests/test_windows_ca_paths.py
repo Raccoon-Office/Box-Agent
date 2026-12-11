@@ -119,13 +119,12 @@ def endpoint(tmp_path, chain, case, *, tunnel_port=None):
 @pytest.fixture
 def windows_fixture_ca(chain, monkeypatch):
     # Only append the fixture root to this process's Windows store read.
-    load = ssl.SSLContext.load_default_certs
-    root = chain[0][1].public_bytes(serialization.Encoding.PEM).decode()
-    def windows_with_fixture(ctx, purpose=ssl.Purpose.SERVER_AUTH):
-        load(ctx, purpose)
-        ctx.load_verify_locations(cadata=root)
-    monkeypatch.setattr(ssl.SSLContext, "load_default_certs", windows_with_fixture)
-    for key in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "HTTPS_PROXY", "ALL_PROXY", "HTTP_PROXY"):
+    enumerate_store = getattr(ssl, "enum_certificates", lambda store: [])
+    root = chain[0][1].public_bytes(serialization.Encoding.DER)
+    def windows_with_fixture(store):
+        return [*enumerate_store(store), (root, "x509_asn", True)]
+    monkeypatch.setattr(ssl, "enum_certificates", windows_with_fixture, raising=False)
+    for key in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "ALL_PROXY", "HTTP_PROXY"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("NO_PROXY", "*")
     monkeypatch.delenv("RACCOON_DISABLE_SYSTEM_CA", raising=False)
@@ -210,3 +209,76 @@ def test_sandbox_inherits_user_trust_without_injecting_certificates(monkeypatch,
     monkeypatch.setenv("REQUESTS_CA_BUNDLE", "user.pem")
     for kernel in (False, True):
         assert sandbox._subprocess_env(for_kernel=kernel)["REQUESTS_CA_BUNDLE"] == "user.pem"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows trust-store integration")
+@pytest.mark.parametrize("config", ["file", "directory", "both"])
+@pytest.mark.asyncio
+async def test_explicit_ca_restricts_trust_to_httpx_configuration(
+    config, tmp_path, chain, windows_fixture_ca, monkeypatch
+):
+    allowed = issue("root", ca=True)
+    allowed_chain = (allowed, issue("explicit intermediate", allowed, ca=True))
+    pem = allowed[1].public_bytes(serialization.Encoding.PEM)
+    directory = tmp_path / "ca"
+    directory.mkdir()
+    if config in {"directory", "both"}:
+        # OpenSSL subject hash for CN=root. Both roots share the name, but not the key.
+        other = chain[0][1].public_bytes(serialization.Encoding.PEM)
+        (directory / "dcaaf7f0.0").write_bytes(pem if config == "directory" else other)
+        monkeypatch.setenv("SSL_CERT_DIR", str(directory))
+    if config in {"file", "both"}:
+        file = tmp_path / "explicit.pem"
+        file.write_bytes(pem)
+        monkeypatch.setenv("SSL_CERT_FILE", str(file))
+
+    assert network_tls.windows_ca_counts() is None
+    if config != "directory":
+        assert network_tls.build_ssl_context().get_ca_certs(binary_form=True) == [
+            allowed[1].public_bytes(serialization.Encoding.DER)
+        ]
+    async with network_tls.async_http_client() as client, network_tls.async_http_client(trust_env=False) as no_env:
+        with endpoint(tmp_path, allowed_chain, "valid") as (url, _):
+            assert (await client.get(url + "/mcp")).status_code == 200
+            with pytest.raises(httpx.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
+                await no_env.get(url)
+        with endpoint(tmp_path, chain, "valid") as (url, _):
+            with pytest.raises(httpx.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
+                await client.get(url)
+            assert (await no_env.get(url + "/mcp")).status_code == 200
+
+
+def test_invalid_explicit_file_does_not_fall_back(tmp_path, monkeypatch):
+    monkeypatch.setattr(network_tls, "platform", "win32")
+    monkeypatch.delenv("RACCOON_DISABLE_SYSTEM_CA", raising=False)
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "missing.pem"))
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
+    assert network_tls.windows_ca_counts() is None
+    with pytest.raises(FileNotFoundError):
+        network_tls.build_ssl_context()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows trust-store integration")
+@pytest.mark.parametrize(("allow_origin", "allow_proxy"), [(True, True), (True, False), (False, True)])
+@pytest.mark.asyncio
+async def test_explicit_ca_applies_to_both_https_proxy_and_origin(
+    tmp_path, chain, windows_fixture_ca, monkeypatch, allow_origin, allow_proxy
+):
+    allowed = issue("allowed", ca=True)
+    allowed_chain = (allowed, issue("allowed intermediate", allowed, ca=True))
+    pem = tmp_path / "allowed.pem"
+    pem.write_bytes(allowed[1].public_bytes(serialization.Encoding.PEM))
+    monkeypatch.setenv("SSL_CERT_FILE", str(pem))
+    with endpoint(tmp_path, allowed_chain if allow_origin else chain, "valid") as (url, requests):
+        port = httpx.URL(url).port
+        with endpoint(tmp_path, allowed_chain if allow_proxy else chain, "valid", tunnel_port=port) as (proxy, tunnels):
+            monkeypatch.setenv("NO_PROXY", "")
+            monkeypatch.setenv("HTTPS_PROXY", proxy)
+            async with network_tls.async_http_client() as client:
+                if allow_origin and allow_proxy:
+                    assert (await client.get(url + "/mcp")).text == "mcp"
+                else:
+                    with pytest.raises(httpx.RequestError, match="CERTIFICATE_VERIFY_FAILED"):
+                        await client.get(url + "/mcp")
+                    assert not requests
+            assert bool(tunnels) == allow_proxy

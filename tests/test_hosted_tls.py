@@ -16,15 +16,17 @@ def windows_trust(monkeypatch):
     monkeypatch.delenv("RACCOON_DISABLE_SYSTEM_CA", raising=False)
     monkeypatch.setattr(network_tls, "platform", "win32")
     monkeypatch.setattr(network_tls, "get_environment_proxies", dict)
-    bundled_counts = []
+    for key in ("SSL_CERT_FILE", "SSL_CERT_DIR"):
+        monkeypatch.delenv(key, raising=False)
+    stores = []
 
-    def load_windows_cas(context, purpose):
-        assert purpose == ssl.Purpose.SERVER_AUTH
-        bundled_counts.append(context.cert_store_stats()["x509_ca"])
+    def enumerate_store(name):
+        stores.append(name)
+        return []
 
-    monkeypatch.setattr(ssl.SSLContext, "load_default_certs", load_windows_cas)
+    monkeypatch.setattr(ssl, "enum_certificates", enumerate_store, raising=False)
     network_tls._windows_trust.cache_clear()
-    yield bundled_counts
+    yield stores
     network_tls._windows_trust.cache_clear()
 
 
@@ -32,9 +34,10 @@ def test_windows_requests_add_system_trust_to_the_bundled_ca(windows_trust):
     verify = network_tls.build_ssl_context()
     assert verify.verify_mode == ssl.CERT_REQUIRED
     assert verify.check_hostname
-    assert len(windows_trust) == 1
-    assert windows_trust[0] > 0
-    assert network_tls.windows_ca_counts() == (windows_trust[0], 0)
+    assert windows_trust == ["CA", "ROOT"]
+    bundled = verify.cert_store_stats()["x509_ca"]
+    assert bundled > 0
+    assert network_tls.windows_ca_counts() == (bundled, 0)
     assert network_tls.build_ssl_context() is verify
 
 

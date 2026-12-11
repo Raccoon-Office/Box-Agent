@@ -14,26 +14,42 @@ from httpx._utils import get_environment_proxies
 def _windows_trust() -> tuple[ssl.SSLContext, int, int]:
     context = ssl.create_default_context(cafile=certifi.where())
     bundled = set(context.get_ca_certs(binary_form=True))
-    try:
-        context.load_default_certs(ssl.Purpose.SERVER_AUTH)
-    except OSError:
-        # The bundled CA certificates still provide normal verification.
-        pass
+    # load_default_certs() also reads OpenSSL's environment paths. Enumerate
+    # the two Windows stores directly so trust_env=False really ignores them.
+    for store in ("CA", "ROOT"):
+        try:
+            certificates = ssl.enum_certificates(store)
+        except OSError:
+            continue
+        for cert, encoding, usage in certificates:
+            if encoding == "x509_asn" and (usage is True or ssl.Purpose.SERVER_AUTH.oid in usage):
+                try:
+                    context.load_verify_locations(cadata=cert)
+                except ssl.SSLError:
+                    continue  # One unreadable entry must not discard the rest of the store.
     additional = set(context.get_ca_certs(binary_form=True)) - bundled
     return context, len(bundled), len(additional)
 
 
-def _windows_trust_enabled() -> bool:
+def windows_trust_enabled() -> bool:
     return platform == "win32" and os.environ.get("RACCOON_DISABLE_SYSTEM_CA") != "1"
 
 
-def build_ssl_context() -> ssl.SSLContext | None:
-    """Extend bundled trust with Windows ROOT/CA without changing verification."""
-    return _windows_trust()[0] if _windows_trust_enabled() else None
+def _has_explicit_ca() -> bool:
+    return bool(os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"))
+
+
+def build_ssl_context(*, trust_env: bool = True) -> ssl.SSLContext | None:
+    if not windows_trust_enabled():
+        return None
+    if trust_env and _has_explicit_ca():
+        # Delegate file / directory precedence and invalid-path errors to HTTPX.
+        return httpx.create_ssl_context(trust_env=True)
+    return _windows_trust()[0]
 
 
 def windows_ca_counts() -> tuple[int, int] | None:
-    if _windows_trust_enabled():
+    if windows_trust_enabled() and not _has_explicit_ca():
         return _windows_trust()[1:]
     return None
 
@@ -48,9 +64,13 @@ def _proxy_with_tls(proxy, context: ssl.SSLContext):
 
 def async_http_client(*, factory=None, **options) -> httpx.AsyncClient:
     """Apply the same trust to HTTPS proxy connections and to origin servers."""
-    context = build_ssl_context()
+    verify = options.get("verify", True)
+    if verify is True:
+        context = build_ssl_context(trust_env=options.get("trust_env", True))
+    else:
+        context = verify if windows_trust_enabled() and isinstance(verify, ssl.SSLContext) else None
     if context is not None:
-        options.setdefault("verify", context)
+        options["verify"] = context
         if options.get("proxy") is not None:
             options["proxy"] = _proxy_with_tls(options["proxy"], context)
         elif options.get("trust_env", True) and options.get("transport") is None:
