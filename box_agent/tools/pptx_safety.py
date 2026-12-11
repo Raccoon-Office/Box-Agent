@@ -242,7 +242,7 @@ def detect_pptx_image_status_command_bypass(
     workspace_dir: str | None,
     runtime_env: Mapping[str, str] | None,
     shell_style: Literal["posix", "powershell"] = "posix",
-    expert_sync_script: Path | None = None,
+    expert_sync_script: Path | tuple[Path, ...] | None = None,
     builtin_skills_dir: Path | None = None,
 ) -> str | None:
     """Fail closed for shell calls to the image-status manifest synchronizer.
@@ -355,7 +355,9 @@ def detect_pptx_image_status_command_bypass(
     allowed_scripts = (
         {_SYNC_IMAGE_STATUS_SCRIPT.resolve(strict=False)} if builtin_skills_dir is None else set()
     )
-    if expert_sync_script is not None:
+    if isinstance(expert_sync_script, tuple):
+        allowed_scripts.update(expert_sync_script)
+    elif expert_sync_script is not None:
         allowed_scripts.add(expert_sync_script)
     script_path = Path(script_token.replace("\\", "/")).expanduser()
     if (

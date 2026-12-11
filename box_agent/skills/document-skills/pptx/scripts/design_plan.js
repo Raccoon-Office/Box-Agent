@@ -6,6 +6,8 @@ const path = require("path");
 const { spawnSync } = require("child_process");
 const core = require("./deck_spec_core.js");
 const plans = require("./design_plan_core.js");
+const { analyzeOutlineLayoutIntent, outlineQuantitativeEvidenceCount } = require("./outline_layout_contract.js");
+const { inferPreferences, inferTheme } = require("./theme_selection_core.js");
 
 function write(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -30,6 +32,33 @@ function selectedResearchFacts(outline, checked) {
     .map(value => value.trim()))];
   return checked.researchHandoff ? entries : entries.filter(hasHttpUrl);
 }
+function shortlistCatalog(input, recommendation) {
+  if (!input.source_text) return null;
+  const requested = input.outline.design_requirements?.theme_id;
+  const requestedTheme = typeof requested === "string" && requested && input.source_text.includes(requested)
+    ? requested : null;
+  if (!requestedTheme && recommendation.confidence !== "high") return null;
+
+  const themeIds = requestedTheme ? [requestedTheme.split("@")[0]]
+    : recommendation.ranking.slice(0, 3).map(item => item.theme_id);
+  const style = input.user_constraints?.style_overrides || {};
+  const preferences = inferPreferences(input.source_text);
+  const themes = themeIds.map(id => input.catalog.themes.find(theme => theme.id === id)).filter(theme => {
+    if (!theme || (!requestedTheme && theme.selection?.fallback)) return false;
+    if (style.shadow === "off" && theme.visual_traits.shadow !== "none") return false;
+    if ((preferences.wants_light || preferences.rejects_dark) && theme.selection?.scheme?.includes("dark")) return false;
+    return style.radius !== "square" || core.getTheme(theme.id).shape.radius_medium === 0;
+  });
+  if (themes[0]?.id !== themeIds[0]) return null;
+
+  const layoutIds = new Set(input.outline.slides.flatMap(slide => {
+    const intent = analyzeOutlineLayoutIntent(slide, input.outline.source_mode, { userSourceText: input.source_text });
+    return [core.normalizeLayoutId(slide.layout), ...(intent?.allowed_layout_ids || [])];
+  }));
+  const layouts = input.catalog.layouts.filter(layout => layoutIds.has(layout.id));
+  return layouts.length ? { themes, layouts, requestedTheme } : null;
+}
+
 function writeInput(file, input, root) {
   const requestDir = path.join(root, "qa", "design", input.input_hash);
   const detailDir = path.join(requestDir, "catalog");
@@ -47,6 +76,11 @@ function writeInput(file, input, root) {
   // advisory hints must not rewrite their hashes or reset the attempt budget.
   if (fs.existsSync(briefPath)) { persist(); return; }
   const directory = input.catalog;
+  const sourceRecommendation = input.source_text
+    ? inferTheme(directory.themes, { source_text: input.source_text }) : null;
+  const recommendation = sourceRecommendation?.confidence === "high" ? sourceRecommendation
+    : inferTheme(directory.themes, { title: input.title, outline: input.outline, source_text: input.source_text });
+  const shortlist = shortlistCatalog(input, recommendation);
   for (const theme of directory.themes) write(path.join(detailDir, "themes", `${theme.id}.json`), theme);
   for (const layout of directory.layouts) write(path.join(detailDir, "layouts", `${layout.id}.json`), layout);
   for (const palette of directory.palettes || []) write(path.join(detailDir, "palettes", `${palette.id}.json`), palette);
@@ -54,6 +88,7 @@ function writeInput(file, input, root) {
   // Independent reads must fit the tool-result context, not just its file limit.
   // One record per line keeps indices searchable and permits line pagination.
   const packets = (kind, records, maxBytes = 7000) => {
+    if (!records.length) return [];
     const groups = [[]];
     for (const record of records) {
       const group = groups.at(-1);
@@ -69,30 +104,44 @@ function writeInput(file, input, root) {
   };
   const contentFiles = packets("pages", input.outline.slides.map((slide, index) => ({
     page: index + 1, title: slide.title, message: slide.message, bullets: slide.bullets,
+    layout_hint: slide.layout,
     visual_hint: slide.visual,
     hard_requirements: slide.hard_requirements,
+    quantitative_evidence_count: outlineQuantitativeEvidenceCount(slide, input.outline.source_mode),
   })));
-  const themeFiles = packets("themes", directory.themes.map(theme => ({
+  const themeIndexEntry = theme => ({
     id: theme.id,
     description: theme.description,
     mood_keywords: theme.selection?.mood_keywords || [],
     traits: Object.fromEntries(["canvas", "heading", "shadow", "display_font", "body_font"].map(key => [key, theme.visual_traits?.[key]])),
     fit: theme.selection?.industry_fit || [],
-  })));
-  const layoutFiles = packets("layouts", directory.layouts.map(layout => ({
+  });
+  const themeIndex = directory.themes.map(themeIndexEntry);
+  const layoutIndex = directory.layouts.map(layout => ({
     id: layout.id, label: layout.label, roles: layout.roles,
     visual_options: layout.visual_options,
-  })));
+  }));
+  // Candidate records extend the same index entries with the full design contract.
+  const themes = shortlist
+    ? shortlist.themes.map(theme => ({ ...theme, ...themeIndexEntry(theme) }))
+    : themeIndex;
+  const themeFiles = packets("themes", themes);
+  const layoutFiles = packets("layouts", shortlist?.layouts || layoutIndex);
+  const catalogFiles = shortlist ? {
+    theme_catalog_files: packets("catalog-themes", themeIndex).map(item => item.path),
+    layout_catalog_files: packets("catalog-layouts", layoutIndex).map(item => item.path),
+  } : {};
   const paletteFiles = packets("palettes", directory.palettes || []);
   const harmonyFiles = packets("harmony", [directory.harmony_rules]);
   const profileFiles = packets("profiles", directory.brand_profiles || []);
-  const recommendation = require("./theme_selection_core.js").inferTheme(directory.themes,
-    { title: input.title, outline: input.outline, source_text: input.source_text });
+  const requiredFiles = [...contentFiles, ...themeFiles, ...layoutFiles];
+  if (!shortlist) requiredFiles.push(...paletteFiles, ...harmonyFiles, ...profileFiles);
   const brief = {
     title: input.title, goal: input.outline.deck_goal, audience: input.outline.audience,
     tone: input.outline.tone, source_text: input.source_text, user_constraints: input.user_constraints,
-    theme_recommendation: { theme_id: recommendation.theme_id, confidence: recommendation.confidence,
-      matched_signals: recommendation.matched_signals },
+    theme_recommendation: { theme_id: shortlist?.requestedTheme || recommendation.theme_id,
+      confidence: shortlist?.requestedTheme ? "high" : recommendation.confidence,
+      matched_signals: shortlist?.requestedTheme ? [] : recommendation.matched_signals },
     subject_profile: require("./subject_visual_core.js").inferSubjectProfile(
       { title: input.title, outline: input.outline, source_text: input.source_text }),
     page_count: input.outline.slides.length,
@@ -102,9 +151,12 @@ function writeInput(file, input, root) {
     palette_index_files: paletteFiles.map(item => item.path),
     harmony_rule_files: harmonyFiles.map(item => item.path),
     profile_index_files: profileFiles.map(item => item.path),
-    required_read_files: [...contentFiles, ...themeFiles, ...layoutFiles, ...paletteFiles, ...harmonyFiles, ...profileFiles],
+    required_read_files: requiredFiles,
+    ...catalogFiles,
     details_directory: detailDir,
-    reading_policy: "Read every listed content/index file completely. Then shortlist at most 3 themes from traits and audience; read only shortlisted themes and chosen layout details using details_directory/themes/<id>.json and details_directory/layouts/<id>.json. Do not search the entire catalog. Final output must have exactly page_count slides.",
+    reading_policy: shortlist
+      ? "Read the required packets completely. The shortlisted theme and layout packets include their full contracts. Use the full catalog indices only if the candidates cannot express the requested style, page content or media needs. Read optional palette/profile references as needed. Return exactly page_count slides."
+      : "Read every listed content/index file completely. Then shortlist at most 3 themes from traits and audience; read only shortlisted themes and chosen layout details using details_directory/themes/<id>.json and details_directory/layouts/<id>.json. Do not search the entire catalog. Final output must have exactly page_count slides.",
     visual_requirements: { fields: require("./theme_match.js").OPTIONS, allow_plain_fallback: "false for explicit user visual requirements", policy: "User constraints are hard filters; inferred preferences are advisory. Use any for unconstrained fonts. Verify all five traits, retaining registered fonts and fixed colors. Allowed no-match fallback uses plain-neutral, preserving palette and layouts. See design-role.md for subject identity and selection policy." },
     palette_contract: { version: 2, required_roles: ["background", "text", "primary", "accent", "secondary"],
       required_usage: "accent_usage: sparse | balanced | dominant",
@@ -162,16 +214,17 @@ function accept(inputPath, planPath) {
   try {
     if (response.error) throw new Error(response.error);
     const merged = recovery.decisionFromResponses(selected, input, plans);
-    const plan = plans.canonicalPlan(merged.decision, input);
+    const warnings = [...(merged.warnings || [])];
+    const plan = plans.canonicalPlan(merged.decision, input, warnings);
     write(planPath, plan);
     write(receiptPath, { session_id: response.session_id, response_hash: response.response_hash,
       plan_hash: plans.hash(plan), input_hash: input.input_hash,
       sources: selected.map(item => ({ session_id: item.session_id, response_hash: item.response_hash })) });
     checkScaffold(planPath, inputPath);
     write(path.join(root,"qa","design_delivery.json"), { ok:true, status:"design_accepted", plan_hash: plans.hash(plan),
-      correction_used: selected.length > 1, correction_fields:merged.correction_fields, warnings:merged.warnings || [] });
+      correction_used: selected.length > 1, correction_fields:merged.correction_fields, warnings });
     return { ok: true, plan: planPath, source_session: response.session_id,
-      plan_hash: plans.hash(plan), theme_match: plan.theme_match, attempts: responses.length, warnings:merged.warnings || [] };
+      plan_hash: plans.hash(plan), theme_match: plan.theme_match, attempts: responses.length, warnings };
   } catch (error) {
     if (previousPlan) fs.writeFileSync(planPath, previousPlan);
     else if (fs.existsSync(planPath)) fs.unlinkSync(planPath);
@@ -397,11 +450,23 @@ function main() {
     write(path.join(root, "qa", "research_handoff_check.json"), { ok: true,
       advisory: researchAdvisory, status: researchStatus, issues: [],
       warnings: researchWarnings });
+    const designerTask = {
+      title: "Choose the presentation theme and page layouts",
+      required_tools: ["read_file", "search_files"],
+      budget: { max_steps: 24, max_tool_calls: 48 },
+      task: [
+        `Read the designer role instructions: ${path.resolve(__dirname, "../references/design-role.md")}`,
+        `Read the designer brief: ${input.request_file}`,
+        "Follow the brief's reading policy and required packets. Return only the design decision JSON defined in the role instructions.",
+        "Use a compatible layout with a media slot where the brief calls for an image. Do not return image_plan, acquire_via, image prompts, or file paths. The main workflow owns image acquisition.",
+      ].join("\n"),
+    };
     console.log(JSON.stringify({ ok: true, input: out, designer_brief: input.request_file,
+      ...(!reusable ? { designer_task: designerTask } : {}),
       plan: planFile, reusable, research_status: researchStatus,
       ...(checked.auto_degraded ? { auto_degraded: true, degraded: checked.degraded, unverified_claims: checked.unverified_claims,
         disclose: "Tell the user which claims were removed or left unverified." } : {}),
-      next: reusable ? "reuse the accepted design" : "delegate the role with designer_brief; then run design_plan.js accept design_input.json. Do not write the plan yourself." }));
+      next: reusable ? "reuse the accepted design" : "Pass designer_task unchanged to sub_agent. Run design_plan.js accept design_input.json after the reply. Do not write the plan yourself." }));
     return;
   }
   if (action === "accept") {

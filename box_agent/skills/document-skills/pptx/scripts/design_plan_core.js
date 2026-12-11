@@ -6,7 +6,8 @@ const { createHash } = require("crypto");
 const registry = require("../layouts/registry.js");
 const composition = require("./composition_core.js");
 const themeMatch = require("./theme_match.js");
-const { inferDesignContract, withModelPaletteContract, mergePaletteDecision, frozenPaletteContract } = require("./design_contract_core.js");
+const { inferDesignContract, withModelPaletteContract, mergePaletteDecision, frozenPaletteContract,
+  validateOutlineRequirements } = require("./design_contract_core.js");
 
 const clone = value => JSON.parse(JSON.stringify(value));
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -78,18 +79,12 @@ function resolveThemePreset(id) {
   } catch (_error) { return null; }
 }
 function makeInput(outline, title, sourceText = "") {
+  const { requirements, issues } = validateOutlineRequirements(outline.slides, sourceText);
+  if (issues.length) throw new Error(issues.join("\n"));
+  const hardSlides = requirements.map(items => ({ visual: items.join("；") }));
   const directory = catalog();
   const context = { title, outline, source_text: sourceText };
   const layoutHintsOnly = Boolean(sourceText);
-  const hardSlides = outline.slides.map((slide, index) => {
-    const requirements = slide.hard_requirements == null || slide.hard_requirements === ""
-      ? [] : Array.isArray(slide.hard_requirements) ? slide.hard_requirements : [slide.hard_requirements];
-    if (requirements.some(requirement => typeof requirement !== "string" || !requirement.trim()
-      || (sourceText && !sourceText.replace(/\s/g, "").includes(requirement.replace(/\s/g, ""))))) {
-      throw new Error(`outline.slides.${index}.hard_requirements: must quote the actual user request verbatim`);
-    }
-    return { visual: requirements.join("；") };
-  });
   const constraints = layoutHintsOnly
     ? inferDesignContract({ source_text: sourceText }, hardSlides) || null
     : inferDesignContract(context, outline.slides) || null;
@@ -131,9 +126,10 @@ function defaultBindings(layout) {
   if (fields.categories && fields.series) bindings.categories = ["bullets"];
   return bindings;
 }
-function canonicalPlan(decision, input) {
+function canonicalPlan(decision, input, warnings = []) {
   if (!object(decision)) throw new Error("designer response: expected an object");
   const issues = [];
+  const ignoredImagePlanPages = [];
   // Metadata supplied accidentally by a model never replaces program bindings.
   unknownFields(decision, ["theme_id", "profile_id", "visual_profile", "palette", "visual_requirements", "slides", "reason", "schema_version", "input_hash", "catalog_hash"], "designer", issues);
   const inferredProfile = require("./subject_visual_core.js").inferSubjectProfile(
@@ -154,7 +150,10 @@ function canonicalPlan(decision, input) {
     reason: boundedReason(decision.reason),
     slides: Array.isArray(decision.slides) ? decision.slides.map((slide, index) => {
       if (!object(slide)) return slide;
-      unknownFields(slide, ["layout_id", "visual_options", "subject_expression", "page"], `designer.slides.${index}`, issues);
+      // The scaffold owns acquisition. Tolerate this one extra field without
+      // using its contents or adding it to the saved, validated design plan.
+      if (Object.hasOwn(slide, "image_plan")) ignoredImagePlanPages.push(index + 1);
+      unknownFields(slide, ["layout_id", "visual_options", "subject_expression", "page", "image_plan"], `designer.slides.${index}`, issues);
       const layout = registry.getLayout(slide.layout_id);
       return { page: index + 1, layout_id: slide.layout_id, visual_options: slide.visual_options || {},
         ...(slide.subject_expression !== undefined ? { subject_expression: slide.subject_expression } : {}),
@@ -175,6 +174,9 @@ function canonicalPlan(decision, input) {
   if (issues.length) throw new Error(issues.join("\n"));
   const result = validatePlan(plan, input);
   if (!result.ok) throw new Error(result.issues.join("\n"));
+  if (ignoredImagePlanPages.length) {
+    warnings.push(`Ignored designer image_plan on pages ${ignoredImagePlanPages.join(", ")}; the scaffold owns image acquisition.`);
+  }
   return plan;
 }
 function verifyResponseReceipt(plan, input, root) {

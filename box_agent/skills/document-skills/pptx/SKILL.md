@@ -19,6 +19,27 @@ Explicit HTML-only or outline-only requests need no PPTX. A request for a finish
 pages, not just an outline, unless it says “只要大纲/内容方案” or “不要生成页面”. Existing PPTX/template edits
 preserve the original file structure; `python-pptx` must not create a new deck.
 
+## Direct outline for a supplied page list
+
+For a new deck with an ordered page list and enough supplied material to start
+writing, use the direct-writing example in `references/outline.md`. Keep the
+page order and explicit constraints, with placeholders for required missing
+private facts. Write `outline.json` in one `write_file` call if it fits.
+
+For a finished deck that can proceed directly to design, run the combined
+outline check and design preparation next. Use the presentation directory prefix
+and the loader-expanded script path:
+
+```bash
+"$BOX_AGENT_NODE" scripts/design_plan.js prepare outline.json --out design_input.json
+```
+
+Use the outline example for field names and fix any issues returned by prepare
+together. Pass its prepared task to the designer once validation succeeds. The
+designer reads its role instructions then, and the main agent reads the media
+instructions when acquiring planned assets. For research-backed decks and
+outline-only requests, use the applicable content and review steps below.
+
 ## Responsibilities
 
 Use the host's Playwright runtime for rendering. When `BOX_AGENT_PLAYWRIGHT_MODULE_PATH`
@@ -164,10 +185,14 @@ reference is a handoff error to fix, not proof that the source lacks the fact.
 Keep verified dates, units and conditions. Complete the narrative check in
 `references/outline.md` before entering design.
 
-Write `outline.json`. Preserve explicit theme selections in
+Write `outline.json`. Use `source_mode: "user_provided"` when mapping supplied
+facts and pages, including visually creative decks that use placeholders for
+missing facts. Put supplied numbers in `message` or `bullets` so the design
+and layout checks can use them. Preserve explicit theme selections in
 `design_requirements.theme_id`, and exact palette/style/geometry wording in the
 same design requirements. Put explicit per-page geometry/count requirements in
-that page's `hard_requirements`, quoted verbatim from the real user request.
+that page's `hard_requirements` as an array of separate, verbatim excerpts from
+the real user request. Preserve wording and punctuation within each excerpt.
 Do not put your own aesthetic choices there: outline layout/visual are suggestions
 for the designer, and changing only those hints does not reset the design budget.
 These constraints must be updated when the user changes
@@ -196,8 +221,9 @@ discard supported adoption facts because of a language mismatch.
 
 #### Validate the current copy before content review
 
-Run the existing standalone check before the initial review (also for
-researched outlines):
+For an outline-only delivery or before independent content review, run the
+standalone check. For a user-provided outline going straight into deck
+production, use the combined `design_plan.js prepare` command above.
 
 ```bash
 "$BOX_AGENT_NODE" scripts/validate_outline.js outline.json --report qa/outline_check.json
@@ -207,8 +233,10 @@ Only if a legacy structured handoff JSON is explicitly supplied, pass
 `--research-handoff <path>`. Use the presentation directory and expanded script
 path. This check creates no
 pages and also applies to outline-only tasks. Read `issues`, `repairable` and
-`claim_strength_review`, not just the exit code. The last list locates wording
-for semantic review, not proven errors; do not remove legitimate requirements
+`claim_strength_review`, not just the exit code. Fix reported `hard_requirements`
+at their listed page and item positions using separate original excerpts.
+`claim_strength_review` locates wording for semantic review, not proven errors;
+do not remove legitimate requirements
 or promises merely to clear it. Correct mechanical gaps together and recheck;
 do not expand this into an open-ended repair loop or reset saved repair limits.
 After any research revision, check every page against the updated report and
@@ -329,10 +357,8 @@ do not use shell default-value expressions as executable names. If a variable
 is absent in an unmanaged environment, use the known executable `node` or
 `python3` directly instead.
 
-```bash
-"$BOX_AGENT_NODE" scripts/design_plan.js prepare outline.json --out design_input.json
-```
-
+Run the `design_plan.js prepare` command above after the applicable content
+and review steps.
 Only if a legacy structured handoff JSON is explicitly supplied, pass
 `--research-handoff <path>`.
 This command runs the outline validator and writes `qa/outline_check.json`. A
@@ -352,27 +378,17 @@ never restore a stale sibling JSON over those edits.
 
 ### 3. Delegate and import the independent response
 
-Use the native function itself. A `tool_search` result is neither a designer
-response nor an availability check for an exposed local tool.
-Call `sub_agent` with `required_tools: ["read_file", "search_files"]` and
-`budget: {"max_steps": 24, "max_tool_calls": 48}`. Design is a critical stage;
-do not impose a short whole-task timeout such as 180 seconds on this workflow.
-Omit `files` to keep the
-real tool-capable loop. Put the exact `designer_brief` absolute path returned by
-prepare and the loader-expanded `references/design-role.md` path in the task.
-Ask the role to read both and return theme/layout/visual choices plus explicit
-background/text/primary/accent/secondary color values and accent_usage. User
-colors remain locked per role; the designer fills missing values. Without user
-colors it selects and states the complete palette from the brief and theme.
-Both paths compile into the same frozen palette contract; the main agent must
-not substitute colors after acceptance. The brief
-contains compact indices; detailed theme/layout contracts are small linked files.
-Do not read the catalog or make visual choices in the main agent.
+Call the native `sub_agent` with the complete `designer_task` object returned
+by `design_plan.js prepare`. Copy it unchanged. The designer reads the role and
+brief at the provided paths. Put page content, visual requirements and requested
+image slots in the outline before prepare so the brief already has this context.
+Keep image source decisions in the main workflow. The designer chooses the theme,
+palette, and compatible page layouts and visual options.
 
-The brief lists bounded content packets and theme/layout indices. Tell the role
-to read all listed packets before selecting, shortlist up to three themes, then
-read only chosen theme/layout details. Reserve the final steps for producing the
-decision; more catalog searching is not useful once compatible choices are found.
+The generated arguments preserve the read/search tools and the existing design
+budget. Let the task run with that budget. The designer reads the required packets,
+uses the shortlisted contracts first, and consults the broader catalog when needed.
+The main agent preserves the accepted palette contract.
 The role returns a response, not a complete deck plan. Never write or repair
 `design_plan.json` yourself. Import the completed child's actual Session Log:
 

@@ -345,6 +345,61 @@ def test_pptx_sync_guard_trusts_relocated_builtin_and_rejects_stale_copies(relea
         assert "PPTX_IMAGE_STATUS_SCRIPT_IDENTITY" in check(untrusted)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell execution probe")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("official_names, bind_expert", [
+    (("pptx",), False),
+    (("ppt-fast",), False),
+    (("pptx", "ppt-fast"), False),
+    (("ppt-fast",), True),
+])
+async def test_desktop_bash_runs_the_registered_ppt_image_synchronizer(
+    release, monkeypatch, official_names, bind_expert,
+):
+    from box_agent.tools.setup import add_workspace_tools, initialize_base_tools
+
+    if shutil.which("node") is None:
+        pytest.skip("Node is required to run the Skill's JavaScript synchronizer")
+    _, _, profile = release
+    host = profile / "builtin-skills" / "desktop"
+    names = ["pptx"] + (["ppt-fast"] if "ppt-fast" in official_names else [])
+    for name in names:
+        write_method(host, name)
+    scripts = [host / name / "scripts/sync_image_manifest_status.js" for name in official_names]
+    if bind_expert:
+        expert_root = profile / "expert"
+        scripts.append(write_method(expert_root, "pptx") / "scripts/sync_image_manifest_status.js")
+    for script in scripts:
+        script.parent.mkdir()
+        script.write_text("console.log('MANIFEST_SYNC_OK');\n", encoding="utf-8")
+    (host / "_manifest.json").write_text(json.dumps({
+        "desktopManaged": True,
+        "skills": [{"name": name, "path": f"{name}/SKILL.md"} for name in names],
+    }), encoding="utf-8")
+    monkeypatch.setenv(BUILTIN_SKILLS_ENV, str(host))
+    workspace = profile / "workspace"
+    workspace.mkdir()
+
+    config = config_for(profile)
+    config.tools.enable_bash = True
+    tools, loader, _, _ = await initialize_base_tools(config, output=lambda *_: None)
+    if bind_expert:
+        loader = loader.with_expert_skill_sources(["pptx"], skill_directories=[expert_root])
+    add_workspace_tools(
+        tools, config, workspace, skill_loader=loader, output=lambda *_: None,
+    )
+    bash = next(tool for tool in tools if tool.name == "bash")
+    for script in scripts:
+        result = await bash.execute(f"node {shlex.quote(str(script))} assets/generated/manifest.json")
+        assert result.success, result.error
+        assert "MANIFEST_SYNC_OK" in result.content
+
+    copied = workspace / scripts[0].name
+    shutil.copyfile(scripts[0], copied)
+    result = await bash.execute(f"node {shlex.quote(str(copied))} assets/generated/manifest.json")
+    assert not result.success and "PPTX_IMAGE_STATUS_SCRIPT_IDENTITY" in result.error
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell quoting and execution probe")
 @pytest.mark.asyncio
 async def test_bash_executes_relocated_skill_script_with_sibling_reference(release):
