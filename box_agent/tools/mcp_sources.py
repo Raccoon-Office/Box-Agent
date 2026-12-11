@@ -25,6 +25,9 @@ McpOwner = Literal["system", "connector", "user", "standard-plugin"]
 _PLUGIN_RESERVED_NAMES = {
     "playwright", "browser-gateway", "box-agent-web-extract", HOSTED_SEARCH_SERVER_NAME, "computer-use",
 }
+_PACKAGE_KEY = "x-raccoon-standard-package"
+_ACTIVATION_KEY = "x-raccoon-standard-plugin"
+_UUID4 = r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}"
 _CONNECTOR_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
@@ -45,6 +48,7 @@ class ResolvedMcpServer:
     source_path: str
     fingerprint: str
     managed_default: bool = False
+    standard_package: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -122,7 +126,7 @@ def _copy_servers(raw_servers: object, source_label: str) -> dict[str, dict]:
 def _valid_projected_stdio(name: str, config: dict) -> bool:
     """Accept the host's bound stdio literals, not the user/connector config dialect."""
     if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", name)
-            or config.keys() - {"type", "command", "args", "env", "x-raccoon-standard-plugin"}
+            or config.keys() - {"type", "command", "args", "env", _ACTIVATION_KEY}
             or config.get("type", "stdio") != "stdio"):
         return False
     command, args, env = config.get("command"), config.get("args", []), config.get("env", {})
@@ -133,7 +137,58 @@ def _valid_projected_stdio(name: str, config: dict) -> bool:
             or any(re.search(r"TOKEN|PASSWORD|SECRET|CREDENTIAL|AUTH|API_?KEY|PRIVATE_?KEY", key) for key in keys)):
         return False
     return all(isinstance(value, str) and not re.search(r"[\x00-\x1f\ud800-\udfff]", value)
-               for value in (command, *args, *env.values(), config.get("x-raccoon-standard-plugin", "")))
+               for value in (command, *args, *env.values(), config.get(_ACTIVATION_KEY, "")))
+
+
+def _projected_package(source: McpConfigSource, name: str, config: dict, value: object,
+                       cloud_plans: dict[Path, dict]) -> dict | None:
+    """A package label is presentation metadata, never a new MCP owner or grant."""
+    from box_agent.plugins.standard_package import inspect_standard_plugin, projected_standard_package
+
+    if len(name) > 128 or not _valid_projected_stdio(name, config):
+        return None
+    activation = config.get(_ACTIVATION_KEY, "")
+    try:
+        package = projected_standard_package(value)
+        if source.owner == "standard-plugin" and re.fullmatch(_UUID4, activation):
+            return package  # Already checked the principal's physical file in the resolver.
+        if source.owner != "user" or not re.fullmatch("raccoon-plugin-" + _UUID4, activation):
+            return None
+        # The gateway copies the complete activated package and a separate user MCP
+        # file. A label in ordinary user config (or on a different command) is not proof.
+        home = Path(os.environ.get("BOX_AGENT_HOME", ""))
+        if (not home.is_absolute() or source.path != home / "config/user-mcp.json"
+                or os.environ.get("BOX_AGENT_USER_MCP_CONFIG_PATH") != str(source.path)
+                or os.environ.get("BOX_AGENT_SYSTEM_MCP_CONFIG_PATH") != str(home / "config/mcp.json")
+                or source.path.resolve(strict=True) != source.path):
+            return None
+        root = home / "skills/cloud" / activation
+        if root.resolve(strict=True) != root:
+            return None
+        if root not in cloud_plans:
+            cloud_plans[root] = {}  # Do not repeatedly scan an invalid activation.
+            cloud_plans[root] = inspect_standard_plugin(root)
+        plan = cloud_plans[root]
+        if any(plan.get(key) != val for key, val in package.items()):
+            return None
+        declared = plan["mcpServers"].get(name)
+        if declared is None:
+            return None
+
+        def bind(literal: str) -> str:
+            head, _, tail = literal.partition("/")
+            return str(root / tail) if head == "${PLUGIN_ROOT}" else literal
+
+        expected = dict(declared)
+        if "args" in declared:
+            expected["args"] = [bind(arg) for arg in declared["args"]]
+        if "env" in declared:
+            expected["env"] = {key: bind(arg) for key, arg in declared["env"].items()}
+        if expected == {key: val for key, val in config.items() if key != _ACTIVATION_KEY}:
+            return package
+    except (ValueError, OSError, RuntimeError):
+        pass  # A malformed optional label must not hide another server.
+    return None
 
 
 def _server_identity(
@@ -202,6 +257,8 @@ def resolve_mcp_sources(
     resolved: dict[str, ResolvedMcpServer] = {}
     conflicts: list[str] = []
     explicit_disables: set[str] = set()
+    cloud_plans: dict[Path, dict] = {}
+    protected_names = {n.casefold() for n in (*reserved_names, *_PLUGIN_RESERVED_NAMES)}
     for source in sources:
         managed_defaults: set[str] = set()
         if source.owner == "standard-plugin":
@@ -221,6 +278,7 @@ def resolve_mcp_sources(
         else:
             servers, managed_defaults = _read_servers(source)
         for name, config in servers.items():
+            metadata = config.pop(_PACKAGE_KEY, None)
             # Preserve user/system opt-outs even when a protected definition wins the name.
             if source.owner in {"user", "system"} and config.get("disabled") is True:
                 explicit_disables.add(name)
@@ -240,6 +298,11 @@ def resolve_mcp_sources(
                     f"{source.owner}:{name} conflicts with {resolved[name].owner}:{name}"
                 )
                 continue
+            package = None
+            if metadata is not None and (source.owner == "standard-plugin" or (
+                    source.owner == "user" and source.owner not in (source_server_overrides or {})
+                    and name.casefold() not in protected_names)):
+                package = _projected_package(source, name, config, metadata, cloud_plans)
             config_id, connector_id, connector_name = _server_identity(source, name, config)
             credential_ref = config.get("credentialRef")
             if credential_ref is not None and source.owner != "connector":
@@ -259,7 +322,9 @@ def resolve_mcp_sources(
                 connector_id=connector_id,
                 connector_name=connector_name,
                 source_path=str(source.path),
-                fingerprint=_fingerprint(source, config_id, config, credential_version),
+                fingerprint=_fingerprint(source, config_id, {**config, _PACKAGE_KEY: package} if package else config,
+                                         credential_version),
+                standard_package=package,
                 managed_default=name in managed_defaults,
             )
     return ResolvedMcpSources(sources, resolved, tuple(conflicts), frozenset(explicit_disables))

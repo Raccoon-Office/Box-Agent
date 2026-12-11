@@ -1,4 +1,9 @@
 {
   "name": "standard-view",
-  "version": "1.0.0"
+  "version": "1.1.0",
+  "extensions": {
+    "com.raccoon": {
+      "slots": [{ "type": "composer_toggle", "skill": "standard-view", "title": "Standard View" }]
+    }
+  }
 }

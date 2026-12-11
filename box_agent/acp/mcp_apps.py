@@ -249,13 +249,24 @@ class McpAppsACP:
                 return self.observations.receipt(watch)
             return result
         if action == "query":
-            from box_agent.tools.mcp_loader import current_mcp_app_binding
-            binding = current_mcp_app_binding(saved["serverName"], lambda: self._allowed_connectors(state, {}))
-            return await self._followup_query(session_id, state, saved, binding, watch, params, context)
+            return await self._followup_query(session_id, state, saved, watch, params, context)
         raise ValueError("MCP_APP_INVALID_FOLLOWUP_ACTION")
 
-    async def _followup_query(self, session_id, state, saved, binding, watch, params, context):
+    async def _followup_query(self, session_id, state, saved, watch, params, context):
         from box_agent.tools.mcp_loader import call_mcp_app_tool, resolve_mcp_app_tool
+
+        def allowed_connectors():
+            return self._allowed_connectors(state, {})
+
+        binding = self._snapshot_binding(saved, allowed_connectors)
+
+        def query_access():
+            # The loader repeats this grant check at admission and immediately before dispatch.
+            selected = allowed_connectors()
+            if "standardPlugin" in saved:
+                self._snapshot_binding(saved, lambda: selected)
+            return selected
+
         if watch.status != "active":
             return self.observations.receipt(watch)
         if not self.observations.card_closed(watch):
@@ -271,7 +282,7 @@ class McpAppsACP:
             raise ValueError("MCP_APP_INVALID_QUERY")
         target = resolve_mcp_app_tool(saved["serverName"], name, server_identity=binding.server_identity,
                                       generation=binding.generation, actor="model",
-                                      allowed_connector_ids=lambda: self._allowed_connectors(state, {}))
+                                      allowed_connector_ids=query_access)
         annotations = target.mcp_descriptor.get("annotations")
         if not isinstance(annotations, dict) or annotations.get("readOnlyHint") is not True:
             raise ValueError("MCP_APP_QUERY_NOT_READ_ONLY")
@@ -317,10 +328,13 @@ class McpAppsACP:
                     result = await call_mcp_app_tool(
                         saved["serverName"], name, arguments, server_identity=binding.server_identity,
                         generation=binding.generation, actor="model",
-                        allowed_connector_ids=lambda: self._allowed_connectors(state, {}), invocation_context=context,
+                        allowed_connector_ids=query_access, invocation_context=context,
                         is_cancelled=lambda: revoked() or not authorized(),
                     )
                 self._assert_current(session_id, state)
+                if ("standardPlugin" in saved
+                        and self._snapshot_binding(saved, allowed_connectors, completed_call=True) != binding):
+                    raise _error("APP_BINDING_EXPIRED")
                 if watch.status != "active":
                     return self.observations.receipt(watch)
                 self.observations.observe(session_id, watch.tool_call_id, name, arguments, result,
@@ -362,6 +376,8 @@ class McpAppsACP:
         if snapshot is None:
             return None
         marker = {"version": VERSION, "resourceUri": snapshot["resourceUri"]}
+        if "standardPlugin" in snapshot:
+            marker["standardPlugin"] = snapshot["standardPlugin"]
         title = snapshot.get("tool", {}).get("title")
         if isinstance(title, str) and title.strip():
             marker["title"] = title[:256]
@@ -410,13 +426,22 @@ class McpAppsACP:
             raise _error("MCP_APP_SNAPSHOT_UNAVAILABLE")
         return session_id, state, snapshot
 
+    @staticmethod
+    def _snapshot_binding(snapshot, allowed_connectors, *, completed_call=False):
+        from box_agent.tools.mcp_loader import current_mcp_app_binding
+        binding = current_mcp_app_binding(snapshot["serverName"], allowed_connectors, completed_call=completed_call)
+        if "standardPlugin" in snapshot and (
+            binding.standard_binding is None or snapshot.get("standardBinding") != binding.standard_binding
+        ):
+            raise _error("APP_SERVER_CHANGED")
+        return binding
+
     def _resolve(self, params: dict[str, Any], *, opening: bool = False, completed_call: bool = False):
         from box_agent.tools.mcp_apps import McpAppError
-        from box_agent.tools.mcp_loader import current_mcp_app_binding
         session_id, state, snapshot = self._history(params)
         try:
-            binding = current_mcp_app_binding(
-                snapshot["serverName"], lambda: self._allowed_connectors(state, params), completed_call=completed_call,
+            binding = self._snapshot_binding(
+                snapshot, lambda: self._allowed_connectors(state, params), completed_call=completed_call,
             )
         except McpAppError as exc:
             # A credential update may revoke the old epoch just before its
@@ -424,8 +449,6 @@ class McpAppsACP:
             if opening and exc.code == "APP_SERVER_CHANGED":
                 raise _error("APP_SERVER_UNAVAILABLE") from exc
             raise
-        # Capture the current connection for this request only. An open App
-        # continues on the replacement connection after a reconnect.
         return session_id, state, snapshot, binding
 
     def _assert_current(self, session_id: str, state: Any) -> None:
@@ -472,6 +495,8 @@ class McpAppsACP:
             if method == "mcp/apps/snapshot":
                 result = {"version": VERSION, "resourceUri": snapshot["resourceUri"], "serverName": snapshot["serverName"], "tool": snapshot["tool"],
                           "arguments": snapshot["arguments"], "result": snapshot["result"]}
+                if "standardPlugin" in snapshot:
+                    result["standardPlugin"] = snapshot["standardPlugin"]
                 if params.get("retryConnection") is True and used_connection_retry:
                     result["retryConnectionUsed"] = True
                 return result

@@ -96,7 +96,7 @@ class StableFlightsLLM(FlightsLLM):
 
 
 @asynccontextmanager
-async def environment(tmp_path, monkeypatch, *, interface_version=1, exit_after_tool=None):
+async def environment(tmp_path, monkeypatch, *, interface_version=1, exit_after_tool=None, standard_definition=None):
     conn, llm = Connection(), (StableFlightsLLM() if interface_version == 2 else FlightsLLM())
     config = Config(llm=LLMConfig(api_key="test"),
         agent=AgentConfig(workspace_dir=str(tmp_path), max_steps=4, tool_interface_version=interface_version),
@@ -110,6 +110,7 @@ async def environment(tmp_path, monkeypatch, *, interface_version=1, exit_after_
         env["MCP_APPS_FIXTURE_EXIT_AFTER_TOOL"] = exit_after_tool
     backend = mcp_loader.MCPServerConnection("flight-fixture", command=sys.executable,
         args=[str(FIXTURE)], env=env, connect_timeout=10)
+    backend.standard_definition = standard_definition
     monkeypatch.setattr(mcp_loader, "_mcp_connections", [backend])
     monkeypatch.setattr(mcp_loader, "_mcp_connection_epochs", {})
     catalog = mcp_loader.get_mcp_tool_catalog()
@@ -1083,11 +1084,23 @@ async def test_default_v2_call_tool_captures_original_call_id_and_full_input(tmp
 
 
 @pytest.mark.asyncio
-async def test_offline_agent_fixture_uses_real_acp_stdio_for_app_operations(tmp_path):
+@pytest.mark.parametrize('projected', [False, True])
+async def test_offline_agent_fixture_uses_real_acp_stdio_for_app_operations(tmp_path, monkeypatch, projected):
     state_dir = tmp_path / 'wire-state'
+    package = {'id': 'travel', 'version': '1.1.0', 'slots': [
+        {'type': 'composer_toggle', 'skill': 'flight-search', 'title': 'Find flights'}]}
+    if projected:
+        root = state_dir / 'standard-plugins' / ('a' * 64)
+        root.mkdir(parents=True)
+        monkeypatch.setenv('BOX_AGENT_STANDARD_PLUGIN_ROOT', str(root))
+        definition = {'command': sys.executable, 'args': [str(FIXTURE)],
+                      'env': {'MCP_APPS_FIXTURE_LOG': str(state_dir / 'calls.jsonl')},
+                      'x-raccoon-standard-plugin': '507b02a7-c724-4282-ac35-ff723dc1c3ef',
+                      'x-raccoon-standard-package': package}
+        (root / 'mcp.json').write_text(json.dumps({'mcpServers': {'flight-fixture': definition}}))
     process = await asyncio.create_subprocess_exec(sys.executable,
         str(FIXTURE.with_name('mcp_apps_agent.py')), '--state-dir', str(state_dir),
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        *(['--projected'] if projected else []), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     stderr = asyncio.create_task(process.stderr.read())
     updates = []
     next_id = 0
@@ -1134,7 +1147,16 @@ async def test_offline_agent_fixture_uses_real_acp_stdio_for_app_operations(tmp_
         second_reply = await rpc('session/prompt', {'sessionId': second_session['sessionId'],
             'prompt': [{'type': 'text', 'text': 'Hello'}]})
         assert second_reply['stopReason'] == 'end_turn'
-        assert any(item.get('params', {}).get('update', {}).get('_meta', {}).get('mcpApp') for item in updates)
+        marker, = [m for item in updates if (u := item.get('params', {}).get('update', {})).get('toolCallId')
+                   == 'flights-original' and (m := u.get('_meta', {}).get('mcpApp'))]
+        if projected:
+            row, = [s for s in status['servers'] if s['name'] == 'flight-fixture']
+            assert row['standardPackage'] == package
+            assert marker['standardPlugin'] == snapshot['standardPlugin'] == {
+                'id': 'travel', 'version': '1.1.0', 'server': 'flight-fixture', 'tool': 'list_flights'}
+            assert 'standardBinding' not in marker and 'standardBinding' not in snapshot
+        else:
+            assert 'standardPlugin' not in marker and 'standardPlugin' not in snapshot
         assert [item['name'] for item in calls(state_dir / 'calls.jsonl')] == ['list_flights', 'refresh_flights']
     finally:
         process.stdin.close()

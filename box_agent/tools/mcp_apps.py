@@ -262,6 +262,8 @@ def capture_mcp_app_result(tool: Any, result: Any) -> bool:
     snapshot = bounded_json({
         "version": 1,
         "toolCallId": call_id,
+        **({"standardPlugin": tool.standard_plugin, "standardBinding": tool.standard_binding}
+           if getattr(tool, "standard_plugin", None) is not None else {}),
         "toolId": tool.mcp_tool_id,
         "serverName": tool.server_name,
         "generation": tool.mcp_generation,

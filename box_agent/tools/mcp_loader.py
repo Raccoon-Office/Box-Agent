@@ -976,6 +976,7 @@ class MCPTool(Tool):
         server_instructions: str = "",
         descriptor: dict[str, Any] | None = None,
         server_identity: str = "",
+        standard_definition: ResolvedMcpServer | None = None,
     ):
         """
         ``session`` is the fixed ClientSession shared by every caller (classic
@@ -1009,6 +1010,14 @@ class MCPTool(Tool):
             "name": self._remote_name, "description": description, "inputSchema": parameters,
         })
         self._mcp_server_identity = server_identity
+        self.standard_plugin = None
+        self.standard_binding = None
+        if (standard_definition and standard_definition.standard_package
+                and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._+-]{0,127}", self._remote_name)):
+            package = standard_definition.standard_package
+            self.standard_plugin = {"id": package["id"], "version": package["version"],
+                                    "server": server_name, "tool": self._remote_name}
+            self.standard_binding = standard_definition.fingerprint
         self.mcp_visibility = tool_visibility(self._mcp_descriptor)
         self.mcp_ui_resource_uri = ui_resource_uri(self._mcp_descriptor)
         if self._remote_name in {"generate_image", "seko_generate_image"} and (
@@ -1922,6 +1931,7 @@ class MCPServerConnection:
         connector_name: str | None = None,
     ):
         self.name = name
+        self.standard_definition: ResolvedMcpServer | None = None
         self.apps_enabled = (
             mcp_apps_host_enabled() and connection_type != "stdio_http"
             and (auth is None or isinstance(auth, DynamicBearerAuth))
@@ -2311,6 +2321,7 @@ class MCPServerConnection:
                                     "_meta": getattr(tool, "meta", None),
                                 }),
                     server_identity=self.server_identity,
+                    standard_definition=self.standard_definition,
                 )
                 self.tools.append(mcp_tool)
 
@@ -2925,6 +2936,9 @@ async def close_browser_session(session_key: str) -> bool:
 def get_mcp_status() -> list[dict]:
     browser = get_browser_isolation_status()
     statuses = []
+    packages = {c.name: d.standard_package for c in _mcp_connections
+                if (d := getattr(c, "standard_definition", None)) is not None and c.session is not None
+                and not c._close_requested.is_set() and c._app_epoch is _mcp_connection_epochs.get(c.name)}
     for s in _mcp_status.values():
         entry = {
             "name": s.name,
@@ -2942,6 +2956,8 @@ def get_mcp_status() -> list[dict]:
         }
         # Preserve historical rows for existing clients, but distinguish a completed
         # revocation from a disabled definition which still owns the server name.
+        if s.state == "connected" and s.name in packages:
+            entry["standardPackage"] = bounded_json(packages[s.name])
         if s.state == "disabled" and s.name not in _mcp_server_definitions:
             entry["definitionRemoved"] = True
         if s.name == PLAYWRIGHT_SERVER_NAME and browser is not None:
@@ -3089,6 +3105,7 @@ def _merge_runtime_headers(configured: dict, runtime: dict) -> dict:
 
 def _materialize_server_config(definition: ResolvedMcpServer) -> dict:
     server_config = dict(definition.config)
+    server_config.pop("x-raccoon-standard-plugin", None)
     credential_ref = server_config.pop("credentialRef", None)
     if credential_ref is not None and definition.owner != "connector":
         raise ValueError("credentialRef requires a connector-owned source")
@@ -3149,7 +3166,7 @@ def _build_connection(definition: ResolvedMcpServer) -> "MCPServerConnection":
     url = server_config.get("url")
     auth = None
     connection_headers = {}
-    if definition.owner != "standard-plugin":
+    if definition.owner != "standard-plugin" and definition.standard_package is None:
         connection_headers = server_config.get("headers", {})
         auth = _dynamic_bearer_auth_for_url(
             url=url, headers=connection_headers, auth_file=_mcp_auth_file, auth_token=_mcp_auth_token,
@@ -3159,7 +3176,7 @@ def _build_connection(definition: ResolvedMcpServer) -> "MCPServerConnection":
                 auth_file=_mcp_auth_file, explicit_token=_mcp_auth_token,
                 existing=connection_headers, url=url,
             )
-    return MCPServerConnection(
+    connection = MCPServerConnection(
         name=definition.name,
         connection_type=conn_type,
         command=server_config.get("command"),
@@ -3175,6 +3192,9 @@ def _build_connection(definition: ResolvedMcpServer) -> "MCPServerConnection":
         connector_id=definition.connector_id,
         connector_name=definition.connector_name,
     )
+    if definition.standard_package is not None:
+        connection.standard_definition = definition
+    return connection
 
 
 _cua_service = None  # Owned with the existing process-wide MCP registry; closed below.
@@ -4088,6 +4108,7 @@ def _resolve_mcp_app_connection(
 class McpAppBinding:
     server_identity: str
     generation: int
+    standard_binding: str | None = None
 
 
 def current_mcp_app_binding(
@@ -4096,7 +4117,9 @@ def current_mcp_app_binding(
     connection = _resolve_mcp_app_connection(
         server_name, server_identity=None, allowed_connector_ids=allowed_connector_ids, completed_call=completed_call,
     )
-    return McpAppBinding(connection.server_identity, connection.app_generation)
+    definition = getattr(connection, "standard_definition", None)
+    return McpAppBinding(connection.server_identity, connection.app_generation,
+                         definition.fingerprint if definition is not None else None)
 
 
 async def prepare_mcp_app_connection(

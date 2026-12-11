@@ -61,7 +61,7 @@ class FixtureModel:
         yield StreamEvent(type="finish", finish_reason="tool", tool_calls=[call])
 
 
-async def run(state_dir, *, hold_active_turn=False):
+async def run(state_dir, *, hold_active_turn=False, projected=False):
     state_dir.mkdir(parents=True, exist_ok=True)
     workspace = state_dir / "workspace"
     workspace.mkdir(exist_ok=True)
@@ -74,10 +74,11 @@ async def run(state_dir, *, hold_active_turn=False):
     if release:
         server_env["MCP_APPS_FIXTURE_RELEASE_REFRESH"] = str(release)
     config_path = state_dir / "mcp.json"
-    config_path.write_text(json.dumps({"mcpServers": {"flight-fixture": {
-        "command": sys.executable, "args": [str(Path(__file__).with_name("mcp_apps_server.py"))],
-        "env": server_env,
-    }}}), encoding="utf-8")
+    if not projected:  # Otherwise use only the caller's file-backed principal projection.
+        config_path.write_text(json.dumps({"mcpServers": {"flight-fixture": {
+            "command": sys.executable, "args": [str(Path(__file__).with_name("mcp_apps_server.py"))],
+            "env": server_env,
+        }}}), encoding="utf-8")
     config = Config(llm=LLMConfig(api_key="fixture-unused"),
         agent=AgentConfig(workspace_dir=str(workspace), max_steps=4, enable_memory=False),
         tools=ToolsConfig(enable_sub_agent=False, mcp=MCPConfig(deferred_loading_enabled=True)))
@@ -118,12 +119,13 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--hold-active-turn", action="store_true")
+    parser.add_argument("--projected", action="store_true")
     args = parser.parse_args()
     if args.state_dir is not None:
-        asyncio.run(run(args.state_dir.resolve(), hold_active_turn=args.hold_active_turn))
+        asyncio.run(run(args.state_dir.resolve(), hold_active_turn=args.hold_active_turn, projected=args.projected))
     else:
         with tempfile.TemporaryDirectory(prefix="mcp-apps-agent-") as directory:
-            asyncio.run(run(Path(directory), hold_active_turn=args.hold_active_turn))
+            asyncio.run(run(Path(directory), hold_active_turn=args.hold_active_turn, projected=args.projected))
 
 
 if __name__ == "__main__":

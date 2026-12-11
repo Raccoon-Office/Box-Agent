@@ -145,6 +145,46 @@ def _skills(entries: dict[str, Path], manifest: dict, reader: _MetadataReader) -
     return sorted(skills.values(), key=lambda s: s["name"])
 
 
+def _composer_slots(value: object, *, entries: dict[str, Path] | None = None,
+                    owned: set[str] | None = None) -> list[dict]:
+    if not isinstance(value, list) or len(value) > 32:
+        raise ValueError("Expected a bounded list of slots")
+    slots = []
+    seen = set()
+    for slot in value:
+        if not isinstance(slot, dict) or not isinstance(slot.get("type"), str):
+            raise ValueError("Invalid slot declaration")
+        if slot["type"] != "composer_toggle" and entries is not None:
+            continue  # Unknown package extensions are not projected.
+        if slot["type"] != "composer_toggle" or slot.keys() - {"type", "title", "skill", "icon"}:
+            raise ValueError("Invalid composer slot")
+        skill = _identifier(slot.get("skill"), "slot Skill")
+        title = slot.get("title")
+        if (len(skill) > 128 or skill in seen or (owned is not None and skill not in owned)
+                or not isinstance(title, str) or not title.strip() or len(title) > 256
+                or re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]", title)):
+            raise ValueError("Invalid composer slot Skill or title")
+        if "icon" in slot:
+            path = _relative(slot["icon"]).as_posix()
+            if entries is None or path not in entries or not entries[path].is_file():
+                raise ValueError("Invalid composer slot icon")
+        seen.add(skill)
+        slots.append({"type": "composer_toggle", "skill": skill, "title": title})
+    return slots
+
+
+def projected_standard_package(value: object) -> dict:
+    """Accept only the normalized, non-executable metadata a host can project."""
+    if not isinstance(value, dict) or value.keys() != {"id", "version", "slots"}:
+        raise ValueError("Invalid projected package")
+    name = _identifier(value["id"], "package id")
+    version = _identifier(value["version"], "package version")
+    slots = _composer_slots(value["slots"])
+    if not slots or max(len(name), len(version)) > 128:
+        raise ValueError("Invalid projected package")
+    return {"id": name, "version": version, "slots": slots}
+
+
 def _mcp_value(entries: dict[str, Path], value: object) -> None:
     """Validate literals and relocatable paths; do not consult the process environment."""
     if not isinstance(value, str) or re.search(r"[\x00-\x1f]|%[^%]+%", value):
@@ -229,6 +269,16 @@ def inspect_standard_plugin(directory: str | Path) -> dict:
         "id": name, "version": _identifier(manifest.get("version"), "version"),
         "skills": _skills(entries, manifest, reader), "mcpServers": _servers(entries, manifest, reader),
     }
+    extensions = manifest.get("extensions")
+    raccoon = extensions.get("com.raccoon") if isinstance(extensions, dict) else None
+    if isinstance(extensions, dict) and "com.raccoon" in extensions and not isinstance(raccoon, dict):
+        raise ValueError("Expected a com.raccoon extension object")
+    if isinstance(raccoon, dict) and "slots" in raccoon:
+        slots = _composer_slots(raccoon["slots"], entries=entries, owned={s["name"] for s in plan["skills"]})
+        if slots:
+            if max(len(name), len(plan["version"])) > 128:
+                raise ValueError("Invalid projected package identity")
+            plan["slots"] = slots
     if "requiredCapabilities" in manifest:
         required = manifest["requiredCapabilities"]
         if not isinstance(required, list) or not all(isinstance(c, str) and c.strip() for c in required):
