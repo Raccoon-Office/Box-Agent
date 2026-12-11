@@ -89,7 +89,7 @@ async def test_nested_continuation_rejects_an_older_undeclared_capability_before
     target = tool("user_browser_session_call", gateway, nested=True, supported=False)
     with bind_browser_intent(policy()):
         result = await target.invoke({"session_id": "cache", "action": "read_page"})
-    assert not result.success and "CURRENT_PAGE_INTENT_REQUIRED" in result.error
+    assert not result.success and "BROWSER_TARGET_UNAVAILABLE" in result.error
     assert gateway.calls == []
 
 
@@ -98,8 +98,7 @@ def test_whitespace_url_is_a_current_page_read(name):
     target = tool(name, Gateway())
     args, expected = policy().prepare_call(name, {"url": "  "}, target.parameters)
     assert args == {"url": "  ", "expected_tab": A} and expected == A
-    with pytest.raises(ValueError, match="CURRENT_PAGE_INTENT_REQUIRED"):
-        policy(prior=False).prepare_call(name, {"url": "  "}, target.parameters)
+    assert policy(prior=False).prepare_call(name, {"url": "  "}, target.parameters) == ({"url": "  "}, None)
 
 
 @pytest.mark.parametrize("name", ["user_browser_read_section", "user_browser_session_call"])

@@ -1,13 +1,15 @@
-"""Current-page browser intent guards shared by ACP and CLI turns."""
+"""User-browser target binding shared by ACP, CLI and Browser REPL."""
 
 from __future__ import annotations
 
-import re
+import asyncio
+import copy
 import json
+import re
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
-from typing import Any, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Callable, Sequence
 
 from box_agent.schema import Message
 from .base import ToolResult
@@ -28,6 +30,48 @@ def bind_browser_intent(policy: BrowserToolIntentPolicy):
 
 def current_browser_intent() -> BrowserToolIntentPolicy | None:
     return _active_browser_policy.get()
+
+
+def browser_history_reader(session_log):
+    """Read newest tool receipts first, retaining compatibility with older stores."""
+    iterator = getattr(session_log, "iter_history_messages", None)
+    if callable(iterator):
+        return lambda: iterator(reverse=True, roles={"tool"})
+    reader = getattr(session_log, "history_messages", None)
+    return (lambda: reversed(reader())) if callable(reader) else None
+
+
+def scoped_browser_intent(events, *, messages, current_turn_text=None, session_log=None, tools=()):
+    """Compose target scope for every public run, including Agent without plugins."""
+    policy = BrowserToolIntentPolicy.for_turn(
+        current_turn_text=current_turn_text, messages=messages,
+        history_reader=browser_history_reader(session_log),
+    )
+    for tool in tools:
+        invalidate = getattr(tool, "user_browser_target_invalidator", None)
+        if callable(invalidate):
+            policy.add_target_invalidator(invalidate)
+    return _BrowserIntentEvents(events, policy)
+
+
+class _BrowserIntentEvents:
+    """Bind per pull so anext and aclose can safely run in different tasks."""
+
+    def __init__(self, events, policy):
+        self.events = events.__aiter__()
+        self.policy = policy
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        with bind_browser_intent(self.policy):
+            return await self.events.__anext__()
+
+    async def aclose(self):
+        if close := getattr(self.events, "aclose", None):
+            with bind_browser_intent(self.policy):
+                await close()
 
 
 def user_tab_receipt(result: ToolResult, operation: str, expected: str | None) -> str | None:
@@ -52,7 +96,7 @@ def user_tab_receipt(result: ToolResult, operation: str, expected: str | None) -
                         binding = candidate
                     result.content = json.dumps(payload, ensure_ascii=False)
     if expected and binding != expected:
-        raise ValueError("CURRENT_PAGE_INTENT_REQUIRED: connector did not confirm the previous tab")
+        raise ValueError("BROWSER_TARGET_MISMATCH: connector did not confirm the bound tab")
     result._user_browser_tab = binding
     return binding
 
@@ -88,34 +132,6 @@ _OPTIONAL_URL_CURRENT_PAGE_TOOLS = frozenset(
         "user_browser_read_article",
     }
 )
-_CURRENT_PAGE_REFERENCE_RE = re.compile(
-    r"(?:"
-    r"当前(?:页|页面|网页|标签页|网站)"
-    r"|(?:这个|这一个|此|本)(?:页面|网页|标签页|网站)"
-    r"|(?:我的|我现在的)?浏览器(?:里|中|当前)(?:打开的)?(?:页面|网页|标签页)?"
-    r"|我(?:现在|正在|刚刚|刚)?(?:打开|正在看|看|浏览)的(?:这个|那个)?(?:页面|网页|标签页|网站)"
-    r"|(?:我)?(?:已经|已)?登录(?:后(?:的)?|着|的)?(?:页面|网页|网站)"
-    r"|(?:这篇|当前|这个)公众号(?:文章|页面)?"
-    r"|current\s+(?:browser\s+)?(?:page|tab)"
-    r"|this\s+(?:browser\s+)?(?:page|tab|website|site)\b"
-    r"|(?:page|tab)\s+i(?:'|’)m\s+(?:currently\s+)?(?:viewing|on)"
-    r"|(?:page|tab)\s+i\s+have\s+open"
-    r")",
-    re.IGNORECASE,
-)
-_CONNECTOR_CONTEXT_RE = re.compile(
-    r"(?:"
-    r"真实浏览器|浏览器连接器|浏览器插件"
-    r"|登录态|已经登录|已登录|登录后的?"
-    r"|(?:当前|我的|现有|已有|保留|使用|依赖).{0,8}cookie"
-    r"|cookie.{0,8}(?:登录|会话|状态)"
-    r"|内网(?:页面|网站|系统|地址|链接|数据|后台)|公司内部网站"
-    r"|公众号(?:文章|页面|链接)"
-    r"|\bbrowser\s+connector\b|\breal\s+browser\b|\blogged[\s-]?in\b"
-    r"|\b(?:existing|current|my)\s+cookies?\b|\bintranet\s+(?:page|site|system)\b"
-    r")",
-    re.IGNORECASE,
-)
 _FORM_INTERACTION_RE = re.compile(
     r"(?:填表|填写|填好|填完|录入|表单|字段|\bfill(?:ing)?\b|\bform\b|\binput\b)",
     re.IGNORECASE,
@@ -130,25 +146,6 @@ _HUMAN_REVIEW_RE = re.compile(
     r"\b(?:review|inspect|verify|confirm|click|submit|take\s+over)\b"
     r"|\bhand(?:\s|-)?off\b"
     r")",
-    re.IGNORECASE,
-)
-_BROWSER_CONTINUATION_RE = re.compile(
-    r"^\s*(?:请)?(?:"
-    r"(?:继续|接着)(?:(?:帮我|给我)?(?:看|看看|往下看|分析|对比|总结|解读))?"
-    r"|(?:帮我|给我)?(?:看看|看一下)"
-    r"|往下看"
-    r"|再往下"
-    r"|下一页"
-    r"|翻页"
-    r"|展开(?:一下)?"
-    r"|再看(?:一下)?"
-    r"|继续对比(?:一下)?"
-    r"|(?:现在)?提交(?:吧|表单)?"
-    r"|确认提交"
-    r"|continue"
-    r"|keep\s+going"
-    r"|next\s+page"
-    r")(?:一下|下)?(?:吧|呢|好吗|可以吗)?\s*[。.!！?？]?\s*$",
     re.IGNORECASE,
 )
 _CLICK_REQUEST_RE = re.compile(
@@ -167,12 +164,6 @@ _CLICK_WITHHELD_RE = re.compile(
     r".{0,32}\b(?:click|clicking|double[- ]click)\b",
     re.IGNORECASE,
 )
-_CURRENT_PAGE_INTENT_ERROR = (
-    "CURRENT_PAGE_INTENT_REQUIRED: the latest user request does not explicitly "
-    "refer to the current browser page or continue a recent successful browser "
-    "interaction. Do not inspect the user's active tab. Answer directly, use "
-    "web_search, or use a URL-based browser tool instead."
-)
 _HUMAN_FINAL_ACTION_REQUIRED_ERROR = (
     "HUMAN_FINAL_ACTION_REQUIRED: the user asked to review, take over, or "
     "perform the final click themselves. Fill the visible real-browser form, "
@@ -183,20 +174,6 @@ _HUMAN_FINAL_ACTION_REQUIRED_ERROR = (
 def _has_url(arguments: dict[str, Any]) -> bool:
     url = arguments.get("url")
     return isinstance(url, str) and bool(url.strip())
-
-
-def has_explicit_current_page_intent(user_text: str | None) -> bool:
-    """Return whether the user explicitly refers to their current browser page."""
-    if not user_text or not user_text.strip():
-        return False
-    return _CURRENT_PAGE_REFERENCE_RE.search(user_text.strip()) is not None
-
-
-def is_browser_continuation(user_text: str | None) -> bool:
-    """Return whether a short request continues the immediately prior browser task."""
-    if not user_text or not user_text.strip():
-        return False
-    return _BROWSER_CONTINUATION_RE.fullmatch(user_text.strip()) is not None
 
 
 def has_human_browser_handoff_intent(user_text: str | None) -> bool:
@@ -221,28 +198,45 @@ def has_human_browser_handoff_intent(user_text: str | None) -> bool:
     )
 
 
-def _previous_turn(messages: Sequence[Message]) -> Sequence[Message]:
-    # Refused supplements do not start a new task or sever the current browser continuation.
-    user_indices = [index for index, message in enumerate(messages)
-                    if message.is_user_request]
-    return messages[user_indices[-2] + 1 : user_indices[-1]] if len(user_indices) >= 2 else ()
+def _legacy_repl_user_page(data: dict[str, Any]) -> bool:
+    """Old REPL cells persisted operations even when the connector had no identity."""
+    result = data.get("result")
+    raw_output = result.get("rawOutput") if isinstance(result, dict) else None
+    operations = raw_output.get("operations") if isinstance(raw_output, dict) else None
+    return isinstance(operations, list) and any(
+        isinstance(operation, dict) and operation.get("success") is True
+        and isinstance(operation.get("tool"), str) and operation["tool"] in _PAGE_RESULT_TOOLS
+        for operation in operations
+    )
 
 
-def has_recent_successful_browser_context(messages: Sequence[Message]) -> bool:
-    """Honor successful legacy tool messages and host-attested REPL operations."""
-    for message in reversed(_previous_turn(messages)):
-        if message.role == "tool" and message.user_browser_tab:
-            return True
-        if (
-            message.role != "tool"
-            or (message.name or "") not in _BROWSER_CONTEXT_TOOLS
-        ):
+def _latest_user_browser_context(messages: Sequence[Message]) -> tuple[str | None, bool]:
+    """Recover only runtime-owned bindings, independently of the user's wording."""
+    for message in reversed(messages):
+        if message.role != "tool":
+            continue
+        # Empty marks a completed operation whose connector supplied no identity.
+        # It must not resurrect an older page after a URL open or explicit rebind.
+        if message.user_browser_tab is not None:
+            return message.user_browser_tab or None, True
+        if message.name not in _PAGE_RESULT_TOOLS | {"user_browser_session_call"}:
             continue
         content = message.content if isinstance(message.content, str) else str(message.content)
         if content.lstrip().startswith("Error:"):
             continue
-        return True
-    return False
+        try:
+            payload = json.loads(content)
+        except (TypeError, ValueError):
+            payload = None
+        if isinstance(payload, dict) and payload.get("ok") is False:
+            continue
+        if message.name == "user_browser_session_call" and (
+            not isinstance(payload, dict) or payload.get("action") not in _PAGE_RESULT_ACTIONS
+        ):
+            continue
+        # Legacy history can prove that a page was used, not which tab it was.
+        return None, True
+    return None, False
 
 
 def _latest_user_text(messages: Sequence[Message]) -> str:
@@ -259,67 +253,167 @@ def _latest_user_text(messages: Sequence[Message]) -> str:
     return ""
 
 
-@dataclass(frozen=True, slots=True)
-class BrowserToolIntentPolicy:
-    """Guard tools that access the user's active browser tab."""
+_PAGE_OBSERVATION_TOOLS = frozenset({
+    "user_browser_read_current_page", "user_browser_snapshot",
+    "user_browser_read_page", "user_browser_read_article",
+})
+_PAGE_RESULT_TOOLS = _PAGE_OBSERVATION_TOOLS | frozenset({
+    "user_browser_open_tab_and_read", "user_browser_extract_structured_data",
+    "user_browser_click", "user_browser_fill", "user_browser_submit",
+})
+_CURRENT_READ_ACTIONS = frozenset({"read_page", "read_article", "read_current_page"})
+_PAGE_RESULT_ACTIONS = _CURRENT_READ_ACTIONS | {"open_url", "extract_structured_data"}
 
+
+def browser_target_parameters(tool_name: str, parameters: dict[str, Any]) -> dict[str, Any]:
+    """Expose an Agent-local target selector; never extend the Gateway wire schema."""
+    if tool_name not in _PAGE_OBSERVATION_TOOLS | {"user_browser_session_call"}:
+        return parameters
+    public = copy.deepcopy(parameters)
+    public.setdefault("properties", {})["page_target"] = {
+        "type": "string", "enum": ["bound", "current"], "default": "bound",
+        "description": (
+            "For a current-page read or snapshot, bound (default) keeps this session's "
+            "last observed user-browser tab; on first use it observes the active tab. "
+            "Use current only when the user explicitly selects the currently active tab "
+            "as a new target, including after a tab change. It takes a fresh observation, "
+            "does not grant permission, and must not be used to bypass a failed binding "
+            "or silently retarget a follow-up. Do not combine current with a URL."
+        ),
+    }
+    return public
+
+
+def _current_page_call(tool_name: str, arguments: dict[str, Any]) -> bool:
+    if tool_name in _CURRENT_PAGE_ONLY_TOOLS:
+        return True
+    if tool_name in _OPTIONAL_URL_CURRENT_PAGE_TOOLS:
+        return not _has_url(arguments)
+    return (tool_name == "user_browser_session_call"
+            and arguments.get("action") in _CURRENT_READ_ACTIONS
+            and not _has_url(arguments.get("args") or {}))
+
+
+@dataclass(slots=True)
+class BrowserToolIntentPolicy:
+    """Bind model-selected operations to session-owned pages, not phrase matches."""
+
+    # Retained for callers of the former policy API; wording no longer gates tools.
     allow_current_page: bool
     human_handoff: bool
     managed_browser_click_requested: bool = False
+    # Legacy field name: now means a page was observed, regardless of wording.
     implicit_continuation: bool = False
     continued_tab: str | None = None
+    history_reader: Callable | None = field(default=None, repr=False)
+    _history_restored: bool = field(default=False, init=False, repr=False)
+    _history_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+    _target_invalidators: set[Callable[[], None]] = field(default_factory=set, init=False, repr=False)
+
+    def add_target_invalidator(self, invalidate: Callable[[], None]) -> None:
+        self._target_invalidators.add(invalidate)
+
+    def _read_history_context(self) -> tuple[str | None, bool]:
+        for _, message, data in self.history_reader():
+            if (message.role == "tool" and message.name == "browser_repl_js"
+                    and message.user_browser_tab is None and _legacy_repl_user_page(data)):
+                return None, True
+            binding, observed = _latest_user_browser_context((message,))
+            if observed:
+                return binding, observed
+        return None, False
+
+    async def restore_context(self) -> None:
+        """Restore on first user-browser use, not on the ordinary chat path."""
+        if self.history_reader is None or self._history_restored:
+            return
+        async with self._history_lock:
+            if self._history_restored:
+                return
+            try:
+                # Consume the lazy history in the worker, not on the shared event loop.
+                binding, observed = await asyncio.to_thread(self._read_history_context)
+            except (OSError, ValueError):
+                # An unavailable source cannot turn a prior page into first use.
+                # Only bound operations degrade; explicit new observations remain usable.
+                binding, observed = None, True
+            self.continued_tab, self.implicit_continuation = binding, observed
+            self._history_restored = True
 
     def prepare_call(self, tool_name: str, arguments: dict[str, Any], parameters: dict) -> tuple[dict, str | None]:
-        """Bind implicit current-page calls before either interface dispatches."""
+        """Default to the bound page; a new active target requires an observation."""
         if issue := self.tool_call_error(tool_name, arguments):
             raise ValueError(issue)
-        if not self.implicit_continuation or not tool_name.startswith("user_browser_"):
+        if not tool_name.startswith("user_browser_"):
             return arguments, None
+        selection = arguments.get("page_target", "bound")
+        if not isinstance(selection, str) or selection not in {"bound", "current"}:
+            raise ValueError("INVALID_BROWSER_TARGET: page_target must be bound or current")
+        cleaned = {key: value for key, value in arguments.items() if key != "page_target"}
         nested = tool_name == "user_browser_session_call"
-        target = arguments.get("args", {}) if nested else arguments
-        action = arguments.get("action") if nested else None
-        current = (tool_name in _CURRENT_PAGE_ONLY_TOOLS
-                   or (tool_name in _OPTIONAL_URL_CURRENT_PAGE_TOOLS and not _has_url(arguments))
-                   or (nested and action in {"read_page", "read_article", "read_current_page"}
-                       and (not isinstance(target, dict) or not _has_url(target))))
-        if not current:
-            return arguments, None  # URL work and cached sections do not inspect the current page.
+        target = cleaned.get("args") if nested else cleaned
+        if nested and target is None:
+            target = {}
+        if not isinstance(target, dict):
+            raise ValueError("INVALID_BROWSER_TARGET: browser args must be an object")
+        current = _current_page_call(tool_name, cleaned)
+        if selection == "current":
+            observation = (tool_name in _PAGE_OBSERVATION_TOOLS or
+                           (nested and cleaned.get("action") in _CURRENT_READ_ACTIONS))
+            if not current or not observation:
+                raise ValueError("INVALID_BROWSER_TARGET: current selects only a fresh current-page read or snapshot")
+            target = {key: value for key, value in target.items() if key != "expected_tab"}
+            return ({**cleaned, "args": target} if nested else target), None
+        if not current or not self.implicit_continuation:
+            return cleaned, None
         properties = parameters.get("properties", {})
         if nested:
             properties = properties.get("args", {}).get("properties", {})
-        if (not isinstance(target, dict) or not self.continued_tab
-                or "expected_tab" not in properties):
-            raise ValueError("CURRENT_PAGE_INTENT_REQUIRED: cannot bind this operation to the previous tab. "
-                             "Ask the user to confirm the current page.")
+        if not self.continued_tab or "expected_tab" not in properties:
+            raise ValueError(
+                "BROWSER_TARGET_UNAVAILABLE: the previous user-browser page has no usable binding. "
+                "Do not silently inspect another active tab. If the user selects the active page "
+                "as a new target, use a read or snapshot with page_target=current."
+            )
         guarded = {**target, "expected_tab": self.continued_tab}
-        return ({**arguments, "args": guarded} if nested else guarded), self.continued_tab
+        return ({**cleaned, "args": guarded} if nested else guarded), self.continued_tab
+
+    def record_result(self, result: ToolResult, tool_name: str, arguments: dict, expected: str | None,
+                      *, reselected: bool = False) -> str | None:
+        binding = user_tab_receipt(result, tool_name, expected)
+        page_operation = tool_name in _PAGE_RESULT_TOOLS or (
+            tool_name == "user_browser_session_call" and arguments.get("action") in _PAGE_RESULT_ACTIONS
+        )
+        if binding or page_operation:
+            try:
+                payload = json.loads(result.content)
+            except (TypeError, ValueError):
+                payload = None
+            if isinstance(payload, dict) and payload.get("ok") is False:
+                return None
+            target = arguments.get("args", {}) if tool_name == "user_browser_session_call" else arguments
+            selected_url = page_operation and isinstance(target, dict) and _has_url(target)
+            changed = (reselected or selected_url or not self.implicit_continuation
+                       or self.continued_tab != (binding or None))
+            self.continued_tab = binding or None
+            self.implicit_continuation = True
+            result._user_browser_tab = binding or ""
+            if changed:
+                for invalidate in self._target_invalidators:
+                    invalidate()
+        return result._user_browser_tab
 
     @classmethod
-    def for_turn(
-        cls,
-        *,
-        current_turn_text: str | None,
-        messages: Sequence[Message],
-    ) -> "BrowserToolIntentPolicy":
+    def for_turn(cls, *, current_turn_text: str | None, messages: Sequence[Message],
+                 history_reader: Callable | None = None) -> "BrowserToolIntentPolicy":
         user_text = current_turn_text if current_turn_text is not None else _latest_user_text(messages)
-        human_handoff = has_human_browser_handoff_intent(user_text)
-        implicit = is_browser_continuation(user_text)
-        continued_tab = next((m.user_browser_tab for m in reversed(_previous_turn(messages))
-                              if m.role == "tool" and m.user_browser_tab), None) if implicit else None
-        allow_current_page = (
-            has_explicit_current_page_intent(user_text)
-            or human_handoff
-            or _CONNECTOR_CONTEXT_RE.search(user_text or "") is not None
-            or (
-                implicit
-                and has_recent_successful_browser_context(messages)
-            )
-        )
+        binding, observed = _latest_user_browser_context(messages)
         return cls(
-            allow_current_page=allow_current_page,
-            human_handoff=human_handoff,
-            implicit_continuation=implicit,
-            continued_tab=continued_tab,
+            allow_current_page=True,
+            human_handoff=has_human_browser_handoff_intent(user_text),
+            implicit_continuation=observed,
+            continued_tab=binding,
+            history_reader=history_reader,
             managed_browser_click_requested=any(
                 _CLICK_REQUEST_RE.search(clause) and not _CLICK_WITHHELD_RE.search(clause)
                 for clause in re.split(r"[\n，。！？；,;!?]|\.\s+", user_text or "")
@@ -327,39 +421,13 @@ class BrowserToolIntentPolicy:
         )
 
     def is_tool_visible(self, tool_name: str) -> bool:
-        """Hide active-tab tools unless the current turn explicitly needs them."""
-        if not self.allow_current_page and tool_name in _CURRENT_PAGE_ONLY_TOOLS:
-            return False
-        if self.human_handoff and tool_name == "user_browser_submit":
-            return False
-        return True
+        """Capability/permission exposure is separate from natural-language routing."""
+        return not (self.human_handoff and tool_name == "user_browser_submit")
 
-    def tool_call_error(
-        self,
-        tool_name: str,
-        arguments: dict[str, Any],
-    ) -> str | None:
-        """Return an internal denial reason for a disallowed active-tab call."""
-        if self.human_handoff and tool_name == "user_browser_submit":
+    def tool_call_error(self, tool_name: str, arguments: dict[str, Any]) -> str | None:
+        if self.human_handoff and (
+            tool_name == "user_browser_submit" or
+            (tool_name == "user_browser_session_call" and arguments.get("action") == "submit")
+        ):
             return _HUMAN_FINAL_ACTION_REQUIRED_ERROR
-        if self.allow_current_page:
-            return None
-        if tool_name in _CURRENT_PAGE_ONLY_TOOLS:
-            return _CURRENT_PAGE_INTENT_ERROR
-        if tool_name in _OPTIONAL_URL_CURRENT_PAGE_TOOLS and not _has_url(arguments):
-            return _CURRENT_PAGE_INTENT_ERROR
-        if tool_name == "user_browser_session_call":
-            action = str(arguments.get("action") or "")
-            nested_args = arguments.get("args")
-            if (
-                action in {"read_page", "read_article"}
-                and not isinstance(nested_args, dict)
-            ):
-                return _CURRENT_PAGE_INTENT_ERROR
-            if (
-                action in {"read_page", "read_article"}
-                and isinstance(nested_args, dict)
-                and not _has_url(nested_args)
-            ):
-                return _CURRENT_PAGE_INTENT_ERROR
         return None

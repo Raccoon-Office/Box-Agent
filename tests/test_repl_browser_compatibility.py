@@ -12,6 +12,7 @@ from box_agent.plugins.repl.runtime import Realm
 from box_agent.plugins.repl.browser import BrowserBackend
 from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
 from box_agent.tools.base import ToolInvocationContext, ToolResult
+from box_agent.tools.browser_intent import BrowserToolIntentPolicy
 from box_agent.tools.browser_runtime_scope import (
     current_browser_host_binding,
     current_browser_session_key,
@@ -190,7 +191,12 @@ async def test_parent_repl_preserves_parallel_child_browsers_and_cleanup(tmp_pat
         assert runtime.agent is agent
         assert current_browser_session_key() == "parent-session"
         release[urls[2]].set()
-        realm = Realm(cell={"cancelled": threading.Event(), "context": ToolInvocationContext(), "receipts": []})
+        realm = Realm(cell={
+            "cancelled": threading.Event(), "context": ToolInvocationContext(), "receipts": [],
+            "browser_policy": BrowserToolIntentPolicy.for_turn(
+                current_turn_text=runtime.turn_text, messages=agent.messages,
+            ),
+        })
         result, _ = await runtime._invoke(realm, navigate.name, {"url": urls[2]}, time.monotonic() + 5, None)
         assert result.success and observations[urls[2]] == ("parent-session", "synthetic-host-turn")
         assert "parent-session" not in closed

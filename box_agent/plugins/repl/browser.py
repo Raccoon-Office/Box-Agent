@@ -143,6 +143,7 @@ class BrowserBackend:
         self.refs: dict[str, tuple[str, str]] = {}
         self.generation: tuple | None = None
         self.current_dialog: tuple | None = None
+        self.user_tab_binding: str | None = None
 
     def invalidate(self):
         self.refs.clear()
@@ -157,6 +158,7 @@ class BrowserBackend:
         self.stable_context = None
         self.tab_inventory = None
         self.current_dialog = None
+        self.user_tab_binding = None
 
     def _page_identity(self, handle):
         if handle is None or handle == self.handle:
@@ -169,6 +171,8 @@ class BrowserBackend:
     def _call(self, operation, args, deadline, *, expected=None, handle=None):
         identity = self._page_identity(handle)
         kwargs = {"expected_page": identity} if identity is not None else {}
+        if self.mode == "user" and handle is not None and self.user_tab_binding is not None:
+            kwargs["expected_user_tab"] = self.user_tab_binding
         result, generation = self.invoke(f"{self.mode}_browser_{operation}", args, deadline, expected, **kwargs)
         if self.generation is not None and generation != self.generation:
             self.invalidate()
@@ -181,6 +185,12 @@ class BrowserBackend:
         if not result.success or result.permission_request:
             self.invalidate()
             raise ValueError(result.error or "PermissionRequired: stop and obtain host authorization; do not replay the cell")
+        if self.mode == "user" and result._user_browser_tab is not None:
+            binding = result._user_browser_tab or None
+            if binding != self.user_tab_binding:
+                self.invalidate()
+                self.handle = uuid.uuid4().hex
+            self.user_tab_binding = binding
         try:
             payload = json.loads(result.content)
         except (ValueError, TypeError):
@@ -190,9 +200,9 @@ class BrowserBackend:
             raise ValueError(json.dumps(payload, ensure_ascii=False))
         return result, payload
 
-    def _user_page(self, operation, args, deadline):
+    def _user_page(self, operation, args, deadline, *, handle=None):
         self.invalidate()
-        _, payload = self._call(operation, args, deadline)
+        _, payload = self._call(operation, args, deadline, handle=handle)
         if (not isinstance(payload, dict) or payload.get("ok") is not True
                 or payload.get("source") != "browser_connector"
                 or not isinstance(payload.get("data"), dict)):
@@ -464,7 +474,8 @@ class BrowserBackend:
             return self._user_page("open_tab_and_read", {"url": args.get("url")}, deadline)
         target = args.get("targetId")
         if method == "browser.getTab" and target == "current":
-            return {"handle": self.handle, **self._observe(deadline)}
+            observation = self._observe(deadline)
+            return {"handle": self.handle, **observation}
         if method in {"browser.listTabs", "browser.newTab", "browser.getTab"}:
             if self.mode != "managed":
                 raise ValueError("UnsupportedCapability: user browser only supports getTab('current')")
@@ -518,7 +529,7 @@ class BrowserBackend:
         if self.mode == "user" and method == "browser.readText":
             if args:
                 raise ValueError("InvalidArguments: readText takes no arguments")
-            return self._user_page("read_current_page", {}, deadline)
+            return self._user_page("read_current_page", {}, deadline, handle=handle)
         if method in {"browser.getScreenshot", "browser.getStateAndScreenshot"}:
             if self.mode != "managed":
                 raise ValueError("UnsupportedCapability: user screenshots are not exposed by Gateway")

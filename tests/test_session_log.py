@@ -26,6 +26,52 @@ from box_agent.session_log import (
 )
 
 
+@pytest.mark.parametrize("scenario", ["plain", "format1", "format2", "derived", "revision", "reset"])
+def test_history_iterator_preserves_effective_original_messages(tmp_path, scenario):
+    from tests.test_session_log_compaction_plan import make_plan
+
+    log = SessionLog.create(tmp_path, session_id="history-iterator", cwd=tmp_path)
+    messages = [Message(role="user", content="question"),
+                Message(role="tool", name="read", tool_call_id="original", content="original")]
+    try:
+        records = log.append_unlogged_messages(messages, turn=1, step=1)
+        expected = list(messages)
+        if scenario == "format1":
+            head = Message(role="user", source="runtime", content="summary")
+            log.append("compaction/start", {})
+            log.append("compaction/summary", {"message": head.model_dump()})
+            log.replace_surface([head, *messages], turn=1, step=2)
+            # Even an unfinished old compaction must not expose its copied messages.
+        elif scenario == "format2":
+            log.append("compaction/start", {"format": 2})
+            log.commit_compaction(make_plan(messages, cut_index=2, cut_seq=messages[-1]._surface_seq),
+                                  turn=1, step=2)
+        elif scenario == "derived":
+            log.replace_surface_message(1, messages[-1].model_copy(update={"content": "preview"}),
+                                        turn=1, step=2, edit={"reason": "tool_result_budget"})
+        elif scenario == "revision":
+            discarded = Message(role="tool", name="read", tool_call_id="discarded", content="discarded")
+            log.append_unlogged_messages([*messages, discarded], turn=2, step=1)
+            log.append("history/revise", {
+                "revision_id": "edited", "previous_revision_id": "initial", "turn_id": "edited-turn",
+                "restore_through_seq": records[-1]["seq"],
+            })
+        elif scenario == "reset":
+            log.reset_surface(reason="new conversation")
+            expected = [Message(role="user", content="fresh"),
+                        Message(role="tool", name="read", tool_call_id="fresh", content="fresh")]
+            log.append_unlogged_messages(expected, turn=2, step=1)
+        history = log.history_messages()
+        assert [message for _, message, _ in history] == expected
+        reverse_tools = list(log.iter_history_messages(reverse=True, roles={"tool"}))
+        assert reverse_tools == [entry for entry in reversed(history) if entry[1].role == "tool"]
+        reverse_tools[0][1].content = "changed by reader"
+        reverse_tools[0][2]["message"]["content"] = "changed metadata"
+        assert [message for _, message, _ in log.history_messages()] == expected
+    finally:
+        log.close()
+
+
 @pytest.mark.parametrize("failure_phase", ["before", "after"])
 def test_failed_stream_close_retains_writer_until_explicit_retry(tmp_path, failure_phase):
     log = SessionLog.create(tmp_path, session_id="retry-close", cwd=tmp_path)

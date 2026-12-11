@@ -284,8 +284,13 @@ nonzero viewport, scroll, observe and use the new ref before the next click.
 """ if mode == "managed" else """
 For active-tab work, bind `browser.getTab('current')`. Use `tab.getState()` for
 a snapshot and `tab.fill(ref, text)` for an editable field. Use
-`await tab.click(ref)` without click options in user mode. Rebind the active
-tab and verify page identity after navigation or a focus change.
+`await tab.click(ref)` without click options in user mode. User-page operations
+keep the session's connector-attested target; a focus change must not retarget
+the existing Tab. If the user selects a different active page, discover
+`user_browser_snapshot` with exact tool_names and invoke its returned schema
+with `page_target: "current"`, then rebind with `browser.getTab('current')` and
+use fresh refs. This selects a target, not permission. Do not use it to bypass
+a binding failure when the user is continuing work on the previous page.
 When asked to open a URL, use `await browser.openAndRead(url);` directly on the user browser.
 It opens a new active tab and returns its Gateway extraction in one call. Use the returned
 URL, title and body directly. This result does not assign `tab`. If the user also requested an authorized interaction, run only `tab = await browser.getTab('current');` in the next cell. Check the URL and title in that snapshot. If they match the intended page, use the target's fresh ref in the following cell; otherwise stop and ask. The compatibility method `tab.goto(url)` also opens
@@ -296,7 +301,7 @@ URL and title first. If they differ, stop and ask before reading the body.
 For the current page's article or body, use `await tab.readText();` in a new cell
 after binding `tab = await browser.getTab('current');`. It takes no arguments
 and displays and returns the Gateway extraction. Check its `url` and `title`
-before using the content because the current handle follows the active tab.
+before using the content; the runtime checks the bound tab before dispatch.
 `mode: 'full'` provides `content`. If the Gateway returns `mode: 'chunked'`,
 only the outline and available summary hint are shown. Report any partial
 coverage indicated by `truncated` or `qualityWarning`. If the connector is

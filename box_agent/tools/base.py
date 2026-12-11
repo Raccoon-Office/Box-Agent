@@ -159,6 +159,21 @@ def current_parallel_tool_window() -> ParallelToolWindow | None:
     return _parallel_tool_window.get()
 
 
+@dataclass(slots=True)
+class ToolInterruptionReceipt:
+    """Latest completed steps, copied into an interrupted invocation's result."""
+
+    result: ToolResult | None = None
+
+    def capture(self, interrupted: ToolResult) -> ToolResult:
+        if self.result is None:
+            return interrupted
+        return self.result.model_copy(deep=True, update={
+            "success": False, "content": interrupted.content, "error": interrupted.error,
+            "permission_request": None,
+        })
+
+
 @dataclass(frozen=True, slots=True)
 class ToolInvocationContext:
     """Optional runtime context hidden behind the tool invocation interface."""
@@ -176,6 +191,7 @@ class ToolInvocationContext:
     parallel_window: ParallelToolWindow | None = None
     managed_browser_click_requested: bool = False
     browser_qa_budget: ToolBudgetState | None = None
+    interruption_receipt: ToolInterruptionReceipt | None = None
 
 
 class Tool:

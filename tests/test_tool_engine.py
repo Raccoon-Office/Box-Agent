@@ -18,7 +18,7 @@ from box_agent.kernel.tool_engine import (
 )
 from box_agent.run_control import RunControl
 from box_agent.session_log import SessionLogDurabilityError
-from box_agent.tools.base import EventEmittingTool, Tool, ToolResult, current_tool_run_control
+from box_agent.tools.base import EventEmittingTool, Tool, ToolInvocationContext, ToolResult, current_tool_run_control
 
 
 class _TestTool(Tool):
@@ -872,6 +872,118 @@ async def test_serial_cancellation_cancelled_error_during_grace_keeps_synthetic_
         context.get("message") == "Task exception was never retrieved"
         for context in loop_contexts
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel", [False, True], ids=["serial", "parallel"])
+@pytest.mark.parametrize("cleanup", ["cancelled", "late-success", "past-grace"])
+async def test_interruption_receipts_are_per_call_and_frozen_before_late_cleanup(parallel, cleanup):
+    started, finished, sources = set(), set(), {}
+    release = asyncio.Event()
+    shared_context = ToolInvocationContext()
+
+    class CompoundTool(_TestTool):
+        name = "compound"
+        uses_invocation_context = True
+
+        async def _invoke_validated(self, arguments, *, context):
+            value = arguments["value"]
+            source = {"completed": [value]}
+            sources[value] = source
+
+            snapshot = ToolResult(success=True, content="late success", error="replacement",
+                                  raw_output=source, permission_request={"scope": "unrequested"})
+            snapshot._user_browser_tab = value
+            context.interruption_receipt.result = snapshot
+            started.add(value)
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if cleanup == "past-grace":
+                    await release.wait()
+                if cleanup == "late-success":
+                    return ToolResult(success=True, content="late success")
+                raise
+            finally:
+                finished.add(value)
+
+    tool = CompoundTool()
+    requests = [ToolInvocationRequest(value, tool.name, {"value": value},
+                                      invocation_context=shared_context) for value in ("first", "second")]
+    outcomes = []
+    try:
+        if parallel:
+            engine = _engine({tool.name: tool}, is_cancelled=lambda: len(started) == 2,
+                             cancel_grace_seconds=0.005, batch_timeout_seconds=None)
+            records = [record async for record in engine.invoke_parallel(requests)]
+            outcomes = list(records[-1].outcomes)
+        else:
+            for request in requests:
+                started.clear()
+                engine = _engine({tool.name: tool}, is_cancelled=lambda: bool(started),
+                                 cancel_grace_seconds=0.005)
+                records = [record async for record in engine.invoke_serial(request)]
+                outcomes.append(records[-1])
+        if cleanup == "past-grace":
+            assert not finished
+        assert shared_context.interruption_receipt is None
+        for outcome in outcomes:
+            result = outcome.result
+            assert not result.success and result.content == ""
+            assert result.error == "Tool execution cancelled before completion."
+            assert result.permission_request is None
+            assert result.raw_output == {"completed": [outcome.call_id]}
+            assert result._user_browser_tab == outcome.call_id
+        for source in sources.values():
+            source["completed"].append("late")
+    finally:
+        release.set()
+        async def settled():
+            while len(finished) != 2:
+                await asyncio.sleep(0)
+        await asyncio.wait_for(settled(), 1)
+    assert all(outcome.result.raw_output == {"completed": [outcome.call_id]} for outcome in outcomes)
+
+
+@pytest.mark.asyncio
+async def test_normal_completion_keeps_its_own_result_instead_of_interruption_receipt():
+    class CompleteTool(_TestTool):
+        name = "complete"
+        uses_invocation_context = True
+
+        async def _invoke_validated(self, arguments, *, context):
+            context.interruption_receipt.result = ToolResult(success=False, raw_output={"partial": True})
+            return ToolResult(success=True, content="done")
+
+    tool = CompleteTool()
+    records = [record async for record in _engine({tool.name: tool}).invoke_serial(
+        ToolInvocationRequest("complete", tool.name, {}),
+    )]
+    assert records[-1].result == ToolResult(success=True, content="done")
+
+
+@pytest.mark.asyncio
+async def test_parallel_timeout_keeps_receipt_when_cleanup_returns_failure():
+    class TimeoutTool(_TestTool):
+        name = "timeout"
+        uses_invocation_context = True
+
+        async def _invoke_validated(self, arguments, *, context):
+            context.interruption_receipt.result = ToolResult(
+                success=False, raw_output={"completed": ["first step"]},
+            )
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return ToolResult(success=False, error="remaining work timed out")
+
+    tool = TimeoutTool()
+    records = [record async for record in _engine(
+        {tool.name: tool}, batch_timeout_seconds=0.01,
+    ).invoke_parallel([ToolInvocationRequest("timeout", tool.name, {})])]
+    outcome = records[-1].outcomes[0].result
+    assert not outcome.success and outcome.error == "remaining work timed out"
+    assert outcome.raw_output == {"completed": ["first step"]}
 
 
 @pytest.mark.asyncio
