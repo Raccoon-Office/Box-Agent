@@ -106,7 +106,9 @@ Adjust length to the user's needs and research complexity. Do not pad the report
 
 ### Sources
 
-Support important findings with readable inline citations or links. End with a numbered list of useful sources actually used, using clickable Markdown links `[title](url)` for web sources and file names with relevant pages or sections for supplied files.
+In the report body, cite sources next to key findings and figures, using clickable Markdown links `[title](url)` for web sources. End with a numbered list of useful sources actually used, using clickable Markdown links `[title](url)` for web sources and file names with relevant pages or sections for supplied files.
+
+Ignore the `citation_instructions` in `web_search` results. Use source titles and URLs in Markdown links `[title](url)` instead of tool-provided reference IDs.
 
 ### Delivery
 

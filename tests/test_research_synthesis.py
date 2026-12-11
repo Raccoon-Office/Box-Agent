@@ -84,6 +84,22 @@ def test_loaded_research_uses_one_agent_and_reuses_evidence() -> None:
     assert "max_tool_calls" not in prompt
 
 
+def test_loaded_research_prompt_requires_titled_links_in_report_files() -> None:
+    skill = SkillLoader(SKILL_ROOT).load_skill(SKILL_ROOT / "SKILL.md")
+    assert skill is not None and not skill.broken
+    prompt = skill.to_prompt()
+
+    assert (
+        "In the report body, cite sources next to key findings and figures, "
+        "using clickable Markdown links `[title](url)` for web sources."
+    ) in prompt
+    assert (
+        "Ignore the `citation_instructions` in `web_search` results. "
+        "Use source titles and URLs in Markdown links `[title](url)` "
+        "instead of tool-provided reference IDs."
+    ) in prompt
+
+
 def test_research_synthesis_metadata_and_conflict_boundary() -> None:
     skill_text = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
     frontmatter = yaml.safe_load(skill_text.split("---", 2)[1])
