@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import hashlib
+import logging
 import os
+import shutil
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
@@ -11,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .argument_limits import MAX_GENERATED_BODY_CHARS, RECOMMENDED_GENERATED_BODY_CHARS
-from .base import Tool, ToolInvocationContext, ToolResult
+from .base import Tool, ToolInvocationContext, ToolResult, check_tool_cancellation
 from .file_change_receipts import abefore_write, destination_lock, file_change_result
 from .file_tools import _resolve_from_active_root
 from .safety import backup_file, builtin_skill_write_error, validate_path_in_workspace
@@ -22,6 +27,7 @@ if TYPE_CHECKING:
 MAX_STAGED_FILE_BYTES = 10 * 1024 * 1024
 MAX_STAGED_FILE_CHUNKS = 2_048
 STAGING_MAX_AGE_SECONDS = 24 * 60 * 60
+_log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -31,6 +37,7 @@ class _StagedWrite:
     expected_chunks: int | None = None
     next_index: int = 0
     size_bytes: int = 0
+    source_version: tuple[int, int, str] | None = None
 
 
 class StagedFileWriteTool(Tool):
@@ -139,11 +146,11 @@ class StagedFileWriteTool(Tool):
     ) -> ToolResult:
         try:
             if action == "begin":
-                return self._begin(path, expected_chunks)
+                return await self._begin(path, expected_chunks)
             if action == "append_text":
                 return self._append_text(write_id, chunk_index, content)
             if action == "append_file":
-                return self._append_file(write_id, chunk_index, path)
+                return await self._append_file(write_id, chunk_index, path)
             if action == "commit":
                 return await self._commit(write_id, expected_chunks, expected_sha256)
             if action == "abort":
@@ -160,6 +167,9 @@ class StagedFileWriteTool(Tool):
         )
 
     def _permission_error(self, path: Path, capability: str) -> ToolResult | None:
+        from .attachment_versions import guard_unrestricted_tool
+        if error := guard_unrestricted_tool(self, path, write=capability == "filesystem.write"):
+            return ToolResult(success=False, error=error)
         if capability == "filesystem.write" and (error := builtin_skill_write_error(path, self._builtin_skills_dir)):
             return ToolResult(success=False, error=error)
         if self._perm:
@@ -180,7 +190,7 @@ class StagedFileWriteTool(Tool):
                 return ToolResult(success=False, error=error)
         return None
 
-    def _begin(
+    async def _begin(
         self,
         path: str | None,
         expected_chunks: int | None,
@@ -188,7 +198,7 @@ class StagedFileWriteTool(Tool):
         if not path:
             return ToolResult(success=False, error="begin requires path")
         target = self._resolve(path)
-        if error := self._permission_error(target, "filesystem.write"):
+        if error := await asyncio.to_thread(self._permission_error, target, "filesystem.write"):
             return error
         for active_write_id, active in self._writes.items():
             if active.target == target:
@@ -215,10 +225,12 @@ class StagedFileWriteTool(Tool):
         write_id = uuid.uuid4().hex
         temporary = self._staging_dir / f"{write_id}.part"
         temporary.write_bytes(b"")
+        from .attachment_versions import attachment_baseline
         self._writes[write_id] = _StagedWrite(
             target=target,
             temporary=temporary,
             expected_chunks=expected_chunks,
+            source_version=attachment_baseline(self, target),
         )
         return ToolResult(
             success=True,
@@ -287,7 +299,7 @@ class StagedFileWriteTool(Tool):
             content.encode("utf-8"),
         )
 
-    def _append_file(
+    async def _append_file(
         self,
         write_id: str | None,
         chunk_index: int | None,
@@ -300,7 +312,7 @@ class StagedFileWriteTool(Tool):
         if not path:
             return ToolResult(success=False, error="append_file requires source path")
         source = self._resolve(path)
-        if error := self._permission_error(source, "filesystem.read"):
+        if error := await asyncio.to_thread(self._permission_error, source, "filesystem.read"):
             return error
         if not source.is_file():
             return ToolResult(success=False, error=f"Source file not found: {path}")
@@ -384,13 +396,24 @@ class StagedFileWriteTool(Tool):
                 success=False,
                 error=f"STAGED_FILE_HASH_MISMATCH: actual_sha256={digest}",
             )
-        if error := self._permission_error(state.target, "filesystem.write"):
+        if error := await asyncio.to_thread(self._permission_error, state.target, "filesystem.write"):
             return error
         before = await abefore_write(state.target)
         state.target.parent.mkdir(parents=True, exist_ok=True)
         if state.target.exists():
             backup_file(state.target)
-        os.replace(state.temporary, state.target)
+        if error := await asyncio.to_thread(self._permission_error, state.target, "filesystem.write"):
+            return error
+        from .attachment_versions import check_pinned_version
+        if error := await asyncio.to_thread(check_pinned_version, state.target, state.source_version):
+            return ToolResult(success=False, error=error)
+        check_tool_cancellation()
+        if error := await self._replace_target(state):
+            return error
+        from .attachment_versions import record_unrestricted_write
+        await asyncio.to_thread(record_unrestricted_write, self, state.target, digest)
+        if self._perm:
+            await asyncio.to_thread(self._perm.record_attachment_write, state.target, digest)
         self._writes.pop(resolved_write_id, None)
         result = ToolResult(
             success=True,
@@ -407,6 +430,60 @@ class StagedFileWriteTool(Tool):
 
         return file_change_result(result, self.workspace_dir.resolve(),
                                   state.target.parent.resolve() / state.target.name, before, digest)
+
+    async def _replace_target(self, state: _StagedWrite) -> ToolResult | None:
+        try:
+            os.replace(state.temporary, state.target)
+            return
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+        # An authorized original may be on a different drive from the workspace.
+        # Stage beside that exact target so the final replacement remains atomic.
+        stream = tempfile.NamedTemporaryFile(
+            prefix=f".{state.target.name}.box-agent-", suffix=".part",
+            dir=state.target.parent, delete=False,
+        )
+        local = Path(stream.name)
+
+        def copy_staged():
+            try:
+                with stream:
+                    with state.temporary.open("rb") as source:
+                        shutil.copyfileobj(source, stream)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            except BaseException:
+                local.unlink(missing_ok=True)
+                raise
+
+        # This worker can only write its private staging file, never the original.
+        # Cancellation leaves cleanup with the worker until copying has stopped.
+        copying = asyncio.create_task(asyncio.to_thread(copy_staged))
+        try:
+            await asyncio.shield(copying)
+        except asyncio.CancelledError:
+            def cleanup(done):
+                if not done.cancelled():
+                    done.exception()
+                local.unlink(missing_ok=True)
+            copying.add_done_callback(cleanup)
+            raise
+        try:
+            if error := await asyncio.to_thread(self._permission_error, state.target, "filesystem.write"):
+                return error
+            from .attachment_versions import check_pinned_version
+            if error := await asyncio.to_thread(check_pinned_version, state.target, state.source_version):
+                return ToolResult(success=False, error=error)
+            check_tool_cancellation()
+            os.replace(local, state.target)
+        finally:
+            local.unlink(missing_ok=True)
+        try:
+            state.temporary.unlink(missing_ok=True)
+        except OSError:
+            # The target is already committed; stale staging cleanup can retry.
+            _log.warning("staged_file_write/committed_staging_cleanup_failed", exc_info=True)
 
     def _abort(self, write_id: str | None) -> ToolResult:
         resolved = self._get_write(write_id)
