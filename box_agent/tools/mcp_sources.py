@@ -17,9 +17,14 @@ from .mcp_bootstrap import (
     MANAGED_SEARCH_DEFAULT_KEY,
     is_managed_search_default,
 )
+from .standard_plugin_projection import standard_plugin_resource
 
 
-McpOwner = Literal["system", "connector", "user"]
+McpOwner = Literal["system", "connector", "user", "standard-plugin"]
+# These names select first-party runtime behavior even in the absence of a config entry.
+_PLUGIN_RESERVED_NAMES = {
+    "playwright", "browser-gateway", "box-agent-web-extract", HOSTED_SEARCH_SERVER_NAME, "computer-use",
+}
 _CONNECTOR_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
@@ -61,15 +66,15 @@ def configured_mcp_sources(primary_path: str) -> tuple[McpConfigSource, ...]:
     system_path = os.environ.get("BOX_AGENT_SYSTEM_MCP_CONFIG_PATH", "").strip()
     connector_path = os.environ.get("BOX_AGENT_CONNECTOR_MCP_CONFIG_PATH", "").strip()
 
-    if not any((user_path, system_path, connector_path)):
-        return (McpConfigSource("user", Path(primary_path).expanduser()),)
-
     sources: list[McpConfigSource] = []
     if system_path:
         sources.append(McpConfigSource("system", Path(system_path).expanduser()))
     if connector_path:
         sources.append(McpConfigSource("connector", Path(connector_path).expanduser()))
     sources.append(McpConfigSource("user", Path(user_path or primary_path).expanduser()))
+    projected = standard_plugin_resource("mcp.json")
+    if projected is not None and all(s.path.resolve() != projected for s in sources):
+        sources.append(McpConfigSource("standard-plugin", projected))
     return tuple(sources)
 
 
@@ -114,6 +119,23 @@ def _copy_servers(raw_servers: object, source_label: str) -> dict[str, dict]:
     return servers
 
 
+def _valid_projected_stdio(name: str, config: dict) -> bool:
+    """Accept the host's bound stdio literals, not the user/connector config dialect."""
+    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", name)
+            or config.keys() - {"type", "command", "args", "env", "x-raccoon-standard-plugin"}
+            or config.get("type", "stdio") != "stdio"):
+        return False
+    command, args, env = config.get("command"), config.get("args", []), config.get("env", {})
+    if not isinstance(command, str) or not command.strip() or not isinstance(args, list) or not isinstance(env, dict):
+        return False
+    keys = {key.upper() for key in env}
+    if (len(keys) != len(env) or not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) for key in env)
+            or any(re.search(r"TOKEN|PASSWORD|SECRET|CREDENTIAL|AUTH|API_?KEY|PRIVATE_?KEY", key) for key in keys)):
+        return False
+    return all(isinstance(value, str) and not re.search(r"[\x00-\x1f\ud800-\udfff]", value)
+               for value in (command, *args, *env.values(), config.get("x-raccoon-standard-plugin", "")))
+
+
 def _server_identity(
     source: McpConfigSource,
     name: str,
@@ -137,8 +159,8 @@ def _server_identity(
             normalized_connector_id,
             normalized_connector_name,
         )
-    if source.owner == "system":
-        return f"system:{name}", None, None
+    if source.owner in {"system", "standard-plugin"}:
+        return f"{source.owner}:{name}", None, None
     return f"custom-mcp:{name}", None, None
 
 
@@ -182,7 +204,16 @@ def resolve_mcp_sources(
     explicit_disables: set[str] = set()
     for source in sources:
         managed_defaults: set[str] = set()
-        if source_server_overrides is not None and source.owner in source_server_overrides:
+        if source.owner == "standard-plugin":
+            if source.path != standard_plugin_resource("mcp.json"):
+                continue
+            try:
+                servers, _ = _read_servers(source)
+            except (OSError, ValueError, RecursionError):
+                conflicts.append("standard-plugin: unreadable projection")
+                continue
+            protected = {n.casefold() for n in (*resolved, *reserved_names, *_PLUGIN_RESERVED_NAMES)}
+        elif source_server_overrides is not None and source.owner in source_server_overrides:
             servers = _copy_servers(
                 source_server_overrides[source.owner],
                 str(source.path),
@@ -193,6 +224,14 @@ def resolve_mcp_sources(
             # Preserve user/system opt-outs even when a protected definition wins the name.
             if source.owner in {"user", "system"} and config.get("disabled") is True:
                 explicit_disables.add(name)
+            if source.owner == "standard-plugin":
+                if not _valid_projected_stdio(name, config):
+                    conflicts.append("standard-plugin: invalid stdio definition")
+                    continue
+                if name.casefold() in protected:
+                    conflicts.append(f"standard-plugin:{name} uses a protected server name")
+                    continue
+                protected.add(name.casefold())
             if source.owner == "user" and name in reserved_names:
                 conflicts.append(f"user:{name} uses a protected server name")
                 continue

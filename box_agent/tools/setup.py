@@ -84,6 +84,7 @@ from box_agent.tools.skill_scratch import SessionSkillScratch
 from box_agent.tools.mcp_config_tool import McpConfigTool
 from box_agent.tools.schedule_tool import CreateScheduledTaskTool
 from box_agent.tools.skill_tool import create_skill_tools
+from box_agent.tools.standard_plugin_projection import standard_plugin_resource
 from box_agent.tools.sub_agent_tool import SubAgentTool
 from box_agent.tools.todo_tool import TodoReadTool, TodoStore, TodoWriteTool
 from box_agent.tools.image_inspection_tool import ImageInspectionTool
@@ -455,6 +456,7 @@ async def initialize_base_tools(
                 *((directory, "builtin") for directory in bundled_gui_skill_dirs(builtin_dir)),
                 (builtin_dir, "builtin"),
             ]
+            projected_skills = standard_plugin_resource("skills")
             plugin_dir = host_plugin_skills_dir()
             if plugin_dir is not None:
                 # The host owns these methods; a same-name user file cannot make
@@ -470,7 +472,7 @@ async def initialize_base_tools(
             # skill catalog.
             if defer_skills:
                 skill_tools, skill_loader = create_skill_tools(
-                    sources=sources, defer_discovery=True
+                    sources=sources, defer_discovery=True, standard_plugin_skills=projected_skills,
                 )
                 if skill_tools:
                     tools.extend(skill_tools)
@@ -496,7 +498,9 @@ async def initialize_base_tools(
 
                 skill_task = asyncio.create_task(_discover(), name="skills-background-load")
             else:
-                skill_tools, skill_loader = create_skill_tools(sources=sources)
+                skill_tools, skill_loader = create_skill_tools(
+                    sources=sources, standard_plugin_skills=projected_skills,
+                )
                 if skill_tools:
                     tools.extend(skill_tools)
                     _out(
@@ -536,6 +540,7 @@ async def initialize_base_tools(
             if configured_mcp.is_absolute()
             else state_path('config/mcp.json')
         )
+        has_projection = standard_plugin_resource("mcp.json") is not None
         if host_mcp_config:
             if configured_box_agent_home() is not None:
                 bootstrap_target = state_path("config/mcp.json", bootstrap_target)
@@ -554,7 +559,7 @@ async def initialize_base_tools(
             ]
             mcp_config_path = (
                 bootstrap_target
-                if bootstrap_target.exists() or any(path.exists() for path in isolated_source_paths)
+                if has_projection or bootstrap_target.exists() or any(path.exists() for path in isolated_source_paths)
                 else None
             )
         else:
@@ -565,7 +570,7 @@ async def initialize_base_tools(
                 _out(f"{Colors.YELLOW}⚠️  {bootstrap.warning}{Colors.RESET}")
             mcp_config_path = (
                 bootstrap.path
-                if bootstrap.path.exists()
+                if has_projection or bootstrap.path.exists()
                 else Config.find_config_file(config.tools.mcp_config_path)
             )
         cua_service = register_cua_service(create_cua_service(config), mcp_config_path)

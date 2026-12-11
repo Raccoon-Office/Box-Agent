@@ -6158,6 +6158,17 @@ class BoxACPAgent:
             )
             return {"ok": removed}
         if method == "list_skills":
+            if "standardPluginLifecycle" in params:
+                version = params["standardPluginLifecycle"]
+                names = params.get("names")
+                if (type(version) is not int or version != 1 or not isinstance(names, list) or len(names) > 256
+                        or not all(isinstance(n, str) and 0 < len(n) <= 256 for n in names)):
+                    raise RequestError(-32602, "Invalid standard plugin catalog query")
+                if self._skill_loader is None or not self._config.tools.enable_mcp:
+                    return {"skills": []}  # No lifecycle capability on this target.
+                await self._ensure_skills_loaded()
+                claims = await asyncio.to_thread(self._skill_loader.standard_plugin_claims, names)
+                return {"standardPluginLifecycle": 1, "skills": claims}
             skills = self._skills_meta()
             if skills is None:
                 return {"skills": []}

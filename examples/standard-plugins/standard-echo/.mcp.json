@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "standard-echo": {
+      "command": "python",
+      "args": ["-I", "${PLUGIN_ROOT}/echo_server.py"]
+    }
+  }
+}

@@ -14,6 +14,7 @@ WEB_EXTRACT_MCP_ARG = "--web-extract-mcp"
 CUA_MCP_ARG = "--cua-mcp"
 CUA_NATIVE_ARG = "--cua-native"
 BOOTSTRAP_MCP_CONFIG_ARG = "--bootstrap-mcp-config"
+INSPECT_STANDARD_PLUGIN_ARG = "--inspect-standard-plugin"
 
 
 class _McpStdoutProxy:
@@ -54,6 +55,18 @@ def _preload_frozen_acp_schema() -> None:
 
 
 def main() -> None:
+    if sys.argv[1:2] == [INSPECT_STANDARD_PLUGIN_ARG]:
+        from box_agent.plugins.standard_package import inspect_standard_plugin
+
+        if len(sys.argv) != 3 or not sys.argv[2]:
+            raise SystemExit(f"Usage: {INSPECT_STANDARD_PLUGIN_ARG} <selected-directory>")
+        try:
+            plan = inspect_standard_plugin(sys.argv[2])
+        except (ValueError, OSError) as exc:
+            raise SystemExit(f"Invalid standard plugin: {exc}") from None
+        sys.stdout.buffer.write((json.dumps(plan, sort_keys=True) + "\n").encode("utf-8"))
+        return
+
     if sys.argv[1:] == ["--history-import-worker"]:
         from box_agent.session_import_worker import main as run_history_import
         run_history_import()

@@ -129,6 +129,7 @@ from .mcp_apps import (
 )
 from .mcp_tool_catalog import get_mcp_tool_catalog
 from .mcp_session import ClientSession, ReplyBodyLost, RequestNotSent, SessionRejected, preserve_tool_outcome_at_deadline
+from .standard_plugin_projection import standard_plugin_resource
 from .mcp_sources import (
     McpConfigSource,
     ResolvedMcpServer,
@@ -2939,6 +2940,10 @@ def get_mcp_status() -> list[dict]:
             "error": s.error,
             "authStatus": s.auth_status,
         }
+        # Preserve historical rows for existing clients, but distinguish a completed
+        # revocation from a disabled definition which still owns the server name.
+        if s.state == "disabled" and s.name not in _mcp_server_definitions:
+            entry["definitionRemoved"] = True
         if s.name == PLAYWRIGHT_SERVER_NAME and browser is not None:
             entry["browser"] = browser
         statuses.append(entry)
@@ -3142,23 +3147,18 @@ def _build_connection(definition: ResolvedMcpServer) -> "MCPServerConnection":
     server_config = _materialize_server_config(definition)
     conn_type = _effective_connection_type(definition.name, server_config)
     url = server_config.get("url")
-    configured_headers = server_config.get("headers", {})
-    auth = _dynamic_bearer_auth_for_url(
-        url=url,
-        headers=configured_headers,
-        auth_file=_mcp_auth_file,
-        auth_token=_mcp_auth_token,
-    )
-    connection_headers = (
-        configured_headers
-        if auth is not None
-        else request_auth_headers(
-            auth_file=_mcp_auth_file,
-            explicit_token=_mcp_auth_token,
-            existing=configured_headers,
-            url=url,
+    auth = None
+    connection_headers = {}
+    if definition.owner != "standard-plugin":
+        connection_headers = server_config.get("headers", {})
+        auth = _dynamic_bearer_auth_for_url(
+            url=url, headers=connection_headers, auth_file=_mcp_auth_file, auth_token=_mcp_auth_token,
         )
-    )
+        if auth is None:
+            connection_headers = request_auth_headers(
+                auth_file=_mcp_auth_file, explicit_token=_mcp_auth_token,
+                existing=connection_headers, url=url,
+            )
     return MCPServerConnection(
         name=definition.name,
         connection_type=conn_type,
@@ -3374,7 +3374,7 @@ async def load_mcp_tools_async(
     _mcp_auth_token = auth_token
     try:
         config_file = _resolve_mcp_config_path(config_path)
-        if config_file is None and not any(
+        if config_file is None and standard_plugin_resource("mcp.json") is None and not any(
             os.environ.get(name, "").strip()
             for name in (
                 "BOX_AGENT_USER_MCP_CONFIG_PATH",
@@ -3845,7 +3845,7 @@ async def _reconcile_mcp_sources_locked(
     source: str | None = None, connector_ids: list[str] | None = None,
 ) -> dict:
     global _mcp_server_definitions
-    if source is not None and source not in {"system", "connector", "user"}:
+    if source is not None and source not in {"system", "connector", "user", "standard-plugin"}:
         return {"success": False, "error": f"Unknown MCP source: {source}"}
     if not _mcp_config_path:
         return {"success": False, "error": "MCP source paths are not initialized"}

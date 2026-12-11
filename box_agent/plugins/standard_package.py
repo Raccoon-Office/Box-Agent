@@ -1,0 +1,237 @@
+"""Read-only projection of one host-selected, stable standard package directory."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path, PureWindowsPath
+import re
+import stat
+
+import yaml
+
+
+_MAX_PACKAGE_ENTRIES = 4096
+_MAX_METADATA_BYTES = 1024 * 1024
+_MAX_TOTAL_METADATA_BYTES = 8 * 1024 * 1024
+
+
+def _unique_mapping(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate metadata key")
+        result[key] = value
+    return result
+
+
+class _SkillMetadataLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        return _unique_mapping(self.construct_pairs(node, deep=deep))
+
+
+def _invalid_constant(_value):
+    raise ValueError("Expected standard JSON")
+
+
+class _MetadataReader:
+    def __init__(self) -> None:
+        self.remaining_bytes = _MAX_TOTAL_METADATA_BYTES
+
+    def read_text(self, path: Path) -> str:
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_METADATA_BYTES:
+            raise ValueError(f"Missing or oversized metadata: {path.name}")
+        if info.st_size > self.remaining_bytes:
+            raise ValueError("Package exceeds cumulative metadata byte limit")
+        self.remaining_bytes -= info.st_size
+        return path.read_text(encoding="utf-8")
+
+    def read_json(self, path: Path) -> dict:
+        try:
+            value = json.loads(self.read_text(path), object_pairs_hook=_unique_mapping,
+                               parse_constant=_invalid_constant)
+        except RecursionError:
+            raise ValueError(f"Metadata nesting too deep: {path.name}") from None
+        if not isinstance(value, dict):
+            raise ValueError(f"Expected JSON object in {path.name}")
+        return value
+
+
+def _portable_component(value: str) -> bool:
+    return (value not in {"", ".", ".."} and not value.endswith((".", " "))
+            and not re.search(r'[<>:"/\\|?*\x00-\x1f]', value)
+            and not PureWindowsPath(value).is_reserved())
+
+
+def _relative(value: object) -> Path:
+    if not isinstance(value, str):
+        raise ValueError("Expected a package-relative path")
+    parts = value.removeprefix("./").rstrip("/").split("/")
+    if not all(_portable_component(p) for p in parts):
+        raise ValueError("Expected a portable package-relative path")
+    return Path(*parts)
+
+
+def _identifier(value: object, field: str) -> str:
+    if (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", value)
+            or not _portable_component(value) or value.lower() in {"constructor", "prototype"}):
+        raise ValueError(f"Invalid {field}")
+    return value
+
+
+def _is_link(info) -> bool:
+    return (stat.S_ISLNK(info.st_mode)
+            or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
+
+
+def _package_entries(root: Path) -> dict[str, Path]:
+    # Hosts may copy the entire selected package, not just the metadata files.
+    # Never follow a link/junction or open a special file (e.g. a named pipe).
+    # String keys keep lookup case-sensitive even on Windows and macOS.
+    entries = {}
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        names = set()
+        with os.scandir(directory) as children:
+            for child in children:
+                if len(entries) >= _MAX_PACKAGE_ENTRIES:
+                    raise ValueError("Package exceeds entry limit")
+                if not _portable_component(child.name) or child.name.casefold() in names:
+                    raise ValueError("Ambiguous or non-portable package path")
+                names.add(child.name.casefold())
+                path = Path(child.path)
+                info = child.stat(follow_symlinks=False)
+                if _is_link(info):
+                    raise ValueError("Package contains a link")
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(path)
+                elif not stat.S_ISREG(info.st_mode):
+                    raise ValueError("Package contains a special file")
+                entries[path.relative_to(root).as_posix()] = path
+    return entries
+
+
+def _skill_name(text: str) -> str:
+    # Loading a Skill would also resolve references in its instruction body.
+    match = re.match(r"^---\n(.*?)\n---\n", text, re.DOTALL)
+    try:
+        metadata = yaml.load(match[1], Loader=_SkillMetadataLoader) if match else None
+    except (yaml.YAMLError, TypeError, RecursionError):
+        raise ValueError("Invalid SKILL.md frontmatter") from None
+    description = metadata.get("description") if isinstance(metadata, dict) else None
+    if not isinstance(description, str) or not description.strip():
+        raise ValueError("Invalid SKILL.md frontmatter")
+    return _identifier(metadata.get("name"), "Skill name")
+
+
+def _skills(entries: dict[str, Path], manifest: dict, reader: _MetadataReader) -> list[dict]:
+    prefix = _relative(manifest.get("skills", "skills")).as_posix()
+    collection = entries.get(prefix)
+    if not collection or not collection.is_dir():
+        if "skills" in manifest or collection:
+            raise ValueError("Missing skills directory")
+        return []
+    skills = {}
+    for relative, path in entries.items():
+        if not relative.startswith(prefix + "/") or path.name.casefold() != "skill.md":
+            continue
+        if path.name != "SKILL.md":
+            raise ValueError("Skill filename must be SKILL.md on every target")
+        name = _skill_name(reader.read_text(path))
+        if name.casefold() in skills:
+            raise ValueError(f"Duplicate Skill: {name}")
+        skills[name.casefold()] = {"name": name, "path": relative.rsplit("/", 1)[0]}
+    return sorted(skills.values(), key=lambda s: s["name"])
+
+
+def _mcp_value(entries: dict[str, Path], value: object) -> None:
+    """Validate literals and relocatable paths; do not consult the process environment."""
+    if not isinstance(value, str) or re.search(r"[\x00-\x1f]|%[^%]+%", value):
+        raise ValueError("Invalid MCP argument/environment value")
+    prefix, slash, suffix = value.partition("/")
+    if prefix in {"${PLUGIN_ROOT}", "${PLUGIN_DATA}"}:
+        if slash:
+            path = _relative(suffix)
+            if "$" in suffix or (prefix == "${PLUGIN_ROOT}" and path.as_posix() not in entries):
+                raise ValueError("Invalid package path in MCP definition")
+    elif ("$" in value or slash or "\\" in value or value.startswith("~")
+          or PureWindowsPath(value).drive or value == ".."):
+        raise ValueError("MCP paths must start with ${PLUGIN_ROOT} or ${PLUGIN_DATA}")
+
+
+def _validate_server(entries: dict[str, Path], name: str, definition: object) -> None:
+    if (not isinstance(definition, dict) or definition.keys() - {"type", "command", "args", "env"}
+            or definition.get("type", "stdio") != "stdio"):
+        raise ValueError(f"Unsupported MCP definition: {name} (expected stdio)")
+    command = definition.get("command")
+    _mcp_value(entries, command)
+    if command.startswith("${PLUGIN_ROOT}/"):
+        if command.endswith("/") or not entries[_relative(command.split("/", 1)[1]).as_posix()].is_file():
+            raise ValueError(f"Invalid packaged MCP command: {name}")
+    else:
+        _identifier(command, "MCP executable name")
+    args = definition.get("args", [])
+    env = definition.get("env", {})
+    if not isinstance(args, list) or not isinstance(env, dict):
+        raise ValueError(f"Invalid MCP args/env: {name}")
+    keys = {key.upper() for key in env}
+    if (len(keys) != len(env) or not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) for k in env)
+            or keys & {"__PROTO__", "CONSTRUCTOR", "PROTOTYPE"}
+            or any(re.search(r"TOKEN|PASSWORD|SECRET|CREDENTIAL|AUTH|API_?KEY|PRIVATE_?KEY", k) for k in keys)):
+        raise ValueError(f"Invalid or credential-bearing MCP environment key: {name}")
+    for value in (*args, *env.values()):
+        _mcp_value(entries, value)
+
+
+def _servers(entries: dict[str, Path], manifest: dict, reader: _MetadataReader) -> dict:
+    if "mcpServers" in manifest:
+        servers = manifest["mcpServers"]
+        if isinstance(servers, str):
+            config = entries.get(_relative(servers).as_posix())
+            if config is None:
+                raise ValueError("Missing declared MCP config")
+            servers = reader.read_json(config).get("mcpServers")
+    else:
+        configs = [entries[k] for k in (".mcp.json", "mcp_config.json") if k in entries]
+        if len(configs) > 1:
+            raise ValueError("Ambiguous default MCP config")
+        servers = reader.read_json(configs[0]).get("mcpServers") if configs else {}
+    if not isinstance(servers, dict):
+        raise ValueError("Expected an mcpServers object")
+    names = set()
+    for name, definition in servers.items():
+        _identifier(name, "MCP server name")
+        if name.casefold() in names:
+            raise ValueError(f"Duplicate MCP server: {name}")
+        names.add(name.casefold())
+        _validate_server(entries, name, definition)
+    return servers
+
+
+def inspect_standard_plugin(directory: str | Path) -> dict:
+    """Return a portable plan; never load package code or target configuration."""
+    root = Path(directory)
+    if not root.is_dir() or _is_link(root.lstat()):
+        raise ValueError("Select a package directory, not a file or link")
+    if not any((root / name).exists() for name in ("plugin.json", ".claude-plugin")):
+        raise ValueError("Missing plugin manifest")
+    entries = _package_entries(root)
+    manifests = [entries[k] for k in ("plugin.json", ".claude-plugin/plugin.json") if k in entries]
+    if len(manifests) != 1:
+        raise ValueError("Expected exactly one plugin manifest")
+    reader = _MetadataReader()
+    manifest = reader.read_json(manifests[0])
+    name = _identifier(manifest.get("name"), "manifest name")
+    if manifest.get("id", name) != name:
+        raise ValueError("Ambiguous manifest id/name")
+    plan = {
+        "id": name, "version": _identifier(manifest.get("version"), "version"),
+        "skills": _skills(entries, manifest, reader), "mcpServers": _servers(entries, manifest, reader),
+    }
+    if "requiredCapabilities" in manifest:
+        required = manifest["requiredCapabilities"]
+        if not isinstance(required, list) or not all(isinstance(c, str) and c.strip() for c in required):
+            raise ValueError("Expected a list of required capability names")
+        plan["requiredCapabilities"] = required
+    return plan

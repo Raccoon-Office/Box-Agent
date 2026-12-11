@@ -1051,7 +1051,10 @@ async def test_source_revocation_waits_for_reconnect_without_blocking_other_serv
     assert catalog.snapshot() == ()
     connection.disconnect.assert_awaited_once()
     other.disconnect.assert_not_awaited()
-    assert mcp_loader._mcp_status["law"].state == "disabled"
+    # Both rows remain in the legacy status history. Only the still-configured one occupies its name.
+    status = next(row for row in mcp_loader.get_mcp_status() if row["name"] == "law")
+    assert status["state"] == "disabled"
+    assert status.get("definitionRemoved", False) is (not disable)
     assert _connected_connector_ids({"law", "other"}) == frozenset({"other"})
     if disable:
         assert mcp_loader._mcp_server_definitions["law"].config["disabled"] is True

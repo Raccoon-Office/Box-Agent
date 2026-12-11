@@ -507,6 +507,8 @@ side effects that have already occurred.
 
 Box Agent supports the [Agent Communication Protocol](https://github.com/nichochar/agent-client-protocol) for embedding in editors and apps.
 
+Hosts can explicitly inspect one standard package with `box-agent-acp --inspect-standard-plugin <selected-directory>` in source or frozen runtimes. This prints a JSON resource plan; it does not install, authorize, or start anything. See the [host contract and portable echo fixture](examples/standard-plugins/standard-echo/README.md).
+
 **Zed Editor** — add to `settings.json`:
 
 ```json
