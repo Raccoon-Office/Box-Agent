@@ -14,12 +14,49 @@ REPL can set `BOX_AGENT_REQUIRE_CONFIGURED_BROWSER_REPL=1` to require repair
 if Node or the required worker sandbox is unavailable. A browser action error
 does not change the session's entrypoint.
 
-Across both browser interfaces, a current-page user-browser follow-up such as “继续” uses the tab identity returned by a
-successful connector operation in the immediately preceding turn. The extension
-checks the active tab before reading or acting. Switching to another tab, even
-one with the same URL, requires returning to the original tab or explicitly
-asking to use the current page. Older connectors can still handle explicit
-current-page requests but cannot authorize an implicit continuation.
+The main model selects the browser from the latest user request, the shared
+Web Access Routing policy and the task's existing target. Tool visibility is
+not a natural-language classifier: ordinary questions, negated requests and
+quoted examples do not call for reading an active tab. The browser-use Skill
+covers execution after that choice; no separate intent model is called.
+
+When no Browser REPL is available, discover the selected backend with
+`tool_search({"server_name":"browser-gateway"})` for the user browser, or
+`tool_search({"server_name":"playwright"})` for the managed browser. These are
+server names, not connector IDs. An empty keyword search does not establish
+unavailability. Do not bypass connection failures or denials through a different
+browser, native desktop control or shell automation.
+
+Across both browser interfaces, current-page operations default to the last
+connector-attested user-browser tab in this session, independently of follow-up
+wording. The extension checks that tab before reading or acting. An explicit
+new URL updates the binding from its result. To select a different active tab,
+first discover a user-browser read or snapshot and invoke it with
+`page_target: "current"`; then rebind the REPL Tab and use fresh refs. This
+Agent-local selector is stripped before calling the Gateway and does not grant
+permission. A normal call uses `page_target: "bound"` by default. Missing identity
+on a completed page operation clears any older binding; it cannot silently
+reuse the previous page. Older connectors can still serve a freshly selected
+page but cannot attest a later bound read. These failures affect only the
+operation, not other sessions or the ACP process.
+Bindings are restored from the effective original Session Log on the first
+user-browser operation of a run, so model-history compaction cannot turn a
+follow-up into an unbound first read. The store filters effective original events
+without copying message bodies, then the browser reads tool receipts newest-first
+and stops at the first usable target record. Ordinary chat does not perform this
+restore. Old REPL logs without a tab identity use their persisted successful
+user-browser operation receipts to restore an unknown target, requiring explicit
+reselection before another bound read. Failed operations, managed-browser work and
+cells without page operations do not replace the user-browser target.
+Cancelled REPL calls retain receipts for completed page operations through the
+normal tool-result history, including when worker cleanup outlasts the cancellation
+grace period. The call remains cancelled; late cleanup cannot change its saved
+receipt or authorize replaying an unfinished action.
+This scope is installed by the public runtime composition boundary,
+including direct Agent.run_events() without the REPL plugin. Successful target
+reselection immediately invalidates this session's existing user Tab handles and
+refs, including direct-tool selections that switch away and back before the
+REPL runs again. Acquire a new Tab before reading or acting on it.
 This requires the matching Gateway, Electron daemon and extension protocol:
 the daemon creates an opaque connection/tab binding, and the extension checks
 the active Chrome tab ID before scripting. Extension reconnection invalidates
@@ -66,8 +103,8 @@ or fixed App tools. `ensure_cua_ready` remains available without a native REPL
 to prepare the selected interface. Native desktop tools remain parent-only.
 
 Deploy the matching desktop client, extension and bundled MCP adapter before
-Box-Agent. Older connectors support explicit current-page requests but cannot
-attest implicit continuations; stock managed MCP cannot attest fixed handles.
+Box-Agent. Older connectors support freshly selected current-page requests but cannot
+attest subsequent bound reads; stock managed MCP cannot attest fixed handles.
 Source tests and component builds alone do not verify an installed host or GUI.
 
 `mcp_config(action="inspect_browser")` reports the connected runtime's current

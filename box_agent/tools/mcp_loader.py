@@ -992,7 +992,11 @@ class MCPTool(Tool):
         self._session_lease = session_lease
         self._description = description
         self._search_description = description
-        self._parameters = parameters
+        if server_name == "browser-gateway":
+            from .browser_intent import browser_target_parameters
+            self._parameters = browser_target_parameters(name, parameters)
+        else:
+            self._parameters = parameters
         self._session = session
         self._execute_timeout = execute_timeout
         self._always_load = always_load
@@ -1219,13 +1223,15 @@ class MCPTool(Tool):
         context: ToolInvocationContext | None = None,
     ) -> ToolResult:
         if self._server_name == "browser-gateway":
-            from .browser_intent import current_browser_intent, user_tab_receipt
+            from .browser_intent import BrowserToolIntentPolicy, current_browser_intent
 
-            policy = current_browser_intent()
-            expected_tab = None
+            policy = current_browser_intent() or BrowserToolIntentPolicy.for_turn(
+                current_turn_text=None, messages=[],
+            )
+            await policy.restore_context()
+            reselected = arguments.get("page_target") == "current"
             try:
-                if policy is not None:
-                    arguments, expected_tab = policy.prepare_call(self.name, arguments, self.parameters)
+                arguments, expected_tab = policy.prepare_call(self.name, arguments, self.parameters)
             except ValueError as exc:
                 result = ToolResult(success=False, error=str(exc))
                 result._invocation_rejected = True
@@ -1233,7 +1239,7 @@ class MCPTool(Tool):
             result = await super().invoke(arguments, context=context)
             if result.success and not result.permission_request:
                 try:
-                    user_tab_receipt(result, self.name, expected_tab)
+                    policy.record_result(result, self.name, arguments, expected_tab, reselected=reselected)
                 except ValueError as exc:
                     return ToolResult(success=False, error=str(exc))
             return result

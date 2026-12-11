@@ -79,10 +79,18 @@ The outer object has two fields. All Browser inputs, including an optional
 ```
 
 Use the mode selected by Web Access Routing on every call. If the host reports
-that the Browser REPL requires repair, stop and report the reason. If no REPL
-is offered after discovery, search for the selected browser's action on
-`playwright` (managed) or `browser-gateway` (user), and use its returned schema.
-If neither entrypoint is available, report that the selected browser is unavailable.
+that the Browser REPL requires repair, report the reason and continue any
+independent authorized work. If no REPL is offered after discovery, search the
+selected backend with `tool_search({"server_name":"browser-gateway"})` for user
+mode or `tool_search({"server_name":"playwright"})` for managed mode. These are
+MCP server names, not connector IDs: do not put them in `connector`. Use the
+returned schema and tool_ref through call_tool. An empty keyword search alone
+does not establish that a browser is unavailable. Distinguish missing tools,
+disabled servers, disconnected or paused extensions, permission denials and
+page-load errors. A missing REPL can use the same browser's legacy entrypoint;
+a denial or connection failure is not permission to switch browsers, native
+desktop control, or shell automation. If neither entrypoint is available,
+report the selected browser's issue and continue independent authorized work.
 REPL adoption is incremental: the selected backend's existing tools remain
 available for capabilities absent from the REPL. Before starting such work,
 discover the exact tool and follow its schema. This includes
@@ -123,14 +131,25 @@ When the user asks to open a URL, `await browser.openAndRead(url);` opens a new 
 
 For a request such as “open the event page in my Chrome and click Registration details”, `openAndRead` returns content without assigning `tab`. If the interaction is authorized, run only `tab = await browser.getTab('current');` in the next cell. Compare the snapshot URL and title with the intended page. If they match, click with the link’s fresh ref in the following cell; otherwise stop and ask. For a read-only request, the extraction suffices.
 
-A URL given as the expected current page is a check on page identity. For that request, compare the URL and title in the binding snapshot with the requested page before calling `await tab.readText();`. If they differ, stop and ask whether to open the target or let the user switch tabs. The current handle follows the active page, so verify the returned URL and title again before using the body. Report outline-only or partial coverage.
+A URL given as the expected current page is a check on page identity. For that request, compare the URL and title in the binding snapshot with the requested page before calling `await tab.readText();`. If they differ, ask whether to open the target or let the user switch tabs. A user Tab stays with its observed target; selecting another target invalidates old Tab handles and refs. Verify the returned URL and title again before using the body. Report outline-only or partial coverage.
 
 For an outline/chunked result, retain its `session_id` and use
 `browser_read_section` for the returned section IDs in that same session.
-An implicit follow-up such as “继续” also requires the connector's attested tab
-identity. Switching tabs or reconnecting the extension invalidates that binding;
-return to the original tab or obtain explicit direction to use the current page.
-An older connector can still serve explicit current-page requests.
+Current-page operations reuse the session's last connector-attested tab by
+default, regardless of how a follow-up is worded. Switching active tabs or
+reconnecting the extension invalidates that binding; return to the original
+tab or obtain the user's direction to select a different page. Do not silently
+retarget a follow-up after a binding error.
+
+When the user explicitly selects the currently active tab as a new target,
+discover `user_browser_snapshot` (or `user_browser_read_current_page`) with exact
+tool_names and call its returned schema with `{"page_target":"current"}`. This
+Agent-local option takes a fresh observation; it does not grant permission and
+is not sent to the connector. Then bind/rebind `tab = await browser.getTab('current');`
+and use fresh refs. Existing Tab refs must not cross that target change. The
+default `page_target` is `bound`; URL-based reads already select their URL and
+must not combine it with `current`. Legacy connectors can still serve a freshly
+selected page, but cannot prove that a later bound read targets the same tab.
 
 ### Managed multi-tab workflow
 

@@ -101,7 +101,9 @@ def test_browser_intent_preloads_full_builtin_instructions() -> None:
     assert "browser_repl_js" in rendered.system_prompt
     assert "explicitly delegate available `managed_browser_*` tools" in rendered.system_prompt
     assert "User-browser tools, native CUA and both REPL interfaces stay" in rendered.system_prompt
-    assert "user_browser_" not in rendered.system_prompt
+    assert 'tool_search({"server_name":"browser-gateway"})' in rendered.system_prompt
+    assert 'tool_search({"server_name":"playwright"})' in rendered.system_prompt
+    assert '{"page_target":"current"}' in rendered.system_prompt
     assert "managed browser automation" in rendered.system_prompt
     assert "visible real browser" in rendered.system_prompt
     assert 'mcp_config(action="set_browser_mode", mode="headed")' in rendered.system_prompt
@@ -124,7 +126,7 @@ def test_browser_intent_preloads_full_builtin_instructions() -> None:
     assert "submitting retain their confirmation requirements" in rendered.system_prompt
     assert "Browser checks do not require desktop control" in rendered.system_prompt
     assert "use the managed browser unless the user specifies another browser" in rendered.system_prompt
-    assert "`playwright` (managed) or `browser-gateway` (user)" in rendered.system_prompt
+    assert "MCP server names, not connector IDs" in rendered.system_prompt
     assert "Browser REPL requires repair" in rendered.system_prompt
     assert "Obtain consent before using the real browser" not in rendered.system_prompt
     assert "Ask for affirmative consent" not in rendered.system_prompt

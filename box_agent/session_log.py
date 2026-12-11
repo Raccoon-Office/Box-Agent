@@ -13,7 +13,7 @@ import shutil
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import copy_context
 from copy import deepcopy
@@ -1282,6 +1282,14 @@ class SessionLog:
         checkpoint: Callable[[], None] | None = None,
     ) -> list[tuple[int, Message, dict[str, Any]]]:
         """Replay original effective history, excluding model compaction copies."""
+        return list(self.iter_history_messages(events=events, checkpoint=checkpoint))
+
+    def iter_history_messages(
+        self, *, reverse: bool = False, roles: Collection[str] | None = None,
+        events: list[dict[str, Any]] | None = None,
+        checkpoint: Callable[[], None] | None = None,
+    ) -> Iterator[tuple[int, Message, dict[str, Any]]]:
+        """Select effective original events first; copy messages only as consumed."""
         history = []
         compaction_format = None
         if events is None:
@@ -1295,11 +1303,16 @@ class SessionLog:
                 history.clear()
             elif (compaction_format != 1 and kind in _SURFACE_MESSAGE_TYPES
                   and event.get("surfaceOp") == "append" and not data.get("surfaceDerived")):
-                data = deepcopy(data)
                 payload = data if kind == "user/message" else data["message"]
-                if payload.get("compaction_node") is None:
-                    history.append((event["seq"], Message.model_validate(payload), data))
-        return history
+                if (payload.get("compaction_node") is None
+                        and (roles is None or payload.get("role") in roles)):
+                    history.append(event)
+        for event in reversed(history) if reverse else history:
+            if checkpoint is not None:
+                checkpoint()
+            data = deepcopy(event["data"])
+            payload = data if event["type"] == "user/message" else data["message"]
+            yield event["seq"], Message.model_validate(payload), data
 
     def surface_sequences(self, messages: list[Message]) -> tuple[int, ...]:
         """Resolve a projected history prefix to durable seqs, or omit an ambiguous mapping."""

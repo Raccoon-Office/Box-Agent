@@ -26,6 +26,7 @@ from .plugins.host import PluginActivation, PluginCleanupError, PluginHost
 from .plugins.hooks import HookOwner, HookProviderPort
 from .session_log import run_session_io, run_session_write
 from .tools.chat_references import retain_scratch_chat_references
+from .tools.browser_intent import scoped_browser_intent
 
 if TYPE_CHECKING:
     from .tools.engine.call_contracts import ToolRunContext
@@ -537,7 +538,11 @@ async def run_agent_loop_with_default_services(
             _runtime_defaults=runtime_defaults,
             **kernel_arguments,
         )
-        events = kernel.run()
+        events = scoped_browser_intent(
+            kernel.run(), messages=run_arguments.get("messages") or [],
+            current_turn_text=run_arguments.get("current_turn_text"),
+            session_log=services.session_store, tools=services.tool_catalog.values(),
+        )
         async for event in events:
             if workspace:
                 if isinstance(event, ContentEvent) and not event._header and event.content:

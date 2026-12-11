@@ -20,7 +20,9 @@ from typing import Any
 from anyio import fail_after, move_on_after
 
 from box_agent.tools.base import ToolInvocationContext, ToolResult, check_tool_cancellation
-from box_agent.tools.browser_intent import BrowserToolIntentPolicy, user_tab_receipt
+from box_agent.tools.browser_intent import (
+    BrowserToolIntentPolicy, bind_browser_intent, browser_history_reader, current_browser_intent,
+)
 from box_agent.tools.browser_runtime_scope import (
     current_browser_host_binding, set_browser_page_identity, reset_browser_page_identity,
 )
@@ -55,6 +57,12 @@ class ReplRuntime:
         self.uploads = ExitStack()
         # Serializes current-page operations across both modes in this session.
         self.operation_lock = asyncio.Lock()
+
+    def invalidate_user_target(self) -> None:
+        realm = self.realms.get("user")
+        if realm is not None and realm.service is not None and realm.service.browser is not None:
+            # Clear facade handles and refs only; leave the user's real tabs open.
+            realm.service.browser.close()
 
     def _resolve(self, name):
         if self.agent is None:
@@ -100,7 +108,7 @@ class ReplRuntime:
             return active_tab_url(result)
         return None
 
-    async def _invoke(self, realm, name, args, deadline, expected, *, expected_page=None):
+    async def _invoke(self, realm, name, args, deadline, expected, *, expected_page=None, expected_user_tab=None):
         cell = realm.cell
         async with self.operation_lock:
             if cell is None or cell["cancelled"].is_set() or time.monotonic() >= deadline:
@@ -115,10 +123,17 @@ class ReplRuntime:
                 if "ref" in properties and "target" not in properties:
                     args = {**args}
                     args["ref"] = args.pop("target")
-            policy = BrowserToolIntentPolicy.for_turn(
-                current_turn_text=self.turn_text, messages=self.agent.messages,
-            )
-            args, expected_tab = policy.prepare_call(name, args, tool.parameters)
+            policy = cell["browser_policy"]
+            if name.startswith("user_browser_"):
+                policy.add_target_invalidator(self.invalidate_user_target)
+                await policy.restore_context()
+            if expected_user_tab is not None and policy.continued_tab != expected_user_tab:
+                raise ValueError("BROWSER_TARGET_MISMATCH: this Tab belongs to the previous user-browser target. "
+                                 "Bind the selected page again and use a fresh observation.")
+            gateway_managed = getattr(tool, "server_name", None) == "browser-gateway"
+            expected_tab = None
+            if not gateway_managed:
+                args, expected_tab = policy.prepare_call(name, args, tool.parameters)
             # No recursive call_tool, no raw MCP client: retain tool validation,
             # capability gates, leases, cancellation and private host binding.
             with fail_after(max(0.001, deadline - time.monotonic())):
@@ -132,7 +147,8 @@ class ReplRuntime:
                     url = await self._managed_page_url(cell["context"], deadline)
                 token = set_browser_page_identity(expected_page)
                 try:
-                    result = await invoke_tool_once(tool, args, cell["context"])
+                    with bind_browser_intent(policy):
+                        result = await invoke_tool_once(tool, args, cell["context"])
                 finally:
                     reset_browser_page_identity(token)
                 if result.success and not result.permission_request:
@@ -143,9 +159,14 @@ class ReplRuntime:
                             url = await self._managed_page_url(cell["context"], deadline)
                         budget.observe_browser_repl_operation(name, url, result, workspace_dir=str(self.workspace))
             if name.startswith("user_browser_") and result.success and not result.permission_request:
-                if binding := user_tab_receipt(result, name, expected_tab):
+                binding = (result._user_browser_tab if gateway_managed
+                           else policy.record_result(result, name, args, expected_tab))
+                if binding is not None:
                     cell["user_tab"] = binding
             cell["receipts"].append({"tool": name, "success": result.success})
+            if receipt := cell["context"].interruption_receipt:
+                receipt.result = ToolResult(success=False, raw_output={"operations": cell["receipts"]})
+                receipt.result._user_browser_tab = cell.get("user_tab")
             return result, generation
 
     def _service(self, capability, mode, realm):
@@ -154,7 +175,7 @@ class ReplRuntime:
         from .documentation import manual
         from .worker_sandbox import sandbox_command
 
-        def invoke(name, args, deadline, expected, *, expected_page=None):
+        def invoke(name, args, deadline, expected, *, expected_page=None, expected_user_tab=None):
             cell = realm.cell
             if cell is None or cell["cancelled"].is_set():
                 raise ValueError("CellEnded: operation was not dispatched")
@@ -162,7 +183,8 @@ class ReplRuntime:
             # context from the first persistent REPL call.
             future = cell["contextvars"].copy().run(
                 asyncio.run_coroutine_threadsafe,
-                self._invoke(realm, name, args, deadline, expected, expected_page=expected_page), cell["loop"],
+                self._invoke(realm, name, args, deadline, expected,
+                             expected_page=expected_page, expected_user_tab=expected_user_tab), cell["loop"],
             )
             try:
                 return future.result(timeout=max(0.001, deadline - time.monotonic()))
@@ -270,7 +292,11 @@ class ReplRuntime:
             realm.cell = {"loop": asyncio.get_running_loop(), "contextvars": contextvars.copy_context(),
                           "context": context or ToolInvocationContext(), "cancelled": threading.Event(),
                           "deadline": time.monotonic() + timeout_ms / 1000,
-                          "receipts": []}
+                          "receipts": [],
+                          "browser_policy": current_browser_intent() or BrowserToolIntentPolicy.for_turn(
+                              current_turn_text=self.turn_text, messages=self.agent.messages,
+                              history_reader=browser_history_reader(getattr(self.agent, "session_log", None)),
+                          )}
             task = asyncio.create_task(asyncio.to_thread(realm.service.execute, code, title, timeout_ms))
             try:
                 output = await asyncio.shield(task)
