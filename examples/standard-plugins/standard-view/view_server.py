@@ -83,7 +83,7 @@ class Server:
             send(rid, error={"code": -32602, "message": "Expected an object"})
         elif method == "initialize":
             send(rid, result={"protocolVersion": "2025-06-18", "capabilities": {"tools": {}, "resources": {}},
-                              "serverInfo": {"name": "standard-view", "version": "1.0.0"}})
+                              "serverInfo": {"name": "standard-view", "version": "1.1.0"}})
         elif method == "ping":
             send(rid, result={})
         elif method == "tools/list":

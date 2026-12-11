@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 from types import SimpleNamespace
 
@@ -23,7 +24,8 @@ URI = "ui://standard-view/view.html"
 
 def test_standard_view_package_owns_one_skill_and_one_portable_server(tmp_path):
     plan = inspect_standard_plugin(PACKAGE)
-    assert (plan["id"], plan["version"]) == ("standard-view", "1.0.0")
+    assert (plan["id"], plan["version"]) == ("standard-view", "1.1.0")
+    assert plan["slots"] == [{"type": "composer_toggle", "skill": "standard-view", "title": "Standard View"}]
     assert plan["skills"] == [{"name": "standard-view", "path": "skills/standard-view"}]
     loader = SkillLoader(sources=[(PACKAGE / plan["skills"][0]["path"], "plugin")],
                          skill_settings_path=tmp_path / "settings.json")
@@ -54,8 +56,53 @@ async def server(monkeypatch, stdio):
         await connection.disconnect()
 
 
-async def test_reopen_returns_the_original_card_without_another_show_call(server, tmp_path):
-    show, = [t for t in server.tools if "model" in t.mcp_visibility]
+@pytest.fixture(params=["local", "cloud", "ordinary"])
+async def loaded_card(request, tmp_path, monkeypatch, stdio):
+    """Publish Lab's actual file/owner and activation shapes; never contact a host."""
+    home = tmp_path / "profile"
+    primary = home / "config/mcp.json"
+    activation = "f33278cc-f84e-4915-98d4-4cb9ca7c947d"
+    package = {"id": "standard-view", "version": "1.1.0", "slots": [
+        {"type": "composer_toggle", "skill": "standard-view", "title": "Standard View"},
+    ]}
+    target = request.param
+    path = primary
+    root = PACKAGE
+    if target == "local":
+        projection = home / "standard-plugins" / ("a" * 64)
+        path = projection / "mcp.json"
+        monkeypatch.setenv("BOX_AGENT_STANDARD_PLUGIN_ROOT", str(projection))
+    elif target == "cloud":
+        activation = "raccoon-plugin-" + activation
+        root = shutil.copytree(PACKAGE, home / "skills/cloud" / activation)
+        path = home / "config/user-mcp.json"
+        monkeypatch.setenv("BOX_AGENT_USER_MCP_CONFIG_PATH", str(path))
+        monkeypatch.setenv("BOX_AGENT_SYSTEM_MCP_CONFIG_PATH", str(primary))
+    definition = {"command": "python", "args": ["-I", "-S", str(root / "view_server.py")],
+                  "x-raccoon-standard-plugin": activation, "x-raccoon-standard-package": package}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"mcpServers": {"standard-view": definition}}))
+    monkeypatch.setattr(mcp_apps, "_host_enabled", True)
+    try:
+        tools = await asyncio.wait_for(mcp_loader.load_mcp_tools_async(str(primary)), 10)
+        row, = mcp_loader.get_mcp_status()
+        assert row["state"] == "connected"
+        assert row["owner"] == ("standard-plugin" if target == "local" else "user")
+        if target == "ordinary":
+            assert "standardPackage" not in row
+        else:
+            assert row["standardPackage"] == package
+        yield tools, target
+        path.unlink()
+        assert (await mcp_loader.reconcile_mcp_sources(row["owner"]))["success"]
+        assert "standardPackage" not in mcp_loader.get_mcp_status()[0]
+    finally:
+        await mcp_loader.cleanup_mcp_connections()
+
+
+async def test_reopen_returns_the_original_card_without_another_show_call(loaded_card, tmp_path):
+    tools, target = loaded_card
+    show, = [t for t in tools if "model" in t.mcp_visibility]
     assert show.name == "mcp__standard-view__show_text"
     log = SessionLog.create(tmp_path, session_id="cards", cwd=tmp_path)
     state = SimpleNamespace(agent=SimpleNamespace(session_log=log))
@@ -76,6 +123,13 @@ async def test_reopen_returns_the_original_card_without_another_show_call(server
         await create("second", "B", 2)
         for call_id, text, count in [("first", a, 1), ("second", "B", 2), ("first", a, 1)]:
             snapshot = await reopen(call_id)
+            marker = apps.marker(state, call_id)
+            if target == "ordinary":
+                assert "standardPlugin" not in marker and "standardPlugin" not in snapshot
+            else:
+                assert marker["standardPlugin"] == snapshot["standardPlugin"] == {
+                    "id": "standard-view", "version": "1.1.0", "server": "standard-view", "tool": "show_text",
+                }
             assert snapshot["resourceUri"] == URI
             assert snapshot["arguments"] == {"text": text}
             assert snapshot["result"]["structuredContent"] == {"text": text, "invocationCount": count}

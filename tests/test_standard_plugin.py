@@ -101,6 +101,42 @@ def test_invalid_declarations_return_no_partial_plan(tmp_path, patch):
         inspect_standard_plugin(root)
 
 
+@pytest.mark.parametrize("patch", [
+    {"skill": "unowned"}, {"title": "\n"}, {"title": "x" * 257}, {"icon": "../outside"},
+    {"icon": "https://example.invalid/icon.svg"}, {"icon": "file:///tmp/icon"}, {"command": "echo"},
+])
+def test_invalid_composer_toggle_is_not_a_partial_declaration(tmp_path, patch):
+    root = shutil.copytree(FIXTURE, tmp_path / "package")
+    manifest = root / "plugin.json"
+    data = json.loads(manifest.read_text())
+    slot = {"type": "composer_toggle", "skill": "standard-echo", "title": "Echo", **patch}
+    data["extensions"] = {"com.raccoon": {"slots": [slot]}}
+    manifest.write_text(json.dumps(data))
+    with pytest.raises(ValueError):
+        inspect_standard_plugin(root)
+
+
+@pytest.mark.parametrize('patch', [
+    {'com.raccoon': []}, {'com.raccoon': {'slots': None}},
+    {'com.raccoon': {'slots': [{}]}}, {'com.raccoon': {'slots': [{'type': 'other'}] * 33}},
+])
+def test_malformed_recognized_extension_is_rejected(tmp_path, patch):
+    (tmp_path / 'plugin.json').write_text(json.dumps({'name': 'demo', 'version': '1', 'extensions': patch}))
+    with pytest.raises(ValueError):
+        inspect_standard_plugin(tmp_path)
+
+
+def test_inspection_projects_only_supported_slots_and_omits_icon_paths(tmp_path):
+    root = shutil.copytree(FIXTURE, tmp_path / "package")
+    manifest = root / "plugin.json"
+    data = json.loads(manifest.read_text())
+    slot = {"type": "composer_toggle", "skill": "standard-echo", "title": "Echo"}
+    data["extensions"] = {"com.raccoon": {"slots": [{"type": "other"}, {**slot, "icon": "asset.svg"}]}}
+    (root / "asset.svg").touch()
+    manifest.write_text(json.dumps(data))
+    assert inspect_standard_plugin(root)["slots"] == [slot]
+
+
 def test_packaged_command_must_name_the_file_without_a_trailing_slash(tmp_path):
     (tmp_path / "runner").touch()
     command = "${PLUGIN_ROOT}/runner"

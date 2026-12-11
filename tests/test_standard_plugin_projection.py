@@ -173,6 +173,37 @@ async def test_invalid_projection_is_not_advertised_or_discovered(profile, monke
     assert loader.list_skills() == ["personal"]
 
 
+@pytest.mark.parametrize("change", ["activation", "unknown-field", "slot-icon", "slot-count", "no-slots",
+                                    "title-control", "long-id", "unknown-type", "other-source"])
+def test_invalid_presentation_metadata_does_not_label_or_disable_stdio(profile, change):
+    home, root = profile
+    primary = home / "config/mcp.json"
+    slot = {"type": "composer_toggle", "skill": "example", "title": "Example"}
+    metadata = {"id": "pkg", "version": "1.1", "slots": [slot]}
+    definition = {"command": "echo", "x-raccoon-standard-package": metadata,
+                  "x-raccoon-standard-plugin": "3d7c01eb-499e-43ad-ac11-6a66a4370d6d"}
+    if change == "activation":
+        del definition["x-raccoon-standard-plugin"]
+    elif change == "unknown-field":
+        metadata["command"] = "not-metadata"
+    elif change == "slot-icon":
+        slot["icon"] = "assets/icon.svg"
+    elif change == "slot-count":
+        metadata["slots"] = [{**slot, "skill": f"s{i}"} for i in range(33)]
+    elif change == "no-slots":
+        metadata["slots"] = []
+    elif change == "title-control":
+        slot["title"] = "misleading\nline"
+    elif change == "long-id":
+        metadata["id"] = "a" * 129
+    elif change == "unknown-type":
+        slot["type"] = "other"
+    write_mcp(primary if change == "other-source" else root / "mcp.json", {"echo": definition})
+    echo = resolve_mcp_sources(configured_mcp_sources(str(primary))).servers["echo"]
+    assert echo.config["command"] == "echo" and echo.standard_package is None
+    assert "x-raccoon-standard-package" not in echo.config
+
+
 @pytest.mark.parametrize("profile_env", ["unset", "relative", "user-home", "symlink"])
 def test_projection_requires_an_explicit_physical_dedicated_profile(profile, monkeypatch, profile_env):
     home, root = profile
