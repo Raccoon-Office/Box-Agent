@@ -734,3 +734,30 @@ async def test_refined_paths_merge_delivered_categories_without_replaying_them()
         assert store.consume_update(watch) is None
     finally:
         store.close_session("session")
+
+
+@pytest.mark.asyncio
+async def test_watch_rules_arrive_with_start_instead_of_every_request():
+    """Post-registration rules are disclosed once by start, not in the always-sent description."""
+    store = McpAppObservations()
+
+    async def request(arguments, context):
+        if arguments["action"] == "start":
+            return store.receipt(store.start("session", arguments["tool_call_id"]))
+        return {"tool_call_id": arguments["tool_call_id"], "status": "stopped", "disposition": "final"}
+
+    tool = McpAppFollowupTool(request, lambda: [])
+    for phrase in ("before calling start in that same response", "use list only if that ID is unavailable",
+                   "never subscribe to individual tool names", "NOT /data/task/status"):
+        assert phrase in tool.description
+    assert "last_observation is historical" not in tool.description
+
+    started = json.loads((await tool.invoke({"action": "start", "tool_call_id": "card"})).content)
+    assert started["guide"] == module.FOLLOWUP_WATCH_GUIDE
+    for phrase in ("expired means observation ended", "last_observation is historical",
+                   "readOnlyHint=true", "additional_observations", "age_seconds"):
+        assert phrase in started["guide"]
+
+    stopped = json.loads((await tool.invoke(
+        {"action": "stop", "tool_call_id": "card", "disposition": "final", "reason": "done"})).content)
+    assert "guide" not in stopped

@@ -427,8 +427,8 @@ class ToolSearchTool(Tool):
                 "query": {
                     "type": "string",
                     "description": (
-                        "One capability, action, server, or tool keyword query. Kept "
-                        "for compatibility; prefer queries for independent alternatives."
+                        "One capability, action, server, or tool keyword query (compatibility); "
+                        "prefer queries for independent alternatives."
                     ),
                 },
                 "queries": {
@@ -436,9 +436,8 @@ class ToolSearchTool(Tool):
                     "items": {"type": "string"},
                     "minItems": 1,
                     "description": (
-                        "Independent keyword queries merged by each tool's best "
-                        "relevance. Use separate Chinese, English, synonym, or exact "
-                        "capability phrases. Prefix matches are supported and "
+                        "Independent Chinese, English, synonym, or exact capability phrases, "
+                        "merged by each tool's best relevance; prefix matches work and "
                         "unmatched task operands are tolerated."
                     ),
                 },
@@ -447,18 +446,16 @@ class ToolSearchTool(Tool):
                     "items": {"type": "string"},
                     "minItems": 1,
                     "description": (
-                        "Exact tool IDs, model-facing names, or unique original MCP names "
-                        "to activate, such as mcp:server/tool, server/tool, or an "
-                        "MCP tools/list name. No fuzzy fallback is used, and unlisted "
-                        "catalog tools are not activated by this search."
+                        "Exact tool IDs, model-facing names, or unique original MCP names to "
+                        "activate (mcp:server/tool, server/tool, or a tools/list name); no fuzzy "
+                        "fallback, and unlisted catalog tools are not activated."
                     ),
                 },
                 "server_name": {
                     "type": "string",
                     "description": (
-                        "Exact internal MCP server name. On its own, activates all "
-                        "tools from that enabled server; with query, connector, or "
-                        "tool_names, it narrows the normal discovery scope."
+                        "Exact internal MCP server name. Alone, activates all tools of that "
+                        "enabled server; with query, connector, or tool_names, narrows discovery."
                     ),
                 },
                 "connector": {
@@ -468,11 +465,9 @@ class ToolSearchTool(Tool):
                         "On its own, activates ready authorized MCP tools or returns a host setup request. "
                         "With query, server_name, or tool_names, narrows discovery without requesting setup."
                         if self._connector_discovery is not None else
-                        "Connector ID or unique display-name text from "
-                        "<connector-status>, such as pkulaw or 北大法宝. On its "
-                        "own, activates all tools owned by that enabled connector; "
-                        "with query, server_name, or tool_names, it narrows the "
-                        "normal discovery scope."
+                        "Connector ID or unique display name from <connector-status> "
+                        "(e.g. pkulaw, 北大法宝). Alone, activates all tools of that enabled "
+                        "connector; with query, server_name, or tool_names, narrows discovery."
                     ),
                 },
                 "top_k": {
@@ -480,11 +475,10 @@ class ToolSearchTool(Tool):
                     "minimum": 1,
                     "default": 1,
                     "description": (
-                        "Exact maximum number of query matches to return and activate; "
-                        "ignored for tool_names and server-only activation. Choose any positive count required by "
-                        "the task; there is no small fixed cap. Protocol-required "
-                        "companions may be activated in addition to these query matches. "
-                        "Other unreturned catalog tools are not activated by this search."
+                        "Exact maximum query matches to return and activate (ignored for tool_names "
+                        "and server-only activation); any positive count the task needs, no small "
+                        "fixed cap. Protocol-required companions may also be activated; other "
+                        "unreturned catalog tools are not."
                     ),
                 },
             },

@@ -92,6 +92,9 @@ _IMAGE_LABEL_SCHEMA_CHANGES = json.loads(
     (Path(__file__).parent / "fixtures/tool_engine/image_label_schema_changes.json").read_text(encoding="utf-8")
 )
 _SCHEMA_FIXTURE = Path(__file__).parent / "fixtures/tool_engine/c1_schemas.json"
+_LEAN_TOOL_PROMPT_CHANGES = json.loads(
+    (Path(__file__).parent / "fixtures/tool_engine/lean_tool_prompt_changes.json").read_text(encoding="utf-8")
+)
 _COMPACT_TOOL_DESCRIPTION_CHANGES = json.loads(
     (Path(__file__).parent / "fixtures/tool_engine/compact_tool_description_changes.json").read_text(
         encoding="utf-8"
@@ -662,6 +665,14 @@ def _assert_schema_contract(tools, profile):
                 "call this tool directly; the runtime handles billing confirmation. Do not ask separately for authorization. ",
             )
         for change in _COMPACT_TOOL_DESCRIPTION_CHANGES.get(tool.name, ()):
+            assert change["path"][-1] == "description"
+            target = entry["schema"]
+            *parents, field = change["path"]
+            for key in parents:
+                target = target[key]
+            assert target[field] == change["before"], (tool.name, change["path"])
+            target[field] = change["after"]
+        for change in _LEAN_TOOL_PROMPT_CHANGES.get(tool.name, ()):
             assert change["path"][-1] == "description"
             target = entry["schema"]
             *parents, field = change["path"]
