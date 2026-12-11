@@ -8,6 +8,24 @@ partial prompts require the fuller narrative/evidence planning described below.
 The goal is to make the storyline, per-slide message, visual intent, and
 evidence explicit before visual layout starts without overriding user intent.
 
+## Direct-writing example for supplied pages
+
+Map the supplied page list directly, using `source_mode: "user_provided"`. Keep
+the order, provided facts and exact requirements. Use visible placeholders for
+required missing private facts. Put deck-wide style and palette requirements in
+`design_requirements` and exact per-page constraints in that page's
+`hard_requirements` as separate verbatim excerpts.
+
+Record each requested generated image in its own page's `visual`, for example
+`"visual": "AI 生成的横向项目缩略图"` or
+`"visual": "AI-generated landscape project thumbnail"`. Keep the requested pages
+and image count. The default `auto` image mode uses these page-specific cues.
+An explicitly selected deck-wide creative mode is a separate scaffold option.
+
+Write the outline once. For direct deck production, run `design_plan.js prepare`
+to validate and enter design. For outline-only work or independent content
+review, use the standalone validation described below.
+
 ## Decision Gate
 
 The controlled route supports 1–40 pages, including short one- or two-page
@@ -310,7 +328,7 @@ not supply it; reserve visible `待补充` for genuinely required missing fields
         "Keep bullets parallel in structure and length"
       ],
       "layout": "cover | section | comparison | dashboard | timeline | matrix | chart | cards | closing",
-      "visual": "Main chart/card/composition to build",
+      "visual": "Main chart/card/composition to build, such as AI 生成的横向项目缩略图 when requested",
       "evidence": ["Public-research claim | source name | https://actual-source.example/page; use [] for non-evidence slides"],
       "notes": "Speaker intent, caveats, or visible assumption disclosure"
     }
@@ -402,10 +420,6 @@ preserve any explicit user order or page count. The registry lives in
    `image-feature-v1`, or `full-bleed image` / `整页生图` for
    `image-full-bleed-v1`. Reserve the full-bleed form for one short message whose
    fixed text-safe region can coexist with a right-side visual focus.
-   When the user requests new AI images on particular pages, write `AI 生成`
-   or `AI-generated` in those pages' `visual` fields along with the image role
-   and composition. Preserve the requested pages and image count. This gives the
-   scaffold an explicit source choice when it creates the image manifest.
    For an ordinary deck of four or more pages that contains no image-led inner
    page, the scaffold promotes the first eligible qualitative cards page to
    `image-feature-v1`. Data/diagram pages, explicit text-only pages, and content

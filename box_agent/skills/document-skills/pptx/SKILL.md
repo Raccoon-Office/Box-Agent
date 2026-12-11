@@ -19,6 +19,27 @@ Explicit HTML-only or outline-only requests need no PPTX. A request for a finish
 pages, not just an outline, unless it says “只要大纲/内容方案” or “不要生成页面”. Existing PPTX/template edits
 preserve the original file structure; `python-pptx` must not create a new deck.
 
+## Direct outline for a supplied page list
+
+For a new deck with an ordered page list and enough supplied material to start
+writing, use the direct-writing example in `references/outline.md`. Keep the
+page order and explicit constraints, with placeholders for required missing
+private facts. Write `outline.json` in one `write_file` call if it fits.
+
+For a finished deck that can proceed directly to design, run the combined
+outline check and design preparation next. Use the presentation directory prefix
+and the loader-expanded script path:
+
+```bash
+"$BOX_AGENT_NODE" scripts/design_plan.js prepare outline.json --out design_input.json
+```
+
+Use the outline example for field names and fix any issues returned by prepare
+together. Pass its prepared task to the designer once validation succeeds. The
+designer reads its role instructions then, and the main agent reads the media
+instructions when acquiring planned assets. For research-backed decks and
+outline-only requests, use the applicable content and review steps below.
+
 ## Responsibilities
 
 Use the host's Playwright runtime for rendering. When `BOX_AGENT_PLAYWRIGHT_MODULE_PATH`
@@ -202,7 +223,7 @@ discard supported adoption facts because of a language mismatch.
 
 For an outline-only delivery or before independent content review, run the
 standalone check. For a user-provided outline going straight into deck
-production, use `design_plan.js prepare` below as the first check.
+production, use the combined `design_plan.js prepare` command above.
 
 ```bash
 "$BOX_AGENT_NODE" scripts/validate_outline.js outline.json --report qa/outline_check.json
@@ -336,10 +357,8 @@ do not use shell default-value expressions as executable names. If a variable
 is absent in an unmanaged environment, use the known executable `node` or
 `python3` directly instead.
 
-```bash
-"$BOX_AGENT_NODE" scripts/design_plan.js prepare outline.json --out design_input.json
-```
-
+Run the `design_plan.js prepare` command above after the applicable content
+and review steps.
 Only if a legacy structured handoff JSON is explicitly supplied, pass
 `--research-handoff <path>`.
 This command runs the outline validator and writes `qa/outline_check.json`. A

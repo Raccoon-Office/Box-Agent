@@ -54,14 +54,19 @@ def test_explicit_photo_in_optional_case_slot_is_still_planned(tmp_path):
     assert plan[1]['decision'] == 'generate' and plan[1]['required']
 
 
-def test_ai_concept_thumbnails_go_directly_to_generation_on_the_requested_pages(tmp_path):
+@pytest.mark.parametrize('visual', [
+    '真实项目场景摄影风格的横向项目缩略图（AI 概念视觉），旁边是一句话定位',
+    'AI 生成的横向项目缩略图',
+    'AI-generated landscape project thumbnail',
+])
+def test_ai_concept_thumbnails_go_directly_to_generation_on_the_requested_pages(tmp_path, visual):
     path = tmp_path / 'outline.json'
     outline = _write_outline(path, page_count=8, source_mode='user_provided')
     outline['slides'][0].update(layout='cover', visual='纯文字封面')
     for slide in outline['slides'][1:]:
         slide.update(layout='cards', visual='纯文字编辑式卡片')
     for slide in outline['slides'][3:7]:
-        slide.update(visual='真实项目场景摄影风格的横向项目缩略图（AI 概念视觉），旁边是一句话定位')
+        slide.update(visual=visual)
     path.write_text(json.dumps(outline, ensure_ascii=False))
     layouts = ['cover-editorial-v1', 'cards-grid-v1', 'cards-grid-v1'] + ['project-case-study-v1'] * 4 + ['cards-grid-v1']
     result = _run('inspect_deck_contract.js', *layouts, '--outline', str(path),
