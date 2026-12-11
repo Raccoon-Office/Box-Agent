@@ -741,8 +741,7 @@ async def test_setup_capability_matrix_preserves_exact_tools_and_schemas(
     expected_direct = (expected - _C5_DISCOVERABLE) | {"tool_search"}
     if "read_file" in expected:
         expected_direct.add("query_jsonl")
-    if options.get("process_owner_id") is not None:
-        expected_direct.add("report_execution_result")
+    # Host-owned processes now receive the receipt on demand (on_demand_tool_exposure).
     assert agent.mcp_tool_exposure.prepare_tools(list(agent.tools.values())).offered_names == expected_direct
     # Agent must retain each actual setup object, including last-wins helpers.
     assembled_by_name = {tool.name: tool for tool in assembly.tools}

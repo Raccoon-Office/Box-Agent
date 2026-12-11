@@ -2893,7 +2893,11 @@ class BoxACPAgent:
         # RPC tools are host bindings; session tools and prompt are prepared by plugins.
         tools: list = []
         if not utility:
-            tools.append(self._mcp_apps.followup_tool(session_id))
+            followup_tool = self._mcp_apps.followup_tool(session_id)
+            # Offered once an App card can exist (an App tool ran); see
+            # local_tool_exposure.triggered_local_tools.
+            followup_tool._model_exposure_direct = not self._config.tools.on_demand_tool_exposure
+            tools.append(followup_tool)
         runtime_environment_tool = None
         if runtime_environment_enabled and not utility:
             from box_agent.tools.runtime_environment_tool import (

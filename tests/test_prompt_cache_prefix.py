@@ -150,3 +150,27 @@ async def test_mid_session_mcp_discovery_keeps_cached_tools_prefix():
     tool_names = [tool["name"] for tool in initial["tools"]]
     assert "call_tool" in tool_names and "tool_search" in tool_names
     assert not {"lookup", "update"} & set(tool_names)
+
+
+async def test_delivered_tool_may_be_called_by_name_without_another_search():
+    """A tool whose ref was already delivered resolves by name; undelivered ones still need search."""
+    catalog, manager, search, engine = make()
+    catalog.replace_server("crm", [FakeMCPTool("lookup", "crm", "Look up a synthetic record"),
+                                   FakeMCPTool("update", "crm", "Update a synthetic record")])
+    result = await search.execute(tool_names=["lookup"])
+    manager.record_search_result("search-1", result.content)
+    manager.acknowledge_search_results([
+        Message(role="tool", name="tool_search", tool_call_id="search-1", content=result.content),
+    ])
+    prepared = engine.prepare_tools()
+    delivered = json.loads(result.content)["activated"][0]["name"]
+
+    def by_name(name, arguments):
+        return ToolCall(id=f"call-{name}", type="function", function=FunctionCall(name=name, arguments=arguments))
+
+    resolved, routed, error = prepared.resolve_call(by_name(delivered, {}))
+    assert (routed, error) == (True, None) and resolved.function.name == delivered
+    assert delivered not in {definition.name for definition in prepared.definitions}  # prefix unchanged
+
+    undelivered = prepared.resolve_call(by_name("update", {}))
+    assert undelivered[1] is False and prepared.validate_call("update") is not None

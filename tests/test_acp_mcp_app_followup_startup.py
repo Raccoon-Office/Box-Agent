@@ -54,9 +54,14 @@ class CardEntryModel:
         # Reproduce the screenshot's old handoff instead of pre-registering a
         # watch in the fixture. The runtime must reject this first final reply.
         if count == 2 and self.immediate_handoff:
-            followup = next(tool for tool in tools if tool.name == "mcp_app_followup")
-            assert "before calling start in that same response" in followup.description
-            assert "use list only if that ID is unavailable" in followup.description
+            # v1 offers the tool directly; v2 delivers it on demand as a runtime tool description
+            # right after the App tool ran, so the model sees it without a search round.
+            offered = next((tool.description for tool in tools if tool.name == "mcp_app_followup"), None)
+            delivered = [json.loads(m.content) for m in messages
+                         if getattr(m, "name", None) == "tool_descriptions" and '"mcp_app_followup"' in str(m.content)]
+            description = offered or next(item["description"] for item in delivered if item.get("name") == "mcp_app_followup")
+            assert "before calling start in that same response" in description
+            assert "use list only if that ID is unavailable" in description
             yield StreamEvent(type="text", delta="卡片已就绪，请按卡片当前提示操作，我会继续跟进结果。")
         if (count == 2 and not self.immediate_handoff) or self.ignore_decision:
             yield StreamEvent(type="text", delta="卡片已准备好，请在卡片里确认。")

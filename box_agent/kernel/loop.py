@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 from ..cache_fingerprint import build_cache_fingerprint
 from ..tools.completion_checks import CompletionChecks, CompletionContext
 from ..tools.execution_result_tool import EXECUTION_RESULT_TOOL_NAME
+from ..tools.local_tool_exposure import triggered_local_tools
 from ..config import AgentConfig, OUTPUT_RESERVE_CAP_TOKENS, ToolLimitsConfig
 from ..llm.capabilities import bound_context_token_limit, model_context_window
 from ..context_resources import (
@@ -3258,6 +3259,11 @@ async def _run_agent_loop_impl(
         if tool_summary is None:
             raise RuntimeError("Tool engine ended without a step summary")
         step_made_progress = tool_summary.made_progress
+        require_triggered = getattr(tool_exposure_manager, "require_local_tools", None)
+        if callable(require_triggered) and tool_summary.successful_targets:
+            triggered = triggered_local_tools(tool_summary.successful_targets, tools)
+            if triggered:
+                require_triggered(triggered)
         visible_tool_call_total += tool_summary.visible_calls
         completed_turn_ending_tool = tool_summary.completed_turn_ending_tool
         plan_write_succeeded = plan_write_succeeded or "plan_write" in tool_summary.successful_tools
