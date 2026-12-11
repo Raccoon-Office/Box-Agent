@@ -1495,8 +1495,10 @@ def _connector_status_context(
     """Render connector-level state; individual MCP server health stays internal."""
     if connector_status_unavailable:
         return _UNAVAILABLE_CONNECTOR_STATUS
+    lines = ["<connector-status>"]
+    if selected_connector_ids:
+        lines.append("Selected for this chat: " + ", ".join(sorted(selected_connector_ids)))
     if connector_statuses is not None:
-        lines = ["<connector-status>"]
         lines.extend(
             f"{connector_id} {connector_name}: {status}"
             for connector_id, connector_name, status in sorted(connector_statuses)
@@ -1507,7 +1509,6 @@ def _connector_status_context(
     statuses_by_connector = _connector_server_statuses()
     expected_by_connector = get_mcp_connector_server_names()
 
-    lines = ["<connector-status>"]
     for connector_id in sorted(selected_connector_ids):
         statuses = statuses_by_connector.get(connector_id, [])
         if not statuses:

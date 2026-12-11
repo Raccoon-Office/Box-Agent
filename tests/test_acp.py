@@ -329,6 +329,7 @@ def test_acp_normalizes_connector_selection_and_renders_session_scoped_status(mo
     }
     assert _connector_status_context({"pkulaw", "qixin"}) == (
         "<connector-status>\n"
+        "Selected for this chat: pkulaw, qixin\n"
         "pkulaw 北大法宝: connected\n"
         "qixin 启信慧眼: disconnected\n"
         "</connector-status>"
@@ -347,6 +348,7 @@ def test_acp_normalizes_connector_selection_and_renders_session_scoped_status(mo
     )
     assert _connector_status_context({"pkulaw"}, connector_statuses) == (
         "<connector-status>\n"
+        "Selected for this chat: pkulaw\n"
         "pkulaw 北大法宝: connected\n"
         "qixin 启信慧眼: disconnected\n"
         "</connector-status>"
@@ -421,7 +423,7 @@ def test_acp_marks_multi_server_connector_disconnected_when_any_server_is_down(m
     )
 
     assert _connector_status_context({"pkulaw"}) == (
-        "<connector-status>\npkulaw 北大法宝: disconnected\n</connector-status>"
+        "<connector-status>\nSelected for this chat: pkulaw\npkulaw 北大法宝: disconnected\n</connector-status>"
     )
     assert _connected_connector_ids({"pkulaw"}) == frozenset()
 
@@ -445,7 +447,7 @@ def test_acp_marks_multi_server_connector_disconnected_when_a_status_is_missing(
     )
 
     assert _connector_status_context({"pkulaw"}) == (
-        "<connector-status>\npkulaw 北大法宝: disconnected\n</connector-status>"
+        "<connector-status>\nSelected for this chat: pkulaw\npkulaw 北大法宝: disconnected\n</connector-status>"
     )
     assert _connected_connector_ids({"pkulaw"}) == frozenset()
 
@@ -2523,6 +2525,7 @@ async def test_acp_replaces_stale_connector_snapshot_when_host_status_is_unavail
     assert next(m for m in reversed(projected_history(state.agent)) if m.role == "user" and m.source == "user").content.startswith("现在呢\n\n[Host connector status update:")
     assert next(m for m in reversed(projected_history(state.agent)) if m.role == "user" and m.source == "user").content.endswith(
         "<connector-status>\n"
+        "Selected for this chat: pkulaw\n"
         "pkulaw 北大法宝: disconnected\n"
         "</connector-status>"
     )

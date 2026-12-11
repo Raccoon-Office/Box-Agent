@@ -205,6 +205,30 @@ async def test_acp_injects_picker_and_seko_states_and_supersedes_changed_snapsho
 
 
 @pytest.mark.asyncio
+async def test_named_or_newly_selected_service_is_visible_with_unchanged_connection_state(tmp_path):
+    llm = CaptureLLM()
+    host = BoxACPAgent(DummyConn(), config(tmp_path), llm, [], "system")
+    item = entry("panpan", name="判判", description="查询学校作业与测评数据", kind="mcp",
+                 skills=[], configured=True, enabled=True, status="connected", execution_ready=True)
+    catalog = snapshot([item])
+    try:
+        session = await create(host, tmp_path, catalog=catalog, recommendations=True)
+        for selected, question in [([], "用判判查作业编号 123"), (["panpan"], "班级作业有哪些？"), ([], "继续")]:
+            await prompt(host, session.sessionId, question, metadata={
+                "connector_discovery": catalog, "selected_connector_ids": selected,
+            })
+            messages = llm.requests[-1]["messages"]
+            system = messages[0]["content"]
+            assert "prefer its connector over general-purpose tools" in system
+            assert "search the connector directory first with search_connectors" in system
+            current = next(m["content"] for m in reversed(messages) if m["role"] == "user")
+            assert question in current and "panpan 判判: connected" in current
+            assert ("Selected for this chat: panpan" in current) == bool(selected)
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
 async def test_invalid_discovery_isolated_to_its_session_and_recovers(tmp_path):
     llm = CaptureLLM()
     host = BoxACPAgent(DummyConn(), config(tmp_path), llm, [], "system")

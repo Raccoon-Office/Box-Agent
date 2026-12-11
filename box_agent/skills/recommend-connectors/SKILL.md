@@ -1,13 +1,13 @@
 ---
 name: recommend-connectors
-description: Proactively recommend relevant connectors (MCP) when a task requires external apps, services, APIs, MCP services, authorization, or third-party data that available tools cannot provide. Also use to connect, enable, reauthorize, retry, or select a known connector, including previously authorized ones, or to show a missed connector card again.
+description: Find and recommend connectors (MCP) first for a named service or tasks involving records or actions in an external system. Use a matching selected, ready connector directly. Also use for connection, enablement, reauthorization, retry, selection, or showing a missed card again.
 metadata:
   version: 0.1.0
 ---
 
 # Recommend Connectors
 
-Use existing capabilities when they meet the task's requirements; use already-selected, ready connectors directly. When a required external capability is missing, proactively discover and recommend relevant connectors before offering a substitute; do not wait for the user to request a connector. Judge coverage by the capabilities the task requires, not merely by whether a general-purpose tool exists. Also use this Skill for setup or recovery of a known connector, or showing a missed card again.
+Honor the user's choice of source. When a selected connector covers the request, discover and invoke its business tool or use its associated CLI Skill, even if the user did not repeat the service name. Otherwise, for a named service or a task involving an external system's records or actions, search the directory before using general-purpose tools. If setup is needed, offer the matching connector.
 
 ## Workflow
 
@@ -28,6 +28,6 @@ Use existing capabilities when they meet the task's requirements; use already-se
 - Successful submission ends the turn; the client displays the card. Do not wait or poll for the countdown.
 - Let the user initiate setup from the card. Submission does not mean the connector is connected or authorized.
 - Do not replace the card with a text list.
-- If no relevant candidates are found, continue the original task without describing the internal search process.
+- If no relevant candidates are found, continue with another source only if it meets the user's requirements. If a required source is unavailable, explain which part needs access.
 - After a skip, timeout, or cancellation, do not repeat the same candidates in the automatic continuation. If the user later asks to show the card again, search afresh and use the new `search_id`; use ready capabilities directly.
 - `search_connectors` is the only source of candidates. Never invent IDs or use web search to find connectors.
