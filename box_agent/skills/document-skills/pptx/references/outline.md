@@ -449,13 +449,17 @@ preserve any explicit user order or page count. The registry lives in
 
 ## Validation
 
-Run:
+For a user-provided outline going directly into deck production, use
+`design_plan.js prepare` to validate and prepare design in one step. For an
+outline-only delivery or a copy awaiting standalone content review, run:
 
 ```bash
 ${BOX_AGENT_NODE:-node} scripts/validate_outline.js outline.json --report qa/outline_check.json
 ```
 
-The validator checks structure, required fields and page numbering. With a
+The validator checks structure, required fields, page numbering and verbatim
+`hard_requirements` when the original request is available. Keep each quote in
+its own array item and fix the reported fields together. With a
 research handoff, verified reference identity and entity binding are hard checks;
 source gaps and unsupported numbers enter the bounded repair/degradation flow.
 Fix reference errors before treating a claim as unavailable. In repair flow,

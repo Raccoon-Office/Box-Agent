@@ -164,10 +164,14 @@ reference is a handoff error to fix, not proof that the source lacks the fact.
 Keep verified dates, units and conditions. Complete the narrative check in
 `references/outline.md` before entering design.
 
-Write `outline.json`. Preserve explicit theme selections in
+Write `outline.json`. Use `source_mode: "user_provided"` when mapping supplied
+facts and pages, including visually creative decks that use placeholders for
+missing facts. Put supplied numbers in `message` or `bullets` so the design
+and layout checks can use them. Preserve explicit theme selections in
 `design_requirements.theme_id`, and exact palette/style/geometry wording in the
 same design requirements. Put explicit per-page geometry/count requirements in
-that page's `hard_requirements`, quoted verbatim from the real user request.
+that page's `hard_requirements` as an array of separate, verbatim excerpts from
+the real user request. Preserve wording and punctuation within each excerpt.
 Do not put your own aesthetic choices there: outline layout/visual are suggestions
 for the designer, and changing only those hints does not reset the design budget.
 These constraints must be updated when the user changes
@@ -196,8 +200,9 @@ discard supported adoption facts because of a language mismatch.
 
 #### Validate the current copy before content review
 
-Run the existing standalone check before the initial review (also for
-researched outlines):
+For an outline-only delivery or before independent content review, run the
+standalone check. For a user-provided outline going straight into deck
+production, use `design_plan.js prepare` below as the first check.
 
 ```bash
 "$BOX_AGENT_NODE" scripts/validate_outline.js outline.json --report qa/outline_check.json
@@ -207,8 +212,10 @@ Only if a legacy structured handoff JSON is explicitly supplied, pass
 `--research-handoff <path>`. Use the presentation directory and expanded script
 path. This check creates no
 pages and also applies to outline-only tasks. Read `issues`, `repairable` and
-`claim_strength_review`, not just the exit code. The last list locates wording
-for semantic review, not proven errors; do not remove legitimate requirements
+`claim_strength_review`, not just the exit code. Fix reported `hard_requirements`
+at their listed page and item positions using separate original excerpts.
+`claim_strength_review` locates wording for semantic review, not proven errors;
+do not remove legitimate requirements
 or promises merely to clear it. Correct mechanical gaps together and recheck;
 do not expand this into an open-ended repair loop or reset saved repair limits.
 After any research revision, check every page against the updated report and
@@ -367,12 +374,10 @@ colors it selects and states the complete palette from the brief and theme.
 Both paths compile into the same frozen palette contract; the main agent must
 not substitute colors after acceptance. The brief
 contains compact indices; detailed theme/layout contracts are small linked files.
-Do not read the catalog or make visual choices in the main agent.
-
-The brief lists bounded content packets and theme/layout indices. Tell the role
-to read all listed packets before selecting, shortlist up to three themes, then
-read only chosen theme/layout details. Reserve the final steps for producing the
-decision; more catalog searching is not useful once compatible choices are found.
+Hand the brief directly to the designer for visual choices. It reads the required
+page and design packets before selecting. A brief with a shortlist already
+includes the applicable theme and layout details. The designer checks those first
+and consults the wider catalog when the shortlist cannot satisfy the request.
 The role returns a response, not a complete deck plan. Never write or repair
 `design_plan.json` yourself. Import the completed child's actual Session Log:
 

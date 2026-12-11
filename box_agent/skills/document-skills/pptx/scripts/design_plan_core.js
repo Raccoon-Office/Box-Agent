@@ -6,7 +6,8 @@ const { createHash } = require("crypto");
 const registry = require("../layouts/registry.js");
 const composition = require("./composition_core.js");
 const themeMatch = require("./theme_match.js");
-const { inferDesignContract, withModelPaletteContract, mergePaletteDecision, frozenPaletteContract } = require("./design_contract_core.js");
+const { inferDesignContract, withModelPaletteContract, mergePaletteDecision, frozenPaletteContract,
+  validateOutlineRequirements } = require("./design_contract_core.js");
 
 const clone = value => JSON.parse(JSON.stringify(value));
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -78,18 +79,12 @@ function resolveThemePreset(id) {
   } catch (_error) { return null; }
 }
 function makeInput(outline, title, sourceText = "") {
+  const { requirements, issues } = validateOutlineRequirements(outline.slides, sourceText);
+  if (issues.length) throw new Error(issues.join("\n"));
+  const hardSlides = requirements.map(items => ({ visual: items.join("；") }));
   const directory = catalog();
   const context = { title, outline, source_text: sourceText };
   const layoutHintsOnly = Boolean(sourceText);
-  const hardSlides = outline.slides.map((slide, index) => {
-    const requirements = slide.hard_requirements == null || slide.hard_requirements === ""
-      ? [] : Array.isArray(slide.hard_requirements) ? slide.hard_requirements : [slide.hard_requirements];
-    if (requirements.some(requirement => typeof requirement !== "string" || !requirement.trim()
-      || (sourceText && !sourceText.replace(/\s/g, "").includes(requirement.replace(/\s/g, ""))))) {
-      throw new Error(`outline.slides.${index}.hard_requirements: must quote the actual user request verbatim`);
-    }
-    return { visual: requirements.join("；") };
-  });
   const constraints = layoutHintsOnly
     ? inferDesignContract({ source_text: sourceText }, hardSlides) || null
     : inferDesignContract(context, outline.slides) || null;

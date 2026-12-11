@@ -6,7 +6,7 @@ const {
   resolveArtifactPath,
   runtimeSourceBinding,
 } = require("./deck_spec_core.js");
-const { slideContract } = require("./design_contract_core.js");
+const { slideContract, validateOutlineRequirements } = require("./design_contract_core.js");
 const {
   analyzeOutlineLayoutIntent,
   expectedVisualItemContract,
@@ -466,6 +466,7 @@ function validate(outline, opts) {
     issues.push("Missing or invalid top-level field: slides must be an array");
     return { ok: false, issues, warnings, slideCount: 0 };
   }
+  issues.push(...validateOutlineRequirements(slides, opts.sourceText).issues);
 
   if (slides.length < opts.minSlides) {
     issues.push(`Too few slides: ${slides.length}; expected at least ${opts.minSlides}`);
@@ -955,12 +956,13 @@ const REPAIR_HOW_TO_FIX = [
 
 const HARD_ISSUE_HOW_TO_FIX = [
   RESEARCH_HANDOFF_REPAIR_HINT,
+  "hard_requirements: edit the reported fields using a separate verbatim excerpt for each requirement.",
   "\"appears data-heavy but visual does not name a chart/table/KPI/dashboard data display\": rewrite " +
     "that slide's `visual` to name the display, e.g. \"KPI 卡片 + 折线图\", \"对比表格\", \"柱状图\", or " +
     "reduce the slide to fewer than two distinct figures.",
   "\"message duplicates title/another message\": make `message` a one-sentence claim, not the title.",
   "Missing top-level fields or wrong slide counts: add the field or adjust `slides` as the issue says.",
-  "Apply all fixes in one write_file of outline.json, then re-run the same prepare command.",
+  "Apply the reported fixes together in outline.json, then re-run the same prepare command.",
 ];
 
 const DATE_PREFIX_RE = /^\s*(?:截至|自|从|于|在|约)?\s*\d{4}(?:\s*[\/／-]\s*\d{2,4})?\s*(?:年|赛季|年度)?\s*(?:\d{1,2}\s*月)?\s*(?:\d{1,2}\s*日)?\s*(?:起|以来|时|初|底|末|中)?\s*(?:的)?\s*[：:，,、\-–—]?\s*/u;
@@ -1149,6 +1151,7 @@ function strictResearchEnabled(opts) {
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   const sourceBinding = runtimeSourceBinding();
+  opts.sourceText = sourceBinding.available ? sourceBinding.source_text : "";
   const pageCountContract = sourceBinding.available
     ? explicitPageCountContract(sourceBinding.source_text)
     : null;
