@@ -913,9 +913,9 @@ def test_cli_uses_saved_code_workspace_mode(tmp_path: Path, monkeypatch) -> None
     assert "use_output_dir" not in workspace_tool_options
     system_prompt = _CaptureStreamLLM.instances[0].system_prompts[0]
     assert "Project Workspace Mode" in system_prompt
-    assert "Software Engineering Mode (code_agent)" in system_prompt
-    assert "CODE MODE MARKER" in system_prompt
-    assert "Do not create or use an `output/` folder" in system_prompt
+    # code_agent no longer appends a separate mode prompt file.
+    assert "CODE MODE MARKER" not in system_prompt
+    assert "不创建或使用 `output/` 目录" in system_prompt
 
 
 def test_cli_task_reads_pptx_on_demand_without_automatic_fulltext(tmp_path: Path, monkeypatch) -> None:

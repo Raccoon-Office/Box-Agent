@@ -406,7 +406,8 @@ async def test_sub_agent_drops_parent_only_blocks_and_keeps_constraints(name, tm
         assert constraint in child, constraint
     if name == "acp_code_agent":
         assert "## Project Startup Context" in child
-        assert "## Software Engineering Mode (code_agent)" in child
+        assert "## Project Workspace Mode" in child
+        assert 'get_skill("code-engineering")' in child
 
 
 def test_sub_agent_keeps_caller_supplied_prompts_unchanged():
@@ -516,7 +517,7 @@ def test_parent_and_child_have_one_actionable_attachment_lookup(tmp_path, with_d
         assert ("上传文件按「附件定位」规则读取。" in text) == with_delivery
         if with_search:
             assert text.count("将搜索 `path` 与返回的相对路径拼接为绝对路径再重试") == 1
-            assert text.count("无结果或有多个同名结果时停止并请用户确认") == 1
+            assert text.count("无结果或多个同名结果时请用户确认") == 1
         else:
             assert "不猜测目录层级" in text
             assert "将搜索 `path`" not in text

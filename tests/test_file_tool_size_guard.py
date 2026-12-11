@@ -608,11 +608,11 @@ def test_workspace_file_tools_expose_only_write_file_for_transactional_writes(tm
     assert "staged_file_write" not in names
 
 
-def test_sandbox_prompt_describes_write_file_chunk_protocol():
-    assert "`write_file(path, content)`" in SANDBOX_INFO_PROMPT
-    assert "chunk_index=0, final=false" in SANDBOX_INFO_PROMPT
+def test_sandbox_prompt_routes_large_files_to_write_file_chunks():
+    # The chunk protocol itself lives in the write_file schema.
+    assert "用 `write_file` 写入（过长时按工具说明分块" in SANDBOX_INFO_PROMPT
     assert "`staged_file_write`" not in SANDBOX_INFO_PROMPT
-    assert "禁止把文件正文、heredoc 或 base64 载荷塞进 `bash`" in SANDBOX_INFO_PROMPT
+    assert "不要塞进 `execute_code` 或 `bash`" in SANDBOX_INFO_PROMPT
 
 
 def test_write_file_schema_owns_chunk_protocol_without_system_prompt_duplication():

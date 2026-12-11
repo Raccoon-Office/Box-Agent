@@ -150,7 +150,6 @@ async def capture(scenario: Scenario, workspace: Path) -> dict:
             workspace_dir=str(workspace), max_steps=1, goal_autopilot_enabled=False,
             enable_memory=False, enable_memory_extraction=False,
             system_prompt_path=str(CONFIG_DIR / "system_prompt.md"),
-            code_prompt_path=str(CONFIG_DIR / "code_prompt.md"),
             analysis_prompt_path=str(CONFIG_DIR / "analysis_prompt.md"),
         ),
         tools=ToolsConfig(enable_mcp=False, enable_skills=False),

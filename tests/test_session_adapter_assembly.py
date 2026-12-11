@@ -71,11 +71,13 @@ async def test_shared_assembly_passes_session_mode_to_workspace_tools(tmp_path):
     )
     try:
         assert received and received[0]["session_mode"] == "code_agent"
-        assert "缺少读取或搜索能力时明确说明验证边界" in session.agent.system_prompt
+        # Skills are disabled, so the code-engineering method is inlined.
+        assert "# 软件工程任务规范" in session.agent.system_prompt
         assert "开放式项目分析" in session.agent.system_prompt
         assert "截断或超时" in session.agent.system_prompt
         assert "使用 Bash 执行" not in session.agent.system_prompt
-        assert "当前会话没有 shell 执行能力" in session.agent.system_prompt
+        assert "没有 shell 时只依据已有上下文和读取工具确认" in session.agent.system_prompt
+        assert '`get_skill("code-engineering")`' not in session.agent.system_prompt
     finally:
         await session.aclose()
 

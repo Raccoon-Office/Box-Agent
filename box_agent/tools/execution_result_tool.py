@@ -38,8 +38,8 @@ def build_execution_result_prompt(tools: Collection[str] | None = None) -> str:
         "## Execution Result\n\n"
         "- When this turn creates or modifies files for the user, call "
         f"`{EXECUTION_RESULT_TOOL_NAME}` once after verification and before your final "
-        "reply, reporting only the changes and checks you actually observed.\n"
-        "- Do not call it for a turn that only answers questions and changes no files."
+        "reply, reporting only observed changes and checks. Do not call it for a turn that only "
+        "answers questions and changes no files."
     )
 
 

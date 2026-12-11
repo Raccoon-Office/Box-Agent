@@ -27,7 +27,6 @@ def test_default_system_prompt_keeps_skill_metadata_slot_at_tail() -> None:
 
     assert prompt.count("{SKILLS_METADATA}") == 1
     assert prompt.index("{SANDBOX_INFO}") < prompt.index("{SKILLS_METADATA}")
-    assert prompt.index("</output_constraints>") < prompt.index("{SKILLS_METADATA}")
     assert prompt.index("## Attention") < prompt.index("{SKILLS_METADATA}")
 
 
