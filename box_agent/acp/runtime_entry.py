@@ -133,7 +133,20 @@ def main() -> None:
     # Now safe to import and run
     _preload_frozen_acp_schema()
     import asyncio
+    from box_agent import __version__
     from box_agent.acp import run_acp_server
+    from box_agent.network_tls import windows_ca_counts, windows_trust_enabled
+
+    counts = windows_ca_counts()
+    if counts is not None:
+        bundled, additional = counts
+        print(
+            f"[tls] Box-Agent {__version__} bundled_ca={bundled} system_ca_added={additional}",
+            file=sys.stderr,
+        )
+    elif windows_trust_enabled():
+        # Do not open a user-provided CA file or log its path during startup.
+        print(f"[tls] Box-Agent {__version__} ca_source=environment", file=sys.stderr)
     asyncio.run(run_acp_server())
 
 

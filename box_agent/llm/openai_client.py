@@ -15,8 +15,10 @@ from urllib.parse import urlparse
 
 import httpx
 from openai import AsyncOpenAI, BadRequestError, DefaultAsyncHttpxClient
+from openai._constants import DEFAULT_CONNECTION_LIMITS
 
 from ..auth import is_private_service_url
+from ..network_tls import async_http_client, windows_trust_enabled
 from ..payload_privacy import redact_diagnostic_text
 from ..retry import RetryConfig, StreamInterrupted, async_retry, is_retryable_stream_error
 from ..schema import FunctionCall, LLMResponse, Message, StreamEvent, TokenUsage, ToolCall
@@ -739,6 +741,7 @@ class OpenAIClient(LLMClientBase):
             raise ValueError("reasoning_effort_when_disabled must be null, 'none' or 'low'")
         self.reasoning_effort_when_disabled = reasoning_effort_when_disabled
 
+        private_service = is_private_service_url(api_base)
         # Initialize OpenAI client
         self.client = AsyncOpenAI(
             api_key=api_key,
@@ -747,8 +750,11 @@ class OpenAIClient(LLMClientBase):
             # Redirects may forward login metadata and the request body outside
             # the private service boundary, even when Authorization is stripped.
             http_client=(
-                DefaultAsyncHttpxClient(follow_redirects=False)
-                if is_private_service_url(api_base) else None
+                async_http_client(
+                    factory=DefaultAsyncHttpxClient, follow_redirects=not private_service,
+                    limits=DEFAULT_CONNECTION_LIMITS,
+                )
+                if private_service or windows_trust_enabled() else None
             ),
         )
         if is_gateway_chat_url(f"{api_base.rstrip('/')}/chat/completions"):

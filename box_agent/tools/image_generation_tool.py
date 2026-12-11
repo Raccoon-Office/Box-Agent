@@ -20,6 +20,7 @@ from weakref import WeakValueDictionary
 
 import httpx
 
+from box_agent.network_tls import async_http_client
 from box_agent.artifact_publication import delivery_scope, write_metadata
 from box_agent.auth import (
     HostedAuthBinding,
@@ -1111,7 +1112,7 @@ class GenerateImageTool(Tool):
         }
 
         timeout = self.timeout if self.timeout is not None else float(os.environ.get(_TIMEOUT_ENV, _DEFAULT_TIMEOUT))
-        async with httpx.AsyncClient(
+        async with async_http_client(
             timeout=timeout, follow_redirects=True,
             event_hooks={"request": [self._check_request_cancellation]},
         ) as client:
@@ -1173,7 +1174,7 @@ class GenerateImageTool(Tool):
         }
         timeout = self.timeout if self.timeout is not None else float(os.environ.get(_TIMEOUT_ENV, _DEFAULT_TIMEOUT))
         endpoint = _derive_edit_endpoint(self.endpoint or "")
-        async with httpx.AsyncClient(
+        async with async_http_client(
             timeout=timeout, follow_redirects=True,
             event_hooks={"request": [self._check_request_cancellation]},
         ) as client:

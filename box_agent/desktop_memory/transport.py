@@ -16,6 +16,8 @@ from uuid import UUID
 
 import httpx
 
+from box_agent.network_tls import async_http_client
+
 
 _KIB = 1024
 _BODY_LIMIT = 512 * _KIB
@@ -210,7 +212,7 @@ class MemoryHostTransport:
             logging.getLogger(name).addFilter(_HTTP_FILTER)
         private = _MEMORY_HTTP_REQUEST.set(True)
         try:
-            async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=None) as client:
+            async with async_http_client(trust_env=False, follow_redirects=False, timeout=None) as client:
                 async with client.stream("POST", credentials.base_url + "/preload/watch",
                         json={"session_id": session, "ordered": True}, headers={
                             "Authorization": "Bearer " + credentials.control_token,
@@ -259,7 +261,7 @@ class MemoryHostTransport:
                 logging.getLogger(name).addFilter(_HTTP_FILTER)
             private = _MEMORY_HTTP_REQUEST.set(True)
             try:
-                async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=None) as client:
+                async with async_http_client(trust_env=False, follow_redirects=False, timeout=None) as client:
                     if self._closed:
                         raise MemoryProxyError("SESSION_REVOKED")
                     sent = True

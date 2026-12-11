@@ -3674,6 +3674,8 @@ class ExternalMemoryBackend:
         """有限超时重试；HTTP 和协议错误均由后端记录，调用者决定如何降级。"""
         import httpx
 
+        from box_agent.network_tls import async_http_client
+
         attempts = self.config.max_retries + 1 if allow_retries else 1
         for attempt in range(1, attempts + 1):
             status = None
@@ -3686,7 +3688,7 @@ class ExternalMemoryBackend:
                 logging.getLogger("httpx").addFilter(_MEMORY_HTTP_LOG_FILTER)
                 token = _MEMORY_HTTP_REQUEST.set(True)
                 try:
-                    async with httpx.AsyncClient(timeout=self.config.timeout_seconds) as client:
+                    async with async_http_client(timeout=self.config.timeout_seconds) as client:
                         response = await asyncio.wait_for(client.request(
                             spec.method, self.config.base_url.rstrip("/") + spec.path,
                             headers=self.config.headers,

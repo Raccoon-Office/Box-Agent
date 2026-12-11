@@ -15,6 +15,8 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
+from box_agent.network_tls import async_http_client
+
 from box_agent.schema import Message
 from box_agent.llm.task_budgets import (
     SMALL_TASK_MAX_OUTPUT_TOKENS, require_complete_response,
@@ -447,7 +449,7 @@ async def _send_public_request(
     timeout: httpx.Timeout,
 ) -> httpx.Response:
     request = await _build_public_request(url)
-    async with httpx.AsyncClient(
+    async with async_http_client(
         timeout=timeout,
         follow_redirects=False,
         http2=True,
