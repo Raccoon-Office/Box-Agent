@@ -268,6 +268,16 @@ def _path_requires_write_permission(command: str, path: str) -> bool:
     )
 
 
+def _attachment_script_may_write(command: str) -> bool:
+    return bool(re.search(
+        r"\.(?:save|saveas|write_text|write_bytes|writeFileSync|writeFile|truncate|unlink|rename|replace)\s*\(|"
+        r"\bopen\s*\([^\n]*,[ ]*['\"][wax][^'\"]*['\"]|"
+        r"\b(?:Set-Content|Add-Content|Out-File|Remove-Item|Move-Item)\b|"
+        r"\b(?:python[0-9.]*|node|powershell|pwsh)(?:\.exe)?\s+[^\n]*\.(?:py|js|ps1)\b",
+        command, re.IGNORECASE,
+    ))
+
+
 def _resolve_login_shell() -> str:
     """Resolve Bash regardless of the user's interactive shell.
 
@@ -1857,6 +1867,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     **(permission_env if permission_env is not None else os.environ),
                     SKILL_SCRATCH_ENV: str(self._skill_scratch_dir.path),
                 }
+            attachment_write_paths = []
             if self._perm:
                 from .permissions import (
                     FILESYSTEM_READ,
@@ -1917,6 +1928,10 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         )
                         else FILESYSTEM_READ
                     )
+                    # Script-based Office saves must pass the same version guard as direct writers.
+                    # This only tightens selected-file access; it grants no directory capability.
+                    if self._perm.is_attachment_file(Path(p)) and _attachment_script_may_write(permission_command):
+                        cap = FILESYSTEM_WRITE
                     # A repaired managed executable may need a fresh content
                     # fingerprint. Only the check runs in this disk worker;
                     # cancellation must never leave command execution behind.
@@ -1926,6 +1941,8 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         resource={"path": p},
                         tool_name="bash",
                     )
+                    if decision.allowed and cap == FILESYSTEM_WRITE:
+                        attachment_write_paths.append(Path(p))
                     if not decision.allowed:
                         log.warning(
                             "bash/perm/denied path=%s cap=%s extracted=%s cmd=%r",
@@ -1972,6 +1989,19 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         exit_code=-1,
                     )
 
+            if not self._perm and getattr(self, '_attachment_versions', None) is not None:
+                from .attachment_versions import guard_unrestricted_tool
+                from .permissions import extract_absolute_paths, extract_relative_shell_paths, expand_inline_shell_path_variables
+                checked_command = expand_inline_shell_path_variables(command, environment=permission_env)
+                relative = extract_relative_shell_paths(command, self.workspace_dir, environment=permission_env)
+                for target_name in dict.fromkeys([*extract_absolute_paths(checked_command, environment=permission_env), *relative]):
+                    target = Path(target_name).resolve()
+                    writing = bool(relative.get(target_name)) or _path_requires_write_permission(checked_command, target_name) or _attachment_script_may_write(checked_command)
+                    if error := await asyncio.to_thread(guard_unrestricted_tool, self, target, write=writing):
+                        return BashOutputResult(success=False, error=error, stdout="", stderr=error, exit_code=1)
+                    if writing:
+                        attachment_write_paths.append(target)
+
             # --- End safety checks ---
             if temporary_files or owned_cleanup_targets:
                 if self._perm:
@@ -1980,7 +2010,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         self.owned_file_cleanup.path(value) for value in (temporary_files or [])
                     ]
                     for path in paths:
-                        decision = self._perm.check(
+                        decision = await asyncio.to_thread(self._perm.check,
                             capability=FILESYSTEM_WRITE, resource={"path": str(path)}, tool_name="bash",
                         )
                         if not decision.allowed:
@@ -2150,6 +2180,12 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         raw_output = {**(raw_output or {}), "command_outcome": outcome}
                     if is_success:
                         self.owned_file_cleanup.finish(reservations)
+                        from .attachment_versions import record_unrestricted_write
+                        for target in attachment_write_paths:
+                            await asyncio.to_thread(record_unrestricted_write, self, target)
+                        if self._perm:
+                            for target in attachment_write_paths:
+                                await asyncio.to_thread(self._perm.record_attachment_write, target)
                     error_msg = None
                     if not is_success:
                         error_msg = f"Command failed with exit code {process.returncode}"

@@ -348,6 +348,14 @@ async def prepare_tools(resources: SessionResources) -> None:
             bypass_dangerous_command_approval=options.permission_mode == "full_access",
         ) if options.profile == "acp" else {}),
     )
+    if grant_store is not None:
+        # Version protection is independent of filesystem permission mode.
+        from .tools import ReadTool, WriteTool, AppendTool, EditTool, StagedFileWriteTool
+        from .tools.bash_tool import BashTool
+        from .tools.jupyter_tool import JupyterSandboxTool
+        for tool in resources.tools:
+            if isinstance(tool, (ReadTool, WriteTool, AppendTool, EditTool, StagedFileWriteTool, BashTool, JupyterSandboxTool)):
+                tool._attachment_versions = grant_store.attachment_versions
     resources.tools.extend(host.extra_tools)
     from .plugins.repl import prepare_repl
 

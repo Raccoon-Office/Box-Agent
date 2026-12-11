@@ -401,6 +401,22 @@ class PermissionEngine:
             allowed=False, reason=f"Unknown capability: {capability}"
         )
 
+    def is_attachment_file(self, target: Path) -> bool:
+        return bool(self._grant_store and str(target.resolve()) in self._grant_store.attachment_versions.selected)
+
+    def observe_attachment_file(self, target: Path) -> None:
+        if self._grant_store:
+            self._grant_store.attachment_versions.observe(target.resolve())
+
+    def record_attachment_write(self, target: Path, digest: str | None = None) -> None:
+        if self._grant_store:
+            versions = self._grant_store.attachment_versions
+            target = target.resolve()
+            # Scripts have no trusted output digest: a subsequent write must read again.
+            versions.observed.pop(str(target), None)
+            if digest:
+                versions.accept_written(target, digest)
+
     # ── filesystem ──
 
     def _check_filesystem(
@@ -412,6 +428,14 @@ class PermissionEngine:
             resolved = path.resolve(strict=False)
         except (OSError, RuntimeError, ValueError):
             return PermissionDecision(allowed=False, reason=f"Access denied: cannot resolve {path}")
+
+        if self._grant_store:
+            versions = self._grant_store.attachment_versions
+            if operation == "write":
+                if error := versions.check_write(resolved):
+                    return PermissionDecision(allowed=False, reason=error)
+            elif tool_name != "input_resource" and self._grant_store.has_attachment_file_grant(resolved):
+                versions.observe(resolved)
 
         if operation == "write" and self._builtin_skills_dir:
             if error := builtin_skill_write_error(resolved, self._builtin_skills_dir):
@@ -620,7 +644,9 @@ class GrantStore:
         self._prompt_grants: set[tuple[str, str]] = set()
         self._session_dirs: set[Path] = set()
         self._prompt_dirs: set[Path] = set()
-        self._attachment_files: frozenset[Path] = frozenset()
+        self._attachment_files: frozenset[str] = frozenset()
+        from .attachment_versions import AttachmentVersions
+        self.attachment_versions = AttachmentVersions()
 
     # ── capability-style grants ──
 
@@ -644,7 +670,7 @@ class GrantStore:
         """Trusted host snapshot of exact session-owned attachments, never directories."""
         if not isinstance(paths, list) or len(paths) > 10000:
             raise ValueError("INVALID_ATTACHMENT_FILE_GRANTS")
-        checked: set[Path] = set()
+        checked: set[str] = set()
         for value in paths:
             if not isinstance(value, str) or not value or len(value) > 16384:
                 raise ValueError("INVALID_ATTACHMENT_FILE_GRANTS")
@@ -653,15 +679,21 @@ class GrantStore:
                 raise ValueError("INVALID_ATTACHMENT_FILE_GRANTS")
             # Admission only parses host metadata. Disk validation belongs to
             # the protected read/write, not the shared ACP event loop.
-            checked.add(target)
+            # Host paths are canonical. WindowsPath equality would merge distinct
+            # files in directories that explicitly enable case sensitivity.
+            checked.add(str(target))
         self._attachment_files = frozenset(checked)
+        self.attachment_versions.replace(checked)
 
     def has_attachment_file_grant(self, target: Path) -> bool:
-        if target not in self._attachment_files:
+        # PermissionEngine resolves user spelling before this check; compare the
+        # resulting canonical spelling without WindowsPath's case folding.
+        if str(target) not in self._attachment_files:
             return False
         try:
             info = target.stat()
-            return target.resolve(strict=True) == target and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            return (str(target.resolve(strict=True)) == str(target)
+                    and stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
         except (OSError, RuntimeError, ValueError):
             return False
 

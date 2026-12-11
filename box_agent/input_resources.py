@@ -57,7 +57,7 @@ def normalize_file_inputs(
                 raise ValueError("not_a_regular_owned_file")
             if permission_engine is not None:
                 decision = permission_engine.check(
-                    capability="filesystem.read", resource={"path": str(path)}, tool_name="read_file",
+                    capability="filesystem.read", resource={"path": str(path)}, tool_name="input_resource",
                 )
                 if not decision.allowed:
                     raise ValueError("permission_denied")

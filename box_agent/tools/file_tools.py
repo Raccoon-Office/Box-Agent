@@ -26,7 +26,7 @@ from .file_change_receipts import (
     acapture_before_bytes,
     file_change_result,
 )
-from .base import EventEmittingTool, Tool, ToolInvocationContext, ToolInvocationRejected, ToolResult
+from .base import EventEmittingTool, Tool, ToolInvocationContext, ToolInvocationRejected, ToolResult, check_tool_cancellation
 from .completion_checks import CompletionContext, CompletionIssue
 from .argument_limits import MAX_GENERATED_BODY_CHARS
 from .file.path_candidates import home_relative_path_candidates
@@ -693,6 +693,7 @@ class _PendingTextWrite:
     next_index: int = 0
     size_bytes: int = 0
     chunk_hashes: dict[int, str] = field(default_factory=dict)
+    source_version: tuple[int, int, str] | None = None
 
 
 @dataclass(slots=True)
@@ -882,6 +883,9 @@ class WriteTool(FileChangeReceiptMixin, Tool):
         ).resolve(strict=False)
 
     def _permission_error(self, target: Path) -> ToolResult | None:
+        from .attachment_versions import guard_unrestricted_tool
+        if error := guard_unrestricted_tool(self, target, write=True):
+            return ToolResult(success=False, error=error)
         if error := builtin_skill_write_error(target, self._builtin_skills_dir):
             return ToolResult(success=False, error=error)
         if self._perm:
@@ -937,7 +941,8 @@ class WriteTool(FileChangeReceiptMixin, Tool):
         except OSError:
             temporary.unlink(missing_ok=True)
             raise
-        state = _PendingTextWrite(target=target, temporary=temporary)
+        from .attachment_versions import attachment_baseline
+        state = _PendingTextWrite(target=target, temporary=temporary, source_version=attachment_baseline(self, target))
         self._committed.pop(target, None)
         self._pending[target] = state
         return state
@@ -1163,7 +1168,7 @@ class WriteTool(FileChangeReceiptMixin, Tool):
         return None
 
     async def _commit(self, state: _PendingTextWrite, *, temporary: bool = False) -> ToolResult:
-        if error := self._permission_error(state.target):
+        if error := await asyncio.to_thread(self._permission_error, state.target):
             return self._active_result(state, error)
         try:
             assembled_content = state.temporary.read_text(encoding="utf-8")
@@ -1196,6 +1201,12 @@ class WriteTool(FileChangeReceiptMixin, Tool):
             self._discard(state)
             raise
         backup_path = backup_file(state.target)
+        if error := await asyncio.to_thread(self._permission_error, state.target):
+            return self._active_result(state, error)
+        from .attachment_versions import check_pinned_version
+        if error := await asyncio.to_thread(check_pinned_version, state.target, state.source_version):
+            return self._active_result(state, ToolResult(success=False, error=error))
+        check_tool_cancellation()
         created = False
         try:
             # Exclusive creation distinguishes our new file from a concurrent
@@ -1208,6 +1219,10 @@ class WriteTool(FileChangeReceiptMixin, Tool):
             state.temporary.unlink()
             created = True
         self._pending.pop(state.target, None)
+        from .attachment_versions import record_unrestricted_write
+        await asyncio.to_thread(record_unrestricted_write, self, state.target, digest)
+        if self._perm:
+            await asyncio.to_thread(self._perm.record_attachment_write, state.target, digest)
         result = ToolResult(
             success=True,
             content=(
@@ -1312,7 +1327,7 @@ class WriteTool(FileChangeReceiptMixin, Tool):
         try:
             target = self._target(path)
             state = self._pending.get(target)
-            if error := self._permission_error(target):
+            if error := await asyncio.to_thread(self._permission_error, target):
                 return self._active_result(state, error) if state is not None else error
             if cancel:
                 if content != "":
@@ -1559,8 +1574,12 @@ class AppendTool(FileChangeReceiptMixin, Tool):
             if error := builtin_skill_write_error(file_path, self._builtin_skills_dir):
                 return ToolResult(success=False, error=error)
 
+            from .attachment_versions import guard_unrestricted_tool
+            if error := await asyncio.to_thread(guard_unrestricted_tool, self, file_path, write=True):
+                return ToolResult(success=False, error=error)
+
             if self._perm:
-                decision = self._perm.check(
+                decision = await asyncio.to_thread(self._perm.check,
                     capability="filesystem.write",
                     resource={"path": str(file_path)},
                     tool_name=self.name,
@@ -1585,6 +1604,8 @@ class AppendTool(FileChangeReceiptMixin, Tool):
                 return ToolResult(success=False, content="", error=size_error)
 
             existed = file_path.exists()
+            from .attachment_versions import attachment_baseline, check_pinned_version
+            source_version = attachment_baseline(self, file_path)
             original = file_path.read_bytes() if existed else b""
             existing = original.decode("utf-8")
             bypass_error = detect_pptx_self_check_bypass(
@@ -1599,9 +1620,23 @@ class AppendTool(FileChangeReceiptMixin, Tool):
             await acapture_before_bytes(file_path, original if existed else None)
             backup_file(file_path)
             file_path.parent.mkdir(parents=True, exist_ok=True)
+            if self._perm:
+                decision = await asyncio.to_thread(self._perm.check, "filesystem.write", {"path": str(file_path)}, tool_name=self.name)
+                if not decision.allowed:
+                    return ToolResult(success=False, error=decision.reason, permission_request=decision.permission_request)
+            if error := await asyncio.to_thread(guard_unrestricted_tool, self, file_path, write=True):
+                return ToolResult(success=False, error=error)
+            if error := await asyncio.to_thread(check_pinned_version, file_path, source_version):
+                return ToolResult(success=False, error=error)
+            check_tool_cancellation()
             with file_path.open("a", encoding="utf-8") as f:
                 f.write(content)
             expected = original + content.replace("\n", os.linesep).encode("utf-8")
+            digest = hashlib.sha256(expected).hexdigest()
+            from .attachment_versions import record_unrestricted_write
+            await asyncio.to_thread(record_unrestricted_write, self, file_path, digest)
+            if self._perm:
+                await asyncio.to_thread(self._perm.record_attachment_write, file_path, digest)
             result = ToolResult(
                 success=True,
                 content=f"Successfully appended to {file_path}",
@@ -1694,11 +1729,14 @@ class EditTool(FileChangeReceiptMixin, Tool):
                 if workspace_candidate.exists():
                     file_path = workspace_candidate
 
+            from .attachment_versions import guard_unrestricted_tool
+            if error := await asyncio.to_thread(guard_unrestricted_tool, self, file_path, write=True):
+                return ToolResult(success=False, error=error)
             # Path validation
             if error := builtin_skill_write_error(file_path, self._builtin_skills_dir):
                 return ToolResult(success=False, error=error)
             if self._perm:
-                decision = self._perm.check(
+                decision = await asyncio.to_thread(self._perm.check,
                     capability="filesystem.write",
                     resource={"path": str(file_path)},
                     tool_name=self.name,
@@ -1721,6 +1759,8 @@ class EditTool(FileChangeReceiptMixin, Tool):
                     error=f"File not found: {path}",
                 )
 
+            from .attachment_versions import attachment_baseline, check_pinned_version
+            source_version = attachment_baseline(self, file_path)
             original = file_path.read_bytes()
             content = original.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
 
@@ -1756,7 +1796,20 @@ class EditTool(FileChangeReceiptMixin, Tool):
             # Backup before editing
             backup_file(file_path)
 
+            if self._perm:
+                decision = await asyncio.to_thread(self._perm.check, "filesystem.write", {"path": str(file_path)}, tool_name=self.name)
+                if not decision.allowed:
+                    return ToolResult(success=False, error=decision.reason, permission_request=decision.permission_request)
+            if error := await asyncio.to_thread(guard_unrestricted_tool, self, file_path, write=True):
+                return ToolResult(success=False, error=error)
+            if error := await asyncio.to_thread(check_pinned_version, file_path, source_version):
+                return ToolResult(success=False, error=error)
+            check_tool_cancellation()
             file_path.write_text(new_content, encoding="utf-8")
+            from .attachment_versions import record_unrestricted_write
+            await asyncio.to_thread(record_unrestricted_write, self, file_path, hashlib.sha256(new_content.replace("\n", os.linesep).encode("utf-8")).hexdigest())
+            if self._perm:
+                await asyncio.to_thread(self._perm.record_attachment_write, file_path, hashlib.sha256(new_content.replace("\n", os.linesep).encode("utf-8")).hexdigest())
 
             return file_change_result(
                 ToolResult(

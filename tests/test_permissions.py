@@ -2030,3 +2030,53 @@ class TestAttachmentFileGrants:
         with pytest.raises(ValueError, match="INVALID_ATTACHMENT_FILE_GRANTS"):
             store.replace_attachment_files(["relative/file.txt"])
         assert store.has_attachment_file_grant(selected)
+
+    def test_windows_canonical_spelling_keeps_distinct_files_separate_and_revocable(
+        self, tmp_path, monkeypatch,
+    ):
+        import stat
+        from pathlib import PureWindowsPath
+        from types import SimpleNamespace
+        import box_agent.tools.permissions as permissions
+
+        selected = r"D:\Sensitive\Report.txt"
+        neighbor = r"D:\Sensitive\report.txt"
+        # Simulated filesystem canonicalization: ordinary spelling variants
+        # resolve to the selected original, while the distinct neighbor stays distinct.
+        canonical = {
+            selected: selected,
+            neighbor: neighbor,
+            r"d:\Sensitive\REPORT.TXT": selected,
+        }
+
+        class WindowsFile(PureWindowsPath):
+            def resolve(self, strict=False):
+                return WindowsFile(canonical.get(str(self), str(self)))
+
+            def stat(self):
+                return SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_nlink=1)
+
+        store = permissions.GrantStore()
+        engine = PermissionEngine(CapabilityPolicy(), tmp_path, grant_store=store)
+        engine._builtin_skills_dir = None
+        monkeypatch.setattr(engine, "_path_allowed_by_scope", lambda *args: False)
+        monkeypatch.setattr(engine, "_compute_escalation", lambda *args, **kwargs: None)
+        monkeypatch.setattr(permissions, "Path", WindowsFile)
+        from box_agent.tools import attachment_versions
+        monkeypatch.setattr(attachment_versions, "file_version", lambda target: (1, 1, str(target)))
+        store.replace_attachment_files([selected])
+        for capability in (FILESYSTEM_READ, FILESYSTEM_WRITE):
+            assert engine.check(capability, {"path": selected}).allowed
+            assert engine.check(capability, {"path": r"d:/Sensitive/REPORT.TXT"}).allowed
+            assert not engine.check(capability, {"path": neighbor}).allowed
+            assert not engine.check(capability, {"path": r"D:\Sensitive"}).allowed
+        # A canonical target that changes while checked must not inherit the grant.
+        canonical[selected] = neighbor
+        assert not store.has_attachment_file_grant(WindowsFile(selected))
+        canonical[selected] = selected
+        store.replace_attachment_files([selected, neighbor])
+        assert store.has_attachment_file_grant(WindowsFile(neighbor))
+        store.replace_attachment_files([selected])
+        assert not store.has_attachment_file_grant(WindowsFile(neighbor))
+        store.replace_attachment_files([])
+        assert not engine.check(FILESYSTEM_READ, {"path": selected}).allowed

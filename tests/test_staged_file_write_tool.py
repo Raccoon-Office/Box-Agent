@@ -211,3 +211,145 @@ async def test_staged_write_cleanup_discards_uncommitted_transactions(tmp_path: 
         second.raw_output["write_id"],
     }
     assert list((tmp_path / ".box-agent-staging").glob("*.part")) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, "copy", "replace", "revoked", "changed_during_copy", "revoked_during_copy"])
+async def test_cross_volume_original_commit_preserves_file_grants_and_failed_sources(
+    tmp_path: Path, monkeypatch, failure,
+):
+    import errno
+    import os
+    import shutil
+
+    from box_agent.tools.permissions import CapabilityPolicy, GrantStore, PermissionEngine
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    originals = tmp_path / "other-volume"
+    originals.mkdir()
+    target = originals / "原件 % #.txt"
+    target.write_text("original", encoding="utf-8")
+    sibling = originals / "unselected.txt"
+    sibling.write_text("untouched", encoding="utf-8")
+    grants = GrantStore()
+    grants.replace_attachment_files([str(target)])
+    grants.attachment_versions.observe(target)
+    permission = PermissionEngine(CapabilityPolicy(), workspace, grant_store=grants)
+    tool = StagedFileWriteTool(
+        workspace_dir=str(workspace), allow_full_access=False, permission_engine=permission,
+    )
+    begin = await tool.execute(action="begin", path=str(target), expected_chunks=1)
+    assert begin.success
+    write_id = begin.raw_output["write_id"]
+    assert (await tool.execute(
+        action="append_text", write_id=write_id, chunk_index=0, content="updated 日本語\n",
+    )).success
+    real_replace = os.replace
+    attempts = []
+
+    def replace(source, destination):
+        source, destination = Path(source), Path(destination)
+        attempts.append((source, destination))
+        if source.parent != destination.parent:
+            raise OSError(errno.EXDEV, "different volumes")
+        if failure == "replace":
+            raise PermissionError(errno.EACCES, "target unavailable")
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", replace)
+    if failure == "copy":
+        def broken_copy(source, destination):
+            destination.write(b"partial")
+            raise OSError(errno.ENOSPC, "destination volume full")
+        monkeypatch.setattr(shutil, "copyfileobj", broken_copy)
+    if failure in {"changed_during_copy", "revoked_during_copy"}:
+        real_copy = shutil.copyfileobj
+        def changed_copy(source, destination):
+            real_copy(source, destination)
+            if failure == "changed_during_copy":
+                target.write_text("external")
+            else:
+                grants.replace_attachment_files([])
+        monkeypatch.setattr(shutil, "copyfileobj", changed_copy)
+    if failure == "revoked":
+        grants.replace_attachment_files([])
+    committed = await tool.execute(action="commit", write_id=write_id)
+    assert committed.success is (failure is None)
+    assert target.read_text(encoding="utf-8") == (
+        "updated 日本語\n" if failure is None else "external" if failure == "changed_during_copy" else "original"
+    )
+    assert sibling.read_text(encoding="utf-8") == "untouched"
+    assert sorted(p.name for p in originals.iterdir()) == sorted([target.name, sibling.name])
+    for path in (originals, sibling):
+        assert not permission.check("filesystem.write", {"path": str(path)}).allowed
+    if failure == "revoked":
+        assert not attempts
+    else:
+        assert attempts[0][0].parent == workspace / ".box-agent-staging"
+        assert all(destination == target for _, destination in attempts)
+    if failure is None:
+        assert write_id not in tool._writes
+        assert list((workspace / ".box-agent-staging").iterdir()) == []
+    else:
+        assert tool._writes[write_id].temporary.read_text(encoding="utf-8") == "updated 日本語\n"
+        assert (await tool.execute(action="abort", write_id=write_id)).success
+        assert list((workspace / ".box-agent-staging").iterdir()) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cancel', [False, True])
+async def test_cross_volume_copy_keeps_other_work_responsive_and_cancel_never_replaces(tmp_path, monkeypatch, cancel):
+    import asyncio
+    import errno
+    import os
+    import shutil
+    import threading
+    from box_agent.tools.file_tools import WriteTool
+
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    target = tmp_path / 'original.txt'
+    target.write_text('original')
+    tool = StagedFileWriteTool(workspace_dir=str(workspace))
+    begin = await tool.execute(action='begin', path=str(target), expected_chunks=1)
+    token = begin.raw_output['write_id']
+    await tool.execute(action='append_text', write_id=token, chunk_index=0, content='updated')
+    real_replace, real_copy = os.replace, shutil.copyfileobj
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    def replace(source, destination):
+        if Path(source).parent != Path(destination).parent:
+            raise OSError(errno.EXDEV, 'different volumes')
+        return real_replace(source, destination)
+    def copy(source, destination):
+        entered.set()
+        try:
+            assert release.wait(5)
+            real_copy(source, destination)
+        finally:
+            finished.set()
+    monkeypatch.setattr(os, 'replace', replace)
+    monkeypatch.setattr(shutil, 'copyfileobj', copy)
+    saving = asyncio.create_task(tool.execute(action='commit', write_id=token))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        result = await asyncio.wait_for(WriteTool(workspace_dir=str(workspace)).execute('other.txt', 'independent'), 1)
+        assert result.success and not saving.done()
+        if cancel:
+            saving.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(saving, 1)
+            assert target.read_text() == 'original'
+    finally:
+        release.set()
+    if cancel:
+        assert await asyncio.to_thread(finished.wait, 2)
+        for _ in range(100):
+            if not list(tmp_path.glob('.*.box-agent-*.part')):
+                break
+            await asyncio.sleep(.01)
+        assert target.read_text() == 'original'
+        assert not list(tmp_path.glob('.*.box-agent-*.part'))
+    else:
+        assert (await saving).success
+        assert target.read_text() == 'updated'
