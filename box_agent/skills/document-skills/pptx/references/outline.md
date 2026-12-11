@@ -402,6 +402,10 @@ preserve any explicit user order or page count. The registry lives in
    `image-feature-v1`, or `full-bleed image` / `整页生图` for
    `image-full-bleed-v1`. Reserve the full-bleed form for one short message whose
    fixed text-safe region can coexist with a right-side visual focus.
+   When the user requests new AI images on particular pages, write `AI 生成`
+   or `AI-generated` in those pages' `visual` fields along with the image role
+   and composition. Preserve the requested pages and image count. This gives the
+   scaffold an explicit source choice when it creates the image manifest.
    For an ordinary deck of four or more pages that contains no image-led inner
    page, the scaffold promotes the first eligible qualitative cards page to
    `image-feature-v1`. Data/diagram pages, explicit text-only pages, and content

@@ -126,9 +126,10 @@ function defaultBindings(layout) {
   if (fields.categories && fields.series) bindings.categories = ["bullets"];
   return bindings;
 }
-function canonicalPlan(decision, input) {
+function canonicalPlan(decision, input, warnings = []) {
   if (!object(decision)) throw new Error("designer response: expected an object");
   const issues = [];
+  const ignoredImagePlanPages = [];
   // Metadata supplied accidentally by a model never replaces program bindings.
   unknownFields(decision, ["theme_id", "profile_id", "visual_profile", "palette", "visual_requirements", "slides", "reason", "schema_version", "input_hash", "catalog_hash"], "designer", issues);
   const inferredProfile = require("./subject_visual_core.js").inferSubjectProfile(
@@ -149,7 +150,10 @@ function canonicalPlan(decision, input) {
     reason: boundedReason(decision.reason),
     slides: Array.isArray(decision.slides) ? decision.slides.map((slide, index) => {
       if (!object(slide)) return slide;
-      unknownFields(slide, ["layout_id", "visual_options", "subject_expression", "page"], `designer.slides.${index}`, issues);
+      // The scaffold owns acquisition. Tolerate this one extra field without
+      // using its contents or adding it to the saved, validated design plan.
+      if (Object.hasOwn(slide, "image_plan")) ignoredImagePlanPages.push(index + 1);
+      unknownFields(slide, ["layout_id", "visual_options", "subject_expression", "page", "image_plan"], `designer.slides.${index}`, issues);
       const layout = registry.getLayout(slide.layout_id);
       return { page: index + 1, layout_id: slide.layout_id, visual_options: slide.visual_options || {},
         ...(slide.subject_expression !== undefined ? { subject_expression: slide.subject_expression } : {}),
@@ -170,6 +174,9 @@ function canonicalPlan(decision, input) {
   if (issues.length) throw new Error(issues.join("\n"));
   const result = validatePlan(plan, input);
   if (!result.ok) throw new Error(result.issues.join("\n"));
+  if (ignoredImagePlanPages.length) {
+    warnings.push(`Ignored designer image_plan on pages ${ignoredImagePlanPages.join(", ")}; the scaffold owns image acquisition.`);
+  }
   return plan;
 }
 function verifyResponseReceipt(plan, input, root) {

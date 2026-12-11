@@ -359,25 +359,17 @@ never restore a stale sibling JSON over those edits.
 
 ### 3. Delegate and import the independent response
 
-Use the native function itself. A `tool_search` result is neither a designer
-response nor an availability check for an exposed local tool.
-Call `sub_agent` with `required_tools: ["read_file", "search_files"]` and
-`budget: {"max_steps": 24, "max_tool_calls": 48}`. Design is a critical stage;
-do not impose a short whole-task timeout such as 180 seconds on this workflow.
-Omit `files` to keep the
-real tool-capable loop. Put the exact `designer_brief` absolute path returned by
-prepare and the loader-expanded `references/design-role.md` path in the task.
-Ask the role to read both and return theme/layout/visual choices plus explicit
-background/text/primary/accent/secondary color values and accent_usage. User
-colors remain locked per role; the designer fills missing values. Without user
-colors it selects and states the complete palette from the brief and theme.
-Both paths compile into the same frozen palette contract; the main agent must
-not substitute colors after acceptance. The brief
-contains compact indices; detailed theme/layout contracts are small linked files.
-Hand the brief directly to the designer for visual choices. It reads the required
-page and design packets before selecting. A brief with a shortlist already
-includes the applicable theme and layout details. The designer checks those first
-and consults the wider catalog when the shortlist cannot satisfy the request.
+Call the native `sub_agent` with the complete `designer_task` object returned
+by `design_plan.js prepare`. Copy it unchanged. The designer reads the role and
+brief at the provided paths. Put page content, visual requirements and requested
+image slots in the outline before prepare so the brief already has this context.
+Keep image source decisions in the main workflow. The designer chooses the theme,
+palette, and compatible page layouts and visual options.
+
+The generated arguments preserve the read/search tools and the existing design
+budget. Let the task run with that budget. The designer reads the required packets,
+uses the shortlisted contracts first, and consults the broader catalog when needed.
+The main agent preserves the accepted palette contract.
 The role returns a response, not a complete deck plan. Never write or repair
 `design_plan.json` yourself. Import the completed child's actual Session Log:
 

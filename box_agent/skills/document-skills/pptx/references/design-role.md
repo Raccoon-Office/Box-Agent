@@ -38,6 +38,9 @@ that inferred profile if omitted; user style opt-outs still take precedence.
 
 The main agent owns facts, narrative, media acquisition and execution. Preserve
 all page content, data meanings, units, order, counts and user requirements.
+For a required image, choose a compatible layout with a media slot and use its
+supported visual options for placement. Leave `image_plan`, `acquire_via`, image
+prompts and output paths to the main workflow.
 The outline's layout/visual are planning hints, not user mandates. Actual user
 hard constraints are in user_constraints and any verbatim hard_requirements.
 Choose the best compatible representation; a cover portrait may use a hero cover

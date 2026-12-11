@@ -170,7 +170,15 @@ def test_explicit_portfolio_style_sends_relevant_design_candidates(design_case, 
 
     prepared = run("design_plan.js", "prepare", "outline.json", cwd=root)
     assert prepared.returncode == 0, prepared.stdout + prepared.stderr
-    brief = json.loads(Path(json.loads(prepared.stdout)["designer_brief"]).read_text())
+    handoff = json.loads(prepared.stdout)
+    task = handoff["designer_task"]
+    assert task["required_tools"] == ["read_file", "search_files"]
+    assert task["budget"] == {"max_steps": 24, "max_tool_calls": 48}
+    assert handoff["designer_brief"] in task["task"]
+    assert str(SKILL / "references/design-role.md") in task["task"]
+    assert "Do not return image_plan" in task["task"]
+    assert source not in task["task"]
+    brief = json.loads(Path(handoff["designer_brief"]).read_text())
     themes = [theme for file in brief["theme_index_files"] for theme in json.loads(Path(file).read_text())]
     layouts = [layout for file in brief["layout_index_files"] for layout in json.loads(Path(file).read_text())]
     if conflicting_shadow:
@@ -533,6 +541,40 @@ def test_main_cannot_replace_an_accepted_design_or_use_legacy_scaffold(design_ca
     legacy = run("inspect_deck_contract.js", "cards-grid-v1", "--outline", "outline.json", "--out", "deck.json", cwd=root)
     assert legacy.returncode != 0
     assert "Main-agent visual overrides" in legacy.stderr
+
+
+@pytest.mark.parametrize("field", ["image_plan", "acquire_via"])
+def test_accept_ignores_only_the_extra_slide_image_plan(design_case, field):
+    root, outline, _, original = design_case
+    outline["tone"] = "Different confirmed visual direction"
+    write(root / "outline.json", outline)
+    prepared = run("design_plan.js", "prepare", "outline.json", cwd=root)
+    assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+    briefing = json.loads(prepared.stdout)
+    slides = [
+        {"layout_id": slide["layout_id"], "visual_options": slide["visual_options"],
+         field: {"decision": "generate", "acquire_via": "ai", "output_path": "unexpected.png"}}
+        for slide in original["slides"]
+    ]
+    sid = record_response(root, {"theme_id": original["theme_id"], "reason": original["reason"], "slides": slides})
+
+    accepted = run("design_plan.js", "accept", "design_input.json", cwd=root)
+    if field == "acquire_via":
+        assert accepted.returncode != 0
+        assert "acquire_via: unknown field" in accepted.stderr
+        return
+
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+    report = json.loads(accepted.stdout)
+    assert report["source_session"] == sid and report["attempts"] == 1
+    assert any("image_plan" in message for message in report["warnings"])
+    assert not Path(briefing["designer_brief"]).with_name("correction.json").exists()
+    saved = json.loads((root / "design_plan.json").read_text())
+    assert saved["slides"] == original["slides"]
+    result = scaffold(root)
+    assert result.returncode == 0, result.stdout + result.stderr
+    manifest = json.loads((root / "assets/generated/manifest.json").read_text())
+    assert all(row["output_path"] != "unexpected.png" for row in manifest["image_plan"])
 
 
 def test_wrong_workspace_or_unread_brief_is_not_accepted(design_case):
