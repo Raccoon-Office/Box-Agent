@@ -119,4 +119,6 @@ Write files with `write_file(path, content)`, following its ordered-chunk schema
 
 Only the plan and final report are required; other notes are optional. Do not create evidence ledgers or run legacy validation scripts.
 
+After writing the final Markdown report and before publishing it, update the saved file. Match each inline web citation to the numbered source list by URL. If the URL is missing, append its `[title](url)` to that list with the next number. Replace only the inline link label with the source number, written as `[[N]](url)` to display a clickable `[N]`. Reuse the same number for repeated URLs and verify that each numbered citation matches its source entry.
+
 Register the report with `publish_artifact(path=...)` when available, then return its path and a brief summary. For another requested format, pass the report, sources, and relevant notes to the available writing skill and follow its input contract; do not claim an unperformed validation.

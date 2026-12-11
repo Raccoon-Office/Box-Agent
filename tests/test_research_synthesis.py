@@ -100,6 +100,22 @@ def test_loaded_research_prompt_requires_titled_links_in_report_files() -> None:
     ) in prompt
 
 
+def test_loaded_research_prompt_numbers_inline_citations_before_publication() -> None:
+    skill = SkillLoader(SKILL_ROOT).load_skill(SKILL_ROOT / "SKILL.md")
+    assert skill is not None and not skill.broken
+    prompt = skill.to_prompt()
+
+    postprocess = prompt.index("After writing the final Markdown report and before publishing it")
+    publish = prompt.index("Register the report with `publish_artifact(path=...)`")
+    assert postprocess < publish
+
+    instructions = prompt[postprocess:publish]
+    assert "Match each inline web citation to the numbered source list by URL." in instructions
+    assert "If the URL is missing, append its `[title](url)` to that list with the next number." in instructions
+    assert "`[[N]](url)` to display a clickable `[N]`" in instructions
+    assert "Reuse the same number for repeated URLs" in instructions
+
+
 def test_research_synthesis_metadata_and_conflict_boundary() -> None:
     skill_text = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
     frontmatter = yaml.safe_load(skill_text.split("---", 2)[1])
