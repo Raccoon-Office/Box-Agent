@@ -734,3 +734,110 @@ async def test_refined_paths_merge_delivered_categories_without_replaying_them()
         assert store.consume_update(watch) is None
     finally:
         store.close_session("session")
+
+
+@pytest.mark.asyncio
+async def test_watch_rules_arrive_with_start_instead_of_every_request():
+    """Post-registration rules are disclosed once by start, not in the always-sent description."""
+    store = McpAppObservations()
+
+    async def request(arguments, context):
+        if arguments["action"] == "start":
+            return store.receipt(store.start("session", arguments["tool_call_id"]))
+        return {"tool_call_id": arguments["tool_call_id"], "status": "stopped", "disposition": "final"}
+
+    tool = McpAppFollowupTool(request, lambda: [])
+    for phrase in ("before calling start in that same response", "use list only if that ID is unavailable",
+                   "never subscribe to individual tool names", "NOT /data/task/status"):
+        assert phrase in tool.description
+    assert "last_observation is historical" not in tool.description
+
+    started = json.loads((await tool.invoke({"action": "start", "tool_call_id": "card"})).content)
+    assert started["guide"] == module.FOLLOWUP_WATCH_GUIDE
+    for phrase in ("expired means observation ended", "last_observation is historical",
+                   "readOnlyHint=true", "additional_observations", "age_seconds"):
+        assert phrase in started["guide"]
+
+    stopped = json.loads((await tool.invoke(
+        {"action": "stop", "tool_call_id": "card", "disposition": "final", "reason": "done"})).content)
+    assert "guide" not in stopped
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("padding", [0, 70000])
+async def test_start_guide_survives_large_card_results(tmp_path, padding):
+    """The watch guide reaches the model whole; only the card result part is previewed."""
+    store = McpAppObservations()
+    store.observe("session", "card", "get_batch", {}, large_batch_result(("running",) * 4, padding=padding))
+
+    async def request(arguments, context):
+        return store.receipt(store.start("session", arguments["tool_call_id"], compare_paths=batch_paths()))
+
+    tool = McpAppFollowupTool(request, lambda: [])
+    try:
+        args = {"action": "start", "tool_call_id": "card"}
+        result = await tool.invoke(args)
+        outcome = process_tool_result(ToolResultPipelineInput(
+            messages=[], tool_call_id="guided-start", tool_name=tool.name, arguments=args,
+            result=result, visible_content=result.content, visible_error=None,
+            result_storage=ToolResultStorage(tmp_path), tool=tool, session_id="session",
+        ))
+        if padding:
+            assert outcome.model_content.startswith("<persisted-output>")
+            assert module.FOLLOWUP_WATCH_GUIDE in outcome.model_content  # every rule, including the last ones
+            assert '"watch_id"' in outcome.model_content  # the head of the receipt is still previewed
+            saved = Path(re.search(r"Full output saved to: ([^\n]+)", outcome.model_content).group(1))
+            payload = json.loads(saved.read_text())
+            assert len(saved.read_text()) > 70000
+        else:
+            payload = json.loads(outcome.model_content)
+        assert payload["guide"] == module.FOLLOWUP_WATCH_GUIDE and payload["watch_id"]
+    finally:
+        store.close_session("session")
+
+
+def test_pinned_preview_needs_an_opted_in_field_and_respects_its_limit():
+    from box_agent.tool_result_storage import PINNED_PREVIEW_MAX_CHARS, generate_pinned_preview, generate_preview
+
+    body = {"data": "x" * 10000}
+    pinned = json.dumps({"guide": "Read observation and additional_observations together.", **body})
+    # Not opted in: a top-level guide is ordinary data.
+    assert generate_pinned_preview(pinned, 1000) == generate_preview(pinned, 1000)
+    preview, more = generate_pinned_preview(pinned, 1000, field="guide")
+    assert more and preview.startswith("guide (kept whole):\nRead observation and additional_observations together.")
+    # A total limit counts the pinned text; when it cannot fit, the plain preview is used.
+    assert len(generate_pinned_preview(pinned, 1000, field="guide", total_limit=300)[0]) <= 300
+    assert generate_pinned_preview(pinned, 1000, field="guide", total_limit=40) == generate_preview(pinned, 40)
+    for content in ("not json " * 2000, json.dumps(body), json.dumps({"guide": "g" * (PINNED_PREVIEW_MAX_CHARS + 1), **body}),
+                    json.dumps([{"guide": "g"}, "x" * 10000])):
+        assert generate_pinned_preview(content, 1000, field="guide") == generate_preview(content, 1000)
+    assert generate_pinned_preview('{"guide": "g"}', 1000, field="guide") == ('{"guide": "g"}', False)
+
+
+def _fresh_batch(name, count, guide_chars, data_chars):
+    from box_agent.schema import Message
+
+    return [Message(role="tool", name=name, tool_call_id=f"{name}-{index}", content=json.dumps(
+        {"guide": "g" * guide_chars, "data": f"{index}-" + "d" * data_chars})) for index in range(count)]
+
+
+@pytest.mark.parametrize("pinned_tool", [False, True])
+@pytest.mark.parametrize(("guide_chars", "data_chars"), [(2600, 5400), (3000, 2600), (3500, 1500)])
+def test_batch_budget_counts_pinned_guides_and_ignores_other_tools(tmp_path, pinned_tool, guide_chars, data_chars):
+    """16 fresh results over a 50,000-char budget: a pinned guide never pushes the batch past it."""
+    from types import SimpleNamespace
+
+    from box_agent.tool_result_storage import ToolResultStorage
+
+    tool = (McpAppFollowupTool(lambda *_: None, lambda: []) if pinned_tool
+            else SimpleNamespace(name="plain_lookup"))
+    # A guide longer than the data used to make the saved preview as large as the
+    # original, so the batch stayed above budget (53,030 / 59,958 chars here).
+    messages = _fresh_batch(tool.name, 16, guide_chars=guide_chars, data_chars=data_chars)
+    storage = ToolResultStorage(tmp_path / "results", aggregate_budget=50_000)
+    outcome = storage.enforce_fresh_budget(messages, tools={tool.name: tool}, session_id="batch")
+    total = sum(len(message.content) for message in messages)
+    assert outcome.persisted_count and total <= 50_000 and outcome.remaining_chars == total
+    if not pinned_tool:
+        # Ordinary tools keep the plain head/tail preview, even with a top-level "guide".
+        assert not any("guide (kept whole)" in message.content for message in messages)

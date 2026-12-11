@@ -2031,11 +2031,7 @@ If the user forbids installation, do not install packages or trigger environment
                         "bodies, do not inline the body in execute_code; use "
                         "ordered write_file chunks using chunk_index/final unless "
                         "Python processing is actually required. "
-                        "Reads may use allowed input paths, but durable writes "
-                        "are confined to the session cwd. "
-                        "Variables and functions from previous calls in the same "
-                        "session are available. Use %pip install <pkg> to install "
-                        "packages."
+                        "Use %pip install <pkg> to install packages."
                     ),
                 },
                 "session_id": {

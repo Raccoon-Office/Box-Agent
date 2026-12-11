@@ -59,19 +59,16 @@ class ReportExecutionResultTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Report the final, machine-readable result of the current execution to the "
-            "host after the work and verification are finished. Report only observed "
-            "changes, checks, limitations, and questions. A completed result requires "
-            "nonempty changes, passed checks, and criteria_evaluations with observed "
-            "evidence. Checks alone do not replace criteria_evaluations. Use partial "
-            "when the requested deliverables exist and are usable but some quality "
-            "checks still fail after repair: it requires at least one change and a "
-            "known limitation naming what remains. Use blocked only when the work "
-            "cannot continue without something outside the agent's control (missing "
-            "environment, permission, data, or a required output that could not be "
-            "produced). needs_input requires at least one question. This result "
-            "does not submit, accept, or authorize work in any external team system: the "
-            "host owns workflow identity, task versions, context, and submission."
+            "After the work and verification are finished, report the machine-readable result "
+            "to the host: only observed changes, checks, limitations, and questions. completed "
+            "requires nonempty changes, passed checks, and criteria_evaluations with observed "
+            "evidence; checks alone do not replace criteria_evaluations. partial: the requested "
+            "deliverables exist and are usable but some quality checks still fail after repair; "
+            "requires a change and a known limitation naming what remains. blocked: only when work "
+            "cannot continue without something outside the agent's control (missing environment, "
+            "permission, data, or a required output that could not be produced). needs_input "
+            "requires a question. This does not submit, accept, or authorize work in any external "
+            "team system: the host owns workflow identity, task versions, context, and submission."
         )
 
     @property
