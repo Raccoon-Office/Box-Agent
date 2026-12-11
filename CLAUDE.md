@@ -38,7 +38,7 @@ Box-Agent is a minimal yet professional AI agent framework supporting multiple L
 
 ```bash
 # Setup
-uv sync
+uv sync                                  # dev group pulls the runtime extra used by tests
 git submodule update --init --recursive  # Load skills
 
 # Run (development)
