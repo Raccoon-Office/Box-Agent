@@ -9293,6 +9293,8 @@ async def test_acp_host_env_context_feeds_bash_and_execute_code_runtime_env(
     assert not scratch_dir.parent.exists()
     assert bash_env["BOX_AGENT_WORKSPACE_DIR"] == str(workspace.resolve())
     assert "BOX_AGENT_WORKSPACE_DIR" not in execute_code_env
+    assert execute_code_env["BOX_AGENT_PROJECT_FONTS"].endswith("project_fonts.py")
+    assert bash_env["BOX_AGENT_PROJECT_FONTS"] == execute_code_env["BOX_AGENT_PROJECT_FONTS"]
     assert bash_env["NODE_PATH"].split(os.pathsep)[-1] == str(node_modules)
     assert bash_env["NPM_CONFIG_PREFIX"] == str(
         Path.home() / ".box-agent" / "skill-tools"

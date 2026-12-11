@@ -767,11 +767,13 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
     runtime_env = build_skill_execution_env(
         runtime_context, **({"entry": skill_entry} if skill_entry else {}),
     )
+    # The sandbox kernel chdirs into the workspace, so project_fonts.py falls
+    # back to cwd there; only shell tools get the explicit workspace variable.
     font_env = {
         "BOX_AGENT_PROJECT_FONTS": str(bundled_resource_dir("assets") / "project_fonts.py"),
-        "BOX_AGENT_WORKSPACE_DIR": str(workspace_dir.resolve()),
     }
     runtime_env.update(font_env)
+    runtime_env["BOX_AGENT_WORKSPACE_DIR"] = str(workspace_dir.resolve())
     # Each tool set owns its cleanup boundary, including CLI sessions without
     # a process owner. Other sessions may keep using the same workspace.
     skill_scratch_dir = SessionSkillScratch(workspace_dir)
