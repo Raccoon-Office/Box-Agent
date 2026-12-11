@@ -548,6 +548,8 @@ class DefaultToolEngine:
                 self._budget.search_files_consecutive_empty_results += 1
             elif result.success:
                 self._budget.search_files_consecutive_empty_results = 0
+        if call.executed and call.target is not None:
+            summary.executed_targets.append(call.target)
         if result.success:
             summary.successful_tools.add(call.name)
             if (result.content or "").strip() and not search_files_result_is_empty(result):

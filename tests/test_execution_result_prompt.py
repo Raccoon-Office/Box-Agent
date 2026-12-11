@@ -86,3 +86,68 @@ async def test_answer_without_files_keeps_the_receipt_tool_deferred(tmp_path):
 
     assert not any(isinstance(event, ArtifactEvent) for event in events)
     assert all(EXECUTION_RESULT_TOOL_NAME not in offered for offered in llm.offered)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", [
+    "printf 'y = 2\\n' >> app.py",
+    "printf 'y = 2\\n' >> app.py && exit 1",  # changed the file, then failed
+])
+async def test_in_place_shell_edit_also_makes_the_receipt_tool_direct(tmp_path, command):
+    """bash can change files without an ArtifactEvent, even when it then fails; the receipt still arrives."""
+    from box_agent.agent import Agent
+    from box_agent.tools.bash_tool import BashTool
+
+    (tmp_path / "app.py").write_text("x = 1\n")
+    llm = _ToolRecordingLLM([
+        LLMResponse(content="editing", finish_reason="tool", tool_calls=[ToolCall(
+            id="b1", type="function",
+            function=FunctionCall(name="bash", arguments={"command": command}),
+        )]),
+        LLMResponse(content="done", finish_reason="stop"),
+    ])
+    agent = Agent(
+        llm_client=llm, system_prompt="sys", workspace_dir=str(tmp_path),
+        tools=[BashTool(workspace_dir=str(tmp_path)), ReportExecutionResultTool()],
+    )
+    agent.add_user_message("append a line")
+    events = [event async for event in agent.run_events()]
+
+    assert not any(isinstance(event, ArtifactEvent) for event in events)
+    assert (tmp_path / "app.py").read_text() == "x = 1\ny = 2\n"
+    assert EXECUTION_RESULT_TOOL_NAME not in llm.offered[0]
+    assert EXECUTION_RESULT_TOOL_NAME in llm.offered[1]
+
+
+def test_step_triggers_name_only_registered_situational_tools():
+    from types import SimpleNamespace
+
+    from box_agent.tools.local_tool_exposure import triggered_local_tools
+
+    available = {"report_execution_result": object(), "mcp_app_followup": object()}
+    app_tool = SimpleNamespace(name="mcp__flights__search", mcp_ui_resource_uri="ui://flights/card")
+    plain_mcp = SimpleNamespace(name="mcp__docs__lookup", mcp_ui_resource_uri=None)
+    reader = SimpleNamespace(name="read_file")
+
+    assert triggered_local_tools([reader, plain_mcp], available) == ()
+    assert triggered_local_tools([app_tool], available) == ("mcp_app_followup", "report_execution_result")
+    assert triggered_local_tools([SimpleNamespace(name="execute_code"), app_tool, reader], available) == (
+        "report_execution_result", "mcp_app_followup",
+    )
+    assert triggered_local_tools([app_tool, SimpleNamespace(name="bash")], {}) == ()
+
+
+@pytest.mark.parametrize("on_demand", [True, False])
+def test_host_owned_receipt_follows_the_on_demand_switch(tmp_path, on_demand):
+    from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
+    from box_agent.tools.setup import add_workspace_tools
+
+    config = Config(
+        llm=LLMConfig(api_key="test-key"),
+        agent=AgentConfig(workspace_dir=str(tmp_path)),
+        tools=ToolsConfig(on_demand_tool_exposure=on_demand, enable_sub_agent=False),
+    )
+    tools: list = []
+    add_workspace_tools(tools, config, tmp_path, process_owner_id="acp-runtime-test")
+    receipt = next(tool for tool in tools if tool.name == EXECUTION_RESULT_TOOL_NAME)
+    assert getattr(receipt, "_model_exposure_direct", False) is (not on_demand)

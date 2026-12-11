@@ -10,7 +10,7 @@ from .base import Tool, build_tool_name_index
 
 DISCOVERABLE_LOCAL_NAMES = frozenset({
     "append_file", "query_jsonl", "bash_output", "bash_kill", "sandbox_status",
-    "mcp_config", "report_execution_result",
+    "mcp_config", "report_execution_result", "mcp_app_followup",
     "cua_repl_js", "cua_repl_reset", "browser_repl_js", "browser_repl_reset",
     "mcp__computer-use__list_apps", "mcp__computer-use__get_app", "mcp__computer-use__list_windows",
     "mcp__computer-use__get_state", "mcp__computer-use__click", "mcp__computer-use__drag",
@@ -53,6 +53,32 @@ SKILL_TOOL_HINTS: Mapping[str, frozenset[str]] = {
     "hyperframes-video": frozenset({"append_file"}),
     "obsidian": frozenset({"obsidian_create_note", "obsidian_update_note", "obsidian_daily_note"}),
 }
+
+
+# Tools that can change the workspace. After one runs (even if it fails), the turn may owe the
+# host an execution receipt (ArtifactEvent alone misses in-place shell edits).
+WORKSPACE_MUTATING_TOOLS = frozenset({"write_file", "edit_file", "append_file", "bash", "execute_code"})
+
+
+def triggered_local_tools(targets: Iterable[Tool], available: Mapping[str, Tool]) -> tuple[str, ...]:
+    """Situational tools a completed step makes necessary for the next request.
+
+    ``targets`` are the tools that actually ran, whether or not they succeeded:
+    a failing command can still have changed files, and an App tool can return
+    an error together with a card the model must then follow up on.
+
+    Delivered through the normal required-tool path, so the model can call them
+    without a tool_search round and the request prefix stays stable.
+    """
+    names: list[str] = []
+    for tool in targets:
+        if getattr(tool, "mcp_ui_resource_uri", None):
+            # The call may have produced an App card; its workflow closes with
+            # stop and the execution receipt in one response.
+            names.extend(("mcp_app_followup", "report_execution_result"))
+        if getattr(tool, "name", None) in WORKSPACE_MUTATING_TOOLS:
+            names.append("report_execution_result")
+    return tuple(name for name in dict.fromkeys(names) if name in available)
 
 
 def v2_capability_hints(tools: Mapping[str, Tool]) -> dict[str, str]:
