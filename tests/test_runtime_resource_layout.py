@@ -33,6 +33,10 @@ def source_tree(root: Path) -> Path:
         path = skills / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("fixture " + relative)
+    fonts = skills / "presentation-suite" / "fonts"
+    fonts.mkdir(parents=True)
+    for name in build_runtime._PROJECT_FALLBACK_FONTS:
+        (fonts / name).write_text("suite font " + name, encoding="utf-8")
     for relative in build_runtime._RUNTIME_ASSET_FILES:
         path = root / "box_agent/assets" / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -75,6 +79,8 @@ def test_resource_copy_preserves_skill_assets_without_local_dependencies_or_cred
     assert copied["config/memory_block_memsense.md"] == b"bundled memory_block_memsense.md"
     for name in build_runtime._RUNTIME_ASSET_FILES:
         assert copied[f"assets/{name}"] == (project / "box_agent/assets" / name).read_bytes()
+    for name in build_runtime._PROJECT_FALLBACK_FONTS:
+        assert copied[f"assets/fonts/{name}"] == copied[f"skills/presentation-suite/fonts/{name}"]
     assert (project / "box_agent/skills/example/node_modules/dependency/private.txt").is_file()
 
 

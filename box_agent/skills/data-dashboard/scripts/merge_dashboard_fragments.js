@@ -240,7 +240,14 @@ function main() {
   if (fragments.length !== contract.pages.length) {
     throw new Error(`Expected ${contract.pages.length} fragments, received ${fragments.length}`);
   }
-  const output = merge(readText(options.template), contract, fragments);
+  let output = merge(readText(options.template), contract, fragments);
+  const fontHelper = process.env.BOX_AGENT_PROJECT_FONTS;
+  const nodeHelper = fontHelper && path.join(path.dirname(fontHelper), "project_fonts.cjs");
+  if (nodeHelper && fs.existsSync(nodeHelper) && output.includes('<style id="project-fonts"></style>')) {
+    const { projectFontCss } = require(nodeHelper);
+    const css = projectFontCss(output);
+    output = output.replace('<style id="project-fonts"></style>', () => '<style id="project-fonts">' + css + '</style>');
+  }
   for (const [index, match] of Array.from(output.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)).entries()) {
     validateJavaScript(match[1], `${options.out}.script-${index + 1}`);
   }

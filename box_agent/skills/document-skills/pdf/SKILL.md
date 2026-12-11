@@ -121,6 +121,12 @@ if all_tables:
 
 ### reportlab - Create PDFs
 
+For project typography or CJK text, use the font helper from BOX_AGENT_PROJECT_FONTS.
+In Python, call runpy.run_path(os.environ["BOX_AGENT_PROJECT_FONTS"])["font_path"](portable=True, text=all_text).
+Register the returned font file with the PDF renderer and use it for page text and chart labels.
+For ReportLab, use a TrueType face that its TTFont class can embed. If it cannot read the chosen
+face, use the helper's bundled TrueType fallback and verify the saved PDF's text and glyphs locally.
+
 #### Basic PDF Creation
 ```python
 from reportlab.lib.pagesizes import letter

@@ -36,7 +36,7 @@ keywords: [dashboard, 数据看板, 看板, 仪表盘, demo, 可视化报告, ht
 |---|---|
 | 图表 | ECharts 5.5+ via `cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js` |
 | 框架 | 无，vanilla JS |
-| 字体 | 系统栈优先：`-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif` |
+| 字体 | 项目字体优先，其次随包字体，最后用系统栈：`-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif` |
 | 图标 | inline SVG 或 Unicode；不引图标字体库 |
 | 数据 | 全量 inline `const D = {...}`，按页 key 组织 |
 
@@ -136,6 +136,10 @@ ${BOX_AGENT_NODE:-node} "$DATA_DASHBOARD_SKILL_DIR/scripts/merge_dashboard_fragm
 核心功能通过后停止扩页与改风格；字体、留白、标签位置等非阻塞视觉微调最多两轮，仍有不足就保留可用产物并说明限制。语法错误、用户要求的图表不显示、内容缺失或数据不一致必须修复或明确报告缺口，不能按视觉微调跳过。
 
 ## 4. ECharts 用法约定
+
+- 若会话提供 BOX_AGENT_PROJECT_FONTS，用托管 Python 运行该脚本的 --css --text-file <可见文字清单>，
+  把生成的 CSS 放进模板的 project-fonts 样式块。清单包含坐标轴分类、图例、提示和格式化后会出现的中文。
+  这是单文件交付，CSS 只带获准分发的字体。模板在字体加载之后才启动图表；图表中的局部字体设置也沿用主题字体。
 
 - 注册主题：`echarts.registerTheme('app', themeObj)`，所有 `echarts.init(dom, 'app')`。主题统一了背景、坐标轴、tooltip、palette。
 - **每张图必给**：`title.text`（图名）、`tooltip`（hover 详情）、`grid` 留白（top/bottom/left/right ≥ 40）。

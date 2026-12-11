@@ -151,6 +151,8 @@ def test_dynamic_method_uses_box_native_tools_and_common_media_fallback():
     assert "inspect_images" in dynamic and "generate_image" in dynamic
     assert "vision_analyze" not in dynamic
     assert "capability-policy.md" in dynamic
+    assert "BOX_AGENT_PROJECT_FONTS" in dynamic
+    assert "Google Fonts" not in dynamic
 
 
 def test_bundled_image_inspection_instructions_use_the_public_tool_arguments():

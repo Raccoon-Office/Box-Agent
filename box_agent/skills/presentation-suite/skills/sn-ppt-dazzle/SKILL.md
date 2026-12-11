@@ -53,7 +53,7 @@ Dazzle 仍按本文后续六阶段决定风格 family、动态背景、版式、
 
 - 最终产物：`<DECK_DIR>/deck.html`（如用了生成图则外加 `<DECK_DIR>/assets/`，图片在 HTML 中仍用相对路径 `assets/img_NN.png` 引用；没有生成图时 `deck.html` 就是唯一演示交付物）。
 - 画布 **1280×720（16:9）**，固定设计画布 + JS 等比缩放适配屏幕（见 §4 契约）。
-- CSS / JS 全部内联在 `<style>` / `<script>`。允许 CDN：**Three.js r128**、GSAP、ECharts、D3、Google Fonts。**禁止外链图片 URL**（图片只能来自 assets/ 下的本地文件）。
+- CSS / JS 全部内联在 `<style>` / `<script>`。允许 CDN：**Three.js r128**、GSAP、ECharts、D3。**禁止外链图片 URL**（图片只能来自 assets/ 下的本地文件）。
 - `DECK_DIR` 内文件：`plan.md`（你的规划）、`deck.html`、`assets/`（可选）、`shots/`（渲染截图输出）。
 
 只在现有阶段边界同步 `task_pack.json`，不改变后续阶段的执行内容：
@@ -114,7 +114,7 @@ outline 的内容决定：
 
 一次 write_file 写出**完整可运行但页面为空**的 `$DECK_DIR/deck.html` 骨架（结构契约见 §4）：
 
-- head（Google Fonts / CDN）→ `:root` design tokens → 全部基础 CSS（.deck/.slide/.active/导航 UI/通用 keyframes 库/通用过渡）→ `#bg-layer` 全局动态背景（**完整实现并运行**，不是占位）→ N 个空 `<section class="slide">`（仅含 `<!-- SLIDE NN: 页型 + 一句话 -->` 注释，**不写任何真实内容**；封面页可先放最小标题文字保证 smoke 有内容可看，其余页一律保持空）→ 导航控制器 JS → 页码 + 进度条。
+- head（项目字体 CSS / JS CDN）→ `:root` design tokens → 全部基础 CSS（.deck/.slide/.active/导航 UI/通用 keyframes 库/通用过渡）→ `#bg-layer` 全局动态背景（**完整实现并运行**，不是占位）→ N 个空 `<section class="slide">`（仅含 `<!-- SLIDE NN: 页型 + 一句话 -->` 注释，**不写任何真实内容**；封面页可先放最小标题文字保证 smoke 有内容可看，其余页一律保持空）→ 导航控制器 JS → 页码 + 进度条。
 
 **硬性纪律：骨架这一次 write_file 里，除封面外的 section 必须是空的（只有注释）。不要在骨架阶段就把多页内容一次性写满**——那会让一整批未经单页验证的页面同时落地，错误跨页累积、后面更难收拾，也丢掉了逐页"渲染即验证"的全部价值。
 
@@ -203,7 +203,7 @@ outline 的内容决定：
 2. 遮挡压盖——装饰元素 / 大数字 / 浮层压住正文；**SVG/Canvas 内部装饰线、光晕、连线画在文字之上**（绘制顺序问题：文字要最后画、或给文字加描边/底板托住，见 §7 第 6 条）；负字距导致字形粘连（中文大标题尤其）。
 3. 占位残留 / 空壳——空图表容器、KPI 全 0、只有表头没有数据行、坐标轴没曲线。
 4. 破图破表——img / canvas / Three.js / ECharts 没真正渲出来（黑块、空白区）。
-5. 中文豆腐块——字体没加载（中文必须 Google Fonts 引入并放进所有显示中文的 font-family 链）。
+5. 中文豆腐块——字体没加载（检查项目字体 CSS 和所有显示中文的 font-family 链）。
 6. 对比不足——文字在其背景**或所压的插画 / 线条 / 渐变**上看不清；深色风格同样要保证可读。
 7. 配色出界——palette 之外的颜色乱入（ECharts 默认色、生成图跑色未调和）。
 8. **console error ≠ 0**——看 stdout 的 `[console]` 行与 render.json；JS 报错常意味着后续动画/翻页全挂。
@@ -255,7 +255,7 @@ Box-Agent 优先使用原生 `generate_image`，视觉核对使用 `inspect_imag
 1b. **渲染安全（字符/图标）**：① 数学公式禁用花体 `𝒩` 与组合 Unicode（`ε̂`/`ε̃`），无头渲染成豆腐块——改 `<sub>/<sup>` 或纯 ASCII；② 核心图标 / 品类符号用 SVG，**不用 emoji**（emoji 字体常缺失 → 整片空白）。
 2. **配色**：明确主色 + 尖锐重音、hex 精确、非平均分布；禁紫粉渐变白底 / 通用蓝绿渐变 / 无聊灰阶。
 3. **反米黄**：除非 outline 或 `task_pack.request.query` 明确要求，禁止暖米黄 / 奶油 / 宣纸 / 象牙（#FBF7F0 #F5F1EA #ECE3D0 这类 R>G>B 暖白）做主背景，禁止做旧纸张 / 茶渍噪点 / 复古手稿基调。干净的纯深色 / 冷白 / 饱和品牌色都完全 OK。
-4. **中文字体覆盖**：含中文必须 Google Fonts 引入中文字体（Noto Sans SC / Noto Serif SC / ZCOOL XiaoWei / Smiley Sans / LXGW WenKai 等按风格选）并放进所有显示中文的元素的 font-family 链；禁止只依赖 PingFang SC / Microsoft YaHei。整页语言自然统一，不做中英并行两套文本。
+4. **中文字体覆盖**：先用 BOX_AGENT_PROJECT_FONTS 和托管 Python 生成 --css --text-file <当前演示文字清单>，在 HTML 中内联获准分发的本地字体并把 var(--font-sans) 设为 --font-body，图表也使用同一字体。标题需要衬线时可用 --role serif 生成 --font-serif，字体加载后再渲染；禁止只依赖 PingFang SC / Microsoft YaHei。整页语言自然统一，不做中英并行两套文本。
 5. **形态贴合**：deck 是幻灯片不是网页应用——禁止浏览器式顶栏 / 侧边导航 / 贯穿全场的常驻控制台外壳（LIVE FEED / SESSION / VERSION / 脉冲指示灯这类 app 状态件）；元数据只放页脚或封面。
 6. **内容真正画出来**：图表用 outline“内容与依据”中已有的真实数值直接画出图元；首屏即呈现真实内容；hero / 封面严禁"巨幅纯色块只配一两个字"——要有清晰主标题 + 说明文案 + 视觉焦点。内容要有 outline 已支持的真实主体与真实数据，严禁为填满页面编造数字；证据不足时返回 Entry / Story，不使用占位词冒充完成。
 

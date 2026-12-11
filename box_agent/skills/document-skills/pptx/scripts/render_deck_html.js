@@ -348,6 +348,11 @@ function renderDocument(deck, theme) {
     if (!layout) throw new Error(`Unknown layout during render: ${slide.layout_id}`);
     return layout.render(slide, index, design, renderContext);
   }).join("\n\n");
+  const helper = process.env.BOX_AGENT_PROJECT_FONTS;
+  const nodeHelper = helper && path.join(path.dirname(helper), "project_fonts.cjs");
+  const projectFonts = nodeHelper && fs.existsSync(nodeHelper)
+    ? require(nodeHelper).projectFontCss(JSON.stringify(deck.slides), { singleFace: true })
+    : "";
   const hasCharts = slideHtml.includes("data-pptx-chart");
   const chartScripts = hasCharts
     ? [
@@ -413,6 +418,16 @@ function renderDocument(deck, theme) {
     frozenPaletteCss(deck.design_contract),
     require("./subject_visual_core.js").profileCss(visualProfile, deck.design_contract?.style_overrides?.decorations === "off", effectivePalette.text),
     "  </style>",
+    ...(projectFonts ? [
+      '  <style data-project-fonts>',
+      projectFonts,
+      ":root, body[data-deck-presentation] .expressive-slide {",
+      "  --deck-body: var(--font-sans);",
+      "  --deck-display: var(--font-sans);",
+      "  --deck-label: var(--font-sans);",
+      "}",
+      "  </style>",
+    ] : []),
     "</head>",
     `<body data-deck-schema-version="1" data-deck-presentation="${presentation.version}" data-deck-voice="${presentation.voice}" data-deck-rhythm="${presentation.rhythm}" data-deck-theme="${escapeHtml(visualDnaId)}" data-deck-theme-id="${escapeHtml(theme.id)}" data-deck-composition="${escapeHtml(design.family)}" data-deck-composition-variant="${escapeHtml(design.variant)}"${deck.design_contract?.palette ? ' data-deck-palette="custom"' : ""}${deck.design_contract?.palette?.version === 2 ? ' data-deck-palette-version="2"' : ""}${paletteAccentUsage}${styleOverrides}${themeStyleAttributes(theme)}>`,
     '  <main id="deck-root">',

@@ -19,10 +19,10 @@ async function resolveExpressiveExportFonts(page) {
     const { nodeIds } = await client.send("DOM.querySelectorAll", { nodeId: root.nodeId, selector });
     for (const nodeId of nodeIds) {
       const { fonts } = await client.send("CSS.getPlatformFontsForNode", { nodeId });
-      // A downloaded web font is not necessarily available in the slide viewer.
-      // Keep its authored family and disclose that portability remains unproven.
+      // Keep the authored family so it still matches any embedded face.
+      // The browser font alone cannot tell us which faces the PPTX will carry.
       if (fonts.some(font => font.isCustomFont)) {
-        warnings.push("A web font still requires installation in the PPTX viewer.");
+        warnings.push("Verify that each web font is embedded if the PPTX will be shared with other devices.");
         continue;
       }
       const families = [...new Set(fonts.filter(font => font.glyphCount > 0)

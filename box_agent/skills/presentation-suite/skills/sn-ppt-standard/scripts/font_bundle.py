@@ -229,6 +229,13 @@ def _without_bundle(css: str) -> str:
     return pattern.sub("", css).lstrip()
 
 
+def _host_fonts() -> dict:
+    from runpy import run_path
+
+    helper = os.environ.get("BOX_AGENT_PROJECT_FONTS")
+    return run_path(helper) if helper and Path(helper).is_file() else {}
+
+
 def _font_source_dirs() -> list[Path]:
     configured = os.environ.get("PPT_FONT_SOURCE_DIRS", "").strip()
     values = [Path(item).expanduser() for item in configured.split(os.pathsep) if item]
@@ -236,6 +243,9 @@ def _font_source_dirs() -> list[Path]:
         candidate = parent / "fonts"
         if candidate.is_dir():
             values.append(candidate)
+    host_fonts = _host_fonts()
+    if host_fonts:
+        values.append(host_fonts["bundled_font_dir"]())
     values.extend(
         (
             Path.home() / ".fonts",
@@ -634,7 +644,8 @@ def _subset(
         )
 
 
-def _stage_family_faces(tool, family, custom, source_dirs, temporary_dir, characters_file, delivery):
+def _stage_family_faces(tool, family, custom, source_dirs, temporary_dir, characters_file, delivery,
+                        project_fonts=()):
     """Build all faces before publishing any output for the family."""
     faces = (
         (Face((str(custom["source"]),), custom["weight"], custom["style"]),)
@@ -642,11 +653,17 @@ def _stage_family_faces(tool, family, custom, source_dirs, temporary_dir, charac
     )
     outputs = []
     for face in faces:
-        source = Path(face.source_names[0]) if custom else _find_source(face, source_dirs)
+        supplied = custom or next((
+            font for font in project_fonts
+            if font["source_family"].casefold() == family.casefold() and font["style"] == face.style
+            and (_declared_weight_range(face.weight) is not None or font["weight"] == face.weight)
+            and _font_supports_face(font["source"], face)
+        ), None)
+        source = supplied["source"] if supplied else _find_source(face, source_dirs)
         metadata = _font_source_metadata(str(source))
         provisional = temporary_dir / f"{_slug(family)}-{face.weight.replace(' ', '-')}.woff2"
         _subset(tool, source, provisional, characters_file, delivery, face.weight, face.style)
-        outputs.append((face, source, metadata, provisional.read_bytes()))
+        outputs.append((face, source, metadata, provisional.read_bytes(), supplied))
     return outputs
 
 
@@ -666,7 +683,10 @@ def bundle_fonts(
     markup = "\n".join(fragments)
     families = set(token_families.values())
     fallback, alternate = "Noto Sans SC", "Noto Serif SC"
+    host_fonts = _host_fonts()
     source_dirs = _font_source_dirs()
+    directory = host_fonts["project_font_dir"](root) if host_fonts else root / "fonts"
+    project_fonts = [font for font in custom_fonts.values() if font["source"].is_relative_to(directory)]
     if scan_named_families:
         for family in FAMILY_FACES:
             if _family_available(family, source_dirs) and re.search(
@@ -703,7 +723,7 @@ def bundle_fonts(
             delivery = delivery_families[family]
             try:
                 outputs = _stage_family_faces(
-                    tool, family, custom, source_dirs, temporary_dir, characters_file, delivery,
+                    tool, family, custom, source_dirs, temporary_dir, characters_file, delivery, project_fonts,
                 )
             except Exception as exc:
                 # Font readers and subsetters can raise format-specific errors.
@@ -711,18 +731,18 @@ def bundle_fonts(
                 font_warnings.append(f"{family}: could not bundle font ({type(exc).__name__}); using fallback")
                 continue
             bundled[family] = delivery
-            license_metadata = (
-                {"license": "user-provided", "source": "user upload"}
-                if custom else FONT_LICENSES[family]
-            )
-            for face, source, source_metadata, data in outputs:
+            for face, source, source_metadata, data, supplied in outputs:
+                license_metadata = (
+                    {"license": "user-provided", "source": "user upload"}
+                    if supplied else FONT_LICENSES[family]
+                )
                 digest = hashlib.sha256(data).hexdigest()
                 filename = f"{_slug(family)}-{face.weight.replace(' ', '-')}-{digest[:12]}.woff2"
                 target = fonts_dir / filename
                 _atomic_write(target, data)
                 records.append(
                     {
-                        "source_family": custom["source_family"] if custom else family,
+                        "source_family": supplied["source_family"] if supplied else family,
                         "delivery_family": delivery,
                         "weight": face.weight,
                         "style": face.style,
@@ -730,19 +750,19 @@ def bundle_fonts(
                         "source_url": license_metadata["source"],
                         "license": license_metadata["license"],
                         "license_file": (
-                            "assets/fonts/USER-FONTS.txt" if custom
+                            "assets/fonts/USER-FONTS.txt" if supplied
                             else "assets/fonts/OFL-1.1.txt"
                         ),
                         "copyright": source_metadata["copyright"],
                         "path": f"assets/fonts/{filename}",
                         "sha256": digest,
-                        "user_authorized": bool(custom),
-                        "original_sha256": str(custom.get("sha256") or "") if custom else "",
-                        "source_path": str(custom.get("source_path") or "") if custom else "",
+                        "user_authorized": bool(supplied),
+                        "original_sha256": str(supplied.get("sha256") or "") if supplied else "",
+                        "source_path": str(supplied.get("source_path") or "") if supplied else "",
                     }
                 )
                 notice = notices.setdefault(
-                    family,
+                    f"{family} (user-provided)" if supplied else family,
                     {
                         "source_url": license_metadata["source"],
                         "license": license_metadata["license"],

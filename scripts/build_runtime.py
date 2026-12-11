@@ -77,9 +77,12 @@ _RUNTIME_CONFIG_FILES = frozenset({
     "memory_block_default.md", "memory_block_memsense.md",
 })
 _RUNTIME_ASSET_FILES = (
+    "project_fonts.py",
+    "project_fonts.cjs",
     "watermark/NotoSansSC-Regular.otf",
     "watermark/NotoSansSC-OFL.txt",
 )
+_PROJECT_FALLBACK_FONTS = ("NotoSansSC.ttf", "NotoSerifSC.ttf", "OFL-1.1.txt")
 _RUNTIME_RESOURCE_JUNK = frozenset({
     "node_modules", "__pycache__", ".git", ".venv", "venv", ".pytest_cache",
     ".DS_Store", "Thumbs.db",
@@ -107,6 +110,13 @@ def copy_runtime_resources(project_root: Path, runtime_dir: Path) -> None:
             return omitted
 
         shutil.copytree(source, runtime_dir / name, ignore=ignored)
+    # Desktop channels can ship Skills separately from the Agent runtime.
+    # Keep the two offline defaults with the shared resolver in each channel.
+    suite_fonts = runtime_dir / "skills" / "presentation-suite" / "fonts"
+    shared_fonts = runtime_dir / "assets" / "fonts"
+    shared_fonts.mkdir(exist_ok=True)
+    for name in _PROJECT_FALLBACK_FONTS:
+        shutil.copyfile(suite_fonts / name, shared_fonts / name)
     required_files = (
         "skills/_manifest.json",
         *(f"config/{name}" for name in sorted(_RUNTIME_CONFIG_FILES)),
