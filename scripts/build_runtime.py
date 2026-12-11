@@ -37,6 +37,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from box_agent.tools.runtime import DEFAULT_NODE_VERSION, NodeRuntimeManager
 from scripts.mac_build_preflight import check_node_environment, check_disk_space, assert_ppt_native_packages
+from scripts.dependency_image import FONT_SKILLS, check_manifest as check_dependency_image_manifest
 from box_agent.tools.jupyter_tool import SANDBOX_DEFAULT_PACKAGES
 from box_agent.tools.mcp_bootstrap import MANAGED_MCP_CONFIG_VERSION
 
@@ -82,7 +83,7 @@ _RUNTIME_RESOURCE_JUNK = frozenset({
 })
 
 
-def copy_runtime_resources(project_root: Path, runtime_dir: Path) -> None:
+def copy_runtime_resources(project_root: Path, runtime_dir: Path, *, dependency_image: bool = False) -> None:
     """Publish resource data beside bin/, excluding developer/local state."""
     package = project_root / "box_agent"
     for name in ("skills", "config"):
@@ -97,6 +98,10 @@ def copy_runtime_resources(project_root: Path, runtime_dir: Path) -> None:
             }
             if name == "config" and Path(directory) == source:
                 omitted.update(set(names) - _RUNTIME_CONFIG_FILES)
+            if name == "skills" and dependency_image:
+                for item in names:
+                    if (Path(directory) / item).relative_to(source).as_posix() in FONT_SKILLS.values():
+                        omitted.add(item)
             for item in set(names) - omitted:
                 if (Path(directory) / item).is_symlink():
                     raise RuntimeError(f"Runtime resource source contains a link: {Path(directory) / item}")
@@ -131,10 +136,11 @@ def install_ppt_design_dependencies(runtime_dir: Path, plat: str, arch: str) -> 
             raise RuntimeError(f"npm ci did not install @img/{native}, required for PPT image export")
 
 
-def assemble_runtime_resources(project_root: Path, runtime_dir: Path, plat: str, arch: str) -> None:
+def assemble_runtime_resources(project_root: Path, runtime_dir: Path, plat: str, arch: str, *, dependency_image: bool = False) -> None:
     """Stage clean Skill sources, then install the renderer for the target platform."""
-    copy_runtime_resources(project_root, runtime_dir)
-    install_ppt_design_dependencies(runtime_dir, plat, arch)
+    copy_runtime_resources(project_root, runtime_dir, dependency_image=dependency_image)
+    if not dependency_image:
+        install_ppt_design_dependencies(runtime_dir, plat, arch)
 
 
 # ── Platform detection ───────────────────────────────────────
@@ -794,9 +800,15 @@ def build_runtime(
     *,
     target: str | None = None,
     external_python_sandbox: bool = False,
+    dependency_image_manifest: Path | None = None,
 ) -> Path:
     """Build the runtime artifact and return the archive path."""
     plat, arch = parse_target(target)
+    image_contract = None
+    if dependency_image_manifest is not None:
+        if (plat, arch) != ("linux", "x64"):
+            raise ValueError("Dependency image runtimes require --target linux-x64")
+        image_contract = check_dependency_image_manifest(dependency_image_manifest, PROJECT_ROOT)
     require_supported_build_process(plat, arch)
     if plat == "darwin":
         print("[mac-preflight] " + json.dumps(check_node_environment(PROJECT_ROOT)), flush=True)
@@ -895,7 +907,7 @@ def build_runtime(
         else:
             shutil.copy2(item, dest)
 
-    assemble_runtime_resources(project_root, runtime_dir, plat, arch)
+    assemble_runtime_resources(project_root, runtime_dir, plat, arch, dependency_image=image_contract is not None)
 
     # Ensure entry is executable
     entry_bin = bin_dir / "box-agent-acp"
@@ -926,6 +938,8 @@ def build_runtime(
         external_python_sandbox=external_python_sandbox,
         bundled_components=bundled_components,
     )
+    if image_contract is not None:
+        manifest["dependency_image"] = image_contract
     (runtime_dir / "manifest.json").write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
     )
@@ -1280,6 +1294,10 @@ def main():
         ),
     )
     parser.add_argument(
+        "--dependency-image-manifest", metavar="PATH",
+        help="Linux x64 cloud build: require this dependency image manifest and omit its Node dependencies/fonts.",
+    )
+    parser.add_argument(
         "--install-officev3",
         nargs="?",
         const="",
@@ -1304,6 +1322,8 @@ def main():
     args = parser.parse_args()
 
     if args.mac_all or args.mac_all_lab is not None:
+        if args.dependency_image_manifest:
+            parser.error("--dependency-image-manifest requires a Linux x64 build")
         mode = "--mac-all-lab" if args.mac_all_lab is not None else "--mac-all"
         if args.target or args.arch or args.install_officev3 is not None or args.install_lab is not None:
             parser.error(f"{mode} cannot be combined with --target/--arch or host installation options")
@@ -1336,6 +1356,8 @@ def main():
         )
         sys.exit(1)
 
+    if args.dependency_image_manifest and (args.install_officev3 is not None or args.install_lab is not None):
+        parser.error("Dependency image runtimes cannot be installed into a desktop host")
     version = args.version
     if not version:
         # Read from package
@@ -1357,6 +1379,7 @@ def main():
             output_dir,
             target=target,
             external_python_sandbox=args.external_python_sandbox,
+            dependency_image_manifest=Path(args.dependency_image_manifest) if args.dependency_image_manifest else None,
         )
         installed_dir = None
         if args.install_officev3 is not None:
