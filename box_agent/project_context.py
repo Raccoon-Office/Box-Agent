@@ -17,10 +17,58 @@ WORKSPACE_STATEMENT_PREFIX = "- Current workspace: `"
 
 PROJECT_WORKSPACE_MODE_PROMPT = (
     "## Project Workspace Mode\n"
-    "- This session is editing an existing code/project workspace.\n"
-    "- Do not create or use an `output/` folder unless the user explicitly asks for one.\n"
-    "- Treat file edits, generated source files, tests, and build results in the project tree as the deliverable."
+    "- 本会话在现有代码项目中工作：项目树内的文件修改、源码、测试和构建结果就是交付物；"
+    "除非用户明确要求，不创建或使用 `output/` 目录。"
 )
+
+
+CODE_ENGINEERING_SKILL_POINTER = (
+    '- 工程规范在 `code-engineering` Skill 中：处理代码前先 `get_skill("code-engineering")`。'
+)
+
+
+def code_engineering_skill_body() -> str:
+    """Return the bundled engineering Skill body (frontmatter stripped).
+
+    Sessions without ``get_skill`` cannot load the Skill on demand, so
+    code_agent sessions inline this body instead of losing the method.
+    """
+    from .resource_paths import bundled_resource_dir
+
+    path = bundled_resource_dir("skills") / "code-engineering" / "SKILL.md"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        if end != -1:
+            text = text[end + 4:]
+    return text.strip()
+
+
+def build_project_workspace_mode_prompt(tools: Iterable[str] | None = None) -> str:
+    """Project-workspace facts; the engineering method itself is a Skill."""
+    if tools is None or "get_skill" in set(tools):
+        # Also reaches sub-agents, which do not inherit the parent's workflow block.
+        return f"{PROJECT_WORKSPACE_MODE_PROMPT}\n{CODE_ENGINEERING_SKILL_POINTER}"
+    body = code_engineering_skill_body()
+    return f"{PROJECT_WORKSPACE_MODE_PROMPT}\n\n{body}" if body else PROJECT_WORKSPACE_MODE_PROMPT
+
+
+def resolve_code_engineering_pointer(prompt: str, *, skill_readable: bool) -> str:
+    """Keep the load-on-demand pointer only where ``get_skill`` can serve it.
+
+    Delegated children read only their assigned Skills, so a child that did
+    not receive ``code-engineering`` gets the engineering body inline instead
+    of an instruction it cannot follow.
+    """
+    if skill_readable or CODE_ENGINEERING_SKILL_POINTER not in prompt:
+        return prompt
+    body = code_engineering_skill_body()
+    if not body:
+        return prompt.replace(f"\n{CODE_ENGINEERING_SKILL_POINTER}", "")
+    return prompt.replace(CODE_ENGINEERING_SKILL_POINTER, f"\n{body}")
 
 
 def append_prompt_segment(
@@ -214,6 +262,8 @@ def build_project_startup_context_prompt(workspace: Path) -> str:
 
 __all__ = [
     "PROJECT_WORKSPACE_MODE_PROMPT",
+    "CODE_ENGINEERING_SKILL_POINTER",
+    "resolve_code_engineering_pointer",
     "WORKSPACE_STATEMENT_PREFIX",
     "append_prompt_segment",
     "build_project_startup_context_prompt",

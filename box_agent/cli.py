@@ -1589,8 +1589,7 @@ def _doctor_prompt_status(config: Config | None = None) -> dict[str, Any]:
 
     drifted = []
     for filename in PROMPT_TEMPLATE_FILES:
-        attr = {"system_prompt.md": "system_prompt_path", "analysis_prompt.md": "analysis_prompt_path",
-                "code_prompt.md": "code_prompt_path"}[filename]
+        attr = {"system_prompt.md": "system_prompt_path", "analysis_prompt.md": "analysis_prompt_path"}[filename]
         configured = getattr(config.agent, attr) if config is not None else filename
         path = Config._find_config_file(configured)
         drift = prompt_override_drift(path, filename) if path is not None else None

@@ -119,7 +119,6 @@ max_parallel_tools: 8 # Hard cap on concurrent parallel_safe tool calls (sub_age
 workspace_dir: "./workspace" # Working directory
 system_prompt_path: "system_prompt.md" # System prompt file (same config directory)
 analysis_prompt_path: "analysis_prompt.md" # Extra prompt for data_analysis sessions
-code_prompt_path: "code_prompt.md" # Extra prompt for code_agent sessions
 
 # Suspected-truncation continuation: if a reply ends mid-sentence while the
 # provider reports a normal finish (or omits it), inject a one-shot

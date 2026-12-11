@@ -8,7 +8,7 @@
 
 显式 profile 只从 `<root>/config/config.yaml` 加载主配置。缺文件即失败，不自动生成、不从 cwd 开发配置、旧用户目录或打包的 config.yaml 兜底。
 
-仅 `system_prompt.md`、`analysis_prompt.md`、`code_prompt.md` 三种不可变提示资源可以从安装包目录补充；MCP、auth、模型档案及自定义配置没有这个回退。显式 config/auth/memory/default-workspace/MCP 路径必须解析在 profile 内；相对覆盖路径以 profile 为根，已存在的越界符号链接会被拒绝。Config 校验异常的文字不会附带整份配置输入，避免错误信息夹带凭据；调用方仍不应主动 dump 配置对象或完整 Pydantic errors 输入。
+仅 `system_prompt.md`、`analysis_prompt.md` 两种不可变提示资源可以从安装包目录补充；MCP、auth、模型档案及自定义配置没有这个回退。显式 config/auth/memory/default-workspace/MCP 路径必须解析在 profile 内；相对覆盖路径以 profile 为根，已存在的越界符号链接会被拒绝。Config 校验异常的文字不会附带整份配置输入，避免错误信息夹带凭据；调用方仍不应主动 dump 配置对象或完整 Pydantic errors 输入。
 
 开发环境可参考以下步骤（示例文件无真实凭据）：
 

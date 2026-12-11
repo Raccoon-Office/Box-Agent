@@ -25,6 +25,7 @@ EXPECTED_BUILTIN_SKILLS = {
        for module in ("entry", "tools", "story", "standard", "dazzle", "doctor")},
     **{name: f"presentation-design/skills/{name}/SKILL.md" for name in
        ("sn-ppt-design-entry", "sn-ppt-design-story", "sn-ppt-design-tools", "sn-ppt-design-doctor", "sn-ppt-dsl")},
+    "code-engineering": "code-engineering/SKILL.md",
     "research-synthesis": "research-synthesis/SKILL.md",
     "roadmap": "roadmap/SKILL.md",
     "scheduled-task": "scheduled-task/SKILL.md",

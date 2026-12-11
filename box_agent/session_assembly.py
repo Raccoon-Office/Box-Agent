@@ -35,7 +35,7 @@ from .prompt_capabilities import (
     render_image_generation_policy, render_web_access_policy, resolve_capability_placeholders,
 )
 from .project_context import (
-    PROJECT_WORKSPACE_MODE_PROMPT, WORKSPACE_STATEMENT_PREFIX, append_prompt_segment, compose_prompt_segments,
+    WORKSPACE_STATEMENT_PREFIX, append_prompt_segment, build_project_workspace_mode_prompt, compose_prompt_segments,
     build_project_startup_context_prompt,
 )
 from .session_prompts import (
@@ -435,12 +435,6 @@ async def prepare_prompt(resources: SessionResources) -> None:
         else:
             template = "You are Box-Agent, an intelligent assistant that can help users complete various tasks."
             status("⚠️  System prompt not found, using default", success=False)
-    if options.profile == "cli" and options.session_mode == "code_agent":
-        code_path = Config.find_prompt_file(config.agent.code_prompt_path, "code_prompt.md")
-        if code_path and code_path.exists():
-            status(f"✅ Loaded code workspace prompt (from: {code_path})")
-        else:
-            status("⚠️  Code workspace prompt not found", success=False)
 
     memory_block = None
     from .memory import uses_memory_history
@@ -582,36 +576,24 @@ def _workspace_layout_prompt(
     workspace: Path,
     layout: Any,
 ) -> str:
-    """Describe the selected root without reviving deprecated output roots."""
+    """Describe the selected root only when it differs from the session cwd.
+
+    When they match, File Access Context already states the one workspace.
+    """
     selected_root = _workspace_layout_path(
         layout,
         workspace,
         "selected_root_dir",
         "selectedRootDir",
     ) or workspace
-    cwd_rule = "工具相对路径和 artifact 扫描都从该目录开始；会话生命周期内不得改变它。"
     if selected_root.resolve() == workspace.resolve():
-        # Same directory: point at the File Access Context statement instead of
-        # repeating the path.
-        root_lines = [
-            "- 工作区（selected workspace root）就是当前会话工作目录（cwd，见 File Access Context "
-            "中的 Current workspace）。" + cwd_rule,
-        ]
-    else:
-        root_lines = [
-            f"- 工作区（selected workspace root）：`{selected_root}`",
-            f"- 当前会话工作目录（cwd）：`{workspace.absolute()}`。" + cwd_rule,
-        ]
-    lines = [
+        return ""
+    return "\n".join([
         "## Workspace Layout",
-        *root_lines,
-        (
-            "- 判空规则：必须先使用目标目录的绝对路径实际查询其内容，"
-            "只有查询成功且确认无内容时，才可判断该目标目录为空。"
-            "查询失败、权限不足或结果被过滤、截断时，不得据此判空。"
-        ),
-    ]
-    return "\n".join(lines)
+        f"- 工作区（selected workspace root）：`{selected_root}`",
+        f"- 当前会话工作目录（cwd）：`{workspace.absolute()}`。"
+        "工具相对路径和 artifact 扫描都从 cwd 开始；会话生命周期内不得改变它。",
+    ])
 
 
 def _filesystem_access_prompt(workspace: Path, policy: CapabilityPolicy | None) -> str:
@@ -625,17 +607,15 @@ def _filesystem_access_prompt(workspace: Path, policy: CapabilityPolicy | None) 
     # here by name, and Agent skips its own "## Current Workspace" tail when it
     # sees this line (WORKSPACE_STATEMENT_PREFIX).
     workspace_line = (
-        f"{WORKSPACE_STATEMENT_PREFIX}{workspace.absolute()}`. This is the stable session cwd and default "
-        "working root: relative tool paths resolve from it, and task subdirectories you "
-        "create organize files without changing it.\n"
+        f"{WORKSPACE_STATEMENT_PREFIX}{workspace.absolute()}`. This is the stable session cwd: "
+        "relative tool paths resolve from it; task subdirectories organize files without changing it.\n"
     )
     if policy is None:
         return (
             "## File Access Context\n"
             + workspace_line
-            + "- File tools and bash may access paths allowed by the active runtime policy.\n"
-            "- If a file is outside the allowed scope, the tool will return a permission error; "
-            "try the tool instead of assuming denial."
+            + "- File tools and bash may access paths allowed by the active runtime policy; outside it the "
+            "tool returns a permission error, so try the tool instead of assuming denial."
         )
 
     allowed_roots = []
@@ -673,14 +653,12 @@ def _filesystem_access_prompt(workspace: Path, policy: CapabilityPolicy | None) 
         + workspace_line
         + f"{scope_line}\n"
         + roots
-        + "\n- These are currently pre-authorized roots, not the complete set of paths that may be requested."
-        + "\n- When the task requires it, you may try a specific, narrow path outside these roots; "
-        "the runtime will request permission when appropriate."
-        + "\n- A permission denial applies only to the requested path. "
-        "Do not generalize it to other specific candidate paths."
-        + "\n- Prefer absolute paths when the user names a location such as ~/Documents."
-        + "\n- Do not claim you can only access the workspace based only on the listed "
-        "roots or a denial for another path."
+        + "\n- These are pre-authorized roots, not the complete set of paths that may be requested. "
+        "When the task requires it, you may try a specific, narrow path outside them; the runtime will "
+        "request permission when appropriate."
+        + "\n- A permission denial applies only to the requested path; do not generalize it to other "
+        "candidate paths or claim you can only access the workspace. Prefer absolute paths when the user "
+        "names a location such as ~/Documents."
     )
 
 
@@ -715,9 +693,10 @@ def _build_action_hints_prompt(config, memory, env_context: EnvContext | None = 
     )
 
 
+# code_agent shares the general template; its engineering method is the
+# on-demand ``code-engineering`` Skill (see prompt_capabilities.render_skill_routing).
 _MODE_PROMPT_MAP = {
     "data_analysis": "analysis_prompt_path",
-    "code_agent": "code_prompt_path",
 }
 
 
@@ -790,7 +769,8 @@ def _compose_session_prompt(
                 ) if sandbox_mode else "",
                 "{FILE_DELIVERY_INFO}": build_file_delivery_prompt(available_tools),
             },
-            segments=(PROJECT_WORKSPACE_MODE_PROMPT if session_mode == "code_agent" else None,),
+            segments=(build_project_workspace_mode_prompt(available_tools)
+                      if session_mode == "code_agent" else None,),
         )
 
     base_prompt = render_base(template)
@@ -853,7 +833,7 @@ def _compose_session_prompt(
     if attr:
         prompt_filename = getattr(config.agent, attr, None)
         if prompt_filename:
-            template_name = {"analysis_prompt_path": "analysis_prompt.md", "code_prompt_path": "code_prompt.md"}[attr]
+            template_name = {"analysis_prompt_path": "analysis_prompt.md"}[attr]
             mode_path = Config.find_prompt_file(prompt_filename, template_name)
             if mode_path and mode_path.exists():
                 mode_prompt = resolve_capability_placeholders(
@@ -908,7 +888,7 @@ def build_session_prompt(
         expert_context=expert_context,
         workspace_layout=workspace_layout,
         enable_general_directory_policy=(
-            not utility and session_mode in {None, "general"}
+            not utility and session_mode in {None, "general", "code_agent"}
         ),
         follow_up_suggestions_enabled=follow_up_suggestions_enabled,
         host_ui_hints=host_ui_hints,

@@ -46,6 +46,7 @@ BUILTIN_SKILL_NAMES: frozenset[str] = frozenset(
         "html-templates",
         "mcp-config",
         "memory-guide",
+        "code-engineering",
         "pdf",
         "pptx",
         "ppt-fast",

@@ -539,7 +539,9 @@ async def test_acp_uses_saved_code_type_when_host_omits_session_mode(tmp_path, m
     scratch_dir = state.skill_scratch_dir.path
     assert not scratch_dir.parent.exists()
     assert scratch_dir.parent == workspace / ".box-agent-scratch"
-    assert "Software Engineering Mode (code_agent)" in state.agent.system_prompt
+    # code_agent shares the general template; the method comes from the
+    # code-engineering Skill (inlined here because this session has no get_skill).
+    assert "# 软件工程任务规范" in state.agent.system_prompt
     assert "Project Workspace Mode" in state.agent.system_prompt
 
 
@@ -1408,32 +1410,27 @@ async def test_acp_session_creation_and_restore_do_not_scan_skills_on_event_loop
 
 
 def test_sandbox_prompt_requires_real_python_results_without_forcing_one_tool():
-    assert "用户要求“用/使用/运行 Python”得到一个具体结果" in SANDBOX_INFO_PROMPT
-    assert "必须实际运行 Python 并返回真实执行结果" in SANDBOX_INFO_PROMPT
-    assert "可使用 `execute_code` 或可用的 shell Python" in SANDBOX_INFO_PROMPT
+    assert "用户要求“用/运行 Python”得到具体结果时" in SANDBOX_INFO_PROMPT
+    assert "必须实际运行并返回真实结果" in SANDBOX_INFO_PROMPT
+    assert "可用 `execute_code` 或可用的 shell Python" in SANDBOX_INFO_PROMPT
     assert "必须调用 `execute_code`" not in SANDBOX_INFO_PROMPT
     assert "不要只给代码示例" in SANDBOX_INFO_PROMPT
 
 
 def test_sandbox_prompt_targets_package_installation_without_banning_shell():
-    assert "通过目标解释器的 `-m pip` 安装" in SANDBOX_INFO_PROMPT
+    assert "shell 中用目标解释器的 `-m pip`" in SANDBOX_INFO_PROMPT
     assert "**绝对禁止** `bash` 跑 `pip install`" not in SANDBOX_INFO_PROMPT
 
 
 def test_sandbox_prompt_limits_single_execute_code_argument_size():
-    assert (
-        f"每次 `execute_code(code=...)` 控制在 {MAX_EXECUTE_CODE_CHARS} 字符以内"
-        in SANDBOX_INFO_PROMPT
-    )
-    assert "共享样式/HTML/CSS/JS/JSON manifest/base64/生成文件正文" in SANDBOX_INFO_PROMPT
-    assert "不要等到 `EXECUTE_CODE_TOO_LARGE` 后才拆" in SANDBOX_INFO_PROMPT
-    assert "不要把大段内容塞进一个工具参数" in SANDBOX_INFO_PROMPT
+    assert f"单次代码不超过 {MAX_EXECUTE_CODE_CHARS} 字符，大脚本提前分段" in SANDBOX_INFO_PROMPT
+    assert "静态正文（HTML/CSS/JS/JSON/base64 等）不要塞进 `execute_code` 或 `bash`" in SANDBOX_INFO_PROMPT
 
 
 def test_sandbox_prompt_uses_stable_session_cwd():
     prompt = build_sandbox_info_prompt()
 
-    assert "cwd 是当前会话工作目录" in prompt
+    assert "cwd 为当前会话工作目录" in prompt
     assert "不要默认创建或使用 `output/`" in prompt
     assert "cwd 已是 `{workspace}/output/`" not in prompt
 
@@ -1446,24 +1443,21 @@ def test_output_prompts_rebuild_absolute_attachment_path_from_workspace_search()
         assert "BOX_AGENT_WORKSPACE_DIR" not in prompt
         assert "../<name>" not in prompt
         assert "FileNotFoundError" in prompt
-        assert "No such file or directory" in prompt
         assert "不要猜测 `../` 层级" in prompt
         assert "`search_files`" in prompt
-        assert "File Access Context" in prompt
         assert "Current workspace" in prompt
         assert '`target="files"`' in prompt
-        assert "将搜索 `path` 与返回的相对路径拼接为绝对路径再重试" in prompt
-        assert "有多个同名结果时停止并请用户确认" in prompt
+        assert "绝对路径" in prompt and "重试" in prompt
+        assert "多个同名结果时请用户确认" in prompt
         assert "host" in prompt
 
 
 def test_file_delivery_prompt_uses_dynamic_loopback_preview_and_reclaims_it():
     prompt = build_file_delivery_prompt()
 
-    assert "Playwright MCP 不要打开 `file://`" in prompt
+    assert "不要用浏览器打开 `file://`" in prompt
     assert "http.server 0 --bind 127.0.0.1" in prompt
     assert "bash_output" in prompt
-    assert "`lifetime` 按 bash 参数说明选择" in prompt
     # Lifetime semantics live once, in the bash parameter schema.
     assert "bash_kill" not in prompt and "启动服务我看一下" not in prompt
 
@@ -1482,18 +1476,16 @@ def test_file_delivery_prompt_has_one_cwd_rooted_policy():
 
     assert "当前会话工作目录" in prompt
     assert "不要默认创建或使用 `output/`" in prompt
-    assert "\n- **多文件交付**" in prompt
     assert "用户需要单一下载包时才" in prompt
-    assert "不重命名或覆盖无关文件" in prompt
+    assert "不覆盖或重命名无关文件" in prompt
 
 
 def test_file_delivery_prompt_distinguishes_companion_source_from_primary():
     prompt = build_file_delivery_prompt()
 
-    assert "按文件在任务中的交付用途" in prompt
-    assert "配套文件即使要求保留或在最终回复中提及" in prompt
-    assert "不调用 `publish_artifact`" in prompt
-    assert "独立交付结果" in prompt
+    assert "按交付用途（而非扩展名）" in prompt
+    assert "配套文件不登记，保留并说明位置" in prompt
+    assert "独立交付文件调用 `publish_artifact`" in prompt
     assert "deck.json" not in prompt
 
 
@@ -6657,11 +6649,10 @@ async def test_acp_general_mode_keeps_cwd_and_injects_directory_policy(tmp_path)
     assert not (tmp_path / "output").exists()
     assert Path(state.agent.workspace_dir) == tmp_path.resolve()
     assert "## General Task Directory Organization" in state.agent.system_prompt
-    assert "保持当前会话工作目录（cwd）不变" in state.agent.system_prompt
-    assert "不要使用固定文件数量阈值" in state.agent.system_prompt
-    assert "不得因“重复、旧版、目录整洁”移动、归档或删除归属不明的文件" in state.agent.system_prompt
-    assert "其他会话即使需求完全相同，其文件也不能自动认作自己的旧版本" in state.agent.system_prompt
-    assert "修改、补充、继续执行，沿用当前会话已明确操作的文件" in state.agent.system_prompt
+    assert "任务子目录只管文件，不改 cwd" in state.agent.system_prompt
+    assert "不因“重复、旧版、整洁”移动、归档或删除归属不明的文件" in state.agent.system_prompt
+    assert "其他会话的文件不是自己的旧版本" in state.agent.system_prompt
+    assert "沿用当前会话已操作的文件和目录" in state.agent.system_prompt
     # Exercise the complete prompt: an empty cwd remains the default even
     # when a presentation will produce several related files.
     assert state.agent.system_prompt.count("只有较多无关文件时才建语义化任务目录") == 1
@@ -6827,9 +6818,7 @@ async def test_acp_workspace_layout_prompt_ignores_legacy_roots(
     assert f"工作区（selected workspace root）：`{selected_root}`" in prompt
     assert f"当前会话工作目录（cwd）：`{task_root}`" in prompt
     assert str(artifact_root) not in prompt
-    assert "必须先使用目标目录的绝对路径实际查询其内容" in prompt
-    assert "只有查询成功且确认无内容时，才可判断该目标目录为空" in prompt
-    assert "查询失败、权限不足或结果被过滤、截断时，不得据此判空" in prompt
+    # The empty-directory rule lives once, in the shared template.
     assert Path(state.agent.tools["bash"].workspace_dir) == task_root.resolve()
 
 
@@ -8788,17 +8777,12 @@ async def test_acp_prompt_lists_officev3_allowed_directories(tmp_path):
     assert "## File Access Context" in prompt
     assert "configured allowed directories are allowed" in prompt
     assert str(allowed) in prompt
-    assert "currently pre-authorized roots" in prompt
-    assert "not the complete set of paths that may be requested" in prompt
-    assert "try a specific, narrow path outside these roots" in prompt
+    assert "pre-authorized roots, not the complete set of paths that may be requested" in prompt
+    assert "try a specific, narrow path outside them" in prompt
     assert "runtime will request permission when appropriate" in prompt
     assert "A permission denial applies only to the requested path" in prompt
-    assert "Do not generalize it to other specific candidate paths" in prompt
+    assert "do not generalize it to other candidate paths or claim you can only access the workspace" in prompt
     assert "Prefer absolute paths when the user names a location such as ~/Documents" in prompt
-    assert (
-        "Do not claim you can only access the workspace based only on the listed "
-        "roots or a denial for another path"
-    ) in prompt
     assert "unless a tool call actually returns a permission denial" not in prompt
 
 
@@ -9107,7 +9091,7 @@ async def test_acp_prompt_includes_skill_runtime_context(tmp_path, monkeypatch):
     assert "## Skill Runtime Context" in prompt
     assert "$BOX_AGENT_PYTHON" in prompt
     assert "- Node:" in prompt
-    assert "- Node: 初始化时未确认可用的 Node；当前可用性以实际检测和工具执行结果为准" in prompt
+    assert "- Node: 初始化时未确认可用的 Node，以实际检测和执行结果为准" in prompt
     assert "local_environment" in prompt
     assert "npm install -g" in prompt
     assert "$BOX_AGENT_SKILL_TOOLS_ROOT" in prompt

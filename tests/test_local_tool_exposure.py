@@ -162,11 +162,11 @@ def test_discovered_interface_maps_workflow_apis_without_relaxing_user_constrain
     agent = Agent(llm_client=object(), system_prompt=user_policy, tools=[],
                   workspace_dir=str(tmp_path), tool_interface_version=version)
     assert agent.system_prompt.startswith(user_policy)
-    mapping = "Workflow documents and Skills may describe tools or APIs from another environment."
+    mapping = "Workflow documents and Skills may name tools or APIs from another environment"
     if version == 1:
         assert mapping not in agent.system_prompt
     else:
         assert mapping in agent.system_prompt
-        assert "Preserve their business steps, constraints, approvals and manual choices" in agent.system_prompt
-        assert "invoke its callable_function" in agent.system_prompt
-        assert "If no equivalent exists, identify the exact gap" in agent.system_prompt
+        assert "keep their business steps, constraints and approvals" in agent.system_prompt
+        assert "Use an already delivered tool_ref" in agent.system_prompt
+        assert "if no equivalent exists, identify the exact gap" in agent.system_prompt

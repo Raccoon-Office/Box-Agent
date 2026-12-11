@@ -2840,3 +2840,58 @@ async def test_batch_files_never_converts_durability_failure_to_prefetch_result(
         await tool.execute(task="Summarize", files=["one.md"])
     assert caught.value is failure
     llm.generate.assert_not_called()
+
+
+@pytest.mark.parametrize("assigned", [False, True], ids=["unassigned", "assigned"])
+async def test_child_gets_engineering_rules_it_can_actually_read(tmp_path, assigned):
+    """A code_agent parent's get_skill pointer only survives where the child can load the Skill."""
+    from box_agent.project_context import (
+        CODE_ENGINEERING_SKILL_POINTER,
+        build_project_workspace_mode_prompt,
+    )
+    from box_agent.resource_paths import bundled_resource_dir
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    skills_root = tmp_path / "skills"
+    (skills_root / "code-engineering").mkdir(parents=True)
+    (skills_root / "code-engineering" / "SKILL.md").write_text(
+        (bundled_resource_dir("skills") / "code-engineering" / "SKILL.md").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    loader = SkillLoader(skills_root)
+    loader.discover_skills()
+    requests = []
+
+    async def capture(*, messages, tools, **kwargs):
+        requests.append(([message.model_copy(deep=True) for message in messages], tools))
+        yield StreamEvent(type="text", delta="done")
+        yield StreamEvent(type="finish", finish_reason="stop")
+
+    llm = AsyncMock()
+    llm.estimate_text_tokens = lambda text: len(text.encode("utf-8")) // 3
+    llm.generate_stream = capture
+    tool = SubAgentTool(
+        llm=llm, parent_tools={"get_skill": GetSkillTool(loader)}, workspace_dir=str(tmp_path),
+    )
+    tool.set_skill_provider(lambda: loader)
+    tool.set_parent_system_prompt(
+        "Parent safety rule.\n\n" + build_project_workspace_mode_prompt({"get_skill"})
+    )
+
+    result = await tool.execute(
+        task="Fix the failing unit test",
+        required_tools=["get_skill"],
+        skills=["code-engineering"] if assigned else [],
+    )
+
+    assert result.success, result.error
+    child_system = requests[0][0][0].content
+    assert "## Project Workspace Mode" in child_system
+    if assigned:
+        # Readable on demand (and already handed over as a delegated reference).
+        assert CODE_ENGINEERING_SKILL_POINTER in child_system
+    else:
+        # get_skill would answer "outside this task's assigned scope": inline the rules.
+        assert CODE_ENGINEERING_SKILL_POINTER not in child_system
+        assert "## Git 与破坏性操作" in child_system
+        assert "## 验证" in child_system

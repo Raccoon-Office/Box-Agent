@@ -131,8 +131,8 @@ def build_skill_runtime_prompt(ctx: SkillRuntimeContext, *, shell_name: str | No
     if shell_name is not None:
         shell_label = "Bash" if shell_name == "bash" else shell_name
         lines.append(
-            f"- 当前 shell：`{shell_label}`（会话初始化时选定）。`bash` 工具使用该 shell 的语法。"
-            "若 `local_environment` 返回 `shell`，后续命令以最新返回的 shell 和调用方式为准。"
+            f"- 当前 shell：`{shell_label}`，`bash` 工具使用该 shell 的语法；"
+            "`local_environment` 返回 `shell` 时以最新返回为准。"
         )
 
     if python.available:
@@ -142,7 +142,7 @@ def build_skill_runtime_prompt(ctx: SkillRuntimeContext, *, shell_name: str | No
         else:
             py_line += "（由环境变量 `BOX_AGENT_PYTHON` 指定）"
     else:
-        py_line = "- Python: 初始化时未确认可用的 shell Python；当前可用性以实际检测和工具执行结果为准"
+        py_line = "- Python: 初始化时未确认可用的 shell Python，以实际检测和执行结果为准"
     if python.notes:
         py_line += f" — {'; '.join(python.notes)}"
     lines.append(py_line)
@@ -159,23 +159,17 @@ def build_skill_runtime_prompt(ctx: SkillRuntimeContext, *, shell_name: str | No
             f"（内部路径：{via}）"
         )
     else:
-        node_line = "- Node: 初始化时未确认可用的 Node；当前可用性以实际检测和工具执行结果为准"
+        node_line = "- Node: 初始化时未确认可用的 Node，以实际检测和执行结果为准"
     if node.notes:
         node_line += f" — {'; '.join(node.notes)}"
     lines.append(node_line)
 
     lines.append(
-        "- Runtime policy: Python / Node / Git 仅使用应用内置或受管运行时，"
-        "不要切换到系统安装、项目虚拟环境或第三方软件自带的运行时，也不要让用户换环境。"
-        "需要的运行时缺失或未就绪时，若提供 local_environment，调用对应 capability 的 "
-        "action=ensure 补装或等待现有安装；不要重复下载或另装一套运行时。"
-        "安装失败时根据返回日志重试或说明失败原因；未提供安装工具时如实说明，"
-        "不要要求用户自行安装另一套环境。普通聊天不需要检查或等待这些运行时。"
-    )
-    lines.append(
-        "- Rules: 第三方 skill 同样使用上述托管运行时。仅在确认依赖缺失时安装。"
-        "`npm install -g` 已被重定向到 `$BOX_AGENT_SKILL_TOOLS_ROOT`，"
-        "禁止 `sudo` 或用 `--prefix` 绕到系统目录。"
+        "- Runtime policy: Python / Node / Git（含第三方 skill）只用应用内置或受管运行时，"
+        "不切换到系统、项目虚拟环境或第三方自带运行时，也不让用户换环境；缺失时若有 local_environment，"
+        "用对应 capability 的 action=ensure 补装或等待，失败按日志重试或说明原因。确认依赖缺失才安装；"
+        "`npm install -g` 已重定向到 `$BOX_AGENT_SKILL_TOOLS_ROOT`，禁止 `sudo` 或 `--prefix` 绕到系统目录。"
+        "普通聊天不检查运行时。"
     )
     return "\n".join(lines)
 
