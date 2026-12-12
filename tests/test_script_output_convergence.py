@@ -456,7 +456,8 @@ async def test_silent_html_revisions_expire_old_qa_without_claiming_other_files(
     assert not state.deliverable_verified_since_write[str(html)]
     assert str(tmp_path / "unrelated.html") not in state.deliverable_verified_since_write
     assert str(html) in state.deliverable_convergence_notified
-    assert any("pageerror" in str(m.content) for req in llm.requests for m in req)
+    guidance = next(str(m.content) for req in llm.requests for m in req if "pageerror" in str(m.content))
+    assert "连续播放" in guidance and "最终文件名" in guidance
     assert len(llm.requests) == 7
 
 
