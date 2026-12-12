@@ -71,7 +71,7 @@ def _recalculate(path: Path, stack: ExitStack):
     return calculated
 
 
-def _detail_total(workbook, calculated, ranges: list) -> float | None:
+def _detail_total(workbook, calculated, ranges: list, *, formulas: bool = False) -> float | None:
     if not isinstance(ranges, list) or not ranges:
         raise ValueError("expected a non-empty list of [sheet, range] pairs")
     totals = []
@@ -86,11 +86,13 @@ def _detail_total(workbook, calculated, ranges: list) -> float | None:
             raise ValueError(f"{title}!{reference}: overlapping detail ranges")
         seen[title].append(reference)
         values = []
+        formula_count = 0
         # Only visit stored cells. iter_rows on large sparse ranges creates blanks.
         for (row, col), cell in sheet._cells.items():
             if not (top <= row <= bottom and left <= col <= right) or cell.value is None:
                 continue
             if cell.data_type == "f":
+                formula_count += 1
                 if calculated is None:
                     return None  # The workbook already reports unverified calculations.
                 cell = calculated[title][cell.coordinate]
@@ -99,6 +101,8 @@ def _detail_total(workbook, calculated, ranges: list) -> float | None:
             if type(cell.value) not in (int, float):
                 raise ValueError(f"{title}!{cell.coordinate}: expected a number")
             values.append(cell.value)
+        if formulas and formula_count != (bottom - top + 1) * (right - left + 1):
+            raise ValueError(f"{title}!{reference}: expected a formula in every cell")
         if not values:
             raise ValueError(f"{title}!{reference}: no numeric detail")
         totals.append(math.fsum(values))
@@ -231,7 +235,9 @@ def validate_workbook(
                 target = check["expected"]
                 if type(target) not in (int, float) or not math.isfinite(target):
                     raise ValueError("expected a finite source total")
-                actual = _detail_total(workbook, calculated, check["ranges"])
+                actual = _detail_total(
+                    workbook, calculated, check["ranges"], formulas=check.get("formulas", False)
+                )
                 totals[name] = actual
                 if actual is not None and not math.isclose(actual, target, rel_tol=0, abs_tol=1e-7):
                     issues.append({

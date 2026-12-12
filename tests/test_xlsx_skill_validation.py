@@ -173,6 +173,29 @@ def test_validator_checks_actual_detail_totals_across_sheets(tmp_path, capsys):
     assert VALIDATOR.main([str(output), "--expect", str(checks)]) == 0
 
 
+def test_correct_total_cannot_replace_required_formulas_with_static_cells(tmp_path):
+    output = tmp_path / "flattened.xlsx"
+    wb = Workbook()
+    wb.active.append([2, 3])
+    wb.save(output)
+    result = VALIDATOR.validate_workbook(output, {
+        "editable": {"ranges": [["Sheet", "A1:B1"]], "expected": 5, "formulas": True},
+    })
+    assert result["status"] == "invalid"
+    assert "formula" in result["issues"][0]["message"]
+
+
+def test_header_example_keeps_calculation_bound_to_reordered_columns():
+    instructions = (XLSX_SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+    example = instructions.split("### Bind formulas to headers", 1)[1]
+    code = re.search(r"```python\n(.*?)\n```", example, re.DOTALL).group(1)
+    sheet = Workbook().active
+    sheet.append(["Price", "Note", "Amount", "Quantity"])
+    sheet.append([2, "x", None, 4])
+    exec(compile(code, "xlsx-header-example", "exec"), {"sheet": sheet})
+    assert sheet["C2"].value == "=D2*A2"
+
+
 def test_append_only_validation_checks_source_cells_merges_and_sheet_coverage(tmp_path):
     source = tmp_path / "input.xlsx"
     output = tmp_path / "report.xlsx"
@@ -283,7 +306,9 @@ def test_calc_recomputes_stale_results_and_accepts_intentionally_blank_formulas(
                 data = data.replace(b"<v></v>", b"<v>99</v>", 1)
             stale.writestr(name, data)
     before = output.read_bytes()
-    result = VALIDATOR.validate_workbook(output, {"value": {"expected": 3, "ranges": [["Sheet", "B1"]]}})
+    result = VALIDATOR.validate_workbook(output, {
+        "value": {"expected": 3, "ranges": [["Sheet", "B1"]], "formulas": True},
+    })
     assert result["status"] == "valid"
     assert result["totals"] == {"value": 3}
     assert output.read_bytes() == before

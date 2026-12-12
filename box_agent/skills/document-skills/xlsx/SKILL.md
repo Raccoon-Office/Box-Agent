@@ -149,20 +149,17 @@ df.to_excel('output.xlsx', index=False)
 
 **Always use Excel formulas instead of calculating values in Python and hardcoding them.** This ensures the spreadsheet remains dynamic and updateable.
 
-### ❌ WRONG - Hardcoding Calculated Values
+### Bind formulas to headers
+
+For named columns, build references from the actual sheet after writing its headers. Never count letters by eye. For example, with unique headers:
+
 ```python
-# Bad: Calculating in Python and hardcoding result
-total = df['Sales'].sum()
-sheet['B10'] = total  # Hardcodes 5000
-
-# Bad: Computing growth rate in Python
-growth = (df.iloc[-1]['Revenue'] - df.iloc[0]['Revenue']) / df.iloc[0]['Revenue']
-sheet['C5'] = growth  # Hardcodes 0.15
-
-# Bad: Python calculation for average
-avg = sum(values) / len(values)
-sheet['D20'] = avg  # Hardcodes 42.5
+letters = {c.value: c.column_letter for c in sheet[1] if c.value is not None}
+for row in range(2, sheet.max_row + 1):
+    sheet[f"{letters['Amount']}{row}"] = f"={letters['Quantity']}{row}*{letters['Price']}{row}"
 ```
+
+Compute controls by field name from the original input in parallel with writing. Check all required numeric totals against saved detail in the first validator call using `--expect`. For a dense range that must remain editable, include `"formulas":true`, e.g. `{"amount":{"ranges":[["Sales","D2:D9"]],"expected":175,"formulas":true}}`. If totals disagree, compare the first divergent row's actual operands to the header map before changing rounding or calculation engines. Keep required formulas and native charts during repairs.
 
 ### ✅ CORRECT - Using Excel Formulas
 ```python
@@ -185,9 +182,9 @@ This applies to ALL calculations - totals, percentages, ratios, differences, etc
 4. **Save**: Write to file
 5. **Check the saved file** (required for every `.xlsx`/`.xlsm`). For editable formulas this step already performs temporary recalculation. Only follow the separate cache-writing instructions below if the user requires saved results.
    ```bash
-   python scripts/validate_xlsx.py output.xlsx
+   python scripts/validate_xlsx.py output.xlsx --expect checks.json
    ```
-   A successful `openpyxl.load_workbook()` call alone is not sufficient. Include the relevant source checks above and compare your final reply against the verified file.
+   Omit `--expect` when no numeric checks apply. A successful `openpyxl.load_workbook()` call alone is not sufficient. Reuse the verified results in the reply. Do not launch a second calculator to repeat a successful check.
 
 ### Creating new Excel files
 
