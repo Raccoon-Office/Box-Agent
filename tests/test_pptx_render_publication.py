@@ -43,9 +43,10 @@ def test_external_renderer_marks_successful_and_partial_images(tmp_path, monkeyp
     monkeypatch.setattr(state["shutil"], "which", lambda _: "qlmanage")
     monkeypatch.setitem(state, "render_pdf_with_node", lambda *args: False)
 
-    def run(cmd):
+    def run(cmd, **kwargs):
         if cmd[0] == "soffice":
-            (out / f"{pptx.stem}.pdf").write_bytes(b"pdf")
+            work = Path(cmd[cmd.index("--outdir") + 1])
+            (work / f"{pptx.stem}.pdf").write_bytes(b"pdf")
             return subprocess.CompletedProcess(cmd, 0, "", "")
         (out / name).write_bytes(b"new rendered page")
         return subprocess.CompletedProcess(cmd, 1 if fails else 0, "", "failed" if fails else "")
@@ -96,3 +97,41 @@ def test_pdfjs_script_marks_each_page_even_if_a_later_page_fails(tmp_path, fails
     assert len(list(out.glob("slide-*.png"))) == (1 if fails else 2)
     (out / "deck-overview.png").write_bytes(b"overview")
     assert published_images(out) == {"deck-overview.png"}
+
+
+@pytest.mark.parametrize("mode", ["timeout", "no_pdf", "success"])
+def test_conversion_is_isolated_bounded_and_rejects_stale_pdf(tmp_path, monkeypatch, mode, capsys):
+    main = runpy.run_path(str(SCRIPTS / "render_pptx.py"))["main"]
+    state = main.__globals__
+    deck = tmp_path / "项目 进展.pptx"
+    deck.touch()
+    pdf = deck.with_suffix(".pdf")
+    pdf.write_bytes(b"stale")
+    binaries = iter(["soffice", "pdftoppm"])
+    monkeypatch.setitem(state, "find_binary", lambda _: next(binaries))
+    monkeypatch.setattr(sys, "argv", ["render_pptx.py", str(deck), "--out", str(tmp_path)])
+    work = []
+
+    def convert(cmd, **kwargs):
+        if cmd[0] == "soffice":
+            assert 0 < kwargs["timeout"] < 240
+            directory = Path(cmd[cmd.index("--outdir") + 1])
+            assert directory != tmp_path
+            work.append(directory)
+            assert f"-env:UserInstallation={(directory / 'profile').as_uri()}" in cmd
+            if mode == "timeout":
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            if mode == "success":
+                (directory / pdf.name).write_bytes(b"fresh")
+        else:
+            assert mode == "success" and pdf.read_bytes() == b"fresh"
+            (tmp_path / "slide-1.png").touch()
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", convert)
+    assert main() == (0 if mode == "success" else 1)
+    assert work and not work[0].exists()
+    if mode != "success":
+        assert pdf.read_bytes() == b"stale"
+    if mode == "timeout":
+        assert "timed out" in capsys.readouterr().err
