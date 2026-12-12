@@ -9,17 +9,24 @@ import math
 import os
 from pathlib import Path
 
-# Install the observer before the click. Keep the final frames after the slider
-# reaches max (which can be rounded); never seek the slider or edit page state.
+# Real playback never seeks. The optional diagnostic sweep uses a separate page
+# and dispatches only slider input events. It cannot establish playback success.
 _OBSERVE = """
-({target, slider, timeout}) => {
+({target, slider, timeout, sweep}) => {
   const item = document.querySelector(target), bar = document.querySelector(slider);
   if (!item || !bar || bar.type !== 'range') throw Error('Missing target or range input');
   const scene = item.closest('svg');
   const start = performance.now(), end = Number(bar.max || 100);
   let prev, finish, frames = 0, distance = 0, maxMove = 0, jump, outside = 0;
   let firstOutside, invalidTransform;
+  const min = Number(bar.min || 0);
+  if (sweep) {
+    bar.valueAsNumber = min;
+    bar.dispatchEvent(new Event('input', {bubbles:true}));
+  }
   const first = bar.valueAsNumber;
+  const steps = Math.min(240, Math.ceil((end - min) / Number(bar.step || 1)) || 240);
+  const spikes = [];
   return new Promise(resolve => {
     let failed = false;
     const onError = () => { failed = true; };
@@ -32,7 +39,11 @@ _OBSERVE = """
       if (!invalidTransform && /NaN|Infinity|undefined/.test(transform)) {
         invalidTransform = {time:t, value:transform.slice(0, 100)};
       }
-      const pos = [t, +(r.x + r.width / 2).toFixed(2), +(r.y + r.height / 2).toFixed(2)];
+      // Clicking Play may scroll the document. Measure in the scene's coordinate
+      // system (or the document for non-SVG targets) across the whole sample.
+      const left = box ? r.x - box.left : r.x + window.scrollX;
+      const top = box ? r.y - box.top : r.y + window.scrollY;
+      const pos = [t, +(left + r.width / 2).toFixed(2), +(top + r.height / 2).toFixed(2)];
       if (box && (r.left < box.left-1 || r.right > box.right+1 ||
                   r.top < box.top-1 || r.bottom > box.bottom+1)) {
         outside++;
@@ -42,6 +53,11 @@ _OBSERVE = """
       if (prev) {
         const move = Math.hypot(pos[1]-prev.pos[1], pos[2]-prev.pos[2]);
         distance += move;
+        if (move > Math.max(14, (box?.width ?? innerWidth) * .03)) {
+          spikes.push({from:prev.pos, to:pos, ms:Math.round(now-prev.now), px:+move.toFixed(2)});
+          spikes.sort((a, b) => b.px - a.px);
+          if (spikes.length > 5) spikes.pop();
+        }
         if (move > maxMove) {
           maxMove = move;
           jump = {from: prev.pos, to: pos, ms: Math.round(now - prev.now)};
@@ -50,13 +66,19 @@ _OBSERVE = """
       frames++;
       prev = {now, pos};
       if (t >= end && finish === undefined) finish = now;
-      if (failed || now - finish >= 350 || now - start >= timeout) {
+      if (failed || (sweep ? frames > steps : now - finish >= 350) || now - start >= timeout) {
         window.removeEventListener('error', onError);
         window.removeEventListener('unhandledrejection', onError);
-        resolve({frames, first, min:Number(bar.min || 0), last:t, end, distance:Math.round(distance),
+        resolve({frames, first, min, last:t, end, distance:Math.round(distance), sweep, spikes,
                  maxMove:+maxMove.toFixed(2), jump, outside:scene ? outside : null,
                  firstOutside, invalidTransform, sceneWidth:box?.width ?? innerWidth});
-      } else requestAnimationFrame(frame);
+      } else {
+        if (sweep) {
+          bar.valueAsNumber = min + (end - min) * frames / steps;
+          bar.dispatchEvent(new Event('input', {bubbles:true}));
+        }
+        requestAnimationFrame(frame);
+      }
     }
     requestAnimationFrame(frame);
   });
@@ -86,7 +108,8 @@ def findings(record: dict, expected: list[float] | None = None) -> list[str]:
         if record["jump"]["ms"] > 80:
             issues.append("采样间隔过长，请复测最大位移处")
         else:
-            issues.append("相邻帧疑似跳变，核对 jump 处两侧插值、分段索引及终点")
+            issues.append("相邻帧疑似跳变，核对 jump 和 spikes。前段终点须等于后段起点。"
+                          "对比时间点两侧实际坐标，若坐标突变优先修复位置函数，不要改检测阈值或无关样式")
     return issues
 
 
@@ -102,9 +125,23 @@ def bar_findings(lengths: list[float], values: list[float]) -> list[str]:
     return []
 
 
+def axis_findings(axis: dict, origins: list[float], lengths: list[float], values: list[float]) -> list[str]:
+    """Check the rendered span from 0% to 100% when explicitly selected."""
+    size = axis["size"]
+    if size <= 0 or not (len(origins) == len(lengths) == len(values)):
+        return ["无法核对百分比坐标轴，请核对轴和色条选择器"]
+    tolerance = max(2, size * .01)
+    issues = []
+    if any(abs(origin - axis["zero"]) > tolerance for origin in origins):
+        issues.append("色条起点偏离零刻度。按画面绝对坐标对齐，计入父容器偏移")
+    if any(abs(length - size * value / 100) > tolerance for length, value in zip(lengths, values)):
+        issues.append("条长与刻度不符，请按实际 0% 至 100% 的像素距离统一换算")
+    return issues
+
+
 async def observe_bars(page, args, errors):
     """Read rendered geometry after a single exposed timeline reaches the hold frame."""
-    result = await page.evaluate("""async ({selector, seconds, vertical}) => {
+    result = await page.evaluate("""async ({selector, seconds, vertical, axis}) => {
         const tracks = Object.values(window.__timelines || {});
         let at = seconds;
         if (tracks.length === 1 && typeof tracks[0]?.seek === 'function') {
@@ -120,9 +157,22 @@ async def observe_bars(page, args, errors):
             const rect = el.getBoundingClientRect();
             return +(vertical ? rect.height : rect.width).toFixed(2);
         });
-        return {at, count:bars.length, lengths:lengths.slice(0, 64)};
-    }""", {"selector": args.bars, "seconds": args.at, "vertical": args.vertical})
+        const data = {at, count:bars.length, lengths:lengths.slice(0, 64)};
+        if (axis) {
+            const axes = document.querySelectorAll(axis);
+            if (axes.length !== 1) throw Error('Select exactly one 0% to 100% axis');
+            const r = axes[0].getBoundingClientRect();
+            data.axis = vertical ? {zero:r.bottom, size:r.height} : {zero:r.left, size:r.width};
+            data.origins = bars.slice(0, 64).map(el => {
+                const b = el.getBoundingClientRect();
+                return vertical ? b.bottom : b.left;
+            });
+        }
+        return data;
+    }""", {"selector": args.bars, "seconds": args.at, "vertical": args.vertical, "axis": args.axis})
     issues = bar_findings(result["lengths"], args.values) if result["count"] <= 64 else ["匹配项过多，缩小选择范围"]
+    if args.axis:
+        issues.extend(axis_findings(result["axis"], result["origins"], result["lengths"], args.values))
     return {**result, "values": args.values, "issues": errors + issues}
 
 
@@ -144,10 +194,13 @@ async def observe(browser, args, width):
             return {"width": width, "issues": errors}
         if args.bars:
             return await observe_bars(page, args, errors)
-        button = page.get_by_role("button", name=args.play, exact=True)
-        await button.wait_for()
-        options = {"target": args.target, "slider": args.slider, "timeout": args.timeout * 1000}
-        sample, _ = await asyncio.gather(page.evaluate(_OBSERVE, options), button.click())
+        options = {"target": args.target, "slider": args.slider, "timeout": args.timeout * 1000, "sweep": args.sweep}
+        if args.sweep:
+            sample = await page.evaluate(_OBSERVE, options)
+        else:
+            button = page.get_by_role("button", name=args.play, exact=True)
+            await button.wait_for()
+            sample, _ = await asyncio.gather(page.evaluate(_OBSERVE, options), button.click())
         issues = errors + findings(sample, args.expected_range)
         return {"width": width, **sample, "issues": issues}
     finally:
@@ -175,6 +228,8 @@ def main() -> int:
     mode.add_argument("--target", help="CSS selector for the moving element")
     mode.add_argument("--bars", help="CSS selector for proportional bars in data order")
     parser.add_argument("--values", nargs="+", type=float, help="Expected non-negative values in DOM order")
+    parser.add_argument("--axis", help="Selector for the exact 0% to 100% axis span of a bar chart")
+    parser.add_argument("--sweep", action="store_true", help="Quick slider diagnostic only, not real playback")
     parser.add_argument("--vertical", action="store_true", help="Measure heights instead of widths")
     parser.add_argument("--at", type=float, help="Chart sample time in seconds")
     parser.add_argument("--slider", default='input[type="range"]')
@@ -182,6 +237,8 @@ def main() -> int:
     parser.add_argument("--range", nargs=2, type=float, dest="expected_range", metavar=("MIN", "MAX"))
     parser.add_argument("--timeout", default=30, type=int, choices=range(2, 121), metavar="SECONDS")
     args = parser.parse_args()
+    if (args.sweep and not args.target) or (args.axis and not args.bars):
+        parser.error("--sweep requires --target and --axis requires --bars")
     if args.bars and (not args.values or not 2 <= len(args.values) <= 64):
         parser.error("--bars requires between 2 and 64 --values")
     if args.at is not None and not 0 <= args.at <= args.timeout:

@@ -118,7 +118,8 @@ def test_motion_plan_targets_interactive_html_only_once():
     assert not review.motion_plan([Message(role="user", content="制作 HTML 报表")])
     assert not review.motion_plan([Message(role="user", content="MP4 动画与 HTML 源码")])
     request = [Message(role="user", content="HTML 动画。时间轴可拖动。")]
-    assert "时间源" in review.motion_plan(request)
+    plan = review.motion_plan(request)
+    assert "时间源" in plan and "getPointAtLength" in plan
     assert not review.motion_plan(request)
 
 
@@ -159,8 +160,56 @@ def test_animated_bar_guidance_uses_only_supplied_values_and_enabled_tools(tmp_p
     review.pending.add(html)
     hint, = review.flush(str(tmp_path), request, enabled)
     assert "check_motion.py" in hint and "--values 24 60 16" in hint
-    assert "--bars" in hint and html not in review.notified
+    assert "--bars" in hint and "--axis" in hint and html not in review.notified
     wrapper = tmp_path / "wrapper.html"
     wrapper.write_text(html.read_text())
     review.pending.add(wrapper)
     assert not review.flush(str(tmp_path), request, enabled)
+
+
+def test_percentage_axis_must_share_origin_and_scale_with_bars():
+    check = runpy.run_path(str(SKILLS / "browser-use/scripts/check_motion.py"))["axis_findings"]
+    axis = {"zero": 80, "size": 500}
+    assert not check(axis, [80, 80], [125, 375], [25, 75])
+    assert "零刻度" in check(axis, [110, 110], [125, 375], [25, 75])[0]
+    assert "刻度不符" in check(axis, [80, 80], [100, 300], [25, 75])[0]
+    assert "无法核对" in check(axis, [80], [125], [25, 75])[0]
+
+
+def test_playback_distinguishes_scrolling_from_motion_and_sweeps_inputs():
+    import json
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("The motion observer requires a JavaScript runtime")
+    observe = runpy.run_path(str(SKILLS / "browser-use/scripts/check_motion.py"))["_OBSERVE"]
+    harness = """
+    const bar = {type:'range', min:'0', max:'2', step:'1', valueAsNumber:0,
+                 dispatchEvent(e){if (e.type !== 'input') throw Error('expected input')}};
+    let y = 300, now = 0, shift = 0, seeking = false;
+    const scene = {getBoundingClientRect:()=>({x:0,y,left:0,top:y,right:800,bottom:y+300,width:800})};
+    const item = {getAttribute:()=>'', closest:()=>scene, getBoundingClientRect:()=>{
+      const x = 20 + bar.valueAsNumber * shift;
+      return {x, y:y+10, width:20,height:20, left:x,top:y+10,right:x+20,bottom:y+30};
+    }};
+    globalThis.window = {addEventListener(){}, removeEventListener(){}};
+    globalThis.document = {querySelector:s=>s==='bar'?bar:item};
+    globalThis.requestAnimationFrame = cb=>queueMicrotask(()=>{
+      now += 16;
+      y = now===16 ? 300 : 180;
+      if (!seeking) bar.valueAsNumber = Math.min(2, now/16-1);
+      cb(now);
+    });
+    async function sample(step, sweep) {
+      shift=step; now=0; seeking=sweep; bar.valueAsNumber=0;
+      return await observe({target:'item',slider:'bar',timeout:1000,sweep});
+    }
+    (async()=>console.log(JSON.stringify([await sample(2,false),await sample(90,true)])))();
+    """
+    output = subprocess.check_output([node, "-e", "const observe=" + observe + ";\n" + harness], text=True)
+    play, sweep = json.loads(output)
+    assert play["maxMove"] == 2 and play["outside"] == 0
+    assert sweep["sweep"] and sweep["frames"] == 3 and sweep["last"] == 2
+    assert sweep["maxMove"] == 90 and len(sweep["spikes"]) == 2
