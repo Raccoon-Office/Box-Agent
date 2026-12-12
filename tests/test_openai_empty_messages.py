@@ -237,7 +237,8 @@ async def test_thinking_only_assistant_is_not_replaced(wire_client, stream, api_
 
 
 @pytest.mark.asyncio
-async def test_tool_empty_final_retry_excludes_the_discarded_empty_response(wire_client, tmp_path):
+@pytest.mark.parametrize("placeholder", ["", "…"])
+async def test_tool_empty_final_retry_excludes_the_discarded_empty_response(wire_client, tmp_path, placeholder):
     client, requests, stream_replies = wire_client
     path = tmp_path / "answer.txt"
     path.write_text("42", encoding="utf-8")
@@ -247,7 +248,7 @@ async def test_tool_empty_final_retry_excludes_the_discarded_empty_response(wire
                 "name": "read_file", "arguments": json.dumps({"path": str(path)}),
             },
         }]}, "tool_calls"),
-        ({"content": ""}, "stop"),
+        ({"content": placeholder}, "stop"),
         ({"content": "The answer is 42."}, "stop"),
     ])
     messages = [Message(role="user", content="Read answer.txt and report the answer.")]

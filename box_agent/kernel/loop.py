@@ -383,6 +383,19 @@ def _latest_user_text(messages: list[Message]) -> str:
     return ""
 
 
+def _is_unrequested_ellipsis(response: LLMResponse, messages: list[Message]) -> bool:
+    """Only a bare placeholder at a natural stop can use empty-answer recovery."""
+    if (
+        response.finish_reason not in ("stop", "end_turn")
+        or response.tool_calls or response.truncated_tool_calls
+        or response.stream_dropped_mid_tool or response.oversized_tool_calls
+        or response.content.strip() not in {"…", "……", "..."}
+    ):
+        return False
+    user_text = _latest_user_text(messages).lower()
+    return not any(mark in user_text for mark in ("…", "...", "省略号", "ellipsis"))
+
+
 def _should_emit_plan_start(
     messages: list[Message],
     tools: dict[str, Tool],
@@ -2072,6 +2085,7 @@ async def _run_agent_loop_impl(
                 # emitted as separate events, so visible text does not need a
                 # leading buffer to protect host UI ordering.
                 text_content = ""
+                pending_prefix = ""
                 thinking_content = ""
                 finish_event: StreamEvent | None = None
                 generated_output = False
@@ -2150,8 +2164,14 @@ async def _run_agent_loop_impl(
                             if stream_repeat_pattern is not None:
                                 break
                             text_content = candidate
-                            if visible_delta:
-                                yield ContentEvent(content=visible_delta, _streaming=True)
+                            # Hold only a possible ellipsis after tool use. As soon as
+                            # real text arrives, stream the complete prefix once.
+                            if (visible_tool_call_total and len(candidate) <= 8
+                                    and candidate.strip() in {"", ".", "..", "...", "…", "……"}):
+                                pending_prefix = candidate
+                            elif visible_delta:
+                                yield ContentEvent(content=pending_prefix + visible_delta, _streaming=True)
+                                pending_prefix = ""
                         elif chunk.type == "activity" and chunk.activity:
                             yield LLMActivityEvent(step=step + 1, payload=dict(chunk.activity))
                         elif chunk.type == "finish":
@@ -2161,7 +2181,8 @@ async def _run_agent_loop_impl(
                     final_visible_delta = signed_image_url_rewriter.flush()
                     if final_visible_delta:
                         text_content += final_visible_delta
-                        yield ContentEvent(content=final_visible_delta, _streaming=True)
+                        yield ContentEvent(content=pending_prefix + final_visible_delta, _streaming=True)
+                        pending_prefix = ""
 
                 if stream_repeat_pattern is not None:
                     closer = getattr(llm_stream, "aclose", None)
@@ -2244,6 +2265,9 @@ async def _run_agent_loop_impl(
                     stream_dropped_mid_tool=finish_event.stream_dropped_mid_tool,
                     oversized_tool_calls=finish_event.oversized_tool_calls,
                 )
+                discard_placeholder = bool(pending_prefix) and _is_unrequested_ellipsis(response, messages)
+                if pending_prefix and not discard_placeholder:
+                    yield ContentEvent(content=pending_prefix, _streaming=True)
                 provider_request_id = finish_event.provider_request_id
                 yield LLMOutputEvent(
                     step=step + 1,
@@ -2517,6 +2541,11 @@ async def _run_agent_loop_impl(
                 usage=response.usage,
                 provider_request_id=provider_request_id,
             )
+
+        # Keep raw diagnostics and usage, but never commit a discarded
+        # placeholder or replay it as a successful assistant response.
+        if discard_placeholder:
+            response = response.model_copy(update={"content": "", "thinking": None})
 
         # ── Suspected-truncation diagnostic (always on) ─────
         # A normal finish ("stop"/"end_turn"/None) with no tool calls but a

@@ -3669,7 +3669,8 @@ async def test_single_visible_tool_empty_final_answer_retries_for_conclusion():
 
 
 @pytest.mark.asyncio
-async def test_empty_answer_recovery_preserves_unfinished_tool_work():
+@pytest.mark.parametrize("placeholder", ["", "…", "……", " ... "])
+async def test_empty_answer_recovery_preserves_unfinished_tool_work(placeholder):
     """An empty response between tools must not force a premature conclusion."""
     remaining_call = ToolCall(
         id="remaining-check",
@@ -3679,7 +3680,7 @@ async def test_empty_answer_recovery_preserves_unfinished_tool_work():
     llm = CapturingStreamLLM(
         [
             LLMResponse(content="", tool_calls=_echo_tool_calls(1), finish_reason="tool"),
-            LLMResponse(content="", finish_reason="stop"),
+            LLMResponse(content=placeholder, finish_reason="stop"),
             LLMResponse(content="", tool_calls=[remaining_call], finish_reason="tool"),
             LLMResponse(content="全部检查完成。", finish_reason="stop"),
         ]
@@ -3694,6 +3695,8 @@ async def test_empty_answer_recovery_preserves_unfinished_tool_work():
         )
     )
 
+    assert "".join(e.content for e in events if isinstance(e, ContentEvent)) == "全部检查完成。"
+    assert not any(m.role == "assistant" and not m.tool_calls for m in llm.message_calls[2])
     recovery = llm.message_calls[2][-1].content
     # This is the model-facing recovery contract, including deferred tools.
     assert "If authorized work remains, continue it now" in recovery
@@ -3709,7 +3712,53 @@ async def test_empty_answer_recovery_preserves_unfinished_tool_work():
 
 
 @pytest.mark.asyncio
-async def test_repeated_empty_final_answer_after_tool_returns_error():
+@pytest.mark.parametrize("question, answer, tools", [
+    ("请查询后只回复省略号", "…", True),
+    ("Return exactly ... after checking", "...", True),
+    ("答复", "…", False),
+    ("请查询", "…已核实", True),
+    ("请查询", "好", True),
+    ("请查询", "42", True),
+])
+async def test_short_or_requested_answers_do_not_trigger_recovery(question, answer, tools):
+    responses = [LLMResponse(content=answer, finish_reason="stop")]
+    if tools:
+        responses.insert(0, LLMResponse(content="", tool_calls=_echo_tool_calls(1), finish_reason="tool"))
+    events = await collect(run_agent_loop(
+        llm=MockLLM(responses), messages=[Message(role="user", content=question)],
+        tools={"echo": EchoTool()}, max_steps=4,
+    ))
+    assert not any(isinstance(e, InjectedMessageEvent) for e in events)
+    assert "".join(e.content for e in events if isinstance(e, ContentEvent)) == answer
+    assert [e.final_content for e in events if isinstance(e, DoneEvent)] == [answer]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["...more", "…然后完成", ".", ".."])
+async def test_post_tool_stream_preserves_split_prefix_once(text):
+    class SplitReply(MockLLM):
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            async for event in super().generate_stream(messages, tools, **kwargs):
+                if event.type == "text":
+                    for char in event.delta:
+                        yield StreamEvent(type="text", delta=char)
+                else:
+                    yield event
+
+    events = await collect(run_agent_loop(
+        llm=SplitReply([
+            LLMResponse(content="", tool_calls=_echo_tool_calls(1), finish_reason="tool"),
+            LLMResponse(content=text, finish_reason="stop"),
+        ]),
+        messages=_msgs(), tools={"echo": EchoTool()}, max_steps=4,
+    ))
+    assert "".join(e.content for e in events if isinstance(e, ContentEvent)) == text
+    assert [e.final_content for e in events if isinstance(e, DoneEvent)] == [text]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("placeholder", ["", "…"])
+async def test_repeated_empty_final_answer_after_tool_returns_error(placeholder):
     """A bounded retry failure is explicit instead of a successful empty END_TURN."""
     llm = MockLLM(
         [
@@ -3718,8 +3767,8 @@ async def test_repeated_empty_final_answer_after_tool_returns_error():
                 tool_calls=_echo_tool_calls(1),
                 finish_reason="tool",
             ),
-            LLMResponse(content="", finish_reason="stop"),
-            LLMResponse(content="", finish_reason="stop"),
+            LLMResponse(content=placeholder, finish_reason="stop"),
+            LLMResponse(content=placeholder, finish_reason="stop"),
         ]
     )
 
