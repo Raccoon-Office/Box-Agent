@@ -130,7 +130,9 @@ If you must use the raw CLI, inspect stderr as well as the exit code. Any `[Stat
 
 The runner reports `final_output=...` after copying the actual HyperFrames render into the requested path. Use that path in the final answer; do not guess from the `--out` argument if the runner reports a different location.
 
-6. Verify the output with ffprobe when the runner is unavailable:
+6. When available, combine steps 6 and 7 with the browser-use script `scripts/check_motion.py final.mp4 --contact new.png`. Pass requested constraints such as `--size W H --fps FPS --duration SECONDS`. For animated bars, check the HTML with the original values and add `--video final.mp4 --contact new.png` to the same command. Inspect the frames before reporting success.
+
+   Otherwise verify the output with ffprobe when the runner is unavailable:
 
 ```bash
 "${HYPERFRAMES_FFPROBE_PATH:-ffprobe}" -v error -show_entries stream=codec_name,width,height,r_frame_rate -show_entries format=duration,size -of json ../video.mp4

@@ -1,0 +1,133 @@
+"""Exercise the same validation entrypoints that ship with the Skills."""
+
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+
+from pptx import Presentation
+from pptx.util import Inches
+import pytest
+
+
+SKILLS = Path(__file__).parents[1] / "box_agent/skills"
+DSL = SKILLS / "presentation-design/skills/sn-ppt-dsl/scripts"
+QUICK = SKILLS / "document-skills/pptx/scripts/validate_pptx_package.py"
+MOTION = SKILLS / "browser-use/scripts/check_motion.py"
+WINDOWS = SKILLS / "data-analysis-workflow/scripts/check_windows.py"
+
+
+def invoke(tmp_path, *args, rc=0, python=sys.executable):
+    result = subprocess.run([python, *args], cwd=tmp_path, text=True, capture_output=True, timeout=35)
+    assert result.returncode == rc, result.stdout + result.stderr
+    return result.stdout
+
+
+def test_both_modes_report_the_same_table_notes_and_explicit_quarter_series(tmp_path):
+    report = Presentation()
+    for title in ("年度报告", "收支表", "六成来自续订"):
+        slide = report.slides.add_slide(report.slide_layouts[6])
+        slide.shapes.add_textbox(Inches(1), Inches(1), Inches(5), Inches(1)).text = title
+    table = slide.shapes.add_table(1, 2, Inches(1), Inches(3), Inches(6), Inches(1)).table
+    table.cell(0, 0).text = "续订"
+    table.cell(0, 1).text = "45%"
+    slide.notes_slide.notes_text_frame.text = "25+11=30。已连续两季度低于80%"
+    path = tmp_path / "财务报告.pptx"
+    report.save(path)
+    source = tmp_path / "实际回款.md"
+    source.write_text("Q1 85% Q2 77% Q3 75% Q4 74%")
+    args = [path, "--source", source]
+    quick = invoke(tmp_path, QUICK, *args, rc=1)
+    checked = json.loads(invoke(tmp_path, DSL / "dsl.py", "verify", *args))["number_review"]
+    assert checked["status"] == "review" and checked["message"] in quick
+    for finding in ("第3页", "25+11=36", "60%", "45%", "连续3季度"):
+        assert finding in quick
+    assert "第1页" not in quick
+    table.cell(0, 1).text = "60%"
+    slide.notes_slide.notes_text_frame.text = "25+11=36。已连续三季度低于80%"
+    report.save(path)
+    assert "PASSED" in invoke(tmp_path, QUICK, *args)
+    assert json.loads(invoke(tmp_path, DSL / "dsl.py", "verify", *args))["number_review"]["status"] == "no_conflicts"
+
+
+def test_story_checks_percent_only_and_unit_mismatch_before_confirmation(tmp_path):
+    outline = tmp_path / "outline.md"
+    outline.write_text("## 材料结构\n七成来自钢材\n钢材 41%\n12吨 + 5件 = 17吨")
+    result = json.loads(invoke(tmp_path, DSL / "check_numbers.py", outline, rc=1))
+    assert "70%" in result["message"] and "不同单位" in result["message"]
+    outline.write_text("## 推进计划\n试行三周。预计节约34万元。")
+    result = json.loads(invoke(tmp_path, DSL / "check_numbers.py", outline))
+    assert result == {"status": "no_conflicts"}
+    missing = json.loads(invoke(tmp_path, DSL / "check_numbers.py", outline, "--source", "missing.md", rc=1))
+    assert missing["status"] == "unverified"
+
+
+def test_exported_orders_cross_dst_and_exact_elapsed_cutoff(tmp_path):
+    raw = tmp_path / "raw.csv"
+    out = tmp_path / "orders.csv"
+    raw.write_text("id,timestamp\na,2026-03-08T06:59:59Z\nb,2026-03-08T08:00:00+01:00\nc,2026-03-08T07:00:01Z\n")
+    before = "id,local,group\na,2026-03-08T01:59:59-05:00,2026-03-08\n"
+    out.write_text(before + "b,2026-03-08T03:00:00-04:00,2026-03-08\n")
+    args = [WINDOWS, raw, out, "--cutoff", "2026-03-09T07:00:00Z", "--hours", "24", "--zone", "America/New_York"]
+    assert json.loads(invoke(tmp_path, *args))["eligible"] == 2
+    out.write_text(before + "c,2026-03-08T03:00:01-04:00,2026-03-08\n")
+    errors = json.loads(invoke(tmp_path, *args, rc=1))
+    assert errors["eligible"] == errors["exported"] and errors["errors"] == 2
+    out.write_text(before)
+    assert json.loads(invoke(tmp_path, *args, "--exclusive"))["eligible"] == 1
+
+
+def test_local_week_boundary_rejects_shift_and_duplicate_even_with_equal_totals():
+    audit = runpy.run_path(str(WINDOWS))["audit"]
+    source = [{"id": "x", "timestamp": "2026-03-08T18:15:00Z"}]
+    saved = [{"id": "x", "local": "2026-03-09T00:00:00+05:45", "group": "2026-03-09"}]
+    options = dict(zone="Asia/Kathmandu", cutoff="2026-03-10T00:00:00Z", hours=5, group="week")
+    assert audit(source, saved, **options)["ok"]
+    for changes in ({"local": "2026-03-09T05:45:00+05:45"}, {"group": "2026-03-02"}):
+        assert not audit(source, [dict(saved[0], **changes)], **options)["ok"]
+    with pytest.raises(ValueError, match="duplicate"):
+        audit(source, saved * 2, **options)
+
+
+@pytest.mark.skipif(not os.getenv("BOX_AGENT_TEST_PYTHON"), reason="requires managed browser runtime")
+def test_browser_plays_a_non_chart_animation_and_reports_real_lookup_failures(tmp_path):
+    page = tmp_path / "orbit.html"
+    page.write_text("""<button id="go">Run</button><input id="time" type="range" value="0">
+      <div id="dot" style="position:absolute;left:110px;top:100px;width:10px;height:10px;border-radius:50%;background:black"></div>
+      <script>
+      go.onclick = () => {
+        function frame() {
+          time.valueAsNumber += 2;
+          dot.style.left = 80 + 30*Math.cos(time.valueAsNumber/20) + 'px';
+          dot.style.top = 100 + 30*Math.sin(time.valueAsNumber/20) + 'px';
+          if (time.valueAsNumber < 100) requestAnimationFrame(frame);
+        }
+        requestAnimationFrame(frame);
+      };
+      </script>""")
+    args = [MOTION, page, "--target", "#dot", "--play", "Run", "--range", "0", "100"]
+    python = os.environ["BOX_AGENT_TEST_PYTHON"]
+    rows = json.loads(invoke(tmp_path, *args, python=python))
+    assert {row["width"] for row in rows} == {1200, 390}
+    assert all(not row["issues"] and row["last"] == 100 and row["distance"] > 60 for row in rows)
+    page.write_text("""<script>const lookup = id => document.getElementById(id);
+      lookup("gone-" + 42).textContent = 'missing'</script>""")
+    rows = json.loads(invoke(tmp_path, *args, rc=1, python=python))
+    assert all("#gone-42" in str(row["issues"]) for row in rows)
+
+
+@pytest.mark.skipif(not all(map(shutil.which, ("ffprobe", "ffmpeg"))), reason="requires FFmpeg")
+def test_video_check_decodes_frames_and_reports_parameter_mismatches(tmp_path):
+    movie = tmp_path / "test.mp4"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:d=1:r=10",
+                    "-c:v", "mpeg4", str(movie)], check=True, timeout=15)
+    contact = tmp_path / "sample.png"
+    row, = json.loads(invoke(tmp_path, MOTION, movie, "--contact", contact, "--duration", "1",
+                             "--size", "160", "90", "--fps", "10", "--silent", "--codec", "mpeg4"))
+    assert row["visual_review"] == "required" and not row["issues"]
+    assert contact.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+    row, = json.loads(invoke(tmp_path, MOTION, movie, "--contact", "other.png", "--fps", "20", rc=1))
+    assert row["issues"] == ["unexpected frame rate"]

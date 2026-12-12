@@ -477,6 +477,8 @@ run the existing exporter on that same file, using its absolute path in place of
 "$BOX_AGENT_PYTHON" scripts/validate_pptx_package.py output.pptx
 ```
 
+The package check also reads slide text, native tables and linked notes in presentation order. Pass `--source PATH` for each relevant original text with dates or ordered rates, and `--numeric-dates` when the user requests slash dates. Resolve numeric findings against the source. Check assumptions, periods, measures and decision makers separately.
+
 Then extract text and check actual page count/order, required content and picture
 objects. Explain the design/content limitations and any page-count difference
 from the request; fallback pagination can add pages to retain supplied content.

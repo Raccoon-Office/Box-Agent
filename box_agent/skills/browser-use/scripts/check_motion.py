@@ -255,6 +255,33 @@ async def observe_bars(page, args, errors):
     return {**result, "values": args.values, "issues": errors + issues}
 
 
+# Observe the real DOM calls, including wrappers and dynamically built identifiers.
+_LOOKUPS = r"""(() => {
+  const missing = new Set();
+  window.__motionMissing = missing;
+  for (const method of ['getElementById', 'querySelector']) {
+    const find = document[method];
+    document[method] = function(arg) {
+      const result = find.apply(this, arguments);
+      if (this === document && result === null && typeof arg === 'string') {
+        const selector = method === 'getElementById' ? '#' + arg : arg;
+        if (missing.size >= 3) missing.delete(missing.values().next().value);
+        missing.add(selector.slice(0, 100));
+      }
+      return result;
+    };
+  }
+})()"""
+
+
+async def missing_references(page, errors: list[str]) -> list[str]:
+    """Report observed misses as context, never as proof of what caused an exception."""
+    if not any("null" in error for error in errors):
+        return []
+    selectors = await page.evaluate("() => [...(window.__motionMissing || [])]")
+    return [f"Lookup returned null: {selector}" for selector in selectors]
+
+
 async def observe(browser, args, width):
     page = await browser.new_page(viewport={"width": width, "height": 844}, offline=True,
                                   service_workers="block", accept_downloads=False)
@@ -268,11 +295,14 @@ async def observe(browser, args, width):
     page.on("console", lambda msg: record_error(msg.text) if msg.type == "error" else None)
     try:
         page.set_default_timeout(5000)
+        await page.add_init_script(_LOOKUPS)
         await page.goto(args.file.resolve().as_uri(), wait_until="domcontentloaded")
         if errors:
-            return {"width": width, "issues": errors}
+            return {"width": width, "issues": errors + await missing_references(page, errors)}
         if args.bars:
-            return await observe_bars(page, args, errors)
+            report = await observe_bars(page, args, errors)
+            report["issues"].extend(await missing_references(page, errors))
+            return report
         options = {"target": args.target, "slider": args.slider, "timeout": args.timeout * 1000, "sweep": args.sweep}
         if args.stage:
             options.update(stage=args.stage, phases=args.phase)
@@ -282,8 +312,12 @@ async def observe(browser, args, width):
             button = page.get_by_role("button", name=args.play, exact=True)
             await button.wait_for()
             sample, _ = await asyncio.gather(page.evaluate(_OBSERVE, options), button.click())
-        issues = errors + findings(sample, args.expected_range)
+        issues = errors + await missing_references(page, errors) + findings(sample, args.expected_range)
         return {"width": width, **sample, "issues": issues}
+    except Exception:
+        if not errors:
+            raise
+        return {"width": width, "issues": errors + await missing_references(page, errors)}
     finally:
         await page.close()
 
@@ -302,10 +336,62 @@ async def run(args):
             await browser.close()
 
 
+def inspect_video(path: Path, args) -> dict:
+    """Read the final encoded stream and decode a contact sheet for visual review."""
+    from fractions import Fraction
+    import subprocess
+
+    source = str(path.resolve())
+    probe = subprocess.run([
+        os.getenv("HYPERFRAMES_FFPROBE_PATH") or "ffprobe", "-v", "error", "-of", "json",
+        "-show_entries", "stream=codec_type,codec_name,width,height,avg_frame_rate,duration,nb_frames:format=duration",
+        source,
+    ], capture_output=True, check=True, timeout=20)
+    info = json.loads(probe.stdout)
+    stream = next(s for s in info["streams"] if s["codec_type"] == "video")
+    rate = float(Fraction(stream["avg_frame_rate"]))
+    duration = float(stream.get("duration") or info["format"]["duration"])
+    size = [stream["width"], stream["height"]]
+    audio = any(s["codec_type"] == "audio" for s in info["streams"])
+    issues = []
+    if args.size and args.size != size:
+        issues.append("unexpected frame size")
+    if args.duration and abs(args.duration - duration) > 1 / rate:
+        issues.append("unexpected duration")
+    if args.fps and abs(args.fps - rate) > 0.01:
+        issues.append("unexpected frame rate")
+    if args.codec and args.codec != stream["codec_name"]:
+        issues.append("unexpected codec")
+    if args.silent and audio:
+        issues.append("unexpected audio track")
+
+    frames = int(stream.get("nb_frames") or round(duration * rate))
+    samples = sorted({round((frames - 1) * i / 4) for i in range(5)})
+    select = "+".join(f"eq(n,{n})" for n in samples)
+    sheet = subprocess.run([
+        os.getenv("HYPERFRAMES_FFMPEG_PATH") or "ffmpeg", "-v", "error", "-xerror", "-i", source,
+        "-map", "0:v:0", "-vf", f"select='{select}',scale=320:-2,tile={len(samples)}x1",
+        "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1",
+    ], capture_output=True, check=True, timeout=90)
+    if not sheet.stdout:
+        raise ValueError("no video frames decoded")
+    with args.contact.open("xb") as output:
+        output.write(sheet.stdout)
+    return {"codec": stream["codec_name"], "size": size, "fps": rate, "duration": duration, "audio": audio,
+            "contact": str(args.contact), "visual_review": "required", "issues": issues}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", type=Path)
-    mode = parser.add_mutually_exclusive_group(required=True)
+    mode = parser.add_mutually_exclusive_group()
+    parser.add_argument("--video", type=Path, help="Check an exported movie alongside the HTML source")
+    parser.add_argument("--contact", type=Path, help="Decode a new PNG contact sheet for visual inspection")
+    parser.add_argument("--duration", type=float, help="Expected duration in seconds")
+    parser.add_argument("--fps", type=float)
+    parser.add_argument("--size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"))
+    parser.add_argument("--codec")
+    parser.add_argument("--silent", action="store_true", help="Require no audio stream")
     mode.add_argument("--target", help="CSS selector for the moving element")
     mode.add_argument("--bars", help="CSS selector for proportional bars in data order")
     parser.add_argument("--values", nargs="+", type=float, help="Expected non-negative values in DOM order")
@@ -322,6 +408,17 @@ def main() -> int:
     parser.add_argument("--range", nargs=2, type=float, dest="expected_range", metavar=("MIN", "MAX"))
     parser.add_argument("--timeout", default=30, type=int, choices=range(2, 121), metavar="SECONDS")
     args = parser.parse_args()
+    html = args.target or args.bars
+    if not html and not args.contact:
+        parser.error("choose --target, --bars or --contact")
+    if args.video and not html:
+        parser.error("provide the movie as the input file when no HTML is checked")
+    if args.contact and (args.contact.suffix.lower() != ".png" or args.contact.exists()):
+        parser.error("choose an unused .png path for --contact")
+    if html and bool(args.video) != bool(args.contact):
+        parser.error("use --video with --contact when checking both source and movie")
+    if not args.contact and any((args.duration, args.fps, args.size, args.codec, args.silent)):
+        parser.error("movie checks require --contact")
     if (args.sweep and not args.target) or ((args.axis or args.tracks) and not args.bars):
         parser.error("--sweep requires --target. Use --axis and --tracks only with --bars.")
     if args.stage is not None or args.phase:
@@ -338,7 +435,9 @@ def main() -> int:
     if args.at is not None and not 0 <= args.at <= args.timeout:
         parser.error("--at must be between zero and --timeout")
     try:
-        results = asyncio.run(asyncio.wait_for(run(args), args.timeout + 15))
+        results = asyncio.run(asyncio.wait_for(run(args), args.timeout + 15)) if html else []
+        if args.contact:
+            results.append(inspect_video(args.video or args.file, args))
     except Exception as exc:
         print(json.dumps({"unverified": type(exc).__name__, "reason": str(exc)[:240]}, ensure_ascii=False))
         return 2

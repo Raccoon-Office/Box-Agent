@@ -43,13 +43,14 @@ def test_documented_entrypoints_resolve_outside_the_project(installed_skills, tm
     project.mkdir()
     traps = project / "scripts"
     traps.mkdir()
-    script_names = {"dsl.py", "review_image.py", "web_search.py", "image_search.py", "fetch_image.py",
+    script_names = {"dsl.py", "check_numbers.py", "review_image.py", "web_search.py", "image_search.py", "fetch_image.py",
                     "image_generate.py", "parse_user_docs.py", "pdf_figures.py", "xml_lint.py",
                     "check_environment.py", "iconpark_tool.py", "gen_svg_charts.py"}
     for name in script_names:
         (traps / name).write_text("raise SystemExit('project script must not run')", encoding="utf-8")
     roots = {
         "SKILL_ROOT": installed_skills["sn-ppt-dsl"],
+        "STORY_SKILL_ROOT": installed_skills["sn-ppt-design-story"],
         "ENTRY_SKILL_ROOT": installed_skills["sn-ppt-design-entry"],
         "TOOLS_SKILL_ROOT": installed_skills["sn-ppt-design-tools"],
         "DOCTOR_SKILL_ROOT": installed_skills["sn-ppt-design-doctor"],
@@ -60,8 +61,6 @@ def test_documented_entrypoints_resolve_outside_the_project(installed_skills, tm
     scripts = set()
     for name in installed_skills:
         document = installed_skills[name] / "SKILL.md"
-        if name == "sn-ppt-design-story":
-            continue
         documents = [document]
         if name == "sn-ppt-dsl":
             documents += [installed_skills[name] / "references/design.md",
