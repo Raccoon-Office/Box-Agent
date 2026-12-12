@@ -17,7 +17,7 @@ from ..skill_tool import GetSkillTool
 from .call_contracts import ToolCallRecord
 from .convergence import DELIVERABLE_REPAIR_ROUND_LIMIT, file_signature
 from .presentation_review import PresentationReview
-from .time_review import time_shift_line
+from .calculation_review import raw_cutoff_hint, time_shift_line, zero_total_return
 
 
 _RANGE = re.compile(r"(?:进度条|时间轴|时间范围|取值范围|slider|timeline|range)"
@@ -100,6 +100,7 @@ class DeliveryReview:
         self.motion_plan_sent = False
         self.bar_check_sent = False
         self.time_shift_notified = False
+        self.cutoff_notified = False
         self.time_cells: list[str] = []
         self.drafts: dict[str, _Draft] = {}
         self.check_drafts = False
@@ -226,9 +227,14 @@ class DeliveryReview:
                     self.page_ids.pop(draft.path, None)
         if self.drafts and call.name in {"write_file", "edit_file", "execute_code", "bash"}:
             self.check_drafts = True
-        if call.name == "execute_code" and not self.time_shift_notified:
+        if call.name == "execute_code":
             code = call.arguments.get("code")
-            if isinstance(code, str) and ("tz_convert" in code or "astimezone" in code):
+            if isinstance(code, str) and len(code) <= 128 * 1024 and (
+                not self.time_shift_notified and ("tz_convert" in code or "astimezone" in code)
+                or not self.cutoff_notified and "<" in code and any(
+                    word in code for word in ("Timestamp", "to_datetime", "fromisoformat", "strptime")
+                )
+            ):
                 self.time_cells.append(code)
         if raw.get("temporary") or call.name not in {"write_file", "edit_file", "publish_artifact"}:
             return
@@ -238,7 +244,9 @@ class DeliveryReview:
         path = Path(workspace) / filename
         if call.name == "publish_artifact" and path.suffix.lower() == ".pptx":
             self.pending.add(path)
-        elif path.name == "outline.md" and (call.name == "edit_file" or raw.get("transaction_state") == "committed"):
+        elif (path.name == "outline.md" or path.suffix == ".py") and (
+            call.name == "edit_file" or raw.get("transaction_state") == "committed"
+        ):
             self.pending.add(path)
 
     def _draft_hints(self, root: Path, request: str, tools: Mapping[str, Tool]) -> list[str]:
@@ -286,19 +294,23 @@ class DeliveryReview:
                 logging.getLogger(__name__).debug("Page review unavailable: %s", type(exc).__name__)
         cells, self.time_cells = self.time_cells, []
         for code in cells:
-            if line := time_shift_line(code):
+            if not self.cutoff_notified and (notice := raw_cutoff_hint(code, request)):
+                self.cutoff_notified = True
+                hints.append(notice)
+            if not self.time_shift_notified and (line := time_shift_line(code)):
                 self.time_shift_notified = True
                 hints.append(
                     f"时区复核：第{line}行对同一时间既加减时差又转换时区，可能跨日或跨周。"
                     "带时区时间直接转换，转换前后的 UTC 时刻应相同。若另有业务平移，单独说明。"
                     "从原始时间独立计算分组键，核对边界记录，逐组对照导出的明细和说明，总数相同也可能分错组。"
                 )
-                break
         if self.check_drafts:
             self.check_drafts = False
             if "bash" in tools:
                 hints.extend(self._draft_hints(root, request, tools))
-        for candidate in sorted(pending)[:4]:
+        if not re.search(r"空(?:单|订单|集合|列表|数组|输入|明细|记录|购物车)|\bempty (?:list|order|input|basket)\b", request, re.I):
+            pending = {p for p in pending if p.suffix != ".py"}
+        for candidate in sorted(pending, key=lambda p: (p.suffix == ".py", p))[:4]:
             try:
                 path = candidate.resolve()
                 if path in self.notified or not path.is_relative_to(root) or not path.is_file():
@@ -307,6 +319,15 @@ class DeliveryReview:
                     if "bash" not in tools or path.stem.endswith((".fragment", ".src")):
                         continue
                     feedback = self._html_check(path, tools.get("get_skill"), request)
+                elif path.suffix == ".py":
+                    with path.open("rb") as stream:
+                        line = zero_total_return(stream.read((128 << 10) + 1).decode("utf-8", errors="replace"))
+                    if not line:
+                        continue
+                    self.notified.add(path)
+                    feedback = (f"空输入复核：第{line}行按合计为零提前返回。非空输入也可能合计为零。"
+                                "若特例只针对空集合，按是否有明细判断。逐条代入空集合、含零值的非空集合，"
+                                "从用户规则分别算出期望值，核对附加费用等其余规则是否仍适用。")
                 else:
                     self.presentation.source(request)
                     if path.name == "outline.md" and not (

@@ -225,7 +225,7 @@ def test_playback_distinguishes_scrolling_from_motion_and_sweeps_inputs():
     "(logs.dt.tz_convert(local) + pd.Timedelta(minutes=45)).dt.date",
 ])
 def test_time_review_locates_manual_offset_combined_with_timezone_conversion(expr):
-    from box_agent.tools.engine.time_review import time_shift_line
+    from box_agent.tools.engine.calculation_review import time_shift_line
 
     assert time_shift_line("offset = pd.Timedelta(hours=5)\nlocal = " + expr) == 2
 
@@ -242,13 +242,13 @@ def test_time_review_locates_manual_offset_combined_with_timezone_conversion(exp
     "(a + pd.Timedelta(hours=4)).dt.tz_convert(",
 ])
 def test_time_review_skips_unrelated_durations_and_incomplete_cells(code):
-    from box_agent.tools.engine.time_review import time_shift_line
+    from box_agent.tools.engine.calculation_review import time_shift_line
 
     assert time_shift_line(code) is None
 
 
 def test_time_review_follows_a_local_shift_variable_until_reassignment():
-    from box_agent.tools.engine.time_review import time_shift_line
+    from box_agent.tools.engine.calculation_review import time_shift_line
 
     code = "shift = timedelta(hours=-4)\nwall = source + shift\n"
     assert time_shift_line(code + "local = wall.astimezone(zone)") == 3
@@ -549,3 +549,54 @@ def test_missing_element_review_requires_a_unique_page_and_an_observed_failure(t
     del report.page_ids[second]
     report.observe_page_error(error)
     assert "#active" in report.flush(str(tmp_path), [], {})[0]
+
+
+@pytest.mark.parametrize("expr, expected", [
+    ("events.time < limit", True),
+    ("events['start'] <= limit", True),
+    ("events['start'] + pd.Timedelta(hours=36) <= limit", False),
+    ("events.time <= limit - pd.Timedelta(hours=36)", False),
+    ("events.time <= before", False),
+    ("events.time < ", False),
+])
+def test_complete_observation_window_checks_raw_cutoff_selection_only(tmp_path, expr, expected):
+    from box_agent.schema import Message
+
+    review = DeliveryReview()
+    request = Message(role="user", content="截至 2025-04-04 10:30 UTC，只有满36小时的记录进分母。")
+    code = f"limit = pd.Timestamp('2025-04-04 10:30',tz='UTC')\nkept = events[{expr}]"
+    call = SimpleNamespace(name="execute_code", arguments={"code": code})
+    review.observe(call, SimpleNamespace(raw_output={}), "", str(tmp_path), set())
+    assert not review.flush(str(tmp_path), [Message(role="user", content="求截止日前的订单数")], {})
+    review.observe(call, SimpleNamespace(raw_output={}), "", str(tmp_path), set())
+    hints = review.flush(str(tmp_path), [request], {})
+    assert bool(hints) is expected
+    if expected:
+        assert "第2行" in hints[0] and "36小时" in hints[0] and "起点" in hints[0]
+    review.observe(call, SimpleNamespace(raw_output={}), "", str(tmp_path), set())
+    assert not review.flush(str(tmp_path), [request], {})
+
+
+@pytest.mark.parametrize("body, expected", [
+    ("    fee = sum(items)\n    if fee == 0:\n        return 0", True),
+    ("    total = 0\n    for x in items:\n        total += x\n    if not total:\n        return 0", True),
+    ("    if not items:\n        return 0\n    return sum(items)", False),
+    ("    if len(items) == 0:\n        return 0", False),
+    ("    count = 0\n    for x in items:\n        count += 1\n    if count == 0:\n        return 0", False),
+    ("    x = sum(items)\n    x = 2\n    if x == 0:\n        return 0", False),
+])
+def test_empty_input_is_not_inferred_from_an_aggregate(tmp_path, body, expected):
+    from box_agent.schema import Message
+
+    review = DeliveryReview()
+    path = tmp_path / "compute.py"
+    path.write_text("def compute(items):\n" + body)
+    result = SimpleNamespace(raw_output={"path": str(path), "transaction_state": "committed"})
+    call = SimpleNamespace(name="write_file", arguments={"path": path.name})
+    review.observe(call, result, "", str(tmp_path), set())
+    assert not review.flush(str(tmp_path), [Message(role="user", content="合计为零时返回0")], {})
+    review.observe(call, result, "", str(tmp_path), set())
+    hints = review.flush(str(tmp_path), [Message(role="user", content="空列表免收服务费，其他情况按规则收取")], {})
+    assert bool(hints) is expected
+    if expected:
+        assert "非空" in hints[0] and "合计" in hints[0]
