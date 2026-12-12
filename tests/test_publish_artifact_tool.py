@@ -1,4 +1,6 @@
 """Publication parity across the shared engine, CLI, and ACP."""
+from pathlib import Path
+
 import pytest
 
 from box_agent.artifact_publication import metadata_path, read_metadata, write_metadata
@@ -180,3 +182,47 @@ def test_builder_publication_and_unmarked_structured_output_have_distinct_roles(
     write_metadata(file, {'type': 'artifact'})
     events = _detect_tool_artifacts('builder', 'bash', '[report.html]', None, {}, {}, str(tmp_path))
     assert events[0].placement == 'primary'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("staged", [False, True])
+async def test_publish_checks_runtime_script_from_final_directory_before_replacement(tmp_path, staged):
+    tool = PublishArtifactTool(tmp_path)
+    page = tmp_path / "web" / "player.html"
+    page.parent.mkdir()
+    page.write_text("old", encoding="utf-8")
+    asset = page.parent / "src" / "lib" / "motion library.js"
+    asset.parent.mkdir(parents=True)
+    asset.write_text("void 0", encoding="utf-8")
+    html = '<script src="./lib/motion%20library.js?v=3#test"></script>'
+    if staged:
+        start = (await tool.execute(path="web/player.html", action="begin")).raw_output
+        Path(start["staging_path"]).write_text(html, encoding="utf-8")
+        args = {"action": "commit", "write_id": start["write_id"]}
+    else:
+        page.write_text(html, encoding="utf-8")
+        args = {"path": "web/player.html"}
+    rejected = await tool.execute(**args)
+    assert not rejected.success and "lib/motion library.js" in rejected.error
+    assert not metadata_path(page).exists()
+    assert page.read_text(encoding="utf-8") == ("old" if staged else html)
+    destination = page.parent / "lib" / asset.name
+    destination.parent.mkdir()
+    asset.rename(destination)
+    assert (await tool.execute(**args)).success
+    assert read_metadata(metadata_path(page))["type"] == "artifact"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("markup", [
+    '<script src="https://cdn.example/test.js"></script><script src="//cdn.example/lib.js"></script>',
+    '<base href="https://cdn.example/"><script src="./lib.js"></script>',
+    '<script>let example = "<script src=not-a-file.js>";</script><!-- <script src="x.js"> -->',
+    '<script type="application/json" src="unused.js"></script><a href="report.js">link</a>',
+    '<script src="data:text/javascript,void(0)"></script><script src="/app.js"></script>',
+    '<script src="{{ static }}/app.js"></script>',
+    '<template><script src="not-used.js"></script></template>',
+])
+async def test_publish_does_not_require_remote_or_non_runtime_links(tmp_path, markup):
+    (tmp_path / "main.html").write_text(markup, encoding="utf-8")
+    assert (await PublishArtifactTool(tmp_path).execute("main.html")).success

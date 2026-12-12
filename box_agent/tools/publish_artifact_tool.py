@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 from box_agent.artifact_publication import STAGING_DIRECTORY, write_metadata
 from box_agent.artifact_metadata import read_metadata
 from box_agent.tools.base import Tool, ToolResult, ToolInvocationRejected, check_tool_cancellation
+from box_agent.tools.chat_references import check_html_scripts
 from box_agent.tools.schema_validation import ToolArgumentIssue
 from box_agent.tools.file_change_receipts import (
     FileWriteInvocationContext, abefore_write, destination_lock, file_change_result,
@@ -171,6 +172,8 @@ class PublishArtifactTool(Tool):
                                 digest.update(chunk)
                             output.flush()
                             os.fsync(output.fileno())
+                        if target.suffix.lower() in {".htm", ".html"}:
+                            await asyncio.to_thread(check_html_scripts, sealed, target, self.workspace_dir)
                         check_tool_cancellation()
                         # Copying yields to scripts; recheck authority at the commit seam.
                         if self.workspace_dir.resolve() != self.workspace_dir or target.resolve() != target:
@@ -195,6 +198,9 @@ class PublishArtifactTool(Tool):
             file = self._file(path or "")
             if file is None:
                 return ToolResult(success=False, error="File is missing or outside the workspace")
+            if file.suffix.lower() in {".htm", ".html"}:
+                await asyncio.to_thread(check_html_scripts, file, file, self.workspace_dir)
+                check_tool_cancellation()
             write_metadata(file, {**read_metadata(file, self.workspace_dir), "type": "artifact"}, self.workspace_dir)
             return ToolResult(success=True, content=f"Published {file.relative_to(self.workspace_dir).as_posix()}.",
                               raw_output={"type": "artifact", "abs_path": str(file), "placement": "primary"})
