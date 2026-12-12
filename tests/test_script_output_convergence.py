@@ -611,3 +611,32 @@ async def test_html_transaction_gets_early_bounded_checks_without_becoming_a_del
     assert len(notices) == 1 and "commit" in notices[0]
     assert not engine._budget.deliverable_verified_since_write
     assert not (tmp_path / "presentation/movie.html").exists()
+
+
+def test_repeated_animation_preview_review_does_not_verify_or_stop_the_task(tmp_path):
+    state = budget()
+    page = tmp_path / "moving.html"
+    state.observe_generated_files({page: (1, 1)}, workspace_dir=str(tmp_path))
+    pair = ["start.png", "finish.png"]
+    for name in pair:
+        (tmp_path / name).write_bytes(b"preview")
+        state.record_generated_path(str(tmp_path / name))
+
+    def inspect(paths, success=True):
+        state.observe_completed_call(
+            "inspect_images", {"image_paths": paths}, SimpleNamespace(success=success),
+            workspace_dir=str(tmp_path),
+        )
+
+    for _ in range(3):
+        inspect(pair)
+    state.review.notified.add(page)
+    inspect(pair)
+    inspect(pair, success=False)
+    inspect(pair[::-1])
+    assert not state.pending_deliverable_guidance
+    for _ in range(5):
+        inspect(pair)
+    assert len(state.pending_deliverable_guidance) == 1
+    assert "同一组预览" in state.pending_deliverable_guidance[0]
+    assert not state.deliverable_verified_since_write[str(page)]

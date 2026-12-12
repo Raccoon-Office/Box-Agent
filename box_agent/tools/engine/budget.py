@@ -76,6 +76,8 @@ class ToolBudgetState:
     deliverable_repair_rounds: dict[str, int] = field(default_factory=dict)
     deliverable_signatures: dict[str, tuple[int, int]] = field(default_factory=dict)
     html_script_revisions: dict[str, int] = field(default_factory=dict)
+    last_motion_previews: frozenset[str] = frozenset()
+    motion_preview_rounds: int = 0
     deliverable_convergence_notified: set[str] = field(default_factory=set)
     pending_deliverable_guidance: list[str] = field(default_factory=list)
     review: DeliveryReview = field(default_factory=DeliveryReview)
@@ -471,6 +473,22 @@ class ToolBudgetState:
                 run_started_ns=self.run_started_ns,
             )
             if non_input_paths:
+                # A renderer may create a new export on every pass, reusing only
+                # the previews. Their repetition is not proof of a verified file.
+                if self.motion_preview_rounds <= DELIVERABLE_REPAIR_ROUND_LIMIT and any(
+                    p.suffix.lower() in {".htm", ".html"} for p in self.review.notified
+                ):
+                    previews = frozenset(non_input_paths)
+                    self.motion_preview_rounds = (
+                        self.motion_preview_rounds + 1 if previews == self.last_motion_previews else 1
+                    )
+                    self.last_motion_previews = previews
+                    if self.motion_preview_rounds > DELIVERABLE_REPAIR_ROUND_LIMIT:
+                        self.pending_deliverable_guidance.append(
+                            "已反复查看同一组预览。若在调整同一动画，用实际坐标确认遮挡和裁切，"
+                            "仅修复影响阅读或操作的问题。把通过检查的版本放到用户指定位置，"
+                            "从该位置复验播放和控件，避免继续生成编号副本。"
+                        )
                 self._mark_deliverables_verified(
                     tool_name, arguments, workspace_dir=workspace_dir,
                     inspection_paths=non_input_paths,

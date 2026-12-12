@@ -70,11 +70,13 @@ _OBSERVE = """
         }
         if (move > maxMove) {
           maxMove = move;
-          jump = {from: prev.pos, to: pos, ms: Math.round(now - prev.now)};
+          // If this observer runs before the animation callback, the position
+          // reflects the previous interval, including any long frame stall.
+          jump = {from: prev.pos, to: pos, ms: Math.round(ms), previousMs: prev.ms};
         }
       }
       frames++;
-      prev = {now, pos};
+      prev = {now, pos, ms: prev ? Math.round(now - prev.now) : 0};
       if (t >= end && finish === undefined) finish = now;
       if (failed || (sweep ? frames > steps : now - finish >= 350) || now - start >= timeout) {
         window.removeEventListener('error', onError);
@@ -115,7 +117,9 @@ def findings(record: dict, expected: list[float] | None = None) -> list[str]:
     # of a fraction of the entire distance, which can hide a discontinuity.
     mean_step = record["distance"] / max(1, record["frames"] - 1)
     if largest > max(16, record["sceneWidth"] * 0.035, 10 * mean_step):
-        if record["jump"]["ms"] > 80:
+        if record["jump"]["ms"] > 80 or (
+            not record.get("sweep") and record["jump"].get("previousMs", 0) > 80
+        ):
             issues.append("采样间隔过长，请复测最大位移处")
         else:
             issues.append("相邻帧疑似跳变，核对 jump 和 spikes。前段终点须等于后段起点。"
@@ -261,8 +265,8 @@ def main() -> int:
     mode.add_argument("--target", help="CSS selector for the moving element")
     mode.add_argument("--bars", help="CSS selector for proportional bars in data order")
     parser.add_argument("--values", nargs="+", type=float, help="Expected non-negative values in DOM order")
-    parser.add_argument("--axis", help="Selector for the exact 0% to 100% axis span of a bar chart")
-    parser.add_argument("--tracks", help="Selector for each full 0% to 100% background in bar order")
+    parser.add_argument("--axis", help="Selector for the exact 0%% to 100%% axis span of a bar chart")
+    parser.add_argument("--tracks", help="Selector for each full 0%% to 100%% background in bar order")
     parser.add_argument("--sweep", action="store_true", help="Quick slider diagnostic only, not real playback")
     parser.add_argument("--vertical", action="store_true", help="Measure heights instead of widths")
     parser.add_argument("--at", type=float, help="Chart sample time in seconds")

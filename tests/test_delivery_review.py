@@ -161,6 +161,7 @@ def test_animated_bar_guidance_uses_only_supplied_values_and_enabled_tools(tmp_p
     hint, = review.flush(str(tmp_path), request, enabled)
     assert "check_motion.py" in hint and "--values 24 60 16" in hint
     assert "--bars" in hint and "--axis" in hint and "--tracks" in hint and html not in review.notified
+    assert "随附说明" in hint and "最终导出画面" in hint
     wrapper = tmp_path / "wrapper.html"
     wrapper.write_text(html.read_text())
     review.pending.add(wrapper)
@@ -315,16 +316,20 @@ def test_local_spike_uses_adjacent_speeds_only_for_real_playback():
       x+=dx; now+=dt; bar.valueAsNumber=Math.min(4,index++);
       cb(now);
     });
-    async function play(ms,step) {
+    async function play(ms,step,previous=8) {
       x=30; index=0; now=0; bar.valueAsNumber=0;
-      frames=[[8,0],[8,1],[ms,step],[8,1],[8,1]];
+      frames=[[8,0],[previous,1],[ms,step],[8,1],[8,1]];
       return await observe({target:'object',slider:'bar',timeout:1000,sweep:false});
     }
-    (async()=>console.log(JSON.stringify([await play(8,18),await play(120,15),await play(8,1)])))();
+    (async()=>console.log(JSON.stringify([await play(8,18),await play(120,15),await play(8,1),
+        await play(8,42,450),await play(8,42)])))();
     """
     raw = subprocess.check_output([node, "-e", "const observe=" + script["_OBSERVE"] + ";\n" + harness],
                                   text=True)
-    jump, delayed, smooth = json.loads(raw)
+    jump, delayed, smooth, lagged, large = json.loads(raw)
+    assert lagged["maxMove"] == large["maxMove"] == 42
+    assert "采样间隔" in script["findings"](lagged)[0]
+    assert "疑似跳变" in script["findings"](large)[0]
     assert "局部" in script["findings"](jump)[0]
     assert not script["findings"](delayed) and not script["findings"](smooth)
 
@@ -346,3 +351,13 @@ def test_finished_transaction_no_longer_scans_its_temp_file(tmp_path, action):
     observe("publish_artifact", {"action": action, "write_id": "draft"}, {})
     observe("bash", {}, {})
     assert not review.needs_flush and not review.drafts
+
+
+def test_motion_command_help_includes_track_and_axis_options():
+    import subprocess
+    import sys
+
+    script = SKILLS / "browser-use/scripts/check_motion.py"
+    help_text = subprocess.check_output([sys.executable, str(script), "--help"], text=True)
+    assert "--tracks" in help_text and "--axis" in help_text
+    assert "0% to 100%" in help_text and "0%%" not in help_text
