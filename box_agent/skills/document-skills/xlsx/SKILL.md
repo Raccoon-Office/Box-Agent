@@ -114,7 +114,15 @@ finally:
 
 ## Reading and analyzing data
 
-For multi-sheet reports and allocations, reconcile every relevant sheet (including hidden ones), detail row and quantity cell before aggregating. Inherit headings only within actual merged ranges. Inspect mixed date formats before excluding rows. Use the workbook epoch for serials and a documented reporting year for month/day text when unambiguous. Count missing, invalid and out-of-period rows separately. Preserve given totals per resource even if efficiency data is missing. Disclose allowed weighting assumptions and their impact, never invent rates.
+For multi-sheet reports and allocations, reconcile each sheet (including hidden ones), detail row and quantity cell. Inherit headings only within actual merged ranges. Preserve totals per resource even if efficiency data is missing. Disclose allowed weighting assumptions and their impact, never invent rates.
+
+When filtering by period, first run the date check on the original detail rows, one business-date range per relevant sheet. Example (end exclusive):
+
+```bash
+python scripts/inspect_dates.py input.xlsx 2025-01-01 2025-04-01 'East!A2:A50' 'West!B3:B40' --year 2025 --out dates.json
+```
+
+Use the actual reporting year for unambiguous month/day text such as `2月15` and disclose it. Omit `--year` if unknown. The script uses the workbook epoch for serials. Check invalid rows for other formats and missing formula results before excluding them. Use each sheet's `inside` row IDs from the scratch JSON to compute weights. Keep zero-weight rows separate. Reconcile the saved detail against eligible source rows, then use the same missing, invalid and outside counts in the reply.
 
 ### Data analysis with pandas
 For data analysis, visualization, and basic operations, use **pandas** which provides powerful data manipulation capabilities:

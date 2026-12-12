@@ -75,34 +75,24 @@ def load_with_detected_header(file_path, sheet_name=0, required_cols=(), header_
 
 ## 3. Data Cleaning & Outlier Detection
 
-For period reports, apply the same half-open interval to every detail sheet. First separate headers, subtotals and notes. Keep excluded row IDs and counts per file and sheet. For Excel serial dates pass `excel_epoch=wb.epoch`. Only supply `year` for month/day text when the source establishes it.
+For period reports, separate headers, subtotals and notes first. Use the `inspect_dates.py` path returned by `get_skill(skill_name="xlsx")`. Use its JSON row IDs directly, or call the same parser on an indexed frame as below. Pass `excel_epoch=wb.epoch` for Excel serial dates. Only supply `year` when the source establishes it. Check flagged dates against the original before excluding rows.
 
 ```python
-import pandas as pd
+import runpy
+from datetime import date
 
 
-def period_rows(detail, date_col, start, end, *, excel_epoch=None, year=None):
-    from openpyxl.utils.datetime import from_excel
-
-    raw = detail[date_col].astype("string").str.strip().replace("", pd.NA)
-    text = raw.copy()
-    if excel_epoch is not None:
-        serial = text.str.fullmatch(r"\d{1,7}(?:\.\d+)?", na=False)
-        text.loc[serial] = text.loc[serial].map(
-            lambda v: from_excel(float(v), epoch=excel_epoch).isoformat()
-            if 1 <= float(v) < 2_950_000 else pd.NA
-        )
-    if year is not None:
-        text = text.str.replace(r"^(\d{1,2})月(\d{1,2})日?$", rf"{year}-\1-\2", regex=True)
-    dates = pd.to_datetime(text, format="mixed", errors="coerce")
-    inside = dates.ge(start) & dates.lt(end)
-    excluded = {
-        "missing": detail.index[raw.isna()].tolist(),
-        "invalid": detail.index[raw.notna() & dates.isna()].tolist(),
-        "outside": detail.index[dates.notna() & ~inside].tolist(),
-    }
-    assert len(detail) == int(inside.sum()) + sum(map(len, excluded.values()))
-    return detail.loc[inside].copy(), excluded
+def period_rows(detail, date_col, start, end, *, date_script, excel_epoch=None, year=None):
+    if not detail.index.is_unique:
+        raise ValueError("Use unique source row IDs per sheet")
+    classify = runpy.run_path(str(date_script))["date_rows"]
+    raw = detail[date_col].astype(object)
+    groups = classify(
+        raw.where(raw.notna(), None).items(), date.fromisoformat(start), date.fromisoformat(end),
+        epoch=excel_epoch, year=year,
+    )
+    assert len(detail) == sum(map(len, groups.values()))
+    return detail.loc[groups.pop("inside")].copy(), groups
 ```
 
 - **Numeric / percentage / unit normalization**:

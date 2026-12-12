@@ -13,6 +13,7 @@ from box_agent.tools.skill_loader import SkillLoader, _bounded_metadata_record
 
 SKILLS_DIR = Path(__file__).resolve().parents[1] / "box_agent" / "skills"
 SKILL_DIR = SKILLS_DIR / "data-analysis-workflow"
+DATES_SCRIPT = SKILLS_DIR / "document-skills" / "xlsx" / "scripts" / "inspect_dates.py"
 
 
 def _load_skill():
@@ -236,7 +237,7 @@ def test_period_rows_reconciles_month_sheet_with_actual_dates_and_invalid_rows()
         {"date": ["2026-06-30", "2026-07-01", None, "2026-09-30 23:59", "2026-10-01", "bad"]},
         index=range(2, 8),
     )
-    selected, excluded = select(detail, "date", "2026-07-01", "2026-10-01")
+    selected, excluded = select(detail, "date", "2026-07-01", "2026-10-01", date_script=DATES_SCRIPT)
     assert list(selected.index) == [3, 5]
     assert excluded == {"missing": [4], "invalid": [7], "outside": [2, 6]}
 
@@ -255,10 +256,10 @@ def test_period_rows_uses_source_epoch_and_only_explicit_year_for_partial_dates(
         datetime(2026, 8, 5), "9月16", "9月31日",
     ]})
     args = (frame, "sent", "2026-07-01", "2026-10-01")
-    items, excluded = select(*args, excel_epoch=epoch, year=2026)
+    items, excluded = select(*args, date_script=DATES_SCRIPT, excel_epoch=epoch, year=2026)
     assert list(items.index) == [1, 2, 3]
     assert excluded == {"missing": [], "invalid": [4], "outside": [0]}
-    assert select(*args, excel_epoch=epoch)[1]["invalid"] == [3, 4]
+    assert select(*args, date_script=DATES_SCRIPT, excel_epoch=epoch)[1]["invalid"] == [3, 4]
 
 
 def test_legacy_ppt_summary_query_discovers_candidate_recovery_reference():

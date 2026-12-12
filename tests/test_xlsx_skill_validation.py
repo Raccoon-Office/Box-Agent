@@ -7,11 +7,13 @@ import re
 import shutil
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
 from openpyxl import Workbook, load_workbook
+from openpyxl.utils import datetime as xl
 from openpyxl.worksheet.table import Table
 
 from box_agent.tools.skill_loader import SkillLoader
@@ -20,6 +22,7 @@ from box_agent.tools.skill_loader import SkillLoader
 REPO_ROOT = Path(__file__).resolve().parents[1]
 XLSX_SKILL_DIR = REPO_ROOT / "box_agent" / "skills" / "document-skills" / "xlsx"
 VALIDATOR_PATH = XLSX_SKILL_DIR / "scripts" / "validate_xlsx.py"
+DATES_PATH = XLSX_SKILL_DIR / "scripts" / "inspect_dates.py"
 
 
 def _load_validator():
@@ -277,6 +280,34 @@ def test_xlsx_skill_requires_excel_compatibility_validation() -> None:
     assert "openpyxl.load_workbook()" in instructions
 
 
+@pytest.mark.parametrize("epoch", [xl.WINDOWS_EPOCH, xl.MAC_EPOCH])
+def test_date_audit_keeps_original_rows_and_counts_each_exclusion_once(tmp_path, epoch):
+    source, report = tmp_path / "input.xlsx", tmp_path / "rows.json"
+    wb = Workbook()
+    wb.epoch = epoch
+    for sheet in [wb.active, wb.create_sheet("Hidden group")]:
+        sheet.append(["date"])
+        for value in (
+            xl.to_excel(datetime(2026, 6, 30), epoch), datetime(2026, 7, 1), "7月18",
+            None, "bad", "9月31日", "2026-09-30 23:59", "2026-10-01",
+        ):
+            sheet.append([value])
+    wb["Hidden group"].sheet_state = "hidden"
+    wb.save(source)
+    command = [
+        sys.executable, str(DATES_PATH), str(source), "2026-07-01", "2026-10-01",
+        "Sheet!A2:A9", "Hidden group!A2:A9", "--out", str(report),
+    ]
+    run = subprocess.run([*command, "--year", "2026"], capture_output=True, text=True, check=True)
+    assert json.loads(run.stdout)["counts"] == {"inside": 6, "missing": 2, "invalid": 4, "outside": 4}
+    rows = json.loads(report.read_text())
+    assert rows["Sheet"] == rows["Hidden group"] == {
+        "inside": [3, 4, 8], "missing": [5], "invalid": [6, 7], "outside": [2, 9],
+    }
+    subprocess.run(command, capture_output=True, check=True)
+    assert json.loads(report.read_text())["Sheet"]["invalid"] == [4, 6, 7]
+
+
 def test_xlsx_skill_resolves_validator_to_an_executable_absolute_path() -> None:
     loader = SkillLoader(REPO_ROOT / "box_agent" / "skills")
     loader.discover_skills()
@@ -285,6 +316,7 @@ def test_xlsx_skill_resolves_validator_to_an_executable_absolute_path() -> None:
 
     assert skill is not None
     assert str(VALIDATOR_PATH) in skill.content
+    assert str(DATES_PATH) in skill.content
 
 
 def test_loaded_xlsx_skill_explains_keyword_only_export_and_chained_failure() -> None:
