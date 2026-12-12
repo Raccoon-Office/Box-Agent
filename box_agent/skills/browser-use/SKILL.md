@@ -52,6 +52,8 @@ For local HTML rendering, page screenshots, layout or interaction checks, use th
 
 For authored interactive HTML, use one time source for rendering, seeking and controls. Keep a working copy before edits. After the last edit, reload the actual delivery entry with unchanged relative paths. Check for uncaught errors (pageerror) and failed resources, then exercise controls and verify that the scene changes with the displayed state. A successful test command with reported page errors still fails. Fix demonstrated defects only, then repeat the affected checks.
 
+For your own local, offline animation with a range timeline, the bundled `scripts/check_motion.py` can sample actual motion with managed Chromium. Run it with the managed Python, the final HTML path, `--target` and `--slider` CSS selectors, and `--play` with the accessible button name. Use the largest frame displacement and its two positions to inspect jumps including the last frame. A reported discontinuity needs review against the intended motion. This check does not cover other controls.
+
 After a failure, check the outcome in the selected channel. Switch only as permitted by Web Access Routing, respecting explicit choices, state dependencies and access restrictions. Start with fresh tabs and refs in the new channel.
 Stop before the final action whenever the user owns it, in either namespace. Review or personal submission alone does not select the user's browser. Sending, purchasing, publishing, deleting and submitting retain their confirmation requirements.
 The parent may explicitly delegate available `managed_browser_*` tools to a

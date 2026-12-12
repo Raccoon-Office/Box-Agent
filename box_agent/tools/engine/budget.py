@@ -16,6 +16,7 @@ from ...loop_guards import (
     tool_call_budget_message,
     total_tool_call_budget_message,
 )
+from .delivery_review import DeliveryReview
 from .convergence import (
     BLOCKED_DOMAIN_CONSECUTIVE_LIMIT,
     DELIVERABLE_REPAIR_ROUND_LIMIT,
@@ -77,6 +78,7 @@ class ToolBudgetState:
     html_script_revisions: dict[str, int] = field(default_factory=dict)
     deliverable_convergence_notified: set[str] = field(default_factory=set)
     pending_deliverable_guidance: list[str] = field(default_factory=list)
+    review: DeliveryReview = field(default_factory=DeliveryReview)
     last_touched_deliverable: str | None = None
     browser_on_local_url: bool = False
     last_local_browser_url: str | None = None
@@ -175,6 +177,8 @@ class ToolBudgetState:
             if self.deliverable_signatures.get(target) == signature:
                 return
             self.deliverable_signatures[target] = signature
+        if target.lower().endswith((".html", ".htm")) and target not in self.deliverable_verified_since_write:
+            self.review.pending.add(Path(target))
         self.last_touched_deliverable = target
         if target not in self.deliverable_verified_since_write:
             self.deliverable_verified_since_write[target] = False

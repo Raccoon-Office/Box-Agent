@@ -484,3 +484,58 @@ async def test_failed_script_invalidates_only_changed_tracked_pages(tmp_path, ef
                        for i, cmd in enumerate(commands)] + ["Done."])
     engine, _ = await run_with_engine(llm, {"bash": ScriptTool("bash", tmp_path, handler=handler)}, tmp_path)
     assert engine._budget.deliverable_verified_since_write == {str(page): effect == "unchanged"}
+
+
+@pytest.mark.asyncio
+async def test_presentation_claims_reach_the_model_before_confirmation_and_at_publication(tmp_path):
+    from zipfile import ZipFile
+    from box_agent.tools.file.read_tool import ReadTool
+    from box_agent.tools.file_tools import WriteTool
+    from box_agent.tools.publish_artifact_tool import PublishArtifactTool
+
+    (tmp_path / "brief.md").write_text("计划交付 2,500 件，实际退回 180 件，周五复盘。")
+    with ZipFile(tmp_path / "report.pptx", "w") as deck:
+        for part in ("slides/slide2", "notesSlides/notesSlide2"):
+            deck.writestr(f"ppt/{part}.xml", '<p xmlns:a="urn:test"><a:t>净交付 2,</a:t>'
+                          '<a:t>300 件，试行两周</a:t></p>')
+    llm = ScriptedLLM([
+        call("read_file", 1, path="brief.md"),
+        call("write_file", 2, path="deck/outline.md",
+             content="净交付 2,300 件由 2,500−180 推得。建议试行两周。"),
+        call("publish_artifact", 3, path="report.pptx"),
+        "Done.",
+    ])
+    tools = {tool.name: tool for tool in (ReadTool(str(tmp_path)), WriteTool(str(tmp_path)),
+                                         PublishArtifactTool(tmp_path))}
+    _, events = await run_with_engine(llm, tools, tmp_path)
+    assert all(e.success for e in events if isinstance(e, ToolCallResult))
+    before = "\n".join(str(m.content) for m in llm.requests[2])
+    after = "\n".join(str(m.content) for m in llm.requests[3])
+    assert "2320" in before and "两周" in before
+    assert "第2页" in after and "备注" in after and "2300件" in after
+    assert len(llm.requests) == 4
+
+
+@pytest.mark.asyncio
+async def test_only_committed_interactive_animation_gets_playback_check(tmp_path):
+    from pathlib import Path
+    from box_agent.tools.file_tools import WriteTool
+    from box_agent.tools.skill_loader import SkillLoader
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    loader = SkillLoader(sources=[(Path(__file__).parents[1] / "box_agent/skills", "builtin")])
+    loader.discover_skills()
+    llm = ScriptedLLM([
+        call("write_file", 1, path="form.html", content="<input type=range>"),
+        call("write_file", 2, path="walk.html", content='<input type="range">', chunk_index=0, final=False),
+        call("write_file", 3, path="walk.html", content="<script>requestAnimationFrame(draw)</script>",
+             chunk_index=1, final=True),
+        "Done.",
+    ])
+    tools = {tool.name: tool for tool in (WriteTool(str(tmp_path)), GetSkillTool(loader),
+                                         ScriptTool("bash", tmp_path))}
+    _, events = await run_with_engine(llm, tools, tmp_path)
+    assert all(e.success for e in events if isinstance(e, ToolCallResult))
+    assert "check_motion.py" not in str(llm.requests[2])
+    assert "check_motion.py" in str(llm.requests[3]) and "--target" in str(llm.requests[3])
+    assert len(llm.requests) == 4
