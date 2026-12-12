@@ -458,3 +458,28 @@ async def test_silent_html_revisions_expire_old_qa_without_claiming_other_files(
     assert str(html) in state.deliverable_convergence_notified
     assert any("pageerror" in str(m.content) for req in llm.requests for m in req)
     assert len(llm.requests) == 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("effect", ["rewrite", "delete", "unchanged"])
+async def test_failed_script_invalidates_only_changed_tracked_pages(tmp_path, effect):
+    page = tmp_path / "dashboard.html"
+
+    async def handler(version):
+        if version == 0:
+            page.write_text("<html>Original</html>")
+            return ToolResult(success=True, content=str(page))
+        if version == 1:
+            return ToolResult(success=True, content="checked")
+        if effect == "rewrite":
+            page.write_text("<script>missing()</script>")
+        elif effect == "delete":
+            page.unlink()
+        (tmp_path / "other.html").write_text("unrelated")
+        return ToolResult(success=False, error="verification failed")
+
+    commands = ["create", "playwright dashboard.html", "rewrite && verify"]
+    llm = ScriptedLLM([call("bash", i, version=i, command=cmd)
+                       for i, cmd in enumerate(commands)] + ["Done."])
+    engine, _ = await run_with_engine(llm, {"bash": ScriptTool("bash", tmp_path, handler=handler)}, tmp_path)
+    assert engine._budget.deliverable_verified_since_write == {str(page): effect == "unchanged"}

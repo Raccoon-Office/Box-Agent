@@ -449,7 +449,7 @@ class DefaultToolEngine:
                     changed[path] = signature
         intermediate = (result.raw_output or {}).get("type") == "intermediate_asset"
         html_changed = (
-            before is not None and after is not None and not intermediate
+            before is not None and (after is not None or not result.success) and not intermediate
             and self._budget.observe_html_revisions(before, after, workspace_dir=self._context.workspace_dir)
         )
         if changed and not intermediate:

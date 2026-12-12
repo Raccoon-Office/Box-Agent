@@ -124,7 +124,7 @@ class ToolBudgetState:
                 self._record_deliverable_write(target, workspace_dir, signature)
 
     def observe_html_revisions(
-        self, before: Mapping[Path, tuple[int, int]], after: Mapping[Path, tuple[int, int]],
+        self, before: Mapping[Path, tuple[int, int]], after: Mapping[Path, tuple[int, int]] | None,
         *, workspace_dir: str,
     ) -> bool:
         """Invalidate stale QA even when an editing script prints only 'ok'.
@@ -137,10 +137,17 @@ class ToolBudgetState:
             if not target.lower().endswith((".html", ".htm")):
                 continue
             path = Path(target)
-            signature = after.get(path)
-            if signature is None or before.get(path) == signature:
+            if path not in before:
+                continue
+            # A script can save a file and then fail its own check. Failed
+            # commands have no discovery snapshot. Stat only tracked pages.
+            signature = file_signature(path) if after is None else after.get(path)
+            if before[path] == signature:
                 continue
             changed = True
+            if signature is None:
+                self.deliverable_verified_since_write[target] = False
+                continue
             if self.deliverable_signatures[target] == signature:
                 continue  # One shared snapshot for a parallel batch.
             self._record_deliverable_write(target, workspace_dir, signature)
