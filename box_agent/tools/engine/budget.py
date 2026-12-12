@@ -16,6 +16,7 @@ from ...loop_guards import (
     tool_call_budget_message,
     total_tool_call_budget_message,
 )
+from .delivery_review import DeliveryReview
 from .convergence import (
     BLOCKED_DOMAIN_CONSECUTIVE_LIMIT,
     DELIVERABLE_REPAIR_ROUND_LIMIT,
@@ -74,8 +75,12 @@ class ToolBudgetState:
     deliverable_verified_since_write: dict[str, bool] = field(default_factory=dict)
     deliverable_repair_rounds: dict[str, int] = field(default_factory=dict)
     deliverable_signatures: dict[str, tuple[int, int]] = field(default_factory=dict)
+    html_script_revisions: dict[str, int] = field(default_factory=dict)
+    last_motion_previews: frozenset[str] = frozenset()
+    motion_preview_rounds: int = 0
     deliverable_convergence_notified: set[str] = field(default_factory=set)
     pending_deliverable_guidance: list[str] = field(default_factory=list)
+    review: DeliveryReview = field(default_factory=DeliveryReview)
     last_touched_deliverable: str | None = None
     browser_on_local_url: bool = False
     last_local_browser_url: str | None = None
@@ -122,6 +127,56 @@ class ToolBudgetState:
             if target is not None and is_visual_deliverable_path(target):
                 self._record_deliverable_write(target, workspace_dir, signature)
 
+    def observe_html_revisions(
+        self, before: Mapping[Path, tuple[int, int]], after: Mapping[Path, tuple[int, int]] | None,
+        *, workspace_dir: str,
+    ) -> bool:
+        """Invalidate stale QA even when an editing script prints only 'ok'.
+
+        Only revisit known pages. Snapshots alone must not discover or publish
+        a new deliverable, or count edits as independent verification.
+        """
+        changed = False
+        for target in self.deliverable_signatures:
+            if not target.lower().endswith((".html", ".htm")):
+                continue
+            path = Path(target)
+            if path not in before:
+                continue
+            # A script can save a file and then fail its own check. Failed
+            # commands have no discovery snapshot. Stat only tracked pages.
+            signature = file_signature(path) if after is None else after.get(path)
+            if before[path] == signature:
+                continue
+            changed = True
+            if signature is None:
+                self.deliverable_verified_since_write[target] = False
+                continue
+            if self.deliverable_signatures[target] == signature:
+                continue  # One shared snapshot for a parallel batch.
+            self._record_deliverable_write(target, workspace_dir, signature)
+            count = self.html_script_revisions.get(target, 0) + 1
+            self.html_script_revisions[target] = count
+            if count >= DELIVERABLE_REPAIR_ROUND_LIMIT and target not in self.deliverable_convergence_notified:
+                self.deliverable_convergence_notified.add(target)
+                self.pending_deliverable_guidance.append(
+                    f"网页 `{deliverable_display_name(target, workspace_dir)}` 已多次改写。"
+                    "保留可运行版本，停止非必要微调。用最终目录重新加载，核对 pageerror、"
+                    "本地资源和关键控件前后的实际画面。检查脚本打印错误但退出码为零也算失败。"
+                    "动画要连续播放并核对运动轨迹，排除跳变、越界。"
+                    "若仍报错，先还原最近可运行版本或简化出错部分。"
+                    "按用户要求的最终文件名交付并重新打开核对，预览文件不能代替成品。"
+                )
+            elif count == 2 * DELIVERABLE_REPAIR_ROUND_LIMIT and path in self.review.notified:
+                self.pending_deliverable_guidance.append(
+                    "交互动画已反复修改。对比最近两次实播的跳变位置和越界帧数。"
+                    "若同一故障没有改善，保留可运行稿，停止在原分段函数上叠加补丁。"
+                    "用一条 SVG 路径的 getPointAtLength 或等价的连续插值简化运动。"
+                    "先拖动到故障点前后核对坐标，确认改善后再完整实播。"
+                    "控件单位和轨迹已符合要求时，直接交付，不再调整无关样式。"
+                )
+        return changed
+
     def _record_deliverable_write(
         self, target: str, workspace_dir: str | None,
         signature: tuple[int, int] | None = None,
@@ -132,6 +187,8 @@ class ToolBudgetState:
             if self.deliverable_signatures.get(target) == signature:
                 return
             self.deliverable_signatures[target] = signature
+        if target.lower().endswith((".html", ".htm")) and target not in self.deliverable_verified_since_write:
+            self.review.pending.add(Path(target))
         self.last_touched_deliverable = target
         if target not in self.deliverable_verified_since_write:
             self.deliverable_verified_since_write[target] = False
@@ -393,6 +450,11 @@ class ToolBudgetState:
             self._record_deliverable_write(target, workspace_dir)
             return
 
+        if self.review.page_error and tool_name in {"bash", "execute_code"}:
+            page = str(self.review.page_error)
+            if page in self.deliverable_verified_since_write:
+                self.deliverable_verified_since_write[page] = False
+            return
         if not bool(getattr(result, "success", False)):
             return
 
@@ -416,6 +478,26 @@ class ToolBudgetState:
                 run_started_ns=self.run_started_ns,
             )
             if non_input_paths:
+                # A renderer may create a new export on every pass, reusing only
+                # the previews. Their repetition is not proof of a verified file.
+                if self.motion_preview_rounds <= DELIVERABLE_REPAIR_ROUND_LIMIT and any(
+                    p.suffix.lower() in {".htm", ".html"} for p in self.review.notified
+                ):
+                    previews = frozenset(non_input_paths)
+                    # Require the same core set across rounds. One shared reference
+                    # or a rolling sequence of different scenes is not a repeat.
+                    shared = previews & self.last_motion_previews
+                    repeated = previews == self.last_motion_previews or (
+                        len(shared) >= 2 and 2 * len(shared) > max(len(previews), len(self.last_motion_previews))
+                    )
+                    self.motion_preview_rounds = self.motion_preview_rounds + 1 if repeated else 1
+                    self.last_motion_previews = shared if repeated else previews
+                    if self.motion_preview_rounds > DELIVERABLE_REPAIR_ROUND_LIMIT:
+                        self.pending_deliverable_guidance.append(
+                            "已反复查看同一组预览。若在调整同一动画，用实际坐标确认遮挡和裁切，"
+                            "仅修复影响阅读或操作的问题。把通过检查的版本放到用户指定位置，"
+                            "从该位置复验播放和控件，避免继续生成编号副本。"
+                        )
                 self._mark_deliverables_verified(
                     tool_name, arguments, workspace_dir=workspace_dir,
                     inspection_paths=non_input_paths,

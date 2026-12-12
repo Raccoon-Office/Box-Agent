@@ -26,6 +26,8 @@ async def test_reading_public_entry_does_not_require_or_deliver_a_backend(loader
     result = await GetSkillTool(loader).invoke({"skill_name": "pptx"})
     assert result.success, result.error
     assert "request_user_decision" in result.content
+    assert "实际业务日期" in result.content
+    assert "演讲备注" in result.content
     assert "# PPT Fast Skill" not in result.content
     assert loader.get_skill("pptx").required_skills in (None, [])
 
@@ -178,3 +180,10 @@ async def test_design_outline_card_uses_the_existing_client_contract(loader):
     assert payload["decision_kind"] == "outline_confirmation"
     assert [choice["id"] for choice in payload["options"]] == ["approve", "revise"]
     assert result.raw_output["autoSubmit"]["effectiveSeconds"] == 60
+
+
+def test_design_path_checks_derived_facts_before_publishing(loader):
+    story = loader.get_skill("sn-ppt-design-story").content
+    author = loader.get_skill("sn-ppt-dsl").content
+    assert "跨期套用" in story and "分母" in story
+    assert "重新求和" in author and "推算" in author

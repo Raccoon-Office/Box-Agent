@@ -13,6 +13,7 @@ from box_agent.tools.skill_loader import SkillLoader, _bounded_metadata_record
 
 SKILLS_DIR = Path(__file__).resolve().parents[1] / "box_agent" / "skills"
 SKILL_DIR = SKILLS_DIR / "data-analysis-workflow"
+DATES_SCRIPT = SKILLS_DIR / "document-skills" / "xlsx" / "scripts" / "inspect_dates.py"
 
 
 def _load_skill():
@@ -171,6 +172,94 @@ def test_large_excel_reference_helpers_execute_cleanly_including_csv_fallback(tm
     assert written == str(out_xlsx)
     reloaded = pd.read_excel(out_xlsx, sheet_name="Result")
     assert len(reloaded) == 12
+
+
+def _excel_examples(filename: str, blocks: list[int]):
+    text = (SKILL_DIR / "references" / filename).read_text(encoding="utf-8")
+    examples = re.findall(r"```python\n(.*?)```", text, flags=re.DOTALL)
+    ns = {}
+    for index in blocks:
+        exec(compile(examples[index], filename, "exec"), ns)
+    return ns
+
+
+@pytest.mark.parametrize("converter", ["convert_medium_excel_to_cache", "stream_excel_to_cache"])
+@pytest.mark.parametrize("parquet", [False, True])
+def test_excel_caches_keep_each_sheet_version_and_repeated_column(tmp_path, converter, parquet):
+    if parquet:
+        pytest.importorskip("pyarrow")
+    ns = _excel_examples("large-excel.md", [0, 1, 2])
+    ns["_has_pyarrow"] = lambda: parquet
+    path = tmp_path / "book.xlsx"
+    wb = openpyxl.Workbook()
+    for i, sheet in enumerate([wb.active, wb.create_sheet("West")], 1):
+        sheet.append(["Qty", "Qty", "Qty_2"])
+        sheet.append([i, i * 10, 0])
+    wb.save(path)
+
+    def cache(name):
+        return ns[converter](path, cache_dir=tmp_path, sheet_name=name)
+
+    first = cache("Sheet")
+    second = cache("West")
+    wb["West"]["B2"] = 77
+    wb.save(path)
+    latest = cache("West")
+    for cached, expected in [(first, [1, 10, 0]), (second, [2, 20, 0]), (latest, [2, 77, 0])]:
+        frame = ns["read_cached_table"](cached)
+        assert frame.columns.is_unique
+        assert frame.iloc[0].astype(int).tolist() == expected
+
+
+def test_detected_header_preserves_real_merge_boundaries_and_rejects_missing_fields(tmp_path):
+    read = _excel_examples("excel-patterns.md", [1])["load_with_detected_header"]
+    path = tmp_path / "grouped.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Report"])
+    ws.append(["Date", "East", None, None])
+    ws.append([None, "Qty", "Hours", "Qty"])
+    ws.merge_cells("A2:A3")
+    ws.merge_cells("B2:C2")
+    ws.append(["2026-07-01", 4, None, 0])
+    wb.save(path)
+    df = read(path, required_cols=("Date", "East"), header_rows=2)
+    assert list(df.columns) == ["Date", "East / Qty", "East / Hours", "Qty"]
+    assert pd.isna(df.iloc[0, 2])
+    assert df.iloc[0, 3] == 0
+    with pytest.raises(ValueError, match="Absent"):
+        read(path, required_cols=("Absent",))
+
+
+def test_period_rows_reconciles_month_sheet_with_actual_dates_and_invalid_rows():
+    select = _excel_examples("excel-patterns.md", [2])["period_rows"]
+    detail = pd.DataFrame(
+        {"date": ["2026-06-30", "2026-07-01", None, "2026-09-30 23:59", "2026-10-01", "bad"]},
+        index=range(2, 8),
+    )
+    selected, excluded = select(detail, "date", "2026-07-01", "2026-10-01", date_script=DATES_SCRIPT)
+    assert list(selected.index) == [3, 5]
+    assert excluded == {"missing": [4], "invalid": [7], "outside": [2, 6]}
+
+
+@pytest.mark.parametrize("epoch_name", ["WINDOWS_EPOCH", "MAC_EPOCH"])
+def test_period_rows_uses_source_epoch_and_only_explicit_year_for_partial_dates(epoch_name):
+    from datetime import datetime
+
+    from openpyxl.utils import datetime as xl
+
+    select = _excel_examples("excel-patterns.md", [2])["period_rows"]
+    epoch = getattr(xl, epoch_name)
+    frame = pd.DataFrame({"sent": [
+        xl.to_excel(datetime(2026, 6, 30), epoch),
+        xl.to_excel(datetime(2026, 7, 1), epoch),
+        datetime(2026, 8, 5), "9月16", "9月31日",
+    ]})
+    args = (frame, "sent", "2026-07-01", "2026-10-01")
+    items, excluded = select(*args, date_script=DATES_SCRIPT, excel_epoch=epoch, year=2026)
+    assert list(items.index) == [1, 2, 3]
+    assert excluded == {"missing": [], "invalid": [4], "outside": [0]}
+    assert select(*args, date_script=DATES_SCRIPT, excel_epoch=epoch)[1]["invalid"] == [3, 4]
 
 
 def test_legacy_ppt_summary_query_discovers_candidate_recovery_reference():

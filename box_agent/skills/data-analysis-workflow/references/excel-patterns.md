@@ -31,31 +31,69 @@ fig.savefig("chart.png", dpi=180)
 
 ## 2. Headerless Sheets, Multi-Row Headers & Merged Cells
 
-- **Merged group columns**: after loading, forward-fill merged group headers (`df[col] = df[col].ffill()`).
+- **Merged groups**: only inherit the anchor within a real merged range. Blank quantities, dates and unrelated group cells must stay blank.
 - **Columns with spaces**: preserve exact column names (e.g., `"是否通 过"`) or inspect `df.columns.tolist()` before indexing.
-- **Dynamic header detection**: when title/note rows precede the real table header:
+- **Small XLSX sheets**: identify the first header row by its required fields and specify the actual header depth. Keep the original Excel row numbers for reconciliation. Inspect uncached formulas separately.
 
 ```python
+import openpyxl
 import pandas as pd
 
 
-def load_with_detected_header(file_path: str, sheet_name: str | int = 0, required_cols: tuple[str, ...] = ()) -> pd.DataFrame:
-    raw = pd.read_excel(file_path, sheet_name=sheet_name, header=None)
-    header_idx = 0
-    if required_cols:
-        for idx, row in raw.iterrows():
-            vals = {str(v).strip() for v in row.tolist() if pd.notna(v)}
-            if all(col in vals for col in required_cols):
-                header_idx = idx
+def load_with_detected_header(file_path, sheet_name=0, required_cols=(), header_rows=1):
+    wb = openpyxl.load_workbook(file_path, data_only=True)
+    try:
+        ws = wb.worksheets[sheet_name] if isinstance(sheet_name, int) else wb[sheet_name]
+        for first, row in enumerate(ws.values, 1):
+            fields = {str(v).strip() for v in row if v is not None}
+            if fields and set(required_cols) <= fields:
                 break
-    df = raw.iloc[header_idx + 1:].copy()
-    df.columns = [str(c).strip() if pd.notna(c) else f"Col_{i}" for i, c in enumerate(raw.iloc[header_idx])]
-    return df.dropna(how="all").reset_index(drop=True)
+        else:
+            raise ValueError(f"{ws.title}: header not found for {required_cols}")
+        last = first + header_rows - 1
+        if header_rows < 1 or last > ws.max_row:
+            raise ValueError(f"{ws.title}: invalid header depth")
+        labels = [list(row) for row in ws.iter_rows(min_row=first, max_row=last, values_only=True)]
+        for area in ws.merged_cells.ranges:
+            if first <= area.min_row <= last:
+                for col in range(area.min_col, area.max_col + 1):
+                    labels[area.min_row - first][col - 1] = ws.cell(area.min_row, area.min_col).value
+        names = [
+            " / ".join(str(v).strip() for v in levels if v is not None) or f"Col_{i}"
+            for i, levels in enumerate(zip(*labels))
+        ]
+        if len(set(names)) != len(names):
+            raise ValueError(f"{ws.title}: disambiguate repeated headers by column position")
+        df = pd.DataFrame(ws.iter_rows(min_row=last + 1, values_only=True), columns=names)
+        df.index += last + 1
+        return df.dropna(how="all")
+    finally:
+        wb.close()
 ```
 
 ---
 
 ## 3. Data Cleaning & Outlier Detection
+
+For period reports, separate headers, subtotals and notes first. Use the `inspect_dates.py` path returned by `get_skill(skill_name="xlsx")`. Use its JSON row IDs directly, or call the same parser on an indexed frame as below. Pass `excel_epoch=wb.epoch` for Excel serial dates. Only supply `year` when the source establishes it. Check flagged dates against the original before excluding rows.
+
+```python
+import runpy
+from datetime import date
+
+
+def period_rows(detail, date_col, start, end, *, date_script, excel_epoch=None, year=None):
+    if not detail.index.is_unique:
+        raise ValueError("Use unique source row IDs per sheet")
+    classify = runpy.run_path(str(date_script))["date_rows"]
+    raw = detail[date_col].astype(object)
+    groups = classify(
+        raw.where(raw.notna(), None).items(), date.fromisoformat(start), date.fromisoformat(end),
+        epoch=excel_epoch, year=year,
+    )
+    assert len(detail) == sum(map(len, groups.values()))
+    return detail.loc[groups.pop("inside")].copy(), groups
+```
 
 - **Numeric / percentage / unit normalization**:
   ```python
@@ -118,4 +156,4 @@ For multi-file directories, iterate all `.xlsx`/`.xls`/`.csv` files, tag `_sourc
       summary_df.to_excel(writer, sheet_name="汇总", index=False)
   ```
 - Reopen with `openpyxl.load_workbook("analysis_output.xlsx", read_only=True, data_only=True)` in a `try/finally` block to verify sheet names and row counts.
-- If the exported workbook includes Excel `Table` objects, AutoFilters, or formulas, also follow the `xlsx` skill's `validate_xlsx.py` check before delivery.
+- For XLSX, follow the `xlsx` skill's `validate_xlsx.py` check. Compare independently computed source totals to the final detail ranges. Reconcile each category including any “other” group. For rankings, check the winning label and value together, including ties.

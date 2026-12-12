@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
+from openpyxl.utils import datetime as xl
 from openpyxl.worksheet.table import Table
 
 from box_agent.tools.skill_loader import SkillLoader
@@ -17,11 +22,12 @@ from box_agent.tools.skill_loader import SkillLoader
 REPO_ROOT = Path(__file__).resolve().parents[1]
 XLSX_SKILL_DIR = REPO_ROOT / "box_agent" / "skills" / "document-skills" / "xlsx"
 VALIDATOR_PATH = XLSX_SKILL_DIR / "scripts" / "validate_xlsx.py"
+DATES_PATH = XLSX_SKILL_DIR / "scripts" / "inspect_dates.py"
 
 
-def _load_validator():
+def _load_validator(path=VALIDATOR_PATH):
     spec = importlib.util.spec_from_file_location(
-        "box_agent_xlsx_validator", VALIDATOR_PATH
+        "box_agent_xlsx_validator", path
     )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -30,6 +36,29 @@ def _load_validator():
 
 
 VALIDATOR = _load_validator()
+RECALC = _load_validator(XLSX_SKILL_DIR / "recalc.py")
+
+
+@pytest.mark.parametrize("failure", ["timeout", "exit_124"])
+def test_baking_values_enforces_the_requested_timeout_and_never_certifies_stale_cells(
+    tmp_path, monkeypatch, failure
+):
+    path = tmp_path / "formula.xlsx"
+    wb = Workbook()
+    wb.active["A1"] = "=3+1"
+    wb.save(path)
+    monkeypatch.setattr(RECALC, "_soffice_available", lambda: True)
+    monkeypatch.setattr(RECALC, "setup_libreoffice_macro", lambda: True)
+    monkeypatch.setattr(RECALC.platform, "system", lambda: "Windows")
+
+    def stalled(args, **kwargs):
+        if failure == "timeout":
+            assert kwargs.get("timeout") == 7
+            raise subprocess.TimeoutExpired(args, 7)
+        return subprocess.CompletedProcess(args, 124)
+
+    monkeypatch.setattr(subprocess, "run", stalled)
+    assert RECALC.recalc(path, timeout=7)["reason"] == "timeout"
 
 
 def _save_workbook(
@@ -124,12 +153,277 @@ def test_validator_reports_missing_workbook(tmp_path: Path) -> None:
     }
 
 
+def test_validator_checks_actual_detail_totals_across_sheets(tmp_path, capsys):
+    output = tmp_path / "report.xlsx"
+    wb = Workbook()
+    wb.active.append([4, 10])  # A plausible summary must not mask missing detail.
+    wb.create_sheet("Other").append([3])
+    wb.save(output)
+    checks = tmp_path / "checks.json"
+    checks.write_text(json.dumps({
+        "labor": {"expected": 10, "ranges": [["Sheet", "A1"], ["Other", "A1:A2"]]},
+        "summary": {"expected": 10, "ranges": [["Sheet", "B1"]]},
+    }))
+    assert VALIDATOR.main([str(output), "--expect", str(checks)]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["totals"] == {"labor": 7, "summary": 10}
+    assert [issue["code"] for issue in result["issues"]] == ["total_mismatch"]
+    wb["Other"]["A2"] = 3
+    wb.save(output)
+    assert VALIDATOR.main([str(output), "--expect", str(checks)]) == 0
+
+
+def test_correct_total_cannot_replace_required_formulas_with_static_cells(tmp_path):
+    output = tmp_path / "flattened.xlsx"
+    wb = Workbook()
+    wb.active.append([2, 3])
+    wb.save(output)
+    result = VALIDATOR.validate_workbook(output, {
+        "editable": {"ranges": [["Sheet", "A1:B1"]], "expected": 5, "formulas": True},
+    })
+    assert result["status"] == "invalid"
+    assert "formula" in result["issues"][0]["message"]
+
+
+@pytest.mark.parametrize("change", ["text", "ref", "kind", "input"])
+def test_preservation_compares_formula_definitions_across_independent_reads(tmp_path, monkeypatch, change):
+    from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
+
+    source, output = tmp_path / "input.xlsx", tmp_path / "copy.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws["A1"] = 2
+    ws["B1"] = (DataTableFormula("B1:B2", r1="A1") if change == "input"
+                else ArrayFormula("B1:B2", "=A1:A2*2"))
+    wb.save(source)
+    shutil.copyfile(source, output)
+    calculated = Workbook()
+    calculated.active["B1"] = 4
+    monkeypatch.setattr(VALIDATOR, "_recalculate", lambda *_: calculated)
+    assert VALIDATOR.validate_workbook(output, preserve=source)["status"] == "valid"
+
+    if change == "kind":
+        ws["B1"] = "=A1:A2*2"
+    elif change == "input":
+        ws["B1"].value.r1 = "A3"
+    elif change == "text":
+        ws["B1"].value.text = "=A1:A2*3"
+    else:
+        ws["B1"].value.ref = "B1:B3"
+    wb.save(output)
+    checked = VALIDATOR.validate_workbook(output, preserve=source)
+    assert checked["issues"] == [{"code": "changed_source_cell", "sheet": "Sheet", "cell": "B1"}]
+
+
+def test_header_example_keeps_calculation_bound_to_reordered_columns():
+    instructions = (XLSX_SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+    example = instructions.split("### Bind formulas to headers", 1)[1]
+    code = re.search(r"```python\n(.*?)\n```", example, re.DOTALL).group(1)
+    sheet = Workbook().active
+    sheet.append(["Price", "Note", "Amount", "Quantity"])
+    sheet.append([2, "x", None, 4])
+    exec(compile(code, "xlsx-header-example", "exec"), {"sheet": sheet})
+    assert sheet["C2"].value == "=D2*A2"
+
+
+def test_append_only_validation_checks_source_cells_merges_and_sheet_coverage(tmp_path):
+    source = tmp_path / "input.xlsx"
+    output = tmp_path / "report.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["Group", None])
+    ws.merge_cells("A1:B1")
+    ws.append([0, 2])
+    wb.create_sheet("Hidden").sheet_state = "hidden"
+    wb.save(source)
+    ws["C2"] = 10
+    wb.save(output)
+    assert VALIDATOR.validate_workbook(output, preserve=source)["status"] == "valid"
+    ws["A2"] = None
+    ws.unmerge_cells("A1:B1")
+    del wb["Hidden"]
+    wb.save(output)
+    result = VALIDATOR.validate_workbook(output, preserve=source)
+    assert result["status"] == "invalid"
+    assert {issue["code"] for issue in result["issues"]} == {
+        "missing_sheet", "changed_source_cell", "missing_merge",
+    }
+
+
+@pytest.mark.parametrize("ranges", [
+    [["Sheet", "A1"], ["Sheet", "A1:A2"]],
+    [["Sheet", "A1:B1"]],
+    [["Missing", "A1"]],
+    [["Sheet", "B2"]],
+])
+def test_incomplete_or_double_counted_ranges_do_not_pass_as_matching_totals(tmp_path, ranges):
+    output = tmp_path / "report.xlsx"
+    wb = Workbook()
+    wb.active.append([0, "unknown"])
+    wb.save(output)
+    result = VALIDATOR.validate_workbook(output, {"units": {"expected": 0, "ranges": ranges}})
+    assert result["status"] == "invalid"
+    assert result["issues"][0]["code"] == "invalid_detail"
+
+
+def test_missing_calculator_does_not_certify_formulas(tmp_path, monkeypatch):
+    output = tmp_path / "formula.xlsx"
+    wb = Workbook()
+    wb.active["A1"] = "=1+1"
+    wb.save(output)
+    monkeypatch.setattr(VALIDATOR.shutil, "which", lambda name: None)
+    result = VALIDATOR.validate_workbook(output, {"value": {"expected": 2, "ranges": [["Sheet", "A1"]]}})
+    assert result["status"] == "unverified"
+    assert result["totals"] == {"value": None}
+    assert result["formula_check"]["status"] == "unverified"
+    assert result["issues"] == []
+
+
+def test_validator_checks_formula_cells_in_a_temporary_copy(tmp_path, monkeypatch):
+    output = tmp_path / "original.xlsx"
+    wb = Workbook()
+    wb.active.append(["=1+1", "=BAD(1)", "literal #NAME?"])
+    wb.save(output)
+    before = output.read_bytes()
+    monkeypatch.setenv("BOX_AGENT_SOFFICE", "/managed/soffice")
+    monkeypatch.setattr(VALIDATOR.shutil, "which", lambda name: name)
+
+    def recalculate(args, **kwargs):
+        assert args[0] == "/managed/soffice"
+        assert kwargs["timeout"] > 0
+        target = Path(args[args.index("--outdir") + 1]) / output.name
+        assert target.parent != output.parent
+        computed = Workbook()
+        computed.active.append([2, "#NAME?", "#N/A"])
+        computed.save(target)
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(subprocess, "run", recalculate)
+    result = VALIDATOR.validate_workbook(output)
+    assert output.read_bytes() == before
+    assert result["status"] == "invalid"
+    assert result["formula_check"]["errors"] == 1
+    assert result["issues"][0]["cell"] == "B1"
+
+
+def test_validator_does_not_certify_formula_results_after_timeout(tmp_path, monkeypatch):
+    path = tmp_path / "formula.xlsx"
+    wb = Workbook()
+    wb.active["A1"] = "=1+1"
+    wb.save(path)
+    monkeypatch.setattr(VALIDATOR.shutil, "which", lambda name: "soffice")
+
+    def timeout(args, **kwargs):
+        raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    result = VALIDATOR.validate_workbook(path)
+    assert result["status"] == "unverified"
+    assert "timed out" in result["formula_check"]["reason"]
+
+
+def test_calc_recomputes_stale_results_and_accepts_intentionally_blank_formulas(tmp_path):
+    if not any(shutil.which(name) for name in [os.getenv("BOX_AGENT_SOFFICE", ""), "soffice", "libreoffice"]):
+        pytest.skip("requires LibreOffice")
+    source, output = tmp_path / "source.xlsx", tmp_path / "cached.xlsx"
+    wb = Workbook()
+    wb.active.append([2, "=A1+1", '=IF(A1=2,"",1)'])
+    wb.save(source)
+    with ZipFile(source) as original, ZipFile(output, "w") as stale:
+        for name in original.namelist():
+            data = original.read(name)
+            if name == "xl/worksheets/sheet1.xml":
+                data = data.replace(b"<v></v>", b"<v>99</v>", 1)
+            stale.writestr(name, data)
+    before = output.read_bytes()
+    result = VALIDATOR.validate_workbook(output, {
+        "value": {"expected": 3, "ranges": [["Sheet", "B1"]], "formulas": True},
+    })
+    assert result["status"] == "valid"
+    assert result["totals"] == {"value": 3}
+    assert output.read_bytes() == before
+    cached = load_workbook(output, data_only=True)
+    assert cached.active["B1"].value == 99
+    cached.close()
+
+
 def test_xlsx_skill_requires_excel_compatibility_validation() -> None:
     instructions = (XLSX_SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
 
     assert "Never set `worksheet.auto_filter.ref`" in instructions
     assert "python scripts/validate_xlsx.py <excel_file>" in instructions
+    assert "--expect checks.json" in instructions
+    assert "--preserve original.xlsx" in instructions
+    assert "workbook epoch" in instructions
     assert "openpyxl.load_workbook()" in instructions
+
+
+@pytest.mark.parametrize("epoch", [xl.WINDOWS_EPOCH, xl.MAC_EPOCH])
+def test_date_audit_keeps_original_rows_and_counts_each_exclusion_once(tmp_path, epoch):
+    source, report = tmp_path / "input.xlsx", tmp_path / "rows.json"
+    wb = Workbook()
+    wb.epoch = epoch
+    for sheet in [wb.active, wb.create_sheet("Hidden group")]:
+        sheet.append(["date"])
+        for value in (
+            xl.to_excel(datetime(2026, 6, 30), epoch), datetime(2026, 7, 1), "7月18",
+            None, "bad", "9月31日", "2026-09-30 23:59", "2026-10-01",
+        ):
+            sheet.append([value])
+    wb["Hidden group"].sheet_state = "hidden"
+    wb.save(source)
+    command = [
+        sys.executable, str(DATES_PATH), str(source), "2026-07-01", "2026-10-01",
+        "Sheet!A2:A9", "Hidden group!A2:A9", "--out", str(report),
+    ]
+    run = subprocess.run([*command, "--year", "2026"], capture_output=True, text=True, check=True)
+    assert json.loads(run.stdout)["counts"] == {"inside": 6, "missing": 2, "invalid": 4, "outside": 4}
+    rows = json.loads(report.read_text())
+    assert rows["Sheet"] == rows["Hidden group"] == {
+        "inside": [3, 4, 8], "missing": [5], "invalid": [6, 7], "outside": [2, 9],
+    }
+    subprocess.run(command, capture_output=True, check=True)
+    assert json.loads(report.read_text())["Sheet"]["invalid"] == [4, 6, 7]
+
+
+def test_date_audit_recalculates_uncached_business_dates_without_modifying_input(tmp_path):
+    if not any(shutil.which(name) for name in [os.getenv("BOX_AGENT_SOFFICE", ""), "soffice", "libreoffice"]):
+        pytest.skip("requires LibreOffice")
+    source, report = tmp_path / "input.xlsx", tmp_path / "rows.json"
+    wb = Workbook()
+    sheet = wb.active
+    sheet.append(["date", "amount"])
+    sheet.append([datetime(2026, 7, 1), 5])
+    sheet.append(["=DATE(2026,7,2)", 50])
+    sheet.append(['=IF(B4=1,"",0)', 1])
+    sheet.append(["=DATE(2026,10,1)", 100])
+    sheet["A3"].number_format = "yyyy-mm-dd"
+    wb.save(source)
+    before = source.read_bytes()
+    subprocess.run([
+        sys.executable, str(DATES_PATH), str(source), "2026-07-01", "2026-10-01",
+        "Sheet!A2:A5", "--out", str(report),
+    ], capture_output=True, text=True, check=True)
+    rows = json.loads(report.read_text())["Sheet"]
+    assert sum(sheet.cell(row, 2).value for row in rows["inside"]) == 55
+    assert rows == {"inside": [2, 3], "missing": [4], "invalid": [], "outside": [5]}
+    assert source.read_bytes() == before
+
+
+def test_date_audit_does_not_report_an_unknown_formula_as_a_missing_date(tmp_path):
+    source, report = tmp_path / "input.xlsx", tmp_path / "rows.json"
+    wb = Workbook()
+    wb.active.append([datetime(2026, 7, 2), "=DATE(2026,7,1)"])
+    wb.save(source)
+    args = [sys.executable, str(DATES_PATH), str(source), "2026-07-01", "2026-10-01"]
+    env = dict(os.environ, PATH="", BOX_AGENT_SOFFICE="")
+    result = subprocess.run([*args, "Sheet!B1:B1", "--out", str(report)], env=env,
+                            capture_output=True, text=True)
+    assert result.returncode != 0 and not report.exists()
+    error = json.loads(result.stdout)
+    assert error["status"] == "unverified" and "Sheet!B1" in error["message"]
+    subprocess.run([*args, "Sheet!A1:A1", "--out", str(report)], env=env, check=True)
+    assert json.loads(report.read_text())["Sheet"]["inside"] == [1]
 
 
 def test_xlsx_skill_resolves_validator_to_an_executable_absolute_path() -> None:
@@ -140,6 +434,8 @@ def test_xlsx_skill_resolves_validator_to_an_executable_absolute_path() -> None:
 
     assert skill is not None
     assert str(VALIDATOR_PATH) in skill.content
+    assert str(DATES_PATH) in skill.content
+    assert str(XLSX_SKILL_DIR / "recalc.py") in skill.content
 
 
 def test_loaded_xlsx_skill_explains_keyword_only_export_and_chained_failure() -> None:
@@ -198,3 +494,56 @@ print("pandas", pd.__version__, "named-sheet export passed")
         timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("row", [2, 12])
+def test_total_mismatch_shows_actual_fields_in_sample_formula(tmp_path, monkeypatch, row):
+    path = tmp_path / "report.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["Units", "Tax", "Unit price", "Extended"])
+    sheet[f"A{row}"], sheet[f"B{row}"], sheet[f"C{row}"] = 4, 1, 9
+    sheet[f"D{row}"] = f"=IF(A{row}>0,$A{row}*B${row},0)"
+    book.save(path)
+    original = path.read_bytes()
+    results = Workbook()
+    results.active[f"D{row}"] = 4
+    monkeypatch.setattr(VALIDATOR, "_recalculate", lambda *_: results)
+    check = {"cost": {"ranges": [["Sheet", f"D{row}"]], "expected": 36, "formulas": True}}
+    report = VALIDATOR.validate_workbook(path, check)
+    assert report["status"] == "invalid"
+    issue = report["issues"][0]
+    assert issue["code"] == "total_mismatch" and issue["actual"] == 4
+    assert issue["formula_sample"] == {
+        "sheet": "Sheet", "cell": f"D{row}",
+        "row_1_by_reference": {f"A{row}": "Units", f"B{row}": "Tax"},
+    }
+    assert path.read_bytes() == original
+    sheet[f"D{row}"] = f"=A{row}*C{row}"
+    book.save(path)
+    results.active[f"D{row}"] = 36
+    assert VALIDATOR.validate_workbook(path, check)["issues"] == []
+
+
+@pytest.mark.parametrize("formula, row", [
+    ('=IF(Other!A2>0,"B2",SUM(A2:B2))', 2),
+    ("=A2*B2", 3),
+    ("=1+1", 2),
+])
+def test_total_mismatch_does_not_label_external_ranges_literals_or_unknown_headers(
+    tmp_path, monkeypatch, formula, row
+):
+    path = tmp_path / "report.xlsx"
+    book = Workbook()
+    book.active.append(["Unused", "Notes"])
+    book.active[f"C{row}"] = formula
+    book.save(path)
+    results = Workbook()
+    results.active[f"C{row}"] = 2
+    monkeypatch.setattr(VALIDATOR, "_recalculate", lambda *_: results)
+    result = VALIDATOR.validate_workbook(path, {
+        "sum": {"ranges": [["Sheet", f"C{row}"]], "expected": 3},
+    })
+    assert result["issues"] == [
+        {"code": "total_mismatch", "name": "sum", "expected": 3, "actual": 2},
+    ]

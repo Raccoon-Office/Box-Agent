@@ -106,23 +106,18 @@ def recalc(filename, timeout=30):
         abs_path
     ]
     
-    # Handle timeout command differences between Linux and macOS
-    if platform.system() != 'Windows':
-        timeout_cmd = 'timeout' if platform.system() == 'Linux' else None
-        if platform.system() == 'Darwin':
-            # Check if gtimeout is available on macOS
-            try:
-                subprocess.run(['gtimeout', '--version'], capture_output=True, timeout=1, check=False)
-                timeout_cmd = 'gtimeout'
-            except (FileNotFoundError, subprocess.TimeoutExpired):
-                pass
-        
-        if timeout_cmd:
-            cmd = [timeout_cmd, str(timeout)] + cmd
-    
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    
-    if result.returncode != 0 and result.returncode != 124:  # 124 is timeout exit code
+    timed_out = {
+        'status': 'unverified',
+        'reason': 'timeout',
+        'error': f'Formula recalculation timed out after {timeout} seconds',
+    }
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return timed_out
+    if result.returncode == 124:
+        return timed_out
+    if result.returncode != 0:
         error_msg = result.stderr or 'Unknown error during recalculation'
         if 'Module1' in error_msg or 'RecalculateAndSave' not in error_msg:
             return {'error': 'LibreOffice macro not configured properly'}
@@ -203,6 +198,8 @@ def main():
     
     result = recalc(filename, timeout)
     print(json.dumps(result, indent=2))
+    if result.get('status') == 'unverified':
+        sys.exit(2)
 
 
 if __name__ == '__main__':

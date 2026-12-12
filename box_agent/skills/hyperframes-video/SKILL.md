@@ -85,6 +85,8 @@ If the composition uses local images, screenshots, videos, fonts, or other media
 
 When changing the composition id, change the timeline key to exactly match it.
 
+Keep custom frame drawing inside `seekHyperframes(time)` so the exporter and preview checks render the same state. Verify the playback instructions separately. If the source is paused until a renderer drives it, point viewers to the exported video and explain how to re-render the editable source. Only claim standalone playback after opening the delivered source without invoking a seek or export script and observing it advance.
+
 ## Workflow
 
 1. Create a project folder, usually `hyperframes-video` or another clear task path under the session cwd or the user's explicit destination.

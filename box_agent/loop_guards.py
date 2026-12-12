@@ -180,8 +180,9 @@ def total_tool_call_budget_wrapup_text(limit: int) -> str:
     """One-shot synthesis nudge for the total tool-call hard limit."""
     return (
         f"⚠️ 本任务工具调用总预算已达到上限（{limit} 次）。"
-        "现在请停止调用任何工具，仅基于已有结果直接给出完整最终答案；"
-        "缺口简要标注即可。"
+        "现在请停止调用任何工具，仅基于已有结果直接给出最终答案。"
+        "按最后一次修改后的证据说明结果。若修改后没有复验，标为未验证，"
+        "不要把旧版的通过或失败当作新版结论。"
     )
 
 
@@ -227,7 +228,7 @@ def search_files_empty_result_guidance(limit: int) -> str:
 
 
 def near_limit_wrapup_text(step: int, max_steps: int) -> str:
-    """Reserve the final steps for synthesis: stop gathering, answer now.
+    """Reserve the remaining steps for final verification and synthesis.
 
     ``step`` is the 0-based loop index (as in ``run_agent_loop``).
     """
@@ -237,12 +238,18 @@ def near_limit_wrapup_text(step: int, max_steps: int) -> str:
         if remaining <= 0 else
         f"⚠️ 步数预算即将用尽（已到第 {step + 1}/{max_steps} 步，约剩 {remaining} 步）。"
     )
+    if remaining > 1:
+        return (
+            notice
+            + "停止扩展任务和非必要微调。若产物最后一次修改后还没复验，"
+            "优先用剩余可用步骤核对实际交付文件，只修复阻塞交付的问题并复测。"
+            "留出最后一步回复。已完成就直接回复，失败或未验证的项目如实说明，不沿用旧版检查结果。"
+        )
     return (
         notice
         + "现在请停止调用任何工具、停止继续搜索或探索。"
-        "仅基于你已经收集到的信息，在本轮直接给出完整、可独立阅读的最终答案/总结："
-        "包含关键结论、数据、以及已产出的文件路径；若有未覆盖的缺口，简要标注即可，"
-        "不要再去调查。"
+        "根据已有证据给出结论、数据和已产出的文件路径。说明缺口，"
+        "最后一次修改后没有复验的项目标为未验证，不要沿用旧版结论。"
     )
 
 

@@ -48,7 +48,7 @@ def inspect_excel(file_path):
 
 ## Core Method 2: Streaming Read to Cache (`100k+` Rows)
 
-Uses `pyarrow.parquet.ParquetWriter` when `pyarrow` is available (casting chunks to `pa.string()` to avoid cross-chunk null-type schema mismatches; convert numeric columns afterward with `pd.to_numeric()`). Falls back cleanly to streaming UTF-8 CSV when `pyarrow` is not installed.
+Uses `pyarrow.parquet.ParquetWriter` when available (strings avoid cross-chunk schema mismatches, convert numbers with `pd.to_numeric()` afterward). Otherwise writes UTF-8 CSV. These examples assume a single header row. For grouped headers, first identify the actual header span and group names. Keep the returned path per file and sheet for repeated reads. Each conversion writes a fresh snapshot.
 
 ```python
 import csv
@@ -64,11 +64,28 @@ def _has_pyarrow() -> bool:
     return importlib.util.find_spec("pyarrow") is not None
 
 
-def _default_cache_path(excel_path: str, cache_dir: str | Path | None, ext: str) -> Path:
+def _new_cache_path(cache_dir: str | Path | None, ext: str) -> Path:
     base = Path(cache_dir) if cache_dir else Path(tempfile.gettempdir())
     base.mkdir(parents=True, exist_ok=True)
-    stem = Path(excel_path).stem
-    return base / f"{stem}_cache{ext}"
+    with tempfile.NamedTemporaryFile(dir=base, prefix="sheet-", suffix=ext, delete=False) as f:
+        return Path(f.name)
+
+
+def _column_names(row):
+    # A dict keyed by raw headers silently overwrites repeated columns.
+    names = []
+    used = set()
+    for idx, value in enumerate(row):
+        base = str(value).strip() if value is not None else ""
+        base = base or f"Col_{idx}"
+        name = base
+        suffix = 1
+        while name in used:
+            suffix += 1
+            name = f"{base}_{suffix}"
+        names.append(name)
+        used.add(name)
+    return names
 
 
 def stream_excel_to_cache(
@@ -79,12 +96,14 @@ def stream_excel_to_cache(
 ) -> Path:
     """Stream Excel rows into a Parquet (or CSV fallback) cache with bounded memory."""
     use_parquet = _has_pyarrow()
-    cache_path = _default_cache_path(excel_path, cache_dir, ".parquet" if use_parquet else ".csv")
-
     wb = openpyxl.load_workbook(excel_path, read_only=True, data_only=True)
     try:
         ws = wb[sheet_name] if sheet_name else wb.active
-        header = None
+        rows = ws.iter_rows(values_only=True)
+        header = _column_names(next(rows, ()))
+        if not header:
+            raise ValueError(f"Empty sheet: {ws.title}")
+        cache_path = _new_cache_path(cache_dir, ".parquet" if use_parquet else ".csv")
         chunk_rows = []
         total_written = 0
 
@@ -96,7 +115,6 @@ def stream_excel_to_cache(
             try:
                 def _flush_pq(rows):
                     nonlocal writer
-                    width = len(header)
                     table = pa.table({
                         col: pa.array(
                             [str(r[idx]) if idx < len(r) and r[idx] is not None else None for r in rows],
@@ -108,17 +126,14 @@ def stream_excel_to_cache(
                         writer = pq.ParquetWriter(str(cache_path), table.schema)
                     writer.write_table(table)
 
-                for i, row in enumerate(ws.iter_rows(values_only=True)):
-                    if i == 0:
-                        header = [str(c) if c is not None else f"Col_{j}" for j, c in enumerate(row)]
-                        continue
+                for row in rows:
                     chunk_rows.append(list(row))
                     if len(chunk_rows) >= chunk_size:
                         _flush_pq(chunk_rows)
                         total_written += len(chunk_rows)
                         chunk_rows.clear()
                         gc.collect()
-                if chunk_rows:
+                if chunk_rows or writer is None:
                     _flush_pq(chunk_rows)
                     total_written += len(chunk_rows)
             finally:
@@ -127,11 +142,8 @@ def stream_excel_to_cache(
         else:
             with open(cache_path, "w", newline="", encoding="utf-8") as f:
                 csv_writer = csv.writer(f)
-                for i, row in enumerate(ws.iter_rows(values_only=True)):
-                    if i == 0:
-                        header = [str(c) if c is not None else f"Col_{j}" for j, c in enumerate(row)]
-                        csv_writer.writerow(header)
-                        continue
+                csv_writer.writerow(header)
+                for row in rows:
                     csv_writer.writerow(["" if v is None else v for v in row])
                     total_written += 1
                     if total_written % chunk_size == 0:
@@ -163,12 +175,11 @@ def convert_medium_excel_to_cache(
 ) -> Path:
     """Convert a 10k-99k row sheet once to Parquet (or CSV fallback) in temp storage."""
     use_parquet = _has_pyarrow()
-    cache_path = _default_cache_path(excel_path, cache_dir, ".parquet" if use_parquet else ".csv")
-    if cache_path.exists():
-        return cache_path
-
     df = pd.read_excel(excel_path, sheet_name=sheet_name)
-    df.columns = df.columns.astype(str)
+    if not len(df.columns):
+        raise ValueError(f"Empty sheet: {sheet_name}")
+    df.columns = _column_names(df.columns)
+    cache_path = _new_cache_path(cache_dir, ".parquet" if use_parquet else ".csv")
     if use_parquet:
         df.to_parquet(cache_path, engine="pyarrow", compression="snappy", index=False)
     else:

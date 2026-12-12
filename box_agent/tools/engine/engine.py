@@ -448,13 +448,19 @@ class DefaultToolEngine:
                 if signature is not None and before.get(path) != signature:
                     changed[path] = signature
         intermediate = (result.raw_output or {}).get("type") == "intermediate_asset"
+        html_changed = (
+            before is not None and (after is not None or not result.success) and not intermediate
+            and self._budget.observe_html_revisions(before, after, workspace_dir=self._context.workspace_dir)
+        )
         if changed and not intermediate:
             self._budget.observe_generated_files(changed, workspace_dir=self._context.workspace_dir)
         # Observe after discovery so render words in a generator cannot count
         # that same invocation as both an independent check and a repair.
         self._budget.observe_completed_call(
             call.name, call.arguments, result, workspace_dir=self._context.workspace_dir,
-            allow_render_check=(before is not None and after is not None and not changed and not intermediate),
+            allow_render_check=(
+                before is not None and after is not None and not changed and not html_changed and not intermediate
+            ),
         )
 
     async def _finish_call(
@@ -608,6 +614,16 @@ class DefaultToolEngine:
             hook_text_modified=hook_text_modified,
             correction_observer=context.correction_observer, executed=call.executed,
         ))
+        if (call.executed and call.user_visible and context.workspace_dir
+                and not hook_text_modified and not context.is_cancelled()):
+            if call.name in {"bash", "execute_code"}:
+                self._budget.review.observe_page_error(outcome.visible_error or outcome.visible_content)
+            if result.success and call.name in {
+                "read_file", "write_file", "edit_file", "publish_artifact", "execute_code", "bash",
+            }:
+                self._budget.review.observe(
+                    call, result, outcome.visible_content, context.workspace_dir, self._budget.generated_paths,
+                )
         if outcome.correction_notice is not None:
             summary.correction_notices.append(outcome.correction_notice)
         if (call.name == "tool_search" and call.requested_name == "tool_search"
@@ -963,6 +979,10 @@ class DefaultToolEngine:
                 ))
             for event in duplicate_events:
                 yield event
+        if self._budget.review.needs_flush and context.workspace_dir and not context.is_cancelled():
+            self._budget.pending_deliverable_guidance.extend(await asyncio.to_thread(
+                self._budget.review.flush, context.workspace_dir, context.messages, self._tools,
+            ))
         if summary.repair_guidance:
             self._placeholder_repairs += 1
         summary.search_guidance = self._search.guidance(search, self._budget.tool_call_counts.get("web_search", 0))

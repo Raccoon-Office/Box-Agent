@@ -73,18 +73,30 @@ class _HTMLLinks(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.links: list[str] = []
+        self.scripts: list[str] = []
         self.base: str | None = None
+        self._inert = 0
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        if tag == "base" and attrs.get("href"):
-            self.base = attrs["href"]
+        if tag in {"template", "noscript"}:
+            self._inert += 1
+        if tag == "script" and not self._inert and attrs.get("src"):
+            kind = (attrs.get("type") or "").strip().lower().split(";", 1)[0]
+            if kind in {"", "module", "text/javascript", "application/javascript"}:
+                self.scripts.append(attrs["src"])
+        if tag == "base" and not self._inert and self.base is None and "href" in attrs:
+            self.base = attrs["href"] or ""
         for key in ("src", "href", "poster", "data", "xlink:href"):
             if attrs.get(key):
                 self.links.append(attrs[key])
         if attrs.get("srcset"):
             self.links.extend(part.strip().split()[0] for part in attrs["srcset"].split(",") if part.strip())
         self.links.extend(_css_links(attrs.get("style") or ""))
+
+    def handle_endtag(self, tag):
+        if tag in {"template", "noscript"} and self._inert:
+            self._inert -= 1
 
 
 def _local_path(value: str, base: Path, root: Path) -> Path | None:
@@ -228,6 +240,49 @@ def _streamed_text_links(path: Path, suffix: str) -> tuple[list[str], str | None
             pending = window[cut - context:]
 
 
+def _relative_html_base(href: str, directory: Path) -> Path | None:
+    """Resolve a local document base without assuming a deployment origin."""
+    try:
+        url = urlsplit(href.strip().replace("\\", "/"))
+    except ValueError:
+        return None
+    path = unquote(url.path)
+    if url.scheme or url.netloc or path.startswith(("/", "\\")) or any(c in path for c in "{}<>\x00"):
+        return None
+    # A trailing slash or a dot segment denotes a directory. Otherwise the
+    # last component is a document name, regardless of its extension.
+    if path.rsplit("/", 1)[-1] not in {"", ".", ".."}:
+        path = path.rpartition("/")[0]
+    return directory / path
+
+
+def check_html_scripts(source: Path, target: Path, root: Path) -> None:
+    """Check direct relative JS files at the delivery location without executing HTML."""
+    if source.stat().st_size > _FULL_PARSE_LIMIT:
+        return  # A partial parse cannot reliably establish the base URL.
+    parser = _HTMLLinks()
+    parser.feed(source.read_text(encoding="utf-8", errors="replace"))
+    parser.close()
+    base = _relative_html_base(parser.base or "", target.parent)
+    if base is None:
+        return
+    for src in dict.fromkeys(parser.scripts):
+        value = src.strip()
+        if value.startswith(("/", "\\")) or any(c in value for c in ("{", "}", "<", ">")):
+            continue
+        script = _local_path(value, base, root)
+        if script is None or script.suffix.lower() not in {".js", ".mjs"}:
+            continue
+        if not script.is_relative_to(root) or not script.resolve().is_relative_to(root):
+            continue
+        if not script.is_file():
+            raise ValueError(
+                f"Missing local script {script.relative_to(root).as_posix()} referenced by "
+                f"{target.relative_to(root).as_posix()}. Preserve the relative directory layout "
+                "or correct the src, then recheck the final page and publish again."
+            )
+
+
 def local_dependencies(path: Path, root: Path) -> set[Path]:
     """Read local links only; never execute delivered HTML, JS or documents."""
     links: list[str] = []
@@ -250,8 +305,10 @@ def local_dependencies(path: Path, root: Path) -> set[Path]:
                 html_base = parser.base
             links.extend(_script_and_markdown_links(text, suffix))
         if html_base:
-            resolved = _local_path(html_base, base, root)
-            if resolved is not None:
+            relative_base = _relative_html_base(html_base, base)
+            if relative_base is not None:
+                base = relative_base
+            elif (resolved := _local_path(html_base, base, root)) is not None:
                 base = resolved if html_base.endswith("/") else resolved.parent
     elif suffix in {".docx", ".xlsx", ".pptx"} and zipfile.is_zipfile(path):
         with zipfile.ZipFile(path) as archive:

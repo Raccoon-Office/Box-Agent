@@ -785,6 +785,7 @@ async def test_closeout_tool_reserve_guidance_respects_ancestor_budget_and_exhau
         ev.content for ev in exhaust_events if isinstance(ev, InjectedMessageEvent)
     ]
     assert any("总预算已达到上限" in t for t in injected_texts)
+    assert any("旧版" in t and "未验证" in t for t in injected_texts)
     assert not any("工具调用额度仅剩" in t for t in injected_texts)
 
     # Sub-agent bound to an ancestor DelegatedBudget(limit=110, used=80) has 30 remaining;
@@ -1300,3 +1301,14 @@ async def test_write_file_explicit_cancel_discards_only_targeted_uncommitted_wri
     resumed_again = await CompletionChecks.create({tool.name: tool}, ctx_resume)
     assert await resumed_again.check() == []
     resumed_again.close()
+
+
+def test_near_limit_reserves_verification_before_the_actual_tool_cutoff():
+    from box_agent.loop_guards import near_limit_wrapup_text
+
+    near = near_limit_wrapup_text(290, 300)
+    assert "停止调用任何工具" not in near
+    assert "最后一次修改" in near and "未验证" in near
+    exhausted = near_limit_wrapup_text(300, 300)
+    assert "停止调用任何工具" in exhausted
+    assert "旧版" in exhausted and "未验证" in exhausted
