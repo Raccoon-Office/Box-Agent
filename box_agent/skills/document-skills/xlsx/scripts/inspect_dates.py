@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+from contextlib import ExitStack
 from datetime import date, datetime
 from pathlib import Path
 
@@ -62,23 +63,42 @@ def main() -> None:
     args = parser.parse_args()
     if args.out.suffix.lower() != ".json" or args.out.resolve() == args.file.resolve():
         parser.error("choose a separate JSON output")
-    wb = load_workbook(args.file, read_only=True, data_only=True)
     groups = {}
-    try:
+    with ExitStack() as stack:
+        wb = load_workbook(args.file, read_only=True, data_only=False)
+        stack.callback(wb.close)
+        calculated = None
+
+        def date_value(sheet, cell):
+            nonlocal calculated
+            if cell.data_type != "f":
+                return cell.value
+            try:
+                if calculated is None:
+                    from validate_xlsx import _recalculate
+
+                    calculated = _recalculate(args.file, stack)
+                result = calculated[sheet][cell.coordinate]
+                if result.value is None and result.data_type != "str":
+                    raise ValueError("missing formula result")
+                return result.value
+            except Exception as exc:
+                print(json.dumps({"status": "unverified", "message": f"{sheet}!{cell.coordinate}: {exc}"},
+                                 ensure_ascii=False))
+                raise SystemExit(2) from exc
+
         for item in args.ranges:
             name, _, ref = item.rpartition("!")
             col, first, right, last = range_boundaries(ref)
             if name in groups or col != right or not col or not first or not last or first > last:
                 parser.error(f"expected one concrete date column per sheet: {item}")
             cells = wb[name].iter_rows(
-                min_col=col, max_col=col, min_row=first, max_row=last, values_only=True
+                min_col=col, max_col=col, min_row=first, max_row=last,
             )
             groups[name] = date_rows(
-                ((i, value) for i, (value,) in enumerate(cells, first)),
+                ((i, date_value(name, cell)) for i, (cell,) in enumerate(cells, first)),
                 args.start, args.end, epoch=wb.epoch, year=args.year,
             )
-    finally:
-        wb.close()
     args.out.write_text(json.dumps(groups, ensure_ascii=False), encoding="utf-8")
     counts = {key: sum(len(g[key]) for g in groups.values()) for key in next(iter(groups.values()))}
     print(json.dumps({"counts": counts, "year": args.year, "out": str(args.out)}, ensure_ascii=False))

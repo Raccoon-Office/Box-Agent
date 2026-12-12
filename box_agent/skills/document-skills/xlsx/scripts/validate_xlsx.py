@@ -145,6 +145,15 @@ def _formula_sample(workbook, ranges: list) -> dict[str, Any] | None:
     return None
 
 
+def _cell_content(cell):
+    value = cell.value
+    if cell.data_type == "f" and not isinstance(value, str):
+        # Array and data-table formulas are separate objects on every load.
+        # Their serialized attributes include the kind, range and input references.
+        value = (dict(value), getattr(value, "text", None))
+    return cell.data_type, value
+
+
 def _preservation_issues(source, workbook):
     """For append-only jobs, compare original values/formulas and merged ranges in place."""
     for sheet in source.worksheets:
@@ -159,7 +168,7 @@ def _preservation_issues(source, workbook):
             if cell.value is None:
                 continue
             saved = output[cell.coordinate]
-            if (cell.data_type, cell.value) != (saved.data_type, saved.value):
+            if _cell_content(cell) != _cell_content(saved):
                 yield {"code": "changed_source_cell", "sheet": title, "cell": cell.coordinate}
                 break
 

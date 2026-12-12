@@ -185,6 +185,36 @@ def test_correct_total_cannot_replace_required_formulas_with_static_cells(tmp_pa
     assert "formula" in result["issues"][0]["message"]
 
 
+@pytest.mark.parametrize("change", ["text", "ref", "kind", "input"])
+def test_preservation_compares_formula_definitions_across_independent_reads(tmp_path, monkeypatch, change):
+    from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
+
+    source, output = tmp_path / "input.xlsx", tmp_path / "copy.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws["A1"] = 2
+    ws["B1"] = (DataTableFormula("B1:B2", r1="A1") if change == "input"
+                else ArrayFormula("B1:B2", "=A1:A2*2"))
+    wb.save(source)
+    shutil.copyfile(source, output)
+    calculated = Workbook()
+    calculated.active["B1"] = 4
+    monkeypatch.setattr(VALIDATOR, "_recalculate", lambda *_: calculated)
+    assert VALIDATOR.validate_workbook(output, preserve=source)["status"] == "valid"
+
+    if change == "kind":
+        ws["B1"] = "=A1:A2*2"
+    elif change == "input":
+        ws["B1"].value.r1 = "A3"
+    elif change == "text":
+        ws["B1"].value.text = "=A1:A2*3"
+    else:
+        ws["B1"].value.ref = "B1:B3"
+    wb.save(output)
+    checked = VALIDATOR.validate_workbook(output, preserve=source)
+    assert checked["issues"] == [{"code": "changed_source_cell", "sheet": "Sheet", "cell": "B1"}]
+
+
 def test_header_example_keeps_calculation_bound_to_reordered_columns():
     instructions = (XLSX_SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
     example = instructions.split("### Bind formulas to headers", 1)[1]
@@ -354,6 +384,46 @@ def test_date_audit_keeps_original_rows_and_counts_each_exclusion_once(tmp_path,
     }
     subprocess.run(command, capture_output=True, check=True)
     assert json.loads(report.read_text())["Sheet"]["invalid"] == [4, 6, 7]
+
+
+def test_date_audit_recalculates_uncached_business_dates_without_modifying_input(tmp_path):
+    if not any(shutil.which(name) for name in [os.getenv("BOX_AGENT_SOFFICE", ""), "soffice", "libreoffice"]):
+        pytest.skip("requires LibreOffice")
+    source, report = tmp_path / "input.xlsx", tmp_path / "rows.json"
+    wb = Workbook()
+    sheet = wb.active
+    sheet.append(["date", "amount"])
+    sheet.append([datetime(2026, 7, 1), 5])
+    sheet.append(["=DATE(2026,7,2)", 50])
+    sheet.append(['=IF(B4=1,"",0)', 1])
+    sheet.append(["=DATE(2026,10,1)", 100])
+    sheet["A3"].number_format = "yyyy-mm-dd"
+    wb.save(source)
+    before = source.read_bytes()
+    subprocess.run([
+        sys.executable, str(DATES_PATH), str(source), "2026-07-01", "2026-10-01",
+        "Sheet!A2:A5", "--out", str(report),
+    ], capture_output=True, text=True, check=True)
+    rows = json.loads(report.read_text())["Sheet"]
+    assert sum(sheet.cell(row, 2).value for row in rows["inside"]) == 55
+    assert rows == {"inside": [2, 3], "missing": [4], "invalid": [], "outside": [5]}
+    assert source.read_bytes() == before
+
+
+def test_date_audit_does_not_report_an_unknown_formula_as_a_missing_date(tmp_path):
+    source, report = tmp_path / "input.xlsx", tmp_path / "rows.json"
+    wb = Workbook()
+    wb.active.append([datetime(2026, 7, 2), "=DATE(2026,7,1)"])
+    wb.save(source)
+    args = [sys.executable, str(DATES_PATH), str(source), "2026-07-01", "2026-10-01"]
+    env = dict(os.environ, PATH="", BOX_AGENT_SOFFICE="")
+    result = subprocess.run([*args, "Sheet!B1:B1", "--out", str(report)], env=env,
+                            capture_output=True, text=True)
+    assert result.returncode != 0 and not report.exists()
+    error = json.loads(result.stdout)
+    assert error["status"] == "unverified" and "Sheet!B1" in error["message"]
+    subprocess.run([*args, "Sheet!A1:A1", "--out", str(report)], env=env, check=True)
+    assert json.loads(report.read_text())["Sheet"]["inside"] == [1]
 
 
 def test_xlsx_skill_resolves_validator_to_an_executable_absolute_path() -> None:
