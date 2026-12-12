@@ -434,3 +434,35 @@ def test_share_review_ignores_other_labels_pages_rounding_and_ambiguous_rates(tm
     outline = tmp_path / "outline.md"
     outline.write_text(content)
     assert not PresentationReview().check(outline)
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("订单完成率已连续两个月低于90%。", "末尾连续3个月"),
+    ("目前连续1个月未达到90%。", "末尾连续3个月"),
+    ("最长连续两个月低于90%。", "最长连续3个月"),
+    ("已连续三个月低于90%。", ""),
+    ("前两个月连续两个月低于90%。", ""),
+    ("至少连续两个月低于90%。", ""),
+    ("曾连续两个月低于90%。", ""),
+])
+def test_streak_review_distinguishes_current_longest_and_subset(tmp_path, text, expected):
+    review = PresentationReview()
+    review.source("M3 91%、M4 88%、M5 82%、M6 84%。")
+    outline = tmp_path / "outline.md"
+    outline.write_text(text)
+    result = review.check(outline)
+    if expected:
+        assert expected in result
+    else:
+        assert result == ""
+
+
+def test_current_streak_can_be_shorter_than_an_earlier_run(tmp_path):
+    review = PresentationReview()
+    review.source("Q1 71%、Q2 74%、Q3 69%、Q4 72%。")
+    deck = tmp_path / "quarterly.pptx"
+    with ZipFile(deck, "w") as z:
+        z.writestr("ppt/slides/slide1.xml", "<s><p><t>最长连续两季度超过70%</t></p></s>")
+        z.writestr("ppt/notesSlides/notesSlide1.xml", "<s><p><t>已连续两季度超过70%</t></p></s>")
+    hint = review.check(deck)
+    assert "第1页备注" in hint and "末尾连续1季度" in hint and "最长连续" not in hint

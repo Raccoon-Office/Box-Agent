@@ -161,7 +161,8 @@ class PresentationReview:
             value, a, op, b = match.groups()
             if issue := _calculate(a, op, b, value):
                 yield issue
-        for count, unit, comparison, value in _STREAK.findall(text):
+        for claim in _STREAK.finditer(text):
+            count, unit, comparison, value = claim.groups()
             points = self.periods.get(unit)
             if not points:
                 continue
@@ -172,8 +173,21 @@ class PresentationReview:
                 matches = rate > threshold if comparison in {"超过", "高于"} else rate < threshold
                 current = current + 1 if matches else 0
                 longest = max(longest, current)
-            if longest < length <= len(points):
-                yield f"按已读序列，{comparison}{value}%最长连续{longest}{unit}，请核对{count}{unit}的结论"
+            if not 0 < length <= len(points):
+                continue
+            # A shorter historical interval may be intentional. Only compare exact
+            # counts when the wording specifies the current or longest streak.
+            prefix = text[max(0, claim.start() - 8):claim.start()].rstrip()
+            if prefix.endswith(("已", "已经", "目前", "当前", "至今")):
+                label, actual = "末尾", current
+            elif longest < length or prefix.endswith("最长"):
+                label, actual = "最长", longest
+            else:
+                continue
+            if actual != length:
+                suffix = "个月" if unit == "月" else unit
+                yield (f"按已读序列，{comparison}{value}%{label}连续{actual}{suffix}，请核对{count}{suffix}的结论，"
+                       "同步核对标题、正文与备注的期数")
         if not self.amounts and not self.durations and not self.dates:
             return
         for match in _DURATION.finditer(text):
