@@ -159,7 +159,7 @@ for row in range(2, sheet.max_row + 1):
     sheet[f"{letters['Amount']}{row}"] = f"={letters['Quantity']}{row}*{letters['Price']}{row}"
 ```
 
-Compute controls by field name from the original input in parallel with writing. Check all required numeric totals against saved detail in the first validator call using `--expect`. For a dense range that must remain editable, include `"formulas":true`, e.g. `{"amount":{"ranges":[["Sales","D2:D9"]],"expected":175,"formulas":true}}`. If totals disagree, compare the first divergent row's actual operands to the header map before changing rounding or calculation engines. Keep required formulas and native charts during repairs.
+Compute controls by field name from the original input in parallel with writing. Check all required numeric totals against saved detail in the first validator call using `--expect`. For a dense range that must remain editable, include `"formulas":true`, e.g. `{"amount":{"ranges":[["Sales","D2:D9"]],"expected":175,"formulas":true}}`. On a total mismatch, `formula_sample.row_1_by_reference` shows row-one text for direct same-row inputs when available. Confirm the header row and compare these inputs to the required fields. The sample may be correct. Locate the first divergent row by field name, then fix the mapping before investigating rounding or calculation engines. Recheck any examples in the accompanying notes. Keep required formulas and native charts during repairs.
 
 ### ✅ CORRECT - Using Excel Formulas
 ```python

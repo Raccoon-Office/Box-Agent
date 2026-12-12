@@ -7,6 +7,7 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -16,7 +17,8 @@ from pathlib import Path
 from typing import Any
 
 from openpyxl import load_workbook
-from openpyxl.utils.cell import range_boundaries
+from openpyxl.formula.tokenizer import Tokenizer, TokenizerError
+from openpyxl.utils.cell import column_index_from_string, range_boundaries
 
 
 def _bounds(reference: str) -> tuple[int, int, int, int]:
@@ -107,6 +109,40 @@ def _detail_total(workbook, calculated, ranges: list, *, formulas: bool = False)
             raise ValueError(f"{title}!{reference}: no numeric detail")
         totals.append(math.fsum(values))
     return math.fsum(totals)
+
+
+def _formula_sample(workbook, ranges: list) -> dict[str, Any] | None:
+    """Show direct inputs of one example, without asserting which row is wrong."""
+    for title, reference in ranges[:3]:
+        left, top, _, _ = _bounds(reference)
+        if top < 2:
+            continue
+        sheet = workbook[title]
+        cell = sheet._cells.get((top, left))
+        if cell is None or cell.data_type != "f":
+            continue
+        if not isinstance(cell.value, str) or len(cell.value) > 2048:
+            continue
+        try:
+            tokens = Tokenizer(cell.value).items
+        except (TokenizerError, IndexError, ValueError):
+            continue
+        labels = {}
+        for token in tokens:
+            if token.type != "OPERAND" or token.subtype != "RANGE":
+                continue
+            address = token.value.replace("$", "").upper()
+            match = re.fullmatch(r"([A-Z]{1,3})([1-9][0-9]{0,6})", address)
+            if not match or int(match[2]) != top:
+                continue  # Only simple same-row references on this sheet.
+            label = sheet._cells.get((1, column_index_from_string(match[1])))
+            if label and label.data_type == "s" and isinstance(label.value, str):
+                labels[address] = label.value[:64]
+            if len(labels) == 8:
+                break
+        if labels:
+            return {"sheet": title, "cell": cell.coordinate, "row_1_by_reference": labels}
+    return None
 
 
 def _preservation_issues(source, workbook):
@@ -240,9 +276,16 @@ def validate_workbook(
                 )
                 totals[name] = actual
                 if actual is not None and not math.isclose(actual, target, rel_tol=0, abs_tol=1e-7):
-                    issues.append({
+                    issue = {
                         "code": "total_mismatch", "name": name, "expected": target, "actual": actual,
-                    })
+                    }
+                    if sample := _formula_sample(workbook, check["ranges"]):
+                        issue["formula_sample"] = sample
+                        issue["message"] = (
+                            "Compare these input fields to the requested formula before "
+                            "changing rounding or recalculation."
+                        )
+                    issues.append(issue)
             except (KeyError, TypeError, ValueError) as exc:
                 issues.append({"code": "invalid_detail", "name": name, "message": str(exc)})
 

@@ -424,3 +424,56 @@ print("pandas", pd.__version__, "named-sheet export passed")
         timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("row", [2, 12])
+def test_total_mismatch_shows_actual_fields_in_sample_formula(tmp_path, monkeypatch, row):
+    path = tmp_path / "report.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["Units", "Tax", "Unit price", "Extended"])
+    sheet[f"A{row}"], sheet[f"B{row}"], sheet[f"C{row}"] = 4, 1, 9
+    sheet[f"D{row}"] = f"=IF(A{row}>0,$A{row}*B${row},0)"
+    book.save(path)
+    original = path.read_bytes()
+    results = Workbook()
+    results.active[f"D{row}"] = 4
+    monkeypatch.setattr(VALIDATOR, "_recalculate", lambda *_: results)
+    check = {"cost": {"ranges": [["Sheet", f"D{row}"]], "expected": 36, "formulas": True}}
+    report = VALIDATOR.validate_workbook(path, check)
+    assert report["status"] == "invalid"
+    issue = report["issues"][0]
+    assert issue["code"] == "total_mismatch" and issue["actual"] == 4
+    assert issue["formula_sample"] == {
+        "sheet": "Sheet", "cell": f"D{row}",
+        "row_1_by_reference": {f"A{row}": "Units", f"B{row}": "Tax"},
+    }
+    assert path.read_bytes() == original
+    sheet[f"D{row}"] = f"=A{row}*C{row}"
+    book.save(path)
+    results.active[f"D{row}"] = 36
+    assert VALIDATOR.validate_workbook(path, check)["issues"] == []
+
+
+@pytest.mark.parametrize("formula, row", [
+    ('=IF(Other!A2>0,"B2",SUM(A2:B2))', 2),
+    ("=A2*B2", 3),
+    ("=1+1", 2),
+])
+def test_total_mismatch_does_not_label_external_ranges_literals_or_unknown_headers(
+    tmp_path, monkeypatch, formula, row
+):
+    path = tmp_path / "report.xlsx"
+    book = Workbook()
+    book.active.append(["Unused", "Notes"])
+    book.active[f"C{row}"] = formula
+    book.save(path)
+    results = Workbook()
+    results.active[f"C{row}"] = 2
+    monkeypatch.setattr(VALIDATOR, "_recalculate", lambda *_: results)
+    result = VALIDATOR.validate_workbook(path, {
+        "sum": {"ranges": [["Sheet", f"C{row}"]], "expected": 3},
+    })
+    assert result["issues"] == [
+        {"code": "total_mismatch", "name": "sum", "expected": 3, "actual": 2},
+    ]
