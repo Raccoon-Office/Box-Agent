@@ -298,6 +298,24 @@ All files and references in this skill are relative to this directory.
         }
 
 
+def catalog_skills(skills: List[Skill], in_scope: Optional[Callable[[str], bool]] = None) -> List[Skill]:
+    """Use one selector per Skill in both the prompt and list_skills, before applying limits."""
+    paths: Dict[str, Set[Path | int]] = {}
+    for skill in skills:
+        declared = skill.declared_skill or skill
+        paths.setdefault(declared.name, set()).add(declared.skill_path or id(declared))
+    selected: Dict[Path | int, Skill] = {}
+    for skill in skills:
+        if in_scope is not None and not in_scope(skill.name):
+            continue
+        declared = skill.declared_skill or skill
+        key = declared.skill_path or id(declared)
+        ambiguous = len(paths[declared.name]) > 1
+        if key not in selected or ambiguous == bool(skill.declared_skill):
+            selected[key] = skill
+    return list(selected.values())
+
+
 @dataclass
 class _SourceEntry:
     """Internal: a single skills source directory with a label."""
@@ -1925,9 +1943,11 @@ class SkillLoader:
         if not query_tokens:
             return always_skills
 
+        # Resolve collisions against the visible catalog, even if only one description matches.
+        selectors = {skill.name for skill in catalog_skills(list(skill_pool.values()))}
         primary_matches = [
             skill for skill in self.search_skills(query, include_disabled=include_disabled)
-            if skill.name in skill_pool and skill.name not in always_on
+            if skill.name in selectors and skill.name not in always_on
         ][:max_skills]
         matched: List[Skill] = []
         seen: Set[str] = set()
@@ -1972,7 +1992,7 @@ class SkillLoader:
             return ""
 
         if query is None:
-            skills_to_render = list(skill_pool.values())
+            skills_to_render = catalog_skills(list(skill_pool.values()))
         else:
             skills_to_render = self.filter_by_query(
                 query,

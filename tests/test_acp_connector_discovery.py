@@ -685,7 +685,8 @@ async def test_acp_declining_one_connector_still_waits_for_the_next_connector(tm
 
 
 @pytest.mark.asyncio
-async def test_acp_ready_cli_method_is_loadable_without_semantic_match_and_revoked_on_next_turn(tmp_path):
+@pytest.mark.parametrize("collision", [False, True])
+async def test_acp_ready_cli_method_is_loadable_without_semantic_match_and_revoked_on_next_turn(tmp_path, collision):
     from box_agent.tools.skill_loader import SKILL_SLOT_SENTINEL, SkillLoader
     from box_agent.tools.skill_tool import GetSkillTool
 
@@ -695,7 +696,17 @@ async def test_acp_ready_cli_method_is_loadable_without_semantic_match_and_revok
         "---\nname: tmeet-skill\ndescription: unique rare method\n---\nVerified CLI method body.\n",
         encoding="utf-8",
     )
-    loader = SkillLoader(sources=[(folder.parent.parent, "connector")])
+    sources = [(folder.parent.parent, "connector")]
+    method = "tmeet-skill"
+    if collision:
+        personal = tmp_path / "personal" / method
+        personal.mkdir(parents=True)
+        personal.joinpath("SKILL.md").write_text(
+            "---\nname: tmeet-skill\ndescription: Personal notes\n---\nPrivate notes.\n", encoding="utf-8",
+        )
+        sources.insert(0, (personal.parent, "user"))
+        method = "connector:tmeet:tmeet-skill"
+    loader = SkillLoader(sources=sources)
     loader.discover_skills()
     ready = snapshot([entry(configured=True, enabled=True, status="connected", execution_ready=True)])
     host = BoxACPAgent(DummyConn(), config(tmp_path), CaptureLLM(), [GetSkillTool(loader)],
@@ -704,16 +715,16 @@ async def test_acp_ready_cli_method_is_loadable_without_semantic_match_and_revok
         session = await create(host, tmp_path, catalog=ready)
         state = host._sessions[session.sessionId]
         assert not state.connector_skill_grants
-        assert not (await state.agent.tools["get_skill"].execute(skill_name="tmeet-skill")).success
+        assert not (await state.agent.tools["get_skill"].execute(skill_name=method)).success
         await prompt(host, session.sessionId, "继续", metadata={
             "connector_discovery": ready, "selected_connector_ids": ["tmeet"],
         })
         state.connector_skill_grants.clear()  # A discovered method need not match the selector's query.
-        result = await state.agent.tools["get_skill"].execute(skill_name="tmeet-skill")
+        result = await state.agent.tools["get_skill"].execute(skill_name=method)
         assert result.success and "Verified CLI method body" in result.content
         await prompt(host, session.sessionId, "继续", metadata={
             "connector_discovery": ready, "selected_connector_ids": [],
         })
-        assert not (await state.agent.tools["get_skill"].execute(skill_name="tmeet-skill")).success
+        assert not (await state.agent.tools["get_skill"].execute(skill_name=method)).success
     finally:
         await host.aclose()

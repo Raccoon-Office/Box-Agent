@@ -1463,7 +1463,9 @@ def _connector_skill_is_available(skill: Any, selected_connector_ids: set[str], 
             return False
         entry = discovery.entries[owner_id]
         if entry["kind"] == "cli":
-            return skill.name in entry["skills"] and not getattr(skill, "disabled", False)
+            # The host manifest lists the original name, without local selector qualification.
+            declared = getattr(skill, "declared_skill", None) or skill
+            return declared.name in entry["skills"] and not getattr(skill, "disabled", False)
     return getattr(skill, "owner_id", None) in _connected_connector_ids(
         selected_connector_ids
     )

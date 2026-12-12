@@ -119,7 +119,8 @@ class GetSkillTool(Tool):
             if self.allowed_skill_names is not None and any(skill.name not in self.allowed_skill_names for skill in dependencies):
                 return ToolResult(success=False, error="Required Skill is outside this task's assigned scope.")
             for skill in dependencies:
-                if self.skill_access_filter is not None and not self.skill_access_filter(skill.declared_skill or skill):
+                # Session grants use the exact selector, even when two Skills share a declared name.
+                if self.skill_access_filter is not None and not self.skill_access_filter(skill):
                     return ToolResult(success=False, error=(
                         f"Skill '{skill.name}' is not enabled for this conversation. "
                         "Connector Skills can only be enabled through the conversation connector picker."

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from ..execution_profile import is_skill_blocked
 from .base import Tool, ToolResult
 from .schema_validation import validate_tool_arguments
-from .skill_loader import Skill, SkillLoader
+from .skill_loader import Skill, SkillLoader, catalog_skills
 
 
 class ListSkillsTool(Tool):
@@ -74,7 +74,7 @@ class ListSkillsTool(Tool):
             reason = "Skill is disabled by the current configuration."
         elif skill.broken:
             reason = f"Skill is malformed: {skill.broken_reason or 'invalid SKILL.md'}"
-        elif self.skill_access_filter is not None and not self.skill_access_filter(declared):
+        elif self.skill_access_filter is not None and not self.skill_access_filter(skill):
             reason = "Skill is not enabled for this conversation."
         elif is_skill_blocked(
             declared.name, self.blocked_skill_names, self.explicitly_allowed_skill_names
@@ -101,19 +101,7 @@ class ListSkillsTool(Tool):
             skill for skill in self.skill_loader.search_skills(include_disabled=True)
             if self.skill_filter is None or self.skill_filter(skill.declared_skill or skill)
         ]
-        paths_by_name = {}
-        for skill in skills:
-            paths_by_name.setdefault((skill.declared_skill or skill).name, set()).add(skill.skill_path)
-        # Keep one row per file, with a qualified selector when short names collide.
-        by_path = {}
-        for skill in skills:
-            declared = skill.declared_skill or skill
-            if not self._in_scope(skill.name):
-                continue
-            ambiguous = len(paths_by_name[declared.name]) > 1
-            if skill.skill_path not in by_path or (ambiguous == bool(skill.declared_skill)):
-                by_path[skill.skill_path] = skill
-        catalog = {skill.name: self._metadata(skill) for skill in by_path.values()}
+        catalog = {skill.name: self._metadata(skill) for skill in catalog_skills(skills, self._in_scope)}
         for diagnostic in self.skill_loader.unavailable_skills_metadata():
             name = str(diagnostic["name"])
             if self._in_scope(name) and (

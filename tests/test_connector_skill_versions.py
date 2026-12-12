@@ -41,6 +41,43 @@ async def test_connector_name_reads_current_revision_when_a_regular_skill_shares
     selected = GetSkillTool(loader, skill_access_filter=lambda skill: skill.source != "connector")
     assert not (await selected.invoke({"skill_name": package})).success
 
+    # ACP grants the selector returned by the catalog, including its connector owner.
+    from box_agent.acp import _connector_skill_is_granted
+
+    grants = {personal, "connector:other:meeting-guide"}
+
+    def allowed(skill):
+        return _connector_skill_is_granted(skill, grants)
+
+    scoped_reader = GetSkillTool(loader, skill_access_filter=allowed)
+    scoped_list = ListSkillsTool(loader, skill_access_filter=allowed)
+    assert not (await scoped_reader.invoke({"skill_name": package})).success
+    grants.clear()
+    grants.add(package)
+    visible = (await scoped_list.invoke({"query": "meeting-guide"})).raw_output["skills"]
+    assert any(row["skill_name"] == package and row["available"] for row in visible)
+    assert "PACKAGE_V2" in (await scoped_reader.invoke({"skill_name": package})).content
+    assert "PERSONAL" in (await scoped_reader.invoke({"skill_name": personal})).content
+
+
+def test_same_name_connector_selectors_share_neither_rows_nor_grants(tmp_path):
+    root = tmp_path / "skills"
+    for owner in ("first", "second"):
+        directory = root / f"connector-{owner}" / "guide"
+        directory.mkdir(parents=True)
+        directory.joinpath("SKILL.md").write_text(
+            f"---\nname: guide\ndescription: Reference guide {owner}\n---\n{owner}", encoding="utf-8"
+        )
+    loader = SkillLoader(sources=[(root, "connector")])
+    loader.discover_skills()
+    names = [skill.name for skill in loader.filter_by_query("guide", max_skills=2)]
+    assert set(names) == {"connector:first:guide", "connector:second:guide"}
+    for owner in ("first", "second"):
+        assert [skill.name for skill in loader.filter_by_query(owner)] == [f"connector:{owner}:guide"]
+    reader = GetSkillTool(loader, skill_access_filter=lambda skill: skill.name == names[0])
+    assert reader.check_access(names[0]) is None
+    assert reader.check_access(names[1]) is not None
+
 
 def test_switching_receipts_reloads_only_the_published_version(tmp_path: Path) -> None:
     root = tmp_path / "skills"
