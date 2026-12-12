@@ -684,8 +684,10 @@ different rule. Save the actual operands, raw result and display result in a
 small QA record such as `qa/numeric-checks.json`.
 
 Before completion, independently recompute required derived figures from the
-original input and compare them with the visible exported PPTX text and native
-chart data. Merely confirming that the deck contains its already-written
+original input using actual business dates. Compare them with exported PPTX
+titles, native chart data, speaker notes and the reply. Check each top-ranked
+label against its value and all parts including “other” against the total.
+Merely confirming that the deck contains its already-written
 numbers is not a numeric check. Resolve a mismatch before reporting that the
 data requirement passed; keep any unresolved mismatch explicit.
 

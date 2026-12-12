@@ -42,16 +42,16 @@ End-to-end analysis workflow for spreadsheets (`.xlsx`, `.xls`, `.csv`), non-spr
 
 ### Step 1 — Count rows without full load
 
-Use `openpyxl` `read_only=True` so large workbooks never OOM during inspection:
+Use a streaming pass for sizing. Physical rows include blanks, headings and subtotals. They do not prove input coverage. Read formulas here so missing cached results cannot silently hide a row:
 
 ```python
 import openpyxl
 
-wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
+wb = openpyxl.load_workbook(file_path, read_only=True, data_only=False)
 try:
     sheet_rows = {
-        name: sum(1 for _ in wb[name].iter_rows(min_row=2, values_only=True))
-        for name in wb.sheetnames
+        ws.title: sum(1 for _ in ws.iter_rows(values_only=True))
+        for ws in wb.worksheets
     }
 finally:
     wb.close()
@@ -70,10 +70,11 @@ print(f"Sheets: {sheet_rows}, total_rows={total_rows}")
 ### Step 3 — Sample, clean, analyze, and export
 
 - **Inspect schema safely**: `pd.read_excel(file_path, sheet_name=target_sheet, nrows=20)` (never full-load just to inspect columns).
-- **Clean & aggregate**: handle merged cells (`ffill()`), headerless/multi-row headers, spaces in column names, numeric/unit normalization, and IQR outliers (see `references/excel-patterns.md`). On large DataFrames, use vectorized operations (`np.where`, boolean masks, `groupby().agg()`), never `df.apply(lambda...)` or `df.iterrows()`.
+- **Check coverage**: reconcile each input file and sheet (including hidden sheets) to parsed detail rows, excluded rows and reasons. Count relevant quantity cells by group before and after reshaping. Keep source row IDs. Inherit a group only inside its merged range. Flag missing formula caches, unparseable dates and out-of-period rows separately. Use the business date, even when it differs from the sheet name. See `references/excel-patterns.md`.
+- **Clean & aggregate**: normalize units before aggregating. Use vectorized operations on large DataFrames. Keep explicit totals fixed per resource. A permitted proxy weight needs a stated basis and impact. Never invent a missing parameter or silently discard its total.
 - **Numeric plausibility gate (before any total)**: for every amount/price/quantity/rate column, flag values outside robust bounds *within comparable groups* (per product/category/unit; a whole-column IQR hides outliers when groups differ in scale) and sentinel values such as `999999`, `-1`, `0`. Print the flagged row count and the key totals with and without them, then state in the deliverable whether they were excluded, kept or capped. If a growth/decline or margin finding is driven by flagged rows, say so instead of attributing it to business causes.
 - **Chart fonts**: apply the local font setup in the first section of the Excel patterns reference before figure layout or export.
-- **Export paths**: put temporary caches/intermediates in `tempfile.gettempdir()` or `$BOX_AGENT_SCRATCH_DIR`; write requested output files to relative paths in the active workspace and verify sheet names/row counts before finishing.
+- **Export**: keep intermediates in scratch space. Derive charts, ranks, subtotals, notes and the reply from one structured result. Independently compare the saved detail against original constraints, including per-group totals, date boundaries and any required unchanged cells. For XLSX use the `xlsx` validator's `--expect` and, for append-only work, `--preserve`. Fix the failing step and repeat affected checks. Report unresolved discrepancies, never claim full coverage or completion without evidence.
 
 ---
 

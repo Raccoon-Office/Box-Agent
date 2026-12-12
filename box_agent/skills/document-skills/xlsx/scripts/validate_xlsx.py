@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
-"""Validate Excel structures that openpyxl can write but Excel will repair."""
+"""Check the saved workbook's filters, formula results and optional detail totals."""
 
 from __future__ import annotations
 
+import argparse
 import json
+import math
+import os
+import shutil
+import subprocess
 import sys
+import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -31,8 +38,96 @@ def ranges_overlap(left: str, right: str) -> bool:
     )
 
 
-def validate_workbook(filename: str | Path) -> dict[str, Any]:
-    """Check an XLSX/XLSM workbook for Excel-incompatible filter overlaps."""
+def _recalculate(path: Path, stack: ExitStack):
+    executable = (
+        shutil.which(os.environ.get("BOX_AGENT_SOFFICE", ""))
+        or shutil.which("soffice")
+        or shutil.which("libreoffice")
+    )
+    if path.suffix.lower() != ".xlsx" or not executable:
+        raise ValueError("formula verification requires .xlsx and LibreOffice")
+    temp = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+    target = temp / f"{path.stem}.xlsx"
+    # Calc otherwise trusts stale OOXML caches. Force recalculation only in this profile.
+    profile = temp / "profile"
+    (profile / "user").mkdir(parents=True)
+    (profile / "user" / "registrymodifications.xcu").write_text(
+        '<oor:items xmlns:oor="http://openoffice.org/2001/registry">'
+        '<item oor:path="/org.openoffice.Office.Calc/Formula/Load">'
+        '<prop oor:name="OOXMLRecalcMode" oor:op="fuse"><value>0</value></prop>'
+        '</item></oor:items>',
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [
+            executable, f"-env:UserInstallation={profile.as_uri()}",
+            "--headless", "--norestore", "--convert-to", "xlsx",
+            "--outdir", str(temp), str(path.resolve()),
+        ],
+        check=True, timeout=60, capture_output=True,
+    )
+    calculated = load_workbook(target, data_only=True)
+    stack.callback(calculated.close)
+    return calculated
+
+
+def _detail_total(workbook, calculated, ranges: list) -> float | None:
+    if not isinstance(ranges, list) or not ranges:
+        raise ValueError("expected a non-empty list of [sheet, range] pairs")
+    totals = []
+    seen: dict[str, list[str]] = {}
+    for pair in ranges:
+        if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(v, str) for v in pair):
+            raise ValueError("each range must be a [sheet, range] pair")
+        title, reference = pair
+        sheet = workbook[title]
+        left, top, right, bottom = _bounds(reference)
+        if any(ranges_overlap(reference, other) for other in seen.setdefault(title, [])):
+            raise ValueError(f"{title}!{reference}: overlapping detail ranges")
+        seen[title].append(reference)
+        values = []
+        # Only visit stored cells. iter_rows on large sparse ranges creates blanks.
+        for (row, col), cell in sheet._cells.items():
+            if not (top <= row <= bottom and left <= col <= right) or cell.value is None:
+                continue
+            if cell.data_type == "f":
+                if calculated is None:
+                    return None  # The workbook already reports unverified calculations.
+                cell = calculated[title][cell.coordinate]
+                if cell.data_type == "str" and cell.value is None:
+                    continue
+            if type(cell.value) not in (int, float):
+                raise ValueError(f"{title}!{cell.coordinate}: expected a number")
+            values.append(cell.value)
+        if not values:
+            raise ValueError(f"{title}!{reference}: no numeric detail")
+        totals.append(math.fsum(values))
+    return math.fsum(totals)
+
+
+def _preservation_issues(source, workbook):
+    """For append-only jobs, compare original values/formulas and merged ranges in place."""
+    for sheet in source.worksheets:
+        title = sheet.title
+        if title not in workbook.sheetnames:
+            yield {"code": "missing_sheet", "sheet": title}
+            continue
+        output = workbook[title]
+        if not sheet.merged_cells.ranges <= output.merged_cells.ranges:
+            yield {"code": "missing_merge", "sheet": title}
+        for cell in sheet._cells.values():
+            if cell.value is None:
+                continue
+            saved = output[cell.coordinate]
+            if (cell.data_type, cell.value) != (saved.data_type, saved.value):
+                yield {"code": "changed_source_cell", "sheet": title, "cell": cell.coordinate}
+                break
+
+
+def validate_workbook(
+    filename: str | Path, expected: dict | None = None, preserve: str | Path | None = None
+) -> dict[str, Any]:
+    """Compare detail ranges to source totals independently of in-file summaries."""
     path = Path(filename)
     if not path.is_file():
         return {
@@ -57,9 +152,16 @@ def validate_workbook(filename: str | Path) -> dict[str, Any]:
             "issues": [],
         }
 
-    issues: list[dict[str, str]] = []
-    try:
+    issues: list[dict[str, Any]] = []
+    totals = {}
+    with ExitStack() as stack:
+        stack.callback(workbook.close)
+        formulas = []
         for worksheet in workbook.worksheets:
+            formulas.extend(
+                (worksheet.title, cell.coordinate)
+                for cell in worksheet._cells.values() if cell.data_type == "f"
+            )
             worksheet_filter = str(worksheet.auto_filter.ref or "").strip()
             if not worksheet_filter:
                 continue
@@ -96,31 +198,76 @@ def validate_workbook(filename: str | Path) -> dict[str, Any]:
                             ),
                         }
                     )
-    finally:
-        workbook.close()
+        if preserve is not None:
+            try:
+                source = load_workbook(preserve, data_only=False)
+            except Exception as exc:
+                return {"status": "error", "message": f"source could not be read: {exc}", "issues": issues}
+            stack.callback(source.close)
+            issues.extend(_preservation_issues(source, workbook))
+
+        calculated = None
+        formula_check = {"status": "not_applicable", "count": len(formulas), "errors": 0}
+        if formulas:
+            try:
+                calculated = _recalculate(path, stack)
+                formula_check["status"] = "calculated"
+                for title, coordinate in formulas:
+                    result = calculated[title][coordinate]
+                    if result.data_type == "e":
+                        formula_check["errors"] += 1
+                        if formula_check["errors"] <= 5:
+                            issues.append({
+                                "code": "formula_error", "sheet": title,
+                                "cell": coordinate, "result": result.value,
+                            })
+                    elif result.value is None and result.data_type != "str":
+                        formula_check.update(status="unverified", reason="missing formula results")
+            except Exception as exc:
+                formula_check.update(status="unverified", reason=str(exc))
+
+        for name, check in (expected or {}).items():
+            try:
+                target = check["expected"]
+                if type(target) not in (int, float) or not math.isfinite(target):
+                    raise ValueError("expected a finite source total")
+                actual = _detail_total(workbook, calculated, check["ranges"])
+                totals[name] = actual
+                if actual is not None and not math.isclose(actual, target, rel_tol=0, abs_tol=1e-7):
+                    issues.append({
+                        "code": "total_mismatch", "name": name, "expected": target, "actual": actual,
+                    })
+            except (KeyError, TypeError, ValueError) as exc:
+                issues.append({"code": "invalid_detail", "name": name, "message": str(exc)})
 
     return {
-        "status": "invalid" if issues else "valid",
+        "status": "invalid" if issues else (
+            "unverified" if formula_check["status"] == "unverified" else "valid"
+        ),
         "file": str(path.resolve()),
         "issues": issues,
+        "formula_check": formula_check,
+        "totals": totals,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
-    if len(args) != 1:
-        print(
-            json.dumps(
-                {
-                    "status": "error",
-                    "message": "usage: validate_xlsx.py <excel_file>",
-                    "issues": [],
-                }
-            )
-        )
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("excel_file", type=Path)
+    parser.add_argument("--expect", type=Path, help="JSON with independent detail total checks")
+    parser.add_argument("--preserve", type=Path, help="Original workbook for append-only jobs")
+    args = parser.parse_args(argv)
+    expected = None
+    try:
+        if args.expect:
+            expected = json.loads(args.expect.read_text(encoding="utf-8"))
+            if not isinstance(expected, dict) or not expected:
+                raise ValueError("expected named total checks")
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"status": "error", "message": str(exc), "issues": []}))
         return 2
 
-    result = validate_workbook(args[0])
+    result = validate_workbook(args.excel_file, expected, args.preserve)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return {"valid": 0, "invalid": 1}.get(result["status"], 2)
 

@@ -69,7 +69,7 @@ A user may ask you to create, edit, or analyze the contents of an .xlsx file. Yo
 
 ## Important Requirements
 
-**Excel Export**: Use Python-native libraries (`pandas`, `openpyxl`) as the default for creating and editing `.xlsx` files. LibreOffice (`soffice`) is a **system-level dependency** that may or may not be installed — never assume it is available. Only attempt LibreOffice-based recalculation when formula values must be baked into the file, and always check for `soffice` availability first via `recalc.py` (which handles the check gracefully)
+**Excel Export**: Use `pandas` or `openpyxl` to write files. Use `recalc.py` only to bake results into the deliverable. The final validator checks formulas separately in a temporary copy when LibreOffice is available. No separate installation probe is needed.
 
 ### pandas Excel export compatibility
 
@@ -108,10 +108,13 @@ finally:
   # Do not also set sheet.auto_filter.ref = "A1:C11"
   ```
 - Use `worksheet.auto_filter.ref` only for a plain cell range that does not overlap any table.
-- Before delivering every `.xlsx` or `.xlsm` file, run `python scripts/validate_xlsx.py <excel_file>`. Treat an `invalid` result as a blocking error, fix every reported overlap, and rerun until the script returns `valid`.
-- Run this validator once for each final file version. Reuse its successful result in later workflow steps while the workbook is unchanged; rerun after a relevant edit. Combine independent content, formula, chart, and package checks in the same execution when possible. This structural validator does not verify requested values, formulas, charts, or other deliverables: those requirements still need their own evidence, which may be collected in that same execution.
+- Before delivery run `python scripts/validate_xlsx.py <excel_file>` once per final version. It checks filter conflicts and recalculates formulas on a temporary .xlsx copy using `BOX_AGENT_SOFFICE` or PATH. Write formula explanations beginning with `=` as text. Check references against the actual headers.
+- For totals or allocations, add `--expect checks.json` in the same call. Derive expected numbers independently from the inputs. For example, `{"hours":{"expected":30,"ranges":[["East","C2:C8"],["West","F2:F6"]]}}` sums the saved detail cells. Use separate checks per resource, category and required total. Exclude subtotals. Never use a generated summary as proof of its own detail. For append-only jobs add `--preserve original.xlsx` to compare existing values, formulas and merged ranges.
+- On `invalid`, isolate the first failure, fix its cause and rerun the checks on the replacement. If the same failure persists, test a minimal example before rewriting. On `unverified` (e.g. no calculator), verify independently or disclose the gap. Never claim a failed or unchecked requirement passed. Separately verify date eligibility, chart data and requested layout.
 
 ## Reading and analyzing data
+
+For multi-sheet reports and allocations, reconcile every relevant sheet (including hidden ones), detail row and quantity cell before aggregating. Inherit headings only within actual merged ranges. Inspect mixed date formats before excluding rows. Use the workbook epoch for serials and a documented reporting year for month/day text when unambiguous. Count missing, invalid and out-of-period rows separately. Preserve given totals per resource even if efficiency data is missing. Disclose allowed weighting assumptions and their impact, never invent rates.
 
 ### Data analysis with pandas
 For data analysis, visualization, and basic operations, use **pandas** which provides powerful data manipulation capabilities:
@@ -190,7 +193,7 @@ This applies to ALL calculations - totals, percentages, ratios, differences, etc
    ```bash
    python scripts/validate_xlsx.py output.xlsx
    ```
-   A successful `openpyxl.load_workbook()` call alone is not sufficient: `openpyxl` can reopen files that Microsoft Excel must repair. The validator detects worksheet AutoFilter ranges that overlap table ranges.
+   A successful `openpyxl.load_workbook()` call alone is not sufficient. Include the relevant source checks above and compare your final reply against the verified file.
 
 ### Creating new Excel files
 

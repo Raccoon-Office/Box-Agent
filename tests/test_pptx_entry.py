@@ -26,6 +26,8 @@ async def test_reading_public_entry_does_not_require_or_deliver_a_backend(loader
     result = await GetSkillTool(loader).invoke({"skill_name": "pptx"})
     assert result.success, result.error
     assert "request_user_decision" in result.content
+    assert "实际业务日期" in result.content
+    assert "演讲备注" in result.content
     assert "# PPT Fast Skill" not in result.content
     assert loader.get_skill("pptx").required_skills in (None, [])
 
