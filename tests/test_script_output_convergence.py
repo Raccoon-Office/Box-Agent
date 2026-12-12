@@ -539,6 +539,8 @@ async def test_only_committed_interactive_animation_gets_playback_check(tmp_path
         Message(role="user", source="runtime", content="时间范围 10 到 35 秒。"),
     ])
     assert all(e.success for e in events if isinstance(e, ToolCallResult))
+    assert "时间源" not in str(llm.requests[2])
+    assert "时间源" in str(llm.requests[3])
     assert "--range 0 15" in str(llm.requests[3])
     assert "--stage" in str(llm.requests[3]) and "--phase" in str(llm.requests[3])
     assert "check_motion.py" not in str(llm.requests[2])
@@ -707,3 +709,27 @@ requestAnimationFrame(() => { view.value = '5' });
     assert not engine._budget.deliverable_verified_since_write[str(page)]
     assert len(llm.requests) == 4
     assert page.read_text() == body.replace(' id="speed-meter"', '')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("skill, request_text", [
+    ("xlsx", "把视频观看率 60% 和完播率 40% 做成静态条形图，放进 Excel，不做动画。"),
+    ("xlsx", "Make a static bar chart of video plays (65%) and skips (35%) in a workbook."),
+    ("browser-use", "检查 HTML 动画教程的时间轴文案，整理成表格。"),
+])
+async def test_reading_a_skill_does_not_add_motion_guidance(tmp_path, skill, request_text):
+    from pathlib import Path
+    from box_agent.tools.skill_loader import SkillLoader
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    loader = SkillLoader(sources=[(Path(__file__).parents[1] / "box_agent/skills", "builtin")])
+    loader.discover_skills()
+    llm = ScriptedLLM([call("get_skill", 1, skill_name=skill), "Done."])
+    tools = {"get_skill": GetSkillTool(loader), "bash": ScriptTool("bash", tmp_path)}
+    _, events = await run_with_engine(llm, tools, tmp_path, [Message(role="user", content=request_text)])
+    results = [e for e in events if isinstance(e, ToolCallResult)]
+    assert len(results) == 1 and results[0].success
+    assert len(llm.requests) == 2
+    following = [str(m.content) for m in llm.requests[1] if m.role != "tool"]
+    for marker in ("同一比例绘制", "getPointAtLength", "check_motion.py"):
+        assert not any(marker in text for text in following)

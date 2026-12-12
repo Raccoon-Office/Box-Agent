@@ -618,10 +618,7 @@ class DefaultToolEngine:
                 and not hook_text_modified and not context.is_cancelled()):
             if call.name in {"bash", "execute_code"}:
                 self._budget.review.observe_page_error(outcome.visible_error or outcome.visible_content)
-            if result.success and call.name == "get_skill":
-                if hint := self._budget.review.motion_plan(context.messages):
-                    self._budget.pending_deliverable_guidance.append(hint)
-            elif result.success and call.name in {
+            if result.success and call.name in {
                 "read_file", "write_file", "edit_file", "publish_artifact", "execute_code", "bash",
             }:
                 self._budget.review.observe(

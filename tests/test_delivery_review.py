@@ -111,16 +111,25 @@ def test_motion_uses_frame_displacement_not_distance_over_the_whole_route():
     assert "非数值" in findings(invalid)[0]
 
 
-def test_motion_plan_targets_interactive_html_only_once():
+def test_motion_guidance_requires_a_real_interactive_animation(tmp_path):
     from box_agent.schema import Message
 
+    loader = SkillLoader(sources=[(SKILLS, "builtin")])
+    loader.discover_skills()
+    tools = {"bash": object(), "get_skill": GetSkillTool(loader)}
     review = DeliveryReview()
-    assert not review.motion_plan([Message(role="user", content="制作 HTML 报表")])
-    assert not review.motion_plan([Message(role="user", content="MP4 动画与 HTML 源码")])
+    page = tmp_path / "report.html"
     request = [Message(role="user", content="HTML 动画。时间轴可拖动。")]
-    plan = review.motion_plan(request)
-    assert "时间源" in plan and "getPointAtLength" in plan
-    assert not review.motion_plan(request)
+    page.write_text("<input type=range>")
+    review.pending.add(page)
+    assert not review.flush(str(tmp_path), request, tools)
+
+    page.write_text("<input type=range><script>requestAnimationFrame(draw)</script>")
+    review.pending.add(page)
+    hint, = review.flush(str(tmp_path), request, tools)
+    assert "时间源" in hint and "getPointAtLength" in hint
+    review.pending.add(page)
+    assert not review.flush(str(tmp_path), request, tools)
 
 
 def test_subtraction_in_markdown_list_still_gets_recomputed(tmp_path):
@@ -147,18 +156,19 @@ def test_animated_bar_guidance_uses_only_supplied_values_and_enabled_tools(tmp_p
     loader.discover_skills()
     request = [Message(role="user", content="制作动效短片，条形图依次显示 24%、60%、16%。")]
     review = DeliveryReview()
-    assert not review.motion_plan([Message(role="user", content="制作视频，文字占比 20% 和 30%。")])
-    assert "同一比例" in review.motion_plan(request)
-    assert not review.motion_plan(request)
     html = tmp_path / "clip.html"
     html.write_text("<script>gsap.timeline({paused:true})</script>")
     enabled = {"bash": object(), "get_skill": GetSkillTool(loader)}
     disabled = {"bash": object(), "get_skill": GetSkillTool(loader, allowed_skill_names=frozenset())}
+    review.pending.add(html)
+    text_only = [Message(role="user", content="制作视频，文字占比 20% 和 30%。")]
+    assert not review.flush(str(tmp_path), text_only, enabled)
     for tools in [disabled, {"get_skill": enabled["get_skill"]}]:
         review.pending.add(html)
         assert not review.flush(str(tmp_path), request, tools)
     review.pending.add(html)
     hint, = review.flush(str(tmp_path), request, enabled)
+    assert "同一比例" in hint
     assert "check_motion.py" in hint and "--values 24 60 16" in hint
     assert "--bars" in hint and "--axis" in hint and "--tracks" in hint and html not in review.notified
     assert "随附说明" in hint and "最终导出画面" in hint
