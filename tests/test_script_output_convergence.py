@@ -487,7 +487,7 @@ async def test_failed_script_invalidates_only_changed_tracked_pages(tmp_path, ef
 
 
 @pytest.mark.asyncio
-async def test_presentation_claims_reach_the_model_before_confirmation_and_at_publication(tmp_path):
+async def test_reading_source_and_publishing_a_deck_do_not_inject_numeric_claims(tmp_path):
     from pptx import Presentation
     from box_agent.tools.file.read_tool import ReadTool
     from box_agent.tools.file_tools import WriteTool
@@ -514,14 +514,14 @@ async def test_presentation_claims_reach_the_model_before_confirmation_and_at_pu
     assert all(e.success for e in events if isinstance(e, ToolCallResult))
     before = "\n".join(str(m.content) for m in llm.requests[2])
     after = "\n".join(str(m.content) for m in llm.requests[3])
-    assert "2320" in before and "两周" in before
-    assert "第2页" in after and "第2页备注" in after and "2300件" in after
+    assert "2320" not in before and "演示文稿数字复核" not in after
+    assert "第2页备注" not in after
     assert len(llm.requests) == 4
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("percent, conflict", [("45%", True), ("60%", False)])
-async def test_percentage_only_outline_is_checked_before_the_next_request(tmp_path, percent, conflict):
+async def test_percentage_only_outline_is_checked_by_story_and_not_the_tool_engine(tmp_path, percent, conflict):
     from box_agent.tools.file_tools import WriteTool
 
     llm = ScriptedLLM([
@@ -534,13 +534,17 @@ async def test_percentage_only_outline_is_checked_before_the_next_request(tmp_pa
     )
     assert any(isinstance(e, ToolCallResult) and e.success for e in events)
     hints = [str(m.content) for m in llm.requests[1] if "文字占比" in str(m.content)]
-    assert len(hints) == int(conflict)
-    if conflict:
-        assert "60%" in hints[0] and "45%" in hints[0]
+    assert not hints and len(llm.requests) == 2
+    from runpy import run_path
+    from pathlib import Path
+
+    script = Path(__file__).parents[1] / "box_agent/skills/presentation-design/skills/sn-ppt-dsl/scripts/check_numbers.py"
+    report = run_path(str(script))["check_numbers"](tmp_path / "deck/outline.md")
+    assert (report["status"] == "review") == conflict
 
 
 @pytest.mark.asyncio
-async def test_only_committed_interactive_animation_gets_playback_check(tmp_path):
+async def test_committing_an_interactive_page_does_not_inject_playback_instructions(tmp_path):
     from pathlib import Path
     from box_agent.tools.file_tools import WriteTool
     from box_agent.tools.skill_loader import SkillLoader
@@ -562,12 +566,8 @@ async def test_only_committed_interactive_animation_gets_playback_check(tmp_path
         Message(role="user", source="runtime", content="时间范围 10 到 35 秒。"),
     ])
     assert all(e.success for e in events if isinstance(e, ToolCallResult))
-    assert "时间源" not in str(llm.requests[2])
-    assert "时间源" in str(llm.requests[3])
-    assert "--range 0 15" in str(llm.requests[3])
-    assert "--stage" in str(llm.requests[3]) and "--phase" in str(llm.requests[3])
-    assert "check_motion.py" not in str(llm.requests[2])
-    assert "check_motion.py" in str(llm.requests[3]) and "--target" in str(llm.requests[3])
+    for marker in ("时间源", "--range", "--stage", "--phase", "check_motion.py", "--target"):
+        assert marker not in str(llm.requests)
     assert len(llm.requests) == 4
 
 
@@ -591,7 +591,7 @@ def test_silent_edits_invalidate_only_the_tracked_version(tmp_path, name, failed
 
 
 @pytest.mark.asyncio
-async def test_time_offset_review_reaches_next_request_without_touching_results(tmp_path):
+async def test_tool_engine_does_not_guess_time_semantics_from_code(tmp_path):
     async def handler(version):
         return ToolResult(success=True, content="rows exported")
 
@@ -601,15 +601,13 @@ async def test_time_offset_review_reaches_next_request_without_touching_results(
                        for i, code in enumerate([normal, double, double])] + ["Done."])
     _, events = await run_with_engine(llm, {"execute_code": ScriptTool("execute_code", tmp_path, handler=handler)}, tmp_path)
     assert all(e.success for e in events if isinstance(e, ToolCallResult))
-    assert "时区复核" not in str(llm.requests[1])
-    notices = [str(m.content) for m in llm.requests[2] if "时区复核" in str(m.content)]
-    assert len(notices) == 1 and "第2行" in notices[0] and "逐组" in notices[0]
-    assert sum("时区复核" in str(m.content) for m in llm.requests[3]) == 1
+    assert "时区复核" not in str(llm.requests)
     assert len(llm.requests) == 4
 
 
 @pytest.mark.asyncio
-async def test_html_transaction_gets_early_bounded_checks_without_becoming_a_deliverable(tmp_path):
+@pytest.mark.parametrize("suffix", ["html", "pdf", "xlsx"])
+async def test_repeated_draft_edits_get_one_generic_reminder_before_publication(tmp_path, suffix):
     from pathlib import Path
     from box_agent.tools.publish_artifact_tool import PublishArtifactTool
     from box_agent.tools.skill_loader import SkillLoader
@@ -626,7 +624,7 @@ async def test_html_transaction_gets_early_bounded_checks_without_becoming_a_del
         return ToolResult(success=True, content="saved")
 
     llm = ScriptedLLM([
-        call("publish_artifact", 0, action="begin", path="presentation/movie.html"),
+        call("publish_artifact", 0, action="begin", path=f"presentation/movie.{suffix}"),
         *(call("bash", i+1, command="generate", version=i) for i in range(7)),
         "Done.",
     ])
@@ -636,11 +634,11 @@ async def test_html_transaction_gets_early_bounded_checks_without_becoming_a_del
         Message(role="user", content="交互 HTML 动画，时间轴范围 0 到 25 秒。"),
     ])
     assert "check_motion.py" not in str(llm.requests[1])
-    assert "--range 0 25" in str(llm.requests[2]) and "--sweep" in str(llm.requests[2])
+    assert "--range" not in str(llm.requests) and "--sweep" not in str(llm.requests)
     notices = [str(m.content) for m in llm.requests[-1] if "暂存稿已多次" in str(m.content)]
     assert len(notices) == 1 and "commit" in notices[0]
     assert not engine._budget.deliverable_verified_since_write
-    assert not (tmp_path / "presentation/movie.html").exists()
+    assert not (tmp_path / f"presentation/movie.{suffix}").exists()
 
 
 def test_repeated_preview_review_does_not_verify_or_stop_the_task(tmp_path):
@@ -695,7 +693,7 @@ def test_preview_groups_can_vary_without_restarting_the_review(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("success", [True, False])
-async def test_animation_script_null_error_points_to_removed_control_on_the_next_request(tmp_path, success):
+async def test_reported_runtime_errors_prevent_verification_without_suggesting_a_dom_fix(tmp_path, success):
     from pathlib import Path
     from box_agent.tools.file_tools import WriteTool
     from box_agent.tools.skill_loader import SkillLoader
@@ -726,9 +724,7 @@ requestAnimationFrame(() => { view.value = '5' });
     tools = {tool.name: tool for tool in (WriteTool(str(tmp_path)), GetSkillTool(loader),
                                          ScriptTool("bash", tmp_path, handler=run))}
     engine, _ = await run_with_engine(llm, tools, tmp_path)
-    hints = [str(m.content) for m in llm.requests[2] if "已移除" in str(m.content)]
-    assert len(hints) == 1 and "speed-meter" in hints[0] and "第4行" in hints[0]
-    assert sum("已移除" in str(m.content) for m in llm.requests[-1]) == 1
+    assert "已移除" not in str(llm.requests)
     assert not engine._budget.deliverable_verified_since_write[str(page)]
     assert len(llm.requests) == 4
     assert page.read_text() == body.replace(' id="speed-meter"', '')
@@ -756,3 +752,46 @@ async def test_reading_a_skill_does_not_add_motion_guidance(tmp_path, skill, req
     following = [str(m.content) for m in llm.requests[1] if m.role != "tool"]
     for marker in ("同一比例绘制", "getPointAtLength", "check_motion.py"):
         assert not any(marker in text for text in following)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_text, action, answer", [
+    ("能简单打个招呼吗？", None, "你好！"),
+    ("把‘七成来自渠道，渠道 30%’翻译成英语。", None, "70% comes from the channel. Channel 30%."),
+    ("把代码里的 result 改名为 total。", "code", "变量已改名。"),
+    ("制作静态活动页，陈列视频完播率 60% 和观看率 40%，不做动画。", "web", "页面已保存。"),
+    ("把试行三周的通知整理为简单的 Markdown。", "doc", "已保存。"),
+])
+async def test_everyday_requests_use_only_the_requested_calls(tmp_path, request_text, action, answer):
+    from box_agent.events import InjectedMessageEvent
+    from box_agent.tools.file_tools import EditTool, WriteTool
+
+    steps = []
+    if action == "code":
+        (tmp_path / "sum.py").write_text("result = sum(items)\n")
+        steps.append(call("edit_file", 1, path="sum.py", old_str="result", new_str="total"))
+    elif action == "web":
+        steps.append(call("write_file", 1, path="index.html", content="<p>完播率 60% 观看率 40%</p>"))
+    elif action == "doc":
+        steps.append(call("write_file", 1, path="outline.md", content="## 通知\n试行三周。"))
+    llm = ScriptedLLM([*steps, answer])
+    tools = {tool.name: tool for tool in (WriteTool(str(tmp_path)), EditTool(str(tmp_path)))}
+    _, events = await run_with_engine(llm, tools, tmp_path, [Message(role="user", content=request_text)])
+    results = [event for event in events if isinstance(event, ToolCallResult)]
+    assert len(llm.requests) == 1 + len(steps)
+    assert len(results) == len(steps) and all(event.success for event in results)
+    assert not any(isinstance(event, InjectedMessageEvent) for event in events)
+    assert not any(word in str(llm.requests) for word in
+                   ("check_motion.py", "数字复核", "时区复核", "getPointAtLength", "--sweep"))
+    if action == "code":
+        assert (tmp_path / "sum.py").read_text() == "total = sum(items)\n"
+
+
+@pytest.mark.parametrize("content", ['{"ok":false}', '[{"issues":["failed"]}]', "TypeError: failed"])
+def test_explicit_failure_revokes_only_the_checked_file(tmp_path, content):
+    state = budget()
+    names = [str(tmp_path / f"{name}.html") for name in ("invoice", "summary")]
+    state.deliverable_verified_since_write = dict.fromkeys(names, True)
+    state.observe_completed_call("bash", {"command": "playwright invoice.html"},
+                                 ToolResult(success=True, content=content), workspace_dir=str(tmp_path))
+    assert state.deliverable_verified_since_write == {names[0]: False, names[1]: True}

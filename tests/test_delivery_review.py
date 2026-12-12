@@ -7,13 +7,12 @@ from zipfile import ZipFile
 
 import pytest
 
-from box_agent.tools.engine.delivery_review import DeliveryReview
-from box_agent.tools.engine.presentation_review import PresentationReview
-from box_agent.tools.skill_loader import SkillLoader
-from box_agent.tools.skill_tool import GetSkillTool
+from box_agent.tools.engine.delivery_review import PublicationDrafts
 
 
 SKILLS = Path(__file__).parents[1] / "box_agent/skills"
+numbers = runpy.run_path(str(SKILLS / "presentation-design/skills/sn-ppt-dsl/scripts/check_numbers.py"))
+PresentationReview = numbers["PresentationReview"]
 
 
 @pytest.mark.parametrize("text", [
@@ -39,7 +38,7 @@ def test_slide_and_notes_readback_spans_runs_but_not_paragraphs(tmp_path):
         z.writestr("ppt/slideMasters/slideMaster1.xml", "<s><t>35台</t></s>")
         _write_slide_order(z, (1, 2, 3), notes_on=3)
     hint = review.check(path)
-    assert "第3页备注" in hint and "227" in hint and "三周" in hint
+    assert "第3页备注" in hint and "227" in hint and "三周" not in hint
     assert "第1页" not in hint and "35台" not in hint
 
 
@@ -73,28 +72,10 @@ def test_presentation_uses_slide_order_and_notes_relationships(tmp_path, order):
     assert "第1页 99-30=69" in hint and "10+12" not in hint
 
 
-def test_unavailable_or_unrelated_files_dont_fail_a_tool_or_read_more_materials(tmp_path):
-    review = DeliveryReview()
-    review.pending.add(tmp_path / "missing.html")
+def test_corrupt_deck_is_reported_as_unverified(tmp_path):
     deck = tmp_path / "corrupt.pptx"
     deck.write_bytes(b"invalid zip")
-    review.pending.add(deck)
-    review.observe(SimpleNamespace(name="read_file", arguments={"path": "output.md"}),
-                   None, "发货 333 件", str(tmp_path), {str(tmp_path / "output.md")})
-    assert not review.presentation.amounts
-    assert "未能" in review.flush(str(tmp_path), [], {})[0]
-    assert not review.pending
-
-
-def test_disabled_browser_skill_never_suggests_its_script(tmp_path):
-    loader = SkillLoader(sources=[(SKILLS, "builtin")])
-    loader.discover_skills()
-    html = tmp_path / "demo.html"
-    html.write_text('<input type=range><script>requestAnimationFrame(draw)</script>')
-    review = DeliveryReview()
-    review.pending.add(html)
-    tools = {"bash": object(), "get_skill": GetSkillTool(loader, allowed_skill_names=frozenset())}
-    assert not review.flush(str(tmp_path), [], tools)
+    assert numbers["check_numbers"](deck)["status"] == "unverified"
 
 
 def test_motion_probe_separates_final_jumps_from_slow_capture_and_still_frames():
@@ -142,27 +123,6 @@ def test_motion_uses_frame_displacement_not_distance_over_the_whole_route():
     assert "非数值" in findings(invalid)[0]
 
 
-def test_motion_guidance_requires_a_real_interactive_animation(tmp_path):
-    from box_agent.schema import Message
-
-    loader = SkillLoader(sources=[(SKILLS, "builtin")])
-    loader.discover_skills()
-    tools = {"bash": object(), "get_skill": GetSkillTool(loader)}
-    review = DeliveryReview()
-    page = tmp_path / "report.html"
-    request = [Message(role="user", content="HTML 动画。时间轴可拖动。")]
-    page.write_text("<input type=range>")
-    review.pending.add(page)
-    assert not review.flush(str(tmp_path), request, tools)
-
-    page.write_text("<input type=range><script>requestAnimationFrame(draw)</script>")
-    review.pending.add(page)
-    hint, = review.flush(str(tmp_path), request, tools)
-    assert "时间源" in hint and "getPointAtLength" in hint
-    review.pending.add(page)
-    assert not review.flush(str(tmp_path), request, tools)
-
-
 def test_subtraction_in_markdown_list_still_gets_recomputed(tmp_path):
     outline = tmp_path / "outline.md"
     outline.write_text("计算依据如下。\n- 82 − 19 = 62件")
@@ -178,36 +138,6 @@ def test_bar_length_check_rejects_reversed_and_distorted_scales():
     assert check([300, 0], [10, 0, 0])
     assert check([0, 0], [35, 65])
     assert check([1, 2], [2, float("nan")])
-
-
-def test_animated_bar_guidance_uses_only_supplied_values_and_enabled_tools(tmp_path):
-    from box_agent.schema import Message
-
-    loader = SkillLoader(sources=[(SKILLS, "builtin")])
-    loader.discover_skills()
-    request = [Message(role="user", content="制作动效短片，条形图依次显示 24%、60%、16%。")]
-    review = DeliveryReview()
-    html = tmp_path / "clip.html"
-    html.write_text("<script>gsap.timeline({paused:true})</script>")
-    enabled = {"bash": object(), "get_skill": GetSkillTool(loader)}
-    disabled = {"bash": object(), "get_skill": GetSkillTool(loader, allowed_skill_names=frozenset())}
-    review.pending.add(html)
-    text_only = [Message(role="user", content="制作视频，文字占比 20% 和 30%。")]
-    assert not review.flush(str(tmp_path), text_only, enabled)
-    for tools in [disabled, {"get_skill": enabled["get_skill"]}]:
-        review.pending.add(html)
-        assert not review.flush(str(tmp_path), request, tools)
-    review.pending.add(html)
-    hint, = review.flush(str(tmp_path), request, enabled)
-    assert "同一比例" in hint
-    assert "check_motion.py" in hint and "--values 24 60 16" in hint
-    assert "--bars" in hint and "--axis" in hint and "--tracks" in hint and html not in review.notified
-    assert "随附说明" in hint and "最终导出画面" in hint
-    assert "seekHyperframes" in hint and "不能证明自动播放" in hint
-    wrapper = tmp_path / "wrapper.html"
-    wrapper.write_text(html.read_text())
-    review.pending.add(wrapper)
-    assert not review.flush(str(tmp_path), request, enabled)
 
 
 def test_percentage_axis_must_share_origin_and_scale_with_bars():
@@ -258,44 +188,6 @@ def test_playback_distinguishes_scrolling_from_motion_and_sweeps_inputs():
     assert sweep["maxMove"] == 90 and len(sweep["spikes"]) == 2
 
 
-@pytest.mark.parametrize("expr", [
-    "(sales['when'] - offset).dt.tz_convert('America/New_York')",
-    "(offset + reading).astimezone(dest)",
-    "(values + pd.to_timedelta(3, unit='h')).dt.tz_convert(dest)",
-    "(value + datetime.timedelta(hours=5, minutes=30)).astimezone(tz=zone)",
-    "(logs.dt.tz_convert(local) + pd.Timedelta(minutes=45)).dt.date",
-])
-def test_time_review_locates_manual_offset_combined_with_timezone_conversion(expr):
-    from box_agent.tools.engine.calculation_review import time_shift_line
-
-    assert time_shift_line("offset = pd.Timedelta(hours=5)\nlocal = " + expr) == 2
-
-
-@pytest.mark.parametrize("code", [
-    "span = pd.Timedelta(hours=4)\nlocal = t.dt.tz_convert(zone)\nend = t + span",
-    "local = (stamp + timedelta(days=30)).astimezone(zone)",
-    "end = (t + pd.Timedelta(hours=48)).dt.tz_convert(zone)",
-    "end = (t + pd.Timedelta(hours=0)).dt.tz_convert(zone)",
-    "end = (t + pd.to_timedelta(48, unit='h')).dt.tz_convert(zone)",
-    "offset = timedelta(hours=4)\noffset = 0\nx = (a + offset).astimezone(tz)",
-    "print('t.tz_convert(zone) + timedelta(hours=5)')",
-    "x = t.dt.tz_localize('UTC').dt.tz_convert(zone)",
-    "(a + pd.Timedelta(hours=4)).dt.tz_convert(",
-])
-def test_time_review_skips_unrelated_durations_and_incomplete_cells(code):
-    from box_agent.tools.engine.calculation_review import time_shift_line
-
-    assert time_shift_line(code) is None
-
-
-def test_time_review_follows_a_local_shift_variable_until_reassignment():
-    from box_agent.tools.engine.calculation_review import time_shift_line
-
-    code = "shift = timedelta(hours=-4)\nwall = source + shift\n"
-    assert time_shift_line(code + "local = wall.astimezone(zone)") == 3
-    assert time_shift_line(code + "wall = source\nlocal = wall.astimezone(zone)") is None
-
-
 def test_dates_retain_source_spelling_without_mistaking_ratios_or_page_numbers(tmp_path):
     review = PresentationReview()
     review.source("计划 3月7日启动，11 月 18 日验收，成品 7/25 入库。")
@@ -310,18 +202,14 @@ def test_dates_retain_source_spelling_without_mistaking_ratios_or_page_numbers(t
 
 
 def test_date_preference_is_advisory_and_respects_explicit_user_format(tmp_path):
-    from box_agent.schema import Message
-
-    review = DeliveryReview()
-    review.presentation.source("4月19日开始。")
+    review = PresentationReview()
+    review.source("4月19日开始。")
     deck = tmp_path / "rollout.pptx"
     with ZipFile(deck, "w") as z:
         z.writestr("ppt/slides/slide2.xml", "<s><p><t>4/</t><t>19 启动</t></p></s>")
         _write_slide_order(z, (1, 2))
-    review.pending.add(deck)
-    assert not review.flush(str(tmp_path), [Message(role="user", content="日期统一使用 MM/DD")], {})
-    review.pending.add(deck)
-    hint, = review.flush(str(tmp_path), [], {})
+    assert not review.check(deck, numeric_dates=True)
+    hint = review.check(deck)
     assert "第2页" in hint and "4月19日" in hint
 
 
@@ -381,14 +269,13 @@ def test_local_spike_uses_adjacent_speeds_only_for_real_playback():
 def test_finished_transaction_no_longer_scans_its_temp_file(tmp_path, action):
     from box_agent.artifact_publication import STAGING_DIRECTORY
 
-    review = DeliveryReview()
+    review = PublicationDrafts()
     draft = tmp_path / STAGING_DIRECTORY / "unit" / "demo.html"
     draft.parent.mkdir(parents=True)
     draft.write_text("<input type=range><script>requestAnimationFrame(draw)</script>")
 
     def observe(name, arguments, raw):
-        review.observe(SimpleNamespace(name=name, arguments=arguments), SimpleNamespace(raw_output=raw),
-                       "", str(tmp_path), set())
+        review.observe(name, arguments, SimpleNamespace(success=True, raw_output=raw))
 
     observe("publish_artifact", {"action": "begin"}, {"write_id": "draft", "staging_path": str(draft)})
     observe("publish_artifact", {"action": action, "write_id": "draft"}, {})
@@ -572,75 +459,3 @@ async def test_unrendered_chart_fails_without_suggesting_a_change_to_the_axis():
     assert result["issues"][0] == "load error"
     assert "全为零" in " ".join(result["issues"])
     assert "偏离" not in " ".join(result["issues"])
-
-
-def test_missing_element_review_requires_a_unique_page_and_an_observed_failure(tmp_path):
-    page = tmp_path / "report.html"
-    second = tmp_path / "animation.html"
-    report = DeliveryReview()
-    report.page_ids[page] = {"total", "active"}
-    page.write_text("""<span id="total"></span>
-<script>document.querySelector('#total'); find('unknown');</script>find('active')""")
-    error = "Cannot read properties of null (reading 'style')"
-    report.observe_page_error("No errors")
-    assert not report.needs_flush
-    report.observe_page_error(error)
-    assert not report.flush(str(tmp_path), [], {})
-    page.write_text("<script>document.querySelector('#active')</script>")
-    report.page_ids[second] = {"other"}
-    report.observe_page_error(error)
-    assert not report.needs_flush
-    del report.page_ids[second]
-    report.observe_page_error(error)
-    assert "#active" in report.flush(str(tmp_path), [], {})[0]
-
-
-@pytest.mark.parametrize("expr, expected", [
-    ("events.time < limit", True),
-    ("events['start'] <= limit", True),
-    ("events['start'] + pd.Timedelta(hours=36) <= limit", False),
-    ("events.time <= limit - pd.Timedelta(hours=36)", False),
-    ("events.time <= before", False),
-    ("events.time < ", False),
-])
-def test_complete_observation_window_checks_raw_cutoff_selection_only(tmp_path, expr, expected):
-    from box_agent.schema import Message
-
-    review = DeliveryReview()
-    request = Message(role="user", content="截至 2025-04-04 10:30 UTC，只有满36小时的记录进分母。")
-    code = f"limit = pd.Timestamp('2025-04-04 10:30',tz='UTC')\nkept = events[{expr}]"
-    call = SimpleNamespace(name="execute_code", arguments={"code": code})
-    review.observe(call, SimpleNamespace(raw_output={}), "", str(tmp_path), set())
-    assert not review.flush(str(tmp_path), [Message(role="user", content="求截止日前的订单数")], {})
-    review.observe(call, SimpleNamespace(raw_output={}), "", str(tmp_path), set())
-    hints = review.flush(str(tmp_path), [request], {})
-    assert bool(hints) is expected
-    if expected:
-        assert "第2行" in hints[0] and "36小时" in hints[0] and "起点" in hints[0]
-    review.observe(call, SimpleNamespace(raw_output={}), "", str(tmp_path), set())
-    assert not review.flush(str(tmp_path), [request], {})
-
-
-@pytest.mark.parametrize("body, expected", [
-    ("    fee = sum(items)\n    if fee == 0:\n        return 0", True),
-    ("    total = 0\n    for x in items:\n        total += x\n    if not total:\n        return 0", True),
-    ("    if not items:\n        return 0\n    return sum(items)", False),
-    ("    if len(items) == 0:\n        return 0", False),
-    ("    count = 0\n    for x in items:\n        count += 1\n    if count == 0:\n        return 0", False),
-    ("    x = sum(items)\n    x = 2\n    if x == 0:\n        return 0", False),
-])
-def test_empty_input_is_not_inferred_from_an_aggregate(tmp_path, body, expected):
-    from box_agent.schema import Message
-
-    review = DeliveryReview()
-    path = tmp_path / "compute.py"
-    path.write_text("def compute(items):\n" + body)
-    result = SimpleNamespace(raw_output={"path": str(path), "transaction_state": "committed"})
-    call = SimpleNamespace(name="write_file", arguments={"path": path.name})
-    review.observe(call, result, "", str(tmp_path), set())
-    assert not review.flush(str(tmp_path), [Message(role="user", content="合计为零时返回0")], {})
-    review.observe(call, result, "", str(tmp_path), set())
-    hints = review.flush(str(tmp_path), [Message(role="user", content="空列表免收服务费，其他情况按规则收取")], {})
-    assert bool(hints) is expected
-    if expected:
-        assert "非空" in hints[0] and "合计" in hints[0]

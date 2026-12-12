@@ -614,16 +614,6 @@ class DefaultToolEngine:
             hook_text_modified=hook_text_modified,
             correction_observer=context.correction_observer, executed=call.executed,
         ))
-        if (call.executed and call.user_visible and context.workspace_dir
-                and not hook_text_modified and not context.is_cancelled()):
-            if call.name in {"bash", "execute_code"}:
-                self._budget.review.observe_page_error(outcome.visible_error or outcome.visible_content)
-            if result.success and call.name in {
-                "read_file", "write_file", "edit_file", "publish_artifact", "execute_code", "bash",
-            }:
-                self._budget.review.observe(
-                    call, result, outcome.visible_content, context.workspace_dir, self._budget.generated_paths,
-                )
         if outcome.correction_notice is not None:
             summary.correction_notices.append(outcome.correction_notice)
         if (call.name == "tool_search" and call.requested_name == "tool_search"
@@ -979,9 +969,9 @@ class DefaultToolEngine:
                 ))
             for event in duplicate_events:
                 yield event
-        if self._budget.review.needs_flush and context.workspace_dir and not context.is_cancelled():
+        if self._budget.publication_drafts.needs_flush and context.workspace_dir and not context.is_cancelled():
             self._budget.pending_deliverable_guidance.extend(await asyncio.to_thread(
-                self._budget.review.flush, context.workspace_dir, context.messages, self._tools,
+                self._budget.publication_drafts.flush, context.workspace_dir,
             ))
         if summary.repair_guidance:
             self._placeholder_repairs += 1

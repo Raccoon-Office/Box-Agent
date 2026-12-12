@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+import json
 import logging
 from pathlib import Path
+import re
 import time
 from typing import Any
 
@@ -16,7 +18,7 @@ from ...loop_guards import (
     tool_call_budget_message,
     total_tool_call_budget_message,
 )
-from .delivery_review import DeliveryReview
+from .delivery_review import PublicationDrafts
 from .convergence import (
     BLOCKED_DOMAIN_CONSECUTIVE_LIMIT,
     DELIVERABLE_REPAIR_ROUND_LIMIT,
@@ -54,6 +56,28 @@ _RENDER_CHECK_SNIPPETS: tuple[str, ...] = (
 )
 
 
+def _reported_failure(content: str) -> bool:
+    """Recognize explicit failures from render probes even when the process exits zero."""
+    if not isinstance(content, str):
+        return False
+    text = content[:65536].strip()
+    if re.match(
+        r"(?:\w*Error:|Traceback \(most recent call last\)|Cannot (?:read|set) properties of (?:null|undefined)\b)",
+        text,
+    ):
+        return True
+    if not text.startswith(("{", "[")):
+        return False
+    try:
+        report = json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    return any(
+        isinstance(row, dict) and (row.get("ok") is False or row.get("errors") or row.get("issues"))
+        for row in (report if isinstance(report, list) else [report])
+    )
+
+
 @dataclass
 class ToolBudgetState:
     """Track direct and delegated tool budgets for one agent-loop run."""
@@ -80,7 +104,7 @@ class ToolBudgetState:
     preview_rounds: int = 0
     deliverable_convergence_notified: set[str] = field(default_factory=set)
     pending_deliverable_guidance: list[str] = field(default_factory=list)
-    review: DeliveryReview = field(default_factory=DeliveryReview)
+    publication_drafts: PublicationDrafts = field(default_factory=PublicationDrafts)
     last_touched_deliverable: str | None = None
     browser_on_local_url: bool = False
     last_local_browser_url: str | None = None
@@ -176,9 +200,6 @@ class ToolBudgetState:
             if self.deliverable_signatures.get(target) == signature:
                 return
             self.deliverable_signatures[target] = signature
-        if target.lower().endswith((".html", ".htm")) and target not in self.deliverable_verified_since_write:
-            self.review.pending.add(Path(target))
-        self.last_touched_deliverable = target
         if target not in self.deliverable_verified_since_write:
             self.deliverable_verified_since_write[target] = False
             self.deliverable_repair_rounds[target] = 0
@@ -400,6 +421,7 @@ class ToolBudgetState:
     ) -> None:
         """Update post-deliverable QA/repair and external blocked-domain state."""
         self._ensure_workspace_baseline(workspace_dir)
+        self.publication_drafts.observe(tool_name, arguments, result)
         domain, outcome = extract_blocked_external_domain(
             tool_name, arguments, result
         )
@@ -439,15 +461,25 @@ class ToolBudgetState:
             self._record_deliverable_write(target, workspace_dir)
             return
 
-        if self.review.page_error and tool_name in {"bash", "execute_code"}:
-            page = str(self.review.page_error)
-            if page in self.deliverable_verified_since_write:
-                self.deliverable_verified_since_write[page] = False
-            return
-        if not bool(getattr(result, "success", False)):
+        if not self.deliverable_verified_since_write:
             return
 
-        if not self.deliverable_verified_since_write:
+        if tool_name in {"bash", "execute_code"} and allow_render_check:
+            command = str(arguments.get("command") or arguments.get("code") or "").casefold()
+            if any(snippet in command for snippet in _RENDER_CHECK_SNIPPETS):
+                if not getattr(result, "success", False) or _reported_failure(getattr(result, "content", "")):
+                    hints = extract_qa_target_hints(tool_name, arguments)
+                    for path in match_verified_deliverables(
+                        self.deliverable_verified_since_write, hints, allow_fallback=False,
+                    ):
+                        self.deliverable_verified_since_write[path] = False
+                else:
+                    self._mark_deliverables_verified(
+                        tool_name, arguments, workspace_dir=workspace_dir, allow_fallback=False,
+                    )
+                return
+
+        if not bool(getattr(result, "success", False)):
             return
 
         if tool_name == "managed_browser_take_screenshot" and self.browser_on_local_url:
@@ -506,13 +538,3 @@ class ToolBudgetState:
                 tool_name, arguments, workspace_dir=workspace_dir
             )
             return
-
-        if tool_name in {"bash", "execute_code"} and allow_render_check:
-            code_or_cmd = str(
-                arguments.get("command") or arguments.get("code") or ""
-            ).casefold()
-            if any(snippet in code_or_cmd for snippet in _RENDER_CHECK_SNIPPETS):
-                self._mark_deliverables_verified(
-                    tool_name, arguments, workspace_dir=workspace_dir,
-                    allow_fallback=False,
-                )

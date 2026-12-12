@@ -131,3 +131,36 @@ def test_video_check_decodes_frames_and_reports_parameter_mismatches(tmp_path):
     assert contact.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
     row, = json.loads(invoke(tmp_path, MOTION, movie, "--contact", "other.png", "--fps", "20", rc=1))
     assert row["issues"] == ["unexpected frame rate"]
+
+
+@pytest.mark.parametrize("title, header, rows, expected", [
+    ("现金流", ["部门", "收款", "退款", "净额"], [("西区", 135, 35), ("北区", 16, 46)], [100, -30]),
+    ("可用库存", ["库区", "实存", "冻结", "可用"], [("三楼", 60, 10), ("一楼", 45, 45)], [50, 0]),
+])
+def test_independent_group_totals_catch_swapped_adjustments_with_a_balanced_ledger(
+    tmp_path, title, header, rows, expected,
+):
+    from openpyxl import Workbook
+
+    if not (os.getenv("BOX_AGENT_SOFFICE") or shutil.which("soffice")):
+        pytest.skip("requires LibreOffice for independent recalculation")
+    book = Workbook()
+    sheet = book.active
+    sheet.title = title
+    sheet.append(header)
+    for index, row in enumerate(rows, 2):
+        sheet.append([*row, f"=B{index}-C{5-index}"])
+    path = tmp_path / f"{title}.xlsx"
+    book.save(path)
+    check = {row[0]: {"ranges": [[title, f"D{i}"]], "expected": value, "formulas": True}
+             for i, (row, value) in enumerate(zip(rows, expected), 2)}
+    check["全部"] = {"ranges": [[title, "D2:D3"]], "expected": sum(expected), "formulas": True}
+    manifest = tmp_path / "expect.json"
+    manifest.write_text(json.dumps(check))
+    args = [SKILLS / "document-skills/xlsx/scripts/validate_xlsx.py", path, "--expect", manifest]
+    issues = json.loads(invoke(tmp_path, *args, rc=1))["issues"]
+    assert len(issues) == 2 and all(item["code"] == "total_mismatch" for item in issues)
+    for i in (2, 3):
+        sheet[f"D{i}"] = f"=B{i}-C{i}"
+    book.save(path)
+    assert not json.loads(invoke(tmp_path, *args))["issues"]
