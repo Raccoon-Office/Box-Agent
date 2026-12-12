@@ -85,8 +85,8 @@ class _HTMLLinks(HTMLParser):
             kind = (attrs.get("type") or "").strip().lower().split(";", 1)[0]
             if kind in {"", "module", "text/javascript", "application/javascript"}:
                 self.scripts.append(attrs["src"])
-        if tag == "base" and attrs.get("href"):
-            self.base = attrs["href"]
+        if tag == "base" and not self._inert and self.base is None and "href" in attrs:
+            self.base = attrs["href"] or ""
         for key in ("src", "href", "poster", "data", "xlink:href"):
             if attrs.get(key):
                 self.links.append(attrs[key])
@@ -240,6 +240,22 @@ def _streamed_text_links(path: Path, suffix: str) -> tuple[list[str], str | None
             pending = window[cut - context:]
 
 
+def _relative_html_base(href: str, directory: Path) -> Path | None:
+    """Resolve a local document base without assuming a deployment origin."""
+    try:
+        url = urlsplit(href.strip().replace("\\", "/"))
+    except ValueError:
+        return None
+    path = unquote(url.path)
+    if url.scheme or url.netloc or path.startswith(("/", "\\")) or any(c in path for c in "{}<>\x00"):
+        return None
+    # A trailing slash or a dot segment denotes a directory. Otherwise the
+    # last component is a document name, regardless of its extension.
+    if path.rsplit("/", 1)[-1] not in {"", ".", ".."}:
+        path = path.rpartition("/")[0]
+    return directory / path
+
+
 def check_html_scripts(source: Path, target: Path, root: Path) -> None:
     """Check direct relative JS files at the delivery location without executing HTML."""
     if source.stat().st_size > _FULL_PARSE_LIMIT:
@@ -247,13 +263,14 @@ def check_html_scripts(source: Path, target: Path, root: Path) -> None:
     parser = _HTMLLinks()
     parser.feed(source.read_text(encoding="utf-8", errors="replace"))
     parser.close()
-    if parser.base:
-        return  # A document base can refer to a different deployment root.
+    base = _relative_html_base(parser.base or "", target.parent)
+    if base is None:
+        return
     for src in dict.fromkeys(parser.scripts):
         value = src.strip()
         if value.startswith(("/", "\\")) or any(c in value for c in ("{", "}", "<", ">")):
             continue
-        script = _local_path(value, target.parent, root)
+        script = _local_path(value, base, root)
         if script is None or script.suffix.lower() not in {".js", ".mjs"}:
             continue
         if not script.is_relative_to(root) or not script.resolve().is_relative_to(root):
@@ -288,8 +305,10 @@ def local_dependencies(path: Path, root: Path) -> set[Path]:
                 html_base = parser.base
             links.extend(_script_and_markdown_links(text, suffix))
         if html_base:
-            resolved = _local_path(html_base, base, root)
-            if resolved is not None:
+            relative_base = _relative_html_base(html_base, base)
+            if relative_base is not None:
+                base = relative_base
+            elif (resolved := _local_path(html_base, base, root)) is not None:
                 base = resolved if html_base.endswith("/") else resolved.parent
     elif suffix in {".docx", ".xlsx", ".pptx"} and zipfile.is_zipfile(path):
         with zipfile.ZipFile(path) as archive:

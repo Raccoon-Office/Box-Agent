@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from box_agent.artifact_publication import metadata_path, read_metadata, write_metadata
+from box_agent.tools.chat_references import local_dependencies
 from box_agent.tools.publish_artifact_tool import PublishArtifactTool
 from box_agent.tools.engine.artifact_results import _detect_tool_artifacts
 from box_agent.events import ArtifactEvent
@@ -186,7 +187,8 @@ def test_builder_publication_and_unmarked_structured_output_have_distinct_roles(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("staged", [False, True])
-async def test_publish_checks_runtime_script_from_final_directory_before_replacement(tmp_path, staged):
+@pytest.mark.parametrize("base_tag", ["", '<base href="./">'])
+async def test_publish_checks_runtime_script_from_final_directory_before_replacement(tmp_path, staged, base_tag):
     tool = PublishArtifactTool(tmp_path)
     page = tmp_path / "web" / "player.html"
     page.parent.mkdir()
@@ -194,7 +196,7 @@ async def test_publish_checks_runtime_script_from_final_directory_before_replace
     asset = page.parent / "src" / "lib" / "motion library.js"
     asset.parent.mkdir(parents=True)
     asset.write_text("void 0", encoding="utf-8")
-    html = '<script src="./lib/motion%20library.js?v=3#test"></script>'
+    html = base_tag + '<script src="./lib/motion%20library.js?v=3#test"></script>'
     if staged:
         start = (await tool.execute(path="web/player.html", action="begin")).raw_output
         Path(start["staging_path"]).write_text(html, encoding="utf-8")
@@ -217,6 +219,9 @@ async def test_publish_checks_runtime_script_from_final_directory_before_replace
 @pytest.mark.parametrize("markup", [
     '<script src="https://cdn.example/test.js"></script><script src="//cdn.example/lib.js"></script>',
     '<base href="https://cdn.example/"><script src="./lib.js"></script>',
+    '<base href="//cdn.example/"><script src="./lib.js"></script>',
+    '<base href="/app/"><script src="./lib.js"></script>',
+    '<base href="https://cdn.example/"><base href="./"><script src="lib.js"></script>',
     '<script>let example = "<script src=not-a-file.js>";</script><!-- <script src="x.js"> -->',
     '<script type="application/json" src="unused.js"></script><a href="report.js">link</a>',
     '<script src="data:text/javascript,void(0)"></script><script src="/app.js"></script>',
@@ -257,3 +262,31 @@ async def test_no_directory_guess_when_a_copy_is_unrelated_or_not_a_regular_work
     result = await PublishArtifactTool(workspace).execute("summary/readme.txt")
     assert not result.success
     assert result.error == "File is missing or outside the workspace"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("base, expected", [
+    ('<base href="./">', "web/main.js"),
+    ('<base href="./libraries/?rev=2#cdn">', "web/libraries/main.js"),
+    ('<base href="../assets%20dir/index.html">', "assets dir/main.js"),
+    ('<base href="../">', "main.js"),
+    ('<base href="..">', "main.js"),
+    ('<base href="docs">', "web/main.js"),
+    ('<base target="_blank"><base href="js/">', "web/js/main.js"),
+    ('<base href=""><base href="https://cdn.example/">', "web/main.js"),
+    ('<template><base href="https://cdn.example/"></template><base href="static/">', "web/static/main.js"),
+])
+async def test_relative_script_uses_first_active_base_at_delivery(tmp_path, base, expected):
+    page = tmp_path / "web" / "page.html"
+    page.parent.mkdir()
+    page.write_text(base + '<script src="main.js?v=1#load"></script>', encoding="utf-8")
+    tool = PublishArtifactTool(tmp_path)
+    rejected = await tool.execute("web/page.html")
+    assert not rejected.success and expected in rejected.error
+    assert not metadata_path(page).exists()
+
+    script = tmp_path / expected
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text("void 0", encoding="utf-8")
+    assert (await tool.execute("web/page.html")).success
+    assert script in local_dependencies(page, tmp_path)
