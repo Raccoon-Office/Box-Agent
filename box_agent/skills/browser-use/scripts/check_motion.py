@@ -1,10 +1,11 @@
-"""Observe a local, initially paused HTML animation with a range timeline."""
+"""Inspect the movement or proportional bars of a local HTML animation."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import json
+import math
 import os
 from pathlib import Path
 
@@ -89,6 +90,42 @@ def findings(record: dict, expected: list[float] | None = None) -> list[str]:
     return issues
 
 
+def bar_findings(lengths: list[float], values: list[float]) -> list[str]:
+    """Compare measured lengths on a shared zero-based axis, allowing pixel rounding."""
+    if len(values) < 2 or len(values) != len(lengths):
+        return ["请为每个数值选择一根实际色条，顺序与数值一致，排除背景轨道"]
+    if any(not math.isfinite(x) or x < 0 for x in values + lengths) or min(max(lengths), max(values)) <= 0:
+        return ["未取得可比较的非负数值和可见条长，复查取样位置与选择器"]
+    expected = [round(v / max(values) * max(lengths), 2) for v in values]
+    if any(abs(a - b) > max(2, max(lengths) * .01) for a, b in zip(lengths, expected)):
+        return [f"条长比例与数值不符。以最长条为基准，应约为 {expected} 像素。核对顺序并统一换算比例"]
+    return []
+
+
+async def observe_bars(page, args, errors):
+    """Read rendered geometry after a single exposed timeline reaches the hold frame."""
+    result = await page.evaluate("""async ({selector, seconds, vertical}) => {
+        const tracks = Object.values(window.__timelines || {});
+        let at = seconds;
+        if (tracks.length === 1 && typeof tracks[0]?.seek === 'function') {
+            at ??= Math.max(0, tracks[0].duration() - 0.05);
+            tracks[0].pause().seek(at, false);
+        } else if (at !== null) {
+            await new Promise(resolve => setTimeout(resolve, at * 1000));
+        } else throw Error('Specify --at SECONDS for self-playing charts without a single timeline');
+        await document.fonts.ready;
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const bars = Array.from(document.querySelectorAll(selector));
+        const lengths = bars.map(el => {
+            const rect = el.getBoundingClientRect();
+            return +(vertical ? rect.height : rect.width).toFixed(2);
+        });
+        return {at, count:bars.length, lengths:lengths.slice(0, 64)};
+    }""", {"selector": args.bars, "seconds": args.at, "vertical": args.vertical})
+    issues = bar_findings(result["lengths"], args.values) if result["count"] <= 64 else ["匹配项过多，缩小选择范围"]
+    return {**result, "values": args.values, "issues": errors + issues}
+
+
 async def observe(browser, args, width):
     page = await browser.new_page(viewport={"width": width, "height": 844}, offline=True,
                                   service_workers="block", accept_downloads=False)
@@ -105,6 +142,8 @@ async def observe(browser, args, width):
         await page.goto(args.file.resolve().as_uri(), wait_until="domcontentloaded")
         if errors:
             return {"width": width, "issues": errors}
+        if args.bars:
+            return await observe_bars(page, args, errors)
         button = page.get_by_role("button", name=args.play, exact=True)
         await button.wait_for()
         options = {"target": args.target, "slider": args.slider, "timeout": args.timeout * 1000}
@@ -122,6 +161,8 @@ async def run(args):
         chromium = os.getenv("BOX_AGENT_PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH") or None
         browser = await playwright.chromium.launch(executable_path=chromium)
         try:
+            if args.bars:
+                return [await observe(browser, args, 1280)]
             return await asyncio.gather(*(observe(browser, args, width) for width in (1200, 390)))
         finally:
             await browser.close()
@@ -130,12 +171,21 @@ async def run(args):
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", type=Path)
-    parser.add_argument("--target", required=True, help="CSS selector for the moving element")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--target", help="CSS selector for the moving element")
+    mode.add_argument("--bars", help="CSS selector for proportional bars in data order")
+    parser.add_argument("--values", nargs="+", type=float, help="Expected non-negative values in DOM order")
+    parser.add_argument("--vertical", action="store_true", help="Measure heights instead of widths")
+    parser.add_argument("--at", type=float, help="Chart sample time in seconds")
     parser.add_argument("--slider", default='input[type="range"]')
     parser.add_argument("--play", default="播放", help="Accessible name of the play button")
     parser.add_argument("--range", nargs=2, type=float, dest="expected_range", metavar=("MIN", "MAX"))
     parser.add_argument("--timeout", default=30, type=int, choices=range(2, 121), metavar="SECONDS")
     args = parser.parse_args()
+    if args.bars and (not args.values or not 2 <= len(args.values) <= 64):
+        parser.error("--bars requires between 2 and 64 --values")
+    if args.at is not None and not 0 <= args.at <= args.timeout:
+        parser.error("--at must be between zero and --timeout")
     try:
         results = asyncio.run(asyncio.wait_for(run(args), args.timeout + 15))
     except Exception as exc:

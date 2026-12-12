@@ -20,17 +20,15 @@ _RANGE = re.compile(r"(?:进度条|时间轴|时间范围|取值范围|slider|ti
                     r"(\d{1,6}(?:\.\d+)?)(?![\d.])", re.I)
 
 
-def _motion_check(path: Path, skill_tool: Tool | None, request: str) -> str:
-    with path.open("rb") as stream:
-        source = stream.read(512 << 10).lower()
-    if not (re.search(rb"<input\b[^>]*\btype\s*=\s*['\"]?range\b", source)
-            and (b"requestanimationframe" in source or b"animation:" in source or b"gsap." in source)):
-        return ""
-    if not isinstance(skill_tool, GetSkillTool) or skill_tool.check_access("browser-use") is not None:
-        return ""
-    script = skill_tool.skill_loader.get_trusted_skill_resource("browser-use", "scripts/check_motion.py")
-    if not script:
-        return ""
+def _bar_values(request: str) -> list[str]:
+    if not (re.search(r"动效|动画|视频|短片|mp4|animation|video", request, re.I)
+            and re.search(r"条形|条状图|柱状|柱形|bar (?:chart|graph)", request, re.I)):
+        return []
+    values = re.findall(r"(?<![+−.\d-])(\d{1,3}(?:\.\d{1,5})?)\s*[%％]", request)
+    return values if 2 <= len(values) <= 16 else []
+
+
+def _motion_check(script: Path, request: str) -> str:
     ranges = set(_RANGE.findall(request))
     bounds = ""
     if len(ranges) == 1:
@@ -56,11 +54,19 @@ class DeliveryReview:
         self.pending: set[Path] = set()
         self.notified: set[Path] = set()
         self.motion_plan_sent = False
+        self.bar_check_sent = False
 
     def motion_plan(self, messages: Sequence[Message]) -> str:
         if self.motion_plan_sent:
             return ""
         request = _latest_user_text(messages)[:16384].lower()
+        if _bar_values(request):
+            self.motion_plan_sent = True
+            return (
+                "若采用条形或柱形动效，标签、数字和图形共用一组数据。各条从零起按同一比例绘制，"
+                "百分比的条长可统一用轨道长度乘以数值再除以100，不要把累计位置当作单条长度。"
+                "导出前测量最终画面中各条长度，逐项对照占比，检查排序和倍数。"
+            )
         if ("html" not in request or not re.search("动画|animation", request)
                 or not re.search("进度条|时间轴|timeline|slider|range", request)):
             return ""
@@ -70,6 +76,31 @@ class DeliveryReview:
             "沿线移动可从同一条 SVG 路径按弧长取点，各阶段和终点共用路径，"
             "在画布内预留运动主体的宽高。先写最小完整版本。"
             "本地实播优先用现有托管浏览器环境，无需预先安装或搜索其他浏览器。"
+        )
+
+    def _html_check(self, path: Path, skill_tool: Tool | None, request: str) -> str:
+        with path.open("rb") as stream:
+            source = stream.read(512 << 10).lower()
+        if not any(marker in source for marker in (b"requestanimationframe", b"animation:", b"gsap.")):
+            return ""
+        interactive = re.search(rb"<input\b[^>]*\btype\s*=\s*['\"]?range\b", source)
+        values = [] if interactive or self.bar_check_sent else _bar_values(request)
+        if not (interactive or values):
+            return ""
+        if not isinstance(skill_tool, GetSkillTool) or skill_tool.check_access("browser-use") is not None:
+            return ""
+        script = skill_tool.skill_loader.get_trusted_skill_resource("browser-use", "scripts/check_motion.py")
+        if not script:
+            return ""
+        if interactive:
+            self.notified.add(path)
+            return _motion_check(script, request)
+        self.bar_check_sent = True
+        return (
+            "若此动画使用从零起的等比例条形图，请在渲染前用托管 Python 测成形后的色条，排除背景轨道。"
+            f'用 "$BOX_AGENT_PYTHON" "{script}" HTML路径 --bars "色条CSS选择器" --values {" ".join(values)}。'
+            "按页面元素顺序核对参数，仅传各条对应的数值。竖柱加 --vertical。单一 __timelines 时间轴默认取末段，"
+            "自动播放的页面用 --at 指定稳定时刻的秒数。核对 issues 和最终视频条长，文字正确也要核对图形。"
         )
 
     def observe(
@@ -112,7 +143,7 @@ class DeliveryReview:
                 if path.suffix.lower() in {".htm", ".html"}:
                     if "bash" not in tools or path.stem.endswith((".fragment", ".src")):
                         continue
-                    feedback = _motion_check(path, tools.get("get_skill"), request)
+                    feedback = self._html_check(path, tools.get("get_skill"), request)
                 else:
                     self.presentation.source(request)
                     if path.name == "outline.md" and not (
@@ -120,8 +151,9 @@ class DeliveryReview:
                     ):
                         continue
                     feedback = self.presentation.check(path)
+                    if feedback:
+                        self.notified.add(path)
                 if feedback:
-                    self.notified.add(path)
                     hints.append(feedback)
             except Exception as exc:
                 logging.getLogger(__name__).debug("Delivery review unavailable: %s", type(exc).__name__)

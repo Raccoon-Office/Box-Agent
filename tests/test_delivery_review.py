@@ -126,3 +126,41 @@ def test_subtraction_in_markdown_list_still_gets_recomputed(tmp_path):
     outline = tmp_path / "outline.md"
     outline.write_text("计算依据如下。\n- 82 − 19 = 62件")
     assert "63" in PresentationReview().check(outline)
+
+
+def test_bar_length_check_rejects_reversed_and_distorted_scales():
+    check = runpy.run_path(str(SKILLS / "browser-use/scripts/check_motion.py"))["bar_findings"]
+    assert not check([224, 56, 0], [80, 20, 0])
+    assert not check([110.4, 220], [10, 20])
+    assert "比例" in check([54, 90, 200], [60, 30, 10])[0]
+    assert "比例" in check([300, 249, 100], [60, 30, 10])[0]
+    assert check([300, 0], [10, 0, 0])
+    assert check([0, 0], [35, 65])
+    assert check([1, 2], [2, float("nan")])
+
+
+def test_animated_bar_guidance_uses_only_supplied_values_and_enabled_tools(tmp_path):
+    from box_agent.schema import Message
+
+    loader = SkillLoader(sources=[(SKILLS, "builtin")])
+    loader.discover_skills()
+    request = [Message(role="user", content="制作动效短片，条形图依次显示 24%、60%、16%。")]
+    review = DeliveryReview()
+    assert not review.motion_plan([Message(role="user", content="制作视频，文字占比 20% 和 30%。")])
+    assert "同一比例" in review.motion_plan(request)
+    assert not review.motion_plan(request)
+    html = tmp_path / "clip.html"
+    html.write_text("<script>gsap.timeline({paused:true})</script>")
+    enabled = {"bash": object(), "get_skill": GetSkillTool(loader)}
+    disabled = {"bash": object(), "get_skill": GetSkillTool(loader, allowed_skill_names=frozenset())}
+    for tools in [disabled, {"get_skill": enabled["get_skill"]}]:
+        review.pending.add(html)
+        assert not review.flush(str(tmp_path), request, tools)
+    review.pending.add(html)
+    hint, = review.flush(str(tmp_path), request, enabled)
+    assert "check_motion.py" in hint and "--values 24 60 16" in hint
+    assert "--bars" in hint and html not in review.notified
+    wrapper = tmp_path / "wrapper.html"
+    wrapper.write_text(html.read_text())
+    review.pending.add(wrapper)
+    assert not review.flush(str(tmp_path), request, enabled)

@@ -54,6 +54,8 @@ For authored interactive HTML, use one time source for rendering, seeking and co
 
 For your own local, offline animation with a range timeline, the bundled `scripts/check_motion.py` can sample actual motion with managed Chromium. Run it with the managed Python, the final HTML path, `--target` and `--slider` CSS selectors, and `--play` with the accessible button name. Pass `--range MIN MAX` in the user's stated units when specified. Use the largest frame displacement and its two positions to inspect jumps including the last frame. A reported discontinuity needs review against the intended motion. This check does not cover other controls.
 
+For animated bars sharing a zero baseline, use `--bars "CSS selector" --values N N ...` in place of `--target`. Supply data in element order. Use `--vertical` for columns. A single exposed GSAP timeline is sampled near the end. For autoplay, specify `--at SECONDS`. Compare the measured widths or heights with the data, then check the exported frame.
+
 After a failure, check the outcome in the selected channel. Switch only as permitted by Web Access Routing, respecting explicit choices, state dependencies and access restrictions. Start with fresh tabs and refs in the new channel.
 Stop before the final action whenever the user owns it, in either namespace. Review or personal submission alone does not select the user's browser. Sending, purchasing, publishing, deleting and submitting retain their confirmation requirements.
 The parent may explicitly delegate available `managed_browser_*` tools to a
