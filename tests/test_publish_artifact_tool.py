@@ -226,3 +226,34 @@ async def test_publish_checks_runtime_script_from_final_directory_before_replace
 async def test_publish_does_not_require_remote_or_non_runtime_links(tmp_path, markup):
     (tmp_path / "main.html").write_text(markup, encoding="utf-8")
     assert (await PublishArtifactTool(tmp_path).execute("main.html")).success
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["发票/华北/发票/华北/清单.csv", "发票/华北/华北/清单.csv", "清单.csv"])
+async def test_missing_publication_names_the_confirmed_copy_but_preserves_the_destination(tmp_path, source):
+    original = tmp_path / source
+    original.parent.mkdir(parents=True, exist_ok=True)
+    original.write_bytes(b"unchanged")
+    target = "发票/华北/清单.csv"
+    result = await PublishArtifactTool(tmp_path).execute(target)
+    assert not result.success
+    assert "File is missing" in result.error and source in result.error
+    assert f"工作区根目录下的 {target}" in result.error
+    assert not (tmp_path / target).exists()
+    assert original.read_bytes() == b"unchanged"
+    assert not metadata_path(original).exists()
+
+
+@pytest.mark.asyncio
+async def test_no_directory_guess_when_a_copy_is_unrelated_or_not_a_regular_workspace_file(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    other = workspace / "notes" / "readme.txt"
+    other.parent.mkdir()
+    other.write_text("different report")
+    (workspace / "summary").mkdir()
+    (workspace / "summary" / "summary").symlink_to(tmp_path, target_is_directory=True)
+    (tmp_path / "readme.txt").write_text("outside")
+    result = await PublishArtifactTool(workspace).execute("summary/readme.txt")
+    assert not result.success
+    assert result.error == "File is missing or outside the workspace"

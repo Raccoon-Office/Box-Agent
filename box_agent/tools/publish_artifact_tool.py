@@ -82,6 +82,25 @@ class PublishArtifactTool(Tool):
         except (OSError, RuntimeError, ValueError):
             return None
 
+    def _missing_path_error(self, path: str) -> str:
+        """Diagnose a repeated or dropped working directory without selecting a substitute."""
+        message = "File is missing or outside the workspace"
+        try:
+            relative = self._target(path).relative_to(self.workspace_dir)
+        except (OSError, RuntimeError, ValueError):
+            return message
+        parent = relative.parent
+        if not parent.parts or (self.workspace_dir / relative).exists():
+            return message
+        # A builder may run under the destination directory, while publication
+        # always resolves from the workspace. Never search unrelated directories.
+        for candidate in dict.fromkeys((parent / relative, parent / parent.name / relative.name, Path(relative.name))):
+            if self._file(str(candidate)) == self.workspace_dir / candidate:
+                return (f"{message}. 目标是工作区根目录下的 {relative.as_posix()}，"
+                        f"在 {candidate.as_posix()} 找到同名文件。发布路径不随脚本切换目录。"
+                        "请核实是否为本次产物，若是，保留原件和相对依赖，复制到指定位置后重新验证并按原路径发布。")
+        return message
+
     def _target(self, path: str | None) -> Path:
         if not path or not path.strip():
             raise ValueError("A non-empty final path is required")
@@ -197,7 +216,8 @@ class PublishArtifactTool(Tool):
                 raise ValueError("Unknown artifact action")
             file = self._file(path or "")
             if file is None:
-                return ToolResult(success=False, error="File is missing or outside the workspace")
+                message = await asyncio.to_thread(self._missing_path_error, path or "")
+                return ToolResult(success=False, error=message)
             if file.suffix.lower() in {".htm", ".html"}:
                 await asyncio.to_thread(check_html_scripts, file, file, self.workspace_dir)
                 check_tool_cancellation()
