@@ -393,7 +393,18 @@ def _is_unrequested_ellipsis(response: LLMResponse, messages: list[Message]) -> 
     ):
         return False
     user_text = _latest_user_text(messages).lower()
-    return not any(mark in user_text for mark in ("…", "...", "省略号", "ellipsis"))
+    if any(mark in user_text for mark in ("…", "...", "省略号", "ellipsis")):
+        return False
+    # A complete line of the preceding tool result can itself be the answer.
+    # Allow the line-number prefix used by file reads, but not trailing prose.
+    literal = re.escape(response.content.strip())
+    line = re.compile(rf"^[ \t]*(?:\d+\|[ \t]*)?{literal}[ \t]*\r?$", re.M)
+    for message in reversed(messages):
+        if message.role == "assistant" or _is_real_user_message(message):
+            break
+        if message.role == "tool" and line.search(_message_text(message.content)):
+            return False
+    return True
 
 
 def _should_emit_plan_start(

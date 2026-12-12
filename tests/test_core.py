@@ -3734,6 +3734,47 @@ async def test_short_or_requested_answers_do_not_trigger_recovery(question, answ
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("line", ["...", "…", "……"])
+async def test_literal_line_from_a_tool_is_returned_once_without_retry(tmp_path, line):
+    (tmp_path / "source.yaml").write_text(f"---\nstate: ready\n{line}\n", encoding="utf-8")
+    read = ToolCall(id="read", type="function",
+                    function=FunctionCall(name="read_file", arguments={"path": "source.yaml"}))
+    llm = CapturingStreamLLM([
+        LLMResponse(content="", tool_calls=[read], finish_reason="tool"),
+        LLMResponse(content=line, finish_reason="stop"),
+        LLMResponse(content="", finish_reason="stop"),
+    ])
+    events = await collect(run_agent_loop(
+        llm=llm, messages=[Message(role="user", content="读取 source.yaml，原样返回文件最后一行。")],
+        tools={"read_file": ReadTool(str(tmp_path))}, workspace_dir=str(tmp_path), max_steps=4,
+    ))
+    assert any(isinstance(e, ToolCallResult) and e.success and line in e.content for e in events)
+    assert len(llm.message_calls) == 2
+    assert not any(isinstance(e, InjectedMessageEvent) for e in events)
+    assert "".join(e.content for e in events if isinstance(e, ContentEvent)) == line
+    assert [(e.stop_reason, e.final_content) for e in events if isinstance(e, DoneEvent)] == [
+        (StopReason.END_TURN, line),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_unrelated_ellipsis_in_previous_output_does_not_disable_recovery():
+    first = _echo_tool_calls(1)
+    first[0].function.arguments["text"] = "previous\n..."
+    last = ToolCall(id="last", type="function",
+                    function=FunctionCall(name="echo", arguments={"text": "running..."}))
+    llm = CapturingStreamLLM([
+        LLMResponse(content="", tool_calls=first, finish_reason="tool"),
+        LLMResponse(content="", tool_calls=[last], finish_reason="tool"),
+        LLMResponse(content="...", finish_reason="stop"),
+        LLMResponse(content="Finished", finish_reason="stop"),
+    ])
+    events = await collect(run_agent_loop(llm=llm, messages=_msgs(), tools={"echo": EchoTool()}, max_steps=5))
+    assert sum(isinstance(e, InjectedMessageEvent) for e in events) == 1
+    assert [e.final_content for e in events if isinstance(e, DoneEvent)] == ["Finished"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("text", ["...more", "…然后完成", ".", ".."])
 async def test_post_tool_stream_preserves_split_prefix_once(text):
     class SplitReply(MockLLM):
