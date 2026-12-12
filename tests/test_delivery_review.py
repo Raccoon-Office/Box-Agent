@@ -160,7 +160,7 @@ def test_animated_bar_guidance_uses_only_supplied_values_and_enabled_tools(tmp_p
     review.pending.add(html)
     hint, = review.flush(str(tmp_path), request, enabled)
     assert "check_motion.py" in hint and "--values 24 60 16" in hint
-    assert "--bars" in hint and "--axis" in hint and html not in review.notified
+    assert "--bars" in hint and "--axis" in hint and "--tracks" in hint and html not in review.notified
     wrapper = tmp_path / "wrapper.html"
     wrapper.write_text(html.read_text())
     review.pending.add(wrapper)
@@ -213,3 +213,136 @@ def test_playback_distinguishes_scrolling_from_motion_and_sweeps_inputs():
     assert play["maxMove"] == 2 and play["outside"] == 0
     assert sweep["sweep"] and sweep["frames"] == 3 and sweep["last"] == 2
     assert sweep["maxMove"] == 90 and len(sweep["spikes"]) == 2
+
+
+@pytest.mark.parametrize("expr", [
+    "(sales['when'] - offset).dt.tz_convert('America/New_York')",
+    "(offset + reading).astimezone(dest)",
+    "(values + pd.to_timedelta(3, unit='h')).dt.tz_convert(dest)",
+    "(value + datetime.timedelta(hours=5, minutes=30)).astimezone(tz=zone)",
+    "(logs.dt.tz_convert(local) + pd.Timedelta(minutes=45)).dt.date",
+])
+def test_time_review_locates_manual_offset_combined_with_timezone_conversion(expr):
+    from box_agent.tools.engine.time_review import time_shift_line
+
+    assert time_shift_line("offset = pd.Timedelta(hours=5)\nlocal = " + expr) == 2
+
+
+@pytest.mark.parametrize("code", [
+    "span = pd.Timedelta(hours=4)\nlocal = t.dt.tz_convert(zone)\nend = t + span",
+    "local = (stamp + timedelta(days=30)).astimezone(zone)",
+    "end = (t + pd.Timedelta(hours=48)).dt.tz_convert(zone)",
+    "end = (t + pd.Timedelta(hours=0)).dt.tz_convert(zone)",
+    "end = (t + pd.to_timedelta(48, unit='h')).dt.tz_convert(zone)",
+    "offset = timedelta(hours=4)\noffset = 0\nx = (a + offset).astimezone(tz)",
+    "print('t.tz_convert(zone) + timedelta(hours=5)')",
+    "x = t.dt.tz_localize('UTC').dt.tz_convert(zone)",
+    "(a + pd.Timedelta(hours=4)).dt.tz_convert(",
+])
+def test_time_review_skips_unrelated_durations_and_incomplete_cells(code):
+    from box_agent.tools.engine.time_review import time_shift_line
+
+    assert time_shift_line(code) is None
+
+
+def test_time_review_follows_a_local_shift_variable_until_reassignment():
+    from box_agent.tools.engine.time_review import time_shift_line
+
+    code = "shift = timedelta(hours=-4)\nwall = source + shift\n"
+    assert time_shift_line(code + "local = wall.astimezone(zone)") == 3
+    assert time_shift_line(code + "wall = source\nlocal = wall.astimezone(zone)") is None
+
+
+def test_dates_retain_source_spelling_without_mistaking_ratios_or_page_numbers(tmp_path):
+    review = PresentationReview()
+    review.source("计划 3月7日启动，11 月 18 日验收，成品 7/25 入库。")
+    outline = tmp_path / "outline.md"
+    outline.write_text("第 3/7 页。完成 7/25。验收 11月18日。比例 3/7。")
+    assert not review.check(outline)
+    outline.write_text("03/07 启动，11/18 验收。")
+    hint = review.check(outline)
+    assert "3月7日" in hint and "11月18日" in hint
+    outline.write_text("3月7日启动，11月18日验收。")
+    assert not review.check(outline)
+
+
+def test_date_preference_is_advisory_and_respects_explicit_user_format(tmp_path):
+    from box_agent.schema import Message
+
+    review = DeliveryReview()
+    review.presentation.source("4月19日开始。")
+    deck = tmp_path / "rollout.pptx"
+    with ZipFile(deck, "w") as z:
+        z.writestr("ppt/slides/slide2.xml", "<s><p><t>4/</t><t>19 启动</t></p></s>")
+    review.pending.add(deck)
+    assert not review.flush(str(tmp_path), [Message(role="user", content="日期统一使用 MM/DD")], {})
+    review.pending.add(deck)
+    hint, = review.flush(str(tmp_path), [], {})
+    assert "第2页" in hint and "4月19日" in hint
+
+
+def test_chart_tracks_check_origins_extent_and_scale_independently_of_colored_bars():
+    check = runpy.run_path(str(SKILLS / "browser-use/scripts/check_motion.py"))["track_findings"]
+    axis = {"zero": 70, "size": 400}
+    tracks = [{"zero": 70, "size": 400}, {"zero": 70, "size": 400}]
+    assert check(tracks, [70, 70], [80, 320], [20, 80], axis) == []
+    assert check(tracks, [70, 70], [80, 320], [20, 80], None) == []
+    assert "起点" in check([{"zero": 115, "size": 400}] * 2, [70, 70], [80, 320], [20, 80], axis)[0]
+    assert "长度" in check([tracks[0], {"zero": 70, "size": 320}], [70, 70], [80, 320], [20, 80], axis)[0]
+    assert "选择器" in check(tracks[:1], [70, 70], [80, 320], [20, 80], None)[0]
+
+
+def test_local_spike_uses_adjacent_speeds_only_for_real_playback():
+    import json
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("The motion observer requires a JavaScript runtime")
+    script = runpy.run_path(str(SKILLS / "browser-use/scripts/check_motion.py"))
+    harness = """
+    const bar = {type:'range',min:'0',max:'4',valueAsNumber:0};
+    let now, x, index, frames;
+    const scene = {getBoundingClientRect:()=>({x:0,y:0,left:0,top:0,right:1000,bottom:200,width:1000})};
+    const item = {getAttribute:()=>'',closest:()=>scene,getBoundingClientRect:()=>({
+      x,y:10,left:x,top:10,right:x+10,bottom:20,width:10,height:10
+    })};
+    globalThis.window = {addEventListener(){}, removeEventListener(){}};
+    globalThis.document = {querySelector:s=>s==='bar'?bar:item};
+    globalThis.requestAnimationFrame = cb=>queueMicrotask(()=>{
+      const [dt,dx]=frames[index] || [16,0];
+      x+=dx; now+=dt; bar.valueAsNumber=Math.min(4,index++);
+      cb(now);
+    });
+    async function play(ms,step) {
+      x=30; index=0; now=0; bar.valueAsNumber=0;
+      frames=[[8,0],[8,1],[ms,step],[8,1],[8,1]];
+      return await observe({target:'object',slider:'bar',timeout:1000,sweep:false});
+    }
+    (async()=>console.log(JSON.stringify([await play(8,18),await play(120,15),await play(8,1)])))();
+    """
+    raw = subprocess.check_output([node, "-e", "const observe=" + script["_OBSERVE"] + ";\n" + harness],
+                                  text=True)
+    jump, delayed, smooth = json.loads(raw)
+    assert "局部" in script["findings"](jump)[0]
+    assert not script["findings"](delayed) and not script["findings"](smooth)
+
+
+@pytest.mark.parametrize("action", ["abort", "commit"])
+def test_finished_transaction_no_longer_scans_its_temp_file(tmp_path, action):
+    from box_agent.artifact_publication import STAGING_DIRECTORY
+
+    review = DeliveryReview()
+    draft = tmp_path / STAGING_DIRECTORY / "unit" / "demo.html"
+    draft.parent.mkdir(parents=True)
+    draft.write_text("<input type=range><script>requestAnimationFrame(draw)</script>")
+
+    def observe(name, arguments, raw):
+        review.observe(SimpleNamespace(name=name, arguments=arguments), SimpleNamespace(raw_output=raw),
+                       "", str(tmp_path), set())
+
+    observe("publish_artifact", {"action": "begin"}, {"write_id": "draft", "staging_path": str(draft)})
+    observe("publish_artifact", {"action": action, "write_id": "draft"}, {})
+    observe("bash", {}, {})
+    assert not review.needs_flush and not review.drafts

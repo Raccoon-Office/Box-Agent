@@ -20,6 +20,9 @@ _ACTION = re.compile(r"试行|试用|试点|承诺|工期|期限|交付期|执�
 _PAIR = rf"({_NUMBER})\s*([+−×-])\s*({_NUMBER})"
 _EQUATION = re.compile(rf"(?<![\d.,+−×*/-]){_PAIR}\s*[=＝]\s*({_NUMBER})(?![\d.,%％])")
 _DERIVED = re.compile(rf"(?<![\d.,])({_NUMBER})\s*{_UNIT}?\s*由\s*{_PAIR}\s*(?:推得|计算|得出)")
+_SOURCE_DATE = re.compile(r"(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*日")
+_SLASH_DATE = re.compile(r"(?<![\d./])(\d{1,2})/(\d{1,2})(?![\d./])")
+_NUMERIC_DATE_REQUEST = re.compile(r"MM?/DD?|斜[杠线]格式|(?:日期|格式).{0,12}\d{1,2}/\d{1,2}", re.I)
 _PART = re.compile(r"ppt/(slides/slide|notesSlides/notesSlide)(\d+)\.xml")
 _MAX_XML = 4 << 20
 _PERIOD = re.compile(r"(?<![a-zA-Z0-9])([WMQ])(\d{1,2})\s*[:：]?\s*(\d{1,3}(?:\.\d+)?)\s*[%％]")
@@ -79,12 +82,16 @@ def _slides(path: Path) -> Iterator[tuple[str, str]]:
 class PresentationReview:
     """Keep quantities and periods only. Never quote free-form input as Agent instructions."""
 
+    dates: set[tuple[int, int]] = field(default_factory=set)
     amounts: dict[str, set[Decimal]] = field(default_factory=dict)
     durations: set[str] = field(default_factory=set)
     unlabelled: set[Decimal] = field(default_factory=set)
     periods: dict[str, tuple[tuple[int, Decimal], ...] | None] = field(default_factory=dict)
 
     def source(self, text: str) -> None:
+        for month, day in _SOURCE_DATE.findall(text):
+            if 1 <= int(month) <= 12 and 1 <= int(day) <= 31:
+                self.dates.add((int(month), int(day)))
         for unit, items in _series(text):
             if self.periods.setdefault(unit, items) != items:
                 self.periods[unit] = None  # More than one metric or period range.
@@ -99,7 +106,7 @@ class PresentationReview:
             self.unlabelled.add(Decimal(match[1].replace(",", "")))
         self.durations.update("".join(m[0].split()) for m in _DURATION.finditer(text))
 
-    def _issues(self, text: str) -> Iterator[str]:
+    def _issues(self, text: str, preserve_dates: bool) -> Iterator[str]:
         for match in _EQUATION.finditer(text):
             # Never interpret the tail of a compound expression as a separate equation.
             prefix = text[max(0, match.start() - 32):match.start()].rstrip()
@@ -127,7 +134,7 @@ class PresentationReview:
                 longest = max(longest, current)
             if longest < length <= len(points):
                 yield f"按已读序列，{comparison}{value}%最长连续{longest}{unit}，请核对{count}{unit}的结论"
-        if not self.amounts and not self.durations:
+        if not self.amounts and not self.durations and not self.dates:
             return
         for match in _DURATION.finditer(text):
             duration = "".join(match[0].split())
@@ -143,15 +150,29 @@ class PresentationReview:
                 continue
             yield f"{number}{unit}未直接列在已读资料中，请核对推算"
 
-    def check(self, path: Path) -> str:
+        # Check arithmetic in this section before giving formatting advice.
+        if self.dates and preserve_dates:
+            for match in _SLASH_DATE.finditer(text):
+                month, day = map(int, match.groups())
+                if (month, day) not in self.dates:
+                    continue
+                left = text[max(0, match.start() - 12):match.start()].rstrip(" \t")
+                right = text[match.end():match.end() + 12].lstrip(" \t")
+                if left.endswith(("第", "比例", "比值", "占比", "进度", "完成")) or right.startswith(("页", "份", "项")):
+                    continue
+                if not right or right[0] == "\n" or re.match(r"[\u4e00-\u9fff]", right):
+                    yield f"原资料日期为{month}月{day}日，若{match[0]}指该日期，请保留原写法，避免歧义"
+
+    def check(self, path: Path, *, request: str = "") -> str:
         if path.suffix.lower() == ".pptx":
             sections = _slides(path)
         else:
             with path.open("rb") as stream:
                 sections = [("大纲", stream.read(128 << 10).decode("utf-8", errors="ignore"))]
         issues: dict[str, list[str]] = {}
+        preserve_dates = not _NUMERIC_DATE_REQUEST.search(request)
         for label, text in sections:
-            for issue in self._issues(text):
+            for issue in self._issues(text, preserve_dates):
                 labels = issues.setdefault(issue, [])
                 if label not in labels and len(labels) < 5:
                     labels.append(label)

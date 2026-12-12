@@ -18,7 +18,7 @@ _OBSERVE = """
   const scene = item.closest('svg');
   const start = performance.now(), end = Number(bar.max || 100);
   let prev, finish, frames = 0, distance = 0, maxMove = 0, jump, outside = 0;
-  let firstOutside, invalidTransform;
+  let firstOutside, invalidTransform, priorStep, priorSpeed, localJump;
   const min = Number(bar.min || 0);
   if (sweep) {
     bar.valueAsNumber = min;
@@ -53,6 +53,16 @@ _OBSERVE = """
       if (prev) {
         const move = Math.hypot(pos[1]-prev.pos[1], pos[2]-prev.pos[2]);
         distance += move;
+        // Compare three real frame intervals. A longer interval alone is not a discontinuity.
+        const ms = now - prev.now;
+        const speed = ms > 0 && ms <= 50 ? move / ms : undefined;
+        if (!sweep && speed !== undefined && priorSpeed !== undefined && priorStep?.speed !== undefined &&
+            priorStep.px > Math.max(5, (box?.width ?? innerWidth) * .008, localJump?.px ?? 0) &&
+            priorStep.speed > 8 * Math.max(speed, priorSpeed)) {
+          localJump = {from:priorStep.from, to:prev.pos, px:+priorStep.px.toFixed(2)};
+        }
+        priorSpeed = priorStep?.speed;
+        priorStep = {from:prev.pos, px:move, speed};
         if (move > Math.max(14, (box?.width ?? innerWidth) * .03)) {
           spikes.push({from:prev.pos, to:pos, ms:Math.round(now-prev.now), px:+move.toFixed(2)});
           spikes.sort((a, b) => b.px - a.px);
@@ -70,7 +80,7 @@ _OBSERVE = """
         window.removeEventListener('error', onError);
         window.removeEventListener('unhandledrejection', onError);
         resolve({frames, first, min, last:t, end, distance:Math.round(distance), sweep, spikes,
-                 maxMove:+maxMove.toFixed(2), jump, outside:scene ? outside : null,
+                 maxMove:+maxMove.toFixed(2), jump, localJump, outside:scene ? outside : null,
                  firstOutside, invalidTransform, sceneWidth:box?.width ?? innerWidth});
       } else {
         if (sweep) {
@@ -110,6 +120,8 @@ def findings(record: dict, expected: list[float] | None = None) -> list[str]:
         else:
             issues.append("相邻帧疑似跳变，核对 jump 和 spikes。前段终点须等于后段起点。"
                           "对比时间点两侧实际坐标，若坐标突变优先修复位置函数，不要改检测阈值或无关样式")
+    elif record.get("localJump"):
+        issues.append("检测到局部速度突增，核对 localJump 前后坐标。连续运动应使用连续缓动函数，避免在中段直接切换线性和缓动值")
     return issues
 
 
@@ -139,9 +151,26 @@ def axis_findings(axis: dict, origins: list[float], lengths: list[float], values
     return issues
 
 
+def track_findings(tracks: list[dict], origins: list[float], lengths: list[float],
+                   values: list[float], axis: dict | None) -> list[str]:
+    """A selected background represents the full range, even behind the fill."""
+    if not tracks or not (len(tracks) == len(origins) == len(lengths) == len(values)):
+        return ["背景轨道与色条数量不同。核对选择器与顺序"]
+    span = axis or tracks[0]
+    tolerance = max(2, span["size"] * .01)
+    issues = []
+    if any(abs(track["zero"] - start) > tolerance for track, start in zip(tracks, origins)):
+        issues.append("背景轨道与色条起点错位。检查嵌套容器是否重复计算偏移")
+    if any(track["size"] <= 0 or abs(track["size"] - span["size"]) > tolerance for track in tracks):
+        issues.append("背景轨道长度与全量程不符")
+    if not axis:
+        issues.extend(axis_findings(span, origins, lengths, values))
+    return issues
+
+
 async def observe_bars(page, args, errors):
     """Read rendered geometry after a single exposed timeline reaches the hold frame."""
-    result = await page.evaluate("""async ({selector, seconds, vertical, axis}) => {
+    result = await page.evaluate("""async ({selector, seconds, vertical, axis, backgrounds}) => {
         const tracks = Object.values(window.__timelines || {});
         let at = seconds;
         if (tracks.length === 1 && typeof tracks[0]?.seek === 'function') {
@@ -153,26 +182,30 @@ async def observe_bars(page, args, errors):
         await document.fonts.ready;
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         const bars = Array.from(document.querySelectorAll(selector));
-        const lengths = bars.map(el => {
-            const rect = el.getBoundingClientRect();
-            return +(vertical ? rect.height : rect.width).toFixed(2);
-        });
-        const data = {at, count:bars.length, lengths:lengths.slice(0, 64)};
+        const span = el => {
+            const r = el.getBoundingClientRect();
+            return vertical ? {zero:r.bottom, size:r.height} : {zero:r.left, size:r.width};
+        };
+        const fills = bars.slice(0, 64).map(span);
+        const data = {at, count:bars.length, lengths:fills.map(b=>+b.size.toFixed(2))};
+        if (axis || backgrounds) data.origins = fills.map(b=>b.zero);
+        if (backgrounds) {
+            data.tracks = Array.from(document.querySelectorAll(backgrounds)).slice(0, 65).map(span);
+        }
         if (axis) {
             const axes = document.querySelectorAll(axis);
             if (axes.length !== 1) throw Error('Select exactly one 0% to 100% axis');
-            const r = axes[0].getBoundingClientRect();
-            data.axis = vertical ? {zero:r.bottom, size:r.height} : {zero:r.left, size:r.width};
-            data.origins = bars.slice(0, 64).map(el => {
-                const b = el.getBoundingClientRect();
-                return vertical ? b.bottom : b.left;
-            });
+            data.axis = span(axes[0]);
         }
         return data;
-    }""", {"selector": args.bars, "seconds": args.at, "vertical": args.vertical, "axis": args.axis})
+    }""", {"selector": args.bars, "seconds": args.at, "vertical": args.vertical,
+          "axis": args.axis, "backgrounds": args.tracks})
     issues = bar_findings(result["lengths"], args.values) if result["count"] <= 64 else ["匹配项过多，缩小选择范围"]
     if args.axis:
         issues.extend(axis_findings(result["axis"], result["origins"], result["lengths"], args.values))
+    if args.tracks:
+        issues.extend(track_findings(result["tracks"], result["origins"], result["lengths"],
+                                     args.values, result.get("axis")))
     return {**result, "values": args.values, "issues": errors + issues}
 
 
@@ -229,6 +262,7 @@ def main() -> int:
     mode.add_argument("--bars", help="CSS selector for proportional bars in data order")
     parser.add_argument("--values", nargs="+", type=float, help="Expected non-negative values in DOM order")
     parser.add_argument("--axis", help="Selector for the exact 0% to 100% axis span of a bar chart")
+    parser.add_argument("--tracks", help="Selector for each full 0% to 100% background in bar order")
     parser.add_argument("--sweep", action="store_true", help="Quick slider diagnostic only, not real playback")
     parser.add_argument("--vertical", action="store_true", help="Measure heights instead of widths")
     parser.add_argument("--at", type=float, help="Chart sample time in seconds")
@@ -237,8 +271,8 @@ def main() -> int:
     parser.add_argument("--range", nargs=2, type=float, dest="expected_range", metavar=("MIN", "MAX"))
     parser.add_argument("--timeout", default=30, type=int, choices=range(2, 121), metavar="SECONDS")
     args = parser.parse_args()
-    if (args.sweep and not args.target) or (args.axis and not args.bars):
-        parser.error("--sweep requires --target and --axis requires --bars")
+    if (args.sweep and not args.target) or ((args.axis or args.tracks) and not args.bars):
+        parser.error("--sweep requires --target. Use --axis and --tracks only with --bars.")
     if args.bars and (not args.values or not 2 <= len(args.values) <= 64):
         parser.error("--bars requires between 2 and 64 --values")
     if args.at is not None and not 0 <= args.at <= args.timeout:

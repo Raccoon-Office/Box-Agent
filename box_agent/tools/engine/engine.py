@@ -619,7 +619,7 @@ class DefaultToolEngine:
             if call.name == "get_skill":
                 if hint := self._budget.review.motion_plan(context.messages):
                     self._budget.pending_deliverable_guidance.append(hint)
-            elif call.name in {"read_file", "write_file", "edit_file", "publish_artifact"}:
+            elif call.name in {"read_file", "write_file", "edit_file", "publish_artifact", "execute_code", "bash"}:
                 self._budget.review.observe(
                     call, result, outcome.visible_content, context.workspace_dir, self._budget.generated_paths,
                 )
@@ -978,7 +978,7 @@ class DefaultToolEngine:
                 ))
             for event in duplicate_events:
                 yield event
-        if self._budget.review.pending and context.workspace_dir and not context.is_cancelled():
+        if self._budget.review.needs_flush and context.workspace_dir and not context.is_cancelled():
             self._budget.pending_deliverable_guidance.extend(await asyncio.to_thread(
                 self._budget.review.flush, context.workspace_dir, context.messages, self._tools,
             ))

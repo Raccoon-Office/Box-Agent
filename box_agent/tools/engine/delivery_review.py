@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 import logging
 from pathlib import Path
 import re
 
+from ...artifact_publication import STAGING_DIRECTORY
 from ...schema import Message
 from ..base import Tool, ToolResult
 from ..browser_intent import _latest_user_text
 from ..skill_tool import GetSkillTool
 from .call_contracts import ToolCallRecord
+from .convergence import DELIVERABLE_REPAIR_ROUND_LIMIT, file_signature
 from .presentation_review import PresentationReview
+from .time_review import time_shift_line
 
 
 _RANGE = re.compile(r"(?:进度条|时间轴|时间范围|取值范围|slider|timeline|range)"
@@ -41,14 +45,21 @@ def _motion_check(script: Path, request: str) -> str:
         "用 --range 传入用户规定的原生控件上下限，单位按原要求。"
         "桌面和窄屏离线播放到末帧。检查 issues、jump 和 firstOutside。"
         "按实际移动元素的外框预留空间。各段用同一路径插值，片段首尾与终点共用坐标。"
-        "若发现跳变，同一命令加 --sweep 可快速扫描拖动位置，按 spikes 的时间核对所有分段交界。"
+        "发现越界或跳变时加 --sweep 快速定位。实播时另查 localJump，缓动函数在分段两侧取值须连续。"
         "快速扫描不能代替最后的完整实播。若两次修改仍无改善，回到可运行版本，改用单一轨迹简化运动，"
         "不要反复叠加局部补丁。用最终文件复测，未实测不得声称连续播放已通过。"
     )
 
 
+@dataclass
+class _Draft:
+    path: Path
+    signature: tuple[int, int] | None = None
+    revisions: int = 0
+
+
 class DeliveryReview:
-    """Per-run review of committed files. Never promote a candidate to an artifact."""
+    """Per-run review. Keep publication drafts separate from committed files."""
 
     def __init__(self) -> None:
         self.presentation = PresentationReview()
@@ -56,6 +67,14 @@ class DeliveryReview:
         self.notified: set[Path] = set()
         self.motion_plan_sent = False
         self.bar_check_sent = False
+        self.time_shift_notified = False
+        self.time_cells: list[str] = []
+        self.drafts: dict[str, _Draft] = {}
+        self.check_drafts = False
+
+    @property
+    def needs_flush(self) -> bool:
+        return bool(self.pending or self.time_cells or self.check_drafts)
 
     def motion_plan(self, messages: Sequence[Message]) -> str:
         if self.motion_plan_sent:
@@ -66,7 +85,7 @@ class DeliveryReview:
             return (
                 "若采用条形或柱形动效，标签、数字和图形共用一组数据。各条从零起按同一比例绘制，"
                 "百分比的条长可统一用轨道长度乘以数值再除以100，不要把累计位置当作单条长度。"
-                "色条和刻度放在同一绘图区，起点对齐零刻度。没有刻度需求可省略坐标轴，保留数值标签。"
+                "色条、底轨与刻度共用绘图区，父容器和子元素避免重复偏移。只给出占比时直接展示百分比，不另设总量。"
                 "导出前测量最终画面中各条长度，逐项对照占比，检查排序和倍数。"
             )
         if ("html" not in request or not re.search("动画|animation", request)
@@ -80,7 +99,8 @@ class DeliveryReview:
             "const p = path.getPointAtLength(u * path.getTotalLength()); "
             "item.setAttribute('transform', 'translate(' + p.x + ' ' + p.y + ')'); "
             "不要按阶段重新设置坐标或在终点强制换位置。"
-            "在画布内预留运动主体的宽高。先写最小完整版本。"
+            "按运动主体的外框在路径两端预留空间。用连续缓动，避免中途切换位置函数。"
+            "先跑通完整路径与控件，合并同类修改。验收通过后停止无关微调，不为每帧另写脚本。"
             "本地实播优先用现有托管浏览器环境，无需预先安装或搜索其他浏览器。"
         )
 
@@ -107,6 +127,7 @@ class DeliveryReview:
             f'用 "$BOX_AGENT_PYTHON" "{script}" HTML路径 --bars "色条CSS选择器" --values {" ".join(values)}。'
             "按页面元素顺序核对参数，仅传各条对应的数值。竖柱加 --vertical。"
             "有完整百分比轴时加 --axis 指定恰好覆盖 0% 到 100% 刻度的容器，核对轴和条的起点。"
+            "若有完整的百分比背景轨道，加 --tracks 选中所有底轨，核对起点和长度。"
             "单一 __timelines 时间轴默认取末段，"
             "自动播放的页面用 --at 指定稳定时刻的秒数。核对 issues 和最终视频条长，文字正确也要核对图形。"
         )
@@ -126,6 +147,23 @@ class DeliveryReview:
                 self.presentation.source(visible_content[:32768])
             return
         raw = result.raw_output or {}
+        if call.name == "publish_artifact":
+            action = str(call.arguments.get("action", "")).casefold()
+            if action == "begin":
+                name, key = raw.get("staging_path"), raw.get("write_id")
+                if isinstance(name, str) and isinstance(key, str) and name.lower().endswith((".htm", ".html")):
+                    self.drafts[key] = _Draft(Path(name))
+                return
+            if action in {"commit", "abort"}:
+                draft = self.drafts.pop(call.arguments.get("write_id"), None)
+                if draft:
+                    self.notified.discard(draft.path)
+        if self.drafts and call.name in {"write_file", "edit_file", "execute_code", "bash"}:
+            self.check_drafts = True
+        if call.name == "execute_code" and not self.time_shift_notified:
+            code = call.arguments.get("code")
+            if isinstance(code, str) and ("tz_convert" in code or "astimezone" in code):
+                self.time_cells.append(code)
         if raw.get("temporary") or call.name not in {"write_file", "edit_file", "publish_artifact"}:
             return
         filename = raw.get("abs_path") or raw.get("path")
@@ -137,12 +175,55 @@ class DeliveryReview:
         elif path.name == "outline.md" and (call.name == "edit_file" or raw.get("transaction_state") == "committed"):
             self.pending.add(path)
 
+    def _draft_hints(self, root: Path, request: str, tools: Mapping[str, Tool]) -> list[str]:
+        """Inspect only files named by active publication receipts. Never enumerate staging."""
+        hints = []
+        for draft in self.drafts.values():
+            path = draft.path
+            try:
+                if not path.is_relative_to(root / STAGING_DIRECTORY) or path.resolve() != path:
+                    continue
+                signature = file_signature(path)
+                if not signature or signature == draft.signature:
+                    continue
+                draft.signature = signature
+                if path not in self.notified:
+                    hint = self._html_check(path, tools.get("get_skill"), request)
+                    if hint:
+                        hints.append("此文件仍在暂存。先检查暂存稿，合并修复后提交，保留正式文件实播。" + hint)
+                    continue
+                draft.revisions += 1
+                if draft.revisions == DELIVERABLE_REPAIR_ROUND_LIMIT:
+                    hints.append(
+                        "动画暂存稿已多次改写。先用 --sweep 定位剩余故障，检查画布边界、控件与阶段切换。"
+                        "只修实测问题，不再反复微调装饰。通过后用 publish_artifact 的 commit 提交，"
+                        "再对正式文件做一次完整实播。"
+                    )
+            except Exception as exc:
+                logging.getLogger(__name__).debug("Draft review unavailable: %s", type(exc).__name__)
+                continue
+        return hints
+
     def flush(self, workspace: str, messages: Sequence[Message], tools: Mapping[str, Tool]) -> list[str]:
         """Off the event loop. Treat unavailable checks as inconclusive."""
         pending, self.pending = self.pending, set()
         hints = []
         root = Path(workspace).resolve()
         request = _latest_user_text(messages)[:16384]
+        cells, self.time_cells = self.time_cells, []
+        for code in cells:
+            if line := time_shift_line(code):
+                self.time_shift_notified = True
+                hints.append(
+                    f"时区复核：第{line}行对同一时间既加减时差又转换时区，可能跨日或跨周。"
+                    "带时区时间直接转换，转换前后的 UTC 时刻应相同。若另有业务平移，单独说明。"
+                    "从原始时间独立计算分组键，核对边界记录，逐组对照导出的明细和说明，总数相同也可能分错组。"
+                )
+                break
+        if self.check_drafts:
+            self.check_drafts = False
+            if "bash" in tools:
+                hints.extend(self._draft_hints(root, request, tools))
         for candidate in sorted(pending)[:4]:
             try:
                 path = candidate.resolve()
@@ -156,9 +237,10 @@ class DeliveryReview:
                     self.presentation.source(request)
                     if path.name == "outline.md" and not (
                             self.presentation.amounts or self.presentation.durations or self.presentation.periods
+                            or self.presentation.dates
                     ):
                         continue
-                    feedback = self.presentation.check(path)
+                    feedback = self.presentation.check(path, request=request)
                     if feedback:
                         self.notified.add(path)
                 if feedback:

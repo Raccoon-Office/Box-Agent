@@ -558,3 +558,56 @@ def test_repeated_script_edits_offer_one_recovery_only_for_identified_motion(tmp
     prompts = [s for s in state.pending_deliverable_guidance if "getPointAtLength" in s]
     assert len(prompts) == 1
     assert not state.deliverable_verified_since_write[str(page)]
+
+
+@pytest.mark.asyncio
+async def test_time_offset_review_reaches_next_request_without_touching_results(tmp_path):
+    async def handler(version):
+        return ToolResult(success=True, content="rows exported")
+
+    double = "offset = pd.Timedelta(hours=9)\nlocal = (timestamps + offset).dt.tz_convert(zone)"
+    normal = "local = timestamps.dt.tz_convert(zone)"
+    llm = ScriptedLLM([call("execute_code", i, version=i, code=code)
+                       for i, code in enumerate([normal, double, double])] + ["Done."])
+    _, events = await run_with_engine(llm, {"execute_code": ScriptTool("execute_code", tmp_path, handler=handler)}, tmp_path)
+    assert all(e.success for e in events if isinstance(e, ToolCallResult))
+    assert "时区复核" not in str(llm.requests[1])
+    notices = [str(m.content) for m in llm.requests[2] if "时区复核" in str(m.content)]
+    assert len(notices) == 1 and "第2行" in notices[0] and "逐组" in notices[0]
+    assert sum("时区复核" in str(m.content) for m in llm.requests[3]) == 1
+    assert len(llm.requests) == 4
+
+
+@pytest.mark.asyncio
+async def test_html_transaction_gets_early_bounded_checks_without_becoming_a_deliverable(tmp_path):
+    from pathlib import Path
+    from box_agent.tools.publish_artifact_tool import PublishArtifactTool
+    from box_agent.tools.skill_loader import SkillLoader
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    loader = SkillLoader(sources=[(Path(__file__).parents[1] / "box_agent/skills", "builtin")])
+    loader.discover_skills()
+    publisher = PublishArtifactTool(tmp_path)
+
+    async def handler(version):
+        _, draft = next(iter(publisher._pending.values()))
+        if version != 1:
+            draft.write_text('<input type="range"><script>requestAnimationFrame(tick)</script>' + " " * version)
+        return ToolResult(success=True, content="saved")
+
+    llm = ScriptedLLM([
+        call("publish_artifact", 0, action="begin", path="presentation/movie.html"),
+        *(call("bash", i+1, command="generate", version=i) for i in range(7)),
+        "Done.",
+    ])
+    tools = {tool.name: tool for tool in (publisher, GetSkillTool(loader),
+                                          ScriptTool("bash", tmp_path, handler=handler))}
+    engine, _ = await run_with_engine(llm, tools, tmp_path, [
+        Message(role="user", content="交互 HTML 动画，时间轴范围 0 到 25 秒。"),
+    ])
+    assert "check_motion.py" not in str(llm.requests[1])
+    assert "--range 0 25" in str(llm.requests[2]) and "--sweep" in str(llm.requests[2])
+    notices = [str(m.content) for m in llm.requests[-1] if "暂存稿已多次" in str(m.content)]
+    assert len(notices) == 1 and "commit" in notices[0]
+    assert not engine._budget.deliverable_verified_since_write
+    assert not (tmp_path / "presentation/movie.html").exists()
