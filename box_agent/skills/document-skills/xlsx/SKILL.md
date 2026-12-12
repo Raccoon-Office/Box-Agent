@@ -183,21 +183,7 @@ This applies to ALL calculations - totals, percentages, ratios, differences, etc
 2. **Create/Load**: Create new workbook or load existing file
 3. **Modify**: Add/edit data, formulas, and formatting
 4. **Save**: Write to file
-5. **Recalculate formulas (only if formula values must be baked in)**: Use the recalc.py script — it will gracefully handle the case where LibreOffice is not installed
-   ```bash
-   python recalc.py output.xlsx
-   ```
-   If `soffice` is not available, recalc.py returns a recoverable status — deliver the file without recalculated values and inform the user.
-6. **Verify and fix any errors**: 
-   - The script returns JSON with error details
-   - If `status` is `errors_found`, check `error_summary` for specific error types and locations
-   - Fix the identified errors and recalculate again
-   - Common errors to fix:
-     - `#REF!`: Invalid cell references
-     - `#DIV/0!`: Division by zero
-     - `#VALUE!`: Wrong data type in formula
-     - `#NAME?`: Unrecognized formula name
-7. **Validate Excel package compatibility (required for every `.xlsx`/`.xlsm`)**:
+5. **Check the saved file** (required for every `.xlsx`/`.xlsm`). For editable formulas this step already performs temporary recalculation. Only follow the separate cache-writing instructions below if the user requires saved results.
    ```bash
    python scripts/validate_xlsx.py output.xlsx
    ```
@@ -261,27 +247,7 @@ wb.save('modified.xlsx')
 
 ## Recalculating formulas
 
-Excel files created or modified by openpyxl contain formulas as strings but not calculated values. If the user needs baked-in formula results (not just formula strings), use the provided `recalc.py` script. The script **checks for LibreOffice availability** and returns a recoverable result if `soffice` is not installed — it will never crash the task.
-
-```bash
-python recalc.py <excel_file> [timeout_seconds]
-```
-
-Example:
-```bash
-python recalc.py output.xlsx 30
-```
-
-The script:
-- **Checks if `soffice` is installed** before attempting recalculation
-- If `soffice` is not found, returns `{"status": "skipped", "reason": "soffice_not_found", ...}` — not a fatal error
-- Automatically sets up LibreOffice macro on first run (when `soffice` is available)
-- Recalculates all formulas in all sheets
-- Scans ALL cells for Excel errors (#REF!, #DIV/0!, etc.)
-- Returns JSON with detailed error locations and counts
-- Works on both Linux and macOS
-
-**When to skip recalculation entirely**: If the spreadsheet only contains data (no formulas), or if the user doesn't need computed values baked in, skip `recalc.py` and deliver the file directly.
+Only for a request to store cached results for readers that cannot calculate formulas, use [recalc.py](recalc.py) with the exact absolute path above, followed by the output filename and optional timeout in seconds. This runs a LibreOffice macro and rewrites the file. Use a working copy and validate the final version. A skipped or timed-out run leaves the cached values unverified. Do not use it as an installation probe or retry an unchanged failing command.
 
 ## Formula Verification Checklist
 
@@ -332,7 +298,7 @@ The script returns JSON with error details:
 - Use `data_only=True` to read calculated values: `load_workbook('file.xlsx', data_only=True)`
 - **Warning**: If opened with `data_only=True` and saved, formulas are replaced with values and permanently lost
 - For large files: Use `read_only=True` for reading or `write_only=True` for writing
-- Formulas are preserved but not evaluated - use recalc.py to update values
+- openpyxl preserves formulas without evaluating them. Verify the saved workbook as described above.
 
 ### Working with pandas
 - Specify data types to avoid inference issues: `pd.read_excel('file.xlsx', dtype={'id': str})`

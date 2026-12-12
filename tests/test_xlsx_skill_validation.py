@@ -25,9 +25,9 @@ VALIDATOR_PATH = XLSX_SKILL_DIR / "scripts" / "validate_xlsx.py"
 DATES_PATH = XLSX_SKILL_DIR / "scripts" / "inspect_dates.py"
 
 
-def _load_validator():
+def _load_validator(path=VALIDATOR_PATH):
     spec = importlib.util.spec_from_file_location(
-        "box_agent_xlsx_validator", VALIDATOR_PATH
+        "box_agent_xlsx_validator", path
     )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -36,6 +36,29 @@ def _load_validator():
 
 
 VALIDATOR = _load_validator()
+RECALC = _load_validator(XLSX_SKILL_DIR / "recalc.py")
+
+
+@pytest.mark.parametrize("failure", ["timeout", "exit_124"])
+def test_baking_values_enforces_the_requested_timeout_and_never_certifies_stale_cells(
+    tmp_path, monkeypatch, failure
+):
+    path = tmp_path / "formula.xlsx"
+    wb = Workbook()
+    wb.active["A1"] = "=3+1"
+    wb.save(path)
+    monkeypatch.setattr(RECALC, "_soffice_available", lambda: True)
+    monkeypatch.setattr(RECALC, "setup_libreoffice_macro", lambda: True)
+    monkeypatch.setattr(RECALC.platform, "system", lambda: "Windows")
+
+    def stalled(args, **kwargs):
+        if failure == "timeout":
+            assert kwargs.get("timeout") == 7
+            raise subprocess.TimeoutExpired(args, 7)
+        return subprocess.CompletedProcess(args, 124)
+
+    monkeypatch.setattr(subprocess, "run", stalled)
+    assert RECALC.recalc(path, timeout=7)["reason"] == "timeout"
 
 
 def _save_workbook(
@@ -317,6 +340,7 @@ def test_xlsx_skill_resolves_validator_to_an_executable_absolute_path() -> None:
     assert skill is not None
     assert str(VALIDATOR_PATH) in skill.content
     assert str(DATES_PATH) in skill.content
+    assert str(XLSX_SKILL_DIR / "recalc.py") in skill.content
 
 
 def test_loaded_xlsx_skill_explains_keyword_only_export_and_chained_failure() -> None:
