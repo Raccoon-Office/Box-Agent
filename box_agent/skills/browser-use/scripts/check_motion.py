@@ -12,7 +12,7 @@ from pathlib import Path
 # Real playback never seeks. The optional diagnostic sweep uses a separate page
 # and dispatches only slider input events. It cannot establish playback success.
 _OBSERVE = """
-({target, slider, timeout, sweep}) => {
+({target, slider, timeout, sweep, stage, phases = []}) => {
   const item = document.querySelector(target), bar = document.querySelector(slider);
   if (!item || !bar || bar.type !== 'range') throw Error('Missing target or range input');
   const scene = item.closest('svg');
@@ -20,6 +20,13 @@ _OBSERVE = """
   let prev, finish, frames = 0, distance = 0, maxMove = 0, jump, outside = 0;
   let firstOutside, invalidTransform, priorStep, priorSpeed, localJump;
   const min = Number(bar.min || 0);
+  const status = stage ? document.querySelector(stage) : null;
+  if (stage && !status) throw Error('Missing stage status element');
+  const checks = phases.map(([start,label], i) => {
+    const stop = phases[i+1]?.[0] ?? end;
+    if (start < min || start >= stop) throw Error('Phase starts must increase within the slider range');
+    return {start, stop, label, samples:0};
+  });
   if (sweep) {
     bar.valueAsNumber = min;
     bar.dispatchEvent(new Event('input', {bubbles:true}));
@@ -35,6 +42,20 @@ _OBSERVE = """
     function frame(now) {
       const r = item.getBoundingClientRect(), box = scene?.getBoundingClientRect();
       const t = bar.valueAsNumber;
+      if (status) {
+        const phase = checks.find(p => t >= p.start && t < p.stop);
+        if (phase) {
+          // Ignore rounding at the transition itself, never infer an unsampled stage.
+          const margin = Math.min((phase.stop-phase.start)*.1, (end-min)*.01);
+          if (t > phase.start+margin && t < phase.stop-margin) {
+            phase.samples++;
+            const text = status.getClientRects().length ? (status.innerText ?? status.textContent) : '';
+            if (!text.includes(phase.label) && !phase.mismatch) {
+              phase.mismatch = {at:t,actual:text.slice(0,80)};
+            }
+          }
+        }
+      }
       const transform = item.getAttribute('transform') || '';
       if (!invalidTransform && /NaN|Infinity|undefined/.test(transform)) {
         invalidTransform = {time:t, value:transform.slice(0, 100)};
@@ -83,7 +104,8 @@ _OBSERVE = """
         window.removeEventListener('unhandledrejection', onError);
         resolve({frames, first, min, last:t, end, distance:Math.round(distance), sweep, spikes,
                  maxMove:+maxMove.toFixed(2), jump, localJump, outside:scene ? outside : null,
-                 firstOutside, invalidTransform, sceneWidth:box?.width ?? innerWidth});
+                 firstOutside, invalidTransform, sceneWidth:box?.width ?? innerWidth,
+                 ...(status ? {phases:checks} : {})});
       } else {
         if (sweep) {
           bar.valueAsNumber = min + (end - min) * frames / steps;
@@ -112,6 +134,12 @@ def findings(record: dict, expected: list[float] | None = None) -> list[str]:
         issues.append("出现非数值坐标，检查关键帧数组建立时各坐标是否已经赋值，以及插值索引和分母")
     if record["outside"]:
         issues.append("目标越出 SVG，核对是否为预期")
+    for phase in record.get("phases", []):
+        if not phase["samples"]:
+            issues.append(f"未采到阶段 {phase['label']} 的有效帧，核对取样间隔与控件精度")
+        elif mismatch := phase.get("mismatch"):
+            issues.append(f"阶段文字与时间不符，进度 {mismatch['at']} 应显示 {phase['label']}，"
+                          f"实际为 {mismatch['actual']}。按要求的时间分段，核对状态切换与运动节点")
     largest = record["maxMove"]
     # Long paths can include several turns. Use typical frame movement instead
     # of a fraction of the entire distance, which can hide a discontinuity.
@@ -232,6 +260,8 @@ async def observe(browser, args, width):
         if args.bars:
             return await observe_bars(page, args, errors)
         options = {"target": args.target, "slider": args.slider, "timeout": args.timeout * 1000, "sweep": args.sweep}
+        if args.stage:
+            options.update(stage=args.stage, phases=args.phase)
         if args.sweep:
             sample = await page.evaluate(_OBSERVE, options)
         else:
@@ -271,12 +301,24 @@ def main() -> int:
     parser.add_argument("--vertical", action="store_true", help="Measure heights instead of widths")
     parser.add_argument("--at", type=float, help="Chart sample time in seconds")
     parser.add_argument("--slider", default='input[type="range"]')
+    parser.add_argument("--stage", help="Selector for the current stage text")
+    parser.add_argument("--phase", nargs=2, action="append", metavar=("START", "LABEL"),
+                        help="Expected stage start in slider units and text, repeat in order")
     parser.add_argument("--play", default="播放", help="Accessible name of the play button")
     parser.add_argument("--range", nargs=2, type=float, dest="expected_range", metavar=("MIN", "MAX"))
     parser.add_argument("--timeout", default=30, type=int, choices=range(2, 121), metavar="SECONDS")
     args = parser.parse_args()
     if (args.sweep and not args.target) or ((args.axis or args.tracks) and not args.bars):
         parser.error("--sweep requires --target. Use --axis and --tracks only with --bars.")
+    if args.stage is not None or args.phase:
+        if not args.target or not args.stage or not args.phase or len(args.phase) > 32:
+            parser.error("Use --stage with --target and 1 to 32 --phase START LABEL pairs")
+        try:
+            args.phase = [(float(start), label.strip()) for start, label in args.phase]
+        except ValueError:
+            parser.error("Each --phase needs a numeric start")
+        if any(not math.isfinite(start) or not label for start, label in args.phase):
+            parser.error("Each --phase needs a finite start and non-empty text")
     if args.bars and (not args.values or not 2 <= len(args.values) <= 64):
         parser.error("--bars requires between 2 and 64 --values")
     if args.at is not None and not 0 <= args.at <= args.timeout:

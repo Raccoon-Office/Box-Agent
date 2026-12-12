@@ -31,6 +31,44 @@ _STREAK = re.compile(r"连续\s*(\d{1,2}|[一二两三四五六七八九十])\s*
 _TIME_UNIT = {"W": "周", "M": "月", "Q": "季度"}
 
 
+_SHARE_CLAIM = re.compile(
+    r"(?<![\d.一二两三四五六七八九十])(?:(\d{1,3}(?:\.\d{1,2})?)\s*[%％]|([一二两三四五六七八九十1-9])成(半)?)"
+    r"\s*(?:集中[于在]|来自|用于|源于|归因于|属于)\s*"
+    r"([\w-]{2,24})(?=[，。、；：,;.！!？?）)\s]|$)"
+)
+
+
+def _share_conflicts(text: str) -> Iterator[str]:
+    """Compare a share claim with an explicit rate next to the same label."""
+    if "%" not in text and "％" not in text:
+        return
+    for index, claim in enumerate(_SHARE_CLAIM.finditer(text)):
+        if index >= 16:
+            break
+        prefix = text[max(0, claim.start() - 8):claim.start()].rstrip()
+        if prefix.endswith(("约", "近", "超", "逾", "超过", "不到", "不足", "至少", "低于", "高于")):
+            continue
+        percent, digit, half, label = claim.groups()
+        if percent:
+            value = Decimal(percent)
+        else:
+            n = (int(digit) if digit.isdecimal() else
+                 "一二三四五六七八九十".index(digit.replace("两", "二")) + 1)
+            value = Decimal(n * 10 + (5 if half else 0))
+        # A slide, or the current page of a Markdown outline. Require a unique
+        # labelled rate. Other categories and multiple reporting periods are ambiguous.
+        detail = re.compile(
+            rf"(?<![\w-]){re.escape(label)}[\s：:]{{0,12}}"
+            rf"(?:{_NUMBER}\s{{0,4}}{_UNIT}\s{{0,4}}[·（(，,、]?\s{{0,4}})?"
+            r"(?:占比?|为)?\s{0,6}(\d{1,3}(?:\.\d{1,4})?)\s*[%％]"
+        )
+        rates = {Decimal(rate) for rate in detail.findall(text)}
+        if len(rates) == 1:
+            actual = rates.pop()
+            if abs(actual - value) > Decimal("0.5"):
+                yield f"文字占比折合{value}%，同一项目旁标注{actual}%，请核对口径、分母和标题"
+
+
 def _series(text: str) -> Iterator[tuple[str, tuple[tuple[int, Decimal], ...]]]:
     """Only compare runs with a single ordered, unbroken series in the input."""
     for line in text.splitlines():
@@ -107,6 +145,8 @@ class PresentationReview:
         self.durations.update("".join(m[0].split()) for m in _DURATION.finditer(text))
 
     def _issues(self, text: str, preserve_dates: bool) -> Iterator[str]:
+        for page in re.split(r"(?m)^##[ \t]+", text):
+            yield from _share_conflicts(page)
         for match in _EQUATION.finditer(text):
             # Never interpret the tail of a compound expression as a separate equation.
             prefix = text[max(0, match.start() - 32):match.start()].rstrip()

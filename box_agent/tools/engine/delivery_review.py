@@ -43,7 +43,8 @@ def _motion_check(script: Path, request: str) -> str:
         f'用 "$BOX_AGENT_PYTHON" "{script}" HTML路径 --target 移动元素的CSS选择器 '
         f"--slider 进度条的CSS选择器 --play 播放按钮的可访问名称{bounds}，替换参数并加引号。"
         "用 --range 传入用户规定的原生控件上下限，单位按原要求。"
-        "桌面和窄屏离线播放到末帧。检查 issues、jump 和 firstOutside。"
+        '如有规定的阶段时间，加 --stage "当前阶段文字的CSS选择器"，按顺序为每段加 --phase 起始进度 "阶段名"。'
+        "桌面和窄屏离线播放到末帧。按要求的时间切换阶段，状态文字与运动节点同步。检查 issues、jump 和 firstOutside。"
         "按实际移动元素的外框预留空间。各段用同一路径插值，片段首尾与终点共用坐标。"
         "发现越界或跳变时加 --sweep 快速定位。实播时另查 localJump，缓动函数在分段两侧取值须连续。"
         "快速扫描不能代替最后的完整实播。若两次修改仍无改善，回到可运行版本，改用单一轨迹简化运动，"

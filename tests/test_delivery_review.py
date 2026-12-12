@@ -360,4 +360,77 @@ def test_motion_command_help_includes_track_and_axis_options():
     script = SKILLS / "browser-use/scripts/check_motion.py"
     help_text = subprocess.check_output([sys.executable, str(script), "--help"], text=True)
     assert "--tracks" in help_text and "--axis" in help_text
+    assert "--stage" in help_text and "--phase START LABEL" in help_text
     assert "0% to 100%" in help_text and "0%%" not in help_text
+
+
+def test_smooth_motion_still_reports_late_or_unobserved_status_changes():
+    import json
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("The motion observer requires a JavaScript runtime")
+    script = runpy.run_path(str(SKILLS / "browser-use/scripts/check_motion.py"))
+    harness = """
+    const bar = {type:'range',min:'5', max:'10', step:'0.1',valueAsNumber:5};
+    const item = {getAttribute:()=>'',closest:()=>null,getBoundingClientRect:()=>({
+      x:bar.valueAsNumber*10,y:0,width:10,height:10
+    })};
+    globalThis.window = {scrollX:0, scrollY:0, addEventListener(){}, removeEventListener(){}};
+    globalThis.innerWidth = 500;
+    const status = {innerText:'', getClientRects:()=>[{}]};
+    globalThis.document = {querySelector:s=>s==='bar'?bar:s==='status'?status:item};
+    let step, switchAt, now;
+    globalThis.requestAnimationFrame=cb=>queueMicrotask(()=>{
+      bar.valueAsNumber=Math.min(10,bar.valueAsNumber+step);
+      status.innerText=bar.valueAsNumber < switchAt ? 'Loading' : 'Running now';
+      cb(now+=10);
+    });
+    async function sample(change,inc) {
+      now=performance.now(); step=inc; switchAt=change; bar.valueAsNumber=5;
+      return await observe({target:'item',slider:'bar',stage:'status',timeout:2000,
+        phases:[[5,'Loading'],[7,'Running']]});
+    }
+    (async()=>console.log(JSON.stringify([
+      await sample(7,.1), await sample(8,.1), await sample(7,2.5)
+    ])))();
+    """
+    output = subprocess.check_output([node, "-e", "const observe=" + script["_OBSERVE"] + ";\n" + harness],
+                                     text=True)
+    good, late, missing = json.loads(output)
+    assert not script["findings"](good)
+    assert "阶段" in script["findings"](late)[0]
+    assert late["phases"][1]["mismatch"]["actual"] == "Loading"
+    assert "未采到" in script["findings"](missing)[0]
+
+
+@pytest.mark.parametrize(("claim", "detail", "ratio"), [
+    ("七成来自渠道推广", "渠道推广\n26 人 · 52%", "70%"),
+    ("四成半用于物流", "物流：30万元（30%）", "45%"),
+    ("32.5%集中在制造业", "制造业 24.5％", "32.5%"),
+    ("两成归因于设备老化", "设备老化占比 15%", "20%"),
+])
+def test_share_claims_use_the_corresponding_rate_across_text_runs(tmp_path, claim, detail, ratio):
+    path = tmp_path / "summary.pptx"
+    paragraphs = "".join(f"<p><t>{p}</t></p>" for p in detail.splitlines())
+    with ZipFile(path, "w") as z:
+        z.writestr("ppt/slides/slide4.xml", f"<s><p><t>{claim[:1]}</t><t>{claim[1:]}</t></p>{paragraphs}</s>")
+    hint = PresentationReview().check(path)
+    assert "第4页" in hint and ratio in hint and "分母" in hint
+
+
+@pytest.mark.parametrize("content", [
+    "三成来自运营组\n运营组 30%\n其他 70%",
+    "六成来自直营\n非直营 40%",
+    "七成用于研发\n研发 69.8%",
+    "两成用于物流\n物流 25%\n物流 35%",
+    "约 6成用于人力\n人力 61%",
+    "超过两成来自售后\n售后 29%",
+    "## 月报\n四成用于物料\n## 季报\n物料 50%",
+])
+def test_share_review_ignores_other_labels_pages_rounding_and_ambiguous_rates(tmp_path, content):
+    outline = tmp_path / "outline.md"
+    outline.write_text(content)
+    assert not PresentationReview().check(outline)

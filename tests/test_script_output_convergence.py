@@ -540,6 +540,7 @@ async def test_only_committed_interactive_animation_gets_playback_check(tmp_path
     ])
     assert all(e.success for e in events if isinstance(e, ToolCallResult))
     assert "--range 0 15" in str(llm.requests[3])
+    assert "--stage" in str(llm.requests[3]) and "--phase" in str(llm.requests[3])
     assert "check_motion.py" not in str(llm.requests[2])
     assert "check_motion.py" in str(llm.requests[3]) and "--target" in str(llm.requests[3])
     assert len(llm.requests) == 4
