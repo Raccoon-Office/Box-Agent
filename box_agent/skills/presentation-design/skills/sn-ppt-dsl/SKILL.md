@@ -42,6 +42,8 @@ python "<SKILL_ROOT>/scripts/dsl.py" check "<DECK_DIR>" --pages 3 4 6
 
 ## 构建与成品检查
 
+先核对标题、正文、图表、脚注和备注里的数字。用原材料独立计算推算值，替换某一分项时把新值与其余各项重新求和，区分分项上限和总体目标。无法复算的附加推断删去。页面校验只证明版面和导出情况。
+
 ```bash
 python "<SKILL_ROOT>/scripts/dsl.py" build "<DECK_DIR>"
 python "<SKILL_ROOT>/scripts/dsl.py" preview "<DECK_DIR>/presentation.pptx"
