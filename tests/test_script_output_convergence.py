@@ -456,8 +456,8 @@ async def test_silent_html_revisions_expire_old_qa_without_claiming_other_files(
     assert not state.deliverable_verified_since_write[str(html)]
     assert str(tmp_path / "unrelated.html") not in state.deliverable_verified_since_write
     assert str(html) in state.deliverable_convergence_notified
-    guidance = next(str(m.content) for req in llm.requests for m in req if "pageerror" in str(m.content))
-    assert "连续播放" in guidance and "最终文件名" in guidance
+    guidance = [str(m.content) for m in llm.requests[-1] if "已多次改写" in str(m.content)]
+    assert len(guidance) == 1 and "最终版本" in guidance[0] and "动画" not in guidance[0]
     assert len(llm.requests) == 7
 
 
@@ -571,19 +571,23 @@ async def test_only_committed_interactive_animation_gets_playback_check(tmp_path
     assert len(llm.requests) == 4
 
 
-def test_repeated_script_edits_offer_one_recovery_only_for_identified_motion(tmp_path):
+@pytest.mark.parametrize("name", ["report.pdf", "table.xlsx", "display.html", "pitch.pptx", "chart.svg"])
+@pytest.mark.parametrize("failed", [False, True])
+def test_silent_edits_invalidate_only_the_tracked_version(tmp_path, name, failed):
     state = budget()
-    page = tmp_path / "moving.html"
-    other = tmp_path / "plain.html"
-    state.observe_generated_files({page: (1, 1), other: (1, 1)}, workspace_dir=str(tmp_path))
-    state.review.notified.add(page)
-    for version in range(1, 8):
-        before = {p: (version, 1) for p in [page, other]}
-        after = {p: (version + 1, 1) for p in [page, other]}
-        assert state.observe_html_revisions(before, after, workspace_dir=str(tmp_path))
-    prompts = [s for s in state.pending_deliverable_guidance if "getPointAtLength" in s]
-    assert len(prompts) == 1
-    assert not state.deliverable_verified_since_write[str(page)]
+    path = tmp_path / name
+    path.write_bytes(b"old")
+    state.observe_completed_call("publish_artifact", {"path": name}, SimpleNamespace(success=True),
+                                 workspace_dir=str(tmp_path))
+    state.deliverable_verified_since_write[str(path)] = True
+    for n in range(5):
+        before = {path: file_signature(path)}
+        path.write_bytes(b"revised" + b"." * n)
+        after = None if failed else {path: file_signature(path)}
+        assert state.observe_deliverable_revisions(before, after, workspace_dir=str(tmp_path))
+        assert not state.deliverable_verified_since_write[str(path)]
+    assert len(state.pending_deliverable_guidance) == 1
+    assert name in state.pending_deliverable_guidance[0]
 
 
 @pytest.mark.asyncio
@@ -639,7 +643,7 @@ async def test_html_transaction_gets_early_bounded_checks_without_becoming_a_del
     assert not (tmp_path / "presentation/movie.html").exists()
 
 
-def test_repeated_animation_preview_review_does_not_verify_or_stop_the_task(tmp_path):
+def test_repeated_preview_review_does_not_verify_or_stop_the_task(tmp_path):
     state = budget()
     page = tmp_path / "moving.html"
     state.observe_generated_files({page: (1, 1)}, workspace_dir=str(tmp_path))
@@ -654,9 +658,6 @@ def test_repeated_animation_preview_review_does_not_verify_or_stop_the_task(tmp_
             workspace_dir=str(tmp_path),
         )
 
-    for _ in range(3):
-        inspect(pair)
-    state.review.notified.add(page)
     inspect(pair)
     inspect(pair, success=False)
     inspect(pair[::-1])
@@ -668,11 +669,10 @@ def test_repeated_animation_preview_review_does_not_verify_or_stop_the_task(tmp_
     assert not state.deliverable_verified_since_write[str(page)]
 
 
-def test_motion_preview_groups_can_vary_without_restarting_the_review(tmp_path):
+def test_preview_groups_can_vary_without_restarting_the_review(tmp_path):
     state = budget()
     page = tmp_path / "route.html"
     state.observe_generated_files({page: (1, 1)}, workspace_dir=str(tmp_path))
-    state.review.notified.add(page)
     for name in "abcdef":
         path = tmp_path / f"{name}.png"
         path.write_bytes(b"preview")

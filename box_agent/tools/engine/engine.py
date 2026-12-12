@@ -448,9 +448,9 @@ class DefaultToolEngine:
                 if signature is not None and before.get(path) != signature:
                     changed[path] = signature
         intermediate = (result.raw_output or {}).get("type") == "intermediate_asset"
-        html_changed = (
+        tracked_changed = (
             before is not None and (after is not None or not result.success) and not intermediate
-            and self._budget.observe_html_revisions(before, after, workspace_dir=self._context.workspace_dir)
+            and self._budget.observe_deliverable_revisions(before, after, workspace_dir=self._context.workspace_dir)
         )
         if changed and not intermediate:
             self._budget.observe_generated_files(changed, workspace_dir=self._context.workspace_dir)
@@ -459,7 +459,7 @@ class DefaultToolEngine:
         self._budget.observe_completed_call(
             call.name, call.arguments, result, workspace_dir=self._context.workspace_dir,
             allow_render_check=(
-                before is not None and after is not None and not changed and not html_changed and not intermediate
+                before is not None and after is not None and not changed and not tracked_changed and not intermediate
             ),
         )
 
