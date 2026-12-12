@@ -34,12 +34,43 @@ def test_slide_and_notes_readback_spans_runs_but_not_paragraphs(tmp_path):
     path = tmp_path / "report.pptx"
     with ZipFile(path, "w") as z:
         z.writestr("ppt/slides/slide1.xml", "<s><p><t>1</t></p><p><t>270 台</t></p></s>")
-        z.writestr("ppt/notesSlides/notesSlide3.xml",
+        z.writestr("ppt/notesSlides/notesSlide1.xml",
                    "<s><p><t>270 − </t><t>43 = 224 台，工期三周</t></p></s>")
         z.writestr("ppt/slideMasters/slideMaster1.xml", "<s><t>35台</t></s>")
+        _write_slide_order(z, (1, 2, 3), notes_on=3)
     hint = review.check(path)
     assert "第3页备注" in hint and "227" in hint and "三周" in hint
     assert "第1页" not in hint and "35台" not in hint
+
+
+def _write_slide_order(deck, order, *, notes_on=None):
+    ids = "".join(f'<sldId id="{255+i}" r:id="s{i}"/>' for i in order)
+    rels = "".join(f'<Relationship Id="s{i}" Type="urn:r/slide" Target="slides/slide{i}.xml"/>'
+                   for i in sorted(order))
+    deck.writestr("ppt/presentation.xml",
+                  f'<presentation xmlns:r="urn:r"><sldIdLst>{ids}</sldIdLst></presentation>')
+    deck.writestr("ppt/_rels/presentation.xml.rels", f"<Relationships>{rels}</Relationships>")
+    for i in order:
+        name = f"ppt/slides/slide{i}.xml"
+        if name not in deck.namelist():
+            deck.writestr(name, "<s/>")
+    if notes_on:
+        deck.writestr(f"ppt/slides/_rels/slide{notes_on}.xml.rels",
+                      '<Relationships><Relationship Id="n" Type="urn:r/notesSlide" '
+                      'Target="../notesSlides/notesSlide1.xml"/></Relationships>')
+
+
+@pytest.mark.parametrize("order", [(1, 2, 3), (3, 1, 2)])
+def test_presentation_uses_slide_order_and_notes_relationships(tmp_path, order):
+    path = tmp_path / "ordered.pptx"
+    with ZipFile(path, "w") as deck:
+        deck.writestr(f"ppt/slides/slide{order[0]}.xml", "<s><p><t>99-30=60</t></p></s>")
+        deck.writestr("ppt/notesSlides/notesSlide1.xml", "<s><p><t>25+11=30</t></p></s>")
+        deck.writestr("ppt/notesSlides/notesSlide2.xml", "<s><p><t>10+12=21</t></p></s>")
+        _write_slide_order(deck, order, notes_on=order[2])
+    hint = PresentationReview().check(path)
+    assert "第3页备注 25+11=36" in hint and "第1页备注" not in hint
+    assert "第1页 99-30=69" in hint and "10+12" not in hint
 
 
 def test_unavailable_or_unrelated_files_dont_fail_a_tool_or_read_more_materials(tmp_path):
@@ -286,6 +317,7 @@ def test_date_preference_is_advisory_and_respects_explicit_user_format(tmp_path)
     deck = tmp_path / "rollout.pptx"
     with ZipFile(deck, "w") as z:
         z.writestr("ppt/slides/slide2.xml", "<s><p><t>4/</t><t>19 启动</t></p></s>")
+        _write_slide_order(z, (1, 2))
     review.pending.add(deck)
     assert not review.flush(str(tmp_path), [Message(role="user", content="日期统一使用 MM/DD")], {})
     review.pending.add(deck)
@@ -428,6 +460,7 @@ def test_share_claims_use_the_corresponding_rate_across_text_runs(tmp_path, clai
     paragraphs = "".join(f"<p><t>{p}</t></p>" for p in detail.splitlines())
     with ZipFile(path, "w") as z:
         z.writestr("ppt/slides/slide4.xml", f"<s><p><t>{claim[:1]}</t><t>{claim[1:]}</t></p>{paragraphs}</s>")
+        _write_slide_order(z, (1, 2, 3, 4))
     hint = PresentationReview().check(path)
     assert "第4页" in hint and ratio in hint and "分母" in hint
 
@@ -475,6 +508,7 @@ def test_current_streak_can_be_shorter_than_an_earlier_run(tmp_path):
     with ZipFile(deck, "w") as z:
         z.writestr("ppt/slides/slide1.xml", "<s><p><t>最长连续两季度超过70%</t></p></s>")
         z.writestr("ppt/notesSlides/notesSlide1.xml", "<s><p><t>已连续两季度超过70%</t></p></s>")
+        _write_slide_order(z, (1,), notes_on=1)
     hint = review.check(deck)
     assert "第1页备注" in hint and "末尾连续1季度" in hint and "最长连续" not in hint
 

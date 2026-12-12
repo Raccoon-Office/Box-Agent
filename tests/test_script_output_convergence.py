@@ -488,16 +488,19 @@ async def test_failed_script_invalidates_only_changed_tracked_pages(tmp_path, ef
 
 @pytest.mark.asyncio
 async def test_presentation_claims_reach_the_model_before_confirmation_and_at_publication(tmp_path):
-    from zipfile import ZipFile
+    from pptx import Presentation
     from box_agent.tools.file.read_tool import ReadTool
     from box_agent.tools.file_tools import WriteTool
     from box_agent.tools.publish_artifact_tool import PublishArtifactTool
 
     (tmp_path / "brief.md").write_text("计划交付 2,500 件，实际退回 180 件，周五复盘。")
-    with ZipFile(tmp_path / "report.pptx", "w") as deck:
-        for part in ("slides/slide2", "notesSlides/notesSlide2"):
-            deck.writestr(f"ppt/{part}.xml", '<p xmlns:a="urn:test"><a:t>净交付 2,</a:t>'
-                          '<a:t>300 件，试行两周</a:t></p>')
+    deck = Presentation()
+    deck.slides.add_slide(deck.slide_layouts[6])
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    text = "净交付 2,300 件，试行两周"
+    slide.shapes.add_textbox(0, 0, 2000000, 500000).text = text
+    slide.notes_slide.notes_text_frame.text = text
+    deck.save(tmp_path / "report.pptx")
     llm = ScriptedLLM([
         call("read_file", 1, path="brief.md"),
         call("write_file", 2, path="deck/outline.md",
@@ -512,8 +515,28 @@ async def test_presentation_claims_reach_the_model_before_confirmation_and_at_pu
     before = "\n".join(str(m.content) for m in llm.requests[2])
     after = "\n".join(str(m.content) for m in llm.requests[3])
     assert "2320" in before and "两周" in before
-    assert "第2页" in after and "备注" in after and "2300件" in after
+    assert "第2页" in after and "第2页备注" in after and "2300件" in after
     assert len(llm.requests) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("percent, conflict", [("45%", True), ("60%", False)])
+async def test_percentage_only_outline_is_checked_before_the_next_request(tmp_path, percent, conflict):
+    from box_agent.tools.file_tools import WriteTool
+
+    llm = ScriptedLLM([
+        call("write_file", 1, path="deck/outline.md", content=f"## 结构\n六成来自直营\n直营 {percent}"),
+        "Done.",
+    ])
+    _, events = await run_with_engine(
+        llm, {"write_file": WriteTool(str(tmp_path))}, tmp_path,
+        [Message(role="user", content=f"做一份渠道分析 PPT。直营 {percent}。")],
+    )
+    assert any(isinstance(e, ToolCallResult) and e.success for e in events)
+    hints = [str(m.content) for m in llm.requests[1] if "文字占比" in str(m.content)]
+    assert len(hints) == int(conflict)
+    if conflict:
+        assert "60%" in hints[0] and "45%" in hints[0]
 
 
 @pytest.mark.asyncio

@@ -302,11 +302,7 @@ class DeliveryReview:
                                 "从用户规则分别算出期望值，核对附加费用等其余规则是否仍适用。")
                 else:
                     self.presentation.source(request)
-                    if path.name == "outline.md" and not (
-                            self.presentation.amounts or self.presentation.durations or self.presentation.periods
-                            or self.presentation.dates
-                    ):
-                        continue
+                    # Same-page contradictions need no separate numeric source.
                     feedback = self.presentation.check(path, request=request)
                     if feedback:
                         self.notified.add(path)

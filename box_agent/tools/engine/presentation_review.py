@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, localcontext
 from itertools import groupby
 from pathlib import Path
+import posixpath
 import re
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
@@ -23,7 +24,6 @@ _DERIVED = re.compile(rf"(?<![\d.,])({_NUMBER})\s*{_UNIT}?\s*由\s*{_PAIR}\s*(?:
 _SOURCE_DATE = re.compile(r"(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*日")
 _SLASH_DATE = re.compile(r"(?<![\d./])(\d{1,2})/(\d{1,2})(?![\d./])")
 _NUMERIC_DATE_REQUEST = re.compile(r"MM?/DD?|斜[杠线]格式|(?:日期|格式).{0,12}\d{1,2}/\d{1,2}", re.I)
-_PART = re.compile(r"ppt/(slides/slide|notesSlides/notesSlide)(\d+)\.xml")
 _MAX_XML = 4 << 20
 _PERIOD = re.compile(r"(?<![a-zA-Z0-9])([WMQ])(\d{1,2})\s*[:：]?\s*(\d{1,3}(?:\.\d+)?)\s*[%％]")
 _STREAK = re.compile(r"连续\s*(\d{1,2}|[一二两三四五六七八九十])\s*个?(周|月|季度)"
@@ -94,26 +94,53 @@ def _amounts(text: str) -> Iterator[tuple[str, Decimal]]:
 
 
 def _slides(path: Path) -> Iterator[tuple[str, str]]:
-    """Read text runs, including table cells and notes, without opening any relationships."""
+    """Read only the ordered slides and their linked notes inside the package."""
     if path.stat().st_size > 64 << 20:
         raise ValueError("large presentation")
     with ZipFile(path) as deck:
         remaining = _MAX_XML
-        for part in deck.infolist():
-            match = _PART.fullmatch(part.filename)
-            if not match:
-                continue
+
+        def read_xml(name: str) -> ET.Element:
+            nonlocal remaining
+            part = deck.getinfo(name)
             remaining -= part.file_size
             if remaining < 0 or part.compress_type not in (0, 8):
                 raise ValueError("unsupported or oversized slide XML")
             xml = deck.read(part)
             if b"<!DOCTYPE" in xml or b"\0" in xml:
                 raise ValueError("unsupported slide XML")
-            root = ET.fromstring(xml)
+            return ET.fromstring(xml)
+
+        def targets(owner: str, kind: str) -> dict[str, str]:
+            folder, name = posixpath.split(owner)
+            rels = f"{folder}/_rels/{name}.rels"
+            if rels not in deck.NameToInfo:
+                return {}
+            found = {}
+            for rel in read_xml(rels).findall("{*}Relationship"):
+                if (rel.get("TargetMode", "Internal") != "Internal"
+                        or not rel.get("Type", "").endswith("/" + kind)):
+                    continue
+                target = posixpath.normpath(posixpath.join(folder, rel.attrib["Target"])).lstrip("/")
+                if target.startswith(f"ppt/{kind}s/") and target.endswith(".xml"):
+                    found[rel.attrib["Id"]] = target
+            return found
+
+        def text(name: str) -> str:
+            root = read_xml(name)
             paragraphs = root.findall(".//{*}p") or [root]
-            text = "\n".join("".join(t.text or "" for t in p.iterfind(".//{*}t")) for p in paragraphs)
-            label = f"第{match[2]}页" + ("备注" if match[1].startswith("notes") else "")
-            yield label, text
+            return "\n".join("".join(t.text or "" for t in p.iterfind(".//{*}t")) for p in paragraphs)
+
+        presentation = "ppt/presentation.xml"
+        slides = targets(presentation, "slide")
+        order = read_xml(presentation).findall("{*}sldIdLst/{*}sldId")
+        for number, item in enumerate(order, 1):
+            # The numeric id and the namespaced relationship id are different.
+            rid = next(key for attr, key in item.attrib.items() if attr.endswith("}id"))
+            slide = slides[rid]
+            yield f"第{number}页", text(slide)
+            for notes in targets(slide, "notesSlide").values():
+                yield f"第{number}页备注", text(notes)
 
 
 @dataclass
