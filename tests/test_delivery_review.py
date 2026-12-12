@@ -68,10 +68,61 @@ def test_disabled_browser_skill_never_suggests_its_script(tmp_path):
 
 def test_motion_probe_separates_final_jumps_from_slow_capture_and_still_frames():
     findings = runpy.run_path(str(SKILLS / "browser-use/scripts/check_motion.py"))["findings"]
-    record = dict(first=0, last=9, end=9, distance=720, sceneWidth=900,
+    record = dict(first=0, last=9, end=9, distance=720, sceneWidth=900, frames=900,
                   outside=0, maxMove=5, jump={"ms": 17})
     assert findings(record) == []
     assert "跳变" in findings(dict(record, maxMove=190))[0]
     assert "采样间隔" in findings(dict(record, maxMove=190, jump={"ms": 120}))[0]
     assert "越出" in findings(dict(record, outside=4))[0]
     assert len(findings(dict(record, distance=0, last=0))) == 2
+
+
+def test_streaks_recomputed_from_unique_consecutive_source_periods(tmp_path):
+    review = PresentationReview()
+    review.source("完成率 Q1 70%、Q2 69%、Q3 60%、Q4 65%。")
+    outline = tmp_path / "outline.md"
+    outline.write_text("连续四季度低于 70%。")
+    assert "最长连续3" in review.check(outline)
+    outline.write_text("连续三季度低于70%。")
+    assert review.check(outline) == ""
+    review.source("另一区域 Q1 65%、Q2 51%、Q3 52%、Q4 69%。")
+    outline.write_text("连续四季度低于70%。")
+    assert review.check(outline) == ""  # Multiple source series, no confident attribution.
+
+
+def test_period_check_handles_ties_and_does_not_infer_missing_months(tmp_path):
+    review = PresentationReview()
+    outline = tmp_path / "outline.md"
+    outline.write_text("连续3个月超过80%")
+    review.source("M5 88% M6 80% M8 90%")
+    assert review.check(outline) == ""
+    review.source("M2 88% M3 80% M4 90%")
+    assert "最长连续1" in review.check(outline)
+
+
+def test_motion_uses_frame_displacement_not_distance_over_the_whole_route():
+    findings = runpy.run_path(str(SKILLS / "browser-use/scripts/check_motion.py"))["findings"]
+    frame = dict(first=0, last=15000, end=15000, min=0, frames=1501, distance=1800,
+                 sceneWidth=900, outside=0, maxMove=48, jump={"ms": 9})
+    assert "跳变" in findings(frame)[0]
+    assert "范围" in findings(dict(frame, maxMove=2), [0, 15])[0]
+    assert findings(dict(frame, maxMove=2), [0, 15000]) == []
+    invalid = dict(frame, maxMove=2, invalidTransform={"time": 500, "value": "translate(NaN 0)"})
+    assert "非数值" in findings(invalid)[0]
+
+
+def test_motion_plan_targets_interactive_html_only_once():
+    from box_agent.schema import Message
+
+    review = DeliveryReview()
+    assert not review.motion_plan([Message(role="user", content="制作 HTML 报表")])
+    assert not review.motion_plan([Message(role="user", content="MP4 动画与 HTML 源码")])
+    request = [Message(role="user", content="HTML 动画。时间轴可拖动。")]
+    assert "时间源" in review.motion_plan(request)
+    assert not review.motion_plan(request)
+
+
+def test_subtraction_in_markdown_list_still_gets_recomputed(tmp_path):
+    outline = tmp_path / "outline.md"
+    outline.write_text("计算依据如下。\n- 82 − 19 = 62件")
+    assert "63" in PresentationReview().check(outline)

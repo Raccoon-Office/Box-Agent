@@ -534,8 +534,27 @@ async def test_only_committed_interactive_animation_gets_playback_check(tmp_path
     ])
     tools = {tool.name: tool for tool in (WriteTool(str(tmp_path)), GetSkillTool(loader),
                                          ScriptTool("bash", tmp_path))}
-    _, events = await run_with_engine(llm, tools, tmp_path)
+    _, events = await run_with_engine(llm, tools, tmp_path, [
+        Message(role="user", content="HTML 动画，时间轴范围 0 至 15 秒。"),
+        Message(role="user", source="runtime", content="时间范围 10 到 35 秒。"),
+    ])
     assert all(e.success for e in events if isinstance(e, ToolCallResult))
+    assert "--range 0 15" in str(llm.requests[3])
     assert "check_motion.py" not in str(llm.requests[2])
     assert "check_motion.py" in str(llm.requests[3]) and "--target" in str(llm.requests[3])
     assert len(llm.requests) == 4
+
+
+def test_repeated_script_edits_offer_one_recovery_only_for_identified_motion(tmp_path):
+    state = budget()
+    page = tmp_path / "moving.html"
+    other = tmp_path / "plain.html"
+    state.observe_generated_files({page: (1, 1), other: (1, 1)}, workspace_dir=str(tmp_path))
+    state.review.notified.add(page)
+    for version in range(1, 8):
+        before = {p: (version, 1) for p in [page, other]}
+        after = {p: (version + 1, 1) for p in [page, other]}
+        assert state.observe_html_revisions(before, after, workspace_dir=str(tmp_path))
+    prompts = [s for s in state.pending_deliverable_guidance if "getPointAtLength" in s]
+    assert len(prompts) == 1
+    assert not state.deliverable_verified_since_write[str(page)]

@@ -165,6 +165,14 @@ class ToolBudgetState:
                     "若仍报错，先还原最近可运行版本或简化出错部分。"
                     "按用户要求的最终文件名交付并重新打开核对，预览文件不能代替成品。"
                 )
+            elif count == 2 * DELIVERABLE_REPAIR_ROUND_LIMIT and path in self.review.notified:
+                self.pending_deliverable_guidance.append(
+                    "交互动画已反复修改。对比最近两次实播的跳变位置和越界帧数。"
+                    "若同一故障没有改善，保留可运行稿，停止在原分段函数上叠加补丁。"
+                    "用一条 SVG 路径的 getPointAtLength 或等价的连续插值简化运动。"
+                    "先拖动到故障点前后核对坐标，确认改善后再完整实播。"
+                    "控件单位和轨迹已符合要求时，直接交付，不再调整无关样式。"
+                )
         return changed
 
     def _record_deliverable_write(

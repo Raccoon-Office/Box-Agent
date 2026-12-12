@@ -616,9 +616,13 @@ class DefaultToolEngine:
         ))
         if (call.executed and call.user_visible and result.success and context.workspace_dir
                 and not hook_text_modified and not context.is_cancelled()):
-            self._budget.review.observe(
-                call, result, outcome.visible_content, context.workspace_dir, self._budget.generated_paths,
-            )
+            if call.name == "get_skill":
+                if hint := self._budget.review.motion_plan(context.messages):
+                    self._budget.pending_deliverable_guidance.append(hint)
+            elif call.name in {"read_file", "write_file", "edit_file", "publish_artifact"}:
+                self._budget.review.observe(
+                    call, result, outcome.visible_content, context.workspace_dir, self._budget.generated_paths,
+                )
         if outcome.correction_notice is not None:
             summary.correction_notices.append(outcome.correction_notice)
         if (call.name == "tool_search" and call.requested_name == "tool_search"

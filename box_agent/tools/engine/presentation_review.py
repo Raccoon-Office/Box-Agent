@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, localcontext
+from itertools import groupby
 from pathlib import Path
 import re
 from xml.etree import ElementTree as ET
@@ -21,11 +22,26 @@ _EQUATION = re.compile(rf"(?<![\d.,+−×*/-]){_PAIR}\s*[=＝]\s*({_NUMBER})(?![
 _DERIVED = re.compile(rf"(?<![\d.,])({_NUMBER})\s*{_UNIT}?\s*由\s*{_PAIR}\s*(?:推得|计算|得出)")
 _PART = re.compile(r"ppt/(slides/slide|notesSlides/notesSlide)(\d+)\.xml")
 _MAX_XML = 4 << 20
+_PERIOD = re.compile(r"(?<![a-zA-Z0-9])([WMQ])(\d{1,2})\s*[:：]?\s*(\d{1,3}(?:\.\d+)?)\s*[%％]")
+_STREAK = re.compile(r"连续\s*(\d{1,2}|[一二两三四五六七八九十])\s*个?(周|月|季度)"
+                     r"\s*(未达到?|低于|超过|高于)\s*(\d{1,3}(?:\.\d+)?)\s*[%％]")
+_TIME_UNIT = {"W": "周", "M": "月", "Q": "季度"}
+
+
+def _series(text: str) -> Iterator[tuple[str, tuple[tuple[int, Decimal], ...]]]:
+    """Only compare runs with a single ordered, unbroken series in the input."""
+    for line in text.splitlines():
+        for kind, points in groupby(_PERIOD.finditer(line), lambda match: match[1]):
+            items = [(int(p[2]), Decimal(p[3])) for p in points]
+            if len(items) >= 2 and all(right[0] == left[0] + 1 for left, right in zip(items, items[1:])):
+                yield _TIME_UNIT[kind], tuple(items)
 
 
 def _calculate(a: str, op: str, b: str, claimed: str) -> str | None:
     left, right, value = (Decimal(n.replace(",", "")) for n in (a, b, claimed))
-    actual = left + right if op == "+" else left * right if op == "×" else left - right
+    with localcontext() as context:
+        context.prec = 42  # Two operands of up to 15 integer and six fractional digits.
+        actual = left + right if op == "+" else left * right if op == "×" else left - right
     if value != actual:
         return f"{left}{op}{right}={actual}，写成了{value}"
     return None
@@ -66,8 +82,12 @@ class PresentationReview:
     amounts: dict[str, set[Decimal]] = field(default_factory=dict)
     durations: set[str] = field(default_factory=set)
     unlabelled: set[Decimal] = field(default_factory=set)
+    periods: dict[str, tuple[tuple[int, Decimal], ...] | None] = field(default_factory=dict)
 
     def source(self, text: str) -> None:
+        for unit, items in _series(text):
+            if self.periods.setdefault(unit, items) != items:
+                self.periods[unit] = None  # More than one metric or period range.
         for unit, amount in _amounts(text):
             known = self.amounts.setdefault(unit, set())
             if len(known) < 64:
@@ -84,7 +104,9 @@ class PresentationReview:
             # Never interpret the tail of a compound expression as a separate equation.
             prefix = text[max(0, match.start() - 32):match.start()].rstrip()
             suffix = text[match.end():match.end() + 32].lstrip()
-            if prefix.endswith(tuple("+−×*/-=")) or suffix.startswith(tuple("+−×*/-%％")):
+            if prefix.endswith(tuple("+−×*/-=")) and prefix.split("\n")[-1].strip() not in {"-", "*", "+"}:
+                continue
+            if suffix.startswith(tuple("+−×*/-%％")):
                 continue
             if issue := _calculate(*match.groups()):
                 yield issue
@@ -92,6 +114,19 @@ class PresentationReview:
             value, a, op, b = match.groups()
             if issue := _calculate(a, op, b, value):
                 yield issue
+        for count, unit, comparison, value in _STREAK.findall(text):
+            points = self.periods.get(unit)
+            if not points:
+                continue
+            length = int(count) if count.isdecimal() else "一二三四五六七八九十".index(count.replace("两", "二")) + 1
+            threshold = Decimal(value)
+            longest = current = 0
+            for _, rate in points:
+                matches = rate > threshold if comparison in {"超过", "高于"} else rate < threshold
+                current = current + 1 if matches else 0
+                longest = max(longest, current)
+            if longest < length <= len(points):
+                yield f"按已读序列，{comparison}{value}%最长连续{longest}{unit}，请核对{count}{unit}的结论"
         if not self.amounts and not self.durations:
             return
         for match in _DURATION.finditer(text):
