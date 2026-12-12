@@ -641,3 +641,69 @@ def test_repeated_animation_preview_review_does_not_verify_or_stop_the_task(tmp_
     assert len(state.pending_deliverable_guidance) == 1
     assert "同一组预览" in state.pending_deliverable_guidance[0]
     assert not state.deliverable_verified_since_write[str(page)]
+
+
+def test_motion_preview_groups_can_vary_without_restarting_the_review(tmp_path):
+    state = budget()
+    page = tmp_path / "route.html"
+    state.observe_generated_files({page: (1, 1)}, workspace_dir=str(tmp_path))
+    state.review.notified.add(page)
+    for name in "abcdef":
+        path = tmp_path / f"{name}.png"
+        path.write_bytes(b"preview")
+        state.record_generated_path(str(path))
+
+    def inspect(group):
+        state.observe_completed_call(
+            "inspect_images", {"image_paths": [f"{name}.png" for name in group]},
+            SimpleNamespace(success=True), workspace_dir=str(tmp_path),
+        )
+
+    for frames in ("abc", "bcd", "cde", "efa", "efb", "ec"):
+        inspect(frames)
+    assert not state.pending_deliverable_guidance
+    for frames in ("abcd", "acd", "abcd", "acd"):
+        inspect(frames)
+    assert len(state.pending_deliverable_guidance) == 1
+    assert not state.deliverable_verified_since_write[str(page)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("success", [True, False])
+async def test_animation_script_null_error_points_to_removed_control_on_the_next_request(tmp_path, success):
+    from pathlib import Path
+    from box_agent.tools.file_tools import WriteTool
+    from box_agent.tools.skill_loader import SkillLoader
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    loader = SkillLoader(sources=[(Path(__file__).parents[1] / "box_agent/skills", "builtin")])
+    loader.discover_skills()
+    body = """<input type="range"><output id="speed-meter"></output>
+<script>
+const lookup = id => document.getElementById(id);
+const view = lookup('speed-meter');
+requestAnimationFrame(() => { view.value = '5' });
+</script>"""
+    page = tmp_path / "journey.html"
+
+    async def run(version):
+        if version == 1:
+            page.write_text(body.replace(' id="speed-meter"', ''))
+        error = "Cannot set properties of null (setting 'value')"
+        return ToolResult(success=success, content=error if success else "", error="" if success else error)
+
+    llm = ScriptedLLM([
+        call("write_file", 1, path=page.name, content=body),
+        call("bash", 2, command="python update_and_check.py", version=1),
+        call("bash", 3, command="playwright journey.html", version=2),
+        "Done.",
+    ])
+    tools = {tool.name: tool for tool in (WriteTool(str(tmp_path)), GetSkillTool(loader),
+                                         ScriptTool("bash", tmp_path, handler=run))}
+    engine, _ = await run_with_engine(llm, tools, tmp_path)
+    hints = [str(m.content) for m in llm.requests[2] if "已移除" in str(m.content)]
+    assert len(hints) == 1 and "speed-meter" in hints[0] and "第4行" in hints[0]
+    assert sum("已移除" in str(m.content) for m in llm.requests[-1]) == 1
+    assert not engine._budget.deliverable_verified_since_write[str(page)]
+    assert len(llm.requests) == 4
+    assert page.read_text() == body.replace(' id="speed-meter"', '')

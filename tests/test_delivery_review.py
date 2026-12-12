@@ -162,6 +162,7 @@ def test_animated_bar_guidance_uses_only_supplied_values_and_enabled_tools(tmp_p
     assert "check_motion.py" in hint and "--values 24 60 16" in hint
     assert "--bars" in hint and "--axis" in hint and "--tracks" in hint and html not in review.notified
     assert "随附说明" in hint and "最终导出画面" in hint
+    assert "seekHyperframes" in hint and "不能证明自动播放" in hint
     wrapper = tmp_path / "wrapper.html"
     wrapper.write_text(html.read_text())
     review.pending.add(wrapper)
@@ -466,3 +467,85 @@ def test_current_streak_can_be_shorter_than_an_earlier_run(tmp_path):
         z.writestr("ppt/notesSlides/notesSlide1.xml", "<s><p><t>已连续两季度超过70%</t></p></s>")
     hint = review.check(deck)
     assert "第1页备注" in hint and "末尾连续1季度" in hint and "最长连续" not in hint
+
+
+@pytest.mark.parametrize(("custom", "method", "sizes"), [
+    (False, "timeline.seek", [30, 70]), (True, "seekHyperframes", [60, 140]),
+])
+@pytest.mark.asyncio
+async def test_chart_probe_reports_manual_sampling_and_uses_the_render_entry(custom, method, sizes):
+    import json
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("The chart observer requires a JavaScript runtime")
+    script = runpy.run_path(str(SKILLS / "browser-use/scripts/check_motion.py"))
+
+    async def evaluate(expression, options):
+        harness = """
+        let paused = custom, ready = false, scale = 0;
+        const timeline = {
+          paused:()=>paused, pause(){paused=true;return this}, seek(){scale=1}
+        };
+        globalThis.window = {__timelines:{main:timeline}};
+        globalThis.document = {
+          fonts:{ready:Promise.resolve()},querySelectorAll:()=>[30,70].map(n=>({
+            getBoundingClientRect:()=>({left:0,width:n*scale})
+          }))
+        };
+        globalThis.requestAnimationFrame=cb=>queueMicrotask(cb);
+        if (custom) {
+          window.hyperframesReady=Promise.resolve().then(()=>{ready=true});
+          window.seekHyperframes=async t=>{
+            if(!ready || t!==args.seconds) throw Error("wrong seek");
+            await Promise.resolve(); scale=2;
+          };
+        }
+        observe(args).then(x=>console.log(JSON.stringify(x)));
+        """
+        setup = f"const observe={expression};const args={json.dumps(options)},custom={json.dumps(custom)};\n"
+        return json.loads(subprocess.check_output([node, "-e", setup + harness], text=True))
+
+    args = SimpleNamespace(bars="rect", at=4, axis=None, tracks=None, vertical=False, values=[30, 70])
+    result = await script["observe_bars"](SimpleNamespace(evaluate=evaluate), args, [])
+    assert result["lengths"] == sizes and not result["issues"]
+    assert result["method"] == method and result["pausedBeforeSeek"] is custom
+    assert "自动播放" in result["note"]
+
+
+@pytest.mark.asyncio
+async def test_unrendered_chart_fails_without_suggesting_a_change_to_the_axis():
+    script = runpy.run_path(str(SKILLS / "browser-use/scripts/check_motion.py"))
+
+    async def blank_sample(expression, options):
+        return {"count": 2, "method": "timeline.seek", "lengths": [0, 0], "origins": [10, 10],
+                "axis": {"zero": 40, "size": 300}}
+
+    args = SimpleNamespace(bars="rect", at=6, axis=".scale", tracks=None, vertical=False, values=[40, 60])
+    result = await script["observe_bars"](SimpleNamespace(evaluate=blank_sample), args, ["load error"])
+    assert result["issues"][0] == "load error"
+    assert "全为零" in " ".join(result["issues"])
+    assert "偏离" not in " ".join(result["issues"])
+
+
+def test_missing_element_review_requires_a_unique_page_and_an_observed_failure(tmp_path):
+    page = tmp_path / "report.html"
+    second = tmp_path / "animation.html"
+    report = DeliveryReview()
+    report.page_ids[page] = {"total", "active"}
+    page.write_text("""<span id="total"></span>
+<script>document.querySelector('#total'); find('unknown');</script>find('active')""")
+    error = "Cannot read properties of null (reading 'style')"
+    report.observe_page_error("No errors")
+    assert not report.needs_flush
+    report.observe_page_error(error)
+    assert not report.flush(str(tmp_path), [], {})
+    page.write_text("<script>document.querySelector('#active')</script>")
+    report.page_ids[second] = {"other"}
+    report.observe_page_error(error)
+    assert not report.needs_flush
+    del report.page_ids[second]
+    report.observe_page_error(error)
+    assert "#active" in report.flush(str(tmp_path), [], {})[0]

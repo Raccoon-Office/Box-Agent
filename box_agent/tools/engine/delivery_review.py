@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from html.parser import HTMLParser
 import logging
 from pathlib import Path
 import re
@@ -52,6 +53,36 @@ def _motion_check(script: Path, request: str) -> str:
     )
 
 
+class _PageElements(HTMLParser):
+    """Match literal lookups in inline scripts to previously present HTML IDs."""
+
+    def __init__(self, source: bytes):
+        super().__init__()
+        self.in_script = False
+        self.ids: set[str] = set()
+        self.references: dict[str, int] = {}
+        self.feed(source.decode("utf-8", errors="replace"))
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        self.in_script = tag == "script"
+        name = dict(attrs).get("id")
+        if name and len(name) <= 64:
+            self.ids.add(name)
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self.in_script = False
+
+    def handle_data(self, data):
+        if not self.in_script:
+            return
+        start = self.getpos()[0]
+        for line, text in enumerate(data.splitlines(), start):
+            for name in re.findall(r"""[\w$]\(\s*['"]#?([a-zA-Z_][\w.:-]{0,63})['"]\s*\)""", text):
+                self.references.setdefault(name, line)
+
+
 @dataclass
 class _Draft:
     path: Path
@@ -72,10 +103,39 @@ class DeliveryReview:
         self.time_cells: list[str] = []
         self.drafts: dict[str, _Draft] = {}
         self.check_drafts = False
+        self.page_ids: dict[Path, set[str]] = {}
+        self.page_error: Path | None = None
+        self.reported_ids: set[tuple[Path, str]] = set()
+
+    def observe_page_error(self, output: str) -> None:
+        """A script may print Chromium exceptions and still exit successfully."""
+        if len(self.page_ids) == 1 and isinstance(output, str) and (
+            "Cannot set properties of null" in output or "Cannot read properties of null" in output
+        ):
+            self.page_error = next(iter(self.page_ids))
+
+    def _removed_elements(self, path: Path) -> str:
+        with path.open("rb") as stream:
+            data = stream.read((512 << 10) + 1)
+        if len(data) > 512 << 10:
+            return ""
+        current = _PageElements(data)
+        missing = []
+        for name, line in current.references.items():
+            if name in self.page_ids[path] and name not in current.ids and (path, name) not in self.reported_ids:
+                missing.append(f"第{line}行仍引用已移除的 #{name}")
+                self.reported_ids.add((path, name))
+                if len(missing) == 3:
+                    break
+        if not missing:
+            return ""
+        return ("页面报告空节点异常。" + "，".join(missing)
+                + "。先恢复必要元素的 id 或同步移除失效引用。只修复阻塞问题，在同一次调用中重新加载并实播，"
+                "确认无页面异常且进度确实推进。")
 
     @property
     def needs_flush(self) -> bool:
-        return bool(self.pending or self.time_cells or self.check_drafts)
+        return bool(self.pending or self.time_cells or self.check_drafts or self.page_error)
 
     def motion_plan(self, messages: Sequence[Message]) -> str:
         if self.motion_plan_sent:
@@ -107,7 +167,8 @@ class DeliveryReview:
 
     def _html_check(self, path: Path, skill_tool: Tool | None, request: str) -> str:
         with path.open("rb") as stream:
-            source = stream.read(512 << 10).lower()
+            data = stream.read((512 << 10) + 1)
+        source = data.lower()
         if not any(marker in source for marker in (b"requestanimationframe", b"animation:", b"gsap.")):
             return ""
         interactive = re.search(rb"<input\b[^>]*\btype\s*=\s*['\"]?range\b", source)
@@ -120,6 +181,8 @@ class DeliveryReview:
         if not script:
             return ""
         if interactive:
+            if len(data) <= 512 << 10:
+                self.page_ids[path] = _PageElements(data).ids
             self.notified.add(path)
             return _motion_check(script, request)
         self.bar_check_sent = True
@@ -129,8 +192,8 @@ class DeliveryReview:
             "按页面元素顺序核对参数，仅传各条对应的数值。竖柱加 --vertical。"
             "有完整百分比轴时加 --axis 指定恰好覆盖 0% 到 100% 刻度的容器，核对轴和条的起点。"
             "若有完整的百分比背景轨道，加 --tracks 选中所有底轨，核对起点和长度。"
-            "单一 __timelines 时间轴默认取末段，"
-            "自动播放的页面用 --at 指定稳定时刻的秒数。核对 issues 和最终视频条长。"
+            "单一时间轴默认取末段，优先用 seekHyperframes。自动播放的页面用 --at 指定稳定时刻的秒数。"
+            "核对 issues 和最终视频条长。跳转取帧不能证明自动播放。未实测直接打开源码时，只说明已验证的预览方式。"
             "随附说明优先引用源码参数名。调整后同步核对注释、说明和最终导出画面。"
         )
 
@@ -160,6 +223,7 @@ class DeliveryReview:
                 draft = self.drafts.pop(call.arguments.get("write_id"), None)
                 if draft:
                     self.notified.discard(draft.path)
+                    self.page_ids.pop(draft.path, None)
         if self.drafts and call.name in {"write_file", "edit_file", "execute_code", "bash"}:
             self.check_drafts = True
         if call.name == "execute_code" and not self.time_shift_notified:
@@ -212,6 +276,14 @@ class DeliveryReview:
         hints = []
         root = Path(workspace).resolve()
         request = _latest_user_text(messages)[:16384]
+        page, self.page_error = self.page_error, None
+        if page is not None and page in self.page_ids:
+            try:
+                if page.is_relative_to(root) and page.resolve() == page and page.is_file():
+                    if notice := self._removed_elements(page):
+                        hints.append(notice)
+            except Exception as exc:
+                logging.getLogger(__name__).debug("Page review unavailable: %s", type(exc).__name__)
         cells, self.time_cells = self.time_cells, []
         for code in cells:
             if line := time_shift_line(code):

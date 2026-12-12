@@ -203,11 +203,20 @@ def track_findings(tracks: list[dict], origins: list[float], lengths: list[float
 async def observe_bars(page, args, errors):
     """Read rendered geometry after a single exposed timeline reaches the hold frame."""
     result = await page.evaluate("""async ({selector, seconds, vertical, axis, backgrounds}) => {
+        if (window.hyperframesReady) await window.hyperframesReady;
         const tracks = Object.values(window.__timelines || {});
-        let at = seconds;
+        let at = seconds, method = 'elapsed', pausedBeforeSeek;
         if (tracks.length === 1 && typeof tracks[0]?.seek === 'function') {
-            at ??= Math.max(0, tracks[0].duration() - 0.05);
-            tracks[0].pause().seek(at, false);
+            const timeline = tracks[0];
+            at ??= Math.max(0, timeline.duration() - 0.05);
+            if (typeof timeline.paused === 'function') pausedBeforeSeek = timeline.paused();
+            if (typeof window.seekHyperframes === 'function') {
+                method = 'seekHyperframes';
+                await window.seekHyperframes(at);
+            } else {
+                method = 'timeline.seek';
+                timeline.pause().seek(at, false);
+            }
         } else if (at !== null) {
             await new Promise(resolve => setTimeout(resolve, at * 1000));
         } else throw Error('Specify --at SECONDS for self-playing charts without a single timeline');
@@ -219,7 +228,7 @@ async def observe_bars(page, args, errors):
             return vertical ? {zero:r.bottom, size:r.height} : {zero:r.left, size:r.width};
         };
         const fills = bars.slice(0, 64).map(span);
-        const data = {at, count:bars.length, lengths:fills.map(b=>+b.size.toFixed(2))};
+        const data = {at, method, pausedBeforeSeek, count:bars.length, lengths:fills.map(b=>+b.size.toFixed(2))};
         if (axis || backgrounds) data.origins = fills.map(b=>b.zero);
         if (backgrounds) {
             data.tracks = Array.from(document.querySelectorAll(backgrounds)).slice(0, 65).map(span);
@@ -233,6 +242,11 @@ async def observe_bars(page, args, errors):
     }""", {"selector": args.bars, "seconds": args.at, "vertical": args.vertical,
           "axis": args.axis, "backgrounds": args.tracks})
     issues = bar_findings(result["lengths"], args.values) if result["count"] <= 64 else ["匹配项过多，缩小选择范围"]
+    if result["method"] != "elapsed":
+        result["note"] = "已主动跳转取样，未验证直接打开源文件能否自动播放。请按实际导出方式说明如何预览。"
+    if result["lengths"] and not any(result["lengths"]):
+        issues.append("色条长度全为零，无法据此判断比例。若导出脚本另行绘制，请用相同入口取样并复核导出帧")
+        return {**result, "values": args.values, "issues": errors + issues}
     if args.axis:
         issues.extend(axis_findings(result["axis"], result["origins"], result["lengths"], args.values))
     if args.tracks:

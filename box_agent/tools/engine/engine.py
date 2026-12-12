@@ -614,12 +614,16 @@ class DefaultToolEngine:
             hook_text_modified=hook_text_modified,
             correction_observer=context.correction_observer, executed=call.executed,
         ))
-        if (call.executed and call.user_visible and result.success and context.workspace_dir
+        if (call.executed and call.user_visible and context.workspace_dir
                 and not hook_text_modified and not context.is_cancelled()):
-            if call.name == "get_skill":
+            if call.name in {"bash", "execute_code"}:
+                self._budget.review.observe_page_error(outcome.visible_error or outcome.visible_content)
+            if result.success and call.name == "get_skill":
                 if hint := self._budget.review.motion_plan(context.messages):
                     self._budget.pending_deliverable_guidance.append(hint)
-            elif call.name in {"read_file", "write_file", "edit_file", "publish_artifact", "execute_code", "bash"}:
+            elif result.success and call.name in {
+                "read_file", "write_file", "edit_file", "publish_artifact", "execute_code", "bash",
+            }:
                 self._budget.review.observe(
                     call, result, outcome.visible_content, context.workspace_dir, self._budget.generated_paths,
                 )

@@ -450,6 +450,11 @@ class ToolBudgetState:
             self._record_deliverable_write(target, workspace_dir)
             return
 
+        if self.review.page_error and tool_name in {"bash", "execute_code"}:
+            page = str(self.review.page_error)
+            if page in self.deliverable_verified_since_write:
+                self.deliverable_verified_since_write[page] = False
+            return
         if not bool(getattr(result, "success", False)):
             return
 
@@ -479,10 +484,14 @@ class ToolBudgetState:
                     p.suffix.lower() in {".htm", ".html"} for p in self.review.notified
                 ):
                     previews = frozenset(non_input_paths)
-                    self.motion_preview_rounds = (
-                        self.motion_preview_rounds + 1 if previews == self.last_motion_previews else 1
+                    # Require the same core set across rounds. One shared reference
+                    # or a rolling sequence of different scenes is not a repeat.
+                    shared = previews & self.last_motion_previews
+                    repeated = previews == self.last_motion_previews or (
+                        len(shared) >= 2 and 2 * len(shared) > max(len(previews), len(self.last_motion_previews))
                     )
-                    self.last_motion_previews = previews
+                    self.motion_preview_rounds = self.motion_preview_rounds + 1 if repeated else 1
+                    self.last_motion_previews = shared if repeated else previews
                     if self.motion_preview_rounds > DELIVERABLE_REPAIR_ROUND_LIMIT:
                         self.pending_deliverable_guidance.append(
                             "已反复查看同一组预览。若在调整同一动画，用实际坐标确认遮挡和裁切，"
