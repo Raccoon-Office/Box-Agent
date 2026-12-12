@@ -227,7 +227,7 @@ def search_files_empty_result_guidance(limit: int) -> str:
 
 
 def near_limit_wrapup_text(step: int, max_steps: int) -> str:
-    """Reserve the final steps for synthesis: stop gathering, answer now.
+    """Reserve the remaining steps for final verification and synthesis.
 
     ``step`` is the 0-based loop index (as in ``run_agent_loop``).
     """
@@ -237,6 +237,13 @@ def near_limit_wrapup_text(step: int, max_steps: int) -> str:
         if remaining <= 0 else
         f"⚠️ 步数预算即将用尽（已到第 {step + 1}/{max_steps} 步，约剩 {remaining} 步）。"
     )
+    if remaining > 1:
+        return (
+            notice
+            + "停止扩展任务和非必要微调。若产物最后一次修改后还没复验，"
+            "优先用剩余可用步骤核对实际交付文件，只修复阻塞交付的问题并复测。"
+            "留出最后一步回复。已完成就直接回复，失败或未验证的项目如实说明，不沿用旧版检查结果。"
+        )
     return (
         notice
         + "现在请停止调用任何工具、停止继续搜索或探索。"

@@ -1300,3 +1300,12 @@ async def test_write_file_explicit_cancel_discards_only_targeted_uncommitted_wri
     resumed_again = await CompletionChecks.create({tool.name: tool}, ctx_resume)
     assert await resumed_again.check() == []
     resumed_again.close()
+
+
+def test_near_limit_reserves_verification_before_the_actual_tool_cutoff():
+    from box_agent.loop_guards import near_limit_wrapup_text
+
+    near = near_limit_wrapup_text(290, 300)
+    assert "停止调用任何工具" not in near
+    assert "最后一次修改" in near and "未验证" in near
+    assert "停止调用任何工具" in near_limit_wrapup_text(300, 300)

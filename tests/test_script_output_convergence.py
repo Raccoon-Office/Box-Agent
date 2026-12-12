@@ -430,3 +430,31 @@ async def test_unproven_or_intermediate_script_outputs_do_not_become_deliverable
     assert not engine._budget.deliverable_verified_since_write
     assert not engine._budget.deliverable_repair_rounds
     assert events[-1].stop_reason == "end_turn"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["execute_code", "bash"])
+async def test_silent_html_revisions_expire_old_qa_without_claiming_other_files(tmp_path, name):
+    html = tmp_path / "viewer.html"
+
+    async def handler(version):
+        if version == 1:
+            return ToolResult(success=True, content="checked")
+        if version >= 2:
+            (tmp_path / "unrelated.html").write_text(str(version))
+        html.write_text("<script>start()</script>" + " " * version)
+        return ToolResult(success=True, content=str(html) if version == 0 else "ok")
+
+    field = "command" if name == "bash" else "code"
+    llm = ScriptedLLM([
+        call(name, i, version=i, **{field: ("playwright viewer.html" if i == 1
+                                           else "update viewer.html")})
+        for i in range(6)
+    ] + ["Done."])
+    engine, _ = await run_with_engine(llm, {name: ScriptTool(name, tmp_path, handler=handler)}, tmp_path)
+    state = engine._budget
+    assert not state.deliverable_verified_since_write[str(html)]
+    assert str(tmp_path / "unrelated.html") not in state.deliverable_verified_since_write
+    assert str(html) in state.deliverable_convergence_notified
+    assert any("pageerror" in str(m.content) for req in llm.requests for m in req)
+    assert len(llm.requests) == 7

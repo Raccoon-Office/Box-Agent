@@ -181,3 +181,8 @@ def test_managed_guides_hand_off_verification_without_replaying_the_action():
         assert "wait for the user" in guide
         recovery = guide.split("Never replay the click, form submission or purchase", 1)[1]
         assert "fresh snapshot in the same browser" in recovery
+
+
+def test_local_interactive_checks_cover_the_actual_last_revision():
+    body = (SKILLS_ROOT / "browser-use/SKILL.md").read_text(encoding="utf-8")
+    assert "pageerror" in body and "last edit" in body and "relative paths" in body

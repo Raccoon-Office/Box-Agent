@@ -448,13 +448,19 @@ class DefaultToolEngine:
                 if signature is not None and before.get(path) != signature:
                     changed[path] = signature
         intermediate = (result.raw_output or {}).get("type") == "intermediate_asset"
+        html_changed = (
+            before is not None and after is not None and not intermediate
+            and self._budget.observe_html_revisions(before, after, workspace_dir=self._context.workspace_dir)
+        )
         if changed and not intermediate:
             self._budget.observe_generated_files(changed, workspace_dir=self._context.workspace_dir)
         # Observe after discovery so render words in a generator cannot count
         # that same invocation as both an independent check and a repair.
         self._budget.observe_completed_call(
             call.name, call.arguments, result, workspace_dir=self._context.workspace_dir,
-            allow_render_check=(before is not None and after is not None and not changed and not intermediate),
+            allow_render_check=(
+                before is not None and after is not None and not changed and not html_changed and not intermediate
+            ),
         )
 
     async def _finish_call(

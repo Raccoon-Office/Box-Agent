@@ -74,6 +74,7 @@ class ToolBudgetState:
     deliverable_verified_since_write: dict[str, bool] = field(default_factory=dict)
     deliverable_repair_rounds: dict[str, int] = field(default_factory=dict)
     deliverable_signatures: dict[str, tuple[int, int]] = field(default_factory=dict)
+    html_script_revisions: dict[str, int] = field(default_factory=dict)
     deliverable_convergence_notified: set[str] = field(default_factory=set)
     pending_deliverable_guidance: list[str] = field(default_factory=list)
     last_touched_deliverable: str | None = None
@@ -121,6 +122,39 @@ class ToolBudgetState:
             target = resolve_deliverable_path(str(path), workspace_dir)
             if target is not None and is_visual_deliverable_path(target):
                 self._record_deliverable_write(target, workspace_dir, signature)
+
+    def observe_html_revisions(
+        self, before: Mapping[Path, tuple[int, int]], after: Mapping[Path, tuple[int, int]],
+        *, workspace_dir: str,
+    ) -> bool:
+        """Invalidate stale QA even when an editing script prints only 'ok'.
+
+        Only revisit known pages. Snapshots alone must not discover or publish
+        a new deliverable, or count edits as independent verification.
+        """
+        changed = False
+        for target in self.deliverable_signatures:
+            if not target.lower().endswith((".html", ".htm")):
+                continue
+            path = Path(target)
+            signature = after.get(path)
+            if signature is None or before.get(path) == signature:
+                continue
+            changed = True
+            if self.deliverable_signatures[target] == signature:
+                continue  # One shared snapshot for a parallel batch.
+            self._record_deliverable_write(target, workspace_dir, signature)
+            count = self.html_script_revisions.get(target, 0) + 1
+            self.html_script_revisions[target] = count
+            if count >= DELIVERABLE_REPAIR_ROUND_LIMIT and target not in self.deliverable_convergence_notified:
+                self.deliverable_convergence_notified.add(target)
+                self.pending_deliverable_guidance.append(
+                    f"网页 `{deliverable_display_name(target, workspace_dir)}` 已多次改写。"
+                    "保留可运行版本，停止非必要微调。用最终目录重新加载，核对 pageerror、"
+                    "本地资源和关键控件前后的实际画面。检查脚本打印错误但退出码为零也算失败。"
+                    "若仍报错，先还原最近可运行版本或简化出错部分，复验后再交付。"
+                )
+        return changed
 
     def _record_deliverable_write(
         self, target: str, workspace_dir: str | None,
