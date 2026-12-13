@@ -17,7 +17,7 @@ from box_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
 from box_agent.context_input import DefaultContextEngine
 from box_agent.llm import SessionBoundLLM
 from box_agent.memory import MemoryManager, is_memory_history_message, write_context_file
-from box_agent.schema import Message
+from box_agent.schema import LLMResponse, Message, StreamEvent
 from box_agent.tools.engine.preparation import prepare_tools
 from tests.test_memory_promotion import _entry  # reuse helper
 
@@ -91,6 +91,35 @@ async def _run_while_memory_transaction_is_held(mgr, operation):
     result = await asyncio.wait_for(operation_task, timeout=2.0)
     assert heartbeat_delay < 0.15
     return result
+
+
+# ── session/memory_proposal (push) ─────────────────────────────
+
+
+async def test_turn_end_pushes_the_proposal_and_applies_the_host_answer(tmp_path: Path):
+    agent, mgr = _make_agent(tmp_path)
+    write_context_file(mgr.context_file, [_entry("- prefers uv", hits=7)])
+    pushed = []
+
+    async def ext_method(method, payload):
+        pushed.append(method)
+        return {"decisions": {item["id"]: "pin" for item in payload["proposals"]}}
+
+    async def generate(*args, **kwargs):
+        return LLMResponse(content="{}", finish_reason="stop")  # no usable plan
+
+    async def generate_stream(*args, **kwargs):
+        yield StreamEvent(type="text", delta="Done.")
+        yield StreamEvent(type="finish", finish_reason="stop")
+
+    agent._conn.ext_method = ext_method
+    agent._llm.generate, agent._llm.generate_stream = generate, generate_stream
+
+    session = await agent.new_session(cwd=str(tmp_path), mcp_servers=[])
+    await agent.prompt(session_id=session.session_id, prompt=[{"type": "text", "text": "Say done"}])
+
+    assert pushed == ["session/memory_proposal"]
+    assert "- prefers uv" in mgr.read_core()
 
 
 # ── memory_proposal_list ───────────────────────────────────────

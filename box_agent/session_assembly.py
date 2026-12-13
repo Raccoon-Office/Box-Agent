@@ -502,7 +502,13 @@ async def finish_session(session: Any, resources: SessionResources) -> None:
     from .memory import ExternalMemoryBackend
 
     # 同时关闭 Agent 的旧晋升开关，保持公共运行参数与插件绑定一致。
-    if isinstance(resources.memory_manager, ExternalMemoryBackend):
+    # A one-shot CLI task has nobody to answer, yet proposing starts the cooldown
+    # and hides the candidate from the next interactive session. ACP and SDK
+    # sessions also default to non_interactive but deliver proposals to their host.
+    options = resources.context.options
+    if isinstance(resources.memory_manager, ExternalMemoryBackend) or (
+        options.profile == "cli" and options.non_interactive
+    ):
         session.agent.memory_promotion_enabled = False
     if _prepared(resources):
         return

@@ -6,6 +6,7 @@ import pytest
 from box_agent.acp import BoxACPAgent
 from box_agent.schema import Message
 from box_agent.session_assembly import finish_session
+from box_agent.session_context import SessionOptions
 from box_agent.tools.skill_loader import SKILL_SLOT_SENTINEL, SkillLoader
 
 
@@ -37,7 +38,7 @@ async def test_session_assembly_uses_shared_skill_update_for_expert(tmp_path, st
     agent.set_system_prompt = set_prompt
     agent.update_skill_catalog = update
     host = SimpleNamespace(tools=None, system_prompt=None, skill_catalog_filter=None)
-    resources = SimpleNamespace(memory_manager=None, context=SimpleNamespace(host=host), skill_loader=loader,
+    resources = SimpleNamespace(memory_manager=None, context=SimpleNamespace(host=host, options=SessionOptions()), skill_loader=loader,
                                 state={'expert_context': SimpleNamespace(skill_query=lambda: 'demo')})
     session = SimpleNamespace(agent=agent, skill_selector=None)
     await finish_session(session, resources)
