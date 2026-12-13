@@ -464,7 +464,9 @@ class ToolBudgetState:
         if not self.deliverable_verified_since_write:
             return
 
-        if tool_name in {"bash", "execute_code"} and allow_render_check:
+        # A failed command may have no post-run snapshot. Only granting a
+        # successful check requires evidence that the invocation made no edits.
+        if tool_name in {"bash", "execute_code"}:
             command = str(arguments.get("command") or arguments.get("code") or "").casefold()
             if any(snippet in command for snippet in _RENDER_CHECK_SNIPPETS):
                 if not getattr(result, "success", False) or _reported_failure(getattr(result, "content", "")):
@@ -473,7 +475,7 @@ class ToolBudgetState:
                         self.deliverable_verified_since_write, hints, allow_fallback=False,
                     ):
                         self.deliverable_verified_since_write[path] = False
-                else:
+                elif allow_render_check:
                     self._mark_deliverables_verified(
                         tool_name, arguments, workspace_dir=workspace_dir, allow_fallback=False,
                     )

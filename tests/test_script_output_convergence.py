@@ -787,6 +787,37 @@ async def test_everyday_requests_use_only_the_requested_calls(tmp_path, request_
         assert (tmp_path / "sum.py").read_text() == "total = sum(items)\n"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["bash", "execute_code"])
+@pytest.mark.parametrize("retry", [False, True])
+async def test_unsuccessful_recheck_revokes_only_its_target_until_success(tmp_path, tool_name, retry):
+    from box_agent.tools.file_tools import WriteTool
+
+    async def run(version):
+        if version == 3:
+            return ToolResult(success=False, error="browser exited")
+        return ToolResult(success=True, content="checked")
+
+    pages = ["primary.html", "secondary.html"]
+    actions = [call("write_file", i, path=name, content="<p>Ready</p>") for i, name in enumerate(pages)]
+    checks = [*pages, pages[0]]
+    if retry:
+        checks.append(pages[0])
+    for i, name in enumerate(checks, start=1):
+        key = "command" if tool_name == "bash" else "code"
+        actions.append(call(tool_name, i, version=i, **{key: f"playwright {name}"}))
+    tools = {"write_file": WriteTool(str(tmp_path)), tool_name: ScriptTool(tool_name, tmp_path, handler=run)}
+    engine, events = await run_with_engine(ScriptedLLM([*actions, "Done."]), tools, tmp_path)
+    assert [e.success for e in events if isinstance(e, ToolCallResult)] == [True] * 4 + [False] + [True] * retry
+    assert engine._budget.deliverable_verified_since_write == {
+        str(tmp_path / pages[0]): retry, str(tmp_path / pages[1]): True,
+    }
+    revised = tmp_path / pages[0]
+    revised.write_text("<p>Revised after check</p>")
+    engine._budget.observe_generated_files({revised: file_signature(revised)}, workspace_dir=str(tmp_path))
+    assert engine._budget.deliverable_repair_rounds[str(revised)] == int(retry)
+
+
 @pytest.mark.parametrize("content", ['{"ok":false}', '[{"issues":["failed"]}]', "TypeError: failed"])
 def test_explicit_failure_revokes_only_the_checked_file(tmp_path, content):
     state = budget()
