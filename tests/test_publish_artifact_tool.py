@@ -216,7 +216,77 @@ async def test_publish_checks_runtime_script_from_final_directory_before_replace
 
 
 @pytest.mark.asyncio
+async def test_first_staged_stylesheet_can_be_referenced_by_its_imports(tmp_path):
+    tool = PublishArtifactTool(tmp_path)
+    (tmp_path / "theme.css").write_text('@import "./base.css";')
+    start = (await tool.execute(path="base.css", action="begin")).raw_output
+    Path(start["staging_path"]).write_text('@import "theme.css";')
+    result = await tool.execute(action="commit", write_id=start["write_id"])
+    assert result.success, result.error
+
+
+@pytest.mark.asyncio
+async def test_direct_css_publication_checks_its_own_directory(tmp_path):
+    styles = tmp_path / "styles"
+    styles.mkdir()
+    (styles / "base.css").write_text('body { background-image: url("./banner.svg") }')
+    (tmp_path / "banner.svg").write_text("<svg/>")
+    tool = PublishArtifactTool(tmp_path)
+    result = await tool.execute("styles/base.css")
+    assert not result.success and "styles/banner.svg" in result.error
+    (styles / "banner.svg").write_text("<svg/>")
+    assert (await tool.execute("styles/base.css")).success
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("staged", [False, True])
+async def test_publish_resolves_nested_styles_and_fonts_from_final_html(tmp_path, staged):
+    tool = PublishArtifactTool(tmp_path)
+    folder = tmp_path / "delivery"
+    css = folder / "assets" / "css"
+    css.mkdir(parents=True)
+    page = folder / "main.html"
+    markup = '<base href="assets/"><link href="css/main.css?v=3" rel="stylesheet">'
+    page.write_text("previous" if staged else markup, encoding="utf-8")
+    args = {"path": "delivery/main.html"}
+    if staged:
+        start = (await tool.execute(**args, action="begin")).raw_output
+        Path(start["staging_path"]).write_text(markup, encoding="utf-8")
+        args = {"action": "commit", "write_id": start["write_id"]}
+    for name, text in [
+        ("main.css", '@import url("./theme.css");'),
+        ("theme.css", '@import "main.css"; @font-face{src:url(../label%20bold.woff2?v=2#latin)}'),
+        ("../label bold.woff2", "font"),
+    ]:
+        result = await tool.execute(**args)
+        assert not result.success and Path(name).name in result.error
+        assert not metadata_path(page).exists()
+        assert page.read_text(encoding="utf-8") == ("previous" if staged else markup)
+        (css / name).write_text(text, encoding="utf-8")
+    assert (await tool.execute(**args)).success
+    assert css / "theme.css" in local_dependencies(css / "main.css", tmp_path)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("markup", [
+    '<style>@font-face{src:local("Body"),url("missing.woff") format("woff")}</style>',
+    '<div style="background:url(missing.png)"></div>',
+    '<img src="missing.jpg">',
+    '<video poster="missing.webp"></video>',
+])
+async def test_publish_rejects_missing_embedded_local_assets(tmp_path, markup):
+    (tmp_path / "main.html").write_text(markup, encoding="utf-8")
+    result = await PublishArtifactTool(tmp_path).execute("main.html")
+    assert not result.success and "missing." in result.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("markup", [
+    '<style>/* url(unused.woff) */ p::before{content:"url(unused.png)"}</style>',
+    '<style>p{background:url(#gradient)} .x{src:url(data:image/png;base64,AAAA)}</style>',
+    '<link rel="alternate" href="print.css"><a href="dest.html">read</a>',
+    '<template><img src="unused.jpg"><style>@import "unused.css"</style></template>',
+    '<script>const demo = "url(ignored.png)"</script><img src="https://host/photo.png">',
     '<script src="https://cdn.example/test.js"></script><script src="//cdn.example/lib.js"></script>',
     '<base href="https://cdn.example/"><script src="./lib.js"></script>',
     '<base href="//cdn.example/"><script src="./lib.js"></script>',
