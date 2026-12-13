@@ -117,6 +117,12 @@ presentation directory; preserve completed artifacts and report a program failur
 
 Read `references/outline.md` when planning a new deck. Keep near-final page copy,
 all required facts, units, counts, relationships and explicit user constraints.
+For each key claim in titles, slides and notes, locate the source sentence.
+Preserve the event attached to each date (decision, execution or deadline),
+the status (proposed, pending or confirmed), and each person's role (performer,
+owner or decision maker). Distinguish sourced facts, reproducible calculations
+and inferences. Qualify or remove unsupported commitments.
+
 For product promotion, sales or enterprise-value decks, also read
 `references/business-narrative.md`:
 1. State the primary audience and next decision before research. A broad product
@@ -477,7 +483,7 @@ run the existing exporter on that same file, using its absolute path in place of
 "$BOX_AGENT_PYTHON" scripts/validate_pptx_package.py output.pptx
 ```
 
-The package check reads text, native tables and linked notes in slide order. Pass `--source PATH` for each relevant original text with dates or ordered rates, and `--numeric-dates` when the user requests slash dates. Review the paired passages in `fact_review` even when the numbers pass. For each key claim in titles, slides and notes, locate the source sentence. Preserve the event attached to each date (decision, execution or deadline), the status (proposed, pending or confirmed), and each person's role (performer, owner or decision maker). Distinguish sourced facts, reproducible calculations and inferences. Qualify or remove unsupported commitments.
+Use the source arguments and fact review under **Export and runtime** below.
 
 Then extract text and check actual page count/order, required content and picture
 objects. Explain the design/content limitations and any page-count difference
@@ -870,11 +876,17 @@ decode and geometry checks remain program checks, independent of model vision.
 
 ## Export and runtime
 
+For every saved PPTX, run `scripts/validate_pptx_package.py output.pptx`.
+Pass `--source PATH` for each relevant original text with dates or ordered rates,
+and `--numeric-dates` when the user requests slash dates. The check reads text,
+native tables and linked notes in slide order. Review the paired passages in
+`fact_review` even when the numbers pass.
+
 HTML-only generation needs no export-host preflight. Normal PPTX delivery uses
 the finalization command above. For an existing or degraded HTML draft, run
 `scripts/check_html_export_env.js`, then `scripts/html_to_editable_pptx.js
-<primary_artifact> output.pptx`; verify the created file with
-`scripts/validate_pptx_package.py output.pptx`. Do not ask the user to request
+<primary_artifact> output.pptx` and validate the resulting file as above.
+Do not ask the user to request
 PPTX again, or restart authoring to export a usable draft. Read `references/runtime-office-raccoon.md`,
 `references/dependency-policy.md`, and `references/shell-safety.md` when needed.
 Use managed `BOX_AGENT_NODE`, `BOX_AGENT_PYTHON`, `BOX_AGENT_NPM` executables and
