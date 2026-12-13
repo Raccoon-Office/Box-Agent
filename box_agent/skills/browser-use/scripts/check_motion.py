@@ -413,6 +413,30 @@ def inspect_video(path: Path, args) -> dict:
     if args.silent and audio:
         issues.append("unexpected audio track")
 
+    extra = {}
+    if args.steady_region:
+        # Only test a region the author declares invariant. Sample every frame
+        # at three bytes per frame so a brief cast between contact frames is visible.
+        x, y, w, h = args.steady_region
+        if min(x, y) < 0 or min(w, h) < 1 or x + w > size[0] or y + h > size[1]:
+            raise ValueError("steady region is outside the video")
+        raw = subprocess.run([
+            os.getenv("HYPERFRAMES_FFMPEG_PATH") or "ffmpeg", "-v", "error", "-xerror", "-i", source,
+            "-map", "0:v:0", "-vf", f"crop={w}:{h}:{x}:{y}:exact=1,scale=1:1:flags=area",
+            "-vsync", "0", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+        ], capture_output=True, check=True, timeout=90).stdout
+        if len(raw) < 6 or len(raw) % 3:
+            raise ValueError("steady-region check requires at least two decoded frames")
+
+        def change(i):
+            return sum(abs(raw[k] - raw[k - 3]) for k in range(i, i + 3)) / 3
+
+        peak = max(range(3, len(raw), 3), key=change)
+        extra["steady_region"] = {"frames": len(raw) // 3, "frame": peak // 3,
+                                  "peak_rgb_delta": round(change(peak), 2)}
+        if change(peak) > 3:
+            issues.append(f"colour shift in declared steady region at frame {peak // 3}")
+
     frames = int(stream.get("nb_frames") or round(duration * rate))
     samples = sorted({round((frames - 1) * i / 4) for i in range(5)})
     select = "+".join(f"eq(n,{n})" for n in samples)
@@ -426,7 +450,7 @@ def inspect_video(path: Path, args) -> dict:
     with args.contact.open("xb") as output:
         output.write(sheet.stdout)
     return {"codec": stream["codec_name"], "size": size, "fps": rate, "duration": duration, "audio": audio,
-            "contact": str(args.contact), "visual_review": "required", "issues": issues}
+            "contact": str(args.contact), "visual_review": "required", "issues": issues, **extra}
 
 
 def main() -> int:
@@ -439,6 +463,8 @@ def main() -> int:
     parser.add_argument("--fps", type=float)
     parser.add_argument("--size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"))
     parser.add_argument("--codec")
+    parser.add_argument("--steady-region", type=int, nargs=4, metavar=("X", "Y", "W", "H"),
+                        help="Check a fixed patch for adjacent-frame mean RGB shifts above 3/255")
     parser.add_argument("--silent", action="store_true", help="Require no audio stream")
     mode.add_argument("--target", help="CSS selector for the moving element")
     mode.add_argument("--bars", help="CSS selector for proportional bars in data order")
@@ -469,7 +495,7 @@ def main() -> int:
         parser.error("choose an unused .png path for --contact")
     if html and bool(args.video) != bool(args.contact):
         parser.error("use --video with --contact when checking both source and movie")
-    if not args.contact and any((args.duration, args.fps, args.size, args.codec, args.silent)):
+    if not args.contact and any((args.duration, args.fps, args.size, args.codec, args.silent, args.steady_region)):
         parser.error("movie checks require --contact")
     if (args.sweep and not args.target) or ((args.axis or args.tracks) and not args.bars):
         parser.error("--sweep requires --target. Use --axis and --tracks only with --bars.")

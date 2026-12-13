@@ -26,6 +26,8 @@ def source_tree(root: Path) -> Path:
     (skills / "_manifest.json").write_text('{"skills": []}')
     for relative in (
         "example/SKILL.md", "example/references/input.txt",
+        "browser-use/scripts/check_motion.py",
+        "hyperframes-video-director/scripts/render.py",
         "example/scripts/helper.py", "example/lib/renderer.cjs",
         "example/node_modules/dependency/private.txt",
         "example/__pycache__/helper.pyc", "example/helper.pyo", ".DS_Store",
@@ -68,6 +70,9 @@ def test_resource_copy_preserves_skill_assets_without_local_dependencies_or_cred
     build_runtime.copy_runtime_resources(project, runtime)
 
     copied = files(runtime)
+    assert copied["skills/hyperframes-video-director/scripts/check_motion.py"] == (
+        copied["skills/browser-use/scripts/check_motion.py"]
+    )
     assert "skills/example/lib/renderer.cjs" in copied
     assert "skills/example/scripts/helper.py" in copied
     assert "skills/example/references/input.txt" in copied

@@ -517,7 +517,7 @@ def _format_hyperframes(state: HyperFramesState) -> list[str]:
             "  - 宿主已注入 `HYPERFRAMES_RUNNER_PATH`、`HYPERFRAMES_CLI_PATH`、`HYPERFRAMES_TEMPLATE_DIR`、"
             "`HYPERFRAMES_BROWSER_PATH`、`HYPERFRAMES_FFMPEG_PATH`、`HYPERFRAMES_FFPROBE_PATH` "
             "等环境变量。优先用 bash 通过 `$BOX_AGENT_NODE \"$HYPERFRAMES_RUNNER_PATH\" ...` "
-            "执行 inspect/render；runner 会把 StaticGuard stderr 当作失败、解析实际 MP4 输出并用 ffprobe 验收。"
+            "执行 inspect 或预览；正式渲染优先用配套导演的 scripts/render.py，一次完成严格渲染、源文件检查与成片抽帧。检查失败但成片未变时用 --check-only 复验。runner 会把 StaticGuard stderr 当作失败、解析实际 MP4 输出并用 ffprobe 验收。"
             "`HYPERFRAMES_TEMPLATE_DIR` 指向模板根目录本身，可能已经是 `templates/basic-composition`，"
             "复制时使用 `cp -R \"$HYPERFRAMES_TEMPLATE_DIR\"/. <project-dir>/`，不要再拼一层 `/basic-composition`。"
             "inspect/render 参数传项目目录 `.`，不要传 `index.html`；render 不要把 composition id 当作 "
