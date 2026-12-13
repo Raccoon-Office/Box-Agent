@@ -351,3 +351,35 @@ def test_ordinary_repair_cannot_start_during_active_critical_repair(tmp_path):
     pptx.write_bytes(b"critical built pptx")
     record_build(pptx, plan)
     assert begin_repair(pptx, [3])["ok"]
+
+
+def test_repeat_repair_after_critical_build_directs_inspection_not_another_correction(tmp_path):
+    pptx = exhausted_deck(tmp_path / "deck")
+    begin_repair(pptx, [1], critical=True)
+    (pptx.parent / "slides/slide_01.xml").write_text("corrected page")
+    plan = validate_build(pptx)
+    pptx.write_bytes(b"corrected presentation")
+    record_build(pptx, plan)
+    before = load_ledger(pptx)
+    with pytest.raises(RepairLimitError) as denied:
+        begin_repair(pptx, [1])
+    assert denied.value.details["next_action"] == "inspect_pending_pages"
+    assert "repair-start" not in str(denied.value)
+    assert load_ledger(pptx) == before
+    validate_pass(pptx, 1)
+
+
+def test_rejected_submit_returns_the_same_recovery_as_repair_start(tmp_path):
+    from dsl import submit_page
+    from repair import archive_sources
+
+    pptx = exhausted_deck(tmp_path / "deck")
+    page = pptx.parent / "slides/slide_01.xml"
+    archive_sources(pptx, pptx.parent, file_hash(pptx), {page: page.read_bytes()})
+    with pytest.raises(RepairLimitError) as denied:
+        begin_repair(pptx, [1])
+    rejected = submit_page(pptx.parent, 1, b"different source", False)
+    assert not rejected["saved"]
+    assert rejected["next_action"] == denied.value.details["next_action"]
+    assert rejected["attempts_used"] == 2
+    assert Path(rejected["exported_source"]).read_bytes() == page.read_bytes()

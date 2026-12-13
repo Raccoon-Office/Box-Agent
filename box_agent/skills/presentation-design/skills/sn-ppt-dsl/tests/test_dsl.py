@@ -41,6 +41,8 @@ def test_real_xml_build_preserves_editable_objects_and_local_changes(tmp_path):
     assert pack['state']['status'] == 'rendered'
     with zipfile.ZipFile(artifact) as archive:
         assert 'ppt/charts/chart1.xml' in archive.namelist()
+        axis = ET.fromstring(archive.read('ppt/charts/chart1.xml')).find('.//{*}valAx/{*}numFmt')
+        assert axis.get('formatCode') == 'General'
         assert any(name.endswith('.xlsx') for name in archive.namelist())
         root = ET.fromstring(archive.read('ppt/slides/slide4.xml'))
         assert len(root.findall('.//{http://schemas.openxmlformats.org/drawingml/2006/main}tbl')) == 1
@@ -85,3 +87,20 @@ def test_invalid_layout_and_unsupported_features_never_replace_output(tmp_path):
     assert result.returncode != 0
     assert '图片用途' in json.loads(result.stderr)['error']
     assert output.read_bytes() == b'previous-good-deck'
+
+
+def test_native_value_axis_preserves_requested_percentage_format(tmp_path):
+    deck = create_deck(tmp_path / 'deck')
+    chart_page = deck / 'slides/slide_03.xml'
+    chart_page.write_text(chart_page.read_text()
+                          .replace('type="column"', 'type="line"')
+                          .replace('<chartLabel fontSize="12"/>', '<chartLabel fontSize="12" format="0.0%"/>')
+                          .replace('max="100"', 'max="1"')
+                          .replace('48,72,91', '0.48,0.72,0.91'))
+    result = run('build', deck)
+    assert result.returncode == 0, result.stderr
+    with zipfile.ZipFile(deck / 'presentation.pptx') as archive:
+        chart = ET.fromstring(archive.read('ppt/charts/chart1.xml'))
+    assert chart.find('.//{*}valAx/{*}numFmt').get('formatCode') == '0.0%'
+    assert [v.text for v in chart.findall('.//{*}val/{*}numRef/{*}numCache/{*}pt/{*}v')] == [
+        '0.48', '0.72', '0.91']
