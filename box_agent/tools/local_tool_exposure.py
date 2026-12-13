@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
+from ..events import ArtifactEvent, SubAgentEvent, ToolCallResult
 from .base import Tool, build_tool_name_index
 
 
@@ -79,6 +80,19 @@ def triggered_local_tools(targets: Iterable[Tool], available: Mapping[str, Tool]
         if getattr(tool, "name", None) in WORKSPACE_MUTATING_TOOLS:
             names.append("report_execution_result")
     return tuple(name for name in dict.fromkeys(names) if name in available)
+
+
+def event_reports_file_change(event: Any) -> bool:
+    """Whether a tool-step event shows the turn may now owe an execution receipt.
+
+    A child agent's work reaches the parent only as nested events, and its
+    summary need not name the files it changed. Read-only delegation does not count.
+    """
+    if isinstance(event, SubAgentEvent):
+        event = event.event
+        if isinstance(event, ToolCallResult):
+            return event.tool_name in WORKSPACE_MUTATING_TOOLS
+    return isinstance(event, ArtifactEvent)
 
 
 def v2_capability_hints(tools: Mapping[str, Tool]) -> dict[str, str]:

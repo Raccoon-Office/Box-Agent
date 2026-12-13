@@ -119,6 +119,64 @@ async def test_in_place_shell_edit_also_makes_the_receipt_tool_direct(tmp_path, 
     assert EXECUTION_RESULT_TOOL_NAME in llm.offered[1]
 
 
+def _call(name: str, **arguments) -> LLMResponse:
+    return LLMResponse(content="", finish_reason="tool", tool_calls=[ToolCall(
+        id=f"{name}-1", type="function", function=FunctionCall(name=name, arguments=arguments),
+    )])
+
+
+_CHILD_DONE = LLMResponse(content="The delegated part is ready.", finish_reason="stop")  # names no file
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("child, delegation, expected", [
+    pytest.param([_call("write_file", path="report.md", content="# r\n"), _CHILD_DONE],
+                 {"write_scope": ["."]}, True, id="new-file"),
+    pytest.param([_call("bash", command="printf 'y = 2\\n' >> app.py"), _CHILD_DONE],
+                 {"required_tools": ["bash"]}, True, id="shell-edit"),
+    pytest.param([_call("write_file", path="report.md", content="# r\n"), RuntimeError("provider down")],
+                 {"write_scope": ["."]}, True, id="child-fails-after-writing"),
+    pytest.param([_call("read_file", path="app.py"), _CHILD_DONE], {}, False, id="read-only"),
+])
+async def test_child_agent_file_changes_make_the_receipt_tool_direct_for_the_parent(
+    tmp_path, version, child, delegation, expected,
+):
+    from box_agent.agent import Agent
+    from box_agent.tools.bash_tool import BashTool
+    from box_agent.tools.file_tools import ReadTool
+    from box_agent.tools.sub_agent_tool import SubAgentTool
+
+    class ScriptedLLM(_ToolRecordingLLM):
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            if isinstance(self._responses[0], Exception):
+                raise self._responses.pop(0)
+            async for event in super().generate_stream(messages, tools, **kwargs):
+                yield event
+            if any(message.name == "tool_descriptions" and EXECUTION_RESULT_TOOL_NAME in str(message.content)
+                   for message in messages):
+                self.offered[-1].add(EXECUTION_RESULT_TOOL_NAME)  # v2 delivers it as a message
+
+    (tmp_path / "app.py").write_text("x = 1\n")
+    root = str(tmp_path)
+    tools = [ReadTool(workspace_dir=root), WriteTool(workspace_dir=root), BashTool(workspace_dir=root),
+             ReportExecutionResultTool()]
+    delegate = SubAgentTool(llm=ScriptedLLM(child), parent_tools={tool.name: tool for tool in tools},
+                            workspace_dir=root)
+    llm = ScriptedLLM([_call("sub_agent", task="Do the delegated part", **delegation),
+                       LLMResponse(content="done", finish_reason="stop")])
+    agent = Agent(llm_client=llm, system_prompt="sys", workspace_dir=root, tools=[*tools, delegate],
+                  tool_interface_version=version)
+    agent.add_user_message("delegate it")
+    events = [event async for event in agent.run_events()]
+
+    assert not any(isinstance(event, ArtifactEvent) for event in events)
+    changed = (tmp_path / "report.md").exists() or (tmp_path / "app.py").read_text() != "x = 1\n"
+    assert changed is expected
+    assert EXECUTION_RESULT_TOOL_NAME not in llm.offered[0]
+    assert (EXECUTION_RESULT_TOOL_NAME in llm.offered[1]) is expected
+
+
 def test_step_triggers_name_only_registered_situational_tools():
     from types import SimpleNamespace
 
