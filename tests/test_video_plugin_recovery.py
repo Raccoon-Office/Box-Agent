@@ -18,6 +18,51 @@ def host(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_installed_director_shares_runtime_setup_and_skip_policy(host, monkeypatch):
+    director = "hyperframes-video-director"
+    directory = host / "hyperframes-video" / director
+    directory.mkdir(parents=True)
+    (directory.parent / "SKILL.md").write_text(SKILL)
+    (directory / "SKILL.md").write_text(SKILL.replace("hyperframes-video", director))
+    tool = GetSkillTool(SkillLoader(sources=[(host, "plugin")]))
+
+    missing = await tool.execute(director)
+    assert not missing.success
+    assert missing.raw_output["component_id"] == "video-generation"
+    assert missing.raw_output["code"] == "VIDEO_GENERATION_SETUP_REQUIRED"
+    tool.allow_component_setup = False
+    blocked = await tool.execute(director)
+    assert not blocked.success and blocked.raw_output is None
+    monkeypatch.setenv("BOX_AGENT_VIDEO_RUNTIME_READY", "1")
+    assert (await tool.execute(director)).success
+    tool.skip_video_generation = True
+    skipped = await tool.execute(director)
+    assert not skipped.success and skipped.raw_output is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["video-director", "hyperframes-video-director"])
+async def test_user_directors_do_not_request_host_plugin_setup(host, name):
+    directory = host / name
+    directory.mkdir(parents=True)
+    (directory / "SKILL.md").write_text(SKILL.replace("hyperframes-video", name))
+    tool = GetSkillTool(SkillLoader(sources=[(host, "user")]))
+    assert (await tool.execute(name)).success
+
+
+@pytest.mark.asyncio
+async def test_optional_director_missing_on_legacy_plugin_does_not_restart_setup(host, monkeypatch):
+    directory = host / "hyperframes-video"
+    directory.mkdir(parents=True)
+    (directory / "SKILL.md").write_text(SKILL)
+    monkeypatch.setenv("BOX_AGENT_VIDEO_RUNTIME_READY", "1")
+    tool = GetSkillTool(SkillLoader(sources=[(host, "plugin")]))
+    missing = await tool.execute("hyperframes-video-director")
+    assert missing.raw_output == {"code": "SKILL_NOT_FOUND"}
+    assert (await tool.execute("hyperframes-video")).success
+
+
+@pytest.mark.asyncio
 async def test_new_user_can_request_setup_and_load_plugin_in_same_reader_after_install(host, monkeypatch):
     # No runtime, user skill, builtin manifest entry, or previous profile is required.
     loader = SkillLoader(sources=[(host_plugin_skills_dir(), "plugin")])
@@ -68,12 +113,13 @@ async def test_plugin_setup_respects_task_scope_and_does_not_claim_unrelated_ski
 
 
 @pytest.mark.asyncio
-async def test_cli_and_older_hosts_keep_normal_skill_loading(tmp_path, monkeypatch):
+@pytest.mark.parametrize("name", ["hyperframes-video", "hyperframes-video-director"])
+async def test_cli_and_older_hosts_keep_normal_skill_loading(tmp_path, monkeypatch, name):
     monkeypatch.delenv("BOX_AGENT_PLUGIN_SKILLS_DIR", raising=False)
-    directory = tmp_path / "hyperframes-video"
+    directory = tmp_path / name
     directory.mkdir()
-    (directory / "SKILL.md").write_text(SKILL)
-    assert (await GetSkillTool(SkillLoader(sources=[(tmp_path, "builtin")])).execute("hyperframes-video")).success
+    (directory / "SKILL.md").write_text(SKILL.replace("hyperframes-video", name))
+    assert (await GetSkillTool(SkillLoader(sources=[(tmp_path, "builtin")])).execute(name)).success
     assert host_plugin_skills_dir() is None
 
 

@@ -8,14 +8,18 @@
 
 ```sh
 "$BOX_AGENT_NODE" "$HYPERFRAMES_RUNNER_PATH" inspect .
-"$BOX_AGENT_PYTHON" "<本技能目录>/scripts/render.py" . --source ./index.html --video ./film.mp4 --fps 30 --contact ./frames.png --checker "<browser-use>/scripts/check_motion.py"
+"$BOX_AGENT_PYTHON" "<本技能目录>/scripts/render.py" . --source ./index.html --video ./film.mp4 --fps 30 --contact ./frames.png
 ```
 
-`--source` 指向交付时要打开的 HTML。若从工程中单独复制了页面，检查副本，并按其实际目录保留样式、字体、图片与脚本。可传入 `--size 宽 高 --duration 秒 --codec 编码`，要求无声时加 `--silent`。分开安装技能时用 `--checker "<browser-use>/scripts/check_motion.py"` 指定已安装的检查器。渲染成功后若只修订了交付目录，直接运行下方复验命令，保留两个结果。
+`--source` 指向交付时要打开的 HTML。若从工程中单独复制了页面，检查副本，并按其实际目录保留样式、字体、图片与脚本。可传入 `--size 宽 高 --duration 秒 --codec 编码`，要求无声时加 `--silent`。插件已在导演目录中配好检查器。仅外部安装需要指定另一份兼容脚本时才传 `--checker`。渲染前将注册表初始化和时间轴赋值分成两句，键名与合成 ID 一致，见下方示例。
+
+这条命令已覆盖严格渲染、页面离线加载、视频规格和抽帧。看返回结果和拼图，补看关键时刻即可。若成片未变，只修复了检查环境或移动了交付文件，用新拼图路径直接复验，省去重复渲染。
 
 ```sh
-"$BOX_AGENT_PYTHON" "<browser-use>/scripts/check_motion.py" ./index.html --video ./film.mp4 --contact ./frames-rechecked.png
+"$BOX_AGENT_PYTHON" "<本技能目录>/scripts/render.py" . --source ./index.html --video ./film.mp4 --fps 30 --contact ./frames-rechecked.png --check-only
 ```
+
+固定机位、确有一块始终不动且光色不变的区域时，加 `--steady-region X Y W H`，使用成片像素。脚本逐帧检查该区域平均 RGB 的相邻变化，超过 3 级时报告峰值帧（从 0 开始）。先查看该帧和前一帧，排除主体经过、转场、光照和压缩噪声。发现非预期闪色时，统一渲染环境，必要时用同一进程导出无损帧后编码，复查相同区域。只有确认开头不稳定才留预卷，编码时去除，确保交付时长和音画同步。没有稳定参照时不要给运动镜头强加固定区域。
 
 新建含文字的工程时，先用 BOX_AGENT_PROJECT_FONTS 和托管 Python 生成字体 CSS。提供实际字幕与标题文字供裁剪，载入生成的 CSS 后给文字容器加 project-font class，严格检查可以按字体族名找到本地声明。只交 MP4 的临时工程可使用 --css --render-only；交可编辑工程时使用 --css，让可分发字体跟工程走。
 

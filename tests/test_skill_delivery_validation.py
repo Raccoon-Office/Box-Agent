@@ -229,6 +229,75 @@ subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i',
         assert movie["fps"] == 10 and not movie["issues"] and png.stat().st_size > 0
 
 
+@pytest.mark.skipif(not (os.getenv("BOX_AGENT_TEST_PYTHON") and shutil.which("ffprobe")
+                         and shutil.which("ffmpeg")), reason="requires managed Chromium and FFmpeg")
+def test_video_plugin_runs_its_own_checker_and_can_recheck_without_rendering(tmp_path, monkeypatch):
+    scripts = tmp_path / "plugins/hyperframes-video/hyperframes-video-director/scripts"
+    scripts.mkdir(parents=True)
+    render = scripts / "render.py"
+    shutil.copyfile(SKILLS / "hyperframes-video-director/scripts/render.py", render)
+    shutil.copyfile(MOTION, scripts / "check_motion.py")
+    monkeypatch.setenv("BOX_AGENT_BUILTIN_SKILLS_DIR", str(tmp_path / "no-browser-skill"))
+    if chrome := os.getenv("BOX_AGENT_PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"):
+        monkeypatch.setenv("HYPERFRAMES_BROWSER_PATH", chrome)
+        monkeypatch.delenv("BOX_AGENT_PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH")
+        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path / "empty"))
+    runner = tmp_path / "renderer.py"
+    runner.write_text("""import subprocess, sys
+assert '--strict' in sys.argv
+subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x90:d=1:r=10',
+                '-c:v', 'mpeg4', sys.argv[sys.argv.index('--output') + 1]], check=True)
+""")
+    monkeypatch.setenv("BOX_AGENT_NODE", sys.executable)
+    monkeypatch.setenv("HYPERFRAMES_RUNNER_PATH", str(runner))
+    (tmp_path / "index.html").write_text("<main>film</main>")
+    args = [render, ".", "--video", "film.mp4", "--fps", "10", "--duration", "1", "--silent"]
+    python = os.environ["BOX_AGENT_TEST_PYTHON"]
+    result = invoke(tmp_path, *args, "--contact", "first.png", python=python)
+    assert all(not row["issues"] for row in json.loads(result.splitlines()[-1]))
+    assert (tmp_path / "first.png").stat().st_size > 0
+    runner.unlink()
+    (tmp_path / "index.html").write_text('<img src="missing.jpg">')
+    result = invoke(tmp_path, *args, "--check-only", "--contact", "second.png", python=python, rc=1)
+    source, video = json.loads(result.splitlines()[-1])
+    assert "missing.jpg" in str(source["issues"])
+    assert video["size"] == [160, 90] and not video["issues"]
+
+
+@pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="requires FFmpeg")
+def test_steady_region_detects_brief_colour_shifts_without_rejecting_motion_elsewhere(tmp_path):
+    # Moving chart on the right. A one-frame cast on the left would escape a five-frame sheet.
+    for flash in (False, True):
+        source = "testsrc2=s=160x90:d=1:r=12,drawbox=x=0:y=0:w=60:h=90:color=blue:t=fill"
+        if flash:
+            source += ",drawbox=x=0:y=0:w=60:h=90:color=red:t=fill:enable='eq(n,1)'"
+        movie = tmp_path / f"chart-{flash}.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", source,
+                        "-c:v", "mpeg4", str(movie)], check=True)
+        output = invoke(tmp_path, MOTION, movie, "--contact", f"{flash}.png",
+                        "--steady-region", "0", "0", "44", "80", rc=int(flash))
+        report, = json.loads(output)
+        assert report["steady_region"]["frames"] == 12
+        assert bool(report["issues"]) == flash
+        if flash:
+            assert report["steady_region"]["frame"] in (1, 2)
+    invoke(tmp_path, MOTION, movie, "--contact", "bad.png",
+           "--steady-region", "159", "1", "30", "10", rc=2)
+    assert not (tmp_path / "bad.png").exists()
+
+
+def test_nonexistent_explicit_checker_does_not_start_a_render(tmp_path, monkeypatch):
+    render = SKILLS / "hyperframes-video-director/scripts/render.py"
+    runner = tmp_path / "renderer.py"
+    runner.write_text('from pathlib import Path; Path("started").touch()')
+    monkeypatch.setenv("BOX_AGENT_NODE", sys.executable)
+    monkeypatch.setenv("HYPERFRAMES_RUNNER_PATH", str(runner))
+    (tmp_path / "index.html").touch()
+    invoke(tmp_path, render, ".", "--video", "film.mp4", "--fps", "30", "--contact", "first.png",
+           "--checker", "missing.py", rc=2)
+    assert not (tmp_path / "started").exists()
+
+
 @pytest.mark.parametrize("title, header, rows, expected", [
     ("现金流", ["部门", "收款", "退款", "净额"], [("西区", 135, 35), ("北区", 16, 46)], [100, -30]),
     ("可用库存", ["库区", "实存", "冻结", "可用"], [("三楼", 60, 10), ("一楼", 45, 45)], [50, 0]),

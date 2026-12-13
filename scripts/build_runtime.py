@@ -110,6 +110,12 @@ def copy_runtime_resources(project_root: Path, runtime_dir: Path) -> None:
             return omitted
 
         shutil.copytree(source, runtime_dir / name, ignore=ignored)
+    # The desktop can distribute the video plugin without the browser Skill.
+    # Stage the shared checker beside the director for both bundled and CDN builds.
+    director = runtime_dir / "skills/hyperframes-video-director/scripts"
+    if (director / "render.py").is_file():
+        shutil.copyfile(runtime_dir / "skills/browser-use/scripts/check_motion.py", director / "check_motion.py")
+
     # Desktop channels can ship Skills separately from the Agent runtime.
     # Keep the two offline defaults with the shared resolver in each channel.
     suite_fonts = runtime_dir / "skills" / "presentation-suite" / "fonts"

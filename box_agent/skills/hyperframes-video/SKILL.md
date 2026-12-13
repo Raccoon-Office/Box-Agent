@@ -1,15 +1,15 @@
 ---
 name: hyperframes-video
 description: HyperFrames MP4/GIF videos; motion graphics; explainer clips; 视频、短片、动图、动画成片。
-keywords: [video, videos, animation, mp4, gif, hyperframes, motion-graphics, explainer-clip, 视频, 动画, 短片, 动图]
+keywords: [video, videos, animation, mp4, gif, hyperframes, motion-graphics, explainer-clip, 视频, 动画, 短片, 动图, 成片, 宣传片, 动效, 剪辑, clip]
 related_skills: [html-templates, hyperframes-video-director]
 ---
 
 # HyperFrames Video
 
-Use the host-provided HyperFrames runtime for video deliverables when it is available in the environment context.
+For local video creation, editing or redesign, first load the installed companion with `get_skill("hyperframes-video-director")`. Follow its shot, asset, sound and delivery workflow. Choose a method per shot. Use existing footage, still images, compositing, animation or 3D as appropriate. Do not use generative video models. If this older installation lacks the director, continue with the tools available here.
 
-For original or redesigned videos, load `hyperframes-video-director` when available for shot design, asset selection, and motion. Follow this skill for host runtime commands and existing-page capture.
+For faithful capture of an existing page, follow Existing HTML / Webpage to Video below. The composition template, strict renderer and HTML limits below apply only to authored HyperFrames scenes. Keep the output in the selected task directory unless the user specified another path.
 
 ## Non-Negotiables
 
@@ -34,7 +34,7 @@ Use this branch when the user asks to convert an existing HTML file, folder, web
 - Use HyperFrames only as a thin capture wrapper when it preserves the original page. If an iframe/wrapper capture shows a blank page, missing fonts/images, wrong text, or only a background color, treat it as a failed render and switch to direct browser frame capture of the original HTML.
 - Keep generated files small and purposeful: final MP4, a contact sheet, and minimal capture scaffolding. Do not copy an entire site tree into the final artifact unless relative asset paths require a local staging copy.
 - Before reporting success, compare sampled frames against the original browser rendering. Key text, logo, buttons, hero image, and visible animation state must match the source page. A readable MP4 with changed copy/layout, blank frames, or a fake recreated scene is a failure.
-- If the user explicitly asks to create new video effects from scratch, remix a still image, or design a motion graphic rather than convert an existing page, use the composition workflow below.
+- If the user explicitly asks to create new video effects from scratch, remix a still image, or design a motion graphic rather than convert an existing page, use the director to select a method for each shot.
 
 ## Artifact Size Guardrails
 
@@ -87,7 +87,7 @@ When changing the composition id, change the timeline key to exactly match it.
 
 Keep custom frame drawing inside `seekHyperframes(time)` so the exporter and preview checks render the same state. Verify the playback instructions separately. If the source is paused until a renderer drives it, point viewers to the exported video and explain how to re-render the editable source. Only claim standalone playback after opening the delivered source without invoking a seek or export script and observing it advance.
 
-## Workflow
+## HyperFrames composition workflow
 
 1. Create a project folder, usually `hyperframes-video` or another clear task path under the session cwd or the user's explicit destination.
 2. Copy the template:
@@ -97,7 +97,7 @@ mkdir -p hyperframes-video
 cp -R "$HYPERFRAMES_TEMPLATE_DIR"/. hyperframes-video/
 ```
 
-3. Edit the copied HTML/CSS/JS for the user's creative brief. Keep all `data-*` composition fields and timeline registration intact. For the first successful render, favor a compact 4-6 scene composition that can be written as one complete file.
+3. Edit the copied HTML/CSS/JS for the user's creative brief. Keep all `data-*` composition fields and timeline registration intact. Match the number of shots to the brief. Keep a single continuous action in one composition when it reads clearly.
 For a new composition with text, use BOX_AGENT_PROJECT_FONTS when available. Run the helper with the
 managed Python, --css and --text-file pointing to the actual titles and subtitles. Use --project for a
 video with its own font directory within a larger workspace. Add --render-only for an MP4-only
@@ -114,40 +114,19 @@ cd hyperframes-video
 "$BOX_AGENT_NODE" "$HYPERFRAMES_RUNNER_PATH" inspect .
 ```
 
-If the visible tool result is empty or unclear, immediately rerun the check with stderr included, for example:
+Use the exit status and diagnostics. Capture stdout and stderr together. Resolve StaticGuard errors before rendering. Register the paused timeline with a separate assignment as shown above.
+
+5. For final HyperFrames output, run the director's wrapper once with the requested constraints. It performs a strict render, checks the delivered HTML offline, probes the actual video and decodes a contact sheet. The checker ships in the plugin. Do not search other skill directories or write a second validator.
 
 ```bash
-"$BOX_AGENT_NODE" "$HYPERFRAMES_RUNNER_PATH" inspect . 2>&1 | head -120
+"$BOX_AGENT_PYTHON" "<hyperframes-video-director>/scripts/render.py" . --source ./index.html --video ../video.mp4 --fps 30 --contact ../frames.png
 ```
 
-If you must use the raw CLI, inspect stderr as well as the exit code. Any `[StaticGuard] Invalid HyperFrame contract` output is a failure that must be fixed before rendering.
+Use the actual editable entry for `--source`. Set the requested frame rate. Add `--size W H`, `--duration SECONDS`, `--codec h264` or `--silent` as appropriate. For animated bars supply `--bars` and `--values`. Only for a known stationary patch, add `--steady-region X Y W H` in output pixels. It checks every frame for colour jumps there. Omit this for camera motion, lighting changes or cuts through that patch.
 
-5. For an authored HyperFrames project, use the installed director's final render command. It runs the managed renderer and checks the delivered editable page and actual MP4 together. Set the requested frame rate and give a fresh PNG destination.
+6. If only the checker failed or the deliverable moved, repeat with `--check-only`, the actual files and a fresh PNG path. For a standalone movie use the director's `scripts/check_motion.py final.mp4 --contact new.png`. Use the runner directly for previews and specialized exports. A different rendering method does not require creating an HTML project.
 
-```bash
-"$BOX_AGENT_PYTHON" "<hyperframes-video-director>/scripts/render.py" . --source ./index.html --video ../video.mp4 --fps 30 --contact ../frames.png --checker "<browser-use>/scripts/check_motion.py"
-```
-
-Use the exact editable entry in the final delivery folder for `--source`. Omit `--checker` when browser-use is available under `BOX_AGENT_BUILTIN_SKILLS_DIR` or beside the director. Include requested constraints such as `--size W H --duration SECONDS`. For animated bars supply `--bars` and `--values` in the same invocation. Check both results and visually inspect the decoded frames. Use the existing runner directly for previews and specialized exports.
-
-6. If a different renderer was required or the source was moved, run `scripts/check_motion.py final.html --video final.mp4 --contact new.png` from browser-use on the final files. For MP4 alone, use `scripts/check_motion.py final.mp4 --contact new.png`.
-
-   Otherwise verify the output with ffprobe when the runner is unavailable:
-
-```bash
-"${HYPERFRAMES_FFPROBE_PATH:-ffprobe}" -v error -show_entries stream=codec_name,width,height,r_frame_rate -show_entries format=duration,size -of json ../video.mp4
-```
-
-7. Visually check the contact sheet before reporting success. Extract it separately only if one was not already produced. This is required even when ffprobe passes, because a readable MP4 can still be black, white, or missing its main asset. Do not use `rm -rf` to clean frame folders; write sampled frames into a fresh subdirectory or overwrite exact known frame files so the client does not stop for destructive-command approval:
-
-```bash
-frames_dir="frames/contact-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$frames_dir"
-"${HYPERFRAMES_FFMPEG_PATH:-ffmpeg}" -v error -y -i ../video.mp4 \
-  -vf "select='eq(n,0)+eq(n,60)+eq(n,150)+eq(n,240)'" -vsync 0 "$frames_dir/frame-%02d.png"
-"${HYPERFRAMES_FFMPEG_PATH:-ffmpeg}" -v error -y -framerate 1 -i "$frames_dir/frame-%02d.png" \
-  -vf "scale=240:-1,tile=4x1" -frames:v 1 "$frames_dir/contact.png"
-```
+7. Inspect the decoded sheet visually. Look at adjacent frames around critical events the sheet misses. Do not repeat successful measurements or re-render for the sake of more diagnostics. Keep draft projects, validation images and scratch data in the current task's scratch directory when only a movie was requested. Deliver the checked file.
 
 If sampled frames do not show the requested main visual, key text, and end state, fix the composition and render again. Do not report "验证通过" from ffprobe alone.
 

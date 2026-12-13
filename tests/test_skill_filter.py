@@ -495,3 +495,96 @@ class TestBoundedMetadataProjection:
         assert {row["name"]: row["status"] for row in rows} == {
             "good": "available", "disabled": "disabled", "broken": "broken"
         }
+
+
+@pytest.fixture
+def video_catalog(monkeypatch):
+    monkeypatch.setenv("BOX_AGENT_VIDEO_RUNTIME_READY", "1")
+    loader = SkillLoader(sources=[])
+    loader.loaded_skills = {
+        "custom-movie": Skill(
+            name="custom-movie", source="user", description="视频、短片制作 MP4",
+            keywords=["视频", "MP4", "短片", "制作", "视频制作", "动画", "render"],
+            content="USER_BODY",
+        ),
+        "hyperframes-video": Skill(
+            name="hyperframes-video", source="plugin", description="视频、短片 MP4",
+            related_skills=["hyperframes-video-director"], content="PLUGIN_BODY",
+        ),
+        "hyperframes-video-director": Skill(
+            name="hyperframes-video-director", source="plugin", description="分镜",
+            content="DIRECTOR_BODY",
+        ),
+    }
+    return loader
+
+
+@pytest.mark.parametrize("query", [
+    "在工作目录里的新子目录 bounce 中，制作一条原创 3 秒无声横屏 MP4。固定镜头，"
+    "橙色网球落到蓝色球场上弹起两次，反弹越来越低，投影跟着球走。"
+    "只用本地程序动画，不联网找素材，不用生视频模型。只交付一个可播放的 MP4。",
+    "制作一条3秒的MP4",
+    "做一条产品短片",
+    "把这份PPT转成视频",
+    "根据脚本制作短片",
+    "制作一条讲解光合作用的视频",
+    "不用生视频模型做一条原创 MP4",
+    "Render an MP4 about the water cycle",
+    "Convert this PPT to an MP4",
+    "Write the script, then render the MP4",
+])
+def test_video_catalog_prioritizes_ready_workflow_without_delivering_bodies(video_catalog, query):
+    from box_agent.agent import Agent
+    from box_agent.tools.skill_tool import GetSkillTool
+
+    selector = SkillSelector(video_catalog)
+    agent = Agent(llm_client=object(), tools=[GetSkillTool(video_catalog)],
+                  system_prompt="BASE", tool_interface_version=2)
+    agent.update_skill_catalog(selector, query)
+    catalog = agent._pending_skill_catalog
+    assert selector.matched_skill_names == (
+        "hyperframes-video", "hyperframes-video-director", "custom-movie",
+    )
+    rows = TestBoundedMetadataProjection.rows(catalog.content)
+    assert [r["name"] for r in rows] == list(selector.matched_skill_names)
+    assert rows[0]["workflow_role"] == "entry"
+    assert all("workflow_role" not in r for r in rows[1:])
+    assert "_BODY" not in catalog.content
+    assert not agent.skill_runtime.turn_deliveries
+    # Cumulative matches can remain visible, but the next turn is not a video request.
+    agent.messages.append(catalog)
+    agent.update_skill_catalog(selector, "请解释 MP4 格式")
+    assert "workflow_role" not in agent._pending_skill_catalog.content
+
+
+@pytest.mark.parametrize("query", [
+    "/custom-movie 做一条视频",
+    "请帮我写一份视频文案，不要制作视频",
+    "做一个关于视频行业的 PPT",
+    "帮我看一下视频",
+    "请解释怎么制作视频",
+    "How do I render an MP4?",
+    "Make a video script",
+    "Do not render the MP4",
+])
+def test_video_catalog_respects_named_skills_and_non_video_outputs(video_catalog, query):
+    catalog = SkillSelector(video_catalog).render_catalog(query, refresh=False)
+    assert "workflow_role" not in catalog
+
+
+def test_video_catalog_respects_host_selection_and_unavailable_plugins(video_catalog, monkeypatch):
+    query = "帮我制作一条 MP4 视频"
+    for options in ({"explicitly_allowed_skill_names": {"custom-movie"}},
+                    {"blocked_skill_names": {"hyperframes-video"}}):
+        catalog = SkillSelector(video_catalog, **options).render_catalog(query, refresh=False)
+        assert "workflow_role" not in catalog
+    monkeypatch.setenv("BOX_AGENT_VIDEO_RUNTIME_READY", "0")
+    assert "workflow_role" not in SkillSelector(video_catalog).render_catalog(query, refresh=False)
+    monkeypatch.setenv("BOX_AGENT_VIDEO_RUNTIME_READY", "1")
+    video_catalog._all_skills = dict(video_catalog.loaded_skills)
+    del video_catalog.loaded_skills["hyperframes-video"]
+    for disabled in (True, False):
+        selector = SkillSelector(video_catalog, include_disabled=disabled)
+        catalog = selector.render_catalog(query, refresh=False)
+        assert "workflow_role" not in catalog
+        assert "custom-movie" in selector.matched_skill_names

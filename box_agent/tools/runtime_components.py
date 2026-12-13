@@ -9,9 +9,14 @@ def plugin_skill_requirement(
     name: str, loader, *, allow_setup: bool = True, skip_video: bool = False,
 ) -> ToolResult | None:
     """The desktop opts in; CLI and older hosts keep their existing Skill behavior."""
-    if name != "hyperframes-video" or (not skip_video and "BOX_AGENT_PLUGIN_SKILLS_DIR" not in os.environ):
+    if name not in ("hyperframes-video", "hyperframes-video-director"):
+        return None
+    if not skip_video and "BOX_AGENT_PLUGIN_SKILLS_DIR" not in os.environ:
         return None
     skill = loader.get_skill(name)
+    # Only the entry skill initiates a new install. Older plugins may not include the director.
+    if name == "hyperframes-video-director" and (skill is None or skill.source != "plugin"):
+        return None
     if (not skip_video and os.environ.get("BOX_AGENT_VIDEO_RUNTIME_READY") == "1" and skill is not None
             and skill.source == "plugin" and not skill.broken):
         return None

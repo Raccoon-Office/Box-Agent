@@ -504,6 +504,9 @@ def _format_hyperframes(state: HyperFramesState) -> list[str]:
         lines.append(
             "  - 当视频、动画、MP4/GIF、motion graphics、短片或可渲染 HTML 动画已选用本地 HyperFrames 方案时，"
             "先加载 `hyperframes-video` skill，并遵循其工作流。"
+            "用户要制作或剪辑成片且未指定其他工具时，先读该视频插件入口，按需读取配套的 "
+            "`hyperframes-video-director`，逐镜选择素材和制作方法。仅在选用 HyperFrames 的镜头使用以下合成规范。"
+            "仅分析视频、讨论方案或制作非视频内容时无需加载。"
         )
         lines.append(
             "  - 用本地方案把现有 HTML、网页、页面或站点转成视频时，优先保真录制原页面的真实渲染结果；"
@@ -514,7 +517,7 @@ def _format_hyperframes(state: HyperFramesState) -> list[str]:
             "  - 宿主已注入 `HYPERFRAMES_RUNNER_PATH`、`HYPERFRAMES_CLI_PATH`、`HYPERFRAMES_TEMPLATE_DIR`、"
             "`HYPERFRAMES_BROWSER_PATH`、`HYPERFRAMES_FFMPEG_PATH`、`HYPERFRAMES_FFPROBE_PATH` "
             "等环境变量。优先用 bash 通过 `$BOX_AGENT_NODE \"$HYPERFRAMES_RUNNER_PATH\" ...` "
-            "执行 inspect/render；runner 会把 StaticGuard stderr 当作失败、解析实际 MP4 输出并用 ffprobe 验收。"
+            "执行 inspect 或预览；正式渲染优先用配套导演的 scripts/render.py，一次完成严格渲染、源文件检查与成片抽帧。检查失败但成片未变时用 --check-only 复验。runner 会把 StaticGuard stderr 当作失败、解析实际 MP4 输出并用 ffprobe 验收。"
             "`HYPERFRAMES_TEMPLATE_DIR` 指向模板根目录本身，可能已经是 `templates/basic-composition`，"
             "复制时使用 `cp -R \"$HYPERFRAMES_TEMPLATE_DIR\"/. <project-dir>/`，不要再拼一层 `/basic-composition`。"
             "inspect/render 参数传项目目录 `.`，不要传 `index.html`；render 不要把 composition id 当作 "
