@@ -1741,6 +1741,17 @@ function renderBarChart(slide, index, _design = null, renderContext = null) {
     `<strong>${escapeHtml(item.value)}</strong>`,
     "</span>",
   ].join("\n")).join("\n");
+  // The native chart replaces its entire plot during export. Keep annotations
+  // beside the plot so both the editor and PowerPoint retain editable text.
+  const notes = p.items.map((item, itemIndex) => {
+    if (!textValue(item.note)) return "";
+    return [
+      '<div class="chart-category-note">',
+      editableText("strong", `items.${itemIndex}.label`, item.label),
+      editableText("p", `items.${itemIndex}.note`, item.note),
+      "</div>",
+    ].join("\n");
+  }).join("");
   return slideFrame(
     slide,
     index,
@@ -1751,11 +1762,17 @@ function renderBarChart(slide, index, _design = null, renderContext = null) {
       editableText("h2", "title", p.title),
       editableText("p", "subtitle", p.subtitle || "", "header-note"),
       "</header>",
-      `<div class="chart-body" data-layout-region="content">`,
+      `<div class="chart-body${notes ? " chart-with-notes" : ""}" data-layout-region="content">`,
       `<div class="chart-plot chart-echarts-frame" data-pptx-chart data-native-chart="true" ${chartProfileAttributes(chartSpec, renderContext)} data-chart-spec="${escapeHtml(JSON.stringify(chartSpec))}">`,
       '  <div class="echarts-for-pptx" data-chart-canvas role="img" aria-label="可编辑分类数据图表"></div>',
       `  <div class="chart-fallback" aria-hidden="true">${fallback}</div>`,
       "</div>",
+      notes ? [
+        '<div class="chart-category-notes">',
+        textValue(p.series_label) ? editableText("p", "series_label", p.series_label, "chart-series-label") : "",
+        notes,
+        "</div>",
+      ].join("\n") : "",
       '<div class="chart-footer">',
       editableText("p", "insight", p.insight || "", "chart-insight", { "data-presentation-surface": "tint" }),
       editableText("p", "source", p.source || "", "chart-source"),
