@@ -329,3 +329,24 @@ def test_independent_group_totals_catch_swapped_adjustments_with_a_balanced_ledg
         sheet[f"D{i}"] = f"=B{i}-C{i}"
     book.save(path)
     assert not json.loads(invoke(tmp_path, *args))["issues"]
+
+
+def test_window_receipt_distinguishes_inclusion_from_last_observation_without_a_tie():
+    audit = runpy.run_path(str(WINDOWS))["audit"]
+    source = [{"id": "a", "timestamp": "2026-02-01T22:00:00Z"},
+              {"id": "b", "timestamp": "2026-02-02T13:15:00Z"}]
+    saved = [{"id": "a", "local": "2026-02-01T23:00:00+01:00", "group": "2026-01-26"},
+             {"id": "b", "local": "2026-02-02T14:15:00+01:00", "group": "2026-02-02"}]
+    for inclusive in (True, False):
+        report = audit(source, saved, zone="Europe/Berlin", cutoff="2026-02-03T23:00:00Z",
+                       hours=24, group="week", inclusive=inclusive)
+        assert report["ok"]
+        assert report["boundary_local"] == "2026-02-03T00:00:00+01:00"
+        assert report["inclusive"] is inclusive
+        assert report["last_eligible_group"] == {"group": "2026-02-02", "count": 1}
+    missing = audit(source, saved[:1], zone="Europe/Berlin", cutoff="2026-02-03T23:00:00Z",
+                    hours=24, group="week")
+    assert not missing["ok"]
+    assert missing["last_eligible_group"] == {"group": "2026-02-02", "count": 1}
+    empty = audit(source, [], zone="Europe/Berlin", cutoff="2026-02-01T00:00:00Z", hours=24)
+    assert empty["ok"] and empty["last_eligible_group"] is None

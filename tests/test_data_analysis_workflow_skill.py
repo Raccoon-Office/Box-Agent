@@ -264,6 +264,16 @@ def test_period_rows_uses_source_epoch_and_only_explicit_year_for_partial_dates(
     assert select(*args, date_script=DATES_SCRIPT, excel_epoch=epoch)[1]["invalid"] == [3, 4]
 
 
+def test_report_amount_scales_once_and_rounds_after_dividing_by_group_count():
+    amount = _excel_examples("excel-patterns.md", [3])["report_amount"]
+    assert str(amount(98765, units_per_major=100, count=4)) == "246.91"
+    assert str(amount(-999, units_per_major=1000, count=3, places=3)) == "-0.333"
+    assert str(amount("1.005", units_per_major=1)) == "1.01"
+    for scale, count in [(0, 1), (100, 0), (10, 1.5)]:
+        with pytest.raises(ValueError):
+            amount(120, units_per_major=scale, count=count)
+
+
 def test_legacy_ppt_summary_query_discovers_candidate_recovery_reference():
     loader, skill = _load_skill()
     query = "将四份合成资料汇总成一份 Word，逐文件标明实际内容及校验码，CSV 保留三行明细、总额和 done 小计，旧 PPT 保留首页标记"
