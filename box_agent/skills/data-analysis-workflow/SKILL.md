@@ -1,7 +1,7 @@
 ---
 name: data-analysis-workflow
-description: "面向多 Sheet/万行以上大表与扫描件、合同、图表的数据分析工作流。覆盖流式分块防 OOM、清洗聚合、跨文件抽数及图表数值提取核验；侧重分析取数，不负责从零创作排版或制作页面。"
-keywords: [数据分析, 表格分析, excel分析, 大文件, parquet, 流式读取, 数据清洗, 汇总统计, 透视表, 分组统计, 异常值, pdf解析, 扫描pdf, word分析, 合同分析, 发票提取, ppt提取, 图表提取, 表格识别, ocr, data analysis, large excel, chunked, document analysis]
+description: "分析 CSV 事件明细、留存与转化、时区和观察窗口，按导出结果核对分组及边界。也用于多 Sheet 与万行以上大表、扫描件、合同、图表的数据提取、清洗聚合和跨文件核验。"
+keywords: [数据分析, 表格分析, excel分析, 大文件, parquet, 流式读取, 数据清洗, 汇总统计, 透视表, 分组统计, 异常值, 留存率, 转化率, 观察窗口, 时区, cohort, retention, timezone, pdf解析, 扫描pdf, word分析, 合同分析, 发票提取, ppt提取, 图表提取, 表格识别, ocr, data analysis, large excel, chunked, document analysis]
 ---
 
 # Data Analysis Workflow

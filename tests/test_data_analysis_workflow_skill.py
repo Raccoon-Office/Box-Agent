@@ -51,6 +51,8 @@ def test_data_analysis_workflow_description_fits_prompt_budget_without_truncatio
         "从这张图表截图里提取数据并做趋势分析",
         "large excel chunked parquet analysis",
         "scanned pdf document analysis",
+        "比较不同观察窗口内的用户留存率",
+        "group purchases by cohort and timezone",
     ],
 )
 def test_data_analysis_workflow_matches_relevant_queries(query: str):
