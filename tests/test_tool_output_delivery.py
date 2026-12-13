@@ -94,6 +94,7 @@ def test_oversized_or_invalid_metadata_does_not_break_event_serialization(tmp_pa
         assert json.loads(Path(reference["path"]).read_text(encoding="utf-8")) == raw
         assert reference["path"] in outcome.model_content
     else:
+        assert Path(reference["partial_path"]).is_file()  # says where the unfinished copy is
         assert "cannot be recovered" in event.content
         assert "cannot be recovered" in outcome.model_content
     json.dumps(EventEnvelope("r", "r:1", 1, event).to_dict(), allow_nan=False, ensure_ascii=False).encode("utf-8")

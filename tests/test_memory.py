@@ -891,3 +891,17 @@ def test_search_caps_results_at_limit(mgr: MemoryManager):
 
     results = mgr.search("report", limit=3)
     assert len(results) == 3
+
+
+def test_missing_topic_index_is_rebuilt_when_memory_opens(memory_dir: Path):
+    MemoryManager(memory_dir=str(memory_dir)).append_context("- Deployment uses the blue cluster")
+    store = MemoryManager(memory_dir=str(memory_dir))._topic_store
+    expected = store.read_index()
+    assert expected
+
+    store.index_file.unlink()
+    assert MemoryManager(memory_dir=str(memory_dir))._topic_store.read_index() == expected
+
+    # An index written before the search vocabulary existed is upgraded too.
+    store.index_file.write_text(json.dumps({slug: {"count": 1} for slug in expected}), encoding="utf-8")
+    assert MemoryManager(memory_dir=str(memory_dir))._topic_store.read_index() == expected

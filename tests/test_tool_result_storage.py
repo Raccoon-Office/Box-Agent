@@ -10,6 +10,7 @@ from box_agent.tool_result_storage import (
     DEFAULT_TOOL_RESULTS_BUDGET_CHARS,
     ToolResultStorage,
     generate_preview,
+    is_persisted_output,
 )
 from box_agent.tools.base import Tool
 from box_agent.tools.file.read_tool import ReadTool
@@ -286,6 +287,24 @@ def test_empty_session_ids_use_isolated_storage_namespaces(tmp_path: Path) -> No
     assert first_path != second_path
     assert first_path.read_text(encoding="utf-8") == "first payload"
     assert second_path.read_text(encoding="utf-8") == "second payload"
+
+
+def test_receipt_from_an_older_log_is_not_persisted_again(tmp_path: Path) -> None:
+    storage = ToolResultStorage(tmp_path, aggregate_budget=500)
+    messages = [_message("fact " * 1_000)]
+    storage.enforce_fresh_budget(messages, tools={"bash": _Tool()}, session_id="s")
+    receipt = messages[0].content
+    assert is_persisted_output(receipt) and is_persisted_output("Error: " + receipt)
+    assert not is_persisted_output("fact " * 1_000)
+    assert not is_persisted_output([{"type": "text", "text": receipt}])
+
+    # Older logs carry only the receipt text, without today's budget markers.
+    reopened = [_message(receipt)]
+    outcome = ToolResultStorage(tmp_path, aggregate_budget=100).enforce_fresh_budget(
+        reopened, tools={"bash": _Tool()}, session_id="s",
+    )
+    assert outcome.persisted_count == 0
+    assert reopened[0].content == receipt
 
 
 def test_literal_storage_tag_in_raw_output_does_not_exempt_it_from_the_budget(tmp_path):
