@@ -8,9 +8,13 @@
 
 ```sh
 "$BOX_AGENT_NODE" "$HYPERFRAMES_RUNNER_PATH" inspect .
-"$BOX_AGENT_NODE" "$HYPERFRAMES_RUNNER_PATH" render . --strict --fps 30 --quality high --output ./film.mp4
-"${HYPERFRAMES_FFPROBE_PATH:-ffprobe}" -v error -count_frames -select_streams v:0 -show_entries stream=width,height,avg_frame_rate,duration,nb_read_frames -of json ./film.mp4
-"${HYPERFRAMES_FFMPEG_PATH:-ffmpeg}" -v error -xerror -i ./film.mp4 -f null -
+"$BOX_AGENT_PYTHON" "<本技能目录>/scripts/render.py" . --source ./index.html --video ./film.mp4 --fps 30 --contact ./frames.png
+```
+
+`--source` 指向交付时要打开的 HTML。若从工程中单独复制了页面，检查副本，并按其实际目录保留样式、字体、图片与脚本。可传入 `--size 宽 高 --duration 秒 --codec 编码`，要求无声时加 `--silent`。分开安装技能时用 `--checker "<browser-use>/scripts/check_motion.py"` 指定已安装的检查器。渲染成功后若只修订了交付目录，直接运行下方复验命令，保留两个结果。
+
+```sh
+"$BOX_AGENT_PYTHON" "<browser-use>/scripts/check_motion.py" ./index.html --video ./film.mp4 --contact ./frames-rechecked.png
 ```
 
 新建含文字的工程时，先用 BOX_AGENT_PROJECT_FONTS 和托管 Python 生成字体 CSS。提供实际字幕与标题文字供裁剪，载入生成的 CSS 后给文字容器加 project-font class，严格检查可以按字体族名找到本地声明。只交 MP4 的临时工程可使用 --css --render-only；交可编辑工程时使用 --css，让可分发字体跟工程走。

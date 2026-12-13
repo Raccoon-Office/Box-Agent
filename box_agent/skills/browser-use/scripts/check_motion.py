@@ -282,6 +282,41 @@ async def missing_references(page, errors: list[str]) -> list[str]:
     return [f"Lookup returned null: {selector}" for selector in selectors]
 
 
+async def check_controls(page, args, sample: dict) -> dict:
+    """Exercise real buttons after uninterrupted playback, then seek while paused."""
+    slider = page.locator(args.slider)
+    item = page.locator(args.target)
+    await page.get_by_role("button", name=args.replay, exact=True).click()
+    # A reset alone can leave the slider stuck between the endpoints.
+    replayed = await slider.evaluate("""(s, end) => new Promise(resolve => {
+        let previous = s.valueAsNumber;
+        const start = performance.now();
+        function measure(now) {
+            const current = s.valueAsNumber;
+            if (previous < current && current < end) return resolve(true);
+            if (now - start > 2000) return resolve(false);
+            previous = current;
+            requestAnimationFrame(measure);
+        }
+        requestAnimationFrame(measure);
+    })""", sample["end"])
+    await page.get_by_role("button", name=args.pause, exact=True).click()
+    await page.wait_for_timeout(60)
+    held = await slider.input_value()
+    await page.wait_for_timeout(200)
+    paused = replayed and float(held) < sample["end"] and await slider.input_value() == held
+    before = await item.bounding_box()
+    await slider.evaluate("""s => {
+        const low = Number(s.min || 0), span = Number(s.max || 100) - low;
+        s.valueAsNumber = low + span * (s.valueAsNumber < low + span/2 ? .75 : .25);
+        for (const type of ['input', 'change']) s.dispatchEvent(new Event(type, {bubbles: true}));
+    }""")
+    await page.wait_for_timeout(120)
+    after = await item.bounding_box()
+    moved = bool(before and after and math.hypot(before["x"] - after["x"], before["y"] - after["y"]) > 0.5)
+    return {"replayed": replayed, "paused": paused, "seek_moved": moved and await slider.input_value() != held}
+
+
 async def observe(browser, args, width):
     page = await browser.new_page(viewport={"width": width, "height": 844}, offline=True,
                                   service_workers="block", accept_downloads=False)
@@ -291,12 +326,22 @@ async def observe(browser, args, width):
         if len(errors) < 3 and message[:160] not in errors:
             errors.append(message[:160])
 
+    def failed_request(request) -> None:
+        if request.url.startswith("file:"):
+            record_error(f"Failed to load {request.url[-140:]}")
+
+    page.on("requestfailed", failed_request)
     page.on("pageerror", lambda e: record_error(str(e)))
     page.on("console", lambda msg: record_error(msg.text) if msg.type == "error" else None)
     try:
         page.set_default_timeout(5000)
         await page.add_init_script(_LOOKUPS)
         await page.goto(args.file.resolve().as_uri(), wait_until="domcontentloaded")
+        await page.wait_for_load_state("load")
+        await page.evaluate("() => document.fonts.ready.then(() => true)")
+        if not args.target and not args.bars:
+            return {"width": width, "source": str(args.file), "check": "offline_load",
+                    "issues": errors + await missing_references(page, errors)}
         if errors:
             return {"width": width, "issues": errors + await missing_references(page, errors)}
         if args.bars:
@@ -312,6 +357,9 @@ async def observe(browser, args, width):
             button = page.get_by_role("button", name=args.play, exact=True)
             await button.wait_for()
             sample, _ = await asyncio.gather(page.evaluate(_OBSERVE, options), button.click())
+        if args.pause:
+            sample["controls"] = await check_controls(page, args, sample)
+            errors.extend(f"Control failed: {key}" for key, ok in sample["controls"].items() if not ok)
         issues = errors + await missing_references(page, errors) + findings(sample, args.expected_range)
         return {"width": width, **sample, "issues": issues}
     except Exception:
@@ -329,7 +377,7 @@ async def run(args):
         chromium = os.getenv("BOX_AGENT_PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH") or None
         browser = await playwright.chromium.launch(executable_path=chromium)
         try:
-            if args.bars:
+            if not args.target:
                 return [await observe(browser, args, 1280)]
             return await asyncio.gather(*(observe(browser, args, width) for width in (1200, 390)))
         finally:
@@ -405,14 +453,18 @@ def main() -> int:
     parser.add_argument("--phase", nargs=2, action="append", metavar=("START", "LABEL"),
                         help="Expected stage start in slider units and text, repeat in order")
     parser.add_argument("--play", default="播放", help="Accessible name of the play button")
+    parser.add_argument("--pause", help="Check pause and seeking after replay")
+    parser.add_argument("--replay", help="Accessible name of the replay button")
     parser.add_argument("--range", nargs=2, type=float, dest="expected_range", metavar=("MIN", "MAX"))
     parser.add_argument("--timeout", default=30, type=int, choices=range(2, 121), metavar="SECONDS")
     args = parser.parse_args()
-    html = args.target or args.bars
+    html = args.target or args.bars or args.video
+    if (args.pause or args.replay) and (not args.pause or not args.replay or not args.target or args.sweep):
+        parser.error("provide both --pause and --replay with --target and real playback")
     if not html and not args.contact:
         parser.error("choose --target, --bars or --contact")
-    if args.video and not html:
-        parser.error("provide the movie as the input file when no HTML is checked")
+    if args.video and args.file.suffix.lower() not in {".html", ".htm"}:
+        parser.error("use an HTML source with --video, or supply only the movie and --contact")
     if args.contact and (args.contact.suffix.lower() != ".png" or args.contact.exists()):
         parser.error("choose an unused .png path for --contact")
     if html and bool(args.video) != bool(args.contact):

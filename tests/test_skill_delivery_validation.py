@@ -157,6 +157,71 @@ def test_video_check_decodes_frames_and_reports_parameter_mismatches(tmp_path):
     assert row["issues"] == ["unexpected frame rate"]
 
 
+@pytest.mark.skipif(not os.getenv("BOX_AGENT_TEST_PYTHON"), reason="requires managed Chromium")
+def test_playback_rechecks_replay_pause_and_seek_on_the_final_page(tmp_path):
+    page = tmp_path / "shuttle.html"
+    html = """<button id="go">Go</button><button id="stopper">Hold</button><button id="again">Again</button>
+      <input type="range" value="0" id="seek"><div id="item" style="position:absolute;width:5px;height:5px"></div>
+      <script>
+      let frame;
+      function draw(){item.style.left = (80 + seek.valueAsNumber) + "px"}
+      function advance(){seek.valueAsNumber += 1; draw(); if (seek.valueAsNumber < 100) frame=requestAnimationFrame(advance)}
+      go.onclick=advance; stopper.onclick=()=>cancelAnimationFrame(frame);
+      again.onclick=()=>{seek.value=0;advance()}; seek.oninput=draw; draw()
+      </script>"""
+    args = [MOTION, page, "--target", "#item", "--play", "Go", "--pause", "Hold", "--replay", "Again"]
+    for broken in (False, True):
+        page.write_text(html.replace("seek.oninput=draw;", "") if broken else html)
+        rows = json.loads(invoke(tmp_path, *args, python=os.environ["BOX_AGENT_TEST_PYTHON"], rc=int(broken)))
+        assert {r["width"] for r in rows} == {390, 1200}
+        for row in rows:
+            assert row["controls"]["paused"] and row["controls"]["replayed"]
+            assert row["controls"]["seek_moved"] == (not broken)
+            assert bool(row["issues"]) == broken
+    # Resetting the slider to a fixed value is not playback.
+    page.write_text(html.replace("seek.value=0;advance()", "seek.value=10;draw()"))
+    rows = json.loads(invoke(tmp_path, *args, python=os.environ["BOX_AGENT_TEST_PYTHON"], rc=1))
+    assert all(not row["controls"]["replayed"] for row in rows)
+
+
+@pytest.mark.skipif(not (os.getenv("BOX_AGENT_TEST_PYTHON") and shutil.which("ffprobe")
+                         and shutil.which("ffmpeg")), reason="requires managed Chromium and FFmpeg")
+def test_director_checks_the_actual_source_and_decodes_the_requested_export(tmp_path, monkeypatch):
+    render = SKILLS / "hyperframes-video-director/scripts/render.py"
+    # A stand-in renderer encodes a real clip. Both versions use the same project,
+    # only the editable delivery directory lacks its local stylesheet.
+    runner = tmp_path / "render_stub.py"
+    runner.write_text("""import subprocess, sys
+assert sys.argv[1] == 'render' and '--strict' in sys.argv
+args = sys.argv
+subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i',
+                'testsrc2=s=160x90:d=1:r=' + args[args.index('--fps')+1],
+                '-c:v', 'mpeg4', args[args.index('--output')+1]], check=True)
+""")
+    monkeypatch.setenv("BOX_AGENT_NODE", sys.executable)
+    monkeypatch.setenv("HYPERFRAMES_RUNNER_PATH", str(runner))
+    project = tmp_path / "work"
+    project.mkdir()
+    page = '<link rel="stylesheet" href="./layout.css"><main>Film</main>'
+    (project / "index.html").write_text(page)
+    (project / "layout.css").write_text("main{color:red}")
+    delivery = tmp_path / ("deliverables-" * 10)
+    delivery.mkdir()
+    (delivery / "editable.html").write_text(page)
+    args = [render, project, "--source", delivery / "editable.html", "--fps", "10", "--size", "160", "90"]
+    for ok in (False, True):
+        if ok:
+            (delivery / "layout.css").write_text("main{color:red}")
+        png = tmp_path / f"frames-{ok}.png"
+        result = invoke(tmp_path, *args, "--video", f"take-{ok}.mp4", "--contact", png,
+                        python=os.environ["BOX_AGENT_TEST_PYTHON"], rc=0 if ok else 1)
+        page_info, movie = json.loads(result.splitlines()[-1])
+        assert bool(page_info["issues"]) is not ok
+        if not ok:
+            assert "layout.css" in str(page_info["issues"])
+        assert movie["fps"] == 10 and not movie["issues"] and png.stat().st_size > 0
+
+
 @pytest.mark.parametrize("title, header, rows, expected", [
     ("现金流", ["部门", "收款", "退款", "净额"], [("西区", 135, 35), ("北区", 16, 46)], [100, -30]),
     ("可用库存", ["库区", "实存", "冻结", "可用"], [("三楼", 60, 10), ("一楼", 45, 45)], [50, 0]),
