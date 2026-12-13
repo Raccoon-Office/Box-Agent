@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
+import runpy
+import subprocess
+import sys
 from pathlib import Path
 
 import openpyxl
@@ -40,6 +44,79 @@ def test_data_analysis_workflow_description_fits_prompt_budget_without_truncatio
     prompt = loader.get_skills_metadata_prompt()
     assert "data-analysis-workflow" in prompt
     assert "Catalog metadata was truncated" not in prompt
+
+
+def test_reconciliation_exposes_a_rank_check_against_the_chosen_comparison_set():
+    loader, skill = _load_skill()
+    assert "对账" in skill.description and "排名" in skill.description
+    assert loader.filter_by_query("请跨表对账并核实分组排名")[0].name == skill.name
+    example = re.search(r"```python\n(def checked_rank\(.*?\n)```", skill.content, re.S)
+    assert example
+    namespace = {}
+    exec(example[1], namespace)
+    check = namespace["checked_rank"]
+    saved = pd.DataFrame({
+        "sales": [40, 30, 20, 10], "returns": [8, 6, 6, 2],
+    }, index=["a", "b", "c", "d"])
+    pool = saved.nlargest(3, "sales")
+    with pytest.raises(ValueError, match="rank 3"):
+        check(pool, "returns", "a", 1, ascending=True)
+    assert check(pool, "returns", "b", 1, ascending=True) == 2  # joint first
+    assert check(pool, "returns", "a", 1, ascending=False) == 1
+    with pytest.raises(ValueError):
+        check(saved.reset_index(), "index", 0, 1, ascending=False)
+    with pytest.raises(ValueError):
+        check(pd.concat([pool, pool]), "sales", "b", 1, ascending=True)
+
+
+def test_exported_event_counts_use_original_instants_and_only_count_each_id_once(tmp_path):
+    _, skill = _load_skill()
+    script = SKILL_DIR / "scripts/check_windows.py"
+    assert str(script) in skill.content and "--events" in skill.content
+    starts, events, counts = (tmp_path / f"{name}.csv" for name in ("starts", "events", "counts"))
+    starts.write_text(
+        "id,timestamp,segment\n"
+        "a,2026-03-08T01:00:00-05:00,first\n"
+        "b,2026-03-08T06:00:00Z,second\n"
+        "c,2026-03-08T06:00:01Z,second\n"
+    )
+    events.write_text(
+        "id,timestamp\n"
+        "a,2026-03-08T06:00:00Z\na,2026-03-08T07:00:00Z\n"  # start and repeat
+        "b,2026-03-08T05:00:00Z\nb,2026-03-09T02:00:00-04:00\n"  # before and at end
+        "c,2026-03-08T08:00:00Z\n"  # incomplete exposure
+    )
+    args = [
+        sys.executable, str(script), str(starts), str(counts), "--events", str(events),
+        "--hours", "24", "--cutoff", "2026-03-09T06:00:00Z", "--zone", "America/New_York", "--group", "week",
+    ]
+    for first, second, expected_errors in [(1, 0, 0), (0, 1, 2), (1, 1, 1)]:
+        counts.write_text(
+            "group,segment,eligible,matched\n"
+            f"2026-03-02,first,1,{first}\n2026-03-02,second,1,{second}\n"
+        )
+        result = subprocess.run(args, text=True, capture_output=True, timeout=20)
+        assert result.returncode == int(bool(expected_errors)), result.stderr
+        report = json.loads(result.stdout)
+        assert report["errors"] == expected_errors
+        assert (report["eligible"], report["matched"]) == (2, 1)
+        assert report["ok"] == (expected_errors == 0)
+    counts.write_text("group,eligible,matched\n2026-03-02,2,1\n")
+    result = subprocess.run(args, text=True, capture_output=True, timeout=20)
+    assert result.returncode and "segment" in result.stderr
+
+
+def test_event_groups_preserve_local_calendar_and_reject_duplicate_totals():
+    audit = runpy.run_path(str(SKILL_DIR / "scripts/check_windows.py"))["audit_event_counts"]
+    options = dict(cutoff="2026-07-01T00:00:00Z", hours=6, zone="Asia/Tokyo", group="month")
+    starts = [{"id": "a", "timestamp": "2026-06-30T18:00:00Z"}]
+    counts = [{"group": "2026-07", "eligible": "1", "matched": "0"}]
+    assert audit(starts, counts, [], **options)["ok"]
+    assert audit(starts, [], [], inclusive=False, **options)["ok"]
+    with pytest.raises(ValueError, match="duplicate saved group"):
+        audit(starts, counts * 2, [], **options)
+    with pytest.raises(ValueError, match="offset"):
+        audit(starts, counts, [{"id": "a", "timestamp": "2026-07-01T04:00:00"}], **options)
 
 
 @pytest.mark.parametrize(
