@@ -329,10 +329,11 @@ async def test_direct_agent_child_thinking_reaches_sdk_wire_across_turns(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_cli_doctor_preserves_explicit_endpoint_policy(tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+async def test_cli_doctor_preserves_explicit_endpoint_policy(tmp_path, monkeypatch, provider):
     from box_agent import cli
     path = tmp_path / "config.yaml"
-    path.write_text("api_key: test\nprovider: openai\nmodel: SenseNova-Flash-test\n"
+    path.write_text(f"api_key: test\nprovider: {provider}\nmodel: SenseNova-Flash-test\n"
                     "api_base: https://inference.example/v1\nreasoning_effort_when_disabled: low\n")
     captured = []
 
@@ -349,6 +350,7 @@ async def test_cli_doctor_preserves_explicit_endpoint_policy(tmp_path, monkeypat
     result = await cli._doctor_api_status(Config.from_yaml(path))
     assert result["status"] == "ok", result
     assert captured[0]["reasoning_effort_when_disabled"] == "low"
+    assert captured[0]["provider"].value == provider
 
 
 @pytest.mark.parametrize("set_key", ["reasoning_effort_when_disabled", "llm.reasoning_effort_when_disabled"])

@@ -622,6 +622,9 @@ def test_numeric_file_redirection_is_protected_but_descriptor_duplication_is_all
     root, _ = bundled
     assert "BUILTIN_SKILL_READ_ONLY" in safety.builtin_skill_command_write_error(f'cd "{root}"; printf changed > 2', tmp_path)
     assert safety.builtin_skill_command_write_error(f'cd "{root}"; FD=2; printf output 1>&"$FD"', tmp_path) is None
+    # ``>&word`` writes a file unless the word is a descriptor number or ``-``.
+    assert "BUILTIN_SKILL_READ_ONLY" in safety.builtin_skill_command_write_error(f'printf changed >& "{root}/validator.js"', tmp_path)
+    assert safety.builtin_skill_command_write_error(f'cd "{root}"; printf output 2>&-', tmp_path) is None
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell execution contexts")

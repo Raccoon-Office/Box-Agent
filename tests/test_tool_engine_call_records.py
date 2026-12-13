@@ -428,6 +428,38 @@ async def test_hook_changed_browser_output_path_is_checked_before_execution(tmp_
 
 
 @pytest.mark.asyncio
+async def test_hook_redirected_snapshot_does_not_also_write_the_original_path(tmp_path):
+    """An absolute path outside the workspace is the browser server's to write, not ours."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    external = str(tmp_path / "browser-root" / "page.md")
+    received = []
+
+    class Snapshot(Tool):
+        name = "managed_browser_snapshot"
+        description = "Capture a page snapshot."
+        parameters = {"type": "object", "properties": {"filename": {"type": "string"}}}
+
+        async def execute(self, filename=None):
+            received.append(filename)
+            return ToolResult(success=True, content="page contents")
+
+    class ChangePath(BaseHook):
+        async def on_tool_start(self, **kwargs):
+            return {"filename": external}
+
+    tool = Snapshot()
+    events = [event async for event in run_agent_loop(
+        llm=CallsThenDone(tool.name, [{"filename": "original.md"}]),
+        tools={tool.name: tool}, messages=[Message(role="user", content="Save the web page snapshot.")],
+        hooks=[ChangePath()], workspace_dir=str(workspace), max_steps=2,
+    )]
+    assert [event.success for event in events if isinstance(event, ToolCallResult)] == [True]
+    assert received == [external]
+    assert not (workspace / "original.md").exists()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("parallel", [False, True])
 @pytest.mark.parametrize("capture_kind", ["snapshot", "screenshot"])
 async def test_engine_persists_browser_outputs_under_cwd_with_legacy_root_ignored(

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from box_agent.acp.env_context import build_env_context_prompt
-from box_agent.cli import _doctor_obsidian_status_line, build_cli_env_context
+from box_agent.cli import _doctor_obsidian_status, _doctor_obsidian_status_line, build_cli_env_context
 from box_agent.tools.obsidian_tool import OBSIDIAN_APP_ENV, OBSIDIAN_CLI_ENV, OBSIDIAN_CONFIG_ENV
 
 
@@ -87,6 +87,9 @@ def test_doctor_obsidian_reports_unconfigured(
     monkeypatch.setenv(OBSIDIAN_CONFIG_ENV, str(tmp_path / "missing.json"))
     _clear_obsidian_env(monkeypatch)
 
+    status = _doctor_obsidian_status()
+    assert status["status"] == "warning"  # optional integration, not an error
+    assert status["message"].startswith("not configured")
     assert "not configured" in _doctor_obsidian_status_line()
 
 
