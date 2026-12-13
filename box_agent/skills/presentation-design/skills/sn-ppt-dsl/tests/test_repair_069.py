@@ -320,10 +320,15 @@ def test_failed_review_after_repair_cannot_pass_without_rebuild(tmp_path):
     record_review(critical_pptx, critical_pptx.parent / "preview", [1], "fix", "正文依然被遮挡",
                   [image], [str(critical_source)], issue_kind="text_overlap")
     assert load_ledger(critical_pptx)["issues"]["1"]["status"] == "exhausted"
-    with pytest.raises(ValueError, match="须修改源文件"):
+    previous = load_ledger(critical_pptx)
+    with pytest.raises(RepairLimitError, match="集中纠错均已用尽") as rejected:
         validate_pass(critical_pptx, 1)
-    with pytest.raises(ValueError, match="须修改源文件"):
+    assert rejected.value.details["next_action"] == "deliver_partial"
+    assert rejected.value.details["deliverable"] == str(critical_pptx)
+    with pytest.raises(RepairLimitError, match="集中纠错均已用尽") as review:
         record_review(critical_pptx, critical_pptx.parent / "preview", [1], "pass", "强行通过", [image])
+    assert review.value.details["next_action"] == "deliver_partial"
+    assert load_ledger(critical_pptx) == previous
     assert load_ledger(critical_pptx)["critical_repair"]["status"] == "awaiting_review"
     assert unresolved_status(critical_pptx) == "partial"
 

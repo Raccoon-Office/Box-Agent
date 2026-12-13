@@ -49,5 +49,8 @@
   ],
   "base_version": "0.6.9",
   "base_release_manifest_sha256": "f426e5deacf74abe69c64ef6501b09acaf22ea095c8f9c78fc17c2efa04a72c0",
-  "upstream_version": "0.6.8"
+  "upstream_version": "0.6.8",
+  "integration_additions": [
+    "skills/sn-ppt-dsl/scripts/check_numbers.py"
+  ]
 }

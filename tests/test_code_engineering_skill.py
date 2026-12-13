@@ -58,3 +58,13 @@ def test_sessions_without_get_skill_inline_the_engineering_method():
     inlined = build_project_workspace_mode_prompt({"bash", "read_file"})
     assert inlined.startswith(PROJECT_WORKSPACE_MODE_PROMPT)
     assert body in inlined
+
+
+def test_engineering_skill_requires_type_boundary_tests_before_coercion():
+    body = SKILL_PATH.read_text(encoding="utf-8")
+    assert "转换前" in body and "类型不同" in body and "布尔" in body
+
+
+def test_engineering_skill_distinguishes_equal_totals_from_equal_inputs():
+    body = code_engineering_skill_body()
+    assert "原始条件" in body and "空集合" in body and "合计为零" in body

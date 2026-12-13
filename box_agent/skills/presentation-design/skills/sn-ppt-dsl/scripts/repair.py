@@ -20,15 +20,17 @@ class RepairLimitError(ValueError):
     """Keep the existing deliverable and an actionable recovery receipt together."""
 
     def __init__(self, pptx: Path, page: int):
-        super().__init__(exhausted_message(pptx, page))
-        issue = load_ledger(pptx)["issues"].get(str(page), {})
+        ledger = load_ledger(pptx)
+        super().__init__(exhausted_message(pptx, page, ledger))
+        issue = ledger["issues"].get(str(page), {})
+        exhausted = _out_of_repairs(ledger, page)
         self.details = {
             "code": "repair_limit", "page": page, "deliverable": str(pptx),
             "published_sources": built_sources(pptx, [page])["pages"],
             "attempts_used": len(issue.get("attempts", [])), "max_attempts": MAX_ATTEMPTS,
             "issue_kind": issue.get("issue_kind", "unspecified"),
-            "critical_used": bool(load_ledger(pptx).get("critical_repair")),
-            "next_action": "record_fix_with_issue_kind_then_critical_or_partial",
+            "critical_used": bool(ledger.get("critical_repair")),
+            "next_action": "deliver_partial" if exhausted else "record_fix_with_issue_kind_then_critical_or_partial",
         }
 
 
@@ -69,7 +71,17 @@ def built_sources(pptx, pages=None):
             "unavailable_pages": sorted(set(pages or []) - set(found))}
 
 
-def exhausted_message(pptx, page):
+def _out_of_repairs(ledger, page):
+    issue = ledger["issues"].get(str(page), {})
+    critical = ledger.get("critical_repair")
+    return issue.get("status") == "exhausted" and bool(critical and critical.get("status") != "repairing")
+
+
+def exhausted_message(pptx, page, ledger=None):
+    if _out_of_repairs(ledger or load_ledger(pptx), page):
+        return (f"第 {page} 页仍有待修问题，普通返修与集中纠错均已用尽。"
+                "保留当前成品，标明未解决的页码和问题，按 partial 交付可用内容。"
+                "不要重复构建或将该页登记为 pass。")
     source = built_sources(pptx, [page])["pages"].get(page)
     hint = f" 已导出的本页 XML：{source}。" if source else ""
     return (f"第 {page} 页普通返修预算已用尽，上次成品仍在。对当前成品看图后立即登记："
@@ -362,7 +374,10 @@ def record_build(pptx: Path, prepared: dict | None = None) -> None:
 
 
 def validate_pass(pptx: Path, page: int) -> None:
-    issue = load_ledger(pptx)["issues"].get(str(page))
+    ledger = load_ledger(pptx)
+    if _out_of_repairs(ledger, page):
+        raise RepairLimitError(pptx, page)
+    issue = ledger["issues"].get(str(page))
     if not issue or issue["status"] == "closed":
         return
     attempt = _active_attempt(issue) if issue["attempts"] or issue.get("critical_attempt") else None
