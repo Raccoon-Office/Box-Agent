@@ -119,9 +119,9 @@ _ROADMAP_SINGLE_GANTT_RE = re.compile(
     re.IGNORECASE,
 )
 _VIDEO_DELIVERABLE_SIGNAL_RE = re.compile(
-    r"\b(?:videos?|mp4|gifs?|hyperframes)\b|"
+    r"(?<![a-z0-9])(?:videos?|mp4|gifs?|hyperframes)(?![a-z0-9])|"
     r"\bmotion[\s-]+graphics?\b|"
-    r"\bexplainer[\s-]+clips?\b",
+    r"\bexplainer[\s-]+clips?\b|视频(?!模型)|短片|动图|成片|宣传片",
     re.IGNORECASE,
 )
 _VIDEO_DELIVERABLE_INTENT_RE = re.compile(
@@ -129,10 +129,25 @@ _VIDEO_DELIVERABLE_INTENT_RE = re.compile(
     r"produce|record|render|save|turn|use|want)\b",
     re.IGNORECASE,
 )
-_VIDEO_DELIVERABLE_ZH_SIGNALS = ("视频", "短片", "动图")
+_VIDEO_NON_DELIVERY_RE = re.compile(
+    r"(?:不要|不用|无需|不需要|别)(?:再)?(?:做|制作|生成|渲染|导出|输出|剪辑)|"
+    r"如何|怎么|^\s*(?:请|麻烦)?(?:帮我|给我)?(?:讲解|分析|总结|解释|翻译|看一下)|"
+    r"\b(?:how (?:to|do|can)|do not|don't|explain|summari[sz]e)\b",
+    re.IGNORECASE,
+)
+_VIDEO_OTHER_OUTPUT_RE = re.compile(
+    r"文案|脚本|分镜|方案|海报|封面|(?<![a-z0-9])(?:pptx?|docx?|pdf|xlsx?|script|storyboard)(?![a-z0-9])",
+    re.IGNORECASE,
+)
 _VIDEO_DELIVERABLE_ZH_INTENTS = (
-    "做一个",
+    "做一",
     "做个",
+    "做条",
+    "做段",
+    "做视频",
+    "剪辑",
+    "剪成",
+    "交付",
     "制作",
     "生成",
     "创建",
@@ -256,15 +271,19 @@ def has_explicit_video_deliverable_intent(user_text: str | None) -> bool:
     """Return whether the current turn clearly requests a video artifact workflow."""
     if not user_text or not user_text.strip():
         return False
-    text = user_text.strip()
-    has_signal = bool(_VIDEO_DELIVERABLE_SIGNAL_RE.search(text)) or any(
-        signal in text for signal in _VIDEO_DELIVERABLE_ZH_SIGNALS
-    )
-    if not has_signal:
-        return False
-    return bool(_VIDEO_DELIVERABLE_INTENT_RE.search(text)) or any(
-        intent in text for intent in _VIDEO_DELIVERABLE_ZH_INTENTS
-    )
+    # Qualify each clause independently. A script or slide deck can be
+    # the source ("turn this PPT into a video") or the requested output.
+    for part in re.split(r"[,，。;；!?！？\n]", user_text):
+        signal = _VIDEO_DELIVERABLE_SIGNAL_RE.search(part)
+        if not signal or _VIDEO_NON_DELIVERY_RE.search(part):
+            continue
+        if _VIDEO_OTHER_OUTPUT_RE.search(part, signal.end()):
+            continue
+        if _VIDEO_DELIVERABLE_INTENT_RE.search(part) or any(
+            intent in part for intent in _VIDEO_DELIVERABLE_ZH_INTENTS
+        ):
+            return True
+    return False
 
 
 def has_browser_operation_intent(user_text: str | None) -> bool:
