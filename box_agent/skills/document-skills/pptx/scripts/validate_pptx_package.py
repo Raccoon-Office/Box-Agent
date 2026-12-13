@@ -121,10 +121,12 @@ def main() -> int:
         report = check(Path(args.pptx), args.source, numeric_dates=args.numeric_dates)
     except OSError as exc:
         report = {"status": "unverified", "reason": str(exc)}
+    if report.get("fact_review"):
+        print(report["fact_review"])
     if report["status"] != "no_conflicts":
         print("Package structure OK. Numeric review:", report.get("message") or report["reason"])
         return 1
-    print("PASSED")
+    print("PASSED (structure and numeric checks only, review source passages)" if report.get("fact_review") else "PASSED")
     return 0
 
 

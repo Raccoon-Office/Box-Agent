@@ -53,6 +53,30 @@ def test_both_modes_report_the_same_table_notes_and_explicit_quarter_series(tmp_
     assert json.loads(invoke(tmp_path, DSL / "dsl.py", "verify", *args))["number_review"]["status"] == "no_conflicts"
 
 
+def test_story_and_saved_deck_pair_dated_claims_with_sources_without_certifying_them(tmp_path):
+    source = tmp_path / "terms.md"
+    source.write_text("5月3日由委员会讨论是否续签。执行人为采购组。", encoding="utf-8")
+    claim = "5月3日合同终止，采购组批准。"
+    outline = tmp_path / "proposal.md"
+    outline.write_text(claim, encoding="utf-8")
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    slide.notes_slide.notes_text_frame.text = claim
+    target = tmp_path / "proposal.pptx"
+    deck.save(target)
+    sources = ["--source", source]
+    story = json.loads(invoke(tmp_path, DSL / "check_numbers.py", outline, *sources))
+    design = json.loads(invoke(tmp_path, DSL / "dsl.py", "verify", target, *sources))["number_review"]
+    quick = invoke(tmp_path, QUICK, target, *sources)
+    for report, label in ((story, "大纲"), (design, "第1页备注")):
+        assert report["status"] == "no_conflicts"
+        evidence = report["fact_review"]
+        assert label in evidence and "是否续签" in evidence and "合同终止" in evidence
+        assert "决策" in evidence and "执行" in evidence
+    assert design["fact_review"] in quick
+    assert "fact_review" not in json.loads(invoke(tmp_path, DSL / "check_numbers.py", outline))
+
+
 def test_story_checks_percent_only_and_unit_mismatch_before_confirmation(tmp_path):
     outline = tmp_path / "outline.md"
     outline.write_text("## 材料结构\n七成来自钢材\n钢材 41%\n12吨 + 5件 = 17吨")

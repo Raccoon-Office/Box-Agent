@@ -142,17 +142,28 @@ def _slides(path: Path) -> Iterator[tuple[str, str]]:
                 yield f"第{number}页备注", text(notes)
 
 
+def _dated_passages(text: str) -> Iterator[tuple[tuple[int, int], str]]:
+    """A shared date locates evidence. It does not establish the meaning of either passage."""
+    for match in _SOURCE_DATE.finditer(text):
+        month, day = map(int, match.groups())
+        if 1 <= month <= 12 and 1 <= day <= 31:
+            excerpt = text[max(0, match.start() - 28):match.end() + 48]
+            yield (month, day), " ".join(excerpt.split())
+
+
 @dataclass
 class PresentationReview:
     """Compare explicit dates and ordered series. Do not infer a metric from unrelated numbers."""
 
-    dates: set[tuple[int, int]] = field(default_factory=set)
+    dates: dict[tuple[int, int], list[str]] = field(default_factory=dict)
+    comparisons: dict[tuple[int, int], list[str]] = field(default_factory=dict)
     periods: dict[str, tuple[tuple[int, Decimal], ...] | None] = field(default_factory=dict)
 
     def source(self, text: str) -> None:
-        for month, day in _SOURCE_DATE.findall(text):
-            if 1 <= int(month) <= 12 and 1 <= int(day) <= 31:
-                self.dates.add((int(month), int(day)))
+        for date, excerpt in _dated_passages(text):
+            passages = self.dates.setdefault(date, [])
+            if len(passages) < 2 and excerpt not in passages:
+                passages.append(excerpt)
         for unit, items in _series(text):
             if self.periods.setdefault(unit, items) != items:
                 self.periods[unit] = None  # More than one metric or period range.
@@ -231,7 +242,18 @@ class PresentationReview:
                 sections = [("大纲", content.decode("utf-8"))]
         issues: dict[str, list[str]] = {}
         preserve_dates = not numeric_dates
+        self.comparisons.clear()
         for label, text in sections:
+            if self.dates:
+                for date, excerpt in _dated_passages(text):
+                    if sum(map(len, self.comparisons.values())) >= 24:
+                        break
+                    if date not in self.dates or (len(self.comparisons) >= 8 and date not in self.comparisons):
+                        continue
+                    entries = self.comparisons.setdefault(date, [])
+                    note = f"{label}「{excerpt}」"
+                    if len(entries) < 10 and note not in entries:
+                        entries.append(note)
             for issue in self._issues(text, preserve_dates):
                 labels = issues.setdefault(issue, [])
                 if label not in labels and len(labels) < 5:
@@ -260,7 +282,16 @@ def check_numbers(path: Path, sources=(), *, numeric_dates: bool = False) -> dic
         message = review.check(path, numeric_dates=numeric_dates)
     except (OSError, ValueError, KeyError, ET.ParseError, BadZipFile) as exc:
         return {"status": "unverified", "reason": str(exc)}
-    return {"status": "review", "message": message} if message else {"status": "no_conflicts"}
+    report = {"status": "review", "message": message} if message else {"status": "no_conflicts"}
+    if review.comparisons:
+        report["fact_review"] = (
+            "同日表述需核对原文。区分决策、执行与截止日期，核实事项状态和决策人，数字一致不能证明事实成立。\n"
+            + "\n".join(
+                "原文「" + " / ".join(review.dates[date]) + "」\n" + "\n".join(entries)
+                for date, entries in review.comparisons.items()
+            )
+        )
+    return report
 
 
 if __name__ == "__main__":
