@@ -297,8 +297,9 @@ async def test_child_kernel_receives_refreshed_host_environment(tmp_path, monkey
         )
         assert result.success, result.error
         assert node in result.content
-        spec = tmp_path / "sandbox" / "kernelspec" / "box-agent-sandbox" / "kernel.json"
-        assert "BOX_AGENT_NODE" not in spec.read_text()
+        session = child._sessions[child._session_key("runtime")]
+        assert "BOX_AGENT_NODE" not in session._km.kernel_spec.to_json()
+        assert not (tmp_path / "sandbox" / "kernelspec" / "box-agent-sandbox" / "kernel.json").exists()
     finally:
         await child.shutdown_owned_sessions()
 

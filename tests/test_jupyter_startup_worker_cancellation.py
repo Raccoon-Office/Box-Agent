@@ -6,7 +6,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import jupyter_client
-from jupyter_client.kernelspec import KernelSpec
 import pytest
 
 from box_agent.run_control import RunControl
@@ -37,12 +36,11 @@ async def test_cancelled_kernel_start_preserves_physical_worker(tmp_path, monkey
                                wait_for_ready=block if phase == "wait_for_ready" else lambda **kwargs: None)
     manager = SimpleNamespace(provisioner=SimpleNamespace(pid=123), client=lambda: channels,
                               _async_shutdown_kernel=AsyncMock())
-    environment = SimpleNamespace(get_kernel_spec_dir=lambda: tmp_path, _subprocess_env=lambda **kwargs: {})
+    environment = SimpleNamespace(get_kernel_spec=lambda: {"argv": ["python"]}, _subprocess_env=lambda **kwargs: {})
     session = JupyterKernelSession(phase, tmp_path, environment)
     monkeypatch.setattr(session, "execute", block if phase == "setup_execute" else lambda *args: ("", [], None))
     tool = JupyterSandboxTool(workspace_dir=str(tmp_path), process_owner_id="startup-worker-test")
     monkeypatch.setattr(jupyter_client, "KernelManager", lambda: manager)
-    monkeypatch.setattr(KernelSpec, "from_resource_dir", lambda _: object())
     monkeypatch.setattr(session, "_patch_provisioner_factory", lambda: None)
     monkeypatch.setattr(jupyter_tool, "_start_sandbox_kernel", AsyncMock())
     monkeypatch.setattr(jupyter_tool, "assign_pid_to_job", lambda _: None)
