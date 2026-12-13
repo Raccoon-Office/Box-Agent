@@ -54,7 +54,7 @@ def builtin_skill_write_error(
             or (include_ancestors and bundled_root.is_relative_to(resolved))):
         return (
             "BUILTIN_SKILL_READ_ONLY: bundled Skill files cannot be changed by task tools. "
-            "Write presentation artifacts in the task workspace. If a bundled script fails, "
+            "Write task outputs in the workspace. If a bundled script fails, "
             "report the error; do not patch the script or bypass its validator."
         )
     return None
@@ -82,7 +82,7 @@ def builtin_skill_command_write_error(
         )
 
     directory_error = (
-        "BUILTIN_SKILL_READ_ONLY: too many uncertain directory changes to verify a relative write. "
+        "BUILTIN_SKILL_READ_ONLY: No part of this command ran. Cannot resolve a relative write after changing directories. "
         "Use an absolute output path or a separate Bash call."
     )
 

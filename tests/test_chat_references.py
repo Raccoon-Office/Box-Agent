@@ -763,3 +763,18 @@ def test_dependency_scan_still_rejects_documents_past_the_chunked_limit(tmp_path
 
     with pytest.raises(ValueError, match="CHAT_REFERENCE_DEPENDENCIES_TOO_LARGE"):
         chat_references.local_dependencies(html, tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_rejected_compound_call_reports_no_steps_ran(tmp_path):
+    path, guard = referenced(tmp_path)
+    tool = BashTool(workspace_dir=str(tmp_path), non_interactive=True)
+    result = await invoke_tool_once(
+        tool, {"command": "printf draft > draft.txt && mv report.pdf old.pdf"},
+        ToolInvocationContext(chat_references=guard),
+    )
+    assert not result.success
+    assert not (tmp_path / "draft.txt").exists()
+    assert path.read_text() == "original"
+    assert "No part of this tool call ran" in result.error
+    assert "separate" in result.error
