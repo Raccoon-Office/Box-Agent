@@ -1,0 +1,7 @@
+Replace the placeholders with the approved shot plan; match the stated duration to the manifest.
+Image 1 is the departure frame; image 2 is the destination frame. Both are supplied as first and last frame.
+One continuous six-second shot:
+Opening: [viewpoint, direction of travel and what leaves the frame].
+Middle: [the physical path and one visible intermediate event].
+Arrival: [reveal, approach and settling into image 2].
+The connector is one motion event, not a dissolve and not a cut. Preserve identities, materials and rendering style as perspective changes; no morph, no text, no watermark.
