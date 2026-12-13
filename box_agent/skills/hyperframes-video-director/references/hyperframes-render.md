@@ -8,7 +8,7 @@
 
 ```sh
 "$BOX_AGENT_NODE" "$HYPERFRAMES_RUNNER_PATH" inspect .
-"$BOX_AGENT_PYTHON" "<本技能目录>/scripts/render.py" . --source ./index.html --video ./film.mp4 --fps 30 --contact ./frames.png
+"$BOX_AGENT_PYTHON" "<本技能目录>/scripts/render.py" . --source ./index.html --video ./film.mp4 --fps 30 --contact ./frames.png --checker "<browser-use>/scripts/check_motion.py"
 ```
 
 `--source` 指向交付时要打开的 HTML。若从工程中单独复制了页面，检查副本，并按其实际目录保留样式、字体、图片与脚本。可传入 `--size 宽 高 --duration 秒 --codec 编码`，要求无声时加 `--silent`。分开安装技能时用 `--checker "<browser-use>/scripts/check_motion.py"` 指定已安装的检查器。渲染成功后若只修订了交付目录，直接运行下方复验命令，保留两个结果。

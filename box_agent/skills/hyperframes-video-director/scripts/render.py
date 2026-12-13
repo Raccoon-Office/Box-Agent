@@ -16,9 +16,10 @@ def main() -> int:
     parser.add_argument("--contact", type=Path, required=True)
     parser.add_argument("--fps", type=int, required=True)
     parser.add_argument("--quality", default="high")
-    parser.add_argument("--checker", type=Path, default=(
-        Path(__file__).resolve().parents[2] / "browser-use/scripts/check_motion.py"
-    ))
+    # The director can be installed separately from the host's built-in browser Skill.
+    builtin = Path(os.getenv("BOX_AGENT_BUILTIN_SKILLS_DIR") or Path(__file__).resolve().parents[2])
+    parser.add_argument("--checker", type=Path, default=builtin / "browser-use/scripts/check_motion.py",
+                        help="Installed browser-use/scripts/check_motion.py for a separate GUI skill root")
     args, checks = parser.parse_known_args()
     if args.contact.exists() or args.contact.suffix.lower() != ".png":
         parser.error("Choose a new PNG for the contact sheet")

@@ -40,8 +40,8 @@ description: 用 HyperFrames 制作或重做动画短片、科普视频、产品
 3. 自制 HTML 工程的最终渲染用本技能的联合入口。先把可编辑入口和依赖放在交付目录，传入实际路径及要求的参数。脚本调用托管渲染器或本地已安装的 HyperFrames，离线打开指定 HTML，并从最终 MP4 解码抽帧。按实际帧率替换示例值，使用新的抽帧文件名。
 
    ```sh
-   "$BOX_AGENT_PYTHON" "<本技能目录>/scripts/render.py" ./project --source ./output/source.html --video ./output/film.mp4 --contact ./preview.png --fps 30
+   "$BOX_AGENT_PYTHON" "<本技能目录>/scripts/render.py" ./project --source ./output/source.html --video ./output/film.mp4 --contact ./preview.png --fps 30 --checker "<browser-use>/scripts/check_motion.py"
    ```
 
-   对照两份结果的 `issues`，打开抽帧图核对内容和字幕。离线打开只证明页面加载情况。图表按原始数据传 `--bars` 和 `--values`，交互动画按 browser-use 的参数验收实播。若使用其他渲染路径，直接对最终文件执行同一检查，不能只检查工程内的预览页。修订后重验。
+   `<browser-use>` 用该技能实际目录。宿主已通过 `BOX_AGENT_BUILTIN_SKILLS_DIR` 提供该技能或两者在同一技能目录时可省略 `--checker`。对照两份结果的 `issues`，打开抽帧图核对内容和字幕。离线打开只证明页面加载情况。图表按原始数据传 `--bars` 和 `--values`，交互动画按 browser-use 的参数验收实播。已出片时直接复验最终文件，不能只检查工程预览页。修订后重验。
 4. 用户要求成片时，交付实际渲染的 MP4 或指定格式。需要可编辑版时，同交工程入口、时间轴、依赖版本和本地素材。用小浣熊会话支持的文件交付能力给出产物，例如可用的 `publish_artifact`。简要说明修改了哪些镜头、实际使用了什么素材，以及成片检查结果。

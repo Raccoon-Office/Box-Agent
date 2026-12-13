@@ -125,10 +125,10 @@ If you must use the raw CLI, inspect stderr as well as the exit code. Any `[Stat
 5. For an authored HyperFrames project, use the installed director's final render command. It runs the managed renderer and checks the delivered editable page and actual MP4 together. Set the requested frame rate and give a fresh PNG destination.
 
 ```bash
-"$BOX_AGENT_PYTHON" "<hyperframes-video-director>/scripts/render.py" . --source ./index.html --video ../video.mp4 --fps 30 --contact ../frames.png
+"$BOX_AGENT_PYTHON" "<hyperframes-video-director>/scripts/render.py" . --source ./index.html --video ../video.mp4 --fps 30 --contact ../frames.png --checker "<browser-use>/scripts/check_motion.py"
 ```
 
-Use the exact editable entry in the final delivery folder for `--source`. For separate Skill installations, supply `--checker "<browser-use>/scripts/check_motion.py"`. Include requested constraints such as `--size W H --duration SECONDS`. For animated bars supply `--bars` and `--values` in the same invocation. Check both results and visually inspect the decoded frames. Use the existing runner directly for previews and specialized exports.
+Use the exact editable entry in the final delivery folder for `--source`. Omit `--checker` when browser-use is available under `BOX_AGENT_BUILTIN_SKILLS_DIR` or beside the director. Include requested constraints such as `--size W H --duration SECONDS`. For animated bars supply `--bars` and `--values` in the same invocation. Check both results and visually inspect the decoded frames. Use the existing runner directly for previews and specialized exports.
 
 6. If a different renderer was required or the source was moved, run `scripts/check_motion.py final.html --video final.mp4 --contact new.png` from browser-use on the final files. For MP4 alone, use `scripts/check_motion.py final.mp4 --contact new.png`.
 

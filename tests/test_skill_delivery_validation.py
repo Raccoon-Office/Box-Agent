@@ -187,7 +187,11 @@ def test_playback_rechecks_replay_pause_and_seek_on_the_final_page(tmp_path):
 @pytest.mark.skipif(not (os.getenv("BOX_AGENT_TEST_PYTHON") and shutil.which("ffprobe")
                          and shutil.which("ffmpeg")), reason="requires managed Chromium and FFmpeg")
 def test_director_checks_the_actual_source_and_decodes_the_requested_export(tmp_path, monkeypatch):
-    render = SKILLS / "hyperframes-video-director/scripts/render.py"
+    # Marketplace installs live outside the built-in browser Skill directory.
+    render = tmp_path / "user skills/hyperframes-video-director/scripts/render.py"
+    render.parent.mkdir(parents=True)
+    shutil.copyfile(SKILLS / "hyperframes-video-director/scripts/render.py", render)
+    monkeypatch.setenv("BOX_AGENT_BUILTIN_SKILLS_DIR", str(SKILLS))
     # A stand-in renderer encodes a real clip. Both versions use the same project,
     # only the editable delivery directory lacks its local stylesheet.
     runner = tmp_path / "render_stub.py"
@@ -212,6 +216,9 @@ subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i',
     for ok in (False, True):
         if ok:
             (delivery / "layout.css").write_text("main{color:red}")
+            # Explicit path wins if the host uses a different GUI skill root.
+            monkeypatch.setenv("BOX_AGENT_BUILTIN_SKILLS_DIR", str(tmp_path / "other"))
+            args.extend(["--checker", MOTION])
         png = tmp_path / f"frames-{ok}.png"
         result = invoke(tmp_path, *args, "--video", f"take-{ok}.mp4", "--contact", png,
                         python=os.environ["BOX_AGENT_TEST_PYTHON"], rc=0 if ok else 1)
