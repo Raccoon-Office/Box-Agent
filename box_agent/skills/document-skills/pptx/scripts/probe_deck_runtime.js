@@ -440,7 +440,10 @@ async function readEditorState(page, viewport) {
           const imageInk = element.closest(".layout-image-full-bleed:not(.background-wash-light) .image-full-bleed-copy, .background-wash-dark .open-cover-copy, .background-wash-dark .cover-copy")
             ? [fixedPalette.tokens.inverse, fixedPalette.tokens.text, fixedPalette.tokens.background, fixedPalette.tokens.surface]
               .filter(Boolean).sort((a, b) => contrast(b, "#0D0E12") - contrast(a, "#0D0E12"))[0] : null;
-          const expectedInk = imageInk || (/^(H1|H2)$/.test(element.tagName) ? fixedPalette.tokens.heading
+          const onPrimary = style.getPropertyValue("--deck-heading-ink").trim()
+            && rgba(effectiveBackground(element))?.join() === rgba(fixedPalette.tokens.primary)?.join();
+          const headingInk = onPrimary ? fixedPalette.tokens.primary_fill_text : fixedPalette.tokens.heading;
+          const expectedInk = imageInk || (/^(H1|H2)$/.test(element.tagName) ? headingInk
             : ["body", "lead"].includes(role) ? style.getPropertyValue("--deck-content-text").trim() || fixedPalette.tokens.text : null);
           if (expectedInk && rgba(style.color)?.join() !== rgba(expectedInk)?.join()) {
             paletteCompliance.failures.push({ slide: index + 1, element: element.getAttribute("data-prop-path") || element.tagName,

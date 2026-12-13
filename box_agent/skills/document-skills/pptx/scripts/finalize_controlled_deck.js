@@ -510,6 +510,7 @@ function main() {
   }
 
   const deckSpecReport = runDeckSpecStage(deckPath, reports.spec);
+  const numericGaps = deckSpecReport.outlineBinding?.numericGaps || [];
   refreshDeckContractReport(deckPath, reports.contract, deckSpecReport);
   const designReviewReport = runAdvisoryStage(
     "design_review",
@@ -646,7 +647,10 @@ function main() {
     render_quality: quality,
     correction_required: !quality.ok && !used,
     repair_progress: repairProgress,
-    next: qualityNext,
+    numeric_gaps: numericGaps,
+    next: qualityNext || (!exportError && numericGaps.length
+      ? "Check numeric_gaps against the requested page contents. Restore missing data on its assigned page. Keep intentional summaries."
+      : null),
     blocking_issues: [...quality.issues.map(issue => `Page ${issue.page}: ${issue.detail}`),
       ...blockingImageIssues, ...(exportError ? [`PPTX export failed: ${exportError}`] : [])],
     delivery_status: deliveryStatus,

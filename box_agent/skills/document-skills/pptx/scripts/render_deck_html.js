@@ -188,7 +188,7 @@ function frozenPaletteCss(contract) {
     .filter(Boolean).sort((a, b) => contrastRatio(b, "#0D0E12") - contrastRatio(a, "#0D0E12"))[0];
   const scope = 'body[data-deck-palette-version="2"] #deck-root > .slide';
   return `${scope} { --deck-content-text: ${p.text}; background-color: ${p.background}; color: ${p.text}; }
-${scope} :is(h1,h2) { color: ${p.heading}; }
+${scope} :is(h1,h2) { color: var(--deck-heading-ink, ${p.heading}); }
 ${scope} [data-presentation-surface] { --deck-content-text: var(--presentation-ink); }
 ${scope} [data-deck-text-role="body"], ${scope} [data-deck-text-role="lead"] { color: var(--deck-content-text); }
 ${scope}.has-background.background-wash-light .slide-background::after { background: ${p.background}; }
