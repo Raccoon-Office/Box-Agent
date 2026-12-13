@@ -3,8 +3,6 @@ import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import errno
-import json
-import math
 import os
 from pathlib import Path
 import shutil
@@ -15,6 +13,7 @@ import unicodedata
 sys.dont_write_bytecode = True
 from playwright.sync_api import Error, sync_playwright
 from motion import HOST, encode, local, scene_files
+from scene_spec import scene_settings
 from three import open_browser
 
 
@@ -54,21 +53,7 @@ BOOT = """async ({width, height, fps, duration, options, urls}) => {
 
 
 def read_scene(root, name):
-    config = json.loads(local(root, name).read_text(encoding='utf-8-sig'))
-    if not isinstance(config, dict):
-        raise ValueError('需要独立镜头 JSON')
-    settings = {'width': 1920, 'height': 1080, 'fps': 30, 'duration': 4, 'options': {}}
-    for key in settings:
-        if key in config:
-            settings[key] = config[key]
-    if any(type(v) != int or not 2 <= v <= 8192 or v % 2 for v in (settings['width'], settings['height'])):
-        raise ValueError('宽高须为 2 至 8192 的偶数')
-    fps, duration = settings['fps'], settings['duration']
-    if type(fps) != int or not 1 <= fps <= 120 or type(duration) not in (int, float) or not math.isfinite(duration):
-        raise ValueError('fps 应为 1 至 120 的整数，duration 以秒为单位')
-    settings['frames'] = round(duration * fps)
-    if settings['frames'] < 1:
-        raise ValueError('镜头不足一帧')
+    config, settings = scene_settings(local(root, name))
     script = local(root, config.get('script'))
     if not script.is_file() or script.suffix.lower() != '.js':
         raise ValueError('script 必须指向工程内独立的 .js 脚本')
@@ -87,14 +72,37 @@ def check_space(directory):
         raise ValueError('可用空间不足 32 MiB。请腾出空间或将工程移到有余量的磁盘，再串行续做')
 
 
+def preview_frames(stage, scene, indices, frame):
+    from PIL import Image
+    from review import sheet
+
+    images = []
+    bounds = (410, 230) if scene['width'] >= scene['height'] else (244, 380)
+    for i in indices:
+        path = stage / f'frame-{i:05}.png'
+        path.write_bytes(frame(i))
+        with Image.open(path) as image:
+            image.thumbnail(bounds, Image.Resampling.LANCZOS)
+            images.append((i, image.convert('RGB')))
+    sheet(stage, images, scene)
+
+
 def render(args):
     root = args.project.resolve(strict=True)
     scene, module, assets = read_scene(root, args.scene)
     out = local(root, args.out)
     if out.exists() or (root / args.out).is_symlink():
-        raise ValueError('输出已存在，请使用新文件名')
+        raise ValueError('输出已存在，请使用新路径')
     png = out.suffix.lower() == '.png'
-    if not png and (out.suffix.lower() != '.mp4' or args.frame is not None):
+    indices = getattr(args, 'frames', None)
+    if indices:
+        if out.suffix.lower() in ('.png', '.mp4'):
+            raise ValueError('--frames 的 --out 需要工程内的新目录')
+        if len(indices) > 12 or len(set(indices)) != len(indices):
+            raise ValueError('--frames 每次可预览 1 至 12 个不重复的帧号')
+        if not all(0 <= i < scene['frames'] for i in indices):
+            raise ValueError('帧号超出镜头时长')
+    elif not png and (out.suffix.lower() != '.mp4' or args.frame is not None):
         raise ValueError('输出使用 .mp4 或 .png，仅 PNG 可用 --frame')
     if png and not 0 <= (args.frame or 0) < scene['frames']:
         raise ValueError('帧号超出镜头时长')
@@ -128,7 +136,7 @@ def render(args):
             page.evaluate(BOOT, scene)
 
             def frame(i):
-                if not png and i % scene['fps'] == 0:
+                if indices or (not png and i % scene['fps'] == 0):
                     check_space(out.parent)
                 try:
                     raw = page.evaluate('i => window.take(i)', i)
@@ -138,20 +146,26 @@ def render(args):
                     raise ValueError(f'第 {i} 帧绘制失败 {errors[0]}')
                 return base64.b64decode(raw, validate=True)
 
-            stage = Path(tmp) / out.name
-            if png:
-                stage.write_bytes(frame(args.frame or 0))
+            if indices:
+                preview_frames(Path(tmp), scene, indices, frame)
+                out.mkdir()
+                for path in Path(tmp).iterdir():
+                    os.link(path, out / path.name)
             else:
-                encode(stage, scene, frame)
-            os.link(stage, out)
+                stage = Path(tmp) / out.name
+                if png:
+                    stage.write_bytes(frame(args.frame or 0))
+                else:
+                    encode(stage, scene, frame)
+                os.link(stage, out)
         finally:
             browser.close()
-    print(out, flush=True)
+    print(out / 'review-01.jpg' if indices else out, flush=True)
 
 
 def render_batch(args):
-    if args.frame is not None:
-        raise ValueError('--batch 输出 MP4，单帧预览请用 --scene')
+    if args.frame is not None or getattr(args, 'frames', None):
+        raise ValueError('--batch 输出 MP4，预览指定帧请用 --scene')
     root = args.project.resolve(strict=True)
     folder = local(root, args.out)
     if ((root / args.out).is_symlink() or (folder.exists() and not folder.is_dir())
@@ -197,8 +211,11 @@ if __name__ == '__main__':
     src.add_argument('--scene', help='工程内的单个镜头 JSON')
     src.add_argument('--batch', nargs='+', metavar='JSON', help='依次渲染多个镜头 JSON，保留已完成的片段')
     parser.add_argument('--jobs', type=int, choices=(1, 2), default=1, help='批量并发数，默认 1')
-    parser.add_argument('--out', required=True, help='工程内的新 .png 或 .mp4 文件，批量渲染时指定目录')
-    parser.add_argument('--frame', type=int)
+    parser.add_argument('--out', required=True, help='工程内的新 .png 或 .mp4 文件，--frames 或 --batch 时指定目录')
+    preview = parser.add_mutually_exclusive_group()
+    preview.add_argument('--frame', type=int)
+    preview.add_argument('--frames', type=int, nargs='+', action='extend', metavar='N',
+                         help='一次预览 1 至 12 个不同帧，--out 为工程内新目录，含原尺寸 PNG 和带帧号的拼图')
     parser.add_argument('--software', action='store_true', help='Use software rendering if GPU is unavailable')
     try:
         args = parser.parse_args()

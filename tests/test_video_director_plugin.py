@@ -36,11 +36,15 @@ async def test_video_request_discovers_the_installed_director_and_its_tools(plug
     entry = await reader.execute(ENTRY)
     assert entry.success and DIRECTOR in entry.content
     director = await reader.execute(DIRECTOR)
-    assert director.success and "scripts/produce.py" in director.content
+    assert director.success and "scripts/produce.py" in director.content.replace("\\", "/")
     assert "禁止生视频模型" in director.content
-    assert "references/hyperframes-render.md" in director.content
+    assert "references/hyperframes-render.md" in director.content.replace("\\", "/")
     root = plugin.get_skill(DIRECTOR).skill_path.parent
-    for file in ("scripts/produce.py", "scripts/render.py", "scripts/motion.py",
+    assert str(root / "scripts/render.py") in director.content
+    assert str(root / "scripts/draw.py") in director.content
+    assert "--scene scene.json" in director.content
+    assert "contact_id" in director.content and "audio_alignment" in director.content
+    for file in ("scripts/produce.py", "scripts/render.py", "scripts/motion.py", "scripts/scene_spec.py",
                  "assets/examples/race/lib/kemmel.js", "assets/vendor/LICENSE-three.txt"):
         assert (root / file).is_file(), file
 

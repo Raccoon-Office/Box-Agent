@@ -507,6 +507,7 @@ def _format_hyperframes(state: HyperFramesState) -> list[str]:
             "用户要制作或剪辑成片且未指定其他工具时，先读该视频插件入口，按需读取配套的 "
             "`hyperframes-video-director`，逐镜选择素材和制作方法。仅在选用 HyperFrames 的镜头使用以下合成规范。"
             "仅分析视频、讨论方案或制作非视频内容时无需加载。"
+            "仅为成片编写临时绘制或混音脚本属于内容制作。涉及修改软件项目时仍遵循工程规范。"
         )
         lines.append(
             "  - 用本地方案把现有 HTML、网页、页面或站点转成视频时，优先保真录制原页面的真实渲染结果；"
@@ -524,12 +525,13 @@ def _format_hyperframes(state: HyperFramesState) -> list[str]:
             "`--composition` 文件路径；项目根只保留一个带 `data-composition-id` 的 HTML。不要使用 `npx --yes` 或临时安装。"
         )
         lines.append(
-            "  - 生成 HyperFrames HTML 时，单次 `write_file`/`append_file` 的 content 控制在 5500 字符以内；"
-            "首版优先写一个完整、紧凑、可严格渲染的小 composition，并保留根节点 "
+            "  - 视频工程文件按 `write_file` 工具说明写入，长文件按返回的 next_chunk_index 续写。"
+            "生成 HyperFrames HTML 时，直接写完整、可严格渲染的 composition，保留根节点 "
             "`data-composition-id`、`data-start`、`data-duration`、`data-width`、`data-height` "
-            "和匹配的 `window.__timelines[...]` 注册，再迭代丰富。"
+            "和匹配的 `window.__timelines[...]` 注册。"
             "使用本地图片/截图/视频/字体时，`window.hyperframesReady` 必须等待资源 load/decode；"
             "渲染后必须抽帧或生成 contact sheet 做视觉验收，不能只凭 ffprobe 通过就宣布完成。"
+            "同版成片已有检查结果时，只补缺项、异常或变更影响的部分，验收通过即交付。"
             "生成 contact sheet 时不要用 `rm -rf` 清理帧目录，改用新的子目录或覆盖固定帧文件，避免触发危险命令确认。"
             "不要复制 `[Full tool-call argument omitted from model history]` 这类历史占位文本。"
         )
