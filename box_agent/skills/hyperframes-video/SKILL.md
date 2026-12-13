@@ -85,6 +85,8 @@ If the composition uses local images, screenshots, videos, fonts, or other media
 
 When changing the composition id, change the timeline key to exactly match it.
 
+Keep custom frame drawing inside `seekHyperframes(time)` so the exporter and preview checks render the same state. Verify the playback instructions separately. If the source is paused until a renderer drives it, point viewers to the exported video and explain how to re-render the editable source. Only claim standalone playback after opening the delivered source without invoking a seek or export script and observing it advance.
+
 ## Workflow
 
 1. Create a project folder, usually `hyperframes-video` or another clear task path under the session cwd or the user's explicit destination.
@@ -120,21 +122,23 @@ If the visible tool result is empty or unclear, immediately rerun the check with
 
 If you must use the raw CLI, inspect stderr as well as the exit code. Any `[StaticGuard] Invalid HyperFrame contract` output is a failure that must be fixed before rendering.
 
-5. Render through the runner and name the desired final MP4:
+5. For an authored HyperFrames project, use the installed director's final render command. It runs the managed renderer and checks the delivered editable page and actual MP4 together. Set the requested frame rate and give a fresh PNG destination.
 
 ```bash
-"$BOX_AGENT_NODE" "$HYPERFRAMES_RUNNER_PATH" render . --strict --quality draft --output ../video.mp4
+"$BOX_AGENT_PYTHON" "<hyperframes-video-director>/scripts/render.py" . --source ./index.html --video ../video.mp4 --fps 30 --contact ../frames.png --checker "<browser-use>/scripts/check_motion.py"
 ```
 
-The runner reports `final_output=...` after copying the actual HyperFrames render into the requested path. Use that path in the final answer; do not guess from the `--out` argument if the runner reports a different location.
+Use the exact editable entry in the final delivery folder for `--source`. Omit `--checker` when browser-use is available under `BOX_AGENT_BUILTIN_SKILLS_DIR` or beside the director. Include requested constraints such as `--size W H --duration SECONDS`. For animated bars supply `--bars` and `--values` in the same invocation. Check both results and visually inspect the decoded frames. Use the existing runner directly for previews and specialized exports.
 
-6. Verify the output with ffprobe when the runner is unavailable:
+6. If a different renderer was required or the source was moved, run `scripts/check_motion.py final.html --video final.mp4 --contact new.png` from browser-use on the final files. For MP4 alone, use `scripts/check_motion.py final.mp4 --contact new.png`.
+
+   Otherwise verify the output with ffprobe when the runner is unavailable:
 
 ```bash
 "${HYPERFRAMES_FFPROBE_PATH:-ffprobe}" -v error -show_entries stream=codec_name,width,height,r_frame_rate -show_entries format=duration,size -of json ../video.mp4
 ```
 
-7. Extract a small contact sheet and visually check it before reporting success. This is required even when ffprobe passes, because a readable MP4 can still be black, white, or missing its main asset. Do not use `rm -rf` to clean frame folders; write sampled frames into a fresh subdirectory or overwrite exact known frame files so the client does not stop for destructive-command approval:
+7. Visually check the contact sheet before reporting success. Extract it separately only if one was not already produced. This is required even when ffprobe passes, because a readable MP4 can still be black, white, or missing its main asset. Do not use `rm -rf` to clean frame folders; write sampled frames into a fresh subdirectory or overwrite exact known frame files so the client does not stop for destructive-command approval:
 
 ```bash
 frames_dir="frames/contact-$(date +%Y%m%d-%H%M%S)"

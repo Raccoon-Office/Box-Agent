@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import argparse
 import posixpath
+import runpy
 import sys
 import zipfile
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from xml.etree import ElementTree as ET
 
 
@@ -68,7 +69,7 @@ def validate(path: str) -> list[str]:
                 if not target:
                     errors.append(f"presentation slide references missing relationship id: {rid}")
                     continue
-                part = posixpath.normpath(f"ppt/{target}")
+                part = rel_target_to_part("ppt/_rels/presentation.xml.rels", target)
                 if part not in names:
                     errors.append(f"presentation relationship points to missing slide: {part}")
 
@@ -102,6 +103,8 @@ def validate(path: str) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate basic PPTX package structure.")
     parser.add_argument("pptx")
+    parser.add_argument("--source", type=Path, action="append", default=[], help="Original text or Markdown")
+    parser.add_argument("--numeric-dates", action="store_true")
     args = parser.parse_args()
 
     errors = validate(args.pptx)
@@ -111,7 +114,19 @@ def main() -> int:
             print(f"- {error}")
         return 1
 
-    print("PASSED")
+    # The design Skill also ships independently with this checker.
+    script = Path(__file__).resolve().parents[3] / "presentation-design/skills/sn-ppt-dsl/scripts/check_numbers.py"
+    try:
+        check = runpy.run_path(str(script))["check_numbers"]
+        report = check(Path(args.pptx), args.source, numeric_dates=args.numeric_dates)
+    except OSError as exc:
+        report = {"status": "unverified", "reason": str(exc)}
+    if report.get("fact_review"):
+        print(report["fact_review"])
+    if report["status"] != "no_conflicts":
+        print("Package structure OK. Numeric review:", report.get("message") or report["reason"])
+        return 1
+    print("PASSED (structure and numeric checks only, review source passages)" if report.get("fact_review") else "PASSED")
     return 0
 
 

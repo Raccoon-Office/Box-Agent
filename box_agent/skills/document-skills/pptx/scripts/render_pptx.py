@@ -16,14 +16,15 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 NODE_RENDER_PACKAGES = ["pdfjs-dist", "@napi-rs/canvas"]
 LIBREOFFICE_DOWNLOAD_URL = "https://www.libreoffice.org/download/download-libreoffice/"
 
 
-def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, capture_output=True, text=True)
+def run(cmd: list[str], *, timeout: int | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
 
 def run_image_renderer(
@@ -266,22 +267,28 @@ def main() -> int:
 
     pdf_path = args.out / f"{args.pptx.stem}.pdf"
 
-    convert = run(
-        [
-            soffice,
-            "--headless",
-            "--convert-to",
-            "pdf",
-            "--outdir",
-            str(args.out),
-            str(args.pptx),
-        ]
-    )
-    if convert.returncode != 0 or not pdf_path.exists():
-        print(convert.stdout, end="")
-        print(convert.stderr, end="", file=sys.stderr)
-        print("Error: PPTX to PDF conversion failed.", file=sys.stderr)
-        return 1
+    # Concurrent previews must not share a desktop instance or reuse a stale PDF.
+    with tempfile.TemporaryDirectory(dir=args.out) as scratch:
+        work = Path(scratch).resolve()
+        fresh_pdf = work / pdf_path.name
+        try:
+            convert = run(
+                [
+                    soffice, f"-env:UserInstallation={(work / 'profile').as_uri()}",
+                    "--headless", "--norestore", "--convert-to", "pdf",
+                    "--outdir", str(work), str(args.pptx),
+                ],
+                timeout=90,
+            )
+        except subprocess.TimeoutExpired:
+            print("Error: PPTX to PDF conversion timed out after 90s. Preview unverified.", file=sys.stderr)
+            return 1
+        if convert.returncode != 0 or not fresh_pdf.is_file() or not fresh_pdf.stat().st_size:
+            print(convert.stdout, end="")
+            print(convert.stderr, end="", file=sys.stderr)
+            print("Error: PPTX to PDF conversion failed.", file=sys.stderr)
+            return 1
+        fresh_pdf.replace(pdf_path)
 
     if pdftoppm:
         prefix = args.out / "slide"

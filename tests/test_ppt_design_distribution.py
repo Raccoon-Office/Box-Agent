@@ -46,7 +46,10 @@ def test_bundled_files_match_the_release_except_for_declared_changes():
     for root, directories, files in os.walk(DESIGN / "skills"):
         directories[:] = [d for d in directories if d not in {"node_modules", "__pycache__", "tests", ".pytest_cache"}]
         bundled.update((Path(root) / f).relative_to(DESIGN) for f in files if f != ".DS_Store")
-    assert bundled == expected
+    additions = {Path(name) for name in source["integration_additions"]}
+    assert additions == {Path("skills/sn-ppt-dsl/scripts/check_numbers.py")}
+    assert not additions.intersection(expected)
+    assert bundled == expected | additions
 
 
 def test_mac_preview_ships_all_locked_renderer_dependencies():

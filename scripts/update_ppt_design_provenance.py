@@ -40,6 +40,7 @@ def update(version: str) -> None:
         source["base_version"] = source["version"]
         source["base_release_manifest_sha256"] = source["release_manifest_sha256"]
     source.update(version=version, upstream_version=upstream, integration_overrides=sorted(changed))
+    source["integration_additions"] = ["skills/sn-ppt-dsl/scripts/check_numbers.py"]
     target.write_text(json.dumps(source, ensure_ascii=False, indent=2) + "\n")
 
 

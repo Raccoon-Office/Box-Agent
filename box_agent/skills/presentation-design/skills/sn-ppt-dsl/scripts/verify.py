@@ -11,6 +11,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 import zipfile
 from chart_verification import verify_charts
+from check_numbers import check_numbers
 from text_verification import checker_fingerprint, compare_rendered_pages, extract_pdf_pages, pdf_text_extractor, pptx_text_pages
 from review import _manifest, file_hash, make_review_images, managed_preview_name, reconcile_review, save_json
 from render_scratch import office_scratch, staging_directory
@@ -32,7 +33,7 @@ def executable(name: str) -> str | None:
 
 
 def verify_pptx(path: Path, expected_pages: int | None = None, expected_texts: list[list[str]] | None = None,
-                expected_charts: list | None = None) -> dict:
+                expected_charts: list | None = None, *, sources=(), numeric_dates: bool = False) -> dict:
     with zipfile.ZipFile(path) as archive:
         bad = archive.testzip()
         if bad:
@@ -69,6 +70,7 @@ def verify_pptx(path: Path, expected_pages: int | None = None, expected_texts: l
             if name.endswith((".xml", ".rels")):
                 ET.fromstring(archive.read(name))
     return {"ok": True, "file": str(path), "slides": len(slides), "native_charts": len(charts), "pages": pages,
+            "number_review": check_numbers(path, sources, numeric_dates=numeric_dates),
             "chart_verification": chart_check, "sha256": file_hash(path), "visual_review": "not_performed"}
 
 

@@ -375,6 +375,8 @@ def main() -> int:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--expected-pages", type=int)
+    parser.add_argument("--source", type=Path, action="append", default=[], help="核对数字所用的原始文本或 Markdown")
+    parser.add_argument("--numeric-dates", action="store_true")
     parser.add_argument("--batch-size", type=int, choices=[2, 3, 4], default=4)
     parser.add_argument("--pages", nargs="+", type=int)
     parser.add_argument("--patch", action="store_true", help="从 stdin 读取只应用于指定页的 before/after JSON")
@@ -428,7 +430,7 @@ def main() -> int:
         if args.command in {"verify", "preview", "review"}:
             from verify import verify_pptx, preview_pptx
             from review import current_review_status, record_review, preview_path
-            result = verify_pptx(source, args.expected_pages)
+            result = verify_pptx(source, args.expected_pages, sources=args.source, numeric_dates=args.numeric_dates)
             from repair import built_sources, source_changes
             changed = source_changes(source)
             if changed:
@@ -533,7 +535,10 @@ def main() -> int:
                 result = run_renderer(payload, pending)
                 from verify import verify_pptx
                 from chart_verification import source_charts
-                result["verification"] = verify_pptx(pending, result["slides"], result.get("texts"), source_charts(payload))
+                result["verification"] = verify_pptx(
+                    pending, result["slides"], result.get("texts"), source_charts(payload),
+                    sources=args.source, numeric_dates=args.numeric_dates,
+                )
                 if captured is not None:
                     from repair import archive_sources
                     result["slide_source_sha256"], result["theme_sha256"] = archive_sources(
