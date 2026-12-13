@@ -1,0 +1,50 @@
+"""Exercise the two related Skills in the same layout as the desktop plugin."""
+
+from pathlib import Path
+import shutil
+
+import pytest
+
+from box_agent.tools.skill_loader import SkillLoader
+from box_agent.tools.skill_tool import GetSkillTool
+
+
+SKILLS = Path(__file__).parents[1] / "box_agent" / "skills"
+ENTRY = "hyperframes-video"
+DIRECTOR = "hyperframes-video-director"
+
+
+@pytest.fixture
+def plugin(tmp_path, monkeypatch):
+    root = tmp_path / "plugins" / "skills"
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    monkeypatch.setenv("BOX_AGENT_PLUGIN_SKILLS_DIR", str(root))
+    monkeypatch.setenv("BOX_AGENT_VIDEO_RUNTIME_READY", "1")
+    shutil.copytree(SKILLS / ENTRY, root / ENTRY)
+    shutil.copytree(SKILLS / DIRECTOR, root / ENTRY / DIRECTOR)
+    loader = SkillLoader(sources=[(root, "plugin")])
+    loader.discover_skills()
+    return loader
+
+
+@pytest.mark.asyncio
+async def test_video_request_discovers_the_installed_director_and_its_tools(plugin):
+    matches = plugin.filter_by_query("帮我做个视频")
+    assert matches[0].name == ENTRY
+    assert DIRECTOR in {item.name for item in matches}
+    reader = GetSkillTool(plugin)
+    entry = await reader.execute(ENTRY)
+    assert entry.success and DIRECTOR in entry.content
+    director = await reader.execute(DIRECTOR)
+    assert director.success and "scripts/produce.py" in director.content
+    assert "禁止生视频模型" in director.content
+    assert "references/hyperframes-render.md" in director.content
+    root = plugin.get_skill(DIRECTOR).skill_path.parent
+    for file in ("scripts/produce.py", "scripts/render.py", "scripts/motion.py",
+                 "assets/examples/race/lib/kemmel.js", "assets/vendor/LICENSE-three.txt"):
+        assert (root / file).is_file(), file
+
+
+@pytest.mark.parametrize("query", ["导出一份 PDF", "帮我做个网页", "画一个数据图表", "做一套演示文稿"])
+def test_unrelated_deliverables_do_not_recommend_the_video_plugin(plugin, query):
+    assert not plugin.filter_by_query(query)

@@ -7,9 +7,9 @@ related_skills: [html-templates, hyperframes-video-director]
 
 # HyperFrames Video
 
-Use the host-provided HyperFrames runtime for video deliverables when it is available in the environment context.
+For local video creation, editing or redesign, first load the installed companion with `get_skill("hyperframes-video-director")`. Follow its shot, asset, sound and delivery workflow. Choose a method per shot. Use existing footage, still images, compositing, animation or 3D as appropriate. Do not use generative video models. If this older installation lacks the director, continue with the tools available here.
 
-For original or redesigned videos, load `hyperframes-video-director` when available for shot design, asset selection, and motion. Follow this skill for host runtime commands and existing-page capture.
+For faithful capture of an existing page, follow Existing HTML / Webpage to Video below. The composition template, strict renderer and HTML limits below apply only to authored HyperFrames scenes. Keep the output in the selected task directory unless the user specified another path.
 
 ## Non-Negotiables
 
@@ -34,7 +34,7 @@ Use this branch when the user asks to convert an existing HTML file, folder, web
 - Use HyperFrames only as a thin capture wrapper when it preserves the original page. If an iframe/wrapper capture shows a blank page, missing fonts/images, wrong text, or only a background color, treat it as a failed render and switch to direct browser frame capture of the original HTML.
 - Keep generated files small and purposeful: final MP4, a contact sheet, and minimal capture scaffolding. Do not copy an entire site tree into the final artifact unless relative asset paths require a local staging copy.
 - Before reporting success, compare sampled frames against the original browser rendering. Key text, logo, buttons, hero image, and visible animation state must match the source page. A readable MP4 with changed copy/layout, blank frames, or a fake recreated scene is a failure.
-- If the user explicitly asks to create new video effects from scratch, remix a still image, or design a motion graphic rather than convert an existing page, use the composition workflow below.
+- If the user explicitly asks to create new video effects from scratch, remix a still image, or design a motion graphic rather than convert an existing page, use the director to select a method for each shot.
 
 ## Artifact Size Guardrails
 
@@ -87,7 +87,7 @@ When changing the composition id, change the timeline key to exactly match it.
 
 Keep custom frame drawing inside `seekHyperframes(time)` so the exporter and preview checks render the same state. Verify the playback instructions separately. If the source is paused until a renderer drives it, point viewers to the exported video and explain how to re-render the editable source. Only claim standalone playback after opening the delivered source without invoking a seek or export script and observing it advance.
 
-## Workflow
+## HyperFrames composition workflow
 
 1. Create a project folder, usually `hyperframes-video` or another clear task path under the session cwd or the user's explicit destination.
 2. Copy the template:

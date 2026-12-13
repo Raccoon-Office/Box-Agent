@@ -92,7 +92,11 @@ SDK 0.12.1 与配套 Lab 的接口、生命周期约束和回归矩阵见
 `BOX_AGENT_PLUGIN_SKILLS_DIR` 指定当前 `BOX_AGENT_HOME/plugins/skills`；未传时 CLI 和旧宿主保持原有来源。
 这个目录是插件配套资源，不属于后台内置技能目录，也不属于普通用户技能。
 
-宿主显式安装视频插件时，从应用分发的 Agent 资源复制 `hyperframes-video/SKILL.md`，
+个人版从随包资源清单指定的 CDN 下载视频插件技能，企业版从 Agent 运行包复制。两者均将
+`hyperframes-video` 与子目录 `hyperframes-video-director` 安装到同一个插件目录。
+前者负责宿主入口与原网页录制，后者按镜头选用实拍、静图、动效或三维，支持混剪、分轨与验收。
+旧插件只有入口时仍可用。直接读取已安装的导演也遵循宿主的缺组件恢复和跳过设置。
+宿主显式安装视频插件时，
 同时校验运行组件、模板、浏览器和技能。完整就绪后才设置 `BOX_AGENT_VIDEO_RUNTIME_READY=1`；
 安装前的 `env_context.hyperframes.setup_supported=true` 允许模型请求安装引导。
 未就绪时 `get_skill` 返回 `runtime_component_required` v1，组件为 `video-generation`，

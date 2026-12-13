@@ -504,6 +504,9 @@ def _format_hyperframes(state: HyperFramesState) -> list[str]:
         lines.append(
             "  - 当视频、动画、MP4/GIF、motion graphics、短片或可渲染 HTML 动画已选用本地 HyperFrames 方案时，"
             "先加载 `hyperframes-video` skill，并遵循其工作流。"
+            "用户要制作或剪辑成片且未指定其他工具时，先读该视频插件入口，按需读取配套的 "
+            "`hyperframes-video-director`，逐镜选择素材和制作方法。仅在选用 HyperFrames 的镜头使用以下合成规范。"
+            "仅分析视频、讨论方案或制作非视频内容时无需加载。"
         )
         lines.append(
             "  - 用本地方案把现有 HTML、网页、页面或站点转成视频时，优先保真录制原页面的真实渲染结果；"

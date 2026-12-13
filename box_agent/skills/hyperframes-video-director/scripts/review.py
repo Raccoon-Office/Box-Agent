@@ -1,0 +1,168 @@
+"""Check the actual encoded media, return frame numbers and images for model review."""
+import json
+import subprocess as sp
+from fractions import Fraction
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+def check_indices(film,draft=False):
+    n=film['frames']
+    def frame(t):
+        return max(0,min(n-1,round(t*film['fps'])))
+    if draft:
+        # Never displace a marked action with an incidental framing sample.
+        key={0,n-1}
+        key.update(frame(e['time']) for e in film['events'] if e.get('review'))
+        if len(key)>12:
+            ordered=sorted(key)
+            return [ordered[round((len(ordered)-1)*i/11)] for i in range(12)]
+        for i in [*film['cutFrames'],*(frame(t) for t in film.get('keyframes',[]))]:
+            if len(key)<12:
+                key.add(i)
+        if len(key)<6:
+            for i in range(8):
+                if len(key)<12:
+                    key.add(round((n-1)*i/7))
+        return sorted(key)
+    selected={round((n-1)*i/7) for i in range(8)}
+    selected.update(frame(ref['time']) for ref in film.get('references',[]))
+    if film.get('quality')=='cinema':
+        # Evaluate the interior of every shot, including very short inserts.
+        bounds=[0,*film['cutFrames'],n]
+        for start,end in zip(bounds,bounds[1:]):
+            selected.add((start+end-1)//2)
+    selected.update(frame(t) for t in film.get('keyframes',[]))
+    selected.update(frame(t) for t in film['review'])
+    for f in film['cutFrames']:
+        selected.update((f-1,f))
+    for event in film['events']:
+        if event.get('review',False):
+            f=frame(event['time'])
+            selected.update((max(0,f-1),f,min(n-1,f+1)))
+    return sorted(selected)
+
+def sheet(out,images,film):
+    from math import ceil
+    cols=4 if film['height']>film['width'] else 3
+    for j in range(0,len(images),12):
+        batch=images[j:j+12]
+        w,h=(248,384) if cols==4 else (416,234)
+        table=Image.new('RGB',(cols*(w+4),ceil(len(batch)/cols)*(h+28)),'#13181e')
+        draw=ImageDraw.Draw(table)
+        for i,(index,im) in enumerate(batch):
+            x,y=i%cols*(w+4),i//cols*(h+28)
+            table.paste(im,(x+(w+4-im.width)//2,y+(h-im.height)//2))
+            draw.text((x+6,y+h+4),f'{index:05}   {index/film["fps"]:.3f} s', fill='#e2ebf1')
+        table.save(out/f'review-{1+j//12:02}.jpg', quality=93)
+
+class Review:
+    def __init__(self,film,out,preview=False,draft=False,project=None):
+        self.film,self.out,self.preview=film,out,preview
+        self.project=project
+        self.draft=draft
+        self.selected=set(check_indices(film,draft))
+        self.images=[]
+        self.issues={}
+        self.previous=None
+        self.hold=None
+        self.motion=[]
+        self.total=0
+    def issue(self,reason,i,level='error'):
+        e=self.issues.setdefault((level,reason),{'level':level,'reason':reason,'spans':[]})
+        spans=e['spans']
+        if spans and spans[-1][1]+1==i:
+            spans[-1][1]=i
+        else:
+            spans.append([i,i])
+    def frame(self,index,image):
+        self.total+=1
+        image=image.convert('RGB')
+        # Scene findings are known before decoding the MP4. Keep their boundary
+        # frames at full size even when they fall between the planned samples.
+        if index in self.selected or (not self.preview and any(
+                index in span for note in self.issues.values() for span in note['spans'])):
+            image.save(self.out/f'frame-{index:05}.jpg',quality=94)
+        if index in self.selected:
+            mini=image.copy()
+            mini.thumbnail((410,230) if image.width>=image.height else (244,380), Image.Resampling.LANCZOS)
+            self.images.append((index,mini))
+        y=np.asarray(image.resize((96,54),Image.Resampling.BILINEAR).convert('L'),dtype=np.float32)
+        if np.std(y)<1.1:
+            self.issue('flat frame: check lighting, fade or blank canvas',index,'warning')
+        if self.previous is not None:
+            delta=float(np.abs(self.previous-y).mean())
+            self.motion.append(delta)
+            if not self.preview:
+                if delta<.20:
+                    if self.hold is None:
+                        self.hold=index-1
+                else:
+                    self.end_hold(index-1)
+                if delta>54 and index not in self.film['cutFrames']:
+                    self.issue('abrupt brightness or camera change outside cut',index,'warning')
+        self.previous=y
+    def end_hold(self,i):
+        if self.hold is not None and i-self.hold>=max(3,self.film['fps']*.65):
+            self.issue('possible freeze through frame '+str(i),self.hold,'warning')
+        self.hold=None
+    def finish(self,meta):
+        if self.film.get('quality')=='cinema':
+            import cinema
+            cinema.loaded(self.film,meta)
+            if cinema.fingerprint(self.project,self.film)!=self.project_hash:
+                raise ValueError('渲染期间工程已改变，请重新预览')
+            meta.update(projectHash=self.project_hash,visualReview=self.visual)
+        self.end_hold(self.film['frames']-1)
+        expected=len(self.selected) if self.preview else self.film['frames']
+        if self.total!=expected:
+            self.issue(f'decoded {self.total} frames, expected {expected}',0)
+        if self.motion and max(self.motion)<.15 and self.film.get('motion',True):
+            self.issue('no movement detected: check seek(t), camera or occlusion',0)
+        sheet(self.out,self.images,self.film)
+        if not self.draft and self.film.get('references'):
+            from compare import make_comparisons
+            meta['comparisons']=make_comparisons(self.project,self.out,self.film)
+            print('Inspect',len(meta['comparisons']),'compare-*.jpg reference pairs',flush=True)
+        findings=list(self.issues.values())
+        bad=any(x['level']=='error' for x in findings)
+        data={'status':'repair' if bad else 'inspect-images','mode':'draft' if self.draft else 'preview' if self.preview else 'encoded',
+              'framesChecked':self.total,'sampleFrames':sorted(self.selected),'fps':self.film['fps'],
+              'peakFrameDelta':round(max(self.motion,default=0),3),'findings':findings,**meta}
+        (self.out/'review.json').write_text(json.dumps(data,indent=2,ensure_ascii=False),encoding='utf-8')
+        print(self.out/'review.json',data['status'],flush=True)
+        for item in findings[:10]:
+            print(item['level'],item['reason'],item['spans'][:5])
+        print('Inspect',len(self.images),'samples in', (len(self.images)+11)//12,'review-*.jpg sheets',flush=True)
+        if bad:
+            raise SystemExit('Review failed. See review.json and review-*.jpg, fix the project and retry.')
+
+def verify(movie,review,ffmpeg,probe,audio):
+    film=review.film
+    result=json.loads(sp.check_output([probe,'-v','error','-show_streams','-of','json',str(movie)]))
+    streams=result['streams']
+    v=next(s for s in streams if s['codec_type']=='video')
+    a=next((s for s in streams if s['codec_type']=='audio'),None)
+    if (v['width'],v['height'],v['codec_name'],Fraction(v['avg_frame_rate']))!=(film['width'],film['height'],'h264',film['fps']):
+        review.issue('unexpected size, codec or fps',0)
+    if abs(float(v['duration'])-film['duration'])>.51/film['fps']:
+        review.issue('incorrect video duration',0)
+    if audio!=(a is not None) or a and (a['codec_name']!='aac' or abs(float(a['duration'])-film['duration'])>.065):
+        review.issue('missing/unexpected audio or incorrect duration',0)
+    if a:
+        sp.run([ffmpeg,'-v','error','-xerror','-nostdin','-i',str(movie),'-map','0:a:0','-f','null','-'],check=True)
+    # Keep only one frame in memory. All samples for delivery are from decoded H.264.
+    size=(film['width'],film['height'])
+    count=size[0]*size[1]*3
+    cmd=[ffmpeg,'-nostdin','-v','error','-xerror','-i',str(movie),'-an','-vsync','0',
+         '-vf','scale=flags=accurate_rnd+full_chroma_int','-pix_fmt','rgb24','-f','rawvideo','pipe:1']
+    with sp.Popen(cmd,stdout=sp.PIPE) as proc:
+        i=0
+        while raw:=proc.stdout.read(count):
+            if len(raw)!=count:
+                raise ValueError('Truncated video frame')
+            review.frame(i,Image.frombytes('RGB',size,raw))
+            i+=1
+        if proc.wait()!=0:
+            raise ValueError('Could not decode video')
+    return {'size':list(size),'seconds':float(v['duration']),'audio':a['codec_name'] if a else None}

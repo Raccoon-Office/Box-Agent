@@ -86,5 +86,9 @@ box_agent/skills/raccoon-ppt-skill
 !box_agent/skills/presentation-suite/skills/sn-ppt-standard/scripts/export_pptx/lib/
 !box_agent/skills/presentation-suite/skills/sn-ppt-standard/scripts/export_pptx/lib/**
 
+# Include the example scene modules and their license in the video plugin.
+!box_agent/skills/hyperframes-video-director/assets/examples/race/lib/
+!box_agent/skills/hyperframes-video-director/assets/examples/race/lib/*.js
+
 # temp
 tmp/

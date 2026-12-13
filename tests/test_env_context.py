@@ -342,6 +342,9 @@ def test_prompt_renders_hyperframes_available_policy() -> None:
     assert "不要重写文案、重做布局或生成相似页面" in out
     assert "直接采集原 HTML 帧并用 ffmpeg 编码" in out
     assert "`hyperframes-video`" in out
+    assert "`hyperframes-video-director`" in out
+    assert "仅在选用 HyperFrames 的镜头" in out
+    assert "仅分析视频、讨论方案或制作非视频内容时无需加载" in out
     assert "`HYPERFRAMES_RUNNER_PATH`" in out
     assert "`HYPERFRAMES_CLI_PATH`" in out
     assert "`HYPERFRAMES_TEMPLATE_DIR`" in out
