@@ -824,3 +824,27 @@ async def test_unrelated_directory_operations_keep_normal_cd_writes_available(tm
     assert result.success, result.error
     assert output.read_text() == "ordinary"
     assert target.read_text() == "original"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell variable expansion and cd")
+@pytest.mark.asyncio
+async def test_shell_checks_use_the_session_scratch_directory(tmp_path, bundled, monkeypatch):
+    from box_agent.tools.bash_tool import BashTool
+    from box_agent.tools.skill_scratch import SessionSkillScratch
+
+    root, original = bundled
+    workspace = tmp_path / "task"
+    workspace.mkdir()
+    scratch = SessionSkillScratch(workspace)
+    monkeypatch.setenv("BOX_AGENT_SCRATCH_DIR", str(root))
+    tool = BashTool(workspace_dir=str(workspace), allow_full_access=True, skill_scratch_dir=scratch)
+    setup = 'out="$BOX_AGENT_SCRATCH_DIR/first"; mkdir -p "$out" && cd "$out" && '
+    result = await tool.execute(command=setup + 'mkdir nested && cd nested && printf ok > proof.txt')
+    assert result.success, result.error
+    assert (scratch.path / "first/nested/proof.txt").read_text() == "ok"
+    assert not (root / "first").exists()
+
+    denied = await tool.execute(command=setup + f'cd "{root}" && printf changed > validator.js')
+    assert not denied.success
+    assert "BUILTIN_SKILL_READ_ONLY" in denied.error
+    assert original.read_text() == "original"

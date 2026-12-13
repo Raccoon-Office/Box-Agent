@@ -1191,15 +1191,19 @@ class BashTool(Tool):
     def _has_safety_approval(self, command: str, risk: str) -> bool:
         return _safety_approval_key(command, risk) in self._approved_safety_commands
 
+    def _command_environment(self) -> dict[str, str] | None:
+        """Use the same session scratch path for preflight and process creation."""
+        if self._skill_scratch_dir is None:
+            return self._subprocess_env
+        return {
+            **(os.environ if self._subprocess_env is None else self._subprocess_env),
+            SKILL_SCRATCH_ENV: str(self._skill_scratch_dir.path),
+        }
+
     async def _create_subprocess(
         self, command: str, *, merge_stderr: bool = False,
     ) -> asyncio.subprocess.Process:
-        environment = self._subprocess_env
-        if self._skill_scratch_dir is not None:
-            environment = {
-                **(environment if environment is not None else os.environ),
-                SKILL_SCRATCH_ENV: str(self._skill_scratch_dir.path),
-            }
+        environment = self._command_environment()
         launch = asyncio.create_task(self._spawn_subprocess(
             command, merge_stderr=merge_stderr, environment=environment,
         ))
@@ -1724,9 +1728,10 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     exit_code=1,
                 )
             # --- Safety checks ---
+            command_env = self._command_environment()
             if source_error := builtin_skill_command_write_error(
                 command, self.workspace_dir, self._builtin_skills_dir,
-                environment=self._subprocess_env,
+                environment=command_env,
             ):
                 return BashOutputResult(
                     success=False, error=source_error, stdout="", stderr=source_error,
@@ -1750,7 +1755,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
             image_status_error = detect_pptx_image_status_command_bypass(
                 command,
                 workspace_dir=self.workspace_dir,
-                runtime_env=self._subprocess_env,
+                runtime_env=command_env,
                 expert_sync_script=expert_sync_script,
                 builtin_skills_dir=self._builtin_skills_dir,
                 shell_style=(
@@ -1810,13 +1815,13 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
             danger_reason = detect_dangerous_command(
                 command,
                 trusted_executable_references=trusted_runtime_executable_references(
-                    self._subprocess_env
+                    command_env
                 ),
-                environment=self._subprocess_env,
+                environment=command_env,
             )
             if danger_reason:
                 if self._skill_scratch_dir is None:
-                    scratch_root = (self._subprocess_env or {}).get(SKILL_SCRATCH_ENV)
+                    scratch_root = (command_env or {}).get(SKILL_SCRATCH_ENV)
                 else:
                     prepared = self._skill_scratch_dir.prepared
                     scratch_root = prepared.path if prepared is not None else None
@@ -1849,14 +1854,9 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                     )
             # 2. Scope control (capability-based or legacy)
             permission_env = {
-                **(os.environ if self._subprocess_env is None else self._subprocess_env),
+                **(os.environ if command_env is None else command_env),
                 "PWD": str(self.workspace_dir or Path.cwd()),
             }
-            if self._skill_scratch_dir is not None:
-                permission_env = {
-                    **(permission_env if permission_env is not None else os.environ),
-                    SKILL_SCRATCH_ENV: str(self._skill_scratch_dir.path),
-                }
             if self._perm:
                 from .permissions import (
                     FILESYSTEM_READ,

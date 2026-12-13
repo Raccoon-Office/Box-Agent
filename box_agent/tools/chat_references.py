@@ -864,7 +864,8 @@ class ChatReferences:
         if any(change.operation != "delete" or not self.explicit_delete(change.path) for change, _ in impacted):
             paths = sorted({str(ref) for _, refs in impacted for ref in refs})
             return ToolResult(success=False, error=(
-                "CHAT_REFERENCE_PROTECTED: Cleanup skipped; files used by chat were preserved: "
+                "CHAT_REFERENCE_PROTECTED: No part of this tool call ran. "
+                "Submit unrelated work in a separate call. Preserved files used by chat: "
                 + ", ".join(paths[:5])
                 + (" (and more)" if len(paths) > 5 else "")
                 + ". Stop cleanup retries, including alternate tools or parent-directory deletion, "
@@ -957,7 +958,7 @@ def chat_mutation_error(path: Path, operation="write", workspace: str | Path | N
         return None
     if operation == "delete" and current and path in current[1]:
         return None
-    return ToolResult(success=False, error=f"CHAT_REFERENCE_PROTECTED: Cleanup skipped; keep {path} available to chat; do not {operation} it as cleanup. Stop cleanup retries and continue the task. Normal edits and appends are allowed. Put future disposable scripts in $BOX_AGENT_SCRATCH_DIR and let the session clean them.")
+    return ToolResult(success=False, error=f"CHAT_REFERENCE_PROTECTED: No part of this tool call ran. Submit unrelated work in a separate call. Keep {path} available to chat; do not {operation} it as cleanup. Stop cleanup retries and continue the task. Normal edits and appends are allowed. Put future disposable scripts in $BOX_AGENT_SCRATCH_DIR and let the session clean them.")
 
 
 def bash_chat_mutation_error(command: str, workspace: Path, *, python_runtime=False, retention_workspace: str | Path | None = None) -> ToolResult | None:
