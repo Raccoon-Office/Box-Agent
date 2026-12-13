@@ -141,8 +141,16 @@ class PreparedTools:
     def resolve_call(self, call: ToolCall) -> tuple[ToolCall, bool, str | None]:
         """Resolve against the request snapshot without modifying provider history."""
         result = call.model_copy(deep=True)
-        if (result.function.name != "call_tool"
-                or not getattr(self._tool_exposure, "stable_prefix", False)):
+        if not getattr(self._tool_exposure, "stable_prefix", False):
+            return result, False, None
+        if result.function.name != "call_tool":
+            name = result.function.name
+            # A tool whose tool_ref this conversation already received (search or
+            # runtime delivery) may also be called by its own name: the same
+            # validation applies, and the model is not sent on another search round.
+            if (name not in self.targets and name not in self.call_names
+                    and name in self.routed_targets):
+                return result, True, self.validate_routed_call(name)
             return result, False, None
         args = result.function.arguments
         required = {"tool_ref", "arguments_json"}

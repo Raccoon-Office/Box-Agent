@@ -120,6 +120,9 @@ class ToolStepSummary:
     visible_calls: int = 0
     completed_turn_ending_tool: str | None = None
     successful_tools: set[str] = field(default_factory=set)
+    # Targets that actually ran (success or not): a failed command may still have
+    # changed files, and a failing App call may still have produced a card.
+    executed_targets: list[Any] = field(default_factory=list)
     transient_blocks: list[dict[str, Any]] = field(default_factory=list)
     transient_tokens: int = 0
     correction_notices: list[CorrectionNotice] = field(default_factory=list)

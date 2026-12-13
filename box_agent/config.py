@@ -389,6 +389,10 @@ class ToolsConfig(BaseModel):
     enable_todo: bool = True  # Task tracking for multi-step workflows
     enable_plan: bool = True  # Structured user-visible planning snapshots
     enable_sub_agent: bool = True  # Sub-agent for isolated context execution
+    # Offer situational tools (execution receipt, MCP App follow-up) only once
+    # their trigger fires, instead of in every request. False restores the
+    # previous always-offered behavior.
+    on_demand_tool_exposure: bool = True
     bash_default_timeout_seconds: int = Field(default=300, ge=1, le=3600)
     bash_max_timeout_seconds: int = Field(default=1200, ge=1, le=7200)
 

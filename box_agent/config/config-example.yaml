@@ -185,6 +185,9 @@ tools:
   bash_max_timeout_seconds: 1200 # Maximum foreground command timeout
   enable_todo: true # Task tracking tool (TodoWriteTool, TodoReadTool)
   enable_plan: true # Structured planning tool (PlanWriteTool, PlanReadTool)
+  # Offer situational tools (report_execution_result, mcp_app_followup) only after
+  # a step that needs them (workspace change / MCP App call). false = always offer.
+  on_demand_tool_exposure: true
 
   # Claude Skills
   enable_skills: true # Enable Skills

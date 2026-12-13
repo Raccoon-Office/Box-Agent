@@ -912,7 +912,11 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
     # Host-neutral execution receipt. External workflow identity, task context,
     # versions, and submission remain the host's responsibility.
     receipt_tool = ReportExecutionResultTool()
-    receipt_tool._model_exposure_direct = process_owner_id is not None
+    # Offered once this turn may have changed the workspace (see
+    # local_tool_exposure.triggered_local_tools); a pure Q&A turn never needs it.
+    receipt_tool._model_exposure_direct = (
+        process_owner_id is not None and not config.tools.on_demand_tool_exposure
+    )
     tools.append(receipt_tool)
     _out(f"{Colors.GREEN}✅ Loaded execution result reporting tool{Colors.RESET}")
 
