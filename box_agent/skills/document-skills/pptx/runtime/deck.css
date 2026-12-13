@@ -8965,11 +8965,12 @@ body[data-deck-theme-id="consulting-navy"] .cards-count-3 .content-card:where(:n
 body[data-deck-theme-id="consulting-navy"] .layout-chart-data .slide-header:where(:not(.expressive-slide, .expressive-slide *)) {
   padding: 22px 28px;
   border: 0;
-  background: #173B63;
+  background: var(--deck-primary);
+  --deck-heading-ink: var(--deck-primary-fill-text);
 }
 
 body[data-deck-theme-id="consulting-navy"] .layout-chart-data .slide-header :is(.eyebrow, h2, .header-note):where(:not(.expressive-slide, .expressive-slide *)) {
-  color: #FFFFFF;
+  color: var(--deck-heading-ink);
 }
 
 body[data-deck-theme-id="consulting-navy"] .layout-chart-data .chart-body:where(:not(.expressive-slide, .expressive-slide *)) {
