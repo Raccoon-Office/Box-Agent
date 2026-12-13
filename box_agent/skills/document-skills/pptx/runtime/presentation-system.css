@@ -251,6 +251,7 @@ body[data-deck-theme] .slide.layout-image-full-bleed.background-wash-dark .slide
 /* Standard content pages share a left-aligned title. A section label belongs
    above the title, rather than reserving an empty rail beside the content. */
 body[data-deck-presentation="1"][data-deck-composition] .slide .slide-header {
+  flex-shrink: 0; /* dense bodies must not squeeze the subtitle out of its header */
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto auto auto;
   row-gap: 12px;
@@ -277,7 +278,6 @@ body[data-deck-presentation="1"][data-deck-composition] .slide .slide-header .he
   grid-row: 3;
   width: 100%;
   max-width: 100%;
-  padding-bottom: 0;
   align-self: start;
   text-align: left;
 }
@@ -393,3 +393,20 @@ body[data-deck-presentation="1"][data-deck-composition] .layout-section.section-
 body[data-deck-presentation="1"][data-deck-composition] .layout-section.section-center .section-line { display: none; }
 body[data-deck-presentation="1"][data-deck-composition] .layout-section.section-center .section-copy { justify-self: center; justify-items: center; text-align: center; }
 body[data-deck-presentation="1"][data-deck-composition]:not(.deck-editing) .layout-section .section-copy .lead:empty { display: none; }
+
+/* Exported text frames need spare room past the last line (html_self_check's
+   wrap slack). The negative margin cancels it, so these pages barely move. */
+body[data-deck-presentation="1"][data-deck-composition] .layout-section .section-number { padding-bottom: 12px; }
+body[data-deck-presentation="1"][data-deck-composition] .slide:not(.layout-cause-tree,.layout-heatmap-matrix) .slide-header .header-note,
+body[data-deck-presentation="1"][data-deck-composition] .layout-section .section-copy :is(h1,.lead) {
+  padding-bottom: 12px;
+  margin-bottom: -12px;
+}
+body[data-deck-presentation="1"][data-deck-composition] .slide .chart-footer :is(.chart-insight,.chart-source) {
+  padding-bottom: 12px;
+  margin-bottom: -8px;
+}
+body[data-deck-presentation="1"][data-deck-composition] .slide .chart-footer .chart-source {
+  padding-right: 12px;
+  margin-right: -12px;
+}

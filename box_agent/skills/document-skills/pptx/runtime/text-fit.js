@@ -56,9 +56,11 @@
     const style = getComputedStyle(element);
     const right = Math.min(box.right - parseFloat(style.paddingRight) * scale, slide.right);
     // Font ascent boxes can extend above the CSS line box without clipping.
-    // Use layout overflow for capacity, not that harmless ascent difference.
+    // Use layout overflow for capacity, not that harmless ascent difference,
+    // which grows with the type: CJK fonts exceed a 1.3 line box by ~0.075em.
+    const ascentSlack = Math.max(12, parseFloat(style.fontSize) * 0.08);
     if (element.scrollWidth > element.clientWidth + 1
-      || element.scrollHeight > element.clientHeight + 12
+      || element.scrollHeight > element.clientHeight + ascentSlack
       || (parentElement && element.offsetHeight > parentElement.clientHeight + 12)) return false;
     return lines.every(line => line.left >= slide.left - scale * 2
       && line.right <= right + scale
