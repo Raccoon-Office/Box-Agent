@@ -42,6 +42,17 @@ def _disable_session_trace_unless_test_enables_it(monkeypatch):
     monkeypatch.setenv("BOX_AGENT_SESSION_TRACE_ENABLED", "0")
 
 
+@pytest.fixture(autouse=True)
+def _plain_subprocess_output(monkeypatch):
+    """Drop forced terminal colors so captured subprocess output stays plain text.
+
+    An in-process ipykernel sets these in ``os.environ`` for good, and Python
+    3.14's argparse then colors ``--help`` in every later test's subprocess.
+    """
+    for name in ("FORCE_COLOR", "CLICOLOR_FORCE"):
+        monkeypatch.delenv(name, raising=False)
+
+
 def _load_yaml_or_skip(rel_path: str) -> dict[str, Any]:
     config_path = _REPO_ROOT / rel_path
     if not config_path.exists():
