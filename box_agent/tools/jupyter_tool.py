@@ -891,15 +891,6 @@ class SandboxEnvironment:
             ]
         return spec
 
-    def get_kernel_spec_dir(self) -> Path:
-        """Get path to the kernel spec directory, creating it if needed."""
-        spec_dir = self.base_dir / "kernelspec" / "box-agent-sandbox"
-        spec_dir.mkdir(parents=True, exist_ok=True)
-        spec_file = spec_dir / "kernel.json"
-        # Always write fresh spec (python path may change)
-        spec_file.write_text(json.dumps(self.get_kernel_spec(), indent=2))
-        return spec_dir
-
     async def install_packages(self, packages: list[str]) -> tuple[bool, str]:
         """Install additional packages into the sandbox environment.
 
@@ -1171,13 +1162,11 @@ class JupyterKernelSession:
     async def start(self):
         """Start kernel using the sandbox venv's Python."""
         import jupyter_client
-
-        # Get the kernel spec directory pointing to sandbox Python
-        kernel_spec_dir = self.sandbox_env.get_kernel_spec_dir()
-
-        # Load the kernel spec from our custom directory
         from jupyter_client.kernelspec import KernelSpec
-        kernel_spec = KernelSpec.from_resource_dir(str(kernel_spec_dir))
+
+        # Concurrent sessions can share a sandbox directory but select different
+        # interpreters. A shared kernel.json can be truncated or replaced mid-start.
+        kernel_spec = KernelSpec(**self.sandbox_env.get_kernel_spec())
 
         # Patch provisioner factory BEFORE start_kernel().
         # In PyInstaller packaged runtime, entry-point metadata is missing or
