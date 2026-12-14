@@ -27,6 +27,20 @@ of every commit.
   `active` with the retained index. Only a successful `committed` result
   confirms the target was written. Avoid sharing file bodies or raw traces.
 
+## Standard plugin App panels
+
+- `b116b90d` extends the composer-only projection (`f73b0306`) with ordered
+  `aux_pane` declarations. The optional [panel hint](../integration/mcp-apps.md#消息标识与完整快照)
+  belongs to the original snapshot, not the most recent tool result. `0d791e54`
+  rejects ambiguous call IDs within a session.
+- Use a matching Box runtime and desktop before enabling mixed packages. Old
+  records need no rewrite; consumers without the hint use ordinary App display.
+  Disable mixed packages before downgrading: composer-only validators cannot
+  inspect the new declarations.
+- `tests/test_standard_view_fixture.py` covers local and cloud projections,
+  stdio replay, A/B/A selection and peer-session denial. It does not prove
+  packaged desktop behavior or a deployed cloud environment.
+
 ## 2026-11-30 — JSONL tool schema compatibility
 
 - Remove the prefix-only `^/` pattern from `query_jsonl.fields` in the model-facing
@@ -456,6 +470,7 @@ decision, read those entries together.
 
 | Area | Affected paths or keywords | Current effective decision | Relationship | Details |
 | --- | --- | --- | --- | --- |
+| Standard plugin Apps | `aux_pane`, `preferredDisplayMode`, `mcp_apps.py` | Preserve the optional panel hint per saved call; never infer access. | Extends composer projection; requires paired host support. | [App panels](#standard-plugin-app-panels) |
 | Windows ACP console interrupts | `run_acp_server`, `bash_tool.py`, `jupyter_tool.py` | Pipe-hosted Windows ACP ignores console Ctrl+C/Break via Win32 `SetConsoleCtrlHandler` + `SIG_IGN`; shell and kernel children get their own hidden console (`CREATE_NO_WINDOW`). | Runtime-only; no host contract change. | [Console interrupts](#windows-acp-console-interrupts) |
 | Session reasoning and hosted thinking | `llm/reasoning.py`, `model_profiles.py`, `reasoning_effort`, `raccoon_thinking_level`, `raccoonThinkingModels` | PR #257 adds isolated native effort and capability-gated hosted preferences; utilities retain disabled policy and unmanaged entries retain native routing. | Companion record precedes implementation; coordinates host/backend/runtime adoption and rollback, without changing existing data. | [PR #257 contract and rollout](#five-level-session-reasoning-and-unified-hosted-thinking-pr-257) |
 | Product directory access | `PermissionEngine`, `shell_inspection.py`, `BOX_AGENT_CLIENT_ROOT`, `BOX_AGENT_CLIENT_DATA_ROOT`, restricted ACP | Actual product roots default to read/write; Bash product symlink traversal is accepted while canonical file checks and recognized builtin Skill write guards remain. | Supersedes physical containment for Bash product access; paired desktop path propagation and runtime rollout remain separate. | [PR #264](#product-directory-defaults-and-bash-traversal-pr-264) |
