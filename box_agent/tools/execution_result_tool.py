@@ -213,6 +213,19 @@ class ReportExecutionResultTool(Tool):
             return context.execution_review.review(arguments, result)
         return result
 
+    uses_invocation_context = True
+
+    async def _invoke_validated(
+        self, arguments: dict[str, Any], *, context: ToolInvocationContext | None,
+    ) -> ToolResult:
+        result = await self.execute(**arguments)
+        if result.success and context is not None:
+            for gate in context.capability_gates:
+                reported = getattr(gate, "execution_result_reported", None)
+                if reported is not None:
+                    reported()
+        return result
+
     @property
     def name(self) -> str:
         return EXECUTION_RESULT_TOOL_NAME

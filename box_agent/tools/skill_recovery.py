@@ -26,6 +26,7 @@ class SkillRecoveryGate:
         self.references = references
         self.deferred: dict[str, dict] = {}
         self.work_attempted = False
+        self.result_reported = False
         self.recovering: set[str] = set()
         self.missing()
 
@@ -41,6 +42,7 @@ class SkillRecoveryGate:
         # A user supplement may bring a deferred method back into scope.
         if context is not self.context:
             self.deferred.clear()
+            self.result_reported = False
         self.context = context
 
     @staticmethod
@@ -119,13 +121,18 @@ class SkillRecoveryGate:
         return CompletionIssue(
             "SKILL_RECOVERY_REQUIRED",
             f"Previously read Skill instructions are missing from the current context: {names}. "
-            "Before executing or completing work, call get_skill for each relevant method and follow its pages. "
+            "Call get_skill for each relevant method. Group independent reads in the same response "
+            "when the shared read budget allows. "
+            "If earlier reads use up the budget (SKILL_CONTEXT_BUDGET), split the remaining reads into "
+            "smaller batches and retry each failed read at its original offset in a later response. "
+            "Follow any next_offset with the returned revision before resuming work. "
             "Do not reconstruct a method or its deliverables from the summary. For an unrelated method only, "
             "call get_skill with skill_name and not_needed_reason explaining why this turn does not use it. "
             "After rereading, check all required outputs, including audit receipts and sidecar files.",
         )
 
     async def check_invocation(self, name: str, arguments: dict) -> CompletionIssue | None:
+        self.result_reported = False
         if name in {"get_skill", "skill_view", "list_skills", "tool_search"}:
             return None
         self.work_attempted = True
@@ -137,13 +144,17 @@ class SkillRecoveryGate:
                                                           "skills": sorted(self._pending())})
         return issue
 
+    def execution_result_reported(self) -> None:
+        # All guarded work, including reporting the result, passed the execution
+        # check. Compaction before the final text alone does not reopen that work.
+        self.result_reported = True
+
     async def check(self) -> CompletionIssue | None:
-        # A greeting or answer without tool work need not reload old methods.
-        return self._issue() if self.work_attempted else None
+        return self._issue() if self.work_attempted and not self.result_reported else None
 
     def snapshot(self) -> dict:
         return {"version": 1, "deferred": self.deferred, "work_attempted": self.work_attempted,
-                "recovering": sorted(self.recovering)}
+                "recovering": sorted(self.recovering), "result_reported": self.result_reported}
 
     @classmethod
     def restore(cls, context: CompletionContext, state: dict):
@@ -161,5 +172,6 @@ class SkillRecoveryGate:
                 raise ValueError("Invalid Skill recovery decision")
         gate.deferred = {name: dict(item) for name, item in state["deferred"].items()}
         gate.work_attempted = state["work_attempted"]
+        gate.result_reported = state.get("result_reported") is True
         gate.recovering.update(state["recovering"])
         return gate

@@ -204,6 +204,138 @@ async def test_disabled_completion_checks_do_not_bind_recovery_gate(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("next_action", ["finish", "write_file", "supplement", "invalid_report"])
+async def test_compaction_after_reporting_only_skips_recovery_for_final_text(tmp_path, next_action):
+    from box_agent.tools.execution_result_tool import ReportExecutionResultTool
+
+    runtime, references, history = skill_context(tmp_path)
+    read(references, history, "slides")
+    gate = SkillRecoveryGate.create(checkpoint(history, references))
+    invocation = ToolInvocationContext(capability_gates=(gate,))
+    report = {"outcome": "partial", "summary": "Slides exported",
+              "changes": [{"kind": "document", "reference": "deck.pptx", "summary": "Exported slides"}],
+              "checks": [{"name": "PPTX export", "status": "passed", "summary": "File written"}],
+              "criteria_evaluations": [{"criterion_index": 0, "status": "passed", "summary": "Slides exported",
+                                        "evidence": ["deck.pptx"]}],
+              "known_limitations": ["Visual review is pending"], "questions": []}
+    if next_action == "invalid_report":
+        report.pop("known_limitations")
+    result = await invoke_tool_once(ReportExecutionResultTool(), report, invocation)
+    assert result.success == (next_action != "invalid_report")
+
+    summary = Message(role="user", source="runtime", content="Slides exported.")
+    history[:] = references.compact_history(history, [history[0], summary], budget_tokens=0)
+    assert "slides" in gate.missing()
+    if next_action == "finish":
+        assert await gate.check() is None
+    else:
+        if next_action == "write_file":
+            issue = await gate.check_invocation("write_file", {})
+            assert issue.code == "SKILL_RECOVERY_REQUIRED"
+        if next_action == "supplement":
+            history.append(Message(role="user", content="Change the slides"))
+            await gate.include_inputs(checkpoint(history, references))
+        assert (await gate.check()).code == "SKILL_RECOVERY_REQUIRED"
+
+
+@pytest.mark.asyncio
+async def test_completion_requests_all_missing_skills_in_one_response(tmp_path):
+    from box_agent.agent import Agent
+    from box_agent.schema import FunctionCall, LLMResponse, ToolCall
+    from tests.test_validate_table_tool import ScriptedLLM, scripted_call
+
+    runtime, references, history = skill_context(tmp_path)
+    names = ('analysis', 'slides')
+    for name in names:
+        read(references, history, name)
+    summary = Message(role='user', source='runtime', content='Use the earlier methods.')
+    compacted_history = references.compact_history(history, [history[0], summary], budget_tokens=0)
+
+    done = LLMResponse(content='Done', finish_reason='stop')
+    recovery = LLMResponse(content='', finish_reason='tool_calls', tool_calls=[
+        ToolCall(id=name, type='function', function=FunctionCall(name='get_skill', arguments={'skill_name': name}))
+        for name in names
+    ])
+    model = ScriptedLLM([scripted_call('list_directory', {}, 'inspect'), done, recovery, done])
+    agent = Agent(llm_client=model, system_prompt='BASE', skill_runtime=runtime, tool_interface_version=2,
+                  tools=[Executor('list_directory'), GetSkillTool(runtime.loader)], workspace_dir=str(tmp_path))
+    agent.messages[:] = compacted_history
+    agent.add_user_message('Finish the task')
+    _ = [event async for event in agent.run_events()]
+
+    notices = [m.content for m in agent.messages if m.role == 'user' and 'SKILL_RECOVERY_REQUIRED' in m.content]
+    assert len(notices) == 1
+    assert 'analysis, slides' in notices[0] and 'same response' in notices[0]
+    results = {m.tool_call_id: m.content for m in agent.messages if m.role == 'tool'}
+    for name in names:
+        assert f'{name.upper()}_BODY' in results[name]
+    assert agent.messages[-1].content == 'Done'
+
+
+@pytest.mark.asyncio
+async def test_batched_skill_recovery_continues_after_shared_budget_exhaustion(tmp_path, monkeypatch):
+    from box_agent.agent import Agent
+    from box_agent.events import DoneEvent, StopReason, ToolCallResult
+    from box_agent.schema import LLMResponse
+    from box_agent.skill_context import read_reference
+    from tests.test_validate_table_tool import ScriptedLLM, scripted_call
+
+    runtime, references, history = skill_context(tmp_path)
+    path = runtime.loader.get_skill('analysis').skill_path
+    path.write_text(path.read_text() + 'Follow the analysis instructions on this line.\n' * 40)
+    runtime.loader.discover_skills()
+    for name in ('analysis', 'slides'):
+        read(references, history, name)
+    summary = Message(role='user', source='runtime', content='Use the earlier methods.')
+    compacted_history = references.compact_history(history, [history[0], summary], budget_tokens=0)
+    # Fix the allowance for each request. The tool engine still meters all reads in the batch.
+    monkeypatch.setattr('box_agent.context_input.skill_reference_budget_chars', lambda *args, **kwargs: 2400)
+
+    def responses():
+        yield scripted_call('write_file', {}, 'before-recovery')
+        first = scripted_call('get_skill', {'skill_name': 'analysis'}, 'first-page')
+        slides = scripted_call('get_skill', {'skill_name': 'slides'}, 'no-room')
+        yield LLMResponse(content='', finish_reason='tool_calls', tool_calls=first.tool_calls + slides.tool_calls)
+        yield scripted_call('get_skill', {'skill_name': 'slides'}, 'retry-slides')
+        yield scripted_call('write_file', {}, 'while-analysis-incomplete')
+        page_id = 'first-page'
+        while True:
+            message = next(m for m in agent.messages if m.tool_call_id == page_id)
+            page, _ = read_reference(message.content)
+            if page['next_offset'] is None:
+                break
+            offset = page['next_offset']
+            page_id = f'analysis-{offset}'
+            yield scripted_call('get_skill', {
+                'skill_name': 'analysis', 'offset': offset, 'revision': page['revision'],
+            }, page_id)
+        yield scripted_call('write_file', {}, 'after-recovery')
+        yield LLMResponse(content='Done', finish_reason='stop')
+
+    writer = Executor('write_file')
+    agent = Agent(llm_client=ScriptedLLM(responses()), system_prompt='BASE', skill_runtime=runtime,
+                  tool_interface_version=2, tools=[writer, GetSkillTool(runtime.loader)],
+                  workspace_dir=str(tmp_path), max_steps=10)
+    agent.messages[:] = compacted_history
+    agent.add_user_message('Finish the task')
+    events = [event async for event in agent.run_events()]
+    results = {event.tool_call_id: event for event in events if isinstance(event, ToolCallResult)}
+    first_page = results['first-page'].raw_output['skill_reference']
+    assert first_page['next_offset'] > 0 and not first_page['complete']
+    failure = results['no-room']
+    assert not failure.success and failure.raw_output['code'] == 'SKILL_CONTEXT_BUDGET'
+    assert 'next_offset' not in failure.raw_output
+    assert results['retry-slides'].raw_output['skill_reference']['complete']
+    assert 'SKILL_RECOVERY_REQUIRED' in results['while-analysis-incomplete'].error
+    pages = [event.raw_output['skill_reference'] for key, event in results.items() if key.startswith('analysis-')]
+    assert pages and pages[-1]['complete']
+    notice = results['before-recovery'].error
+    assert 'SKILL_RECOVERY_REQUIRED' in notice and 'smaller batches' in notice
+    assert results['after-recovery'].success and writer.calls == 1
+    assert any(isinstance(event, DoneEvent) and event.stop_reason == StopReason.END_TURN for event in events)
+
+
+@pytest.mark.asyncio
 async def test_public_agent_recovers_complete_method_before_writing_receipt(tmp_path, monkeypatch):
     from box_agent.agent import Agent
     from box_agent.schema import FunctionCall, StreamEvent, ToolCall
