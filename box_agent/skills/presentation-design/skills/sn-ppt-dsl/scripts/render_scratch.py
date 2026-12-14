@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 
 
 @contextmanager
@@ -21,6 +22,19 @@ def pending_file(directory, suffix):
         if path.exists():
             with suppress(OSError):
                 path.unlink()
+
+
+@contextmanager
+def fontconfig_env():
+    """Resolve bundled font directories before the renderer changes working directory."""
+    fonts = Path(__file__).resolve().parents[1] / "assets" / "fonts"
+    config = ET.parse(fonts / "fonts.conf")
+    for directory in config.findall("dir[@prefix='relative']"):
+        directory.text = str((fonts / directory.text).resolve())
+        del directory.attrib["prefix"]
+    with pending_file(None, ".conf") as path:
+        config.write(path, encoding="utf-8", xml_declaration=True)
+        yield {**os.environ, "FONTCONFIG_FILE": str(path)}
 
 
 def reclaim(path: Path, token: str) -> None:

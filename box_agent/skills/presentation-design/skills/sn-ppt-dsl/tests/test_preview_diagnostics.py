@@ -11,9 +11,19 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from render_scratch import fontconfig_env
 from review import _manifest, file_hash
 from text_verification import compare_rendered_pages, extract_pdf_pages, numeric_tokens, pdf_text_extractor
 import verify
+
+
+@pytest.mark.skipif(shutil.which("fc-list") is None, reason="requires Fontconfig")
+def test_renderer_finds_bundled_fonts_from_an_empty_workdir(tmp_path):
+    with fontconfig_env() as env:
+        result = subprocess.run(["fc-list", "--format", "%{file}\n"], env=env, cwd=tmp_path,
+                                check=True, capture_output=True, text=True)
+    fonts = ROOT / "assets" / "fonts"
+    assert {str(fonts / name) for name in ("NotoSansCJKsc-Regular.otf", "NotoSansCJKsc-Bold.otf")} <= set(result.stdout.splitlines())
 
 
 def test_numeric_comparison_preserves_signs_and_separates_sentence_commas():
