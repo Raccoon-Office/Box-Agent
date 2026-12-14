@@ -48,7 +48,7 @@ Seko，或继续该指定任务的图片修改时使用 Seko；无关新任务�
 
 | 方法 | 参数 | 返回 |
 | --- | --- | --- |
-| `_mcp/apps/snapshot` | `{sessionId, toolCallId, retryConnection?: boolean}` | `{version:1, resourceUri, tool, arguments, result}` |
+| `_mcp/apps/snapshot` | `{sessionId, toolCallId, retryConnection?: boolean, allowReadOnly?: boolean}` | `{version:1, resourceUri, tool, arguments, result, readOnly?: true}` |
 | `_mcp/apps/resource` | `{sessionId, toolCallId, uri}` | `ReadResourceResult`：`{contents:[...]}`；读取历史入口 UI 时另返回 `resolvedResourceUri` |
 | `_mcp/apps/call` | `{sessionId, toolCallId, interactionId, name, arguments}` | 标准 `CallToolResult` |
 | `_mcp/apps/cancel` | `{sessionId, interactionId}` | `{cancelled:boolean}` |
@@ -70,10 +70,23 @@ Seko，或继续该指定任务的图片修改时使用 Seko；无关新任务�
 `selected_connector_ids` / 模型状态，不触发 `session/resume`，不改变思考配置或已有卡片；
 正常会话恢复仍只在 Agent 会话不存在时执行。客户端与 Box-Agent 需配套升级。
 
+### 标准插件重新启用后的只读历史
+
+仅 `_mcp/apps/snapshot` 接受布尔值 `allowReadOnly: true`。原会话的有效历史必须能唯一定位调用，
+已保存的 `standardPlugin` 须与原服务和工具匹配。当前同名服务必须通过连接和授权检查，且由
+本地 `standard-plugin` 来源加载，包 ID 和版本均与原标识一致。云端 `user` 别名即使有相同的
+包标识也不能授权只读恢复。满足上述条件且新旧 `standardBinding` 均有效但不同，才返回原公开快照
+（含原 `standardPlugin` 和展示偏好）并附加 `readOnly: true`，不返回内部绑定。
+绑定变化但未明确选择只读或不符合上述条件时，仍报 `APP_SERVER_CHANGED`。
+绑定相同或普通 MCP 卡片沿用原流程；服务不可用、授权失败或历史无效时不降级。
+
+收到 `readOnly: true` 时，桌面只以纯文本展示原结果，不打开视图、不读取资源、不向新服务
+或 AppBridge 发送原输入或结果。只读返回不重跑工具，也不授予 `resource`、`call` 或后续查询权限。
+
 ### 页面升级后的历史恢复
 
 `snapshot.resourceUri` 始终是原调用保存的地址，`tool`、`arguments`、`result` 也保持原样。
-打开时优先读取该历史 URI，不要求它仍出现在当前工具声明或资源列表中。
+非只读卡片打开时优先读取该历史 URI，不要求它仍出现在当前工具声明或资源列表中。
 ACP 根据有效 Session Log 中的原调用定位当前已选服务。首次打开最多等待目标服务 15 秒，
 遇到已续期的托管登录时通过现有连接管理器重连。等待后重新核对会话、历史和连接。
 用户手动重试时，宿主可为本次快照请求传入 `retryConnection: true`。如果原卡片的服务连接
@@ -132,7 +145,7 @@ AppBridge 仍回放原输入和完整结果，恢复不会重跑原业务工具�
 
 卡片不再持有跨请求的连接 `bindingId`。每次资源读取或工具调用都由
 `sessionId` 和 `toolCallId` 定位有效历史中的原调用，再使用当前同名 MCP 连接。
-重连或工具目录重新发布后，已打开的卡片可以继续交互，无需重新读取快照或重建页面。
+重连或工具目录重新发布后，已打开的卡片可以继续交互，无需重新读取快照或重建页面；标准插件仍须匹配原绑定。
 历史授权签名、旧连接器 ID、HTTP origin 和 UI 命名空间均不参与匹配，HTML 不落盘。
 AppBridge 回放快照中的输入和完整结果；恢复不会重跑原工具。
 

@@ -13,8 +13,9 @@ from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import json
 import logging
+import re
 from traceback import walk_tb
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from acp import RequestError
 import httpx
@@ -23,11 +24,15 @@ from pydantic import ValidationError
 
 from box_agent.composition import standalone_tool_hooks
 from box_agent.kernel.hook_types import copy_data
+from box_agent.plugins.standard_package import STANDARD_TOOL_NAME
 from box_agent.session_log import run_session_write
 from box_agent.tools.base import ToolInvocationContext
 from box_agent.tools.chat_references import ChatReferences
 from box_agent.tools.model_tool_context import set_model_tool_context, reset_model_tool_context
 from box_agent.tools.mcp_app_followup import McpAppFollowupTool, McpAppObservations, model_observation
+
+if TYPE_CHECKING:
+    from box_agent.tools.mcp_loader import McpAppBinding
 
 log = logging.getLogger(__name__)
 VERSION = 1
@@ -132,6 +137,22 @@ def _standard_app_fields(snapshot: dict[str, Any]) -> dict[str, Any]:
     if snapshot.get("preferredDisplayMode") == "panel":
         fields["preferredDisplayMode"] = "panel"
     return fields
+
+
+def _valid_standard_history(snapshot: dict[str, Any], binding: McpAppBinding) -> bool:
+    marker = snapshot.get("standardPlugin")
+    tool = snapshot.get("tool")
+    return (
+        isinstance(marker, dict) and marker.keys() == {"id", "version", "server", "tool"}
+        and all(isinstance(marker[key], str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}", marker[key])
+                for key in ("id", "version", "server"))
+        and binding.local_standard_plugin == (marker["id"], marker["version"])
+        and marker["server"] == snapshot["serverName"]
+        and isinstance(marker["tool"], str) and STANDARD_TOOL_NAME.fullmatch(marker["tool"]) is not None
+        and isinstance(tool, dict) and marker["tool"] == tool.get("name")
+        and all(isinstance(value, str) and value.strip()
+                for value in (snapshot.get("standardBinding"), binding.standard_binding))
+    )
 
 
 @dataclass
@@ -441,12 +462,14 @@ class McpAppsACP:
         return session_id, state, snapshot
 
     @staticmethod
-    def _snapshot_binding(snapshot, allowed_connectors, *, completed_call=False):
+    def _snapshot_binding(snapshot, allowed_connectors, *, completed_call=False, allow_read_only=False):
         from box_agent.tools.mcp_loader import current_mcp_app_binding
         binding = current_mcp_app_binding(snapshot["serverName"], allowed_connectors, completed_call=completed_call)
         if "standardPlugin" in snapshot and (
             binding.standard_binding is None or snapshot.get("standardBinding") != binding.standard_binding
         ):
+            if allow_read_only and _valid_standard_history(snapshot, binding):
+                return None  # Saved data only; never give the caller a replacement binding.
             raise _error("APP_SERVER_CHANGED")
         return binding
 
@@ -456,6 +479,7 @@ class McpAppsACP:
         try:
             binding = self._snapshot_binding(
                 snapshot, lambda: self._allowed_connectors(state, params), completed_call=completed_call,
+                allow_read_only=opening and params.get("allowReadOnly") is True,
             )
         except McpAppError as exc:
             # A credential update may revoke the old epoch just before its
@@ -510,7 +534,9 @@ class McpAppsACP:
                 result = {"version": VERSION, "resourceUri": snapshot["resourceUri"], "serverName": snapshot["serverName"], "tool": snapshot["tool"],
                           "arguments": snapshot["arguments"], "result": snapshot["result"],
                           **_standard_app_fields(snapshot)}
-                if params.get("retryConnection") is True and used_connection_retry:
+                if binding is None:
+                    result["readOnly"] = True
+                elif params.get("retryConnection") is True and used_connection_retry:
                     result["retryConnectionUsed"] = True
                 return result
             if method == "mcp/apps/resource":
