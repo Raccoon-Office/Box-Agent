@@ -3,6 +3,7 @@
 from contextlib import contextmanager, suppress
 import os
 from pathlib import Path
+import runpy
 import secrets
 import shutil
 import subprocess
@@ -24,17 +25,51 @@ def pending_file(directory, suffix):
                 path.unlink()
 
 
+def _render_fonts(project, faces):
+    # Desktop skills can be updated separately from the runtime.
+    helper = os.environ.get("BOX_AGENT_PROJECT_FONTS")
+    if not helper:
+        source = Path(__file__).resolve()
+        if len(source.parents) <= 5 or source.parents[4].name != "skills":
+            return [], {}
+        helper = source.parents[5] / "assets" / "project_fonts.py"
+    if not Path(helper).is_file():
+        return [], {}
+    fonts = runpy.run_path(str(helper))
+    runtime = fonts["bundled_font_dir"]()
+    if project and not (project / "fonts").is_dir() and not (project / "materials/font-config.json").is_file():
+        project = os.environ.get("BOX_AGENT_WORKSPACE_DIR") or project
+    directories = [fonts["project_font_dir"](project), runtime]
+    if "font_family" not in fonts:
+        # Older desktop runtimes provide only the SC defaults.
+        return directories, {"BOX_AGENT_PPT_BODY_FONT": "Noto Sans SC"}
+    defaults = {}
+    for role in ("body", "title"):
+        path = fonts["font_path"](project, role=role, exact=True)
+        if path:
+            directories.append(path.parent)
+            defaults[f"BOX_AGENT_PPT_{role.upper()}_FONT"] = fonts["font_family"](path)
+    for family, weight, style in sorted(faces):
+        path = fonts["font_path"](project, family=family, weight=weight, style=style, exact=True)
+        if path and not path.is_relative_to(runtime):
+            directories.append(path.parent)
+    return directories, defaults
+
+
 @contextmanager
-def fontconfig_env():
-    """Resolve bundled font directories before the renderer changes working directory."""
-    fonts = Path(__file__).resolve().parents[1] / "assets" / "fonts"
-    config = ET.parse(fonts / "fonts.conf")
-    for directory in config.findall("dir[@prefix='relative']"):
-        directory.text = str((fonts / directory.text).resolve())
-        del directory.attrib["prefix"]
+def fontconfig_env(project=None, faces=()):
+    """Use absolute font paths even in the renderer's private working directory."""
+    template = Path(__file__).resolve().parents[1] / "assets/fonts/fonts.conf"
+    config = ET.parse(template)
+    directories, defaults = _render_fonts(project, faces)
+    for folder in reversed(list(dict.fromkeys(directories))):
+        if folder.is_dir():
+            directory = ET.Element("dir")
+            directory.text = str(folder.resolve())
+            config.getroot().insert(0, directory)
     with pending_file(None, ".conf") as path:
         config.write(path, encoding="utf-8", xml_declaration=True)
-        yield {**os.environ, "FONTCONFIG_FILE": str(path)}
+        yield {**os.environ, **defaults, "FONTCONFIG_FILE": str(path)}
 
 
 def reclaim(path: Path, token: str) -> None:

@@ -1,4 +1,4 @@
-"""Resolve local fonts for a single project. Also executable by HTML skills."""
+"""Resolve project, runtime and on-demand fonts for Python and HTML skills."""
 
 from __future__ import annotations
 
@@ -8,8 +8,13 @@ import hashlib
 import io
 import json
 import os
+import struct
 import sys
+import tempfile
+from http.client import HTTPException
 from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import urlopen
 
 _DEFAULT_FONTS = {
     "body": ("NotoSansSC.ttf", "NotoSansSC-Regular.otf"),
@@ -17,6 +22,7 @@ _DEFAULT_FONTS = {
     "serif": ("NotoSerifSC.ttf", "NotoSansSC.ttf", "NotoSansSC-Regular.otf"),
 }
 _FONT_SUFFIXES = {".ttf", ".otf"}
+_MAX_DOWNLOAD = 64 * 1024 * 1024
 
 
 def _config(root: Path) -> dict:
@@ -38,11 +44,7 @@ def _project_path(root: Path, relative: str) -> Path:
 
 
 def bundled_font_dir() -> Path:
-    here = Path(__file__).resolve().parent
-    packaged = here / "fonts"
-    if packaged.is_dir():
-        return packaged
-    return here.parent / "skills" / "presentation-suite" / "fonts"
+    return Path(__file__).resolve().parent / "fonts"
 
 
 def _root(project: str | Path | None) -> Path:
@@ -61,11 +63,11 @@ def project_font_dir(project: str | Path | None = None) -> Path:
     return _font_dir(root, _config(root))
 
 
-def _candidates(directory: Path) -> list[Path]:
+def _candidates(directory: Path, *, recursive: bool = False) -> list[Path]:
     if not directory.is_dir():
         return []
     return sorted(
-        (path.resolve() for path in directory.iterdir()
+        (path.resolve() for path in (directory.rglob("*") if recursive else directory.iterdir())
          if path.suffix.lower() in _FONT_SUFFIXES and path.is_file()
          and path.resolve().is_relative_to(directory.resolve())),
         key=lambda path: (path.name.casefold(), path.name),
@@ -109,7 +111,7 @@ def _metadata(path: Path) -> tuple[str, str, int] | None:
             family = name.getBestFamilyName()
             style = name.getBestSubFamilyName() or ""
             return (family, style.lower(), font["OS/2"].usWeightClass) if family else None
-    except (OSError, TTLibError, KeyError, ValueError, UnicodeError):
+    except (OSError, TTLibError, KeyError, ValueError, struct.error, AssertionError):
         return None
 
 
@@ -119,14 +121,109 @@ def _match(
     ranked = []
     for path in paths:
         metadata = _metadata(path)
-        if metadata is None or not _supports_text(path, text):
+        if metadata is None:
             continue
         actual, variant, actual_weight = metadata
         if family and actual.casefold() != family.casefold():
             continue
+        if not _supports_text(path, text):
+            continue
         actual_style = "italic" if "italic" in variant else "oblique" if "oblique" in variant else "normal"
         ranked.append((actual_style != style, abs(actual_weight - weight), path))
     return min(ranked)[2] if ranked else None
+
+
+def font_family(path: Path) -> str | None:
+    """Read the actual typeface name for editable documents."""
+    metadata = _metadata(path)
+    return metadata[0] if metadata else None
+
+
+def _family_names(face: dict) -> set[str]:
+    aliases = face.get("aliases", [])
+    names = [face["family"], *(aliases if isinstance(aliases, list) else [])]
+    return {name.casefold() for name in names if isinstance(name, str)}
+
+
+def _catalog_face(family: str, weight: int, style: str) -> dict | None:
+    """Only the runtime catalog can supply URLs. Never treat project text as a URL."""
+    try:
+        catalog = json.loads((bundled_font_dir() / "catalog.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    fonts = catalog.get("fonts") if isinstance(catalog, dict) else None
+    if not isinstance(fonts, dict):
+        return None
+    faces = []
+    for name, entry in fonts.items():
+        for row in entry if isinstance(entry, list) else [entry]:
+            if isinstance(row, str):
+                row = {"url": row}
+            if isinstance(row, dict) and isinstance(row.get("weight", 400), int):
+                face = {**row, "family": name}
+                if family.casefold() in _family_names(face):
+                    faces.append(face)
+    return min(
+        faces,
+        key=lambda face: (face.get("style", "normal") != style, abs(face.get("weight", 400) - weight)),
+        default=None,
+    )
+
+
+def catalog_family(family: str) -> str | None:
+    """Resolve a localized family name without downloading a font."""
+    face = _catalog_face(family, 400, "normal")
+    return face["family"] if face else None
+
+
+def _cache_root() -> Path:
+    home = Path(os.environ.get("BOX_AGENT_HOME") or Path.home() / ".box-agent").expanduser()
+    return home / "cache" / "fonts"
+
+
+def catalog_font_path(
+    family: str, weight: int = 400, style: str = "normal", *, portable: bool = False,
+) -> Path | None:
+    """Publish a complete, readable font in the user's cache, never inside the app."""
+    face = _catalog_face(family, weight, style)
+    if not face or (portable and (face.get("license") != "OFL-1.1" or not face.get("sha256"))):
+        return None
+    names = _family_names(face)
+    url = face.get("url")
+    if not isinstance(url, str):
+        return None
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
+            return None
+        digest = face.get("sha256", "")
+        key = hashlib.sha256(f"{url}\0{digest}".encode()).hexdigest()
+        directory = _cache_root() / key
+        for suffix in _FONT_SUFFIXES:
+            cached = directory / ("font" + suffix)
+            if cached.is_file() and (font_family(cached) or "").casefold() in names:
+                return cached
+        with urlopen(url, timeout=8) as response:
+            data = response.read(_MAX_DOWNLOAD + 1)
+            expected = response.headers.get("Content-Length")
+            if expected is not None and len(data) != int(expected):
+                return None
+        if len(data) > _MAX_DOWNLOAD or not data.startswith((b"OTTO", b"\x00\x01\x00\x00", b"true")):
+            return None
+        if digest and hashlib.sha256(data).hexdigest() != digest:
+            return None
+        suffix = ".otf" if data.startswith(b"OTTO") else ".ttf"
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / ("font" + suffix)
+        with tempfile.TemporaryDirectory(dir=directory) as staging:
+            candidate = Path(staging) / target.name
+            candidate.write_bytes(data)
+            if (font_family(candidate) or "").casefold() not in names:
+                return None
+            candidate.replace(target)
+        return target
+    except (OSError, HTTPException, ValueError):
+        return None
 
 
 def _supports_text(path: Path, text: str | None) -> bool:
@@ -140,7 +237,7 @@ def _supports_text(path: Path, text: str | None) -> bool:
         with TTFont(path, lazy=True) as font:
             cmap = font.getBestCmap() or {}
             return all(ord(char) in cmap for char in set(text) if char.isprintable())
-    except (OSError, TTLibError, KeyError, ValueError):
+    except (OSError, TTLibError, KeyError, ValueError, struct.error, AssertionError):
         return False
 
 
@@ -153,8 +250,9 @@ def font_path(
     style: str = "normal",
     portable: bool = False,
     text: str | None = None,
+    exact: bool = False,
 ) -> Path | None:
-    """Return the actual font file. A missing local face leaves system fallback to the caller."""
+    """Prefer project files, then offline faces, then a catalog entry for a named family."""
     root = _root(project)
     config = _config(root)
     roles = config.get("roles") or {}
@@ -178,9 +276,14 @@ def font_path(
         return chosen
     bundled = bundled_font_dir()
     if family:
-        chosen = _match(_candidates(bundled), family, weight, style, text)
+        chosen = _match(_candidates(bundled, recursive=True), family, weight, style, text)
         if chosen:
             return chosen
+        chosen = catalog_font_path(family, weight, style, portable=portable)
+        if chosen and _supports_text(chosen, text):
+            return chosen
+    if exact:
+        return None
     for name in _DEFAULT_FONTS.get(role, _DEFAULT_FONTS["body"]):
         if (bundled / name).is_file():
             return bundled / name
@@ -259,8 +362,17 @@ def web_css(path: Path, *, role: str = "body", text: str | None = None) -> str:
             stack.append(alias)
     stack.append("serif" if role == "serif" else "sans-serif")
     variable = "--font-serif" if role == "serif" else "--font-title" if role == "title" else "--font-sans"
-    license_path = bundled / "OFL-1.1.txt"
-    if (path.is_relative_to(bundled) or len(faces) > 1) and license_path.is_file():
+    licenses = set()
+    if path.parent == bundled / "canvas":
+        notice = path.with_name(path.stem.split("-")[0] + "-OFL.txt")
+        licenses.add(notice if notice.is_file() else bundled / "OFL-1.1.txt")
+    elif path.parent == bundled / "cjk":
+        licenses.add(path.parent / "LICENSE")
+    if path.parent == bundled or path.is_relative_to(_cache_root()) or len(faces) > 1:
+        licenses.add(bundled / "OFL-1.1.txt")
+    for license_path in sorted(licenses):
+        if not license_path.is_file():
+            continue
         license_text = license_path.read_text("utf-8").replace("*/", "* /")
         # Embed notices in the exported stylesheet.
         faces.insert(0, "/*\n" + license_text.replace("</", "< /") + "\n*/")
@@ -275,6 +387,7 @@ def main() -> None:
     parser.add_argument("--project", type=Path)
     parser.add_argument("--role", choices=_DEFAULT_FONTS, default="body")
     parser.add_argument("--family")
+    parser.add_argument("--exact", action="store_true", help="Report a missing family instead of substituting a default")
     parser.add_argument("--weight", type=int, default=400)
     parser.add_argument("--style", choices=("normal", "italic", "oblique"), default="normal")
     parser.add_argument("--css", action="store_true", help="Emit self-contained CSS using redistributable fonts")
@@ -289,11 +402,16 @@ def main() -> None:
             else args.text_file.read_text("utf-8") if args.text_file else None)
     if args.render_only and not args.css:
         parser.error("--render-only requires --css")
+    if args.exact and not args.family:
+        parser.error("--exact requires --family")
     chosen = font_path(
         args.project, role=args.role, family=args.family, weight=args.weight, style=args.style,
+        exact=args.exact,
         portable=args.css and not args.render_only, text=text if not args.css or args.single_face else None,
     )
     if chosen is None:
+        if args.exact and _catalog_face(args.family, args.weight, args.style):
+            parser.exit(3, "Catalog font unavailable for this use. Use an offline fallback.\n")
         parser.exit(1, "No local font was available.\n")
     if args.css:
         print(web_css(chosen, role=args.role, text=text))

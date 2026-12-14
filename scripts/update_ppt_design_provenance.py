@@ -22,6 +22,18 @@ def update(version: str) -> None:
     if sha256(data).hexdigest() != source["release_manifest_sha256"]:
         raise ValueError("The upstream release manifest hash does not match its provenance")
     release = json.loads(data)
+    # The runtime owns the unmodified upstream faces and their notices.
+    shared = ROOT / "box_agent/assets/fonts/cjk"
+    omitted = set(source["omitted_upstream_files"])
+    for name in ("NotoSansCJKsc-Regular.otf", "NotoSansCJKsc-Bold.otf", "LICENSE", "SOURCE.json"):
+        original = f"modules/ppt068-dsl/assets/fonts/{name}"
+        data = (shared / name).read_bytes()
+        if b"\0" not in data:
+            data = data.replace(b"\r\n", b"\n")
+        if sha256(data).hexdigest() != release["files"][original]:
+            raise ValueError(f"Runtime font resource differs from the pinned release: {name}")
+        omitted.add(original)
+    source["omitted_upstream_files"] = sorted(omitted)
     changed = []
     for name, expected in release["files"].items():
         path = Path(name)

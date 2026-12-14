@@ -224,12 +224,21 @@ def check_source(path: Path, report_path: Path, captured=None, selected_page=Non
     return payload, report
 
 
-def run_renderer(payload: dict, output: Path | None) -> dict:
+def run_renderer(payload: dict, output: Path | None, project: Path) -> dict:
+    faces = set()
+    pending = [payload]
+    while pending:
+        node = pending.pop()
+        pending.extend(node.get("children", []))
+        attrs = node.get("attrs", {})
+        if attrs.get("fontFamily"):
+            faces.add((attrs["fontFamily"], 700 if attrs.get("bold") in ("1", "true") else 400,
+                       "italic" if attrs.get("italic") in ("1", "true") else "normal"))
     with pending_file(None, ".json") as source:
         source.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         command = [find_node(), str(ROOT / "scripts" / "render.mjs"), str(source)]
         command += [str(output)] if output else ["--check"]
-        with fontconfig_env() as env:
+        with fontconfig_env(project, faces) as env:
             result = subprocess.run(command, text=True, capture_output=True, timeout=180, env=env)
         if result.returncode:
             raise DeckError(result.stderr.strip() or result.stdout.strip() or "本地编译失败")
@@ -254,7 +263,7 @@ def check_pages(deck: Path, numbers: list[int], candidate: Path | None = None) -
             if len(paths) != 1:
                 raise DeckError("页面文件缺失" if not paths else "有多个文件使用同一页码")
             payload, report = check_source(deck, report_path, selected_page=paths[0])
-            run_renderer(payload, None)
+            run_renderer(payload, None, deck)
             record.update(ok=True, warnings=report["summary"]["warning_count"])
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             record["error"] = str(exc)
@@ -519,7 +528,7 @@ def main() -> int:
         captured = {} if args.command == "build" and source.is_dir() else None
         payload, report = check_source(source, report_path, captured)
         if args.command == "check":
-            result = run_renderer(payload, None)
+            result = run_renderer(payload, None, base)
             result.pop("texts", None)
             result.update({"report": str(report_path), "summary": report["summary"], "source_sha256": payload["source_sha256"]})
         else:
@@ -531,7 +540,7 @@ def main() -> int:
             repair_plan = validate_build(output)
             # 临时成品先验收，失败时保留用户上一份可用文件。
             with pending_file(output.parent, ".pptx") as pending:
-                result = run_renderer(payload, pending)
+                result = run_renderer(payload, pending, base)
                 from verify import verify_pptx
                 from chart_verification import source_charts
                 result["verification"] = verify_pptx(

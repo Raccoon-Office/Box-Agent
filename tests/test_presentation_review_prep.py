@@ -389,10 +389,13 @@ def test_review_prep_real_fonts_browser_and_combined_box_overlays(workspace, tmp
         (staged / "scripts" / name).write_bytes(content)
     runtime = REPO / "scripts/presentation_suite_overlays/render_runtime.py"
     shutil.copyfile(runtime, staged / "scripts/render_runtime.py")
-    fonts = REPO / "box_agent/skills/presentation-suite/fonts"
+    for name in ("file_lock.py", "artifact_metadata.py", "render_runtime_windows.py"):
+        shutil.copyfile(REPO / "box_agent/skills/presentation-suite/skills/sn-ppt-standard/scripts" / name,
+                        staged / "scripts" / name)
     python = os.environ.get("PRESENTATION_RENDER_PYTHON", sys.executable)
-    env = {**os.environ, "PPT_FONT_SOURCE_DIRS": str(fonts),
+    env = {**os.environ, "BOX_AGENT_PROJECT_FONTS": str(REPO / "box_agent/assets/project_fonts.py"),
            "PATH": str(Path(python).parent) + os.pathsep + os.environ["PATH"]}
+    env.pop("PPT_FONT_SOURCE_DIRS", None)
     (workspace / "base.css").write_text(
         ':root{--canvas-w:1600px;--canvas-h:900px;--font-title:"Noto Sans SC";--font-body:"Noto Sans SC";}'
         '.slide{width:1600px;height:900px;padding:100px;background:white;color:#111;}'

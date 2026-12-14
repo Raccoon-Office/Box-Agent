@@ -14,17 +14,21 @@
     "skills/sn-ppt-design-tools/scripts/image_search.py",
     "skills/sn-ppt-design-tools/scripts/web_search.py",
     "skills/sn-ppt-dsl/SKILL.md",
+    "skills/sn-ppt-dsl/THIRD_PARTY_NOTICES.md",
+    "skills/sn-ppt-dsl/assets/fonts/fonts.conf",
     "skills/sn-ppt-dsl/references/design.md",
     "skills/sn-ppt-dsl/references/qa.md",
     "skills/sn-ppt-dsl/references/xml-local.md",
     "skills/sn-ppt-dsl/scripts/charts.mjs",
     "skills/sn-ppt-dsl/scripts/dsl.py",
+    "skills/sn-ppt-dsl/scripts/render.mjs",
     "skills/sn-ppt-dsl/scripts/render_scratch.py",
     "skills/sn-ppt-dsl/scripts/repair.py",
     "skills/sn-ppt-dsl/scripts/review.py",
     "skills/sn-ppt-dsl/scripts/review_image.py",
     "skills/sn-ppt-dsl/scripts/text_verification.py",
     "skills/sn-ppt-dsl/scripts/verify.py",
+    "skills/sn-ppt-dsl/scripts/xml-style.mjs",
     "skills/sn-ppt-dsl/vendor/doubao/references/style/brand-storytelling.md",
     "skills/sn-ppt-dsl/vendor/doubao/references/style/slide-taxonomy.md",
     "skills/sn-ppt-dsl/vendor/doubao/references/workflow/validation-xml.md",
@@ -42,6 +46,10 @@
     "ppt068-dsl": "sn-ppt-dsl"
   },
   "omitted_upstream_files": [
+    "modules/ppt068-dsl/assets/fonts/LICENSE",
+    "modules/ppt068-dsl/assets/fonts/NotoSansCJKsc-Bold.otf",
+    "modules/ppt068-dsl/assets/fonts/NotoSansCJKsc-Regular.otf",
+    "modules/ppt068-dsl/assets/fonts/SOURCE.json",
     "modules/ppt068-entry/scripts/timing_helper.py"
   ],
   "omitted": [

@@ -22,12 +22,13 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 SUITE = REPO / "box_agent/skills/presentation-suite"
 STANDARD = SUITE / "skills/sn-ppt-standard"
+FONTS = REPO / "box_agent/assets/fonts"
 
 
 @pytest.fixture
 def font_module(monkeypatch):
     pytest.importorskip("fontTools")
-    monkeypatch.setenv("PPT_FONT_SOURCE_DIRS", str(SUITE / "fonts"))
+    monkeypatch.setenv("PPT_FONT_SOURCE_DIRS", str(FONTS))
     monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
     return runpy.run_path(str(STANDARD / "scripts/font_bundle.py"))
 
@@ -35,7 +36,7 @@ def font_module(monkeypatch):
 def _upload(root, filename="BebasNeue-Regular.ttf", font_id="corporate", weight=400):
     source = root / "materials" / f"{font_id}.ttf"
     source.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(SUITE / "fonts" / filename, source)
+    shutil.copyfile(FONTS / filename, source)
     return {"id": font_id, "source_path": source.relative_to(root).as_posix(),
             "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
             "family": "Untrusted configured display name", "weight": weight}
@@ -90,7 +91,7 @@ def test_original_family_uses_valid_typographic_then_legacy_names(font_module, t
     from fontTools.ttLib import TTFont
 
     source = tmp_path / "misleading-filename.ttf"
-    with TTFont(SUITE / "fonts/BebasNeue-Regular.ttf") as font:
+    with TTFont(FONTS / "BebasNeue-Regular.ttf") as font:
         font["name"].names = []
         for name_id, platform, encoding, language, value in records:
             font["name"].setName(value, name_id, platform, encoding, language)
@@ -104,7 +105,7 @@ def test_original_font_without_usable_family_is_rejected(font_module, tmp_path, 
     from fontTools.ttLib import TTFont
 
     source = tmp_path / "corporate.ttf"
-    with TTFont(SUITE / "fonts/BebasNeue-Regular.ttf") as font:
+    with TTFont(FONTS / "BebasNeue-Regular.ttf") as font:
         if invalid is None:
             del font["name"]
         else:
@@ -156,7 +157,7 @@ def test_missing_uploaded_font_and_preferred_fallback_use_available_cjk_font(fon
     (tmp_path / upload["source_path"]).unlink()
     fonts = tmp_path / "available"
     fonts.mkdir()
-    shutil.copyfile(SUITE / "fonts/NotoSerifSC.ttf", fonts / "NotoSerifSC.ttf")
+    shutil.copyfile(FONTS / "NotoSerifSC.ttf", fonts / "NotoSerifSC.ttf")
     monkeypatch.setitem(font_module["bundle_fonts"].__globals__, "_font_source_dirs", lambda: [fonts])
 
     css, manifest = _bundle(tmp_path, font_module)
@@ -235,6 +236,41 @@ def test_real_uploaded_subset_exports_original_family_and_preserves_ir(font_modu
     assert "Bebas Neue" in families
     assert "Arial" in families
     assert not any(name.startswith(("User::", "Deck-")) for name in families)
+    with zipfile.ZipFile(tmp_path / "fonts.pptx") as deck:
+        assert b'font typeface="Bebas Neue"' in deck.read("ppt/presentation.xml")
+        assert len([name for name in deck.namelist() if name.endswith(".fntdata")]) == 1
+    # An earlier browser bundle must not outlive a withdrawn authorization.
+    _config(tmp_path, [upload], acknowledged=False)
+    _export(node_exporter, tmp_path, custom["delivery_family"])
+    with zipfile.ZipFile(tmp_path / "fonts.pptx") as deck:
+        assert not any(name.endswith(".fntdata") for name in deck.namelist())
+
+
+def test_pptx_does_not_embed_subsets_marked_restricted_or_outside_the_deck(
+    font_module, node_exporter, tmp_path,
+):
+    from fontTools.ttLib import TTFont
+
+    _, manifest = _bundle(tmp_path, font_module)
+    face = manifest["faces"][0]
+    path = tmp_path / face["path"]
+    with TTFont(path) as font:
+        font["OS/2"].fsType = 0x100
+        font.save(path)
+    face["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    (tmp_path / "assets/fonts/manifest.json").write_text(json.dumps(manifest))
+    _export(node_exporter, tmp_path, face["delivery_family"])
+    with zipfile.ZipFile(tmp_path / "fonts.pptx") as deck:
+        assert not any(name.endswith(".fntdata") for name in deck.namelist())
+    with TTFont(path) as font:
+        font["OS/2"].fsType = 0
+        font.save(tmp_path / "other.woff2")
+    face["path"] = "assets/fonts/../../other.woff2"
+    face["sha256"] = hashlib.sha256((tmp_path / "other.woff2").read_bytes()).hexdigest()
+    (tmp_path / "assets/fonts/manifest.json").write_text(json.dumps(manifest))
+    _export(node_exporter, tmp_path, face["delivery_family"])
+    with zipfile.ZipFile(tmp_path / "fonts.pptx") as deck:
+        assert not any(name.endswith(".fntdata") for name in deck.namelist())
 
 
 @pytest.mark.parametrize("family", ["User::corporate", "Deck-old-subset", " user::corporate ", "", None])
@@ -281,7 +317,7 @@ def test_standard_ppt_prefers_authorized_matching_face_in_configured_directory(f
     folder = tmp_path / "项目字体"
     folder.mkdir()
     source = folder / "正文.ttf"
-    shutil.copyfile(SUITE / "fonts/NotoSansSC.ttf", source)
+    shutil.copyfile(FONTS / "NotoSansSC.ttf", source)
     font = {
         "id": "body",
         "source_path": "项目字体/正文.ttf",
@@ -301,3 +337,106 @@ def test_standard_ppt_prefers_authorized_matching_face_in_configured_directory(f
     font_module["bundle_fonts"](tmp_path, ":root {--font-sans: 'Noto Sans SC'}", ["<p>季度报告</p>"])
     manifest = json.loads((tmp_path / "assets/fonts/manifest.json").read_text())
     assert any(face["source_path"] == font["source_path"] and face["user_authorized"] for face in manifest["faces"])
+
+
+@pytest.fixture
+def remote_title(tmp_path, monkeypatch):
+    """Simulate an isolated Runtime and an on-demand font using real OFL source bytes."""
+    from box_agent.assets import project_fonts
+
+    pytest.importorskip("brotli")
+    assets = tmp_path / "runtime/assets"
+    fonts = assets / "fonts"
+    fonts.mkdir(parents=True)
+    helper = shutil.copyfile(project_fonts.__file__, assets / "project_fonts.py")
+    shutil.copyfile(FONTS / "NotoSansSC.ttf", fonts / "NotoSansSC.ttf")
+    data = (FONTS / "BebasNeue-Regular.ttf").read_bytes()
+    url = "https://cdn.example.org/BebasNeue-Regular.ttf"
+    row = {"url": url, "aliases": ["测试标题"], "license": "OFL-1.1",
+           "sha256": hashlib.sha256(data).hexdigest()}
+    (fonts / "catalog.json").write_text(json.dumps({"fonts": {
+        "Bebas Neue": row, "Kalam": {**row, "url": "https://cdn.example.org/unrequested.ttf"},
+    }}))
+    monkeypatch.delenv("PPT_FONT_SOURCE_DIRS", raising=False)
+    monkeypatch.setenv("BOX_AGENT_PROJECT_FONTS", str(helper))
+    monkeypatch.setenv("BOX_AGENT_PYTHON", sys.executable)
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path / "profile"))
+    (tmp_path / "materials").mkdir()
+    _config(tmp_path, [], {"title": {"kind": "builtin", "family": "Bebas Neue"}})
+    return url, data
+
+
+def test_standard_ppt_downloads_only_used_face_and_embeds_real_subset(
+    font_module, node_exporter, remote_title, tmp_path, monkeypatch,
+):
+    import io
+    import struct
+    from fontTools.ttLib import TTFont
+
+    url, data = remote_title
+    calls = []
+    # A previous version of the installer may have left a font with the same name.
+    legacy = tmp_path / "old-home/.fonts/BebasNeue-Regular.ttf"
+    legacy.parent.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(legacy.parents[1]))
+    monkeypatch.setenv("USERPROFILE", str(legacy.parents[1]))
+    shutil.copyfile(FONTS / "Kalam-Regular.ttf", legacy)
+
+    def fetch(address, *, timeout):
+        calls.append(address)
+        result = io.BytesIO(data)
+        result.headers = {}
+        return result
+
+    monkeypatch.setattr("urllib.request.urlopen", fetch)
+    css, manifest = _bundle(tmp_path, font_module)
+    assert calls == [url]
+    assert manifest["token_families"]["--font-title"] == "Bebas Neue"
+    assert "https://" not in css
+    subset = next(face for face in manifest["faces"] if face["source_family"] == "Bebas Neue")
+    assert subset["license"] == "OFL-1.1" and not subset["user_authorized"]
+    assert subset["source"] == "BebasNeue-Regular.ttf"
+    assert font_module["validate_font_bundle"](tmp_path) == []
+    assert (tmp_path / subset["path"]).stat().st_size < len(data)
+    _bundle(tmp_path, font_module)
+    assert calls == [url]
+    assert "Bebas Neue" in _export(node_exporter, tmp_path, subset["delivery_family"])
+    with zipfile.ZipFile(tmp_path / "fonts.pptx") as deck:
+        presentation = ET.fromstring(deck.read("ppt/presentation.xml"))
+        assert presentation.get("embedTrueTypeFonts") == "1"
+        fonts = presentation.findall(".//{*}embeddedFont")
+        assert [font.find("{*}font").get("typeface") for font in fonts] == ["Bebas Neue"]
+        relationship = next(iter(fonts[0].find("{*}regular").attrib.values()))
+        rels = ET.fromstring(deck.read("ppt/_rels/presentation.xml.rels"))
+        target, = [rel.get("Target") for rel in rels if rel.get("Id") == relationship
+                   and rel.get("Type").endswith("/font")]
+        assert b'application/x-fontdata' in deck.read("[Content_Types].xml")
+        eot = deck.read("ppt/" + target)
+        size, ttf_size, version = struct.unpack_from("<III", eot)
+        assert size == len(eot) and version == 0x20001 and eot[34:36] == b"LP"
+        with TTFont(io.BytesIO(eot[-ttf_size:])) as font:
+            assert font["name"].getBestFamilyName() == "Bebas Neue"
+            assert ord("C") in font.getBestCmap()
+            assert ttf_size < len(data)
+
+
+def test_standard_ppt_uses_offline_chinese_when_cdn_is_unavailable(
+    font_module, remote_title, tmp_path, monkeypatch,
+):
+    def offline(*args, **kwargs):
+        raise TimeoutError
+
+    monkeypatch.setattr("urllib.request.urlopen", offline)
+    _, manifest = _bundle(tmp_path, font_module)
+    assert manifest["token_families"]["--font-title"] == "Noto Sans SC"
+    assert any("Bebas Neue" in warning for warning in manifest["font_warnings"])
+    assert font_module["validate_font_bundle"](tmp_path) == []
+    assert not list((tmp_path / "profile").rglob("*.ttf"))
+
+
+def test_standard_uses_chinese_aliases_in_css_and_role_config(font_module, remote_title, tmp_path):
+    _config(tmp_path, [], {"title": {"kind": "builtin", "family": "测试标题"}})
+    _, roles = font_module["_load_custom_config"](tmp_path)
+    assert roles["--font-title"] == "Bebas Neue"
+    tokens = font_module["_active_tokens"](':root {--font-title: "测试标题";}', ["<h1>Title</h1>"])
+    assert tokens["--font-title"] == "Bebas Neue"

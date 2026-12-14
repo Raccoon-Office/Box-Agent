@@ -75,6 +75,6 @@ python "<SKILL_ROOT>/scripts/dsl.py" preview "<DECK_DIR>/presentation.pptx"
 
 ## 运行环境
 
-桌面端使用宿主 Python、Node.js 和随包安装的锁定依赖。字体位于 `assets/fonts/`，默认使用 Noto Sans CJK SC。`dsl.py preview` 调用宿主提供的 LibreOffice 和 Poppler，从回渲 PDF 核对实际文字，再生成供看图的页面。PPTX 不嵌入字体；在其他电脑上编辑时可安装同一字体，或改用目标电脑已有字体后重新看图。
+桌面端使用宿主 Python、Node.js 和随包安装的锁定依赖。默认使用 Runtime 提供的 Noto Sans CJK SC。项目已有字体和正文、标题配置时优先采用，XML 显式指定的字体保留原名。`dsl.py preview` 调用宿主提供的 LibreOffice 和 Poppler，从回渲 PDF 核对实际文字，再生成供看图的页面。PPTX 不嵌入字体；在其他电脑上编辑时可安装同一字体，或改用目标电脑已有字体后重新看图。
 
 文字抽取优先使用 `pdftotext -raw`；宿主仅提供图片转换器时，使用客户端已有的 `pdfplumber` 0.11.x 公共文字流接口，按文字方向分别读取，避免把不同对象的数字拼接。已验证 0.11.9、0.11.10；缺少该库时以 `pypdf` 严格抽取并在报告中记录实际抽取器和版本。库不在每题运行时安装，缺字与数值变化仍按原规则阻止通过。

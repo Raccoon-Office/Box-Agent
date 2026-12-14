@@ -130,7 +130,7 @@ python "<SKILL_ROOT>/scripts/deck.py" review-prep "$DECK_DIR" --expected <总页
 python "<SKILL_ROOT>/scripts/render.py" --batch "$DECK_DIR" --pages 2,7
 ```
 
-不要用 `| tail` 或后接 `echo` 覆盖渲染退出码，也不要原样重复渲染未修复的质量失败页。导出成功后，按 stdout JSON 的精确 `output` 路径检查文件；不要执行 `ls "$DECK_DIR/*.pptx"`（星号被引用不会展开）并因此重导出。导出失败不能自行把用户要求的 PPTX 改称 HTML 已交付。字体 manifest 的源字体映射用于 PPTX 文本；接收机器仍需安装源字体，浏览器 WOFF2 并未嵌入 PPTX。
+不要用 `| tail` 或后接 `echo` 覆盖渲染退出码，也不要原样重复渲染未修复的质量失败页。导出成功后，按 stdout JSON 的精确 `output` 路径检查文件；不要执行 `ls "$DECK_DIR/*.pptx"`（星号被引用不会展开）并因此重导出。导出失败不能自行把用户要求的 PPTX 改称 HTML 已交付。标准 PPTX 保留源字体名，自动嵌入实际使用且允许嵌入的 TrueType 字体子集。首次使用按需字体时需联网，下载失败时用随包中文字体。未嵌入的字体和编辑新增的字符仍可能依赖接收端字体。
 
 
 ## Artifact delivery boundary

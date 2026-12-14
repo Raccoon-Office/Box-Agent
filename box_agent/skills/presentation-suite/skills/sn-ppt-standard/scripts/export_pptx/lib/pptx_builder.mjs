@@ -2077,17 +2077,17 @@ function sourceFontFamily(cssValue, mapping) {
 function readSourceFontFamilies(deckDir) {
   const mapping = new Map();
   const path = resolve(deckDir, 'assets/fonts/manifest.json');
-  if (!existsSync(path)) return mapping;
+  if (!existsSync(path)) return { mapping };
   let manifest;
   try {
     manifest = JSON.parse(readFileSync(path, 'utf-8'));
   } catch (error) {
     console.error(`[WARN] 无法读取 PPTX 字体映射: ${error.message}`);
-    return mapping;
+    return { mapping };
   }
   if (!manifest || !Array.isArray(manifest.faces)) {
     console.error('[WARN] Invalid source font manifest; using CSS font fallbacks');
-    return mapping;
+    return { mapping };
   }
   for (const face of manifest.faces || []) {
     if (!face || typeof face.delivery_family !== 'string' || !face.delivery_family.trim()) {
@@ -2103,7 +2103,9 @@ function readSourceFontFamilies(deckDir) {
     }
     mapping.set(face.delivery_family, family);
   }
-  return mapping;
+  const hasSubsets = manifest.faces.some(face =>
+    face?.path && mapping.has(face.delivery_family) && (face.license === 'OFL-1.1' || face.user_authorized));
+  return { mapping, hasSubsets };
 }
 
 // Browser subsets use private family names. Restore source families in a copy
@@ -2128,7 +2130,7 @@ function withSourceFontFamilies(value, mapping) {
  */
 export async function buildPptx(pages, deckDir, outputPath) {
   const pptx = new PptxGenJS();
-  const sourceFontFamilies = readSourceFontFamilies(deckDir);
+  const { mapping: sourceFontFamilies, hasSubsets } = readSourceFontFamilies(deckDir);
   const exportPages = pages.map(page => page.ir
     ? { ...page, ir: withSourceFontFamilies(page.ir, sourceFontFamilies) } : page);
 
@@ -2204,6 +2206,14 @@ export async function buildPptx(pages, deckDir, outputPath) {
     await postprocessPptx(outputPath, [_currentGradientHandler]);
   }
   _currentGradientHandler = null;
+  if (hasSubsets) {
+    const { execFileSync } = await import('node:child_process');
+    const python = process.env.BOX_AGENT_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+    const script = fileURLToPath(new URL('./embed_fonts.py', import.meta.url));
+    execFileSync(python, [script, deckDir, outputPath], {
+      windowsHide: true, timeout: 60000, stdio: ['ignore', 'inherit', 'inherit'],
+    });
+  }
 
   return { successCount, failCount, totalPages: pages.length, failures };
 }

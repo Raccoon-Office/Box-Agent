@@ -68,11 +68,25 @@ def test_provenance_covers_every_file_and_records_integration_changes():
 
 
 def test_fonts_and_exporter_imports_remain_resolvable():
-    assert len(list((SUITE / "fonts").glob("*.ttf"))) == 45
-    assert (SUITE / "fonts/OFL-1.1.txt").is_file()
+    fonts = REPO / "box_agent/assets/fonts"
+    assert len(list(fonts.glob("*.ttf"))) == 36
+    catalog = json.loads((fonts / "catalog.json").read_text())["fonts"]
+    assert set(catalog) == {"LXGW WenKai", "Long Cang", "Zhi Mang Xing", "Smiley Sans",
+                            "ZCOOL QingKe HuangYou", "ZCOOL XiaoWei", "Ma Shan Zheng",
+                            "Liu Jian Mao Cao", "ZCOOL KuaiLe"}
+    assert (fonts / "Xiaolai-Regular.ttf").is_file()
+    assert (fonts / "OFL-1.1.txt").is_file()
+    assert not (SUITE / "fonts").exists()
     assert (SUITE / "THIRD_PARTY_NOTICES.md").is_file()
     font_helper = runpy.run_path(str(SUITE / "skills/sn-ppt-standard/scripts/font_bundle.py"))
-    assert SUITE / "fonts" in font_helper["_font_source_dirs"]()
+    assert fonts in font_helper["_font_source_dirs"]()
+    for family, face in catalog.items():
+        assert face["url"].startswith("https://sta-volc.xiaohuanxiong.com/office-agent/agent-resources/fonts/")
+        name = face["url"].rsplit("/", 1)[1]
+        assert not (fonts / name).exists()
+        assert all(name in item.source_names for item in font_helper["FAMILY_FACES"][family])
+        assert face["license"] == font_helper["FONT_LICENSES"][family]["license"] == "OFL-1.1"
+        assert re.fullmatch("[0-9a-f]{64}", face["sha256"])
     exporter = SUITE / "skills/sn-ppt-standard/scripts/export_pptx"
     assert (exporter / "package-lock.json").is_file()
     for module in exporter.rglob("*.mjs"):
@@ -182,6 +196,7 @@ def source_repo(tmp_path, monkeypatch):
     monkeypatch.setitem(sync.__globals__, "_image_inspection_question_overlay", lambda _, data: data)
     monkeypatch.setitem(sync.__globals__, "_windows_compat_overlay", lambda _, data: data)
     monkeypatch.setitem(sync.__globals__, "_canvas_dimensions_overlay", lambda _, data: data)
+    monkeypatch.setitem(sync.__globals__, "_runtime_fonts_overlay", lambda _, data: data)
     repo = tmp_path / "upstream"
     repo.mkdir()
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
@@ -214,12 +229,35 @@ def test_sync_uses_pinned_tracked_content_and_repeats_without_local_state(source
     assert "Original upstream body" in (destination / "skills/sn-ppt-entry/SKILL.md").read_text()
     assert not (destination / "skills/sn-ppt-entry/local.env").exists()
     assert not (destination / "skills/sn-ppt-web").exists()
+    assert not (destination / "fonts").exists()
     assert (destination / "skills/sn-ppt-standard/requirements.txt").is_file()
     for relative in ("LICENSE", "NOTICE", "licenses/LICENSE-d3"):
         path = f"skills/sn-ppt-standard/assets/licenses/echarts-5.5.0/{relative}"
         record = first["files"][path]
         assert record["source_url"].endswith(f"/5.5.0/{relative}")
         assert (destination / path).read_bytes() == (REPO / record["input_path"]).read_text(encoding="utf-8").encode("utf-8")
+
+
+def test_refresh_removes_only_fonts_that_already_moved_to_runtime(tmp_path):
+    namespace = runpy.run_path(str(REPO / "scripts/sync_presentation_suite.py"))
+    refresh = namespace["refresh_host_overlays"]
+    source = json.loads((SUITE / "source.json").read_text())
+    source["overlays"] = source["overlays"][:-1]
+    relative = "fonts/OFL-1.1.txt"
+    original = (REPO / "box_agent/assets" / relative).read_bytes()
+    file = tmp_path / relative
+    file.parent.mkdir()
+    for content in (b"unmigrated", original):
+        source["files"] = {relative: {"sha256": hashlib.sha256(content).hexdigest()}}
+        (tmp_path / "source.json").write_text(json.dumps(source))
+        file.write_bytes(content)
+        if content != original:
+            with pytest.raises(ValueError, match="Missing matching runtime font"):
+                refresh(tmp_path)
+            assert file.read_bytes() == content
+    updated = refresh(tmp_path)
+    assert relative not in updated["files"] and not file.exists()
+    assert refresh(tmp_path) == updated
 
 
 def test_modified_license_input_preserves_previous_generated_bundle(source_repo, tmp_path, monkeypatch):

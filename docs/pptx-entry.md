@@ -95,16 +95,60 @@ provider 参数映射；单独配置的视觉 client 保留自身 provider 和�
 制作时优先读项目已有的 fonts 目录。要使用项目内的其他目录，可以在
 materials/font-config.json 里加 font_dir，例如 "font_dir": "资料/字体"。
 缺少合适的字体时用小浣熊随包的简体中文字体。普通图表和视频渲染直接读原始文件。
-交付的 HTML 和快速 PPTX 可以携带获准分发的字体。项目字体的分发沿用已有的
-license_acknowledged、字体来源和角色配置。标准 PPTX 继续记录字体族名，标准 HTML
-预览使用同一份已选字体。
+交付的 HTML、快速 PPTX 和标准 PPTX 均可携带获准分发的字体。项目字体的分发沿用已有的
+license_acknowledged、字体来源和角色配置。
+
+### Runtime 字体和按需下载
+
+标准 PPT 的 36 个离线字体文件在 `box_agent/assets/fonts/`，PPT DSL 的两个 Noto Sans CJK SC
+字重在 `cjk/`，Canvas 的 54 个字体文件在 `canvas/`。打包后目录为 Runtime 下的
+`assets/fonts/`，可离线使用。Skill 独立更新时，通过 `BOX_AGENT_PROJECT_FONTS` 找到
+宿主提供的解析脚本。项目指定的字体优先。DSL 中显式写入的 `fontFamily` 保持原名，
+未指定字体的正文和标题采用项目角色配置，默认使用 Noto Sans CJK SC。
+
+小赖字体、Noto Sans SC 和 Noto Serif SC 随包提供。霞鹜文楷、龙藏体、志莽行书、得意黑、
+站酷庆科黄油体、站酷小薇体、马善政、流江毛笔草体和站酷快乐体首次使用时从 CDN 下载。
+
+按字体族名查找时先查本地文件，缺少时才读同目录的 `catalog.json`。现有字体无需登记。
+新字体可用真实的 HTTPS 字体文件地址替换下面的示例。多个字重按样式和字重就近选择，
+每个条目可附加 `sha256` 校验下载内容。
+
+```json
+{
+  "fonts": {
+    "Example Sans": "https://cdn.example.org/fonts/ExampleSans-Regular.ttf",
+    "Example Serif": [
+      {"weight": 400, "style": "normal", "url": "https://cdn.example.org/fonts/ExampleSerif-Regular.otf"},
+      {"weight": 700, "style": "normal", "url": "https://cdn.example.org/fonts/ExampleSerif-Bold.otf"}
+    ]
+  }
+}
+```
+
+命中配置后，按地址和可选校验值复用 `$BOX_AGENT_HOME/cache/fonts/` 中的文件
+（默认 `~/.box-agent/cache/fonts/`）。首次使用才下载，单个文件最多 64 MiB，连接和
+读取超时为 8 秒。下载失败时继续使用离线字体。项目配置和文档内容不能指定下载地址。
+条目可用 aliases 列出中文名。CDN 字体默认只用于渲染。允许随交付文件分发的 OFL 字体
+需同时声明 "license": "OFL-1.1" 和原始文件的 sha256。标准 PPT 还要求字体在自己的
+字体及许可清单中。
+
+Skill 可运行 `"$BOX_AGENT_PYTHON" "$BOX_AGENT_PROJECT_FONTS" --family "字体族名" --exact`。
+成功时直接使用返回的文件路径。退出码 1 表示没有匹配的可用字体或配置，此时才按需从
+可信官方来源尝试获取获准使用的字体，放到项目字体目录后重试。退出码 3 表示已有配置但
+本次不可用，此时去掉 `--exact` 和 `--family` 取离线默认值，无需再找下载地址。
+
+### 标准 PPT 的字体子集
+
+标准 PPT 按演示文字裁剪字体。HTML 预览使用 WOFF2，PPTX 导出时按幻灯片和图表实际使用的
+字体名，复用这些子集生成 PowerPoint 的嵌入字体文件。可变字体按使用的常规、粗体等样式
+转为固定字重。内嵌仅支持允许编辑和裁剪的 TrueType 字体。未授权、限制嵌入、没有可用子集
+或不支持的字体仍可能依赖接收端的本地字体。后续新增的字符可能需要重新导出。
+
+上传字体的 `User::<id>` 只作内部注册标识，`Deck-*` 用于 HTML 字体子集。PPTX 从原始
+字体文件的名称表读取真实字体族名（优先 name 16，再取 name 1），不使用配置显示名
+或文件名。上传字体需要在项目配置中确认授权，且字体来源和校验值必须与生成子集时一致。
 
 ## 更新设计模块
-
-上传字体的 `User::<id>` 只作内部注册标识，`Deck-*` 继续用于 HTML 字体子集；PPTX 从原始
-字体文件的 name table 读取真实字体族名（优先 name 16，再取 name 1），不使用配置显示名
-或文件名。字体许可确认、路径边界和原文件 hash 校验保持原有要求。PPTX 保留字体名，
-不因此嵌入字体或保证其他电脑已安装该字体。
 
 旧任务若在字体 manifest 中写入了 `User::`、`Deck-*` 或无效的 `source_family`，需从
 原字体重新运行 `font_bundle.py` 的 bundle 流程再导出；不靠改写 HTML 别名修复。

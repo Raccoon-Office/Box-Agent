@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import re
 import shutil
+import subprocess
+import sys
 
 import pytest
 
@@ -45,6 +47,145 @@ def test_default_is_packaged_font_and_no_workspace_font_directory_is_created(tmp
     chosen = project_fonts.font_path(tmp_path)
     assert chosen == project_fonts.bundled_font_dir() / "NotoSansSC.ttf"
     assert not (tmp_path / "fonts").exists()
+
+
+def test_runtime_faces_are_found_without_reading_the_catalog(tmp_path, monkeypatch):
+    def unexpected(*args):
+        pytest.fail("local fonts should not need a catalog or network")
+
+    monkeypatch.setattr(project_fonts, "_catalog_face", unexpected)
+    fonts = project_fonts.bundled_font_dir()
+    for family, weight, path in (
+        ("Noto Sans CJK SC", 700, "cjk/NotoSansCJKsc-Bold.otf"),
+        ("Arsenal SC", 400, "canvas/ArsenalSC-Regular.ttf"),
+        ("Noto Serif SC", 400, "NotoSerifSC.ttf"),
+    ):
+        assert project_fonts.font_path(tmp_path, family=family, weight=weight, exact=True) == fonts / path
+    selected = _project_font(tmp_path)
+    assert project_fonts.font_path(tmp_path, family="Noto Sans SC") == selected
+
+
+@pytest.fixture
+def catalog(tmp_path, monkeypatch):
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    fonts = project_fonts.bundled_font_dir()
+    shutil.copy(fonts / "NotoSansSC.ttf", runtime)
+    data = (fonts / "canvas/ArsenalSC-Regular.ttf").read_bytes()
+    url = "https://cdn.example.org/fonts/ArsenalSC.ttf"
+    catalog = {"fonts": {"Arsenal SC": [
+        {"weight": 700, "url": "https://cdn.example.org/bold.ttf"},
+        {"weight": 400, "url": url, "sha256": hashlib.sha256(data).hexdigest()},
+    ]}}
+    (runtime / "catalog.json").write_text(json.dumps(catalog))
+    monkeypatch.setattr(project_fonts, "bundled_font_dir", lambda: runtime)
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path / "home"))
+    return runtime, url, data
+
+
+def _response(data):
+    response = io.BytesIO(data)
+    response.headers = {"Content-Length": str(len(data))}
+    return response
+
+
+def test_catalog_downloads_only_requested_face_and_reuses_cache(tmp_path, catalog, monkeypatch):
+    runtime, url, data = catalog
+    calls = []
+
+    def fetch(address, *, timeout):
+        calls.append(address)
+        assert 0 < timeout <= 10
+        return _response(data)
+
+    monkeypatch.setattr(project_fonts, "urlopen", fetch)
+    assert project_fonts.font_path(tmp_path, family="Absent", exact=True) is None
+    assert project_fonts.font_path(tmp_path, family="Arsenal SC", portable=True) == runtime / "NotoSansSC.ttf"
+    assert not calls
+    path = project_fonts.font_path(tmp_path, family="arsenal sc")
+    assert path.is_relative_to(tmp_path / "home/cache/fonts")
+    assert path.read_bytes() == data
+    assert project_fonts.font_path(tmp_path / "other", family="Arsenal SC") == path
+    assert calls == [url]
+    assert sorted(p.name for p in runtime.iterdir()) == ["NotoSansSC.ttf", "catalog.json"]
+    assert not (tmp_path / "fonts").exists()
+
+
+def test_licensed_cdn_subset_resolves_alias_and_keeps_notice(tmp_path, catalog, monkeypatch):
+    pytest.importorskip("fontTools")
+    runtime, url, data = catalog
+    notice = "Test license notice"
+    (runtime / "OFL-1.1.txt").write_text(notice)
+    config = {"fonts": {"Arsenal": {"url": url, "aliases": ["Arsenal SC", "测试字体"],
+                                    "license": "OFL-1.1", "sha256": hashlib.sha256(data).hexdigest()}}}
+    (runtime / "catalog.json").write_text(json.dumps(config))
+    calls = []
+
+    def fetch(address, *, timeout):
+        calls.append(address)
+        return _response(data)
+
+    monkeypatch.setattr(project_fonts, "urlopen", fetch)
+    path = project_fonts.font_path(tmp_path, family="测试字体", exact=True, portable=True)
+    assert path and path.read_bytes() == data
+    assert project_fonts.font_path(tmp_path, family="Arsenal", exact=True) == path
+    assert notice in project_fonts.web_css(path, text="Demo")
+    assert calls == [url]
+
+
+def test_skill_can_distinguish_a_catalog_miss_from_an_unavailable_face(tmp_path):
+    script = shutil.copy(project_fonts.__file__, tmp_path)
+    fonts = tmp_path / "fonts"
+    fonts.mkdir()
+    (fonts / "catalog.json").write_text(json.dumps({"fonts": {"Unavailable": "file:///invalid"}}))
+    for family, code in (("Missing", 1), ("Unavailable", 3)):
+        result = subprocess.run([sys.executable, script, "--project", str(tmp_path / "deck"),
+                                 "--family", family, "--exact"], capture_output=True, text=True)
+        assert result.returncode == code and not result.stdout
+
+
+@pytest.mark.parametrize("relative,notice", [
+    ("canvas/ArsenalSC-Regular.ttf", "canvas/ArsenalSC-OFL.txt"),
+    ("canvas/InstrumentSerif-Regular.ttf", "OFL-1.1.txt"),
+    ("cjk/NotoSansCJKsc-Regular.otf", "cjk/LICENSE"),
+])
+def test_portable_css_retains_the_runtime_font_notice(relative, notice):
+    pytest.importorskip("fontTools")
+    fonts = project_fonts.bundled_font_dir()
+    css = project_fonts.web_css(fonts / relative, text="Demo")
+    assert (fonts / notice).read_text(encoding="utf-8").strip() in css
+
+
+@pytest.mark.parametrize("failure", [
+    "offline", "wrong hash", "unknown font", "truncated", "bad tables", "wrong family", "untrusted url", "invalid catalog",
+])
+def test_unavailable_cdn_keeps_offline_rendering_and_no_partial_font(tmp_path, catalog, monkeypatch, failure):
+    runtime, url, data = catalog
+    config = runtime / "catalog.json"
+    if failure == "invalid catalog":
+        config.write_text("{")
+    if failure == "untrusted url":
+        config.write_text(config.read_text().replace("https://", "file:///"))
+    if failure in {"unknown font", "truncated", "bad tables", "wrong family"}:
+        config.write_text(json.dumps({"fonts": {"Arsenal SC": url}}))
+
+    def fetch(address, *, timeout):
+        assert address == url
+        if failure == "offline":
+            raise TimeoutError
+        if failure == "truncated":
+            response = _response(data[:len(data) // 2])
+            response.headers["Content-Length"] = str(len(data))
+            return response
+        if failure == "bad tables":
+            return _response(data[:24])
+        if failure == "wrong family":
+            return _response((runtime / "NotoSansSC.ttf").read_bytes())
+        return _response(b"not a font" if failure == "unknown font" else data + b"?")
+
+    monkeypatch.setattr(project_fonts, "urlopen", fetch)
+    assert project_fonts.font_path(tmp_path, family="Arsenal SC") == runtime / "NotoSansSC.ttf"
+    assert not [p for p in (tmp_path / "home").rglob("*") if p.is_file()]
 
 
 def test_directory_outside_project_is_rejected(tmp_path):

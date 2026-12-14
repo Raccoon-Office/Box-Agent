@@ -1,239 +1,9 @@
 {
   "files": {
     "THIRD_PARTY_NOTICES.md": {
-      "sha256": "d85e13753947f8c9feeab80d9832ca35c8a56d84df09d529cf751890b5f0894a",
+      "sha256": "59860af9014be10617a423113625354c2c75e81acc7869d96de812ea155a9b91",
       "source_path": "webui/THIRD_PARTY_NOTICES.md",
       "source_sha256": "2d03bab5d79892eb43175bc7f33f2d752785a61b33e61e9191668e5db8821e24"
-    },
-    "fonts/ArchitectsDaughter-Regular.ttf": {
-      "sha256": "6159718a08898e34bc1cb7354086141a5f9a70b73e54dbec27ead0d59a697359",
-      "source_path": "webui/bundled/fonts/ArchitectsDaughter-Regular.ttf",
-      "source_sha256": "6159718a08898e34bc1cb7354086141a5f9a70b73e54dbec27ead0d59a697359"
-    },
-    "fonts/Archivo.ttf": {
-      "sha256": "0e094a7d3c7c4c25cf1310c4b30014f1dae9332220b1c2c88f4fa996f0b05053",
-      "source_path": "webui/bundled/fonts/Archivo.ttf",
-      "source_sha256": "0e094a7d3c7c4c25cf1310c4b30014f1dae9332220b1c2c88f4fa996f0b05053"
-    },
-    "fonts/BarlowCondensed-Bold.ttf": {
-      "sha256": "e476562ec9c1e16cf16475895b511f08c804f438cc9a9f80a44ea50a0eeb5b65",
-      "source_path": "webui/bundled/fonts/BarlowCondensed-Bold.ttf",
-      "source_sha256": "e476562ec9c1e16cf16475895b511f08c804f438cc9a9f80a44ea50a0eeb5b65"
-    },
-    "fonts/BarlowCondensed-Regular.ttf": {
-      "sha256": "583cec5da3b84bc4dc7c9c72e2a565c94d34e431518b19d7e250b7830ad5f996",
-      "source_path": "webui/bundled/fonts/BarlowCondensed-Regular.ttf",
-      "source_sha256": "583cec5da3b84bc4dc7c9c72e2a565c94d34e431518b19d7e250b7830ad5f996"
-    },
-    "fonts/BarlowCondensed-SemiBold.ttf": {
-      "sha256": "7b619d14bc2327509a9ef32b0890f709626f7ecc9ff61191c2a4314c5499d2d9",
-      "source_path": "webui/bundled/fonts/BarlowCondensed-SemiBold.ttf",
-      "source_sha256": "7b619d14bc2327509a9ef32b0890f709626f7ecc9ff61191c2a4314c5499d2d9"
-    },
-    "fonts/BebasNeue-Regular.ttf": {
-      "sha256": "08e4623805102d819f58601e46e345648846075e363b2ceb23313c2d1c83ec73",
-      "source_path": "webui/bundled/fonts/BebasNeue-Regular.ttf",
-      "source_sha256": "08e4623805102d819f58601e46e345648846075e363b2ceb23313c2d1c83ec73"
-    },
-    "fonts/Bungee-Regular.ttf": {
-      "sha256": "c4f5361ce120af3e6b9156d0bf379fa19cda2ea0cd18ac01fd99596c6bf66e3f",
-      "source_path": "webui/bundled/fonts/Bungee-Regular.ttf",
-      "source_sha256": "c4f5361ce120af3e6b9156d0bf379fa19cda2ea0cd18ac01fd99596c6bf66e3f"
-    },
-    "fonts/Caveat.ttf": {
-      "sha256": "0bdb6b660482d31531b3945849fba5916b3ef8695da7024a9e6b9ee3c4157988",
-      "source_path": "webui/bundled/fonts/Caveat.ttf",
-      "source_sha256": "0bdb6b660482d31531b3945849fba5916b3ef8695da7024a9e6b9ee3c4157988"
-    },
-    "fonts/CormorantGaramond.ttf": {
-      "sha256": "b20b7d9626dd956b2c5e558692ad328b1f19e3275e2782db4fa07670d83f35e0",
-      "source_path": "webui/bundled/fonts/CormorantGaramond.ttf",
-      "source_sha256": "b20b7d9626dd956b2c5e558692ad328b1f19e3275e2782db4fa07670d83f35e0"
-    },
-    "fonts/DMSans.ttf": {
-      "sha256": "8cd08d97e89c24d0aa92edd2f0f4c8ee6195eee9b7c9f154865a58b02f0c1c0d",
-      "source_path": "webui/bundled/fonts/DMSans.ttf",
-      "source_sha256": "8cd08d97e89c24d0aa92edd2f0f4c8ee6195eee9b7c9f154865a58b02f0c1c0d"
-    },
-    "fonts/DancingScript.ttf": {
-      "sha256": "21808625578fe8d8cd10cb684be546dca077b27cd03a53a2f1ec11dc743c924c",
-      "source_path": "webui/bundled/fonts/DancingScript.ttf",
-      "source_sha256": "21808625578fe8d8cd10cb684be546dca077b27cd03a53a2f1ec11dc743c924c"
-    },
-    "fonts/Fraunces.ttf": {
-      "sha256": "177ff6c0f14e5550a3c624247cd1189611d4eb65d000b14944c63d967958abbb",
-      "source_path": "webui/bundled/fonts/Fraunces.ttf",
-      "source_sha256": "177ff6c0f14e5550a3c624247cd1189611d4eb65d000b14944c63d967958abbb"
-    },
-    "fonts/IBMPlexMono-Regular.ttf": {
-      "sha256": "df73e3be25c174d25da4077468c9f70f65ac5b3f171642ccae11040a38d9230b",
-      "source_path": "webui/bundled/fonts/IBMPlexMono-Regular.ttf",
-      "source_sha256": "df73e3be25c174d25da4077468c9f70f65ac5b3f171642ccae11040a38d9230b"
-    },
-    "fonts/IBMPlexMono-SemiBold.ttf": {
-      "sha256": "b77df64bf155780988af10211d38bc74a688df7a779fe4f1442c3d464eb3cf76",
-      "source_path": "webui/bundled/fonts/IBMPlexMono-SemiBold.ttf",
-      "source_sha256": "b77df64bf155780988af10211d38bc74a688df7a779fe4f1442c3d464eb3cf76"
-    },
-    "fonts/IBMPlexSans_1.ttf": {
-      "sha256": "6f7a8c4219e021ff7c9131bc5f1f7af97bcd1436a59578d444a8cb92e9791742",
-      "source_path": "webui/bundled/fonts/IBMPlexSans_1.ttf",
-      "source_sha256": "6f7a8c4219e021ff7c9131bc5f1f7af97bcd1436a59578d444a8cb92e9791742"
-    },
-    "fonts/IBMPlexSans_2.ttf": {
-      "sha256": "6dbe082463cf749cfa057d45c3048c90f4df031496498e5b5bdfd0b6babb9d16",
-      "source_path": "webui/bundled/fonts/IBMPlexSans_2.ttf",
-      "source_sha256": "6dbe082463cf749cfa057d45c3048c90f4df031496498e5b5bdfd0b6babb9d16"
-    },
-    "fonts/IndieFlower-Regular.ttf": {
-      "sha256": "ccc94b22b156e9c5dfe50fd051f01b097600b252c24473e624bb43a143140a94",
-      "source_path": "webui/bundled/fonts/IndieFlower-Regular.ttf",
-      "source_sha256": "ccc94b22b156e9c5dfe50fd051f01b097600b252c24473e624bb43a143140a94"
-    },
-    "fonts/Kalam-Bold.ttf": {
-      "sha256": "2f6576601db015d4f6c08678120277fc8510b98c06e932ce7a6a9cbff4cbdded",
-      "source_path": "webui/bundled/fonts/Kalam-Bold.ttf",
-      "source_sha256": "2f6576601db015d4f6c08678120277fc8510b98c06e932ce7a6a9cbff4cbdded"
-    },
-    "fonts/Kalam-Regular.ttf": {
-      "sha256": "57cecb63d4608019371954274ae1d8c397764debd5b19d4a33c1efa4dc923c0b",
-      "source_path": "webui/bundled/fonts/Kalam-Regular.ttf",
-      "source_sha256": "57cecb63d4608019371954274ae1d8c397764debd5b19d4a33c1efa4dc923c0b"
-    },
-    "fonts/LXGWWenKai-Regular.ttf": {
-      "sha256": "ea47ec17d0f3d0ed1e6d9c51d6146402d4d1e2f0ff397a90765aaaa0ddd382fb",
-      "source_path": "webui/bundled/fonts/LXGWWenKai-Regular.ttf",
-      "source_sha256": "ea47ec17d0f3d0ed1e6d9c51d6146402d4d1e2f0ff397a90765aaaa0ddd382fb"
-    },
-    "fonts/LeagueGothic.ttf": {
-      "sha256": "3b0e998c9a0034222394ffecdd383e6948259ad037b95555b139a217629ce1d0",
-      "source_path": "webui/bundled/fonts/LeagueGothic.ttf",
-      "source_sha256": "3b0e998c9a0034222394ffecdd383e6948259ad037b95555b139a217629ce1d0"
-    },
-    "fonts/LiuJianMaoCao-Regular.ttf": {
-      "sha256": "cab396b91a5b7c0b4005a35891180d06e6751f5ac261fe680aec65c1ae209033",
-      "source_path": "webui/bundled/fonts/LiuJianMaoCao-Regular.ttf",
-      "source_sha256": "cab396b91a5b7c0b4005a35891180d06e6751f5ac261fe680aec65c1ae209033"
-    },
-    "fonts/LongCang-Regular.ttf": {
-      "sha256": "e5bf2c3f24ef2327c6f136d8f73e2f9dfdf44896fdbeb35a9515f44777bb91bc",
-      "source_path": "webui/bundled/fonts/LongCang-Regular.ttf",
-      "source_sha256": "e5bf2c3f24ef2327c6f136d8f73e2f9dfdf44896fdbeb35a9515f44777bb91bc"
-    },
-    "fonts/MaShanZheng-Regular.ttf": {
-      "sha256": "b844c59bf20bf530e41c20d6ff12b383b23a2e553b9b68cc89f070869213155d",
-      "source_path": "webui/bundled/fonts/MaShanZheng-Regular.ttf",
-      "source_sha256": "b844c59bf20bf530e41c20d6ff12b383b23a2e553b9b68cc89f070869213155d"
-    },
-    "fonts/Manrope.ttf": {
-      "sha256": "d0639be45d0af36e798172419d7bd173c4bd4f29e2b76cbb69db1d11bf8b0a40",
-      "source_path": "webui/bundled/fonts/Manrope.ttf",
-      "source_sha256": "d0639be45d0af36e798172419d7bd173c4bd4f29e2b76cbb69db1d11bf8b0a40"
-    },
-    "fonts/Montserrat.ttf": {
-      "sha256": "0f7b311b2f3279e4eef9b2f968bcdbab6e28f4daeb1f049f4f278a902bcd82f7",
-      "source_path": "webui/bundled/fonts/Montserrat.ttf",
-      "source_sha256": "0f7b311b2f3279e4eef9b2f968bcdbab6e28f4daeb1f049f4f278a902bcd82f7"
-    },
-    "fonts/NotoSansSC.ttf": {
-      "sha256": "a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da",
-      "source_path": "webui/bundled/fonts/NotoSansSC.ttf",
-      "source_sha256": "a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da"
-    },
-    "fonts/NotoSerifSC.ttf": {
-      "sha256": "050080d9255a86808f2945bffac582b31ef32bc36411ce29563b4961670c66f9",
-      "source_path": "webui/bundled/fonts/NotoSerifSC.ttf",
-      "source_sha256": "050080d9255a86808f2945bffac582b31ef32bc36411ce29563b4961670c66f9"
-    },
-    "fonts/OFL-1.1.txt": {
-      "sha256": "66124daea07cb08ada8f37fccbb7745536389efc9ae3197503ab03a702c353e5",
-      "source_path": "webui/bundled/fonts/OFL-1.1.txt",
-      "source_sha256": "66124daea07cb08ada8f37fccbb7745536389efc9ae3197503ab03a702c353e5"
-    },
-    "fonts/Oswald.ttf": {
-      "sha256": "5b38c246e255a12f5712d640d56bcced0472466fc68983d2d0410ec0457c2817",
-      "source_path": "webui/bundled/fonts/Oswald.ttf",
-      "source_sha256": "5b38c246e255a12f5712d640d56bcced0472466fc68983d2d0410ec0457c2817"
-    },
-    "fonts/PatrickHand-Regular.ttf": {
-      "sha256": "0f173b3e6cb6d1af25babf7f0057c5ac4ee11f9992b0469bb817e967ef4ad0fc",
-      "source_path": "webui/bundled/fonts/PatrickHand-Regular.ttf",
-      "source_sha256": "0f173b3e6cb6d1af25babf7f0057c5ac4ee11f9992b0469bb817e967ef4ad0fc"
-    },
-    "fonts/PlayfairDisplay.ttf": {
-      "sha256": "c40f2293766a503bc70cce9e512ef844a4ccb7cbcde792fe2ea31d191917d8d6",
-      "source_path": "webui/bundled/fonts/PlayfairDisplay.ttf",
-      "source_sha256": "c40f2293766a503bc70cce9e512ef844a4ccb7cbcde792fe2ea31d191917d8d6"
-    },
-    "fonts/Sacramento-Regular.ttf": {
-      "sha256": "9341fda10adbfeb7efc94302b34507a3e227d7e7f5c432df3f5ac8753ff73d24",
-      "source_path": "webui/bundled/fonts/Sacramento-Regular.ttf",
-      "source_sha256": "9341fda10adbfeb7efc94302b34507a3e227d7e7f5c432df3f5ac8753ff73d24"
-    },
-    "fonts/ShadowsIntoLight.ttf": {
-      "sha256": "1347863151acdc00fa281daaba1a3543dbce5870b55f9cf7479a15bb84007681",
-      "source_path": "webui/bundled/fonts/ShadowsIntoLight.ttf",
-      "source_sha256": "1347863151acdc00fa281daaba1a3543dbce5870b55f9cf7479a15bb84007681"
-    },
-    "fonts/SmileySans-Oblique.ttf": {
-      "sha256": "b447d7e781f08bc95c4c9f23ba71ed2b8ebb639aa7184485c71c4ca5afcd25c4",
-      "source_path": "webui/bundled/fonts/SmileySans-Oblique.ttf",
-      "source_sha256": "b447d7e781f08bc95c4c9f23ba71ed2b8ebb639aa7184485c71c4ca5afcd25c4"
-    },
-    "fonts/Sora.ttf": {
-      "sha256": "84ff7096ae3ec6c8be47d906d1a0ba4de7f2ce78c615275c77301964a316e16c",
-      "source_path": "webui/bundled/fonts/Sora.ttf",
-      "source_sha256": "84ff7096ae3ec6c8be47d906d1a0ba4de7f2ce78c615275c77301964a316e16c"
-    },
-    "fonts/SpaceGrotesk.ttf": {
-      "sha256": "acad6de1fc93436f5c0f1f4137751ef04f1aea3063e7036535970ffcfbd79f72",
-      "source_path": "webui/bundled/fonts/SpaceGrotesk.ttf",
-      "source_sha256": "acad6de1fc93436f5c0f1f4137751ef04f1aea3063e7036535970ffcfbd79f72"
-    },
-    "fonts/Spectral-Bold.ttf": {
-      "sha256": "70ddb1ec6ae3b0b8d0c79231f670de786978f19baeba2130757526e407aebf9b",
-      "source_path": "webui/bundled/fonts/Spectral-Bold.ttf",
-      "source_sha256": "70ddb1ec6ae3b0b8d0c79231f670de786978f19baeba2130757526e407aebf9b"
-    },
-    "fonts/Spectral-Regular.ttf": {
-      "sha256": "c89021dc20720c8d0dcf40b0b2f6e00c13665fa8041717f581396f51b8c78f5d",
-      "source_path": "webui/bundled/fonts/Spectral-Regular.ttf",
-      "source_sha256": "c89021dc20720c8d0dcf40b0b2f6e00c13665fa8041717f581396f51b8c78f5d"
-    },
-    "fonts/Syne.ttf": {
-      "sha256": "ce5ac77142a65cab2248a1a2ebb740b1d4d9c20b52488877d3ff664d1356104a",
-      "source_path": "webui/bundled/fonts/Syne.ttf",
-      "source_sha256": "ce5ac77142a65cab2248a1a2ebb740b1d4d9c20b52488877d3ff664d1356104a"
-    },
-    "fonts/Unbounded.ttf": {
-      "sha256": "323b511be380c8d474ef030686b71aedde501f8d9cd46da558b7c40454372c3f",
-      "source_path": "webui/bundled/fonts/Unbounded.ttf",
-      "source_sha256": "323b511be380c8d474ef030686b71aedde501f8d9cd46da558b7c40454372c3f"
-    },
-    "fonts/Xiaolai-Regular.ttf": {
-      "sha256": "e2f68daf0e72777a8cf58bc83de1b98634b251e537ddbfca24b0ae50d1802da2",
-      "source_path": "webui/bundled/fonts/Xiaolai-Regular.ttf",
-      "source_sha256": "e2f68daf0e72777a8cf58bc83de1b98634b251e537ddbfca24b0ae50d1802da2"
-    },
-    "fonts/ZCOOLKuaiLe-Regular.ttf": {
-      "sha256": "b3ed6f358cb69f9232eb7e794267767e51d8aeeeeeb612a81a24efb52f0b6bae",
-      "source_path": "webui/bundled/fonts/ZCOOLKuaiLe-Regular.ttf",
-      "source_sha256": "b3ed6f358cb69f9232eb7e794267767e51d8aeeeeeb612a81a24efb52f0b6bae"
-    },
-    "fonts/ZCOOLQingKeHuangYou-Regular.ttf": {
-      "sha256": "54f0c0df4308cd74cd0f2fd3494ae054dbc4a1fd6fa7d71f4807eb4cdd8b4136",
-      "source_path": "webui/bundled/fonts/ZCOOLQingKeHuangYou-Regular.ttf",
-      "source_sha256": "54f0c0df4308cd74cd0f2fd3494ae054dbc4a1fd6fa7d71f4807eb4cdd8b4136"
-    },
-    "fonts/ZCOOLXiaoWei-Regular.ttf": {
-      "sha256": "a42b620140f493db42f741351dfbf343c0936d58588ee8004b8b2a218d997ff1",
-      "source_path": "webui/bundled/fonts/ZCOOLXiaoWei-Regular.ttf",
-      "source_sha256": "a42b620140f493db42f741351dfbf343c0936d58588ee8004b8b2a218d997ff1"
-    },
-    "fonts/ZhiMangXing-Regular.ttf": {
-      "sha256": "644e0cae9b40f0b10ab729a01bd32032e3973bac22be3dccae01bf6ae7fde969",
-      "source_path": "webui/bundled/fonts/ZhiMangXing-Regular.ttf",
-      "source_sha256": "644e0cae9b40f0b10ab729a01bd32032e3973bac22be3dccae01bf6ae7fde969"
     },
     "skills/sn-ppt-dazzle/SKILL.md": {
       "sha256": "9d2d5fb2a6df9922c7357ea4400a9d9f3ae4e581fb6291381088c8c2d18f0ef8",
@@ -354,7 +124,7 @@
       "source_sha256": "568e6c5249c360de868395eaf64bd7b19e2d91cd0722092abb0c59813224314c"
     },
     "skills/sn-ppt-standard/references/box-agent-tool-contract.md": {
-      "sha256": "6b1f7933cf162a281c497ba3eaeedc6e8b66b1d45b82cd46a895ac6222d88a5d",
+      "sha256": "6cac29b4b1e262df1d69508dd29e72b6c914e160af29682163825d6f85def692",
       "source_path": "skills/sn-ppt-standard/references/box-agent-tool-contract.md",
       "source_sha256": "a267a0f0ac1ce31ef4e1e0e44d7c7c77d333c43b51e7a41812dcaf0fc16f4b64"
     },
@@ -445,6 +215,12 @@
       "source_path": "skills/sn-ppt-standard/scripts/export_pptx/lib/echarts_to_pptx.mjs",
       "source_sha256": "01276717c4513d994bff6cc554d34246a68ba3d7858c764bc238da65cfb7bed4"
     },
+    "skills/sn-ppt-standard/scripts/export_pptx/lib/embed_fonts.py": {
+      "input_path": "scripts/presentation_suite_overlays/embed_fonts.py",
+      "sha256": "9a154c6879f3bbdd6cb46398af1057ad83010263f2ea66a6a6570d1600792885",
+      "source_path": "skills/sn-ppt-standard/scripts/export_pptx/lib/embed_fonts.py",
+      "source_sha256": "9a154c6879f3bbdd6cb46398af1057ad83010263f2ea66a6a6570d1600792885"
+    },
     "skills/sn-ppt-standard/scripts/export_pptx/lib/image_downloader.mjs": {
       "sha256": "1f1be06dcc2d8d49e96fcc8f17d4eef931c5efbccb45f4dc3c853c52e1ddaa62",
       "source_path": "skills/sn-ppt-standard/scripts/export_pptx/lib/image_downloader.mjs",
@@ -456,7 +232,7 @@
       "source_sha256": "1945ca3bedc1355760f11a73d05767f6f261ff3056249c62a81a5cf2c08bddfd"
     },
     "skills/sn-ppt-standard/scripts/export_pptx/lib/pptx_builder.mjs": {
-      "sha256": "e80448e781f41bc01d7e84a678ec0ff6ed3583d2aac7343e40560222617335b4",
+      "sha256": "0ce4fc85dc6d6058ddac29ce477e9d2a0679ae43598284691e97fc4163cf96a2",
       "source_path": "skills/sn-ppt-standard/scripts/export_pptx/lib/pptx_builder.mjs",
       "source_sha256": "0323483cc487a9327573faa164b5d88a7d93ff15d30bf7dc4b39d63456681d73"
     },
@@ -537,7 +313,7 @@
       "source_sha256": "894542a3843a80cf8cba1901a272600d30d3dcc12f3b467cba4783a49df204a1"
     },
     "skills/sn-ppt-standard/scripts/font_bundle.py": {
-      "sha256": "5a946cb2858a7a749be0153b984e51b3fedece53f1ab2c6153f8db03d81386ff",
+      "sha256": "63edb74a890de0012fa04ccd771b88964973b8e12e61f1811cc81ce7b6d4804f",
       "source_path": "skills/sn-ppt-standard/scripts/font_bundle.py",
       "source_sha256": "8e33b716a5430a7b209a6a504e24878bdb739f03755dc5976e76ad0108de2595"
     },
@@ -552,7 +328,7 @@
       "source_sha256": "cf15ab8ee7cad3fc8202ee125dc893555d60aa9f048405241851f0282c811fa6"
     },
     "skills/sn-ppt-standard/scripts/install.sh": {
-      "sha256": "c9e52e4c57ded42f59175b9d2c60bdbbdfac3f4c601a626b484299c577514333",
+      "sha256": "09efa50e7586d1d0ed1e7cf4fa3d24c509dd590ba6dae9e29513371894746d7d",
       "source_path": "skills/sn-ppt-standard/scripts/install.sh",
       "source_sha256": "0841090b40eab67ee3c6084f83f933554838b952ed9c1d5ed800806e2ac25db9"
     },
@@ -678,7 +454,8 @@
     "image-inspection-question",
     "svg-pymupdf-rasterizer",
     "lazy-opencv-grabcut",
-    "project-font-sources"
+    "project-font-sources",
+    "runtime-fonts"
   ],
   "repository": "https://gitlab.sh.sensetime.com/stc-fvg/sensenova-presentation-int.git",
   "revision": "e82cdb296b880a79a50711bc2937bf70b2222dc3",
