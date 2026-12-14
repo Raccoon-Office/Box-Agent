@@ -39,6 +39,7 @@ from ..schema import Message
 from ..skill_dependencies import SkillDependencyError
 from ..session_log import SessionLog, SessionLogDurabilityError, run_session_io, run_session_write
 from .base import EventEmittingTool, ParallelToolWindow, Tool, ToolInvocationContext, ToolResult, current_tool_run_control
+from .file.read_tool import MAX_READ_LINES, ReadTool
 from .file_change_receipts import FileWriteInvocationContext
 from .schema_validation import ToolArgumentIssue
 from .jupyter_tool import JupyterSandboxTool, SandboxStatusTool
@@ -1195,9 +1196,14 @@ class SubAgentTool(EventEmittingTool):
 
         async def read_one(path: str) -> tuple[str, ToolResult | Exception]:
             try:
+                # Batch synthesis has no follow-up reads. Request the implementation,
+                # not an installed command's short default usage page.
+                args: dict[str, Any] = {"path": path}
+                if isinstance(read_tool, ReadTool):
+                    args["limit"] = MAX_READ_LINES
                 return path, await self._invoke_with_permission_retry(
                     read_tool,
-                    {"path": path},
+                    args,
                     invocation_context=ToolInvocationContext(
                         event_queue=queue,
                         parent_tool_call_id=parent_tool_call_id,
@@ -1280,7 +1286,8 @@ class SubAgentTool(EventEmittingTool):
                     }
                 )
                 continue
-            if truncated or metadata.get("partial") is True or "[Content truncated:" in result.content:
+            if (truncated or metadata.get("partial") is True or metadata.get("has_more") is True
+                    or selected_char_count != source_char_count or "[Content truncated:" in result.content):
                 failures.append(
                     {
                         "path": path,

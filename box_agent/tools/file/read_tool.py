@@ -122,6 +122,26 @@ def _scan_read_page(stream: BinaryIO, offset: int, limit: int) -> _ReadPage:
     )
 
 
+def _plugin_usage_page(path: Path, lines: list[str]) -> int | None:
+    """An installed CLI can opt into a short first page with its usage docstring."""
+    if path.suffix != ".py" or path.parent.name != "scripts" or not lines:
+        return None
+    if not lines[0].startswith('"""Plugin usage: ') or '"""' in lines[0][3:]:
+        return None
+    from ...skill_paths import host_plugin_skills_dir
+
+    try:
+        root = host_plugin_skills_dir()
+        if root is None or not path.resolve().is_relative_to(root):
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    for n, line in enumerate(lines[1:16], start=2):
+        if line.rstrip() == '"""':
+            return n
+    return None
+
+
 def _blocked_device_error(file_path: Path) -> str | None:
     """Reject special device paths before performing any I/O."""
     normalized = file_path.as_posix().casefold()
@@ -286,7 +306,8 @@ class ReadTool(Tool):
             "and project fields instead of returning raw records. "
             "For .eml emails use read_email to decode MIME bodies and attachments. "
             "Binary and structured document files are rejected with an actionable error. "
-            "Call it repeatedly to read different files or page through one file. "
+            "Installed scripts with a Plugin usage header show that first when no range is specified. "
+            "Pass offset=1 to include the implementation or request specific lines for review. "
             "For large text or long lines, set byte_offset (zero-based) to read up to 16 KiB "
             "without line numbering. Continue with next_byte_offset until it is null. "
             "Byte mode overrides offset/limit and reads toward EOF. Oversized line pages "
@@ -393,6 +414,7 @@ class ReadTool(Tool):
     ) -> ToolResult:
         """Execute read file."""
         try:
+            default_page = offset is None and limit is None and not refresh
             offset, limit = _normalize_read_pagination(offset, limit)
             file_path = self._resolve_file_path(path)
             validation_error = self._validate_readable_file(file_path, path)
@@ -400,7 +422,6 @@ class ReadTool(Tool):
                 return validation_error
 
             start = offset - 1
-            end = start + limit
             with open(file_path, "rb") as stream:
                 if byte_offset is not None:
                     if not isinstance(byte_offset, int) or isinstance(byte_offset, bool) or byte_offset < 0:
@@ -414,6 +435,11 @@ class ReadTool(Tool):
             selected_char_count = page.selected_chars
             selected_line_count = page.selected_lines
             total_lines = page.total_lines
+            usage_lines = _plugin_usage_page(file_path, selected_lines) if default_page else None
+            if usage_lines:
+                selected_lines = selected_lines[:usage_lines]
+                selected_line_count = len(selected_lines)
+                selected_char_count = sum(map(len, selected_lines))
 
             # Format with line numbers (1-indexed)
             numbered_lines: list[str] = []
@@ -432,13 +458,19 @@ class ReadTool(Tool):
                     0, "[Raw email source: use read_email to decode headers, body and attachments for analysis.]",
                 )
             content = "\n".join(numbered_lines)
-            has_more = end < total_lines
+            has_more = start + selected_line_count < total_lines
             if has_more:
                 next_offset = offset + selected_line_count
-                content += (
-                    f"\n\n[Hint: showing lines {offset}-{offset + selected_line_count - 1} "
-                    f"of {total_lines}. Use offset={next_offset}, limit={limit} to continue.]"
-                )
+                if usage_lines:
+                    content += (
+                        f"\n\n[Plugin usage, lines 1-{usage_lines} of {total_lines}. "
+                        f"For debugging or source review use offset={next_offset}, limit={limit}.]"
+                    )
+                else:
+                    content += (
+                        f"\n\n[Hint: showing lines {offset}-{offset + selected_line_count - 1} "
+                        f"of {total_lines}. Use offset={next_offset}, limit={limit} to continue.]"
+                    )
 
             descriptor = ResourceDescriptor(
                 resource_id=str(file_path.resolve()),

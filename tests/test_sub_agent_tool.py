@@ -2230,6 +2230,27 @@ async def test_batch_files_uses_configurable_synthesis_timeout():
             "FILE_CONTENT_TRUNCATED",
         ),
         (
+            "missing remainder",
+            {
+                "source_char_count": 30,
+                "selected_char_count": 17,
+                "selected_line_count": 1,
+                "truncated": False,
+            },
+            "FILE_CONTENT_TRUNCATED",
+        ),
+        (
+            "page one",
+            {
+                "source_char_count": 8,
+                "selected_char_count": 8,
+                "selected_line_count": 1,
+                "truncated": False,
+                "has_more": True,
+            },
+            "FILE_CONTENT_TRUNCATED",
+        ),
+        (
             "first fragment of a long line",
             {
                 "source_char_count": 120_000,
@@ -2895,3 +2916,32 @@ async def test_child_gets_engineering_rules_it_can_actually_read(tmp_path, assig
         assert CODE_ENGINEERING_SKILL_POINTER not in child_system
         assert "## Git 与破坏性操作" in child_system
         assert "## 验证" in child_system
+
+
+async def test_batch_files_reads_implementation_not_plugin_usage(tmp_path, monkeypatch):
+    root = tmp_path / "plugins/skills"
+    path = root / "example/scripts/run.py"
+    path.parent.mkdir(parents=True)
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path))
+    monkeypatch.setenv("BOX_AGENT_PLUGIN_SKILLS_DIR", str(root))
+    path.write_text('"""Plugin usage: run PROJECT\n"""\nprint("implementation detail")\n')
+    llm = AsyncMock()
+    llm.generate.return_value = LLMResponse(content="reviewed", finish_reason="stop")
+    read = ReadTool(str(tmp_path))
+    assert (await read.execute(str(path))).raw_output["has_more"]
+    tool = SubAgentTool(llm=llm, parent_tools={"read_file": read})
+    result = await tool.execute(task="Review the file", files=[str(path)])
+    assert result.success, result.error
+    assert "implementation detail" in str(llm.generate.call_args)
+
+
+async def test_batch_files_rejects_incomplete_line_pages(tmp_path):
+    path = tmp_path / "many-lines.txt"
+    path.write_text("x\n" * 2001)
+    llm = AsyncMock()
+    llm.generate.return_value = LLMResponse(content="wrong", finish_reason="stop")
+    tool = SubAgentTool(llm=llm, parent_tools={"read_file": ReadTool(str(tmp_path))})
+    result = await tool.execute(task="Review the file", files=[str(path)])
+    assert not result.success
+    assert result.raw_output["failures"][0]["code"] == "FILE_CONTENT_TRUNCATED"
+    llm.generate.assert_not_called()
