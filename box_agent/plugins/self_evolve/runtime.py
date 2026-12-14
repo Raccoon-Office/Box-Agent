@@ -7,12 +7,15 @@ from dataclasses import replace
 import logging
 import sqlite3
 from pathlib import Path
+import weakref
 
 from box_agent.image_store import SessionImageStore
 from box_agent.memory import memory_identity, scoped_memory_dir
 from box_agent.session_log import SessionLog, run_session_io
+from box_agent.tools.skill_loader import SkillLoader
 
 from .attribution import fact_owner
+from .background import LearningManager
 from .config import SelfEvolveConfig
 from .consolidator import ObservationConsolidator
 from .extractor import FactExtractor, UtilityModel
@@ -28,7 +31,7 @@ _DISABLED = SelfEvolveConfig()
 
 
 class ExperienceRuntime:
-    def __init__(self, context, *, resources=None, conditions=None, project_id=None):
+    def __init__(self, context, *, resources=None, manager=None, conditions=None, project_id=None):
         self.context, self.resources = context, resources
         self.config = SelfEvolveConfig.for_session(context)
         header = getattr(context.host.session_log, "header", {})
@@ -51,9 +54,11 @@ class ExperienceRuntime:
         self.documents = SkillDocuments(self.directory / "skill-documents")
         self.store = self.records = self.model = None
         self.source_loader = self.skill_loader = None
-        self._timer = self._worker = None
-        self._wake = False
-        self._collect_on_start = True
+        self._manager = manager if manager is not None else LearningManager()
+        # A standalone Python session disposes its private plugin host on close,
+        # even though the application's event loop can keep running.
+        self._standalone = manager is None or (context.owns_plugin_runtime and context.options.profile == "python")
+        self._worker = None
         self._start_lock = asyncio.Lock()
         self._closing = False
 
@@ -76,7 +81,7 @@ class ExperienceRuntime:
 
     @property
     def learning(self) -> bool:
-        return self._timer is not None and self.qa_settings().learn
+        return self._worker is not None and self._worker.active and self.qa_settings().learn
 
     def diagnose(self, stage, error):
         code = getattr(error, "code", type(error).__name__)
@@ -95,13 +100,15 @@ class ExperienceRuntime:
         # opting out of a configured learning session before it touches storage.
         if not self.enabled() or self.context.options.profile == "acp":
             return
-        if self.qa_settings().learn:
-            if self.context.host.session_log is None:
-                await self._create_log()
-            # Keep management operations available before the first submission.
-            # Only a learning QA can start recovery, publication and the worker.
-            await self._open_storage(resources.llm_client)
-        self.skill_loader = await bind_documents(resources, self.documents, self.qa_settings)
+        try:
+            if self.qa_settings().learn:
+                if self.context.host.session_log is None:
+                    await self._create_log()
+                # Keep management operations available before the first submission.
+                await self._open_storage(resources.llm_client)
+            self.skill_loader = await bind_documents(resources, self.documents, self.qa_settings)
+        except Exception as error:
+            self.diagnose("prepare", error)
 
     async def _create_log(self) -> SessionLog:
         log = await run_session_io(SessionLog.create, self.directory / "sessions",
@@ -139,7 +146,10 @@ class ExperienceRuntime:
     async def _open_storage(self, llm) -> bool:
         if self.store is None:
             try:
-                self.store = await run_session_io(ExperienceStore, self.directory / "local-learning.sqlite3", self.scope)
+                self._submissions = await run_session_io(
+                    ExperienceStore, self.directory / "local-learning.sqlite3", self.scope, busy_timeout=0.1,
+                )
+                self.store = self._submissions.background_view()
             except (OSError, sqlite3.Error, ValueError) as error:
                 self.diagnose("storage", error)
                 return False
@@ -151,24 +161,25 @@ class ExperienceRuntime:
         """Apply a frozen choice before materializing this QA's Skill references."""
         if not self._main_session:
             return
-        if not settings.learn:
-            await self._stop_learning()
-        previous = self._qa_config
         self._qa_config = settings
-        if self.enabled() and self.source_loader is not None and self.skill_loader is None:
-            self.skill_loader = await bind_documents(
-                self.resources, self.documents, self.qa_settings, agent=agent,
-            )
-        if self.qa_settings().learn:
-            log = agent.session_log
-            if log is None:
-                log = self.context.host.session_log or await self._create_log()
-                await run_session_io(self._attach_log, agent, log)
-            if self._timer is None and await self.start(llm, log):
-                return  # The opening sync has already refreshed the reader.
-        if (self.skill_loader is not None and self.qa_settings().use_experience
-                and (not previous.use_experience or not self.learning)):
-            await run_session_io(self.skill_loader.refresh)
+        if not self.qa_settings().learn:
+            self._stop_learning()
+        try:
+            if self.enabled() and self.source_loader is not None and self.skill_loader is None:
+                self.skill_loader = await bind_documents(
+                    self.resources, self.documents, self.qa_settings, agent=agent,
+                )
+            elif self.skill_loader is not None and self.qa_settings().use_experience:
+                # Read only already published documents. A concurrent sync may still be running.
+                await run_session_io(self.skill_loader.refresh)
+            if self.qa_settings().learn and not self.learning:
+                log = agent.session_log
+                if log is None:
+                    log = self.context.host.session_log or await self._create_log()
+                    await run_session_io(self._attach_log, agent, log)
+                await self.start(llm, log)
+        except Exception as error:
+            self.diagnose("begin_qa", error)
 
     async def start(self, llm, log=None) -> bool:
         if not self.qa_settings().learn or (log is not None and log.header.get("parentSession")):
@@ -177,38 +188,121 @@ class ExperienceRuntime:
             if not await self._open_storage(llm):
                 return False
             if log is not None:
-                await run_session_io(self.store.watch, Path(log.path).resolve())
-            if self._timer is None:
-                await self._sync_safely()
-                self._timer = asyncio.create_task(self._periodic_sync(), name="self-evolve-skill-sync")
-                self.wake_worker()
+                await run_session_io(self._submissions.watch, Path(log.path).resolve())
+            if not self.learning:
+                queue = LearningQueue(self)
+                if isinstance(self.source_loader, SkillLoader):
+                    queue.source_loader = self.source_loader.detached_copy()
+                self._worker = self._manager.start(queue, llm, self.config)
         return True
 
     async def sync_skills(self) -> int:
         if self.store is None:
             return 0
-        async with self.store.user_lock("publication"):
-            try:
-                changed = await run_session_io(self.documents.sync, self.source_loader, self.records, self.store)
-            finally:
-                if self.skill_loader is not None:
-                    await run_session_io(self.skill_loader.refresh)
-        if changed:
-            self.context.emit("self_evolve.skills_updated", files=changed)
-        return changed
-
-    async def _sync_safely(self):
         try:
-            await self.sync_skills()
-        except Exception as error:
-            self.diagnose("skill_sync", error)
+            return await LearningQueue(self).sync_skills()
+        finally:
+            if self.skill_loader is not None:
+                await run_session_io(self.skill_loader.refresh)
 
-    async def _periodic_sync(self):
-        while True:
-            await asyncio.sleep(self.config.skill_sync_interval_seconds)
-            if self.learning:
-                await self._sync_safely()
-                self.wake_worker()
+    async def enqueue_closed(self, path: str | Path) -> None:
+        try:
+            await run_session_io(self.reader.collect, str(Path(path).resolve()), self._submissions)
+        except Exception as error:
+            self.diagnose("enqueue", error)
+            # The source is already registered. Retry from its durable cursor off the prompt path.
+            self._worker.wake(rescan=True)
+        else:
+            self._worker.wake()
+
+    async def reextract_facts(self, source_qa_id: str, *, identity: str) -> list[dict]:
+        async with self.store.user_lock():
+            source = await run_session_io(self.store.job, source_qa_id)
+            if not source or self.store.blocked("qa", source_qa_id):
+                raise EvidenceRejected("correction_source_unavailable")
+            key = "reextract:" + digest(source_qa_id, identity)
+            job = self.store.workflow(key) or {"qa_id": source_qa_id, "workflow_key": key,
+                                               "snapshot": None, "progress": {}}
+            if job.get("state") == "completed":
+                saved = []
+                for entry in job["progress"]["saved"]:
+                    doc = await run_session_io(self.records.load, entry["skill"])
+                    saved.extend(doc["facts"][fid] for fid in entry["fact_ids"])
+                return saved
+            turn = await run_session_io(self.reader.read_job, source["locator"])
+            facts = await LearningQueue(self, self.model).extract_windows(job, turn, identity=identity)
+            groups = {}
+            for fact in facts:
+                owner = fact_owner(fact)
+                groups.setdefault(owner.name if owner else None, []).append(fact)
+            for skill, group in groups.items():
+                await run_session_io(self.records.commit, skill, group, [], self.store)
+            saved = [{"skill": name, "fact_ids": [f["fact_id"] for f in group]} for name, group in groups.items()]
+            await run_session_io(self.store.checkpoint_learning, job, state="completed", snapshot=None,
+                                 progress={"saved": saved})
+            return [{**fact, "status": "active"} for fact in facts]
+
+    async def disable(self, observation_id, reason, *, identity):
+        from .lifecycle import MemoryLifecycle
+        return await MemoryLifecycle(self).disable(observation_id, reason, identity=identity)
+
+    async def invalidate(self, fact_ids, reason, *, identity, replacement_fact_ids=()):
+        from .lifecycle import MemoryLifecycle
+        return await MemoryLifecycle(self).invalidate(fact_ids, reason, identity=identity,
+                                                     replacement_fact_ids=replacement_fact_ids)
+
+    async def correct_fact(self, fact_id, *, replacement_fact_ids=(), reason, identity):
+        return await self.invalidate([fact_id], reason, identity=identity, replacement_fact_ids=replacement_fact_ids)
+
+    async def forget(self, targets, *, identity, coverage_confirmed=False, source_cleanup=None):
+        from .lifecycle import MemoryLifecycle
+        return await MemoryLifecycle(self).forget(targets, identity=identity, coverage_confirmed=coverage_confirmed,
+                                                 source_cleanup=source_cleanup)
+
+    async def drain(self) -> None:
+        """Explicit barrier for callers that need completed records."""
+        if self._worker is not None:
+            await self._worker.drain()
+
+    def _stop_learning(self) -> None:
+        if self._worker is not None and self._worker.active:
+            self._worker.finish()
+            if self._standalone:
+                self._manager.detach(self._worker)
+
+    async def aclose(self) -> None:
+        self._closing = True
+        self._stop_learning()
+
+
+class LearningQueue:
+    """Storage and learning operations that can outlive the originating session."""
+
+    def __init__(self, runtime: ExperienceRuntime, model=None):
+        self.store, self.records = runtime.store, runtime.records
+        self.reader, self.documents = runtime.reader, runtime.documents
+        # Use the native catalog, never the session's settings-bound UserSkillLoader.
+        self.source_loader = runtime.source_loader
+        self.model = model
+        self._owner = weakref.ref(runtime)
+
+    def emit(self, event, **data):
+        owner = self._owner()
+        if owner is not None and not owner._closing:
+            owner.context.emit(event, **data)
+
+    def diagnose(self, stage, error):
+        code = getattr(error, "code", type(error).__name__)
+        self.emit("self_evolve.degraded", stage=stage, reason=code)
+        _log.warning("self_evolve %s (%s)", stage, code)
+        return code
+
+    async def sync_skills(self) -> int:
+        async with self.store.user_lock("publication"):
+            changed = await run_session_io(self.documents.sync, self.source_loader, self.records, self.store)
+        if changed:
+            self.emit("self_evolve.skills_updated", files=changed)
+        return changed
 
     async def collect_registered(self) -> None:
         for path in await run_session_io(self.store.sources):
@@ -217,35 +311,12 @@ class ExperienceRuntime:
             except (OSError, InvalidSource, ValueError) as error:
                 self.diagnose("collect", error)
 
-    async def enqueue_closed(self, path: str | Path) -> None:
-        try:
-            await run_session_io(self.reader.collect, str(Path(path).resolve()), self.store)
-            self.wake_worker()
-        except Exception as error:
-            self.diagnose("enqueue", error)
-
-    def wake_worker(self) -> None:
-        self._wake = True
-        if self._worker is None or self._worker.done():
-            self._worker = asyncio.create_task(self._work(), name="self-evolve-qa-queue")
-
-    async def _work(self):
-        try:
-            while self._wake and self.learning:
-                self._wake = False
-                if self._collect_on_start:
-                    await self.collect_registered()
-                    self._collect_on_start = False
-                await self.recover()
-        except Exception as error:
-            self.diagnose("worker", error)
-
     async def recover(self) -> None:
         from .lifecycle import MemoryLifecycle
 
         lifecycle = MemoryLifecycle(self)
         await lifecycle.recover()
-        while self.learning:
+        while True:
             async with self.store.user_lock():
                 if await run_session_io(self.store.pending_forget):
                     return
@@ -270,7 +341,7 @@ class ExperienceRuntime:
                        "result_refs": results}
             await run_session_io(self.store.checkpoint, qa, state="completed", attempts=job["attempts"] + 1,
                                  progress=summary, snapshot=None, error=None)
-            self.context.emit("self_evolve.qa_completed", qa_id=qa, facts=len(facts),
+            self.emit("self_evolve.qa_completed", qa_id=qa, facts=len(facts),
                               observation_operations=len(results))
         except Exception as error:
             if getattr(error, "code", None) == "forget_barrier_pending":
@@ -304,74 +375,6 @@ class ExperienceRuntime:
             completed[window.window_id] = {**window.record(), "fact_ids": fact_ids, "input": extractor.input_profile}
             await run_session_io(self.store.checkpoint_learning, job, snapshot=facts, progress=progress,
                                  state="extracting")
-            self.context.emit("self_evolve.extracted", qa_id=job["qa_id"], window_id=window.window_id,
+            self.emit("self_evolve.extracted", qa_id=job["qa_id"], window_id=window.window_id,
                               fact_ids=fact_ids, input_profile=extractor.input_profile)
         return facts
-
-    async def reextract_facts(self, source_qa_id: str, *, identity: str) -> list[dict]:
-        async with self.store.user_lock():
-            source = await run_session_io(self.store.job, source_qa_id)
-            if not source or self.store.blocked("qa", source_qa_id):
-                raise EvidenceRejected("correction_source_unavailable")
-            key = "reextract:" + digest(source_qa_id, identity)
-            job = self.store.workflow(key) or {"qa_id": source_qa_id, "workflow_key": key,
-                                               "snapshot": None, "progress": {}}
-            if job.get("state") == "completed":
-                saved = []
-                for entry in job["progress"]["saved"]:
-                    doc = await run_session_io(self.records.load, entry["skill"])
-                    saved.extend(doc["facts"][fid] for fid in entry["fact_ids"])
-                return saved
-            turn = await run_session_io(self.reader.read_job, source["locator"])
-            facts = await self.extract_windows(job, turn, identity=identity)
-            groups = {}
-            for fact in facts:
-                owner = fact_owner(fact)
-                groups.setdefault(owner.name if owner else None, []).append(fact)
-            for skill, group in groups.items():
-                await run_session_io(self.records.commit, skill, group, [], self.store)
-            saved = [{"skill": name, "fact_ids": [f["fact_id"] for f in group]} for name, group in groups.items()]
-            await run_session_io(self.store.checkpoint_learning, job, state="completed", snapshot=None,
-                                 progress={"saved": saved})
-            return [{**fact, "status": "active"} for fact in facts]
-
-    async def disable(self, observation_id, reason, *, identity):
-        from .lifecycle import MemoryLifecycle
-        return await MemoryLifecycle(self).disable(observation_id, reason, identity=identity)
-
-    async def invalidate(self, fact_ids, reason, *, identity, replacement_fact_ids=()):
-        from .lifecycle import MemoryLifecycle
-        return await MemoryLifecycle(self).invalidate(fact_ids, reason, identity=identity,
-                                                     replacement_fact_ids=replacement_fact_ids)
-
-    async def correct_fact(self, fact_id, *, replacement_fact_ids=(), reason, identity):
-        return await self.invalidate([fact_id], reason, identity=identity, replacement_fact_ids=replacement_fact_ids)
-
-    async def forget(self, targets, *, identity, coverage_confirmed=False, source_cleanup=None):
-        from .lifecycle import MemoryLifecycle
-        return await MemoryLifecycle(self).forget(targets, identity=identity, coverage_confirmed=coverage_confirmed,
-                                                 source_cleanup=source_cleanup)
-
-    async def drain(self) -> None:
-        if self._worker is not None:
-            await asyncio.shield(self._worker)
-
-    async def _stop_learning(self) -> None:
-        if self._timer is None:
-            return
-        self._timer.cancel()
-        await asyncio.gather(self._timer, return_exceptions=True)
-        try:
-            await asyncio.wait_for(self.drain(), self.config.shutdown_timeout_seconds)
-        except asyncio.TimeoutError:
-            self._worker.cancel()
-            await asyncio.gather(self._worker, return_exceptions=True)
-        self._timer = self._worker = None
-        self._collect_on_start = True
-        await self._sync_safely()
-
-    async def aclose(self) -> None:
-        try:
-            await self._stop_learning()
-        finally:
-            self._closing = True
