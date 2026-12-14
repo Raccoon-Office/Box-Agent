@@ -8,6 +8,7 @@ import logging
 import sqlite3
 from pathlib import Path
 
+from box_agent.image_store import SessionImageStore
 from box_agent.memory import memory_identity, scoped_memory_dir
 from box_agent.session_log import SessionLog, run_session_io
 
@@ -23,12 +24,17 @@ from .skill_documents import SkillDocuments, bind_documents
 from .store import ExperienceStore
 
 _log = logging.getLogger(__name__)
+_DISABLED = SelfEvolveConfig()
 
 
 class ExperienceRuntime:
     def __init__(self, context, *, resources=None, conditions=None, project_id=None):
         self.context, self.resources = context, resources
         self.config = SelfEvolveConfig.for_session(context)
+        header = getattr(context.host.session_log, "header", {})
+        self._main_session = not context.options.utility and not header.get("parentSession")
+        self._qa_config = self.config
+        self.submitting_qa = False
         self.scope = self.current_scope()
         settings = context.config.agent
         if self.config.state_dir:
@@ -42,7 +48,8 @@ class ExperienceRuntime:
         if any(not isinstance(k, str) or not isinstance(v, str) for k, v in self.conditions.items()):
             raise ValueError("trusted conditions must be string pairs")
         self.reader = LogReader(self.scope)
-        self.store = self.records = self.documents = self.model = None
+        self.documents = SkillDocuments(self.directory / "skill-documents")
+        self.store = self.records = self.model = None
         self.source_loader = self.skill_loader = None
         self._timer = self._worker = None
         self._wake = False
@@ -56,9 +63,20 @@ class ExperienceRuntime:
             options.memory_tenant_id if options.memory_tenant_id is not None else settings.memory_tenant_id,
             options.memory_user_id if options.memory_user_id is not None else settings.memory_user_id))
 
+    def qa_settings(self) -> SelfEvolveConfig:
+        # Only identity and lifecycle can invalidate the submitted QA mid-run.
+        if not self._main_session or self._closing or self.current_scope() != self.scope:
+            return _DISABLED
+        return self._qa_config
+
     def enabled(self) -> bool:
-        return (not self._closing and self.config.enabled and self.current_scope() == self.scope
-                and (self.context.config.plugins.get("self_evolve") or {}).get("enabled", False))
+        """Whether this QA has either experience capability enabled."""
+        settings = self.qa_settings()
+        return settings.learn or settings.use_experience
+
+    @property
+    def learning(self) -> bool:
+        return self._timer is not None and self.qa_settings().learn
 
     def diagnose(self, stage, error):
         code = getattr(error, "code", type(error).__name__)
@@ -68,45 +86,102 @@ class ExperienceRuntime:
 
     async def prepare(self) -> None:
         """Install a session-owned reader before the native Agent is constructed."""
-        if not self.enabled():
+        if not self._main_session:
             return
         resources = self.resources
-        if self.context.host.session_log is None:
-            log = await run_session_io(SessionLog.create, self.directory / "sessions",
-                                       session_id=self.context.session_key, cwd=self.context.workspace,
-                                       origin="self-evolve-sdk")
-            self.context.host = replace(self.context.host, session_log=log)
-            resources.cleanup.push_async_callback(run_session_io, log.close)
+        if self.qa_settings().learn:
+            if self.context.host.session_log is None:
+                await self._create_log()
+            # Keep management operations available before the first submission.
+            # Only a learning QA can start recovery, publication and the worker.
+            await self._open_storage(resources.llm_client)
         runtime = resources.state.get("skill_runtime")
         self.source_loader = runtime.loader if runtime is not None else resources.skill_loader
-        if await self.start(resources.llm_client, resources.context.host.session_log):
-            self.skill_loader = await bind_documents(resources, self.documents, self.enabled)
+        self.skill_loader = await bind_documents(resources, self.documents, self.qa_settings)
+
+    async def _create_log(self) -> SessionLog:
+        log = await run_session_io(SessionLog.create, self.directory / "sessions",
+                                   session_id=self.context.session_key, cwd=self.context.workspace,
+                                   origin="self-evolve-sdk")
+        self.context.host = replace(self.context.host, session_log=log)
+        self.resources.cleanup.push_async_callback(run_session_io, log.close)
+        return log
+
+    @staticmethod
+    def _attach_log(agent, log: SessionLog) -> None:
+        """Adopt an initially unlogged SDK session before its first learning turn."""
+        log.bind_tool_interface_version(agent.tool_interface_version)
+        images = agent.image_context
+        target = SessionImageStore(log.path.parent / "images")
+        refs = {ref["imageId"]: ref for ref in images.images}
+        for message in agent.messages[1:]:
+            attached = [refs[key] for key in message._image_ids if key in refs]
+            if not attached:
+                continue
+            for ref in attached:
+                if ref.get("contentRef"):
+                    try:
+                        target.persist_block(images.store.load_block(ref))
+                    except ValueError:
+                        _log.warning("Session image unavailable while enabling learning")
+            log.queue_message_images(message, attached)
+        log.append_unlogged_messages(agent.messages[1:], turn=log.next_turn_number(), step=None)
+        log.flush()
+        images.store = target
+        images.session_log = log
+        agent.skill_runtime.session_log = log
+        agent.session_log = log
+
+    async def _open_storage(self, llm) -> bool:
+        if self.store is None:
+            try:
+                self.store = await run_session_io(ExperienceStore, self.directory / "local-learning.sqlite3", self.scope)
+            except (OSError, sqlite3.Error, ValueError) as error:
+                self.diagnose("storage", error)
+                return False
+            self.records = LocalRecords(self.directory / "records")
+            self.model = UtilityModel(llm, self.config)
+        return True
+
+    async def begin_qa(self, agent, llm, settings: SelfEvolveConfig) -> None:
+        """Apply a frozen choice before materializing this QA's Skill references."""
+        if not self._main_session:
+            return
+        if not settings.learn:
+            await self._stop_learning()
+        previous = self._qa_config
+        self._qa_config = settings
+        if self.qa_settings().learn:
+            log = agent.session_log
+            if log is None:
+                log = self.context.host.session_log or await self._create_log()
+                await run_session_io(self._attach_log, agent, log)
+            if self._timer is None and await self.start(llm, log):
+                return  # The opening sync has already refreshed the reader.
+        if (self.skill_loader is not None and self.qa_settings().use_experience
+                and (not previous.use_experience or not self.learning)):
+            await run_session_io(self.skill_loader.refresh)
 
     async def start(self, llm, log=None) -> bool:
-        if not self.enabled() or (log is not None and log.header.get("parentSession")):
+        if not self.qa_settings().learn or (log is not None and log.header.get("parentSession")):
             return False
         async with self._start_lock:
-            if self.store is None:
-                try:
-                    store = await run_session_io(ExperienceStore, self.directory / "local-learning.sqlite3", self.scope)
-                except (OSError, sqlite3.Error, ValueError) as error:
-                    self.diagnose("storage", error)
-                    return False
-                self.store = store
-                self.records = LocalRecords(self.directory / "records")
-                self.documents = SkillDocuments(self.directory / "skill-documents", self.records, self.store)
-                self.model = UtilityModel(llm, self.config)
+            if not await self._open_storage(llm):
+                return False
+            if log is not None:
+                await run_session_io(self.store.watch, Path(log.path).resolve())
+            if self._timer is None:
                 await self._sync_safely()
                 self._timer = asyncio.create_task(self._periodic_sync(), name="self-evolve-skill-sync")
                 self.wake_worker()
-            if log is not None:
-                await run_session_io(self.store.watch, Path(log.path).resolve())
         return True
 
     async def sync_skills(self) -> int:
+        if self.store is None:
+            return 0
         async with self.store.user_lock("publication"):
             try:
-                changed = await run_session_io(self.documents.sync, self.source_loader)
+                changed = await run_session_io(self.documents.sync, self.source_loader, self.records, self.store)
             finally:
                 if self.skill_loader is not None:
                     await run_session_io(self.skill_loader.refresh)
@@ -123,7 +198,7 @@ class ExperienceRuntime:
     async def _periodic_sync(self):
         while True:
             await asyncio.sleep(self.config.skill_sync_interval_seconds)
-            if self.enabled():
+            if self.learning:
                 await self._sync_safely()
                 self.wake_worker()
 
@@ -148,7 +223,7 @@ class ExperienceRuntime:
 
     async def _work(self):
         try:
-            while self._wake and self.enabled():
+            while self._wake and self.learning:
                 self._wake = False
                 if self._collect_on_start:
                     await self.collect_registered()
@@ -162,7 +237,7 @@ class ExperienceRuntime:
 
         lifecycle = MemoryLifecycle(self)
         await lifecycle.recover()
-        while self.enabled():
+        while self.learning:
             async with self.store.user_lock():
                 if await run_session_io(self.store.pending_forget):
                     return
@@ -273,14 +348,22 @@ class ExperienceRuntime:
         if self._worker is not None:
             await asyncio.shield(self._worker)
 
-    async def aclose(self) -> None:
-        if self._timer is not None:
-            self._timer.cancel()
-            await asyncio.gather(self._timer, return_exceptions=True)
+    async def _stop_learning(self) -> None:
+        if self._timer is None:
+            return
+        self._timer.cancel()
+        await asyncio.gather(self._timer, return_exceptions=True)
         try:
             await asyncio.wait_for(self.drain(), self.config.shutdown_timeout_seconds)
         except asyncio.TimeoutError:
             self._worker.cancel()
             await asyncio.gather(self._worker, return_exceptions=True)
+        self._timer = self._worker = None
+        self._collect_on_start = True
+        await self._sync_safely()
+
+    async def aclose(self) -> None:
+        try:
+            await self._stop_learning()
         finally:
             self._closing = True

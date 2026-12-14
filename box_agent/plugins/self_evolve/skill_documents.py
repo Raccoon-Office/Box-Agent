@@ -56,24 +56,24 @@ def render_document(head: str, body: str, rows: list[dict]) -> bytes:
 
 
 class SkillDocuments:
-    def __init__(self, root: Path, records, store):
-        self.root, self.records, self.store = root, records, store
+    def __init__(self, root: Path):
+        self.root = root
 
     def path(self, skill, version: str) -> Path:
         origin = sha256(str(skill.skill_path.resolve()).encode()).hexdigest()
         return self.root / file_key(skill.name) / origin / version / "SKILL.md"
 
-    def sync(self, loader) -> int:
+    def sync(self, loader, records, store) -> int:
         """Reconcile each Skill separately, including copies from other installations."""
         copies = {}
         for path in self.root.glob("*/*/*/SKILL.md"):
             copies.setdefault(path.parents[2].name, set()).add(path)
-        paths = {p.stem: p for p in self.records.paths() if p.parent.name == "skills"}
+        paths = {p.stem: p for p in records.paths() if p.parent.name == "skills"}
         if not paths and not copies:
             return 0
         if loader is not None:
             loader.maybe_reload()
-        barriers = self.store.barriers()
+        barriers = store.barriers()
         changed = 0
         first_error = None
         for key in sorted(paths.keys() | copies.keys()):
@@ -124,8 +124,8 @@ class SkillDocuments:
 class UserSkillLoader:
     """Delegate access policy and resource paths to the source catalog. Only the body is user-local."""
 
-    def __init__(self, source, documents, enabled):
-        self.source, self.documents, self.enabled = source, documents, enabled
+    def __init__(self, source, documents, settings):
+        self.source, self.documents, self.settings = source, documents, settings
         self._views = {}
         self._lock = RLock()
 
@@ -133,7 +133,8 @@ class UserSkillLoader:
         return getattr(self.source, name)
 
     def _document(self, skill):
-        if skill is None or skill.broken or not skill.skill_path or not self.enabled():
+        settings = self.settings()
+        if skill is None or skill.broken or not skill.skill_path or not (settings.learn or settings.use_experience):
             return skill, None
         try:
             _, body = source_parts(skill.skill_path.read_text(encoding="utf-8"))
@@ -141,6 +142,9 @@ class UserSkillLoader:
             # The catalog still owns source availability and its native diagnostics.
             return skill, None
         version = body_revision(body)
+        if not settings.use_experience:
+            # Learning from the native body still needs its pre-expansion revision.
+            return skill, version
         try:
             text = self.documents.path(skill, version).read_text(encoding="utf-8")
             _, private_body = markdown_parts(text)
@@ -156,6 +160,9 @@ class UserSkillLoader:
         # Publish a complete in-memory view there; native tool validation still
         # reads the physical Markdown on its I/O worker.
         with self._lock:
+            if not self.settings().use_experience:
+                self._views = {}
+                return
             views = {}
             for name in self.source.list_skills():
                 if (self.documents.root / file_key(name)).is_dir():
@@ -168,7 +175,7 @@ class UserSkillLoader:
     def get_skill(self, name, *, include_disabled=False):
         original = self.source.get_skill(name, include_disabled=include_disabled)
         cached = self._views.get(name)
-        if (self.enabled() and original and cached and cached[0].skill_path == original.skill_path
+        if (self.settings().use_experience and original and cached and cached[0].skill_path == original.skill_path
                 and cached[0].instruction_digest == original.instruction_digest):
             return replace(original, content=cached[1].content)
         return original
@@ -183,7 +190,7 @@ class UserSkillLoader:
             original = validation.catalog.get_skill(name)
             with self._lock:
                 skill, version = self._document(original)
-                if version:
+                if version and self.settings().use_experience:
                     self._views[name] = (original, skill)
             if version is None:
                 continue
@@ -203,12 +210,12 @@ class UserSkillLoader:
         return await run_session_io(self._with_documents, native)
 
 
-async def bind_documents(resources, documents, enabled) -> UserSkillLoader | None:
+async def bind_documents(resources, documents, settings) -> UserSkillLoader | None:
     native_runtime = resources.state.get("skill_runtime")
     source = native_runtime.loader if native_runtime is not None else resources.skill_loader
     if source is None:
         return
-    loader = UserSkillLoader(source, documents, enabled)
+    loader = UserSkillLoader(source, documents, settings)
     await run_session_io(loader.refresh)
     tools = []
     for tool in resources.tools:
