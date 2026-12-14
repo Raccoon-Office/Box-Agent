@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import ExitStack, asynccontextmanager
 from copy import deepcopy
+from dataclasses import replace
 import json
 from pathlib import Path
 import socket
@@ -633,6 +634,114 @@ async def test_app_reply_checks_its_original_binding_and_preserves_its_receipt(t
                 await replacement.disconnect()
 
 
+@pytest.fixture
+def standard_flights():
+    return ResolvedMcpServer(
+        name="flight-fixture", config={}, owner="standard-plugin", config_id="standard-plugin:flight-fixture",
+        connector_id=None, connector_name=None, source_path="<fixture>", fingerprint="activation-a",
+        standard_package={"id": "travel", "version": "1.1.0", "slots": [
+            {"type": "aux_pane", "tool": "list_flights", "title": "Flights"}]},
+    )
+
+
+@pytest.mark.asyncio
+async def test_reactivated_standard_card_returns_only_opted_in_read_only_history(
+    tmp_path, monkeypatch, standard_flights,
+):
+    async with environment(tmp_path, monkeypatch, standard_definition=standard_flights) as (
+        host, _, _, backend, session_id, record,
+    ):
+        params = request(session_id, allowReadOnly=True)
+        original = await host.ext_method("mcp/apps/snapshot", request(session_id))
+        assert original["standardPlugin"] == {
+            "id": "travel", "version": "1.1.0", "server": "flight-fixture", "tool": "list_flights"}
+        assert original["auxPane"] is True and "standardBinding" not in original
+        assert await host.ext_method("mcp/apps/snapshot", params) == original
+
+        backend.standard_definition = replace(standard_flights, fingerprint="activation-b")
+        await host.load_session(str(tmp_path), session_id)
+        for flag in (False, 1, "true"):
+            with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
+                await host.ext_method("mcp/apps/snapshot", request(session_id, allowReadOnly=flag))
+
+        def unexpected_reconnect(*args, **kwargs):
+            pytest.fail("reading saved results must not reconnect to the replacement")
+
+        monkeypatch.setattr(mcp_loader, "reconnect_mcp_server", unexpected_reconnect)
+        for extra in ({}, {"retryConnection": True}):
+            restored = await host.ext_method("mcp/apps/snapshot", {**params, **extra})
+            assert restored == {**original, "readOnly": True}
+        for method, denied in [
+            ("snapshot", request(session_id)),
+            ("resource", {**params, "uri": original["resourceUri"]}),
+            ("call", {**params, "interactionId": "retry", "name": "refresh_flights", "arguments": {"previous": 1}}),
+        ]:
+            with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
+                await host.ext_method("mcp/apps/" + method, denied)
+        assert [entry["name"] for entry in calls(record)] == ["list_flights"]
+
+
+@pytest.mark.asyncio
+async def test_read_only_history_requires_authorized_current_standard_binding(
+    tmp_path, monkeypatch, standard_flights,
+):
+    async with environment(tmp_path, monkeypatch, standard_definition=standard_flights) as (
+        host, _, _, backend, session_id, _,
+    ):
+        params = request(session_id, allowReadOnly=True)
+        replacement = replace(standard_flights, fingerprint="activation-b")
+        for other in (None, {"id": "unrelated"}, {"version": "2.0.0"}):
+            backend.standard_definition = None if other is None else replace(
+                replacement, standard_package={**standard_flights.standard_package, **other},
+            )
+            with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
+                await host.ext_method("mcp/apps/snapshot", params)
+        backend.standard_definition = replacement
+        with pytest.raises(RequestError, match="MCP_APP_INVALID_REQUEST"):
+            await host.ext_method("mcp/apps/snapshot", {**params, "connectorContext": {}})
+        monkeypatch.setattr(backend, "connector_id", "travel")
+        with pytest.raises(RequestError, match="APP_CONNECTOR_DISABLED"):
+            await host.ext_method("mcp/apps/snapshot", params)
+        monkeypatch.setattr(backend, "connector_id", None)
+        mcp_loader._begin_mcp_connection(backend.name)
+        with pytest.raises(RequestError, match="APP_SERVER_UNAVAILABLE"):
+            await host.ext_method("mcp/apps/snapshot", params)
+        await backend.disconnect()
+        with pytest.raises(RequestError, match="APP_SERVER_UNAVAILABLE"):
+            await host.ext_method("mcp/apps/snapshot", params)
+
+
+@pytest.mark.asyncio
+async def test_read_only_history_requires_valid_saved_marker_binding_and_unique_call(
+    tmp_path, monkeypatch, standard_flights,
+):
+    async with environment(tmp_path, monkeypatch, standard_definition=standard_flights) as (
+        host, _, _, backend, session_id, _,
+    ):
+        params = request(session_id, allowReadOnly=True)
+        backend.standard_definition = replace(standard_flights, fingerprint="activation-b")
+        with pytest.raises(RequestError, match="MCP_APP_SESSION_UNAVAILABLE"):
+            await host.ext_method("mcp/apps/snapshot", {**params, "sessionId": "missing"})
+        with pytest.raises(RequestError, match="MCP_APP_SNAPSHOT_UNAVAILABLE"):
+            await host.ext_method("mcp/apps/snapshot", {**params, "toolCallId": "missing"})
+        log = host._sessions[session_id].agent.session_log
+        saved = next(iter(log.events_of_type(SNAPSHOT_EVENT)))["data"]
+        marker = saved["standardPlugin"]
+        for invalid in [
+            {"standardPlugin": None}, {"standardPlugin": {}}, {"standardPlugin": {**marker, "id": " "}},
+            {"standardPlugin": {**marker, "version": 1}}, {"standardPlugin": {**marker, "server": "other"}},
+            {"standardPlugin": {**marker, "tool": "refresh_flights"}},
+            {"standardBinding": None}, {"standardBinding": " "}, {"standardBinding": 1},
+        ]:
+            log.append(SNAPSHOT_EVENT, {**saved, **invalid}, ignorable=True)
+            with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
+                await host.ext_method("mcp/apps/snapshot", params)
+        log.append(SNAPSHOT_EVENT, saved, ignorable=True)
+        log.append("tool/call", {"callId": saved["toolCallId"]})
+        with pytest.raises(RequestError, match="MCP_APP_SNAPSHOT_UNAVAILABLE"):
+            await host.ext_method("mcp/apps/snapshot", params)
+
+
 @pytest.mark.asyncio
 async def test_history_recovers_snapshot_and_resources_without_running_tools(tmp_path, monkeypatch):
     async with environment(tmp_path, monkeypatch) as (host, conn, llm, backend, session_id, record):
@@ -1135,6 +1244,7 @@ async def test_offline_agent_fixture_uses_real_acp_stdio_for_app_operations(tmp_
         session_id = session['sessionId']
         await rpc('session/prompt', {'sessionId': session_id, 'prompt': [{'type': 'text', 'text': 'Find flights'}]})
         snapshot = await rpc('_mcp/apps/snapshot', request(session_id))
+        assert await rpc('_mcp/apps/snapshot', request(session_id, allowReadOnly=True)) == snapshot
         assert len(snapshot['result']['structuredContent']['flights']) == 125
         resource = await rpc('_mcp/apps/resource', request(session_id,
             uri=snapshot['resourceUri']))
@@ -1156,6 +1266,12 @@ async def test_offline_agent_fixture_uses_real_acp_stdio_for_app_operations(tmp_
             assert marker['standardPlugin'] == snapshot['standardPlugin'] == {
                 'id': 'travel', 'version': '1.1.0', 'server': 'flight-fixture', 'tool': 'list_flights'}
             assert 'standardBinding' not in marker and 'standardBinding' not in snapshot
+            # Re-enabling the same package changes only the local activation ID.
+            definition['x-raccoon-standard-plugin'] = 'e31f8611-7590-45c6-8dcf-c50b081522a7'
+            (root / 'mcp.json').write_text(json.dumps({'mcpServers': {'flight-fixture': definition}}))
+            assert (await rpc('_mcp/reconcile', {}))['success']
+            history = await rpc('_mcp/apps/snapshot', request(session_id, allowReadOnly=True))
+            assert history == {**snapshot, 'readOnly': True}
         else:
             assert 'standardPlugin' not in marker and 'standardPlugin' not in snapshot
         # A matching pane alone does not request a presentation mode.

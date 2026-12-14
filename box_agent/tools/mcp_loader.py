@@ -4134,6 +4134,7 @@ class McpAppBinding:
     server_identity: str
     generation: int
     standard_binding: str | None = None
+    local_standard_plugin: tuple[str, str] | None = None
 
 
 def current_mcp_app_binding(
@@ -4143,8 +4144,14 @@ def current_mcp_app_binding(
         server_name, server_identity=None, allowed_connector_ids=allowed_connector_ids, completed_call=completed_call,
     )
     definition = getattr(connection, "standard_definition", None)
+    # Cloud aliases also have package metadata, but only the local projection owns this grant.
+    local_plugin = None
+    if definition is not None and definition.owner == "standard-plugin" and definition.name == server_name:
+        package = definition.standard_package
+        if package:
+            local_plugin = (package["id"], package["version"])
     return McpAppBinding(connection.server_identity, connection.app_generation,
-                         definition.fingerprint if definition is not None else None)
+                         definition.fingerprint if definition is not None else None, local_plugin)
 
 
 async def prepare_mcp_app_connection(

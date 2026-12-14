@@ -7,6 +7,7 @@ import shutil
 import sys
 from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from mcp.shared.exceptions import McpError
@@ -67,7 +68,7 @@ def publish_card(
 ) -> tuple[Path, Path, dict[str, Any]]:
     """Publish Lab's actual file/owner and activation shapes; never contact a host."""
     primary = home / "config/mcp.json"
-    activation = "f33278cc-f84e-4915-98d4-4cb9ca7c947d"
+    activation = str(uuid4())
     package = PACKAGE_INFO
     path = primary
     root = PACKAGE
@@ -229,6 +230,22 @@ async def test_panel_reopens_the_selected_call_only_in_its_original_session_over
             await reopen("A", 1)
             assert (await client.prompt(owner, [text_block("C")])).stop_reason == "end_turn"
             await reopen("C", 3)
+
+            # A cloud alias has the same package marker, but is not a local projection.
+            if target == "cloud":
+                publish_card(home, target, monkeypatch)
+                assert (await client.ext_method("mcp/reconcile", {"source": "user"}))["success"]
+                row, = (await client.ext_method("mcp/status", {}))["servers"]
+                assert row["owner"] == "user" and row["standardPackage"] == PACKAGE_INFO
+                with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
+                    await client.ext_method("mcp/apps/snapshot", {
+                        "sessionId": owner, "toolCallId": "show-A", "allowReadOnly": True,
+                    })
+                assert (await client.prompt(peer, [text_block("A")])).stop_reason == "end_turn"
+                current = await client.ext_method("mcp/apps/snapshot", {
+                    "sessionId": peer, "toolCallId": "show-A", "allowReadOnly": True,
+                })
+                assert "readOnly" not in current and current["standardPlugin"] == live[owner, "show-A"]["standardPlugin"]
 
         await asyncio.wait_for(exercise(), 30)
 
