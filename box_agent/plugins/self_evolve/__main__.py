@@ -22,6 +22,7 @@ from box_agent.session_trace import SessionTraceWriter, traced_session_turn
 from box_agent.tools.mcp_loader import cleanup_mcp_connections
 from box_agent.tools.runtime import resolve_cli_shell_python
 
+from .bindings import run_qa
 from .bootstrap import create_runtime
 from .runtime import ExperienceRuntime
 
@@ -68,6 +69,10 @@ async def pilot(args: argparse.Namespace) -> dict:
             debug_token = set_llm_debug_sink(lambda value: record("provider-wire.jsonl", value))
         config = Config.from_yaml(args.config) if args.config else Config.load()
         plugin = {**config.plugins.get("self_evolve", {}), "enabled": True}
+        for name in ("learn", "use_experience"):
+            value = getattr(args, name, None)
+            if value is not None:
+                plugin[name] = value
         if args.state_dir:
             plugin["state_dir"] = str(Path(args.state_dir).expanduser().resolve())
         config.plugins["self_evolve"] = plugin
@@ -100,6 +105,7 @@ async def pilot(args: argparse.Namespace) -> dict:
             host=HostBindings(session_log=log, output=print, diagnostics=diagnostic))
         experience = session.plugin_session.activation.registry.require(ExperienceRuntime)
         summary.update(experience_dir=str(experience.directory),
+                       learn=experience.config.learn, use_experience=experience.config.use_experience,
                        scope=dataclasses.asdict(experience.scope), workspace=str(workspace),
                        session_log=str(log.path), trace=str(trace.file_path),
                        model=config.llm.model, provider=config.llm.provider,
@@ -117,11 +123,10 @@ async def pilot(args: argparse.Namespace) -> dict:
         while True:
             pending_input = None
             summary["stop_reason"] = None
-            session.agent.add_user_message(user_message)
             with traced_session_turn(trace, content=user_message) as turn:
                 options = session.build_run_options(logger=logger, session_id=session_id,
                     turn_id=turn.turn_id, memory_turn_id=turn.turn_id, current_turn_text=user_message)
-                async for event in session.run_events(options=options):
+                async for event in run_qa(session, user_message, options=options):
                     record("events.jsonl", {"recorded_at": time.time(), "turn_id": turn.turn_id,
                            "type": type(event).__name__, "data": encode(event)})
                     if isinstance(event, ContentEvent):
@@ -209,6 +214,10 @@ def main() -> int:
     parser.add_argument("--config")
     parser.add_argument("--workspace")
     parser.add_argument("--state-dir")
+    parser.add_argument("--learn", action=argparse.BooleanOptionalAction,
+                        help="Learn from this QA and publish experience to user Skill documents")
+    parser.add_argument("--use-experience", action=argparse.BooleanOptionalAction,
+                        help="Read published user Skill documents when available")
     parser.add_argument("--memory-dir", help="Directory for ordinary memory, independent of experience state")
     parser.add_argument("--auto-select-first", action="store_true",
                         help="Reply with the first structured choice; missing facts still wait for user input")

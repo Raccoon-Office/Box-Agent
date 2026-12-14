@@ -1,7 +1,48 @@
-"""Enqueue durable QA closures without altering native tool results or model requests."""
+"""Apply per-QA settings before native Skill selection and collect opted-in closures."""
 
-from box_agent.events import DoneEvent
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import aclosing
+from dataclasses import replace
+from typing import TYPE_CHECKING
+
+from box_agent.events import AgentEvent, DoneEvent
 from box_agent.session_log import run_session_write
+
+from .config import SelfEvolveConfig
+from .runtime import ExperienceRuntime
+
+if TYPE_CHECKING:
+    from box_agent.agent import AgentRunOptions
+    from box_agent.agent_session import AgentSession
+    from box_agent.api.input import UserInput
+
+
+def run_qa(session: AgentSession, prompt: str | UserInput, *, learn: bool | None = None,
+           use_experience: bool | None = None, options: AgentRunOptions | None = None) -> AsyncIterator[AgentEvent]:
+    """Snapshot the two switches at submission and stream one native user turn."""
+    plugins = session.plugin_session
+    runtime = plugins.activation.registry.get(ExperienceRuntime) if plugins is not None else None
+    if runtime is None:
+        raise ValueError("run_qa requires a session opened with the self-evolve runtime")
+    settings = SelfEvolveConfig.for_session(runtime.context, learn=learn, use_experience=use_experience)
+
+    async def stream() -> AsyncIterator[AgentEvent]:
+        if runtime.submitting_qa or session.turn_active or session.run_handle.is_active:
+            raise RuntimeError("session already has an active run")
+        runtime.submitting_qa = True
+        try:
+            run_options = options if options is not None else session.build_run_options()
+            await runtime.begin_qa(session.agent, run_options.llm, settings)
+            await session.add_user_input(prompt)
+            async with aclosing(session.run_events(options=run_options)) as events:
+                async for event in events:
+                    yield event
+        finally:
+            runtime.submitting_qa = False
+
+    return stream()
 
 
 class ExperienceBindings:
@@ -10,18 +51,28 @@ class ExperienceBindings:
         self.agent = self.bound = self.original = None
 
     def install_agent(self, agent):
-        log = getattr(agent, "session_log", None)
-        if self.agent is not None or not self.runtime.enabled() or log is None or log.header.get("parentSession"):
+        if self.agent is not None:
             return
+        # Existing SDK callers can also use add_user_message + run_events.
+        settings = None if self.runtime.submitting_qa else SelfEvolveConfig.for_session(self.runtime.context)
         self.agent = agent
         original = agent.run_events
         self.original = vars(agent).get("run_events")
 
         async def stream(*args, **kwargs):
             options = kwargs.get("options")
-            if options is None or not await self.runtime.start(options.llm, log):
-                async for event in original(*args, **kwargs):
-                    yield event
+            if settings is not None and options is not None:
+                original_log = agent.session_log
+                await self.runtime.begin_qa(agent, options.llm, settings)
+                if original_log is None and agent.session_log is not None:
+                    # The split SDK entry has already assembled this run's services.
+                    services = replace(options.kernel_services, session_store=agent.session_log)
+                    kwargs["options"] = replace(options, kernel_services=services)
+            log = agent.session_log
+            if not self.runtime.learning or log is None:
+                async with aclosing(original(*args, **kwargs)) as events:
+                    async for event in events:
+                        yield event
                 return
 
             def mark_owner():

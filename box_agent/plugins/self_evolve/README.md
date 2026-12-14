@@ -1,6 +1,15 @@
 # Box-Agent 本地自进化插件
 
-启用后，主会话每结束一个用户 QA，插件就从 Session Log 提取工具报错 Fact，整理为 Observation，并写入本地 JSON。定时任务把适用于当前正文版本的前 20 条经验写入用户自己的 `SKILL.md`。普通 Skill 工具直接读取该文档。
+每个 QA 可以独立选择是否学习这轮轨迹，以及是否读取积累的经验。学习开启时，插件在主会话的用户 QA 闭合后从 Session Log 提取工具报错 Fact，整理为 Observation，写入本地 JSON。同步时将适用于当前正文版本的前 20 条经验写入用户自己的 `SKILL.md` 副本。
+
+| `learn` | `use_experience` | 本轮读取 | 闭合后学习 |
+| --- | --- | --- | --- |
+| `false` | `false` | 原始 Skill | 跳过 |
+| `true` | `false` | 原始 Skill，记录基础版本 | 学习 |
+| `false` | `true` | 已发布的用户版 | 跳过 |
+| `true` | `true` | 已发布的用户版 | 学习 |
+
+用户版按身份、Skill 名称、来源目录和正文版本匹配，缺少可读的匹配副本时回退到原始 Skill。开关控制这轮新读取的正文，先前轮次已送达的消息仍属于会话历史。
 
 ## 运行
 
@@ -8,34 +17,39 @@
 uv run python -m box_agent.plugins.self_evolve \
   --config /absolute/config.yaml --workspace /absolute/workspace \
   --tenant RSI --user user-001 --state-dir /absolute/experience-state \
+  --learn --no-use-experience \
   --record-dir /absolute/trajectory --session-id session-001 --json -- '用户任务'
 ```
 
-专用 CLI 启动即启用插件。模型、权限、步数和上下文设置继承配置文件。CLI 使用原生 Python 会话和执行沙箱，复用普通 CLI 的 shell Python 选择。图片编辑端点适配仍由插件独立装配。
+专用 CLI 默认两项都开。`--learn` / `--no-learn` 和 `--use-experience` / `--no-use-experience` 分别覆盖配置文件中 `plugins.self_evolve` 下的同名设置。上例使用原始 Skill 积累经验。下一次运行可改用 `--no-learn --use-experience` 读取已发布的经验。模型、权限、步数和上下文设置继承配置文件。CLI 使用原生 Python 会话和执行沙箱，复用普通 CLI 的 shell Python 选择。图片编辑端点适配仍由插件独立装配。
 
-SDK 通过 `create_runtime()` 显式装配插件，配置默认关闭。
+SDK 通过 `create_runtime()` 显式装配插件。两个开关分别取本次 `run_qa()` 的显式参数、`plugins.self_evolve` 下的同名配置、旧配置 `enabled`，依次回退，默认均关闭。
 
 ```python
 from box_agent.agent_session import AgentSession
-from box_agent.plugins.self_evolve import create_runtime
+from box_agent.plugins.self_evolve import create_runtime, run_qa
 
 config.plugins["self_evolve"] = {
-    "enabled": True,
+    "learn": True,
+    "use_experience": False,
     "state_dir": "/absolute/experience-state",
     "skill_sync_interval_seconds": 86_400,
 }
 runtime = create_runtime()
 session = await AgentSession.open(config=config, options=options, host=host, runtime=runtime)
 try:
-    session.agent.add_user_message("用户任务")
-    async for event in session.run_events():
+    async for event in run_qa(session, "使用原始 Skill 完成任务并学习"):
+        pass
+    async for event in run_qa(session, "使用已发布的经验", learn=False, use_experience=True):
         pass
 finally:
     await session.aclose()
     await runtime.aclose()
 ```
 
-`enabled` 是经验功能的唯一开关。关闭时会话使用原始 Skill。SDK 优先使用宿主提供的 Session Log，启用插件且宿主省略日志时使用该身份状态目录中的原生 Session Log。普通记忆后端由 `agent` 自身配置控制。
+`run_qa(session, prompt, *, learn=None, use_experience=None, options=None)` 提交用户输入并返回原生事件流，`options` 可传入 `session.build_run_options()` 的结果。调用时固定两项设置，预选 Skill、工具分页读取和闭合后学习沿用同一选择。期间修改配置从下一次提交生效。既有的 `add_user_message()` 和 `run_events()` 分步调用仍可使用会话默认设置。需要逐轮切换时使用 `run_qa()`，以便在添加用户消息前完成切换。
+
+SDK 优先使用宿主提供的 Session Log，开启学习且宿主省略日志时使用该身份状态目录中的原生 Session Log。关闭学习的 QA 仍可由宿主记录，之后开启学习时会跳过这些 QA。普通记忆后端由 `agent` 自身配置控制。
 
 ## 学习与恢复
 
@@ -58,7 +72,9 @@ finally:
 
 正文版本取 YAML 头之后、路径展开之前的 Markdown，统一换行并按 Skill 解析规则处理首尾空白，排除插件生成的经验区块，再计算 SHA-256。普通分页与复用回执的 `revision` 仍标识实际展示的完整文本。
 
-启用时立即同步一次，之后默认每 24 小时检查一次。可通过 `skill_sync_interval_seconds` 按秒调整间隔。短会话的待发布变更会在下次启用时同步。候选须属于同一 Skill 名称与正文版本，处于活动状态，其全部支撑 Fact 有效且归属一致。
+第一个开启学习的 QA 在读取正文前同步一次，连续学习期间默认每 24 小时同步一次，可通过 `skill_sync_interval_seconds` 按秒调整。下一轮关闭学习或学习会话退出时，先等待已入队任务收尾，再同步一次。超过 `shutdown_timeout_seconds` 时先发布已提交的经验，未完成的任务留到下次开启学习时恢复。始终关闭学习的会话只读已发布的文档，经验库中待发布的内容会等到下一次同步才可用。
+
+候选须属于同一 Skill 名称与正文版本，处于活动状态，其全部支撑 Fact 有效且归属一致。
 
 一个独立证据片段是一个 `(source_qa_id, 报错步骤)`。同一步的多个失败调用或多条 Fact 只计一次，不同 QA 的相同步骤分别计数。按片段数降序、同分按 `observation_id` 升序取前 20 条。用户文档的受管区块保留 `## 操作经验`、使用提示及每条的 `scenario` 和 `content`。展示结果相同保留文件修改时间，撤回或失效会触发递补或清除区块。JSON 中保留全部记录。
 
@@ -70,6 +86,6 @@ finally:
 
 `--record-dir` 保存主、子会话日志、模型 trace、事件、provider 调试与 `cli-summary.json`。`--resume --session-id <ID>` 使用相同记录目录和工作目录续聊。`--auto-select-first` 可在收到结构化选择时自动选择第一项，缺少事实时仍等待用户输入。退出码为 0（正常结束）、2（等待输入或未完成）、1（错误）或 130（中断）。
 
-旧配置中的 `mode`、`learn`、召回相关设置及自进化专用 MemSense 配置需移除。CLI 移除 `--mode`、`--no-learn`、`--base-url` 和 `--headers-env`。SDK 使用无 `learn` 参数的 `create_runtime()`。新队列从本地后端标记的 QA 开始，旧服务数据与远端写入 journal 保留为历史。`bench005` 中直接调用 MemSense 或传入 `assist --no-learn` 的脚本需要单独适配。
+旧配置中的 `mode`、召回相关设置及自进化专用 MemSense 配置需移除。旧 CLI 参数 `--mode assist --no-learn` 改为 `--no-learn --use-experience`，移除 `--base-url` 和 `--headers-env`。SDK 将 `learn` 传给 `run_qa()` 或写入配置。新队列从本地后端标记的 QA 开始，旧服务数据与远端写入 journal 保留为历史。`bench005` 中直接调用 MemSense 的脚本需要单独适配。
 
 在仓库根目录运行 `uv run python -m pytest -q box_agent/plugins/self_evolve/tests` 验证插件。
