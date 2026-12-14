@@ -238,6 +238,69 @@ async def test_compaction_after_reporting_only_skips_recovery_for_final_text(tmp
         assert (await gate.check()).code == "SKILL_RECOVERY_REQUIRED"
 
 
+def execution_report(outcome, status):
+    return {"outcome": outcome, "summary": "Slides exported",
+            "changes": [{"kind": "document", "reference": "deck.pptx", "summary": "Exported slides"}],
+            "checks": [{"name": "Visual review", "status": status, "summary": "Looked at each page"}],
+            "criteria_evaluations": [{"criterion_index": 0, "status": "passed", "summary": "Slides exported",
+                                      "evidence": ["deck.pptx"]}],
+            "known_limitations": ["Visual review failed"] if outcome == "partial" else [], "questions": []}
+
+
+@pytest.mark.asyncio
+async def test_report_rejected_by_the_execution_review_does_not_skip_recovery(tmp_path):
+    from box_agent.tools.execution_result_tool import ExecutionReview, ReportExecutionResultTool
+
+    _, references, history = skill_context(tmp_path)
+    read(references, history, "slides")
+    gate = SkillRecoveryGate.create(checkpoint(history, references))
+    invocation = ToolInvocationContext(capability_gates=(gate,), execution_review=ExecutionReview())
+    tool = ReportExecutionResultTool()
+    assert (await invoke_tool_once(tool, execution_report("partial", "failed"), invocation)).success
+    assert (await invoke_tool_once(Executor("write_file"), {}, invocation)).success
+    rejected = await invoke_tool_once(tool, execution_report("completed", "passed"), invocation)
+    assert not rejected.success and "still unresolved" in rejected.error
+    summary = Message(role="user", source="runtime", content="Slides exported.")
+    history[:] = references.compact_history(history, [history[0], summary], budget_tokens=0)
+    assert (await gate.check()).code == "SKILL_RECOVERY_REQUIRED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,reopened", [
+    ("tool_search", False), ("get_skill", False), ("read_file", False), ("write_file", True), ("bash", True)])
+async def test_only_work_that_may_change_the_outcome_reopens_a_reported_result(tmp_path, name, reopened):
+    from box_agent.tools.execution_result_tool import ReportExecutionResultTool
+
+    _, references, history = skill_context(tmp_path)
+    read(references, history, "slides")
+    gate = SkillRecoveryGate.create(checkpoint(history, references))
+    invocation = ToolInvocationContext(capability_gates=(gate,))
+    assert (await invoke_tool_once(Executor("write_file"), {}, invocation)).success
+    assert (await invoke_tool_once(ReportExecutionResultTool(), execution_report("completed", "passed"), invocation)).success
+    assert (await invoke_tool_once(Executor(name), {}, invocation)).success
+    summary = Message(role="user", source="runtime", content="Slides exported.")
+    history[:] = references.compact_history(history, [history[0], summary], budget_tokens=0)
+    assert (await gate.check() is not None) is reopened
+
+
+@pytest.mark.asyncio
+async def test_reported_result_does_not_survive_a_paused_turn(tmp_path):
+    from box_agent.tools.execution_result_tool import ReportExecutionResultTool
+
+    _, references, history = skill_context(tmp_path)
+    read(references, history, "slides")
+    gate = SkillRecoveryGate.create(checkpoint(history, references))
+    invocation = ToolInvocationContext(capability_gates=(gate,))
+    assert (await invoke_tool_once(ReportExecutionResultTool(), execution_report("completed", "passed"), invocation)).success
+    assert (await invoke_tool_once(Executor("request_user_decision"), {}, invocation)).success
+    state = json.loads(json.dumps(gate.snapshot()))
+    summary = Message(role="user", source="runtime", content="Slides exported.")
+    history[:] = references.compact_history(history, [history[0], summary], budget_tokens=0)
+    history.append(Message(role="user", content="Change the slides"))
+    restored = SkillRecoveryGate.restore(checkpoint(history, references), state)
+    assert (await restored.check()).code == "SKILL_RECOVERY_REQUIRED"
+
+
 @pytest.mark.asyncio
 async def test_completion_requests_all_missing_skills_in_one_response(tmp_path):
     from box_agent.agent import Agent
@@ -325,12 +388,14 @@ async def test_batched_skill_recovery_continues_after_shared_budget_exhaustion(t
     failure = results['no-room']
     assert not failure.success and failure.raw_output['code'] == 'SKILL_CONTEXT_BUDGET'
     assert 'next_offset' not in failure.raw_output
+    # The page fits by itself, so the error must not tell the model to give up on it.
+    assert 'offset=0 in the next response' in failure.error and 'do not retry' not in failure.error
     assert results['retry-slides'].raw_output['skill_reference']['complete']
     assert 'SKILL_RECOVERY_REQUIRED' in results['while-analysis-incomplete'].error
     pages = [event.raw_output['skill_reference'] for key, event in results.items() if key.startswith('analysis-')]
     assert pages and pages[-1]['complete']
     notice = results['before-recovery'].error
-    assert 'SKILL_RECOVERY_REQUIRED' in notice and 'smaller batches' in notice
+    assert 'SKILL_RECOVERY_REQUIRED' in notice and 'same response' in notice
     assert results['after-recovery'].success and writer.calls == 1
     assert any(isinstance(event, DoneEvent) and event.stop_reason == StopReason.END_TURN for event in events)
 

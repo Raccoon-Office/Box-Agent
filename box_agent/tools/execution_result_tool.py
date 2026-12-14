@@ -210,15 +210,7 @@ class ReportExecutionResultTool(Tool):
     ) -> ToolResult:
         result = await super()._invoke_validated(arguments, context=context)
         if context is not None and context.execution_review is not None:
-            return context.execution_review.review(arguments, result)
-        return result
-
-    uses_invocation_context = True
-
-    async def _invoke_validated(
-        self, arguments: dict[str, Any], *, context: ToolInvocationContext | None,
-    ) -> ToolResult:
-        result = await self.execute(**arguments)
+            result = context.execution_review.review(arguments, result)
         if result.success and context is not None:
             for gate in context.capability_gates:
                 reported = getattr(gate, "execution_result_reported", None)
