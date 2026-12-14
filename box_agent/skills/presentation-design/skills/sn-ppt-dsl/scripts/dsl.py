@@ -316,14 +316,14 @@ def submit_page(deck, number, data, patch):
         data = text.encode("utf-8")
     pptx = deck / "presentation.pptx"
     if before != data and pptx.is_file():
-        from repair import attempts_exhausted, built_sources, exhausted_message, load_ledger
+        from repair import RepairLimitError, attempts_exhausted, load_ledger
         issue = load_ledger(pptx)["issues"].get(str(number))
         if attempts_exhausted(issue):
-            exported = built_sources(pptx, [number])["pages"].get(number)
+            limit = RepairLimitError(pptx, number)
+            exported = limit.details["published_sources"].get(number)
             if exported and Path(exported).read_bytes() != data:
                 return {"ok": False, "saved": False, "page": number, "source": str(target),
-                        "code": "repair_limit", "error": exhausted_message(pptx, number),
-                        "exported_source": exported, "deliverable": str(pptx)}
+                        "error": str(limit), "exported_source": exported, **limit.details}
     with pending_file(slides, ".xml") as temporary:
         temporary.write_bytes(data)
         result = check_pages(deck, [number], temporary)

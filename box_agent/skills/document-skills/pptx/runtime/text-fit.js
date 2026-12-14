@@ -87,7 +87,10 @@
     if (!context || width <= 0 || !Number.isFinite(preferred)) return;
     context.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
     const text = element.textContent.replace(/\s+/g, " ").trim();
-    const spacing = parseFloat(style.letterSpacing) || 0;
+    // A native heading may render with wider tracking after font substitution.
+    // Fit it without relying on the browser's negative letter spacing.
+    const tracking = parseFloat(style.letterSpacing) || 0;
+    const spacing = element.dataset.deckTextFit === "heading" ? Math.max(0, tracking) : tracking;
     const measured = context.measureText(text).width + spacing * Math.max(0, Array.from(text).length - 1);
     const singleLine = preferred * width / Math.max(1, measured) * 0.98;
     let size = preferred;

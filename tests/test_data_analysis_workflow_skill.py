@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
+import runpy
+import subprocess
+import sys
 from pathlib import Path
 
 import openpyxl
@@ -40,6 +44,79 @@ def test_data_analysis_workflow_description_fits_prompt_budget_without_truncatio
     prompt = loader.get_skills_metadata_prompt()
     assert "data-analysis-workflow" in prompt
     assert "Catalog metadata was truncated" not in prompt
+
+
+def test_reconciliation_exposes_a_rank_check_against_the_chosen_comparison_set():
+    loader, skill = _load_skill()
+    assert "对账" in skill.description and "排名" in skill.description
+    assert loader.filter_by_query("请跨表对账并核实分组排名")[0].name == skill.name
+    example = re.search(r"```python\n(def checked_rank\(.*?\n)```", skill.content, re.S)
+    assert example
+    namespace = {}
+    exec(example[1], namespace)
+    check = namespace["checked_rank"]
+    saved = pd.DataFrame({
+        "sales": [40, 30, 20, 10], "returns": [8, 6, 6, 2],
+    }, index=["a", "b", "c", "d"])
+    pool = saved.nlargest(3, "sales")
+    with pytest.raises(ValueError, match="rank 3"):
+        check(pool, "returns", "a", 1, ascending=True)
+    assert check(pool, "returns", "b", 1, ascending=True) == 2  # joint first
+    assert check(pool, "returns", "a", 1, ascending=False) == 1
+    with pytest.raises(ValueError):
+        check(saved.reset_index(), "index", 0, 1, ascending=False)
+    with pytest.raises(ValueError):
+        check(pd.concat([pool, pool]), "sales", "b", 1, ascending=True)
+
+
+def test_exported_event_counts_use_original_instants_and_only_count_each_id_once(tmp_path):
+    _, skill = _load_skill()
+    script = SKILL_DIR / "scripts/check_windows.py"
+    assert str(script) in skill.content and "--events" in skill.content
+    starts, events, counts = (tmp_path / f"{name}.csv" for name in ("starts", "events", "counts"))
+    starts.write_text(
+        "id,timestamp,segment\n"
+        "a,2026-03-08T01:00:00-05:00,first\n"
+        "b,2026-03-08T06:00:00Z,second\n"
+        "c,2026-03-08T06:00:01Z,second\n"
+    )
+    events.write_text(
+        "id,timestamp\n"
+        "a,2026-03-08T06:00:00Z\na,2026-03-08T07:00:00Z\n"  # start and repeat
+        "b,2026-03-08T05:00:00Z\nb,2026-03-09T02:00:00-04:00\n"  # before and at end
+        "c,2026-03-08T08:00:00Z\n"  # incomplete exposure
+    )
+    args = [
+        sys.executable, str(script), str(starts), str(counts), "--events", str(events),
+        "--hours", "24", "--cutoff", "2026-03-09T06:00:00Z", "--zone", "America/New_York", "--group", "week",
+    ]
+    for first, second, expected_errors in [(1, 0, 0), (0, 1, 2), (1, 1, 1)]:
+        counts.write_text(
+            "group,segment,eligible,matched\n"
+            f"2026-03-02,first,1,{first}\n2026-03-02,second,1,{second}\n"
+        )
+        result = subprocess.run(args, text=True, capture_output=True, timeout=20)
+        assert result.returncode == int(bool(expected_errors)), result.stderr
+        report = json.loads(result.stdout)
+        assert report["errors"] == expected_errors
+        assert (report["eligible"], report["matched"]) == (2, 1)
+        assert report["ok"] == (expected_errors == 0)
+    counts.write_text("group,eligible,matched\n2026-03-02,2,1\n")
+    result = subprocess.run(args, text=True, capture_output=True, timeout=20)
+    assert result.returncode and "segment" in result.stderr
+
+
+def test_event_groups_preserve_local_calendar_and_reject_duplicate_totals():
+    audit = runpy.run_path(str(SKILL_DIR / "scripts/check_windows.py"))["audit_event_counts"]
+    options = dict(cutoff="2026-07-01T00:00:00Z", hours=6, zone="Asia/Tokyo", group="month")
+    starts = [{"id": "a", "timestamp": "2026-06-30T18:00:00Z"}]
+    counts = [{"group": "2026-07", "eligible": "1", "matched": "0"}]
+    assert audit(starts, counts, [], **options)["ok"]
+    assert audit(starts, [], [], inclusive=False, **options)["ok"]
+    with pytest.raises(ValueError, match="duplicate saved group"):
+        audit(starts, counts * 2, [], **options)
+    with pytest.raises(ValueError, match="offset"):
+        audit(starts, counts, [{"id": "a", "timestamp": "2026-07-01T04:00:00"}], **options)
 
 
 @pytest.mark.parametrize(
@@ -264,6 +341,16 @@ def test_period_rows_uses_source_epoch_and_only_explicit_year_for_partial_dates(
     assert select(*args, date_script=DATES_SCRIPT, excel_epoch=epoch)[1]["invalid"] == [3, 4]
 
 
+def test_report_amount_scales_once_and_rounds_after_dividing_by_group_count():
+    amount = _excel_examples("excel-patterns.md", [3])["report_amount"]
+    assert str(amount(98765, units_per_major=100, count=4)) == "246.91"
+    assert str(amount(-999, units_per_major=1000, count=3, places=3)) == "-0.333"
+    assert str(amount("1.005", units_per_major=1)) == "1.01"
+    for scale, count in [(0, 1), (100, 0), (10, 1.5)]:
+        with pytest.raises(ValueError):
+            amount(120, units_per_major=scale, count=count)
+
+
 def test_legacy_ppt_summary_query_discovers_candidate_recovery_reference():
     loader, skill = _load_skill()
     query = "将四份合成资料汇总成一份 Word，逐文件标明实际内容及校验码，CSV 保留三行明细、总额和 done 小计，旧 PPT 保留首页标记"
@@ -277,3 +364,104 @@ def test_legacy_ppt_summary_query_discovers_candidate_recovery_reference():
     assert '"$BOX_AGENT_PYTHON" "<Skill Root Directory>/' in instructions
     assert 'get_skill(skill_name="data-analysis-workflow")' in instructions
     assert "exact absolute directory" in instructions
+
+
+def test_mixed_event_log_checks_the_saved_counts_without_intermediate_files(tmp_path):
+    log, saved = tmp_path / "events.csv", tmp_path / "saved.csv"
+    log.write_text(
+        "uid,at,kind,team\n"
+        "u,2026-01-05T16:00:00Z,renew,\n"
+        "u,2026-01-06T01:00:00+08:00,open,B\n"
+        "u,2026-01-05T15:00:00Z,open,A\n"
+        "u,2026-01-05T15:30:00Z,renew,\n"
+        "v,2026-01-05T23:00:00+08:00,open,A\n"
+        "v,2026-01-05T17:00:00Z,renew,\n"  # exactly at end
+        "v,2026-01-05T15:10:00Z,other,\n"
+        "w,2026-01-05T16:00:00Z,open,A\n"
+        "x,2026-01-11T16:01:00Z,open,A\n"
+    )
+    args = [
+        sys.executable, str(SKILL_DIR / "scripts/check_windows.py"), str(log), str(saved),
+        "--log", "uid", "at", "kind", "open", "renew", "--counts", "monday", "n", "hits",
+        "--segment", "team", "unit", "--cutoff", "2026-01-05T17:00:00Z",
+        "--hours", "2", "--zone", "Asia/Shanghai", "--group", "week",
+    ]
+    for hits, code in [(2, 1), (1, 0)]:
+        saved.write_text(f"monday,unit,n,hits\n2026-01-05,A,2,{hits}\n")
+        result = subprocess.run(args, text=True, capture_output=True, timeout=20)
+        assert result.returncode == code, result.stderr
+        report = json.loads(result.stdout)
+        assert (report["eligible"], report["matched"], report["excluded"]) == (2, 1, 2)
+        assert report["target_events"] == 3
+        assert report["excluded_by_group"] == {"2026-01-05": 1, "2026-01-12": 1}
+        assert report["boundary_local"] == "2026-01-05T23:00:00+08:00"
+        assert report["last_eligible_group"] == {"group": "2026-01-05", "count": 2}
+    saved.write_text("week,unit,n,hits\n")
+    result = subprocess.run(args, text=True, capture_output=True, timeout=20)
+    assert result.returncode == 2 and "monday" in result.stderr and "week" in result.stderr
+    assert "Traceback" not in result.stderr
+    saved.write_text("monday,unit,n,hits\n2026-01-05,A,2\n")
+    result = subprocess.run(args, text=True, capture_output=True, timeout=20)
+    assert result.returncode == 2 and "both counts" in result.stderr
+
+
+def test_duplicate_claims_separate_in_scope_rows_keys_and_changed_membership():
+    _, skill = _load_skill()
+    example = re.search(r"```python\n(def duplicate_scope\(.*?\n)```", skill.content, re.S)
+    assert example
+    scope = {}
+    exec(example[1], scope)
+    rows = pd.DataFrame({"id": list("aaabbcc"), "keep": [False, True, True, True, True, False, False]})
+    check = scope["duplicate_scope"]
+    assert check(rows, "id", rows.keep) == (3, 2, 1)
+    with pytest.raises(ValueError, match="Align"):
+        check(rows, "id", rows.keep[::-1])
+
+
+def test_unmapped_groups_show_window_totals_without_passing_the_export(tmp_path):
+    source, saved = tmp_path / "jobs.csv", tmp_path / "counts.csv"
+    source.write_text(
+        "key,time,kind,team\n"
+        "a,2026-02-01T00:00:00Z,enter,A\n"
+        "b,2026-02-01T01:00:00Z,enter,B\n"
+        "a,2026-02-01T01:00:00Z,done,A\n"
+        "c,2026-02-01T03:00:00Z,enter,A\n"
+    )
+    args = [
+        sys.executable, str(SKILL_DIR / "scripts/check_windows.py"), str(source), str(saved),
+        "--log", "key", "time", "kind", "enter", "done",
+        "--hours", "2", "--zone", "UTC", "--cutoff", "2026-02-01T03:00:00",
+    ]
+    saved.write_text("group,eligible,matched,team\n2026-02-01,2,1,A\n2026-02-01,1,0,B\n")
+
+    def run(*more):
+        return subprocess.run(args + list(more), text=True, capture_output=True, timeout=15)
+
+    no_offset = run()
+    assert no_offset.returncode == 2 and "--cutoff" in no_offset.stderr.splitlines()[-1]
+    args[-1] += "Z"
+    for n in (2, 1):
+        saved.write_text(f"group,eligible,matched,team\n2026-02-01,{n},1,A\n2026-02-01,1,0,B\n")
+        result = run()
+        assert result.returncode == 1
+        report = json.loads(result.stdout)
+        assert not report["ok"] and report["errors"] > 0 and "--segment" in report["issue"]
+        assert (report["eligible"], report["matched"], report["excluded"]) == (2, 1, 1)
+        assert report["saved_row_totals"] == {"eligible": n + 1, "matched": 1}
+        assert run("--segment", "team", "team").returncode == (n != 1)
+
+
+def test_saved_brief_checks_the_claimed_amount_against_the_matching_export_row():
+    _, skill = _load_skill()
+    assert "简报" in skill.description
+    example = re.search(r"```python\n(def check_displayed\(.*?\n)```", skill.content, re.S)
+    assert example
+    scope = {}
+    exec(example[1], scope)
+    check = scope["check_displayed"]
+    check("1,234.57", "1234565", factor="0.001", places=2)
+    check("0.00", 0, factor=100, places=2)
+    with pytest.raises(ValueError, match="1234.57"):
+        check("12,345.65", "1234565", factor="0.001", places=2)
+    with pytest.raises(ValueError):
+        check("1,23.45", 12345, factor="0.01", places=2)
