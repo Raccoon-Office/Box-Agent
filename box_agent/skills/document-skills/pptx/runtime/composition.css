@@ -4480,3 +4480,42 @@ body[data-deck-composition] .timeline-phase-band .timeline-step::before {
   border-radius: 0;
   background: var(--deck-primary-soft);
 }
+
+/* Two-row and stacked collections need the page height for copy. These variants
+   cannot hold normal-length cards under a full header with the default grid
+   inset, so spend that inset on the cards instead of clipping or overflowing. */
+body[data-deck-composition="poster-asymmetric"] :is(.cards-count-5, .cards-count-6) .cards-grid:where(:not(.expressive-slide, .expressive-slide *)),
+body[data-deck-composition="playful-collage"][data-deck-composition-variant="mosaic"] :is(.cards-count-4, .cards-count-5, .cards-count-6) .cards-grid:where(:not(.expressive-slide, .expressive-slide *)),
+body[data-deck-composition="brutalist-frame"][data-deck-composition-variant="offset-frame"] :is(.cards-count-4, .cards-count-5, .cards-count-6) .cards-grid:where(:not(.expressive-slide, .expressive-slide *)),
+body[data-deck-composition="brutalist-frame"][data-deck-composition-variant="ledger-frame"] .cards-count-6 .cards-grid:where(:not(.expressive-slide, .expressive-slide *)),
+body[data-deck-composition="retro-interface"][data-deck-composition-variant="terminal-stack"] .cards-count-6 .cards-grid:where(:not(.expressive-slide, .expressive-slide *)),
+body[data-deck-composition="literary-minimal"][data-deck-composition-variant="asymmetric-column"] :is(.cards-count-4, .cards-count-5, .cards-count-6) .cards-grid:where(:not(.expressive-slide, .expressive-slide *)),
+body[data-deck-composition="technical-schematic"][data-deck-composition-variant="annotated-system"] :is(.cards-count-4, .cards-count-5, .cards-count-6) .cards-grid:where(:not(.expressive-slide, .expressive-slide *)) {
+  padding-top: 16px;
+  padding-bottom: 0;
+}
+
+body[data-deck-composition="poster-asymmetric"] :is(.cards-count-5, .cards-count-6) .content-card h3:where(:not(.expressive-slide, .expressive-slide *)),
+body[data-deck-composition="playful-collage"][data-deck-composition-variant="mosaic"] :is(.cards-count-4, .cards-count-5, .cards-count-6) .content-card h3:where(:not(.expressive-slide, .expressive-slide *)),
+body[data-deck-composition="brutalist-frame"][data-deck-composition-variant="offset-frame"] :is(.cards-count-4, .cards-count-5, .cards-count-6) .content-card h3:where(:not(.expressive-slide, .expressive-slide *)),
+body[data-deck-composition="literary-minimal"][data-deck-composition-variant="asymmetric-column"] :is(.cards-count-4, .cards-count-5, .cards-count-6) .content-card h3:where(:not(.expressive-slide, .expressive-slide *)),
+body[data-deck-composition="technical-schematic"][data-deck-composition-variant="annotated-system"] :is(.cards-count-4, .cards-count-5, .cards-count-6) .content-card h3:where(:not(.expressive-slide, .expressive-slide *)) {
+  margin-top: 12px;
+}
+
+body[data-deck-composition="poster-asymmetric"] :is(.cards-count-5, .cards-count-6) .card-body:where(:not(.expressive-slide, .expressive-slide *)),
+body[data-deck-composition="playful-collage"][data-deck-composition-variant="mosaic"] :is(.cards-count-4, .cards-count-5, .cards-count-6) .card-body:where(:not(.expressive-slide, .expressive-slide *)),
+body[data-deck-composition="brutalist-frame"][data-deck-composition-variant="offset-frame"] :is(.cards-count-4, .cards-count-5, .cards-count-6) .card-body:where(:not(.expressive-slide, .expressive-slide *)),
+body[data-deck-composition="literary-minimal"][data-deck-composition-variant="asymmetric-column"] :is(.cards-count-4, .cards-count-5, .cards-count-6) .card-body:where(:not(.expressive-slide, .expressive-slide *)),
+body[data-deck-composition="technical-schematic"][data-deck-composition-variant="annotated-system"] :is(.cards-count-4, .cards-count-5, .cards-count-6) .card-body:where(:not(.expressive-slide, .expressive-slide *)) {
+  margin-top: 10px;
+}
+
+body[data-deck-composition="brutalist-frame"][data-deck-composition-variant="ledger-frame"] .cards-count-6 .content-card:where(:not(.expressive-slide, .expressive-slide *)) {
+  padding-top: 10px;
+  padding-bottom: 10px;
+}
+
+body[data-deck-composition="retro-interface"][data-deck-composition-variant="terminal-stack"] .cards-count-6 .content-card:where(:not(.expressive-slide, .expressive-slide *)) {
+  padding-bottom: 4px;
+}

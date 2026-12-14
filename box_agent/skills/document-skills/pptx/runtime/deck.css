@@ -3034,6 +3034,11 @@ body[data-deck-theme="block-frame"] .layout-cause-tree .cause-problem { border-c
   display: flex;
   flex-direction: column;
   justify-content: center;
+  color: var(--deck-text);
+}
+
+/* Inverse ink needs the dark image wash behind it; without an image the copy sits on the page. */
+.layout-image-full-bleed.has-background .image-full-bleed-copy {
   color: var(--deck-inverse);
 }
 
