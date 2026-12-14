@@ -117,6 +117,15 @@ def _saved_snapshot(state: Any, call_id: str) -> dict[str, Any] | None:
     return None
 
 
+def _standard_app_fields(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Public fields shared by live updates, replay and snapshot reads; never expose the binding."""
+    if "standardPlugin" not in snapshot:
+        return {}
+    fields = {"standardPlugin": snapshot["standardPlugin"]}
+    if snapshot.get("preferredDisplayMode") == "panel":
+        fields["preferredDisplayMode"] = "panel"
+    return fields
+
 
 @dataclass
 class _Interaction:
@@ -375,9 +384,7 @@ class McpAppsACP:
         snapshot = _saved_snapshot(state, call_id)
         if snapshot is None:
             return None
-        marker = {"version": VERSION, "resourceUri": snapshot["resourceUri"]}
-        if "standardPlugin" in snapshot:
-            marker["standardPlugin"] = snapshot["standardPlugin"]
+        marker = {"version": VERSION, "resourceUri": snapshot["resourceUri"], **_standard_app_fields(snapshot)}
         title = snapshot.get("tool", {}).get("title")
         if isinstance(title, str) and title.strip():
             marker["title"] = title[:256]
@@ -494,9 +501,8 @@ class McpAppsACP:
             session_id, state, snapshot, binding = self._resolve(params, opening=method == "mcp/apps/snapshot")
             if method == "mcp/apps/snapshot":
                 result = {"version": VERSION, "resourceUri": snapshot["resourceUri"], "serverName": snapshot["serverName"], "tool": snapshot["tool"],
-                          "arguments": snapshot["arguments"], "result": snapshot["result"]}
-                if "standardPlugin" in snapshot:
-                    result["standardPlugin"] = snapshot["standardPlugin"]
+                          "arguments": snapshot["arguments"], "result": snapshot["result"],
+                          **_standard_app_fields(snapshot)}
                 if params.get("retryConnection") is True and used_connection_retry:
                     result["retryConnectionUsed"] = True
                 return result

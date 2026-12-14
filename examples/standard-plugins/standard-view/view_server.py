@@ -13,7 +13,7 @@ SHOW = {
     "description": "Open a test card displaying the supplied text and this call's number.",
     "inputSchema": {"type": "object", "properties": {"text": TEXT}, "required": ["text"],
                     "additionalProperties": False},
-    "_meta": {"ui": {"resourceUri": URI, "visibility": ["model"]}},
+    "_meta": {"ui": {"resourceUri": URI, "visibility": ["model"], "preferredDisplayMode": "panel"}},
 }
 
 MAX_SECONDS = 10
@@ -83,7 +83,7 @@ class Server:
             send(rid, error={"code": -32602, "message": "Expected an object"})
         elif method == "initialize":
             send(rid, result={"protocolVersion": "2025-06-18", "capabilities": {"tools": {}, "resources": {}},
-                              "serverInfo": {"name": "standard-view", "version": "1.1.0"}})
+                              "serverInfo": {"name": "standard-view", "version": "1.2.0"}})
         elif method == "ping":
             send(rid, result={})
         elif method == "tools/list":

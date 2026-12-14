@@ -104,6 +104,7 @@ from box_agent.auth import (
 from box_agent.client_info import should_attach_client_headers
 from box_agent.config import MCPConfig
 from box_agent.network_tls import async_http_client, windows_trust_enabled
+from box_agent.plugins.standard_package import STANDARD_TOOL_NAME
 
 from .base import Tool, ToolInvocationContext, ToolResult
 from .browser_runtime_scope import (
@@ -1012,12 +1013,16 @@ class MCPTool(Tool):
         self._mcp_server_identity = server_identity
         self.standard_plugin = None
         self.standard_binding = None
+        self.standard_aux_pane = False
         if (standard_definition and standard_definition.standard_package
-                and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._+-]{0,127}", self._remote_name)):
+                and STANDARD_TOOL_NAME.fullmatch(self._remote_name)):
             package = standard_definition.standard_package
             self.standard_plugin = {"id": package["id"], "version": package["version"],
                                     "server": server_name, "tool": self._remote_name}
             self.standard_binding = standard_definition.fingerprint
+            self.standard_aux_pane = any(
+                slot["type"] == "aux_pane" and slot["tool"] == self._remote_name for slot in package["slots"]
+            )
         self.mcp_visibility = tool_visibility(self._mcp_descriptor)
         self.mcp_ui_resource_uri = ui_resource_uri(self._mcp_descriptor)
         if self._remote_name in {"generate_image", "seko_generate_image"} and (

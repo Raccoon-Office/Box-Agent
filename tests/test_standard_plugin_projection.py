@@ -174,7 +174,8 @@ async def test_invalid_projection_is_not_advertised_or_discovered(profile, monke
 
 
 @pytest.mark.parametrize("change", ["activation", "unknown-field", "slot-icon", "slot-count", "no-slots",
-                                    "title-control", "long-id", "unknown-type", "other-source"])
+                                    "title-control", "long-id", "unknown-type", "other-source",
+                                    "qualified-tool", "duplicate-pane"])
 def test_invalid_presentation_metadata_does_not_label_or_disable_stdio(profile, change):
     home, root = profile
     primary = home / "config/mcp.json"
@@ -198,6 +199,10 @@ def test_invalid_presentation_metadata_does_not_label_or_disable_stdio(profile, 
         metadata["id"] = "a" * 129
     elif change == "unknown-type":
         slot["type"] = "other"
+    elif change == "qualified-tool":
+        metadata["slots"].append({"type": "aux_pane", "title": "Echo", "tool": "mcp__echo__echo"})
+    elif change == "duplicate-pane":
+        metadata["slots"].extend([{"type": "aux_pane", "title": "Echo", "tool": "_echo"}] * 2)
     write_mcp(primary if change == "other-source" else root / "mcp.json", {"echo": definition})
     echo = resolve_mcp_sources(configured_mcp_sources(str(primary))).servers["echo"]
     assert echo.config["command"] == "echo" and echo.standard_package is None
