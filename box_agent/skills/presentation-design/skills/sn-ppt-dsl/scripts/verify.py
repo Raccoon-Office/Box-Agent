@@ -208,9 +208,9 @@ def preview_pptx(path: Path, output: Path, batch_size: int = 4) -> dict:
     with staging_directory(output.parent) as staging, office_scratch() as folder:
         staged = staging / "output"
         staged.mkdir()
-        profile = (folder / "profile").as_uri()
-        with fontconfig_env(path.parent, font_faces) as env:
-            result = subprocess.run([office, f"-env:UserInstallation={profile}", "--headless", "--convert-to", "pdf", "--outdir", str(folder), str(path)], cwd=folder, text=True, capture_output=True, timeout=120, env=env)
+        profile = folder / "profile"
+        with fontconfig_env(path.parent, font_faces, office_profile=profile) as env:
+            result = subprocess.run([office, f"-env:UserInstallation={profile.as_uri()}", "--headless", "--convert-to", "pdf", "--outdir", str(folder), str(path)], cwd=folder, text=True, capture_output=True, timeout=120, env=env)
         pdf = folder / (path.stem + ".pdf")
         if result.returncode or not pdf.is_file():
             raise ValueError(f"最终 PPTX 渲染失败：{result.stderr or result.stdout}")

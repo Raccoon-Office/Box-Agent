@@ -1,6 +1,7 @@
 """Keep text failures inspectable without weakening publication checks."""
 
 from pathlib import Path
+import io
 import json
 import shutil
 import subprocess
@@ -47,6 +48,66 @@ def test_detached_skill_gets_project_and_runtime_fonts_from_host(tmp_path, monke
         assert dirs[:2] == [str(directory), str(assets / "fonts")]
         assert env["BOX_AGENT_PPT_BODY_FONT"] == "Noto Serif SC"
     assert not Path(env["FONTCONFIG_FILE"]).exists()
+
+
+@pytest.fixture
+def catalog_alias(tmp_path, monkeypatch):
+    assets = tmp_path / "runtime/assets"
+    fonts = assets / "fonts"
+    fonts.mkdir(parents=True)
+    helper = shutil.copy(ROOT.parents[3] / "assets/project_fonts.py", assets)
+    data = (ROOT.parents[3] / "assets/fonts/BebasNeue-Regular.ttf").read_bytes()
+    alias = "测试标题"
+    (fonts / "catalog.json").write_text(json.dumps({"fonts": {
+        "Bebas Neue": {"url": "https://cdn.example.org/title.ttf", "aliases": [alias]},
+    }}))
+    monkeypatch.setenv("BOX_AGENT_PROJECT_FONTS", str(helper))
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("BOX_AGENT_WORKSPACE_DIR", raising=False)
+
+    def download(url, *, timeout):
+        response = io.BytesIO(data)
+        response.headers = {}
+        return response
+
+    monkeypatch.setattr("urllib.request.urlopen", download)
+    return alias
+
+
+def test_renderer_matches_catalog_alias_to_the_downloaded_family(tmp_path, catalog_alias):
+    alias = catalog_alias
+    faces = {(alias, 400, "normal"), (alias, 700, "normal"), ("未知字体", 400, "normal")}
+    with fontconfig_env(tmp_path, faces) as env:
+        rules = ET.parse(env["FONTCONFIG_FILE"]).findall("alias")
+        assert [r.findtext("prefer/family") for r in rules if r.findtext("family") == alias] == ["Bebas Neue"]
+        assert not any(r.findtext("family") == "未知字体" for r in rules)
+        if shutil.which("fc-match"):
+            match = subprocess.check_output(["fc-match", "--format", "%{family}", alias], env=env, text=True)
+            assert match == "Bebas Neue"
+
+
+def test_preview_preserves_bold_when_using_a_catalog_alias(tmp_path, catalog_alias):
+    from PIL import Image, ImageChops
+    from pptx import Presentation
+    from pptx.util import Inches, Pt
+
+    deck = Presentation()
+    for name in (catalog_alias, "Bebas Neue"):
+        slide = deck.slides.add_slide(deck.slide_layouts[6])
+        box = slide.shapes.add_textbox(Inches(1), Inches(1), Inches(6), Inches(1))
+        run = box.text_frame.paragraphs[0].add_run()
+        run.text = "GROWTH 2026"
+        run.font.name = name
+        run.font.size = Pt(32)
+        run.font.bold = True
+    path = tmp_path / "presentation.pptx"
+    deck.save(path)
+    digest = file_hash(path)
+    preview = tmp_path / "preview"
+    verify.preview_pptx(path, preview)
+    assert file_hash(path) == digest
+    with Image.open(preview / "slide_01.png") as first, Image.open(preview / "slide_02.png") as second:
+        assert ImageChops.difference(first.convert("RGB"), second.convert("RGB")).getbbox() is None
 
 
 def test_numeric_comparison_preserves_signs_and_separates_sentence_commas():

@@ -6,11 +6,13 @@ only temporary exporter copies receive a node_modules symlink.
 """
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import runpy
 import shutil
+import struct
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -23,6 +25,7 @@ REPO = Path(__file__).resolve().parents[1]
 SUITE = REPO / "box_agent/skills/presentation-suite"
 STANDARD = SUITE / "skills/sn-ppt-standard"
 FONTS = REPO / "box_agent/assets/fonts"
+EMBEDDER = STANDARD / "scripts/export_pptx/lib/embed_fonts.py"
 
 
 @pytest.fixture
@@ -138,6 +141,70 @@ def test_multiple_uploaded_weights_keep_same_original_family(font_module, tmp_pa
     assert {face["source_family"] for face in custom} == {"IBM Plex Mono"}
     assert {face["weight"] for face in custom} == {"400", "600"}
     assert len({face["delivery_family"] for face in custom}) == 2
+
+
+def _embedded_styles(root, family, styles):
+    from fontTools.ttLib import TTFont
+
+    slots = runpy.run_path(str(EMBEDDER))["_subsets"](root.resolve(), {family: styles})[family]
+    result = {}
+    for slot, eot in slots.items():
+        size, = struct.unpack_from("<I", eot, 4)
+        with TTFont(io.BytesIO(eot[-size:])) as font:
+            result[slot] = (font["OS/2"].usWeightClass, font["post"].italicAngle)
+    return result
+
+
+def test_pptx_keeps_upright_and_italic_outlines_in_either_manifest_order(font_module, tmp_path):
+    uploads = [
+        {**_upload(tmp_path, f"canvas/CrimsonPro-{style}.ttf", style), "subfamily": style}
+        for style in ("Italic", "Regular")
+    ]
+    _config(tmp_path, uploads, {"title": {"kind": "custom", "font_id": "Italic"},
+                                "body": {"kind": "custom", "font_id": "Regular"}})
+    _, manifest = _bundle(tmp_path, font_module)
+    expected = {0: (400, 0), 2: (400, -12)}
+    assert _embedded_styles(tmp_path, "Crimson Pro", {0, 2}) == expected
+    manifest["faces"].reverse()
+    (tmp_path / "assets/fonts/manifest.json").write_text(json.dumps(manifest))
+    assert _embedded_styles(tmp_path, "Crimson Pro", {0, 2}) == expected
+
+
+def test_pptx_uses_exact_bold_instead_of_first_semibold_subset(font_module, tmp_path):
+    (tmp_path / "materials").mkdir()
+    _config(tmp_path, [], {"title": {"kind": "builtin", "family": "Barlow Condensed"}})
+    _, manifest = _bundle(tmp_path, font_module)
+    assert _embedded_styles(tmp_path, "Barlow Condensed", {1}) == {1: (700, 0)}
+    # A missing preferred subset must not block a valid substitute.
+    bold = next(face for face in manifest["faces"]
+                if face["source_family"] == "Barlow Condensed" and face["weight"] == "700")
+    (tmp_path / bold["path"]).unlink()
+    assert _embedded_styles(tmp_path, "Barlow Condensed", {1}) == {1: (600, 0)}
+
+
+@pytest.mark.parametrize("missing", [("brotli", "brotlicffi"), ("fontTools",)])
+def test_pptx_survives_missing_optional_woff2_support(tmp_path, missing):
+    # A deck with an existing web bundle can be exported on another machine.
+    for module in missing:
+        (tmp_path / f"{module}.py").write_text("raise ImportError('unavailable in this environment')\n")
+    fonts = tmp_path / "assets/fonts"
+    fonts.mkdir(parents=True)
+    # Opening the WOFF2 signature already requires a decoder, before any tables are read.
+    data = b"wOF2"
+    (fonts / "title.woff2").write_bytes(data)
+    face = {"source_family": "Bebas Neue", "path": "assets/fonts/title.woff2",
+            "weight": "400", "license": "OFL-1.1", "sha256": hashlib.sha256(data).hexdigest()}
+    (fonts / "manifest.json").write_text(json.dumps({"faces": [face]}))
+    output = tmp_path / "existing.pptx"
+    with zipfile.ZipFile(output, "w") as deck:
+        deck.writestr("ppt/slides/slide1.xml", '<slide><run><latin typeface="Bebas Neue"/></run></slide>')
+    original = output.read_bytes()
+    result = subprocess.run([sys.executable, str(EMBEDDER), str(tmp_path), str(output)],
+                            env={**os.environ, "PYTHONPATH": str(tmp_path)},
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert "[WARN]" in result.stderr and "WOFF2" in result.stderr
+    assert output.read_bytes() == original
 
 
 @pytest.mark.parametrize("family", [None, "", " User::corporate ", "Deck-old-subset", "\ufffd", "\x00Font", "---"])
@@ -369,8 +436,6 @@ def remote_title(tmp_path, monkeypatch):
 def test_standard_ppt_downloads_only_used_face_and_embeds_real_subset(
     font_module, node_exporter, remote_title, tmp_path, monkeypatch,
 ):
-    import io
-    import struct
     from fontTools.ttLib import TTFont
 
     url, data = remote_title

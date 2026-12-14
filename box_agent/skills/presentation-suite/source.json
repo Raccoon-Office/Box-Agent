@@ -217,9 +217,9 @@
     },
     "skills/sn-ppt-standard/scripts/export_pptx/lib/embed_fonts.py": {
       "input_path": "scripts/presentation_suite_overlays/embed_fonts.py",
-      "sha256": "9a154c6879f3bbdd6cb46398af1057ad83010263f2ea66a6a6570d1600792885",
+      "sha256": "a206d0c76f04c438e51f06aa99d83ed4543b835cd41784d6d858845ba1eb05d9",
       "source_path": "skills/sn-ppt-standard/scripts/export_pptx/lib/embed_fonts.py",
-      "source_sha256": "9a154c6879f3bbdd6cb46398af1057ad83010263f2ea66a6a6570d1600792885"
+      "source_sha256": "a206d0c76f04c438e51f06aa99d83ed4543b835cd41784d6d858845ba1eb05d9"
     },
     "skills/sn-ppt-standard/scripts/export_pptx/lib/image_downloader.mjs": {
       "sha256": "1f1be06dcc2d8d49e96fcc8f17d4eef931c5efbccb45f4dc3c853c52e1ddaa62",

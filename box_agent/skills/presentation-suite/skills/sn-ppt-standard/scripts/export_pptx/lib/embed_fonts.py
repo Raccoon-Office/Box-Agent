@@ -11,8 +11,12 @@ from tempfile import TemporaryDirectory
 from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from fontTools.ttLib import TTFont, TTLibError
-from fontTools.varLib.instancer import instantiateVariableFont
+try:
+    from fontTools.ttLib import TTFont, TTLibError
+    from fontTools.ttLib.woff2 import haveBrotli
+    from fontTools.varLib.instancer import instantiateVariableFont
+except ImportError:
+    haveBrotli = False
 
 
 P = "http://schemas.openxmlformats.org/presentationml/2006/main"
@@ -115,7 +119,7 @@ def _subsets(root: Path, used: dict[str, set[int]]) -> dict[str, dict[int, bytes
         return {}
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     uploads = _authorized_uploads(root)
-    result = {}
+    candidates = {}
     for face in manifest["faces"]:
         if not isinstance(face, dict):
             continue
@@ -134,19 +138,36 @@ def _subsets(root: Path, used: dict[str, set[int]]) -> dict[str, dict[int, bytes
         if source.parent != directory:
             continue
         try:
-            data = source.read_bytes()
-            if hashlib.sha256(data).hexdigest() != face.get("sha256"):
-                raise ValueError("subset differs from manifest")
-            for style in sorted(used[family]):
-                low, *high = map(int, face["weight"].split())
-                if not high and (low >= 600) != bool(style & 1) and low != 400:
-                    continue
+            low, *high = map(int, str(face.get("weight", "")).split())
+        except ValueError:
+            continue
+        slanted = face.get("style") in ("italic", "oblique")
+        for style in sorted(used[family]):
+            # Some display families are oblique by design. Never pass off a
+            # dedicated italic face as upright when selecting the regular slot.
+            if not style & 2 and face.get("style") == "italic":
+                continue
+            if not style & 1 and low >= 600:
+                continue
+            weight = 700 if style & 1 else 400
+            distance = max(low - weight, weight - (high[0] if high else low), 0)
+            rank = (slanted != bool(style & 2), distance)
+            candidates.setdefault((family, style), []).append((rank, source, face))
+
+    result = {}
+    for (family, style), choices in candidates.items():
+        for _, source, face in sorted(choices, key=lambda item: item[0]):
+            try:
+                data = source.read_bytes()
+                if hashlib.sha256(data).hexdigest() != face.get("sha256"):
+                    raise ValueError("subset differs from manifest")
                 embedded = _powerpoint_face(data, face, style)
                 if embedded:
                     slot, payload = embedded
                     result.setdefault(family, {}).setdefault(slot, payload)
-        except (OSError, TTLibError, KeyError, ValueError, struct.error) as exc:
-            print(f"[WARN] Cannot embed {family}: {exc}", file=sys.stderr)
+                    break
+            except (OSError, TTLibError, KeyError, ValueError, struct.error) as exc:
+                print(f"[WARN] Cannot embed {family}: {exc}", file=sys.stderr)
     return result
 
 
@@ -157,6 +178,10 @@ def _xml(root: ET.Element, default: str = "") -> bytes:
 
 
 def embed_fonts(root: Path, output: Path) -> None:
+    if not haveBrotli:
+        print("[WARN] WOFF2 support unavailable (fonttools[woff]). Keeping PPTX without embedded fonts.",
+              file=sys.stderr)
+        return
     ET.register_namespace("p", P)
     ET.register_namespace("r", R)
     ET.register_namespace("a", "http://schemas.openxmlformats.org/drawingml/2006/main")
