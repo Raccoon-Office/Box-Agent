@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import sys
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from mcp.shared.exceptions import McpError
@@ -61,7 +62,9 @@ async def server(monkeypatch, stdio):
         await connection.disconnect()
 
 
-def publish_card(home, target, monkeypatch):
+def publish_card(
+    home: Path, target: str, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, Path, dict[str, Any]]:
     """Publish Lab's actual file/owner and activation shapes; never contact a host."""
     primary = home / "config/mcp.json"
     activation = "f33278cc-f84e-4915-98d4-4cb9ca7c947d"
@@ -156,17 +159,20 @@ async def test_reopen_returns_the_original_card_without_another_show_call(loaded
 
 @pytest.mark.parametrize("target", ["local", "cloud"])
 async def test_panel_reopens_the_selected_call_only_in_its_original_session_over_stdio(
-    tmp_path, monkeypatch, stdio, target,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stdio: list[str], target: str,
+) -> None:
     from acp import PROTOCOL_VERSION, RequestError, spawn_agent_process, text_block
+    from acp.helpers import SessionUpdate
+    from acp.schema import ToolCallProgress, ToolCallStart
 
     home = tmp_path / "profile"
     publish_card(home, target, monkeypatch)
-    markers = {}
+    markers: dict[tuple[str, str], dict[str, Any]] = {}
 
     class Client:
-        async def session_update(self, session_id, update, **meta):
+        async def session_update(self, session_id: str, update: SessionUpdate, **meta: Any) -> None:
             if marker := (update.field_meta or {}).get("mcpApp"):
+                assert isinstance(update, (ToolCallStart, ToolCallProgress))
                 markers[session_id, update.tool_call_id] = marker
 
     agent = Path(__file__).parent / "fixtures/mcp_apps_agent.py"
@@ -176,7 +182,7 @@ async def test_panel_reopens_the_selected_call_only_in_its_original_session_over
         Client(), sys.executable, str(agent), "--state-dir", str(home), "--standard-view",
         env=env, transport_kwargs={"stderr": None},
     ) as (client, _):
-        async def exercise():
+        async def exercise() -> None:
             await client.initialize(protocol_version=PROTOCOL_VERSION)
             for _ in range(100):
                 status = await client.ext_method("mcp/status", {})
@@ -196,7 +202,7 @@ async def test_panel_reopens_the_selected_call_only_in_its_original_session_over
             await client.load_session(cwd, owner)
             assert markers == live
 
-            async def reopen(text, count):
+            async def reopen(text: str, count: int) -> None:
                 call_id = f"show-{text}"
                 card = {"sessionId": owner, "toolCallId": call_id}
                 view = {**card, "viewId": "panel"}

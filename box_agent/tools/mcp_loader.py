@@ -1052,6 +1052,18 @@ class MCPTool(Tool):
         return self._mcp_descriptor
 
     @property
+    def standard_app_metadata(self) -> dict[str, Any]:
+        """Capture this invocation's hint, never a later activation's preference."""
+        if self.standard_plugin is None:
+            return {}
+        fields: dict[str, Any] = {"standardPlugin": self.standard_plugin, "standardBinding": self.standard_binding}
+        meta = self.mcp_descriptor.get("_meta")
+        ui = meta.get("ui") if isinstance(meta, dict) else None
+        if self.standard_aux_pane and isinstance(ui, dict) and ui.get("preferredDisplayMode") == "panel":
+            fields["preferredDisplayMode"] = "panel"
+        return fields
+
+    @property
     def mcp_server_identity(self) -> str:
         return self._mcp_server_identity
 
