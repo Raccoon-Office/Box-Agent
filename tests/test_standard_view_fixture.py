@@ -144,10 +144,9 @@ async def test_reopen_returns_the_original_card_without_another_show_call(loaded
                 assert marker["standardPlugin"] == snapshot["standardPlugin"] == {
                     "id": "standard-view", "version": "1.2.0", "server": "standard-view", "tool": "show_text",
                 }
-            if target in {"local", "cloud"}:
-                assert marker["preferredDisplayMode"] == snapshot["preferredDisplayMode"] == "panel"
-            else:
-                assert "preferredDisplayMode" not in marker and "preferredDisplayMode" not in snapshot
+            for value in (marker, snapshot):
+                assert value.get("auxPane") is (True if target in {"local", "cloud"} else None)
+                assert value.get("preferredDisplayMode") == (None if target == "ordinary" else "panel")
             assert snapshot["resourceUri"] == URI
             assert snapshot["arguments"] == {"text": text}
             assert snapshot["result"]["structuredContent"] == {"text": text, "invocationCount": count}

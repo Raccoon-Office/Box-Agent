@@ -30,9 +30,11 @@ Seko，或继续该指定任务的图片修改时使用 Seko；无关新任务�
 消息 stage 只携带此小型标识；不能从经过脱敏、截断的 `rawOutput` 重建组件数据。
 
 标准包调用的标识和 `_mcp/apps/snapshot` 可附带 `standardPlugin: {id, version, server, tool}`。
-仅当调用时包的 `aux_pane.tool` 匹配原始工具名，且工具 `_meta.ui.preferredDisplayMode`
-为 `panel` 时，二者才返回 `preferredDisplayMode: "panel"`。历史沿用原快照，不补推偏好。
-这是展示建议，不授予权限；宿主仍须核验当前目标的入口、会话和调用。`standardBinding` 只存于内部快照。
+调用时包的 `aux_pane.tool` 匹配原始工具名时，二者附带 `auxPane: true`。工具声明
+`_meta.ui.preferredDisplayMode: "panel"` 时，二者独立附带 `preferredDisplayMode: "panel"`。
+偏好不是入口，入口也不要求工具指定偏好。历史只用原快照，活动历史中同一 `toolCallId` 对应多次
+调用时不返回标识或快照，不能猜测是哪一次。宿主仍须核验当前目标的入口、会话和调用。
+`standardBinding` 只存于内部快照。
 
 原工具 descriptor、原始 arguments、完整 `CallToolResult`（包含其 `_meta`）
 写入原 Session Log 的 `mcp-app/snapshot` 事件，设置 `ignorable: true`。
