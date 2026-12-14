@@ -308,6 +308,57 @@ async def test_cancel_after_provider_read_finishes_retrieves_its_outcome(monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("managed_cleanup", [False, True])
+async def test_repeated_cancellation_during_shutdown_drains_exhausted_read(managed_cleanup):
+    loop = asyncio.get_running_loop()
+    started, finish, closed = (asyncio.Event() for _ in range(3))
+    control = RunControl()
+    unhandled = []
+
+    class Provider:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            started.set()
+            await finish.wait()
+            raise StopAsyncIteration
+
+        async def aclose(self):
+            closed.set()
+
+    async def wait_cancelled():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            # End the read, then cancel the consumer again as it joins this waiter.
+            finish.set()
+            loop.call_soon(consumer.cancel)
+
+    stream = stream_controller.stream_with_activity(
+        Provider(), stale_seconds=60, activity_interval_seconds=15,
+        wait_cancelled=wait_cancelled,
+        retain_cleanup=control.retain_cleanup_task if managed_cleanup else None,
+    )
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda loop, context: unhandled.append(context))
+    try:
+        consumer = asyncio.create_task(anext(stream))
+        await asyncio.wait_for(started.wait(), 2)
+        consumer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(consumer, 2)
+        assert await control.wait_cleanup(timeout=1)
+        del consumer
+        await asyncio.sleep(0)
+        gc.collect()
+        assert not unhandled, [(ctx.get("message"), repr(ctx.get("exception"))) for ctx in unhandled]
+        assert closed.is_set()
+    finally:
+        loop.set_exception_handler(previous_handler)
+
+
+@pytest.mark.asyncio
 async def test_normal_provider_error_reaches_the_consumer():
     closed = asyncio.Event()
 

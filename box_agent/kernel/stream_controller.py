@@ -129,10 +129,6 @@ async def stream_with_activity(
             yield chunk
             next_chunk = asyncio.create_task(iterator.__anext__())
     finally:
-        if cancel_wait is not None:
-            cancel_wait.cancel()
-            await asyncio.gather(cancel_wait, return_exceptions=True)
-
         async def drain_provider(read: asyncio.Task | None) -> None:
             try:
                 if read is not None and not read.done():
@@ -158,16 +154,21 @@ async def stream_with_activity(
                         pass
 
         try:
-            if retain_cleanup is None:
-                await drain_provider(next_chunk)
-            else:
-                # Never close a generator concurrently with an outstanding
-                # __anext__. This owner drains the read, then closes the stream.
-                cleanup = asyncio.create_task(drain_provider(next_chunk))
-                retain_cleanup(cleanup)
-                done, _ = await asyncio.wait((cleanup,), timeout=cleanup_grace_seconds)
-                if done:
-                    await cleanup
+            if cancel_wait is not None:
+                cancel_wait.cancel()
+                await asyncio.gather(cancel_wait, return_exceptions=True)
         finally:
-            next_chunk = None
-            cancel_wait = None
+            # A second cancellation while joining the waiter must still drain the read.
+            try:
+                if retain_cleanup is None:
+                    await drain_provider(next_chunk)
+                else:
+                    # Never close a generator concurrently with an outstanding __anext__.
+                    cleanup = asyncio.create_task(drain_provider(next_chunk))
+                    retain_cleanup(cleanup)
+                    done, _ = await asyncio.wait((cleanup,), timeout=cleanup_grace_seconds)
+                    if done:
+                        await cleanup
+            finally:
+                next_chunk = None
+                cancel_wait = None
