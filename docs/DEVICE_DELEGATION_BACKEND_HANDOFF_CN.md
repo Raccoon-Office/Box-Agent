@@ -308,7 +308,7 @@ Box-Agent 发出的每条 `session/update` 用 `params.sessionId` 标识正在�
 | `approval` | 当前审批描述，沿用已有 `approvalRequestId/title/expiresAt/options`；不再等待该审批时从完整快照中移除 |
 | `approvalDecision` | 最近一次云端记录的用户选择，与任务状态独立。`outcome` 为 `selected/cancelled`；selected 带 `optionId`，新记录带 ACP option `kind`。不能假设自定义 optionId 的文字就是决定语义 |
 | `approvalDecision.deliveryStatus` | `pending` 仅代表选择已持久化、应用结果未确认；`applied` 表示执行端明确回了 `applied:true`。后续 running 可能先于该回执到达，不能提前伪造 applied |
-| `deliveryStatus` | 可选的产物交付状态，不能覆盖任务本身的终态 |
+| `deliveryStatus` | 可选的产物交付状态。子轮 `succeeded` 时，`local` 表示本机已生成，`pending` 表示指定目录交付待确认，`failed` 表示交付失败。原样保存和转发，不覆盖子轮终态。取件回执可以只增加 `revision`，保持 `seq` 不变 |
 | `statusOnly` | 授权撤销等场景下的最小终态；此时不附带审批或其他内容 |
 
 快照不包含工具参数、结果正文、内部乱序缓冲、授权/取消控制字段等。旧日志可能只有 optionId，没有 kind；不要把未知旧 optionId 猜成允许或拒绝。执行设备本地处理、过期等未通过云端记录的决定，可能只有任务状态变化而没有 `approvalDecision`，不能据此编造拒绝记录。

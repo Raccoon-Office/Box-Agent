@@ -202,6 +202,8 @@ Box-Agent 新增可选 `_session/device_state_update`。本节是桌面配合事
 | 事后需要一个文件 | 父 Agent 的 `device_artifact_upload` 或经身份验证的客户端取件请求，使用下方同一条 `_device/request` | 2c 校验账号、父会话和子轮归属。新取件 RPC 转源桌面；写入前已离线则回 `DEVICE_OFFLINE`。调用方已收到云端引用时可以直接访问文件 |
 | 云端确认收件 | 文件服务完成导入后提供 `file_uri` | 桌面把它作为 `cloudFileRef` 随取件回执和 `_device/event` 上报。2c 可靠转交事件，云 Box-Agent 更新 Session Log。get、wait 可看到新增引用。已经消费过的完成结果不会再唤醒父轮 |
 
+父 Agent 使用 `device_artifact_upload` 时，原委派卡片按顶层 `deliveryStatus` 区分本机已生成（`local`）、云端交付待确认（`pending`）和云端交付失败（`failed`）。相同文件和目录以最新一次请求为准，其他目录的成功回执不能清除失败。所有请求的目标均确认后，快照省略该字段，恢复显示子轮终态。未确认的请求不会因重开会话而重传。
+
 例如，需要桌面生成的报告直接进入云工作区时，云 Harness 发出以下报文。2c 将请求转给目标桌面。
 
 ```json

@@ -88,6 +88,70 @@ async def test_card_subscription_preserves_existing_approval_resume(tmp_path, su
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("same_destination", [False, True])
+async def test_pickup_receipts_stay_bound_to_destination_and_attempt_on_replay(tmp_path, same_destination):
+    updates = []
+    ref = {"deviceId": IDENTITY["deviceId"], "artifactId": "file", "name": "report.txt"}
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def notify(snapshot, replay):
+        updates.append((snapshot, replay))
+
+    async def request(_, params):
+        directory = params["args"]["destinationDir"]
+        if not started.is_set():
+            started.set()
+            await release.wait()
+            return {"error": {"code": "INVALID_PATH"}}
+        delivered = {**ref, "cloudFileRef": "file:///sandbox/reports/report.txt"}
+        broker.event(event(2, "succeeded", result={"artifactRefs": [delivered]}))
+        return {**IDENTITY, **delivered, "destinationDir": directory}
+
+    log = SessionLog.create(tmp_path / "logs", session_id="saved", cwd=tmp_path)
+    broker = DeviceDelegations("cloud", request, lambda: "follow-up", log,
+                               cwd="/mnt/user/workspaces/cloud-reports", notify_state=notify)
+    try:
+        broker.save(accepted())
+        broker.event(event(1, "succeeded", result={"artifactRefs": [ref]}))
+        await drain(broker)
+        assert updates[-1][0]["deliveryStatus"] == "local"
+        pickup = asyncio.create_task(broker.query("artifact.upload", {
+            "artifactId": "file", "destinationDir": "existing.txt",
+        }))
+        await asyncio.wait_for(started.wait(), 2)
+        directory = "existing.txt" if same_destination else "reports"
+        await broker.query("artifact.upload", {"artifactId": "file", "destinationDir": directory})
+        await drain(broker)
+        if not same_destination:
+            assert updates[-1][0]["deliveryStatus"] == "pending"
+        release.set()
+        assert "error" in await pickup
+        await drain(broker)
+        final, replay = updates[-1]
+        assert not replay and final == {
+            **IDENTITY, "parentTurnId": "original-parent", "seq": 2,
+            "status": "succeeded", "complete": True,
+            **({} if same_destination else {"deliveryStatus": "failed"}),
+            "revision": log.events[-1]["seq"],
+        }
+        if not same_destination:
+            assert all(update.get("deliveryStatus") for update, _ in updates if update["complete"])
+    finally:
+        release.set()
+        await broker.aclose()
+        log.close()
+
+    reopened = SessionLog.open(tmp_path / "logs", session_id="saved", cwd=tmp_path)
+    restored = DeviceDelegations("cloud", no_request, lambda: "", reopened, notify_state=notify)
+    try:
+        await restored.replay_states()
+        assert updates[-1] == (final, True)
+    finally:
+        await restored.aclose()
+        reopened.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("terminal", ["succeeded", "failed", "cancelled", "interrupted"])
 async def test_committed_terminal_is_published_and_replayed_without_queries(tmp_path, terminal):
     updates = []

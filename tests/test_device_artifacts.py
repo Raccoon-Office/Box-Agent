@@ -1,6 +1,7 @@
 from copy import deepcopy
 
 import pytest
+from acp import RequestError
 
 from box_agent.device_delegation import DeviceDelegations, DeviceTool
 
@@ -22,6 +23,51 @@ class Log:
 target = {"deviceId": "workstation", "sessionId": "child", "turnId": "child-turn"}
 ref = {"deviceId": target["deviceId"], "artifactId": "revision", "name": "report.csv"}
 uri = "file:///sandbox/report.csv"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["rpc", "error", "wrong_directory", "timeout"])
+async def test_pickup_card_tracks_destination_receipt_across_reopen_and_retry(failure):
+    log = Log()
+    attempts = []
+
+    async def request(_, params):
+        assert broker.state_snapshot("op")["deliveryStatus"] == "pending"
+        directory = params["args"]["destinationDir"]
+        attempts.append(directory)
+        if len(attempts) == 1:
+            if failure == "rpc":
+                raise RequestError(-32603, "REQUEST_FAILED", {"serverCode": "INVALID_PATH"})
+            if failure == "error":
+                return {"error": {"code": "INVALID_PATH"}}
+            if failure == "timeout":
+                raise TimeoutError
+            directory = "wrong"
+        return {**target, **ref, "cloudFileRef": uri, "destinationDir": directory}
+
+    def reopen():
+        return DeviceDelegations("parent", request, lambda: "follow-up", log,
+                                 cwd="/mnt/user/workspaces/cloud-reports")
+
+    broker = reopen()
+    broker.save({**target, "operationId": "op", "parentTurnId": "original", "status": "succeeded",
+                 "seq": 2, "result": {"artifactRefs": [ref]}})
+    initial = broker.state_snapshot("op")
+    assert initial["deliveryStatus"] == "local"
+    args = {"artifactId": ref["artifactId"], "destinationDir": "reports"}
+    assert not (await DeviceTool(broker, "artifact.upload").invoke(args)).success
+    failed = broker.state_snapshot("op")
+    assert failed["deliveryStatus"] == ("pending" if failure == "timeout" else "failed")
+    assert failed["revision"] > initial["revision"]
+    assert failed["status"] == "succeeded" and failed["seq"] == 2 and failed["complete"]
+    assert failed["parentTurnId"] == "original" and "reports" not in str(failed)
+    broker = reopen()
+    assert broker.state_snapshot("op") == failed
+    assert attempts == ["reports"]
+    assert (await broker.query("artifact.upload", args))["cloudFileRef"] == uri
+    confirmed = reopen().state_snapshot("op")
+    assert "deliveryStatus" not in confirmed and confirmed["revision"] > failed["revision"]
+    assert attempts == ["reports", "reports"]
 
 
 @pytest.mark.asyncio
@@ -156,6 +202,8 @@ async def test_fetch_resolves_observed_artifact_before_terminal_event_after_rest
             return {"timedOut": False, "results": [snapshot]}
         if params["operation"] == "session.get_turn":
             return snapshot
+        if params["args"]["destinationDir"] == "existing.txt":
+            return {"error": {"code": "INVALID_PATH"}}
         return {**target, **ref, "cloudFileRef": uri, "destinationDir": "."}
 
     log = Log()
@@ -165,6 +213,12 @@ async def test_fetch_resolves_observed_artifact_before_terminal_event_after_rest
     restored = DeviceDelegations("parent", request, lambda: "turn", log, cwd="/mnt/user/workspaces/cloud-reports/subdir")
     args = {"artifactId": ref["artifactId"], "destinationDir": "."}
     assert (await restored.query("artifact.upload", args))["cloudFileRef"] == uri
+    assert "error" in await restored.query("artifact.upload", {**args, "destinationDir": "existing.txt"})
+    restored.event({"version": 1, "sessionId": "parent", "event": {
+        **target, "operationId": "op", "seq": 1, "status": "running",
+    }})
+    restored.event({"version": 1, "sessionId": "parent", "event": {**snapshot, "operationId": "op"}})
+    assert restored.state_snapshot("op")["deliveryStatus"] == "failed"
     with pytest.raises(ValueError, match="destinationDir"):
         await restored.query("artifact.upload", {**args, "destinationDir": "../outside"})
     restored.save({**target, "deviceId": "other", "turnId": "other-turn", "operationId": "op2",
@@ -172,7 +226,7 @@ async def test_fetch_resolves_observed_artifact_before_terminal_event_after_rest
                    "result": {"artifactRefs": [{**ref, "deviceId": "other"}]}})
     with pytest.raises(ValueError, match="ambiguous"):
         await restored.query("artifact.upload", args)
-    assert calls == [operation, "artifact.upload"]
+    assert calls == [operation, "artifact.upload", "artifact.upload"]
 
 
 @pytest.mark.asyncio

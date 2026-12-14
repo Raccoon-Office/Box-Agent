@@ -722,6 +722,16 @@ class DeviceDelegations:
         for key in ("approval", "deliveryStatus"):
             if key in record:
                 snapshot[key] = deepcopy(record[key])
+        # A child can finish before the parent asks to copy its output to a specific directory.
+        # Keep pickup progress out of the child result, sequence and wake cursor.
+        if record["status"] == "succeeded" and "deliveryStatus" not in snapshot:
+            pickups = record.get("artifactPickups")
+            if pickups:
+                snapshot["deliveryStatus"] = "failed" if "failed" in pickups.values() else "pending"
+            elif pickups is None and any(
+                "cloudFileRef" not in ref for ref in artifact_refs(record.get("result"), record["deviceId"])
+            ):
+                snapshot["deliveryStatus"] = "local"
         choice = record.get("approvalChoice")
         if isinstance(choice, dict) and choice.get("id") and "decision" in choice:
             decision = choice["decision"]
@@ -1326,6 +1336,23 @@ class DeviceDelegations:
             raise ValueError("cloud workspace unavailable for artifact delivery")
         return self.workspace_id
 
+    async def _record_pickup(self, op: str, target: str, request_id: str, status: str) -> None:
+        async with session_write_lock(self.log):
+            record = self.operations[op]
+            if record.get("statusOnly") or op in self.discarded_operations:
+                return
+            # Only keep outstanding destinations. A late reply cannot settle a newer attempt.
+            pickups = dict(record.get("artifactPickups", {}))
+            if status == "pending":
+                pickups[target] = request_id
+            elif pickups.get(target) != request_id:
+                return
+            elif status == "failed":
+                pickups[target] = "failed"
+            else:
+                del pickups[target]
+            self.save({**record, "artifactPickups": pickups})
+
     async def _fetch_artifact(self, artifact_id: str, directory: str) -> dict[str, Any]:
         if directory != "." and (
             not directory or len(directory.encode("utf-8")) > 4096 or any(c in directory for c in ("\\", ":", "\x00"))
@@ -1345,11 +1372,31 @@ class DeviceDelegations:
             raise ValueError("unknown or ambiguous artifactId in this parent session")
         record, name = matches[0]
         device_id = record["deviceId"]
+        op = record["operationId"]
+        target = sha256(json.dumps([artifact_id, directory]).encode()).hexdigest()
+        request_id = uuid4().hex
+        await self._record_pickup(op, target, request_id, "pending")
+        try:
+            result = await self._upload_artifact(record, name, artifact_id, directory, request_id)
+        except Exception as exc:
+            problem = _delivery_problem(exc, device_id)
+            if not problem or problem["delivery"] != "unknown":
+                await self._record_pickup(op, target, request_id, "failed")
+            raise
+        problem = _delivery_problem(result.get("error"), device_id)
+        if not problem or problem["delivery"] != "unknown":
+            await self._record_pickup(op, target, request_id, "failed" if "error" in result else "confirmed")
+        return result
+
+    async def _upload_artifact(
+        self, record: dict[str, Any], name: str, artifact_id: str, directory: str, request_id: str,
+    ) -> dict[str, Any]:
+        device_id = record["deviceId"]
         workspace_id = self._upload_workspace_id()
         await self.check_grant("artifact.upload", device_id)
         result = await self._request({
             "version": 1, "sessionId": self.session_id, "deviceId": device_id,
-            "operation": "artifact.upload", "operationId": uuid4().hex, "workspaceId": workspace_id,
+            "operation": "artifact.upload", "operationId": request_id, "workspaceId": workspace_id,
             "args": {"sessionId": record["sessionId"], "turnId": record["turnId"],
                      "artifactId": artifact_id, "destinationDir": directory},
         }, extra_timeout=120)
@@ -1719,7 +1766,7 @@ class DeviceDelegations:
                 raise ValueError("status-only receipt requires a bound child")
             if seq > record["seq"] and record["status"] not in TERMINAL:
                 private_fields = {"result", "error", "summary", "approval", "inputRequest", "permissionIssue",
-                                  "observedArtifacts", "observedAt", "deliveryStatus", "readySeq"}
+                                  "observedArtifacts", "observedAt", "deliveryStatus", "artifactPickups", "readySeq"}
                 closed = {key: value for key, value in record.items() if key not in private_fields}
                 self.save({**closed, "seq": seq, "status": status, "statusOnly": True,
                            "buffered": {}, "complete": True})
