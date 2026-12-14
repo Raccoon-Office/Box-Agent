@@ -119,7 +119,7 @@ model: "your-model"
 ### 更多特性
 
 - **MCP 工具**：接入任何 [MCP 服务器](https://github.com/modelcontextprotocol/servers) — 网页搜索、知识图谱、数据库
-- **Claude Skills**：32 种内置技能，涵盖文档处理（DOCX、PDF、PPTX、XLSX）、画布设计、Obsidian、Web 应用测试等
+- **Claude Skills**：内置运行时、Office 与内容创作技能，并支持按需安装市场技能。[dynamic-motion-design](box_agent/skills/dynamic-motion-design/SKILL.md) 制作由页面进度驱动的连续镜头视觉故事；[raccoon-poster-media](box_agent/skills/raccoon-poster-media/SKILL.md) 制作文字独立分层的 HTML/SVG 动态海报。生图使用宿主提供的能力，视频生成需要已连接的 SEKO 画布 MCP 并由用户确认，本地媒体处理需要 FFmpeg/FFprobe。
 - **ACP 协议**：通过 JSON-RPC over stdio 将 Box Agent 嵌入 Electron 应用、Zed 编辑器或任何 ACP 兼容宿主
 - **独立运行时**：PyInstaller 二进制打包 Python 及所有依赖。无需外部 Python — 下载即用
 - **跨会话记忆**：持久化记忆让 Agent 在多次对话间保留关键信息
