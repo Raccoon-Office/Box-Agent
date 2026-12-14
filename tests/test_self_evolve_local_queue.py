@@ -104,6 +104,7 @@ async def test_restart_enqueues_missing_closures_skips_remote_history_and_advanc
     first = runtime_at(tmp_path)
     await first.start(QueueModel(), log)
     await first.aclose()
+    await first.drain()
     # Simulate a process which flushed turn/end but died before cursor advancement.
     for turn, name, backend in [(1, "historical", "memsense"), (2, "invalid", "local-json"),
                                 (3, None, "local-json"), (4, "next", "local-json")]:

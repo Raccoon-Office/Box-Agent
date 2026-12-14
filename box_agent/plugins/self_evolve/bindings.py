@@ -111,7 +111,10 @@ class ExperienceBindings:
                            "external_qa": True, "backend": "local-json", "conditions": self.runtime.conditions},
                            ignorable=True)
 
-            await run_session_write(log, mark_owner)
+            try:
+                await run_session_write(log, mark_owner)
+            except Exception as error:
+                self.runtime.diagnose("mark_owner", error)
             events = original(*args, **kwargs)
             collected = False
             try:

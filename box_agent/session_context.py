@@ -87,6 +87,7 @@ class SessionContext:
     options: SessionOptions
     host: HostBindings
     session_key: str = field(default_factory=lambda: uuid4().hex)
+    owns_plugin_runtime: bool = False
 
     @property
     def workspace(self) -> Path:

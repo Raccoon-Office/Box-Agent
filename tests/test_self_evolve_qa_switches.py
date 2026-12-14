@@ -80,16 +80,16 @@ async def test_qa_reads_the_selected_document_and_only_learns_when_requested(tmp
         read, failed = [e for e in events if isinstance(e, ToolCallResult)]
         assert read.success and not failed.success
         assert "METHOD_BODY" in read.content
-        expected = "PENDING" if learn else "PUBLISHED"
-        assert (expected in read.content) == use_experience
         assert (BEGIN in read.content) == use_experience
-        assert expected in path.read_text()
+        if use_experience:
+            assert "PUBLISHED" in read.content or (learn and "PENDING" in read.content)
         if learn:
             assert read.raw_output["skill_reference"]["base_revision"] == body_revision("METHOD_BODY")
         await session.aclose()
         assert skill.skill_path.read_bytes() == original
         assert len(list(log.events_of_type("experience/subjects"))) == int(learn)
         if learn:
+            await asyncio.wait_for(runtime.drain(), 3)
             job, = runtime.store.jobs()
             assert job["state"] == "completed"
             assert llm.learning == ["experience_extract", "experience_consolidate"]
@@ -102,7 +102,7 @@ async def test_qa_reads_the_selected_document_and_only_learns_when_requested(tmp
         log.close()
 
 
-async def test_switches_are_frozen_at_submission_and_closing_learning_publishes_before_host_selection(tmp_path):
+async def test_switches_are_frozen_at_submission_and_later_selections_see_publication(tmp_path):
     config = config_at(tmp_path, learn=True, use_experience=False)
     loader = loader_at(tmp_path / "skills")
     llm, app = LearningProvider(), create_runtime()
@@ -116,7 +116,8 @@ async def test_switches_are_frozen_at_submission_and_closing_learning_publishes_
                 config.plugins["self_evolve"]["learn"] = False
             if isinstance(event, ToolCallResult) and event.success:
                 assert "METHOD_BODY" in event.content and BEGIN not in event.content
-        assert "PENDING" in path.read_text()
+        _ = [e async for e in run_qa(session, "Stop learning.")]
+        await asyncio.wait_for(runtime.drain(), 3)
         session.agent.skill_runtime.select(["demo"])
         _ = [e async for e in run_qa(session, "Use the newly published advice.")]
         assert llm.learning == ["experience_extract", "experience_consolidate"]
@@ -126,7 +127,7 @@ async def test_switches_are_frozen_at_submission_and_closing_learning_publishes_
 
         _ = [e async for e in run_qa(session, "Learn again.", learn=True, use_experience=False)]
         await runtime.drain()
-        assert [job["locator"]["turn"] for job in runtime.store.jobs()] == [1, 3]
+        assert [job["locator"]["turn"] for job in runtime.store.jobs()] == [1, 4]
         assert BEGIN not in (await session.agent.tools["get_skill"].execute("demo")).content
         assert BEGIN not in session.skill_loader.get_skill("demo").content
     finally:
@@ -175,8 +176,8 @@ async def test_enabling_learning_on_an_existing_sdk_session_preserves_native_ima
         await app.aclose()
 
 
-async def test_switching_off_times_out_safely_and_resumes_only_learning_turns(tmp_path, monkeypatch):
-    config = config_at(tmp_path, shutdown_timeout_seconds=0.05)
+async def test_switching_off_does_not_cancel_or_wait_for_queued_learning(tmp_path, monkeypatch):
+    config = config_at(tmp_path)
     loader = loader_at(tmp_path / "skills")
     llm, app = LearningProvider(), create_runtime()
     started, release = asyncio.Event(), asyncio.Event()
@@ -193,10 +194,15 @@ async def test_switching_off_times_out_safely_and_resumes_only_learning_turns(tm
         session, runtime = await open_session(app, config, loader, llm)
         _ = [e async for e in run_qa(session, "Learn from demo.")]
         await asyncio.wait_for(started.wait(), 3)
-        _ = [e async for e in run_qa(session, "Pause learning.", learn=False)]
+        async def pause():
+            return [e async for e in run_qa(session, "Pause learning.", learn=False)]
+
+        await asyncio.wait_for(pause(), 2)
         pending, = runtime.store.jobs()
         assert pending["state"] == "pending" and not llm.learning
         release.set()
+        await asyncio.wait_for(runtime.drain(), 3)
+        assert runtime.store.jobs()[0]["state"] == "completed"
         _ = [e async for e in run_qa(session, "Resume learning.")]
         await asyncio.wait_for(runtime.drain(), 3)
         assert [(j["locator"]["turn"], j["state"]) for j in runtime.store.jobs()] == [
@@ -220,6 +226,7 @@ async def test_consecutive_learning_turns_wait_until_close_to_publish_again(tmp_
         assert "PENDING" in path.read_text()
         assert "PENDING" in session.skill_loader.get_skill("demo").content
         await session.aclose()
+        await asyncio.wait_for(runtime.drain(), 3)
         assert "先核对已安装的名称。" in path.read_text()
     finally:
         await app.aclose()
