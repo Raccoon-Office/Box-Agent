@@ -597,7 +597,10 @@ function main() {
     : { error: null, previews: [] };
   const exportError = exported.error;
   const pptxPending = Boolean(exportError || exportDeferred);
-  const qualityNext = correctionNext(quality, used, repairProgress, { pptxPending });
+  const qualityNext = correctionNext(quality, used, repairProgress, { pptxPending })
+    || (correction === "failed" && !pptxPending
+      ? "Design correction failed for the retained plan. Report partial with the unresolved visual check and affected pages. Do not restart design."
+      : null);
   writeJson(reports.quality, { ...quality, advisory: false,
     correction_required: !quality.ok && !used, repair_progress: repairProgress, next: qualityNext });
   if (!quality.ok) {
@@ -649,9 +652,7 @@ function main() {
     render_quality: quality,
     correction_required: !quality.ok && !used,
     repair_progress: repairProgress,
-    next: qualityNext || (correction === "failed" && !pptxPending
-      ? "Design correction failed for the retained plan. Report partial with the unresolved visual check and affected pages. Do not restart design."
-      : null),
+    next: qualityNext,
     blocking_issues: [...quality.issues.map(issue => `Page ${issue.page}: ${issue.detail}`),
       ...blockingImageIssues, ...(exportError ? [`PPTX export failed: ${exportError}`] : [])],
     delivery_status: deliveryStatus,

@@ -301,6 +301,8 @@ cp.spawnSync = function(command, args, options) {
     report = json.loads(result.stdout.strip().splitlines()[-1])
     assert report["ok"] and (tmp_path / "deck.html").exists()
     assert ("design_correction" in report["degraded_stages"]) is same_plan
+    quality = json.loads((tmp_path / "qa/render_quality.json").read_text())
+    assert quality["next"] == report["next"]
     if same_plan:
         assert report["delivery_status"] == "degraded" and not report["correction_required"]
         assert "partial" in report["next"]
