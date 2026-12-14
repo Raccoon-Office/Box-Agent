@@ -130,6 +130,7 @@ async def test_top20_uses_unique_qa_steps_and_promotes_next_after_withdrawal(tmp
     runtime = ExperienceRuntime(ctx)
     runtime.source_loader = loader
     await runtime.start(LearningProvider())
+    await runtime.drain()
     try:
         skill = loader.get_skill("demo")
         ver = body_revision("METHOD_BODY")

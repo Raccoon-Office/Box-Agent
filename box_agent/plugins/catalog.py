@@ -21,6 +21,6 @@ def bundled_plugin_descriptors(*, include_self_evolve: bool = True) -> tuple[Plu
 
 
 def bundled_plugin_bindings() -> tuple[CapabilityBinding, ...]:
-    from .self_evolve.bootstrap import EXPERIENCE_BINDING
+    from .self_evolve.bootstrap import EXPERIENCE_BINDINGS
 
-    return (EXPERIENCE_BINDING,)
+    return EXPERIENCE_BINDINGS

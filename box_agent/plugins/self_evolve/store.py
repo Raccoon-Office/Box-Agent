@@ -7,13 +7,15 @@ import json
 import os
 import sqlite3
 from contextlib import asynccontextmanager, contextmanager
+from copy import copy
 from pathlib import Path
 
 from .models import EvidenceRejected, canonical, digest
 
 
 class ExperienceStore:
-    def __init__(self, path: Path, scope) -> None:
+    def __init__(self, path: Path, scope, *, busy_timeout: float = 30) -> None:
+        self.busy_timeout = busy_timeout
         self.path, self.scope = Path(path), scope
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with self.db() as db:
@@ -42,13 +44,19 @@ class ExperienceStore:
             db.execute("INSERT OR IGNORE INTO meta VALUES ('scope',?)", (canonical(scope.__dict__),))
         os.chmod(self.path, 0o600)
 
+    def background_view(self) -> ExperienceStore:
+        """Connections are per operation. Only background I/O can wait out a busy writer."""
+        store = copy(self)
+        store.busy_timeout = 30
+        return store
+
     @contextmanager
     def db(self):
-        db = sqlite3.connect(self.path, timeout=30)
+        db = sqlite3.connect(self.path, timeout=self.busy_timeout)
         db.row_factory = sqlite3.Row
-        db.execute("PRAGMA secure_delete=ON")
-        db.execute("PRAGMA synchronous=FULL")
         try:
+            db.execute("PRAGMA secure_delete=ON")
+            db.execute("PRAGMA synchronous=FULL")
             with db:
                 yield db
         finally:

@@ -1,5 +1,6 @@
 """Exercise the ordinary Box-Agent entry points with local model and ACP fixtures."""
 
+import asyncio
 import json
 from pathlib import Path
 import sys
@@ -59,7 +60,8 @@ async def test_agent_client_applies_request_metadata_before_selection_and_keeps_
         async with handle:
             assert (await handle.result()).stop_reason == "end_turn"
         await runtime.drain()
-        assert any("PENDING" in str(m.content) for m in llm.requests[0] if m.source == "runtime")
+        assert any(BEGIN in str(m.content) for m in llm.requests[0] if m.source == "runtime")
+        assert "PENDING" in (await session.agent.tools["get_skill"].execute("demo")).content
         assert [job["state"] for job in runtime.store.jobs()] == ["completed"]
         assert (await client.run(RunRequest("two", "sdk", "Next"))).stop_reason == "end_turn"
         assert BEGIN not in (await session.agent.tools["get_skill"].execute("demo")).content
@@ -68,24 +70,49 @@ async def test_agent_client_applies_request_metadata_before_selection_and_keeps_
         await session.aclose()
 
 
-async def test_acp_switching_from_learning_to_read_only_publishes_before_the_next_selection(tmp_path):
+@pytest.mark.parametrize("keep_learning", [True, False])
+async def test_acp_can_prompt_and_close_during_extraction_then_publish(tmp_path, monkeypatch, keep_learning):
     config = config_at(tmp_path, learn=True, use_experience=False)
     loader = loader_at(tmp_path / "skills")
     llm = LearningProvider()
+    started, release = asyncio.Event(), asyncio.Event()
+    generate = llm.generate
+
+    async def delayed_extract(messages, *args, call_kind="", **kwargs):
+        if call_kind == "experience_extract":
+            started.set()
+            await release.wait()
+        return await generate(messages, *args, call_kind=call_kind, **kwargs)
+
+    monkeypatch.setattr(llm, "generate", delayed_extract)
     adapter = BoxACPAgent(AsyncMock(), config, llm, [GetSkillTool(loader)], "BASE", skill_loader=loader)
     try:
         capability = (await adapter.initialize(1)).field_meta["self_evolve"]
         assert capability["defaults"] == {"learn": True, "use_experience": False}
         session = await adapter.new_session(cwd=str(tmp_path), mcp_servers=[], session_mode="general")
-        await adapter.prompt(session.session_id, [{"type": "text", "text": "Try the method."}])
-        await adapter.prompt(session.session_id, [{"type": "text", "text": "Show me the new advice."}],
-                             selected_skill_names=["demo"], self_evolve={"learn": False, "use_experience": True})
-        assert llm.learning == ["experience_extract", "experience_consolidate"]
-        assert any("先核对已安装的名称。" in str(m.content) for m in llm.requests[-1] if m.source == "runtime")
         state = adapter._sessions[session.session_id]
-        assert len(list(state.agent.session_log.events_of_type("experience/subjects"))) == 1
+        runtime = state.plugin_session.activation.registry.require(ExperienceRuntime)
+        path = seed_experience(runtime, loader.get_skill("demo"))
+        await adapter.prompt(session.session_id, [{"type": "text", "text": "Try the method."}])
+        await asyncio.wait_for(started.wait(), 3)
+        result = await asyncio.wait_for(adapter.prompt(
+            session.session_id, [{"type": "text", "text": "Show me the available advice."}],
+            selected_skill_names=["demo"], self_evolve={"learn": keep_learning, "use_experience": True},
+        ), 2)
+        assert result.stop_reason == "end_turn"
+        assert any("PENDING" in str(m.content) for m in llm.requests[-1] if m.source == "runtime")
+        assert len(list(state.agent.session_log.events_of_type("experience/subjects"))) == 1 + keep_learning
         assert config.plugins["self_evolve"]["learn"] is True
+        await asyncio.wait_for(adapter.close_session(session.session_id), 2)
+        assert session.session_id not in adapter._sessions
+        assert not llm.learning
+        release.set()
+        await asyncio.wait_for(runtime.drain(), 3)
+        assert llm.learning == ["experience_extract", "experience_consolidate"]
+        assert [job["state"] for job in runtime.store.jobs()] == ["completed"] * (1 + keep_learning)
+        assert "先核对已安装的名称。" in path.read_text()
     finally:
+        release.set()
         await adapter.aclose()
 
 
@@ -124,10 +151,11 @@ async def test_acp_switches_apply_before_host_skill_selection_and_to_learning(tm
         assert result.stop_reason == "end_turn"
         supplied = [m.content for m in llm.requests[0] if m.source == "runtime" and "METHOD_BODY" in m.content]
         assert len(supplied) == 1
-        expected = "PENDING" if learn else "PUBLISHED"
-        assert (expected in supplied[0]) == use_experience
+        assert (BEGIN in supplied[0]) == use_experience
         read = await session.agent.tools["get_skill"].execute("demo")
-        assert (expected in read.content) == use_experience
+        assert (BEGIN in read.content) == use_experience
+        if use_experience and not learn:
+            assert "PUBLISHED" in supplied[0] and "PUBLISHED" in read.content
         assert original_tool.skill_loader is loader and BEGIN not in loader.get_skill("demo").content
         await runtime.drain()
         assert len(list(session.agent.session_log.events_of_type("experience/subjects"))) == int(learn)

@@ -405,6 +405,12 @@ class SkillLoader:
         # single pass without seeing stale data from earlier reloads.
         self.parse_errors: List[Tuple[Path, str]] = []
 
+    def detached_copy(self) -> "SkillLoader":
+        """Share the published catalog without carrying validation tasks or cached exceptions."""
+        loader = SkillLoader(sources=[], skill_settings_path=self._skill_settings_path)
+        loader._catalog = self._catalog
+        return loader
+
     # Keep the existing catalog API; discovery publishes all fields together.
     @property
     def dependency_errors(self) -> dict[str, SkillDependencyError]:
