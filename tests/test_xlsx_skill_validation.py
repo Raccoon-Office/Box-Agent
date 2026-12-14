@@ -514,6 +514,7 @@ def test_total_mismatch_shows_actual_fields_in_sample_formula(tmp_path, monkeypa
     assert report["status"] == "invalid"
     issue = report["issues"][0]
     assert issue["code"] == "total_mismatch" and issue["actual"] == 4
+    assert issue["checked_column_header"] == "Extended"
     assert issue["formula_sample"] == {
         "sheet": "Sheet", "cell": f"D{row}",
         "row_1_by_reference": {f"A{row}": "Units", f"B{row}": "Tax"},
@@ -547,3 +548,29 @@ def test_total_mismatch_does_not_label_external_ranges_literals_or_unknown_heade
     assert result["issues"] == [
         {"code": "total_mismatch", "name": "sum", "expected": 3, "actual": 2},
     ]
+
+
+def test_named_header_check_reopens_the_complete_ordered_range(tmp_path):
+    path = tmp_path / "report.xlsx"
+    book = Workbook()
+    book.active.append(["Report"])
+    book.active.append(["Code", "amount", "variance"])
+    book.active.append(["A", 17, 4])
+    book.save(path)
+    checks = {
+        "columns": {"header": ["Sheet", "A2:C2"], "expected": ["Code", "amount", "variance"]},
+        "sum": {"ranges": [["Sheet", "B3"]], "expected": 17},
+    }
+    assert VALIDATOR.validate_workbook(path, checks)["status"] == "valid"
+    for changed in (["Code", "amount", "差额"], ["Code", "variance", "amount"], ["Code", "amount", None]):
+        for cell, value in zip(book.active[2], changed):
+            cell.value = value
+        book.save(path)
+        original = path.read_bytes()
+        report = VALIDATOR.validate_workbook(path, checks)
+        assert report["status"] == "invalid" and report["totals"]["sum"] == 17
+        issue = report["issues"][0]
+        assert issue["code"] == "header_mismatch" and issue["actual"] == changed
+        assert path.read_bytes() == original
+    checks["columns"]["header"][1] = "A2:B3"
+    assert VALIDATOR.validate_workbook(path, checks)["status"] != "valid"

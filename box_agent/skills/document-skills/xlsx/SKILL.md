@@ -151,6 +151,8 @@ df.to_excel('output.xlsx', index=False)
 
 ### Bind formulas to headers
 
+When the user specifies output columns, preserve their exact names and order. Include a named check such as `{"columns":{"header":["Items","A1:C1"],"expected":["id","quantity","amount"]}}` in the same `--expect` JSON. Build the expected list from the request and original headers, including appended columns. If a total fails, compare the reported column label with the intended field before changing formulas.
+
 For named columns, build references from the actual sheet after writing its headers. Never count letters by eye. For example, with unique headers:
 
 ```python

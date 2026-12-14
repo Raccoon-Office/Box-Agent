@@ -111,6 +111,25 @@ def _detail_total(workbook, calculated, ranges: list, *, formulas: bool = False)
     return math.fsum(totals)
 
 
+def _saved_headers(workbook, check: dict) -> list[str | None]:
+    """Read the declared row in order, including blank cells in the requested span."""
+    pair, expected = check["header"], check["expected"]
+    if (set(check) != {"header", "expected"} or not isinstance(pair, list) or len(pair) != 2
+            or not all(isinstance(item, str) for item in pair)
+            or not isinstance(expected, list) or not all(isinstance(x, str) and x for x in expected)):
+        raise ValueError("use header: [sheet, range] and expected: [column names] as a separate check")
+    title, reference = pair
+    sheet = workbook[title]
+    left, top, right, bottom = _bounds(reference)
+    if top != bottom or right < left or right > 16384 or right - left + 1 != len(expected):
+        raise ValueError("header must span exactly one row and match the expected column count")
+    values = []
+    for column in range(left, right + 1):
+        cell = sheet._cells.get((top, column))
+        values.append(cell.value if cell and cell.data_type == "s" else None)
+    return values
+
+
 def _formula_sample(workbook, ranges: list) -> dict[str, Any] | None:
     """Show direct inputs of one example, without asserting which row is wrong."""
     for title, reference in ranges[:3]:
@@ -278,6 +297,14 @@ def validate_workbook(
         for name, check in (expected or {}).items():
             try:
                 target = check["expected"]
+                if "header" in check:
+                    headers = _saved_headers(workbook, check)
+                    if headers != target:
+                        issues.append({
+                            "code": "header_mismatch", "name": name, "header": check["header"],
+                            "expected": target, "actual": headers,
+                        })
+                    continue
                 if type(target) not in (int, float) or not math.isfinite(target):
                     raise ValueError("expected a finite source total")
                 actual = _detail_total(
@@ -289,9 +316,13 @@ def validate_workbook(
                         "code": "total_mismatch", "name": name, "expected": target, "actual": actual,
                     }
                     if sample := _formula_sample(workbook, check["ranges"]):
+                        column = workbook[sample["sheet"]][sample["cell"]].column
+                        header = workbook[sample["sheet"]]._cells.get((1, column))
+                        if header and header.data_type == "s" and isinstance(header.value, str):
+                            issue["checked_column_header"] = header.value[:64]
                         issue["formula_sample"] = sample
                         issue["message"] = (
-                            "Compare these input fields to the requested formula before "
+                            "Verify the checked column and its input fields before "
                             "changing rounding or recalculation."
                         )
                     issues.append(issue)
@@ -312,7 +343,7 @@ def validate_workbook(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("excel_file", type=Path)
-    parser.add_argument("--expect", type=Path, help="JSON with independent detail total checks")
+    parser.add_argument("--expect", type=Path, help="JSON with named header and detail total checks")
     parser.add_argument("--preserve", type=Path, help="Original workbook for append-only jobs")
     args = parser.parse_args(argv)
     expected = None
