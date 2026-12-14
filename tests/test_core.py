@@ -6552,7 +6552,7 @@ def test_roadmap_artifact_envelope_includes_controlled_metadata(tmp_path):
     extended = _artifact_envelope(
         _make_artifact("tc-roadmap-extended", html, tmp_path), str(output)
     )
-    assert extended["edit_mode"] == "editable"
+    assert extended["editMode"] == "editable"
 
     html.write_text(
         trusted_html.replace(
