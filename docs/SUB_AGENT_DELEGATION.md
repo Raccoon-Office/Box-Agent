@@ -162,8 +162,9 @@ For the batch path:
 - the effective tool set must be `read_file` only;
 - `files` contains 1-32 unique local paths;
 - reads run concurrently and must prove complete through structured metadata;
-- one selected file is limited to 64,000 characters;
-- aggregate selected content is limited to 200,000 characters;
+- long files are read page by page to the end, with no line limit;
+- content is limited to 200,000 characters, for one file or all files together,
+  and the request must also fit the selected model's context;
 - synthesis uses one tool-free model call;
 - `sub_agent_batch_synthesis_timeout_seconds` bounds that call.
 

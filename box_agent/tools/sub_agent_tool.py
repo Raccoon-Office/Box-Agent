@@ -35,6 +35,7 @@ from ..events import (
 )
 from ..llm.model_routing import resolve_model_client
 from ..llm.capabilities import bound_context_token_limit
+from ..context_resources import CONTEXT_RESOURCE_RAW_KEY
 from ..schema import Message
 from ..skill_dependencies import SkillDependencyError
 from ..session_log import SessionLog, SessionLogDurabilityError, run_session_io, run_session_write
@@ -186,6 +187,48 @@ class _WriteScopedTool(Tool):
                 },
             )
         return None
+
+
+async def _read_all_pages(read: Callable[[dict[str, Any]], Awaitable[ToolResult]], path: str) -> ToolResult:
+    """Join the line pages of one file, since batch synthesis cannot read on later.
+
+    Explicit ranges also return an installed command's implementation instead of
+    its short default usage page.
+    """
+    offset, limit = 1, MAX_READ_LINES
+    pages: list[str] = []
+    chars = lines = 0
+    version = None
+    while True:
+        result = await read({"path": path, "offset": offset, "limit": limit})
+        raw = result.raw_output if isinstance(result.raw_output, dict) else {}
+        if not result.success:
+            return result
+        if "next_byte_offset" in raw:
+            # These lines exceed one page's characters. A single such line cannot be joined.
+            if limit == 1:
+                return result
+            limit = max(1, limit // 4)
+            continue
+        if raw["source_char_count"] > BATCH_FILE_MAX_CHARS:
+            return result
+        current = raw[CONTEXT_RESOURCE_RAW_KEY]["content_version"]
+        if version not in (None, current):
+            return ToolResult(success=False, error="The file changed while it was being read; retry.")
+        version = current
+        content = result.content
+        if raw["has_more"]:
+            content = content[:content.rindex("\n\n[Hint: showing lines ")]
+        if pages and content.startswith("["):
+            content = content.partition("\n")[2]  # Keep one copy of a file-level notice.
+        pages.append(content)
+        chars += raw["selected_char_count"]
+        lines += raw["selected_line_count"]
+        if not raw["has_more"]:
+            return ToolResult(success=True, content="\n".join(pages), raw_output={
+                **raw, "selected_char_count": chars, "selected_line_count": lines,
+            })
+        offset = raw["next_offset"]
 
 
 class SubAgentTool(EventEmittingTool):
@@ -1194,21 +1237,21 @@ class SubAgentTool(EventEmittingTool):
         async def finish(result: ToolResult) -> ToolResult:
             return await run_session_write(session_log, record_finish, result)
 
+        async def read(arguments: dict[str, Any]) -> ToolResult:
+            return await self._invoke_with_permission_retry(
+                read_tool,
+                arguments,
+                invocation_context=ToolInvocationContext(
+                    event_queue=queue,
+                    parent_tool_call_id=parent_tool_call_id,
+                ),
+            )
+
         async def read_one(path: str) -> tuple[str, ToolResult | Exception]:
             try:
-                # Batch synthesis has no follow-up reads. Request the implementation,
-                # not an installed command's short default usage page.
-                args: dict[str, Any] = {"path": path}
                 if isinstance(read_tool, ReadTool):
-                    args["limit"] = MAX_READ_LINES
-                return path, await self._invoke_with_permission_retry(
-                    read_tool,
-                    args,
-                    invocation_context=ToolInvocationContext(
-                        event_queue=queue,
-                        parent_tool_call_id=parent_tool_call_id,
-                    ),
-                )
+                    return path, await _read_all_pages(read, path)
+                return path, await read({"path": path})
             except SessionLogDurabilityError:
                 raise
             except Exception as exc:
@@ -1275,7 +1318,7 @@ class SubAgentTool(EventEmittingTool):
                     }
                 )
                 continue
-            if selected_char_count > BATCH_FILE_MAX_CHARS:
+            if max(source_char_count, selected_char_count) > BATCH_FILE_MAX_CHARS:
                 failures.append(
                     {
                         "path": path,
@@ -1320,6 +1363,10 @@ class SubAgentTool(EventEmittingTool):
                 "message": (
                     "One or more required files could not be proven complete; "
                     "no synthesis model call was made."
+                    + (" The input is too large for one batch call. Split the files across calls, or "
+                       "omit required_tools and allow several steps so the child can read by range."
+                       if any(f["code"] in {"FILE_TOO_LARGE", "AGGREGATE_CONTENT_TOO_LARGE"} for f in failures)
+                       else "")
                 ),
                 "retryable": True,
                 "failures": failures,
