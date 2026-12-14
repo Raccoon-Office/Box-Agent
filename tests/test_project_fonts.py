@@ -111,6 +111,27 @@ def test_catalog_downloads_only_requested_face_and_reuses_cache(tmp_path, catalo
     assert not (tmp_path / "fonts").exists()
 
 
+def test_catalog_alias_tries_project_and_runtime_before_downloading(tmp_path, catalog, monkeypatch):
+    runtime, url, data = catalog
+    entry = {"url": url, "aliases": ["测试字体", "Arsenal SC"]}
+    (runtime / "catalog.json").write_text(json.dumps({"fonts": {"Arsenal": entry}}))
+    local = tmp_path / "fonts" / "local.ttf"
+    local.parent.mkdir()
+    local.write_bytes(data)
+    bundled = runtime / "canvas" / "bundled.ttf"
+    bundled.parent.mkdir()
+    bundled.write_bytes(data)
+
+    def offline(*args, **kwargs):
+        pytest.fail("an alias of a local font must not require the network")
+
+    monkeypatch.setattr(project_fonts, "urlopen", offline)
+    assert project_fonts.font_path(tmp_path, family="测试字体", exact=True) == local
+    # The project file is not authorized for redistribution. The runtime copy is.
+    assert project_fonts.font_path(tmp_path, family="测试字体", exact=True, portable=True) == bundled
+    assert project_fonts.font_path(tmp_path, family="Arsenal", exact=True, portable=True) == bundled
+
+
 def test_licensed_cdn_subset_resolves_alias_and_keeps_notice(tmp_path, catalog, monkeypatch):
     pytest.importorskip("fontTools")
     runtime, url, data = catalog

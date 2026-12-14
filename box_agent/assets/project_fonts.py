@@ -116,15 +116,15 @@ def _metadata(path: Path) -> tuple[str, str, int] | None:
 
 
 def _match(
-    paths: list[Path], family: str | None, weight: int, style: str, text: str | None,
+    fonts: dict[Path, tuple[str, str, int] | None], families: set[str],
+    weight: int, style: str, text: str | None,
 ) -> Path | None:
     ranked = []
-    for path in paths:
-        metadata = _metadata(path)
+    for path, metadata in fonts.items():
         if metadata is None:
             continue
         actual, variant, actual_weight = metadata
-        if family and actual.casefold() != family.casefold():
+        if families and actual.casefold() not in families:
             continue
         if not _supports_text(path, text):
             continue
@@ -185,7 +185,10 @@ def catalog_font_path(
     family: str, weight: int = 400, style: str = "normal", *, portable: bool = False,
 ) -> Path | None:
     """Publish a complete, readable font in the user's cache, never inside the app."""
-    face = _catalog_face(family, weight, style)
+    return _catalog_file(_catalog_face(family, weight, style), portable=portable)
+
+
+def _catalog_file(face: dict | None, *, portable: bool) -> Path | None:
     if not face or (portable and (face.get("license") != "OFL-1.1" or not face.get("sha256"))):
         return None
     names = _family_names(face)
@@ -271,15 +274,27 @@ def font_path(
         path = registered.get(selection.get("font_id"))
         if path and _metadata(path) and _supports_text(path, text):
             return path
-    chosen = _match(project_fonts, family, weight, style, text)
+    names = {family.casefold()} if family else set()
+    local = {path: _metadata(path) for path in project_fonts}
+    chosen = _match(local, names, weight, style, text)
     if chosen:
         return chosen
     bundled = bundled_font_dir()
     if family:
-        chosen = _match(_candidates(bundled, recursive=True), family, weight, style, text)
+        runtime = {path: _metadata(path) for path in _candidates(bundled, recursive=True)}
+        chosen = _match(runtime, names, weight, style, text)
         if chosen:
             return chosen
-        chosen = catalog_font_path(family, weight, style, portable=portable)
+        # Resolve aliases only after an exact local miss. Reuse the inspected
+        # files, including the same authorization filter, before trying the CDN.
+        face = _catalog_face(family, weight, style)
+        aliases = _family_names(face) - names if face else set()
+        if aliases:
+            for fonts in (local, runtime):
+                chosen = _match(fonts, aliases, weight, style, text)
+                if chosen:
+                    return chosen
+        chosen = _catalog_file(face, portable=portable)
         if chosen and _supports_text(chosen, text):
             return chosen
     if exact:
