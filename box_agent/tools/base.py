@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from ..run_control import RunControl
     from .completion_checks import CompletionCheck, CompletionContext
     from .engine.budget import ToolBudgetState
+    from .execution_result_tool import ExecutionReview
 
 
 class ToolResult(BaseModel):
@@ -176,6 +177,7 @@ class ToolInvocationContext:
     parallel_window: ParallelToolWindow | None = None
     managed_browser_click_requested: bool = False
     browser_qa_budget: ToolBudgetState | None = None
+    execution_review: ExecutionReview | None = None
 
 
 class Tool:

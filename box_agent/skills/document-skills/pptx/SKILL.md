@@ -718,6 +718,11 @@ Run the finalizer directly, without a pipeline, `tail`, or a trailing diagnostic
 command that masks its exit status. Hard stage failures also write a machine-readable
 `qa/finalization.json` with `stage`, `blocking_issues`, and `next`; stdout progress
 lines are not a JSON document. Use the final JSON result, not shell success alone.
+Check `numeric_gaps` even after a successful export. Compare each flagged figure
+with the user's page requirements and the visible chart or table. Restore any
+required columns on that page and recheck the export. Keep intentional summaries
+and equivalent unit conversions. If required data is still missing, identify the
+affected page and report partial delivery.
 On any nonzero finalization result, use its named reports. If it names
 `qa/render_quality.json`, read that report before
 classifying other advisories. Its `ok: false`, non-advisory issues and the

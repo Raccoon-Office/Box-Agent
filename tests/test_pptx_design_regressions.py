@@ -122,3 +122,39 @@ def test_single_problem_and_action_need_no_repeated_filler(tmp_path):
     html = render(tmp_path, deck_path, deck)
     result = _run('html_self_check.js', str(html), '--report', str(tmp_path / 'qa.json'))
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_outline_checks_chart_values_on_their_bound_page_even_when_a_fragment_matches(tmp_path):
+    outline = {"source_mode": "user_provided", "slides": [
+        {"title": "到场情况", "message": "两地对比",
+         "bullets": ["海滨：报名 1,200 人，到场 600 人，到场率 50.00%", "山区：报名 50 人，到场 20 人，到场率 40%"]},
+        {"title": "下一步", "message": "补齐计划", "bullets": []},
+    ]}
+    (tmp_path / "outline.json").write_text(json.dumps(outline))
+    (tmp_path / "qa").mkdir()
+    (tmp_path / "qa/deck_contract.json").write_text('{"outline_binding":{}}')
+    result = js(tmp_path, r"""
+const {validateOutlineBinding} = require(process.argv[2] + '/scripts/validate_deck_spec.js');
+const deck = {design_plan:{layout_hints_only:true}, slides: [
+  {id:'a', source_outline_page:1, layout_id:'chart-data-v1', props:{
+    title:'到场情况', subtitle:'两地对比', categories:['海滨','山区'],
+    value_suffix:'%', series:[{name:'到场率',values:['50','40']}]}, notes:'缺失的数据 1200 600 50 20'},
+  {id:'b', source_outline_page:2, layout_id:'cards-grid-v1',
+   props:{title:'下一步',subtitle:'补齐计划',body:'1200 600 50 20'}}
+]};
+const check = () => validateOutlineBinding(process.argv[3], deck);
+const missing = check();
+deck.slides[0].props.insight='海滨 1200 人到场 600 人，山区 50 人到场 20 人';
+const complete = check();
+deck.slides[0].source_outline_item_range={start:1,end:1,total:2};
+deck.slides[0].props.insight='海滨 1200 人到场 600 人';
+deck.slides.splice(1,0,{...deck.slides[0],id:'a2',source_outline_item_range:{start:2,end:2,total:2},
+  props:{...deck.slides[0].props,insight:'山区 50 人到场 20 人'}});
+console.log(JSON.stringify({missing, complete, split:check()}));
+""", tmp_path / "deck.json")
+    assert result["missing"]["ok"]  # Review omissions without blocking an intentional summary.
+    assert result["missing"]["numericGaps"] == [
+        {"slide": 1, "outlinePage": 1, "missing": ["1200", "600", "50", "20"]}
+    ]
+    for case in ("complete", "split"):
+        assert result[case]["ok"] and result[case]["numericGaps"] == []

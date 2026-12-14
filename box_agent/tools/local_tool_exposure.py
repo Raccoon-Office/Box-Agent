@@ -10,7 +10,7 @@ from .base import Tool, build_tool_name_index
 
 
 DISCOVERABLE_LOCAL_NAMES = frozenset({
-    "append_file", "query_jsonl", "bash_output", "bash_kill", "sandbox_status",
+    "append_file", "query_jsonl", "sandbox_status",
     "mcp_config", "report_execution_result", "mcp_app_followup",
     "cua_repl_js", "cua_repl_reset", "browser_repl_js", "browser_repl_reset",
     "mcp__computer-use__list_apps", "mcp__computer-use__get_app", "mcp__computer-use__list_windows",
@@ -139,8 +139,6 @@ class LocalToolExposurePolicy:
             name for name, tool in tools.items()
             if getattr(tool, "_model_exposure_direct", False)
         }
-        # Keep the request schemas stable when a background shell starts.
-        direct.update(("bash_output", "bash_kill"))
         # JSONL is part of the file/data surface whenever ordinary file access
         # was already enabled by setup; a standalone diagnostic remains findable.
         if "read_file" in tools:

@@ -588,6 +588,13 @@ class SkillReferenceContext:
                 end -= 1
                 excess -= self._reference_cost(lines[end])
         if end <= offset:
+            metadata.update(end_offset=offset + 1, has_more=offset + 1 < len(lines), next_offset=offset + 1)
+            if budget_chars is not None and _cost(render_reference(metadata, lines[offset])) <= budget_chars:
+                # The context has room; other reads in this response used the shared allowance.
+                return ToolResult(success=False, error=(
+                    f"Other Skill reads in this response used the shared read budget. Skill '{name}' was not read; "
+                    f"call get_skill for it again with offset={offset} in the next response."),
+                    raw_output={"code": "SKILL_CONTEXT_BUDGET", "name": name, "revision": current_revision})
             return ToolResult(success=False, error="Skill reference budget cannot fit the next complete line. Compact context or allocate a larger budget; do not retry the same page unchanged.",
                               raw_output={"code": "SKILL_CONTEXT_BUDGET", "name": name, "revision": current_revision})
         if not allow_partial and end < len(lines):

@@ -233,6 +233,70 @@ def test_outputs_cannot_overwrite_source_files(tmp_path, script, alias):
     assert "output must differ" in result.stderr.lower()
 
 
+@pytest.mark.parametrize("variant", ["horizontal", "columns"])
+def test_bar_chart_exports_category_notes_as_editable_text(tmp_path: Path, variant: str) -> None:
+    deck_path = tmp_path / "deck.json"
+    html, pptx = tmp_path / "chart.html", tmp_path / "chart.pptx"
+    result = _run_node(INSPECT_SCRIPT_PATH, "chart-bar-v1", "--out", str(deck_path))
+    assert result.returncode == 0, result.stdout + result.stderr
+    deck = json.loads(deck_path.read_text(encoding="utf-8"))
+    deck["slides"][0]["props"].update(
+        variant=variant,
+        series_label="产能利用率（%）",
+        items=[
+            {"label": "一厂", "value": "82", "note": "计划 400 件 / 完成 328 件"},
+            {"label": "二厂", "value": "71", "note": ""},
+            {"label": "三厂", "value": "60", "note": "计划 210 件 / 完成 126 件"},
+        ],
+    )
+    deck_path.write_text(json.dumps(deck, ensure_ascii=False), encoding="utf-8")
+    rendered = _run_node(RENDER_SCRIPT_PATH, str(deck_path), "--out", str(html))
+    assert rendered.returncode == 0, rendered.stdout + rendered.stderr
+    markup = html.read_text(encoding="utf-8")
+    assert 'data-prop-path="items.0.note"' in markup
+    assert 'data-prop-path="items.1.note"' not in markup
+    assert 'data-prop-path="items.2.note"' in markup
+    result = _run_node(EXPORT_SCRIPT_PATH, str(html), str(pptx), "--out", str(tmp_path / "slides"))
+    assert result.returncode == 0, result.stdout + result.stderr
+    with zipfile.ZipFile(pptx) as archive:
+        slide = ET.fromstring(archive.read("ppt/slides/slide1.xml"))
+        chart = ET.fromstring(archive.read("ppt/charts/chart1.xml"))
+    text = "".join(node.text or "" for node in slide.findall(".//{*}sp/{*}txBody//{*}t"))
+    assert "产能利用率（%）" in text
+    assert "计划 400 件 / 完成 328 件" in text and "计划 210 件 / 完成 126 件" in text
+    assert [v.text for v in chart.findall(".//{*}val//{*}pt/{*}v")] == ["82", "71", "60"]
+
+
+def test_bar_chart_reserves_space_only_for_populated_notes(tmp_path: Path) -> None:
+    deck_path, html = tmp_path / "deck.json", tmp_path / "chart.html"
+    result = _run_node(
+        INSPECT_SCRIPT_PATH, "chart-bar-v1", "chart-bar-v1", "--theme", "consulting-navy",
+        "--out", str(deck_path),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    deck = json.loads(deck_path.read_text(encoding="utf-8"))
+    for index, slide in enumerate(deck["slides"]):
+        slide["props"]["items"] = [
+            {
+                "label": f"分区{i}",
+                "value": str(90 - i),
+                "note": "按有效工作日统计，包含当地节假日，结果保留两位小数。请结合各分区业务记录核验。" if index else " ",
+            }
+            for i in range(7)
+        ]
+    deck_path.write_text(json.dumps(deck, ensure_ascii=False), encoding="utf-8")
+    rendered = _run_node(RENDER_SCRIPT_PATH, str(deck_path), "--out", str(html))
+    assert rendered.returncode == 0, rendered.stdout + rendered.stderr
+    empty, annotated, _ = html.read_text(encoding="utf-8").split("</section>", 2)
+    assert 'class="chart-category-notes"' not in empty
+    assert annotated.count('class="chart-category-note"') == 7
+    report = tmp_path / "qa.json"
+    checked = _run_node(SELF_CHECK_SCRIPT_PATH, str(html), "--dom-to-pptx", "--report", str(report))
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+    warnings = json.loads(report.read_text(encoding="utf-8"))["warnings"]
+    assert not [w for w in warnings if "wrap slack" in w or "overflow" in w]
+
+
 def test_twelve_row_table_exports_all_rows_within_the_editable_slide(tmp_path: Path) -> None:
     deck_path, html, pptx = tmp_path / "deck.json", tmp_path / "table.html", tmp_path / "table.pptx"
     scaffolded = _run_node(INSPECT_SCRIPT_PATH, "table-data-v1", "--out", str(deck_path))

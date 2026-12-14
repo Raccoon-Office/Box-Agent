@@ -148,17 +148,18 @@ function reportSummary(reportPath) {
   }
 }
 
-function correctionAlreadyUsed(reportDir, deckPath) {
+function correctionState(reportDir, deckPath) {
   try {
     const delivery = readJson(path.join(reportDir, "design_delivery.json"));
     if (delivery.status === "degraded" && delivery.terminal === true
       && typeof delivery.deck === "string"
-      && path.resolve(delivery.deck) === path.resolve(deckPath)) return true;
+      && path.resolve(delivery.deck) === path.resolve(deckPath)) return "used";
     const planHash = readJson(deckPath).design_plan?.plan_hash;
-    return Boolean(planHash && delivery.plan_hash === planHash &&
-      (delivery.status === "correction_failed" || delivery.correction_used === true));
+    if (!planHash || delivery.plan_hash !== planHash) return null;
+    if (delivery.status === "correction_failed") return "failed";
+    return delivery.correction_used === true ? "used" : null;
   } catch (_error) {
-    return false;
+    return null;
   }
 }
 
@@ -180,7 +181,7 @@ function fail(stage, result, reportPath = null) {
     const { deckPath, outputPath, reportDir, requirePptx } = failureContext;
     const quality = stage === "html_self_check" && summary
       ? renderQuality(readJson(reportPath), null) : null;
-    const used = correctionAlreadyUsed(reportDir, deckPath);
+    const used = Boolean(correctionState(reportDir, deckPath));
     const progress = quality ? trackRepairProgress(reportDir, deckPath, quality, used) : null;
     // fail() always stops before export, so a requested PPTX does not exist yet.
     const next = quality && !quality.ok
@@ -510,6 +511,7 @@ function main() {
   }
 
   const deckSpecReport = runDeckSpecStage(deckPath, reports.spec);
+  const numericGaps = deckSpecReport.outlineBinding?.numericGaps || [];
   refreshDeckContractReport(deckPath, reports.contract, deckSpecReport);
   const designReviewReport = runAdvisoryStage(
     "design_review",
@@ -585,7 +587,8 @@ function main() {
 
   const quality = renderQuality(htmlReport, runtimeReport);
   reports.quality = path.join(reportDir, "render_quality.json");
-  const used = correctionAlreadyUsed(reportDir, deckPath);
+  const correction = correctionState(reportDir, deckPath);
+  const used = Boolean(correction);
   const repairProgress = trackRepairProgress(reportDir, deckPath, quality, used);
   // Keep the previous delivery intact while another bounded repair is needed.
   // Once repairs stop, still export the final draft with its known limitations.
@@ -595,7 +598,10 @@ function main() {
     : { error: null, previews: [] };
   const exportError = exported.error;
   const pptxPending = Boolean(exportError || exportDeferred);
-  const qualityNext = correctionNext(quality, used, repairProgress, { pptxPending });
+  const qualityNext = correctionNext(quality, used, repairProgress, { pptxPending })
+    || (correction === "failed" && !pptxPending
+      ? "Design correction failed for the retained plan. Report partial with the unresolved visual check and affected pages. Do not restart design."
+      : null);
   writeJson(reports.quality, { ...quality, advisory: false,
     correction_required: !quality.ok && !used, repair_progress: repairProgress, next: qualityNext });
   if (!quality.ok) {
@@ -607,6 +613,7 @@ function main() {
     .filter(Boolean)
     .reduce((total, report) => total + report.warnings.length, 0);
   const degradedStages = [
+    correction === "failed" ? "design_correction" : null,
     deckSpecReport.advisory === true ? "deck_spec" : null,
     imageReport.warnings.length > 0 ? "image_manifest" : null,
     designReviewReport.warnings.length > 0 ? "design_review" : null,
@@ -646,7 +653,10 @@ function main() {
     render_quality: quality,
     correction_required: !quality.ok && !used,
     repair_progress: repairProgress,
-    next: qualityNext,
+    numeric_gaps: numericGaps,
+    next: qualityNext || (!exportError && numericGaps.length
+      ? "Check numeric_gaps against the requested page contents. Restore missing data on its assigned page. Keep intentional summaries."
+      : null),
     blocking_issues: [...quality.issues.map(issue => `Page ${issue.page}: ${issue.detail}`),
       ...blockingImageIssues, ...(exportError ? [`PPTX export failed: ${exportError}`] : [])],
     delivery_status: deliveryStatus,

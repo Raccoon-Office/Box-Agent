@@ -279,6 +279,89 @@ def test_missing_calculator_does_not_certify_formulas(tmp_path, monkeypatch):
     assert result["issues"] == []
 
 
+def test_numeric_formats_do_not_hide_text_inputs_or_force_identifier_conversion(tmp_path):
+    path = tmp_path / "inputs.xlsx"
+    wb = Workbook()
+    sheet = wb.active
+    for row in range(1, 9):
+        for col, value, fmt in [
+            (1, "0034", "0000"), (2, "51", "@"), (3, "42", "General"),
+            (4, "-1.50", "#,##0.00"), (5, "20", "#,##0"), (6, 12, "0.00"),
+        ]:
+            sheet.cell(row, col, value).number_format = fmt
+    wb.save(path)
+    result = VALIDATOR.validate_workbook(path)
+    assert result["status"] == "valid"  # suspicion alone does not invalidate data
+    warning, = result["warnings"]
+    assert warning["code"] == "numeric_text" and warning["count"] == 16
+    assert 0 < len(warning["examples"]) <= 5
+    assert warning["examples"][0] == {"sheet": "Sheet", "cell": "D1"}
+    result = VALIDATOR.validate_workbook(path, {"units": {"expected": 160, "ranges": [["Sheet", "E1:E8"]]}})
+    assert result["status"] == "invalid"
+
+
+def test_scenario_totals_use_independent_copies_and_check_the_claim(tmp_path, monkeypatch):
+    path = tmp_path / "fees.xlsx"
+    wb = Workbook()
+    wb.active.append([3, 4, "=MAX(A1*B1,2)"])
+    wb.save(path)
+    before = path.read_bytes()
+
+    def recalc(file, stack):
+        data = load_workbook(file)
+        stack.callback(data.close)
+        a, b, _ = data.active[1]
+        data.active["C1"] = max(a.value * b.value, 2)
+        return data
+
+    monkeypatch.setattr(VALIDATOR, "_recalculate", recalc)
+    output = [["Sheet", "C1"]]
+    result = VALIDATOR.validate_workbook(path, {
+        "incorrect floor": {"set_inputs": [["Sheet", "A1", 0]], "ranges": output, "expected": 0},
+        "different rate": {"set_inputs": [["Sheet", "B1", 2]], "ranges": output, "expected": 6},
+        "original": {"ranges": output, "expected": 12},
+    })
+    assert result["status"] == "invalid"
+    assert result["totals"] == {"incorrect floor": 2, "different rate": 6, "original": 12}
+    assert [issue["name"] for issue in result["issues"]] == ["incorrect floor"]
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("inputs", [
+    [], [["Sheet", "B1", 2]], [["Sheet", "A1", "=5"]], [["Sheet", "A1", True]],
+    [["Sheet", "A1", 0], ["Sheet", "$A$1", 2]], [["Sheet", "A1:A2", 0]],
+])
+def test_invalid_scenario_cannot_pass_on_original_result(tmp_path, monkeypatch, inputs):
+    path = tmp_path / "examples.xlsx"
+    wb = Workbook()
+    wb.active.append([1, "=A1+1"])
+    wb.save(path)
+    wb.active["B1"] = 2
+    monkeypatch.setattr(VALIDATOR, "_recalculate", lambda *_: wb)
+    check = {"set_inputs": inputs, "ranges": [["Sheet", "B1"]], "expected": 2}
+    result = VALIDATOR.validate_workbook(path, {"example": check})
+    assert result["status"] == "invalid"
+
+
+def test_scenario_recalculation_failure_does_not_reuse_base_result(tmp_path, monkeypatch):
+    path = tmp_path / "example.xlsx"
+    wb = Workbook()
+    wb.active.append([1, "=A1+1"])
+    wb.save(path)
+
+    def recalc(file, stack):
+        if file != path:
+            raise subprocess.TimeoutExpired("soffice", 60)
+        wb.active["B1"] = 2
+        return wb
+
+    monkeypatch.setattr(VALIDATOR, "_recalculate", recalc)
+    check = {"set_inputs": [["Sheet", "A1", 0]], "ranges": [["Sheet", "B1"]], "expected": 2}
+    result = VALIDATOR.validate_workbook(path, {"example": check})
+    assert result["status"] == "unverified"
+    assert result["totals"]["example"] is None
+
+
 def test_validator_checks_formula_cells_in_a_temporary_copy(tmp_path, monkeypatch):
     output = tmp_path / "original.xlsx"
     wb = Workbook()
@@ -514,6 +597,7 @@ def test_total_mismatch_shows_actual_fields_in_sample_formula(tmp_path, monkeypa
     assert report["status"] == "invalid"
     issue = report["issues"][0]
     assert issue["code"] == "total_mismatch" and issue["actual"] == 4
+    assert issue["checked_column_header"] == "Extended"
     assert issue["formula_sample"] == {
         "sheet": "Sheet", "cell": f"D{row}",
         "row_1_by_reference": {f"A{row}": "Units", f"B{row}": "Tax"},
@@ -547,3 +631,29 @@ def test_total_mismatch_does_not_label_external_ranges_literals_or_unknown_heade
     assert result["issues"] == [
         {"code": "total_mismatch", "name": "sum", "expected": 3, "actual": 2},
     ]
+
+
+def test_named_header_check_reopens_the_complete_ordered_range(tmp_path):
+    path = tmp_path / "report.xlsx"
+    book = Workbook()
+    book.active.append(["Report"])
+    book.active.append(["Code", "amount", "variance"])
+    book.active.append(["A", 17, 4])
+    book.save(path)
+    checks = {
+        "columns": {"header": ["Sheet", "A2:C2"], "expected": ["Code", "amount", "variance"]},
+        "sum": {"ranges": [["Sheet", "B3"]], "expected": 17},
+    }
+    assert VALIDATOR.validate_workbook(path, checks)["status"] == "valid"
+    for changed in (["Code", "amount", "差额"], ["Code", "variance", "amount"], ["Code", "amount", None]):
+        for cell, value in zip(book.active[2], changed):
+            cell.value = value
+        book.save(path)
+        original = path.read_bytes()
+        report = VALIDATOR.validate_workbook(path, checks)
+        assert report["status"] == "invalid" and report["totals"]["sum"] == 17
+        issue = report["issues"][0]
+        assert issue["code"] == "header_mismatch" and issue["actual"] == changed
+        assert path.read_bytes() == original
+    checks["columns"]["header"][1] = "A2:B3"
+    assert VALIDATOR.validate_workbook(path, checks)["status"] != "valid"

@@ -14,7 +14,7 @@ from chart_verification import verify_charts
 from check_numbers import check_numbers
 from text_verification import checker_fingerprint, compare_rendered_pages, extract_pdf_pages, pdf_text_extractor, pptx_text_pages
 from review import _manifest, file_hash, make_review_images, managed_preview_name, reconcile_review, save_json
-from render_scratch import office_scratch, staging_directory
+from render_scratch import fontconfig_env, office_scratch, staging_directory
 
 NS = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main", "p": "http://schemas.openxmlformats.org/presentationml/2006/main"}
 
@@ -200,9 +200,8 @@ def preview_pptx(path: Path, output: Path, batch_size: int = 4) -> dict:
         staged = staging / "output"
         staged.mkdir()
         profile = (folder / "profile").as_uri()
-        env = os.environ.copy()
-        env["FONTCONFIG_FILE"] = str(Path(__file__).resolve().parents[1] / "assets" / "fonts" / "fonts.conf")
-        result = subprocess.run([office, f"-env:UserInstallation={profile}", "--headless", "--convert-to", "pdf", "--outdir", str(folder), str(path)], cwd=folder, text=True, capture_output=True, timeout=120, env=env)
+        with fontconfig_env() as env:
+            result = subprocess.run([office, f"-env:UserInstallation={profile}", "--headless", "--convert-to", "pdf", "--outdir", str(folder), str(path)], cwd=folder, text=True, capture_output=True, timeout=120, env=env)
         pdf = folder / (path.stem + ".pdf")
         if result.returncode or not pdf.is_file():
             raise ValueError(f"最终 PPTX 渲染失败：{result.stderr or result.stdout}")

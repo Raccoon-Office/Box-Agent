@@ -130,7 +130,7 @@ function numberTokens(value) {
     });
 }
 
-function isNumberBackedForSlide(token, statements, slide, fieldPath = "") {
+function displayedNumber(token, slide, fieldPath) {
   const props = slide && slide.props ? slide.props : {};
   const suffix = String(props.value_suffix || "").trim();
   const categories = Array.isArray(props.categories) ? props.categories : [];
@@ -144,8 +144,24 @@ function isNumberBackedForSlide(token, statements, slide, fieldPath = "") {
     || /%|％|百分|(?:比率|率|占比|份额|percentage|percent|rate|ratio|share)/i.test(localCategory))
     || barValue && /[%％]/.test(String(props.series_label || ""));
   // A chart value inherits its displayed unit; prose and unrelated numbers do not.
-  const claim = percentContext && !token.endsWith("%") ? `${token}%` : token;
-  return isNumberSourceBacked(claim, statements);
+  return percentContext && !token.endsWith("%") ? `${token}%` : token;
+}
+
+function isNumberBackedForSlide(token, statements, slide, fieldPath = "") {
+  return isNumberSourceBacked(displayedNumber(token, slide, fieldPath), statements);
+}
+
+// A source-backed number elsewhere in the deck does not cover this page.
+// Compare explicit data bullets only. Layouts may legitimately summarize them.
+function missingOutlineNumbers(slide, bullets) {
+  const expected = new Set(bullets.flatMap(numberTokens));
+  for (const entry of collectTextEntries(slide.props, "slide.props")) {
+    if (entry.path === "slide.props.source" || isVisualEnumEntry(entry, slide)) continue;
+    for (const token of numberTokens(entry.text)) {
+      expected.delete(displayedNumber(token, slide, entry.path));
+    }
+  }
+  return [...expected];
 }
 
 function isVisualEnumEntry(entry, slide) {
@@ -1861,6 +1877,7 @@ function main() {
 }
 
 module.exports = {
+  missingOutlineNumbers,
   isNumberSourceBacked,
   sanitizeStrictSourceDeck,
   validateSourceBoundDeck,

@@ -26,6 +26,7 @@ class SkillRecoveryGate:
         self.references = references
         self.deferred: dict[str, dict] = {}
         self.work_attempted = False
+        self.result_reported = False
         self.recovering: set[str] = set()
         self.missing()
 
@@ -41,6 +42,7 @@ class SkillRecoveryGate:
         # A user supplement may bring a deferred method back into scope.
         if context is not self.context:
             self.deferred.clear()
+            self.result_reported = False
         self.context = context
 
     @staticmethod
@@ -119,7 +121,8 @@ class SkillRecoveryGate:
         return CompletionIssue(
             "SKILL_RECOVERY_REQUIRED",
             f"Previously read Skill instructions are missing from the current context: {names}. "
-            "Before executing or completing work, call get_skill for each relevant method and follow its pages. "
+            "Before executing or completing work, call get_skill for each relevant method, all in the same response, "
+            "and follow any next_offset with the returned revision. "
             "Do not reconstruct a method or its deliverables from the summary. For an unrelated method only, "
             "call get_skill with skill_name and not_needed_reason explaining why this turn does not use it. "
             "After rereading, check all required outputs, including audit receipts and sidecar files.",
@@ -131,15 +134,25 @@ class SkillRecoveryGate:
         self.work_attempted = True
         if name in self._PREPARATION_TOOLS:
             return None
+        # Anything that may change the outcome needs its own report or recovery.
+        self.result_reported = False
         issue = self._issue()
         if issue is not None:
             await self.context.arecord("skill.execution_blocked", {"tool": name, "code": issue.code,
                                                           "skills": sorted(self._pending())})
         return issue
 
+    def execution_result_reported(self) -> None:
+        """The methods were readable when the accepted report was made.
+
+        Compaction before the final text alone does not reopen that work. This is
+        not saved with a paused turn: resuming brings new input to decide on.
+        """
+        self.result_reported = True
+
     async def check(self) -> CompletionIssue | None:
         # A greeting or answer without tool work need not reload old methods.
-        return self._issue() if self.work_attempted else None
+        return self._issue() if self.work_attempted and not self.result_reported else None
 
     def snapshot(self) -> dict:
         return {"version": 1, "deferred": self.deferred, "work_attempted": self.work_attempted,

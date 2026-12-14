@@ -68,3 +68,13 @@ def test_engineering_skill_requires_type_boundary_tests_before_coercion():
 def test_engineering_skill_distinguishes_equal_totals_from_equal_inputs():
     body = code_engineering_skill_body()
     assert "原始条件" in body and "空集合" in body and "合计为零" in body
+
+
+def test_engineering_skill_derives_branch_expectations_independently_of_the_implementation():
+    loader = SkillLoader(SKILLS_DIR)
+    loader.discover_skills()
+    for body in (loader.get_skill("code-engineering").content, code_engineering_skill_body()):
+        assert body.index("按需求") < body.index("## 修改")
+        assert "未命中特例" in body and "普通规则" in body
+        assert "区分" in body and "预期相同" in body
+        assert "实际输出" in body and "改预期" in body

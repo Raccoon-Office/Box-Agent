@@ -39,6 +39,47 @@ _SHARE_CLAIM = re.compile(
 )
 
 
+_PERCENT = r"(\d{1,4}(?:\.\d{1,6})?)[ \t]*[%％]"
+_DIVISION = re.compile(
+    rf"(?<![\d.,])({_NUMBER})[ \t]*([\u4e00-\u9fff]{{0,3}})[ \t]*÷[ \t]*"
+    rf"({_NUMBER})[ \t]*([\u4e00-\u9fff]{{0,3}})(?![\d.\u4e00-\u9fff])"
+)
+_RATE_CARD = re.compile(
+    rf"(?m)^(?![^\n]{{0,32}}(?:目标|门槛|上限|下限))[^\n]{{1,32}}率[ \t]*\r?\n"
+    rf"[ \t]*{_PERCENT}[ \t]*\r?\n[ \t]*\Z"
+)
+
+
+def _division_conflicts(text: str) -> Iterator[str]:
+    """Check explicit ratios, including a rate card with its division directly below."""
+    if "÷" not in text:
+        return
+    for claim in _DIVISION.finditer(text):
+        a, unit, b, other_unit = claim.groups()
+        if unit != other_unit:
+            continue
+        before = text[max(0, claim.start() - 96):claim.start()]
+        after = text[claim.end():claim.end() + 80].lstrip(" \t")
+        result = re.match(rf"[=＝][ \t]*{_PERCENT}", after)
+        if result:
+            if before.rstrip(" \t").endswith(tuple("+＋−-×*/÷=")):
+                continue
+            if after[result.end():].lstrip(" \t").startswith(tuple("+＋−-×*/÷")):
+                continue
+        elif not after or after.startswith(("\n", "\r")):
+            result = _RATE_CARD.search(before)
+        if not result:
+            continue
+        left, right, value = (Decimal(n.replace(",", "")) for n in (a, b, result[1]))
+        if not right:
+            yield f"{a}÷{b} 的分母为零，无法计算百分比"
+            continue
+        digits = -value.as_tuple().exponent
+        actual = left * 100 / right
+        if abs(actual - value) > Decimal("0.5").scaleb(-digits):
+            yield f"{a}÷{b} 约为 {actual:.{digits}f}%，与标注的 {value}% 不一致，请核对原始分子、分母和比例"
+
+
 def _share_conflicts(text: str) -> Iterator[str]:
     """Compare a share claim with an explicit rate next to the same label."""
     if "%" not in text and "％" not in text:
@@ -171,6 +212,7 @@ class PresentationReview:
     def _issues(self, text: str, preserve_dates: bool) -> Iterator[str]:
         for page in re.split(r"(?m)^##[ \t]+", text):
             yield from _share_conflicts(page)
+            yield from _division_conflicts(page)
         for match in _WITH_UNITS.finditer(text):
             left, u1, operation, right, u2, result, u3 = match.groups()
             if u1 != u2 or u2 != u3:

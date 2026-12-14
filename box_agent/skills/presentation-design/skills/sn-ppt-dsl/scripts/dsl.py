@@ -17,7 +17,7 @@ from contextlib import suppress
 from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
-from render_scratch import pending_file
+from render_scratch import fontconfig_env, pending_file
 
 ROOT = Path(__file__).resolve().parents[1]
 VENDOR = ROOT / "vendor" / "doubao"
@@ -229,9 +229,8 @@ def run_renderer(payload: dict, output: Path | None) -> dict:
         source.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         command = [find_node(), str(ROOT / "scripts" / "render.mjs"), str(source)]
         command += [str(output)] if output else ["--check"]
-        env = os.environ.copy()
-        env["FONTCONFIG_FILE"] = str(ROOT / "assets" / "fonts" / "fonts.conf")
-        result = subprocess.run(command, text=True, capture_output=True, timeout=180, env=env)
+        with fontconfig_env() as env:
+            result = subprocess.run(command, text=True, capture_output=True, timeout=180, env=env)
         if result.returncode:
             raise DeckError(result.stderr.strip() or result.stdout.strip() or "本地编译失败")
         return json.loads(result.stdout)
@@ -316,14 +315,14 @@ def submit_page(deck, number, data, patch):
         data = text.encode("utf-8")
     pptx = deck / "presentation.pptx"
     if before != data and pptx.is_file():
-        from repair import attempts_exhausted, built_sources, exhausted_message, load_ledger
+        from repair import RepairLimitError, attempts_exhausted, load_ledger
         issue = load_ledger(pptx)["issues"].get(str(number))
         if attempts_exhausted(issue):
-            exported = built_sources(pptx, [number])["pages"].get(number)
+            limit = RepairLimitError(pptx, number)
+            exported = limit.details["published_sources"].get(number)
             if exported and Path(exported).read_bytes() != data:
                 return {"ok": False, "saved": False, "page": number, "source": str(target),
-                        "code": "repair_limit", "error": exhausted_message(pptx, number),
-                        "exported_source": exported, "deliverable": str(pptx)}
+                        "error": str(limit), "exported_source": exported, **limit.details}
     with pending_file(slides, ".xml") as temporary:
         temporary.write_bytes(data)
         result = check_pages(deck, [number], temporary)
