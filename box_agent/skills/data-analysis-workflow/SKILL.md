@@ -27,9 +27,29 @@ def checked_rank(pool, metric, key, expected, *, ascending):
     return int((ranks == actual).sum())  # number sharing this rank
 ```
 
-- **Grouped counts of distinct IDs with an event in [start, end)**: run `python scripts/check_windows.py starts.csv counts.csv --events events.csv --cutoff ISO --hours H --zone AREA/CITY --group week`. Use the requested grouping (day, week or month). For individual membership see Step 3.
-  - In scratch, select `id,timestamp` from original starts (one per ID by the requested rule) and original target events (all occurrences, unchanged offsets).
-  - Select `group,eligible,matched` from the saved counts. Include `segment` in starts and counts for subgroups. Only rename/select fields. Resolve discrepancies before quoting a rate.
+- **Distinct IDs with an event in [start, end)**: verify the final saved counts **directly** against the original mixed log when the earliest start per ID defines the group. Run this as part of export, substituting real headers and event values:
+
+```sh
+python scripts/check_windows.py log.csv saved.csv --log account time action joined returned --counts period users returners --segment team team --cutoff ISO --hours H --zone AREA/CITY --group week
+```
+
+  - `--log` takes three source column names, then the start and target event values. `--counts` maps the three saved columns. Omit `--segment` unless comparing subgroups. Use day, week (Monday) or month. Keep timestamps with their original offsets.
+  - For separate inputs or another start rule, use `python scripts/check_windows.py starts.csv counts.csv --events events.csv` with the same time options. Supply one start per ID (`id,timestamp`), only target events (all occurrences, `id,timestamp`) and saved `group,eligible,matched` counts. Include `segment` in both starts and counts for subgroups. For individual membership see Step 3.
+  - On a mismatch, inspect the example IDs or groups against source rows before changing the calculation. Never adjust the saved result just to match a check. Recheck after changes. Compare the final prose to the reported local boundary, last observed eligible group and **all** excluded groups separately.
+- **Counts after filtering and deduplication**: reproduce each number in the final text with the exact predicates it names, including joins and date limits. Distinguish duplicate rows, distinct keys and keys whose inclusion changes if operation order changes. For first-row wins, pass a boolean mask on the original rows:
+
+```python
+def duplicate_scope(rows, key, eligible):
+    import pandas as pd
+    if not rows.index.is_unique or not rows.index.equals(eligible.index) or eligible.isna().any():
+        raise ValueError("Align the complete eligibility mask with the original rows")
+    if rows[key].isna().any() or not pd.api.types.is_bool_dtype(eligible):
+        raise ValueError("Require populated keys and a boolean eligibility mask")
+    repeated = rows.duplicated(key, keep="first")
+    dropped = rows.loc[repeated & eligible, key]
+    retained = rows.loc[~repeated & eligible, key]
+    return len(dropped), dropped.nunique(), dropped[~dropped.isin(retained)].nunique()
+```
 
 ## Skill Routing Boundary
 

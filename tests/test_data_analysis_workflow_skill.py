@@ -354,3 +354,55 @@ def test_legacy_ppt_summary_query_discovers_candidate_recovery_reference():
     assert '"$BOX_AGENT_PYTHON" "<Skill Root Directory>/' in instructions
     assert 'get_skill(skill_name="data-analysis-workflow")' in instructions
     assert "exact absolute directory" in instructions
+
+
+def test_mixed_event_log_checks_the_saved_counts_without_intermediate_files(tmp_path):
+    log, saved = tmp_path / "events.csv", tmp_path / "saved.csv"
+    log.write_text(
+        "uid,at,kind,team\n"
+        "u,2026-01-05T16:00:00Z,renew,\n"
+        "u,2026-01-06T01:00:00+08:00,open,B\n"
+        "u,2026-01-05T15:00:00Z,open,A\n"
+        "u,2026-01-05T15:30:00Z,renew,\n"
+        "v,2026-01-05T23:00:00+08:00,open,A\n"
+        "v,2026-01-05T17:00:00Z,renew,\n"  # exactly at end
+        "v,2026-01-05T15:10:00Z,other,\n"
+        "w,2026-01-05T16:00:00Z,open,A\n"
+        "x,2026-01-11T16:01:00Z,open,A\n"
+    )
+    args = [
+        sys.executable, str(SKILL_DIR / "scripts/check_windows.py"), str(log), str(saved),
+        "--log", "uid", "at", "kind", "open", "renew", "--counts", "monday", "n", "hits",
+        "--segment", "team", "unit", "--cutoff", "2026-01-05T17:00:00Z",
+        "--hours", "2", "--zone", "Asia/Shanghai", "--group", "week",
+    ]
+    for hits, code in [(2, 1), (1, 0)]:
+        saved.write_text(f"monday,unit,n,hits\n2026-01-05,A,2,{hits}\n")
+        result = subprocess.run(args, text=True, capture_output=True, timeout=20)
+        assert result.returncode == code, result.stderr
+        report = json.loads(result.stdout)
+        assert (report["eligible"], report["matched"], report["excluded"]) == (2, 1, 2)
+        assert report["target_events"] == 3
+        assert report["excluded_by_group"] == {"2026-01-05": 1, "2026-01-12": 1}
+        assert report["boundary_local"] == "2026-01-05T23:00:00+08:00"
+        assert report["last_eligible_group"] == {"group": "2026-01-05", "count": 2}
+    saved.write_text("week,unit,n,hits\n")
+    result = subprocess.run(args, text=True, capture_output=True, timeout=20)
+    assert result.returncode == 2 and "monday" in result.stderr and "week" in result.stderr
+    assert "Traceback" not in result.stderr
+    saved.write_text("monday,unit,n,hits\n2026-01-05,A,2\n")
+    result = subprocess.run(args, text=True, capture_output=True, timeout=20)
+    assert result.returncode == 2 and "both counts" in result.stderr
+
+
+def test_duplicate_claims_separate_in_scope_rows_keys_and_changed_membership():
+    _, skill = _load_skill()
+    example = re.search(r"```python\n(def duplicate_scope\(.*?\n)```", skill.content, re.S)
+    assert example
+    scope = {}
+    exec(example[1], scope)
+    rows = pd.DataFrame({"id": list("aaabbcc"), "keep": [False, True, True, True, True, False, False]})
+    check = scope["duplicate_scope"]
+    assert check(rows, "id", rows.keep) == (3, 2, 1)
+    with pytest.raises(ValueError, match="Align"):
+        check(rows, "id", rows.keep[::-1])
