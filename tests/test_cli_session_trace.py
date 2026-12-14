@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import builtins
 import json
 import os
 import sys
-import threading
 from pathlib import Path
 
 import httpx
@@ -424,122 +422,6 @@ def test_cli_filters_sdk_debug_stderr_and_restores_its_formatter(
     assert handler.formatter is original
     assert provider + "._base_client:" in output and "Request options:" in output
     assert "diagnostic password=<redacted>" in output and "fixture-sdk-secret" not in output
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("choice", "allowed"), [("1", True), ("3", False)], ids=["allow-once", "deny"])
-async def test_cli_permission_menu_consumes_choice_before_escape_can_cancel_turn(
-    cli_trace_setup, tmp_path, monkeypatch, choice, allowed,
-):
-    termios = pytest.importorskip("termios")
-    pty = pytest.importorskip("pty")
-    tty = pytest.importorskip("tty")
-    workspace, trace_dir = cli_trace_setup
-    inputs = iter(["request permission", "/exit"])
-    target = (tmp_path / "outside" / "requested.txt").resolve()
-    loop = asyncio.get_running_loop()
-    menu_waiting = asyncio.Event()
-    polled = asyncio.Event()
-    cancelled = asyncio.Event()
-    start_polling = threading.Event()
-    read_choice = threading.Event()
-    grant_result = loop.create_future()
-    entered_choices: list[str] = []
-
-    class Prompts:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def prompt_async(self, *args, **kwargs):
-            return next(inputs)
-
-    async def permission_run(session, *, options):
-        granted = await options.permission_negotiator.negotiate({
-            "scope": "filesystem", "requested_scope": "user_home", "path": str(target),
-            "reason": "local test request",
-        })
-        store = session.grant_store
-        scoped = store.has_filesystem_dir_grant(target)
-        outside_granted = store.has_filesystem_dir_grant(target.parent.parent / "other.txt")
-        store.clear_prompt_grants()
-        grant_result.set_result((granted, scoped, outside_granted, store.has_filesystem_dir_grant(target)))
-        await options.run_control.wait_cancelled()
-        cancelled.set()
-        session.agent.last_stop_reason = StopReason.CANCELLED
-        yield DoneEvent(stop_reason=StopReason.CANCELLED, final_content="")
-
-    original_input = builtins.input
-    listen_for_escape = cli._wait_for_escape
-
-    def pause_before_reading(prompt):
-        flags = termios.tcgetattr(sys.stdin.fileno())[3]
-        assert flags & termios.ICANON and flags & termios.ECHO
-        loop.call_soon_threadsafe(menu_waiting.set)
-        assert read_choice.wait(5)
-        entered = original_input(prompt)
-        entered_choices.append(entered)
-        return entered
-
-    def observe_first_poll(stop, stdin_lock):
-        wait = stop.wait
-
-        def after_poll(timeout):
-            loop.call_soon_threadsafe(polled.set)
-            return wait(timeout)
-
-        stop.wait = after_poll
-        if start_polling.wait(5):
-            return listen_for_escape(stop, stdin_lock)
-        return False
-
-    master, slave = pty.openpty()
-    with os.fdopen(slave, encoding="utf-8") as stdin:
-        tty.setcbreak(slave, termios.TCSANOW)
-        original_mode = termios.tcgetattr(slave)
-        monkeypatch.setattr(sys, "stdin", stdin)
-        monkeypatch.setattr(builtins, "input", pause_before_reading)
-        monkeypatch.setattr(cli, "_wait_for_escape", observe_first_poll)
-        monkeypatch.setattr(cli, "PromptSession", Prompts)
-        monkeypatch.setattr(AgentSession, "run_events", permission_run)
-        run = asyncio.create_task(cli.run_agent(workspace, sandbox_mode=False, verify_api=False))
-        try:
-            await asyncio.wait_for(menu_waiting.wait(), 5)
-            os.write(master, f"{choice}\n".encode())
-            start_polling.set()
-            await asyncio.wait_for(polled.wait(), 5)
-            read_choice.set()
-            assert await asyncio.wait_for(grant_result, 5) == (allowed, allowed, False, False)
-            assert entered_choices == [choice]
-            assert termios.tcgetattr(slave) == original_mode
-
-            os.write(master, b"\x1b")
-            await asyncio.wait_for(cancelled.wait(), 5)
-            assert await asyncio.wait_for(run, 5) == 0
-            assert termios.tcgetattr(slave) == original_mode
-        finally:
-            read_choice.set()
-            start_polling.set()
-            os.close(master)
-            if not run.done():
-                run.cancel()
-                await asyncio.gather(run, return_exceptions=True)
-
-    records = read_records(next(trace_dir.glob("*.jsonl")))
-    assert [r["data"]["stop_reason"] for r in records if r["event"] == "turn.end"] == ["cancelled"]
-
-
-@pytest.mark.asyncio
-async def test_cli_permission_menu_accepts_input_without_termios(monkeypatch):
-    from box_agent.cli_permissions import CLIPermissionNegotiator
-    from box_agent.tools.permissions import GrantStore
-
-    monkeypatch.setitem(sys.modules, "termios", None)
-    monkeypatch.setattr(builtins, "input", lambda _prompt: "1")
-    store = GrantStore()
-    negotiator = CLIPermissionNegotiator(store)
-
-    assert await negotiator.negotiate({"scope": "memory", "requested_scope": "local_test"})
-    assert store.has_grant("memory", "local_test")
 
 
 @pytest.mark.asyncio

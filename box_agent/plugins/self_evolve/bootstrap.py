@@ -38,19 +38,13 @@ def plugin_descriptors(*, conditions=None, project_id=None) -> tuple[PluginDescr
 
 def create_runtime(*, plugins=(), bindings=(),
                    include_bundled_plugins: bool = True, conditions=None, project_id=None) -> PluginRuntime:
-    """Keep custom learning conditions and image edit routing on the explicit entry."""
+    """Create a shared runtime with optional learning conditions and project identity."""
     from box_agent.plugins.catalog import bundled_plugin_descriptors
-    from .image_generation import ImageToolInitializer
 
     bundled = bundled_plugin_descriptors(include_self_evolve=False) if include_bundled_plugins else ()
-    image_tools = PluginDescriptor(
-        "session.self-evolve-image-tools", "3.0.0", (SessionInitializerPort,),
-        scope=PluginScope.SESSION, dependencies=("session.resources", "session.tools"),
-        context_factory=lambda context: ImageToolInitializer(context.dependencies["session.resources"]),
-    )
     descriptors = plugin_descriptors(conditions=conditions, project_id=project_id)
     return PluginRuntime(
-        plugins=bundled + (image_tools,) + descriptors + tuple(plugins),
+        plugins=bundled + descriptors + tuple(plugins),
         bindings=EXPERIENCE_BINDINGS + tuple(bindings),
         include_bundled_plugins=False,
     )
