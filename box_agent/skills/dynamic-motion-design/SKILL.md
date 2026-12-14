@@ -56,6 +56,8 @@ Run:
 python scripts/init_project.py /absolute/output/path --title "Story title" --style cinematic --ui folio
 ```
 
+Use a new or empty directory. If the directory contains unrelated files, `--force` allows them to stay. The initializer checks all output paths first and stops on a conflict, even with `--force`. To continue an existing story, edit it in place without initializing it again.
+
 The initializer copies `assets/template/` and creates the media directories. Replace the example story and manifests; do not leave placeholder subject matter in the final project.
 
 Choose `--style anime`, `--style cinematic`, or `--style cgi`. Separately choose `--ui folio`, `--ui caption`, or `--ui graphic`. Style controls the generated world; UI controls header, transparent copy treatment, navigation, and type composition. Per-chapter `copyPosition` may be `left`, `right`, `bottom`, or `center` when the focal subject requires it.

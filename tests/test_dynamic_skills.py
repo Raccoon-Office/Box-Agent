@@ -47,7 +47,7 @@ def test_dynamic_skills_are_discoverable_and_can_be_explicitly_loaded(name, quer
     assert skill.content in loaded.system_prompt
 
 
-def _initialize(output: Path, title: str = "Test story") -> None:
+def _initialize(output: Path, title: str = "Test story", *, force: bool = False) -> None:
     subprocess.run(
         [
             sys.executable,
@@ -56,6 +56,7 @@ def _initialize(output: Path, title: str = "Test story") -> None:
             "--title", title,
             "--style", "anime",
             "--ui", "caption",
+            *(["--force"] if force else []),
         ],
         check=True,
         capture_output=True,
@@ -135,6 +136,65 @@ def test_motion_initializer_preserves_titles_in_json_and_html(tmp_path, title):
     page.feed((project / "index.html").read_text(encoding="utf-8"))
     assert "".join(page.title_parts) == title
     assert page.main_label == title
+
+
+def test_motion_initializer_requires_force_and_preserves_unrelated_files(tmp_path):
+    notes = tmp_path / "content" / "notes.txt"
+    notes.parent.mkdir()
+    notes.write_text("keep my notes", encoding="utf-8")
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        _initialize(tmp_path)
+    assert "not empty" in error.value.stderr
+    assert not (tmp_path / "index.html").exists()
+
+    _initialize(tmp_path, force=True)
+    assert notes.read_text(encoding="utf-8") == "keep my notes"
+    assert (tmp_path / "content" / "story.json").is_file()
+    assert (tmp_path / "scripts" / "seko_pipeline.py").is_file()
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "content/story.json",
+        "prompts/video-manifest.json",
+        "prompts/style-motion.txt",
+        "scripts/serve_project.py",
+        "assets/video/dives/.gitkeep",
+        "src",
+    ],
+)
+def test_motion_initializer_rejects_conflicts_before_writing_any_files(tmp_path, relative):
+    existing = tmp_path / relative
+    existing.parent.mkdir(parents=True, exist_ok=True)
+    existing.write_bytes(b"my existing work")
+    before = set(tmp_path.rglob("*"))
+
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        _initialize(tmp_path, force=True)
+
+    assert error.value.returncode == 2
+    assert str(Path(relative)) in error.value.stderr
+    assert existing.read_bytes() == b"my existing work"
+    assert set(tmp_path.rglob("*")) == before
+
+
+def test_motion_initializer_does_not_merge_through_a_directory_link(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    try:
+        (project / "scripts").symlink_to(external, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"Cannot create a directory symlink: {exc}")
+
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        _initialize(project, force=True)
+    assert error.value.returncode == 2
+    assert "scripts" in error.value.stderr
+    assert not any(external.iterdir())
+    assert not (project / "index.html").exists()
 
 
 def test_initialized_motion_project_can_prepare_a_local_video_plan(tmp_path):
