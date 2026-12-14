@@ -45,6 +45,24 @@ def test_connector_source_exposes_owner_metadata(tmp_path: Path) -> None:
     assert loader.list_skills_metadata(include_connector=False) == []
 
 
+def test_market_disable_does_not_disable_connector_skill(tmp_path: Path) -> None:
+    connector_root = tmp_path / "connectors" / "skills"
+    user_root = tmp_path / "user"
+    _write_connector_skill(connector_root)
+    _write_connector_skill(user_root)
+    settings = tmp_path / "settings.json"
+    settings.write_text('{"disabledSkillNames":["pkulaw"]}', encoding="utf-8")
+    for sources in ([(connector_root, "connector")], [(user_root, "user"), (connector_root, "connector")]):
+        loader = SkillLoader(sources=sources, skill_settings_path=settings)
+        loader.discover_skills()
+        assert loader.get_skill("connector:pkulaw:pkulaw").source == "connector"
+        assert loader.list_skills_metadata(include_connector=False) == []
+        if len(sources) == 1:
+            assert loader.get_skill("pkulaw").source == "connector"
+        else:
+            assert loader.get_skill("pkulaw") is None
+
+
 def test_disabled_connector_skill_stays_out_of_model_catalog(tmp_path: Path) -> None:
     connector_root = tmp_path / "connectors" / "skills"
     _write_connector_skill(connector_root, disabled=True)
@@ -53,6 +71,7 @@ def test_disabled_connector_skill_stays_out_of_model_catalog(tmp_path: Path) -> 
     loader.discover_skills()
 
     assert loader.get_skill("pkulaw") is None
+    assert loader.get_skill("connector:pkulaw:pkulaw") is None
     disabled = loader.get_skill("pkulaw", include_disabled=True)
     assert disabled is not None
     assert disabled.disabled is True

@@ -1348,9 +1348,9 @@ class SkillLoader:
                 if bound_package_skill:
                     selected_bound_names.add(skill.name)
 
-                # 专家包来源不受普通技能的同名开关影响；不改全局配置和其他限制。
+                # Package-owned skills use their own disable flag, independent of market names.
                 if skill.disabled or (
-                    skill.source != "expert" and skill.name in disabled_skill_names
+                    skill.source not in {"expert", "connector"} and skill.name in disabled_skill_names
                 ):
                     loaded.pop(skill.name, None)
                     continue
@@ -1370,7 +1370,7 @@ class SkillLoader:
                     selector += "#" + sha256(str(path).encode()).hexdigest()[:16]
                 qualified = replace(skill, name=selector, declared_skill=skill)
                 all_skills[selector] = qualified
-                if not skill.disabled and skill.name not in disabled_skill_names:
+                if not skill.disabled:
                     loaded[selector] = qualified
 
         if self._market_skill_bindings:

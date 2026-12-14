@@ -3,6 +3,8 @@ name: recommend-connectors
 description: Discover and recommend connectors (MCP) for a named service or external business task when a matching connector is unavailable. Guide setup, recovery, and redisplay of a missed card.
 metadata:
   version: 0.1.0
+  user_visible: false
+  allow_override: false
 ---
 
 # Recommend Connectors

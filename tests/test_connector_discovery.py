@@ -81,8 +81,10 @@ async def test_recommendation_tools_are_discovered_then_routed_and_end_turn(tmp_
     discovery.update(snapshot())
     model = Model()
     skill_path = Path(__file__).resolve().parents[1] / "box_agent/skills/recommend-connectors"
-    loader = SkillLoader(sources=[(skill_path, "user")])
+    loader = SkillLoader(sources=[(skill_path, "builtin")])
     loader.discover_skills()
+    skill = loader.get_skill("recommend-connectors")
+    assert skill is not None and not skill.user_visible and not skill.allow_override
     agent = Agent(llm_client=model, system_prompt="BASE", tools=[GetSkillTool(loader)],
                   skill_runtime=SkillRuntime(loader), workspace_dir=str(tmp_path),
                   connector_discovery=discovery, deferred_mcp_loading_enabled=False,
@@ -94,7 +96,8 @@ async def test_recommendation_tools_are_discovered_then_routed_and_end_turn(tmp_
     assert RECOMMENDATION_PROMPT in model.first_system_prompt
     assert "Discover search_connectors and suggest_connectors" in model.first_system_prompt
     assert "tool_search(connector=<id>)" in model.first_system_prompt
-    assert any(m.role == "tool" and m.tool_call_id == "step-1" and m.content for m in agent.messages)
+    guidance = next(m.content for m in agent.messages if m.role == "tool" and m.tool_call_id == "step-1")
+    assert "Preserve the user's requested source" in guidance
     assert all(request == model.requests[0] for request in model.requests)
     definitions = {schema["name"]: schema for schema in model.requests[0]}
     assert "search_connectors" not in definitions and "suggest_connectors" not in definitions
