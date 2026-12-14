@@ -3488,10 +3488,17 @@ body[data-deck-theme="block-frame"] .layout-cause-tree .cause-problem { border-c
   text-align: right;
 }
 
-.chart-plot [data-prop-kind="text"],
-.chart-category-notes [data-prop-kind="text"] {
+.chart-plot [data-prop-kind="text"] {
   padding-right: 0;
   padding-bottom: 0;
+}
+
+/* Give each exported text box PowerPoint reflow headroom. The matching negative
+   margin keeps line spacing compact enough for seven annotated categories. */
+.chart-category-notes [data-prop-kind="text"] {
+  margin-bottom: -12px;
+  padding-right: 12px;
+  padding-bottom: 12px;
 }
 
 /* Business-progress charts: KPI evidence and a focused trend share one

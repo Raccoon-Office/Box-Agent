@@ -290,8 +290,11 @@ def test_bar_chart_reserves_space_only_for_populated_notes(tmp_path: Path) -> No
     empty, annotated, _ = html.read_text(encoding="utf-8").split("</section>", 2)
     assert 'class="chart-category-notes"' not in empty
     assert annotated.count('class="chart-category-note"') == 7
-    checked = _run_node(SELF_CHECK_SCRIPT_PATH, str(html), "--report", str(tmp_path / "qa.json"))
+    report = tmp_path / "qa.json"
+    checked = _run_node(SELF_CHECK_SCRIPT_PATH, str(html), "--dom-to-pptx", "--report", str(report))
     assert checked.returncode == 0, checked.stdout + checked.stderr
+    warnings = json.loads(report.read_text(encoding="utf-8"))["warnings"]
+    assert not [w for w in warnings if "wrap slack" in w or "overflow" in w]
 
 
 def test_twelve_row_table_exports_all_rows_within_the_editable_slide(tmp_path: Path) -> None:
