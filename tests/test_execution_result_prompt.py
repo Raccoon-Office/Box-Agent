@@ -11,7 +11,7 @@ from box_agent.tools.execution_result_tool import (
     ReportExecutionResultTool,
     build_execution_result_prompt,
 )
-from box_agent.tools.file_tools import WriteTool
+from box_agent.tools.file_tools import ReadTool, WriteTool
 
 
 def test_prompt_names_the_receipt_tool_only_when_it_is_registered():
@@ -64,7 +64,8 @@ async def _run(tmp_path, responses):
     llm = _ToolRecordingLLM(responses)
     agent = Agent(
         llm_client=llm, system_prompt="sys", workspace_dir=str(tmp_path),
-        tools=[WriteTool(workspace_dir=str(tmp_path)), ReportExecutionResultTool()],
+        tools=[WriteTool(workspace_dir=str(tmp_path)), ReadTool(workspace_dir=str(tmp_path)),
+               ReportExecutionResultTool()],
     )
     agent.add_user_message("write it")
     events = [event async for event in agent.run_events()]
@@ -209,3 +210,94 @@ def test_host_owned_receipt_follows_the_on_demand_switch(tmp_path, on_demand):
     add_workspace_tools(tools, config, tmp_path, process_owner_id="acp-runtime-test")
     receipt = next(tool for tool in tools if tool.name == EXECUTION_RESULT_TOOL_NAME)
     assert getattr(receipt, "_model_exposure_direct", False) is (not on_demand)
+
+
+def _receipt(call_id, *, status="passed", outcome="completed", advisory=False, name="readback"):
+    return LLMResponse(
+        content="", tool_calls=[ToolCall(id=call_id, type="function", function=FunctionCall(
+            name=EXECUTION_RESULT_TOOL_NAME, arguments={
+                "outcome": outcome, "summary": "Delivered report",
+                "changes": [{"kind": "document", "reference": "report.md", "summary": "Created"}],
+                "checks": [{"name": name, "status": status, "summary": "Compared output", "advisory": advisory}],
+                "criteria_evaluations": [{"criterion_index": 0, "status": "passed",
+                                          "summary": "Saved", "evidence": ["report.md"]}],
+                "known_limitations": ["Review still needed"], "questions": [],
+            },
+        ))], finish_reason="tool",
+    )
+
+
+@pytest.mark.asyncio
+async def test_rejected_check_cannot_be_relabelled_or_removed_without_verification(tmp_path):
+    from box_agent.events import ToolCallResult
+
+    _, events = await _run(tmp_path, [
+        _write("report.md"), _receipt("failed", status="failed"),
+        _receipt("relabelled", advisory=True), _receipt("omitted", name="other"),
+        _receipt("partial", outcome="partial", status="failed"),
+        LLMResponse(content="draft", finish_reason="stop"),
+    ])
+    results = [e for e in events if isinstance(e, ToolCallResult)]
+    assert [e.success for e in results] == [True, False, False, False, True]
+    assert "partial" in results[1].error and "readback" in results[2].error
+
+
+@pytest.mark.asyncio
+async def test_receipt_recovers_only_after_reading_the_affected_output(tmp_path):
+    from box_agent.events import ToolCallResult
+
+    def read(path):
+        return LLMResponse(
+            content="", finish_reason="tool",
+            tool_calls=[ToolCall(id=f"read-{path}", type="function", function=FunctionCall(
+                name="read_file", arguments={"path": path},
+            ))],
+        )
+
+    (tmp_path / "other.md").write_text("unrelated")
+    _, events = await _run(tmp_path, [
+        _write("report.md"), _receipt("failed", status="failed"),
+        read("other.md"), _receipt("early"),
+        read("report.md"), _receipt("verified"),
+        LLMResponse(content="done", finish_reason="stop"),
+    ])
+    assert [e.success for e in events if isinstance(e, ToolCallResult)] == [True, False, True, False, True, True]
+
+
+@pytest.mark.asyncio
+async def test_shared_receipt_tool_isolates_runs_and_invalidates_stale_rechecks(tmp_path):
+    from box_agent.tools.base import ToolInvocationContext, ToolResult
+    from box_agent.tools.execution_result_tool import ExecutionReview
+
+    tool = ReportExecutionResultTool()
+    review = ExecutionReview()
+    current = ToolInvocationContext(execution_review=review)
+    other = ToolInvocationContext(execution_review=ExecutionReview())
+
+    async def report(context=current, **options):
+        args = _receipt("result", **options).tool_calls[0].function.arguments
+        return (await tool.invoke(args, context=context)).success
+
+    def observe(name="bash", ok=True, unchanged=True, content='{"ok":true,"file":"report.md"}', **metadata):
+        result = ToolResult(success=ok, content=content, raw_output=metadata)
+        review.observe(name, {"path": str(tmp_path / "report.md")}, result, str(tmp_path), unchanged)
+
+    assert await report(status="failed", advisory=True)
+    assert not await report(status="failed")
+    assert await report(other)
+    assert not await report()
+    observe(unchanged=False)
+    observe("read_file", has_more=True)
+    assert not await report()
+    observe()
+    observe(ok=False)
+    assert not await report()
+    observe()
+    observe(content='{"ok":false}')
+    assert not await report()
+    observe()
+    observe("edit_file")
+    assert not await report()
+    observe()
+    assert not await report(advisory=True)
+    assert await report()

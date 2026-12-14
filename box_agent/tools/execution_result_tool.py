@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+import json
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
-from .base import Tool, ToolResult
+from .base import Tool, ToolInvocationContext, ToolResult
 
 _OUTCOMES = ("completed", "partial", "blocked", "needs_input")
 _CHANGE_KINDS = ("code", "document", "design", "configuration", "other")
@@ -43,6 +46,87 @@ def build_execution_result_prompt(tools: Collection[str] | None = None) -> str:
     )
 
 
+@dataclass
+class ExecutionReview:
+    """Run-local record of required checks the agent itself reported as failed."""
+
+    pending: dict[str, set[str]] = field(default_factory=dict)
+    verified: set[str] = field(default_factory=set)
+
+    def observe(
+        self, name: str, args: Mapping[str, Any], result: ToolResult,
+        workspace: str | None, unchanged: bool,
+    ) -> None:
+        """Only a subsequent successful inspection of the reported output counts."""
+        if name in {"write_file", "edit_file", "append_file"}:
+            self.verified.clear()
+            return
+        if name in {"bash", "execute_code"}:
+            if not unchanged or not result.success:
+                self.verified.clear()
+                return
+            try:
+                report = json.loads(result.content)
+            except (ValueError, RecursionError):
+                return
+            if not isinstance(report, dict):
+                return
+            paths = [report.get("file") or report.get("path")]
+            if report.get("ok") is False or report.get("errors") or report.get("issues"):
+                if not paths[0]:
+                    self.verified.clear()
+                passed = False
+            else:
+                passed = report.get("ok") is True or report.get("status") == "valid"
+        elif name in {"read_file", "validate_table", "inspect_images"}:
+            paths = args.get("image_paths") or [args.get("path")]
+            meta = result.raw_output or {}
+            passed = result.success and not any(meta.get(k) for k in ("has_more", "partial", "truncated"))
+            if name == "read_file" and ((args.get("offset") or 1) != 1 or args.get("byte_offset")):
+                passed = False
+        else:
+            return
+        refs = set().union(*self.pending.values())
+        for path in paths:
+            if not isinstance(path, str) or not path:
+                continue
+            for ref in refs:
+                if path == ref or (workspace and Path(workspace) / ref == Path(workspace) / path):
+                    (self.verified.add if passed else self.verified.discard)(ref)
+
+    def review(self, arguments: dict[str, Any], result: ToolResult) -> ToolResult:
+        checks = arguments.get("checks") or []
+        outputs = {c["reference"] for c in arguments.get("changes") or []}
+        for check in checks:
+            if check["status"] == "failed" and not check.get("advisory"):
+                refs = {check["reference"]} if check.get("reference") else outputs
+                if refs:
+                    original = self.pending.setdefault(check["name"], refs)
+                    self.verified.difference_update(original)
+        if arguments["outcome"] != "completed" or not self.pending:
+            return result
+        passed = {
+            c["name"]: {c["reference"]} if c.get("reference") else outputs
+            for c in checks if c["status"] == "passed" and not c.get("advisory")
+        }
+        unresolved = [
+            name for name, refs in self.pending.items()
+            if not self.verified.intersection(refs, passed.get(name, set()))
+        ]
+        if unresolved:
+            return ToolResult(success=False, error=(
+                f"Required check still unresolved: {unresolved[0]}. "
+                "Report partial with the failed check and known limitations for a usable draft, "
+                "or recheck the referenced output before reporting the same required check as passed. "
+                "Use a full read or inspection, or a separate successful validator returning JSON "
+                "with file and ok. Do not omit or relabel the check as advisory."
+            ))
+        if result.success:
+            self.pending.clear()
+            self.verified.clear()
+        return result
+
+
 class ReportExecutionResultTool(Tool):
     """Publish the execution facts that a host can bind to its own workflow."""
 
@@ -51,6 +135,15 @@ class ReportExecutionResultTool(Tool):
     # when False a partial draft is sent as ``blocked`` with ``partial: true``,
     # keeping its changes, checks and known limitations readable.
     partial_supported: bool = True
+    uses_invocation_context = True
+
+    async def _invoke_validated(
+        self, arguments: dict[str, Any], *, context: ToolInvocationContext | None,
+    ) -> ToolResult:
+        result = await super()._invoke_validated(arguments, context=context)
+        if context is not None and context.execution_review is not None:
+            return context.execution_review.review(arguments, result)
+        return result
 
     @property
     def name(self) -> str:

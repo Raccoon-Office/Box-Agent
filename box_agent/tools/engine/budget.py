@@ -18,6 +18,7 @@ from ...loop_guards import (
     tool_call_budget_message,
     total_tool_call_budget_message,
 )
+from ..execution_result_tool import ExecutionReview
 from .delivery_review import PublicationDrafts
 from .convergence import (
     BLOCKED_DOMAIN_CONSECUTIVE_LIMIT,
@@ -105,6 +106,7 @@ class ToolBudgetState:
     deliverable_convergence_notified: set[str] = field(default_factory=set)
     pending_deliverable_guidance: list[str] = field(default_factory=list)
     publication_drafts: PublicationDrafts = field(default_factory=PublicationDrafts)
+    execution_review: ExecutionReview = field(default_factory=ExecutionReview)
     last_touched_deliverable: str | None = None
     browser_on_local_url: bool = False
     last_local_browser_url: str | None = None
@@ -422,6 +424,8 @@ class ToolBudgetState:
         """Update post-deliverable QA/repair and external blocked-domain state."""
         self._ensure_workspace_baseline(workspace_dir)
         self.publication_drafts.observe(tool_name, arguments, result)
+        if self.execution_review.pending:
+            self.execution_review.observe(tool_name, arguments, result, workspace_dir, allow_render_check)
         domain, outcome = extract_blocked_external_domain(
             tool_name, arguments, result
         )
