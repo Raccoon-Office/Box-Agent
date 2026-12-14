@@ -3787,12 +3787,14 @@ async def _mcp_startup_ready() -> bool:
     return True
 
 
-async def reconcile_mcp_sources(source: str | None = None) -> dict:
+async def reconcile_mcp_sources(source: str | None = None, *, server_names: frozenset[str] | None = None) -> dict:
     """Apply source-file changes without restarting unrelated MCP servers."""
 
     async with _mcp_source_reconcile_lock:
         if not await _mcp_startup_ready():
             return {"success": False, "error": "MCP startup is still loading; retry the source update after readiness."}
+        if server_names is not None:
+            return await _reconcile_mcp_sources_locked(source, server_names=server_names)
         return await _reconcile_mcp_sources_locked(source)
 
 
@@ -3882,6 +3884,7 @@ async def _retire_mcp_server_locked(name: str, before: ResolvedMcpServer | None,
 
 async def _reconcile_mcp_sources_locked(
     source: str | None = None, connector_ids: list[str] | None = None,
+    *, server_names: frozenset[str] | None = None,
 ) -> dict:
     global _mcp_server_definitions
     if source is not None and source not in {"system", "connector", "user", "standard-plugin"}:
@@ -3917,6 +3920,9 @@ async def _reconcile_mcp_sources_locked(
     operations = []
     all_names = sorted(set(previous) | set(current))
     for name in all_names:
+        # A single package change must not reconnect an unrelated failed server.
+        if server_names is not None and name not in server_names:
+            continue
         before = previous.get(name)
         after = current.get(name)
         before_in_scope, after_in_scope = in_scope(before), in_scope(after)

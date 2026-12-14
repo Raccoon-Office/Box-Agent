@@ -1970,7 +1970,7 @@ class BoxACPAgent:
             return
         mcp_tools = await await_mcp_tools(self._mcp_task)
         if not self._config.tools.mcp.deferred_loading_enabled:
-            self._sync_mcp_registries(mcp_tools)
+            mcp_tools = self._sync_current_mcp_registries()
         self._mcp_loaded = True
         log.info("mcp/ready", count=len(mcp_tools))
 
@@ -1984,13 +1984,17 @@ class BoxACPAgent:
         self._mcp_controller.session_sync = sync_mcp_tools
         self._mcp_controller.reconcile(mcp_tools)
 
-    def _sync_current_mcp_registries(self) -> None:
-        if not self._config.tools.mcp.deferred_loading_enabled:
-            from box_agent.tools.mcp_loader import get_all_mcp_tools
-            self._sync_mcp_registries(get_all_mcp_tools())
+    def _sync_current_mcp_registries(self) -> list[Any]:
+        # Hot reconciliation can supersede the startup task's cached result.
+        from box_agent.tools.mcp_loader import get_all_mcp_tools
+
+        mcp_tools = get_all_mcp_tools()
+        self._sync_mcp_registries(mcp_tools)
+        return mcp_tools
 
     def _notify_mcp_status_changed(self) -> None:
-        self._sync_current_mcp_registries()
+        if not self._config.tools.mcp.deferred_loading_enabled:
+            self._sync_current_mcp_registries()
         notify = getattr(self._conn, "ext_notification", None)
         if notify is None or self._closing:
             return
@@ -2023,7 +2027,7 @@ class BoxACPAgent:
         if self._mcp_loaded:
             return
         if not self._config.tools.mcp.deferred_loading_enabled:
-            self._sync_mcp_registries(mcp_tools)
+            mcp_tools = self._sync_current_mcp_registries()
         self._mcp_loaded = True
         log.info("mcp/ready", count=len(mcp_tools), source="deferred")
         injected = self._inject_mcp_runtime_update(
@@ -6312,6 +6316,12 @@ class BoxACPAgent:
                     result = await replace_mcp_source(source, config, connector_ids)
                 else:
                     result = await replace_mcp_source(source, config)
+            elif source == "standard-plugin" and "serverNames" in params:
+                names = params["serverNames"]
+                if (not isinstance(names, list) or not 1 <= len(names) <= 64
+                        or not all(isinstance(name, str) and name.strip() and len(name) <= 128 for name in names)):
+                    return {"success": False, "error": "Invalid standard plugin serverNames"}
+                result = await reconcile_mcp_sources(source, server_names=frozenset(names))
             else:
                 result = await reconcile_mcp_sources(source)
             if not self._config.tools.mcp.deferred_loading_enabled:
