@@ -1,4 +1,10 @@
-"""Render an editable project, optionally mux a finished mix, and inspect the actual export."""
+"""Plugin usage: render.py PROJECT --scene scene.json --video final.mp4 --contact review.png
+Render a trusted drawing or omit --scene for HTML. Add --mix FILE or --silent.
+Optional: --expect-motion START END, --review-at SEC, --audio-cue SEC FULL_LENGTH_STEM.
+For denser visual review add --contact-samples N (5-48) to the same command.
+Read stdout JSON and inspect the exported contact sheet. Progress goes to stderr.
+Use --check-only for missing checks or --reuse-video MP4 for a new mix.
+"""
 
 import argparse
 import json
@@ -73,6 +79,7 @@ def main() -> int:
         description=__doc__, allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Movie checks (forwarded to check_motion.py):
+  --contact-samples N         Show 5-48 evenly spaced frames in the contact sheet
   --expect-motion START END   Require visible motion in at least two frames (up to 32 intervals)
   --review-at SECONDS         Include an event and adjacent frames (up to 12 times)
   --audio-cue SECONDS STEM    Compare an isolated, timeline-length cue at its intended time

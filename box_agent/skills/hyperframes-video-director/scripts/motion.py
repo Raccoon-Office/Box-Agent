@@ -1,4 +1,7 @@
-"""Render local image, text and chart layers to a silent clip or a single PNG."""
+"""Plugin usage: motion.py PROJECT --scene FILE --out NEW_FILE
+Render local image, text and chart layers to a silent MP4 or a PNG (--frame N).
+Scene and output paths are relative to the project. For continuous drawing use draw.py.
+"""
 import argparse
 import base64
 import json

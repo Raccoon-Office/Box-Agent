@@ -105,3 +105,26 @@ def test_require_audio_checks_real_decoding_without_requiring_sound_for_every_mo
         f.write(bytes(int(packet["size"])))
     row = inspect(movie, "damaged", options=["--require-audio"], rc=1)
     assert row["audio"] and "decode" in row["issues"][0]
+
+
+def test_denser_contact_uses_one_grid_and_preserves_motion_and_cue_frames(tmp_path):
+    movie = encode(tmp_path, "testsrc2=s=160x90:d=8:r=30")
+    cues = [i * 0.5 for i in range(1, 13)]
+    options = ["--contact-samples", "48"]
+    for time in cues:
+        options.extend(("--review-at", str(time)))
+    row = inspect(movie, "dense", (0, 8), options=options)
+    frames = set(round(239 * i / 47) for i in range(48))
+    frames.update(int(t * 30) + offset for t in cues for offset in (-1, 0, 1))
+    assert row["contact_frames"] == sorted(frames)
+    assert row["motion"][0]["moving"] and row["visual_review"] == "required"
+    for count in ("0", "4", "49"):
+        inspect(movie, "out-of-range", options=("--contact-samples", count), rc=2)
+
+
+def test_more_samples_than_available_frames_deduplicates_without_changing_video(tmp_path):
+    movie = encode(tmp_path, "testsrc2=s=160x90:d=1:r=8")
+    source = movie.read_bytes()
+    row = inspect(movie, "all", options=("--contact-samples", "40"))
+    assert row["contact_frames"] == list(range(8))
+    assert movie.read_bytes() == source

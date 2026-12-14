@@ -1,4 +1,8 @@
-"""Render a trusted project-local Canvas or WebGL2 shot, explicitly and offline."""
+"""Plugin usage: draw.py PROJECT --scene scene.json --frames 0 30 60 --out checks/preview
+Render a trusted Canvas or WebGL2 shot offline. Paths are project-relative.
+Use a new directory for 1-12 preview frames. For one PNG use --frame N.
+The scene script returns a draw(t, frame) function. For final export use render.py.
+"""
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor

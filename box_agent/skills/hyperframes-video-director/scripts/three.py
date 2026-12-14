@@ -1,4 +1,8 @@
-"""Offline Three.js shot runner for Raccoon. No npm command, server or global configuration."""
+"""Plugin usage: three.py init PROJECT [--example NAME]
+Use preview PROJECT --out NEW_DIRECTORY before render PROJECT --out NEW_DIRECTORY.
+Cinema render also requires --review REVIEWED_PREVIEW. See references/three.md.
+Use only for a Three.js project. Canvas drawing selects the host browser internally.
+"""
 import argparse
 import base64
 import io

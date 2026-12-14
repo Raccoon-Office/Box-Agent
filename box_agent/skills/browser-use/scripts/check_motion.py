@@ -1,4 +1,9 @@
-"""Inspect the movement or proportional bars of a local HTML animation."""
+"""Plugin usage: check_motion.py MOVIE --contact review.png [--expect-motion START END]
+render.py runs these checks with the export. Inspect its JSON and contact sheet first.
+For a separate timing check use --review-at SEC or --audio-cue SEC FULL_LENGTH_STEM.
+Cue matching concerns audio only. Check the adjacent frames for the actual action.
+Also supports local HTML animation and proportional bar checks. See --help for options.
+"""
 
 from __future__ import annotations
 
@@ -490,6 +495,8 @@ def audio_cue(source, stem, when, duration, rate, video_start):
     """Look for a distinct attack near the event on an isolated full-length stem."""
     report = {"time": when, "stem": str(stem), "status": "inconclusive",
               "onset_s": None, "export_onset_s": None, "offset_ms": None, "correlation": None}
+    if stem.samefile(source):
+        return {**report, "reason": "source and reference are the same file"}
     try:
         import numpy as np
     except ModuleNotFoundError as exc:
@@ -536,6 +543,8 @@ def audio_alignment(source: str, mix: Path, duration: float, rate: float, video_
 
     report = {"status": "inconclusive", "offset_ms": None, "correlation": None,
               "matched_windows": 0, "sampled_windows": 0}
+    if mix.samefile(source):
+        return {**report, "reason": "source and reference are the same file"}
     try:
         import numpy as np
     except ModuleNotFoundError as exc:
@@ -638,7 +647,8 @@ def inspect_video(path: Path, args) -> dict:
 
     frames = max(1, int(stream.get("nb_frames") or round(duration * rate)))
     windows = motion_windows(args.expect_motion, duration, rate, frames)
-    samples = {round((frames - 1) * i / 4) for i in range(5)}
+    count = getattr(args, "contact_samples", None) or 5
+    samples = {round((frames - 1) * i / (count - 1)) for i in range(count)}
     cues = dict.fromkeys((float(t), Path(stem)) for t, stem in getattr(args, "audio_cue", []))
     review = set(args.review_at).union(t for t, _ in cues)
     if max(len(args.review_at), len(cues), len(review)) > 12 or any(not 0 <= t <= duration for t in review):
@@ -742,7 +752,7 @@ def inspect_video(path: Path, args) -> dict:
                 else:
                     extra["warnings"] = ["little visible change across video samples; verify any intentional hold"]
     png = sheet.stdout
-    if review:
+    if review or count > 5:
         # Frame index / average fps is not a timestamp for variable-frame-rate video.
         png = label_contact(png, samples, columns, rows, rate if not clock else None)
     with args.contact.open("xb") as output:
@@ -758,6 +768,8 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     parser.add_argument("--video", type=Path, help="Check an exported movie alongside the HTML source")
     parser.add_argument("--contact", type=Path, help="Decode a new PNG contact sheet for visual inspection")
+    parser.add_argument("--contact-samples", type=int, metavar="N",
+                        help="Grid of 5-48 evenly spaced frames (default 5), plus event neighbours")
     parser.add_argument("--duration", type=float, help="Expected duration in seconds")
     parser.add_argument("--fps", type=float)
     parser.add_argument("--size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"))
@@ -806,7 +818,9 @@ def main() -> int:
         parser.error("choose an unused .png path for --contact")
     if html and bool(args.video) != bool(args.contact):
         parser.error("use --video with --contact when checking both source and movie")
-    if not args.contact and any((args.duration, args.fps, args.size, args.codec, args.silent,
+    if args.contact_samples is not None and not 5 <= args.contact_samples <= 48:
+        parser.error("--contact-samples must be between 5 and 48")
+    if not args.contact and any((args.contact_samples, args.duration, args.fps, args.size, args.codec, args.silent,
                                  args.steady_region, args.expect_motion, args.review_at, args.require_audio,
                                  args.reference_mix, args.audio_cue)):
         parser.error("movie checks require --contact")

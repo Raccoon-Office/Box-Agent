@@ -69,3 +69,22 @@ async def test_first_video_steps_do_not_prompt_for_a_library_of_extra_reads(plug
 @pytest.mark.parametrize("query", ["导出一份 PDF", "帮我做个网页", "画一个数据图表", "做一套演示文稿"])
 def test_unrelated_deliverables_do_not_recommend_the_video_plugin(plugin, query):
     assert not plugin.filter_by_query(query)
+
+
+@pytest.mark.asyncio
+async def test_installed_video_commands_show_usage_before_implementation(plugin):
+    from box_agent.tools.file.read_tool import ReadTool
+
+    root = plugin.get_skill(DIRECTOR).skill_path.parent
+    scripts = root / "scripts"
+    shutil.copyfile(SKILLS / "browser-use/scripts/check_motion.py", scripts / "check_motion.py")
+    read = ReadTool(str(root))
+    for name, option in (("draw", "--frames"), ("render", "--mix"), ("check_motion", "--audio-cue"),
+                         ("produce", "--out"), ("motion", "--scene"), ("three", "--review")):
+        path = scripts / f"{name}.py"
+        page = await read.execute(str(path))
+        assert page.success and option in page.content and page.raw_output["has_more"]
+        assert page.raw_output["selected_line_count"] <= 12
+        assert "import argparse" not in page.content
+        complete = await read.execute(str(path), limit=2000)
+        assert "import argparse" in complete.content and not complete.raw_output["has_more"]

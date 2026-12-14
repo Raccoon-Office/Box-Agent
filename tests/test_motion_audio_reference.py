@@ -159,3 +159,15 @@ def test_audio_cue_requires_track_stem_and_bounded_shared_review_times(tmp_path)
     inspect(movie, "excess", *times, *cue, rc=2)
     row = inspect(movie, "shared", *times, "--audio-cue", ".5", stem, "--audio-cue", "1", stem)
     assert len(row["audio_cues"]) == 2
+
+
+def test_export_cannot_be_its_own_mix_or_isolated_cue(tmp_path):
+    movie, _ = encode(tmp_path, BURST)
+    alias = tmp_path / "alias.mp4"
+    alias.hardlink_to(movie)
+    row = inspect(movie, "self", "--reference-mix", alias, "--audio-cue", "1.25", movie)
+    for result in (row["audio_alignment"], row["audio_cues"][0]):
+        assert result["status"] == "inconclusive" and result["offset_ms"] is None
+        assert "same file" in result["reason"]
+    assert row["audio_alignment"]["sampled_windows"] == 0
+    assert row["visual_review"] == "required" and row["audio"]

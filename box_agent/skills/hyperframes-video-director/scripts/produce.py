@@ -1,4 +1,8 @@
-"""Render an editable local timeline. No video models, network services or eval."""
+"""Plugin usage: produce.py PROJECT --out NEW_DIRECTORY
+Render the project's editable timeline.json with local assets and inspect the result.
+Use --motion PLAN and --tracks TRACKS for project-relative motion and trajectory checks.
+No video models, network services or eval.
+"""
 import argparse
 from collections import defaultdict
 import json
