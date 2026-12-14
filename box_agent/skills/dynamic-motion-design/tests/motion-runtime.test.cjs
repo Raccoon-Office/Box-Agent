@@ -136,6 +136,51 @@ test('copy stays visible when scrolling resumes after a snapped landing', () => 
   f.destroy();
 });
 
+test('resizing after navigation keeps one readable chapter at fractional boundaries', () => {
+  const f = fixture({media: true});
+  const nav = f.root.children[4].children;
+  const copies = f.root.children[1].children;
+  f.ctx.innerWidth = 844;
+  f.ctx.innerHeight = 390;
+  f.listeners.get('resize')();
+  nav[1].events.click();
+  for (const [width, height] of [[390, 844], [1280, 720], [844, 390]]) {
+    f.ctx.innerWidth = width;
+    f.ctx.innerHeight = height;
+    f.listeners.get('resize')();
+    f.advance(200);
+    assert.equal(nav[1].attrs['aria-current'], 'step');
+    assert(Math.abs(f.ctx.scrollY - 5.8 * height) <= 1);
+    assert.deepEqual(copies.map(c => c.style.opacity), [0, 1, 0]);
+    assert.deepEqual(copies.map(c => c.style.pointerEvents), ['none', 'auto', 'none']);
+  }
+  f.destroy();
+});
+
+test('resuming reverse scrubbing keeps the landed copy readable until leaving', () => {
+  const f = fixture({media: true});
+  const copies = f.root.children[1].children;
+  f.root.children[4].children[1].events.click();
+  f.wheel(-200);
+  f.advance(6800);
+  assert.equal(f.root.dataset.transition, undefined);
+  f.ctx.scrollTo({top: f.ctx.scrollY - 10});
+  f.advance(100);
+  assert.equal(copies[0].style.opacity, 1, 'native scroll after the landing');
+  for (const delta of [-20, -50, -290]) {
+    f.wheel(delta);
+    f.advance(100);
+    assert.equal(copies[0].style.opacity, 1);
+    assert.equal(copies[0].style.pointerEvents, 'auto');
+  }
+  f.wheel(300);
+  assert(copies[0].style.opacity < 0.2, 'forward exit still fades');
+  f.wheel(500);
+  f.advance(3000);
+  assert.deepEqual(copies.map(c => c.style.opacity), [0, 0, 0]);
+  f.destroy();
+});
+
 test('pending decoding coalesces seek writes without stalling progress smoothing', () => {
   const f = fixture({media: true});
   const video = f.root.children[0].children[0].children.at(-1);

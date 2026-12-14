@@ -122,9 +122,9 @@
       button.innerHTML = `<span>${String(index + 1).padStart(2, '0')}</span><i>${escapeHtml(chapter.label || chapter.title || '')}</i>`;
       button.setAttribute('aria-label', `Go to ${chapter.label || chapter.title || `chapter ${index + 1}`}`);
       button.addEventListener('click', () => {
-        const target = sceneSegments[index]?.start || 0;
+        const target = Math.ceil(sceneSegments[index].start);
         cancelTransition();
-        restingScene = index;
+        restingScene = null;
         setPosition(target);
       });
       navigation.appendChild(button);
@@ -188,7 +188,6 @@
       if (!connector) {
         wheelIntent = 0;
         intentConnector = null;
-        restingScene = null;
         setPosition(proposed);
         return;
       }
@@ -265,6 +264,8 @@
 
     function layout() {
       cancelTransition();
+      const previous = segments.find(s => scrollY >= s.start && scrollY < s.end);
+      const units = scrollY / viewportHeight;
       viewportHeight = innerHeight;
       viewportWidth = innerWidth;
       let offset = 0;
@@ -275,7 +276,12 @@
       });
       totalUnits = offset;
       track.style.height = `${(totalUnits + 1) * viewportHeight}px`;
-      read();
+      if (previous) {
+        // Keep the same shot even when the browser rounds a fractional chapter boundary.
+        setPosition(clamp(units * viewportHeight, Math.ceil(previous.start), Math.ceil(previous.end) - 1));
+      } else {
+        read();
+      }
     }
 
     function loadClip(segment) {
@@ -340,12 +346,14 @@
       chapters.forEach((chapter, index) => {
         const scene = sceneSegments[index];
         const local = clamp((y - scene.start) / Math.max(1, scene.end - scene.start));
-        const inside = y >= scene.start && y <= scene.end;
-        const enter = 1; // A landed chapter stays readable when scrolling resumes.
+        const inside = currentSegment === scene;
         const leave = index === chapters.length - 1 ? 1 : smooth((1 - local) / 0.09);
-        const opacity = inside ? Math.min(enter, leave) : (index === chapters.length - 1 && y > scene.end ? 1 : 0);
-        copies[index].style.opacity = restingScene === index ? 1 : opacity;
-        copies[index].style.pointerEvents = (restingScene === index || opacity > 0.7) ? 'auto' : 'none';
+        // A reverse landing enters through the forward fade zone. Keep the copy
+        // readable until normal opacity takes over or the viewer leaves the shot.
+        if (restingScene === index && (!inside || leave === 1)) restingScene = null;
+        const opacity = inside ? (restingScene === index ? 1 : leave) : 0;
+        copies[index].style.opacity = opacity;
+        copies[index].style.pointerEvents = opacity > 0.7 ? 'auto' : 'none';
       });
 
       const localChapter = currentSegment.kind === 'scene'
@@ -371,7 +379,6 @@
     function onScroll() {
       if (Math.abs(scrollY - expectedScroll) > 2) {
         cancelTransition();
-        restingScene = null;
       }
       expectedScroll = scrollY;
       scheduleRead();
