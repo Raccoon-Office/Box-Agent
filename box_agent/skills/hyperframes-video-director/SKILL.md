@@ -64,6 +64,7 @@ async ({canvas,images,width,height,fps,duration,options}) => {
 ## 按需查阅
 
 - 剪辑见 `references/assembly.md`，分层见 `references/motion.md`。时间线合成与检查用 `"$BOX_AGENT_PYTHON" "scripts/produce.py" film --out film/movie-01`。
-- 实录和旁白见 `references/recording.md`，HTML 见 `references/hyperframes-render.md`，三维见 `references/three.md`。
+- **现有网页或 HTML 转视频**，先按 `references/recording.md` 录制原页面，不重做画面。
+- 实录和旁白见 `references/recording.md`，自建 HTML 合成见 `references/hyperframes-render.md`，三维见 `references/three.md`。
 - 绘图扩展见 `references/draw.md`。同目录下，取材见 assets-and-motion.md，分镜见 shots.md、continuity.md，轨迹见 motion-check.md。
 - 导出排错见 `references/finish.md`，额外素材与重建见 `references/package.md`。

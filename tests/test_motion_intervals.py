@@ -128,3 +128,18 @@ def test_more_samples_than_available_frames_deduplicates_without_changing_video(
     row = inspect(movie, "all", options=("--contact-samples", "40"))
     assert row["contact_frames"] == list(range(8))
     assert movie.read_bytes() == source
+
+
+def test_review_at_uses_real_frame_times_in_variable_frame_rate_video(tmp_path):
+    # 30 fps for three seconds, then one frame every 0.7 s, like a paused screen recording.
+    movie = tmp_path / "recording.mp4"
+    subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=10", "-vf",
+                    "select='lt(n,90)+not(mod(n-90,21))'", "-vsync", "vfr", "-c:v", "mpeg4", str(movie)],
+                   check=True, timeout=15)
+    row = inspect(movie, "recording", options=["--review-at", "5", "--review-at", "1"])
+    assert len(row["contact_times"]) == len(row["contact_frames"])
+    times = dict(zip(row["contact_frames"], row["contact_times"]))
+    # At 5 s the frame from 4.4 s is still on screen, between 3.7 s and 5.1 s.
+    assert [times[n] for n in (91, 92, 93)] == pytest.approx([3.7, 4.4, 5.1], abs=0.01)
+    assert [times[n] for n in (29, 30, 31)] == pytest.approx([29 / 30, 1, 31 / 30], abs=0.01)
+    assert times[max(times)] == pytest.approx(9.3, abs=0.01)

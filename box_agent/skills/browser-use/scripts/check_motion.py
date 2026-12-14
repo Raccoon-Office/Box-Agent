@@ -588,7 +588,21 @@ def audio_alignment(source: str, mix: Path, duration: float, rate: float, video_
             "offset_ms": float(np.median(offsets)) * 1000 / hz, "correlation": round(min(scores), 4)}
 
 
-def label_contact(png, samples, columns, rows, rate):
+def frame_times(source):
+    """Presentation time of every decoded frame, relative to the first one."""
+    import subprocess
+
+    raw = subprocess.run([
+        os.getenv("HYPERFRAMES_FFPROBE_PATH") or "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "frame=best_effort_timestamp_time", "-of", "json", source,
+    ], capture_output=True, check=True, timeout=90).stdout
+    times = [float(f.get("best_effort_timestamp_time", "nan")) for f in json.loads(raw).get("frames", [])]
+    if not times or any(not math.isfinite(t) for t in times):
+        raise ValueError("could not read frame times of a variable-frame-rate video")
+    return [t - times[0] for t in times]
+
+
+def label_contact(png, samples, columns, rows, seconds):
     """Label event samples without covering pixels or decoding the movie again."""
     import io
     try:
@@ -606,7 +620,7 @@ def label_contact(png, samples, columns, rows, rate):
             x, y = i % columns * w, i // columns * h
             top = i // columns * (h + 22)
             result.paste(sheet.crop((x, y, x + w, y + h)), (x, top))
-            label = f"#{frame}" + (f"   {frame / rate:.3f} s" if rate else "")
+            label = f"#{frame}   {seconds[i]:.3f} s"
             draw.text((x + 6, top + h + 4), label, fill="#e2ebf1")
         buffer = io.BytesIO()
         result.save(buffer, "PNG")
@@ -615,6 +629,7 @@ def label_contact(png, samples, columns, rows, rate):
 
 def inspect_video(path: Path, args) -> dict:
     """Read the final encoded stream and decode a contact sheet for visual review."""
+    from bisect import bisect_right
     from fractions import Fraction
     import hashlib
     import subprocess
@@ -649,7 +664,6 @@ def inspect_video(path: Path, args) -> dict:
     frames = max(1, int(stream.get("nb_frames") or round(duration * rate)))
     windows = motion_windows(args.expect_motion, duration, rate, frames)
     count = getattr(args, "contact_samples", None) or 5
-    samples = {round((frames - 1) * i / (count - 1)) for i in range(count)}
     cues = dict.fromkeys((float(t), Path(stem)) for t, stem in getattr(args, "audio_cue", []))
     review = set(args.review_at).union(t for t, _ in cues)
     if max(len(args.review_at), len(cues), len(review)) > 12 or any(not 0 <= t <= duration for t in review):
@@ -657,14 +671,23 @@ def inspect_video(path: Path, args) -> dict:
     for _, stem in cues:
         if not stem.is_file():
             raise ValueError(f"missing audio cue stem: {stem}")
+    # Frame index / average fps is not a timestamp for variable-frame-rate video.
+    variable = stream["avg_frame_rate"] != stream.get("r_frame_rate")
+    times = frame_times(source) if variable and (review or count > 5) else None
+    total = len(times) if times else frames
+    samples = {round((total - 1) * i / (count - 1)) for i in range(count)}
     for t in review:
-        center = min(frames - 1, round(t * rate))
-        samples.update(range(max(0, center - 1), min(frames, center + 2)))
+        # Use the frame on screen at t. A long hold keeps showing its first frame.
+        center = max(0, bisect_right(times, t + 1e-4) - 1) if times else min(frames - 1, round(t * rate))
+        samples.update(range(max(0, center - 1), min(total, center + 2)))
     samples = sorted(samples)
+    seconds = [times[n] if times else n / rate for n in samples]
     columns = len(samples) if len(samples) <= 5 else math.ceil(math.sqrt(len(samples)))
     rows = math.ceil(len(samples) / columns)
     extra = {"contact_frames": samples, "contact_columns": columns, "bytes": path.stat().st_size,
              "pix_fmt": stream.get("pix_fmt"), "frames": frames if stream.get("nb_frames") else None}
+    if times:
+        extra["contact_times"] = [round(t, 3) for t in seconds]
     if audio_stream:
         extra["audio_stream"] = {k: audio_stream.get(k) for k in ("codec_name", "sample_rate", "channels")}
     mix = getattr(args, "reference_mix", None)
@@ -723,7 +746,7 @@ def inspect_video(path: Path, args) -> dict:
     # Limit expression depth even for a long list of short shots (FFmpeg 8).
     terms = [f"eq(n,{n})" for n in indices]
     probe_select = "+".join("(" + "+".join(terms[i:i + 24]) + ")" for i in range(0, len(terms), 24))
-    clock = "" if stream["avg_frame_rate"] == stream.get("r_frame_rate") else f"setpts=PTS-STARTPTS,fps={rate},"
+    clock = f"setpts=PTS-STARTPTS,fps={rate}," if variable else ""
     graph = (f"[0:v:0]split[view][probe];[view]select='{select}',scale=320:-2:flags=bicubic,"
              f"tile={columns}x{rows}:nb_frames={len(samples)}[sheet];"
              f"[probe]{clock}select='{probe_select}',scale=96:54:flags=area[thumbs]")
@@ -757,8 +780,7 @@ def inspect_video(path: Path, args) -> dict:
                     extra["warnings"] = ["little visible change across video samples; verify any intentional hold"]
     png = sheet.stdout
     if review or count > 5:
-        # Frame index / average fps is not a timestamp for variable-frame-rate video.
-        png = label_contact(png, samples, columns, rows, rate if not clock else None)
+        png = label_contact(png, samples, columns, rows, seconds)
     with args.contact.open("xb") as output:
         output.write(png)
     extra["contact_id"] = hashlib.sha256(png).hexdigest()
