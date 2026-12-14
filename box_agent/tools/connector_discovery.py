@@ -495,7 +495,7 @@ class SuggestConnectorsTool(Tool):
         "including previously authorized ones. "
         "Use for one named connector or up to three alternatives for the same task step. "
         "Pass the latest search_connectors search_id and exact candidate IDs in connector_ids; "
-        "combine all alternatives in one call. The user chooses one connector to set up or select. "
+        "combine all candidates in one call. The user can connect or select one or more of them. "
         "The desktop handles the required action based on current state after user interaction. "
         "Follow the returned action; do not infer reauthorization from permission denial, network "
         "errors, or missing tools alone. This tool does not connect or authorize anything itself. "

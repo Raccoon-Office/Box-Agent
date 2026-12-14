@@ -15,7 +15,7 @@ Preserve the user's requested source. Use connected capabilities directly. For a
 
 1. Load `search_connectors` and `suggest_connectors` with `tool_search` using `tool_names`. Invoke them through `call_tool` with the returned `tool_ref` and schema-valid `arguments_json`; reuse valid definitions. Search with `queries`: one to three capability terms or platform names, preserving sources explicitly requested by the user.
 2. Keep only candidates that directly help the task. Candidates with `action: null` are ready: use their business tools or related CLI Skill without a setup card. Previously authorized connectors use the same card flow when their returned `action` requires setup or recovery. Follow that action; permission denial, network errors, or missing tools alone do not imply that reauthorization is needed.
-3. Select at most three alternatives for the same task step. Every ID must exactly match an `id` returned by this search. The user selects one; handle independently required services in separate task steps.
+3. Select up to three relevant connectors for the same task step. Every ID must exactly match an `id` returned by this search. The user can connect or select one or more candidates on the same card. On continuation, use the ready selections that match the original request. Do not repeat unselected candidates.
 4. Call `suggest_connectors` once with the latest `search_id` and all selected `connector_ids` to submit one card. Target arguments (replace placeholders with returned values):
 
 ```json

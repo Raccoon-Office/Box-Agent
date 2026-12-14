@@ -4825,7 +4825,9 @@ class BoxACPAgent:
                     state.remember_binding_change(connector_discovery=snapshot)
             skill_tool = state.agent.tools.get("get_skill")
             if isinstance(skill_tool, GetSkillTool):
-                skill_tool.allow_component_setup = not (skip_video or skipped_connector_id or skipped_connector_ids)
+                # A partial selection excludes only the remaining candidates. The desktop
+                # also supplies skip_connector_id when the entire card was skipped.
+                skill_tool.allow_component_setup = not (skip_video or skipped_connector_id)
                 skill_tool.skip_video_generation = skip_video
             selected_connector_ids = _connector_ids_from_meta(prompt_meta)
             if selected_connector_ids is not None:

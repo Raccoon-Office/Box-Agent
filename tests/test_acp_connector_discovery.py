@@ -493,8 +493,12 @@ async def test_real_acp_waits_at_receipt_and_uses_fresh_selection_on_resume(
         "owner": "connector", "connectorId": connector_id,
         "name": server, "state": "connected" if live else "disconnected",
     }])
+    from box_agent.tools.skill_loader import SkillLoader
+    from box_agent.tools.skill_tool import GetSkillTool
+
     llm, conn = DiscoveryFlowLLM(connector_id), DummyConn()
-    host = BoxACPAgent(conn, config(tmp_path), llm, [], "system")
+    loader = SkillLoader(sources=[])
+    host = BoxACPAgent(conn, config(tmp_path), llm, [GetSkillTool(loader)], "system", skill_loader=loader)
     initial_entry = entry(connector_id, kind="mcp", skills=[])
     if action == "select":
         initial_entry.update(configured=True, enabled=True, status="connected", execution_ready=True)
@@ -519,10 +523,17 @@ async def test_real_acp_waits_at_receipt_and_uses_fresh_selection_on_resume(
         assert receipts[0]["action"] == action and receipts[0]["wait_for_user"] is True
         live.add(connector_id)
         ready = snapshot([entry(connector_id, kind="mcp", skills=[], configured=True, enabled=True,
-                                status="connected", execution_ready=True)], revision=2)
+                                status="connected", execution_ready=True),
+                          entry("other-meeting", name="其他会议")], revision=2)
         final = await prompt(host, session.sessionId, "连接器已就绪，请继续未完成工作", metadata={
             "connector_discovery": ready, "selected_connector_ids": [connector_id],
+            **({"connector_continuation": {"request_id": "partial", "skip_connector_ids": ["other-meeting"]}}
+               if connector_id == "tmeet" else {}),
         })
+        agent = host._sessions[session.sessionId].agent
+        assert agent.tools.get("get_skill").allow_component_setup
+        if connector_id == "tmeet":
+            assert not any(row["id"] == "other-meeting" for row in agent.connector_discovery.search(["会议"]))
         assert final.field_meta["runStatus"] == "completed"
         assert tool.calls == 1 and llm.step == 5
         completed = [notification.model_dump(by_alias=True)["update"] for notification in conn.updates]
