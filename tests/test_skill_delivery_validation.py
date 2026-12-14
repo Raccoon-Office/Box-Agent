@@ -26,6 +26,42 @@ def invoke(tmp_path, *args, rc=0, python=sys.executable):
     return result.stdout
 
 
+def test_exported_rate_is_checked_against_the_adjacent_explicit_division(tmp_path):
+    report = Presentation()
+    for title in ("进展", "办理情况"):
+        slide = report.slides.add_slide(report.slide_layouts[6])
+        slide.shapes.add_textbox(Inches(1), Inches(1), Inches(5), Inches(1)).text = title
+    for i, text in enumerate(("实际办结率", "60.0%", "1,260 件 ÷ 2,000 件")):
+        slide.shapes.add_textbox(Inches(2), Inches(i + 2), Inches(5), Inches(1)).text = text
+    slide.notes_slide.notes_text_frame.text = "另一个口径为 17 人 ÷ 20 人 = 75%。"
+    path = tmp_path / "report.pptx"
+    report.save(path)
+    quick = invoke(tmp_path, QUICK, path, rc=1)
+    checked = json.loads(invoke(tmp_path, DSL / "dsl.py", "verify", path))["number_review"]
+    assert checked["status"] == "review" and checked["message"] in quick
+    for finding in ("第2页", "63.0%", "60.0%", "第2页备注", "85%"):
+        assert finding in quick
+
+
+@pytest.mark.parametrize("text", [
+    "完成率\n66.7%\n2 人 ÷ 3 人",
+    "1,250件÷2,000件＝62.50％",
+    "通过率\n80%\n其他指标\n5 份 ÷ 9 份",
+    "目标通过率\n60%\n5 份 ÷ 9 份",
+    "目标 70%\n36 户 ÷ 60 户",
+    "30%\n## Another page\n1 台 ÷ 2 台",
+    "报价 10 万元 ÷ 5 人 = 10%",
+    "差值 1 + 2 ÷ 4 = 75%",
+    "1 ÷ 2 = 50% + 5 个百分点",
+    "日期 12/25，达标 65%",
+])
+def test_ratio_checks_respect_rounding_units_and_expression_boundaries(tmp_path, text):
+    path = tmp_path / "outline.md"
+    path.write_text(text)
+    check = runpy.run_path(str(DSL / "check_numbers.py"))["check_numbers"]
+    assert check(path)["status"] == "no_conflicts"
+
+
 def test_both_modes_report_the_same_table_notes_and_explicit_quarter_series(tmp_path):
     report = Presentation()
     for title in ("年度报告", "收支表", "六成来自续订"):
