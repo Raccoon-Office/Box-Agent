@@ -1223,6 +1223,11 @@ class SkillLoader:
         disabled_skill_names = _read_disabled_skill_names(self._skill_settings_path)
         scanned = getattr(self._validation_local, "signatures", {})
 
+        def is_enabled(skill: Skill) -> bool:
+            # Only package-owned skills have a disable policy independent of market names.
+            package_owned = skill.source == "expert" or (skill.source == "connector" and bool(skill.owner_id))
+            return not skill.disabled and (package_owned or skill.name not in disabled_skill_names)
+
         # Reverse order: load lower-priority sources first, then higher-priority
         # ones overwrite by dict assignment.
         # The projection is appended by the constructor. Visit it only after all
@@ -1348,10 +1353,7 @@ class SkillLoader:
                 if bound_package_skill:
                     selected_bound_names.add(skill.name)
 
-                # Package-owned skills use their own disable flag, independent of market names.
-                if skill.disabled or (
-                    skill.source not in {"expert", "connector"} and skill.name in disabled_skill_names
-                ):
+                if not is_enabled(skill):
                     loaded.pop(skill.name, None)
                     continue
 
@@ -1370,7 +1372,7 @@ class SkillLoader:
                     selector += "#" + sha256(str(path).encode()).hexdigest()[:16]
                 qualified = replace(skill, name=selector, declared_skill=skill)
                 all_skills[selector] = qualified
-                if not skill.disabled:
+                if is_enabled(skill):
                     loaded[selector] = qualified
 
         if self._market_skill_bindings:
