@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+import json
+import re
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
-from .base import Tool, ToolResult
+from .base import Tool, ToolInvocationContext, ToolResult
 
 _OUTCOMES = ("completed", "partial", "blocked", "needs_input")
 _CHANGE_KINDS = ("code", "document", "design", "configuration", "other")
@@ -43,6 +47,154 @@ def build_execution_result_prompt(tools: Collection[str] | None = None) -> str:
     )
 
 
+# A pipeline such as ``pytest | tail`` exits zero although its tests failed.
+_FAILURE_SUMMARY = re.compile(
+    r"\b[1-9]\d* (?:failed|failures?|errors?)\b|\bFAIL(?:ED)?\b|^Traceback \(most recent call last\)", re.M,
+)
+
+
+def _json_report(content: str) -> dict[str, Any]:
+    try:
+        report = json.loads(content)
+    except (ValueError, RecursionError):
+        return {}
+    return report if isinstance(report, dict) else {}
+
+
+@dataclass
+class ExecutionReview:
+    """Run-local record of required checks the agent itself reported as failed."""
+
+    pending: dict[str, set[str]] = field(default_factory=dict)
+    verified: set[str] = field(default_factory=set)
+    # Commands whose latest run failed, and those that passed again since the last edit.
+    failing: set[str] = field(default_factory=set)
+    recovered: set[str] = field(default_factory=set)
+    # Next line expected from a paged read of each output.
+    _read_to: dict[str, int] = field(default_factory=dict)
+
+    def _invalidate(self) -> None:
+        """A possible edit makes earlier inspections and passing reruns stale."""
+        self.verified.clear()
+        self._read_to.clear()
+        self.failing |= self.recovered
+        self.recovered.clear()
+
+    def _matching(self, paths: list[Any], workspace: str | None) -> set[str]:
+        refs = set().union(*self.pending.values())
+        return {
+            ref for path in paths if isinstance(path, str) and path for ref in refs
+            if path == ref or (workspace and Path(workspace) / ref == Path(workspace) / path)
+        }
+
+    def observe(
+        self, name: str, args: Mapping[str, Any], result: ToolResult,
+        workspace: str | None, unchanged: bool,
+    ) -> None:
+        """Record inspections of reported outputs and reruns of failed commands."""
+        if name in {"write_file", "edit_file", "append_file"}:
+            self._invalidate()
+        elif name in {"bash", "execute_code"}:
+            self._observe_command(args, result, workspace, unchanged)
+        elif name in {"read_file", "validate_table", "inspect_images"}:
+            refs = self._matching(args.get("image_paths") or [args.get("path")], workspace)
+            meta = getattr(result, "raw_output", None) or {}
+            if not result.success:
+                self.verified -= refs
+            elif name == "read_file":
+                self._observe_read(refs, args, meta)
+            elif not any(meta.get(k) for k in ("has_more", "partial", "truncated")):
+                self.verified |= refs
+
+    def _observe_command(
+        self, args: Mapping[str, Any], result: ToolResult, workspace: str | None, unchanged: bool,
+    ) -> None:
+        content = getattr(result, "content", None) or ""
+        report = _json_report(content)
+        rejected = report.get("ok") is False or bool(report.get("errors") or report.get("issues"))
+        if not unchanged or not result.success:
+            self._invalidate()
+        command = " ".join(str(args.get("command") or args.get("code") or "").split())
+        if command:
+            output = f"{content}\n{getattr(result, 'error', None) or ''}"
+            if not result.success or rejected or _FAILURE_SUMMARY.search(output):
+                self.recovered.discard(command)
+                self.failing.add(command)
+            elif unchanged and command in self.failing and not args.get("run_in_background"):
+                self.failing.discard(command)
+                self.recovered.add(command)
+        if not unchanged or not result.success:
+            return
+        path = report.get("file") or report.get("path")
+        refs = self._matching([path], workspace)
+        if rejected:
+            if path:
+                self.verified -= refs
+            else:
+                self.verified.clear()
+        elif report.get("ok") is True or report.get("status") == "valid":
+            self.verified |= refs
+
+    def _observe_read(self, refs: set[str], args: Mapping[str, Any], meta: Mapping[str, Any]) -> None:
+        """Accept a complete read, including one continued page by page from the start."""
+        if args.get("byte_offset"):
+            return
+        offset = args.get("offset") or 1
+        for ref in refs:
+            if offset > self._read_to.get(ref, 1):
+                continue
+            if any(meta.get(k) for k in ("has_more", "partial", "truncated")):
+                following = meta.get("next_offset")
+                if isinstance(following, int):
+                    self._read_to[ref] = max(following, self._read_to.get(ref, 1))
+            else:
+                self.verified.add(ref)
+
+    def review(self, arguments: dict[str, Any], result: ToolResult) -> ToolResult:
+        checks = arguments.get("checks") or []
+        outputs = {c["reference"] for c in arguments.get("changes") or []}
+        for check in checks:
+            if check["status"] == "failed" and not check.get("advisory"):
+                refs = {check["reference"]} if check.get("reference") else outputs
+                if refs:
+                    original = self.pending.setdefault(check["name"], refs)
+                    self.verified -= original
+                    for ref in original:
+                        self._read_to.pop(ref, None)
+                    # Only a rerun after this report can answer it.
+                    self.recovered.clear()
+        if arguments["outcome"] != "completed" or not self.pending:
+            return result
+        passed = {
+            c["name"]: {c["reference"]} if c.get("reference") else outputs
+            for c in checks if c["status"] == "passed" and not c.get("advisory")
+        }
+        # One rerun answers one check, so passing tests cannot also clear a visual defect.
+        reruns = len(self.recovered)
+        unresolved = []
+        for name, refs in self.pending.items():
+            if self.verified.intersection(refs, passed.get(name, set())):
+                continue
+            if name in passed and reruns:
+                reruns -= 1
+                continue
+            unresolved.append(name)
+        if unresolved:
+            return ToolResult(success=False, error=(
+                f"Required check still unresolved: {unresolved[0]}. "
+                "Recheck after the last edit, then report the same required check as passed: rerun the "
+                "command that failed, unchanged and in the foreground, until it succeeds (one per check), "
+                "read or inspect the whole referenced output, or run a separate validator returning JSON "
+                "with file and ok. Otherwise report partial with the failed check and known limitations "
+                "for a usable draft. Do not omit or relabel the check as advisory."
+            ))
+        if result.success:
+            self.pending.clear()
+            self.verified.clear()
+            self.recovered.clear()
+        return result
+
+
 class ReportExecutionResultTool(Tool):
     """Publish the execution facts that a host can bind to its own workflow."""
 
@@ -51,6 +203,15 @@ class ReportExecutionResultTool(Tool):
     # when False a partial draft is sent as ``blocked`` with ``partial: true``,
     # keeping its changes, checks and known limitations readable.
     partial_supported: bool = True
+    uses_invocation_context = True
+
+    async def _invoke_validated(
+        self, arguments: dict[str, Any], *, context: ToolInvocationContext | None,
+    ) -> ToolResult:
+        result = await super()._invoke_validated(arguments, context=context)
+        if context is not None and context.execution_review is not None:
+            return context.execution_review.review(arguments, result)
+        return result
 
     @property
     def name(self) -> str:

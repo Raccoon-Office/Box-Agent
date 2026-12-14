@@ -415,6 +415,7 @@ class DefaultToolEngine:
             child_budgets=self._child_budgets, budget_charge=call.budget_charge,
             chat_references=self._references,
             completion_gate=self._context.completion_gates.get(call.name),
+            execution_review=self._budget.execution_review,
             capability_gates=tuple(self._context.completion_gates.values()),
             managed_browser_click_requested=self._context.managed_browser_click_requested,
             browser_qa_budget=self._budget if call.name == "browser_repl_js" else None,
