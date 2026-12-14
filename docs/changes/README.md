@@ -30,8 +30,9 @@ of every commit.
 ## Standard plugin App panels
 
 - `b116b90d` extends the composer-only projection (`f73b0306`) with ordered
-  `aux_pane` declarations. The optional [panel hint](../integration/mcp-apps.md#消息标识与完整快照)
-  belongs to the original snapshot, not the most recent tool result. `0d791e54`
+  `aux_pane` declarations. The invocation's `auxPane` flag and optional
+  [panel hint](../integration/mcp-apps.md#消息标识与完整快照) are independent and
+  belong to the original snapshot, not the most recent tool result. `0d791e54`
   rejects ambiguous call IDs within a session.
 - Use a matching Box runtime and desktop before enabling mixed packages. Old
   records need no rewrite; consumers without the hint use ordinary App display.

@@ -127,6 +127,8 @@ def _standard_app_fields(snapshot: dict[str, Any]) -> dict[str, Any]:
     if "standardPlugin" not in snapshot:
         return {}
     fields = {"standardPlugin": snapshot["standardPlugin"]}
+    if snapshot.get("auxPane") is True:
+        fields["auxPane"] = True
     if snapshot.get("preferredDisplayMode") == "panel":
         fields["preferredDisplayMode"] = "panel"
     return fields

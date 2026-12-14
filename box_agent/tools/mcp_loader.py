@@ -1059,7 +1059,9 @@ class MCPTool(Tool):
         fields: dict[str, Any] = {"standardPlugin": self.standard_plugin, "standardBinding": self.standard_binding}
         meta = self.mcp_descriptor.get("_meta")
         ui = meta.get("ui") if isinstance(meta, dict) else None
-        if self.standard_aux_pane and isinstance(ui, dict) and ui.get("preferredDisplayMode") == "panel":
+        if self.standard_aux_pane:
+            fields["auxPane"] = True
+        if isinstance(ui, dict) and ui.get("preferredDisplayMode") == "panel":
             fields["preferredDisplayMode"] = "panel"
         return fields
 

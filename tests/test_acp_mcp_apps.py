@@ -1159,6 +1159,7 @@ async def test_offline_agent_fixture_uses_real_acp_stdio_for_app_operations(tmp_
         else:
             assert 'standardPlugin' not in marker and 'standardPlugin' not in snapshot
         # A matching pane alone does not request a presentation mode.
+        assert marker.get('auxPane') is snapshot.get('auxPane') is (True if projected else None)
         assert 'preferredDisplayMode' not in marker and 'preferredDisplayMode' not in snapshot
         assert [item['name'] for item in calls(state_dir / 'calls.jsonl')] == ['list_flights', 'refresh_flights']
     finally:
