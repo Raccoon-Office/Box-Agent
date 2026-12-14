@@ -22,7 +22,7 @@ from tests.test_agent_session import session_config
 from tests.test_compaction_resource_retention import read
 from tests.test_skill_entry_boundaries import CapturingProvider, loader_at
 
-from box_agent.plugins.self_evolve.tests.support import fact, observation
+from tests.self_evolve_test_support import fact, observation
 
 
 class LearningProvider(CapturingProvider):
@@ -33,7 +33,7 @@ class LearningProvider(CapturingProvider):
     def for_model(self, *args, **kwargs):
         return self
 
-    async def generate(self, messages, *, call_kind):
+    async def generate(self, messages, tools=None, *, call_kind="", **kwargs):
         if call_kind == "experience_extract":
             self.learning.append(call_kind)
             value = {"facts": [{"content": "Selected Skill did not exist."}]}
@@ -46,7 +46,7 @@ class LearningProvider(CapturingProvider):
             value = {"continue": False}
         return LLMResponse(content=json.dumps(value), finish_reason="stop")
 
-    async def generate_stream(self, messages, **kwargs):
+    async def generate_stream(self, messages, tools=None, **kwargs):
         self.requests.append([m.model_copy(deep=True) for m in messages])
         index = len(self.requests)
         if index in (1, 2):

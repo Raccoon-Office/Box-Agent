@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -19,6 +20,35 @@ if TYPE_CHECKING:
     from box_agent.api.input import UserInput
 
 
+# AgentService schedules the run after input preparation. The new task inherits
+# this marker even after start() returns and releases the submission guard.
+_prepared_run: ContextVar[ExperienceRuntime | None] = ContextVar("self_evolve_prepared_run", default=None)
+
+
+@asynccontextmanager
+async def qa_scope(session: AgentSession, runtime: ExperienceRuntime, settings: SelfEvolveConfig,
+                   *, llm=None, start_runner: bool = False) -> AsyncIterator[None]:
+    """Keep selection and all inner runs of one host submission on the same settings."""
+    if session._closed or session._closing:
+        raise RuntimeError("agent session is closed")
+    if runtime.submitting_qa or session.turn_active or session.run_handle.is_active:
+        raise RuntimeError("session already has an active run")
+    runtime.submitting_qa = True
+    try:
+        model = llm if llm is not None else runtime.resources.llm_client
+        await runtime.begin_qa(session.agent, model, settings)
+        if runtime.skill_loader is not None:
+            session.skill_loader = runtime.skill_loader
+        token = _prepared_run.set(runtime) if start_runner else None
+        try:
+            yield
+        finally:
+            if token is not None:
+                _prepared_run.reset(token)
+    finally:
+        runtime.submitting_qa = False
+
+
 def run_qa(session: AgentSession, prompt: str | UserInput, *, learn: bool | None = None,
            use_experience: bool | None = None, options: AgentRunOptions | None = None) -> AsyncIterator[AgentEvent]:
     """Snapshot the two switches at submission and stream one native user turn."""
@@ -29,18 +59,12 @@ def run_qa(session: AgentSession, prompt: str | UserInput, *, learn: bool | None
     settings = SelfEvolveConfig.for_session(runtime.context, learn=learn, use_experience=use_experience)
 
     async def stream() -> AsyncIterator[AgentEvent]:
-        if runtime.submitting_qa or session.turn_active or session.run_handle.is_active:
-            raise RuntimeError("session already has an active run")
-        runtime.submitting_qa = True
-        try:
-            run_options = options if options is not None else session.build_run_options()
-            await runtime.begin_qa(session.agent, run_options.llm, settings)
+        run_options = options if options is not None else session.build_run_options()
+        async with qa_scope(session, runtime, settings, llm=run_options.llm):
             await session.add_user_input(prompt)
             async with aclosing(session.run_events(options=run_options)) as events:
                 async for event in events:
                     yield event
-        finally:
-            runtime.submitting_qa = False
 
     return stream()
 
@@ -54,7 +78,14 @@ class ExperienceBindings:
         if self.agent is not None:
             return
         # Existing SDK callers can also use add_user_message + run_events.
-        settings = None if self.runtime.submitting_qa else SelfEvolveConfig.for_session(self.runtime.context)
+        settings = None
+        if self.runtime.submitting_qa or _prepared_run.get() is self.runtime:
+            if not self.runtime.learning:
+                return
+        else:
+            settings = SelfEvolveConfig.for_session(self.runtime.context)
+            if not (settings.learn or settings.use_experience or self.runtime.enabled()):
+                return
         self.agent = agent
         original = agent.run_events
         self.original = vars(agent).get("run_events")

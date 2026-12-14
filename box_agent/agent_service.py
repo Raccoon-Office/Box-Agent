@@ -60,6 +60,15 @@ class AgentService:
 
         if not isinstance(request, RunRequest):
             raise TypeError("request must be a RunRequest")
+        from .session_assembly import user_submission_scope
+
+        async with user_submission_scope(session, request, options):
+            return await self._start(request, session, options, delivery_options, control)
+
+    async def _start(
+        self, request: RunRequest, session: Any, options: Any | None,
+        delivery_options: RunDeliveryOptions | None, control: RunControl | None,
+    ) -> AgentRunHandle:
         runtime = getattr(session.agent, "skill_runtime", None)
         validation = (await runtime.avalidate_references(runtime.selected_names)
                       if runtime is not None and request.user_message is not None else None)

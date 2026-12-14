@@ -11,7 +11,31 @@
 
 用户版按身份、Skill 名称、来源目录和正文版本匹配，缺少可读的匹配副本时回退到原始 Skill。开关控制这轮新读取的正文，先前轮次已送达的消息仍属于会话历史。
 
-## 运行
+## 普通 CLI、Python SDK 和 ACP
+
+三种入口都从 Box-Agent 主配置 `config.yaml` 的顶层 `plugins` 读取默认值。已有 `plugins` 时合并下列字段。
+
+```yaml
+plugins:
+  self_evolve:
+    learn: true
+    use_experience: false
+```
+
+两个字段分别按本轮显式参数、同名配置、旧字段 `enabled`、`false` 的顺序取值。显式 `false` 优先于 `enabled: true`。未配置时两个开关都关闭，普通记忆的配置与它们独立。
+
+普通 CLI 支持交互、单次任务和恢复会话。命令行参数仅作用于本次启动，`config --set` 保存默认值。
+
+```sh
+box-agent config --get plugins.self_evolve --json
+box-agent config --set plugins.self_evolve.learn true
+box-agent --learn --no-use-experience
+box-agent --no-learn --use-experience --task '用户任务' --json
+```
+
+普通 CLI 在 `--task --json` 摘要的 `self_evolve` 下返回两个开关。ACP 的 `initialize` 返回能力及默认值，`session/prompt` 的 `_meta.self_evolve` 可以逐轮覆盖，详见 [ACP 对接说明](../../../docs/integration/acp-sdk-0.12.md#skill-自进化开关)。
+
+### 专用 CLI
 
 ```sh
 uv run python -m box_agent.plugins.self_evolve \
@@ -23,31 +47,29 @@ uv run python -m box_agent.plugins.self_evolve \
 
 专用 CLI 默认两项都开。`--learn` / `--no-learn` 和 `--use-experience` / `--no-use-experience` 分别覆盖配置文件中 `plugins.self_evolve` 下的同名设置。上例使用原始 Skill 积累经验。下一次运行可改用 `--no-learn --use-experience` 读取已发布的经验。模型、权限、步数和上下文设置继承配置文件。CLI 使用原生 Python 会话和执行沙箱，复用普通 CLI 的 shell Python 选择。图片编辑端点适配仍由插件独立装配。
 
-SDK 通过 `create_runtime()` 显式装配插件。两个开关分别取本次 `run_qa()` 的显式参数、`plugins.self_evolve` 下的同名配置、旧配置 `enabled`，依次回退，默认均关闭。
+### Python SDK
+
+默认的 `AgentSession.open()` 已包含自进化插件。需要专用图片编辑适配或自定义学习条件时，仍可用 `create_runtime()` 并将其传给 `AgentSession.open(runtime=...)`，使用结束后关闭该运行时。
+
+使用 `AgentClient.run()` 或 `AgentClient.start()` 时，在 [RunRequest.metadata](../../../docs/design/shared-runtime/SDK.md#skill-自进化开关) 的 `self_evolve` 中传入两个开关。直接消费原生事件流时可用 `run_qa()`。
 
 ```python
 from box_agent.agent_session import AgentSession
-from box_agent.plugins.self_evolve import create_runtime, run_qa
+from box_agent.config import Config
+from box_agent.plugins.self_evolve import run_qa
 
-config.plugins["self_evolve"] = {
-    "learn": True,
-    "use_experience": False,
-    "state_dir": "/absolute/experience-state",
-    "skill_sync_interval_seconds": 86_400,
-}
-runtime = create_runtime()
-session = await AgentSession.open(config=config, options=options, host=host, runtime=runtime)
+config = Config.load()
+session = await AgentSession.open(config=config)
 try:
-    async for event in run_qa(session, "使用原始 Skill 完成任务并学习"):
+    async for event in run_qa(session, "使用原始 Skill 完成任务并学习", learn=True, use_experience=False):
         pass
     async for event in run_qa(session, "使用已发布的经验", learn=False, use_experience=True):
         pass
 finally:
     await session.aclose()
-    await runtime.aclose()
 ```
 
-`run_qa(session, prompt, *, learn=None, use_experience=None, options=None)` 提交用户输入并返回原生事件流，`options` 可传入 `session.build_run_options()` 的结果。调用时固定两项设置，预选 Skill、工具分页读取和闭合后学习沿用同一选择。期间修改配置从下一次提交生效。既有的 `add_user_message()` 和 `run_events()` 分步调用仍可使用会话默认设置。需要逐轮切换时使用 `run_qa()`，以便在添加用户消息前完成切换。
+`run_qa(session, prompt, *, learn=None, use_experience=None, options=None)` 提交用户输入并返回原生事件流，`options` 可传入 `session.build_run_options()` 的结果。调用时固定两项设置，预选 Skill、工具分页读取和闭合后学习沿用同一选择。期间修改内存配置从下一次提交生效，磁盘上的 YAML 需重新加载。既有的 `add_user_message()` 和 `run_events()` 分步调用仍可使用会话默认设置。需要逐轮切换时使用 `run_qa()` 或 `AgentClient`，以便在添加用户消息前完成切换。
 
 SDK 优先使用宿主提供的 Session Log，开启学习且宿主省略日志时使用该身份状态目录中的原生 Session Log。关闭学习的 QA 仍可由宿主记录，之后开启学习时会跳过这些 QA。普通记忆后端由 `agent` 自身配置控制。
 
@@ -88,4 +110,4 @@ SDK 优先使用宿主提供的 Session Log，开启学习且宿主省略日志�
 
 旧配置中的 `mode`、召回相关设置及自进化专用 MemSense 配置需移除。旧 CLI 参数 `--mode assist --no-learn` 改为 `--no-learn --use-experience`，移除 `--base-url` 和 `--headers-env`。SDK 将 `learn` 传给 `run_qa()` 或写入配置。新队列从本地后端标记的 QA 开始，旧服务数据与远端写入 journal 保留为历史。`bench005` 中直接调用 MemSense 的脚本需要单独适配。
 
-在仓库根目录运行 `uv run python -m pytest -q box_agent/plugins/self_evolve/tests` 验证插件。
+在仓库根目录运行 `uv run python -m pytest -q tests/test_self_evolve_*.py` 验证插件和宿主入口。

@@ -12,6 +12,7 @@ import traceback
 from uuid import uuid4
 
 from box_agent.agent_session import AgentSession
+from box_agent.cli import add_self_evolve_arguments, with_self_evolve_options
 from box_agent.config import Config
 from box_agent.events import ContentEvent, DoneEvent, ErrorEvent, StepStart, ToolCallStart, ToolCallResult
 from box_agent.llm.debug_logging import reset_llm_debug_sink, set_llm_debug_sink
@@ -68,11 +69,9 @@ async def pilot(args: argparse.Namespace) -> dict:
             os.environ.update({key: "1" for key in recording_env})
             debug_token = set_llm_debug_sink(lambda value: record("provider-wire.jsonl", value))
         config = Config.from_yaml(args.config) if args.config else Config.load()
+        config = with_self_evolve_options(config, learn=getattr(args, "learn", None),
+                                          use_experience=getattr(args, "use_experience", None))
         plugin = {**config.plugins.get("self_evolve", {}), "enabled": True}
-        for name in ("learn", "use_experience"):
-            value = getattr(args, name, None)
-            if value is not None:
-                plugin[name] = value
         if args.state_dir:
             plugin["state_dir"] = str(Path(args.state_dir).expanduser().resolve())
         config.plugins["self_evolve"] = plugin
@@ -214,10 +213,7 @@ def main() -> int:
     parser.add_argument("--config")
     parser.add_argument("--workspace")
     parser.add_argument("--state-dir")
-    parser.add_argument("--learn", action=argparse.BooleanOptionalAction,
-                        help="Learn from this QA and publish experience to user Skill documents")
-    parser.add_argument("--use-experience", action=argparse.BooleanOptionalAction,
-                        help="Read published user Skill documents when available")
+    add_self_evolve_arguments(parser)
     parser.add_argument("--memory-dir", help="Directory for ordinary memory, independent of experience state")
     parser.add_argument("--auto-select-first", action="store_true",
                         help="Reply with the first structured choice; missing facts still wait for user input")
