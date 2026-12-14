@@ -112,6 +112,9 @@ finally:
 - For totals or allocations, add `--expect checks.json` in the same call. Derive expected numbers independently from the inputs. For example, `{"hours":{"expected":30,"ranges":[["East","C2:C8"],["West","F2:F6"]]}}` sums the saved detail cells. Use separate checks per resource, category and required total. Exclude subtotals. Never use a generated summary as proof of its own detail. For append-only jobs add `--preserve original.xlsx` to compare existing values, formulas and merged ranges.
 - On `invalid`, isolate the first failure, fix its cause and rerun the checks on the replacement. If the same failure persists, test a minimal example before rewriting. On `unverified` (e.g. no calculator), verify independently or disclose the gap. Never claim a failed or unchecked requirement passed. Separately verify date eligibility, chart data and requested layout.
 
+- Store quantities, rates and amounts as numbers, including CSV imports. Keep identifiers as text. Review `numeric_text` warnings even when formulas calculate. Include required numeric input totals in `--expect` to reject text cells.
+- When explaining a formula's behavior beyond the observed data, test the relevant combination of inputs. Add a named check to the same `--expect` file, e.g. `{"minimum_fee":{"set_inputs":[["Plan","B2",0]],"ranges":[["Plan","D2"]],"expected":5}}`. Each scenario recalculates a separate temporary .xlsx copy. Use existing input cells and formula outputs. Derive the expected result from the requested rule, then compare the explanation to the measured result. Never change the original to run a scenario.
+
 ## Reading and analyzing data
 
 For multi-sheet reports and allocations, reconcile each sheet (including hidden ones), detail row and quantity cell. Inherit headings only within actual merged ranges. Preserve totals per resource even if efficiency data is missing. Disclose allowed weighting assumptions and their impact, never invent rates.

@@ -21,6 +21,14 @@ from openpyxl.formula.tokenizer import Tokenizer, TokenizerError
 from openpyxl.utils.cell import column_index_from_string, range_boundaries
 
 
+def _number_as_text(cell) -> bool:
+    return (
+        cell.data_type == "s"
+        and isinstance(cell.value, str)
+        and bool(re.fullmatch(r"[-+]?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?", cell.value.strip()))
+    )
+
+
 def _bounds(reference: str) -> tuple[int, int, int, int]:
     bounds = range_boundaries(reference)
     if any(value is None for value in bounds):
@@ -71,6 +79,36 @@ def _recalculate(path: Path, stack: ExitStack):
     calculated = load_workbook(target, data_only=True)
     stack.callback(calculated.close)
     return calculated
+
+
+def _scenario_total(path: Path, inputs: list, ranges: list) -> float | None:
+    """Change only numeric inputs in a disposable copy, then read formula outputs."""
+    if path.suffix.lower() != ".xlsx" or not isinstance(inputs, list) or not inputs:
+        raise ValueError("set_inputs needs an .xlsx file and non-empty [sheet, cell, number] entries")
+    with ExitStack() as stack:
+        book = load_workbook(path)
+        stack.callback(book.close)
+        changed = set()
+        for entry in inputs:
+            if not isinstance(entry, list) or len(entry) != 3:
+                raise ValueError("expected a [sheet, cell, number] input")
+            title, address, value = entry
+            if not isinstance(title, str) or not isinstance(address, str) or ":" in address:
+                raise ValueError("expected a sheet name and a single cell address")
+            left, top, _, _ = _bounds(address)
+            sheet = book[title]
+            cell = sheet._cells.get((top, left))
+            if cell is None or not (type(cell.value) in (int, float) or _number_as_text(cell)):
+                raise ValueError(f"{title}!{address}: expected an existing numeric input")
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError("expected a finite numeric input")
+            if (title, cell.coordinate) in changed:
+                raise ValueError(f"{title}!{address}: duplicate scenario input")
+            changed.add((title, cell.coordinate))
+            cell.value = value
+        copy = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "scenario.xlsx"
+        book.save(copy)
+        return _detail_total(book, _recalculate(copy, stack), ranges, formulas=True)
 
 
 def _detail_total(workbook, calculated, ranges: list, *, formulas: bool = False) -> float | None:
@@ -202,15 +240,20 @@ def validate_workbook(
         }
 
     issues: list[dict[str, Any]] = []
+    numeric_text = 0
+    examples = []
     totals = {}
     with ExitStack() as stack:
         stack.callback(workbook.close)
         formulas = []
         for worksheet in workbook.worksheets:
-            formulas.extend(
-                (worksheet.title, cell.coordinate)
-                for cell in worksheet._cells.values() if cell.data_type == "f"
-            )
+            for cell in worksheet._cells.values():
+                if cell.data_type == "f":
+                    formulas.append((worksheet.title, cell.coordinate))
+                elif _number_as_text(cell) and re.fullmatch(r"(?:#,##)?0(?:\.0+)?%?", cell.number_format):
+                    numeric_text += 1
+                    if len(examples) < 5:
+                        examples.append({"sheet": worksheet.title, "cell": cell.coordinate})
             worksheet_filter = str(worksheet.auto_filter.ref or "").strip()
             if not worksheet_filter:
                 continue
@@ -280,9 +323,24 @@ def validate_workbook(
                 target = check["expected"]
                 if type(target) not in (int, float) or not math.isfinite(target):
                     raise ValueError("expected a finite source total")
-                actual = _detail_total(
-                    workbook, calculated, check["ranges"], formulas=check.get("formulas", False)
-                )
+                if "set_inputs" in check:
+                    if not formulas:
+                        raise ValueError("scenario checks require formula outputs")
+                    if calculated is None:
+                        totals[name] = None
+                        continue
+                    try:
+                        actual = _scenario_total(path, check["set_inputs"], check["ranges"])
+                    except (KeyError, TypeError, ValueError):
+                        raise
+                    except Exception as exc:
+                        formula_check.update(status="unverified", reason=f"{name}: {exc}")
+                        totals[name] = None
+                        continue
+                else:
+                    actual = _detail_total(
+                        workbook, calculated, check["ranges"], formulas=check.get("formulas", False)
+                    )
                 totals[name] = actual
                 if actual is not None and not math.isclose(actual, target, rel_tol=0, abs_tol=1e-7):
                     issue = {
@@ -304,6 +362,11 @@ def validate_workbook(
         ),
         "file": str(path.resolve()),
         "issues": issues,
+        "warnings": [{
+            "code": "numeric_text", "count": numeric_text,
+            "message": "Numbers stored as text with a numeric format. Verify input types; keep identifiers as text.",
+            "examples": examples,
+        }] if numeric_text else [],
         "formula_check": formula_check,
         "totals": totals,
     }
