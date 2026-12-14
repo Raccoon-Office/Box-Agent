@@ -104,7 +104,9 @@ def test_scene_contract_and_review_reuse_without_probe_scripts(tmp_path):
             capture_output=True, text=True, timeout=60,
         )
         assert result.returncode == expected, result.stdout + result.stderr
-        return json.loads(result.stdout.splitlines()[-1])[-1]
+        if name == "base":
+            assert "picture.mp4" in result.stderr
+        return json.loads(result.stdout)[-1]
 
     original = run("base", "--silent")
     assert original["fps"] == 12 and original["size"] == [320, 180] and original["duration"] == 1

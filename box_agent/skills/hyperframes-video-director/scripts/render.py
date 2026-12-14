@@ -37,7 +37,8 @@ def render(args, target):
                 print(log.read().decode("utf-8", errors="replace"), file=sys.stderr)
                 result.check_returncode()
     else:
-        subprocess.run(command, cwd=args.project, check=True)
+        # Leave stdout for the checker JSON even when the renderer prints progress.
+        subprocess.run(command, cwd=args.project, stdout=sys.stderr, check=True)
     if not target.is_file() or target.stat().st_mtime_ns == before:
         raise ValueError(f"Render did not produce a new file at {target}")
 
@@ -74,6 +75,7 @@ def main() -> int:
         epilog="""Movie checks (forwarded to check_motion.py):
   --expect-motion START END   Require visible motion in at least two frames (up to 32 intervals)
   --review-at SECONDS         Include an event and adjacent frames (up to 12 times)
+  --audio-cue SECONDS STEM    Compare an isolated, timeline-length cue at its intended time
   --require-audio | --silent  Require decodable audio or no audio stream
   --reference-mix FILE        Check audio timing against a full mix on --check-only
   --codec NAME                Expected video codec

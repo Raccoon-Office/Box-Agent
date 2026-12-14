@@ -49,6 +49,23 @@ async def test_video_request_discovers_the_installed_director_and_its_tools(plug
         assert (root / file).is_file(), file
 
 
+@pytest.mark.asyncio
+async def test_first_video_steps_do_not_prompt_for_a_library_of_extra_reads(plugin):
+    reader = GetSkillTool(plugin)
+    entry = await reader.execute(ENTRY)
+    director = await reader.execute(DIRECTOR)
+    assert entry.success and director.success
+    # Test what the model receives after the loader expands Skill paths and links.
+    for result in (entry, director):
+        assert "(use read_file to access)" not in result.content
+    body = director.content
+    assert body.index("film/scene.json") < body.replace("\\", "/").index("references/")
+    assert "timeline.json" in body and "inspect_images" in body
+    assert "--audio-cue" in body and "inconclusive" in body
+    for name in ("assembly", "three", "recording", "motion", "finish", "package"):
+        assert str(plugin.get_skill(DIRECTOR).skill_path.parent / f"references/{name}.md") in body
+
+
 @pytest.mark.parametrize("query", ["导出一份 PDF", "帮我做个网页", "画一个数据图表", "做一套演示文稿"])
 def test_unrelated_deliverables_do_not_recommend_the_video_plugin(plugin, query):
     assert not plugin.filter_by_query(query)

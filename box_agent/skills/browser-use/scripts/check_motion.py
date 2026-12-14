@@ -458,9 +458,81 @@ def has_visible_motion(images):
     return len(images) == len(views) == 2
 
 
+_AUDIO_HZ = 8000
+
+
+def _audio_samples(file, start, length):
+    """Keep the track timestamp relative to the seek point, including delayed audio."""
+    import subprocess
+    import numpy as np
+
+    raw = subprocess.run([
+        os.getenv("HYPERFRAMES_FFMPEG_PATH") or "ffmpeg", "-nostdin", "-v", "error", "-xerror",
+        "-ss", f"{start:.6f}", "-i", str(file), "-map", "0:a:0", "-t", str(length),
+        "-af", f"aresample={_AUDIO_HZ}:first_pts=0:cutoff=0.65", "-ac", "1", "-f", "f32le", "pipe:1",
+    ], capture_output=True, check=True, timeout=10).stdout
+    return np.frombuffer(raw, dtype="<f4")
+
+
+def _audio_scores(actual, excerpt):
+    """Normalise each possible offset separately to tolerate gain and AAC changes."""
+    import numpy as np
+
+    sums = np.cumsum(np.r_[0., actual ** 2], dtype=float)
+    energies = sums[len(excerpt):] - sums[:-len(excerpt)]
+    floor = len(excerpt) * 1e-8
+    return np.correlate(actual, excerpt, "valid") / np.sqrt(
+        max(np.dot(excerpt, excerpt), floor) * np.maximum(energies, floor)
+    )
+
+
+def audio_cue(source, stem, when, duration, rate, video_start):
+    """Look for a distinct attack near the event on an isolated full-length stem."""
+    report = {"time": when, "stem": str(stem), "status": "inconclusive",
+              "onset_s": None, "export_onset_s": None, "offset_ms": None, "correlation": None}
+    try:
+        import numpy as np
+    except ModuleNotFoundError as exc:
+        if exc.name != "numpy":
+            raise
+        return {**report, "reason": "NumPy unavailable"}
+
+    start = max(0., when - .5)
+    length = min(when + .5, duration) - start
+    reference = _audio_samples(stem.resolve(), start, length)
+    # A 10 ms block must rise at least 10 dB above the preceding 50 ms.
+    # Ignore faint resampling pre-ringing immediately before a strong attack.
+    # A sustained tone, silence or multiple separate attacks give no reliable onset.
+    block = _AUDIO_HZ // 100
+    power = np.mean(reference[:len(reference) // block * block].reshape(-1, block) ** 2, axis=1)
+    attacks = [i for i in range(5, len(power)) if abs(start + i / 100 - when) <= .1
+               and power[i] > max(1e-7, 10 * np.median(power[i - 5:i]), .01 * power[i:i + 3].max())]
+    if not attacks or attacks[-1] - attacks[0] > 3:
+        return {**report, "reason": "no distinct stem attack near requested time"}
+    report["onset_s"] = round(start + attacks[0] / 100, 4)
+    left = (attacks[0] - 4) * block
+    excerpt = reference[left:left + 14 * block]
+    actual = _audio_samples(source, start + video_start, length)
+    if len(excerpt) < 8 * block or len(actual) < len(excerpt) + 2 * block:
+        return {**report, "reason": "insufficient audio near cue"}
+    scores = _audio_scores(actual, excerpt)
+    if not np.isfinite(scores).all():
+        return {**report, "reason": "non-finite audio near cue"}
+    best = int(scores.argmax())
+    others = scores[np.abs(np.arange(scores.size) - best) > block // 2]
+    report["correlation"] = round(float(scores[best]), 4)
+    # The soundtrack can contain other stems. Never fail the export on a cue estimate.
+    if scores[best] < .65 or scores[best] - others.max() < .04:
+        return {**report, "reason": "weak or ambiguous match in exported audio"}
+    offset = best - left
+    report.update(status="shifted" if abs(offset) > _AUDIO_HZ / rate + .5 else "matched",
+                  offset_ms=offset * 1000 / _AUDIO_HZ,
+                  export_onset_s=round(report["onset_s"] + offset / _AUDIO_HZ, 4))
+    return report
+
+
 def audio_alignment(source: str, mix: Path, duration: float, rate: float, video_start: float) -> dict:
     """Compare the exported track with a finished mix, not sound cues with visual events."""
-    import subprocess
 
     report = {"status": "inconclusive", "offset_ms": None, "correlation": None,
               "matched_windows": 0, "sampled_windows": 0}
@@ -471,26 +543,15 @@ def audio_alignment(source: str, mix: Path, duration: float, rate: float, video_
             raise
         return {**report, "reason": "NumPy unavailable; use the managed Python for audio comparison"}
 
-    hz = 8000
+    hz = _AUDIO_HZ
     count = min(3, max(1, int(duration)))
     length = min(duration / count, 1.5)
 
-    def samples(file, start):
-        # Keep the stream's timestamp relative to the seek point, including a delayed track.
-        # Limit bandwidth to keep a fractional-sample AAC delay from hiding a match.
-        raw = subprocess.run([
-            os.getenv("HYPERFRAMES_FFMPEG_PATH") or "ffmpeg", "-nostdin", "-v", "error", "-xerror",
-            "-ss", f"{start:.6f}", "-i", str(file), "-map", "0:a:0", "-t", str(length),
-            "-af", f"aresample={hz}:first_pts=0:cutoff=0.65", "-ac", "1", "-f", "f32le", "pipe:1",
-        ], capture_output=True, check=True, timeout=10).stdout
-        return np.frombuffer(raw, dtype="<f4")
-
     # Compare a fixed central excerpt against all shifts up to ±375 ms.
-    # Normalise each candidate independently to tolerate gain changes and AAC encoding.
     matches = []
     for start in np.linspace(0, duration - length, count):
-        reference = samples(mix.resolve(), start)
-        actual = samples(source, start + video_start)
+        reference = _audio_samples(mix.resolve(), start, length)
+        actual = _audio_samples(source, start + video_start, length)
         n = min(reference.size, actual.size)
         if n < max(hz // 4, length * hz * .9):
             continue
@@ -499,11 +560,7 @@ def audio_alignment(source: str, mix: Path, duration: float, rate: float, video_
         energy = np.dot(excerpt, excerpt)
         if energy < len(excerpt) * 1e-8:
             continue
-        sums = np.cumsum(np.r_[0., actual[:n] ** 2], dtype=float)
-        energies = sums[len(excerpt):] - sums[:-len(excerpt)]
-        scores = np.correlate(actual[:n], excerpt, "valid") / np.sqrt(
-            energy * np.maximum(energies, len(excerpt) * 1e-8)
-        )
+        scores = _audio_scores(actual[:n], excerpt)
         best = int(scores.argmax())
         # Reject unrelated signals and ambiguous peaks (e.g. a sustained tone).
         others = scores[np.abs(np.arange(scores.size) - best) > hz * .003]
@@ -582,9 +639,14 @@ def inspect_video(path: Path, args) -> dict:
     frames = max(1, int(stream.get("nb_frames") or round(duration * rate)))
     windows = motion_windows(args.expect_motion, duration, rate, frames)
     samples = {round((frames - 1) * i / 4) for i in range(5)}
-    if len(args.review_at) > 12 or any(not 0 <= t <= duration for t in args.review_at):
+    cues = dict.fromkeys((float(t), Path(stem)) for t, stem in getattr(args, "audio_cue", []))
+    review = set(args.review_at).union(t for t, _ in cues)
+    if max(len(args.review_at), len(cues), len(review)) > 12 or any(not 0 <= t <= duration for t in review):
         raise ValueError("choose at most 12 review times within the video")
-    for t in args.review_at:
+    for _, stem in cues:
+        if not stem.is_file():
+            raise ValueError(f"missing audio cue stem: {stem}")
+    for t in review:
         center = min(frames - 1, round(t * rate))
         samples.update(range(max(0, center - 1), min(frames, center + 2)))
     samples = sorted(samples)
@@ -594,7 +656,7 @@ def inspect_video(path: Path, args) -> dict:
     mix = getattr(args, "reference_mix", None)
     if mix and not mix.is_file():
         raise ValueError(f"missing reference mix: {mix}")
-    if args.require_audio or mix:
+    if args.require_audio or mix or cues:
         if not audio:
             issues.append("missing required audio track")
         else:
@@ -606,13 +668,17 @@ def inspect_video(path: Path, args) -> dict:
             ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
             if decoded.returncode:
                 issues.append("could not decode required audio track")
-            elif mix:
-                video_start = float(stream.get("start_time", 0)) - float(info["format"].get("start_time", 0))
-                alignment = audio_alignment(source, mix, duration, rate, max(0., video_start))
-                extra["audio_alignment"] = alignment
-                if alignment["status"] == "shifted":
-                    issues.append("exported audio offset from reference mix exceeds one frame "
-                                  f"({alignment['offset_ms']:+g} ms)")
+            elif mix or cues:
+                video_start = max(0., float(stream.get("start_time", 0)) - float(info["format"].get("start_time", 0)))
+                if mix:
+                    alignment = audio_alignment(source, mix, duration, rate, video_start)
+                    extra["audio_alignment"] = alignment
+                    if alignment["status"] == "shifted":
+                        issues.append("exported audio offset from reference mix exceeds one frame "
+                                      f"({alignment['offset_ms']:+g} ms)")
+                if cues:
+                    extra["audio_cues"] = [audio_cue(source, stem, t, duration, rate, video_start)
+                                           for t, stem in cues]
     if args.steady_region:
         # Only test a region the author declares invariant. Sample every frame
         # at three bytes per frame so a brief cast between contact frames is visible.
@@ -676,7 +742,7 @@ def inspect_video(path: Path, args) -> dict:
                 else:
                     extra["warnings"] = ["little visible change across video samples; verify any intentional hold"]
     png = sheet.stdout
-    if args.review_at:
+    if review:
         # Frame index / average fps is not a timestamp for variable-frame-rate video.
         png = label_contact(png, samples, columns, rows, rate if not clock else None)
     with args.contact.open("xb") as output:
@@ -708,6 +774,9 @@ def main() -> int:
     parser.add_argument("--reference-mix", type=Path,
                         help="Compare audio timing with a finished mix. Positive ms = exported audio later. "
                              "Does not check visual cues.")
+    parser.add_argument("--audio-cue", nargs=2, action="append", default=[], metavar=("SECONDS", "STEM"),
+                        help="Compare a transient on a full-length isolated stem to exported audio and "
+                             "include adjacent frames for visual review. Up to 12 cues and review times.")
     mode.add_argument("--target", help="CSS selector for the moving element")
     mode.add_argument("--bars", help="CSS selector for proportional bars in data order")
     parser.add_argument("--values", nargs="+", type=float, help="Expected non-negative values in DOM order")
@@ -738,10 +807,13 @@ def main() -> int:
     if html and bool(args.video) != bool(args.contact):
         parser.error("use --video with --contact when checking both source and movie")
     if not args.contact and any((args.duration, args.fps, args.size, args.codec, args.silent,
-                                 args.steady_region, args.expect_motion, args.review_at, args.require_audio, args.reference_mix)):
+                                 args.steady_region, args.expect_motion, args.review_at, args.require_audio,
+                                 args.reference_mix, args.audio_cue)):
         parser.error("movie checks require --contact")
     if args.reference_mix and args.silent:
         parser.error("--reference-mix cannot be combined with --silent")
+    if args.audio_cue and args.silent:
+        parser.error("--audio-cue cannot be combined with --silent")
     if (args.sweep and not args.target) or ((args.axis or args.tracks) and not args.bars):
         parser.error("--sweep requires --target. Use --axis and --tracks only with --bars.")
     if args.stage is not None or args.phase:

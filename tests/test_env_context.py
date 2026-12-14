@@ -359,6 +359,7 @@ def test_prompt_renders_hyperframes_available_policy() -> None:
     assert "npx --yes" in out
     assert "5500 字符以内" not in out
     assert "按返回的 next_chunk_index 续写" in out
+    assert "先处理实际素材或写入工程" in out and "不预查环境和工具源码" in out
     assert "临时绘制或混音脚本属于内容制作" in out
     assert "修改软件项目时仍遵循工程规范" in out
     assert "只补缺项、异常或变更影响的部分" in out

@@ -100,7 +100,62 @@ def test_reference_is_optional_and_requires_a_real_file_and_an_audio_track(tmp_p
 
 def test_plain_python_still_checks_picture_and_audio_when_comparison_is_unavailable(tmp_path):
     movie, mix = encode(tmp_path)
-    row = inspect(movie, "plain", "--reference-mix", mix, python_args=("-I", "-S"))
+    row = inspect(movie, "plain", "--reference-mix", mix, "--audio-cue", "1", mix, python_args=("-I", "-S"))
     assert row["audio"] and row["motion"] and not row["issues"]
     assert row["audio_alignment"]["status"] == "inconclusive"
     assert "NumPy unavailable" in row["audio_alignment"]["reason"]
+    assert row["audio_cues"][0]["status"] == "inconclusive"
+
+
+BURST = "anoisesrc=r=48000:d=0.12:seed=31,adelay=1250,apad=whole_dur=4"
+
+
+@requires_numpy
+@pytest.mark.parametrize(("effect", "offset"), [
+    ("volume=0.6", 0),
+    ("adelay=120", 120),
+    ("atrim=start=0.12,asetpts=PTS-STARTPTS", -120),
+])
+def test_cue_locates_a_transient_on_the_export_clock_and_adds_visual_neighbours(tmp_path, effect, offset):
+    movie, stem = encode(tmp_path, BURST, effect=effect)
+    row = inspect(movie, "review", "--audio-cue", "1.25", stem, "--audio-cue", "1.250", stem)
+    cue, = row["audio_cues"]
+    assert cue["status"] == ("shifted" if offset else "matched")
+    assert cue["offset_ms"] == pytest.approx(offset, abs=1)
+    assert cue["onset_s"] == pytest.approx(1.25, abs=.01)
+    assert cue["export_onset_s"] == pytest.approx(1.25 + offset / 1000, abs=.011)
+    assert cue["correlation"] > .8
+    assert not row["issues"] and row["visual_review"] == "required"
+    assert {30, 31, 32}.issubset(row["contact_frames"])
+    plain = inspect(movie, "plain", "--review-at", "1.25")
+    assert "audio_cues" not in plain and row["contact_id"] == plain["contact_id"]
+
+
+@requires_numpy
+@pytest.mark.parametrize(("signal", "effect"), [
+    ("anullsrc=r=48000:d=4", "anull"),
+    ("sine=frequency=440:duration=4", "anull"),
+    (BURST, "volume=0"),
+])
+def test_unidentifiable_cue_neither_confirms_timing_nor_fails_export(tmp_path, signal, effect):
+    movie, stem = encode(tmp_path, signal, effect=effect)
+    row = inspect(movie, "uncertain", "--audio-cue", "1.25", stem)
+    cue, = row["audio_cues"]
+    assert not row["issues"] and cue["status"] == "inconclusive"
+    assert cue["reason"] and cue["offset_ms"] is None and cue["export_onset_s"] is None
+
+
+def test_audio_cue_requires_track_stem_and_bounded_shared_review_times(tmp_path):
+    movie, stem = encode(tmp_path, BURST)
+    silent = tmp_path / "silent.mp4"
+    subprocess.run([FFMPEG, "-v", "error", "-i", movie, "-an", "-c:v", "copy", silent], check=True, timeout=15)
+    cue = ["--audio-cue", "1.25", stem]
+    assert "missing required audio track" in inspect(silent, "no-sound", *cue, rc=1)["issues"]
+    assert "--silent" in inspect(movie, "conflict", *cue, "--silent", rc=2)
+    assert "missing" in inspect(movie, "absent", "--audio-cue", "1", tmp_path / "absent.wav", rc=2)
+    for t in ("nan", "-1", "4.1"):
+        inspect(movie, "invalid", "--audio-cue", t, stem, rc=2)
+    times = [arg for i in range(12) for arg in ("--review-at", str(i / 10))]
+    inspect(movie, "excess", *times, *cue, rc=2)
+    row = inspect(movie, "shared", *times, "--audio-cue", ".5", stem, "--audio-cue", "1", stem)
+    assert len(row["audio_cues"]) == 2
