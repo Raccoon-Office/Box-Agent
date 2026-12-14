@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -46,53 +47,108 @@ def build_execution_result_prompt(tools: Collection[str] | None = None) -> str:
     )
 
 
+# A pipeline such as ``pytest | tail`` exits zero although its tests failed.
+_FAILURE_SUMMARY = re.compile(
+    r"\b[1-9]\d* (?:failed|failures?|errors?)\b|\bFAIL(?:ED)?\b|^Traceback \(most recent call last\)", re.M,
+)
+
+
+def _json_report(content: str) -> dict[str, Any]:
+    try:
+        report = json.loads(content)
+    except (ValueError, RecursionError):
+        return {}
+    return report if isinstance(report, dict) else {}
+
+
 @dataclass
 class ExecutionReview:
     """Run-local record of required checks the agent itself reported as failed."""
 
     pending: dict[str, set[str]] = field(default_factory=dict)
     verified: set[str] = field(default_factory=set)
+    # Commands whose latest run failed, and those that passed again since the last edit.
+    failing: set[str] = field(default_factory=set)
+    recovered: set[str] = field(default_factory=set)
+    # Next line expected from a paged read of each output.
+    _read_to: dict[str, int] = field(default_factory=dict)
+
+    def _invalidate(self) -> None:
+        """A possible edit makes earlier inspections and passing reruns stale."""
+        self.verified.clear()
+        self._read_to.clear()
+        self.failing |= self.recovered
+        self.recovered.clear()
+
+    def _matching(self, paths: list[Any], workspace: str | None) -> set[str]:
+        refs = set().union(*self.pending.values())
+        return {
+            ref for path in paths if isinstance(path, str) and path for ref in refs
+            if path == ref or (workspace and Path(workspace) / ref == Path(workspace) / path)
+        }
 
     def observe(
         self, name: str, args: Mapping[str, Any], result: ToolResult,
         workspace: str | None, unchanged: bool,
     ) -> None:
-        """Only a subsequent successful inspection of the reported output counts."""
+        """Record inspections of reported outputs and reruns of failed commands."""
         if name in {"write_file", "edit_file", "append_file"}:
-            self.verified.clear()
-            return
-        if name in {"bash", "execute_code"}:
-            if not unchanged or not result.success:
-                self.verified.clear()
-                return
-            try:
-                report = json.loads(result.content)
-            except (ValueError, RecursionError):
-                return
-            if not isinstance(report, dict):
-                return
-            paths = [report.get("file") or report.get("path")]
-            if report.get("ok") is False or report.get("errors") or report.get("issues"):
-                if not paths[0]:
-                    self.verified.clear()
-                passed = False
-            else:
-                passed = report.get("ok") is True or report.get("status") == "valid"
+            self._invalidate()
+        elif name in {"bash", "execute_code"}:
+            self._observe_command(args, result, workspace, unchanged)
         elif name in {"read_file", "validate_table", "inspect_images"}:
-            paths = args.get("image_paths") or [args.get("path")]
-            meta = result.raw_output or {}
-            passed = result.success and not any(meta.get(k) for k in ("has_more", "partial", "truncated"))
-            if name == "read_file" and ((args.get("offset") or 1) != 1 or args.get("byte_offset")):
-                passed = False
-        else:
+            refs = self._matching(args.get("image_paths") or [args.get("path")], workspace)
+            meta = getattr(result, "raw_output", None) or {}
+            if not result.success:
+                self.verified -= refs
+            elif name == "read_file":
+                self._observe_read(refs, args, meta)
+            elif not any(meta.get(k) for k in ("has_more", "partial", "truncated")):
+                self.verified |= refs
+
+    def _observe_command(
+        self, args: Mapping[str, Any], result: ToolResult, workspace: str | None, unchanged: bool,
+    ) -> None:
+        content = getattr(result, "content", None) or ""
+        report = _json_report(content)
+        rejected = report.get("ok") is False or bool(report.get("errors") or report.get("issues"))
+        if not unchanged or not result.success:
+            self._invalidate()
+        command = " ".join(str(args.get("command") or args.get("code") or "").split())
+        if command:
+            output = f"{content}\n{getattr(result, 'error', None) or ''}"
+            if not result.success or rejected or _FAILURE_SUMMARY.search(output):
+                self.recovered.discard(command)
+                self.failing.add(command)
+            elif unchanged and command in self.failing and not args.get("run_in_background"):
+                self.failing.discard(command)
+                self.recovered.add(command)
+        if not unchanged or not result.success:
             return
-        refs = set().union(*self.pending.values())
-        for path in paths:
-            if not isinstance(path, str) or not path:
+        path = report.get("file") or report.get("path")
+        refs = self._matching([path], workspace)
+        if rejected:
+            if path:
+                self.verified -= refs
+            else:
+                self.verified.clear()
+        elif report.get("ok") is True or report.get("status") == "valid":
+            self.verified |= refs
+
+    def _observe_read(self, refs: set[str], args: Mapping[str, Any], meta: Mapping[str, Any]) -> None:
+        """Accept a complete read, including one continued page by page from the start."""
+        if args.get("byte_offset"):
+            return
+        offset = args.get("offset") or 1
+        for ref in refs:
+            if offset > self._read_to.get(ref, 1):
                 continue
-            for ref in refs:
-                if path == ref or (workspace and Path(workspace) / ref == Path(workspace) / path):
-                    (self.verified.add if passed else self.verified.discard)(ref)
+            if any(meta.get(k) for k in ("has_more", "partial", "truncated")):
+                following = meta.get("next_offset")
+                if isinstance(following, int):
+                    self._read_to[ref] = max(following, self._read_to.get(ref, 1))
+            else:
+                self.verified.add(ref)
 
     def review(self, arguments: dict[str, Any], result: ToolResult) -> ToolResult:
         checks = arguments.get("checks") or []
@@ -102,28 +158,40 @@ class ExecutionReview:
                 refs = {check["reference"]} if check.get("reference") else outputs
                 if refs:
                     original = self.pending.setdefault(check["name"], refs)
-                    self.verified.difference_update(original)
+                    self.verified -= original
+                    for ref in original:
+                        self._read_to.pop(ref, None)
+                    # Only a rerun after this report can answer it.
+                    self.recovered.clear()
         if arguments["outcome"] != "completed" or not self.pending:
             return result
         passed = {
             c["name"]: {c["reference"]} if c.get("reference") else outputs
             for c in checks if c["status"] == "passed" and not c.get("advisory")
         }
-        unresolved = [
-            name for name, refs in self.pending.items()
-            if not self.verified.intersection(refs, passed.get(name, set()))
-        ]
+        # One rerun answers one check, so passing tests cannot also clear a visual defect.
+        reruns = len(self.recovered)
+        unresolved = []
+        for name, refs in self.pending.items():
+            if self.verified.intersection(refs, passed.get(name, set())):
+                continue
+            if name in passed and reruns:
+                reruns -= 1
+                continue
+            unresolved.append(name)
         if unresolved:
             return ToolResult(success=False, error=(
                 f"Required check still unresolved: {unresolved[0]}. "
-                "Report partial with the failed check and known limitations for a usable draft, "
-                "or recheck the referenced output before reporting the same required check as passed. "
-                "Use a full read or inspection, or a separate successful validator returning JSON "
-                "with file and ok. Do not omit or relabel the check as advisory."
+                "Recheck after the last edit, then report the same required check as passed: rerun the "
+                "command that failed, unchanged and in the foreground, until it succeeds (one per check), "
+                "read or inspect the whole referenced output, or run a separate validator returning JSON "
+                "with file and ok. Otherwise report partial with the failed check and known limitations "
+                "for a usable draft. Do not omit or relabel the check as advisory."
             ))
         if result.success:
             self.pending.clear()
             self.verified.clear()
+            self.recovered.clear()
         return result
 
 

@@ -424,8 +424,7 @@ class ToolBudgetState:
         """Update post-deliverable QA/repair and external blocked-domain state."""
         self._ensure_workspace_baseline(workspace_dir)
         self.publication_drafts.observe(tool_name, arguments, result)
-        if self.execution_review.pending:
-            self.execution_review.observe(tool_name, arguments, result, workspace_dir, allow_render_check)
+        self.execution_review.observe(tool_name, arguments, result, workspace_dir, allow_render_check)
         domain, outcome = extract_blocked_external_domain(
             tool_name, arguments, result
         )
