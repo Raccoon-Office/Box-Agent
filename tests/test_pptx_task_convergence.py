@@ -270,3 +270,37 @@ def test_stopped_repair_with_missing_pptx_never_claims_a_delivered_draft(tmp_pat
     assert 'has not been produced' in report['next']
     assert 'html_to_editable_pptx.js' in report['next'] and 'report blocked' in report['next']
     assert 'the deliverable exists' not in report['next']
+
+
+@pytest.mark.parametrize("same_plan", [True, False])
+def test_finalizer_retains_failed_correction_only_for_the_current_plan(tmp_path, same_plan, design_case):
+    root, _, _, _ = design_case
+    assert scaffold(root).returncode == 0
+    deck_path = root / "deck.json"
+    deck = json.loads(deck_path.read_text())
+    (tmp_path / "qa").mkdir(exist_ok=True)
+    (tmp_path / "qa/design_delivery.json").write_text(json.dumps({
+        "status": "correction_failed", "terminal": True,
+        "plan_hash": deck["design_plan"]["plan_hash"] if same_plan else "old-plan",
+    }))
+    preload = tmp_path / "quality-ok.cjs"
+    preload.write_text(r"""
+const cp = require("child_process"), fs = require("fs"), original = cp.spawnSync;
+cp.spawnSync = function(command, args, options) {
+  if (args[0].endsWith("render_deck_html.js")) {
+    fs.writeFileSync(args[args.indexOf("--out")+1], "<html>deck</html>");
+  } else if (args.includes("--report")) {
+    fs.writeFileSync(args[args.indexOf("--report")+1], JSON.stringify({ok:true,issues:[],warnings:[]}));
+  } else return original.call(this,command,args,options);
+  return {status:0,stdout:"",stderr:""};
+};
+""")
+    result = _run("finalize_controlled_deck.js", str(deck_path), "--out", str(tmp_path / "deck.html"),
+                  env={**os.environ, "NODE_OPTIONS": f"--require={preload}"})
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout.strip().splitlines()[-1])
+    assert report["ok"] and (tmp_path / "deck.html").exists()
+    assert ("design_correction" in report["degraded_stages"]) is same_plan
+    if same_plan:
+        assert report["delivery_status"] == "degraded" and not report["correction_required"]
+        assert "partial" in report["next"]
