@@ -1,12 +1,55 @@
 ---
 name: data-analysis-workflow
-description: "分析 CSV 事件明细、留存与转化、时区和观察窗口，按导出结果核对分组及边界。也用于多 Sheet 与万行以上大表、扫描件、合同、图表的数据提取、清洗聚合和跨文件核验。"
+description: "跨表对账、关联去重、分组汇总与排名核验。分析 CSV 事件、留存与转化、时区和观察窗口。也用于多 Sheet 与万行以上大表、扫描件、合同、图表的数据提取、清洗和跨文件核验。"
 keywords: [数据分析, 表格分析, excel分析, 大文件, parquet, 流式读取, 数据清洗, 汇总统计, 透视表, 分组统计, 异常值, 留存率, 转化率, 观察窗口, 时区, cohort, retention, timezone, pdf解析, 扫描pdf, word分析, 合同分析, 发票提取, ppt提取, 图表提取, 表格识别, ocr, data analysis, large excel, chunked, document analysis]
 ---
 
 # Data Analysis Workflow
 
 End-to-end analysis workflow for spreadsheets (`.xlsx`, `.xls`, `.csv`), non-spreadsheet documents (`.pdf`, `.docx`, `.doc`, `.pptx`, `.ppt`), and data-bearing images/charts.
+
+## Verify claims during export
+
+Use the requested rules for the main result. Flag suspected source errors separately. Never shift valid timestamps or substitute inferred corrections without authorization. Schema checks alone cannot verify conclusions.
+
+- **Ranks and extremes**: reread the saved table, select the stated comparison set, then rank the claimed metric within it. Index by the unique group key. Before writing a claim, check amounts and rates separately. Report ties or apply the requested tie-break.
+
+```python
+def checked_rank(pool, metric, key, expected, *, ascending):
+    import pandas as pd
+    values = pool[metric]
+    if not values.index.is_unique or values.isna().any() or not pd.api.types.is_numeric_dtype(values):
+        raise ValueError("Require unique keys and a complete numeric metric")
+    ranks = values.rank(method="min", ascending=ascending)
+    actual = int(ranks.at[key])
+    if actual != expected:
+        raise ValueError(f"{key} has rank {actual} for {metric}, expected {expected}")
+    return int((ranks == actual).sum())  # number sharing this rank
+```
+
+- **Distinct IDs with an event in [start, end)**: verify the final saved counts **directly** against the original mixed log when the earliest start per ID defines the group. Run this as part of export, substituting real headers and event values:
+
+```sh
+python scripts/check_windows.py log.csv saved.csv --log account time action joined returned --counts period users returners --segment team team --cutoff ISO --hours H --zone AREA/CITY --group week
+```
+
+  - `--log` takes three source column names, then the start and target event values. `--counts` maps the three saved columns. Omit `--segment` unless comparing subgroups. Use day, week (Monday) or month. Keep timestamps with their original offsets.
+  - For separate inputs or another start rule, use `python scripts/check_windows.py starts.csv counts.csv --events events.csv` with the same time options. Supply one start per ID (`id,timestamp`), only target events (all occurrences, `id,timestamp`) and saved `group,eligible,matched` counts. Include `segment` in both starts and counts for subgroups. For individual membership see Step 3.
+  - On a mismatch, inspect the example IDs or groups against source rows before changing the calculation. Never adjust the saved result just to match a check. Recheck after changes. Compare the final prose to the reported local boundary, last observed eligible group and **all** excluded groups separately.
+- **Counts after filtering and deduplication**: reproduce each number in the final text with the exact predicates it names, including joins and date limits. Distinguish duplicate rows, distinct keys and keys whose inclusion changes if operation order changes. For first-row wins, pass a boolean mask on the original rows:
+
+```python
+def duplicate_scope(rows, key, eligible):
+    import pandas as pd
+    if not rows.index.is_unique or not rows.index.equals(eligible.index) or eligible.isna().any():
+        raise ValueError("Align the complete eligibility mask with the original rows")
+    if rows[key].isna().any() or not pd.api.types.is_bool_dtype(eligible):
+        raise ValueError("Require populated keys and a boolean eligibility mask")
+    repeated = rows.duplicated(key, keep="first")
+    dropped = rows.loc[repeated & eligible, key]
+    retained = rows.loc[~repeated & eligible, key]
+    return len(dropped), dropped.nunique(), dropped[~dropped.isin(retained)].nunique()
+```
 
 ## Skill Routing Boundary
 
