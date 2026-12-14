@@ -56,9 +56,11 @@
     const style = getComputedStyle(element);
     const right = Math.min(box.right - parseFloat(style.paddingRight) * scale, slide.right);
     // Font ascent boxes can extend above the CSS line box without clipping.
-    // Use layout overflow for capacity, not that harmless ascent difference.
+    // Use layout overflow for capacity, not that harmless ascent difference,
+    // which grows with the type: CJK fonts exceed a 1.3 line box by ~0.075em.
+    const ascentSlack = Math.max(12, parseFloat(style.fontSize) * 0.08);
     if (element.scrollWidth > element.clientWidth + 1
-      || element.scrollHeight > element.clientHeight + 12
+      || element.scrollHeight > element.clientHeight + ascentSlack
       || (parentElement && element.offsetHeight > parentElement.clientHeight + 12)) return false;
     return lines.every(line => line.left >= slide.left - scale * 2
       && line.right <= right + scale
@@ -85,7 +87,10 @@
     if (!context || width <= 0 || !Number.isFinite(preferred)) return;
     context.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
     const text = element.textContent.replace(/\s+/g, " ").trim();
-    const spacing = parseFloat(style.letterSpacing) || 0;
+    // A native heading may render with wider tracking after font substitution.
+    // Fit it without relying on the browser's negative letter spacing.
+    const tracking = parseFloat(style.letterSpacing) || 0;
+    const spacing = element.dataset.deckTextFit === "heading" ? Math.max(0, tracking) : tracking;
     const measured = context.measureText(text).width + spacing * Math.max(0, Array.from(text).length - 1);
     const singleLine = preferred * width / Math.max(1, measured) * 0.98;
     let size = preferred;

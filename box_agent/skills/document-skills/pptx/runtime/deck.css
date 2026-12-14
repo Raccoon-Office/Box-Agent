@@ -3034,6 +3034,11 @@ body[data-deck-theme="block-frame"] .layout-cause-tree .cause-problem { border-c
   display: flex;
   flex-direction: column;
   justify-content: center;
+  color: var(--deck-text);
+}
+
+/* Inverse ink needs the dark image wash behind it; without an image the copy sits on the page. */
+.layout-image-full-bleed.has-background .image-full-bleed-copy {
   color: var(--deck-inverse);
 }
 
@@ -9003,11 +9008,12 @@ body[data-deck-theme-id="consulting-navy"] .cards-count-3 .content-card:where(:n
 body[data-deck-theme-id="consulting-navy"] .layout-chart-data .slide-header:where(:not(.expressive-slide, .expressive-slide *)) {
   padding: 22px 28px;
   border: 0;
-  background: #173B63;
+  background: var(--deck-primary);
+  --deck-heading-ink: var(--deck-primary-fill-text);
 }
 
 body[data-deck-theme-id="consulting-navy"] .layout-chart-data .slide-header :is(.eyebrow, h2, .header-note):where(:not(.expressive-slide, .expressive-slide *)) {
-  color: #FFFFFF;
+  color: var(--deck-heading-ink);
 }
 
 body[data-deck-theme-id="consulting-navy"] .layout-chart-data .chart-body:where(:not(.expressive-slide, .expressive-slide *)) {

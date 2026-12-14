@@ -90,12 +90,39 @@ async def test_cancelled_sandbox_preparation_terminates_child() -> None:
 
 
 @pytest.mark.asyncio
+async def test_kernel_starts_keep_their_own_python_when_sharing_a_sandbox(tmp_path, monkeypatch):
+    # Stop just before process creation so the two paths need not be installed.
+    class LaunchObserved(Exception):
+        pass
+
+    async def capture(manager, **kwargs):
+        await asyncio.sleep(0)
+        raise LaunchObserved(manager.kernel_spec.argv)
+
+    monkeypatch.setattr(jupyter_tool, "_start_sandbox_kernel", capture)
+    monkeypatch.setattr("box_agent.tools.bash_windows_job.WindowsCommandJob", lambda: None)
+    base = tmp_path / "shared"
+    legacy = base / "kernelspec" / "box-agent-sandbox" / "kernel.json"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text("another process is writing this file")
+
+    async def observe(name):
+        env = SandboxEnvironment(base_dir=base, python_path=tmp_path / name / "python")
+        session = JupyterKernelSession(name, tmp_path / name, env)
+        with pytest.raises(LaunchObserved) as observed:
+            await session.start()
+        assert observed.value.args[0] == env.get_kernel_spec()["argv"]
+
+    await asyncio.gather(observe("one"), observe("two"))
+    assert legacy.read_text() == "another process is writing this file"
+
+
+@pytest.mark.asyncio
 async def test_kernel_readiness_does_not_block_host_event_loop(tmp_path, monkeypatch):
     import jupyter_client
     from types import SimpleNamespace
     from unittest.mock import Mock
     from box_agent.tools import bash_windows_job
-    from jupyter_client.kernelspec import KernelSpec
     heartbeat = threading.Event()
     class Client:
         def start_channels(self):
@@ -109,8 +136,8 @@ async def test_kernel_readiness_does_not_block_host_event_loop(tmp_path, monkeyp
         def client(self):
             return Client()
     class Environment:
-        def get_kernel_spec_dir(self):
-            return tmp_path
+        def get_kernel_spec(self):
+            return {"argv": [sys.executable]}
         def _subprocess_env(self, **kwargs):
             return {}
     monkeypatch.setattr(jupyter_client, "KernelManager", Manager)
@@ -118,7 +145,6 @@ async def test_kernel_readiness_does_not_block_host_event_loop(tmp_path, monkeyp
     monkeypatch.setattr(jupyter_tool, "assign_pid_to_job", lambda pid: None)
     monkeypatch.setattr(jupyter_tool.os, "getpgid", lambda pid: pid, raising=False)
     monkeypatch.setattr(jupyter_tool.os, "getpgrp", lambda: 999, raising=False)
-    monkeypatch.setattr(KernelSpec, "from_resource_dir", lambda _: object())
     monkeypatch.setattr(JupyterKernelSession, "_patch_provisioner_factory", staticmethod(lambda: None))
     session = JupyterKernelSession("s", tmp_path, Environment())
     monkeypatch.setattr(session, "execute", lambda *args: ("", [], None))

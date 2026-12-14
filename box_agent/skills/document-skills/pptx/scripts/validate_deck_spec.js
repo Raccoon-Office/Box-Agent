@@ -12,6 +12,7 @@ const {
   validateAndNormalizeDeck,
 } = require("./deck_spec_core.js");
 const { resolveSourceCopy } = require("./source_copy_core.js");
+const { missingOutlineNumbers } = require("./validate_deck_truth.js");
 const { getVisualCollectionContract } = require("../layouts/registry.js");
 const {
   analyzeOutlineLayoutIntent,
@@ -266,6 +267,7 @@ function validateOutlineBinding(deckPath, deck) {
     ? resolveSourceCopy(value, source.source_text)
     : null;
   const coveredOutlinePages = new Set();
+  const numericGaps = [];
   const splitRangesByPage = new Map();
   deckSlides.forEach((slide, index) => {
     const expectedPage = Number.isInteger(slide && slide.source_outline_page)
@@ -334,12 +336,18 @@ function validateOutlineBinding(deckPath, deck) {
         semantic.allowed_layout_ids.join(", ")
       );
     }
+    const layout = getLayout(slide.layout_id);
     if (!deck.design_plan?.layout_hints_only) issues.push(...validateOutlineVisualCardinality(
       slide,
       effectiveOutlineSlide,
       basePath,
-      getLayout(slide.layout_id)
+      layout
     ));
+    if (outline.source_mode === "user_provided" && Array.isArray(effectiveOutlineSlide.bullets)
+        && layout?.contentShape?.some(shape => ["chart", "table", "dashboard"].includes(shape))) {
+      const missing = missingOutlineNumbers(slide, effectiveOutlineSlide.bullets);
+      if (missing.length) numericGaps.push({ slide: index + 1, outlinePage: expectedPage, missing });
+    }
     const rawPropText = collectText(slide.props).join(" ");
     const propText = normalizeBindingText(rawPropText);
     const expectedTitle = normalizeBindingText(outlineSlide.title);
@@ -401,6 +409,7 @@ function validateOutlineBinding(deckPath, deck) {
     outline: outlinePath,
     source_mode: typeof outline.source_mode === "string" ? outline.source_mode : null,
     page_count: outlineSlides.length,
+    numericGaps,
     issues,
   };
 }
@@ -413,6 +422,9 @@ function main() {
   const structuralIssues = [...result.issues];
   const outlineBinding = validateOutlineBinding(deckPath, result.normalized);
   result.issues.push(...outlineBinding.issues);
+  for (const gap of outlineBinding.numericGaps || []) {
+    result.warnings.push(`Slide ${gap.slide}: check figures from outline page ${gap.outlinePage} not found on this slide: ${gap.missing.join(", ")}`);
+  }
   const designContract = designContractResolution(result.normalized);
   const report = {
     ok: result.ok && outlineBinding.ok && designContract.ok,
