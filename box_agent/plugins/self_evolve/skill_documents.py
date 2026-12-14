@@ -207,29 +207,42 @@ class UserSkillLoader:
 
     async def avalidate_references(self, names, **kwargs):
         native = await self.source.avalidate_references(names, **kwargs)
+        settings = self.settings()
+        if not (settings.learn or settings.use_experience):
+            return native
         return await run_session_io(self._with_documents, native)
 
 
-async def bind_documents(resources, documents, settings) -> UserSkillLoader | None:
-    native_runtime = resources.state.get("skill_runtime")
+async def bind_documents(resources, documents, settings, *, agent=None) -> UserSkillLoader | None:
+    """Bind at session construction or on the first opted-in turn of an existing session."""
+    native_runtime = agent.skill_runtime if agent is not None else resources.state.get("skill_runtime")
     source = native_runtime.loader if native_runtime is not None else resources.skill_loader
     if source is None:
         return
     loader = UserSkillLoader(source, documents, settings)
     await run_session_io(loader.refresh)
-    tools = []
-    for tool in resources.tools:
+
+    def bind_tool(tool):
         if isinstance(tool, (GetSkillTool, ListSkillsTool)):
             tool = copy(tool)
             tool.skill_loader = loader
-        tools.append(tool)
-    resources.tools = tools
+        return tool
+
+    if agent is None:
+        resources.tools = [bind_tool(tool) for tool in resources.tools]
+    else:
+        # The host's tools and loader may be shared by unrelated ACP sessions.
+        for name, tool in agent.tools.items():
+            if isinstance(tool, (GetSkillTool, ListSkillsTool)):
+                agent.tools[name] = bind_tool(tool)
     resources.skill_loader = resources.state["skill_loader"] = loader
     if native_runtime is not None:
         runtime = copy(native_runtime)
         runtime.loader = loader
         runtime.session_log = resources.context.host.session_log
         resources.state["skill_runtime"] = runtime
+        if agent is not None:
+            agent.skill_runtime = runtime
         projection = resources.state.get("session_projection")
         if projection is not None:
             await runtime.arestore_records(projection.skills)

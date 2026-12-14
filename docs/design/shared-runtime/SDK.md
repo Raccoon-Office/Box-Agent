@@ -31,6 +31,19 @@ async with handle:
 
 取消单个 `handle.result()` 等待者不取消运行；显式使用 `cancel()` 或 `aclose()` 结束运行。提前退出流式消费应关闭迭代器或使用 handle 的上下文管理器。
 
+## Skill 自进化开关
+
+在默认的 `await AgentSession.open(config=config)` 会话中，`AgentClient.start()` 和 `AgentClient.run()` 均支持在提交用户输入时传入本轮设置。
+
+```python
+result = await client.run(RunRequest(
+    "run-3", "session-1", "使用原始 Skill 完成任务并学习",
+    metadata={"self_evolve": {"learn": True, "use_experience": False}},
+))
+```
+
+`learn` 控制是否从本轮轨迹学习，`use_experience` 控制是否使用已发布的 Skill 经验。两项均为布尔值。未传的字段各自继承 `config.plugins["self_evolve"]` 中的默认值，显式覆盖只对本次请求生效。完整配置与原生事件流示例见[自进化插件说明](../../../box_agent/plugins/self_evolve/README.md)。
+
 ## 终止与错误
 
 `status` 和 `stop_reason` 保留旧映射。新增只读派生字段 `termination_kind` 随 `to_dict()` 输出：

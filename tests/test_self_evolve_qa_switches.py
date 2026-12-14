@@ -17,8 +17,8 @@ from box_agent.plugins.self_evolve import __main__ as cli
 from box_agent.plugins.self_evolve.records import LocalRecords
 from box_agent.plugins.self_evolve.runtime import ExperienceRuntime
 from box_agent.plugins.self_evolve.skill_documents import BEGIN, body_revision, render_document, source_parts
-from box_agent.plugins.self_evolve.tests.support import fact, observation
-from box_agent.plugins.self_evolve.tests.test_self_evolve_skill_delivery import LearningProvider, config_at
+from tests.self_evolve_test_support import fact, observation
+from tests.test_self_evolve_skill_delivery import LearningProvider, config_at
 from box_agent.session_context import HostBindings, SessionOptions
 from box_agent.session_log import SessionLog
 from box_agent.tools.skill_tool import GetSkillTool

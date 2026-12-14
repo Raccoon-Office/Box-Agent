@@ -73,6 +73,20 @@ def test_cmd_config_set_bootstraps_and_updates_raw_yaml(
     assert data["api_key"] == "sk-new-key"
 
 
+def test_config_exposes_self_evolve_switches_and_rejects_invalid_updates(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "config.yaml"
+    _write_config(path)
+    monkeypatch.setattr(cli.Config, "find_config_file", lambda _name: path)
+    key = "plugins.self_evolve.learn"
+    assert cli.cmd_config(set_pair=(key, "true")) == 0
+    capsys.readouterr()
+    assert cli.cmd_config(get_key="plugins.self_evolve", json_output=True) == 0
+    assert json.loads(capsys.readouterr().out)["value"] == {"learn": True, "use_experience": False}
+    before = path.read_bytes()
+    assert cli.cmd_config(set_pair=(key, "invalid")) == 1
+    assert path.read_bytes() == before
+
+
 def test_cmd_config_set_updates_nested_tool_limit(tmp_path: Path, monkeypatch) -> None:
     config_path = tmp_path / "config.yaml"
     _write_config(config_path)
