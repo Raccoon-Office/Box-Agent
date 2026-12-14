@@ -439,3 +439,19 @@ def test_unmapped_groups_show_window_totals_without_passing_the_export(tmp_path)
         assert (report["eligible"], report["matched"], report["excluded"]) == (2, 1, 1)
         assert report["saved_row_totals"] == {"eligible": n + 1, "matched": 1}
         assert run("--segment", "team", "team").returncode == (n != 1)
+
+
+def test_saved_brief_checks_the_claimed_amount_against_the_matching_export_row():
+    _, skill = _load_skill()
+    assert "简报" in skill.description
+    example = re.search(r"```python\n(def check_displayed\(.*?\n)```", skill.content, re.S)
+    assert example
+    scope = {}
+    exec(example[1], scope)
+    check = scope["check_displayed"]
+    check("1,234.57", "1234565", factor="0.001", places=2)
+    check("0.00", 0, factor=100, places=2)
+    with pytest.raises(ValueError, match="1234.57"):
+        check("12,345.65", "1234565", factor="0.001", places=2)
+    with pytest.raises(ValueError):
+        check("1,23.45", 12345, factor="0.01", places=2)

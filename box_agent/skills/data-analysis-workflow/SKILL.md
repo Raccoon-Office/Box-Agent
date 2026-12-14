@@ -1,6 +1,6 @@
 ---
 name: data-analysis-workflow
-description: "跨表对账、关联去重、分组汇总与排名核验。分析 CSV 事件、留存与转化、时区和观察窗口。也用于多 Sheet 与万行以上大表、扫描件、合同、图表的数据提取、清洗和跨文件核验。"
+description: "跨表对账、关联去重、分组汇总与排名核验。交付表格和简报时，按分组键核对成稿数值与单位，失败后修正并重验。分析 CSV 事件、留存与转化、时区和观察窗口。也用于多 Sheet 与万行以上大表、扫描件、合同、图表的数据提取、清洗和跨文件核验。"
 keywords: [数据分析, 表格分析, excel分析, 大文件, parquet, 流式读取, 数据清洗, 汇总统计, 透视表, 分组统计, 异常值, 留存率, 转化率, 观察窗口, 时区, cohort, retention, timezone, pdf解析, 扫描pdf, word分析, 合同分析, 发票提取, ppt提取, 图表提取, 表格识别, ocr, data analysis, large excel, chunked, document analysis]
 ---
 
@@ -11,6 +11,20 @@ End-to-end analysis workflow for spreadsheets (`.xlsx`, `.xls`, `.csv`), non-spr
 ## Verify claims during export
 
 Use the requested rules for the main result. Flag suspected source errors separately. Never shift valid timestamps or substitute inferred corrections without authorization. Schema checks alone cannot verify conclusions.
+
+- **Tables and written summaries**: reread both saved files after the last edit. Select the exact row by key, then extract the corresponding numeric token from the claim about that key and metric. Derive the expected value from the saved row with the declared unit conversion. Fail on a missing, ambiguous or unequal value. Printing a boolean or finding the same number elsewhere cannot establish agreement. For decimal displays with comma grouping and half-up rounding:
+
+```python
+def check_displayed(token, source_value, *, factor, places):
+    from decimal import Decimal, ROUND_HALF_UP
+    import re
+    if not re.fullmatch(r"[+-]?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?", token):
+        raise ValueError("Extract one numeric display value")
+    scaled = Decimal(str(source_value)) * Decimal(str(factor))
+    expected = scaled.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+    if Decimal(token.replace(",", "")) != expected:
+        raise ValueError(f"Saved claim {token} differs from expected {expected}")
+```
 
 - **Ranks and extremes**: reread the saved table, select the stated comparison set, then rank the claimed metric within it. Index by the unique group key. Before writing a claim, check amounts and rates separately. Report ties or apply the requested tie-break.
 
