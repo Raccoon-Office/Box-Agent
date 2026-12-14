@@ -27,11 +27,6 @@ def prepare_tools(
         from ..local_tool_exposure import V2_DISCOVERABLE_LOCAL_NAMES
         from ..browser_intent import _BROWSER_CONTEXT_TOOLS
         candidates_by_name = {tool.name: tool for tool in offered}
-        # A fresh session cannot discover background controls before it owns a handle.
-        bash = candidates_by_name.get("bash")
-        if tool_exposure._scope_parent is None and not getattr(bash, "background_controls_ready", False):
-            candidates_by_name.pop("bash_output", None)
-            candidates_by_name.pop("bash_kill", None)
         tool_exposure._stable_candidates = candidates_by_name
         if not tool_exposure._deferred_mcp and tool_exposure._scope_parent is None:
             groups = {}

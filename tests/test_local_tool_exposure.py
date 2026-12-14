@@ -1,6 +1,5 @@
 """Direct and discoverable local tools read their original state owners."""
 
-import json
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -84,28 +83,31 @@ def test_original_skill_tool_hints_follow_method_requirements_not_skill_name(tmp
     assert visible(agent) == frozenset({"tool_search", *expected})
 
 
-def test_background_shell_tools_are_offered_from_first_request_in_stable_order(tmp_path, monkeypatch):
+@pytest.mark.parametrize("version", [1, 2])
+def test_background_shell_tools_are_offered_from_first_request_in_stable_order(tmp_path, monkeypatch, version):
     monkeypatch.setattr(BackgroundShellManager, "_shells", {})
     tools = [
         BashTool(workspace_dir=str(tmp_path), process_owner_id="mine"),
         BashOutputTool(process_owner_id="mine"), BashKillTool(process_owner_id="mine"),
     ]
-    agent = Agent(llm_client=object(), system_prompt="test", tools=tools, workspace_dir=str(tmp_path))
-    first = agent.mcp_tool_exposure.prepare_tools(list(agent.tools.values()))
-    assert {"bash", "bash_output", "bash_kill"} <= first.offered_names
+    agent = Agent(llm_client=object(), system_prompt="test", tools=tools,
+                  workspace_dir=str(tmp_path), tool_interface_version=version)
+    engine = DefaultToolEngine(tools=agent.tools, tool_exposure=agent.mcp_tool_exposure)
+    first = engine.prepare_tools()
+    assert {"bash", "bash_output", "bash_kill"} <= first.targets.keys()
 
     shell = BackgroundShell("shell-1", "command", SimpleNamespace(), 0.0, owner_id="mine")
     shell.status = "completed"
     shell.add_output("unread result")
     BackgroundShellManager.add(shell)
-    assert agent.mcp_tool_exposure.prepare_tools(list(agent.tools.values())).tools == first.tools
+    assert engine.prepare_tools().definitions == first.definitions
     BackgroundShellManager._remove(shell.bash_id)
-    assert agent.mcp_tool_exposure.prepare_tools(list(agent.tools.values())).tools == first.tools
+    assert engine.prepare_tools().definitions == first.definitions
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner", [None, "my-session"])
-async def test_v2_delivers_background_controls_only_after_own_background_start(tmp_path, owner):
+async def test_v2_background_controls_remain_native_across_process_lifecycle(tmp_path, owner):
     bash = BashTool(workspace_dir=str(tmp_path), process_owner_id=owner)
     controls = ["bash_output", "bash_kill"]
     agent = Agent(llm_client=object(), system_prompt="test", workspace_dir=str(tmp_path),
@@ -118,30 +120,32 @@ async def test_v2_delivers_background_controls_only_after_own_background_start(t
         assert other.success
         assert (await bash.execute(command="echo foreground")).success
         first = engine.prepare_tools()
-        assert first.targets.keys().isdisjoint(controls)
+        assert set(controls) <= first.targets.keys()
         assert manager.pending_bootstrap_descriptions() == ()
-        search = await agent.tools["tool_search"].invoke({"tool_names": controls})
-        assert not json.loads(search.content)["activated"]
+        for name in controls:
+            assert first.validate_call(name) is None
+            missing = await first.targets[name].invoke({"bash_id": "missing"})
+            assert not missing.success and "Shell not found" in missing.error
+            if owner is not None:
+                foreign = await first.targets[name].invoke({"bash_id": other.bash_id})
+                assert not foreign.success and "Shell not found" in foreign.error
 
         started = await bash.execute(command="echo buffered", run_in_background=True)
         assert started.success
         try:
             assert engine.prepare_tools().definitions == first.definitions
-            descriptions = manager.pending_bootstrap_descriptions()
-            assert {json.loads(text)["name"] for text in descriptions} == set(controls)
-            manager.ack_bootstrap_descriptions(descriptions)
             assert manager.pending_bootstrap_descriptions() == ()
             prepared = engine.prepare_tools()
-            assert set(prepared.routed_targets) == set(controls)
+            assert set(controls) <= prepared.targets.keys()
+            assert prepared.routed_targets.keys().isdisjoint(controls)
             assert prepared.definitions == first.definitions
-            if owner is not None:
-                # ACP can bind a fresh tool instance to a retained runtime process.
-                rebound = BashTool(workspace_dir=str(tmp_path), process_owner_id=owner)
-                assert rebound.background_controls_ready
+            for name in controls:
+                assert (await prepared.targets[name].invoke({"bash_id": started.bash_id})).success
         finally:
-            await BackgroundShellManager.terminate(started.bash_id, owner)
+            await bash.cleanup_background_processes()
     finally:
         await peer.cleanup_background_processes()
+    assert engine.prepare_tools().definitions == first.definitions
 
 
 @pytest.mark.parametrize("heading", ["## Deferred MCP tools", "## Discoverable tools"])
