@@ -21,7 +21,6 @@ import shutil
 import subprocess
 import sys
 import threading
-from _thread import LockType
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
@@ -2101,45 +2100,6 @@ async def _run_session_turn(session: AgentSession, **overrides: Any) -> str:
         return result.final_content
 
 
-def _wait_for_escape(stop: threading.Event, stdin_lock: LockType) -> bool:
-    """Poll for Esc while leaving stdin available to interactive prompts."""
-    try:
-        if platform.system() == "Windows":
-            import msvcrt
-
-            def read_escape() -> bool:
-                return msvcrt.kbhit() and msvcrt.getch() == b"\x1b"
-        else:
-            import select
-            import termios
-            import tty
-
-            fd = sys.stdin.fileno()
-
-            def read_escape() -> bool:
-                old_settings = termios.tcgetattr(fd)
-                try:
-                    # Keep keys typed between polls and restore mode before unlocking.
-                    tty.setcbreak(fd, termios.TCSANOW)
-                    ready, _, _ = select.select([fd], [], [], 0)
-                    return bool(ready) and os.read(fd, 1) == b"\x1b"
-                finally:
-                    termios.tcsetattr(fd, termios.TCSANOW, old_settings)
-
-        while not stop.is_set():
-            if stdin_lock.acquire(blocking=False):
-                try:
-                    if read_escape():
-                        return True
-                finally:
-                    stdin_lock.release()
-            stop.wait(0.05)
-    except Exception:
-        # Stdin can be redirected or unavailable in this session.
-        return False
-    return False
-
-
 async def run_agent(
     workspace_dir: Path,
     task: str | None = None,
@@ -2439,10 +2399,9 @@ async def run_agent(
                 _save_cli_goal()
 
             # Wire CLI permission negotiator (parity with ACP in-band negotiation)
-            stdin_lock = threading.Lock()
             if grant_store is not None and not non_interactive:
                 from box_agent.cli_permissions import CLIPermissionNegotiator
-                agent.set_permission_negotiator(CLIPermissionNegotiator(grant_store, stdin_lock))
+                agent.set_permission_negotiator(CLIPermissionNegotiator(grant_store))
 
             # Wire memory extractor
             if memory_extractor:
@@ -2925,12 +2884,49 @@ async def run_agent(
                     agent_session.cancelled = False
 
                     esc_listener_stop = threading.Event()
-                    esc_cancelled = threading.Event()
+                    esc_cancelled = [False]
 
-                    def esc_key_listener() -> None:
-                        if _wait_for_escape(esc_listener_stop, stdin_lock):
-                            print(f"\n{Colors.BRIGHT_YELLOW}⏹️  Esc pressed, cancelling...{Colors.RESET}")
-                            esc_cancelled.set()
+                    def esc_key_listener():
+                        """Listen for Esc key in a separate thread."""
+                        if platform.system() == "Windows":
+                            try:
+                                import msvcrt
+
+                                while not esc_listener_stop.is_set():
+                                    if msvcrt.kbhit():
+                                        char = msvcrt.getch()
+                                        if char == b"\x1b":  # Esc
+                                            print(f"\n{Colors.BRIGHT_YELLOW}⏹️  Esc pressed, cancelling...{Colors.RESET}")
+                                            esc_cancelled[0] = True
+                                            break
+                                    esc_listener_stop.wait(0.05)
+                            except Exception:
+                                pass
+                            return
+
+                        # Unix/macOS
+                        try:
+                            import select
+                            import termios
+                            import tty
+
+                            fd = sys.stdin.fileno()
+                            old_settings = termios.tcgetattr(fd)
+
+                            try:
+                                tty.setcbreak(fd)
+                                while not esc_listener_stop.is_set():
+                                    rlist, _, _ = select.select([sys.stdin], [], [], 0.05)
+                                    if rlist:
+                                        char = sys.stdin.read(1)
+                                        if char == "\x1b":  # Esc
+                                            print(f"\n{Colors.BRIGHT_YELLOW}⏹️  Esc pressed, cancelling...{Colors.RESET}")
+                                            esc_cancelled[0] = True
+                                            break
+                            finally:
+                                termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+                        except Exception:
+                            pass
 
                     esc_thread = threading.Thread(target=esc_key_listener, daemon=True)
                     esc_thread.start()
@@ -2954,7 +2950,7 @@ async def run_agent(
                                 agent_session.force_plan_start = False
 
                                 while not agent_task.done():
-                                    if esc_cancelled.is_set() and agent_session.run_handle.is_active:
+                                    if esc_cancelled[0] and agent_session.run_handle.is_active:
                                         await agent_session.run_handle.cancel()
                                     await asyncio.sleep(0.1)
 
