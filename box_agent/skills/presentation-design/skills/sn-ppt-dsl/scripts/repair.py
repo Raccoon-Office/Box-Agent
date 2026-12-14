@@ -23,14 +23,18 @@ class RepairLimitError(ValueError):
         ledger = load_ledger(pptx)
         super().__init__(exhausted_message(pptx, page, ledger))
         issue = ledger["issues"].get(str(page), {})
-        exhausted = _out_of_repairs(ledger, page)
+        next_action = "record_fix_with_issue_kind_then_critical_or_partial"
+        if issue.get("status") == "awaiting_review":
+            next_action = "inspect_pending_pages"
+        elif _out_of_repairs(ledger, page):
+            next_action = "deliver_partial"
         self.details = {
             "code": "repair_limit", "page": page, "deliverable": str(pptx),
             "published_sources": built_sources(pptx, [page])["pages"],
             "attempts_used": len(issue.get("attempts", [])), "max_attempts": MAX_ATTEMPTS,
             "issue_kind": issue.get("issue_kind", "unspecified"),
             "critical_used": bool(ledger.get("critical_repair")),
-            "next_action": "deliver_partial" if exhausted else "record_fix_with_issue_kind_then_critical_or_partial",
+            "next_action": next_action,
         }
 
 
@@ -78,7 +82,11 @@ def _out_of_repairs(ledger, page):
 
 
 def exhausted_message(pptx, page, ledger=None):
-    if _out_of_repairs(ledger or load_ledger(pptx), page):
+    ledger = ledger or load_ledger(pptx)
+    if ledger["issues"].get(str(page), {}).get("status") == "awaiting_review":
+        return (f"第 {page} 页的返修已构建，先 preview 并核对当前成品，按实际结果登记 pass 或 fix。"
+                "不要重复构建或另建目录重试。")
+    if _out_of_repairs(ledger, page):
         return (f"第 {page} 页仍有待修问题，普通返修与集中纠错均已用尽。"
                 "保留当前成品，标明未解决的页码和问题，按 partial 交付可用内容。"
                 "不要重复构建或将该页登记为 pass。")

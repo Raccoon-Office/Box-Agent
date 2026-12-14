@@ -104,7 +104,11 @@ export function chartSpec(node, pptx, pageLabels = new Set(), pageBackground) {
     const grid = child(axis, 'chartGridLine');
     if (label?.attrs.fontSize) options[prefix + 'LabelFontSize'] = num(label.attrs.fontSize);
     if (label?.attrs.color) options[prefix + 'LabelColor'] = color(label.attrs.color).color;
-    if (label?.attrs.format) options[prefix === 'catAxis' ? 'catLabelFormatCode' : 'valLabelFormatCode'] = label.attrs.format;
+    if (label?.attrs.format) {
+      options[prefix === 'catAxis' ? 'catLabelFormatCode' : 'valLabelFormatCode'] = label.attrs.format;
+      // PptxGenJS formats the series cache and the displayed axis separately.
+      if (prefix === 'valAxis') options.valAxisLabelFormatCode = label.attrs.format;
+    }
     for (const key of ['min', 'max']) if (axis.attrs[key] !== undefined) {
       if (prefix !== 'valAxis') fail(axis, '分类轴不支持数值 min/max');
       options[prefix + (key === 'min' ? 'MinVal' : 'MaxVal')] = num(axis.attrs[key]);

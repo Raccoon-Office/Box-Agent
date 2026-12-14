@@ -95,6 +95,19 @@ def period_rows(detail, date_col, start, end, *, date_script, excel_epoch=None, 
     return detail.loc[groups.pop("inside")].copy(), groups
 ```
 
+For totals and per-record amounts in a brief, use the source column's documented scale and the denominator of the reported group. Use the specified rounding rule if it differs. Treat an empty group as undefined.
+
+```python
+from decimal import Decimal, ROUND_HALF_UP
+
+
+def report_amount(total, *, units_per_major, count=1, places=2):
+    if units_per_major <= 0 or count <= 0 or int(count) != count:
+        raise ValueError("Supply a positive unit scale and record count")
+    amount = Decimal(str(total)) / (Decimal(str(units_per_major)) * int(count))
+    return amount.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+```
+
 - **Numeric / percentage / unit normalization**:
   ```python
   # Strip currency/unit commas or '%' before numeric conversion

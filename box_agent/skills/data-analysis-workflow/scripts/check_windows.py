@@ -1,6 +1,7 @@
 """Audit an elapsed-time cohort using source rows and the actual membership export."""
 
 import argparse
+from collections import Counter
 import csv
 from datetime import datetime, timedelta, timezone
 import json
@@ -32,6 +33,7 @@ def audit(source, exported, *, cutoff, hours, zone, group="day", inclusive=True)
         raise ValueError("supply source rows and a nonnegative window")
     target = ZoneInfo(zone)
     boundary = instant(cutoff).astimezone(timezone.utc) - timedelta(hours=hours)
+    groups = Counter()
     issues, eligible, total = [], 0, 0
     for key in sorted(rows.keys() | observed.keys()):
         reason = None
@@ -41,15 +43,17 @@ def audit(source, exported, *, cutoff, hours, zone, group="day", inclusive=True)
             utc = instant(rows[key]["timestamp"]).astimezone(timezone.utc)
             inside = utc <= boundary if inclusive else utc < boundary
             eligible += inside
-            if inside != (key in observed):
-                reason = "missing" if inside else "outside window"
-            elif inside:
+            if inside:
                 local = utc.astimezone(target)
-                actual = instant(observed[key]["local"])
                 day = local.date()
                 if group == "week":
                     day -= timedelta(days=day.weekday())
                 label = day.isoformat()[:7] if group == "month" else day.isoformat()
+                groups[label] += 1
+            if inside != (key in observed):
+                reason = "missing" if inside else "outside window"
+            elif inside:
+                actual = instant(observed[key]["local"])
                 if actual.astimezone(timezone.utc) != utc or actual.utcoffset() != local.utcoffset():
                     reason = "changed instant or wrong timezone"
                 elif observed[key]["group"] != label:
@@ -58,7 +62,10 @@ def audit(source, exported, *, cutoff, hours, zone, group="day", inclusive=True)
             total += 1
             if len(issues) < 10:
                 issues.append({"id": key, "issue": reason})
+    last = max(groups, default=None)
     return {"ok": total == 0, "eligible": eligible, "exported": len(observed),
+            "boundary_local": boundary.astimezone(target).isoformat(), "inclusive": inclusive,
+            "last_eligible_group": {"group": last, "count": groups[last]} if last else None,
             "last_start_utc": boundary.isoformat(), "errors": total, "examples": issues}
 
 

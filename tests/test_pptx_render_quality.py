@@ -244,3 +244,44 @@ console.log(JSON.stringify({missing:r.correctionNext(bad,true,stop,{pptxPending:
         scoped = pre.index('Only if the correction is unavailable or fails')
         hand_off = pre.index('outcome partial')
         assert succeeds < scoped < hand_off
+
+
+@pytest.mark.parametrize("primary", ["#173B63", "#F1EE2E"])
+def test_chart_heading_uses_ink_for_its_own_surface(tmp_path, primary):
+    contract = js(tmp_path, r"""
+const c = require(process.argv[2] + '/scripts/design_contract_core.js');
+console.log(JSON.stringify(c.frozenPaletteContract(null, {
+  background: '#F4F7FA', text: '#14212D', primary: process.argv[3],
+  accent: '#BE7135', secondary: '#406379', accent_usage: 'sparse'
+}, 'sales outlook', [])));
+""", primary)
+    path, deck = render_case(tmp_path, ["chart-data-v1", "table-data-v1"], "consulting-navy")
+    deck["design_contract"] = contract
+    data = probe(render(tmp_path, path, deck))["editor"]
+    assert data["componentContrast"]["failures"] == []
+    assert data["paletteCompliance"]["failures"] == []
+
+
+def test_tight_heading_still_fits_when_native_font_ignores_negative_tracking(tmp_path):
+    result = js(tmp_path, r"""
+const root = process.argv[2], host = require(root + '/scripts/playwright_host.js');
+host.ensurePlaywrightBrowsersPath();
+const { chromium } = host.loadPlaywright();
+(async () => {
+  const browser = await chromium.launch(host.chromiumLaunchOptions(chromium, { headless: true }).options);
+  try {
+    const page = await browser.newPage();
+    await page.setContent('<style>h2{font:64px monospace;width:700px;letter-spacing:-6px}' +
+      'h2[data-deck-fit-applied]{font-size:var(--deck-fit-font-size)}</style>' +
+      '<section class="slide"><h2 data-deck-text-fit="heading">Annual growth report</h2></section>');
+    await page.addScriptTag({ path: root + '/runtime/text-fit.js' });
+    console.log(JSON.stringify(await page.evaluate(async () => {
+      await window.__deckTextReady;
+      const heading = document.querySelector('h2');
+      heading.style.letterSpacing = 'normal';
+      return {lines: window.__deckTextFit.textLines(heading).length, title: heading.textContent};
+    })));
+  } finally { await browser.close(); }
+})();
+""")
+    assert result == {"lines": 1, "title": "Annual growth report"}
