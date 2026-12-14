@@ -12,7 +12,7 @@ from box_agent.plugins.self_evolve.models import EvidenceRejected, Scope
 from box_agent.plugins.self_evolve.prompts import OPERATION_CONSOLIDATION_PROMPT
 from box_agent.plugins.self_evolve.records import LocalRecords
 from box_agent.plugins.self_evolve.store import ExperienceStore
-from box_agent.plugins.self_evolve.tests.support import fact, observation
+from tests.self_evolve_test_support import fact, observation
 from box_agent.schema import LLMResponse
 
 

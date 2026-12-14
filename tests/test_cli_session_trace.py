@@ -114,6 +114,31 @@ def read_records(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
+@pytest.mark.parametrize("flags, expected", [
+    ([], (False, True)),
+    (["--learn"], (True, True)),
+    (["--learn", "--no-use-experience"], (True, False)),
+    (["--no-learn", "--no-use-experience"], (False, False)),
+])
+def test_cli_task_overrides_only_explicit_experience_switches(cli_trace_setup, monkeypatch, capsys, flags, expected):
+    workspace, _ = cli_trace_setup
+    config = cli.Config.from_yaml(None)
+    settings = {"learn": False, "use_experience": True}
+    config.plugins["self_evolve"] = dict(settings)
+    monkeypatch.setattr(cli.Config, "_ensure_user_config", cli.Config.get_default_config_path)
+    monkeypatch.setattr(sys, "argv", [
+        "box-agent", "--workspace", str(workspace), "--task", "echo ping", "--no-sandbox",
+        "--no-verify-api", "--no-goal-autopilot", "--json", *flags,
+    ])
+    assert cli.main() == 0
+    output = capsys.readouterr().out
+    summary = json.loads(output[output.rfind("\n{") + 1:])
+    assert summary["self_evolve"] == {"learn": expected[0], "use_experience": expected[1]}
+    assert config.plugins["self_evolve"] == settings
+    logs = list(cli.default_session_root().rglob("*.jsonl"))
+    assert any('"experience/subjects"' in path.read_text() for path in logs) == expected[0]
+
+
 async def run_task(workspace, **kwargs):
     return await cli.run_agent(
         workspace, task="echo ping", sandbox_mode=False, verify_api=False,
@@ -577,7 +602,8 @@ async def test_cli_task_writes_native_lifecycle_llm_and_tool_records(cli_trace_s
 
 
 @pytest.mark.asyncio
-async def test_cli_interactive_turns_share_file_but_not_turn_ids(cli_trace_setup, monkeypatch):
+@pytest.mark.parametrize("learn", [False, True])
+async def test_cli_interactive_turns_share_file_but_not_turn_ids(cli_trace_setup, monkeypatch, learn):
     workspace, trace_dir = cli_trace_setup
     inputs = iter(["/help", "first message", "/clear", "second message", "/exit"])
 
@@ -590,7 +616,10 @@ async def test_cli_interactive_turns_share_file_but_not_turn_ids(cli_trace_setup
             return next(inputs)
 
     monkeypatch.setattr(cli, "PromptSession", Prompts)
-    assert await cli.run_agent(workspace, sandbox_mode=False, verify_api=False) == 0
+    assert await cli.run_agent(workspace, sandbox_mode=False, verify_api=False, learn=learn) == 0
+    owners = [row for path in cli.default_session_root().rglob("*.jsonl")
+              for row in read_records(path) if row["type"] == "experience/subjects"]
+    assert len(owners) == (2 if learn else 0)
     files = list(trace_dir.glob("*.jsonl"))
     assert len(files) == 1
     records = read_records(files[0])

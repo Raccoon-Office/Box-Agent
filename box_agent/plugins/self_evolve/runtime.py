@@ -89,14 +89,18 @@ class ExperienceRuntime:
         if not self._main_session:
             return
         resources = self.resources
+        runtime = resources.state.get("skill_runtime")
+        self.source_loader = runtime.loader if runtime is not None else resources.skill_loader
+        # ACP can override either default on the very first prompt, including
+        # opting out of a configured learning session before it touches storage.
+        if not self.enabled() or self.context.options.profile == "acp":
+            return
         if self.qa_settings().learn:
             if self.context.host.session_log is None:
                 await self._create_log()
             # Keep management operations available before the first submission.
             # Only a learning QA can start recovery, publication and the worker.
             await self._open_storage(resources.llm_client)
-        runtime = resources.state.get("skill_runtime")
-        self.source_loader = runtime.loader if runtime is not None else resources.skill_loader
         self.skill_loader = await bind_documents(resources, self.documents, self.qa_settings)
 
     async def _create_log(self) -> SessionLog:
@@ -151,6 +155,10 @@ class ExperienceRuntime:
             await self._stop_learning()
         previous = self._qa_config
         self._qa_config = settings
+        if self.enabled() and self.source_loader is not None and self.skill_loader is None:
+            self.skill_loader = await bind_documents(
+                self.resources, self.documents, self.qa_settings, agent=agent,
+            )
         if self.qa_settings().learn:
             log = agent.session_log
             if log is None:
