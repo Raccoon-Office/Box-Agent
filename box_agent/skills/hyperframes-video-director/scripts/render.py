@@ -1,9 +1,9 @@
 """Plugin usage: render.py PROJECT --scene scene.json --video final.mp4 --contact review.png
-Render a trusted drawing or omit --scene for HTML. Add --mix FILE or --silent.
-Optional: --expect-motion START END, --review-at SEC, --audio-cue SEC FULL_LENGTH_STEM.
-For denser visual review add --contact-samples N (5-48) to the same command.
-Inspect the contact sheet and stdout JSON. --report NEW.json saves the same checks.
-Use --check-only for missing checks or --reuse-video MP4 for a new mix.
+Render a trusted drawing with the sound declared in its events and audio.
+The contact sheet shows every sound event, or only --review-at SEC when given.
+Omit --scene for HTML. --mix FILE replaces the sound and --silent removes it.
+Optional: --expect-motion START END. Inspect the contact sheet and stdout JSON.
+Use --reuse-video MP4 after a sound-only change, --check-only for missing checks.
 """
 
 import argparse
@@ -15,6 +15,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
+sys.dont_write_bytecode = True
+REVIEW_EVENTS = 6
 
 
 def render(args, target):
@@ -74,6 +77,31 @@ def mux(picture, mix, target, fps):
     ], check=True)
 
 
+def scene_mix(args, scene, folder):
+    """Mix the scene's sounds on the same clock the drawing reads through event(id)."""
+    from soundtrack import assemble
+
+    ffmpeg = os.getenv("HYPERFRAMES_FFMPEG_PATH") or "ffmpeg"
+    film = dict(scene, duration=scene["frames"] / scene["fps"], seed=1301)
+    return assemble(film, args.project, folder, ffmpeg, media=args.project)
+
+
+def event_reviews(scene):
+    """Pick the events whose frames should appear in the contact sheet."""
+    times = []
+    for event in sorted(scene["events"], key=lambda item: item["time"]):
+        # Adjacent frames are included for each time, so close hits share a view.
+        if event.get("review", "sound" in event) and (not times or event["time"] - times[-1] > 2 / scene["fps"]):
+            times.append(event["time"])
+    if len(times) > REVIEW_EVENTS:
+        step = (len(times) - 1) / (REVIEW_EVENTS - 1)
+        kept = [times[round(i * step)] for i in range(REVIEW_EVENTS)]
+        print(f"Contact sheet shows {REVIEW_EVENTS} of {len(times)} events. Use --review-at for others.",
+              file=sys.stderr)
+        return kept
+    return times
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, allow_abbrev=False,
@@ -87,8 +115,7 @@ def main() -> int:
   --reference-mix FILE        Check audio timing against a full mix on --check-only
   --codec NAME                Expected video codec
 
-Example: render.py film --scene scene.json --mix film/mix.wav --video final.mp4
-         --contact review.png --expect-motion 0 2 --review-at 1
+Example: render.py film --scene scene.json --video final.mp4 --contact review.png
 Read the JSON issues and inspect the exported contact sheet. Recheck only
 missing evidence or changed content. Audio alignment does not verify visual cues.""",
     )
@@ -97,7 +124,7 @@ missing evidence or changed content. Audio alignment does not verify visual cues
     inputs.add_argument("--source", type=Path, help="Final editable HTML (defaults to the project index)")
     inputs.add_argument("--scene", help="Project-relative draw.py scene JSON for a trusted drawing")
     parser.add_argument("--mix", type=Path, help="Replace all audio with a finished full-length mix")
-    parser.add_argument("--reuse-video", type=Path, help="Reuse unchanged picture for a new --mix")
+    parser.add_argument("--reuse-video", type=Path, help="Reuse unchanged picture with the new scene sound or --mix")
     parser.add_argument("--video", type=Path, required=True)
     parser.add_argument("--contact", type=Path, required=True)
     parser.add_argument("--report", type=Path, help="Also save the checker JSON without another probe")
@@ -118,8 +145,8 @@ missing evidence or changed content. Audio alignment does not verify visual cues
         parser.error("Choose a new PNG for the contact sheet")
     if args.render_log and (args.check_only or args.reuse_video or args.render_log.suffix.lower() != ".log"):
         parser.error("--render-log needs a new .log path and an actual render")
-    if args.reuse_video and not args.mix:
-        parser.error("Provide --mix with --reuse-video")
+    if args.reuse_video and (args.check_only or not (args.mix or args.scene)):
+        parser.error("--reuse-video needs --mix or a scene with sound, and an actual export")
     if args.mix and any(c.split("=", 1)[0] == "--reference-mix" for c in checks):
         parser.error("--mix already supplies the reference mix")
     if args.mix and (not args.mix.is_file() or args.check_only or '--silent' in checks):
@@ -139,6 +166,7 @@ missing evidence or changed content. Audio alignment does not verify visual cues
     if not source.is_file() or (args.scene and not source.resolve().is_relative_to(args.project)):
         parser.error(f"Missing project source: {source}")
     video = args.video.resolve()
+    sound = False
     try:
         if args.scene:
             # Use declared expectations, never measurements from the output under test.
@@ -151,6 +179,16 @@ missing evidence or changed content. Audio alignment does not verify visual cues
                 args.size = [scene["width"], scene["height"]]
             if args.duration is None:
                 args.duration = scene["duration"]
+            sound = not args.mix and "--silent" not in checks and bool(
+                scene["audio"] or any("sound" in event for event in scene["events"]))
+            # A custom checker may implement only the original contract.
+            if args.checker is None and not any(c.split("=", 1)[0] == "--review-at" for c in checks):
+                for moment in event_reviews(scene):
+                    checks.extend(["--review-at", str(moment)])
+            if sound:
+                checks.append("--require-audio")
+            elif args.reuse_video and not args.mix:
+                parser.error("--reuse-video needs --mix or sound in the scene")
         if not args.fps or args.fps <= 0:
             parser.error("Provide positive --fps or declare fps in the scene")
         if args.size is not None:
@@ -169,17 +207,21 @@ missing evidence or changed content. Audio alignment does not verify visual cues
                 parser.error("Choose a new MP4 for the export")
             video.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=args.project) as tmp:
+                # Mix first: a bad sound should not cost a full render.
+                mix = scene_mix(args, scene, Path(tmp)) if sound else args.mix
                 picture = args.reuse_video or Path(tmp) / "picture.mp4"
                 if not args.reuse_video:
                     render(args, picture)
                 with tempfile.TemporaryDirectory(dir=video.parent) as stage:
                     output = Path(stage) / "export.mp4"
-                    if args.mix:
-                        mux(picture, args.mix, output, args.fps)
-                        checks.append("--require-audio")
-                        # A custom checker may implement only the original audio contract.
-                        if args.checker is None:
-                            checks.extend(["--reference-mix", str(args.mix)])
+                    if mix:
+                        mux(picture, mix, output, args.fps)
+                        # Scene sound already shares the scene clock. Align only supplied mixes.
+                        if args.mix:
+                            checks.append("--require-audio")
+                            # A custom checker may implement only the original audio contract.
+                            if args.checker is None:
+                                checks.extend(["--reference-mix", str(args.mix)])
                     else:
                         # draw.py writes inside the project. Stage on the destination volume.
                         shutil.move(str(picture), output)

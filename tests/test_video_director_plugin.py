@@ -48,7 +48,7 @@ async def test_video_request_discovers_the_installed_director_and_its_tools(plug
     assert str(root / "scripts/render.py") in director.content
     assert str(root / "scripts/draw.py") in director.content
     assert "--scene scene.json" in director.content
-    assert "contact_id" in director.content and "audio_alignment" in director.content
+    assert '"events"' in director.content and "event(" in director.content
     for file in ("scripts/produce.py", "scripts/render.py", "scripts/motion.py", "scripts/scene_spec.py",
                  "assets/examples/race/lib/kemmel.js", "assets/vendor/LICENSE-three.txt"):
         assert (root / file).is_file(), file
@@ -66,7 +66,10 @@ async def test_first_video_steps_do_not_prompt_for_a_library_of_extra_reads(plug
     body = director.content
     assert body.index("film/scene.json") < body.replace("\\", "/").index("references/")
     assert "timeline.json" in body and "inspect_images" in body
-    assert "--audio-cue" in body and "inconclusive" in body
+    # Measurements for a specific doubt stay out of the default path.
+    finish = (plugin.get_skill(DIRECTOR).skill_path.parent / "references/finish.md").read_text(encoding="utf-8")
+    for option in ("--audio-cue", "audio_alignment", "--expect-motion", "contact_id"):
+        assert option in finish and option not in body
     for name in ("assembly", "three", "recording", "motion", "finish", "package"):
         assert str(plugin.get_skill(DIRECTOR).skill_path.parent / f"references/{name}.md") in body
 
@@ -84,7 +87,7 @@ async def test_installed_video_commands_show_usage_before_implementation(plugin)
     scripts = root / "scripts"
     shutil.copyfile(SKILLS / "browser-use/scripts/check_motion.py", scripts / "check_motion.py")
     read = ReadTool(str(root))
-    for name, option in (("draw", "--frames"), ("render", "--mix"), ("check_motion", "--audio-cue"),
+    for name, option in (("draw", "--frames"), ("render", "--reuse-video"), ("check_motion", "--audio-cue"),
                          ("produce", "--out"), ("motion", "--scene"), ("three", "--review"),
                          ("package", "--include")):
         path = scripts / f"{name}.py"
@@ -183,3 +186,33 @@ def test_package_rejects_missing_scene_dependencies_and_linked_tracks(plugin, tm
     except OSError:
         pytest.skip("file symlinks unavailable")
     assert subprocess.run(cmd, timeout=15).returncode
+
+
+def test_scene_archive_includes_declared_sound_files(plugin, tmp_path):
+    root = plugin.get_skill(DIRECTOR).skill_path.parent
+    (tmp_path / "media").mkdir()
+    (tmp_path / "media/music.wav").write_bytes(b"music")
+    (tmp_path / "film.js").write_text("() => () => {}")
+    (tmp_path / "scene.json").write_text('{"script":"film.js","audio":[{"file":"media/music.wav"}],'
+                                         '"events":[{"id":"hit","time":1,"sound":"hit"}]}')
+    command = [sys.executable, root / "scripts/package.py", tmp_path, "--scene", "scene.json", "--list"]
+    listed = subprocess.run(command, capture_output=True, text=True, check=True, timeout=15).stdout.split()
+    assert listed == ["film.js", "media/music.wav", "scene.json"]
+    (tmp_path / "media/music.wav").unlink()
+    assert subprocess.run(command, capture_output=True, timeout=15).returncode
+
+
+@pytest.mark.parametrize("sound, message", [
+    ('"audio":[{"file":"a.wav","start":2}]', "start"),
+    ('"events":[{"id":"a","time":4,"sound":"hit"}]', "time"),
+    ('"events":[{"id":"a","time":1,"sound":"boom"}]', "bell"),
+    ('"events":[{"id":"a","time":1},{"id":"a","time":2}]', "id"),
+])
+def test_scene_sound_mistakes_are_reported_instead_of_ignored(tmp_path, monkeypatch, sound, message):
+    monkeypatch.syspath_prepend(str(SKILLS / DIRECTOR / "scripts"))
+    from scene_spec import scene_settings
+
+    scene = tmp_path / "scene.json"
+    scene.write_text('{"script":"film.js","duration":4,%s}' % sound)
+    with pytest.raises(ValueError, match=message):
+        scene_settings(scene)

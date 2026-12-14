@@ -73,6 +73,8 @@ def collect(root, include, *, timelines=(), scene_dir=None, scene_file=None, aud
                 raise ValueError(f'{name} 的 images 应为对象')
             for image in images.values():
                 add(image, IMAGES)
+            for track in entries(data, 'audio'):
+                add(track.get('file'), AUDIO.keys() | VIDEO.keys())
 
     def cut(data):
         if not isinstance(data, dict) or not entries(data, 'shots'):

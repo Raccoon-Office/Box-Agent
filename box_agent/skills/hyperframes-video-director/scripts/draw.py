@@ -23,7 +23,7 @@ from three import open_browser
 
 HTML = '<meta charset="utf-8"><link rel="icon" href="data:,"><canvas></canvas>'
 POLICY = "default-src 'none'; script-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'"
-BOOT = """async ({width, height, fps, duration, options, urls}) => {
+BOOT = """async ({width, height, fps, duration, options, events, urls}) => {
   const canvas = document.querySelector('canvas');
   canvas.width = width;
   canvas.height = height;
@@ -38,9 +38,14 @@ BOOT = """async ({width, height, fps, duration, options, urls}) => {
     catch { throw Error('图片解码失败 ' + key); }
     images[key] = image;
   }));
+  const event = id => {
+    const found = events.find(e => e.id === id);
+    if (!found) throw Error('events 中没有 ' + id);
+    return found.time;
+  };
   const init = (await import('/scene.js')).default;
   if (typeof init !== 'function') throw Error('脚本应为单个初始化函数表达式');
-  const draw = await init({canvas,images,width,height,fps,duration,options});
+  const draw = await init({canvas,images,width,height,fps,duration,options,event});
   if (typeof draw !== 'function') throw Error('初始化函数应返回逐帧绘图函数');
   await document.fonts.ready;
   let ctx;

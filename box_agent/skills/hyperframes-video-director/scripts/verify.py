@@ -251,10 +251,10 @@ def check(movie,timeline,out):
     with (out/'review.json').open('x',encoding='utf-8') as report:
         json.dump(data,report,indent=2,ensure_ascii=False)
     print(out/'review.json',data['status'],count,'frames',sheet_count,'sheets',warnings[:5])
-    if low or edit['reviewNotes']:
-        print('回看低变化区间（秒）',low[:8],*edit['reviewNotes'])
-    if any(d['activePairs'] for d in details):
-        print('低变化段仍有局部像素变化，请按 lowChangeDetails 及画面内容复看，不能直接判为静止')
+    # Small moving subjects are normal. The full measurements stay in review.json.
+    still=[d['seconds'] for d in details if d['activePairs']*2<d['pairs']]
+    if still or edit['reviewNotes']:
+        print('几乎静止的区间（秒），确认是否有意停留',still[:8],*edit['reviewNotes'])
     if problems:
         raise ValueError('，'.join(problems))
 

@@ -4,7 +4,7 @@
 
 从任务目录运行，输入均相对工程根目录 film，路径用 /，含空格加引号。--out 新建 ZIP、列清单并回读校验。仅预览清单时用 --list 替换 --out 和文件名。
 
-独立绘制用 --scene 指定场景，自动收集其脚本、图片和字体，忽略旧时间线。--include 补上实际使用的源文件和分轨。
+独立绘制用 --scene 指定场景，自动收集其脚本、图片、字体和 audio 中的音频，忽略旧时间线。内置音效由配置重建，无需附文件。自写脚本、外部混音和分轨用 --include 补上。
 
 ```sh
 "$BOX_AGENT_PYTHON" scripts/package.py film --scene scene.json --include make_audio.py mix.wav accent.wav README.md --out film-source.zip

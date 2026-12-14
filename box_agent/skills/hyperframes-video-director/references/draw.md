@@ -11,30 +11,31 @@
 ```json
 {
   "width": 1280, "height": 720, "fps": 30, "duration": 2,
-  "script": "film.js", "images": {}, "options": {"impact": 0.8}
+  "script": "film.js", "images": {}, "options": {"ripples": [0, 0.12, 0.24]},
+  "events": [{"id": "impact", "time": 0.8, "sound": "hit", "hz": 90, "db": -8}]
 }
 ```
 
 `film.js`
 
 ```js
-async ({canvas, images, width, height, fps, duration, options}) => {
+async ({canvas, images, width, height, fps, duration, options, event}) => {
   const c = canvas.getContext("2d", {willReadFrequently: true});
-  const x = width * 0.5, water = height * 0.65;
+  const x = width * 0.5, water = height * 0.65, impact = event("impact");
   return (t, frame) => {
     c.fillStyle = "#051b2c";
     c.fillRect(0, 0, width, height);
     c.fillStyle = "#0f4456";
     c.fillRect(0, water, width, height - water);
-    const dt = t - options.impact;
+    const dt = t - impact;
     if (dt < 0) {
-      const y = 52 + (water - 82) * (t / options.impact) ** 2;
+      const y = 52 + (water - 82) * (t / impact) ** 2;
       c.fillStyle = "#fac174";
       c.beginPath();
       c.arc(x, y, 30, 0, Math.PI * 2);
       c.fill();
     }
-    for (const delay of [0, 0.12, 0.24]) {
+    for (const delay of options.ripples) {
       const age = dt - delay;
       if (age < 0 || age >= 1) continue;
       c.strokeStyle = "rgba(255,213,156," + (1 - age) + ")";
@@ -49,6 +50,7 @@ async ({canvas, images, width, height, fps, duration, options}) => {
 
 - 脚本写一个异步函数表达式，返回绘制指定时刻的函数。不要写 import、export 或自行启动播放循环。画布尺寸已设定。回调取时间 t 和从零开始的帧号 frame，满足 t = frame / fps。异步绘制要先等待画面完成再返回。
 - 预览会直接跳到指定帧。使用固定随机种子、解析轨迹或预先计算的状态，从时间推算全部位置。不要依赖上一帧留下的颜色、浏览器时钟或未固定的随机数。每帧完整绘制，输出 MP4 时铺满不透明背景。
+- `event("id")` 返回 events 中的秒数，导出时的音效使用同一时刻，改一处即可。options 放其他自定参数。audio 与 sound 的写法见导演入口。draw.py 输出的片段无声，带声音的整片用 render.py。
 - 可在 images 里写 `{"sky":"media/sky.jpg","boat":"media/boat.png"}`。函数拿到的 images.sky 和 images.boat 是已解码的浏览器图片对象。支持工程内的静态 PNG、JPEG、WebP。先确认图层边缘、光位和透视一致。需要真实转向、人体姿态或复杂空间遮挡时，选择实拍、逐姿绘制或 [三维镜头](three.md)。
 - WebGL2 建议使用 `canvas.getContext("webgl2", {preserveDrawingBuffer:true, alpha:false})`。检查上下文、着色器编译和程序链接是否成功。主画布只使用一种绘制方式。混合二维文字与 WebGL 时，在独立画布完成其中一层再合成。硬件绘制不可用时可显式追加 `--software` 测试软件渲染。
 - 只运行自己编写或已经核验的代码。浏览器离线，仅加载声明的本地素材。禁止从远端取脚本、使用生视频模型、把代码直接嵌进 JSON 或将未知来源的脚本自动执行。所有相对路径均从 film 目录算起。

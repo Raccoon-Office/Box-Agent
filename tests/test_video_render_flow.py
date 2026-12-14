@@ -171,3 +171,76 @@ def test_export_report_reuses_probe_and_keeps_visual_and_failure_checks(tmp_path
     failed = tmp_path / 'failed.json'
     command(tmp_path, 'bad', '--report', failed, '--codec', 'vp9', success=False)
     assert 'unexpected codec' in json.loads(failed.read_text())[0]['issues']
+
+
+def sound_project(root, sound, time=0.5):
+    """Flash the picture at the same named event that plays the sound."""
+    project(root)
+    (root / 'shot.json').write_text(json.dumps({
+        'script': 'scene.js', 'width': 320, 'height': 180, 'duration': 1, 'fps': 12,
+        'events': [{'id': 'hit', 'time': time, 'sound': 'hit', 'hz': 200}], **sound}))
+    (root / 'scene.js').write_text("""({canvas, event}) => {
+        const ctx = canvas.getContext('2d'), hit = event('hit');
+        return t => { ctx.fillStyle = t < hit ? '#000' : '#fff'; ctx.fillRect(0, 0, 320, 180); };
+    }""")
+
+
+def first_sound(movie):
+    raw = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', movie, '-f', 's16le', '-ac', '1',
+                                   '-ar', '48000', '-'])
+    samples = memoryview(raw).cast('h')
+    level = max(map(abs, samples))
+    return next(i for i, value in enumerate(samples) if abs(value) > level / 5) / 48000
+
+
+def export(root, name, *extra, success=True):
+    report = root / f'{name}.json'
+    movie = command(root, name, '--report', report, *extra, success=success)
+    return movie, json.loads(report.read_text())[0] if report.exists() else None
+
+
+def test_scene_event_drives_both_picture_and_sound(tmp_path):
+    from PIL import Image
+
+    sound_project(tmp_path, {})
+    movie, row = export(tmp_path, 'film')
+    assert not row['issues'] and row['audio_stream']['codec_name'] == 'aac'
+    assert abs(first_sound(movie) - 0.5) < 0.03
+    # The contact sheet brackets the sound: black before the event, white from it.
+    frames = row['contact_frames']
+    assert {5, 6, 7} <= set(frames) and 'audio_alignment' not in row
+    with Image.open(tmp_path / 'film.png') as sheet:
+        columns, cell = row['contact_columns'], (sheet.width // row['contact_columns'], 202)
+        def brightness(frame):
+            at = frames.index(frame)
+            return sheet.convert('L').getpixel((at % columns * cell[0] + 160, at // columns * cell[1] + 90))
+        assert brightness(5) < 40 and brightness(6) > 200
+
+    # A sound-only change keeps the picture stream and the first film.
+    (tmp_path / 'scene.js').write_text("async () => {throw Error('unexpected render')}")
+    wav = mix(tmp_path)
+    (tmp_path / 'shot.json').write_text((tmp_path / 'shot.json').read_text()[:-1]
+                                        + ', "audio": [{"file": "mix.wav", "db": -30}]}')
+    second, row = export(tmp_path, 'louder', '--reuse-video', movie)
+    assert wav.is_file() and not row['issues'] and video_hash(second) == video_hash(movie)
+    silent = command(tmp_path, 'nothing', '--reuse-video', movie, '--silent', success=False)
+    assert not silent.exists()
+
+
+def test_scene_sound_can_be_replaced_or_removed(tmp_path):
+    sound_project(tmp_path, {})
+    _, row = export(tmp_path, 'silent', '--silent')
+    assert not row['audio'] and not row['issues']
+    _, row = export(tmp_path, 'mixed', '--mix', mix(tmp_path))
+    assert 'audio_alignment' in row and not row['issues']
+    _, row = export(tmp_path, 'chosen', '--review-at', '0.25')
+    assert {2, 3, 4} <= set(row['contact_frames']) and 7 not in row['contact_frames']
+
+
+def test_missing_sound_file_fails_before_drawing_and_names_the_file(tmp_path):
+    sound_project(tmp_path, {'audio': [{'file': 'media/none.wav'}]})
+    result = subprocess.run([PYTHON, SCRIPTS / 'render.py', tmp_path, '--scene', 'shot.json',
+                             '--video', tmp_path / 'a.mp4', '--contact', tmp_path / 'a.png'],
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode and 'media/none.wav' in result.stderr and 'picture.mp4' not in result.stderr
+    assert not (tmp_path / 'a.mp4').exists()
