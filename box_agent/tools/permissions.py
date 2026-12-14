@@ -434,7 +434,8 @@ class PermissionEngine:
             if operation == "write":
                 if error := versions.check_write(resolved):
                     return PermissionDecision(allowed=False, reason=error)
-            elif tool_name != "input_resource" and self._grant_store.has_attachment_file_grant(resolved):
+            # Python records versions at the actual kernel open, not during preflight.
+            elif tool_name not in {"input_resource", "execute_code"} and self._grant_store.has_attachment_file_grant(resolved):
                 versions.observe(resolved)
 
         if operation == "write" and self._builtin_skills_dir:

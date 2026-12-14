@@ -1300,3 +1300,126 @@ async def test_direct_invocation_preserves_ordinary_exception_payloads(after_app
         assert result.error == "Tool execution failed: ValueError: broken fixture"
         assert result.raw_output == {"type": "tool_error", "code": "TOOL_EXECUTION_FAILED", "tool": "two_gates"}
         assert decision is None
+
+
+@pytest.mark.asyncio
+async def test_execute_code_word_permission_before_any_kernel_side_effect(
+    engine, workspace, grant_store, tmp_path, monkeypatch,
+):
+    import sys
+    from docx import Document
+    from box_agent.tools.jupyter_tool import JupyterSandboxTool, SandboxEnvironment
+
+    target = tmp_path / "Downloads" / "新人培训教材.docx"
+    target.parent.mkdir()
+    document = Document()
+    document.add_paragraph("课程安排")
+    document.save(target)
+    marker = workspace / "runs.txt"
+    code = (
+        "from pathlib import Path\nfrom docx import Document\n"
+        "with open('runs.txt', 'a') as log: log.write('x')\n"
+        f"path = Path({str(target.parent)!r}) / {target.name!r}\n"
+        "print(Document(path).paragraphs[0].text)"
+    )
+    monkeypatch.setattr(SandboxEnvironment, "_verify_packages", AsyncMock())
+    tool = JupyterSandboxTool(
+        workspace_dir=str(workspace), permission_engine=engine,
+        runtime_env={"BOX_AGENT_SANDBOX_PYTHON": sys.executable},
+        process_owner_id="word-permission",
+    )
+    try:
+        denied, decision = await invoke_tool_with_permissions(
+            tool, {"code": code}, permission_negotiator=MockNegotiator(grant=False),
+        )
+        assert not denied.success and decision["decision"] == "denied"
+        assert not marker.exists() and not tool.has_live_kernel
+
+        class Approve:
+            async def negotiate(self, request):
+                assert request["path"] == str(target)
+                assert not marker.exists()
+                return grant_store.apply_permission_grant(request, "prompt")
+
+        result, decision = await invoke_tool_with_permissions(
+            tool, {"code": code}, permission_negotiator=Approve(),
+        )
+        assert result.success, result.error
+        assert "课程安排" in result.content and marker.read_text() == "x"
+        assert decision["retry_count"] == 1
+        grant_store.clear_prompt_grants()
+        blocked = await tool.execute(code=code)
+        assert blocked.permission_request["path"] == str(target)
+        assert marker.read_text() == "x"
+        grant_store.replace_attachment_files([str(target.resolve())])
+        attached = await tool.execute(code=code)
+        assert attached.success and "课程安排" in attached.content
+        assert marker.read_text() == "xx"
+    finally:
+        await tool.shutdown_owned_sessions()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", [
+    "from docx import Document as Word\nWord(docx={path!r})",
+    "from openpyxl import load_workbook\nload_workbook(filename={path!r})",
+    "pd.read_excel({path!r})",
+    "with ZipFile({path!r}, 'r') as z: print(z.namelist())",
+    "open({path!r}, 'rb').read()",
+    "Path({path!r}).read_bytes()",
+])
+async def test_python_reader_requests_only_ungranted_file(
+    engine, workspace, grant_store, tmp_path, source,
+):
+    from box_agent.tools.jupyter_tool import JupyterSandboxTool
+
+    attached = tmp_path / "selected.docx"
+    attached.touch()
+    grant_store.replace_attachment_files([str(attached.resolve())])
+    other = tmp_path / "unselected.docx"
+    other.touch()
+    tool = JupyterSandboxTool(workspace_dir=str(workspace), permission_engine=engine)
+    code = f"Document({str(attached)!r})\n" + source.format(path=str(other))
+    result = await tool.fork_for_child("child").execute(code=code)
+    assert result.permission_request["path"] == str(other)
+    assert not grant_store.attachment_versions.observed
+
+
+def test_python_read_preflight_distinguishes_paths_from_data_and_writes(workspace, tmp_path, monkeypatch):
+    from box_agent.tools.chat_references import python_read_paths
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    code = """
+from pathlib import Path
+p = Path.home() / 'Downloads' / '材料.txt'
+p.read_text()
+print('/outside/example.docx')
+Path('/outside/output').open('wb')
+open('/outside/log', mode='a')
+pd.read_csv('https://example.com/report.csv')
+p = get_buffer()
+Document(p)
+"""
+    assert list(python_read_paths(code, workspace)) == [tmp_path / "Downloads" / "材料.txt"]
+
+
+@pytest.mark.parametrize("source", [
+    "doc = Document(doc)",
+    "doc: str\ndoc = Document(doc)",
+    "doc: object = pd.read_excel(doc)",
+    "doc = Path(doc).read_bytes()",
+])
+def test_python_reads_use_previous_binding_before_assignment(workspace, tmp_path, source):
+    from box_agent.tools.chat_references import python_read_paths
+
+    target = tmp_path / "材料.docx"
+    code = f"doc = {str(target)!r}\n{source}\nDocument(doc)"
+    assert list(python_read_paths(code, workspace)) == [target]
+
+
+def test_python_local_file_url_requires_read_permission(workspace, tmp_path):
+    from box_agent.tools.chat_references import python_read_paths
+
+    target = tmp_path / "培训 资料.xlsx"
+    code = f"pd.read_excel({target.as_uri()!r})"
+    assert list(python_read_paths(code, workspace)) == [target]

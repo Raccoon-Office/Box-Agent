@@ -923,6 +923,7 @@ def add_workspace_tools(tools: List[Tool], config: Config, workspace_dir: Path, 
     # Jupyter sandbox tool - Python code execution environment
     if sandbox_mode:
         sandbox_tool = JupyterSandboxTool(
+            permission_engine=permission_engine,
             workspace_dir=str(workspace_dir),
             runtime_env={**runtime_context.env(), **font_env},
             process_owner_id=process_owner_id,

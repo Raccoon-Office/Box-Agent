@@ -8577,6 +8577,12 @@ async def test_acp_implicit_restricted_mode_reads_owned_skill_references(acp_per
             result = await reader.execute(path=str(target))
             assert result.success, result.error
             assert proof in result.content
+        external = Path.home() / "Downloads" / "新人培训教材.docx"
+        external.parent.mkdir(exist_ok=True)
+        external.touch()
+        request = await tools["execute_code"].execute(code=f"docx.Document({str(external)!r})")
+        assert request.permission_request == (await reader.execute(path=str(external))).permission_request
+        assert request.permission_request["path"] == str(external)
         assert reader._perm is not None
         assert reader._perm is tools["write_file"]._perm is tools["bash"]._perm
         assert reader.allow_full_access is False

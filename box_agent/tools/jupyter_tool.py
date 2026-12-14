@@ -27,6 +27,7 @@ from typing import Any, Mapping, Optional
 from ._win_job import assign_pid_to_job
 from .base import Tool, ToolResult, current_tool_run_control
 from .output_capture import CapturedOutput, OutputCapture, bound_output_text
+from .permissions import FILESYSTEM_READ, PermissionEngine
 from .python_environment import probe_python
 from .process_cleanup import await_cleanup, start_cleanup
 from .skill_scratch import (
@@ -1775,6 +1776,7 @@ class JupyterSandboxTool(Tool):
         runtime_env: Mapping[str, str] | None = None,
         process_owner_id: str | None = None,
         skill_scratch_dir: SessionSkillScratch | None = None,
+        permission_engine: PermissionEngine | None = None,
     ):
         """Initialize sandbox tool.
 
@@ -1785,6 +1787,7 @@ class JupyterSandboxTool(Tool):
                 persistent kernels. Model-provided session IDs never cross it.
         """
         self.workspace_dir = workspace_dir
+        self._perm = permission_engine
         self.runtime_env = dict(runtime_env or {})
         self.runtime_env.pop("BOX_AGENT_OUTPUT_DIR", None)
         self._skill_scratch_dir = skill_scratch_dir
@@ -1801,6 +1804,7 @@ class JupyterSandboxTool(Tool):
             runtime_env=self.runtime_env,
             process_owner_id=f"{self.process_owner_id or '__default__'}:{child_id}",
             skill_scratch_dir=self._skill_scratch_dir,
+            permission_engine=self._perm,
         )
         child._requires_subprocess = True
         if self.runtime_preparer is not None:
@@ -2061,6 +2065,19 @@ If the user forbids installation, do not install packages or trigger environment
             "required": ["code"],
         }
 
+    def _check_file_reads(self, code: str) -> ToolResult | None:
+        from .chat_references import python_read_paths
+
+        root = Path(self.workspace_dir).expanduser()
+        for path in dict.fromkeys(map(str, python_read_paths(code, root))):
+            decision = self._perm.check(FILESYSTEM_READ, {"path": path}, tool_name=self.name)
+            if not decision.allowed:
+                return ToolResult(
+                    success=False, error=decision.reason,
+                    permission_request=decision.permission_request,
+                )
+        return None
+
     async def execute(
         self,
         code: str,
@@ -2126,6 +2143,13 @@ If the user forbids installation, do not install packages or trigger environment
                     "for a focused repair. Read-only inspection remains allowed."
                 ),
             )
+
+        # Negotiation retries the entire call. Never run a cell to discover
+        # a permission request: earlier statements may already have effects.
+        if self._perm is not None and self.workspace_dir:
+            blocked = await asyncio.to_thread(self._check_file_reads, code)
+            if blocked is not None:
+                return blocked
 
         if python_path is not None and not python_path.strip():
             python_path = None
