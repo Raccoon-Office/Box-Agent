@@ -1413,6 +1413,26 @@ async def test_history_edit_preserves_app_interaction_receipts_after_reload(tmp_
 
 
 @pytest.mark.asyncio
+async def test_reused_tool_id_cannot_replace_an_earlier_app_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with environment(tmp_path, monkeypatch) as (host, _, _, _, session_id, record):
+        state = host._sessions[session_id]
+        log = state.agent.session_log
+        saved = next(iter(log.events_of_type(SNAPSHOT_EVENT)))["data"]
+        call = next(e["data"] for e in log.events_of_type("tool/call")
+                    if e["data"]["callId"] == saved["toolCallId"])
+        assert host._mcp_apps.marker(state, saved["toolCallId"])
+        log.append("tool/call", {**call, "arguments": {"date": "2026-12-21"}})
+        log.append(SNAPSHOT_EVENT, {**saved, "result": {"content": []}}, ignorable=True)
+        log.flush()
+        assert host._mcp_apps.marker(state, saved["toolCallId"]) is None
+        with pytest.raises(RequestError, match="MCP_APP_SNAPSHOT_UNAVAILABLE"):
+            await host.ext_method("mcp/apps/snapshot", request(session_id))
+        assert [i["name"] for i in calls(record)] == ["list_flights"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("legacy", [False, True], ids=["new", "legacy"])
 async def test_saved_result_survives_restart_and_reauthorization_without_reexecuting(
     tmp_path, monkeypatch, legacy,

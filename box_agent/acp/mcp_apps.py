@@ -108,13 +108,18 @@ def _active_events(state: Any) -> list[dict[str, Any]]:
 
 def _saved_snapshot(state: Any, call_id: str) -> dict[str, Any] | None:
     events = _active_events(state)
-    # A host cannot manufacture a snapshot that was never attached to a real call.
-    if not any(item["type"] == "tool/call" and item["data"].get("callId") == call_id for item in events):
-        return None
-    for item in reversed(events):
-        if item["type"] == SNAPSHOT_EVENT and item["data"].get("toolCallId") == call_id:
-            return deepcopy(item["data"])
-    return None
+    # A provider may reuse a tool ID. Never resolve an ambiguous binding to
+    # the last execution. Legacy logs can have multiple snapshots of ONE call.
+    found_call = False
+    saved = None
+    for item in events:
+        if item["type"] == "tool/call" and item["data"].get("callId") == call_id:
+            if found_call:
+                return None
+            found_call = True
+        elif item["type"] == SNAPSHOT_EVENT and item["data"].get("toolCallId") == call_id:
+            saved = item["data"]
+    return deepcopy(saved) if found_call else None
 
 
 def _standard_app_fields(snapshot: dict[str, Any]) -> dict[str, Any]:
