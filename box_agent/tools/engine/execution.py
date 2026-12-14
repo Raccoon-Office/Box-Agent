@@ -317,6 +317,12 @@ async def stream_tool_permission_chain(
             break
 
         if not granted:
+            if permission_request.get("scope") == "filesystem" and permission_request.get("path"):
+                result = result.model_copy(update={"error": (
+                    f"{result.error or 'Access denied'} Access was not granted for this prompt. "
+                    "Do not retry this path with another tool or copy the file. "
+                    "Continue with independent work if possible."
+                )})
             policy_decision = _policy_decision_payload(
                 tool_name=tool_name,
                 permission_request=permission_request,

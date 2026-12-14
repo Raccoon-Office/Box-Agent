@@ -221,12 +221,14 @@ async def test_sdk_permission_response_controls_real_file_access(tmp_path, monke
             options=session.build_run_options(logger=None),
         )
         assert store.has_filesystem_dir_grant(source) is (option_id != "reject")
+        assert store.prompt_path_denied(source.resolve()) is (option_id == "reject")
         # A fresh SDK user turn clears only temporary grants in this same store.
         await AgentClient(session).run(
             RunRequest("next", "session", "next turn"),
             options=session.build_run_options(logger=None),
         )
         assert store.has_filesystem_dir_grant(source) is (option_id == "approve_session")
+        assert not store.prompt_path_denied(source.resolve())
     finally:
         await session.aclose()
 

@@ -34,11 +34,11 @@ class CLIPermissionNegotiator:
 
         # Dedup: filesystem requests look up directory grants; other
         # capabilities use the legacy (scope, requested_scope) table.
+        target = None
         if scope == "filesystem" and path:
-            try:
-                target = Path(path).expanduser().resolve()
-            except (OSError, RuntimeError):
-                target = None
+            target = await asyncio.to_thread(GrantStore.filesystem_target, permission_request)
+            if target is not None and self._store.prompt_path_denied(target):
+                return False
             if target is not None and self._store.has_filesystem_dir_grant(target):
                 return True
         elif not is_safety_request and self._store.has_grant(scope, requested_scope):
@@ -88,6 +88,8 @@ class CLIPermissionNegotiator:
                 self._store.add_grant(scope, requested_scope, grant_lifetime)
             print(f"\033[32m   ✓ 已允许（{label}）\033[0m\n")
             return True
+        if choice == reject_key and target is not None:
+            self._store.deny_prompt_path(target)
         print("\033[31m   ✗ 已拒绝\033[0m\n")
         return False
 

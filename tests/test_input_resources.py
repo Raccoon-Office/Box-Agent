@@ -274,3 +274,23 @@ def test_file_only_supplement_uses_shared_projection_and_identity(tmp_path):
     manager.apply_next(messages)
     assert "请分析这些文件" in messages[-1].content
     assert path.name in messages[-1].content
+
+
+def test_next_prompt_can_attach_a_previously_refused_file_before_grants_reset(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = tmp_path / "report.csv"
+    source.write_text("value\n37")
+    target = source.resolve()
+    store = GrantStore()
+    engine = PermissionEngine(CapabilityPolicy(), workspace, grant_store=store)
+    store.deny_prompt_path(target)
+    with pytest.raises(ValueError, match="permission_denied"):
+        normalize_file_inputs([link(source)], workspace, engine)
+    store.replace_attachment_files([str(target)])
+    files = normalize_file_inputs([link(source)], workspace, engine)
+    assert files[0]["path"] == str(target)
+    # Preparing the new input cannot lift the previous turn's tool restriction.
+    assert not engine.check("filesystem.read", {"path": str(target)}, "bash").allowed
+    store.clear_prompt_grants()
+    assert engine.check("filesystem.read", {"path": str(target)}, "read_file").allowed

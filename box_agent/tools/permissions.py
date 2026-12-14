@@ -430,6 +430,17 @@ class PermissionEngine:
             return PermissionDecision(allowed=False, reason=f"Access denied: cannot resolve {path}")
 
         if self._grant_store:
+            # Refusing A must survive a later directory grant from approving B.
+            if self._grant_store.prompt_path_denied(resolved):
+                # New input is prepared before the previous prompt is retired.
+                # Only an exact host attachment grant can admit the new link.
+                if (operation == "read" and tool_name == "input_resource"
+                        and self._grant_store.has_attachment_file_grant(resolved)):
+                    return PermissionDecision(allowed=True)
+                return PermissionDecision(
+                    allowed=False,
+                    reason=f"Access denied for this prompt: {path}. Do not retry via another tool.",
+                )
             versions = self._grant_store.attachment_versions
             if operation == "write":
                 if error := versions.check_write(resolved):
@@ -645,6 +656,7 @@ class GrantStore:
         self._prompt_grants: set[tuple[str, str]] = set()
         self._session_dirs: set[Path] = set()
         self._prompt_dirs: set[Path] = set()
+        self._prompt_denials: set[Path] = set()
         self._attachment_files: frozenset[str] = frozenset()
         from .attachment_versions import AttachmentVersions
         self.attachment_versions = AttachmentVersions()
@@ -738,10 +750,28 @@ class GrantStore:
                 pass
         return False
 
+    @staticmethod
+    def filesystem_target(request: Mapping[str, object]) -> Path | None:
+        path = request.get("path")
+        if request.get("scope") != "filesystem" or not path:
+            return None
+        try:
+            return Path(str(path)).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            return None
+
+    def deny_prompt_path(self, target: Path) -> None:
+        """Remember the resolved target across tools, never its siblings."""
+        self._prompt_denials.add(target)
+
+    def prompt_path_denied(self, target: Path) -> bool:
+        return target in self._prompt_denials
+
     def clear_prompt_grants(self) -> None:
         """Called at the start of each prompt to reset prompt-level grants."""
         self._prompt_grants.clear()
         self._prompt_dirs.clear()
+        self._prompt_denials.clear()
 
     def apply_permission_grant(
         self, request: Mapping[str, object], grant_scope: str,

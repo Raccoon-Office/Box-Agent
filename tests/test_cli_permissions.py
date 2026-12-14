@@ -130,3 +130,15 @@ async def test_cli_session_asks_before_writing_outside_the_workspace(
     else:
         assert pending == [choice]  # --task never blocks on a question
         assert not outside.exists()
+
+
+async def test_rejected_path_is_not_asked_again_until_next_prompt(tmp_path, monkeypatch):
+    store = GrantStore()
+    pending = _answer(monkeypatch, "3", "1")
+    request = {"scope": "filesystem", "path": str(tmp_path / "report.docx")}
+    negotiator = CLIPermissionNegotiator(store)
+    assert not await negotiator.negotiate(request)
+    assert not await negotiator.negotiate({**request, "reason": "copy"})
+    assert pending == ["1"]
+    store.clear_prompt_grants()
+    assert await negotiator.negotiate(request)

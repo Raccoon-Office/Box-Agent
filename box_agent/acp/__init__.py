@@ -7361,12 +7361,19 @@ class _PermissionNegotiator:
             async with self._prompt_lock:
                 return await self._negotiate_once(permission_request.copy())
 
-        key = self._request_key(permission_request)
+        target = None
+        if permission_request.get("scope") == "filesystem":
+            target = await asyncio.to_thread(GrantStore.filesystem_target, permission_request)
+        key = (
+            str(permission_request.get("scope", "")),
+            str(permission_request.get("requested_scope", "")),
+            str(target or permission_request.get("path") or ""),
+        )
         async with self._inflight_lock:
             task = self._inflight.get(key)
             if task is None:
                 task = asyncio.create_task(
-                    self._negotiate_serialized(permission_request.copy())
+                    self._negotiate_serialized(permission_request.copy(), target)
                 )
                 self._inflight[key] = task
                 task.add_done_callback(
@@ -7398,24 +7405,11 @@ class _PermissionNegotiator:
         if self._inflight.get(key) is task:
             self._inflight.pop(key, None)
 
-    @staticmethod
-    def _request_key(permission_request: dict) -> tuple[str, str, str]:
-        scope = str(permission_request.get("scope", ""))
-        requested_scope = str(permission_request.get("requested_scope", ""))
-        raw_path = permission_request.get("path", "")
-        path = str(raw_path) if raw_path else ""
-        if path:
-            try:
-                path = str(Path(path).expanduser().resolve())
-            except (OSError, RuntimeError):
-                pass
-        return scope, requested_scope, path
-
-    async def _negotiate_serialized(self, permission_request: dict) -> bool:
+    async def _negotiate_serialized(self, permission_request: dict, target: Path | None) -> bool:
         async with self._prompt_lock:
-            return await self._negotiate_once(permission_request)
+            return await self._negotiate_once(permission_request, target)
 
-    async def _negotiate_once(self, permission_request: dict) -> bool:
+    async def _negotiate_once(self, permission_request: dict, target: Path | None = None) -> bool:
         """Negotiate one permission request. Returns ``True`` if granted."""
         scope = permission_request.get("scope", "")
         requested_scope = permission_request.get("requested_scope", "")
@@ -7427,10 +7421,8 @@ class _PermissionNegotiator:
         # Safety requests are intentionally never cached: every dangerous
         # command needs an explicit one-shot decision.
         if scope == "filesystem" and path_hint:
-            try:
-                target = Path(path_hint).expanduser().resolve()
-            except (OSError, RuntimeError):
-                target = None
+            if target is not None and self._store.prompt_path_denied(target):
+                return False
             if target is not None and self._store.has_filesystem_dir_grant(target):
                 log.info(
                     "permission/grant_hit",
@@ -7451,6 +7443,7 @@ class _PermissionNegotiator:
         # Build ACP RequestPermissionRequest
         from acp.schema import (
             AllowedOutcome,
+            DeniedOutcome,
             PermissionOption,
             ToolCallUpdate,
         )
@@ -7507,6 +7500,14 @@ class _PermissionNegotiator:
                 message=f"request_permission failed: {exc}",
             )
             return False
+
+        # Desktop maps the Reject button to ACP cancelled. A transport
+        # failure, timeout or cancelled coroutine has no such host decision.
+        if target is not None and (
+            isinstance(response.outcome, DeniedOutcome)
+            or isinstance(response.outcome, AllowedOutcome) and response.outcome.option_id == "reject"
+        ):
+            self._store.deny_prompt_path(target)
 
         if isinstance(response.outcome, AllowedOutcome):
             if response.outcome.option_id == "reject":

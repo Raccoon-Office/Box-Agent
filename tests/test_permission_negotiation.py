@@ -1423,3 +1423,83 @@ def test_python_local_file_url_requires_read_permission(workspace, tmp_path):
     target = tmp_path / "培训 资料.xlsx"
     code = f"pd.read_excel({target.as_uri()!r})"
     assert list(python_read_paths(code, workspace)) == [target]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["cancelled", "reject"])
+async def test_word_denial_blocks_bash_copy_only_for_this_prompt(
+    engine, workspace, grant_store, tmp_path, outcome,
+):
+    from acp.schema import AllowedOutcome, DeniedOutcome, RequestPermissionResponse
+    from box_agent.acp import _PermissionNegotiator
+    from box_agent.tools.bash_tool import BashTool
+    from box_agent.tools.jupyter_tool import JupyterSandboxTool
+
+    source = tmp_path / "新人培训教材.docx"
+    source.write_text("private")
+    alias = tmp_path / "alias.docx"
+    alias.symlink_to(source)
+    other = tmp_path / "other.txt"
+    other.touch()
+    requests = []
+
+    class Connection:
+        async def request_permission(self, session_id, tool_call, options, **meta):
+            requests.append(tool_call.raw_input["path"])
+            if len(requests) == 1:
+                answer = (DeniedOutcome(outcome="cancelled") if outcome == "cancelled"
+                          else AllowedOutcome(outcome="selected", optionId="reject"))
+            else:
+                answer = AllowedOutcome(outcome="selected", optionId="approve")
+            return RequestPermissionResponse(outcome=answer)
+
+    conn = Connection()
+    negotiator = _PermissionNegotiator(conn, "one", grant_store)
+    python = JupyterSandboxTool(workspace_dir=str(workspace), permission_engine=engine)
+    code = f"from docx import Document\nDocument({str(source)!r})"
+    denied, decision = await invoke_tool_with_permissions(
+        python, {"code": code}, permission_negotiator=negotiator,
+    )
+    assert not denied.success and decision["decision"] == "denied"
+    assert "another tool" in denied.error
+    shell = BashTool(workspace_dir=str(workspace), permission_engine=engine)
+    copy = await shell.execute(command=f'cp "{source}" copy.docx')
+    assert not copy.success and copy.permission_request is None
+    assert not (workspace / "copy.docx").exists()
+    # A previously queued request must also see the rejection after a host handoff.
+    fresh = _PermissionNegotiator(conn, "one", grant_store)
+    assert not await fresh.negotiate({**denied.permission_request, "path": str(alias)})
+    assert requests == [str(source)]
+    unrelated = engine.check(FILESYSTEM_READ, {"path": str(other)})
+    assert await fresh.negotiate(unrelated.permission_request)
+    assert requests == [str(source), str(other)]
+    # Approval of the sibling grants its directory, but cannot override this refusal.
+    assert not engine.check(FILESYSTEM_READ, {"path": str(alias)}).allowed
+    independent = PermissionEngine(engine.policy, workspace, grant_store=GrantStore())
+    independent._home_dir = tmp_path.resolve()
+    assert independent.check(FILESYSTEM_READ, {"path": str(source)}).permission_request
+    grant_store.clear_prompt_grants()
+    again = await python.execute(code=code)
+    assert await fresh.negotiate(again.permission_request)
+    assert requests == [str(source), str(other), str(source)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [TimeoutError, ConnectionError])
+async def test_filesystem_rpc_failure_does_not_record_a_user_refusal(tmp_path, failure):
+    from acp.schema import AllowedOutcome, RequestPermissionResponse
+    from box_agent.acp import _PermissionNegotiator
+
+    class Connection:
+        calls = 0
+
+        async def request_permission(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise failure()
+            return RequestPermissionResponse(outcome=AllowedOutcome(outcome="selected", optionId="approve"))
+
+    negotiator = _PermissionNegotiator(Connection(), "one", GrantStore())
+    request = {"scope": "filesystem", "path": str(tmp_path / "report.docx")}
+    assert not await negotiator.negotiate(request)
+    assert await negotiator.negotiate(request)
