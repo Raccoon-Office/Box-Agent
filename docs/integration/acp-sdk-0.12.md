@@ -211,6 +211,11 @@ Windows 上，如果 ACP 的 stdin 不是控制台（即由宿主通过管道托
 `workspace/set`、`mcp/status`、`mcp/credential/set`、`mcp/credential/clear`、`mcp/reconcile`、
 `mcp/source/replace`、`mcp/reconnect`、`mcp/disconnect`。
 
+桌面本机写入已授权插件后可调用 `_mcp/reconcile`，指定 `source: "standard-plugin"` 和
+`serverNames`（该包声明的 1–64 个服务名，区分大小写）。只协调这些名称，新定义仍由当前
+账号的文件投影和原有来源优先级决定，不接收客户端传入的服务配置。省略列表仍协调整个来源；
+旧运行时可能忽略列表。回包不代替 `_list_skills`、`_mcp/status` 的归属及就绪检查。
+
 ## 可复现检查
 
 在 Box-Agent checkout 中：

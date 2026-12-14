@@ -73,6 +73,46 @@ async def test_only_selected_skills_load_as_lowest_priority_user_methods(profile
 
 
 @pytest.mark.asyncio
+async def test_existing_session_receives_selected_plugin_instructions_only_while_active(profile):
+    from acp import text_block
+    from box_agent.acp import BoxACPAgent
+    from box_agent.skill_context import read_reference
+    from box_agent.tools.skill_loader import SKILL_SLOT_SENTINEL
+    from tests.test_acp import CaptureMessagesLLM, DummyConn
+
+    home, root = profile
+    cfg = config(home)
+    tools, loader, _, _ = await initialize_base_tools(cfg, output=lambda *_: None)
+    llm = CaptureMessagesLLM()
+    agent = BoxACPAgent(DummyConn(), cfg, llm, tools, f"system\n{SKILL_SLOT_SENTINEL}", skill_loader=loader)
+    try:
+        session = await agent.new_session(cwd=cfg.agent.workspace_dir, sessionMode="general")
+
+        async def prompt(text):
+            await agent.prompt(session.session_id, [text_block(text)], selectedSkillNames=["echo"])
+            # Prior deliveries remain in history. Inspect only this turn's model input.
+            messages = llm.calls[-1]
+            start = next(i for i, (role, content) in enumerate(messages) if role == "user" and text in str(content))
+            return [
+                ref for role, content in messages[start:]
+                if role == "user" and isinstance(content, str)
+                and (ref := read_reference(content)) and ref[0]["kind"] == "runtime_skill_instructions"
+            ]
+
+        assert not await prompt("before activation")
+        projected = skill(root / "skills/activation", "echo")
+        (metadata, body), = await prompt("after activation")
+        assert metadata["name"] == "echo" and "Body of echo" in body
+        runtime = agent._sessions[session.session_id].agent.skill_runtime
+        assert runtime.selected_names == ("echo",)
+        projected.unlink()
+        assert not await prompt("after withdrawal")
+        assert not runtime.selected_names  # Not just deduplication of an active reference.
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.asyncio
 async def test_discovery_cannot_follow_skill_links_to_a_different_owner_on_refresh(profile):
     home, root = profile
     ours = skill(root / "skills", "echo")
@@ -246,6 +286,46 @@ def test_bad_or_retargeted_mcp_file_does_not_hide_existing_sources(profile):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("background", [False, True], ids=["first-prompt", "background"])
+async def test_eager_mcp_startup_preserves_reconciled_tools(profile, monkeypatch, background):
+    from unittest.mock import AsyncMock
+
+    from acp import text_block
+    from box_agent.acp import BoxACPAgent
+    from box_agent.tools import mcp_loader
+    from tests.test_acp import DoneLLM, DummyConn
+    from tests.test_mcp_tool_search import FakeMCPTool
+
+    home, _ = profile
+    cfg = config(home, skills=False, mcp=True)
+    cfg.tools.mcp.deferred_loading_enabled = False
+    withdrawn = FakeMCPTool("old_tool", "old")
+    active = FakeMCPTool("new_tool", "new")
+    startup = asyncio.get_running_loop().create_future()
+    monkeypatch.setattr(mcp_loader, "reconcile_mcp_sources", AsyncMock(return_value={"success": True}))
+    monkeypatch.setattr(mcp_loader, "get_all_mcp_tools", lambda: [active])
+    agent = BoxACPAgent(DummyConn(), cfg, DoneLLM(), [], "system", mcp_task=startup)
+    try:
+        session = await agent.new_session(cwd=cfg.agent.workspace_dir)
+        tools = agent._sessions[session.session_id].agent.tools
+        if background:
+            await agent.prompt(session.session_id, [text_block("hello")])
+        else:
+            startup.set_result([withdrawn])
+        await agent.ext_method("mcp/reconcile", {"source": "standard-plugin"})
+        assert tools[active.name] is active
+        if background:
+            startup.set_result([withdrawn])
+            await agent._mcp_finalize_task
+        else:
+            await agent.prompt(session.session_id, [text_block("hello")])
+        assert {active.name, withdrawn.name}.intersection(tools) == {active.name}
+        assert agent._base_tools == [active]
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("host_path", [True, False])
 async def test_empty_projection_is_published_and_only_its_stdio_server_reconciles(profile, monkeypatch, host_path):
     from box_agent.tools import mcp_loader, mcp_tool_catalog
@@ -281,9 +361,12 @@ async def test_empty_projection_is_published_and_only_its_stdio_server_reconcile
         assert status["configPaths"] == {"user": str(primary), "standard-plugin": str(projected)}
         assert status["configPath"] == str(primary) and not status["loading"]
         server = Path(__file__).resolve().parents[1] / "examples/standard-plugins/standard-echo/echo_server.py"
-        write_mcp(projected, {"echo": {"command": sys.executable, "args": [str(server)]}})
-        result = await asyncio.wait_for(mcp_loader.reconcile_mcp_sources("standard-plugin"), 10)
+        definition = {"command": sys.executable, "args": [str(server)]}
+        write_mcp(projected, {"echo": definition, "peer": definition})
+        change = {"source": "standard-plugin", "serverNames": ["echo"]}
+        result = await asyncio.wait_for(agent.ext_method("mcp/reconcile", change), 10)
         assert result["success"], result
+        assert [row["name"] for row in result["results"]] == ["echo"]
         status, = mcp_loader.get_mcp_status()
         assert (status["name"], status["state"], status["owner"], status["sourcePath"]) == (
             "echo", "connected", "standard-plugin", str(projected))
@@ -293,10 +376,17 @@ async def test_empty_projection_is_published_and_only_its_stdio_server_reconcile
         assert not (await mcp_loader.replace_mcp_source("standard-plugin", {"mcpServers": {}}))["success"]
         assert mcp_loader.set_mcp_runtime_credential("echo", {"X-Test": "synthetic"}) == []
         assert mcp_loader.clear_mcp_runtime_credential("echo") == []
-        projected.unlink()
-        assert (await mcp_loader.reconcile_mcp_sources("standard-plugin"))["success"]
+        write_mcp(projected, {"peer": definition})
+        assert (await agent.ext_method("mcp/reconcile", change))["success"]
         assert not mcp_loader.get_mcp_tools_for_server("echo")
-        assert mcp_loader.get_mcp_status()[0]["state"] == "disabled"
+        retired, = mcp_loader.get_mcp_status()
+        assert retired["state"] == "disabled" and retired["definitionRemoved"]
+        for invalid in [[], None, "peer", [""], [42], ["peer"] * 65]:
+            assert not (await agent.ext_method("mcp/reconcile", {**change, "serverNames": invalid}))["success"]
+        assert not mcp_loader.get_mcp_tools_for_server("peer")
+        # Existing callers without the filter can still reconcile the whole source.
+        assert (await mcp_loader.reconcile_mcp_sources("standard-plugin"))["success"]
+        assert mcp_loader.get_mcp_tools_for_server("peer")
     finally:
         await mcp_loader.cleanup_mcp_connections()
 
