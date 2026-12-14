@@ -43,6 +43,7 @@ RATIO_IDS = {"16:9": 1, "9:16": 2, "4:3": 3, "3:4": 4, "21:9": 5, "1:1": 6}
 RESOLUTION_IDS = {"720p": 1, "720P": 1}
 VIDEO_URL_SUFFIXES = (".mp4", ".mov", ".m4v")
 WORK = Path("tmp") / "seko"
+MAX_GENERATION_ITEMS = 10
 
 
 def load_json(path: Path) -> dict[str, Any]:
@@ -139,12 +140,24 @@ def frame_paths(root: Path, item: dict[str, Any], kind: str) -> tuple[Path, Path
     return first, last
 
 
-def build_plan(root: Path, manifest: dict[str, Any], settings: dict[str, Any], write_prompts: bool = False) -> dict[str, Any]:
+def build_plan(
+    root: Path,
+    manifest: dict[str, Any],
+    settings: dict[str, Any],
+    write_prompts: bool = False,
+    limit: int = 0,
+) -> dict[str, Any]:
+    if limit < 0:
+        raise SystemExit("--limit must be non-negative")
     shared = style_motion(root)
     mode = settings["connector_mode"]
     entries: list[dict[str, Any]] = []
+    batches = []
     for kind, key, phase in (("dive", "dives", "dives"), ("connector", "connectors", "connectors")):
+        clip_ids = []
         for item in manifest.get(key, []):
+            if limit and len(entries) >= limit:
+                break
             first, last = frame_paths(root, item, kind)
             if kind == "connector" and mode != "first_last":
                 last = None
@@ -181,18 +194,16 @@ def build_plan(root: Path, manifest: dict[str, Any], settings: dict[str, Any], w
                 entry["to"] = item["to"]
                 entry["depends_on"] = f"frames extracted from {item['to']} and {item['from']}"
             entries.append(entry)
-    dive_count = sum(1 for e in entries if e["kind"] == "dive")
-    connector_count = len(entries) - dive_count
-    cards = 0
-    if dive_count:
-        cards += 1
-        if settings["representative_gate"] and dive_count > 1:
-            cards += 1
-    if connector_count:
-        cards += 1
+            clip_ids.append(item["id"])
+        if kind == "dive" and settings["representative_gate"] and clip_ids:
+            batches.append({"phase": phase, "clip_ids": clip_ids[:1]})
+            clip_ids = clip_ids[1:]
+        for start in range(0, len(clip_ids), MAX_GENERATION_ITEMS):
+            batches.append({"phase": phase, "clip_ids": clip_ids[start:start + MAX_GENERATION_ITEMS]})
     return {
         "provider": "seko",
-        "confirmation_cards": cards,
+        "confirmation_cards": len(batches),
+        "batches": batches,
         "representative_gate": settings["representative_gate"],
         "canvas_id": settings["canvas_id"],
         "canvas_name": settings.get("canvas_name") or "sn-motion",
@@ -205,10 +216,7 @@ def build_plan(root: Path, manifest: dict[str, Any], settings: dict[str, Any], w
 def cmd_plan(root: Path, args: argparse.Namespace) -> int:
     manifest = manifest_of(root)
     settings = seko_settings(manifest)
-    plan = build_plan(root, manifest, settings, write_prompts=True)
-    limit = args.limit or 0
-    if limit:
-        plan["clips"] = plan["clips"][:limit]
+    plan = build_plan(root, manifest, settings, write_prompts=True, limit=args.limit)
     dump(root / WORK / "plan.json", plan)
     template = {
         "canvas_id": settings["canvas_id"] or "<canvas_id returned by create_canvas>",
@@ -445,12 +453,24 @@ def cmd_fetch(root: Path, args: argparse.Namespace) -> int:
     manifest = manifest_of(root)
     settings = seko_settings(manifest)
     plan = build_plan(root, manifest, settings)
+    entries = plan["clips"]
+    batch_number = getattr(args, "batch", None)
+    if batch_number is not None:
+        if not 1 <= batch_number <= len(plan["batches"]):
+            raise SystemExit("Unknown batch number in the generation plan")
+        batch = plan["batches"][batch_number - 1]
+        if args.phase not in ("all", batch["phase"]):
+            raise SystemExit("Selected batch does not belong to the requested phase")
+        entries = [
+            entry for entry in entries
+            if entry["phase"] == batch["phase"] and entry["clip_id"] in batch["clip_ids"]
+        ]
     receipts = receipts_of(root)
     clips = receipts.get("clips") or {}
     raw_dir = root / WORK / "raw"
     failures: list[str] = []
     pending_connectors: list[str] = []
-    for entry in plan["clips"]:
+    for entry in entries:
         if args.phase != "all" and entry["phase"] != args.phase:
             continue
         if entry["kind"] == "connector" and not (root / entry["first_frame"]).exists():
@@ -496,7 +516,7 @@ def cmd_fetch(root: Path, args: argparse.Namespace) -> int:
         for line in failures:
             print(f"- {line}", file=sys.stderr)
         return 1
-    return 0
+    return 1 if pending_connectors and batch_number is not None else 0
 
 
 def main() -> int:
@@ -506,8 +526,11 @@ def main() -> int:
     parser.add_argument("--phase", choices=["dives", "connectors", "all"], default="all")
     parser.add_argument("--canvas-id", default="")
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--batch", type=int, help="Fetch one batch by its 1-based position in the full plan")
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
+    if args.batch is not None and args.command != "fetch":
+        parser.error("--batch is only valid with fetch")
     root = args.project_root.expanduser().resolve()
     if not (root / "prompts" / "video-manifest.json").exists():
         raise SystemExit(f"Not a motion project: {root}")

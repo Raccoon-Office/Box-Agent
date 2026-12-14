@@ -73,10 +73,10 @@ Obtain explicit authorization immediately before the first paid generation, cove
 
 Then use two dependency phases:
 
-1. Upload the dive stills through `prepare_media_upload` → PUT → `complete_media_upload`, then request all dives in one `generate_image_to_video` call with `items` — one confirmation card for the phase. With `seko.representative_gate: true`, submit one representative dive first instead and batch the rest after it passes.
-2. After confirmation, `get_generation` / `get_video_batch` give task ids; poll with `get_task` at the stated interval. On success, write the receipt, then `fetch --phase dives` to download, normalize and extract boundary frames.
-3. Run the first-clip gate in [seko.md](seko.md#first-clip-gate), then upload the extracted boundary frames and request all connectors in one call with first and last frame (or the single start frame when `connector_mode` is `reference`). That is the project's second card.
-4. After the connectors return, `fetch --phase connectors` and inspect each against its plan.
+1. Upload the dive stills through `prepare_media_upload` → PUT → `complete_media_upload`. Follow the dive batches in `plan.json`, with one `generate_image_to_video` call and one confirmation card per batch of up to 10 clips. With `seko.representative_gate: true`, inspect the first dive before proceeding.
+2. After confirmation, use `get_generation` or `get_video_batch` to obtain task ids and poll with `get_task` at the stated interval. Merge each batch's receipts and run `fetch --batch N` to download, normalize and extract boundary frames. Number batches from 1 across the full plan.
+3. Run the first-clip gate in [seko.md](seko.md#first-clip-gate), then upload the extracted boundary frames and request each planned connector batch with first and last frames (or the single start frame when `connector_mode` is `reference`).
+4. Run `fetch --batch N` for each confirmed connector batch and inspect each clip against its plan.
 
 Provider URLs are temporary: download in the same session. Normalize locally rather than assuming provider duration or codecs are exact. Resume safely by skipping valid existing outputs and by reusing receipts.
 

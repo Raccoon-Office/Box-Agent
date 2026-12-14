@@ -16,12 +16,7 @@ Every generation shows a confirmation card and is submitted only when the user c
 
 This gate is part of the SEKO connector contract, not a choice this skill can switch off: there is no auto-confirm tool, the card carries the price and the account's own authorization, and clicking is the only submit path. Do not try to substitute a direct API call, a second confirmation, or a scripted click for it.
 
-**Minimize the cards instead of removing them.** Batch aggressively within each phase so a whole project needs two or three confirmations, not one per clip:
-
-- one `generate_image_to_video` call with `items` holds a phase's independent clips on the same canvas (1–10 per call);
-- the default is one card for all dives and one card for all connectors;
-- `seko.representative_gate: true` opts into a three-card flow that submits one dive first and checks it before batching the rest — use it only when style drift in motion is a real risk;
-- do not offer the user a per-clip confirmation flow; that is slower and costs more cards, not less.
+Use the ordered `batches` in `tmp/seko/plan.json`. Each batch maps to one confirmation card and one `generate_image_to_video` call with 1–10 independent clips on the same canvas. For example, 11 dives and 10 connectors need three cards (10 dives, 1 dive, 10 connectors). Report `confirmation_cards` before requesting authorization.
 
 ## Connection and model check
 
@@ -60,13 +55,13 @@ Per item:
 - `last_frame_node_id`: only for connectors with `seko.connector_mode: "first_last"`. With `reference` mode, send the single start frame.
 - `node_label`, `idempotency_key`: stable values from the plan; reuse them on any retry of the same request.
 
-Phase order (default, two cards):
+Phase order:
 
-1. all dives in one batch (their stills must already be accepted);
+1. submit the planned dive batches after their stills have been accepted;
 2. after the dives are confirmed and downloaded, extract boundary frames;
-3. all connectors in one batch, gated by the first-clip check.
+3. submit the planned connector batches after the first-clip check.
 
-With `seko.representative_gate: true`, split step 1 into one representative dive, inspected against its still, then the remaining dives in a second batch. Prefer the two-card default unless motion style drift is a real risk for this subject.
+With `seko.representative_gate: true`, inspect the first batch's single dive against its still before requesting the remaining batches.
 
 ## Results
 
@@ -86,7 +81,7 @@ With `seko.representative_gate: true`, split step 1 into one representative dive
 
 Instead of `video_url` you may store `task_file` (a saved raw task JSON) or `local_file` (a workspace-relative path the user exported manually). The pipeline accepts all three.
 
-4. `scripts/seko_pipeline.py . fetch --phase dives` downloads, normalizes, and extracts boundary frames; then `fetch --phase connectors`. Provider URLs are temporary, so download in the same session, and if one has expired re-query the task instead of resubmitting.
+4. Fetch each confirmed batch immediately with `python scripts/seko_pipeline.py . fetch --batch N`. Count from 1 in the full plan across both phases. Use the same manifest throughout and regenerate the full plan after a limited preview. A phase-wide `fetch --phase dives` or `fetch --phase connectors` still works once the whole phase is ready. If a URL expires, re-query the task instead of resubmitting.
 
 ## Ready-to-copy call recipe
 
@@ -100,25 +95,25 @@ Dry run first, then perform exactly these MCP calls per phase. The shapes below 
 5. shell: python scripts/seko_pipeline.py . uploads --phase dives --canvas-id <id>
 6. prepare_media_upload {canvas_id, idempotency_key:"sn-motion-dives-upload-1", files:[...]}
 7. PUT each upload_url with the returned upload_headers, no extra auth header
-8. complete_media_upload {upload_ids:[...]}  -> node_id per file
+8. complete_media_upload {upload_ids:[...]}  -> node_id per file (up to 8 ids per call)
 9. generate_image_to_video {canvas_id, items:[ {prompt, video_model, vision_ratio_id,
    resolution_type, duration, node_label, idempotency_key, first_frame_node_id}, ... ]}
-   — one item per clip, all clips of the phase in this single call (max 10 per call)
+   — one item for each clip_id in the current batch (max 10 per call)
 10. wait for the user to confirm that one card
 11. get_generation {operation_id} -> task_id ; get_video_batch for batches
 12. get_task {task_id} -> status + result video url
-13. write tmp/seko/receipts.json ; shell: python scripts/seko_pipeline.py . fetch --phase dives
-14. repeat 5-13 for connectors, passing first_frame_node_id and last_frame_node_id together
+13. merge receipts into tmp/seko/receipts.json and run python scripts/seko_pipeline.py . fetch --batch N
+14. repeat 9–13 for remaining dive batches, verify boundary frames, then repeat 5–13 for connector batches
 ```
 
-`generate_image_to_video` also accepts a flat single-clip form when `items` is omitted. Use `items` whenever a phase has more than one clip; each item needs its own idempotency key.
+`generate_image_to_video` also accepts a flat single-clip form when `items` is omitted. Use `items` whenever a batch has more than one clip. Each item needs its own idempotency key.
 
 ## Failure and budget rules
 
 - Never resubmit a clip whose last request state is unknown; check `get_generation`, `get_task`, or the card first.
 - Authentication, membership, quota and invalid-parameter failures are final for the current configuration. Report the exact reason and the compatible alternative; do not retry blindly.
 - Treat a failed or rejected generation as one consumed attempt. Keep accepted clips and any failed variants; replacements need a new idempotency key and user authorization in scope.
-- Bound the whole batch: one plan, one confirmed submission per phase, at most one replacement per clip unless the user authorizes more.
+- Use one plan and one confirmed submission per planned batch. Allow at most one replacement per clip unless the user authorizes more.
 - Rejected card, cancelled task and expired URL are all reported as-is; never claim a clip exists because a tool call returned successfully.
 
 ## Normalization

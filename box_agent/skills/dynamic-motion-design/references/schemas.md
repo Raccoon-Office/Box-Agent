@@ -100,7 +100,8 @@ Field notes:
 - `seko.connector_mode`: `first_last` sends both boundary frames as first and last frame; `reference` sends the departure frame only when the model rejects two-frame conditioning.
 - `seko.canvas_id` is filled with the real id after the canvas exists, so every phase reuses one canvas.
 - The plan step also writes the fully merged prompt for each clip to `tmp/seko/prompts/{clip-id}.txt`; that file's text is what goes into the SEKO request unchanged.
-- `seko.representative_gate` (default `false`): `false` submits all dives in one card and all connectors in another. `true` submits one representative dive first, then the rest — three cards, useful only when motion style drift is a real risk.
+- `plan.json` lists ordered `batches`, each with a `phase` and 1–10 `clip_ids`. Each batch requires one confirmation card. Dives precede connectors. A positive `plan --limit` restricts both the clip list and the planned batches to that preview.
+- `seko.representative_gate` (default `false`) puts the first dive in its own batch for inspection before grouping the remaining dives. Enable it when motion style drift is a real risk.
 - `seko.idempotency_prefix` keeps request keys distinct when one canvas hosts several projects.
 - `keep_raw` (optional, default `false`): when a delivery also has to include the untouched SEKO original, the fetch step copies the downloaded provider file to `assets/video/raw/{clip-id}.mp4` before normalization.
 - `duration` is a whole number of seconds, 4–15, and is also the normalized output duration. Per-clip `duration` overrides it for a single entry.

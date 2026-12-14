@@ -168,6 +168,94 @@ def test_initialized_motion_project_can_prepare_a_local_video_plan(tmp_path):
     assert not (project / "tmp" / "seko" / "receipts.json").exists()
 
 
+@pytest.mark.parametrize(
+    ("scenes", "gate", "limit", "dive_batches", "connector_batches"),
+    [
+        (1, True, 0, [1], []),
+        (10, False, 0, [10], [9]),
+        (11, False, 0, [10, 1], [10]),
+        (12, False, 0, [10, 2], [10, 1]),
+        (11, True, 0, [1, 10], [10]),
+        (12, True, 0, [1, 10, 1], [10, 1]),
+        (12, False, 9, [9], []),
+    ],
+)
+def test_motion_plan_matches_confirmation_cards_to_ordered_generation_batches(
+    tmp_path, motion_pipeline, scenes, gate, limit, dive_batches, connector_batches
+):
+    project = tmp_path / "story"
+    _initialize(project)
+    manifest_path = project / "prompts" / "video-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["seko"]["representative_gate"] = gate
+    manifest["dives"] = [
+        {**manifest["dives"][0], "id": f"scene-{i}"} for i in range(scenes)
+    ]
+    manifest["connectors"] = [
+        {
+            **manifest["connectors"][0],
+            "id": f"join-{i}",
+            "from": f"scene-{i}",
+            "to": f"scene-{i + 1}",
+        }
+        for i in range(scenes - 1)
+    ]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    assert motion_pipeline.cmd_plan(project, argparse.Namespace(limit=limit)) == 0
+    plan = json.loads((project / "tmp" / "seko" / "plan.json").read_text(encoding="utf-8"))
+    assert plan["confirmation_cards"] == len(dive_batches) + len(connector_batches)
+    assert [(batch["phase"], len(batch["clip_ids"])) for batch in plan["batches"]] == [
+        *(("dives", size) for size in dive_batches),
+        *(("connectors", size) for size in connector_batches),
+    ]
+    expected = [item["id"] for item in manifest["dives"] + manifest["connectors"]][:limit or None]
+    assert [clip_id for batch in plan["batches"] for clip_id in batch["clip_ids"]] == expected
+    assert [clip["clip_id"] for clip in plan["clips"]] == expected
+    assert plan["missing_frames"] == expected
+
+
+def test_motion_fetch_handles_a_confirmed_sample_before_the_next_batch(
+    tmp_path, monkeypatch, motion_pipeline
+):
+    project = tmp_path / "story"
+    _initialize(project)
+    manifest_path = project / "prompts" / "video-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["seko"]["representative_gate"] = True
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    first, second = manifest["dives"]
+    (project / "tmp" / "sample.mp4").write_bytes(b"local provider response")
+    motion_pipeline.dump(project / "tmp" / "seko" / "receipts.json", {
+        "clips": {first["id"]: {"task_id": "sample", "local_file": "tmp/sample.mp4"}}
+    })
+
+    def render(args):
+        Path(args[-1]).write_bytes(b"processed sample")
+
+    monkeypatch.setattr(motion_pipeline, "run_ffmpeg", render)
+    args = argparse.Namespace(phase="dives", batch=1, force=False)
+    assert motion_pipeline.cmd_fetch(project, args) == 0
+    assert (project / first["output"]).exists()
+    assert not (project / second["output"]).exists()
+    args.batch = 2
+    assert motion_pipeline.cmd_fetch(project, args) == 1  # Still awaiting its own receipt.
+    for number in (0, 3, 4):
+        args.batch = number
+        with pytest.raises(SystemExit, match="batch"):
+            motion_pipeline.cmd_fetch(project, args)
+    args.phase = "all"
+    args.batch = 3
+    (project / "assets" / "video" / "frames" / f"{first['id']}-last.png").unlink()
+    assert motion_pipeline.cmd_fetch(project, args) == 1
+
+
+def test_motion_plan_rejects_negative_preview_limits(tmp_path, motion_pipeline):
+    _initialize(tmp_path / "story")
+    with pytest.raises(SystemExit, match="--limit"):
+        motion_pipeline.cmd_plan(tmp_path / "story", argparse.Namespace(limit=-1))
+
+
 def test_motion_fetch_normalizes_each_clip_using_its_planned_duration(
     tmp_path, monkeypatch, motion_pipeline
 ):

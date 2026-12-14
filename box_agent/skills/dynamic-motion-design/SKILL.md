@@ -24,7 +24,7 @@ Seko 总消耗尽量控制在 100 积分以内。
 5. For video generation, use `doctor`, `list_canvases`, `list_models` and `get_model` as described in [references/seko.md](references/seko.md). Compare actual available credits with the pending batch quote before submitting.
 6. Prepare a review package containing the proposed visual style and the content/shot arrangement. Before generating images, try to find a few relevant visual references. For scenery set in a real place, prefer photos of that location and use them to match the terrain, spatial layout, and recognizable landmarks. When an image capability is available, generate only the small reference/gate set needed for review.
 7. Obtain the user's explicit approval at both approval gates below. After approval, generate the complete still set and inspect it before any paid video generation.
-8. Dry-run the Seko manifest and check that generation fits the authorized budget. Batch each phase into one `items` call. Complete the dives and extract their boundary frames before requesting connectors.
+8. Dry-run the Seko manifest and check that generation fits the authorized budget. Use one `items` call per planned batch of up to 10 clips. Complete the dives and extract their boundary frames before requesting connectors.
 9. Choose or design an interface treatment around the continuous stage, assemble from structured content, then verify media and browser behavior.
 
 ## Required user approval gates
@@ -89,7 +89,7 @@ The SEKO script prepares local data for the MCP connector.
 - Keep one complete, static, transparent copy block per scene clip. Connector clips carry no changing paragraph sequence.
 - Copy articles have no solid card fill by default. Use localized edge-free gradients, text shadow, or fine rules for contrast so the words remain visually integrated with the scene.
 - For SEKO, use one canvas per project. Reference real node ids for first and last frames; never reference a local path or a made-up id.
-- On SEKO, batch the dives into one `items` call and the connectors into another. Connectors must wait until the normalized dives exist and their boundary frames have been uploaded. `seko.representative_gate: true` is the deliberate exception: one dive first, the rest after it passes.
+- Follow `plan.json` in batch order. Keep dives separate from connectors. With `seko.representative_gate: true`, check the first dive before submitting the remaining batches. Connectors must wait until the normalized dives exist and their boundary frames have been uploaded.
 - A project may legitimately be a single scene: one dive, no connectors, and the story is one held shot. Do not invent connectors to fill the route.
 - Immediately download confirmed results and record the receipt. Normalize all final clips to identical codec, dimensions, frame rate, exact duration, no audio unless requested, short GOP, and `faststart`.
 - Never claim a clip exists because a request was prepared or a card appeared. Only a confirmed task result plus a downloaded file counts.
@@ -104,10 +104,10 @@ The agent drives SEKO; the scripts only read and write local files. A phase is:
 1. `scripts/seko_pipeline.py . plan` → read `tmp/seko/plan.json`; every clip already carries model, ratio id, resolution id, duration, node labels, idempotency keys, and the merged prompt at `tmp/seko/prompts/{clip-id}.txt`.
 2. `doctor` / `list_canvases` / create or reuse one canvas; store its real id.
 3. `scripts/seko_pipeline.py . uploads --phase dives --canvas-id <id>` → `prepare_media_upload` → PUT original bytes → `complete_media_upload` → node ids.
-4. `generate_image_to_video` with all of the phase's node ids in one `items` call; the user confirms that single card.
-5. `get_generation` → `get_task` → write `tmp/seko/receipts.json`.
-6. `scripts/seko_pipeline.py . fetch --phase dives` → download, normalize, extract boundary frames.
-7. Upload connector frames, request connectors, repeat 5–6, then `verify_media.py` and `contact_sheet.py`.
+4. For each entry in `batches` for this phase, submit only its `clip_ids` with their uploaded node ids in one `generate_image_to_video` call. The user confirms each card.
+5. `get_generation` → `get_task` → merge results into `tmp/seko/receipts.json`, preserving previous batches.
+6. `scripts/seko_pipeline.py . fetch --batch N` → download and normalize the confirmed batch immediately. Use its 1-based position across the full plan. Repeat 4–6 for the remaining dive batches.
+7. Upload the extracted boundary frames, repeat 4–6 for connector batches, then run `verify_media.py` and `contact_sheet.py`.
 
 Read [references/seko.md](references/seko.md) for the exact field names, failure rules, and the copy-ready call recipe.
 
