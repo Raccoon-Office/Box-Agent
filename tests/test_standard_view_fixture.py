@@ -20,12 +20,15 @@ from box_agent.tools.skill_loader import SkillLoader
 
 PACKAGE = Path(__file__).resolve().parents[1] / "examples/standard-plugins/standard-view"
 URI = "ui://standard-view/view.html"
+PACKAGE_INFO = {"id": "standard-view", "version": "1.2.0", "slots": [
+    {"type": "composer_toggle", "skill": "standard-view", "title": "Standard View"},
+    {"type": "aux_pane", "tool": "show_text", "title": "Standard View Panel"},
+]}
 
 
 def test_standard_view_package_owns_one_skill_and_one_portable_server(tmp_path):
     plan = inspect_standard_plugin(PACKAGE)
-    assert (plan["id"], plan["version"]) == ("standard-view", "1.1.0")
-    assert plan["slots"] == [{"type": "composer_toggle", "skill": "standard-view", "title": "Standard View"}]
+    assert {key: plan[key] for key in PACKAGE_INFO} == PACKAGE_INFO
     assert plan["skills"] == [{"name": "standard-view", "path": "skills/standard-view"}]
     loader = SkillLoader(sources=[(PACKAGE / plan["skills"][0]["path"], "plugin")],
                          skill_settings_path=tmp_path / "settings.json")
@@ -38,6 +41,8 @@ def test_standard_view_package_owns_one_skill_and_one_portable_server(tmp_path):
 def stdio(monkeypatch, tmp_path):
     definition = inspect_standard_plugin(PACKAGE)["mcpServers"]["standard-view"]
     monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path / "profile"))
+    for key in ("STANDARD_PLUGIN_ROOT", "SYSTEM_MCP_CONFIG_PATH", "USER_MCP_CONFIG_PATH", "CONNECTOR_MCP_CONFIG_PATH"):
+        monkeypatch.delenv(f"BOX_AGENT_{key}", raising=False)
     monkeypatch.setenv("PATH", os.path.dirname(sys.executable) + os.pathsep + os.environ["PATH"])
     return [definition["command"], *(a.replace("${PLUGIN_ROOT}", str(PACKAGE)) for a in definition["args"])]
 
@@ -56,19 +61,18 @@ async def server(monkeypatch, stdio):
         await connection.disconnect()
 
 
-@pytest.fixture(params=["local", "cloud", "ordinary"])
-async def loaded_card(request, tmp_path, monkeypatch, stdio):
+def publish_card(home, target, monkeypatch):
     """Publish Lab's actual file/owner and activation shapes; never contact a host."""
-    home = tmp_path / "profile"
     primary = home / "config/mcp.json"
     activation = "f33278cc-f84e-4915-98d4-4cb9ca7c947d"
-    package = {"id": "standard-view", "version": "1.1.0", "slots": [
-        {"type": "composer_toggle", "skill": "standard-view", "title": "Standard View"},
-    ]}
-    target = request.param
+    package = PACKAGE_INFO
     path = primary
     root = PACKAGE
-    if target == "local":
+    if target in {"local", "other-tool", "composer-only"}:
+        if target != "local":
+            composer, pane = package["slots"]
+            slots = [composer] if target == "composer-only" else [{**pane, "tool": "_other"}]
+            package = {**package, "slots": slots}
         projection = home / "standard-plugins" / ("a" * 64)
         path = projection / "mcp.json"
         monkeypatch.setenv("BOX_AGENT_STANDARD_PLUGIN_ROOT", str(projection))
@@ -82,12 +86,19 @@ async def loaded_card(request, tmp_path, monkeypatch, stdio):
                   "x-raccoon-standard-plugin": activation, "x-raccoon-standard-package": package}
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"mcpServers": {"standard-view": definition}}))
+    return primary, path, package
+
+
+@pytest.fixture(params=["local", "cloud", "ordinary", "other-tool", "composer-only"])
+async def loaded_card(request, tmp_path, monkeypatch, stdio):
+    target = request.param
+    primary, path, package = publish_card(tmp_path / "profile", target, monkeypatch)
     monkeypatch.setattr(mcp_apps, "_host_enabled", True)
     try:
         tools = await asyncio.wait_for(mcp_loader.load_mcp_tools_async(str(primary)), 10)
         row, = mcp_loader.get_mcp_status()
         assert row["state"] == "connected"
-        assert row["owner"] == ("standard-plugin" if target == "local" else "user")
+        assert row["owner"] == ("user" if target in {"ordinary", "cloud"} else "standard-plugin")
         if target == "ordinary":
             assert "standardPackage" not in row
         else:
@@ -128,8 +139,12 @@ async def test_reopen_returns_the_original_card_without_another_show_call(loaded
                 assert "standardPlugin" not in marker and "standardPlugin" not in snapshot
             else:
                 assert marker["standardPlugin"] == snapshot["standardPlugin"] == {
-                    "id": "standard-view", "version": "1.1.0", "server": "standard-view", "tool": "show_text",
+                    "id": "standard-view", "version": "1.2.0", "server": "standard-view", "tool": "show_text",
                 }
+            if target in {"local", "cloud"}:
+                assert marker["preferredDisplayMode"] == snapshot["preferredDisplayMode"] == "panel"
+            else:
+                assert "preferredDisplayMode" not in marker and "preferredDisplayMode" not in snapshot
             assert snapshot["resourceUri"] == URI
             assert snapshot["arguments"] == {"text": text}
             assert snapshot["result"]["structuredContent"] == {"text": text, "invocationCount": count}
@@ -139,12 +154,95 @@ async def test_reopen_returns_the_original_card_without_another_show_call(loaded
         log.close()
 
 
+@pytest.mark.parametrize("target", ["local", "cloud"])
+async def test_panel_reopens_the_selected_call_only_in_its_original_session_over_stdio(
+    tmp_path, monkeypatch, stdio, target,
+):
+    from acp import PROTOCOL_VERSION, RequestError, spawn_agent_process, text_block
+
+    home = tmp_path / "profile"
+    publish_card(home, target, monkeypatch)
+    markers = {}
+
+    class Client:
+        async def session_update(self, session_id, update, **meta):
+            if marker := (update.field_meta or {}).get("mcpApp"):
+                markers[session_id, update.tool_call_id] = marker
+
+    agent = Path(__file__).parent / "fixtures/mcp_apps_agent.py"
+    keys = ("PATH", "SYSTEMROOT", "HOME", "USERPROFILE", "BOX_AGENT_HOME", "BOX_AGENT_STANDARD_PLUGIN_ROOT")
+    env = {key: os.environ[key] for key in keys if key in os.environ}
+    async with spawn_agent_process(
+        Client(), sys.executable, str(agent), "--state-dir", str(home), "--standard-view",
+        env=env, transport_kwargs={"stderr": None},
+    ) as (client, _):
+        async def exercise():
+            await client.initialize(protocol_version=PROTOCOL_VERSION)
+            for _ in range(100):
+                status = await client.ext_method("mcp/status", {})
+                if any(s.get("standardPackage") == PACKAGE_INFO and s["state"] == "connected" for s in status["servers"]):
+                    break
+                await asyncio.sleep(.05)
+            else:
+                pytest.fail(f"Standard View unavailable: {status}")
+            cwd = str(home / "workspace")
+            owner = (await client.new_session(cwd)).session_id
+            peer = (await client.new_session(cwd)).session_id
+            for text in ("A", "B"):
+                assert (await client.prompt(owner, [text_block(text)])).stop_reason == "end_turn"
+            assert set(markers) == {(owner, "show-A"), (owner, "show-B")}
+            live = markers.copy()
+            markers.clear()
+            await client.load_session(cwd, owner)
+            assert markers == live
+
+            async def reopen(text, count):
+                call_id = f"show-{text}"
+                card = {"sessionId": owner, "toolCallId": call_id}
+                view = {**card, "viewId": "panel"}
+                await client.ext_method("mcp/apps/view", {**view, "open": True})
+                snapshot = await client.ext_method("mcp/apps/snapshot", card)
+                marker = markers[owner, call_id]
+                assert marker["standardPlugin"] == snapshot["standardPlugin"] == {
+                    "id": "standard-view", "version": "1.2.0", "server": "standard-view", "tool": "show_text",
+                }
+                assert marker["preferredDisplayMode"] == snapshot["preferredDisplayMode"] == "panel"
+                assert marker["resourceUri"] == snapshot["resourceUri"] == URI
+                assert snapshot["arguments"] == {"text": text}
+                assert snapshot["result"]["structuredContent"] == {"text": text, "invocationCount": count}
+                resource = await client.ext_method("mcp/apps/resource", {**card, "uri": URI})
+                assert resource["contents"][0]["text"] == (PACKAGE / "view.html").read_text(encoding="utf-8")
+                await client.ext_method("mcp/apps/view", {**view, "open": False})
+
+            await reopen("A", 1)
+            await reopen("B", 2)
+            other_session = {"sessionId": peer, "toolCallId": "show-A"}
+            with pytest.raises(RequestError, match="MCP_APP_SNAPSHOT_UNAVAILABLE"):
+                await client.ext_method("mcp/apps/snapshot", other_session)
+            with pytest.raises(RequestError, match="MCP_APP_SNAPSHOT_UNAVAILABLE"):
+                await client.ext_method("mcp/apps/resource", {**other_session, "uri": URI})
+            await reopen("A", 1)
+            assert (await client.prompt(owner, [text_block("C")])).stop_reason == "end_turn"
+            await reopen("C", 3)
+
+        await asyncio.wait_for(exercise(), 30)
+
+
+async def test_only_show_text_advertises_a_panel_preference(server):
+    tools = {tool.name: tool for tool in (await server.session.list_tools()).tools}
+    assert tools["show_text"].meta["ui"] == {
+        "resourceUri": URI, "visibility": ["model"], "preferredDisplayMode": "panel",
+    }
+    assert tools["wait_for_text"].meta["ui"] == {"visibility": ["app"]}
+
+
 async def test_card_resource_is_registered_and_reads_only_the_packaged_html(server):
     page, = (await server.session.list_resources()).resources
     assert str(page.uri) == URI and page.mimeType == "text/html;profile=mcp-app"
     content, = (await server.session.read_resource(page.uri)).contents
     assert str(content.uri) == URI and content.mimeType == page.mimeType
     assert content.text == (PACKAGE / "view.html").read_text(encoding="utf-8")
+    assert "availableDisplayModes: ['inline', 'fullscreen']" in content.text
     with pytest.raises(McpError, match="Resource not found"):
         await server.session.read_resource("ui://standard-view/not-registered.html")
 
@@ -175,7 +273,9 @@ async def test_stdio_cancel_stops_only_the_named_wait_while_the_server_remains_r
     try:
         await send("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                   "clientInfo": {"name": "test", "version": "1"}}, id=1)
-        assert (await receive())["id"] == 1
+        initialized = await receive()
+        assert initialized["id"] == 1
+        assert initialized["result"]["serverInfo"] == {"name": "standard-view", "version": "1.2.0"}
         await send("notifications/initialized", {})
         for rid in ("one", "two"):
             await send("tools/call", {"name": "wait_for_text", "arguments": {"text": rid, "seconds": 10}}, id=rid)

@@ -10,6 +10,7 @@ import stat
 import yaml
 
 
+STANDARD_TOOL_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._+-]{0,127}")
 _MAX_PACKAGE_ENTRIES = 4096
 _MAX_METADATA_BYTES = 1024 * 1024
 _MAX_TOTAL_METADATA_BYTES = 8 * 1024 * 1024
@@ -145,8 +146,8 @@ def _skills(entries: dict[str, Path], manifest: dict, reader: _MetadataReader) -
     return sorted(skills.values(), key=lambda s: s["name"])
 
 
-def _composer_slots(value: object, *, entries: dict[str, Path] | None = None,
-                    owned: set[str] | None = None) -> list[dict]:
+def _slots(value: object, *, entries: dict[str, Path] | None = None,
+           owned: set[str] | None = None) -> list[dict]:
     if not isinstance(value, list) or len(value) > 32:
         raise ValueError("Expected a bounded list of slots")
     slots = []
@@ -154,22 +155,34 @@ def _composer_slots(value: object, *, entries: dict[str, Path] | None = None,
     for slot in value:
         if not isinstance(slot, dict) or not isinstance(slot.get("type"), str):
             raise ValueError("Invalid slot declaration")
-        if slot["type"] != "composer_toggle" and entries is not None:
+        kind = slot["type"]
+        if kind == "composer_toggle":
+            field = "skill"
+            target = _identifier(slot.get(field), "slot Skill")
+            if len(target) > 128 or (owned is not None and target not in owned):
+                raise ValueError("Invalid composer slot Skill")
+        elif kind == "aux_pane":
+            field = "tool"
+            target = slot.get(field)
+            if (not isinstance(target, str) or not STANDARD_TOOL_NAME.fullmatch(target)
+                    or target.lower() in {"__proto__", "constructor", "prototype"}
+                    or re.fullmatch(r"mcp__.+__.+", target)):
+                raise ValueError("Expected a raw MCP tool name for aux_pane")
+        elif entries is not None:
             continue  # Unknown package extensions are not projected.
-        if slot["type"] != "composer_toggle" or slot.keys() - {"type", "title", "skill", "icon"}:
-            raise ValueError("Invalid composer slot")
-        skill = _identifier(slot.get("skill"), "slot Skill")
+        else:
+            raise ValueError("Unknown projected slot")
         title = slot.get("title")
-        if (len(skill) > 128 or skill in seen or (owned is not None and skill not in owned)
+        if (slot.keys() - {"type", "title", field, "icon"} or (kind, target) in seen
                 or not isinstance(title, str) or not title.strip() or len(title) > 256
                 or re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]", title)):
-            raise ValueError("Invalid composer slot Skill or title")
+            raise ValueError("Invalid slot declaration")
         if "icon" in slot:
             path = _relative(slot["icon"]).as_posix()
             if entries is None or path not in entries or not entries[path].is_file():
-                raise ValueError("Invalid composer slot icon")
-        seen.add(skill)
-        slots.append({"type": "composer_toggle", "skill": skill, "title": title})
+                raise ValueError("Invalid slot icon")
+        seen.add((kind, target))
+        slots.append({"type": kind, field: target, "title": title})
     return slots
 
 
@@ -179,7 +192,7 @@ def projected_standard_package(value: object) -> dict:
         raise ValueError("Invalid projected package")
     name = _identifier(value["id"], "package id")
     version = _identifier(value["version"], "package version")
-    slots = _composer_slots(value["slots"])
+    slots = _slots(value["slots"])
     if not slots or max(len(name), len(version)) > 128:
         raise ValueError("Invalid projected package")
     return {"id": name, "version": version, "slots": slots}
@@ -274,7 +287,7 @@ def inspect_standard_plugin(directory: str | Path) -> dict:
     if isinstance(extensions, dict) and "com.raccoon" in extensions and not isinstance(raccoon, dict):
         raise ValueError("Expected a com.raccoon extension object")
     if isinstance(raccoon, dict) and "slots" in raccoon:
-        slots = _composer_slots(raccoon["slots"], entries=entries, owned={s["name"] for s in plan["skills"]})
+        slots = _slots(raccoon["slots"], entries=entries, owned={s["name"] for s in plan["skills"]})
         if slots:
             if max(len(name), len(plan["version"])) > 128:
                 raise ValueError("Invalid projected package identity")

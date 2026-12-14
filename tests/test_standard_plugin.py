@@ -131,10 +131,32 @@ def test_inspection_projects_only_supported_slots_and_omits_icon_paths(tmp_path)
     manifest = root / "plugin.json"
     data = json.loads(manifest.read_text())
     slot = {"type": "composer_toggle", "skill": "standard-echo", "title": "Echo"}
-    data["extensions"] = {"com.raccoon": {"slots": [{"type": "other"}, {**slot, "icon": "asset.svg"}]}}
+    pane = {"type": "aux_pane", "tool": "_show.text+1", "title": "View"}
+    other = {**pane, "tool": "standard-echo"}  # Skill and remote tool names are separate namespaces.
+    data["extensions"] = {"com.raccoon": {"slots": [
+        {"type": "other"}, {**slot, "icon": "asset.svg"}, {**pane, "icon": "asset.svg"}, other,
+    ]}}
     (root / "asset.svg").touch()
     manifest.write_text(json.dumps(data))
-    assert inspect_standard_plugin(root)["slots"] == [slot]
+    assert inspect_standard_plugin(root)["slots"] == [slot, pane, other]
+
+
+@pytest.mark.parametrize("patch", [
+    {"tool": None}, {"tool": []}, {"tool": ""}, {"tool": "show text"}, {"tool": "../tool"},
+    {"tool": "x" * 129}, {"tool": "mcp__standard-echo__echo"}, {"tool": "__proto__"},
+    {"tool": "echo"},  # Duplicate target, even with a different title.
+    {"title": ""}, {"title": "x\ny"}, {"title": "x" * 257}, {"icon": "https://example.invalid/icon.svg"},
+    {"skill": "standard-echo"}, {"command": "echo"}, {"preferredDisplayMode": "panel"},
+])
+def test_invalid_aux_pane_rejects_the_whole_plan(tmp_path, patch):
+    root = shutil.copytree(FIXTURE, tmp_path / "package")
+    manifest = root / "plugin.json"
+    data = json.loads(manifest.read_text())
+    pane = {"type": "aux_pane", "tool": "echo", "title": "Echo"}
+    data["extensions"] = {"com.raccoon": {"slots": [pane, {**pane, "tool": "other", "title": "Other", **patch}]}}
+    manifest.write_text(json.dumps(data))
+    with pytest.raises(ValueError):
+        inspect_standard_plugin(root)
 
 
 def test_packaged_command_must_name_the_file_without_a_trailing_slash(tmp_path):

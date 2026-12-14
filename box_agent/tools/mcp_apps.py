@@ -244,6 +244,18 @@ def mcp_app_result_is_host_only(tool: Any) -> bool:
     return _raw_capture.get() is not None or bool(tool.mcp_ui_resource_uri and _capture.get() is not None)
 
 
+def _standard_app_metadata(tool: Any) -> dict[str, Any]:
+    if getattr(tool, "standard_plugin", None) is None:
+        return {}
+    fields = {"standardPlugin": tool.standard_plugin, "standardBinding": tool.standard_binding}
+    # Record the effective hint at invocation time, never infer it from a later activation.
+    meta = tool.mcp_descriptor.get("_meta")
+    ui = meta.get("ui") if isinstance(meta, dict) else None
+    if tool.standard_aux_pane and isinstance(ui, dict) and ui.get("preferredDisplayMode") == "panel":
+        fields["preferredDisplayMode"] = "panel"
+    return fields
+
+
 def capture_mcp_app_result(tool: Any, result: Any) -> bool:
     """Hand a complete result to the host without putting it in ToolResult."""
     raw_callback = _raw_capture.get()
@@ -262,8 +274,7 @@ def capture_mcp_app_result(tool: Any, result: Any) -> bool:
     snapshot = bounded_json({
         "version": 1,
         "toolCallId": call_id,
-        **({"standardPlugin": tool.standard_plugin, "standardBinding": tool.standard_binding}
-           if getattr(tool, "standard_plugin", None) is not None else {}),
+        **_standard_app_metadata(tool),
         "toolId": tool.mcp_tool_id,
         "serverName": tool.server_name,
         "generation": tool.mcp_generation,

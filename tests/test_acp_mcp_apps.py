@@ -1088,7 +1088,8 @@ async def test_default_v2_call_tool_captures_original_call_id_and_full_input(tmp
 async def test_offline_agent_fixture_uses_real_acp_stdio_for_app_operations(tmp_path, monkeypatch, projected):
     state_dir = tmp_path / 'wire-state'
     package = {'id': 'travel', 'version': '1.1.0', 'slots': [
-        {'type': 'composer_toggle', 'skill': 'flight-search', 'title': 'Find flights'}]}
+        {'type': 'composer_toggle', 'skill': 'flight-search', 'title': 'Find flights'},
+        {'type': 'aux_pane', 'tool': 'list_flights', 'title': 'Flights'}]}
     if projected:
         root = state_dir / 'standard-plugins' / ('a' * 64)
         root.mkdir(parents=True)
@@ -1157,6 +1158,8 @@ async def test_offline_agent_fixture_uses_real_acp_stdio_for_app_operations(tmp_
             assert 'standardBinding' not in marker and 'standardBinding' not in snapshot
         else:
             assert 'standardPlugin' not in marker and 'standardPlugin' not in snapshot
+        # A matching pane alone does not request a presentation mode.
+        assert 'preferredDisplayMode' not in marker and 'preferredDisplayMode' not in snapshot
         assert [item['name'] for item in calls(state_dir / 'calls.jsonl')] == ['list_flights', 'refresh_flights']
     finally:
         process.stdin.close()

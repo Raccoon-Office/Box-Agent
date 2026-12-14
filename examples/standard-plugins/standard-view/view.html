@@ -73,7 +73,8 @@
   });
 
   if (parent !== window) post({ id: 1, method: 'ui/initialize', params: {
-    protocolVersion: '2026-01-26', appInfo: { name: 'standard-view', version: '1.1.0' }, appCapabilities: {}
+    protocolVersion: '2026-01-26', appInfo: { name: 'standard-view', version: '1.2.0' },
+    appCapabilities: { availableDisplayModes: ['inline', 'fullscreen'] }
   } });
 </script>
 </html>
