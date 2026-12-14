@@ -144,6 +144,11 @@ def audit_log(stream, exported, log, counts, segment, **options):
     source = csv.DictReader(stream)
     require_fields(source, [key, stamp, kind] + segment[:1])
     require_fields(exported, counts + segment[1:])
+    try:
+        instant(options["cutoff"])
+    except ValueError as exc:
+        raise ValueError("--cutoff needs an ISO timestamp with its UTC offset, e.g. "
+                         "2026-03-01T00:00:00+01:00. --zone only controls grouping.") from exc
     first = {}
     for row in source:
         if not row[kind]:
@@ -160,9 +165,30 @@ def audit_log(stream, exported, log, counts, segment, **options):
         raise ValueError(f"no start events matching {start!r} in {kind!r}")
     stream.seek(0)
     events = ({"id": r[key], "timestamp": r[stamp]} for r in csv.DictReader(stream) if r[kind] == target)
-    saved = ({"group": r[counts[0]], "eligible": r[counts[1]], "matched": r[counts[2]],
-              "segment": r[segment[1]] if segment else ""} for r in exported)
-    return audit_event_counts(first.values(), saved, events, **options)
+    # A missing dimension must not suppress the independent full-window totals.
+    saved = {}
+    repeated = False
+    for row in exported:
+        group = row[counts[0]]
+        sub = row[segment[1]] if segment else ""
+        if not group or any(row[c] in ("", None) for c in counts[1:]):
+            raise ValueError("each saved group needs both counts")
+        pair = (group, sub)
+        if pair in saved:
+            repeated = True
+        entry = saved.setdefault(pair, {"group": group, "segment": sub, "eligible": 0, "matched": 0})
+        entry["eligible"] += int(row[counts[1]])
+        entry["matched"] += int(row[counts[2]])
+    report = audit_event_counts(first.values(), saved.values(), events, **options)
+    if repeated:
+        report.update(
+            ok=False, errors=report["errors"] + 1,
+            issue=("Duplicate saved groups. Check --segment SOURCE_COLUMN SAVED_COLUMN and key uniqueness. "
+                   "Only row sums compared. Recheck groups before delivery. "
+                   "Eligibility uses start + duration against cutoff, not start alone."),
+            saved_row_totals={col: sum(r[col] for r in saved.values()) for col in ("eligible", "matched")},
+        )
+    return report
 
 
 def main():
