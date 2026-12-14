@@ -15,9 +15,9 @@ assistant call in model history.
 
 Configured first-party `web_search` and `web_extract` have local, stable schemas and are included in the basic tool set before MCP connections are ready. An ordinary message can reach the model immediately. Only an actual web invocation waits for its backing server, then delegates to the current MCP tool with the existing argument validation, authentication and result handling. Each invocation resolves the current backend, so reconnecting it does not replace the model-facing tool definition.
 
-In version 2, the first request includes the schemas for `inspect_images`, `sub_agent`, and the built-in `generate_image` when the session provides them. Call these tools directly by name. Enabled `bash` and `execute_code` are also directly callable from the first request.
+In version 2, the first request includes the schemas for `inspect_images`, `sub_agent`, and the built-in `generate_image` when the session provides them. Call these tools directly by name. Enabled `bash`, `bash_output`, `bash_kill`, and `execute_code` are also directly callable from the first request. Background controls do not wait for the first shell to start and do not receive deferred `call_tool` descriptions. Reading or stopping a shell still requires a valid `bash_id` belonging to the session.
 
-Use `tool_search` to discover `query_jsonl`, `create_scheduled_task`, `read_video`, `read_email`, and `extract_email_attachment` when available. The same discovery path applies to host runtime inspection, managed memory reads, and experience search. Their schemas arrive in search results. Once a background command starts, the next request carries session-scoped descriptions and callable references for `bash_output` and `bash_kill`. The direct tool array stays fixed.
+Use `tool_search` to discover `query_jsonl`, `create_scheduled_task`, `read_video`, `read_email`, and `extract_email_attachment` when available. The same discovery path applies to host runtime inspection, managed memory reads, and experience search. Their schemas arrive in search results. The direct tool array stays fixed, including when background commands start and stop.
 
 Execution events and durable tool call/result records include the backend `tool_id` and `server_name`. These identifiers use the same MCP namespace as the backing tools and remain stable across reconnections.
 

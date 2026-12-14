@@ -1,0 +1,99 @@
+"""Native background controls at the OpenAI SDK request boundary."""
+
+import asyncio
+import json
+import re
+
+import httpx
+from openai import AsyncOpenAI
+import pytest
+
+from box_agent.agent import Agent
+from box_agent.events import DoneEvent, StopReason, ToolCallResult
+from box_agent.llm.openai_client import OpenAIClient
+from box_agent.retry import RetryConfig
+from box_agent.tools.bash_tool import BackgroundShellManager, BashKillTool, BashOutputTool, BashTool
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [1, 2])
+async def test_native_background_calls_are_declared_and_execute_without_discovery(tmp_path, version):
+    requests = []
+    owner = f"native-background-v{version}"
+    bash = BashTool(workspace_dir=str(tmp_path), process_owner_id=owner)
+    shell_id = None
+
+    async def handle(request):
+        nonlocal shell_id
+        body = json.loads(request.content)
+        requests.append(body)
+        assert body["stream"] is True
+        assert {"bash", "bash_output", "bash_kill"} <= {
+            tool["function"]["name"] for tool in body["tools"]
+        }
+        assert body["tools"] == requests[0]["tools"]
+        assert not any('"name": "bash_output"' in str(message.get("content"))
+                       or '"name": "bash_kill"' in str(message.get("content"))
+                       for message in body["messages"] if message["role"] == "user")
+        step = len(requests)
+        if step == 1:
+            name, arguments = "bash", {"command": "echo native-background", "run_in_background": True}
+        elif step == 2:
+            result = next(message for message in body["messages"] if message["role"] == "tool")
+            shell_id = re.search(r"Background command started with ID: (\S+)", result["content"])[1]
+            shell = BackgroundShellManager.get(shell_id, owner)
+
+            async def wait_for_output():
+                while shell.status == "running":
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(wait_for_output(), timeout=5)
+            name, arguments = "bash_output", {"bash_id": shell_id}
+        elif step == 3:
+            result = next(message for message in body["messages"]
+                          if message.get("tool_call_id") == "native-2")
+            assert "native-background" in result["content"]
+            name, arguments = "bash_kill", {"bash_id": shell_id}
+        else:
+            assert step == 4
+            name = None
+        if name is None:
+            delta, finish = {"content": "Background check completed."}, "stop"
+        else:
+            delta = {"tool_calls": [{
+                "index": 0, "id": f"native-{step}", "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments)},
+            }]}
+            finish = "tool_calls"
+        chunk = {
+            "id": f"background-{step}", "object": "chat.completion.chunk",
+            "created": 0, "model": body["model"],
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        }
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+
+    client = OpenAIClient(api_key="test", api_base="https://inference.example/v1", model="test-model",
+                          retry_config=RetryConfig(enabled=False))
+    await client.client.close()
+    client.client = AsyncOpenAI(
+        api_key="test", base_url=client.api_base, max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)),
+    )
+    try:
+        agent = Agent(llm_client=client, system_prompt="Test background controls.",
+                      tools=[bash, BashOutputTool(owner), BashKillTool(owner)],
+                      workspace_dir=str(tmp_path), tool_interface_version=version, max_steps=6)
+        agent.add_user_message("Start a background command, read its output and stop it.")
+        events = [event async for event in agent.run_events()]
+        results = [event for event in events if isinstance(event, ToolCallResult)]
+        assert [(event.tool_name, event.success) for event in results] == [
+            ("bash", True), ("bash_output", True), ("bash_kill", True),
+        ]
+        done = [event for event in events if isinstance(event, DoneEvent)][-1]
+        assert done.stop_reason == StopReason.END_TURN
+        assert done.final_content == "Background check completed."
+        assert len(requests) == 4
+    finally:
+        await bash.cleanup_background_processes()
+        await client.client.close()
