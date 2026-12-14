@@ -2,7 +2,7 @@
 Render a trusted drawing or omit --scene for HTML. Add --mix FILE or --silent.
 Optional: --expect-motion START END, --review-at SEC, --audio-cue SEC FULL_LENGTH_STEM.
 For denser visual review add --contact-samples N (5-48) to the same command.
-Read stdout JSON and inspect the exported contact sheet. Progress goes to stderr.
+Inspect the contact sheet and stdout JSON. --report NEW.json saves the same checks.
 Use --check-only for missing checks or --reuse-video MP4 for a new mix.
 """
 
@@ -100,6 +100,7 @@ missing evidence or changed content. Audio alignment does not verify visual cues
     parser.add_argument("--reuse-video", type=Path, help="Reuse unchanged picture for a new --mix")
     parser.add_argument("--video", type=Path, required=True)
     parser.add_argument("--contact", type=Path, required=True)
+    parser.add_argument("--report", type=Path, help="Also save the checker JSON without another probe")
     parser.add_argument("--fps", type=int, help="Expected frame rate (required for HTML)")
     parser.add_argument("--size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"),
                         help="Expected dimensions (default from --scene)")
@@ -110,6 +111,9 @@ missing evidence or changed content. Audio alignment does not verify visual cues
     parser.add_argument("--check-only", action="store_true", help="Check an existing export without rendering")
     args, checks = parser.parse_known_args()
     args.project = args.project.resolve()
+    if args.report and (args.report.suffix.lower() != ".json" or args.report.exists()
+                        or args.report.is_symlink() or not args.report.parent.is_dir()):
+        parser.error("Choose a new JSON in an existing directory for --report")
     if args.contact.exists() or args.contact.is_symlink() or args.contact.suffix.lower() != ".png":
         parser.error("Choose a new PNG for the contact sheet")
     if args.render_log and (args.check_only or args.reuse_video or args.render_log.suffix.lower() != ".log"):
@@ -194,10 +198,21 @@ missing evidence or changed content. Audio alignment does not verify visual cues
     ):
         env.setdefault("BOX_AGENT_PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH", browser)
     inputs = [str(video)] if args.scene else [str(source), "--video", str(video)]
-    return subprocess.run([
+    result = subprocess.run([
         sys.executable, str(checker), *inputs, "--contact", str(args.contact),
         "--fps", str(args.fps), *checks,
-    ], env=env).returncode
+    ], env=env, stdout=subprocess.PIPE if args.report else None)
+    if args.report:
+        sys.stdout.buffer.write(result.stdout)
+        if not result.stdout and result.returncode:
+            return result.returncode
+        try:
+            json.loads(result.stdout)
+            with args.report.open("xb") as report:
+                report.write(result.stdout)
+        except (ValueError, OSError) as exc:
+            parser.error(f"Cannot save checker report: {exc}")
+    return result.returncode
 
 
 if __name__ == "__main__":

@@ -1,4 +1,9 @@
-"""Package a timeline and explicitly selected editable sources, without scanning directories."""
+"""Plugin usage: "$BOX_AGENT_PYTHON" scripts/package.py PROJECT --out NEW.zip
+Uses timeline.json by default. For a standalone drawing use --scene scene.json.
+--audio-dir DIR collects direct audio files. --include adds specific files.
+All inputs are relative to PROJECT. Only package files cleared for delivery.
+--out lists and verifies the archive. For a list only, replace --out NEW.zip with --list.
+"""
 import argparse
 import json
 from pathlib import Path
@@ -19,13 +24,13 @@ def looks_like_cut(data):
         ) for s in shots)
 
 
-def collect(root, include, *, timelines=(), scene_dir=None):
+def collect(root, include, *, timelines=(), scene_dir=None, scene_file=None, audio_dir=None):
     files = {}
     if root.is_symlink() or not root.is_dir():
         raise ValueError('请指定实际工程目录')
     root = root.resolve()
 
-    def add(name, suffixes=None):
+    def local(name):
         if not isinstance(name, str) or not name or any(c in name for c in (':', '\\', '\0')):
             raise ValueError(f'需要用 / 分隔的工程内相对路径 {name!r}')
         rel = Path(name)
@@ -36,11 +41,15 @@ def collect(root, include, *, timelines=(), scene_dir=None):
             path /= part
             if path.is_symlink() or not path.resolve().is_relative_to(root):
                 raise ValueError(f'不允许链接或工程外路径 {name}')
+        return path
+
+    def add(name, suffixes=None):
+        path = local(name)
         if not path.is_file():
             raise ValueError(f'文件缺失或不是普通文件 {name}')
         if suffixes and path.suffix.lower() not in suffixes:
             raise ValueError(f'引用的文件类型不匹配 {name}')
-        files[rel.as_posix()] = path
+        files[path.relative_to(root).as_posix()] = path
         return path
 
     def layers(scene):
@@ -88,10 +97,22 @@ def collect(root, include, *, timelines=(), scene_dir=None):
                 scene(source, json.loads(path.read_text(encoding='utf-8-sig')))
 
     timeline = root / 'timeline.json'
-    if timeline.exists() or timeline.is_symlink():
+    if scene_file is not None:
+        path = add(scene_file, {'.json'})
+        scene(scene_file, json.loads(path.read_text(encoding='utf-8-sig')))
+    elif timeline.exists() or timeline.is_symlink():
         timelines = ['timeline.json', *timelines]
-    if not timelines and not include:
-        raise ValueError('未找到 timeline.json，请用 --include 列出独立场景与源文件')
+    if audio_dir is not None:
+        directory = local(audio_dir)
+        if directory == root or not directory.is_dir():
+            raise ValueError('--audio-dir 需指定工程内的分轨子目录')
+        tracks = [p for p in directory.iterdir() if not p.name.startswith('.') and p.suffix.lower() in AUDIO]
+        if not tracks:
+            raise ValueError(f'{audio_dir} 没有可打包的音轨')
+        for track in tracks:
+            add(track.relative_to(root).as_posix(), AUDIO)
+    if not timelines and not scene_file and not include:
+        raise ValueError('未找到 timeline.json，独立绘制请传 --scene 场景.json，其他源文件用 --include')
     for name in dict.fromkeys([*timelines, *include]):
         path = add(name, {'.json'} if name in timelines else None)
         if path.suffix.lower() != '.json':
@@ -112,8 +133,9 @@ def collect(root, include, *, timelines=(), scene_dir=None):
     return files
 
 
-def package(root, include, out, *, timelines=(), scene_dir=None):
-    files = collect(root, include, timelines=timelines, scene_dir=scene_dir)
+def package(root, include, out, *, timelines=(), scene_dir=None, scene_file=None, audio_dir=None):
+    files = collect(root, include, timelines=timelines, scene_dir=scene_dir,
+                    scene_file=scene_file, audio_dir=audio_dir)
     for name in sorted(files):
         print(name)
     if out is None:
@@ -142,12 +164,15 @@ if __name__ == '__main__':
     cli.add_argument('project', type=Path)
     cli.add_argument('--include', nargs='+', default=[], action='extend')
     cli.add_argument('--timeline', nargs='+', default=[], action='extend', help='额外时间线，逐份核对依赖')
+    cli.add_argument('--scene', help='独立场景 JSON，不自动收集同目录的 timeline.json')
+    cli.add_argument('--audio-dir', help='收集指定工程子目录直接包含的音轨，不递归')
     cli.add_argument('--scene-dir', help='为每个视频镜头收集此目录内的同名场景 JSON')
     mode = cli.add_mutually_exclusive_group(required=True)
     mode.add_argument('--out', type=Path)
     mode.add_argument('--list', action='store_true', help='仅列出入包文件')
     args = cli.parse_args()
     try:
-        package(args.project, args.include, args.out, timelines=args.timeline, scene_dir=args.scene_dir)
+        package(args.project, args.include, args.out, timelines=args.timeline, scene_dir=args.scene_dir,
+                scene_file=args.scene, audio_dir=args.audio_dir)
     except (OSError, ValueError, BadZipFile, LargeZipFile) as exc:
         sys.exit(f'打包失败 {exc}')

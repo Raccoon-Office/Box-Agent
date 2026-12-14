@@ -151,3 +151,23 @@ def test_render_log_keeps_diagnostics_and_a_failed_render_returns_the_error(tmp_
     )
     assert result.returncode and not failed.exists()
     assert "bad scene" in result.stderr and "bad scene" in (tmp_path / "failed.log").read_text()
+
+
+def test_export_report_reuses_probe_and_keeps_visual_and_failure_checks(tmp_path):
+    project(tmp_path)
+    report = tmp_path / 'report.json'
+    track = mix(tmp_path)
+    movie = command(tmp_path, 'full', '--mix', track, '--report', report,
+                    '--expect-motion', '0', '1', '--review-at', '0.5')
+    row, = json.loads(report.read_text())
+    assert not row['issues'] and row['visual_review'] == 'required'
+    assert row['frames'] == 12 and row['pix_fmt'] == 'yuv420p'
+    assert row['bytes'] == movie.stat().st_size
+    assert row['audio_stream'] == {'codec_name': 'aac', 'sample_rate': '48000', 'channels': 1}
+    assert row['motion'][0]['moving'] and {5, 6, 7} <= set(row['contact_frames'])
+    original = report.read_bytes()
+    command(tmp_path, 'again', '--report', report, success=False)
+    assert report.read_bytes() == original and not (tmp_path / 'again.mp4').exists()
+    failed = tmp_path / 'failed.json'
+    command(tmp_path, 'bad', '--report', failed, '--codec', 'vp9', success=False)
+    assert 'unexpected codec' in json.loads(failed.read_text())[0]['issues']

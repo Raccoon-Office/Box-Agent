@@ -1794,6 +1794,14 @@ class SkillSelector:
             return None
         if resolve_explicit_skill_invocation(self._loader, user_input):
             return None
+        # Newer plugins can make their nested production guide self-contained.
+        # Routing only changes the recommendation, never loads or grants a Skill.
+        target = (entry.metadata or {}).get("workflow_entry")
+        if isinstance(target, str) and target in (entry.related_skills or ()) and entry.skill_path:
+            child = self._loader.get_skill(target)
+            if (child and child in skills and child.source == "plugin" and not child.broken
+                    and child.skill_path and child.skill_path.parent.parent == entry.skill_path.parent):
+                return child
         return entry
 
     def render_catalog(self, user_input: str, *, refresh: bool = True) -> str:

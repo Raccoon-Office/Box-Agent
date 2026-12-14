@@ -1,8 +1,6 @@
 # 检查与修正
 
-完整成片会在拼图之外保留场景遮挡或越界报告中各段的首帧和末帧。按报告的帧号找对应的 frame-*.jpg，检查同一时刻的前后关系。
-
-每次只改一个明确问题，保留上一版供对比。先看 review.json，再看 review-01.jpg 等所有拼图。图片标注从零开始的帧号和秒数。细看单帧用 frame-00000.jpg 等。用第 i 帧除以 fps 定位到场景代码。发现未抽样的短暂问题时，将发生时刻及前后各一帧的时间加进 film.json 的 review，再预览。
+先看 review.json 和全部 review-*.jpg。用帧号除以 fps 定位场景时刻。完整渲染会保留遮挡或越界区间的首尾帧，可查看对应的 frame-*.jpg。漏掉短暂事件时，在 film.json 的 review 补上该时刻及相邻帧。一次修正已确认的关联问题，保留上一版供对比。
 
 | 观察 | 优先检查与修复 |
 | --- | --- |
@@ -18,16 +16,15 @@
 
 状态 inspect-images 表示可以看图复核，未承诺视觉通过。状态 repair 表示有阻断项，脚本保留诊断图和报告，未输出可交付 MP4。警告可能是有意的静止、快速动作或淡出，逐项看图确认。每次修正后使用新的 --out 目录重跑。若新一轮仍有问题，要比较变化并直接改根因。不能以删除检查项的方式消除报错。
 
-渲染使用 HYPERFRAMES_BROWSER_PATH、BOX_AGENT_PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH、PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH 中可用的浏览器，或 Playwright 自带浏览器。视频工具优先取 HYPERFRAMES_FFMPEG_PATH 和 HYPERFRAMES_FFPROBE_PATH，然后查找 PATH。需要支持 libx264 和 AAC 的 FFmpeg。宿主缺少运行资源时，使用它提供的环境准备入口。不要自行改动全局 Python、系统 PATH 或用户浏览器。脚本需要 Python 3.10 以上，使用 Playwright、NumPy 和 Pillow。
-
-局部可见警告 `partial visibility` 给出可见点数和总数。核对警告首尾及可见点最少的帧，重点看转弯或两物体交错时能否读清动作。不要为消除警告而移除遮挡物或把全部检查点放到车顶。主体仍可辨认且符合运镜意图时，说明已确认的局部遮挡即可。多次采样时手和方向盘出现多个位置，要检查相邻帧方向与角速度，优先修复不连续的轨迹求导。
-
-浏览器依次尝试小浣熊提供的 Playwright Chromium、其他 Playwright Chromium、可识别的 Chromium 浏览器和 Playwright 自带浏览器，跳过桌面主程序。报告中 browser 是实际启动的浏览器。若启动全部失败，检查报错列出的浏览器和宿主运行时，不要持久修改系统环境。
-
-在终端直接用默认安装的小浣熊 Python 运行时，脚本会在当前进程内使用该安装的浏览器目录，让 Playwright 选择匹配版本。终端还需要能在 PATH 中找到 ffmpeg、ffprobe，或提供 HYPERFRAMES_FFMPEG_PATH 和 HYPERFRAMES_FFPROBE_PATH。
+局部可见警告 `partial visibility` 给出可见点数和总数。核对首尾和可见点最少的帧。符合意图且主体仍可辨认时保留遮挡，不移动检查点来消除警告。多个采样位置造成重影时，检查相邻帧的方向、角速度和轨迹连续性。
 
 ## 画质和对照检查
 
 - review.json 的 quality、renderSize、captureSize、samples 依次表示档位、内部渲染尺寸、交付或抽帧尺寸和常规时间采样数。sharp 时段只取中心帧。核对规格、切点、触发帧、全部可见性提示和对照图。
 - 有 references 时检查 comparisons 中的每一对图片。核对 loadedMedia 和画面里的对应部件。已载入仍然看不到时，检查 UV、法线朝向、透明度、遮挡、物体层和贴花位置。贴图并非每帧都可见。
 - 电影版还会抽取每个镜头的中间帧。用全尺寸图片核实发丝、轮胎、产品边缘、细密纹理和高光变化。图像过糊先查对焦、快门和模板材质。未解决的细节要说明，不能只凭输出分辨率宣布通过。
+
+
+## 仅在环境报错时
+
+使用宿主提供的 Python 3.10 以上版本、Playwright、NumPy、Pillow 和 Chromium，报告的 browser 是实际启动的浏览器。FFmpeg 需支持 libx264 和 AAC，优先使用 HYPERFRAMES_FFMPEG_PATH 和 HYPERFRAMES_FFPROBE_PATH，再查 PATH。启动失败先看报错列出的路径，缺资源用宿主准备入口，不持久改动系统环境。

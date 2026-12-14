@@ -1,7 +1,12 @@
 """Exercise the two related Skills in the same layout as the desktop plugin."""
 
 from pathlib import Path
+import json
+import shlex
 import shutil
+import subprocess
+import sys
+from zipfile import ZipFile
 
 import pytest
 
@@ -80,7 +85,8 @@ async def test_installed_video_commands_show_usage_before_implementation(plugin)
     shutil.copyfile(SKILLS / "browser-use/scripts/check_motion.py", scripts / "check_motion.py")
     read = ReadTool(str(root))
     for name, option in (("draw", "--frames"), ("render", "--mix"), ("check_motion", "--audio-cue"),
-                         ("produce", "--out"), ("motion", "--scene"), ("three", "--review")):
+                         ("produce", "--out"), ("motion", "--scene"), ("three", "--review"),
+                         ("package", "--include")):
         path = scripts / f"{name}.py"
         page = await read.execute(str(path))
         assert page.success and option in page.content and page.raw_output["has_more"]
@@ -88,3 +94,92 @@ async def test_installed_video_commands_show_usage_before_implementation(plugin)
         assert "import argparse" not in page.content
         complete = await read.execute(str(path), limit=2000)
         assert "import argparse" in complete.content and not complete.raw_output["has_more"]
+
+
+def test_documented_standalone_archive_collects_the_scene_without_preview_files(plugin, tmp_path):
+    root = plugin.get_skill(DIRECTOR).skill_path.parent
+    guide = (root / "references/package.md").read_text(encoding="utf-8")
+    example = next(line for line in guide.splitlines() if "scripts/package.py" in line and "--include" in line)
+    python, script, *args = shlex.split(example)
+    assert (python, script) == ("$BOX_AGENT_PYTHON", "scripts/package.py")
+    project = tmp_path / "film"
+    project.mkdir()
+    (project / "scene.json").write_text('{"script":"film.js","images":{"bg":"background.png"}}')
+    files = {"film.js", "background.png", "make_audio.py", "mix.wav", "accent.wav", "README.md"}
+    for name in files | {"preview.png"}:
+        (project / name).write_bytes(name.encode())
+    subprocess.run([sys.executable, root / script, *args], cwd=tmp_path, check=True, timeout=15)
+    with ZipFile(tmp_path / "film-source.zip") as archive:
+        assert set(archive.namelist()) == files | {"scene.json"}
+        assert archive.testzip() is None
+
+
+def test_installed_workflow_routes_to_one_visible_production_guide(plugin):
+    from box_agent.tools.skill_loader import SkillSelector
+
+    def entry(**options):
+        selector = SkillSelector(plugin, **options)
+        catalog = selector.render_catalog("制作一条有旁白的科普短片", refresh=False)
+        rows = (json.loads(s) for s in catalog.splitlines() if s.startswith("{"))
+        return [r["name"] for r in rows if r.get("workflow_role") == "entry"]
+
+    assert entry() == [DIRECTOR]
+    assert entry(blocked_skill_names={DIRECTOR}) == [ENTRY]
+    assert not entry(blocked_skill_names={ENTRY})
+    assert not entry(explicitly_allowed_skill_names={ENTRY})
+    director = plugin.get_skill(DIRECTOR)
+    director.skill_path = director.skill_path.parents[2] / DIRECTOR / "SKILL.md"
+    assert entry() == [ENTRY]  # unrelated plugin with a matching name
+
+
+def test_scene_archive_resolves_tracks_from_the_project_and_ignores_old_cuts(plugin, tmp_path):
+    tool = plugin.get_skill(DIRECTOR).skill_path.parent / "scripts/package.py"
+    root = tmp_path / "工程 A"
+    tracks = root / "sound tracks"
+    tracks.mkdir(parents=True)
+    (root / "timeline.json").write_text('{"shots":[{"file":"missing.mp4","duration":1}]}')
+    (root / "shot.json").write_text('{"script":"frame.js","images":{"bg":"sky.png"}}')
+    files = {"frame.js", "sky.png", "mix.py", "sound tracks/main.wav", "sound tracks/fx.flac"}
+    for item in files | {"sound tracks/test.log", "temp.png", "sound tracks/.private.wav"}:
+        (root / item).write_bytes(item.encode())
+    out = tmp_path / "source.zip"
+    cmd = [sys.executable, tool, root, "--scene", "shot.json", "--audio-dir", tracks.name,
+           "--include", "mix.py", "--out", out]
+    subprocess.run(cmd, cwd=tmp_path, check=True, timeout=15)
+    with ZipFile(out) as z:
+        assert set(z.namelist()) == files | {"shot.json"}
+        assert z.testzip() is None
+    original = out.read_bytes()
+    assert subprocess.run(cmd, cwd=tmp_path, timeout=15).returncode
+    assert out.read_bytes() == original
+    for bad in ("empty", "../outside", "missing", "."):
+        target = root / bad
+        if bad not in {"missing", "."}:
+            target.mkdir()
+        if bad == "../outside":
+            (target / "private.wav").write_bytes(b"private")
+        result = subprocess.run([sys.executable, tool, root, "--scene", "shot.json", "--audio-dir", bad,
+                                 "--out", "bad.zip"], cwd=tmp_path, timeout=15)
+        assert result.returncode and not (tmp_path / "bad.zip").exists()
+
+
+def test_package_rejects_missing_scene_dependencies_and_linked_tracks(plugin, tmp_path):
+    tool = plugin.get_skill(DIRECTOR).skill_path.parent / "scripts/package.py"
+    project = tmp_path / "film"
+    audio = project / "audio"
+    audio.mkdir(parents=True)
+    (audio / "mix.wav").write_bytes(b"mix")
+    scene = project / "scene.json"
+    cmd = [sys.executable, tool, project, "--scene", scene.name, "--audio-dir", "audio", "--list"]
+    for contents in ('{"images":{}}', '{"script":"missing.js"}'):
+        scene.write_text(contents)
+        assert subprocess.run(cmd, timeout=15).returncode
+    (project / "missing.js").write_text("() => () => {}")
+    assert not subprocess.run(cmd, timeout=15).returncode
+    outside = tmp_path / "other.wav"
+    outside.write_bytes(b"unrelated")
+    try:
+        (audio / "link.wav").symlink_to(outside)
+    except OSError:
+        pytest.skip("file symlinks unavailable")
+    assert subprocess.run(cmd, timeout=15).returncode

@@ -624,7 +624,7 @@ def inspect_video(path: Path, args) -> dict:
     probe = subprocess.run([
         os.getenv("HYPERFRAMES_FFPROBE_PATH") or "ffprobe", "-v", "error", "-of", "json",
         "-show_entries", "stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,duration,"
-                         "nb_frames,start_time:format=duration,start_time",
+                         "nb_frames,start_time,pix_fmt,sample_rate,channels:format=duration,start_time",
         source,
     ], capture_output=True, check=True, timeout=20)
     info = json.loads(probe.stdout)
@@ -632,7 +632,8 @@ def inspect_video(path: Path, args) -> dict:
     rate = float(Fraction(stream["avg_frame_rate"]))
     duration = float(stream.get("duration") or info["format"]["duration"])
     size = [stream["width"], stream["height"]]
-    audio = any(s["codec_type"] == "audio" for s in info["streams"])
+    audio_stream = next((s for s in info["streams"] if s["codec_type"] == "audio"), None)
+    audio = audio_stream is not None
     issues = []
     if args.size and args.size != size:
         issues.append("unexpected frame size")
@@ -662,7 +663,10 @@ def inspect_video(path: Path, args) -> dict:
     samples = sorted(samples)
     columns = len(samples) if len(samples) <= 5 else math.ceil(math.sqrt(len(samples)))
     rows = math.ceil(len(samples) / columns)
-    extra = {"contact_frames": samples, "contact_columns": columns}
+    extra = {"contact_frames": samples, "contact_columns": columns, "bytes": path.stat().st_size,
+             "pix_fmt": stream.get("pix_fmt"), "frames": frames if stream.get("nb_frames") else None}
+    if audio_stream:
+        extra["audio_stream"] = {k: audio_stream.get(k) for k in ("codec_name", "sample_rate", "channels")}
     mix = getattr(args, "reference_mix", None)
     if mix and not mix.is_file():
         raise ValueError(f"missing reference mix: {mix}")

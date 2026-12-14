@@ -503,37 +503,26 @@ def _format_hyperframes(state: HyperFramesState) -> list[str]:
     if state.available is True:
         lines.append(
             "  - 当视频、动画、MP4/GIF、motion graphics、短片或可渲染 HTML 动画已选用本地 HyperFrames 方案时，"
-            "先加载 `hyperframes-video` skill，并遵循其工作流。"
-            "用户要制作或剪辑成片且未指定其他工具时，先读该视频插件入口，按需读取配套的 "
-            "`hyperframes-video-director`，选定方法后先处理实际素材或写入工程。宿主已就绪时不预查环境和工具源码。"
+            "尊重用户指定的工具。按目录 workflow_role=entry 读取制作指南。若入口是 `hyperframes-video-director`，"
+            "直接按该指南制作。无入口时用 `hyperframes-video`。"
             "仅分析视频、讨论方案或制作非视频内容时无需加载。"
-            "仅为成片编写临时绘制或混音脚本属于内容制作。涉及修改软件项目时仍遵循工程规范。"
+            "先处理实际素材或写入工程，不预查环境和工具源码。临时绘制或混音脚本属于内容制作，修改软件项目时仍遵循工程规范。"
         )
         lines.append(
-            "  - 用本地方案把现有 HTML、网页、页面或站点转成视频时，优先保真录制原页面的真实渲染结果；"
-            "不要重写文案、重做布局或生成相似页面。若 HyperFrames wrapper/iframe 抽帧为空白或内容不一致，"
-            "改用托管 Chromium/Playwright 直接采集原 HTML 帧并用 ffmpeg 编码。"
+            "  - 使用宿主 `HYPERFRAMES_BROWSER_PATH`、`HYPERFRAMES_FFMPEG_PATH` 和 `HYPERFRAMES_FFPROBE_PATH`。"
+            "按返回的 next_chunk_index 续写长文件，不复制 [Full tool-call argument omitted from model history]。"
+            "渲染后看实际成片的抽帧或 contact sheet 做视觉验收。先用导出报告和拼图，"
+            "只补缺项、异常或变更影响的部分。read_video 也会抽帧，有未覆盖的片段或语音任务再用。"
         )
         lines.append(
-            "  - 仅在选用 HyperFrames 的镜头使用以下 HTML 合成规范。宿主已注入 `HYPERFRAMES_RUNNER_PATH`、`HYPERFRAMES_CLI_PATH`、`HYPERFRAMES_TEMPLATE_DIR`、"
-            "`HYPERFRAMES_BROWSER_PATH`、`HYPERFRAMES_FFMPEG_PATH`、`HYPERFRAMES_FFPROBE_PATH` "
-            "等环境变量。优先用 bash 通过 `$BOX_AGENT_NODE \"$HYPERFRAMES_RUNNER_PATH\" ...` "
-            "执行 HTML 预览。正式渲染优先用配套导演的 scripts/render.py，一次完成严格渲染、源文件检查与成片抽帧。runner 会把 StaticGuard stderr 当作失败、解析实际 MP4 输出并用 ffprobe 验收。"
-            "`HYPERFRAMES_TEMPLATE_DIR` 指向模板根目录本身，可能已经是 `templates/basic-composition`，"
-            "复制时使用 `cp -R \"$HYPERFRAMES_TEMPLATE_DIR\"/. <project-dir>/`，不要再拼一层 `/basic-composition`。"
-            "inspect/render 参数传项目目录 `.`，不要传 `index.html`；render 不要把 composition id 当作 "
-            "`--composition` 文件路径；项目根只保留一个带 `data-composition-id` 的 HTML。不要使用 `npx --yes` 或临时安装。"
-        )
-        lines.append(
-            "  - 视频工程文件按 `write_file` 工具说明写入，长文件按返回的 next_chunk_index 续写。"
-            "生成 HyperFrames HTML 时，直接写完整、可严格渲染的 composition，保留根节点 "
-            "`data-composition-id`、`data-start`、`data-duration`、`data-width`、`data-height` "
-            "和匹配的 `window.__timelines[...]` 注册。"
-            "使用本地图片/截图/视频/字体时，`window.hyperframesReady` 必须等待资源 load/decode；"
-            "渲染后必须抽帧或生成 contact sheet 做视觉验收，不能只凭 ffprobe 通过就宣布完成。"
-            "先看成片拼图并复用已有检查结果，只补缺项、异常或变更影响的部分，验收通过即交付。"
-            "生成 contact sheet 时不要用 `rm -rf` 清理帧目录，改用新的子目录或覆盖固定帧文件，避免触发危险命令确认。"
-            "不要复制 `[Full tool-call argument omitted from model history]` 这类历史占位文本。"
+            "  - 仅在选用 HyperFrames 的镜头需要 HTML 时，使用托管的 `HYPERFRAMES_RUNNER_PATH`、"
+            "`HYPERFRAMES_CLI_PATH` 和 `HYPERFRAMES_TEMPLATE_DIR`。网页转视频优先保真录制原页面的真实渲染结果，"
+            "不要重写文案、重做布局或生成相似页面。套壳空白或失真时用托管 Chromium 直接采集原 HTML 帧并用 ffmpeg 编码。"
+            "新建 HTML 用 `cp -R \"$HYPERFRAMES_TEMPLATE_DIR\"/. <project-dir>/`。只保留一个入口，根节点声明 "
+            "`data-composition-id`、`data-start`、`data-duration`、`data-width`、`data-height`，注册匹配的 "
+            "`window.__timelines[...]`，`window.hyperframesReady` 必须等待资源 load/decode。"
+            "预览用 `$BOX_AGENT_NODE \"$HYPERFRAMES_RUNNER_PATH\" ...`，inspect/render 传目录，不把 ID 当文件路径。"
+            "用 scripts/render.py 严格导出，把 StaticGuard stderr 当作失败。禁用 npx --yes，不要用 `rm -rf` 清理帧目录。"
         )
     elif state.setup_supported:
         lines.append(
