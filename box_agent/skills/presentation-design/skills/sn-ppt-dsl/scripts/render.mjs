@@ -6,7 +6,7 @@ import JSZip from 'jszip';
 import { createRequire } from 'node:module';
 const sharp = createRequire(import.meta.url)('sharp');
 import Icons from '@icon-park/svg';
-import { child, children, plain, num, bool, color, frame, border, textBlock, validateNodes, fail } from './xml-style.mjs';
+import { child, children, plain, num, bool, color, frame, border, textBlock, validateNodes, fail, bodyFont, titleFont } from './xml-style.mjs';
 import { chartSpec } from './charts.mjs';
 
 const SHAPES = {
@@ -101,7 +101,7 @@ function tableSpec(node, theme, gradients) {
       return { text: block.runs, options: { ...block.options, margin: 5, fill: fillOptions(child(cell, 'fill'), gradients, cell), border: child(cell, 'border') ? { type: 'solid', pt: num(child(cell, 'border').attrs.width, 1), color: color(child(cell, 'border').attrs.color).color } : { type: 'solid', pt: 0.5, color: 'D9E0E4' } } };
     });
   });
-  return { data, texts, options: { ...frame(node), colW: widths.map(n => n / 72), rowH: heights.map(n => n / 72), autoPage: false, margin: 5, fontFace: 'Noto Sans CJK SC', fontSize: 16, border: { type: 'solid', pt: 0.5, color: 'D9E0E4' } } };
+  return { data, texts, options: { ...frame(node), colW: widths.map(n => n / 72), rowH: heights.map(n => n / 72), autoPage: false, margin: 5, fontFace: bodyFont, fontSize: 16, border: { type: 'solid', pt: 0.5, color: 'D9E0E4' } } };
 }
 
 async function addPicture(slide, node, pptx, checkOnly) {
@@ -150,7 +150,7 @@ async function build(root, output) {
   pptx.subject = '本地 XML DSL 生成';
   pptx.title = plain(child(root, 'title')) || '演示文稿';
   pptx.lang = 'zh-CN';
-  pptx.theme = { headFontFace: 'Noto Sans CJK SC', bodyFontFace: 'Noto Sans CJK SC', lang: 'zh-CN' };
+  pptx.theme = { headFontFace: titleFont, bodyFontFace: bodyFont, lang: 'zh-CN' };
   const styles = child(child(root, 'theme'), 'textStyles');
   const theme = Object.fromEntries((styles?.children || []).map(n => [n.tag, n.attrs]));
   const gradients = new Map();

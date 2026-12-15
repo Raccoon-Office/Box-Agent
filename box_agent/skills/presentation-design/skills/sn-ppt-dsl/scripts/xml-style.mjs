@@ -1,5 +1,7 @@
 // 保持 XML 的坐标、文字样式和原生 PPTX 的单位一致：一个坐标单位等于一磅。
 export const child = (node, tag) => node?.children?.find(n => n.tag === tag);
+export const bodyFont = process.env.BOX_AGENT_PPT_BODY_FONT || 'Noto Sans CJK SC';
+export const titleFont = process.env.BOX_AGENT_PPT_TITLE_FONT || bodyFont;
 export const children = (node, tag) => (node?.children || []).filter(n => n.tag === tag);
 export const plain = node => (node?.text || '') + (node?.children || []).map(n => plain(n) + (n.tail || '')).join('');
 export const num = (value, fallback = 0) => value === undefined ? fallback : Number(value);
@@ -56,7 +58,8 @@ function inlineRuns(node, inherited) {
 
 export function textBlock(content, theme = {}, isShape = false) {
   const a = content.attrs;
-  const style = textStyle(a, textStyle(theme[a.textType || 'body'] || {}, { fontFace: 'Noto Sans CJK SC', fontSize: 20, color: '17212B' }));
+  const fontFace = ['title', 'headline', 'sub-headline'].includes(a.textType) ? titleFont : bodyFont;
+  const style = textStyle(a, textStyle(theme[a.textType || 'body'] || {}, { fontFace, fontSize: 20, color: '17212B' }));
   const paragraphs = [];
   for (const node of content.children || []) {
     if (node.tag === 'p') paragraphs.push({ node });

@@ -9,6 +9,6 @@
 - 每个移植文件的原路径、大小、SHA-256 保存在 `vendor/doubao/SOURCE.json`。
 - 此归档不是本项目对豆包官方实现的真实性声明，本技能仅使用所保存的公开文件。
 
-字体来自 https://github.com/notofonts/noto-cjk ，使用 SIL Open Font License，许可证保存在 `assets/fonts/LICENSE`。
+字体来自 https://github.com/notofonts/noto-cjk ，使用 SIL Open Font License，许可证保存在 Runtime 的 `assets/fonts/cjk/LICENSE`。
 
 PptxGenJS、JSZip、Sharp、IconPark 的版本由 `package-lock.json` 固定，各自许可证随 npm 包保留。

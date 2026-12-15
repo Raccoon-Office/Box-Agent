@@ -1,0 +1,83 @@
+{
+  "fonts": {
+    "LXGW WenKai": {
+      "aliases": [
+        "霞鹜文楷"
+      ],
+      "license": "OFL-1.1",
+      "sha256": "ea47ec17d0f3d0ed1e6d9c51d6146402d4d1e2f0ff397a90765aaaa0ddd382fb",
+      "url": "https://sta-volc.xiaohuanxiong.com/office-agent/agent-resources/fonts/presentation-r1/LXGWWenKai-Regular.ttf"
+    },
+    "Liu Jian Mao Cao": {
+      "aliases": [
+        "钟齐流江毛笔草体",
+        "流江毛笔草体"
+      ],
+      "license": "OFL-1.1",
+      "sha256": "cab396b91a5b7c0b4005a35891180d06e6751f5ac261fe680aec65c1ae209033",
+      "url": "https://sta-volc.xiaohuanxiong.com/office-agent/agent-resources/fonts/presentation-r1/LiuJianMaoCao-Regular.ttf"
+    },
+    "Long Cang": {
+      "aliases": [
+        "有字库龙藏体",
+        "龙藏体"
+      ],
+      "license": "OFL-1.1",
+      "sha256": "e5bf2c3f24ef2327c6f136d8f73e2f9dfdf44896fdbeb35a9515f44777bb91bc",
+      "url": "https://sta-volc.xiaohuanxiong.com/office-agent/agent-resources/fonts/presentation-r1/LongCang-Regular.ttf"
+    },
+    "Ma Shan Zheng": {
+      "license": "OFL-1.1",
+      "sha256": "b844c59bf20bf530e41c20d6ff12b383b23a2e553b9b68cc89f070869213155d",
+      "url": "https://sta-volc.xiaohuanxiong.com/office-agent/agent-resources/fonts/presentation-r1/MaShanZheng-Regular.ttf",
+      "aliases": [
+        "马善政",
+        "马善政毛笔体"
+      ]
+    },
+    "Smiley Sans": {
+      "aliases": [
+        "Smiley Sans Oblique",
+        "得意黑"
+      ],
+      "license": "OFL-1.1",
+      "sha256": "b447d7e781f08bc95c4c9f23ba71ed2b8ebb639aa7184485c71c4ca5afcd25c4",
+      "style": "oblique",
+      "url": "https://sta-volc.xiaohuanxiong.com/office-agent/agent-resources/fonts/presentation-r1/SmileySans-Oblique.ttf"
+    },
+    "ZCOOL KuaiLe": {
+      "license": "OFL-1.1",
+      "sha256": "b3ed6f358cb69f9232eb7e794267767e51d8aeeeeeb612a81a24efb52f0b6bae",
+      "url": "https://sta-volc.xiaohuanxiong.com/office-agent/agent-resources/fonts/presentation-r1/ZCOOLKuaiLe-Regular.ttf",
+      "aliases": [
+        "站酷快乐体"
+      ]
+    },
+    "ZCOOL QingKe HuangYou": {
+      "aliases": [
+        "站酷庆科黄油体"
+      ],
+      "license": "OFL-1.1",
+      "sha256": "54f0c0df4308cd74cd0f2fd3494ae054dbc4a1fd6fa7d71f4807eb4cdd8b4136",
+      "url": "https://sta-volc.xiaohuanxiong.com/office-agent/agent-resources/fonts/presentation-r1/ZCOOLQingKeHuangYou-Regular.ttf"
+    },
+    "ZCOOL XiaoWei": {
+      "aliases": [
+        "站酷小薇体",
+        "站酷小薇体 常规"
+      ],
+      "license": "OFL-1.1",
+      "sha256": "a42b620140f493db42f741351dfbf343c0936d58588ee8004b8b2a218d997ff1",
+      "url": "https://sta-volc.xiaohuanxiong.com/office-agent/agent-resources/fonts/presentation-r1/ZCOOLXiaoWei-Regular.ttf"
+    },
+    "Zhi Mang Xing": {
+      "aliases": [
+        "钟齐志莽行书",
+        "志莽行书"
+      ],
+      "license": "OFL-1.1",
+      "sha256": "644e0cae9b40f0b10ab729a01bd32032e3973bac22be3dccae01bf6ae7fde969",
+      "url": "https://sta-volc.xiaohuanxiong.com/office-agent/agent-resources/fonts/presentation-r1/ZhiMangXing-Regular.ttf"
+    }
+  }
+}

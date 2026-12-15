@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -20,6 +21,26 @@ def cli(*arguments):
                             capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
+
+
+def test_build_uses_project_roles_without_overriding_explicit_xml_fonts(tmp_path, monkeypatch):
+    deck = create_deck(tmp_path / "deck")
+    first = deck / "slides/slide_01.xml"
+    first.write_text(first.read_text().replace('fontFamily="Noto Sans CJK SC"', '', 1))
+    (deck / "materials").mkdir()
+    (deck / "materials/font-config.json").write_text(json.dumps({"roles": {
+        "body": {"kind": "builtin", "family": "Noto Serif SC"},
+        "title": {"kind": "builtin", "family": "Noto Sans SC"},
+    }}))
+    monkeypatch.setenv("BOX_AGENT_PROJECT_FONTS", str(ROOT.parents[3] / "assets/project_fonts.py"))
+    output = tmp_path / "export.pptx"
+    cli("build", deck, "--output", output)
+    with zipfile.ZipFile(output) as archive:
+        theme = archive.read("ppt/theme/theme1.xml")
+        slide = archive.read("ppt/slides/slide1.xml")
+        assert b'typeface="Noto Serif SC"' in theme and b'typeface="Noto Sans SC"' in theme
+        assert b'typeface="Noto Serif SC"' in slide and b'typeface="Noto Sans CJK SC"' in slide
+        assert b'typeface="Noto Serif SC"' in archive.read("ppt/charts/chart1.xml")
 
 
 def test_last_review_publishes_and_remaining_pages_have_direct_paths(tmp_path):

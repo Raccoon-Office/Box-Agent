@@ -1,5 +1,5 @@
 // 将 SML 图表数据映射为带内嵌工作簿的原生 PowerPoint 图表。
-import { child, children, plain, num, bool, color, frame, fail } from './xml-style.mjs';
+import { child, children, plain, num, bool, color, frame, fail, bodyFont, titleFont } from './xml-style.mjs';
 
 function csv(text) {
   const output = []; let field = ''; let quoted = false;
@@ -73,12 +73,12 @@ export function chartSpec(node, pptx, pageLabels = new Set(), pageBackground) {
   const options = {
     ...frame(node), showTitle: !!title, title: title ? plain(title) : undefined,
     titleFontSize: num(title?.attrs.fontSize, 18), titleColor: color(title?.attrs.color || 'rgb(23,33,43)').color,
-    titleFontFace: title?.attrs.fontFamily || 'Noto Sans CJK SC', titleBold: bool(title?.attrs.bold),
+    titleFontFace: title?.attrs.fontFamily || titleFont, titleBold: bool(title?.attrs.bold),
     showLegend: !!legend || needsLegend, legendPos: { top: 't', bottom: 'b', left: 'l', right: 'r' }[legend?.attrs.position || 'bottom'],
-    legendFontSize: num(legend?.attrs.fontSize, !legend && needsLegend ? 10 : 12), legendFontFace: legend?.attrs.fontFamily || 'Noto Sans CJK SC',
+    legendFontSize: num(legend?.attrs.fontSize, !legend && needsLegend ? 10 : 12), legendFontFace: legend?.attrs.fontFamily || bodyFont,
     legendColor: color(legend?.attrs.color || (!legend && needsLegend && darkSurface ? 'rgb(246,248,250)' : 'rgb(23,33,43)')).color,
     chartColors: incompletePalette ? seriesPalette(colors, data.length) : colors.length ? colors : ['276A73', 'DA8347', '7F9B83', '747B9E'],
-    catAxisLabelFontFace: 'Noto Sans CJK SC', valAxisLabelFontFace: 'Noto Sans CJK SC',
+    catAxisLabelFontFace: bodyFont, valAxisLabelFontFace: bodyFont,
     catAxisLabelFontSize: 12, valAxisLabelFontSize: 12,
     catAxisLineShow: false, valAxisLineShow: false, showBorder: false,
     showValue: bool(config.value, !!chartLabels), showCatName: bool(config.category), showPercent: bool(config.percentage),

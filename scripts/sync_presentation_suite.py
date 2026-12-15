@@ -37,7 +37,7 @@ OVERLAYS = ["metadata.user_visible=false", "metadata.allow_override=false",
             "bounded-image-inspection-recovery", "native-windows-rendering", "workspace-canvas-dimensions",
             "centralized-artifact-metadata", "host-chromium-preparation", "preserve-chat-font-subsets",
             "presentation-font-fallback", "image-inspection-question", "svg-pymupdf-rasterizer",
-            "lazy-opencv-grabcut", "project-font-sources"]
+            "lazy-opencv-grabcut", "project-font-sources", "runtime-fonts"]
 OUTPUT_DIR = Path(__file__).resolve().parents[1] / "box_agent/skills/presentation-suite"
 LICENSE_INPUT_PATH = "scripts/presentation_suite_licenses/echarts-5.5.0"
 LICENSE_INPUT_DIR = Path(__file__).resolve().parents[1] / LICENSE_INPUT_PATH
@@ -50,6 +50,7 @@ LICENSE_INPUT_HASHES = {
     "licenses/LICENSE-d3": "e1211892da0b0e0585b7aebe8f98c1274fba15bafe47fa1f4ee8a7a502c06304",
 }
 RUNTIME_INPUT_DIR = Path(__file__).resolve().parent / "presentation_suite_overlays"
+FONT_EMBEDDER = "export_pptx/lib/embed_fonts.py"
 _render_lifecycle_overlay = runpy.run_path(str(RUNTIME_INPUT_DIR / "render_lifecycle.py"))["apply"]
 _font_source_overlay = runpy.run_path(str(RUNTIME_INPUT_DIR / "font_source.py"))["apply"]
 _artifact_publication_overlay = runpy.run_path(str(RUNTIME_INPUT_DIR / "artifact_publication.py"))["apply"]
@@ -61,6 +62,7 @@ _canvas_dimensions_overlay = runpy.run_path(str(RUNTIME_INPUT_DIR / "canvas_dime
 _centralized_metadata_overlay = runpy.run_path(str(RUNTIME_INPUT_DIR / "centralized_artifact_metadata.py"))["apply"]
 _host_chromium_preparation_overlay = runpy.run_path(str(RUNTIME_INPUT_DIR / "host_chromium_preparation.py"))["apply"]
 _project_fonts_overlay = runpy.run_path(str(RUNTIME_INPUT_DIR / "project_fonts.py"))["apply"]
+_runtime_fonts_overlay = runpy.run_path(str(RUNTIME_INPUT_DIR / "project_fonts.py"))["use_runtime_fonts"]
 _presentation_font_fallback_overlay = runpy.run_path(str(RUNTIME_INPUT_DIR / "font_fallback.py"))["apply"]
 
 _image_inspection_recovery_overlay = runpy.run_path(
@@ -454,7 +456,7 @@ def sync_suite(source_checkout: Path, revision: str, output_dir: Path = OUTPUT_D
     git = ["git", "-C", str(source_checkout)]
     commit = subprocess.check_output([*git, "rev-parse", "--verify", f"{revision}^{{commit}}"], text=True).strip()
     roots = [f"skills/sn-ppt-{module}" for module in MODULES]
-    roots += ["webui/bundled/fonts", "webui/THIRD_PARTY_NOTICES.md"]
+    roots += ["webui/THIRD_PARTY_NOTICES.md"]
     records = subprocess.check_output([*git, "ls-tree", "-rz", commit, "--", *roots]).split(b"\0")
     provenance = {"schema_version": 1, "name": BUNDLE_NAME, "repository": SOURCE_URL,
                   "revision": commit,
@@ -472,9 +474,7 @@ def sync_suite(source_checkout: Path, revision: str, output_dir: Path = OUTPUT_D
             source_path = PurePosixPath(raw_path.decode())
             if kind != "blob" or mode not in {"100644", "100755"} or ".." in source_path.parts:
                 raise ValueError(f"Unsupported bundled source entry: {source_path}")
-            if source_path.parts[:3] == ("webui", "bundled", "fonts"):
-                relative = PurePosixPath("fonts", *source_path.parts[3:])
-            elif str(source_path) == "webui/THIRD_PARTY_NOTICES.md":
+            if str(source_path) == "webui/THIRD_PARTY_NOTICES.md":
                 relative = PurePosixPath("THIRD_PARTY_NOTICES.md")
             else:
                 relative = source_path
@@ -493,6 +493,7 @@ def sync_suite(source_checkout: Path, revision: str, output_dir: Path = OUTPUT_D
             data = _svg_pymupdf_rasterizer_overlay(str(relative), data)
             data = _lazy_opencv_grabcut_overlay(str(relative), data)
             data = _project_fonts_overlay(str(relative), data)
+            data = _runtime_fonts_overlay(str(relative), data)
             if relative.name == "SKILL.md":
                 data = _apply_host_metadata(data)
             target = staged / relative
@@ -519,9 +520,10 @@ def sync_suite(source_checkout: Path, revision: str, output_dir: Path = OUTPUT_D
                 "source_path": relative, "source_sha256": expected_sha256,
                 "sha256": expected_sha256,
             }
-        for runtime_name in ("render_runtime.py", "render_runtime_windows.py", "file_lock.py"):
+        for runtime_name in ("render_runtime.py", "render_runtime_windows.py", "file_lock.py", FONT_EMBEDDER):
             runtime_relative = f"skills/sn-ppt-standard/scripts/{runtime_name}"
-            runtime_data = (RUNTIME_INPUT_DIR / runtime_name).read_text(encoding="utf-8").encode("utf-8")
+            input_name = Path(runtime_name).name
+            runtime_data = (RUNTIME_INPUT_DIR / input_name).read_text(encoding="utf-8").encode("utf-8")
             runtime_target = staged / runtime_relative
             if runtime_target.exists():
                 raise ValueError("render lifecycle input needs review: upstream supplies runtime helper")
@@ -530,7 +532,7 @@ def sync_suite(source_checkout: Path, revision: str, output_dir: Path = OUTPUT_D
             runtime_target.chmod(0o644)
             runtime_hash = hashlib.sha256(runtime_data).hexdigest()
             provenance["files"][runtime_relative] = {
-                "input_path": f"scripts/presentation_suite_overlays/{runtime_name}",
+                "input_path": f"scripts/presentation_suite_overlays/{input_name}",
                 "source_path": runtime_relative, "source_sha256": runtime_hash,
                 "sha256": runtime_hash,
             }
@@ -545,7 +547,7 @@ def sync_suite(source_checkout: Path, revision: str, output_dir: Path = OUTPUT_D
             provenance["files"][relative] = {"input_path": input_path,
                 "source_path": relative, "source_sha256": digest, "sha256": digest}
         required = [f"skills/sn-ppt-{module}/SKILL.md" for module in MODULES]
-        required += ["fonts/OFL-1.1.txt", "THIRD_PARTY_NOTICES.md",
+        required += ["THIRD_PARTY_NOTICES.md",
                      "skills/sn-ppt-standard/requirements.txt"]
         if any(not (staged / path).is_file() for path in required):
             raise ValueError("Pinned revision is missing required SN modules or font notices")
@@ -594,7 +596,8 @@ def refresh_portable_document_helper() -> None:
         target.write_bytes(data)
 
 
-def _replace_managed_files(output_dir: Path, replacements: dict[str, bytes], provenance: dict) -> None:
+def _replace_managed_files(output_dir: Path, replacements: dict[str, bytes], provenance: dict,
+                           removed: tuple[str, ...] = ()) -> None:
     """Stage managed writes, publish provenance last, and roll back on failure.
 
     Keep the bundle directory itself stable so installed dependencies retain
@@ -620,6 +623,11 @@ def _replace_managed_files(output_dir: Path, replacements: dict[str, bytes], pro
                 target.chmod(0o644)
         replaced = []
         try:
+            for relative in removed:
+                backup = backups / relative
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                (output_dir / relative).replace(backup)
+                replaced.append(relative)
             for relative in data:
                 target = output_dir / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -664,7 +672,8 @@ def refresh_host_overlays(output_dir: Path) -> dict:
                    "image-inspection-question": _image_inspection_question_overlay,
                    "svg-pymupdf-rasterizer": _svg_pymupdf_rasterizer_overlay,
                    "lazy-opencv-grabcut": _lazy_opencv_grabcut_overlay,
-                   "project-font-sources": _project_fonts_overlay}
+                   "project-font-sources": _project_fonts_overlay,
+                   "runtime-fonts": _runtime_fonts_overlay}
     pending = OVERLAYS[len(applied):]
     if (provenance.get("name") != BUNDLE_NAME
             or provenance.get("revision") != PINNED_REVISION
@@ -692,8 +701,35 @@ def refresh_host_overlays(output_dir: Path) -> dict:
             replacements[relative] = data
             provenance["files"][relative] = {"input_path": input_path,
                 "source_path": relative, "source_sha256": digest, "sha256": digest}
+    removed = ()
+    if "runtime-fonts" in pending:
+        assets = OUTPUT_DIR.parents[1] / "assets"
+        catalog = json.loads((assets / "fonts/catalog.json").read_text(encoding="utf-8"))
+        remote = {face["url"].rsplit("/", 1)[-1]: face.get("sha256")
+                  for entry in catalog["fonts"].values()
+                  for face in (entry if isinstance(entry, list) else [entry])
+                  if isinstance(face, dict) and face.get("license") == "OFL-1.1"}
+        removed = tuple(name for name in replacements if name.startswith("fonts/"))
+        for name in removed:
+            digest = provenance["files"][name]["sha256"]
+            if (assets / name).is_file():
+                _verified_input(assets / name, digest, f"Missing matching runtime font: {name}")
+            elif remote.get(Path(name).name) != digest:
+                raise ValueError(f"Missing matching runtime font: {name}")
+            del replacements[name]
+            del provenance["files"][name]
+        if "skills/sn-ppt-standard/scripts/export_pptx/lib/pptx_builder.mjs" in replacements:
+            relative = f"skills/sn-ppt-standard/scripts/{FONT_EMBEDDER}"
+            input_path = f"scripts/presentation_suite_overlays/{Path(FONT_EMBEDDER).name}"
+            data = (Path(__file__).resolve().parents[1] / input_path).read_text(encoding="utf-8").encode()
+            digest = hashlib.sha256(data).hexdigest()
+            replacements[relative] = data
+            provenance["files"][relative] = {"input_path": input_path, "source_path": relative,
+                                             "source_sha256": digest, "sha256": digest}
     provenance["overlays"] = list(OVERLAYS)
-    _replace_managed_files(output_dir, replacements, provenance)
+    _replace_managed_files(output_dir, replacements, provenance, removed)
+    if removed:
+        (output_dir / "fonts").rmdir()
     return provenance
 
 

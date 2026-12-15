@@ -35,10 +35,6 @@ def source_tree(root: Path) -> Path:
         path = skills / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("fixture " + relative)
-    fonts = skills / "presentation-suite" / "fonts"
-    fonts.mkdir(parents=True)
-    for name in build_runtime._PROJECT_FALLBACK_FONTS:
-        (fonts / name).write_text("suite font " + name, encoding="utf-8")
     for relative in build_runtime._RUNTIME_ASSET_FILES:
         path = root / "box_agent/assets" / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -60,6 +56,18 @@ def payload(root: Path, version: str) -> Path:
 
 def files(root: Path) -> dict[str, bytes]:
     return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def test_ppt_and_canvas_ship_offline_fonts_only_in_runtime_assets():
+    package = Path(__file__).resolve().parents[1] / "box_agent"
+    fonts = package / "assets/fonts"
+    assert len(list((fonts / "canvas").glob("*.ttf"))) == 54
+    assert len(list((fonts / "cjk").glob("*.otf"))) == 2
+    assert (fonts / "canvas/IBMPlexMono-Regular.ttf").read_bytes() != (fonts / "IBMPlexMono-Regular.ttf").read_bytes()
+    for skill in ("presentation-suite", "presentation-design", "canvas-design"):
+        copies = [p for p in (package / "skills" / skill).rglob("*")
+                  if p.suffix.lower() in {".otf", ".ttf"} and "node_modules" not in p.parts]
+        assert not copies
 
 
 def test_resource_copy_preserves_skill_assets_without_local_dependencies_or_credentials(tmp_path):
@@ -84,8 +92,10 @@ def test_resource_copy_preserves_skill_assets_without_local_dependencies_or_cred
     assert copied["config/memory_block_memsense.md"] == b"bundled memory_block_memsense.md"
     for name in build_runtime._RUNTIME_ASSET_FILES:
         assert copied[f"assets/{name}"] == (project / "box_agent/assets" / name).read_bytes()
-    for name in build_runtime._PROJECT_FALLBACK_FONTS:
-        assert copied[f"assets/fonts/{name}"] == copied[f"skills/presentation-suite/fonts/{name}"]
+    assert "assets/fonts/catalog.json" in copied
+    assert "assets/fonts/NotoSansSC.ttf" in copied
+    assert "assets/fonts/cjk/NotoSansCJKsc-Bold.otf" in copied
+    assert not any(path.startswith("skills/") and path.endswith((".otf", ".ttf")) for path in copied)
     assert (project / "box_agent/skills/example/node_modules/dependency/private.txt").is_file()
 
 

@@ -19,9 +19,8 @@ The bundled sn-ppt-standard includes:
   `skills/sn-ppt-standard/assets/licenses/echarts-5.5.0/licenses/LICENSE-d3` (BSD 3-Clause subcomponent notice).
   Their upstream URLs and SHA256 hashes are recorded in `source.json`. These files
   cover the bundled static runtime, independently of the exporter npm version.
-- 45 allow-listed OFL/open-source presentation fonts for offline installation,
-  stored in `fonts/`. The bundled license text is retained at both
-  `fonts/OFL-1.1.txt` and
+- The runtime supplies 36 offline presentation fonts and 9 on-demand OFL fonts.
+  The license text for exported subsets is retained in
   `skills/sn-ppt-standard/assets/licenses/OFL-1.1.txt`.
   The release now includes the registered Smiley Sans and IBM Plex Sans faces;
   it does not claim or reference unbundled Inter, JetBrains Mono, or Source Han

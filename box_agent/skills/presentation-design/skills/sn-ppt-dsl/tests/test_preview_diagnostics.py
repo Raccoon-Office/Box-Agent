@@ -1,10 +1,12 @@
 """Keep text failures inspectable without weakening publication checks."""
 
 from pathlib import Path
+import io
 import json
 import shutil
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 
 import pytest
 
@@ -22,8 +24,90 @@ def test_renderer_finds_bundled_fonts_from_an_empty_workdir(tmp_path):
     with fontconfig_env() as env:
         result = subprocess.run(["fc-list", "--format", "%{file}\n"], env=env, cwd=tmp_path,
                                 check=True, capture_output=True, text=True)
-    fonts = ROOT / "assets" / "fonts"
-    assert {str(fonts / name) for name in ("NotoSansCJKsc-Regular.otf", "NotoSansCJKsc-Bold.otf")} <= set(result.stdout.splitlines())
+    fonts = ROOT.parents[3] / "assets" / "fonts"
+    assert {str(fonts / name) for name in ("cjk/NotoSansCJKsc-Regular.otf", "cjk/NotoSansCJKsc-Bold.otf",
+                                           "NotoSansSC.ttf", "canvas/ArsenalSC-Regular.ttf")} <= set(result.stdout.splitlines())
+    assert not Path(env["FONTCONFIG_FILE"]).exists()
+
+
+def test_detached_skill_gets_project_and_runtime_fonts_from_host(tmp_path, monkeypatch):
+    assets = tmp_path / "runtime/assets"
+    assets.mkdir(parents=True)
+    helper = shutil.copy(ROOT.parents[3] / "assets/project_fonts.py", assets)
+    (assets / "fonts").mkdir()
+    project = tmp_path / "work"
+    directory = project / "指定字体"
+    directory.mkdir(parents=True)
+    shutil.copy(ROOT.parents[3] / "assets/fonts/NotoSerifSC.ttf", directory)
+    (project / "materials").mkdir()
+    (project / "materials/font-config.json").write_text(json.dumps({"font_dir": "指定字体"}))
+    monkeypatch.setenv("BOX_AGENT_WORKSPACE_DIR", str(project))
+    monkeypatch.setenv("BOX_AGENT_PROJECT_FONTS", str(helper))
+    with fontconfig_env(project / "deck") as env:
+        dirs = [d.text for d in ET.parse(env["FONTCONFIG_FILE"]).findall("dir")]
+        assert dirs[:2] == [str(directory), str(assets / "fonts")]
+        assert env["BOX_AGENT_PPT_BODY_FONT"] == "Noto Serif SC"
+    assert not Path(env["FONTCONFIG_FILE"]).exists()
+
+
+@pytest.fixture
+def catalog_alias(tmp_path, monkeypatch):
+    assets = tmp_path / "runtime/assets"
+    fonts = assets / "fonts"
+    fonts.mkdir(parents=True)
+    helper = shutil.copy(ROOT.parents[3] / "assets/project_fonts.py", assets)
+    data = (ROOT.parents[3] / "assets/fonts/BebasNeue-Regular.ttf").read_bytes()
+    alias = "测试标题"
+    (fonts / "catalog.json").write_text(json.dumps({"fonts": {
+        "Bebas Neue": {"url": "https://cdn.example.org/title.ttf", "aliases": [alias]},
+    }}))
+    monkeypatch.setenv("BOX_AGENT_PROJECT_FONTS", str(helper))
+    monkeypatch.setenv("BOX_AGENT_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("BOX_AGENT_WORKSPACE_DIR", raising=False)
+
+    def download(url, *, timeout):
+        response = io.BytesIO(data)
+        response.headers = {}
+        return response
+
+    monkeypatch.setattr("urllib.request.urlopen", download)
+    return alias
+
+
+def test_renderer_matches_catalog_alias_to_the_downloaded_family(tmp_path, catalog_alias):
+    alias = catalog_alias
+    faces = {(alias, 400, "normal"), (alias, 700, "normal"), ("未知字体", 400, "normal")}
+    with fontconfig_env(tmp_path, faces) as env:
+        rules = ET.parse(env["FONTCONFIG_FILE"]).findall("alias")
+        assert [r.findtext("prefer/family") for r in rules if r.findtext("family") == alias] == ["Bebas Neue"]
+        assert not any(r.findtext("family") == "未知字体" for r in rules)
+        if shutil.which("fc-match"):
+            match = subprocess.check_output(["fc-match", "--format", "%{family}", alias], env=env, text=True)
+            assert match == "Bebas Neue"
+
+
+def test_preview_preserves_bold_when_using_a_catalog_alias(tmp_path, catalog_alias):
+    from PIL import Image, ImageChops
+    from pptx import Presentation
+    from pptx.util import Inches, Pt
+
+    deck = Presentation()
+    for name in (catalog_alias, "Bebas Neue"):
+        slide = deck.slides.add_slide(deck.slide_layouts[6])
+        box = slide.shapes.add_textbox(Inches(1), Inches(1), Inches(6), Inches(1))
+        run = box.text_frame.paragraphs[0].add_run()
+        run.text = "GROWTH 2026"
+        run.font.name = name
+        run.font.size = Pt(32)
+        run.font.bold = True
+    path = tmp_path / "presentation.pptx"
+    deck.save(path)
+    digest = file_hash(path)
+    preview = tmp_path / "preview"
+    verify.preview_pptx(path, preview)
+    assert file_hash(path) == digest
+    with Image.open(preview / "slide_01.png") as first, Image.open(preview / "slide_02.png") as second:
+        assert ImageChops.difference(first.convert("RGB"), second.convert("RGB")).getbbox() is None
 
 
 def test_numeric_comparison_preserves_signs_and_separates_sentence_commas():
@@ -425,8 +509,9 @@ def test_real_table_with_dash_cell_and_fullwidth_signs_passes_all_extractors(tmp
         tbl.cell(1, c).text = val
     pptx = tmp_path / "table.pptx"
     prs.save(pptx)
-    subprocess.run([office, "--headless", "--convert-to", "pdf", "--outdir", str(tmp_path), str(pptx)],
-                   check=True, capture_output=True, timeout=120)
+    with fontconfig_env(tmp_path) as env:
+        subprocess.run([office, "--headless", "--convert-to", "pdf", "--outdir", str(tmp_path), str(pptx)],
+                       check=True, capture_output=True, timeout=120, env=env)
     pdf = tmp_path / "table.pdf"
     expected = pptx_text_pages(pptx)
 

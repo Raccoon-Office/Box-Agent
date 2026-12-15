@@ -3,6 +3,7 @@
 from contextlib import contextmanager, suppress
 import os
 from pathlib import Path
+import runpy
 import secrets
 import shutil
 import subprocess
@@ -24,17 +25,86 @@ def pending_file(directory, suffix):
                 path.unlink()
 
 
+def _render_fonts(project, faces):
+    # Desktop skills can be updated separately from the runtime.
+    helper = os.environ.get("BOX_AGENT_PROJECT_FONTS")
+    if not helper:
+        source = Path(__file__).resolve()
+        if len(source.parents) <= 5 or source.parents[4].name != "skills":
+            return [], {}, {}
+        helper = source.parents[5] / "assets" / "project_fonts.py"
+    if not Path(helper).is_file():
+        return [], {}, {}
+    fonts = runpy.run_path(str(helper))
+    runtime = fonts["bundled_font_dir"]()
+    if project and not (project / "fonts").is_dir() and not (project / "materials/font-config.json").is_file():
+        project = os.environ.get("BOX_AGENT_WORKSPACE_DIR") or project
+    directories = [fonts["project_font_dir"](project), runtime]
+    if "font_family" not in fonts:
+        # Older desktop runtimes provide only the SC defaults.
+        return directories, {"BOX_AGENT_PPT_BODY_FONT": "Noto Sans SC"}, {}
+    defaults = {}
+    for role in ("body", "title"):
+        path = fonts["font_path"](project, role=role, exact=True)
+        if path:
+            directories.append(path.parent)
+            defaults[f"BOX_AGENT_PPT_{role.upper()}_FONT"] = fonts["font_family"](path)
+    aliases = {}
+    for family, weight, style in sorted(faces):
+        path = fonts["font_path"](project, family=family, weight=weight, style=style, exact=True)
+        if not path:
+            continue
+        if not path.is_relative_to(runtime):
+            directories.append(path.parent)
+        actual = fonts["font_family"](path)
+        if actual and actual.casefold() != family.casefold():
+            aliases[family] = actual
+    return directories, defaults, aliases
+
+
+def _office_font_aliases(profile, aliases):
+    """Resolve names before LibreOffice picks a weight, in this render's fresh profile."""
+    settings = ET.Element("oor:items", {"xmlns:oor": "http://openoffice.org/2001/registry"})
+    path = "/org.openoffice.Office.Common/Font/Substitution"
+
+    def property_value(parent, name, value):
+        prop = ET.SubElement(parent, "prop", {"oor:name": name, "oor:op": "fuse"})
+        ET.SubElement(prop, "value").text = value
+
+    property_value(ET.SubElement(settings, "item", {"oor:path": path}), "Replacement", "true")
+    for index, (requested, actual) in enumerate(aliases.items()):
+        item = ET.SubElement(settings, "item", {"oor:path": path + "/FontPairs"})
+        pair = ET.SubElement(item, "node", {"oor:name": f"_{index}", "oor:op": "replace"})
+        property_value(pair, "ReplaceFont", requested)
+        property_value(pair, "SubstituteFont", actual)
+        property_value(pair, "Always", "true")
+    user = profile / "user"
+    user.mkdir(parents=True)
+    ET.ElementTree(settings).write(user / "registrymodifications.xcu", encoding="utf-8", xml_declaration=True)
+
+
 @contextmanager
-def fontconfig_env():
-    """Resolve bundled font directories before the renderer changes working directory."""
-    fonts = Path(__file__).resolve().parents[1] / "assets" / "fonts"
-    config = ET.parse(fonts / "fonts.conf")
-    for directory in config.findall("dir[@prefix='relative']"):
-        directory.text = str((fonts / directory.text).resolve())
-        del directory.attrib["prefix"]
+def fontconfig_env(project=None, faces=(), *, office_profile=None):
+    """Use absolute font paths even in the renderer's private working directory."""
+    template = Path(__file__).resolve().parents[1] / "assets/fonts/fonts.conf"
+    config = ET.parse(template)
+    directories, defaults, aliases = _render_fonts(project, faces)
+    if aliases and office_profile is not None:
+        _office_font_aliases(office_profile, aliases)
+    # A localized catalog alias may be absent from the font's own name table.
+    # Keep the requested name in the editable deck and resolve it only for rendering.
+    for requested, actual in aliases.items():
+        alias = ET.SubElement(config.getroot(), "alias", binding="strong")
+        ET.SubElement(alias, "family").text = requested
+        ET.SubElement(ET.SubElement(alias, "prefer"), "family").text = actual
+    for folder in reversed(list(dict.fromkeys(directories))):
+        if folder.is_dir():
+            directory = ET.Element("dir")
+            directory.text = str(folder.resolve())
+            config.getroot().insert(0, directory)
     with pending_file(None, ".conf") as path:
         config.write(path, encoding="utf-8", xml_declaration=True)
-        yield {**os.environ, "FONTCONFIG_FILE": str(path)}
+        yield {**os.environ, **defaults, "FONTCONFIG_FILE": str(path)}
 
 
 def reclaim(path: Path, token: str) -> None:

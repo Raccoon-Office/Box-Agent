@@ -1,5 +1,7 @@
 """Use the host's offline font library and authorized project fonts in Standard PPT."""
 
+from textwrap import indent
+
 
 def _replace_once(text: str, old: str, new: str) -> str:
     if text.count(old) != 1:
@@ -93,3 +95,103 @@ def _font_source_dirs() -> list[Path]:''')
     records = records.replace('str(custom.get(', 'str(supplied.get(')
     records = records.replace('                    family,\n', '                    f"{family} (user-provided)" if supplied else family,\n')
     return (text[:first] + records + text[end:]).encode()
+
+
+def use_runtime_fonts(relative: str, data: bytes) -> bytes:
+    """Keep shared offline faces in the runtime, including on the next upstream sync."""
+    if relative == "skills/sn-ppt-standard/references/box-agent-tool-contract.md":
+        return _replace_once(data.decode(),
+            "字体 manifest 的源字体映射用于 PPTX 文本；接收机器仍需安装源字体，浏览器 WOFF2 并未嵌入 PPTX。",
+            "标准 PPTX 保留源字体名，自动嵌入实际使用且允许嵌入的 TrueType 字体子集。"
+            "首次使用按需字体时需联网，下载失败时用随包中文字体。"
+            "未嵌入的字体和编辑新增的字符仍可能依赖接收端字体。").encode()
+    if relative == "THIRD_PARTY_NOTICES.md":
+        return _replace_once(data.decode(),
+            "45 allow-listed OFL/open-source presentation fonts for offline installation,\n"
+            "  stored in `fonts/`. The bundled license text is retained at both\n"
+            "  `fonts/OFL-1.1.txt` and",
+            "The runtime supplies 36 offline presentation fonts and 9 on-demand OFL fonts.\n"
+            "  The license text for exported subsets is retained in").encode()
+    if relative == "skills/sn-ppt-standard/scripts/font_bundle.py":
+        text = data.decode()
+        start = text.index("    for parent in Path(__file__).resolve().parents:\n        candidate = parent / \"fonts\"")
+        legacy = text.index("    values.extend(", start)
+        end = text.index("    result: list[Path] = []", legacy)
+        text = text[:start] + '''    host_fonts = _host_fonts()
+    if host_fonts:
+        values.append(host_fonts["bundled_font_dir"]())
+    else:
+''' + indent(text[legacy:end], "    ") + text[end:]
+        text = _replace_once(text, '    helper = os.environ.get("BOX_AGENT_PROJECT_FONTS")', '''
+    helper = os.environ.get("BOX_AGENT_PROJECT_FONTS")
+    parents = Path(__file__).resolve().parents
+    if not helper and len(parents) > 5 and parents[4].name == "skills":
+        helper = parents[5] / "assets/project_fonts.py"'''.lstrip("\n"))
+        text = _replace_once(text, 'Face(("SmileySans-Oblique.ttf",), "100 900", "oblique")',
+                             'Face(("SmileySans-Oblique.ttf",), "400", "oblique")')
+        text = _replace_once(text, "def _font_source_dirs() -> list[Path]:", '''def _builtin_family(name: str) -> str:
+    if name in FAMILY_FACES:
+        return name
+    lookup = _host_fonts().get("catalog_family")
+    return (lookup(name) if lookup else None) or name
+
+
+def _font_source_dirs() -> list[Path]:''')
+        text = _replace_once(text, 'family = str(selection.get("family") or "")',
+                             'family = _builtin_family(str(selection.get("family") or ""))')
+        text = _replace_once(text, "    for family in _family_candidates(value):",
+                             "    for candidate in _family_candidates(value):\n        family = _builtin_family(candidate)")
+        text = _replace_once(text, "if _family_available(family, source_dirs) and re.search(", "if re.search(")
+        text = _replace_once(text,
+            '        source = supplied["source"] if supplied else _find_source(face, source_dirs)',
+            '''        try:
+            source = supplied["source"] if supplied else _find_source(face, source_dirs)
+        except FileNotFoundError:
+            resolve = _host_fonts().get("catalog_font_path")
+            source = resolve(family, int(face.weight.split()[0]), face.style, portable=True) if resolve else None
+            if not source or not _font_supports_face(source, face):
+                raise''')
+        text = _replace_once(text, "                records.append(",
+            '''                source_name = source.name if supplied or source.name in face.source_names else face.source_names[0]
+                records.append(''')
+        text = _replace_once(text, '"source": source.name,', '"source": source_name,')
+        text = _replace_once(text, 'notice["files"].append(source.name)', 'notice["files"].append(source_name)')
+        return text.encode()
+    if relative == "skills/sn-ppt-standard/scripts/export_pptx/lib/pptx_builder.mjs":
+        text = data.decode()
+        text = _replace_once(text, "  return mapping;\n}", '''  const hasSubsets = manifest.faces.some(face =>
+    face?.path && mapping.has(face.delivery_family) && (face.license === 'OFL-1.1' || face.user_authorized));
+  return { mapping, hasSubsets };
+}''')
+        text = _replace_once(text, "if (!existsSync(path)) return mapping;",
+                             "if (!existsSync(path)) return { mapping };")
+        text = text.replace("    return mapping;", "    return { mapping };")
+        text = _replace_once(text, "const sourceFontFamilies = readSourceFontFamilies(deckDir);",
+                             "const { mapping: sourceFontFamilies, hasSubsets } = readSourceFontFamilies(deckDir);")
+        return _replace_once(text, "  _currentGradientHandler = null;\n\n  return { successCount",
+            '''  _currentGradientHandler = null;
+  if (hasSubsets) {
+    const { execFileSync } = await import('node:child_process');
+    const python = process.env.BOX_AGENT_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+    const script = fileURLToPath(new URL('./embed_fonts.py', import.meta.url));
+    execFileSync(python, [script, deckDir, outputPath], {
+      windowsHide: true, timeout: 60000, stdio: ['ignore', 'inherit', 'inherit'],
+    });
+  }
+
+  return { successCount''').encode()
+    if relative == "skills/sn-ppt-standard/scripts/install.sh":
+        text = data.decode()
+        start = text.index("SUITE_FONTS_DIR=")
+        end = text.index("NORMALIZE_VENV=", start)
+        text = text[:start] + text[end:]
+        start = text.index("  log \"3) OFL 字体包")
+        end = text.index("  # 优先复用宿主", start)
+        return (text[:start] + '''  local helper="${BOX_AGENT_PROJECT_FONTS:-$HERE/../../../../../assets/project_fonts.py}"
+  if [ -f "$helper" ] && [ -d "$(dirname "$helper")/fonts" ]; then
+    log "3) 直接使用 Runtime 字体，无需安装到用户目录"
+    return 0
+  fi
+  mkdir -p "$FONTS_DIR"
+''' + text[end:]).encode()
+    return data

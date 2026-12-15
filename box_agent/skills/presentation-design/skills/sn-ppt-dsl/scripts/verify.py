@@ -33,7 +33,8 @@ def executable(name: str) -> str | None:
 
 
 def verify_pptx(path: Path, expected_pages: int | None = None, expected_texts: list[list[str]] | None = None,
-                expected_charts: list | None = None, *, sources=(), numeric_dates: bool = False) -> dict:
+                expected_charts: list | None = None, *, sources=(), numeric_dates: bool = False,
+                font_faces: set | None = None) -> dict:
     with zipfile.ZipFile(path) as archive:
         bad = archive.testzip()
         if bad:
@@ -68,7 +69,14 @@ def verify_pptx(path: Path, expected_pages: int | None = None, expected_texts: l
         chart_check = verify_charts(archive, slides, expected_charts)
         for name in names:
             if name.endswith((".xml", ".rels")):
-                ET.fromstring(archive.read(name))
+                part = ET.fromstring(archive.read(name))
+                if font_faces is not None and name in slides + charts:
+                    for run in part.findall(".//a:rPr", NS) + part.findall(".//a:defRPr", NS):
+                        for font in run:
+                            family = font.get("typeface")
+                            if family and not family.startswith("+"):
+                                font_faces.add((family, 700 if run.get("b") == "1" else 400,
+                                                "italic" if run.get("i") == "1" else "normal"))
     return {"ok": True, "file": str(path), "slides": len(slides), "native_charts": len(charts), "pages": pages,
             "number_review": check_numbers(path, sources, numeric_dates=numeric_dates),
             "chart_verification": chart_check, "sha256": file_hash(path), "visual_review": "not_performed"}
@@ -195,13 +203,14 @@ def preview_pptx(path: Path, output: Path, batch_size: int = 4) -> dict:
     if not office or not raster:
         raise ValueError("本地预览需要 LibreOffice（soffice）和 Poppler（pdftoppm），PPTX 本身无需它们即可生成")
     output.parent.mkdir(parents=True, exist_ok=True)
-    structure = verify_pptx(path)
+    font_faces = set()
+    structure = verify_pptx(path, font_faces=font_faces)
     with staging_directory(output.parent) as staging, office_scratch() as folder:
         staged = staging / "output"
         staged.mkdir()
-        profile = (folder / "profile").as_uri()
-        with fontconfig_env() as env:
-            result = subprocess.run([office, f"-env:UserInstallation={profile}", "--headless", "--convert-to", "pdf", "--outdir", str(folder), str(path)], cwd=folder, text=True, capture_output=True, timeout=120, env=env)
+        profile = folder / "profile"
+        with fontconfig_env(path.parent, font_faces, office_profile=profile) as env:
+            result = subprocess.run([office, f"-env:UserInstallation={profile.as_uri()}", "--headless", "--convert-to", "pdf", "--outdir", str(folder), str(path)], cwd=folder, text=True, capture_output=True, timeout=120, env=env)
         pdf = folder / (path.stem + ".pdf")
         if result.returncode or not pdf.is_file():
             raise ValueError(f"最终 PPTX 渲染失败：{result.stderr or result.stdout}")

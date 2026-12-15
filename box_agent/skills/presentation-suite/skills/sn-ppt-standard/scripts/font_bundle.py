@@ -71,7 +71,7 @@ FAMILY_FACES: dict[str, tuple[Face, ...]] = {
         # even though the family passed a shallow availability check.
         Face(("LXGWWenKai-Regular.ttf", "LXGWWenKai-Bold.ttf"), "700"),
     ),
-    "Smiley Sans": (Face(("SmileySans-Oblique.ttf",), "100 900", "oblique"),),
+    "Smiley Sans": (Face(("SmileySans-Oblique.ttf",), "400", "oblique"),),
     "Ma Shan Zheng": (Face(("MaShanZheng-Regular.ttf",), "400"),),
     "ZCOOL KuaiLe": (Face(("ZCOOLKuaiLe-Regular.ttf",), "400"),),
     "ZCOOL QingKe HuangYou": (Face(("ZCOOLQingKeHuangYou-Regular.ttf",), "400"),),
@@ -233,27 +233,34 @@ def _host_fonts() -> dict:
     from runpy import run_path
 
     helper = os.environ.get("BOX_AGENT_PROJECT_FONTS")
+    parents = Path(__file__).resolve().parents
+    if not helper and len(parents) > 5 and parents[4].name == "skills":
+        helper = parents[5] / "assets/project_fonts.py"
     return run_path(helper) if helper and Path(helper).is_file() else {}
+
+
+def _builtin_family(name: str) -> str:
+    if name in FAMILY_FACES:
+        return name
+    lookup = _host_fonts().get("catalog_family")
+    return (lookup(name) if lookup else None) or name
 
 
 def _font_source_dirs() -> list[Path]:
     configured = os.environ.get("PPT_FONT_SOURCE_DIRS", "").strip()
     values = [Path(item).expanduser() for item in configured.split(os.pathsep) if item]
-    for parent in Path(__file__).resolve().parents:
-        candidate = parent / "fonts"
-        if candidate.is_dir():
-            values.append(candidate)
     host_fonts = _host_fonts()
     if host_fonts:
         values.append(host_fonts["bundled_font_dir"]())
-    values.extend(
-        (
-            Path.home() / ".fonts",
-            Path.home() / ".local/share/fonts",
-            Path("/usr/share/fonts/opentype/noto"),
-            Path("/usr/share/fonts/truetype/noto"),
+    else:
+        values.extend(
+            (
+                Path.home() / ".fonts",
+                Path.home() / ".local/share/fonts",
+                Path("/usr/share/fonts/opentype/noto"),
+                Path("/usr/share/fonts/truetype/noto"),
+            )
         )
-    )
     result: list[Path] = []
     for value in values:
         resolved = value.resolve()
@@ -441,7 +448,7 @@ def _load_custom_config(root: Path, *, font_warnings: list[str] | None = None) -
             continue
         kind = selection.get("kind")
         if kind == "builtin":
-            family = str(selection.get("family") or "")
+            family = _builtin_family(str(selection.get("family") or ""))
             if family not in FAMILY_FACES:
                 raise ValueError(f"custom font config references unapproved builtin family: {family}")
         elif kind == "custom":
@@ -504,7 +511,8 @@ def _resolve_token(
         raise ValueError(f"font token cycle includes {token}")
     seen.add(token)
     value = definitions.get(token, "")
-    for family in _family_candidates(value):
+    for candidate in _family_candidates(value):
+        family = _builtin_family(candidate)
         if family in FAMILY_FACES:
             return family
     for reference in re.findall(r"var\((--font-[a-z0-9-]+)", value, flags=re.I):
@@ -659,7 +667,13 @@ def _stage_family_faces(tool, family, custom, source_dirs, temporary_dir, charac
             and (_declared_weight_range(face.weight) is not None or font["weight"] == face.weight)
             and _font_supports_face(font["source"], face)
         ), None)
-        source = supplied["source"] if supplied else _find_source(face, source_dirs)
+        try:
+            source = supplied["source"] if supplied else _find_source(face, source_dirs)
+        except FileNotFoundError:
+            resolve = _host_fonts().get("catalog_font_path")
+            source = resolve(family, int(face.weight.split()[0]), face.style, portable=True) if resolve else None
+            if not source or not _font_supports_face(source, face):
+                raise
         metadata = _font_source_metadata(str(source))
         provisional = temporary_dir / f"{_slug(family)}-{face.weight.replace(' ', '-')}.woff2"
         _subset(tool, source, provisional, characters_file, delivery, face.weight, face.style)
@@ -689,7 +703,7 @@ def bundle_fonts(
     project_fonts = [font for font in custom_fonts.values() if font["source"].is_relative_to(directory)]
     if scan_named_families:
         for family in FAMILY_FACES:
-            if _family_available(family, source_dirs) and re.search(
+            if re.search(
                 rf"(?<![\w-]){re.escape(family)}(?![\w-])", markup, flags=re.I
             ):
                 families.add(family)
@@ -740,13 +754,14 @@ def bundle_fonts(
                 filename = f"{_slug(family)}-{face.weight.replace(' ', '-')}-{digest[:12]}.woff2"
                 target = fonts_dir / filename
                 _atomic_write(target, data)
+                source_name = source.name if supplied or source.name in face.source_names else face.source_names[0]
                 records.append(
                     {
                         "source_family": supplied["source_family"] if supplied else family,
                         "delivery_family": delivery,
                         "weight": face.weight,
                         "style": face.style,
-                        "source": source.name,
+                        "source": source_name,
                         "source_url": license_metadata["source"],
                         "license": license_metadata["license"],
                         "license_file": (
@@ -772,7 +787,7 @@ def bundle_fonts(
                 )
                 if source_metadata["copyright"]:
                     notice["copyright"].add(source_metadata["copyright"])
-                notice["files"].append(source.name)
+                notice["files"].append(source_name)
                 rules.append(
                     "@font-face {\n"
                     f"  font-family: {json.dumps(delivery)};\n"
