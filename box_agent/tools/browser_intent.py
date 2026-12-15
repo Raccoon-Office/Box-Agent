@@ -286,6 +286,11 @@ class BrowserToolIntentPolicy:
     def add_target_invalidator(self, invalidate: Callable[[], None]) -> None:
         self._target_invalidators.add(invalidate)
 
+    def include_user_supplement(self, text: str) -> None:
+        """Keep a requested handoff through later form details in the same turn."""
+        if has_human_browser_handoff_intent(text):
+            self.human_handoff = True
+
     def prepare_call(self, tool_name: str, arguments: dict[str, Any], parameters: dict) -> tuple[dict, str | None]:
         """Only the first current-page operation may start without a session binding."""
         if issue := self.tool_call_error(tool_name, arguments):

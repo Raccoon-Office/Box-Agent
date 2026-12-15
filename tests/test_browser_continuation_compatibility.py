@@ -10,6 +10,7 @@ from mcp.types import CallToolResult, TextContent
 
 from box_agent.agent import Agent
 from box_agent.events import ToolCallResult
+from box_agent.injections import InjectionKind, MessageInjection
 from box_agent.plugins.repl import RunBinding
 from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
 from box_agent.tools.browser_intent import current_browser_intent
@@ -49,7 +50,7 @@ class Connector:
 
 
 async def run_legacy(tmp_path, identity, *, schema_supported=True, history=A, tool=None, routed=False,
-                     text="继续", install_binding=True, arguments=None):
+                     text="继续", install_binding=True, arguments=None, supplements=()):
     connector = tool._session if tool else Connector(identity)
     tool = tool or MCPTool(
         "user_browser_snapshot", "snapshot", {"type": "object", "additionalProperties": False,
@@ -87,6 +88,8 @@ async def run_legacy(tmp_path, identity, *, schema_supported=True, history=A, to
             agent.mcp_tool_exposure.record_search_result("search", found.content)
             agent.mcp_tool_exposure.acknowledge_search_results([search_message])
             call.function.arguments = {"tool_ref": reference, "arguments_json": json.dumps(arguments or {})}
+        for item in supplements:
+            agent.inject_queue.submit(item)
         events = [event async for event in agent.run_events()]
         result, = [event for event in events if isinstance(event, ToolCallResult)]
         return result, connector.calls, agent
@@ -95,6 +98,39 @@ async def run_legacy(tmp_path, identity, *, schema_supported=True, history=A, to
             binding.close()
         assert "run_events" not in vars(agent)
         assert current_browser_intent() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("routed", [False, True], ids=["direct", "call-tool"])
+@pytest.mark.parametrize(("operation", "handoff"), [("submit", True), ("fill", True), ("submit", False)])
+async def test_only_accepted_user_handoff_blocks_submission_and_preserves_bound_fill(
+    tmp_path, routed, operation, handoff,
+):
+    instruction = "最后我来点击提交，请不要帮我提交"
+    supplements = (instruction, "姓名填 Alex") if handoff else (
+        MessageInjection(InjectionKind.RUNTIME_STATE, instruction),
+        MessageInjection(InjectionKind.USER_SUPPLEMENT, instruction,
+                         input_facts={"fingerprint": "refused", "policy": {"local_reply": "Local refusal"}}),
+    )
+    arguments = {"confirmed": True} if operation == "submit" else {"value": "Alex"}
+    tool = MCPTool(
+        f"user_browser_{operation}", operation, {"type": "object", "properties": {
+            "expected_tab": {"type": "string"}, "ref": {"type": "string"},
+            "confirmed": {"type": "boolean"}, "value": {"type": "string"},
+        }}, Connector(A), server_name="browser-gateway", remote_name=f"browser_connector_{operation}",
+        always_load=True,
+    )
+    result, calls, _ = await run_legacy(
+        tmp_path, A, tool=tool, routed=routed, arguments={"ref": "e1", **arguments},
+        text="请帮我填写这份表单" if handoff else "确认提交这份表单", supplements=supplements,
+    )
+    if operation == "submit" and handoff:
+        assert calls == []
+        assert not result.success
+        assert "HUMAN_FINAL_ACTION_REQUIRED" in (result.error or "")
+    else:
+        assert result.success, result.error
+        assert calls == [{"ref": "e1", **arguments, "expected_tab": A}]
 
 
 @pytest.mark.asyncio

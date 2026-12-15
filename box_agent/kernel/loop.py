@@ -1538,6 +1538,7 @@ async def _run_agent_loop_impl(
                     injected_event = injection.apply(messages)
                 if (injection.kind is InjectionKind.USER_SUPPLEMENT and injected_event.status == "injected"
                         and injected_event.local_reply is None):
+                    browser_intent_policy.include_user_supplement(injection.content)
                     await completion_checks.include_inputs(
                         tools, CompletionContext(tuple(messages), cancelled, session_log, turn_id,
                                                  resume_scope=messages,
