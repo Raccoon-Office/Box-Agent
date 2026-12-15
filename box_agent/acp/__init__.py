@@ -6365,6 +6365,8 @@ class BoxACPAgent:
                 reconnect_mcp_server,
             )
             result = await reconnect_mcp_server(name)
+            if result.get("busy"):
+                return result
             if not self._config.tools.mcp.deferred_loading_enabled:
                 all_mcp_tools = get_all_mcp_tools()
                 self._sync_mcp_registries(all_mcp_tools)
@@ -6401,6 +6403,8 @@ class BoxACPAgent:
                 get_all_mcp_tools,
             )
             result = await disconnect_mcp_server(name)
+            if result.get("busy"):
+                return result
             removed = set(result.get("removedTools", []))
             if not self._config.tools.mcp.deferred_loading_enabled:
                 all_mcp_tools = get_all_mcp_tools()

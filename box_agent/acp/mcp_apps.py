@@ -300,7 +300,7 @@ class McpAppsACP:
         def query_access():
             # The loader repeats this grant check at admission and immediately before dispatch.
             selected = allowed_connectors()
-            if "standardPlugin" in saved:
+            if binding.standard_binding is not None:
                 self._snapshot_binding(saved, lambda: selected)
             return selected
 
@@ -369,7 +369,7 @@ class McpAppsACP:
                         is_cancelled=lambda: revoked() or not authorized(),
                     )
                 self._assert_current(session_id, state)
-                if ("standardPlugin" in saved
+                if (binding.standard_binding is not None
                         and self._snapshot_binding(saved, allowed_connectors, completed_call=True) != binding):
                     raise _error("APP_BINDING_EXPIRED")
                 if watch.status != "active":
@@ -465,9 +465,10 @@ class McpAppsACP:
     def _snapshot_binding(snapshot, allowed_connectors, *, completed_call=False, allow_read_only=False):
         from box_agent.tools.mcp_loader import current_mcp_app_binding
         binding = current_mcp_app_binding(snapshot["serverName"], allowed_connectors, completed_call=completed_call)
-        if "standardPlugin" in snapshot and (
-            binding.standard_binding is None or snapshot.get("standardBinding") != binding.standard_binding
-        ):
+        # Enforce both directions: an old unlabelled snapshot cannot attach to a
+        # new plugin, nor may a regular server inherit a plugin's saved call.
+        protected = "standardPlugin" in snapshot or "standardBinding" in snapshot or binding.standard_binding is not None
+        if protected and (not binding.standard_binding or snapshot.get("standardBinding") != binding.standard_binding):
             if allow_read_only and _valid_standard_history(snapshot, binding):
                 return None  # Saved data only; never give the caller a replacement binding.
             raise _error("APP_SERVER_CHANGED")

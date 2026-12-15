@@ -12,7 +12,7 @@ from uuid import uuid4
 import pytest
 from mcp.shared.exceptions import McpError
 
-from box_agent.acp.mcp_apps import McpAppsACP
+from box_agent.acp.mcp_apps import SNAPSHOT_EVENT, McpAppsACP
 from box_agent.plugins.standard_package import inspect_standard_plugin
 from box_agent.session_log import SessionLog
 from box_agent.tools import mcp_apps, mcp_loader
@@ -93,6 +93,79 @@ def publish_card(
     return primary, path, package
 
 
+@pytest.mark.parametrize("ending", [b"", b"\n", b"\r\n", b"\r"], ids=["none", "lf", "crlf", "cr"])
+def test_unversioned_cloud_package_keeps_its_panel_after_upload(tmp_path, monkeypatch, stdio, ending):
+    from box_agent.tools.mcp_sources import configured_mcp_sources, resolve_mcp_sources
+
+    home = tmp_path / "profile"
+    primary, path, package = publish_card(home, "cloud", monkeypatch)
+    payload = json.loads(path.read_text())
+    definition = payload["mcpServers"]["standard-view"]
+    directory = definition["x-raccoon-standard-plugin"]
+    root = home / "skills/cloud" / directory
+    manifest = root / "plugin.json"
+    codex = root / ".codex-plugin/plugin.json"
+    codex.parent.mkdir()
+    manifest.rename(codex)
+    data = json.loads(codex.read_text())
+    del data["version"]
+    codex.write_text(json.dumps(data))
+    skill = root / "skills/standard-view/SKILL.md"
+    original = skill.read_bytes().rstrip(b"\r\n") + ending
+    skill.write_bytes(original)
+    package = {**package, "version": inspect_standard_plugin(root)["version"]}
+    definition["x-raccoon-standard-package"] = package
+    path.write_text(json.dumps(payload))
+
+    def resolve():
+        result = resolve_mcp_sources(configured_mcp_sources(str(primary)))
+        return result.servers["standard-view"].standard_package
+
+    assert resolve() == package
+    activation = directory.removeprefix("raccoon-plugin-")
+    marker = f"\n<!-- raccoon-standard-plugin:{activation} -->\n".encode()
+    skill.write_bytes(original + marker)
+    uploaded_version = inspect_standard_plugin(root)["version"]
+    assert uploaded_version != package["version"]
+    assert resolve() == package
+    assert skill.read_bytes() == original + marker
+
+    other_marker = f"\n<!-- raccoon-standard-plugin:{uuid4()} -->\n".encode()
+    for suffix in (other_marker, marker * 2, b"changed" + marker, marker + b"extra", marker[:-1] + b"\r\n"):
+        skill.write_bytes(original + suffix)
+        assert resolve() is None, suffix
+
+    # A projection already matching the on-disk content still uses its exact version.
+    skill.write_bytes(original + marker)
+    definition["x-raccoon-standard-package"] = {**package, "version": uploaded_version}
+    path.write_text(json.dumps(payload))
+    assert resolve() == definition["x-raccoon-standard-package"]
+
+
+@pytest.mark.parametrize("field", ["command", "resolved_command", "args", "env"])
+def test_unavailable_cloud_paths_do_not_become_user_servers(tmp_path, monkeypatch, stdio, field):
+    from box_agent.tools.mcp_sources import configured_mcp_sources, resolve_mcp_sources
+
+    home = tmp_path / "profile"
+    primary, path, _ = publish_card(home, "cloud", monkeypatch)
+    payload = json.loads(path.read_text())
+    definition = payload["mcpServers"]["standard-view"]
+    root = home / "skills/cloud" / definition["x-raccoon-standard-plugin"]
+    if field == "resolved_command":
+        definition["command"] = str(root / "view_server.py")
+    elif field == "command":
+        definition["command"] = "${PLUGIN_ROOT}/view_server.py"
+    elif field == "args":
+        definition["args"] = ["${PLUGIN_DATA}/cache"]
+    else:
+        definition["env"] = {"CACHE": "${PLUGIN_DATA}"}
+    payload["mcpServers"]["unrelated"] = {"command": "python"}
+    path.write_text(json.dumps(payload))
+    result = resolve_mcp_sources(configured_mcp_sources(str(primary)))
+    assert set(result.servers) == {"unrelated"}
+    assert result.conflicts == ("standard-plugin: unsupported cloud paths",)
+
+
 @pytest.fixture(params=["local", "cloud", "ordinary", "other-tool", "composer-only"])
 async def loaded_card(request, tmp_path, monkeypatch, stdio):
     target = request.param
@@ -155,6 +228,56 @@ async def test_reopen_returns_the_original_card_without_another_show_call(loaded
     finally:
         mcp_apps.reset_mcp_app_capture(capture)
         log.close()
+
+
+@pytest.mark.parametrize("labelled", [True, False], ids=["empty-slots", "legacy-activation"])
+async def test_no_slot_app_cannot_reuse_another_activation(tmp_path, monkeypatch, stdio, labelled):
+    from acp import RequestError
+
+    primary, path, package = publish_card(tmp_path / "profile", "local", monkeypatch)
+    config = json.loads(path.read_text())
+    definition = config["mcpServers"]["standard-view"]
+    if labelled:
+        definition["x-raccoon-standard-package"] = {**package, "slots": []}
+    else:
+        del definition["x-raccoon-standard-package"]
+    path.write_text(json.dumps(config))
+    log = SessionLog.create(tmp_path, session_id="cards", cwd=tmp_path)
+    state = SimpleNamespace(agent=SimpleNamespace(session_log=log))
+    apps = McpAppsACP({"cards": state})
+    capture = mcp_apps.set_mcp_app_capture(apps.capture(state), log)
+    params = {"sessionId": "cards", "toolCallId": "first", "allowReadOnly": True}
+    try:
+        tools = await mcp_loader.load_mcp_tools_async(str(primary))
+        show, = [t for t in tools if "model" in t.mcp_visibility]
+        log.append("tool/call", {"callId": "first", "name": show.name, "arguments": {"text": "A"}})
+        result = await show.invoke({"text": "A"}, context=ToolInvocationContext(parent_tool_call_id="first"))
+        assert result.success
+        original = await apps.dispatch("mcp/apps/snapshot", params)
+        assert "standardBinding" not in original and "auxPane" not in original
+        definition["x-raccoon-standard-plugin"] = str(uuid4())
+        path.write_text(json.dumps(config))
+        assert (await mcp_loader.reconcile_mcp_sources("standard-plugin"))["success"]
+        for method, extra in [("resource", {"uri": URI}), ("call", {"interactionId": "again"})]:
+            with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
+                await apps.dispatch("mcp/apps/" + method, {**params, **extra})
+        if labelled:
+            assert original["standardPlugin"]["id"] == package["id"]
+            assert await apps.dispatch("mcp/apps/snapshot", params) == {**original, "readOnly": True}
+        else:
+            with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
+                await apps.dispatch("mcp/apps/snapshot", params)
+        # A pre-binding history entry cannot be upgraded to this activation by name alone.
+        saved = next(iter(log.events_of_type(SNAPSHOT_EVENT)))["data"].copy()
+        saved.pop("standardBinding", None)
+        saved.pop("standardPlugin", None)
+        log.append(SNAPSHOT_EVENT, saved, ignorable=True)
+        with pytest.raises(RequestError, match="APP_SERVER_CHANGED"):
+            await apps.dispatch("mcp/apps/snapshot", params)
+    finally:
+        mcp_apps.reset_mcp_app_capture(capture)
+        log.close()
+        await mcp_loader.cleanup_mcp_connections()
 
 
 @pytest.mark.parametrize("target", ["local", "cloud"])
