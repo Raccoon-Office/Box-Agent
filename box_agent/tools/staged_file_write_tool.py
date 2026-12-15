@@ -8,7 +8,6 @@ import hashlib
 import logging
 import os
 import shutil
-import tempfile
 import time
 import uuid
 from dataclasses import dataclass
@@ -17,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from .argument_limits import MAX_GENERATED_BODY_CHARS, RECOMMENDED_GENERATED_BODY_CHARS
 from .base import Tool, ToolInvocationContext, ToolResult, check_tool_cancellation
+from .file.atomic_write import open_draft, replace_preserving_access
 from .file_change_receipts import abefore_write, destination_lock, file_change_result
 from .file_tools import _resolve_from_active_root
 from .safety import backup_file, builtin_skill_write_error, validate_path_in_workspace
@@ -221,10 +221,10 @@ class StagedFileWriteTool(Tool):
                         "expected_chunks": active.expected_chunks,
                     },
                 )
-        self._staging_dir.mkdir(parents=True, exist_ok=True)
+        self._staging_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_id = uuid.uuid4().hex
         temporary = self._staging_dir / f"{write_id}.part"
-        temporary.write_bytes(b"")
+        open_draft(temporary).close()
         from .attachment_versions import attachment_baseline
         self._writes[write_id] = _StagedWrite(
             target=target,
@@ -342,7 +342,7 @@ class StagedFileWriteTool(Tool):
             return ToolResult(success=False, error="STAGED_FILE_TOO_MANY_CHUNKS")
         if state.size_bytes + len(data) > MAX_STAGED_FILE_BYTES:
             return ToolResult(success=False, error="STAGED_FILE_TOTAL_SIZE_EXCEEDED")
-        with state.temporary.open("ab") as stream:
+        with open_draft(state.temporary, append=True) as stream:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
@@ -433,18 +433,15 @@ class StagedFileWriteTool(Tool):
 
     async def _replace_target(self, state: _StagedWrite) -> ToolResult | None:
         try:
-            os.replace(state.temporary, state.target)
+            replace_preserving_access(state.temporary, state.target)
             return
         except OSError as exc:
             if exc.errno != errno.EXDEV:
                 raise
         # An authorized original may be on a different drive from the workspace.
         # Stage beside that exact target so the final replacement remains atomic.
-        stream = tempfile.NamedTemporaryFile(
-            prefix=f".{state.target.name}.box-agent-", suffix=".part",
-            dir=state.target.parent, delete=False,
-        )
-        local = Path(stream.name)
+        local = state.target.parent / f".{state.target.name}.box-agent-{uuid.uuid4().hex}.part"
+        stream = open_draft(local)
 
         def copy_staged():
             try:
@@ -476,7 +473,7 @@ class StagedFileWriteTool(Tool):
             if error := await asyncio.to_thread(check_pinned_version, state.target, state.source_version):
                 return ToolResult(success=False, error=error)
             check_tool_cancellation()
-            os.replace(local, state.target)
+            replace_preserving_access(local, state.target)
         finally:
             local.unlink(missing_ok=True)
         try:

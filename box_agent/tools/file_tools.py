@@ -32,6 +32,7 @@ from .file_change_receipts import (
 from .base import EventEmittingTool, Tool, ToolInvocationContext, ToolInvocationRejected, ToolResult, check_tool_cancellation
 from .completion_checks import CompletionContext, CompletionIssue
 from .argument_limits import MAX_GENERATED_BODY_CHARS
+from .file.atomic_write import open_draft, replace_preserving_access
 from .file.path_candidates import home_relative_path_candidates
 from .pptx_safety import detect_pptx_self_check_bypass
 from .safety import backup_file, builtin_skill_write_error, validate_path_in_workspace
@@ -924,7 +925,7 @@ class WriteTool(FileChangeReceiptMixin, Tool):
 
     @staticmethod
     def _write_bytes(path: Path, data: bytes, *, append: bool) -> None:
-        with path.open("ab" if append else "wb") as stream:
+        with open_draft(path, append=append) as stream:
             written = stream.write(data)
             if written != len(data):
                 raise OSError(
@@ -952,11 +953,7 @@ class WriteTool(FileChangeReceiptMixin, Tool):
     def _start(self, target: Path) -> _PendingTextWrite:
         target.parent.mkdir(parents=True, exist_ok=True)
         temporary = target.parent / f".{target.name}.box-agent-{uuid.uuid4().hex}.part"
-        try:
-            self._write_bytes(temporary, b"", append=False)
-        except OSError:
-            temporary.unlink(missing_ok=True)
-            raise
+        open_draft(temporary).close()
         from .attachment_versions import attachment_baseline
         state = _PendingTextWrite(target=target, temporary=temporary, source_version=attachment_baseline(self, target))
         self._committed.pop(target, None)
@@ -1241,7 +1238,7 @@ class WriteTool(FileChangeReceiptMixin, Tool):
             # normal atomic replacement without granting cleanup ownership.
             os.link(state.temporary, state.target)
         except OSError:
-            os.replace(state.temporary, state.target)
+            replace_preserving_access(state.temporary, state.target)
         else:
             state.temporary.unlink()
             created = True
