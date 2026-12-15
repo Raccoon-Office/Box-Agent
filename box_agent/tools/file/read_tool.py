@@ -15,8 +15,9 @@ from ...context_resources import (
     ResourceDescriptor,
     classify_read_resource,
 )
+from ...session_log import run_session_io
 from ..base import Tool, ToolResult
-from ..file_tools import _binary_file_error, _resolve_from_active_root
+from ..file_tools import _binary_file_error, _decode_text, _encoding_parameter, _resolve_from_active_root
 from ..safety import validate_path_in_workspace
 
 if TYPE_CHECKING:
@@ -60,12 +61,32 @@ class _ReadPage:
     content_version: str
     replacement_seen: bool
     eof_newline: str
+    encoding: str
 
 
-def _scan_read_page(stream: BinaryIO, offset: int, limit: int) -> _ReadPage:
+def _sample_encoding(stream: BinaryIO, start: int = 0, *, byte_offset: int | None = None) -> str:
+    """Use bounded samples, including the requested fragment past an ASCII prefix."""
+    size = os.fstat(stream.fileno()).st_size
+    stream.seek(start)
+    sample = stream.read(READ_BLOCK_BYTES)
+    if byte_offset is not None and sample.isascii() and byte_offset + READ_FRAGMENT_BYTES > len(sample):
+        stream.seek(byte_offset)
+        sample = stream.read(READ_BLOCK_BYTES)
+    try:
+        _, encoding = _decode_text(sample, final=stream.tell() >= size)
+        return "gbk" if encoding == "gbk" else "utf-8"
+    except UnicodeError:
+        return "utf-8"
+
+
+def _scan_read_page(
+    stream: BinaryIO, offset: int, limit: int, encoding: str = "utf-8",
+) -> _ReadPage:
     """Keep at most one normal page while hashing/counting in bounded pieces."""
     hasher = hashlib.sha256()
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    auto = encoding == "auto"
+    encoding = "utf-8" if auto else encoding
+    decoder = codecs.getincrementaldecoder(encoding)(errors="strict" if encoding == "gbk" else "replace")
     source_chars = selected_chars = selected_lines = total_lines = 0
     start_byte = 0
     byte_offset = 0
@@ -77,9 +98,20 @@ def _scan_read_page(stream: BinaryIO, offset: int, limit: int) -> _ReadPage:
     selected_started = False
     raw = stream.readline(READ_BLOCK_BYTES)
     while raw:
+        if auto and not raw.isascii():
+            # ASCII already counted has the same offsets in both encodings.
+            # Sample once at the first non-ASCII block, then resume this pass.
+            auto = False
+            resume = stream.tell()
+            encoding = _sample_encoding(stream, byte_offset)
+            stream.seek(resume)
+            if encoding == "gbk":
+                decoder = codecs.getincrementaldecoder("gbk")()
         following = stream.readline(READ_BLOCK_BYTES)
         line_end = raw.endswith(b"\n") or not following
         text = pending_cr + decoder.decode(raw, final=line_end)
+        if source_chars == 0:
+            text = text.removeprefix("\ufeff")
         pending_cr = ""
         if not line_end and text.endswith("\r"):
             text, pending_cr = text[:-1], "\r"
@@ -118,7 +150,7 @@ def _scan_read_page(stream: BinaryIO, offset: int, limit: int) -> _ReadPage:
     )
     return _ReadPage(
         lines, source_chars, selected_chars, selected_lines, total_lines,
-        start_byte, hasher.hexdigest(), replacement_seen, eof_newline,
+        start_byte, hasher.hexdigest(), replacement_seen, eof_newline, encoding,
     )
 
 
@@ -331,6 +363,7 @@ class ReadTool(Tool):
                     "default": 1,
                     "minimum": 1,
                 },
+                "encoding": _encoding_parameter(),
                 "limit": {
                     "type": "integer",
                     "description": "Maximum lines to read (default: 500, max: 2000)",
@@ -360,14 +393,14 @@ class ReadTool(Tool):
         }
 
     def _read_fragment_result(
-        self, file_path: Path, stream: BinaryIO, byte_offset: int,
+        self, file_path: Path, stream: BinaryIO, byte_offset: int, encoding: str,
     ) -> ToolResult:
         size = os.fstat(stream.fileno()).st_size
         stream.seek(byte_offset)
         raw = stream.read(READ_FRAGMENT_BYTES)
-        # Leave an incomplete UTF-8 character for the next chunk. Byte mode
+        # Leave an incomplete character for the next chunk. Byte mode
         # preserves original newlines, so CRLF needs no cross-chunk state.
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
         text = decoder.decode(raw, final=byte_offset + len(raw) >= size)
         pending = decoder.getstate()[0]
         if pending:
@@ -382,8 +415,10 @@ class ReadTool(Tool):
             hint += " For JSONL fields/filtering, use query_jsonl with fields/where."
         elif file_path.suffix.casefold() == ".eml":
             hint += " Use read_email to decode email bodies and attachments."
+        if encoding == "gbk":
+            hint += " Decoded as GBK."
         if "\ufffd" in text:
-            hint += " Non-UTF-8 bytes were replaced with \\ufffd."
+            hint += f" Non-{encoding.upper()} bytes were replaced with \\ufffd."
         # A fragment cannot claim full-line resource coverage: doing so would
         # let context deduplication suppress later parts of the same line.
         return ToolResult(
@@ -410,6 +445,7 @@ class ReadTool(Tool):
         limit: int | None = None,
         refresh: bool = False,
         byte_offset: int | None = None,
+        encoding: str = "auto",
     ) -> ToolResult:
         """Execute read file."""
         try:
@@ -420,83 +456,106 @@ class ReadTool(Tool):
             if validation_error:
                 return validation_error
 
-            start = offset - 1
-            with open(file_path, "rb") as stream:
-                if byte_offset is not None:
-                    if not isinstance(byte_offset, int) or isinstance(byte_offset, bool) or byte_offset < 0:
-                        return ToolResult(success=False, error="byte_offset must be a non-negative integer.")
-                    return self._read_fragment_result(file_path, stream, byte_offset)
-                page = _scan_read_page(stream, offset, limit)
-                if page.selected_chars > MAX_READ_CHARS:
-                    return self._read_fragment_result(file_path, stream, page.start_byte)
-
-            selected_lines = page.lines
-            selected_char_count = page.selected_chars
-            selected_line_count = page.selected_lines
-            total_lines = page.total_lines
-            usage_lines = _plugin_usage_page(file_path, selected_lines) if default_page else None
-            if usage_lines:
-                selected_lines = selected_lines[:usage_lines]
-                selected_line_count = len(selected_lines)
-                selected_char_count = sum(map(len, selected_lines))
-
-            # Format with line numbers (1-indexed)
-            numbered_lines: list[str] = []
-            for i, line in enumerate(selected_lines, start=start + 1):
-                # Remove trailing newline for formatting
-                line_content = line.rstrip("\n")
-                numbered_lines.append(f"{i:6d}|{line_content}")
-
-            if page.replacement_seen:
-                numbered_lines.insert(
-                    0,
-                    "[Warning: File contains non-UTF-8 bytes; invalid bytes were replaced with \ufffd.]",
-                )
-            if file_path.suffix.casefold() == ".eml":
-                numbered_lines.insert(
-                    0, "[Raw email source: use read_email to decode headers, body and attachments for analysis.]",
-                )
-            content = "\n".join(numbered_lines)
-            has_more = start + selected_line_count < total_lines
-            if has_more:
-                next_offset = offset + selected_line_count
-                if usage_lines:
-                    content += (
-                        f"\n\n[Plugin usage, lines 1-{usage_lines} of {total_lines}. "
-                        f"For debugging or source review use offset={next_offset}, limit={limit}.]"
-                    )
-                else:
-                    content += (
-                        f"\n\n[Hint: showing lines {offset}-{offset + selected_line_count - 1} "
-                        f"of {total_lines}. Use offset={next_offset}, limit={limit} to continue.]"
-                    )
-
-            descriptor = ResourceDescriptor(
-                resource_id=str(file_path.resolve()),
-                content_version=page.content_version,
-                start_line=offset,
-                end_line=(offset + selected_line_count - 1),
-                total_lines=total_lines,
-                resource_class=classify_read_resource(
-                    str(file_path.resolve()),
-                    requested_path=path,
-                    builtin_skills_dir=self._builtin_skills_dir,
-                ),
-            )
-            return ToolResult(
-                success=True,
-                content=content,
-                raw_output={
-                    "source_char_count": page.source_chars,
-                    "eof_newline": page.eof_newline,
-                    "selected_char_count": selected_char_count,
-                    "selected_line_count": selected_line_count,
-                    "total_lines": total_lines,
-                    "truncated": False,
-                    "has_more": has_more,
-                    "next_offset": offset + selected_line_count if has_more else None,
-                    CONTEXT_RESOURCE_RAW_KEY: descriptor.as_raw_output(),
-                },
+            return await run_session_io(
+                self._read_page, file_path, path, offset, limit, default_page, byte_offset, encoding,
             )
         except Exception as e:
             return ToolResult(success=False, content="", error=str(e))
+
+    def _read_page(
+        self, file_path: Path, path: str, offset: int, limit: int, default_page: bool,
+        byte_offset: int | None, encoding: str,
+    ) -> ToolResult:
+        start = offset - 1
+        with open(file_path, "rb") as stream:
+            if encoding == "gbk":
+                if stream.read(3) == codecs.BOM_UTF8:
+                    encoding = "utf-8"
+                stream.seek(0)
+            if byte_offset is not None:
+                if not isinstance(byte_offset, int) or isinstance(byte_offset, bool) or byte_offset < 0:
+                    return ToolResult(success=False, error="byte_offset must be a non-negative integer.")
+                if encoding == "auto":
+                    encoding = _sample_encoding(stream, byte_offset=byte_offset)
+                return self._read_fragment_result(file_path, stream, byte_offset, encoding)
+            try:
+                page = _scan_read_page(stream, offset, limit, encoding)
+            except UnicodeDecodeError:
+                if encoding != "auto":
+                    raise
+                # Later bytes disproved the GBK guess. Restore UTF-8 warnings.
+                stream.seek(0)
+                page = _scan_read_page(stream, offset, limit)
+            if page.selected_chars > MAX_READ_CHARS:
+                return self._read_fragment_result(file_path, stream, page.start_byte, page.encoding)
+
+        selected_lines = page.lines
+        selected_char_count = page.selected_chars
+        selected_line_count = page.selected_lines
+        total_lines = page.total_lines
+        usage_lines = _plugin_usage_page(file_path, selected_lines) if default_page else None
+        if usage_lines:
+            selected_lines = selected_lines[:usage_lines]
+            selected_line_count = len(selected_lines)
+            selected_char_count = sum(map(len, selected_lines))
+
+        # Format with line numbers (1-indexed)
+        numbered_lines: list[str] = []
+        for i, line in enumerate(selected_lines, start=start + 1):
+            # Remove trailing newline for formatting
+            line_content = line.rstrip("\n")
+            numbered_lines.append(f"{i:6d}|{line_content}")
+
+        if page.encoding == "gbk":
+            numbered_lines.insert(0, "[Decoded as GBK.]")
+        if page.replacement_seen:
+            numbered_lines.insert(
+                0,
+                "[Warning: File contains non-UTF-8 bytes; invalid bytes were replaced with \ufffd.]",
+            )
+        if file_path.suffix.casefold() == ".eml":
+            numbered_lines.insert(
+                0, "[Raw email source: use read_email to decode headers, body and attachments for analysis.]",
+            )
+        content = "\n".join(numbered_lines)
+        has_more = start + selected_line_count < total_lines
+        if has_more:
+            next_offset = offset + selected_line_count
+            if usage_lines:
+                content += (
+                    f"\n\n[Plugin usage, lines 1-{usage_lines} of {total_lines}. "
+                    f"For debugging or source review use offset={next_offset}, limit={limit}.]"
+                )
+            else:
+                content += (
+                    f"\n\n[Hint: showing lines {offset}-{offset + selected_line_count - 1} "
+                    f"of {total_lines}. Use offset={next_offset}, limit={limit} to continue.]"
+                )
+
+        descriptor = ResourceDescriptor(
+            resource_id=str(file_path.resolve()),
+            content_version=page.content_version,
+            start_line=offset,
+            end_line=(offset + selected_line_count - 1),
+            total_lines=total_lines,
+            resource_class=classify_read_resource(
+                str(file_path.resolve()),
+                requested_path=path,
+                builtin_skills_dir=self._builtin_skills_dir,
+            ),
+        )
+        return ToolResult(
+            success=True,
+            content=content,
+            raw_output={
+                "source_char_count": page.source_chars,
+                "eof_newline": page.eof_newline,
+                "selected_char_count": selected_char_count,
+                "selected_line_count": selected_line_count,
+                "total_lines": total_lines,
+                "truncated": False,
+                "has_more": has_more,
+                "next_offset": offset + selected_line_count if has_more else None,
+                CONTEXT_RESOURCE_RAW_KEY: descriptor.as_raw_output(),
+            },
+        )

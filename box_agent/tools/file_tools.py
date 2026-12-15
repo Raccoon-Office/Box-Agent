@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import hashlib
 import json
 import logging
@@ -20,13 +21,15 @@ from typing import TYPE_CHECKING, Any, Iterator
 
 from ..events import ProgressEvent
 from ..model_history import is_model_history_placeholder
+from ..session_log import run_session_io
 from .file_change_receipts import (
     FileChangeReceiptMixin,
     abefore_write,
     acapture_before_bytes,
     file_change_result,
+    file_hash,
 )
-from .base import EventEmittingTool, Tool, ToolInvocationContext, ToolInvocationRejected, ToolResult
+from .base import EventEmittingTool, Tool, ToolInvocationContext, ToolInvocationRejected, ToolResult, check_tool_cancellation
 from .completion_checks import CompletionContext, CompletionIssue
 from .argument_limits import MAX_GENERATED_BODY_CHARS
 from .file.path_candidates import home_relative_path_candidates
@@ -1616,6 +1619,57 @@ class AppendTool(FileChangeReceiptMixin, Tool):
             return ToolResult(success=False, content="", error=str(e))
 
 
+def _decode_text(data: bytes, *, final: bool = True, encoding: str = "auto") -> tuple[str, str]:
+    """Prefer UTF-8. Only infer GBK from reversible Chinese text."""
+    utf = "utf-8-sig" if data.startswith(codecs.BOM_UTF8) else "utf-8"
+    try:
+        if encoding != "gbk" or utf == "utf-8-sig":
+            return codecs.getincrementaldecoder(utf)().decode(data, final=final), utf
+    except UnicodeDecodeError as error:
+        # A truncated UTF-8 character can also be valid GBK. Require an
+        # explicit encoding for ambiguous input rather than silently writing it.
+        if utf == "utf-8-sig" or error.reason == "unexpected end of data":
+            raise
+    decoder = codecs.getincrementaldecoder("gbk")()
+    text = decoder.decode(data, final=final)
+    if (encoding != "gbk" and not re.search(r"[\u3400-\u9fff]", text)) or (
+        text.encode("gbk") + decoder.getstate()[0] != data
+    ):
+        raise UnicodeError("Cannot identify text encoding")
+    return text, "gbk"
+
+
+def _encoding_parameter() -> dict[str, Any]:
+    return {
+        "type": "string", "enum": ["auto", "gbk"], "default": "auto",
+        "description": "Use gbk only for known GBK files when automatic detection is ambiguous.",
+    }
+
+
+def _lf(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _replace_preserving_newlines(text: str, old: str, new: str, count: int) -> str:
+    """Match read_file's LF view, leaving all non-matching bytes alone."""
+    if "\r" not in text or ("\n" not in old and "\n" not in new):
+        return text.replace(old, new, count)
+    if "\n" not in text:
+        return text.replace(old.replace("\n", "\r"), new.replace("\n", "\r"), count)
+    if text.count("\n") == text.count("\r\n") == text.count("\r"):
+        return text.replace(old.replace("\n", "\r\n"), new.replace("\n", "\r\n"), count)
+    # Don't let two adjacent LF tokens match the two halves of one CRLF.
+    newline = r"(?:\r\n|\r(?!\n)|(?<!\r)\n)"
+    pattern = newline.join(re.escape(part) for part in old.split("\n"))
+    fallback = re.search(newline, text).group()
+
+    def replacement(match: re.Match[str]) -> str:
+        endings = iter(re.findall(newline, match.group()))
+        return re.sub("\n", lambda _: next(endings, fallback), new)
+
+    return re.sub(pattern, replacement, text, count=0 if count == -1 else count)
+
+
 class EditTool(FileChangeReceiptMixin, Tool):
     """Edit file by replacing text."""
 
@@ -1652,8 +1706,8 @@ class EditTool(FileChangeReceiptMixin, Tool):
     @property
     def description(self) -> str:
         return (
-            "Perform exact string replacement in a file. The old_str must match exactly "
-            "and appear uniquely in the file, otherwise the operation will fail. "
+            "Replace non-empty old_str exactly once. Include context to make it unique, "
+            "or set replace_all=true only when all occurrences should change. "
             "You must read the file first before editing. Preserve exact indentation from the source."
         )
 
@@ -1669,18 +1723,28 @@ class EditTool(FileChangeReceiptMixin, Tool):
                 "old_str": {
                     "type": "string",
                     "maxLength": MAX_FILE_TOOL_CONTENT_CHARS,
-                    "description": "Exact string to find and replace (must be unique in file)",
+                    "minLength": 1,
+                    "description": "Exact text to replace, unique unless replace_all is true",
                 },
                 "new_str": {
                     "type": "string",
                     "maxLength": MAX_FILE_TOOL_CONTENT_CHARS,
                     "description": "Replacement string (use for refactoring, renaming, etc.)",
                 },
+                "replace_all": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Replace every non-overlapping occurrence.",
+                },
+                "encoding": _encoding_parameter(),
             },
             "required": ["path", "old_str", "new_str"],
         }
 
-    async def execute(self, path: str, old_str: str, new_str: str) -> ToolResult:
+    async def execute(
+        self, path: str, old_str: str, new_str: str, replace_all: bool = False,
+        encoding: str = "auto",
+    ) -> ToolResult:
         """Execute edit file."""
         try:
             # Resolve relative paths from the session cwd.
@@ -1721,8 +1785,8 @@ class EditTool(FileChangeReceiptMixin, Tool):
                     error=f"File not found: {path}",
                 )
 
-            original = file_path.read_bytes()
-            content = original.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            if not old_str:
+                return ToolResult(success=False, error="old_str must not be empty.")
 
             placeholder_error = _model_history_placeholder_error(old_str, new_str)
             if placeholder_error:
@@ -1735,40 +1799,90 @@ class EditTool(FileChangeReceiptMixin, Tool):
                 if size_error:
                     return ToolResult(success=False, content="", error=size_error)
 
-            bypass_error = detect_pptx_self_check_bypass(
-                str(file_path), f"{content}\n{old_str}\n{new_str}"
+            prepared = await run_session_io(
+                self._prepare_edit, file_path, old_str, new_str, replace_all, encoding,
             )
-            if bypass_error:
-                return ToolResult(success=False, content="", error=bypass_error)
-
-            if old_str not in content:
-                return ToolResult(
-                    success=False,
-                    content="",
-                    error=f"Text not found in file: {old_str}",
-                )
-
-            new_content = content.replace(old_str, new_str)
-            if new_content == content:
-                return ToolResult(success=True, content=f"Successfully edited {file_path}")
-
+            if isinstance(prepared, ToolResult):
+                return prepared
+            original, encoded = prepared
             await acapture_before_bytes(file_path, original)
-            # Backup before editing
-            backup_file(file_path)
-
-            file_path.write_text(new_content, encoding="utf-8")
-
-            return file_change_result(
-                ToolResult(
-                    success=True,
-                    content=f"Successfully edited {file_path}",
-                    raw_output={"type": "artifact", "path": str(file_path)},
-                ),
-                self.workspace_dir.resolve(), file_path, hashlib.sha256(original).hexdigest(),
-                hashlib.sha256(new_content.replace("\n", os.linesep).encode("utf-8")).hexdigest(),
-                verify_current=True,
-            )
+            return await run_session_io(self._commit_edit, file_path, original, encoded)
         except ToolInvocationRejected:
             raise
         except Exception as e:
             return ToolResult(success=False, content="", error=str(e))
+
+    @staticmethod
+    def _prepare_edit(
+        file_path: Path, old_str: str, new_str: str, replace_all: bool, encoding: str,
+    ) -> ToolResult | tuple[bytes, bytes]:
+        original = file_path.read_bytes()
+        if b"\x00" in original:
+            return ToolResult(success=False, error="Cannot edit binary or NUL-containing text.")
+        try:
+            text, encoding = _decode_text(original, encoding=encoding)
+        except UnicodeError:
+            return ToolResult(success=False, error="Cannot safely decode file. For known GBK text, specify encoding='gbk'.")
+        content = _lf(text)
+        old_str, new_str = _lf(old_str), _lf(new_str)
+        bypass_error = detect_pptx_self_check_bypass(
+            str(file_path), f"{content}\n{old_str}\n{new_str}"
+        )
+        if bypass_error:
+            return ToolResult(success=False, content="", error=bypass_error)
+
+        first = content.find(old_str)
+        if first < 0:
+            return ToolResult(
+                success=False,
+                content="",
+                error=f"Text not found in file: {old_str}",
+            )
+
+        if replace_all is not True and content.find(old_str, first + 1) >= 0:
+            matches = 1 + content.count(old_str, first + 1)
+            return ToolResult(
+                success=False,
+                error=f"old_str matches at least {matches} locations. Include more context "
+                "or set replace_all=true to replace all non-overlapping matches.",
+            )
+        if old_str == new_str:
+            return ToolResult(success=True, content=f"Successfully edited {file_path}")
+
+        byte_limit = max(len(original), MAX_WRITE_FILE_BYTES)
+        if replace_all is True and len(new_str) > len(old_str):
+            growth = content.count(old_str) * (len(new_str) - len(old_str))
+            if len(content) + growth > byte_limit:
+                return ToolResult(success=False, error="Replacement exceeds the file write size limit.")
+        new_content = _replace_preserving_newlines(
+            text, old_str, new_str, -1 if replace_all is True else 1,
+        )
+        try:
+            encoded = new_content.encode(encoding)
+        except UnicodeEncodeError:
+            return ToolResult(
+                success=False, error=f"Replacement cannot be encoded as {encoding.upper()}. File unchanged.",
+            )
+        if replace_all is True and len(encoded) > byte_limit:
+            return ToolResult(success=False, error="Replacement exceeds the file write size limit.")
+        return original, encoded
+
+    def _commit_edit(self, file_path: Path, original: bytes, encoded: bytes) -> ToolResult:
+        before = hashlib.sha256(original).hexdigest()
+        if file_hash(file_path) != before:
+            return ToolResult(success=False, error="File changed while editing. Read it again before retrying.")
+        check_tool_cancellation()
+        backup_file(file_path)
+
+        file_path.write_bytes(encoded)
+
+        return file_change_result(
+            ToolResult(
+                success=True,
+                content=f"Successfully edited {file_path}",
+                raw_output={"type": "artifact", "path": str(file_path)},
+            ),
+            self.workspace_dir.resolve(), file_path, before,
+            hashlib.sha256(encoded).hexdigest(),
+            verify_current=True,
+        )
