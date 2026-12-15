@@ -298,21 +298,18 @@ if not getattr(_box_guard_sys, "_box_agent_write_guard_installed", False):
             flags = args[2] if len(args) > 2 else 0
             writes = (
                 isinstance(mode, str) and any(char in mode for char in "wax+")
-            ) or (
-                isinstance(flags, int)
-                and bool(
-                    flags
-                    & (
-                        _box_guard_os.O_WRONLY
-                        | _box_guard_os.O_RDWR
-                        | _box_guard_os.O_CREAT
-                        | _box_guard_os.O_TRUNC
-                        | _box_guard_os.O_APPEND
-                    )
-                )
-            )
+            ) or _box_open_flags_write(flags)
             if writes:
                 _box_agent_require_writable(args[0])
+                _box_attachment_require_tracked_open(args[0])
+        elif event == "mmap.__new__" and len(args) >= 3:
+            if args[0] in getattr(_box_guard_sys, "_box_attachment_write_fds", {{}}) and args[2] not in (1, 3):
+                raise PermissionError("ATTACHMENT_HANDLE_UNTRACKED: Writable mappings of originals can outlive a cell. Use file writes in one execute_code call; read-only or copy-on-write mappings remain available.")
+        elif event == "fcntl.fcntl" and len(args) >= 2:
+            module = _box_guard_sys.modules.get("fcntl")
+            duplicates = (getattr(module, "F_DUPFD", None), getattr(module, "F_DUPFD_CLOEXEC", None))
+            if args[0] in getattr(_box_guard_sys, "_box_attachment_write_fds", {{}}) and args[1] in duplicates:
+                raise PermissionError("ATTACHMENT_HANDLE_UNTRACKED: Duplicate original file descriptors with os.dup or os.dup2 so they are finalized with this execute_code call.")
         elif event == "os.mkdir" and args:
             path = _box_agent_audit_path(args[0], args[2] if len(args) > 2 else -1)
             if not _box_agent_path_is_writable(path):
@@ -345,8 +342,13 @@ _box_guard_sys._box_agent_chat_delete = {allowed_deletions!r}
 
 _KERNEL_WRITE_GUARD_DISABLE_CODE = """
 import sys as _box_guard_sys
-_box_guard_sys._box_agent_write_guard_enabled = False
-_box_attachment_restore_openers()
+try:
+    if '_box_attachment_finalize_writers' in globals():
+        _box_attachment_finalize_writers()
+finally:
+    _box_guard_sys._box_agent_write_guard_enabled = False
+    if '_box_attachment_restore_openers' in globals():
+        _box_attachment_restore_openers()
 """
 
 
@@ -377,6 +379,8 @@ def _execute_with_kernel_write_guard(
                 state = session.execute(_KERNEL_WRITE_GUARD_DISABLE_CODE + KERNEL_ATTACHMENT_STATE, timeout=5)
                 guard_disabled = True
             accept_kernel_versions(attachment_versions, snapshot, state)
+            if state[2] and result[2] != KERNEL_EXEC_TIMEOUT:
+                result = (result[0], result[1], '\n'.join(filter(None, (result[2], state[2]))))
         return result
     finally:
         if not guard_disabled:
@@ -1806,6 +1810,9 @@ class JupyterSandboxTool(Tool):
             permission_engine=self._perm,
         )
         child._requires_subprocess = True
+        # Kernels are isolated, but attachment grants and read versions belong
+        # to the shared conversation, including later refreshes/revocations.
+        child._attachment_versions = getattr(self, "_attachment_versions", None)
         if self.runtime_preparer is not None:
             prepare_runtime = self.runtime_preparer
 
@@ -2025,6 +2032,7 @@ class JupyterSandboxTool(Tool):
     @property
     def description(self) -> str:
         return """Execute Python in a persistent Jupyter kernel for analysis, calculations and plots. Variables and imports persist within a session. Use print() for visible results. Read allowed inputs; durable writes are confined to the session cwd. For large static content use ordered write_file chunks.
+Read selected originals before editing. Their writable handles are closed at the end of each execute_code call, including on errors. Open, write and close an original in the same call; do not reuse its writable handles across cells. Before another save, close all writers and read the completed content again, even in the same call.
 Use only application-managed Python. If needed, call local_environment(action="ensure", capability="python") or wait for its installer. Do not use or install alternate runtimes. Check imports before installing packages; in a shell use that interpreter's `-m pip`.
 If the user forbids installation, do not install packages or trigger environment provisioning. Use existing compatible capabilities or report the blocker. An uncaught ModuleNotFoundError may trigger auto-install: use importlib.util.find_spec only for top-level module names (no dots), then catch ImportError without re-raising. Finding a spec does not verify transitive dependencies."""
 

@@ -280,3 +280,129 @@ async def test_office_original_save_detects_external_changes(tmp_path, monkeypat
         assert content() == "agent"
     finally:
         await JupyterSandboxTool.shutdown_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('opener', ['open', 'io.open', 'p.open', 'os.open', 'detach', 'dup', 'dup2'])
+async def test_persistent_kernel_cannot_write_original_through_previous_cell_handle(tmp_path, monkeypatch, opener):
+    from box_agent.tools.attachment_versions import AttachmentVersions
+
+    async def skip_packages(self, _on_progress=None):
+        return None
+
+    monkeypatch.setattr(SandboxEnvironment, '_verify_packages', skip_packages)
+    workspace = tmp_path / 'session'
+    workspace.mkdir()
+    original = workspace / 'original.txt'
+    original.write_text('before')
+    versions = AttachmentVersions()
+    versions.replace([str(original)])
+    tool = JupyterSandboxTool(workspace_dir=str(workspace), runtime_env={'BOX_AGENT_SANDBOX_PYTHON': sys.executable})
+    tool._attachment_versions = versions
+    async def run(code):
+        return await tool.execute(code=code, session_id='persistent-writer')
+    try:
+        read = await run(f'import io, os\nfrom pathlib import Path\np = Path({str(original)!r})\nold = p.read_text()')
+        assert read.success, read.error
+        opening = {'open': "handle = open(p, 'r+')", 'io.open': "handle = io.open(p, 'r+')",
+                   'p.open': "handle = p.open('r+')", 'os.open': "handle = os.open(p, os.O_RDWR)",
+                   'detach': "outer = p.open('r+b'); handle = outer.detach()",
+                   'dup': "outer = p.open('r+b'); handle = os.dup(outer.fileno())",
+                   'dup2': "outer = p.open('r+b'); handle = os.open('independent-fd.txt', os.O_RDWR | os.O_CREAT); os.dup2(outer.fileno(), handle)"}[opener]
+        opened = await run(opening)
+        assert opened.success, opened.error
+        original.write_text('external edit')
+        writing = ("os.lseek(handle, 0, os.SEEK_SET); os.write(handle, b'stale')" if opener in {'os.open', 'dup', 'dup2'}
+                   else "handle.seek(0); handle.write(b'stale'); handle.flush()" if opener == 'detach'
+                   else "handle.seek(0); handle.write('stale'); handle.flush()")
+        blocked = await run(writing)
+        assert not blocked.success
+        assert original.read_text() == 'external edit'
+        continued = await run("Path('independent.txt').write_text('continued')")
+        assert continued.success, continued.error
+        fresh = await run("latest = p.read_text(); p.write_text(latest + ' fresh')")
+        assert fresh.success, fresh.error
+        assert original.read_text() == 'external edit fresh'
+    finally:
+        await JupyterSandboxTool.shutdown_all()
+
+
+@pytest.mark.asyncio
+async def test_cell_error_finalizes_buffered_original_writes_before_next_cell(tmp_path, monkeypatch):
+    from box_agent.tools.attachment_versions import AttachmentVersions
+
+    async def skip_packages(self, _on_progress=None):
+        return None
+
+    monkeypatch.setattr(SandboxEnvironment, '_verify_packages', skip_packages)
+    original = tmp_path / 'original.txt'
+    original.write_text('before')
+    versions = AttachmentVersions()
+    versions.replace([str(original)])
+    tool = JupyterSandboxTool(workspace_dir=str(tmp_path), runtime_env={'BOX_AGENT_SANDBOX_PYTHON': sys.executable})
+    tool._attachment_versions = versions
+    async def run(code):
+        return await tool.execute(code=code, session_id='buffered-writer')
+    try:
+        read = await run(f'from pathlib import Path\np = Path({str(original)!r})\nold = p.read_text()')
+        assert read.success, read.error
+        failed = await run("handle = p.open('w'); handle.write('pending'); raise ValueError('intentional cell failure')")
+        assert not failed.success and 'intentional cell failure' in failed.error
+        assert original.read_text() == 'pending'
+        original.write_text('external edit')
+        closed = await run("assert handle.closed; handle.close(); print('continued')")
+        assert closed.success, closed.error
+        assert original.read_text() == 'external edit'
+    finally:
+        await JupyterSandboxTool.shutdown_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('first_write', ["p.write_text('first save')", "fd = os.open(p, os.O_WRONLY | os.O_TRUNC); os.write(fd, b'first save'); os.close(fd)"])
+async def test_persistent_kernel_rechecks_original_between_writes_in_one_cell(tmp_path, monkeypatch, first_write):
+    import asyncio
+    from box_agent.tools.attachment_versions import AttachmentVersions
+
+    async def skip_packages(self, _on_progress=None):
+        return None
+
+    monkeypatch.setattr(SandboxEnvironment, '_verify_packages', skip_packages)
+    original = tmp_path / 'original.txt'
+    original.write_text('before')
+    ready, release = tmp_path / 'ready', tmp_path / 'release'
+    versions = AttachmentVersions()
+    versions.replace([str(original)])
+    tool = JupyterSandboxTool(workspace_dir=str(tmp_path), runtime_env={'BOX_AGENT_SANDBOX_PYTHON': sys.executable})
+    tool._attachment_versions = versions
+
+    async def run(code):
+        return await tool.execute(code=code, session_id='same-cell-writes')
+
+    pending = None
+    try:
+        read = await run(f'import os, time\nfrom pathlib import Path\np = Path({str(original)!r})\nold = p.read_text()')
+        assert read.success, read.error
+        pending = asyncio.create_task(run(first_write + f"\nPath({str(ready)!r}).write_text('ready')\ndeadline = time.monotonic() + 20\nwhile not Path({str(release)!r}).exists():\n    assert time.monotonic() < deadline, 'host synchronization timeout'\n    time.sleep(0.02)\np.write_text('stale second save')"))
+
+        async def wait_ready():
+            while not ready.exists():
+                if pending.done():
+                    result = await pending
+                    pytest.fail(f'first save failed: {result.error}')
+                await asyncio.sleep(0.02)
+
+        await asyncio.wait_for(wait_ready(), timeout=20)
+        assert original.read_text() == 'first save'
+        original.write_text('external edit')
+        release.write_text('go')
+        blocked = await pending
+        assert not blocked.success and 'ATTACHMENT_EXTERNAL_CHANGED' in blocked.error
+        assert original.read_text() == 'external edit'
+        continued = await run("Path('independent.txt').write_text('continued'); latest = p.read_text(); p.write_text(latest + ' fresh'); latest = p.read_text(); p.write_text(latest + ' second')")
+        assert continued.success, continued.error
+        assert original.read_text() == 'external edit fresh second'
+    finally:
+        release.touch()
+        if pending is not None and not pending.done():
+            await pending
+        await JupyterSandboxTool.shutdown_all()
