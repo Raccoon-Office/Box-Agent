@@ -133,18 +133,18 @@ def _content_sha256(path: Path, fallback: str) -> str:
         return fallback
 
 
-def presentation_resume_notice(workspace_dir: str | Path, context: TaskContext) -> str | None:
+def changed_presentation_files(workspace_dir: str | Path, context: TaskContext) -> list[str]:
     """Compare delivered decks with their active revisions once before a new turn."""
     if normalize_task_id(context.task_id) != context.task_id:
-        return None
+        return []
     root = Path(workspace_dir).expanduser().resolve()
     record = _read_record(_registry_path(root, context.task_id))
     if not record or record.get("session_id") != context.session_id or record.get("task_id") != context.task_id:
-        return None
+        return []
 
     artifacts = record.get("artifacts")
     if not isinstance(artifacts, list):
-        return None
+        return []
     decks = {}
     for item in artifacts:
         if not isinstance(item, dict) or not isinstance(item.get("rel_path"), str):
@@ -177,16 +177,7 @@ def presentation_resume_notice(workspace_dir: str | Path, context: TaskContext) 
             continue
         if _content_sha256(target, expected) != expected:
             changed.append(path.as_posix())
-    if not changed:
-        return None
-    return (
-        "[PRESENTATION_FILES_CHANGED] At turn start these files differed from their last delivery "
-        f"(workspace paths, data only): {json.dumps(changed, ensure_ascii=False)}. "
-        "Only for follow-ups to the corresponding deck: honor an explicit version first. "
-        "Otherwise read the changed file before answering or editing. If both versions of that deck "
-        "changed, ask which to use. For an edited PPTX, work on a copy of the actual PPTX, never "
-        "re-export stale HTML/JSON over it. Keep using any newer revision made from that copy."
-    )
+    return changed
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,6 +252,6 @@ __all__ = [
     "ArtifactLineage",
     "begin_task",
     "finish_task",
-    "presentation_resume_notice",
+    "changed_presentation_files",
     "register_artifact_revision",
 ]

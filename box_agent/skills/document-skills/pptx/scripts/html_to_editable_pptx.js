@@ -269,8 +269,6 @@ async function main() {
   const pptxPath = path.resolve(opts.pptx);
   const outDir = path.resolve(opts.out);
   assertDistinctArtifactPaths(htmlPath, pptxPath, "PPTX output");
-  const { assertPptxReplaceable, publishPptx } = require("./artifact_delivery.js");
-  assertPptxReplaceable(pptxPath);
 
   if (!fs.existsSync(htmlPath)) {
     console.error(`HTML file not found: ${htmlPath}`);
@@ -331,23 +329,23 @@ async function main() {
   const needsResize =
     Math.abs(probeViewport.width - detectedWidth) > 2 ||
     Math.abs(probeViewport.height - detectedHeight) > 2;
-  const writePptx = base64 => {
-    assertPptxReplaceable(pptxPath);
-    fs.writeFileSync(pptxPath, Buffer.from(base64, "base64"));
-  };
   if (needsResize) {
     await page.close();
     page = await browser.newPage({
       viewport: { width: detectedWidth, height: detectedHeight },
       deviceScaleFactor: 2,
     });
-    await page.exposeFunction("__writePptxBase64", writePptx);
+    await page.exposeFunction("__writePptxBase64", base64 => {
+      fs.writeFileSync(pptxPath, Buffer.from(base64, "base64"));
+    });
     await page.goto(pathToFileURL(htmlPath).href, { waitUntil: "domcontentloaded" });
     await page.waitForLoadState("networkidle", { timeout: 10000 }).catch(() => {});
     await page.evaluate(() => document.fonts && document.fonts.ready);
   } else {
     await page.setViewportSize({ width: detectedWidth, height: detectedHeight });
-    await page.exposeFunction("__writePptxBase64", writePptx);
+    await page.exposeFunction("__writePptxBase64", base64 => {
+      fs.writeFileSync(pptxPath, Buffer.from(base64, "base64"));
+    });
   }
 
   // Element screenshots can include the page's overlay scrollbar when a slide
@@ -667,7 +665,7 @@ async function main() {
 
   await browser.close();
 
-  publishPptx(pptxPath);
+  require("./artifact_delivery.js").publishArtifact(pptxPath);
   console.log(
     JSON.stringify(
       {

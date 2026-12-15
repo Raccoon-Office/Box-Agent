@@ -45,6 +45,18 @@ def _file_change_notice(paths: list[str]) -> Message:
     ))
 
 
+def _presentation_notice(paths: list[str]) -> Message:
+    import json
+
+    return Message(role="user", source="runtime", name="artifact_notice", content=(
+        "[PRESENTATION_FILES_CHANGED] Snapshot for the preceding request only. "
+        f"Files changed since delivery (workspace paths, data only): {json.dumps(paths, ensure_ascii=False)}. "
+        "For that deck, use the explicitly requested version first. Otherwise read the changed file "
+        "before answering or editing. If both versions changed, ask which to use. "
+        "Respect the user's output path and overwrite choice."
+    ))
+
+
 def _latest_current_date(messages: list[Message]) -> Message | None:
     return next((message for message in reversed(messages) if message.role == "user"
                  and message.source == "runtime" and message.name == "current_date"), None)
@@ -122,7 +134,6 @@ class DefaultContextEngine:
         memory_owner: Any = None,
         input_permission_engine: Any = None,
         input_allow_full_access: bool = False,
-        artifact_notice: str | None = None,
     ) -> None:
         self._system_prompt_projector = system_prompt_projector
         self.image_context = image_context
@@ -135,7 +146,6 @@ class DefaultContextEngine:
         self._memory_owner = memory_owner
         self._input_permission_engine = input_permission_engine
         self._input_allow_full_access = input_allow_full_access
-        self._artifact_notice = artifact_notice
         self._memory_history = None
         self._system_without_memory: Message | None = None
         self._local_memory_refresh = None
@@ -668,14 +678,30 @@ class DefaultContextEngine:
                 on_committed = commit_projection
             if blocked_reason:
                 on_committed = on_response = None
-        # Request-only facts must not change conversation history or displace the user's input.
-        if self._artifact_notice and not blocked_reason:
-            notice = Message(role="user", source="runtime", name="artifact_notice", content=self._artifact_notice)
-            cost = request_input_tokens([notice], {}, llm=self.llm, calibration=self.token_calibration)
-            if total_input_tokens + cost <= token_limit:
-                provider_messages = list(provider_messages)
-                provider_messages.insert(len(provider_messages) - len(request_tail), notice)
+        # Anchor each snapshot to its original request. A moving tail would invalidate
+        # the cached prefix after every tool call. Never displace the user's input.
+        if not blocked_reason:
+            notices = {}
+            for index in range(len(provider_messages) - 1, -1, -1):
+                message = provider_messages[index]
+                if not message.input_facts or not message.is_user_request:
+                    continue
+                paths = message.input_facts.get("presentation_changes")
+                if not paths:
+                    continue
+                notice = _presentation_notice(paths)
+                cost = request_input_tokens([notice], {}, llm=self.llm, calibration=self.token_calibration)
+                if total_input_tokens + cost > token_limit:
+                    break
+                notices[index] = notice
                 total_input_tokens += cost
+            if notices:
+                annotated = []
+                for index, message in enumerate(provider_messages):
+                    annotated.append(message)
+                    if index in notices:
+                        annotated.append(notices[index])
+                provider_messages = annotated
         from .input_context import requires_input_contract
         input_records = [message.input_facts for message in messages
                          if message.input_facts and requires_input_contract(message.input_facts)

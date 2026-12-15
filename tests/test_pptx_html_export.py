@@ -1403,34 +1403,25 @@ def test_export_preserves_leading_html_break_in_text_and_table_cells(tmp_path: P
             assert children[:4] == ["pPr", "r", "br", "r"], children
 
 
-def test_reexport_keeps_a_manually_edited_pptx_and_allows_a_new_path(tmp_path):
+@pytest.mark.parametrize("direct", [True, False])
+def test_requested_pptx_path_can_replace_an_edited_or_untracked_copy(tmp_path, direct):
     source = SCRIPTS_DIR.parent / "examples/controlled-deck/deck.json"
     deck = tmp_path / "deck.json"
     spec = json.loads(source.read_text())
     spec["slides"] = spec["slides"][:2]
     deck.write_text(json.dumps(spec))
-    html = tmp_path / "index.html"
-    output = tmp_path / "report.pptx"
+    html, output = tmp_path / "index.html", tmp_path / "report.pptx"
     args = (str(deck), "--out", str(html), "--require-pptx", "--pptx", str(output))
-    first = _run_node(FINALIZE_SCRIPT_PATH, *args)
-    assert first.returncode == 0, first.stderr
-    direct = (str(html), str(output), "--out", str(tmp_path / "slides"))
-    unchanged = _run_node(EXPORT_SCRIPT_PATH, *direct)
-    assert unchanged.returncode == 0, unchanged.stderr
+    if direct:
+        first = _run_node(FINALIZE_SCRIPT_PATH, *args)
+        assert first.returncode == 0, first.stderr
+        with zipfile.ZipFile(output, "a") as package:
+            package.writestr("customXml/edited.xml", "<edited>120</edited>")
+        result = _run_node(EXPORT_SCRIPT_PATH, str(html), str(output), "--out", str(tmp_path / "slides"))
+    else:
+        output.write_bytes(b"previous output without an export record")
+        result = _run_node(FINALIZE_SCRIPT_PATH, *args)
+    assert result.returncode == 0, result.stderr
     with zipfile.ZipFile(output) as package:
-        parts = {name: package.read(name) for name in package.namelist()}
-    slide = ET.fromstring(parts["ppt/slides/slide1.xml"])
-    next(slide.iter("{http://schemas.openxmlformats.org/drawingml/2006/main}t")).text = "目标 120 万"
-    parts["ppt/slides/slide1.xml"] = ET.tostring(slide, encoding="utf-8")
-    with zipfile.ZipFile(output, "w") as package:
-        for name, data in parts.items():
-            package.writestr(name, data)
-    saved = output.read_bytes()
-    for script, params in ((EXPORT_SCRIPT_PATH, direct), (FINALIZE_SCRIPT_PATH, args)):
-        retry = _run_node(script, *params)
-        assert retry.returncode != 0 and "PPTX_EDIT_CONFLICT" in retry.stderr
-        assert output.read_bytes() == saved
-    copy = tmp_path / "new.pptx"
-    new = _run_node(EXPORT_SCRIPT_PATH, str(html), str(copy), "--out", str(tmp_path / "slides"))
-    assert new.returncode == 0 and zipfile.is_zipfile(copy)
-    assert output.read_bytes() == saved
+        assert "ppt/slides/slide1.xml" in package.namelist()
+        assert "customXml/edited.xml" not in package.namelist()

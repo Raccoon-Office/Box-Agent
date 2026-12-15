@@ -183,40 +183,7 @@ function publishArtifact(filename, workspace) {
   writeMetadata(filename, { type: "artifact" }, workspace);
 }
 
-// Only a successful export owns a replacement baseline. Publishing a file by
-// name alone must not authorize overwriting a user's saved copy.
-function pptxDigest(filename) {
-  const hash = createHash("sha256");
-  const buffer = Buffer.allocUnsafe(1024 * 1024);
-  const fd = fs.openSync(filename, "r");
-  try {
-    let length;
-    while ((length = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) {
-      hash.update(buffer.subarray(0, length));
-    }
-    return hash.digest("hex");
-  } finally { fs.closeSync(fd); }
-}
-
-function publishPptx(filename) {
-  writeMetadata(filename, { type: "artifact", export_sha256: pptxDigest(filename) });
-}
-
-function assertPptxReplaceable(filename) {
-  if (!fs.existsSync(filename)) return;
-  const target = canonical(filename);
-  const directory = ensureInternalDirectory(workspaceRoot(target), "files", false);
-  if (directory && fs.statSync(target).isFile()) {
-    const digest = createHash("sha256").update(target, "utf8").digest("hex");
-    const file = path.join(directory, `${digest}.json`);
-    const record = isSymbolicLink(file) ? {} : readJson(file, 16384);
-    const expected = record.path === target && record.metadata?.export_sha256;
-    if (expected && expected === pptxDigest(target)) return;
-  }
-  throw new Error(`PPTX_EDIT_CONFLICT: ${filename} changed or has no known export baseline. Read it and save a new copy.`);
-}
-
-module.exports = { assertPptxReplaceable, publishPptx, canonicalArtifactPath: canonical, declareScope, markIntermediate, publishArtifact, writeMetadata };
+module.exports = { canonicalArtifactPath: canonical, declareScope, markIntermediate, publishArtifact, writeMetadata };
 
 if (require.main === module) {
   const [action, ...files] = process.argv.slice(2);

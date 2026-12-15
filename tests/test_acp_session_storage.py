@@ -132,16 +132,29 @@ async def test_resumed_presentation_edits_reach_model_without_changing_history(t
     restored = adapter(workspace, model)
     try:
         await restored.resume_session(str(workspace), session.sessionId)
-        for turn, text in (("second", "加一页总结"), ("third", "再补充备注")):
-            await restored.prompt(**acp_params(request(session, text, turn)))
-            notices = [m for m in model.requests[-1] if m.name == "artifact_notice"]
-            assert len(notices) == 1 and "report.pptx" in notices[0].content
-            assert notices[0].source == "runtime"
+        await restored.prompt(**acp_params(request(session, "加一页总结", "second")))
+        first = model.requests[-1]
+        notices = [m for m in first if m.name == "artifact_notice"]
+        assert len(notices) == 1 and "report.pptx" in notices[0].content
+        assert notices[0].source == "runtime"
         agent = restored._sessions[session.sessionId].agent
         assert not any(m.name == "artifact_notice" for m in agent.messages)
-        pptx.write_text("100")
-        await restored.prompt(**acp_params(request(session, "继续", "fourth")))
-        assert not any(m.name == "artifact_notice" for m in model.requests[-1])
+        user = next(m for m in reversed(agent.messages) if m.is_user_request)
+        assert user.content == "加一页总结"
+        assert user.input_facts["presentation_changes"] == ["report.pptx"]
+    finally:
+        await restored.aclose()
+
+    # Replay the original snapshot even if the file changed back while closed.
+    pptx.write_text("100")
+    restored = adapter(workspace, model)
+    try:
+        await restored.resume_session(str(workspace), session.sessionId)
+        await restored.prompt(**acp_params(request(session, "再补充备注", "third")))
+        latest = model.requests[-1]
+        assert [(m.role, m.content) for m in latest[:len(first)]] == [(m.role, m.content) for m in first]
+        assert sum(m.name == "artifact_notice" for m in latest) == 1
+        assert not any(m.name == "artifact_notice" for m in latest[len(first):])
     finally:
         await restored.aclose()
 

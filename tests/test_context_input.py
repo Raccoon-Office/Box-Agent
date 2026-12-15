@@ -12,7 +12,7 @@ from box_agent.config import Config
 from box_agent.context_input import DefaultContextEngine
 from box_agent.llm.anthropic_client import AnthropicClient
 from box_agent.llm.openai_client import OpenAIClient
-from box_agent.schema import Message
+from box_agent.schema import FunctionCall, Message, ToolCall
 from box_agent.session_projection import SessionProjection
 from box_agent.skill_context import SkillReferenceContext
 from box_agent.skill_runtime import SkillRuntime
@@ -67,13 +67,48 @@ def test_context_uses_the_exact_prepared_tool_snapshot_without_filtering(runtime
     assert [message.model_dump() for message in messages] == before
 
 
+def _presentation_request(paths):
+    return Message(role="user", content="continue", input_facts={
+        "id": "u1", "blocks": [{"type": "text", "text": "continue"}],
+        "context": {}, "presentation_changes": paths,
+    })
+
+
 def test_artifact_notice_never_displaces_user_input():
-    engine = DefaultContextEngine(artifact_notice="edited file " * 2000)
+    engine = DefaultContextEngine()
     engine.configure_run()
-    messages = [Message(role="system", content="BASE"), Message(role="user", content="continue")]
+    messages = [Message(role="system", content="BASE"), _presentation_request(["edited.pptx"] * 2000)]
     request = engine.prepare_request(messages, prepared_tools=prepare_tools([]), token_limit=512)
     assert not request.blocked_reason
     assert request.messages == messages
+
+
+@pytest.mark.parametrize("client_type", [OpenAIClient, AnthropicClient])
+def test_presentation_change_keeps_provider_prefix_across_tools_and_turns(client_type):
+    client = client_type(api_key="test")
+    engine = DefaultContextEngine()
+    engine.configure_run()
+    messages = [Message(role="system", content="BASE"), _presentation_request(["report.pptx"])]
+
+    def convert():
+        request = engine.prepare_request(messages, prepared_tools=prepare_tools([]), token_limit=20000)
+        assert sum(m.name == "artifact_notice" for m in request.messages) == 1
+        assert not any(m.name == "artifact_notice" for m in request.context_messages)
+        return client._convert_messages(request.messages)
+
+    system, first = convert()
+    assert "report.pptx" in str(first)
+    messages.extend([
+        Message(role="assistant", content="", tool_calls=[
+            ToolCall(id="read", type="function", function=FunctionCall(name="read_file", arguments={})),
+        ]),
+        Message(role="tool", tool_call_id="read", content="目标 120 万"),
+    ])
+    second_system, second = convert()
+    assert second_system == system and second[:len(first)] == first
+    messages.extend([Message(role="assistant", content="done"), Message(role="user", content="next")])
+    third_system, third = convert()
+    assert third_system == system and third[:len(second)] == second
 
 
 def test_compaction_retains_the_latest_runtime_date():

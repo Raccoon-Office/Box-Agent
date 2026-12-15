@@ -14,11 +14,10 @@ metadata:
 
 For follow-ups, honor an explicit file/version first. Check `PRESENTATION_FILES_CHANGED`
 for the relevant deck before reusing its project. If only the PPTX changed, read the
-saved PPTX even for questions. For edits use the existing-PPTX route on a new copy,
-preserve untouched content and formatting, and continue from that revision thereafter.
-Do not regenerate it from stale HTML/JSON. If only HTML changed, use its saved model.
-If both changed and no version was specified, ask which to use. On `PPTX_EDIT_CONFLICT`,
-preserve the file, inspect it and use a new output path. Do not delete it to retry.
+saved PPTX even for questions. For edits use the existing-PPTX route, preserve
+untouched content and formatting, and continue from that revision thereafter.
+If only HTML changed, use its saved model. If both changed and no version was
+specified, ask which to use. Respect the user's output path and overwrite choice.
 
 Create controlled, editable HTML presentations. A request to make a PPT/PowerPoint
 requires a `.pptx` file alongside the HTML; the user need not separately ask to

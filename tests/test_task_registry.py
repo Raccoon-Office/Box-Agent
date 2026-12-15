@@ -112,7 +112,7 @@ def test_artifact_envelope_exposes_canonical_lineage(tmp_path: Path) -> None:
 
 
 def test_presentation_edits_are_scoped_to_the_current_revision_and_session(tmp_path):
-    from box_agent.task_registry import presentation_resume_notice
+    from box_agent.task_registry import changed_presentation_files
 
     ctx = TaskContext("s", "deck", "first")
     html, pptx = tmp_path / "index.html", tmp_path / "report.pptx"
@@ -121,24 +121,22 @@ def test_presentation_edits_are_scoped_to_the_current_revision_and_session(tmp_p
         register_artifact_revision(tmp_path, ctx, _artifact(file, rel_path=file.name))
     (tmp_path / "notes.md").write_text("120")
     pptx.touch()
-    assert not presentation_resume_notice(tmp_path, ctx)
+    assert not changed_presentation_files(tmp_path, ctx)
     pptx.write_text("120")
-    notice = presentation_resume_notice(tmp_path, ctx)
-    assert "report.pptx" in notice and "index.html" not in notice
-    assert "notes.md" not in notice
-    assert not presentation_resume_notice(tmp_path, TaskContext("other", "deck", "next"))
+    assert changed_presentation_files(tmp_path, ctx) == ["report.pptx"]
+    assert not changed_presentation_files(tmp_path, TaskContext("other", "deck", "next"))
     html.write_text("130")
-    conflict = presentation_resume_notice(tmp_path, ctx)
+    conflict = changed_presentation_files(tmp_path, ctx)
     assert "report.pptx" in conflict and "index.html" in conflict
     # The active revision can return to a previously registered version.
     register_artifact_revision(tmp_path, ctx, _artifact(pptx, rel_path=pptx.name))
     pptx.write_text("100")
     register_artifact_revision(tmp_path, ctx, _artifact(pptx, rel_path=pptx.name))
-    assert "report.pptx" not in presentation_resume_notice(tmp_path, ctx)
+    assert "report.pptx" not in changed_presentation_files(tmp_path, ctx)
 
 
 def test_presentation_notice_skips_unsafe_missing_and_unrelated_files(tmp_path):
-    from box_agent.task_registry import presentation_resume_notice
+    from box_agent.task_registry import changed_presentation_files
 
     root = tmp_path / "workspace"
     root.mkdir()
@@ -151,4 +149,4 @@ def test_presentation_notice_skips_unsafe_missing_and_unrelated_files(tmp_path):
     outside.write_text("120")
     (root / "other").mkdir()
     (root / "other/page.html").write_text("120")
-    assert not presentation_resume_notice(root, ctx)
+    assert not changed_presentation_files(root, ctx)
