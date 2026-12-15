@@ -147,6 +147,7 @@ def test_processed_model_context_is_not_persisted_or_reprocessed(
 
     assert immediate.content == processed.content
     assert aggregate.fresh_count == 0
+    assert aggregate.original_chars == aggregate.remaining_chars == len(processed.content)
     assert messages[0].content == "compact semantic context"
     assert not (tmp_path / "session-a" / "tool-results").exists()
 
@@ -304,7 +305,80 @@ def test_receipt_from_an_older_log_is_not_persisted_again(tmp_path: Path) -> Non
         reopened, tools={"bash": _Tool()}, session_id="s",
     )
     assert outcome.persisted_count == 0
+    assert outcome.original_chars == outcome.remaining_chars == len(receipt)
     assert reopened[0].content == receipt
+
+
+@pytest.mark.parametrize("body", ["semantic summary", '{"full_result_path":"saved.json","refs":[]}'])
+def test_protected_search_counts_toward_budget_without_being_rewritten(tmp_path, body):
+    notice = (
+        "\n\nStructured output externalized. Full JSON saved to: search.json\n"
+        "Inline metadata is incomplete. Inspect selected fields or bounded ranges; do not print the whole file."
+    )
+    protected = _message(body + notice, "protected", "web_search")
+    protected.tool_result_budget_exempt = True
+    other = _message("x" * 3_000)
+    messages = [protected, other]
+
+    outcome = ToolResultStorage(tmp_path, aggregate_budget=3_000).enforce_fresh_budget(messages, tools={})
+
+    assert outcome.original_chars == len(protected.content) + len(other.content)
+    assert outcome.remaining_chars == sum(len(message.content) for message in messages) <= 3_000
+    assert outcome.fresh_count == 1
+    assert set(outcome.edits) == {1}
+    assert messages[0] is protected
+
+
+@pytest.mark.parametrize("include_long", [False, True])
+def test_fresh_budget_skips_unshrinkable_ack_without_writing_a_file(tmp_path, include_long):
+    storage = ToolResultStorage(tmp_path, aggregate_budget=50_000)
+    protected = _message("p" * 50_001, "protected")
+    protected.tool_result_budget_exempt = True
+    ack = _message("ok", "ack")
+    messages = [protected, ack]
+    if include_long:
+        messages.append(_message("z" * 5_000, "long"))
+
+    outcome = storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+
+    assert messages[0] is protected and messages[1] is ack
+    assert outcome.remaining_chars == sum(len(message.content) for message in messages)
+    assert set(outcome.edits) == ({2} if include_long else set())
+    assert list(tmp_path.rglob("ack*")) == []
+    if include_long:
+        assert Path(outcome.edits[2]["persistedPath"]).read_text() == "z" * 5_000
+
+
+@pytest.mark.parametrize("name", ["read_file", "read_email"])
+def test_read_recovery_notice_counts_before_writing_a_short_result(tmp_path, monkeypatch, name):
+    # Keep receipt paths independent of the length of the pytest temp directory.
+    monkeypatch.chdir(tmp_path)
+    storage = ToolResultStorage(Path("tool-result-storage-for-read-tests"), aggregate_budget=50_000)
+    protected = _message("p" * 50_001, "protected")
+    protected.tool_result_budget_exempt = True
+    short = _message("s" * 270, "short", name)
+    messages = [protected, short, _message("x" * 4_000, "long", name)]
+
+    outcome = storage.enforce_fresh_budget(messages, tools={}, session_id="s")
+
+    assert messages[1] is short
+    assert set(outcome.edits) == {2}
+    assert "Re-read the original" in messages[2].content
+    assert list(tmp_path.rglob("short*")) == []
+    assert Path(outcome.edits[2]["persistedPath"]).read_text() == "x" * 4_000
+
+
+def test_fresh_budget_keeps_text_and_counts_it_when_storage_fails(tmp_path):
+    root = tmp_path / "not-a-directory"
+    root.touch()
+    message = _message("x" * 3_000)
+    messages = [message]
+
+    outcome = ToolResultStorage(root, aggregate_budget=500).enforce_fresh_budget(messages, tools={})
+
+    assert messages[0] is message
+    assert not outcome.edits
+    assert outcome.original_chars == outcome.remaining_chars == len(message.content)
 
 
 def test_literal_storage_tag_in_raw_output_does_not_exempt_it_from_the_budget(tmp_path):

@@ -16,6 +16,7 @@ from uuid import uuid4
 from .schema import Message
 from .tools.base import Tool
 from .tools.output_capture import OUTPUT_REPLY_BYTES, bound_output_text
+from .tools.web_search_runtime import is_legacy_web_search_result
 
 
 DEFAULT_MAX_RESULT_SIZE_CHARS = 20_000
@@ -30,6 +31,10 @@ PERSISTED_OUTPUT_CLOSING_TAG = "</persisted-output>"
 MAX_INLINE_OUTPUT_BYTES = 512 * 1024
 MAX_RAW_OUTPUT_BYTES = 64 * 1024
 MAX_TOOL_RESULT_BYTES = 1024 * 1024
+_RAW_NOTICE_PREFIX = "Structured output externalized. Full JSON saved to: "
+_RAW_NOTICE_SUFFIX = (
+    "Inline metadata is incomplete. Inspect selected fields or bounded ranges; do not print the whole file."
+)
 
 
 def _json_chunks(value: Any, *, ascii_only: bool = False) -> Iterator[str]:
@@ -98,6 +103,7 @@ class ToolResultDelivery:
     error: str | None
     raw_output: dict[str, Any] | None
     model_content: str
+    model_content_bounded: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +208,10 @@ def generate_pinned_preview(
     return prefix + preview, True
 
 
+def _preview_label(limit: int) -> str:
+    return f"Preview (head + tail, up to {_format_size(limit)})"
+
+
 def build_persisted_output(
     result: PersistedToolResult,
     *,
@@ -215,9 +225,7 @@ def build_persisted_output(
         f"Full output saved to: {result.path}\n"
     )
     if result.preview:
-        label = preview_label or (
-            f"Preview (head + tail, up to {_format_size(PREVIEW_SIZE_CHARS)})"
-        )
+        label = preview_label or _preview_label(PREVIEW_SIZE_CHARS)
         message += f"\n{label}:\n{result.preview}"
         message += "\n"
     return message + PERSISTED_OUTPUT_CLOSING_TAG
@@ -261,6 +269,22 @@ def is_persisted_output(content: str | list[dict[str, Any]]) -> bool:
     prefix = PERSISTED_OUTPUT_TAG + "\nOutput too large ("
     return (content.startswith((prefix, "Error: " + prefix))
             and "\n" + PERSISTED_OUTPUT_CLOSING_TAG in content)
+
+
+def _is_legacy_search_notice_only(message: Message) -> bool:
+    """Older delivery marked searches exempt even when it only appended a raw JSON path."""
+    if message.tool_result_budget_exempt_reason is not None:
+        return False
+    if message.name != "web_search" or not isinstance(message.content, str):
+        return False
+    body, marker, notice = message.content.rpartition("\n\n" + _RAW_NOTICE_PREFIX)
+    path, _, suffix = notice.partition("\n")
+    if not marker or not path or suffix != _RAW_NOTICE_SUFFIX:
+        return False
+    try:
+        return is_legacy_web_search_result(json.loads(body))
+    except (ValueError, RecursionError):
+        return False
 
 
 def _content_is_empty(content: str | list[dict[str, Any]]) -> bool:
@@ -413,10 +437,12 @@ class ToolResultStorage:
             error = content
         elif error is not None:
             error = bound_output_text(error, directory, label + "-error", inline_limit=MAX_INLINE_OUTPUT_BYTES)
-        model_content = (
+        bounded_content = (
             content if model_content == original_content else
             bound_output_text(model_content, directory, label + "-model", inline_limit=MAX_INLINE_OUTPUT_BYTES)
         )
+        model_content_bounded = bounded_content != model_content
+        model_content = bounded_content
         if raw_output is not None and not _json_fits(raw_output, MAX_RAW_OUTPUT_BYTES):
             raw_output, notice = self._externalize_raw_output(raw_output, directory, label, raw_output_preview)
             content += "\n\n" + notice
@@ -435,7 +461,7 @@ class ToolResultStorage:
                 error = content
             elif error is not None:
                 error = bound_output_text(error, directory, label + "-event-error", inline_limit=OUTPUT_REPLY_BYTES)
-        return ToolResultDelivery(content, error, raw_output, model_content)
+        return ToolResultDelivery(content, error, raw_output, model_content, model_content_bounded)
 
     def _externalize_raw_output(
         self, raw_output: dict[str, Any], directory: Path, label: str,
@@ -452,10 +478,7 @@ class ToolResultStorage:
                 for chunk in _json_chunks(raw_output, ascii_only=True):
                     stream.write(chunk)
             reference = {"path": str(path), "format": "json", "file_complete": True, "output_truncated": True}
-            notice = (
-                f"Structured output externalized. Full JSON saved to: {path}\n"
-                "Inline metadata is incomplete. Inspect selected fields or bounded ranges; do not print the whole file."
-            )
+            notice = f"{_RAW_NOTICE_PREFIX}{path}\n{_RAW_NOTICE_SUFFIX}"
         except Exception as exc:
             reference = {"format": "json", "file_complete": False, "output_truncated": True, "error": type(exc).__name__}
             if path is not None:
@@ -567,6 +590,7 @@ class ToolResultStorage:
         """Persist largest fresh results until their aggregate fits the budget."""
 
         candidates: list[tuple[int, int, Message]] = []
+        original_chars = 0
         # User/host injections can follow a tool batch before it is first sent.
         # Only a model response closes that batch; a local reply has not sent it.
         last_assistant = next(
@@ -574,17 +598,19 @@ class ToolResultStorage:
         )
         for index in range(last_assistant + 1, len(messages)):
             message = messages[index]
-            if (message.role != "tool" or not message.tool_call_id
-                    or message.tool_result_budget_exempt or message._tool_result_submitted):
-                continue
-            # Older logs also carry self-describing receipts.
-            if is_persisted_output(message.content):
+            if message.role != "tool" or not message.tool_call_id or message._tool_result_submitted:
                 continue
             size = _content_size(message.content)
-            if size > 0:
-                candidates.append((size, index, message))
+            if not size:
+                continue
+            # Protected replies still consume context on the first send.
+            original_chars += size
+            if is_persisted_output(message.content):
+                continue
+            if message.tool_result_budget_exempt and not _is_legacy_search_notice_only(message):
+                continue
+            candidates.append((size, index, message))
 
-        original_chars = sum(size for size, _, _ in candidates)
         remaining_chars = original_chars
         edits: dict[int, dict[str, Any]] = {}
         for size, index, message in sorted(candidates, key=lambda item: -item[0]):
@@ -593,12 +619,6 @@ class ToolResultStorage:
             required_reduction = remaining_chars - self.aggregate_budget
             target_replacement_size = max(1, size - required_reduction)
             pinned_field = getattr(tools.get(message.name or ""), "preview_pinned_field", None)
-            persisted = self._persist_content(
-                message.content, message.tool_call_id or "tool-result", session_id=session_id,
-                pinned_field=pinned_field,
-            )
-            if persisted is None:
-                continue
             recovery = ""
             if message.name == "read_file":
                 recovery = (
@@ -612,6 +632,12 @@ class ToolResultStorage:
                     "offset with a smaller limit and expected_sha256 from the matching call/result, "
                     "or read the complete persisted output."
                 )
+            persisted = self._persist_content(
+                message.content, message.tool_call_id or "tool-result", session_id=session_id,
+                pinned_field=pinned_field, max_receipt_chars=size - len(recovery) - 1,
+            )
+            if persisted is None:
+                continue
             replacement = build_persisted_output(persisted) + recovery
             if len(replacement) > target_replacement_size:
                 preview_limit = max(
@@ -625,7 +651,7 @@ class ToolResultStorage:
                 )
                 replacement = build_persisted_output(
                     replace(persisted, preview=preview, has_more=has_more),
-                    preview_label=f"Preview (head + tail, up to {_format_size(preview_limit)})",
+                    preview_label=_preview_label(preview_limit),
                 ) + recovery
             replacement_size = len(replacement)
             if replacement_size >= size:
@@ -653,6 +679,7 @@ class ToolResultStorage:
         session_id: str,
         model_content: str | list[dict[str, Any]] | None = None,
         pinned_field: str | None = None,
+        max_receipt_chars: int | None = None,
     ) -> PersistedToolResult | None:
         serialized = _content_text(content)
         if serialized is None:
@@ -665,6 +692,11 @@ class ToolResultStorage:
             f"{identifier}.json" if is_json else f"{identifier}.txt"
         )
 
+        if max_receipt_chars is not None:
+            # The final path may grow on collision. Even the shortest preview must save space.
+            minimum = PersistedToolResult(path, len(content_text), is_json, content_text[:1], True)
+            if len(build_persisted_output(minimum, preview_label=_preview_label(1))) > max_receipt_chars:
+                return None
         try:
             path = _save_result_text(path, content_text)
         except OSError:

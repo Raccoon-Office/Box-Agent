@@ -134,6 +134,7 @@ class Message(BaseModel):
     # Request traces and byte estimates consume the rendered content.
     # Session Log writes retain the additional material used to reconstruct it.
     PROJECTION_METADATA: ClassVar[frozenset[str]] = frozenset({
+        "tool_result_budget_exempt_reason",
         "host_connector_status", "earlier_user_messages", "skill_compaction_ranges",
         "compaction_node", "summary_body", "summary_visible_from", "summary_latest_full",
         "fallback_user_count", "omitted_ranges", "user_browser_tab", "image_followup", "removed_image_ids",
@@ -152,6 +153,8 @@ class Message(BaseModel):
     # Semantic tool projections and delivery diagnostics have already been
     # bounded. Preserve their first-send budget decision across Session Log replay.
     tool_result_budget_exempt: bool | None = None
+    # Distinguish protected search replies from legacy path-only exemptions on replay.
+    tool_result_budget_exempt_reason: Literal["projection", "delivery"] | None = None
     # Recovery data for the interval between a completed image read and
     # the end of its tool batch. Contains text and occurrence IDs only.
     image_followup: list[dict[str, Any]] | None = None

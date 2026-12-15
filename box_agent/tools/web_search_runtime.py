@@ -598,6 +598,37 @@ def _candidate_search_items(payload: Any) -> list[dict[str, Any]]:
     return [item for item in payload if isinstance(item, dict)]
 
 
+def is_legacy_web_search_result(payload: Any) -> bool:
+    """Recognize provider results in old logs without unprotecting model summaries."""
+    if isinstance(payload, dict) and "full_result_path" in payload:
+        return False
+
+    instructions = payload.get("citation_instructions") if isinstance(payload, dict) else None
+    # The citation example names only the first source. Its excerpt can be
+    # empty while another row in the same bound result contains the evidence.
+    example = re.search(r"\[(ref_web_[0-9a-f]{24})\]", instructions) if isinstance(instructions, str) else None
+    if example:
+        items = _candidate_search_items(payload)
+        if any(item.get("reference_tag") == example.group(1) for item in items):
+            return any(
+                _web_search_http_url(_search_item_url(item)) and _search_item_snippet(item)
+                for item in items
+            )
+
+    # Unbound URL + summary pairs may be explicit model_context. Require a
+    # provider snippet in a result list, not an arbitrary list inside a summary.
+    if isinstance(payload, dict):
+        if "summary" in payload:
+            return False
+        payload = payload.get("results", payload.get("Results"))
+    return isinstance(payload, list) and any(
+        _web_search_http_url(_search_item_url(item))
+        and _first_present(item, ("snippet",)) is not None
+        and _search_item_snippet(item)
+        for item in _candidate_search_items(payload)
+    )
+
+
 def _search_result_list_found(payload: Any) -> bool:
     """Return whether a structured result-list field exists, even when empty."""
     if isinstance(payload, list):

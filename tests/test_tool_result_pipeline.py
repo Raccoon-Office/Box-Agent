@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from box_agent.kernel.tool_result_pipeline import (
 )
 from box_agent.runtime import run_agent_loop
 from box_agent.schema import FunctionCall, LLMResponse, Message, StreamEvent, ToolCall
+from box_agent.session_log import SessionLog
 from box_agent.tool_result_storage import MAX_RAW_OUTPUT_BYTES, MAX_TOOL_RESULT_BYTES, ToolResultStorage
 from box_agent.tools.base import Tool, ToolResult
 from box_agent.tools.engine import artifact_results
@@ -972,6 +974,126 @@ def test_search_refs_survive_structured_result_externalization(tmp_path, passage
     if passage_size < MAX_TOOL_RESULT_BYTES:
         assert all(ref["passage"] == "p" * passage_size for ref in refs)
         assert all(tag in outcome.model_content for tag in expected)
+
+
+@pytest.mark.parametrize("tool_name", ["writer", "web_search"])
+def test_delivery_bounded_text_with_raw_json_path_is_not_rewritten(tmp_path, tool_name):
+    storage = ToolResultStorage(tmp_path, default_result_limit=1_000_000, aggregate_budget=500)
+    messages = []
+    content = "x" * 600_000
+    process_tool_result(ToolResultPipelineInput(
+        messages=messages, tool_call_id="large", tool_name=tool_name, arguments={},
+        result=ToolResult(success=True, content=content, raw_output={"body": "y" * 70_000}),
+        visible_content=content, visible_error=None, result_storage=storage,
+    ))
+    message = messages[0]
+    assert message.tool_result_budget_exempt
+    assert "Structured output externalized." in message.content
+    assert 500 < len(message.content) < len(content)
+    outcome = storage.enforce_fresh_budget(messages, tools={})
+    assert outcome.remaining_chars == len(message.content)
+    assert messages[0] is message
+
+
+@pytest.mark.parametrize("reopen", [False, True], ids=["first-send", "reopened"])
+def test_protected_json_search_summary_counts_without_being_rewritten(tmp_path, reopen):
+    storage = ToolResultStorage(tmp_path, aggregate_budget=3_000)
+    messages = []
+    summary = json.dumps({"summary": "x" * 4_000})
+    process_tool_result(ToolResultPipelineInput(
+        messages=messages, tool_call_id="search", tool_name="web_search", arguments={},
+        result=ToolResult(success=True, content="search results", model_context=summary,
+                          raw_output={"body": "y" * 70_000}),
+        visible_content="search results", visible_error=None, result_storage=storage,
+    ))
+    original = messages[0].content
+    assert messages[0].tool_result_budget_exempt
+    assert original.startswith(summary + "\n\nStructured output externalized.")
+    if reopen:
+        with closing(SessionLog.create(tmp_path, session_id="search", cwd=tmp_path)) as log:
+            log.append_unlogged_messages(messages, turn=1, step=1)
+        with closing(SessionLog.open(tmp_path, session_id="search", cwd=tmp_path)) as log:
+            messages = log.replay().messages
+
+    outcome = storage.enforce_fresh_budget(messages, tools={})
+
+    assert outcome.original_chars == outcome.remaining_chars == len(original)
+    assert not outcome.edits
+    assert messages[0].content == original
+
+
+@pytest.mark.parametrize("with_source", [False, True])
+@pytest.mark.parametrize("as_list", [False, True])
+def test_legacy_search_summary_keeps_its_exemption_on_upgrade(tmp_path, with_source, as_list):
+    summary = {"summary": "x" * 4_000}
+    if with_source:
+        summary["url"] = "https://example.com"
+    body = json.dumps([summary] if as_list else summary)
+    content = (
+        body + "\n\nStructured output externalized. Full JSON saved to: search-raw.json\n"
+        "Inline metadata is incomplete. Inspect selected fields or bounded ranges; do not print the whole file."
+    )
+    # Write the 6672fe7d tool/result payload without passing through today's Message serializer.
+    with closing(SessionLog.create(tmp_path, session_id="legacy", cwd=tmp_path)) as log:
+        log.append("tool/result", {"turn": 1, "step": 1, "message": {
+            "role": "tool", "tool_call_id": "search", "name": "web_search",
+            "content": content, "tool_result_budget_exempt": True,
+        }}, surface_op="append")
+    with closing(SessionLog.open(tmp_path, session_id="legacy", cwd=tmp_path)) as log:
+        messages = log.replay().messages
+
+    outcome = ToolResultStorage(tmp_path, aggregate_budget=3_000).enforce_fresh_budget(messages, tools={})
+
+    assert outcome.original_chars == outcome.remaining_chars == len(content)
+    assert not outcome.edits
+    assert messages[0].content == content
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["fresh", "replayed"])
+@pytest.mark.parametrize("shape", [
+    "object", "array", "segmented", "bound-summary", "title-first", "top-level-summary",
+])
+def test_search_batch_with_raw_json_paths_fits_first_send_budget(tmp_path, legacy, shape):
+    storage = ToolResultStorage(tmp_path)
+    storage.set_context_token_limit(128_000)
+    messages = []
+    for index in range(5):
+        excerpt = "x" * 23_000
+        url = f"https://example.com/{index}"
+        if shape in {"bound-summary", "title-first"}:
+            rows = [{"Url": url, "Summary": excerpt}]
+            if shape == "title-first":
+                rows.insert(0, {"Url": url + "/first", "Title": "First"})
+        else:
+            segmented = shape in {"segmented", "top-level-summary"}
+            rows = [{"Url": url, "Snippet": [{"Text": excerpt}] if segmented else excerpt}]
+        payload = {"results": rows}
+        if shape == "top-level-summary":
+            payload["summary"] = "Overview"
+        content = json.dumps(rows if shape == "array" else payload)
+        process_tool_result(ToolResultPipelineInput(
+            messages=messages, tool_call_id=f"search-{index}", tool_name="web_search", arguments={},
+            result=ToolResult(success=True, content=content, raw_output={"body": "y" * 70_000}),
+            visible_content=content, visible_error=None, result_storage=storage,
+        ))
+        assert "Structured output externalized." in messages[-1].content
+        assert not messages[-1].tool_result_budget_exempt
+        if legacy:
+            messages[-1].tool_result_budget_exempt = True
+
+    if legacy:
+        with closing(SessionLog.create(tmp_path, session_id="batch", cwd=tmp_path)) as log:
+            log.append_unlogged_messages(messages, turn=1, step=1)
+        with closing(SessionLog.open(tmp_path, session_id="batch", cwd=tmp_path)) as log:
+            messages = log.replay().messages
+    originals = [message.content for message in messages]
+    outcome = storage.enforce_fresh_budget(messages, tools={})
+
+    assert outcome.original_chars == sum(map(len, originals)) > 64_000
+    assert outcome.remaining_chars == sum(len(message.content) for message in messages) <= 64_000
+    for index, edit in outcome.edits.items():
+        assert Path(edit["persistedPath"]).read_text(encoding="utf-8") == originals[index]
+    assert storage.enforce_fresh_budget(messages, tools={}).persisted_count == 0
 
 
 @pytest.mark.parametrize("result_key", ["Documents", "ProviderRows"])

@@ -279,6 +279,7 @@ def process_tool_result(
             if visible_error is not None or not result.success else None,
             raw_output=None,
             model_content=notice + "\n\n" + _failure_preview(tool_message.content),
+            model_content_bounded=True,
         )
         # Fixed-size primitives also cover malformed/oversized metadata. Do not
         # call the failed formatter or attempt another disk write in this path.
@@ -290,11 +291,12 @@ def process_tool_result(
         )
     visible_content, visible_error, model_content = delivery.content, delivery.error, delivery.model_content
     if model_content != tool_message.content:
-        # Final delivery may have added a file reference or a failure notice.
-        # Preserve that bounded reply in the projected message, including on resume.
-        tool_message = tool_message.model_copy(update={
-            "content": model_content, "tool_result_budget_exempt": True,
-        })
+        # Appending a raw JSON path alone does not bound the model text.
+        exempt = delivery.model_content_bounded or tool_message.tool_result_budget_exempt
+        updates = {"content": model_content, "tool_result_budget_exempt": exempt}
+        if exempt and tool_message.name == "web_search":
+            updates["tool_result_budget_exempt_reason"] = "delivery" if delivery.model_content_bounded else "projection"
+        tool_message = tool_message.model_copy(update=updates)
     result_event = ToolCallResult(
         **event_metadata,
         content=visible_content,

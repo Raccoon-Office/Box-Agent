@@ -275,11 +275,22 @@ round or close a pending tool batch. Refused user inputs remain auditable;
 their sanitized runtime projections are not task anchors for compaction and
 do not replace the accepted request used by tool authorization or discovery.
 
-The durable `tool_result_budget_exempt` flag preserves selected semantic
-projections, tool-bounded results supplied with a complete payload, and final
-delivery notices. It stays in message metadata and is omitted from provider
-payloads. Existing `<persisted-output>` receipts, including the
-`Error: <persisted-output>` form, are also recognized on restore. Older logs can lack the flag.
+The durable `tool_result_budget_exempt` flag protects selected semantic
+projections, tool-bounded results and delivery fallback previews from another
+rewrite. Their text and existing `<persisted-output>` receipts (including
+`Error: <persisted-output>`) still count toward the first-send batch budget.
+The flag stays in message metadata and is omitted from provider payloads.
+
+Appending a raw JSON file path alone does not grant this protection. When delivery
+changes a protected search reply, the Session Log records the exemption reason
+in `tool_result_budget_exempt_reason` so replay preserves the reply. On restore,
+an older exempt `web_search` reply without a recorded reason is eligible for
+persistence only if the standard file notice follows recognizable search results.
+A source URL with a provider snippet (including segmented text) qualifies. Other
+excerpts require a matching search citation tag in the citation instructions.
+URL and summary pairs alone, and previews with a top-level `full_result_path`,
+remain protected.
+Older logs can lack the flag.
 An unmarked semantic result in their unsent tail may receive the same budget
 check as ordinary text.
 
@@ -287,6 +298,8 @@ The default aggregate budget is `max(50,000, context_token_limit * 0.50)`
 characters. A parallel batch can exceed it even when each page fits individually.
 The store takes the largest eligible text results first, persists their complete
 contents and counts each preview's actual length, including its recovery path.
+It skips writes when the shortest preview, including any required `read_file`
+or `read_email` recovery instructions, would save no space.
 It stops when the batch fits or it exhausts the candidates. Multimedia results
 and results whose write fails retain their current content.
 
