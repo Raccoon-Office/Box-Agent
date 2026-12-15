@@ -267,7 +267,7 @@ class FixtureLLM:
             yield StreamEvent(type="text", delta="x" * 70000)
         elif mode == "stdout_pressure":
             yield StreamEvent(type="text", delta="x" * (512 * 1024))
-        elif mode in {"slow", "timeout"}:
+        elif mode in {"slow", "timeout", "required_pipe"}:
             for index in range(40):
                 yield StreamEvent(type="text", delta=f"piece-{index};")
         else:
@@ -278,7 +278,7 @@ class FixtureLLM:
 class SmallService(AgentService):
     async def start(self, *args, **kwargs):
         kwargs["delivery_options"] = (
-            RunDeliveryOptions() if scenario.get() in {"stdout_pressure", "progress_wait", "progress_pipe"}
+            RunDeliveryOptions() if scenario.get() in {"stdout_pressure", "progress_wait", "progress_pipe", "required_pipe"}
             else RunDeliveryOptions(max_events=2, max_bytes=65536, congestion_timeout_seconds=0.25)
         )
         return await super().start(*args, **kwargs)
@@ -379,6 +379,10 @@ def install_fixture(acp, root):
                     (root / "progress-send-cancelled").touch()
                     raise
             if getattr(payload.update, "sessionUpdate", "") == "agent_message_chunk":
+                if mode == "required_pipe" and payload.update.content.text == "piece-0;":
+                    payload.update.field_meta = {
+                        **(payload.update.field_meta or {}), "fixture_padding": "x" * (512 * 1024),
+                    }
                 await asyncio.sleep({"slow": 0.01, "timeout": 1}.get(mode, 0))
             return await self.wrapped.session_update(**acp_params(payload))
 

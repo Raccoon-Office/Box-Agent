@@ -154,6 +154,24 @@ SDK 默认 NDJSON transport 会拼接 `readuntil` 超限分段，故 reader 的 
 Windows 输出在 transport 创建时绑定原 stdout，避免 stdout 重定向后协议写入 stderr；
 写失败向上抛出，由 transport 通知断连。
 
+必需的 `session/update` 发送等待达到 15 秒时记录告警，原发送继续等待，沿用默认事件队列的 30 秒拥堵上限。
+不会重发已进入管道的内容。到达上限仍未完成时，当前请求报错。断连和用户取消沿用原流程。
+`turn_usage` 等可跳过的进度更新仍只等 1 秒，失败后暂停此类通知 10 秒。
+
+排查时在解压的桌面日志目录运行下列命令。只输出命中的事件、文件和行号，避免复制完整消息。
+
+```sh
+rg -n -o 'session/update_(slow|recovered|timeout)|ACP session update timed out after [0-9.]+s' -g 'box-agent*.log*' .
+```
+
+按现场时区、时间、`session_id` 和 `update_type` 核对原文件。旧版 `update_timeout` 的
+`best_effort=false`、`timeout_seconds=15` 和同一请求的 `-32603` 错误可确认本次故障。
+新版正常恢复会依次出现 `session/update_slow`、`session/update_recovered`，用 `elapsed_ms` 确认耗时。
+仅有 `best_effort=true` 的超时不能证明整轮中断。标准错误日志可能省略字段，优先查看 `box-agent.log`。
+Windows 另可对照 `box-agent-stdout-write-timing.log` 和 `box-agent-stdout-read-timing.json`，
+用 `traceId` 与 `frameStartByte`、`frameEndByte` 匹配同一帧。`wait_cancelled` 只采样取消等待的情况，
+无法据此估算正常写入的平均耗时，也不能据此认定切换窗口是原因。
+
 Windows 上，如果 ACP 的 stdin 不是控制台（即由宿主通过管道托管），ACP 会通过 Win32
 `SetConsoleCtrlHandler` 与 `SIGINT`/`SIGBREAK` 忽略控制台 Ctrl+C 和 Ctrl+Break（同时放行
 `CTRL_CLOSE_EVENT` / `CTRL_LOGOFF_EVENT` / `CTRL_SHUTDOWN_EVENT`），避免某个工具触发的

@@ -295,11 +295,17 @@ async def test_acp_blocked_send_times_out_and_stops_run(tmp_path, monkeypatch):
             await super().session_update(**acp_params(payload))
 
     adapter, request = await make_adapter(tmp_path, monkeypatch, BurstKernel, BlockedConn(), max_events=1)
+    monkeypatch.setattr(adapter, "_SESSION_UPDATE_SLOW_SECONDS", 0.01)
     monkeypatch.setattr(adapter, "_SESSION_UPDATE_TIMEOUT_SECONDS", 0.05)
+    warnings = []
+    monkeypatch.setattr(acp_module.log, "warn", lambda event, **kw: warnings.append(event))
     try:
         with pytest.raises(TimeoutError, match="ACP session update timed out after 0.05s"):
             await asyncio.wait_for(adapter.prompt(**acp_params(request)), 5)
         assert send_cancelled.is_set()
+        assert [event for event in warnings if event.startswith("session/update_")] == [
+            "session/update_slow", "session/update_timeout",
+        ]
         assert not adapter._sessions[request.sessionId]._run_handle.is_active
     finally:
         await adapter.aclose()

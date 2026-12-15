@@ -99,7 +99,7 @@ from box_agent.agent_runtime import (
     build_permission_engine,
 )
 from box_agent.agent_run import AgentRunHandle
-from box_agent.api import RunRequest, RunStatus
+from box_agent.api import RunDeliveryOptions, RunRequest, RunStatus
 from box_agent.acp.stdio_compat import StdioTransport, stdio_streams_largebuf
 from box_agent.acp.request_state import release_received_frames
 from box_agent.agent import (
@@ -1474,9 +1474,10 @@ class BoxACPAgent:
     """Minimal ACP adapter wrapping the existing Agent runtime."""
 
     _MAX_IDLE_SESSIONS = 8
-    # Session updates are local ACP notifications. If the host stops draining
-    # them, one stuck update must not freeze the agent loop forever.
-    _SESSION_UPDATE_TIMEOUT_SECONDS: float = 15.0
+    # Keep the original send in flight through transient host stalls. Cancelling
+    # and resending could duplicate bytes already accepted by the stdout pipe.
+    _SESSION_UPDATE_SLOW_SECONDS: float = 15.0
+    _SESSION_UPDATE_TIMEOUT_SECONDS: float = RunDeliveryOptions().congestion_timeout_seconds
     _CANCEL_REPLY_GRACE_SECONDS: float = 5.0
     _SESSION_PROGRESS_TIMEOUT_SECONDS: float = 1.0
     # After a best-effort progress send times out, skip display-only progress
@@ -7185,8 +7186,24 @@ class BoxACPAgent:
                 "field_meta": {**(getattr(update, "field_meta", None) or {}), "turn_id": turn_id},
             })
         timeout = self._SESSION_UPDATE_TIMEOUT_SECONDS
+        update_type = getattr(update, "session_update", type(update).__name__)
+        warning = None
+        slow = False
         if best_effort:
             timeout = min(timeout, self._SESSION_PROGRESS_TIMEOUT_SECONDS)
+        elif timeout > self._SESSION_UPDATE_SLOW_SECONDS:
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+
+            def report_stall() -> None:
+                nonlocal slow
+                slow = True
+                log.warn(
+                    "session/update_slow", session_id=session_id, update_type=update_type,
+                    elapsed_ms=round((loop.time() - started) * 1000), timeout_seconds=timeout,
+                )
+
+            warning = loop.call_later(self._SESSION_UPDATE_SLOW_SECONDS, report_stall)
         try:
             await asyncio.wait_for(
                 self._conn.session_update(session_id=session_id, update=update),
@@ -7198,7 +7215,7 @@ class BoxACPAgent:
                 "session/update_timeout",
                 session_id=session_id,
                 timeout_seconds=timeout,
-                update_type=getattr(update, "session_update", type(update).__name__),
+                update_type=update_type,
                 payload_type=raw.get("type") if best_effort and isinstance(raw, dict) else None,
                 best_effort=best_effort,
             )
@@ -7213,11 +7230,19 @@ class BoxACPAgent:
             log.warn(
                 "session/update_failed",
                 session_id=session_id,
-                update_type=getattr(update, "session_update", type(update).__name__),
+                update_type=update_type,
                 error=f"{type(exc).__name__}: {exc}",
                 best_effort=True,
             )
             return False
+        finally:
+            if warning is not None:
+                warning.cancel()
+        if slow:
+            log.warn(
+                "session/update_recovered", session_id=session_id, update_type=update_type,
+                elapsed_ms=round((loop.time() - started) * 1000),
+            )
         return True
 
     async def _request_host_tool(
