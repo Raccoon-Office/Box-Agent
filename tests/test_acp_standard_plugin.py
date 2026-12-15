@@ -1,0 +1,213 @@
+"""Standard plugin availability at the ACP session boundary."""
+import asyncio
+import json
+import os
+import sys
+
+import psutil
+import pytest
+import yaml
+from acp import PROTOCOL_VERSION
+
+from box_agent.acp import BoxACPAgent
+from box_agent.config import AgentConfig, Config, LLMConfig, MCPConfig, ToolsConfig
+from box_agent.schema import StreamEvent
+from box_agent.tools import mcp_loader
+from tests import test_standard_plugin_mcp_reconcile as plugins
+from tests.acp_host.probe import AcpHostProbe, _send, collect_session_updates, message_text_from_updates
+from tests.desktop_runtime_fixture import call
+from tests.test_acp_mcp_app_followup_startup import wire
+from tests.test_acp_mcp_apps import Connection
+from tests.test_browser_target_stdio import read_response, wait_for_file
+
+
+profile = plugins.profile  # Use the same isolated projection and cleanup at the ACP boundary.
+
+
+@pytest.mark.parametrize("method", ["reconnect", "disconnect"])
+async def test_busy_plugin_does_not_inject_a_state_change(profile, method):
+    primary, projected = profile
+    root = primary.parent
+    script = root / "slow.py"
+    script.write_text(plugins.SLOW_SERVER, encoding="utf-8")
+    plugins.write_servers(projected, {"slow": {
+        "command": sys.executable, "args": [str(script), str(plugins.ECHO), str(root)],
+    }})
+    tools = await asyncio.wait_for(mcp_loader.load_mcp_tools_async(str(primary)), 10)
+    invocation = call("mcp__slow__echo", {"text": "completed"}, 0)
+    # The slow echo fixture returns a display-only card.
+    display = call("mcp_app_followup", {
+        "action": "stop", "tool_call_id": invocation.id, "disposition": "display_only", "reason": "Echo complete.",
+    }, 1)
+    observed = []
+
+    class EchoModel:
+        async def generate_stream(self, messages, tools=None, **kwargs):
+            observed.extend(messages)
+            completed = {m.tool_call_id for m in messages if m.role == "tool"}
+            for step in (invocation, display):
+                if step.id not in completed:
+                    yield StreamEvent(type="finish", finish_reason="tool_calls", tool_calls=[step])
+                    return
+            yield StreamEvent(type="text", delta="done")
+            yield StreamEvent(type="finish", finish_reason="stop")
+
+    config = Config(
+        llm=LLMConfig(api_key="fixture"),
+        agent=AgentConfig(workspace_dir=str(root), enable_memory=False, tool_interface_version=1, max_steps=4),
+        tools=ToolsConfig(enable_sub_agent=False, mcp=MCPConfig(deferred_loading_enabled=False)),
+    )
+    callbacks = Connection()
+    host = BoxACPAgent(callbacks, config, EchoModel(), tools, "system")
+    try:
+        async with wire(host, callbacks) as client:
+            await client.initialize(protocol_version=PROTOCOL_VERSION)
+            session = await client.new_session(str(root))
+            turn = asyncio.create_task(client.prompt(session.session_id, [{"type": "text", "text": "Echo"}]))
+            try:
+                await asyncio.wait_for(plugins.wait_for_dispatch(root, turn), 5)
+                result = await asyncio.wait_for(client.ext_method(f"mcp/{method}", {"name": "slow"}), 2)
+                assert not result["success"] and result["busy"], result
+            finally:
+                (root / "release").touch()
+                reply = await asyncio.wait_for(turn, 5)
+            assert reply.stop_reason == "end_turn" and reply.field_meta["ok"], reply
+            assert any(m.tool_call_id == invocation.id and m.content == "completed" for m in observed)
+            updates = [m.content for m in observed if m.source == "runtime" and "[MCP runtime update]" in str(m.content)]
+            assert not updates
+            status = await client.ext_method("mcp/status", {})
+            assert any(s["name"] == "slow" and s["state"] == "connected" for s in status["servers"])
+    finally:
+        await host.aclose()
+
+
+# Read until EOF so even a killed ACP parent leaves no orphan. Never send a response.
+SILENT_MCP = """
+import json, os, sys
+from pathlib import Path
+
+marker = Path(sys.argv[1])
+for line in sys.stdin:
+    if json.loads(line)['method'] == 'initialize':
+        pending = marker.with_suffix('.tmp')
+        pending.write_text(str(os.getpid()))
+        pending.replace(marker)
+"""
+
+
+async def start_with_real_discovery(profile, monkeypatch, setup=""):
+    primary, projected = profile
+    root = primary.parent
+    example = Config.get_package_dir() / "config/isolated-profile-example.yaml"
+    config = yaml.safe_load(example.read_text(encoding="utf-8"))
+    config["tools"]["enable_mcp"] = True
+    (root / "config").mkdir()
+    (root / "config/config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    # Replace only the model: the desktop fixture's install_fixture also stubs tool startup.
+    command = setup + (
+        "from tests.desktop_runtime_fixture import FixtureLLM; import box_agent.acp as acp; "
+        "acp.LLMClient = FixtureLLM; from box_agent.acp.server import main; main()"
+    )
+    probe = AcpHostProbe(command=[sys.executable, "-c", command], cwd=root, timeout_s=15, env={
+        "PYTHONIOENCODING": "utf-8",
+        "BOX_AGENT_HOME": str(root),
+        "BOX_AGENT_DESKTOP_TEST_ROOT": str(root),
+        "BOX_AGENT_MCP_CONFIG_PATH": str(primary),
+        "BOX_AGENT_STANDARD_PLUGIN_ROOT": str(projected.parent),
+    })
+    keep = {"PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "TMP", "TEMP", "TMPDIR", "LANG"}
+    with monkeypatch.context() as clean:
+        clean.setattr(os, "environ", {k: v for k, v in os.environ.items() if k in keep})
+        await probe.start()
+    return probe
+
+
+async def test_slow_plugin_conflict_diagnostic_leaves_peer_session_live(profile, monkeypatch):
+    primary, projected = profile
+    root = primary.parent
+    plugins.write_servers(primary, {"echo": plugins.SERVER})
+    plugins.write_servers(projected, {})
+    setup = """
+import time
+from pathlib import Path
+from box_agent.tools import mcp_loader
+original_warn = mcp_loader._warn
+def slow_warning(message):
+    if 'standard-plugin:echo' in message:
+        Path('warning').touch()
+        deadline = time.monotonic() + 10
+        while not Path('release').exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+    original_warn(message)
+mcp_loader._warn = slow_warning
+"""
+    probe = await start_with_real_discovery(profile, monkeypatch, setup)
+    try:
+        await probe.initialize()
+        first = await probe.session_new(cwd=str(root))
+        assert (await probe.session_prompt(first, "fixture:normal"))["stopReason"] == "end_turn"
+        plugins.write_servers(projected, {"echo": plugins.SERVER})
+        await _send(probe._proc, probe._protocol, {
+            "jsonrpc": "2.0", "id": 900, "method": "_mcp/reconcile",
+            "params": {"source": "standard-plugin", "serverNames": ["echo"]},
+        })
+        await asyncio.wait_for(wait_for_file(root / "warning", probe), 5)
+        peer = await asyncio.wait_for(probe.session_new(cwd=str(root)), 3)
+        assert peer != first
+        reply = await asyncio.wait_for(probe.session_prompt(peer, "fixture:normal"), 3)
+        assert reply["stopReason"] == "end_turn" and reply["_meta"]["ok"], reply
+        (root / "release").touch()
+        reconciled = await asyncio.wait_for(read_response(probe, 900), 3)
+        assert reconciled["result"]["success"] and not reconciled["result"]["results"]
+    finally:
+        (root / "release").touch()
+        await asyncio.wait_for(probe.stop(), 8)
+
+
+async def test_corrupt_plugin_projection_allows_acp_startup_and_first_reply(profile, monkeypatch):
+    primary, projected = profile
+    projected.write_text('{"mcpServers":', encoding="utf-8")
+    probe = await start_with_real_discovery(profile, monkeypatch)
+    try:
+        await probe.initialize()
+        session = await probe.session_new(cwd=str(primary.parent))
+        reply = await probe.session_prompt(session, "fixture:normal")
+        assert reply["stopReason"] == "end_turn" and reply["_meta"]["ok"], reply
+        updates = collect_session_updates(probe.drain_notifications())
+        assert json.loads(message_text_from_updates(updates))["fixture"] == "normal"
+        # Prove the process actually sees this corrupt projection, not a clean fallback profile.
+        result = await probe.ext_request("mcp/reconcile", {"source": "standard-plugin"})
+        assert not result["success"] and "unreadable projection" in result["error"], result
+    finally:
+        await asyncio.wait_for(probe.stop(), 8)
+
+
+async def test_stalled_plugin_handshake_allows_acp_startup_and_first_reply(profile, monkeypatch):
+    primary, projected = profile
+    root = primary.parent
+    marker = root / "initialize.pid"
+    script = root / "silent.py"
+    script.write_text(SILENT_MCP, encoding="utf-8")
+    plugins.write_servers(projected, {"silent": {
+        "command": sys.executable, "args": ["-I", str(script), str(marker)],
+    }})
+    probe = await start_with_real_discovery(profile, monkeypatch)
+    plugin = None
+    try:
+        await probe.initialize()
+        await asyncio.wait_for(wait_for_file(marker, probe), 5)
+        plugin = psutil.Process(int(marker.read_text()))
+        session_id = await probe.session_new(cwd=str(root))
+        reply = await probe.session_prompt(session_id, "Hello")
+        assert reply["stopReason"] == "end_turn" and reply["_meta"]["ok"], reply
+        updates = collect_session_updates(probe.drain_notifications())
+        assert json.loads(message_text_from_updates(updates))["fixture"] == "normal"
+        status = await probe.ext_request("mcp/status")
+        server = next(s for s in status["servers"] if s["name"] == "silent")
+        assert server["owner"] == "standard-plugin" and server["state"] == "connecting", server
+        assert plugin.is_running()
+    finally:
+        await asyncio.wait_for(probe.stop(), 8)
+        if plugin is not None:
+            await asyncio.to_thread(plugin.wait, timeout=3)

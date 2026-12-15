@@ -23,10 +23,15 @@ EXPECTED = {
 }
 
 
-def inspect_command(entry, package, home, stdio_encoding="utf-8"):
+def inspect_command(entry, package, home, stdio_encoding="utf-8", *, diagnostics=False):
     env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
+    if entry[0] == sys.executable:
+        env["PYTHONPATH"] = str(REPO)  # A shared virtualenv can point at a different checkout.
+    args = [*entry, "--inspect-standard-plugin", str(package)]
+    if diagnostics:
+        args.append("--with-diagnostics")
     return subprocess.run(
-        [*entry, "--inspect-standard-plugin", str(package)], cwd=home,
+        args, cwd=home,
         env={**env, "HOME": str(home), "USERPROFILE": str(home),
              "BOX_AGENT_HOME": str(home / "profile"), "PYTHONIOENCODING": stdio_encoding},
         stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
@@ -56,10 +61,14 @@ def test_inspection_preserves_requirements_without_granting_or_running_hooks(tmp
         "name": "example", "version": "2", "requiredCapabilities": ["stdio"], "mcpServers": servers,
         "hooks": {"setup": [sys.executable, "-c", "open('ran-hook', 'w').close()"]},
     }))
-    result = inspect_command([sys.executable, str(ENTRY)], tmp_path, tmp_path)
+    entry = [sys.executable, str(ENTRY)]
+    legacy = inspect_command(entry, tmp_path, tmp_path)
+    assert legacy.returncode != 0 and not legacy.stdout and b"--with-diagnostics" in legacy.stderr
+    result = inspect_command(entry, tmp_path, tmp_path, diagnostics=True)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {"id": "example", "version": "2", "skills": [],
-                                       "mcpServers": servers, "requiredCapabilities": ["stdio"]}
+                                        "mcpServers": servers, "requiredCapabilities": ["stdio"],
+                                        "warnings": ["UNSUPPORTED_COMPONENTS"]}
     assert not (tmp_path / "ran-hook").exists()
     assert not (tmp_path / "server.ran").exists()
 

@@ -27,6 +27,23 @@ of every commit.
   `active` with the retained index. Only a successful `committed` result
   confirms the target was written. Avoid sharing file bodies or raw traces.
 
+## Standard plugin import and live updates
+
+- PR #475: [one-shot inspection](../../examples/standard-plugins/standard-echo/README.md)
+  selects one format and reports skipped components only to a diagnostics-aware host.
+  A plan is not permission to run tools. Keep persisted grants separate from warnings;
+  never silently add a server that was excluded during installation.
+- Pair the inspector, ACP runtime and desktop. New local projections bind `cwd`,
+  `PLUGIN_ROOT` and `PLUGIN_DATA`; previous projections retain their original launch
+  behavior. Withdraw new activations before downgrading. Cloud upload markers are
+  excluded from derived versions only for the corresponding verified activation.
+- [Live updates](../integration/acp-sdk-0.12.md#标准插件运行时更新) protect admitted
+  calls and reject stale writes. `busy` can accompany partial success; observe the
+  actual resources before retrying. A failed read is not an empty source.
+- See `tests/test_standard_plugin_import.py`, `tests/test_standard_plugin_projection.py`,
+  `tests/test_standard_plugin_mcp_reconcile.py` and `tests/test_acp_standard_plugin.py`.
+  Source tests do not establish packaged Windows or cloud deployment compatibility.
+
 ## Standard plugin App panels
 
 - `b116b90d` extends the composer-only projection (`f73b0306`) with ordered

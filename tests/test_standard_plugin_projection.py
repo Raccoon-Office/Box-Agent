@@ -213,7 +213,7 @@ async def test_invalid_projection_is_not_advertised_or_discovered(profile, monke
     assert loader.list_skills() == ["personal"]
 
 
-@pytest.mark.parametrize("change", ["activation", "unknown-field", "slot-icon", "slot-count", "no-slots",
+@pytest.mark.parametrize("change", ["activation", "unknown-field", "slot-icon", "slot-count", "bad-slots",
                                     "title-control", "long-id", "unknown-type", "other-source",
                                     "qualified-tool", "duplicate-pane"])
 def test_invalid_presentation_metadata_does_not_label_or_disable_stdio(profile, change):
@@ -231,8 +231,8 @@ def test_invalid_presentation_metadata_does_not_label_or_disable_stdio(profile, 
         slot["icon"] = "assets/icon.svg"
     elif change == "slot-count":
         metadata["slots"] = [{**slot, "skill": f"s{i}"} for i in range(33)]
-    elif change == "no-slots":
-        metadata["slots"] = []
+    elif change == "bad-slots":
+        metadata["slots"] = None
     elif change == "title-control":
         slot["title"] = "misleading\nline"
     elif change == "long-id":
@@ -387,6 +387,45 @@ async def test_empty_projection_is_published_and_only_its_stdio_server_reconcile
         # Existing callers without the filter can still reconcile the whole source.
         assert (await mcp_loader.reconcile_mcp_sources("standard-plugin"))["success"]
         assert mcp_loader.get_mcp_tools_for_server("peer")
+    finally:
+        await mcp_loader.cleanup_mcp_connections()
+
+
+@pytest.mark.parametrize("location", ["root", "data", "redirected"])
+async def test_projected_stdio_runs_only_in_the_bound_directory(profile, monkeypatch, location):
+    from box_agent.tools import mcp_loader, mcp_tool_catalog
+
+    home, projection = profile
+    primary = home / "config/mcp.json"
+    write_mcp(primary, {})
+    package, data = home / "root", home / "data"
+    package.mkdir()
+    data.mkdir()
+    cwd = (package if location == "root" else data) / "work"
+    if location == "redirected":
+        try:
+            cwd.symlink_to(home, target_is_directory=True)
+        except OSError:
+            pytest.skip("requires symlinks")
+    else:
+        cwd.mkdir()
+    server = Path(__file__).resolve().parents[1] / "examples/standard-plugins/standard-echo/echo_server.py"
+    launch = ("import os, pathlib, runpy, sys; "
+              "pathlib.Path(os.environ['PLUGIN_DATA'], 'seen').write_text(str(pathlib.Path.cwd())); "
+              "runpy.run_path(sys.argv[1], run_name='__main__')")
+    definition = {"command": sys.executable, "args": ["-c", launch, str(server)], "cwd": str(cwd),
+                  "env": {"PLUGIN_ROOT": str(package), "PLUGIN_DATA": str(data)}}
+    write_mcp(projection / "mcp.json", {"echo": definition})
+    monkeypatch.setattr(mcp_tool_catalog, "_CATALOG", mcp_tool_catalog.MCPToolCatalog())
+    monkeypatch.setattr(mcp_loader, "_cua_service", None)
+    try:
+        await asyncio.wait_for(mcp_loader.load_mcp_tools_async(str(primary)), 10)
+        tools = mcp_loader.get_mcp_tools_for_server("echo")
+        if location == "redirected":
+            assert not tools and not (data / "seen").exists()
+        else:
+            assert tools and (await tools[0].execute(text="working")).success
+            assert Path((data / "seen").read_text()) == cwd
     finally:
         await mcp_loader.cleanup_mcp_connections()
 

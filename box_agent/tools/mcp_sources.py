@@ -50,6 +50,16 @@ class ResolvedMcpServer:
     managed_default: bool = False
     standard_package: dict | None = None
 
+    @property
+    def binds_standard_apps(self) -> bool:
+        # Older hosts published just the activation. This restricts reuse of saved
+        # calls; it does not confer package identity, slots or read-only access.
+        return self.owner == "standard-plugin" or (
+            self.owner == "user" and (self.standard_package is not None or bool(
+                re.fullmatch("raccoon-plugin-" + _UUID4, str(self.config.get(_ACTIVATION_KEY, "")))
+            ))
+        )
+
 
 @dataclass(frozen=True)
 class ResolvedMcpSources:
@@ -59,7 +69,7 @@ class ResolvedMcpSources:
     explicit_disables: frozenset[str] = frozenset()
 
 
-def configured_mcp_sources(primary_path: str) -> tuple[McpConfigSource, ...]:
+def configured_mcp_sources(primary_path: str, *, strict_projection: bool = False) -> tuple[McpConfigSource, ...]:
     """Return source paths in protected-owner precedence order.
 
     Standalone Box-Agent keeps its historical single-file behavior. The Officev3
@@ -77,6 +87,16 @@ def configured_mcp_sources(primary_path: str) -> tuple[McpConfigSource, ...]:
         sources.append(McpConfigSource("connector", Path(connector_path).expanduser()))
     sources.append(McpConfigSource("user", Path(user_path or primary_path).expanduser()))
     projected = standard_plugin_resource("mcp.json")
+    if projected is None and strict_projection and (root := os.environ.get("BOX_AGENT_STANDARD_PLUGIN_ROOT")):
+        # Discovery suppresses stat failures. A missing leaf already returns its
+        # path; only an absent root can also mean an empty projection here.
+        try:
+            Path(root).lstat()
+        except FileNotFoundError:
+            return tuple(sources)
+        except OSError:
+            pass
+        raise ValueError("standard-plugin: unreadable projection")
     if projected is not None and all(s.path.resolve() != projected for s in sources):
         sources.append(McpConfigSource("standard-plugin", projected))
     return tuple(sources)
@@ -89,6 +109,8 @@ def _read_servers(source: McpConfigSource) -> tuple[dict[str, dict], set[str]]:
         return {}, set()
     if not isinstance(payload, dict):
         raise ValueError(f"MCP config must be an object: {source.path}")
+    if source.owner == "standard-plugin" and payload and "mcpServers" not in payload:
+        raise ValueError("Missing standard plugin server map")
     raw_servers = payload.get("mcpServers", {})
     if not isinstance(raw_servers, dict):
         raise ValueError(f"mcpServers must be an object: {source.path}")
@@ -126,7 +148,7 @@ def _copy_servers(raw_servers: object, source_label: str) -> dict[str, dict]:
 def _valid_projected_stdio(name: str, config: dict) -> bool:
     """Accept the host's bound stdio literals, not the user/connector config dialect."""
     if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", name)
-            or config.keys() - {"type", "command", "args", "env", _ACTIVATION_KEY}
+            or config.keys() - {"type", "command", "args", "env", "cwd", _ACTIVATION_KEY}
             or config.get("type", "stdio") != "stdio"):
         return False
     command, args, env = config.get("command"), config.get("args", []), config.get("env", {})
@@ -136,8 +158,40 @@ def _valid_projected_stdio(name: str, config: dict) -> bool:
     if (len(keys) != len(env) or not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) for key in env)
             or any(re.search(r"TOKEN|PASSWORD|SECRET|CREDENTIAL|AUTH|API_?KEY|PRIVATE_?KEY", key) for key in keys)):
         return False
-    return all(isinstance(value, str) and not re.search(r"[\x00-\x1f\ud800-\udfff]", value)
-               for value in (command, *args, *env.values(), config.get(_ACTIVATION_KEY, "")))
+    if not all(isinstance(value, str) and not re.search(r"[\x00-\x1f\ud800-\udfff]", value)
+               for value in (command, *args, *env.values(), config.get(_ACTIVATION_KEY, ""), config.get("cwd", ""))):
+        return False
+    if "cwd" not in config:
+        return True  # Pre-working-directory host projection.
+    cwd = Path(config["cwd"])
+    root, data = Path(env.get("PLUGIN_ROOT", "")), Path(env.get("PLUGIN_DATA", ""))
+    return (root.is_absolute() and root.name == "root" and data == root.with_name("data")
+            and ".." not in cwd.parts and (cwd.is_relative_to(root) or cwd.is_relative_to(data)))
+
+
+def projected_stdio_cwd(definition: ResolvedMcpServer) -> str:
+    """Recheck the host-bound directory at launch, including after a reconnect."""
+    cwd = Path(definition.config["cwd"])
+    if (definition.owner != "standard-plugin" or not _valid_projected_stdio(definition.name, definition.config)
+            or cwd.resolve(strict=True) != cwd or not cwd.is_dir()):
+        raise ValueError("Invalid standard plugin working directory")
+    return str(cwd)
+
+
+def _unsupported_cloud_paths(config: dict) -> bool:
+    """The cloud projection has no executable files or persistent plugin data root."""
+    activation = config.get(_ACTIVATION_KEY)
+    if not isinstance(activation, str) or not re.fullmatch("raccoon-plugin-" + _UUID4, activation):
+        return False
+    # Lab publishes bare interpreter names and fully bound argv/env only. Do not
+    # let a rejected package path fall through to the ordinary user MCP launcher.
+    command = config.get("command")
+    if "cwd" in config or (isinstance(command, str) and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", command)):
+        return True
+    args, env = config.get("args"), config.get("env")
+    return any(isinstance(v, str) and ("${PLUGIN_ROOT}" in v or "${PLUGIN_DATA}" in v)
+               for values in (args if isinstance(args, list) else (), env.values() if isinstance(env, dict) else ())
+               for v in values)
 
 
 def _projected_package(source: McpConfigSource, name: str, config: dict, value: object,
@@ -165,11 +219,20 @@ def _projected_package(source: McpConfigSource, name: str, config: dict, value: 
         root = home / "skills/cloud" / activation
         if root.resolve(strict=True) != root:
             return None
-        if root not in cloud_plans:
-            cloud_plans[root] = {}  # Do not repeatedly scan an invalid activation.
-            cloud_plans[root] = inspect_standard_plugin(root)
-        plan = cloud_plans[root]
-        if any(plan.get(key) != val for key, val in package.items()):
+        plans = cloud_plans.setdefault(root, {})
+
+        def inspect(cloud_activation: str | None = None) -> dict:
+            if cloud_activation not in plans:
+                plans[cloud_activation] = {}  # Do not repeatedly scan an invalid activation.
+                plans[cloud_activation] = inspect_standard_plugin(root, cloud_activation=cloud_activation)
+            return plans[cloud_activation]
+
+        plan = inspect()
+        # Preserve exact matches; only a derived version can change on upload.
+        if (plan.get("version", "").startswith("unversioned-") and package["version"].startswith("unversioned-")
+                and plan["version"] != package["version"]):
+            plan = inspect(activation.removeprefix("raccoon-plugin-"))
+        if any(plan.get(key, [] if key == "slots" else None) != val for key, val in package.items()):
             return None
         declared = plan["mcpServers"].get(name)
         if declared is None:
@@ -249,6 +312,7 @@ def resolve_mcp_sources(
     credential_versions: dict[str | tuple[str, str], int] | None = None,
     reserved_names: set[str] | None = None,
     source_server_overrides: dict[McpOwner, dict[str, dict]] | None = None,
+    *, strict_projection: bool = False,
 ) -> ResolvedMcpSources:
     """Resolve sources without allowing lower-trust entries to shadow protected ones."""
 
@@ -262,11 +326,15 @@ def resolve_mcp_sources(
     for source in sources:
         managed_defaults: set[str] = set()
         if source.owner == "standard-plugin":
-            if source.path != standard_plugin_resource("mcp.json"):
-                continue
             try:
+                if source.path != standard_plugin_resource("mcp.json"):
+                    raise ValueError("Projection path is unavailable")
                 servers, _ = _read_servers(source)
             except (OSError, ValueError, RecursionError):
+                # Discovery can skip this source. A live update must not mistake
+                # a failed read for the empty snapshot returned on FileNotFoundError.
+                if strict_projection:
+                    raise ValueError("standard-plugin: unreadable projection") from None
                 conflicts.append("standard-plugin: unreadable projection")
                 continue
             protected = {n.casefold() for n in (*resolved, *reserved_names, *_PLUGIN_RESERVED_NAMES)}
@@ -284,12 +352,17 @@ def resolve_mcp_sources(
                 explicit_disables.add(name)
             if source.owner == "standard-plugin":
                 if not _valid_projected_stdio(name, config):
+                    if strict_projection:
+                        raise ValueError("standard-plugin: invalid stdio definition")
                     conflicts.append("standard-plugin: invalid stdio definition")
                     continue
                 if name.casefold() in protected:
                     conflicts.append(f"standard-plugin:{name} uses a protected server name")
                     continue
                 protected.add(name.casefold())
+            if source.owner == "user" and _unsupported_cloud_paths(config):
+                conflicts.append("standard-plugin: unsupported cloud paths")
+                continue
             if source.owner == "user" and name in reserved_names:
                 conflicts.append(f"user:{name} uses a protected server name")
                 continue
