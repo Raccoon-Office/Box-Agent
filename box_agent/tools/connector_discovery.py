@@ -29,8 +29,9 @@ PROMPT = (
     "Only users may connect, authorize or select; no setup via other tools."
 )
 RECOMMENDATION_PROMPT = (
-    "For knowledge-base content (知识库, @[整个知识库]), use the built-in library unless an external "
-    "source is specified. Never substitute a connector, even when the library is unbound or empty. "
+    "Respect the user's intended data source (e.g., a built-in knowledge base, configured database, "
+    "or user-provided file). Do not suggest switching to a different source just because the original "
+    "is unavailable or returns no results. "
     "Use the latest host <connector-status>. For missing connectors, setup, recovery or missed cards, "
     "read recommend-connectors with get_skill if available, even if the short Skill catalog omits it. "
     "Discover search_connectors and suggest_connectors with tool_search(tool_names=...) and invoke "
@@ -42,7 +43,8 @@ RECOMMENDATION_PROMPT = (
     "For videos and storyboards, search SEKO Canvas first unless the user chose another route. "
     "If SEKO is unavailable, offer another route. Load HyperFrames only on the chosen local route. "
     "After a skip or timeout, do not repeat that card in the automatic continuation. "
-    "If nothing was selected, suggest fewer connectors in this chat, especially for the same task. "
+    "Only after an explicit skip with no selection, suggest fewer connectors in this chat, especially for the same task. "
+    "A timeout leaves recommendation preferences unchanged. "
     "A new task may still need an external service. Honor requests to pause or resume suggestions. "
     "If the user later asks to see a missed card again, search afresh and submit a new card; "
     "do not reuse an old search_id or treat the earlier skip as a permanent refusal."
