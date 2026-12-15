@@ -24,12 +24,14 @@ from box_agent.tools import mcp_loader
 from box_agent.tools.browser_runtime_scope import (
     BrowserRuntimeCoordinator,
     reset_browser_host_binding,
+    reset_browser_page_identity,
     release_browser_runtime,
     reset_browser_runtime_owner,
     reset_browser_session_key,
     set_browser_runtime_owner,
     set_browser_session_key,
     set_browser_host_binding,
+    set_browser_page_identity,
 )
 from box_agent.tools.mcp_loader import (
     ManagedHttpServerProcess,
@@ -236,14 +238,15 @@ async def test_browser_binding_is_host_owned_transport_metadata(leased, binding)
     assert "trusted-turn" not in result.content
 
 
-@pytest.mark.parametrize("name, marked, always_closed, expected_calls, succeeds", [
-    ("browser_navigate", True, False, 2, True),
-    ("browser_navigate", True, True, 2, False),
-    ("browser_navigate", False, False, 1, False),
-    ("browser_click", True, False, 1, False),
+@pytest.mark.parametrize("name, marked, always_closed, bound, expected_calls, succeeds", [
+    ("browser_navigate", True, False, False, 2, True),
+    ("browser_navigate", True, True, False, 2, False),
+    ("browser_navigate", False, False, False, 1, False),
+    ("browser_navigate", True, False, True, 1, False),
+    ("browser_click", True, False, False, 1, False),
 ])
 async def test_only_undispatched_navigation_may_start_on_a_new_desktop_page(
-    name, marked, always_closed, expected_calls, succeeds,
+    name, marked, always_closed, bound, expected_calls, succeeds,
 ):
     class ClosedPage(_RecordingSession):
         async def call_tool(self, name, arguments):
@@ -260,15 +263,47 @@ async def test_only_undispatched_navigation_may_start_on_a_new_desktop_page(
     async def lease():
         yield session
 
+    identity = {"pageId": "original"} if bound else None
+    page_token = set_browser_page_identity(identity)
     token = set_browser_host_binding("turn")
     try:
         result = await _make_tool(lease, name).execute(url="https://example.test")
     finally:
         reset_browser_host_binding(token)
+        reset_browser_page_identity(page_token)
+    expected_meta = {"box_agent_browser_binding": "turn"}
+    if bound:
+        expected_meta["box_agent_expected_page"] = identity
     assert result.success is succeeds
     assert session.calls == [(name, {
-        "url": "https://example.test", "_meta": {"box_agent_browser_binding": "turn"},
+        "url": "https://example.test", "_meta": expected_meta,
     })] * expected_calls
+
+
+async def test_probe_timeout_reports_no_dispatch_and_keeps_the_same_page():
+    from tests.test_playwright_session_pool import FakeFactory
+
+    factory = FakeFactory()
+    pool = mcp_loader.PlaywrightSessionPool(factory, idle_timeout=0)
+    try:
+        async with pool.lease() as session:
+            pass
+
+        async def slow_ping():
+            raise TimeoutError()
+
+        session.send_ping = slow_ping
+        result = await _make_tool(pool.lease, timeout=60).execute(url="https://example.test")
+        assert not result.success
+        assert "5s" in result.error and "not dispatched" in result.error
+        assert session.calls == [("browser_tabs", {"action": "list"})]
+        async with pool.lease("peer") as peer:
+            assert peer is not session
+        del session.send_ping
+        async with pool.lease() as reused:
+            assert reused is session
+    finally:
+        await pool.close_all(final=True)
 
 
 async def test_browser_binding_is_not_sent_to_other_mcp_servers():
@@ -713,6 +748,35 @@ async def test_derived_sub_agent_keys_get_distinct_server_sessions(monkeypatch):
 
     assert conn.server_process is None
     assert conn.session_pool is None
+
+
+async def test_exit_after_ping_reply_recovers_before_the_first_navigation(monkeypatch):
+    conn = MCPServerConnection(
+        name="playwright", connection_type="stdio_http", command=sys.executable,
+        args=["-c", _FAKE_PLAYWRIGHT_SERVER], connect_timeout=30, execute_timeout=10,
+    )
+    assert await conn.connect()
+    token = set_browser_session_key("during-ping")
+    try:
+        navigate = next(t for t in conn.tools if t.remote_name == "browser_navigate")
+        assert (await navigate.execute(url="https://before/")).success
+        session = await conn.session_pool.resolve()
+        ping = session.send_ping
+        child = conn.server_process.process
+
+        async def exit_after_reply():
+            reply = await ping()
+            child.kill()
+            await child.wait()
+            return reply
+
+        monkeypatch.setattr(session, "send_ping", exit_after_reply)
+        result = await navigate.execute(url="https://after/")
+        assert result.success and "url=https://after/" in result.content, result.error
+        assert conn.server_process.process is not child
+    finally:
+        reset_browser_session_key(token)
+        await conn.disconnect()
 
 
 async def test_parallel_calls_restart_a_dead_owned_process_once_without_sharing_sessions(monkeypatch):

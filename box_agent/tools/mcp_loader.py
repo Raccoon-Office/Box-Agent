@@ -1379,6 +1379,7 @@ class MCPTool(Tool):
                             self._server_name == PLAYWRIGHT_SERVER_NAME
                             and self._remote_name == "browser_navigate"
                             and call_arguments.get("url")
+                            and not (call_arguments.get("_meta") or {}).get("box_agent_expected_page")
                             and getattr(result, "isError", False)
                             and getattr(result, "structuredContent", None) == {"raccoonNavigationNotStarted": True}
                         ):

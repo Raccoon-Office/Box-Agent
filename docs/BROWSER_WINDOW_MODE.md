@@ -151,13 +151,17 @@ window does not inherit them.
 Before dispatch, Box-Agent checks a reused Playwright session. If the server has
 discarded it, Box-Agent creates a fresh session once. If its managed server
 process has exited, the next call starts a replacement shared by isolated
-sessions. A fresh session does not restore page contents or element references.
-Open the intended URL and inspect the page before using page-specific actions.
+sessions, including when the process exits during the connection check.
+A five-second probe timeout alone keeps the session intact and reports that
+the action was not dispatched. A fresh session does not restore page contents
+or element references. Open the intended URL and inspect the page before
+using page-specific actions.
 
 The desktop adapter can report `raccoonNavigationNotStarted` when the previous
 page closed before binding. Only that explicit rejection allows one more
-attempt to open the requested URL. An interrupted click, submission or
-navigation with an unknown outcome is never replayed automatically.
+attempt to open the requested URL, provided the request was not bound to a
+specific page. An interrupted click, submission or navigation with an unknown
+outcome is never replayed automatically.
 
 ## Embedded host ownership
 

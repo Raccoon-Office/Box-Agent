@@ -166,7 +166,8 @@ async def test_repeated_warmup_expiry_stops_before_dispatch_after_one_replacemen
         await pool.close_all(final=True)
 
 
-async def test_detach_during_ping_cannot_reopen_the_revoked_session():
+@pytest.mark.parametrize("ping_error", [None, EndOfStream(), TimeoutError()])
+async def test_detach_during_ping_cannot_reopen_the_revoked_session(ping_error):
     factory = FakeFactory()
     pool = PlaywrightSessionPool(factory, idle_timeout=0)
     try:
@@ -176,7 +177,8 @@ async def test_detach_during_ping_cannot_reopen_the_revoked_session():
         async def detach():
             cleanup = pool.detach("A")
             await cleanup()
-            raise EndOfStream()
+            if ping_error is not None:
+                raise ping_error
 
         original.send_ping = detach
         with pytest.raises(BrowserSessionExpiredError):
