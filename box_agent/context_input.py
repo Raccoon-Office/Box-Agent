@@ -712,12 +712,14 @@ class DefaultContextEngine:
                 if any(record["context"].get("files") for record in pending):
                     provider_messages = list(provider_messages)
 
+                notice_budget = token_limit - total_input_tokens
+
                 def add_notice(target: list[Message], paths: list[str]) -> int:
                     if not paths:
                         return 0
                     notice = _file_change_notice(paths)
                     cost = request_input_tokens([notice], {}, llm=self.llm, calibration=self.token_calibration)
-                    if cost > token_limit - total_input_tokens:
+                    if cost > notice_budget:
                         return 0
                     target.insert(len(target) - len(request_tail), notice)
                     return cost
@@ -726,8 +728,13 @@ class DefaultContextEngine:
 
                 def commit_inputs() -> None:
                     latest = changed_paths()
-                    if latest and not changed:
-                        add_notice(projection.messages, latest)
+                    if latest != changed:
+                        # A different file may have changed (or reverted) since projection.
+                        target = projection.messages
+                        target[:] = [m for m in target if not (
+                            m.source == "runtime" and m.name == "file_change_notice"
+                        )]
+                        add_notice(target, latest)
                     if commit_previous is not None:
                         commit_previous()
                     for record in pending:

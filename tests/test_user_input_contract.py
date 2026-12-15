@@ -896,6 +896,28 @@ def test_compaction_keeps_original_display_history_and_shared_image_blob(tmp_pat
     log.close()
 
 
+def test_dispatch_updates_changed_file_list_without_mutating_input(tmp_path):
+    from box_agent.context_input import DefaultContextEngine
+    from box_agent.tools.engine.preparation import prepare_tools
+
+    first, second = tmp_path / "first.txt", tmp_path / "second.txt"
+    first.write_text("one")
+    second.write_text("two")
+    agent = Agent(llm_client=CaptureLLM(), system_prompt="system", tools=[], workspace_dir=str(tmp_path))
+    agent.add_user_input(UserInput((link(first), link(second)), input_id="two-files"))
+    first.write_text("new")
+    request = DefaultContextEngine().prepare_request(
+        agent.messages, prepared_tools=prepare_tools([]), token_limit=20000,
+    )
+    first.write_text("one")
+    second.write_text("new")
+    request.on_committed()
+    notices = [m.content for m in request.messages if m.name == "file_change_notice"]
+    assert len(notices) == 1
+    assert "second.txt" in notices[0] and "first.txt" not in notices[0]
+    assert not any(m.name == "file_change_notice" for m in agent.messages)
+
+
 def test_provider_retry_keeps_input_version_until_a_valid_response(tmp_path):
     from box_agent.context_input import DefaultContextEngine
     from box_agent.tools.engine.preparation import prepare_tools
