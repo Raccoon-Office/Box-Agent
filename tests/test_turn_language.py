@@ -35,11 +35,12 @@ def test_hint_only_for_non_chinese_and_appended_after_the_request():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("locale,display", [("zh", "Chinese"), ("zh-TW", "Traditional Chinese")])
 @pytest.mark.parametrize("text,hinted", [
     ("Write a short product blurb based on product.md and save it as blurb.md.", True),
     ("根据 product.md 写一段产品介绍，存成 intro.md。", False),
 ])
-async def test_acp_prompt_places_hint_beside_the_user_request(tmp_path, text, hinted):
+async def test_acp_prompt_places_hint_beside_the_user_request(tmp_path, text, hinted, locale, display):
     """Real ACP turn: hint follows the user's words; host's English prefixes do not trigger it."""
     from types import SimpleNamespace
 
@@ -54,10 +55,10 @@ async def test_acp_prompt_places_hint_beside_the_user_request(tmp_path, text, hi
     session = await agent.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
 
     await agent.prompt(**acp_params(SimpleNamespace(sessionId=session.sessionId, prompt=[{"text": text}],
-                                       field_meta={"ui_language": "zh"})))
+                                       field_meta={"ui_language": locale})))
 
     [user_message] = [content for role, content in llm.calls[0] if role == "user" and text in content]
-    assert user_message.startswith("[Host UI language: Chinese.")
+    assert user_message.startswith(f"[Host UI language: {display}.")
     assert user_message.endswith(_EMPTY_CONNECTOR_CONTEXT)
     assert ("[Deliverable language: English." in user_message) is hinted
     if hinted:

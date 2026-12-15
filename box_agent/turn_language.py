@@ -1,4 +1,4 @@
-"""Per-turn deliverable-language hint shared by service and ACP entry points.
+"""Per-turn language hints for replies and deliverables.
 
 The system prompt says deliverables follow the user's language, but evals
 showed a model writing a Chinese blurb for an English request because the
@@ -7,13 +7,29 @@ next to the user's message is applied where the decision is made.
 
 Only non-Chinese requests get a hint: the base prompt is Chinese, so Chinese
 requests already default correctly, and very short messages ("ok", "continue")
-carry no reliable language signal. Reply language is not addressed here; hosts
-own it (ACP ``ui_language``).
+carry no reliable language signal. Hosts specify the reply language separately
+through ACP ``ui_language``.
 """
 
 from __future__ import annotations
 
 import re
+
+_UI_LANGUAGES = {"en": "English", "ja": "Japanese", "zh": "Chinese", "zh-tw": "Traditional Chinese"}
+
+
+def with_ui_language_hint(text: str, language: str | None) -> str:
+    """Use the same host preference on live turns and replay, leaving user input intact."""
+    display = _UI_LANGUAGES.get(language.lower()) if isinstance(language, str) else None
+    if not display:
+        return text
+    return (
+        f"[Host UI language: {display}. Use this language for user-visible "
+        "intermediate summaries, progress updates, and the final response unless the user "
+        "explicitly requests another language.]\n\n"
+        f"{text}"
+    )
+
 
 # About six English words: short continuations ("continue after restart") carry no
 # deliverable and should not gain a hint.
@@ -60,4 +76,4 @@ def with_deliverable_language_hint(text: str) -> str:
     return f"{text.rstrip()}\n\n{hint}" if hint else text
 
 
-__all__ = ["deliverable_language_hint", "request_language", "with_deliverable_language_hint"]
+__all__ = ["deliverable_language_hint", "request_language", "with_deliverable_language_hint", "with_ui_language_hint"]

@@ -12,6 +12,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
 from .session_prompts import DOCUMENT_SELECTION_PROMPT
+from .turn_language import with_ui_language_hint
 
 
 class _Facts(BaseModel):
@@ -201,10 +202,7 @@ def project_user_message(message):
                 "Explain the choice if the user asks; a timeout must not be described as a user click.]\n\n"
                 + text
             )
-    language = {"en": "English", "ja": "Japanese", "zh": "Chinese"}.get(policy.get("ui_language"))
-    if language:
-        text = (f"[Host UI language: {language}. Use this language for user-visible intermediate summaries, "
-                "progress updates, and the final response unless the user explicitly requests another language.]\n\n" + text)
+    text = with_ui_language_hint(text, policy.get("ui_language"))
     if policy.get("turn_hints"):
         text = "\n\n".join([text, *turn_hints(original_request(original, record["context"]))])
     context = record["context"]

@@ -22,7 +22,8 @@ class InputPolicy:
     def reply_for(self, text: str, language: str) -> str | None:
         folded = text.casefold()
         if any(word in folded for word in self.keywords):
-            return self.reply.get(language, self.reply["zh"])
+            locale = language.lower() if isinstance(language, str) else "zh"
+            return self.reply.get(locale, self.reply["zh"])
         return None
 
     def apply_to_continuation(
@@ -53,8 +54,12 @@ def normalize_input_policy(value: object) -> InputPolicy | None:
             or not all(isinstance(reply.get(locale), str) and reply[locale].strip()
                        and len(reply[locale]) <= 4096 for locale in ("zh", "en", "ja"))):
         return None
-    return InputPolicy(tuple(word.strip().casefold() for word in keywords),
-                       {locale: reply[locale].strip() for locale in ("zh", "en", "ja")})
+    replies = {locale: reply[locale].strip() for locale in ("zh", "en", "ja")}
+    # The host sends BCP 47 keys and ACP normalizes the turn language to lowercase.
+    traditional = reply.get("zh-TW", reply.get("zh-tw"))
+    if isinstance(traditional, str) and traditional.strip() and len(traditional) <= 4096:
+        replies["zh-tw"] = traditional.strip()
+    return InputPolicy(tuple(word.strip().casefold() for word in keywords), replies)
 
 
 def record_input_reply(agent: Agent, input_facts: dict, reply: str) -> None:

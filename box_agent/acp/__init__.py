@@ -247,6 +247,7 @@ from box_agent.acp.follow_up_suggestions import (
 )
 from box_agent.llm.lightweight import LightweightPromptError, run_lightweight_prompt
 from box_agent.turn_hints import turn_hints
+from box_agent.turn_language import with_ui_language_hint
 from box_agent.project_context import (
     PROJECT_WORKSPACE_MODE_PROMPT,
     append_prompt_segment,
@@ -4092,14 +4093,7 @@ class BoxACPAgent:
                 f"{user_text}"
             )
         ui_language = _meta_string(prompt_meta, "ui_language", "uiLanguage").lower()
-        if ui_language in {"en", "ja", "zh"}:
-            display_language = {"en": "English", "ja": "Japanese", "zh": "Chinese"}[ui_language]
-            user_text = (
-                f"[Host UI language: {display_language}. Use this language for user-visible "
-                "intermediate summaries, progress updates, and the final response unless the user "
-                "explicitly requests another language.]\n\n"
-                f"{user_text}"
-            )
+        user_text = with_ui_language_hint(user_text, ui_language)
         if hints and not state.utility_session:
             user_text = "\n\n".join([user_text.rstrip(), *hints])
         host_connector_status = None
@@ -6679,6 +6673,7 @@ class BoxACPAgent:
                             title = str((payload.get("plan") or {}).get("title") or "执行方案")
                             if title == "正在制定执行方案":
                                 title = {
+                                    "zh-tw": "正在制定執行計畫",
                                     "en": "Preparing execution plan",
                                     "ja": "実行計画を作成中",
                                 }.get(ui_language, title)

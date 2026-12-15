@@ -8,7 +8,7 @@ def cloud_handoff_instruction(
     user_text: str, workspace: Path, *, ui_language: str = "",
 ) -> str:
     """Expand the user's explicit handoff action before normal persistence."""
-    if ui_language == "zh":
+    if ui_language in {"zh", "zh-tw"}:
         return (
             "请基于当前本地对话，整理一个可独立执行的云端任务。"
             "只返回一个 JSON 对象，且仅包含以下字段："
