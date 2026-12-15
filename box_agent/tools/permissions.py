@@ -28,6 +28,7 @@ import re
 import stat
 import sys
 from collections.abc import Mapping
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -37,6 +38,7 @@ from pydantic import BaseModel
 
 from box_agent.user_paths import state_path
 from box_agent.resource_paths import bundled_resource_dir
+from .attachment_versions import AttachmentVersions
 from .safety import _SED_SUBST_RE as _SAFETY_SED_SUBST_RE
 from .safety import builtin_skill_write_error
 from .shell_inspection import (
@@ -404,9 +406,16 @@ class PermissionEngine:
     def is_attachment_file(self, target: Path) -> bool:
         return bool(self._grant_store and str(target.resolve()) in self._grant_store.attachment_versions.selected)
 
-    def observe_attachment_file(self, target: Path) -> None:
-        if self._grant_store:
-            self._grant_store.attachment_versions.observe(target.resolve())
+    @property
+    def attachment_versions(self) -> AttachmentVersions | None:
+        return self._grant_store.attachment_versions if self._grant_store else None
+
+    def with_attachment_grants(self, grants: GrantStore) -> PermissionEngine:
+        """Use candidate grants for input validation without changing live tools."""
+
+        engine = copy(self)
+        engine._grant_store = grants
+        return engine
 
     def record_attachment_write(self, target: Path, digest: str | None = None) -> None:
         if self._grant_store:
@@ -445,9 +454,6 @@ class PermissionEngine:
             if operation == "write":
                 if error := versions.check_write(resolved):
                     return PermissionDecision(allowed=False, reason=error)
-            # Python records versions at the actual kernel open, not during preflight.
-            elif tool_name not in {"input_resource", "execute_code"} and self._grant_store.has_attachment_file_grant(resolved):
-                versions.observe(resolved)
 
         if operation == "write" and self._builtin_skills_dir:
             if error := builtin_skill_write_error(resolved, self._builtin_skills_dir):
@@ -658,7 +664,6 @@ class GrantStore:
         self._prompt_dirs: set[Path] = set()
         self._prompt_denials: set[Path] = set()
         self._attachment_files: frozenset[str] = frozenset()
-        from .attachment_versions import AttachmentVersions
         self.attachment_versions = AttachmentVersions()
 
     # ── capability-style grants ──
@@ -678,6 +683,18 @@ class GrantStore:
             self._session_grants.add(key)
         else:
             self._prompt_grants.add(key)
+
+    def preview_attachment_files(self, paths: object) -> GrantStore:
+        """Share existing directory policy but isolate the candidate file snapshot."""
+
+        preview = copy(self)
+        preview.attachment_versions = AttachmentVersions()
+        preview.replace_attachment_files(paths)
+        return preview
+
+    def accept_attachment_files(self, preview: GrantStore) -> None:
+        self._attachment_files = preview._attachment_files
+        self.attachment_versions.replace(self._attachment_files)
 
     def replace_attachment_files(self, paths: object) -> None:
         """Trusted host snapshot of exact session-owned attachments, never directories."""

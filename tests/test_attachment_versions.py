@@ -238,3 +238,47 @@ async def test_append_original_rechecks_after_checkpoint(original, monkeypatch):
     assert not result.success
     assert 'ATTACHMENT_EXTERNAL_CHANGED' in result.error
     assert target.read_text() == 'external during append'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unrestricted", [False, True])
+@pytest.mark.parametrize("operation", ["metadata", "failed_read", "empty_page"])
+async def test_non_content_reads_preserve_external_change(original, unrestricted, operation):
+    target, grants, _, options = original
+    if unrestricted:
+        options = dict(workspace_dir=options["workspace_dir"], allow_full_access=True)
+    reader, shell, writer = ReadTool(**options), BashTool(**options), WriteTool(**options)
+    for tool in (reader, shell, writer):
+        tool._attachment_versions = grants.attachment_versions
+    assert (await reader.execute(str(target))).success
+    target.write_text("user edit")
+    if operation == "metadata":
+        assert (await shell.execute(command=f'ls "{target}"')).success
+    elif operation == "failed_read":
+        assert not (await reader.execute(str(target), byte_offset=-1)).success
+    else:
+        assert (await reader.execute(str(target), offset=100)).success
+    result = await writer.execute(path=str(target), content="stale edit")
+    assert not result.success and "ATTACHMENT_EXTERNAL_CHANGED" in result.error
+    assert target.read_text() == "user edit"
+    assert (await reader.execute(str(target), byte_offset=0)).success
+    assert (await writer.execute(path=str(target), content="fresh edit")).success
+
+
+@pytest.mark.asyncio
+async def test_byte_read_does_not_accept_edit_after_fragment_was_read(original, monkeypatch):
+    target, _, _, options = original
+    reader = ReadTool(**options)
+    read_fragment = reader._read_fragment_result
+
+    def change_after_read(*args):
+        result = read_fragment(*args)
+        target.write_text("external edit during read")
+        return result
+
+    monkeypatch.setattr(reader, "_read_fragment_result", change_after_read)
+    result = await reader.execute(str(target), byte_offset=0)
+    assert result.success and "before" in result.content
+    write = await WriteTool(**options).execute(path=str(target), content="stale")
+    assert not write.success and "ATTACHMENT_READ_REQUIRED" in write.error
+    assert target.read_text() == "external edit during read"

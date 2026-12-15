@@ -1990,6 +1990,9 @@ class TestAttachmentFileGrants:
         engine = PermissionEngine(policy, ws, grant_store=store)
         store.replace_attachment_files([str(selected)])
         store.clear_prompt_grants()
+        assert engine.check(FILESYSTEM_READ, {"path": str(selected)}).allowed
+        assert not engine.check(FILESYSTEM_WRITE, {"path": str(selected)}).allowed
+        store.attachment_versions.observe(selected)
         for capability in (FILESYSTEM_READ, FILESYSTEM_WRITE):
             assert engine.check(capability, {"path": str(selected)}).allowed
             for other in (sibling, tmp_path, tmp_path / "new.txt"):
@@ -2065,6 +2068,7 @@ class TestAttachmentFileGrants:
         from box_agent.tools import attachment_versions
         monkeypatch.setattr(attachment_versions, "file_version", lambda target: (1, 1, str(target)))
         store.replace_attachment_files([selected])
+        store.attachment_versions.observe(WindowsFile(selected))
         for capability in (FILESYSTEM_READ, FILESYSTEM_WRITE):
             assert engine.check(capability, {"path": selected}).allowed
             assert engine.check(capability, {"path": r"d:/Sensitive/REPORT.TXT"}).allowed

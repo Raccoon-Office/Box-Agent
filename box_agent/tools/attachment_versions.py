@@ -84,7 +84,6 @@ def guard_unrestricted_tool(tool, target: Path, *, write: bool) -> str | None:
     target = target.resolve()
     if write:
         return versions.check_write(target)
-    versions.observe(target)
     return None
 
 

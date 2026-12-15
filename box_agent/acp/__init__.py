@@ -1471,6 +1471,17 @@ def _restored_user_source_text(store: SessionLog, stop: Event | None = None) -> 
     return source
 
 
+def _preview_input_grants(
+    state: SessionState, meta: dict,
+) -> tuple[PermissionEngine | None, GrantStore | None]:
+    """Validate links against the proposed snapshot before accepting an input."""
+    engine = state.permission_engine
+    if "attachment_file_grants" not in meta or not state.grant_store:
+        return engine, None
+    preview = state.grant_store.preview_attachment_files(meta["attachment_file_grants"])
+    return engine.with_attachment_grants(preview) if engine else None, preview
+
+
 class BoxACPAgent:
     """Minimal ACP adapter wrapping the existing Agent runtime."""
 
@@ -3730,10 +3741,9 @@ class BoxACPAgent:
             original_request(input_value.user_text, context),
             _meta_string(meta, "ui_language", "uiLanguage").lower(),
         ) if self._input_policy is not None and not state.utility_session else None)
-        if "attachment_file_grants" in meta and state.grant_store:
-            state.grant_store.replace_attachment_files(meta["attachment_file_grants"])
+        input_engine, preview = _preview_input_grants(state, meta)
         prepared_input, _ = prepare_user_input(
-            input_value, state.agent.workspace_dir, state.permission_engine, local_reply=policy_reply,
+            input_value, state.agent.workspace_dir, input_engine, local_reply=policy_reply,
             allow_full_access=getattr(state.agent, "_input_allow_full_access", False),
         )
         context = prepared_input["context"]
@@ -3801,6 +3811,8 @@ class BoxACPAgent:
                         log_store.append("input/context", {"turn_id": turn_id, **context}, ignorable=True)
 
                 await run_session_write(log_store, bind_input)
+            if preview is not None:
+                state.grant_store.accept_attachment_files(preview)
             # Routing, memory refresh and final QA handoff run outside the
             # main model iterator. Their tasks inherit this prompt's writer.
             turn_id = turn_id or f"{session_id}-turn-{state.turn_counter + 1}"
@@ -5252,16 +5264,20 @@ class BoxACPAgent:
                 if not isinstance(blocks, list) or (structured and "resources" in params):
                     raise ValueError("INVALID_INPUT_BLOCKS")
                 host_meta = params.get("_meta") or {}
-                if "attachment_file_grants" in host_meta and state.grant_store:
-                    state.grant_store.replace_attachment_files(host_meta["attachment_file_grants"])
+                input_engine, preview = _preview_input_grants(state, host_meta)
                 value = UserInput(tuple(blocks), params.get("_meta") or {}, injection_id)
                 local_reply = (self._input_policy.reply_for(
                     original_request(value.user_text, value.context),
                     _meta_string(params.get("_meta") or {}, "ui_language", "uiLanguage").lower(),
                 ) if self._input_policy is not None and not state.utility_session else None)
                 from box_agent.injections import submit_user_input
-                return submit_user_input(value, agent=state.agent, queue=state.inject_queue,
-                                         active=state.turn_active, local_reply=local_reply)
+                receipt = submit_user_input(
+                    value, agent=state.agent, queue=state.inject_queue,
+                    active=state.turn_active, local_reply=local_reply, permission_engine=input_engine,
+                )
+                if preview is not None and not receipt.get("deduplicated"):
+                    state.grant_store.accept_attachment_files(preview)
+                return receipt
             except (ValueError, TypeError) as exc:
                 return {"error": str(exc), "injectionId": injection_id}
         if method == "cancel_inject":
