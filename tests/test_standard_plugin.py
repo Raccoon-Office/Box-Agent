@@ -84,7 +84,7 @@ def test_compatible_manifest_projects_resources_relative_to_package(tmp_path, so
     if source == "inline":
         manifest["mcpServers"] = servers
     else:
-        path = "mcp_config.json" if source == "default" else "config/servers.json"
+        path = ".mcp.json" if source == "default" else "config/servers.json"
         if source == "explicit":
             (root / "config").mkdir()
             manifest["mcpServers"] = "./" + path

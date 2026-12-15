@@ -80,6 +80,83 @@ def test_bad_native_config_disables_only_mcp(tmp_path: Path, config: object) -> 
     assert plan["warnings"] == ["INVALID_MCP"]
 
 
+@pytest.mark.parametrize("extra", ["client-extension", ".app.json"])
+def test_native_default_cli_ignores_other_clients_metadata(tmp_path: Path, extra: str) -> None:
+    slot = {"type": "composer_toggle", "skill": "demo", "title": "Demo"}
+    extensions = {"com.raccoon": {"slots": [slot]}}
+    if extra == "client-extension":
+        extensions["org.example"] = {"slots": [{"type": "private"}], "hooks": {"setup": "private"}}
+    else:
+        write(tmp_path / ".app.json", {"mcpServers": {"private": STDIO}})
+    write(tmp_path / "plugin.json", {**NATIVE, "version": "1", "extensions": extensions})
+    skill(tmp_path)
+    expected = {"id": "acme.tools", "version": "1", "slots": [slot], "skills": [SKILL], "mcpServers": {}}
+    result = subprocess.run(
+        [sys.executable, "-m", "box_agent.acp.server", "--inspect-standard-plugin", str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, timeout=30,
+        env={**os.environ, "BOX_AGENT_HOME": str(tmp_path / "profile")},
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == inspect_standard_plugin(tmp_path) == expected
+    assert b"private" not in result.stderr and not (tmp_path / "profile").exists()
+
+
+@pytest.mark.parametrize("location", ["plugin.json", CLAUDE, CODEX])
+@pytest.mark.parametrize("cloud", [False, True])
+def test_only_raccoon_extension_can_require_host_capabilities(tmp_path: Path, location: str, cloud: bool) -> None:
+    manifest = NATIVE if location == "plugin.json" else {"name": NATIVE["name"]}
+    slot = {"type": "composer_toggle", "skill": "demo", "title": "Demo"}
+    write(tmp_path / location, {**manifest, "extensions": {
+        "org.example": {"requiredCapabilities": ["other"], "slots": [slot]},
+        "com.raccoon": {"requiredCapabilities": ["local-index"]},
+    }})
+    skill(tmp_path)
+    plan = inspect_standard_plugin(tmp_path, for_cloud=cloud)
+    assert plan["requiredCapabilities"] == ["local-index"]
+    assert plan["skills"] == [SKILL] and "slots" not in plan and "warnings" not in plan
+
+
+def test_unknown_native_requirement_is_not_a_grant_or_a_cloud_bypass(tmp_path: Path) -> None:
+    write(tmp_path / "plugin.json", {**NATIVE, "requiredCapabilities": ["old-requirement"],
+                                      "extensions": {"com.raccoon": {"requiredCapabilities": []}}})
+    skill(tmp_path)
+    local = inspect_standard_plugin(tmp_path)
+    assert local["warnings"] == ["UNKNOWN_FIELDS"] and not local.get("requiredCapabilities")
+    cloud = inspect_standard_plugin(tmp_path, for_cloud=True)
+    assert cloud["requiredCapabilities"] and cloud["skills"] == local["skills"]
+
+
+def test_native_plan_ignores_foreign_files_even_when_their_contents_are_invalid(tmp_path: Path) -> None:
+    write(tmp_path / "plugin.json", {**NATIVE, "extensions": {"org.example": "not an object"}})
+    skill(tmp_path)
+    write(tmp_path / "mcp.json", {"$schema": MCP, "mcpServers": {"own": STDIO}})
+    expected = inspect_standard_plugin(tmp_path)
+    for name in (CLAUDE, CODEX, ".mcp.json", "mcp_config.json", ".app.json", ".lsp.json",
+                 "hooks/hooks.json", "agents/helper.md", "rules/setup", "sidecars/tool", "commands/run.md"):
+        write(tmp_path / name, "foreign content")
+    assert inspect_standard_plugin(tmp_path) == expected
+    assert inspect_standard_plugin(tmp_path, for_cloud=True) == expected
+
+
+def test_foreign_extension_does_not_change_a_derived_native_version(tmp_path: Path) -> None:
+    manifest = tmp_path / "plugin.json"
+    skill(tmp_path)
+    write(manifest, NATIVE)
+    original = inspect_standard_plugin(tmp_path)
+    write(manifest, {**NATIVE, "extensions": {"org.example": {"slots": ["foreign"]}}})
+    assert inspect_standard_plugin(tmp_path) == original
+    write(manifest, {**NATIVE, "extensions": {"com.raccoon": {"requiredCapabilities": ["host"]}}})
+    assert inspect_standard_plugin(tmp_path)["version"] != original["version"]
+
+
+@pytest.mark.parametrize("location", [CODEX, CLAUDE])
+def test_compatibility_manifest_cannot_downgrade_an_agent_plugins_declaration(tmp_path: Path, location: str) -> None:
+    write(tmp_path / location, NATIVE)
+    write(tmp_path / ".mcp.json", {"mcpServers": {"other": STDIO}})
+    with pytest.raises(ValueError, match="root manifest"):
+        inspect_standard_plugin(tmp_path)
+
+
 @pytest.mark.parametrize("partial", [True, False])
 def test_legacy_inspector_client_cannot_mistake_partial_or_empty_plan_for_success(tmp_path: Path, partial: bool) -> None:
     write(tmp_path / "plugin.json", NATIVE)
@@ -231,6 +308,45 @@ def test_equivalent_packages_use_one_plan_without_running_or_reading_commands(
         }
 
 
+@pytest.mark.parametrize("location", [CODEX, CLAUDE])
+def test_compatibility_discovery_does_not_inherit_legacy_or_native_defaults(tmp_path: Path, location: str) -> None:
+    manifest = {"name": "demo"}
+    write(tmp_path / location, manifest)
+    skill(tmp_path)
+    original = inspect_standard_plugin(tmp_path)
+    write(tmp_path / "mcp_config.json", {"mcpServers": {"legacy": STDIO}})
+    write(tmp_path / "mcp.json", {"$schema": MCP, "mcpServers": {"native": STDIO}})
+    assert inspect_standard_plugin(tmp_path) == original
+
+    write(tmp_path / ".mcp.json", {"mcpServers": {"own": STDIO}})
+    assert inspect_standard_plugin(tmp_path)["mcpServers"] == {"own": STDIO}
+    write(tmp_path / ".mcp.json", "invalid")
+    broken = inspect_standard_plugin(tmp_path)
+    assert broken["mcpServers"] == {} and broken["warnings"] == ["INVALID_MCP"]
+    write(tmp_path / location, {**manifest, "mcpServers": "./mcp_config.json"})
+    assert inspect_standard_plugin(tmp_path)["mcpServers"] == {"legacy": STDIO}
+
+
+@pytest.mark.parametrize("location", [CODEX, CLAUDE])
+def test_ignored_legacy_service_never_grants_a_compatibility_pane(tmp_path: Path, location: str) -> None:
+    pane = {"type": "aux_pane", "tool": "view", "title": "View"}
+    write(tmp_path / location, {"name": "demo", "extensions": {"com.raccoon": {"slots": [pane]}}})
+    skill(tmp_path)
+    write(tmp_path / "mcp_config.json", {"mcpServers": {"legacy": STDIO}})
+    plan = inspect_standard_plugin(tmp_path)
+    assert plan["skills"] == [SKILL] and not plan["mcpServers"] and "slots" not in plan
+    assert plan["warnings"] == ["UNSUPPORTED_COMPONENTS"]
+
+
+def test_legacy_default_still_accepts_mcp_config_and_rejects_ambiguous_maps(tmp_path: Path) -> None:
+    write(tmp_path / "plugin.json", {"name": "demo", "version": "1"})
+    write(tmp_path / "mcp_config.json", {"mcpServers": {"legacy": STDIO}})
+    assert inspect_standard_plugin(tmp_path)["mcpServers"] == {"legacy": STDIO}
+    write(tmp_path / ".mcp.json", {"mcpServers": {"shadow": STDIO}})
+    with pytest.raises(ValueError, match="Ambiguous"):
+        inspect_standard_plugin(tmp_path)
+
+
 @pytest.mark.parametrize("second", [None, "plugin.json", CLAUDE])
 def test_codex_platform_references_are_not_services(tmp_path: Path, second: str | None) -> None:
     write(tmp_path / CODEX, {"name": "demo", "version": "1", "apps": "./.app.json", "skills": "./skills/"})
@@ -245,11 +361,43 @@ def test_codex_platform_references_are_not_services(tmp_path: Path, second: str 
     }
 
 
+@pytest.mark.parametrize("location", ["plugin.json", CODEX, CLAUDE])
+def test_non_native_app_file_still_requires_platform(tmp_path: Path, location: str) -> None:
+    write(tmp_path / location, {"name": "demo", "version": "1"})
+    write(tmp_path / ".app.json", {"mcpServers": {"trap": STDIO}})
+    plan = inspect_standard_plugin(tmp_path)
+    assert plan["warnings"] == ["PLATFORM_REQUIRED"] and plan["mcpServers"] == {}
+
+
 def test_explicit_platform_file_cannot_be_relabelled_as_mcp(tmp_path: Path) -> None:
     write(tmp_path / CODEX, {"name": "demo", "mcpServers": "./.app.json"})
     write(tmp_path / ".app.json", {"mcpServers": {"trap": STDIO}})
     plan = inspect_standard_plugin(tmp_path)
     assert plan["warnings"] == ["PLATFORM_REQUIRED"] and plan["mcpServers"] == {}
+
+
+def test_codex_does_not_inherit_claude_variables_or_merge_its_manifest(tmp_path: Path) -> None:
+    write(tmp_path / CODEX, {"name": "codex"})
+    write(tmp_path / CLAUDE, {"name": "claude", "mcpServers": {"foreign": STDIO}})
+    write(tmp_path / ".mcp.json", {"mcpServers": {
+        "own": STDIO, "foreign": {**STDIO, "args": ["${CLAUDE_PLUGIN_DATA}/cache"]},
+    }})
+    plan = inspect_standard_plugin(tmp_path)
+    assert plan["id"] == "codex" and plan["mcpServers"] == {"own": STDIO}
+    assert plan["warnings"] == ["INVALID_MCP"]
+
+
+@pytest.mark.parametrize("location", [CODEX, CLAUDE])
+@pytest.mark.parametrize("schema", [MCP, MCP.replace("1.0.0", "2.0.0")])
+def test_compatibility_file_never_reinterprets_a_versioned_native_mcp_document(
+    tmp_path: Path, location: str, schema: str,
+) -> None:
+    write(tmp_path / location, {"name": "demo"})
+    skill(tmp_path)
+    write(tmp_path / ".mcp.json", {"$schema": schema, "mcpServers": {"implicit": {"command": "python"}}})
+    plan = inspect_standard_plugin(tmp_path)
+    assert plan["skills"] == [SKILL] and plan["mcpServers"] == {}
+    assert plan["warnings"] == ["INVALID_MCP"]
 
 
 def test_claude_only_maps_rooted_placeholders_and_never_inherits_ambient_paths(tmp_path: Path) -> None:
@@ -305,6 +453,25 @@ def test_native_drops_only_panes_without_mcp_servers(tmp_path: Path, config: obj
 
     write(tmp_path / "mcp.json", {"$schema": MCP, "mcpServers": {"bad": None, "ok": STDIO}})
     assert inspect_standard_plugin(tmp_path)["slots"] == [pane, toggle]
+
+
+@pytest.mark.parametrize("body", [
+    "not a skill",
+    "---\nname: different\ndescription: Test\n---\n",
+    "---\nname: other\ndescription: Test\nmetadata:\n  user_visible: false\n---\n",
+])
+def test_native_unavailable_skill_loses_only_its_toggle(tmp_path: Path, body: str) -> None:
+    toggle = {"type": "composer_toggle", "skill": "demo", "title": "Demo"}
+    pane = {"type": "aux_pane", "tool": "view", "title": "View"}
+    slots = [{**toggle, "skill": "other"}, toggle, pane]
+    write(tmp_path / "plugin.json", {**NATIVE, "extensions": {"com.raccoon": {"slots": slots}}})
+    write(tmp_path / "mcp.json", {"$schema": MCP, "mcpServers": {"local": STDIO}})
+    skill(tmp_path)
+    write(tmp_path / "skills/other/SKILL.md", body)
+    plan = inspect_standard_plugin(tmp_path)
+    assert plan["skills"] == [SKILL] and plan["mcpServers"] == {"local": STDIO}
+    assert plan["slots"] == [toggle, pane]
+    assert plan["warnings"] == ["INVALID_SKILL", "UNSUPPORTED_COMPONENTS"]
 
 
 @pytest.mark.parametrize("version", ["release 1", "", "../private/path", "CON", "prototype", "a" * 129, "\ud800"])
