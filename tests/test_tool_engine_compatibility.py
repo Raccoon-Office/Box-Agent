@@ -505,6 +505,26 @@ def _assert_schema_contract(tools, profile):
                 "next_byte_offset as byte_offset with the same path to read toward EOF. "
                 "Do not reserialize query data as the original text. "
             ))
+        if tool.name in {"read_file", "edit_file"}:
+            entry["schema"]["input_schema"]["properties"]["encoding"] = {
+                "type": "string", "enum": ["auto", "gbk"], "default": "auto",
+                "description": "Use gbk only for known GBK files when automatic detection is ambiguous.",
+            }
+        if tool.name == "edit_file":
+            entry["schema"]["description"] = (
+                "Replace non-empty old_str exactly once. Include context to make it unique, "
+                "or set replace_all=true only when all occurrences should change. "
+                "You must read the file first before editing. Preserve exact indentation from the source."
+            )
+            properties = entry["schema"]["input_schema"]["properties"]
+            properties["old_str"].update({
+                "minLength": 1,
+                "description": "Exact text to replace, unique unless replace_all is true",
+            })
+            properties["replace_all"] = {
+                "type": "boolean", "default": False,
+                "description": "Replace every non-overlapping occurrence.",
+            }
         if tool.name == "read_file":
             anchor = "Read a text file with line numbers and bounded pagination. "
             assert entry["schema"]["description"].count(anchor) == 1
