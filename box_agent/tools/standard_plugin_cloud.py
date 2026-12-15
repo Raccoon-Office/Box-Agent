@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator, Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import hashlib
 import os
@@ -16,6 +18,12 @@ from box_agent.plugins.standard_package import inspect_standard_plugin
 
 if TYPE_CHECKING:
     from .mcp_sources import ResolvedMcpServer
+
+
+# A stalled volume must not consume prompt workers. A running copy retains its
+# worker through the source recheck even if the caller has already timed out.
+_launch_workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="cloud-launch")
+_cleanup_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cloud-cleanup")
 
 
 def cloud_layout(user: Path, system: Path) -> Path:
@@ -159,12 +167,12 @@ def _launch_spec(definition: ResolvedMcpServer, root: Path) -> dict:
     activation = cloud["activation"]
     source = home / "skills/cloud" / f"raccoon-plugin-{activation}"
     skills = _snapshot(source, root, activation, cloud["digest"])
-    plan = inspect_standard_plugin(root, for_cloud_launch=True)
+    plan = inspect_standard_plugin(root, for_cloud=True)
     if (plan["version"].startswith("unversioned-") and package["version"].startswith("unversioned-")
             and plan["version"] != package["version"]):
-        plan = inspect_standard_plugin(root, cloud_activation=activation, for_cloud_launch=True)
+        plan = inspect_standard_plugin(root, cloud_activation=activation, for_cloud=True)
     server = plan["mcpServers"].get(definition.name)
-    if (not server
+    if (not server or plan.get("requiredCapabilities")
             or any(plan.get(k, []) != value for k, value in package.items())
             or skills != {s["path"] + "/SKILL.md" for s in plan["skills"]}
             or any(k.upper() == "PATH" for k in server.get("env", {}))):
@@ -181,10 +189,23 @@ def _launch_spec(definition: ResolvedMcpServer, root: Path) -> dict:
 
     def bind(value: str) -> str:
         # ROOT contains only copied regular files; DATA can contain links from a prior run.
-        for tail in re.findall(r"\$\{PLUGIN_DATA\}/([^$|:;,]*)", value):
+        prefix, token, tail = value.partition("${PLUGIN_DATA}/")
+        if token:
+            # Commas and semicolons are legal in a standalone filename. Never guess
+            # where an embedded path ends when it could instead be a list/template.
+            if "$" in tail or (prefix and re.search(r"[|:;,]", tail)):
+                raise ValueError("Ambiguous cloud data path")
             child = data / tail
-            if (not child.is_relative_to(data) or ".." in child.parts or child.resolve() != child):
+            if not child.is_relative_to(data) or ".." in child.parts:
                 raise ValueError("Invalid cloud data path")
+            current = data
+            for part in child.relative_to(data).parts:
+                current = current / part
+                try:
+                    if stat.S_ISLNK(current.lstat().st_mode):
+                        raise ValueError("Invalid cloud data path")
+                except FileNotFoundError:
+                    break
         return re.sub(r"\$\{(PLUGIN_ROOT|PLUGIN_DATA)\}", lambda m: variables[m[1]], value)
 
     cwd = Path(bind(server.get("cwd", "${PLUGIN_ROOT}")))
@@ -207,31 +228,35 @@ def _launch_spec(definition: ResolvedMcpServer, root: Path) -> dict:
     }
 
 
-def _prepare(definition: ResolvedMcpServer) -> tuple[tempfile.TemporaryDirectory, dict]:
+def _prepare(definition: ResolvedMcpServer, still_published: Callable[[], bool]) -> tuple[tempfile.TemporaryDirectory, dict]:
     directory = tempfile.TemporaryDirectory(prefix="box-cloud-plugin-")
     try:
-        return directory, _launch_spec(definition, _snapshot_root(directory.name))
+        spec = _launch_spec(definition, _snapshot_root(directory.name))
+        if not still_published():
+            raise ValueError("Cloud plugin activation changed before launch")
+        return directory, spec
     except BaseException:
         directory.cleanup()
         raise
 
 
 @asynccontextmanager
-async def cloud_stdio(definition: ResolvedMcpServer):
+async def cloud_stdio(definition: ResolvedMcpServer, still_published: Callable[[], bool]) -> AsyncIterator[dict]:
     """Own the copy until stdio closes, including cancellation during an off-loop copy."""
-    loop = asyncio.get_running_loop()
-    pending = loop.run_in_executor(None, _prepare, definition)
+    pending = _launch_workers.submit(_prepare, definition, still_published)
     try:
-        directory, spec = await asyncio.shield(pending)
+        directory, spec = await asyncio.wrap_future(pending)
     except asyncio.CancelledError:
-        # Cancellation cannot stop an in-flight filesystem operation. Never race its writer.
-        def discard(done: asyncio.Future) -> None:
+        # Drop queued copies. A running writer owns cleanup until it finishes,
+        # even if the caller's event loop has already closed.
+        def discard(done: Future) -> None:
             if not done.cancelled() and done.exception() is None:
-                loop.run_in_executor(None, done.result()[0].cleanup)
+                _cleanup_worker.submit(done.result()[0].cleanup)
 
-        pending.add_done_callback(discard)
+        if not pending.cancel():
+            pending.add_done_callback(discard)
         raise
     try:
         yield spec
     finally:
-        await asyncio.to_thread(directory.cleanup)
+        await asyncio.shield(asyncio.get_running_loop().run_in_executor(_cleanup_worker, directory.cleanup))

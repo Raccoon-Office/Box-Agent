@@ -39,11 +39,14 @@ of every commit.
   excluded from derived versions only for the corresponding verified activation.
 - Ticket 20 A10 extends the cloud path only. [Cloud projection v1](../integration/acp-sdk-0.12.md#云端标准插件-v1)
   uses the existing user resource channel, an inert command on the wire, a verified
-  package snapshot and installation-scoped data. Capability discovery does not grant
-  execution. Deploy the Agent before enabling this path in the desktop host. Before
+  package snapshot and installation-scoped data. Cloud inspection requires the paired
+  `--with-diagnostics --for-cloud` flags so native requirements reach admission checks.
+  Capability discovery does not grant execution. Deploy the Agent before enabling
+  this path in the desktop host. Before
   rolling either side back, withdraw these activations with the matching host and
-  confirm runtime removal; keep their data. The paired Linux test simulates file
-  publication, not a deployed mount, resource refresh or production permissions.
+  confirm runtime removal; keep their data. See `tests/test_standard_plugin_cloud.py`
+  for launch and reconnect checks. The paired Linux test simulates file publication,
+  not a deployed mount, resource refresh or production permissions.
 - [Live updates](../integration/acp-sdk-0.12.md#标准插件运行时更新) protect admitted
   calls and reject stale writes. `busy` can accompany partial success; observe the
   actual resources before retrying. A failed read is not an empty source.
@@ -495,6 +498,7 @@ decision, read those entries together.
 
 | Area | Affected paths or keywords | Current effective decision | Relationship | Details |
 | --- | --- | --- | --- | --- |
+| Cloud standard plugins v1 | `standard_plugin_cloud.py`, `standardPluginCloud`, `standardCloudFailure` | Launch from a verified copy; match the activation before reporting readiness or failure. | Extends user resources; paired rollout and withdrawal required. | [Cloud projection v1](../integration/acp-sdk-0.12.md#云端标准插件-v1), [rollout](#standard-plugin-import-and-live-updates) |
 | Standard plugin Apps | `aux_pane`, `preferredDisplayMode`, `mcp_apps.py` | Preserve the optional panel hint per saved call; never infer access. | Extends composer projection; requires paired host support. | [App panels](#standard-plugin-app-panels) |
 | Windows ACP console interrupts | `run_acp_server`, `bash_tool.py`, `jupyter_tool.py` | Pipe-hosted Windows ACP ignores console Ctrl+C/Break via Win32 `SetConsoleCtrlHandler` + `SIG_IGN`; shell and kernel children get their own hidden console (`CREATE_NO_WINDOW`). | Runtime-only; no host contract change. | [Console interrupts](#windows-acp-console-interrupts) |
 | Session reasoning and hosted thinking | `llm/reasoning.py`, `model_profiles.py`, `reasoning_effort`, `raccoon_thinking_level`, `raccoonThinkingModels` | PR #257 adds isolated native effort and capability-gated hosted preferences; utilities retain disabled policy and unmanaged entries retain native routing. | Companion record precedes implementation; coordinates host/backend/runtime adoption and rollback, without changing existing data. | [PR #257 contract and rollout](#five-level-session-reasoning-and-unified-hosted-thinking-pr-257) |
