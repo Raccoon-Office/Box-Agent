@@ -194,6 +194,8 @@ class ToolInvocationContext:
     browser_qa_budget: ToolBudgetState | None = None
     execution_review: ExecutionReview | None = None
     interruption_receipt: ToolInterruptionReceipt | None = None
+    # Shared only by calls issued together, before the model can observe results.
+    batch_token: object | None = None
 
 
 class Tool:

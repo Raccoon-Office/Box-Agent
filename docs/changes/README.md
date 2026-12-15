@@ -6,6 +6,27 @@ must compare with the current target branch: compatibility, migration,
 security, release, rollback, and follow-up constraints. It is not a changelog
 of every commit.
 
+## 2026-12-15 — Recoverable write_file chunk conflicts
+
+- A conflicting retry of an accepted, uncommitted chunk fails with
+  `WRITE_FILE_CHUNK_CONFLICT`. Later appends to that path fail with
+  `WRITE_FILE_PRIOR_CHUNK_CONFLICT` even in subsequent responses. In a later
+  response, resend the original bytes at `replay_chunk_index` with `final=false`.
+  Each matching replay clears only that index without appending data. Once
+  all conflicts are resolved, resume at `next_chunk_index`. If the original
+  content is unknown or the draft changed, cancel the pending write with
+  `content=""` and `cancel=true` before starting over. The existing target
+  remains intact until commit.
+- This supersedes the active-write restart behavior recorded below. Committed
+  final-chunk replay checks and terminal errors still apply. Closing the turn
+  discards unfinished writes. No on-disk migration is needed.
+- To verify a report, find the affected turn in the private
+  `log/sessions/*.jsonl` trace. Match `tool.request` and `tool.response` by
+  `tool_call_id`, then follow the same path within that turn. A conflict used
+  to return `discarded` with `restart_required=true`. It now reports
+  `active` with the retained index. Only a successful `committed` result
+  confirms the target was written. Avoid sharing file bodies or raw traces.
+
 ## 2026-11-30 — JSONL tool schema compatibility
 
 - Remove the prefix-only `^/` pattern from `query_jsonl.fields` in the model-facing

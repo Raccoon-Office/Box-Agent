@@ -488,3 +488,25 @@ async def test_agent_reports_reference_size_preserves_sources_and_can_clear(
     assert agent.skill_runtime.state.reads == {}
     assert agent.skill_runtime.state.selected == ()
     assert agent.active_skill_diagnostics()["names"] == ()
+
+
+@pytest.mark.asyncio
+async def test_closing_stream_after_chunk_conflict_does_not_leak_into_next_turn(tmp_path, monkeypatch):
+    from box_agent.tools.file_tools import WriteTool
+
+    tool = WriteTool(str(tmp_path))
+
+    async def interrupted_loop(**kwargs):
+        assert (await tool.execute(path="a.txt", content="first-", chunk_index=0, final=False)).success
+        conflict = await tool.execute(path="a.txt", content="changed", chunk_index=0, final=False)
+        assert conflict.raw_output["transaction_state"] == "active"
+        yield ContentEvent(content="waiting")
+
+    monkeypatch.setattr(agent_module, "run_agent_loop", interrupted_loop)
+    agent = Agent(llm_client=DummyLLM(), system_prompt="system", tools=[tool], workspace_dir=str(tmp_path))
+    stream = agent.run_events()
+    assert (await anext(stream)).content == "waiting"
+    await stream.aclose()
+    assert not list(tmp_path.glob(".a.txt.box-agent-*.part"))
+    assert (await tool.execute(path="a.txt", content="next turn")).success
+    assert (tmp_path / "a.txt").read_text() == "next turn"

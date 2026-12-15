@@ -696,6 +696,16 @@ class _PendingTextWrite:
     next_index: int = 0
     size_bytes: int = 0
     chunk_hashes: dict[int, str] = field(default_factory=dict)
+    conflict_batch: object | None = None
+    conflicted_chunks: set[int] = field(default_factory=set)
+
+    def replay_instruction(self) -> str:
+        return (
+            f"In a later response, replay the original accepted content at chunk_index={min(self.conflicted_chunks)} "
+            "with final=false before appending. If replacing the draft or unsure of the "
+            "original, first call write_file on the same path with content='' and "
+            "cancel=true, then restart at chunk_index=0. Do not delete the target."
+        )
 
 
 @dataclass(slots=True)
@@ -708,8 +718,8 @@ class _CommittedTextWrite:
     result: ToolResult
 
 
-_active_completion_gate: ContextVar[_WriteCompletionCheck | None] = ContextVar(
-    "write_file_completion_gate", default=None
+_active_write_context: ContextVar[ToolInvocationContext | None] = ContextVar(
+    "write_file_context", default=None
 )
 
 
@@ -741,13 +751,16 @@ class _WriteCompletionCheck:
         instructions = []
         for path in sorted(self.uncommitted):
             state = self.tool._pending.get(self.tool._target(path))
+            if state is not None and state.conflicted_chunks:
+                instructions.append(f"{path}: {state.replay_instruction()}")
+                continue
             index = state.next_index if state is not None else 0
             instructions.append(f"{path}: continue with chunk_index={index}")
         return CompletionIssue(
             "WRITE_FILE_UNCOMMITTED",
             "Uncommitted write_file output. Finish the remaining content and set "
             "final=true on the last chunk, or pass content='' and cancel=true "
-            "only if that path was intentionally abandoned; "
+            "to abandon or replace the pending draft; "
             + "; ".join(instructions),
         )
 
@@ -776,11 +789,11 @@ class WriteTool(FileChangeReceiptMixin, Tool):
             if context is not None and isinstance(context.completion_gate, _WriteCompletionCheck)
             else None
         )
-        token = _active_completion_gate.set(gate)
+        token = _active_write_context.set(context)
         try:
             result = await super()._invoke_validated(arguments, context=context)
         finally:
-            _active_completion_gate.reset(token)
+            _active_write_context.reset(token)
         if gate is not None:
             gate.observe(result)
         return result
@@ -1003,7 +1016,6 @@ class WriteTool(FileChangeReceiptMixin, Tool):
         *,
         reason: str,
         final: bool = True,
-        restart: bool = False,
     ) -> ToolResult:
         """Discard a terminally invalid write and expose the transaction outcome."""
         raw_output = {
@@ -1018,10 +1030,6 @@ class WriteTool(FileChangeReceiptMixin, Tool):
             "chunks": state.next_index,
             "final": final,
         }
-        if restart:
-            raw_output.update(
-                next_chunk_index=0, action="restart", restart_required=True
-            )
         cleanup_error = self._discard(state)
         if cleanup_error is not None:
             raw_output["cleanup_error"] = cleanup_error
@@ -1034,6 +1042,24 @@ class WriteTool(FileChangeReceiptMixin, Tool):
                 "with content='' and cancel=true."
             ),
             raw_output=raw_output,
+        )
+
+    def _conflict_result(
+        self, state: _PendingTextWrite, *, changed_index: int | None = None,
+    ) -> ToolResult:
+        output: dict[str, Any] = {
+            "action": "replay",
+            "replay_chunk_index": min(state.conflicted_chunks),
+            "restart_required": False,
+            "target_written": False,
+        }
+        if changed_index is not None:
+            error = f"WRITE_FILE_CHUNK_CONFLICT: chunk_index={changed_index} already has different content. "
+            output.update(reason="chunk_conflict", chunk_index=changed_index)
+        else:
+            error = "WRITE_FILE_PRIOR_CHUNK_CONFLICT: an earlier conflict is unresolved. "
+        return self._active_result(
+            state, ToolResult(success=False, error=error + state.replay_instruction(), raw_output=output),
         )
 
     def _append_chunk(
@@ -1063,41 +1089,39 @@ class WriteTool(FileChangeReceiptMixin, Tool):
                 reason="transaction_size_mismatch",
                 final=final,
             )
-        digest = hashlib.sha256(data).hexdigest()
-        if chunk_index < state.next_index:
-            if state.chunk_hashes.get(chunk_index) == digest:
-                receipt = {
-                    "duplicate": True,
-                    "next_chunk_index": state.next_index,
-                    "action": "continue",
-                }
-                return ToolResult(
+        context = _active_write_context.get()
+        batch = context.batch_token if context is not None else None
+        if 0 <= chunk_index < state.next_index:
+            if state.chunk_hashes[chunk_index] != hashlib.sha256(data).hexdigest():
+                state.conflicted_chunks.add(chunk_index)
+                state.conflict_batch = batch
+                return self._conflict_result(state, changed_index=chunk_index)
+
+            # A replay planned before the model saw the conflict cannot resolve it.
+            if chunk_index in state.conflicted_chunks:
+                if final or (batch is not None and state.conflict_batch is batch):
+                    return self._conflict_result(state)
+                state.conflicted_chunks.remove(chunk_index)
+            receipt: dict[str, Any] = {
+                "duplicate": True, "next_chunk_index": state.next_index, "action": "continue",
+            }
+            if state.conflicted_chunks:
+                receipt.update(
+                    action="replay",
+                    replay_chunk_index=min(state.conflicted_chunks),
+                    instruction=state.replay_instruction(),
+                )
+            return self._active_result(
+                state,
+                ToolResult(
                     success=True,
                     content=json.dumps(receipt),
-                    raw_output={
-                        "type": "write_file_chunk",
-                        "path": str(state.target),
-                        "transaction_state": "active",
-                        "chunk_index": chunk_index,
-                        "next_chunk_index": state.next_index,
-                        "size_bytes": state.size_bytes,
-                        **receipt,
-                        "final": False,
-                    },
-                )
-            return self._discarded_result(
-                state,
-                (
-                    "WRITE_FILE_CHUNK_CONFLICT: chunk_index="
-                    f"{chunk_index} was already accepted with different content. "
-                    "The pending transaction was discarded; restart from "
-                    "chunk_index=0. restart_required=true."
+                    raw_output={"type": "write_file_chunk", "chunk_index": chunk_index, **receipt},
                 ),
-                reason="chunk_conflict",
-                final=final,
-                restart=True,
             )
-        if chunk_index > state.next_index:
+        if state.conflicted_chunks:
+            return self._conflict_result(state)
+        if chunk_index != state.next_index:
             return self._active_result(
                 state,
                 ToolResult(
@@ -1160,7 +1184,7 @@ class WriteTool(FileChangeReceiptMixin, Tool):
                 state,
                 ToolResult(success=False, error=f"WRITE_FILE_FAILED: {exc}"),
             )
-        state.chunk_hashes[chunk_index] = digest
+        state.chunk_hashes[chunk_index] = hashlib.sha256(data).hexdigest()
         state.next_index += 1
         state.size_bytes += len(data)
         return None
@@ -1336,8 +1360,9 @@ class WriteTool(FileChangeReceiptMixin, Tool):
                         ),
                     )
                     return self._active_result(state, err) if state is not None else err
-                gate = _active_completion_gate.get()
-                has_gate_uncommitted = gate is not None and str(target) in gate.uncommitted
+                context = _active_write_context.get()
+                gate = context.completion_gate if context is not None else None
+                has_gate_uncommitted = isinstance(gate, _WriteCompletionCheck) and str(target) in gate.uncommitted
                 if state is None and not has_gate_uncommitted:
                     return ToolResult(
                         success=False,
@@ -1367,6 +1392,8 @@ class WriteTool(FileChangeReceiptMixin, Tool):
                     raw_output=raw_output,
                 )
             if chunk_index is None:
+                if state is not None and state.conflicted_chunks:
+                    return self._conflict_result(state)
                 if state is not None:
                     return self._active_result(
                         state,
