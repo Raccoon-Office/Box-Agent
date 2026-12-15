@@ -103,10 +103,22 @@ async def test_cloud_marker_is_never_an_ordinary_command_or_a_disable(cloud):
         write_servers(user, {"echo": {**wire, **change}, "ordinary": {"command": "python"}})
         result = resolve_mcp_sources(sources)
         assert set(result.servers) == {"ordinary"} and not result.explicit_disables, change
+        assert result.invalid_cloud_projections == {"echo"}, change
     write_servers(primary, {"foreign": {**wire, "command": "python"}})
     write_servers(user, {"Playwright": wire, "reserved": wire})
-    assert not resolve_mcp_sources(sources, reserved_names={"Reserved"}).servers
+    protected = resolve_mcp_sources(sources, reserved_names={"Reserved"})
+    assert not protected.servers and not protected.invalid_cloud_projections
     assert not resolve_mcp_sources(sources, source_server_overrides={"user": {"echo": wire}}).servers
+
+
+async def test_invalid_cloud_declaration_is_skipped_at_startup(cloud):
+    _, primary, user = cloud
+    wire = projection()
+    wire[CLOUD]["digest"] = "bad"
+    write_servers(user, {"echo": wire, "ordinary": SERVER})
+    await asyncio.wait_for(mcp_loader.load_mcp_tools_async(str(primary)), 10)
+    assert not mcp_loader.get_mcp_tools_for_server("echo")
+    assert mcp_loader.get_mcp_tools_for_server("ordinary")
 
 
 async def test_each_cloud_principal_field_changes_the_standard_binding(cloud):
@@ -185,6 +197,34 @@ async def report():
     result = await asyncio.wait_for(tool.execute(text="probe"), 5)
     assert result.success, result
     return json.loads(result.content)
+
+
+async def test_invalid_cloud_declaration_is_not_a_withdrawal(cloud):
+    _, primary, user = cloud
+    _, wire = publish(cloud)
+    write_servers(user, {"echo": wire, "ordinary": SERVER})
+    await asyncio.wait_for(mcp_loader.load_mcp_tools_async(str(primary)), 10)
+    tool, = mcp_loader.get_mcp_tools_for_server("echo")
+    assert mcp_loader.get_mcp_tools_for_server("ordinary")
+    first = await report()
+
+    wire[CLOUD]["digest"] = "bad"
+    write_servers(user, {"echo": wire})
+    for source in ("user", None):
+        result = await asyncio.wait_for(mcp_loader.reconcile_mcp_sources(source), 5)
+        assert not result["success"] and result["error"], result
+        assert not any(row["name"] == "echo" for row in result["results"])
+        assert not mcp_loader.get_mcp_tools_for_server("ordinary")  # Explicit withdrawal still applies.
+        assert mcp_loader.get_mcp_tools_for_server("echo") == [tool]
+        assert await report() == first
+    result = await asyncio.wait_for(mcp_loader.reconnect_mcp_server("echo"), 5)
+    assert not result["success"] and await report() == first
+
+    write_servers(user, {})
+    result = await asyncio.wait_for(mcp_loader.reconcile_mcp_sources("user"), 5)
+    assert result["success"] and result["results"][0]["action"] == "removed", result
+    assert not mcp_loader.get_mcp_tools_for_server("echo")
+    assert not Path(first["root"]).exists()
 
 
 async def test_authorized_snapshot_launch_status_withdrawal_and_reactivation(cloud):

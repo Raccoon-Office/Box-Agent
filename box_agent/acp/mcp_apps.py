@@ -6,6 +6,7 @@ against the current connection; no persistent connection handle is required.
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from copy import deepcopy
@@ -105,26 +106,27 @@ def _bounded_copy(value: Any, limit: int) -> Any:
     return json.loads(encoded)
 
 
-def _active_events(state: Any) -> list[dict[str, Any]]:
-    events = state.agent.session_log._active_events()
-    reset = max((i for i, item in enumerate(events) if item["type"] == "surface/reset"), default=-1)
-    return events[reset + 1:]
+def _snapshot_events(state: Any, call_id: str | None = None) -> list[dict[str, Any]]:
+    """Only one call may own an ID, even when a legacy log has several snapshots."""
+    calls: Counter[str] = Counter()
+    snapshots = []
+    for event in reversed(state.agent.session_log._active_events()):
+        if event["type"] == "surface/reset":
+            break
+        if event["type"] == "tool/call":
+            owner = event["data"].get("callId")
+            if isinstance(owner, str) and (call_id is None or owner == call_id):
+                calls[owner] += 1
+        elif event["type"] == SNAPSHOT_EVENT:
+            owner = event["data"].get("toolCallId")
+            if isinstance(owner, str) and (call_id is None or owner == call_id):
+                snapshots.append(event)
+    return [event for event in reversed(snapshots) if calls[event["data"]["toolCallId"]] == 1]
 
 
 def _saved_snapshot(state: Any, call_id: str) -> dict[str, Any] | None:
-    events = _active_events(state)
-    # A provider may reuse a tool ID. Never resolve an ambiguous binding to
-    # the last execution. Legacy logs can have multiple snapshots of ONE call.
-    found_call = False
-    saved = None
-    for item in events:
-        if item["type"] == "tool/call" and item["data"].get("callId") == call_id:
-            if found_call:
-                return None
-            found_call = True
-        elif item["type"] == SNAPSHOT_EVENT and item["data"].get("toolCallId") == call_id:
-            saved = item["data"]
-    return deepcopy(saved) if found_call else None
+    snapshots = _snapshot_events(state, call_id)
+    return deepcopy(snapshots[-1]["data"]) if snapshots else None
 
 
 def _standard_app_fields(snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -201,12 +203,9 @@ class McpAppsACP:
                     or getattr(state, "_closed", False) or getattr(state, "_mcp_apps_closing", False)):
                 return []
             def created():
-                events = _active_events(state)
-                calls = {event["data"].get("callId") for event in events if event["type"] == "tool/call"}
                 return list(dict.fromkeys(
-                    event["data"]["toolCallId"] for event in events
-                    if event["type"] == SNAPSHOT_EVENT and event["seq"] >= start_sequence
-                    and event["data"].get("toolCallId") in calls
+                    event["data"]["toolCallId"] for event in _snapshot_events(state)
+                    if event["seq"] >= start_sequence
                 ))
             cards = await run_session_write(state.agent.session_log, created)
             handled = self.observations.handled_cards(session_id)
@@ -220,13 +219,9 @@ class McpAppsACP:
         if action == "list":
             def cards():
                 values = []
-                for event in reversed(_active_events(state)):
-                    if event["type"] != SNAPSHOT_EVENT:
-                        continue
+                for event in reversed(_snapshot_events(state)):
                     saved = event["data"]
                     if any(item["tool_call_id"] == saved["toolCallId"] for item in values):
-                        continue
-                    if _saved_snapshot(state, saved["toolCallId"]) is None:
                         continue
                     values.append({"tool_call_id": saved["toolCallId"], "server_name": saved["serverName"],
                                    "tool_name": saved["tool"]["name"],
