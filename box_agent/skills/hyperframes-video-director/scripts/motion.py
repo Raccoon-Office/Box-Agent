@@ -32,7 +32,7 @@ def local(root, name):
     return path
 
 
-def scene_files(root, scene):
+def scene_files(root, scene, *, cutouts=None):
     assets = {}
     for layer in scene['layers']:
         if not isinstance(layer, dict):
@@ -45,6 +45,10 @@ def scene_files(root, scene):
                 if getattr(im, 'is_animated', False):
                     raise ValueError(f'请使用静态图片 {path.name}')
                 mime = im.get_format_mimetype()
+                if cutouts is not None and ('A' in im.getbands() or 'transparency' in im.info):
+                    alpha = im.getchannel('A') if 'A' in im.getbands() else im.convert('RGBA').getchannel('A')
+                    if alpha.getextrema()[0] < 255 and (box := alpha.getbbox()):
+                        cutouts[layer['file']] = box
             url = HOST + str(len(assets))
             assets[url] = (path, mime)
             layer['url'] = url

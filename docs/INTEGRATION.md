@@ -95,6 +95,10 @@ SDK 0.12.1 与配套 Lab 的接口、生命周期约束和回归矩阵见
 个人版从随包资源清单指定的 CDN 下载视频插件技能，企业版从 Agent 运行包复制。两者均将
 `hyperframes-video` 与子目录 `hyperframes-video-director` 安装到同一个插件目录。
 前者负责宿主入口与原网页录制，后者按镜头选用实拍、静图、动效或三维，支持混剪、分轨与验收。
+独立绘制可按需加载 `continuity` 和 `contact`，让关节、镜头切换与接触反馈共用动作时间。
+预览和成片拼图会附上识别到的接触局部，遮挡转场期间保留全景。帧差不能证明主体动作自然。
+需要渲染可信的本地 Blender 工程时，用导演目录的 `scripts/blender_render.py probe`
+检查后台启动能力。Blender 不随插件分发，未安装或不可用时跳过，其他制作路径不依赖它。
 制作 CDN 归档时从 `copy_runtime_resources` 输出的 `skills` 目录取这两个技能。构建会将
 `browser-use/scripts/check_motion.py` 一并放到导演的 `scripts`，不要直接压缩未组装的源码目录。
 安装后即使没有单独的浏览器技能，也可通过导演的 `scripts/render.py` 复核 HTML 和 MP4。

@@ -6,6 +6,8 @@
 
 在 film 里编写可信的独立脚本和镜头配置。以下示例用一个小球和落点涟漪演示时间控制，不依赖外部素材。根据题材另写实际的主体、环境与动作。
 
+事件可调 hz、db、pan、duration，不写 sound 时只标记动作。audio 中的 time 是进入时刻，offset 跳过源文件开头，fade 为首尾淡化秒数。已有完整混音用 render.py 的 --mix 文件，要求无声用 --silent。
+
 `shot.json`
 
 ```json
@@ -19,35 +21,28 @@
 `film.js`
 
 ```js
-async ({canvas, images, width, height, fps, duration, options, event}) => {
-  const c = canvas.getContext("2d", {willReadFrequently: true});
-  const x = width * 0.5, water = height * 0.65, impact = event("impact");
-  return (t, frame) => {
-    c.fillStyle = "#051b2c";
-    c.fillRect(0, 0, width, height);
-    c.fillStyle = "#0f4456";
-    c.fillRect(0, water, width, height - water);
-    const dt = t - impact;
-    if (dt < 0) {
-      const y = 52 + (water - 82) * (t / impact) ** 2;
-      c.fillStyle = "#fac174";
-      c.beginPath();
-      c.arc(x, y, 30, 0, Math.PI * 2);
-      c.fill();
-    }
-    for (const delay of options.ripples) {
-      const age = dt - delay;
-      if (age < 0 || age >= 1) continue;
-      c.strokeStyle = "rgba(255,213,156," + (1 - age) + ")";
-      c.lineWidth = 5 - 4 * age;
-      c.beginPath();
-      c.ellipse(x, water + 4, 26 + 340 * age, 4 + 52 * age, 0, 0, Math.PI * 2);
-      c.stroke();
-    }
-  };
+async ({canvas, width, height, options, event, contact}) => {
+  const c = canvas.getContext("2d"), fx = await contact(c)
+  const x = width * .5, water = height * .65, impact = event("impact")
+  return t => {
+    c.fillStyle = "#051b2c"
+    c.fillRect(0, 0, width, height)
+    c.fillStyle = "#0f4456"
+    c.fillRect(0, water, width, height - water)
+    const y = 52 + (water - 82) * (t / impact) ** 2
+    if (y - 30 < water) fx.surface([[x-36, water], [x+36, water]], () => {
+      c.fillStyle = "#fac174"
+      c.beginPath()
+      c.arc(x, y, 30, 0, Math.PI * 2)
+      c.fill()
+    }, {reflection: .25, stretch: .5, waves: {time: t, depth: 100, strength: 5}})
+    for (const delay of options.ripples)
+      fx.ripple(x, water, t - impact - delay, {radius: 340, aspect: .15, width: 4})
+  }
 }
 ```
 
+- 物体与环境相互作用时见[接触工具和局部预览](contact.md)。文字用画布字体名与系统回退，离线镜头不能通过 FontFace 加载本地路径。
 - 脚本写一个异步函数表达式，返回绘制指定时刻的函数。不要写 import、export 或自行启动播放循环。画布尺寸已设定。回调取时间 t 和从零开始的帧号 frame，满足 t = frame / fps。异步绘制要先等待画面完成再返回。
 - 预览会直接跳到指定帧。使用固定随机种子、解析轨迹或预先计算的状态，从时间推算全部位置。不要依赖上一帧留下的颜色、浏览器时钟或未固定的随机数。每帧完整绘制，输出 MP4 时铺满不透明背景。
 - `event("id")` 返回 events 中的秒数，导出时的音效使用同一时刻，改一处即可。options 放其他自定参数。audio 与 sound 的写法见导演入口。draw.py 输出的片段无声，带声音的整片用 render.py。

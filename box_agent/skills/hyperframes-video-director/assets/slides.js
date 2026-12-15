@@ -30,7 +30,11 @@ async ({canvas, images, width, height, fps, duration, options, event}) => {
     const [fx, fy] = s.focus || [0.5, 0.5], z = z0 + (z1 - z0) * k;
     const img = s.image && images[s.image];
     if (img) {
-      const base = Math.max(width / img.naturalWidth, height / img.naturalHeight) * z;
+      const sx = width / img.naturalWidth, sy = height / img.naturalHeight;
+      // Keep a cross-orientation source in frame, including the closest zoom.
+      const sameLayout = Math.sign(width - height) === Math.sign(img.naturalWidth - img.naturalHeight);
+      const fit = s.fit || (sameLayout ? 'cover' : 'contain');
+      const base = fit === 'contain' ? Math.min(sx, sy) * z / Math.max(1, z0, z1) : Math.max(sx, sy) * z;
       const w = img.naturalWidth * base, h = img.naturalHeight * base;
       // Drift toward the focus point while staying inside the frame.
       const x = (width - w) * (0.5 + (fx - 0.5) * k), y = (height - h) * (0.5 + (fy - 0.5) * k);
@@ -63,11 +67,15 @@ async ({canvas, images, width, height, fps, duration, options, event}) => {
   function words(c, s, i, t) {
     const align = s.align || o.align, local = t - starts[i];
     const x = align === 'center' ? width / 2 : align === 'right' ? width - margin : margin;
-    const max = width * (align === 'center' ? 0.72 : 0.5);
+    const safe = width - 2 * margin;
+    const max = width < height ? safe : width * (align === 'center' ? 0.72 : 0.5);
     const title = unit * 0.088, sub = unit * 0.04, kicker = unit * 0.03;
     c.font = `${sub}px ${o.font}`;
     const lines = s.subtitle ? wrap(c, s.subtitle, max) : [];
-    const bottom = height - margin * 1.45, top = bottom - lines.length * sub * 1.5 - title * 1.25 - (s.kicker ? kicker * 1.9 : 0);
+    c.font = `bold ${title}px ${o.font}`;
+    const titles = wrap(c, s.title || '', safe);
+    const bottom = height - margin * 1.45;
+    const top = bottom - lines.length * sub * 1.5 - titles.length * title * 1.25 - (s.kicker ? kicker * 1.9 : 0);
     // Scrim behind the text keeps it readable on any picture.
     const g = c.createLinearGradient(0, top - unit * 0.2, 0, height);
     g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, `${o.shade}d9`);
@@ -82,16 +90,17 @@ async ({canvas, images, width, height, fps, duration, options, event}) => {
     if (s.kicker) {
       const at = y;
       show(0.15, unit * 0.02, () => {
-        c.fillStyle = o.color; c.font = `${kicker}px ${o.font}`; c.fillText(s.kicker, x, at);
+        c.fillStyle = o.color; c.font = `${kicker}px ${o.font}`; c.fillText(s.kicker, x, at, safe);
       });
       y += kicker * 1.9;
     }
     const at = y;
     show(0.3, unit * 0.04, () => {
       c.fillStyle = o.ink; c.font = `bold ${title}px ${o.font}`;
-      c.shadowColor = 'rgba(0,0,0,0.5)'; c.shadowBlur = unit * 0.02; c.fillText(s.title || '', x, at);
+      c.shadowColor = 'rgba(0,0,0,0.5)'; c.shadowBlur = unit * 0.02;
+      titles.forEach((line, n) => c.fillText(line, x, at + n * title * 1.25, safe));
     });
-    y += title * 1.25;
+    y += titles.length * title * 1.25;
     lines.forEach((line, n) => {
       const ly = y + n * sub * 1.5;
       show(0.6 + n * 0.12, unit * 0.025, () => {
@@ -103,6 +112,7 @@ async ({canvas, images, width, height, fps, duration, options, event}) => {
   function page(c, i, t) {
     const ctx = c.getContext('2d');
     ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1;
+    ctx.fillStyle = o.shade; ctx.fillRect(0, 0, width, height);
     plate(ctx, slides[i], i, t);
     words(ctx, slides[i], i, t);
   }

@@ -451,16 +451,16 @@ def motion_windows(expected, duration, rate, frames):
     return windows
 
 
-def has_visible_motion(images):
-    """Require three distinct views when possible, not just a cut or codec noise."""
+def distinct_views(images):
+    """Count distinct sampled views, not subject movement or its cause."""
     views = []
     for image in images:
         # A small moving object can change a local patch while the global mean stays flat.
         if all(sum(abs(x - y) > 8 for x, y in zip(image, view)) >= 12 for view in views):
             views.append(image)
             if len(views) == 3:
-                return True
-    return len(images) == len(views) == 2
+                break
+    return len(views)
 
 
 _AUDIO_HZ = 8000
@@ -602,19 +602,24 @@ def frame_times(source):
     return [t - times[0] for t in times]
 
 
-def label_contact(png, samples, columns, rows, seconds):
+def label_contact(png, samples, columns, rows, seconds, details=()):
     """Label event samples without covering pixels or decoding the movie again."""
     import io
     try:
         from PIL import Image, ImageDraw
     except ModuleNotFoundError as exc:
+        if details:
+            raise ValueError("--detail-frame requires Pillow") from exc
         if exc.name != "PIL":
             raise
         return png  # Standalone checker: the JSON still identifies every cell.
 
     with Image.open(io.BytesIO(png)) as sheet:
         w, h = sheet.width // columns, sheet.height // rows
-        result = Image.new("RGB", (sheet.width, sheet.height + 22 * rows), "#13181e")
+        bottom = sheet.height + 22 * rows
+        crops = [(frame, Image.open(io.BytesIO(data))) for frame, data in details]
+        height = max((im.height + 22 for _, im in crops), default=0)
+        result = Image.new("RGB", (sheet.width, bottom + height), "#13181e")
         draw = ImageDraw.Draw(result)
         for i, frame in enumerate(samples):
             x, y = i % columns * w, i // columns * h
@@ -622,6 +627,10 @@ def label_contact(png, samples, columns, rows, seconds):
             result.paste(sheet.crop((x, y, x + w, y + h)), (x, top))
             label = f"#{frame}   {seconds[i]:.3f} s"
             draw.text((x + 6, top + h + 4), label, fill="#e2ebf1")
+        for i, (frame, im) in enumerate(crops):
+            width = sheet.width // len(crops)
+            result.paste(im, (i * width + (width - im.width) // 2, bottom + (height - 22 - im.height) // 2))
+            draw.text((i * width + 6, bottom + height - 18), f"DETAIL  #{frame}", fill="#ffcc55")
         buffer = io.BytesIO()
         result.save(buffer, "PNG")
         return buffer.getvalue()
@@ -629,7 +638,7 @@ def label_contact(png, samples, columns, rows, seconds):
 
 def inspect_video(path: Path, args) -> dict:
     """Read the final encoded stream and decode a contact sheet for visual review."""
-    from bisect import bisect_right
+    from bisect import bisect_left, bisect_right
     from fractions import Fraction
     import hashlib
     import subprocess
@@ -673,14 +682,37 @@ def inspect_video(path: Path, args) -> dict:
             raise ValueError(f"missing audio cue stem: {stem}")
     # Frame index / average fps is not a timestamp for variable-frame-rate video.
     variable = stream["avg_frame_rate"] != stream.get("r_frame_rate")
-    times = frame_times(source) if variable and (review or count > 5) else None
+    details = getattr(args, "detail_frame", [])
+    times = frame_times(source) if variable and (review or count > 5 or args.expect_motion or details) else None
     total = len(times) if times else frames
+    if len(details) > 3 or len({d[0] for d in details}) != len(details):
+        raise ValueError("--detail-frame allows at most three distinct frames")
+    for n, x, y, w, h in details:
+        if not 0 <= n < total or min(x, y) < 0 or min(w, h) < 1 or x+w > size[0] or y+h > size[1]:
+            raise ValueError("--detail-frame expects a frame and region inside the video")
     samples = {round((total - 1) * i / (count - 1)) for i in range(count)}
     for t in review:
         # Use the frame on screen at t. A long hold keeps showing its first frame.
         center = max(0, bisect_right(times, t + 1e-4) - 1) if times else min(frames - 1, round(t * rate))
         samples.update(range(max(0, center - 1), min(total, center + 2)))
+    # Adjacent cue frames can miss the approach and outcome. Fill uncovered
+    # thirds on the same sheet, leaving explicit review and uniform samples intact.
+    if args.expect_motion:
+        limit = min(48, len(samples) + 12)
+        for start, end, _ in windows:
+            edges = [start + (end - start) * i / 3 for i in range(4)]
+            bounds = [bisect_left(times, t - 1e-6) if times else min(total, math.ceil(t * rate - 1e-6))
+                      for t in edges]
+            for lo, hi in zip(bounds, bounds[1:]):
+                if len(samples) >= limit:
+                    break
+                if hi > lo and not any(lo <= n < hi for n in samples):
+                    samples.add((lo + hi) // 2)
     samples = sorted(samples)
+    if args.require_change and not args.expect_motion and not variable:
+        # A brief action at a marked frame can fall between the uniform samples.
+        start, end, shot = windows[0]
+        windows[0] = (start, end, sorted(set(shot).union(samples)))
     seconds = [times[n] if times else n / rate for n in samples]
     columns = len(samples) if len(samples) <= 5 else math.ceil(math.sqrt(len(samples)))
     rows = math.ceil(len(samples) / columns)
@@ -747,40 +779,58 @@ def inspect_video(path: Path, args) -> dict:
     terms = [f"eq(n,{n})" for n in indices]
     probe_select = "+".join("(" + "+".join(terms[i:i + 24]) + ")" for i in range(0, len(terms), 24))
     clock = f"setpts=PTS-STARTPTS,fps={rate}," if variable else ""
-    graph = (f"[0:v:0]split[view][probe];[view]select='{select}',scale=320:-2:flags=bicubic,"
+    branches = "".join(f"[roi{i}]" for i in range(len(details)))
+    graph = (f"[0:v:0]split={2+len(details)}[view][probe]{branches};[view]select='{select}',scale=320:-2:flags=bicubic,"
              f"tile={columns}x{rows}:nb_frames={len(samples)}[sheet];"
              f"[probe]{clock}select='{probe_select}',scale=96:54:flags=area[thumbs]")
     with TemporaryDirectory() as tmp:
         thumbs = Path(tmp) / "samples.rgb"
+        outputs, crops = [], []
+        for i, (n, x, y, w, h) in enumerate(details):
+            # Select before cropping. Keep the texture from the decoded movie, not the thumbnail.
+            scale = min((columns * 320 // len(details) - 8) / w, 260 / h)
+            dw, dh = max(1, round(w * scale)), max(1, round(h * scale))
+            graph += (f";[roi{i}]select='eq(n,{n})',format=rgb24,crop={w}:{h}:{x}:{y},"
+                      f"scale={dw}:{dh}:flags=bicubic[detail{i}]")
+            file = Path(tmp) / f"detail{i}.png"
+            crops.append((n, file))
+            outputs.extend(["-map", f"[detail{i}]", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", str(file)])
         sheet = subprocess.run([
             os.getenv("HYPERFRAMES_FFMPEG_PATH") or "ffmpeg", "-v", "error", "-xerror", "-i", source,
             "-filter_complex", graph, "-map", "[sheet]", "-frames:v", "1", "-f", "image2pipe",
             "-vcodec", "png", "pipe:1", "-map", "[thumbs]", "-vsync", "0", "-pix_fmt", "rgb24",
-            "-frames:v", str(len(indices)), "-f", "rawvideo", str(thumbs),
+            "-frames:v", str(len(indices)), "-f", "rawvideo", str(thumbs), *outputs,
         ], capture_output=True, check=True, timeout=90)
         data = thumbs.read_bytes()
+        crops = [(n, file.read_bytes()) for n, file in crops]
     if not sheet.stdout:
         raise ValueError("no video frames decoded")
     stride = 96 * 54 * 3
+    extra["motion_basis"] = "sampled_frame_difference"
     extra["motion"] = []
     if len(data) != stride * len(indices):
-        if args.expect_motion:
+        if args.expect_motion or args.require_change:
             issues.append("incomplete motion samples")
         else:
             extra["warnings"] = ["incomplete motion samples"]
     else:
         images = {n: data[i * stride:(i + 1) * stride] for i, n in enumerate(indices)}
         for start, end, shot in windows:
-            moving = has_visible_motion([images[n] for n in shot])
+            views = distinct_views(images[n] for n in shot)
+            moving = views == 3 or len(shot) == views == 2
             extra["motion"].append({"start": start, "end": end, "samples": len(shot), "moving": moving})
             if not moving:
                 if args.expect_motion:
                     issues.append(f"insufficient visible motion in [{start:g}, {end:g}) seconds")
+                elif args.require_change and views == 1:
+                    issues.append("no visible change across video samples; verify the animation or intended hold")
                 else:
                     extra["warnings"] = ["little visible change across video samples; verify any intentional hold"]
     png = sheet.stdout
-    if review or count > 5:
-        png = label_contact(png, samples, columns, rows, seconds)
+    if review or count > 5 or args.expect_motion or details:
+        png = label_contact(png, samples, columns, rows, seconds, crops)
+    if details:
+        extra["detail_frames"] = details
     with args.contact.open("xb") as output:
         output.write(png)
     extra["contact_id"] = hashlib.sha256(png).hexdigest()
@@ -796,6 +846,8 @@ def main() -> int:
     parser.add_argument("--contact", type=Path, help="Decode a new PNG contact sheet for visual inspection")
     parser.add_argument("--contact-samples", type=int, metavar="N",
                         help="Grid of 5-48 evenly spaced frames (default 5), plus event neighbours")
+    parser.add_argument("--detail-frame", type=int, nargs=5, action="append", default=[],
+                        metavar=("FRAME", "X", "Y", "W", "H"), help="Show a crop from up to three distinct movie frames")
     parser.add_argument("--duration", type=float, help="Expected duration in seconds")
     parser.add_argument("--fps", type=float)
     parser.add_argument("--size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"))
@@ -804,6 +856,7 @@ def main() -> int:
                         help="Check a fixed patch for adjacent-frame mean RGB shifts above 3/255")
     parser.add_argument("--expect-motion", type=float, nargs=2, action="append", default=[],
                         metavar=("START", "END"), help="Require visible change in a shot [start,end) in seconds; repeat per shot")
+    parser.add_argument("--require-change", action="store_true", help="Flag a video with no visible change across samples")
     parser.add_argument("--review-at", type=float, action="append", default=[], metavar="SECONDS",
                         help="Add a frame and its neighbours to the contact sheet; repeat up to 12 times")
     audio = parser.add_mutually_exclusive_group()
@@ -847,8 +900,8 @@ def main() -> int:
     if args.contact_samples is not None and not 5 <= args.contact_samples <= 48:
         parser.error("--contact-samples must be between 5 and 48")
     if not args.contact and any((args.contact_samples, args.duration, args.fps, args.size, args.codec, args.silent,
-                                 args.steady_region, args.expect_motion, args.review_at, args.require_audio,
-                                 args.reference_mix, args.audio_cue)):
+                                 args.steady_region, args.expect_motion, args.require_change, args.review_at, args.require_audio,
+                                 args.reference_mix, args.audio_cue, args.detail_frame)):
         parser.error("movie checks require --contact")
     if args.reference_mix and args.silent:
         parser.error("--reference-mix cannot be combined with --silent")

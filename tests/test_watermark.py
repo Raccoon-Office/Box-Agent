@@ -35,6 +35,7 @@ def test_watermark_footer_preserves_original_pixels() -> None:
     out, status = apply_text_watermark(original, "image/png")
 
     assert status["applied"] is True
+    assert status["has_transparency"] is False
     assert status["reason"] is None
     assert out != original
     # Source area is pixel-identical, with a white footer below it.
@@ -79,6 +80,7 @@ def test_watermark_jpeg_output_has_no_alpha() -> None:
     assert status["applied"] is True
     reopened = Image.open(io.BytesIO(out))
     assert reopened.mode == "RGB"  # flattened, no alpha
+    assert status["has_transparency"] is False
 
 
 def test_watermark_webp_applies() -> None:
@@ -188,6 +190,7 @@ def test_labels_keep_alpha_and_upstream_metadata(visible):
     original.save(data, "PNG", pnginfo=pnginfo)
     out, status = apply_text_watermark(data.getvalue(), "image/png", visible=visible)
     assert status["metadata_applied"]
+    assert status["has_transparency"] is True
     reopened = Image.open(io.BytesIO(out))
     assert reopened.crop((0, 0, 160, 100)).tobytes() == original.tobytes()
     assert reopened.info["Title"] == "原图标题"

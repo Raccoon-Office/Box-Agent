@@ -355,6 +355,8 @@ def test_prompt_renders_hyperframes_available_policy() -> None:
     assert "`window.__timelines[...]`" in out
     assert "`window.hyperframesReady` 必须等待资源 load/decode" in out
     assert "contact sheet 做视觉验收" in out
+    assert "复用指南里的绘制工具" in out and "局部" in out
+    assert "主体动作和切点衔接" in out and "可选渲染器仅按需探测" in out
     assert "不要用 `rm -rf` 清理帧目录" in out
     assert "npx --yes" in out
     assert "5500 字符以内" not in out

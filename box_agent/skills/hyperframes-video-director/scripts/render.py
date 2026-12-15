@@ -1,8 +1,8 @@
 """Plugin usage: render.py PROJECT --scene scene.json --video final.mp4 --contact review.png
 Render a trusted drawing with the sound declared in its events and audio.
-The contact sheet shows every sound event, or only --review-at SEC when given.
+Use a new .png for --contact. It samples up to 12 events, or --review-at SEC when given.
 Omit --scene for HTML. --mix FILE replaces the sound and --silent removes it.
-Optional: --expect-motion START END. Inspect the contact sheet and stdout JSON.
+Use --expect-motion START END for frame changes. Inspect the subject separately. --allow-still permits a hold.
 Use --reuse-video MP4 after a sound-only change, --check-only for missing checks.
 """
 
@@ -17,13 +17,15 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-REVIEW_EVENTS = 6
+REVIEW_EVENTS = 12
 
 
 def render(args, target):
     if args.scene:
         command = [sys.executable, str(Path(__file__).with_name('draw.py')), str(args.project),
                    '--scene', args.scene, '--out', str(target.relative_to(args.project))]
+        if args.review_regions:
+            command.append('--review-regions')
     else:
         runner = os.getenv("HYPERFRAMES_RUNNER_PATH") or os.getenv("HYPERFRAMES_CLI_PATH")
         if runner:
@@ -86,20 +88,30 @@ def scene_mix(args, scene, folder):
     return assemble(film, args.project, folder, ffmpeg, media=args.project)
 
 
-def event_reviews(scene):
-    """Pick the events whose frames should appear in the contact sheet."""
-    times = []
-    for event in sorted(scene["events"], key=lambda item: item["time"]):
-        # Adjacent frames are included for each time, so close hits share a view.
-        if event.get("review", "sound" in event) and (not times or event["time"] - times[-1] > 2 / scene["fps"]):
-            times.append(event["time"])
-    if len(times) > REVIEW_EVENTS:
-        step = (len(times) - 1) / (REVIEW_EVENTS - 1)
-        kept = [times[round(i * step)] for i in range(REVIEW_EVENTS)]
-        print(f"Contact sheet shows {REVIEW_EVENTS} of {len(times)} events. Use --review-at for others.",
-              file=sys.stderr)
-        return kept
-    return times
+def event_reviews(scene, cues):
+    """Share the checker's time budget with explicit cues. Prioritise marked actions."""
+    reserved = {float(time) for time, _ in cues}
+    marked = {e["time"] for e in scene["events"] if e.get("review")} - reserved
+    sounds = {e["time"] for e in scene["events"] if "sound" in e and e.get("review", True)}
+    sounds.update(a["time"] for a in scene["audio"] if a.get("time"))
+    others = sounds - marked - reserved
+    selected = []
+    for group in (marked, others):
+        times = sorted(group)
+        slots = REVIEW_EVENTS - len(reserved) - len(selected)
+        if slots <= 0:
+            break
+        if len(times) <= slots:
+            selected.extend(times)
+        elif slots == 1:
+            selected.append(times[len(times) // 2])
+        else:
+            step = (len(times) - 1) / (slots - 1)
+            selected.extend(times[round(i * step)] for i in range(slots))
+    if len(selected) < len(marked) + len(others):
+        print(f"Sampled {len(selected)} of {len(marked) + len(others)} scene events. "
+              "Use --review-at for missing actions.", file=sys.stderr)
+    return sorted(selected)
 
 
 def main() -> int:
@@ -108,15 +120,14 @@ def main() -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Movie checks (forwarded to check_motion.py):
   --contact-samples N         Show 5-48 evenly spaced frames in the contact sheet
-  --expect-motion START END   Require visible motion in at least two frames (up to 32 intervals)
+  --expect-motion START END   Check sampled frame differences, not subject motion (up to 32 intervals)
   --review-at SECONDS         Include an event and adjacent frames (up to 12 times)
-  --audio-cue SECONDS STEM    Compare an isolated, timeline-length cue at its intended time
   --require-audio | --silent  Require decodable audio or no audio stream
   --reference-mix FILE        Check audio timing against a full mix on --check-only
   --codec NAME                Expected video codec
 
 Example: render.py film --scene scene.json --video final.mp4 --contact review.png
-Read the JSON issues and inspect the exported contact sheet. Recheck only
+Read issues, warnings and motion and inspect the exported contact sheet. Recheck only
 missing evidence or changed content. Audio alignment does not verify visual cues.""",
     )
     parser.add_argument("project", type=Path)
@@ -136,7 +147,12 @@ missing evidence or changed content. Audio alignment does not verify visual cues
     parser.add_argument("--render-log", type=Path, help="Save verbose renderer output in a new .log file")
     parser.add_argument("--checker", type=Path, help="Override the packaged HTML and movie checker")
     parser.add_argument("--check-only", action="store_true", help="Check an existing export without rendering")
+    parser.add_argument("--allow-still", action="store_true", help="Allow deliberately static video, keeping motion warnings")
+    parser.add_argument("--audio-cue", nargs=2, action="append", default=[], metavar=("SECONDS", "STEM"),
+                        help="Compare an isolated, timeline-length cue at its intended time")
     args, checks = parser.parse_known_args()
+    for time, stem in args.audio_cue:
+        checks.extend(["--audio-cue", time, stem])
     args.project = args.project.resolve()
     if args.report and (args.report.suffix.lower() != ".json" or args.report.exists()
                         or args.report.is_symlink() or not args.report.parent.is_dir()):
@@ -154,14 +170,19 @@ missing evidence or changed content. Audio alignment does not verify visual cues
     if args.reuse_video and not args.reuse_video.is_file():
         parser.error(f"Missing video to reuse: {args.reuse_video}")
     checker = args.checker
+    # A separately installed browser Skill may predate --require-change.
+    local_checker = checker is None
     if checker is None:
         checker = Path(__file__).with_name("check_motion.py")
         if not checker.is_file():
             # Source checkouts and older marketplace installations use the browser Skill.
-            builtin = Path(os.getenv("BOX_AGENT_BUILTIN_SKILLS_DIR") or Path(__file__).resolve().parents[2])
+            skills = Path(__file__).resolve().parents[2]
+            builtin = Path(os.getenv("BOX_AGENT_BUILTIN_SKILLS_DIR") or skills)
+            local_checker = builtin.resolve() == skills
             checker = builtin / "browser-use/scripts/check_motion.py"
     if not checker.is_file():
         parser.error(f"Missing video checker: {checker}. Supply --checker or reinstall the video plugin.")
+    args.review_regions = local_checker and bool(args.scene) and '--detail-frame' not in checks
     source = args.source or args.project / (args.scene or "index.html")
     if not source.is_file() or (args.scene and not source.resolve().is_relative_to(args.project)):
         parser.error(f"Missing project source: {source}")
@@ -183,7 +204,7 @@ missing evidence or changed content. Audio alignment does not verify visual cues
                 scene["audio"] or any("sound" in event for event in scene["events"]))
             # A custom checker may implement only the original contract.
             if args.checker is None and not any(c.split("=", 1)[0] == "--review-at" for c in checks):
-                for moment in event_reviews(scene):
+                for moment in event_reviews(scene, args.audio_cue):
                     checks.extend(["--review-at", str(moment)])
             if sound:
                 checks.append("--require-audio")
@@ -212,6 +233,10 @@ missing evidence or changed content. Audio alignment does not verify visual cues
                 picture = args.reuse_video or Path(tmp) / "picture.mp4"
                 if not args.reuse_video:
                     render(args, picture)
+                    regions = picture.with_suffix('.regions.json')
+                    if args.review_regions and regions.is_file():
+                        for detail in json.loads(regions.read_text(encoding='utf-8')):
+                            checks.extend(['--detail-frame', *map(str, detail)])
                 with tempfile.TemporaryDirectory(dir=video.parent) as stage:
                     output = Path(stage) / "export.mp4"
                     if mix:
@@ -240,6 +265,8 @@ missing evidence or changed content. Audio alignment does not verify visual cues
     ):
         env.setdefault("BOX_AGENT_PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH", browser)
     inputs = [str(video)] if args.scene else [str(source), "--video", str(video)]
+    if local_checker and not args.allow_still:
+        checks.append("--require-change")
     result = subprocess.run([
         # Absolute paths let the caller open the sheet without guessing the base directory.
         sys.executable, str(checker), *inputs, "--contact", str(args.contact.resolve()),
@@ -255,7 +282,10 @@ missing evidence or changed content. Audio alignment does not verify visual cues
                 report.write(result.stdout)
         except (ValueError, OSError) as exc:
             parser.error(f"Cannot save checker report: {exc}")
-    print(f"成片 {video}\n拼图 {args.contact.resolve()}", file=sys.stderr, flush=True)
+    if video.is_file():
+        print(f"成片 {video}", file=sys.stderr, flush=True)
+    if args.contact.is_file():
+        print(f"拼图 {args.contact.resolve()}", file=sys.stderr, flush=True)
     return result.returncode
 
 

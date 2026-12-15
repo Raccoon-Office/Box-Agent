@@ -777,6 +777,7 @@ class GenerateImageTool(Tool):
                 )
             if watermark_status.get("metadata_applied"):
                 width, height = watermark_status["width"], watermark_status["height"]
+            transparent = watermark_status.pop("has_transparency", None)
 
             async with destination_lock(target):
                 # Re-resolve and re-authorize after waiting; aliases can change.
@@ -805,6 +806,7 @@ class GenerateImageTool(Tool):
             info = {
                 "type": "artifact" if publish_artifact else "intermediate_asset",
                 "kind": "image",
+                "has_transparency": transparent,
                 "filename": target.name,
                 "rel_path": rel_path,
                 "artifact_rel_path": artifact_rel_path,
@@ -837,6 +839,7 @@ class GenerateImageTool(Tool):
                         else "Intermediate image saved; use model_context for its path.\n"
                     )
                     + f"mime_type: {mime_type}\n"
+                    f"has_transparency: {'unknown' if transparent is None else json.dumps(transparent)}\n"
                     f"bytes: {len(image_bytes)}\n"
                     f"watermark: {'applied' if watermark_status.get('applied') else 'not applied'}"
                     + (

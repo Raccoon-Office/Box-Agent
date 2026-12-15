@@ -49,7 +49,12 @@ async def test_video_request_discovers_the_installed_director_and_its_tools(plug
     assert str(root / "scripts/draw.py") in director.content
     assert "--scene scene.json" in director.content
     assert '"events"' in director.content and "event(" in director.content
+    # The initial tool response must be enough to implement and inspect a contact shot.
+    example = director.content.split("```js\n")[1].split("```")[0]
+    assert "await contact(" in example and "fx.surface(" in example
+    assert "fx.trail" in director.content and "DETAIL" in director.content
     for file in ("scripts/produce.py", "scripts/render.py", "scripts/motion.py", "scripts/scene_spec.py",
+                 "assets/contact.js", "assets/continuity.js", "scripts/blender_render.py",
                  "assets/examples/race/lib/kemmel.js", "assets/vendor/LICENSE-three.txt"):
         assert (root / file).is_file(), file
 
@@ -68,14 +73,29 @@ async def test_first_video_steps_do_not_prompt_for_a_library_of_extra_reads(plug
     assert "timeline.json" in body and "inspect_images" in body
     # Measurements for a specific doubt stay out of the default path.
     finish = (plugin.get_skill(DIRECTOR).skill_path.parent / "references/finish.md").read_text(encoding="utf-8")
-    for option in ("--audio-cue", "audio_alignment", "--expect-motion", "contact_id"):
+    for option in ("--audio-cue", "audio_alignment", "contact_id"):
         assert option in finish and option not in body
-    # A bare topic gets a short slideshow from the shipped template, not a long drawn film.
-    assert "未指定时长做 15 秒" in body and "图片幻灯片" in body
-    template = plugin.get_skill(DIRECTOR).skill_path.parent / "assets/slides.js"
-    assert template.is_file() and str(template) in body
-    for name in ("assembly", "three", "recording", "motion", "finish", "package"):
-        assert str(plugin.get_skill(DIRECTOR).skill_path.parent / f"references/{name}.md") in body
+    assert all(key in body for key in ("--expect-motion", "warnings", "motion", "--allow-still"))
+    root = plugin.get_skill(DIRECTOR).skill_path.parent
+    for name in ("assembly", "three", "recording", "motion", "finish", "package", "assets-and-motion", "contact",
+                 "hyperframes-render", "slides", "continuity", "blender"):
+        guide = root / f"references/{name}.md"
+        assert guide.is_file() and str(guide) in body
+    # Read the actual route and template example from the installed plugin.
+    routes = [line for line in body.splitlines() if line.startswith("|")]
+    for subject, method in (("城市", "generate_image"), ("公式", "HTML"), ("模拟", "真实材质贴图"),
+                            ("相册", "slides.js"), ("原片", "produce.py")):
+        assert any(subject in line and method in line for line in routes)
+    assert '"slides"' not in body and (root / "assets/slides.js").is_file()
+    assert "--python-expr" not in body and "blender_render.py render" not in body
+    assert "await continuity(c)" in body and "不可用就跳过" in body
+    guide = (root / "references/slides.md").read_text(encoding="utf-8")
+    scene = json.loads(guide.split("```json")[1].split("```")[0])
+    events = {item["id"] for item in scene["events"]}
+    for slide in scene["options"]["slides"]:
+        assert slide["image"] in scene["images"]
+        if "event" in slide:
+            assert slide["event"] in events
 
 
 @pytest.mark.parametrize("query", ["导出一份 PDF", "帮我做个网页", "画一个数据图表", "做一套演示文稿"])

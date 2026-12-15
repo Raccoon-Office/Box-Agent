@@ -255,3 +255,130 @@ def test_relative_outputs_are_reported_with_full_paths(tmp_path):
     root = tmp_path.resolve()
     assert json.loads(result.stdout)[0]['contact'] == str(root / 'review.png')
     assert f'成片 {root / "final.mp4"}' in result.stderr and f'拼图 {root / "review.png"}' in result.stderr
+
+
+def test_director_flags_unchanged_export_but_allows_intentional_still(tmp_path):
+    project(tmp_path)
+    (tmp_path / 'scene.js').write_text('() => () => {}')
+    movie, row = export(tmp_path, 'frozen', success=False)
+    assert movie.exists() and not row['motion'][0]['moving']
+    assert any('change' in issue for issue in row['issues'])
+    _, row = export(tmp_path, 'still', '--allow-still')
+    assert not row['issues'] and row['warnings']
+    _, row = export(tmp_path, 'must-move', '--allow-still', '--expect-motion', '0', '1', success=False)
+    assert 'motion' in row['issues'][0]
+
+
+def test_contact_includes_each_distinct_hit_and_prioritises_marked_events(tmp_path):
+    project(tmp_path)
+    path = tmp_path / 'shot.json'
+    scene = json.loads(path.read_text())
+    scene.update(duration=6, events=[{'time': n / 12, 'sound': 'tick'} for n in (4, 13, 23, 40, 49, 58, 66)])
+    path.write_text(json.dumps(scene))
+    def check(name, *extra):
+        result = subprocess.run([PYTHON, SCRIPTS / 'render.py', tmp_path, '--scene', path.name,
+                                 '--video', tmp_path / 'film.mp4', '--contact', tmp_path / f'{name}.png',
+                                 *extra], capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return set(json.loads(result.stdout)[0]['contact_frames']), result.stderr
+    frames, _ = check('all')
+    for event in scene['events']:
+        frame = round(event['time'] * 12)
+        assert {frame - 1, frame, frame + 1} <= frames
+    scene['events'] = [{'time': i / 12, 'sound': 'tick'} for i in range(2, 63, 4)]
+    scene['events'].append({'id': 'essential', 'time': 68 / 12, 'review': True})
+    path.write_text(json.dumps(scene))
+    stem = mix(tmp_path, duration=6)
+    frames, log = check('dense', '--check-only', '--audio-cue', '1', stem)
+    assert {11, 12, 13, 67, 68, 69} <= frames and '--review-at' in log
+    assert len(frames) <= 5 + 3 * 12
+
+    # A file cue should be visible too. The explicit opt-out belongs to the event only.
+    scene.update(events=[{'time': 1, 'sound': 'hit', 'review': False}],
+                 audio=[{'file': 'mix.wav', 'time': 2}])
+    path.write_text(json.dumps(scene))
+    frames, _ = check('file', '--check-only')
+    assert {23, 24, 25} <= frames and 12 not in frames
+
+
+def test_checker_failure_does_not_advertise_nonexistent_contact(tmp_path):
+    project(tmp_path)
+    movie = command(tmp_path, 'first')
+    result = subprocess.run([PYTHON, SCRIPTS / 'render.py', tmp_path, '--scene', 'shot.json',
+                             '--check-only', '--video', movie, '--contact', tmp_path / 'bad.png',
+                             '--contact-samples', '4'], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 2 and '--contact-samples' in result.stderr
+    assert not (tmp_path / 'bad.png').exists() and '拼图 ' not in result.stderr
+
+
+def test_direct_export_reviews_contact_pixels_without_a_preview(tmp_path):
+    project(tmp_path)
+    (tmp_path / 'scene.js').write_text("""async ({canvas,contact}) => {
+        const c=canvas.getContext('2d'), fx=await contact(c)
+        return (t,i) => {
+            const x=35+i*20
+            c.fillStyle='#112233'; c.fillRect(0,0,320,180)
+            if (i<4) fx.surface([[x-20,120],[x+20,120]],()=>{
+                c.fillStyle='orange'; c.fillRect(x-20,70,40,70)
+            })
+        }
+    }""")
+    report = tmp_path / 'report.json'
+    command(tmp_path, 'movie', '--silent', '--report', report)
+    row = json.loads(report.read_text())[0]
+    assert not row['issues']
+    assert row['contact_id'] == hashlib.sha256((tmp_path / 'movie.png').read_bytes()).hexdigest()
+    details = row['detail_frames']
+    assert len({d[0] for d in details}) == len(details) == 3
+    for frame,x,y,w,h in details:
+        assert x < 35+frame*20 < x+w and y < 120 < y+h
+    assert not list(tmp_path.rglob('*.regions.json'))
+
+
+def test_detail_follows_support_on_wide_surface_at_marked_event(tmp_path):
+    project(tmp_path)
+    scene = json.loads((tmp_path / 'shot.json').read_text())
+    scene['events'] = [{'id': 'touch', 'time': 1/3, 'review': True}]
+    (tmp_path / 'shot.json').write_text(json.dumps(scene))
+    (tmp_path / 'scene.js').write_text("""async ({canvas,contact}) => {
+        const c=canvas.getContext('2d'), fx=await contact(c)
+        return (t,i) => {
+            const x=35+i*20
+            c.fillStyle='#223344'; c.fillRect(0,0,320,180)
+            fx.shadow(x,120,22,5)
+            fx.surface(120,()=>{
+                c.fillStyle='orange'; c.fillRect(x-20,70-3*Math.abs(i-4),40,50)
+            })
+        }
+    }""")
+    report = tmp_path / 'report.json'
+    command(tmp_path, 'movie', '--silent', '--report', report)
+    details = json.loads(report.read_text())[0]['detail_frames']
+    assert [d[0] for d in details] == [3,4,5]
+    for frame,x,y,w,h in details:
+        assert w < 160 and x < 35+frame*20 < x+w and y < 120 < y+h
+
+
+def test_overlap_keeps_cut_overview_but_uses_unobstructed_contact_frames(tmp_path):
+    project(tmp_path)
+    path = tmp_path / 'shot.json'
+    scene = json.loads(path.read_text())
+    scene['events'] = [{'id': 'cross', 'time': .5, 'review': True}]
+    path.write_text(json.dumps(scene))
+    (tmp_path/'scene.js').write_text("""async ({canvas,contact,continuity,event})=>{
+        const c=canvas.getContext('2d'), fx=await contact(c), {cut}=await continuity(c)
+        const shot=color=>t=>{
+          c.fillStyle=color; c.fillRect(0,0,320,180)
+          fx.shadow(80+t*160,120,20,6)
+        }
+        return t=>cut(t,event('cross'),shot('#abbbaa'),shot('#8899aa'),{
+          duration:.5,
+          mask:p=>{const m=new Path2D(); m.rect(0,0,320*p,180); return m},
+          front:p=>{c.fillStyle='navy'; c.fillRect(320*p-40,0,80,180)}
+        })
+    }""")
+    report = tmp_path / 'report.json'
+    command(tmp_path, 'movie', '--silent', '--report', report)
+    row = json.loads(report.read_text())[0]
+    assert {5,6,7} <= set(row['contact_frames'])
+    assert all(i <= 3 or i >= 9 for i,*_ in row['detail_frames'])

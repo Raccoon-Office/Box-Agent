@@ -506,12 +506,15 @@ def _format_hyperframes(state: HyperFramesState) -> list[str]:
             "尊重用户指定的工具。按目录 workflow_role=entry 读取制作指南。若入口是 `hyperframes-video-director`，"
             "直接按该指南制作。无入口时用 `hyperframes-video`。"
             "仅分析视频、讨论方案或制作非视频内容时无需加载。"
-            "先处理实际素材或写入工程，不预查环境和工具源码。临时绘制或混音脚本属于内容制作，修改软件项目时仍遵循工程规范。"
+            "先处理实际素材或写入工程，不预查环境和工具源码。可选渲染器仅按需探测，缺失就跳过，不安装。"
+            "临时绘制或混音脚本属于内容制作，修改软件项目时仍遵循工程规范。"
         )
         lines.append(
             "  - 使用宿主 `HYPERFRAMES_BROWSER_PATH`、`HYPERFRAMES_FFMPEG_PATH` 和 `HYPERFRAMES_FFPROBE_PATH`。"
             "按返回的 next_chunk_index 续写长文件，不复制 [Full tool-call argument omitted from model history]。"
-            "渲染后看实际成片的抽帧或 contact sheet 做视觉验收。先用导出报告和拼图，"
+            "动态镜头核对主体动作和切点衔接，整图推拉与装饰动效不能代替主体动作。"
+            "主体与环境接触时复用指南里的绘制工具，按支点处理遮挡和反馈，用 inspect_images 同看全景和接触局部。"
+            "渲染后看实际成片的抽帧或 contact sheet 做视觉验收。"
             "只补缺项、异常或变更影响的部分。read_video 也会抽帧，有未覆盖的片段或语音任务再用。"
         )
         lines.append(

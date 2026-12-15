@@ -45,6 +45,14 @@ def test_an_intentional_hold_warns_but_only_fails_when_motion_was_requested(tmp_
     assert "motion" in row["issues"][0]
 
 
+def test_one_frame_action_at_review_time_is_not_a_frozen_export(tmp_path):
+    movie = encode(tmp_path, "color=navy:s=160x90:d=1:r=30,drawbox=w=iw:h=ih:c=white:t=fill:enable='eq(n,10)'")
+    row = inspect(movie, "flash", options=["--require-change", "--review-at", "0.333"])
+    assert not row["issues"] and 10 in row["contact_frames"]
+    # A single flash still does not establish continuous motion.
+    assert not row["motion"][0]["moving"]
+
+
 def test_check_each_shot_without_borrowing_motion_from_another_shot(tmp_path):
     movie = encode(tmp_path, "testsrc2=s=160x90:d=2:r=10,drawbox=w=iw:h=ih:c=blue:t=fill:enable='lt(n,10)'")
     row = inspect(movie, "both", (0, 1), (1, 2), rc=1)
@@ -70,6 +78,7 @@ def test_many_shots_limit_sampling_and_do_not_exhaust_the_ffmpeg_expression_pars
     shots = [(i, i + 1) for i in range(32)]
     row = inspect(movie, "many", *shots)
     assert len(row["motion"]) == 32
+    assert len(row["contact_frames"]) <= 5 + 12
     assert all(2 <= shot["samples"] <= 13 and shot["moving"] for shot in row["motion"])
     inspect(movie, "excessive", *shots, (0, 1), rc=2)
 
@@ -138,8 +147,83 @@ def test_review_at_uses_real_frame_times_in_variable_frame_rate_video(tmp_path):
                    check=True, timeout=15)
     row = inspect(movie, "recording", options=["--review-at", "5", "--review-at", "1"])
     assert len(row["contact_times"]) == len(row["contact_frames"])
+    action = inspect(movie, "real-clock", (0.2, 0.8))
+    for start in (0.2, 0.4, 0.6):
+        assert any(start <= t < start + 0.2 for t in action["contact_times"])
     times = dict(zip(row["contact_frames"], row["contact_times"]))
     # At 5 s the frame from 4.4 s is still on screen, between 3.7 s and 5.1 s.
     assert [times[n] for n in (91, 92, 93)] == pytest.approx([3.7, 4.4, 5.1], abs=0.01)
     assert [times[n] for n in (29, 30, 31)] == pytest.approx([29 / 30, 1, 31 / 30], abs=0.01)
     assert times[max(times)] == pytest.approx(9.3, abs=0.01)
+
+
+def test_contact_shows_the_action_even_when_uniform_samples_miss_it(tmp_path):
+    movie = encode(tmp_path, "testsrc2=s=160x90:d=4:r=30")
+    row = inspect(movie, "inside", (0.2, 0.8), (2.2, 2.8), options=["--review-at", "0.5"])
+    frames = set(row["contact_frames"])
+    # Keep the contact instant and neighbours, but also show approach and follow-through.
+    assert {14, 15, 16} <= frames
+    for start in (6, 66):
+        for offset in (0, 6, 12):
+            assert frames.intersection(range(start + offset, start + offset + 6))
+
+
+def test_fading_a_static_shot_is_only_evidence_of_frame_change(tmp_path):
+    movie = encode(tmp_path, "color=white:s=160x90:r=30:d=1,fade=in:0:30")
+    row = inspect(movie, "fade", (0, 1))
+    assert row["motion"][0]["moving"]
+    assert row["motion_basis"] == "sampled_frame_difference"
+    assert row["visual_review"] == "required"
+
+
+def test_detail_row_uses_original_regions_in_requested_order_on_the_same_decode(tmp_path, monkeypatch, capsys):
+    import hashlib
+    import runpy
+    from PIL import Image
+
+    movie = encode(tmp_path, "color=black:s=160x90:d=1:r=10,"
+                   "drawbox=x=0:y=0:w=16:h=16:c=red:t=fill:enable='eq(n,8)',"
+                   "drawbox=x=144:y=74:w=16:h=16:c=lime:t=fill:enable='eq(n,3)',"
+                   "drawbox=x=64:y=32:w=16:h=16:c=blue:t=fill:enable='eq(n,7)'")
+    baseline = inspect(movie, "standard", options=["--review-at", "0.4"])
+    assert "detail_frames" not in baseline
+    boxes = [[8, 1, 1, 13, 13], [3, 144, 74, 16, 16], [7, 70, 38, 1, 1]]
+    flags = [s for box in boxes for s in ("--detail-frame", *map(str, box))]
+    contact = tmp_path / "detail.png"
+    monkeypatch.setattr(sys, "argv", [str(CHECK), str(movie), "--contact", str(contact),
+                                     "--review-at", "0.4", *flags])
+    run, decodes = subprocess.run, []
+
+    def observed(cmd, **kwargs):
+        if "-i" in cmd:
+            decodes.append(cmd)
+        return run(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", observed)
+    assert runpy.run_path(str(CHECK))["main"]() == 0
+    row = json.loads(capsys.readouterr().out)[0]
+    assert len(decodes) == 1 and decodes[0].count("-i") == 1
+    assert row["detail_frames"] == boxes
+    assert row["visual_review"] == "required"
+    assert row["contact_id"] == hashlib.sha256(contact.read_bytes()).hexdigest()
+    assert row["motion"] == baseline["motion"] and row["contact_frames"] == baseline["contact_frames"]
+    with Image.open(tmp_path / "standard.png") as before, Image.open(contact) as after:
+        assert after.crop((0, 0, *before.size)).tobytes() == before.tobytes()
+        assert after.height > before.height + 100
+        for i in range(3):
+            pixel = after.getpixel((after.width * (2*i+1) // 6, before.height + 80))
+            assert pixel[i] > 210 and sum(pixel) - pixel[i] < 40
+        assert after.crop((0, after.height - 20, after.width, after.height)).convert("L").getextrema()[1] > 160
+
+
+def test_invalid_detail_requests_never_create_a_sheet(tmp_path):
+    movie = encode(tmp_path, "color=black:s=160x90:d=1:r=10")
+    for i, box in enumerate([(-1, 0, 0, 5, 5), (10, 0, 0, 5, 5), (2, -1, 0, 5, 5),
+                             (2, 2, 2, 0, 5), (2, 159, 80, 2, 5), (2, 1, 89, 1, 2)]):
+        inspect(movie, f"invalid-{i}", options=["--detail-frame", *map(str, box)], rc=2)
+    for frames in ((3, 3), (0, 1, 2, 3)):
+        flags = [s for n in frames for s in ("--detail-frame", str(n), "0", "0", "10", "10")]
+        inspect(movie, "invalid-count", options=flags, rc=2)
+    bad = subprocess.run([sys.executable, CHECK, "demo.html", "--target", "#item",
+                          "--detail-frame", "1", "0", "0", "2", "2"], capture_output=True, text=True, timeout=5)
+    assert bad.returncode == 2 and "movie checks require --contact" in bad.stderr

@@ -74,7 +74,8 @@ def apply_text_watermark(
 
     Returns:
         ``(out_bytes, status)`` where ``status`` is
-        visible/metadata application flags, actual output dimensions on success,
+        visible/metadata application flags, actual dimensions and whether the
+        encoded artwork (excluding the footer) has non-opaque pixels on success,
         a reason and font information. On any
         problem (unsupported MIME, Pillow missing, decode/encode error) the
         original ``image_bytes`` are returned with ``applied=False`` — this
@@ -143,8 +144,11 @@ def apply_text_watermark(
 
         xmp, aigc = _aigc_metadata(source.info)
         out_bytes = _encode_target(composited, mime_type, Image, source.info, xmp, aigc)
+        # The footer is not artwork and JPEG flattens the source onto white.
+        transparent = mime_type not in ("image/jpeg", "image/jpg") and base.getchannel("A").getextrema()[0] < 255
         return out_bytes, {
             "applied": visible, "metadata_applied": True,
+            "has_transparency": transparent,
             "reason": None if visible else "disabled for intermediate asset",
             "font": font_name, "width": composited.width, "height": composited.height,
         }

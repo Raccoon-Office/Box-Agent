@@ -42,18 +42,25 @@ def check_indices(film,draft=False):
             selected.update((max(0,f-1),f,min(n-1,f+1)))
     return sorted(selected)
 
-def sheet(out,images,film):
+def sheet(out,images,film,*,cell=None,details=()):
     from math import ceil
-    cols=4 if film['height']>film['width'] else 3
+    cols=min(len(images),3) if cell else (4 if film['height']>film['width'] else 3)
     for j in range(0,len(images),12):
         batch=images[j:j+12]
-        w,h=(248,384) if cols==4 else (416,234)
-        table=Image.new('RGB',(cols*(w+4),ceil(len(batch)/cols)*(h+28)),'#13181e')
+        w,h=cell or ((248,384) if cols==4 else (416,234))
+        height=ceil(len(batch)/cols)*(h+28)
+        table=Image.new('RGB',(cols*(w+4),height+(252 if details else 0)),'#13181e')
         draw=ImageDraw.Draw(table)
         for i,(index,im) in enumerate(batch):
             x,y=i%cols*(w+4),i//cols*(h+28)
             table.paste(im,(x+(w+4-im.width)//2,y+(h-im.height)//2))
             draw.text((x+6,y+h+4),f'{index:05}   {index/film["fps"]:.3f} s', fill='#e2ebf1')
+        for i,(index,im) in enumerate(details):
+            width=table.width//len(details)
+            scale=min((width-4)/im.width,224/im.height)
+            crop=im.resize(tuple(max(1,round(v*scale)) for v in im.size),Image.Resampling.LANCZOS)
+            table.paste(crop,(i*width+(width-crop.width)//2,height+(224-crop.height)//2))
+            draw.text((i*width+6,height+228),f'DETAIL  #{index}   {index/film["fps"]:.3f} s',fill='#ffcc55')
         table.save(out/f'review-{1+j//12:02}.jpg', quality=93)
 
 class Review:

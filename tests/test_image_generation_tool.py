@@ -1608,6 +1608,33 @@ def _b64_handler(payload_bytes: bytes):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("alpha", [255, 128, 0])
+async def test_image_receipt_reports_real_transparency_not_just_rgba(tmp_path, monkeypatch, alpha):
+    import io
+
+    from PIL import Image
+
+    image = Image.new("RGBA", (48, 48), "white")
+    image.paste("silver", (0, 0, 24, 24))
+    image.paste("silver", (24, 24, 48, 48))
+    image.putpixel((25, 22), (255, 255, 255, alpha))
+    source = io.BytesIO()
+    image.save(source, "PNG")
+    patch_async_client(monkeypatch, _b64_handler(source.getvalue()))
+    tool = GenerateImageTool(
+        workspace_dir=str(tmp_path), endpoint="https://image.example.test/v1/images/generations",
+    )
+
+    result = await tool.execute(prompt="transparent background", output_path="layer.png")
+
+    assert result.success, result.error
+    expected = alpha < 255
+    assert result.raw_output["has_transparency"] is expected
+    assert json.loads(result.model_context)["has_transparency"] is expected
+    assert f"has_transparency: {json.dumps(expected)}" in result.content
+
+
+@pytest.mark.asyncio
 async def test_generate_image_watermarks_by_default(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1740,6 +1767,9 @@ async def test_generate_image_svg_response_skips_watermark(
     saved = (tmp_path / "assets/generated/logo.svg").read_bytes()
     assert saved == svg_bytes  # vector untouched
     assert result.raw_output["watermark"]["applied"] is False
+    assert result.raw_output["has_transparency"] is None
+    assert json.loads(result.model_context)["has_transparency"] is None
+    assert "has_transparency: unknown" in result.content
 
 
 @pytest.mark.asyncio
