@@ -268,16 +268,6 @@ def _path_requires_write_permission(command: str, path: str) -> bool:
     )
 
 
-def _attachment_script_may_write(command: str) -> bool:
-    return bool(re.search(
-        r"\.(?:save|saveas|write_text|write_bytes|writeFileSync|writeFile|truncate|unlink|rename|replace)\s*\(|"
-        r"\bopen\s*\([^\n]*,[ ]*['\"][wax][^'\"]*['\"]|"
-        r"\b(?:Set-Content|Add-Content|Out-File|Remove-Item|Move-Item)\b|"
-        r"\b(?:python[0-9.]*|node|powershell|pwsh)(?:\.exe)?\s+[^\n]*\.(?:py|js|ps1)\b",
-        command, re.IGNORECASE,
-    ))
-
-
 def _resolve_login_shell() -> str:
     """Resolve Bash regardless of the user's interactive shell.
 
@@ -1871,10 +1861,16 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 "PWD": str(self.workspace_dir or Path.cwd()),
             }
             attachment_write_paths = []
+            versions = (getattr(self._perm, 'attachment_versions', None) if self._perm
+                        else getattr(self, '_attachment_versions', None))
+            # replace() publishes a new set. Keep the reference for O(1) operand
+            # lookup without enumerating the session's other attachments.
+            selected = versions.selected if versions else frozenset()
             if self._perm:
                 from .permissions import (
                     FILESYSTEM_READ,
                     FILESYSTEM_WRITE,
+                    attachment_command_may_write,
                     expand_inline_shell_path_variables,
                     extract_absolute_paths,
                     extract_relative_shell_paths,
@@ -1897,8 +1893,9 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 # Keep original quotes and assignment order for operand roles.
                 # The legacy absolute-path scan rewrites variable references
                 # without preserving the shell's expansion context.
-                relative_paths = extract_relative_shell_paths(
-                    command, self.workspace_dir, environment=permission_env,
+                relative_paths = await asyncio.to_thread(
+                    extract_relative_shell_paths, command, self.workspace_dir,
+                    environment=permission_env, attachment_files=selected,
                 )
                 log.debug(
                     "bash/perm/extracted paths=%s reason=%s cmd=%r",
@@ -1931,9 +1928,12 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         )
                         else FILESYSTEM_READ
                     )
-                    # Script-based Office saves must pass the same version guard as direct writers.
+                    # Unknown commands are potential writers, not proven readers.
                     # This only tightens selected-file access; it grants no directory capability.
-                    if self._perm.is_attachment_file(Path(p)) and _attachment_script_may_write(permission_command):
+                    is_original = bool(selected) and self._perm.is_attachment_file(Path(p))
+                    if is_original and cap != FILESYSTEM_WRITE and await asyncio.to_thread(
+                        attachment_command_may_write, command, p, self.workspace_dir, environment=permission_env,
+                    ):
                         cap = FILESYSTEM_WRITE
                     # A repaired managed executable may need a fresh content
                     # fingerprint. Only the check runs in this disk worker;
@@ -1944,7 +1944,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         resource={"path": p},
                         tool_name="bash",
                     )
-                    if decision.allowed and cap == FILESYSTEM_WRITE:
+                    if decision.allowed and cap == FILESYSTEM_WRITE and is_original:
                         attachment_write_paths.append(Path(p))
                     if not decision.allowed:
                         log.warning(
@@ -1992,14 +1992,28 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                         exit_code=-1,
                     )
 
-            if not self._perm and getattr(self, '_attachment_versions', None) is not None:
+            if not self._perm and selected:
                 from .attachment_versions import guard_unrestricted_tool
-                from .permissions import extract_absolute_paths, extract_relative_shell_paths, expand_inline_shell_path_variables
+                from .permissions import (
+                    attachment_command_may_write, expand_inline_shell_path_variables,
+                    extract_absolute_paths, extract_relative_shell_paths,
+                )
                 checked_command = expand_inline_shell_path_variables(command, environment=permission_env)
-                relative = extract_relative_shell_paths(command, self.workspace_dir, environment=permission_env)
-                for target_name in dict.fromkeys([*extract_absolute_paths(checked_command, environment=permission_env), *relative]):
+                relative = await asyncio.to_thread(
+                    extract_relative_shell_paths, command, self.workspace_dir,
+                    environment=permission_env, attachment_files=selected,
+                )
+                absolute = extract_absolute_paths(checked_command, environment=permission_env)
+                for target_name in dict.fromkeys([*absolute, *relative]):
                     target = Path(target_name).resolve()
-                    writing = bool(relative.get(target_name)) or _path_requires_write_permission(checked_command, target_name) or _attachment_script_may_write(checked_command)
+                    if str(target) not in selected:
+                        continue
+                    writing = (relative.get(target_name)
+                               or _path_requires_write_permission(checked_command, target_name)
+                               or await asyncio.to_thread(
+                                   attachment_command_may_write, command, target_name,
+                                   self.workspace_dir, environment=permission_env,
+                               ))
                     if error := await asyncio.to_thread(guard_unrestricted_tool, self, target, write=writing):
                         return BashOutputResult(success=False, error=error, stdout="", stderr=error, exit_code=1)
                     if writing:
