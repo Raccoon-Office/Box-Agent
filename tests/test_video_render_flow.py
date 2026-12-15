@@ -244,3 +244,14 @@ def test_missing_sound_file_fails_before_drawing_and_names_the_file(tmp_path):
                             capture_output=True, text=True, timeout=60)
     assert result.returncode and 'media/none.wav' in result.stderr and 'picture.mp4' not in result.stderr
     assert not (tmp_path / 'a.mp4').exists()
+
+
+def test_relative_outputs_are_reported_with_full_paths(tmp_path):
+    project(tmp_path)
+    result = subprocess.run([PYTHON, str(SCRIPTS / 'render.py'), '.', '--scene', 'shot.json',
+                             '--video', 'final.mp4', '--contact', 'review.png'],
+                            cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    root = tmp_path.resolve()
+    assert json.loads(result.stdout)[0]['contact'] == str(root / 'review.png')
+    assert f'成片 {root / "final.mp4"}' in result.stderr and f'拼图 {root / "review.png"}' in result.stderr
