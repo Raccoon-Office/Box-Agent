@@ -816,3 +816,64 @@ async def test_desktop_fixture_exits_after_transport_failure(mode, shutdown):
                 await asyncio.wait_for(drain, 3)
         assert "Task was destroyed" not in probe.stderr_text
         assert "Task exception was never retrieved" not in probe.stderr_text
+
+
+@pytest.mark.asyncio
+async def test_required_update_survives_19s_stdout_stall_and_peer_can_reply(request):
+    """Use the production deadlines and an actual full pipe, without a paid model."""
+    workspace = Path(__file__).resolve().parents[1] / "workspace"
+    workspace.mkdir(exist_ok=True)
+    directory = TemporaryDirectory(prefix="desktop-stall-", dir=workspace)
+    request.addfinalizer(directory.cleanup)
+    tmp_path = Path(directory.name)
+    probe = AcpHostProbe(
+        command=[sys.executable, "-m", "tests.desktop_runtime_fixture"], cwd=tmp_path,
+        env={"BOX_AGENT_DESKTOP_TEST_ROOT": str(tmp_path), "BOX_AGENT_HOME": str(tmp_path / "profile"),
+             "BOX_AGENT_LOG_FORMAT": "json", "PYTHONUTF8": "1"}, timeout_s=10,
+    )
+    await probe.start()
+    process = probe._proc
+    try:
+        await probe.initialize()
+        first = await probe.session_new(cwd=str(tmp_path / "profile/workspaces/first"))
+        peer = await probe.session_new(cwd=str(tmp_path / "profile/workspaces/peer"))
+        await _send(process, probe._protocol, {
+            "jsonrpc": "2.0", "id": 900, "method": "session/prompt",
+            "params": {"sessionId": first, "prompt": [{"type": "text", "text": "fixture:required_pipe"}]},
+        })
+        # Queue another session while the 512 KiB frame is still blocking stdout.
+        await asyncio.sleep(17)
+        await _send(process, probe._protocol, {
+            "jsonrpc": "2.0", "id": 901, "method": "session/prompt",
+            "params": {"sessionId": peer, "prompt": [{"type": "text", "text": "fixture:required_pipe"}]},
+        })
+        await asyncio.sleep(2)
+        updates = {first: [], peer: []}
+
+        async def read_responses():
+            pending = {900, 901}
+            while pending:
+                eof, frame = await probe._reader.read_frame()
+                assert not eof and not probe._protocol.parse_errors
+                if not frame:
+                    continue
+                if frame.get("method") == "session/update":
+                    updates[frame["params"]["sessionId"]].append(frame["params"]["update"])
+                if frame.get("id") in pending:
+                    assert "error" not in frame, frame.get("error")
+                    assert frame["result"]["stopReason"] == "end_turn"
+                    pending.remove(frame["id"])
+
+        await asyncio.wait_for(read_responses(), 8)
+        for messages in updates.values():
+            assert message_text_from_updates(messages) == "".join(f"piece-{i};" for i in range(40))
+    finally:
+        drain = asyncio.create_task(process.stdout.read())
+        try:
+            await probe.stop()
+        finally:
+            await asyncio.wait_for(drain, 3)
+    records = [json.loads(line) for line in probe.stderr_text.splitlines() if line.startswith("{")]
+    events = [r["event"] for r in records if r.get("update_type") == "agent_message_chunk"
+              and r.get("session_id") == first]
+    assert events == ["session/update_slow", "session/update_recovered"]

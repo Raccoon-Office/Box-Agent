@@ -1350,7 +1350,8 @@ async def test_slow_skill_validation_keeps_other_acp_updates_and_control_respons
         assert response.field_meta["ok"] is True, response.field_meta
         assert any("VERIFIED_METHOD" in str(message.content)
                    for message in agent._sessions[first.sessionId].agent.messages)
-        assert agent._SESSION_UPDATE_TIMEOUT_SECONDS == 15.0
+        assert agent._SESSION_UPDATE_SLOW_SECONDS == 15.0
+        assert agent._SESSION_UPDATE_TIMEOUT_SECONDS == 30.0
     finally:
         release.set()
         if not prompt.done():
