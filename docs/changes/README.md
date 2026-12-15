@@ -37,6 +37,13 @@ of every commit.
   `PLUGIN_ROOT` and `PLUGIN_DATA`; previous projections retain their original launch
   behavior. Withdraw new activations before downgrading. Cloud upload markers are
   excluded from derived versions only for the corresponding verified activation.
+- Ticket 20 A10 extends the cloud path only. [Cloud projection v1](../integration/acp-sdk-0.12.md#云端标准插件-v1)
+  uses the existing user resource channel, an inert command on the wire, a verified
+  package snapshot and installation-scoped data. Capability discovery does not grant
+  execution. Deploy the Agent before enabling this path in the desktop host. Before
+  rolling either side back, withdraw these activations with the matching host and
+  confirm runtime removal; keep their data. The paired Linux test simulates file
+  publication, not a deployed mount, resource refresh or production permissions.
 - [Live updates](../integration/acp-sdk-0.12.md#标准插件运行时更新) protect admitted
   calls and reject stale writes. `busy` can accompany partial success; observe the
   actual resources before retrying. A failed read is not an empty source.
