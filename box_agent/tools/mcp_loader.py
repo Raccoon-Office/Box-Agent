@@ -1371,10 +1371,21 @@ class MCPTool(Tool):
                                 _warn(f"[browser] tab cleanup before close skipped: {tab_error}")
                         check_mcp_app_dispatch()
                         result = await leased_session.call_tool(
-                            self._remote_name,
-                            arguments=call_arguments,
-                            **call_options,
+                            self._remote_name, arguments=call_arguments, **call_options,
                         )
+                        # A desktop page can close while its HTTP session stays alive.
+                        # Only a rejection before binding proves no navigation was sent.
+                        if (
+                            self._server_name == PLAYWRIGHT_SERVER_NAME
+                            and self._remote_name == "browser_navigate"
+                            and call_arguments.get("url")
+                            and getattr(result, "isError", False)
+                            and getattr(result, "structuredContent", None) == {"raccoonNavigationNotStarted": True}
+                        ):
+                            check_mcp_app_dispatch()
+                            result = await leased_session.call_tool(
+                                self._remote_name, arguments=call_arguments, **call_options,
+                            )
                 elif self._is_hosted_web_search and self._server_url:
                     result = await self._call_hosted_search(call_arguments, call_options)
                 elif self._server_url:
@@ -2515,21 +2526,44 @@ class MCPServerConnection:
         isolation = get_playwright_isolation_config()
         connect_timeout = self._get_connect_timeout()
 
+        restart_lock = asyncio.Lock()
+        owners: dict[ClientSession, ManagedHttpServerProcess] = {}
+
+        async def _open_client(stack: AsyncExitStack, process: ManagedHttpServerProcess) -> ClientSession:
+            read, write, *_ = await _open_streamable_http(
+                stack, url=process.url, headers=self.headers, auth=self.auth,
+                connect_timeout=connect_timeout, sse_read_timeout=self._get_sse_read_timeout(),
+            )
+            session = await stack.enter_async_context(ClientSession(read, write))
+            await session.initialize()
+            owners[session] = process
+            stack.callback(owners.pop, session)
+            return session
+
         async def _session_factory(exit_stack: AsyncExitStack) -> ClientSession:
             async with _timeout(connect_timeout):
-                read_stream, write_stream, *_ = await _open_streamable_http(
-                    exit_stack,
-                    url=self.url or "",
-                    headers=self.headers,
-                    auth=self.auth,
-                    connect_timeout=connect_timeout,
-                    sse_read_timeout=self._get_sse_read_timeout(),
-                )
-                session = await exit_stack.enter_async_context(
-                    ClientSession(read_stream, write_stream)
-                )
-                await session.initialize()
-            return session
+                async with restart_lock:
+                    process = self.server_process
+                    if process is None or self._close_requested.is_set():
+                        raise RuntimeError("Playwright server is shutting down")
+                    if not process.running:
+                        # Restart only a confirmed dead child. A missing HTTP session
+                        # on a live process must never disrupt other conversations.
+                        await process.stop()
+                        replacement = ManagedHttpServerProcess(
+                            name=self.name, command=self.command or "", args=self.args,
+                            env=self._build_stdio_env(),
+                        )
+                        try:
+                            await replacement.start(connect_timeout)
+                            if self.server_process is not process or self._close_requested.is_set():
+                                raise RuntimeError("Playwright server is shutting down")
+                        except BaseException:
+                            await replacement.stop()
+                            raise
+                        self.server_process = process = replacement
+                        self.url = process.url
+                return await _open_client(exit_stack, process)
 
         async def _mode_factory(exit_stack: AsyncExitStack, mode: str) -> ClientSession:
             # An alternate window mode owns a separate process for this client.
@@ -2545,16 +2579,7 @@ class MCPServerConnection:
             exit_stack.push_async_callback(process.stop)
             async with _timeout(connect_timeout):
                 await process.start(connect_timeout)
-                read_stream, write_stream, *_ = await _open_streamable_http(
-                    exit_stack, url=process.url, headers=self.headers, auth=self.auth,
-                    connect_timeout=connect_timeout,
-                    sse_read_timeout=self._get_sse_read_timeout(),
-                )
-                session = await exit_stack.enter_async_context(
-                    ClientSession(read_stream, write_stream)
-                )
-                await session.initialize()
-            return session
+                return await _open_client(exit_stack, process)
 
         return PlaywrightSessionPool(
             _session_factory,
@@ -2562,6 +2587,7 @@ class MCPServerConnection:
             idle_timeout=isolation.idle_timeout,
             default_mode="headless" if "--headless" in self.args or self.env.get("PLAYWRIGHT_MCP_HEADLESS") else "headed",
             mode_factory=_mode_factory,
+            session_alive=lambda session: session in owners and owners[session].running,
         )
 
     async def _shutdown_multiplexed_server(self) -> None:

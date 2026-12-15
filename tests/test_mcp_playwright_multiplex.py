@@ -53,6 +53,7 @@ async def test_alternate_window_process_preserves_launch_contract_and_cleans_up(
 
     class Process:
         def __init__(self, **kwargs):
+            self.running = True
             self.config = kwargs
             self.url = "http://127.0.0.1:1234/mcp"
             self.start = AsyncMock()
@@ -233,6 +234,41 @@ async def test_browser_binding_is_host_owned_transport_metadata(leased, binding)
     })]
     assert arguments["_meta"]["box_agent_browser_binding"] == "model-forged"
     assert "trusted-turn" not in result.content
+
+
+@pytest.mark.parametrize("name, marked, always_closed, expected_calls, succeeds", [
+    ("browser_navigate", True, False, 2, True),
+    ("browser_navigate", True, True, 2, False),
+    ("browser_navigate", False, False, 1, False),
+    ("browser_click", True, False, 1, False),
+])
+async def test_only_undispatched_navigation_may_start_on_a_new_desktop_page(
+    name, marked, always_closed, expected_calls, succeeds,
+):
+    class ClosedPage(_RecordingSession):
+        async def call_tool(self, name, arguments):
+            result = await super().call_tool(name, arguments)
+            if len(self.calls) == 1 or always_closed:
+                result.isError = True
+                if marked:
+                    result.structuredContent = {"raccoonNavigationNotStarted": True}
+            return result
+
+    session = ClosedPage("ELECTRON_BROWSER_CLOSED")
+
+    @asynccontextmanager
+    async def lease():
+        yield session
+
+    token = set_browser_host_binding("turn")
+    try:
+        result = await _make_tool(lease, name).execute(url="https://example.test")
+    finally:
+        reset_browser_host_binding(token)
+    assert result.success is succeeds
+    assert session.calls == [(name, {
+        "url": "https://example.test", "_meta": {"box_agent_browser_binding": "turn"},
+    })] * expected_calls
 
 
 async def test_browser_binding_is_not_sent_to_other_mcp_servers():
@@ -679,6 +715,46 @@ async def test_derived_sub_agent_keys_get_distinct_server_sessions(monkeypatch):
     assert conn.session_pool is None
 
 
+async def test_parallel_calls_restart_a_dead_owned_process_once_without_sharing_sessions(monkeypatch):
+    conn = MCPServerConnection(
+        name="playwright", connection_type="stdio_http", command=sys.executable,
+        args=["-c", _FAKE_PLAYWRIGHT_SERVER], connect_timeout=30, execute_timeout=10,
+    )
+    assert await conn.connect()
+    try:
+        navigate = next(t for t in conn.tools if t.remote_name == "browser_navigate")
+
+        async def navigate_as(key):
+            token = set_browser_session_key(key)
+            try:
+                result = await navigate.execute(url=f"https://{key}/")
+                assert result.success, result.error
+                return _ctx_of(result.content)
+            finally:
+                reset_browser_session_key(token)
+
+        await navigate_as("a")
+        await navigate_as("b")
+        previous = conn.server_process
+        previous.process.kill()
+        await previous.process.wait()
+        started = []
+        start = ManagedHttpServerProcess.start
+
+        async def record_start(process, timeout):
+            started.append(process)
+            await start(process, timeout)
+
+        monkeypatch.setattr(ManagedHttpServerProcess, "start", record_start)
+        a, b = await asyncio.wait_for(asyncio.gather(navigate_as("a"), navigate_as("b")), 15)
+        assert a != b
+        assert started == [conn.server_process] and started[0].running
+        assert await navigate_as("a") == a
+    finally:
+        await conn.disconnect()
+    assert not started[0].running
+
+
 async def test_http_session_deleted_on_server_recovers_through_real_sdk_without_replay():
     from contextlib import AsyncExitStack
 
@@ -722,10 +798,10 @@ async def test_http_session_deleted_on_server_recovers_through_real_sdk_without_
         async with httpx.AsyncClient() as client:
             response = await client.delete(server.url, headers={"mcp-session-id": session_ids[0]})
             response.raise_for_status()
-        failed = await call_as("A", "https://must-not-replay/")
-        assert not failed.success and "BROWSER_SESSION_RESET" in failed.error
-        assert pool.active_keys() == ["B"]
-        assert len(session_ids) == 2, "failed action must not create a replacement client"
+        recovered = await call_as("A", "https://a/first-after-expiry")
+        assert recovered.success and "url=https://a/first-after-expiry" in recovered.content
+        assert sorted(pool.active_keys()) == ["A", "B"]
+        assert len(session_ids) == 3
         after_b = await call_as("B", "https://b/still-alive")
         assert after_b.success and _ctx_of(after_b.content) == _ctx_of(before_b.content)
         assert (await call_as("A", "https://a/recovered")).success

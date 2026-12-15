@@ -131,13 +131,58 @@ async def test_terminated_warmup_is_retired_before_executing_user_action():
         return session
     pool = PlaywrightSessionPool(failing_first, idle_timeout=0)
     try:
-        with pytest.raises(BrowserSessionExpiredError):
-            async with pool.lease("A"):
-                pytest.fail("dead warmup must not yield a session")
-        assert factory.created[0].closed
-        assert len(factory.created[0].calls) == 1
         async with pool.lease("A") as fresh:
             assert fresh is factory.created[1]
+            await fresh.call_tool("browser_navigate", {"url": "about:blank"})
+        assert factory.created[0].closed
+        assert len(factory.created[0].calls) == 1
+        assert [name for name, _ in fresh.calls] == ["browser_tabs", "browser_navigate"]
+    finally:
+        await pool.close_all(final=True)
+
+
+async def test_repeated_warmup_expiry_stops_before_dispatch_after_one_replacement():
+    factory = FakeFactory()
+
+    async def expired(stack):
+        session = await factory(stack)
+
+        async def fail(name, arguments=None):
+            session.calls.append((name, arguments))
+            raise EndOfStream()
+
+        session.call_tool = fail
+        return session
+
+    pool = PlaywrightSessionPool(expired, idle_timeout=0)
+    try:
+        with pytest.raises(BrowserSessionExpiredError):
+            async with pool.lease("A"):
+                pytest.fail("must not issue a user action on a dead transport")
+        assert len(factory.created) == 2
+        assert all(s.closed and s.calls == [("browser_tabs", {"action": "list"})]
+                   for s in factory.created)
+    finally:
+        await pool.close_all(final=True)
+
+
+async def test_detach_during_ping_cannot_reopen_the_revoked_session():
+    factory = FakeFactory()
+    pool = PlaywrightSessionPool(factory, idle_timeout=0)
+    try:
+        async with pool.lease("A") as original:
+            pass
+
+        async def detach():
+            cleanup = pool.detach("A")
+            await cleanup()
+            raise EndOfStream()
+
+        original.send_ping = detach
+        with pytest.raises(BrowserSessionExpiredError):
+            async with pool.lease("A"):
+                pytest.fail("revoked lease cannot dispatch")
+        assert len(factory.created) == 1 and original.closed
     finally:
         await pool.close_all(final=True)
 

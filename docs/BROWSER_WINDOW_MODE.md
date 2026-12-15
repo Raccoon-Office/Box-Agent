@@ -146,6 +146,19 @@ use the host's presentation control and confirm that the page is visible. Existi
 user tabs and login state still require Browser Connector; a headed managed
 window does not inherit them.
 
+## Recovering a managed browser
+
+Before dispatch, Box-Agent checks a reused Playwright session. If the server has
+discarded it, Box-Agent creates a fresh session once. If its managed server
+process has exited, the next call starts a replacement shared by isolated
+sessions. A fresh session does not restore page contents or element references.
+Open the intended URL and inspect the page before using page-specific actions.
+
+The desktop adapter can report `raccoonNavigationNotStarted` when the previous
+page closed before binding. Only that explicit rejection allows one more
+attempt to open the requested URL. An interrupted click, submission or
+navigation with an unknown outcome is never replayed automatically.
+
 ## Embedded host ownership
 
 A host can supply an opaque, revocable capability in
