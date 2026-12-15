@@ -1070,7 +1070,7 @@ class DeviceDelegations:
 
         try:
             return await asyncio.wait_for(send(), timeout=timeout)
-        except (asyncio.TimeoutError, ConnectionError) as exc:
+        except (asyncio.TimeoutError, TimeoutError, ConnectionError) as exc:
             data = {"delivery": "unknown"}
             if "deviceId" in payload:
                 data["deviceId"] = payload["deviceId"]
