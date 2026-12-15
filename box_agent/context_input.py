@@ -730,7 +730,7 @@ class DefaultContextEngine:
                     latest = changed_paths()
                     if latest != changed:
                         # A different file may have changed (or reverted) since projection.
-                        target = projection.messages
+                        target = provider_messages
                         target[:] = [m for m in target if not (
                             m.source == "runtime" and m.name == "file_change_notice"
                         )]
@@ -772,4 +772,7 @@ class DefaultContextEngine:
         )
         if self._input_guard is not None:
             projection = run_on_session_loop(self._input_guard.prepare_context, projection)
+            # The guard may replace the list. Capture only that list in the
+            # commit callback, never the projection that owns the callback.
+            provider_messages = projection.messages
         return projection
