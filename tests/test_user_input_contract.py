@@ -606,8 +606,7 @@ def test_same_size_resource_replacement_is_detected_before_adoption(tmp_path):
     path.write_text("one")
     record, _ = prepare_user_input(UserInput((link(path),)), tmp_path)
     path.write_text("two")
-    with pytest.raises(ValueError, match="INPUT_RESOURCE_VERSION_CHANGED"):
-        verify_input_versions(record["context"]["files"], tmp_path)
+    assert verify_input_versions(record["context"]["files"], tmp_path) == [str(path)]
 
 
 @pytest.mark.asyncio
@@ -911,16 +910,21 @@ def test_provider_retry_keeps_input_version_until_a_valid_response(tmp_path):
         return engine.prepare_request(agent.messages, prepared_tools=prepare_tools([]), token_limit=20000)
     first = prepare()
     assert not first.blocked_reason
+    path.write_text('two')  # Changed between projection and dispatch.
     first.on_committed()
-    path.write_text('two')  # Same length; first request did not produce a valid response.
-    assert 'INPUT_RESOURCE_VERSION_CHANGED' in prepare().blocked_reason
-    path.write_text('one')
-    retry = prepare()
+    assert any(m.name == 'file_change_notice' for m in first.messages)
+    retry = prepare()  # First request did not produce a valid response.
+    assert not retry.blocked_reason
+    assert sum(m.name == 'file_change_notice' for m in retry.messages) == 1
     retry.on_committed()
+    assert not any(m.name == 'file_change_notice' for m in agent.messages)
+    assert verify_input_versions(agent.messages[-1].input_facts['context']['files'], tmp_path) == [str(path)]
     assert len([e for e in log.events if e['type'] == 'input/adopted']) == 1
     retry.on_response()
-    path.write_text('two')  # A later tool read follows ordinary shared-workspace semantics.
-    assert not prepare().blocked_reason
+    path.write_text('three')  # Later tools follow shared-workspace semantics.
+    settled = prepare()
+    assert not settled.blocked_reason
+    assert not any(m.name == 'file_change_notice' for m in settled.messages)
     log.close()
 
 

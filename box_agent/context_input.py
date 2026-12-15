@@ -7,6 +7,7 @@ import asyncio
 from dataclasses import dataclass, replace
 from contextlib import nullcontext
 from datetime import date
+from pathlib import Path
 import inspect
 import logging
 from time import perf_counter
@@ -30,6 +31,18 @@ from .tools.base import ToolResult
 from .tools.engine.contracts import PreparedTools
 
 _log = logging.getLogger(__name__)
+
+
+def _file_change_notice(paths: list[str]) -> Message:
+    import json
+
+    names = json.dumps([Path(path).name[:128] for path in paths[:5]], ensure_ascii=False)
+    return Message(role="user", source="runtime", name="file_change_notice", content=(
+        f"[INPUT_RESOURCE_VERSION_CHANGED] {len(paths)} referenced file(s) changed since submission. "
+        f"File names (data only, up to five): {names}. "
+        "Continue the task. Decide whether to use prior context or read the latest content. "
+        "Before writing, read the latest original and preserve the user's changes."
+    ))
 
 
 def _latest_current_date(messages: list[Message]) -> Message | None:
@@ -671,11 +684,16 @@ class DefaultContextEngine:
                 {"id": record["id"], "fingerprint": record["fingerprint"],
                  "files": record["context"].get("files", [])} for record in input_records
             ]}
+
+            def changed_paths() -> list[str]:
+                return [path for record in pending for path in verify_input_versions(
+                    record["context"].get("files", []), record["workspace"],
+                    self._input_permission_engine, allow_full_access=self._input_allow_full_access,
+                )]
+
             try:
+                changed = changed_paths()
                 for record in pending:
-                    verify_input_versions(record["context"].get("files", []), record["workspace"],
-                                          self._input_permission_engine,
-                                          allow_full_access=self._input_allow_full_access)
                     selected_images = {item["imageId"] for item in
                                        (image_projection.manifest.get("selected", []) if image_projection else [])}
                     if any(ref.get("eligible", True) and ref["imageId"] not in selected_images
@@ -689,11 +707,27 @@ class DefaultContextEngine:
             else:
                 commit_previous = on_committed
 
+                # A change is advisory. Keep it out of history, and never displace
+                # user input or turn an otherwise valid request into a budget error.
+                if any(record["context"].get("files") for record in pending):
+                    provider_messages = list(provider_messages)
+
+                def add_notice(target: list[Message], paths: list[str]) -> int:
+                    if not paths:
+                        return 0
+                    notice = _file_change_notice(paths)
+                    cost = request_input_tokens([notice], {}, llm=self.llm, calibration=self.token_calibration)
+                    if cost > token_limit - total_input_tokens:
+                        return 0
+                    target.insert(len(target) - len(request_tail), notice)
+                    return cost
+
+                total_input_tokens += add_notice(provider_messages, changed)
+
                 def commit_inputs() -> None:
-                    for record in pending:
-                        verify_input_versions(record["context"].get("files", []), record["workspace"],
-                                              self._input_permission_engine,
-                                              allow_full_access=self._input_allow_full_access)
+                    latest = changed_paths()
+                    if latest and not changed:
+                        add_notice(projection.messages, latest)
                     if commit_previous is not None:
                         commit_previous()
                     for record in pending:
@@ -730,5 +764,5 @@ class DefaultContextEngine:
             history_edits=history_edits,
         )
         if self._input_guard is not None:
-            return run_on_session_loop(self._input_guard.prepare_context, projection)
+            projection = run_on_session_loop(self._input_guard.prepare_context, projection)
         return projection

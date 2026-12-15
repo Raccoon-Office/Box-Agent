@@ -89,8 +89,7 @@ def test_external_original_requires_session_authorization_and_keeps_its_path(tmp
     assert list(workspace.iterdir()) == []
     verify_input_versions(files, workspace, engine)
     source.write_text("changed")
-    with pytest.raises(ValueError, match="INPUT_RESOURCE_VERSION_CHANGED"):
-        verify_input_versions(files, workspace, engine)
+    assert verify_input_versions(files, workspace, engine) == [str(source)]
     grants.clear_prompt_grants()
     with pytest.raises(ValueError, match="INPUT_RESOURCE_VERSION_UNAVAILABLE"):
         verify_input_versions(files, workspace, engine)
@@ -181,8 +180,7 @@ def test_unrestricted_reference_still_checks_file_identity_and_versions(tmp_path
     files = normalize_file_inputs([link(source)], workspace, allow_full_access=True)
     verify_input_versions(files, workspace, allow_full_access=True)
     source.write_text("new content")
-    with pytest.raises(ValueError, match="INPUT_RESOURCE_VERSION_CHANGED"):
-        verify_input_versions(files, workspace, allow_full_access=True)
+    assert verify_input_versions(files, workspace, allow_full_access=True) == [str(source)]
     duplicate = tmp_path / "hard.txt"
     duplicate.hardlink_to(source)
     with pytest.raises(ValueError, match="not_a_regular_owned_file"):
@@ -294,3 +292,71 @@ def test_next_prompt_can_attach_a_previously_refused_file_before_grants_reset(tm
     assert not engine.check("filesystem.read", {"path": str(target)}, "bash").allowed
     store.clear_prompt_grants()
     assert engine.check("filesystem.read", {"path": str(target)}, "read_file").allowed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["before_preparation", "before_projection"])
+async def test_changed_original_reaches_model_and_next_turn(tmp_path, phase, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = tmp_path / "original.txt"
+    source.write_text("one")
+    llm = CaptureLLM()
+    host = adapter(workspace, llm)
+    try:
+        sid = (await host.new_session(str(workspace))).session_id
+        state = host._sessions[sid]
+        add = state.agent.aadd_user_message
+
+        async def change_during_admission(*args, **kwargs):
+            if phase == "before_preparation":
+                source.write_text("two")
+            await add(*args, **kwargs)
+            if phase == "before_projection":
+                source.write_text("two")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(state.agent, "aadd_user_message", change_during_admission)
+            await host.prompt(sid, [{"type": "text", "text": "read file"}, link(source)],
+                              turn_id="first", attachment_file_grants=[str(source)])
+        await host.prompt(sid, [{"type": "text", "text": "continue"}], turn_id="second")
+        assert len(llm.requests) == 2
+        assert "INPUT_RESOURCE_VERSION_CHANGED" in str([m.content for m in llm.requests[0]])
+        assert "INPUT_RESOURCE_VERSION_CHANGED" not in str([m.content for m in llm.requests[1]])
+        assert "ATTACHMENT_READ_REQUIRED" in state.grant_store.attachment_versions.check_write(source)
+        assert source.read_text() == "two"
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.parametrize("save", ["in_place", "replace", "symlink"])
+def test_save_during_version_scan_preserves_access_boundary(tmp_path, monkeypatch, save):
+    import os
+    import box_agent.input_resources as resources
+
+    if os.name == "nt" and save != "in_place":
+        pytest.skip("Windows does not allow replacing an open file without delete sharing")
+    path = tmp_path / "report.txt"
+    path.write_text("original")
+    other = tmp_path / "other.txt"
+    other.write_text("updated")
+    real_hash = resources.sha256
+
+    def save_after_open():
+        if save == "in_place":
+            path.write_text("updated")
+        elif save == "replace":
+            other.replace(path)
+        else:
+            path.unlink()
+            path.symlink_to(other)
+        return real_hash()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(resources, "sha256", save_after_open)
+        if save == "symlink":
+            with pytest.raises(ValueError, match="INVALID_INPUT_RESOURCE"):
+                normalize_file_inputs([link(path)], tmp_path)
+            return
+        files = normalize_file_inputs([link(path)], tmp_path)
+    assert verify_input_versions(files, tmp_path) == [str(path)]
