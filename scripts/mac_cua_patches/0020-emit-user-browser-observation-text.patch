@@ -1,0 +1,13 @@
+diff --git a/cua_adapter/cua_repl.mjs b/cua_adapter/cua_repl.mjs
+--- a/cua_adapter/cua_repl.mjs
++++ b/cua_adapter/cua_repl.mjs
+@@ -303,7 +303,6 @@
+         }
+         #bindTab(result) {
+             if (result.notice) write(result.notice);
+-            else if (result.state.mode === 'managed') writeBrowserState(result.state);
+-            else write(result.state);
++            else writeBrowserState(result.state);
+             return exposeBrowserMethods(new Tab(result.handle), this.#tabMethods);
+         }
+         async getTab(targetId) {

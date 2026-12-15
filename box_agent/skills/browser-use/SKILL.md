@@ -135,9 +135,20 @@ including inside the same cell. Use a new snapshot before any subsequent ref act
 
 **Keep the tab, refresh the ref.** Reuse `browser` and `tab` separately in each
 mode. Keep an already initialized alias when resuming an older session.
-New observations replace previous refs. After a
-failed cell inspect the effects already applied, then continue only the unfinished
-steps. Keep temporary declarations inside an awaited async function.
+Every DOM snapshot expires all earlier element refs, even on `DOM: unchanged`.
+Use only a ref shown for the intended control in the latest snapshot. In
+`DOM: diff`, check the current row and its context. Deleted lines are history.
+If the ref or the target's identity is unclear, locate it with
+`await tab.getState({disableDiffing: true})` or filter a long snapshot as below.
+After a failed cell inspect the effects already applied, then
+continue only the unfinished steps. Keep temporary declarations inside an awaited
+async function.
+
+If the tool shows a head/tail preview and the target is missing, use an
+awaited async function to read `await tab.getState({emit: false})` and print
+only the matching controls and refs. Filter `state.dom.text` by line for managed or
+`JSON.parse(state.dom.text).data.elements` by name or role for user Chrome.
+Use the confirmed ref in the next cell.
 
 ### Navigate and read in the user's browser
 
@@ -198,7 +209,7 @@ is available only in managed mode.
 
 | Browser result | Recovery |
 | --- | --- |
-| `StaleObservation` | In a new cell run only `await tab.getState()` on the intended page. Read its returned snapshot. In the next cell copy the target's complete ref from that output. A literal copied before the refresh still refers to the old snapshot. |
+| `StaleObservation` | In a new cell run only `await tab.getState()` on the intended page. If an inline diff omits the target, request a full snapshot with `await tab.getState({disableDiffing: true})`. Use the confirmed target's ref in the next cell. |
 | File chooser already open | Use `tab.uploadFile(null, path)` on the same tab. Snapshots or a second click may fail while the chooser is open. To open it from the page, use `tab.uploadFile(ref, path)` with the latest ref of its control. Use an existing, user-selected file in the session workspace. |
 | Target outside a nonzero viewport | Confirm the intended page, scroll the target into view, then get a new ref before clicking. |
 | `BROWSER_VIEW_EMPTY` or a more specific empty-capture code | Bring the intended task and its managed view into view. Check the viewport dimensions. For a zero viewport, restore the panel and retry once after layout recovers. With positive dimensions, keep the layout and report the capture error alongside the snapshot evidence. |

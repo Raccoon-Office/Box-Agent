@@ -5,6 +5,8 @@ the current-page connector contract.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+from difflib import SequenceMatcher
 import json
 import math
 from pathlib import Path
@@ -12,10 +14,21 @@ import re
 import uuid
 from typing import Any, Callable
 
+from box_agent.tool_result_storage import is_persisted_output
 from box_agent.tools.base import ToolResult
 
 
 _TAB_ROW = re.compile(r"- (\d+):(?P<current> \(current\))? \[(?P<title>.*?)\]\((?P<url>.*)\)(?: \[crashed\])?")
+_PLAYWRIGHT_SNAPSHOT = re.compile(r"(?ms)^### Snapshot\n```yaml\n(.*?)^```(?:\n|$)")
+# Playwright renders slash-delimited names without JSON quotes. Match only
+# the ref field of the ARIA key, not a ref-like string in its name or value.
+_PLAYWRIGHT_NODE_REF = re.compile(
+    r'''(?m)^( *- (?P<quoted>')?[a-z][\w-]*(?: "(?:\\.|[^"\\\n])*"| /(?:[^\n]*?/)?)?'''
+    r'''(?: \[(?!ref=)[^\]\n]+\])* )\[ref=(?P<native>(?:f[0-9]+)?e[0-9]+)\]'''
+    r'''(?=(?: \[cursor=pointer\])?(?: \[box=[^\]\n]+\])?(?(quoted)')(?:$|:(?: |$)))'''
+)
+_EMITTED_OBSERVATION = re.compile(r"(?m)^DOM: (?:full|diff|unchanged), observation=([0-9a-f]{32}),")
+_DOCUMENT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _COMMON_TAB_METHODS = ("getState", "goto", "click", "fill")
 _BROWSER_API = {
     "managed": {
@@ -31,6 +44,46 @@ _BROWSER_API = {
 }
 _CLICK_BUTTONS = ("left", "right", "middle")
 _CLICK_MODIFIERS = ("Alt", "Control", "ControlOrMeta", "Meta", "Shift")
+
+
+# Private comparison keys contain the backend node identity and visible
+# content only. An action ref belongs exclusively to one observation.
+_DomRow = tuple[str | int | None, str]
+
+
+@dataclass
+class _DomBaseline:
+    identity: dict[str, str]
+    observation_id: str
+    rows: list[_DomRow]
+    history: tuple[str, ...]
+
+
+def _render_dom_delta(previous: list[_DomRow], current: list[_DomRow], rendered: list[str]) -> str:
+    # Compare stable rows but render additions and context with current refs.
+    # Deleted lines have no live target, so never print a ref on them.
+    lines = []
+    for group in SequenceMatcher(None, previous, current).get_grouped_opcodes(n=1):
+        _, a, _, b, _ = group[0]
+        _, _, end_a, _, end_b = group[-1]
+        lines.append(f"@@ -{a + 1},{end_a - a} +{b + 1},{end_b - b} @@")
+        for tag, i, j, k, end in group:
+            if tag in {"delete", "replace"}:
+                lines.extend("-" + text for _, text in previous[i:j])
+            prefix = " " if tag == "equal" else "+"
+            lines.extend(prefix + line for line in rendered[k:end])
+    return "\n".join(lines)
+
+
+def _managed_snapshot_identity(result: ToolResult) -> tuple[dict[str, str] | None, bool]:
+    structured = (result.raw_output or {}).get("mcp_structured_content")
+    receipt = structured.get("raccoonManagedSnapshot") if isinstance(structured, dict) else None
+    keys = ("contextId", "pageId", "documentId")
+    if (not isinstance(receipt, dict) or receipt.get("version") != 1
+            or any(not isinstance(receipt.get(key), str)
+                   or not re.fullmatch(r"[0-9a-f-]{36}", receipt[key]) for key in keys)):
+        return None, False
+    return {key: receipt[key] for key in keys}, receipt.get("stableRefs", True) is True
 
 
 def _result_text(content: str) -> str:
@@ -141,6 +194,8 @@ class BrowserBackend:
         self.stable_context: str | None = None
         self.ref_handle: str | None = None
         self.refs: dict[str, tuple[str, str]] = {}
+        self.ref_document: dict[str, str] | None = None
+        self.baseline: _DomBaseline | None = None
         self.generation: tuple | None = None
         self.current_dialog: tuple | None = None
         self.user_tab_binding: str | None = None
@@ -148,10 +203,32 @@ class BrowserBackend:
     def invalidate(self):
         self.refs.clear()
         self.ref_handle = None
+        self.ref_document = None
+
+    def retain_dom_baseline(self, messages):
+        if self.baseline is None or not self.baseline.history:
+            return
+        missing = set(self.baseline.history)
+        for message in reversed(messages):
+            if message.role != "tool":
+                continue
+            content = message.model_content()
+            if isinstance(content, list):
+                content = "\n".join(part["text"] for part in content if isinstance(part.get("text"), str))
+            # A head/tail preview can retain the observation header while
+            # omitting rows needed to apply the next delta.
+            if (is_persisted_output(content)
+                    or content.startswith(("Output delivery failed (", "Error: Output delivery failed ("))):
+                continue
+            missing.difference_update(_EMITTED_OBSERVATION.findall(content))
+            if not missing:
+                return
+        self.baseline.history = ()
 
     def close(self):
         # Connections and user-owned tabs belong to the host, not this facade.
         self.invalidate()
+        self.baseline = None
         self.handle = uuid.uuid4().hex
         self.tab_handles.clear()
         self.tab_pages.clear()
@@ -168,14 +245,20 @@ class BrowserBackend:
                              "Use the compatible managed browser tools with a fresh inventory.")
         return dict(self.tab_pages[handle])
 
-    def _call(self, operation, args, deadline, *, expected=None, handle=None):
-        identity = self._page_identity(handle)
+    def _call(self, operation, args, deadline, *, expected=None, handle=None, document=None):
+        identity = document if document is not None else self._page_identity(handle)
         kwargs = {"expected_page": identity} if identity is not None else {}
         if self.mode == "user" and handle is not None and self.user_tab_binding is not None:
             kwargs["expected_user_tab"] = self.user_tab_binding
-        result, generation = self.invoke(f"{self.mode}_browser_{operation}", args, deadline, expected, **kwargs)
+        try:
+            result, generation = self.invoke(f"{self.mode}_browser_{operation}", args, deadline, expected, **kwargs)
+        except Exception:
+            self.invalidate()
+            self.baseline = None
+            raise
         if self.generation is not None and generation != self.generation:
             self.invalidate()
+            self.baseline = None
             self.tab_inventory = None
             self.tab_handles.clear()
             self.tab_pages.clear()
@@ -184,11 +267,13 @@ class BrowserBackend:
         self.generation = generation
         if not result.success or result.permission_request:
             self.invalidate()
+            self.baseline = None
             raise ValueError(result.error or "PermissionRequired: stop and obtain host authorization; do not replay the cell")
         if self.mode == "user" and result._user_browser_tab is not None:
             binding = result._user_browser_tab or None
             if binding != self.user_tab_binding:
                 self.invalidate()
+                self.baseline = None
                 self.handle = uuid.uuid4().hex
             self.user_tab_binding = binding
         try:
@@ -197,6 +282,7 @@ class BrowserBackend:
             payload = None
         if isinstance(payload, dict) and (payload.get("ok") is False or payload.get("isError") is True):
             self.invalidate()
+            self.baseline = None
             raise ValueError(json.dumps(payload, ensure_ascii=False))
         return result, payload
 
@@ -214,38 +300,144 @@ class BrowserBackend:
             data["session_id"] = payload["session_id"]
         return data
 
-    def _observe(self, deadline, handle=None):
+    def _action_ref(self, native: str, description: str = "observed element") -> str:
+        ref = f"r_{uuid.uuid4().hex}"
+        self.refs[ref] = (native, description)
+        return ref
+
+    def _dom_delta(self, identity, observation, rows, rendered, text, options):
+        previous = self.baseline
+        emit = options.get("emit") is not False
+        mode, base = "full", None
+        if (previous is not None and previous.history and previous.identity == identity
+                and emit and not options.get("disableDiffing")):
+            if rows == previous.rows:
+                mode, base, text = "unchanged", previous.observation_id, ""
+            else:
+                delta = _render_dom_delta(previous.rows, rows, rendered)
+                if delta and len(delta) < len(text):
+                    mode, base, text = "diff", previous.observation_id, delta
+        history = (*previous.history, observation) if base is not None else (observation,)
+        self.baseline = _DomBaseline(identity, observation, rows, history) if emit else None
+        return mode, base, text
+
+    def _managed_dom(self, result, handle, observation, options):
+        content = result.content
+        identity, stable_refs = _managed_snapshot_identity(result)
+        snapshot = _PLAYWRIGHT_SNAPSHOT.search(content) if identity else None
+        if identity and (page := self.tab_pages.get(handle)) and any(
+                identity[key] != value for key, value in page.items()):
+            self.invalidate()
+            self.baseline = None
+            raise ValueError("StaleObservation: the snapshot belongs to another page; observe again")
+
+        self.ref_document = identity
+        if snapshot is None:
+            self.baseline = None
+
+            def replace_legacy(match):
+                return f"[ref={self._action_ref(match[1])}]"
+
+            # Older hosts provide only Playwright's text and snapshot-local refs.
+            text = re.sub(r"\[ref=((?:f[0-9]+)?e[0-9]+)\]", replace_legacy, content)
+            return "full", None, text
+
+        # Only interpret ARIA keys inside the snapshot. Preserve unnumbered
+        # text, ordering and the surrounding MCP output in the comparison.
+        rendered = content.split("\n")
+        rows: list[_DomRow] = [(None, line) for line in rendered]
+        start = content.count("\n", 0, snapshot.start(1))
+        for index in range(start, start + snapshot[1].count("\n")):
+            line = rendered[index]
+            match = _PLAYWRIGHT_NODE_REF.match(line)
+            if match:
+                native = match["native"]
+                tail = line[match.end():]
+                rows[index] = (native, match[1].rstrip() + tail)
+                rendered[index] = f"{match[1]}[ref={self._action_ref(native)}]{tail}"
+        text = "\n".join(rendered)
+        if not stable_refs:
+            # Framed pages retain their document guard but cannot anchor a diff.
+            self.baseline = None
+            return "full", None, text
+        return self._dom_delta(identity, observation, rows, rendered, text, options)
+
+    def _user_dom(self, result, payload, observation, options):
+        if not isinstance(payload, dict):
+            self.baseline = None
+            raise ValueError("InvalidSnapshot: user backend did not return structured snapshot JSON")
+        data = payload.get("data")
+        tab = result._user_browser_tab
+        if tab and payload.get("source") == "browser_connector" and isinstance(data, dict) and data.get("snapshotVersion") == 1:
+            document = data.get("documentId")
+            registry = data.get("registryId")
+            snapshot_id = data.get("snapshotId")
+            rows = data.get("elements")
+            if (not isinstance(document, str) or not _DOCUMENT_ID.fullmatch(document)
+                    or not isinstance(registry, str) or not re.fullmatch(r"[0-9a-f]{32}", registry)
+                    or not isinstance(snapshot_id, str) or not snapshot_id or not isinstance(rows, list)):
+                self.invalidate()
+                self.baseline = None
+                raise ValueError("InvalidSnapshot: invalid connector document identity")
+            identity = {"tabBinding": tab, "documentId": document, "registryId": registry}
+            comparison = []
+            seen_keys = set()
+            displayed = []
+            for index, row in enumerate(rows, start=1):
+                key = row.get("nodeKey") if isinstance(row, dict) else None
+                if (type(key) is not int or key < 1 or key in seen_keys
+                        or row.get("ref") != f"{snapshot_id}:e{index}"):
+                    self.invalidate()
+                    self.baseline = None
+                    raise ValueError("InvalidSnapshot: invalid connector element identity")
+                seen_keys.add(key)
+                # Keep a whole element on one diff line so its name and fresh
+                # ref travel together even when only a single property changed.
+                fields = {k: v for k, v in row.items() if k not in {"nodeKey", "ref"}}
+                comparison.append((key, json.dumps(fields, ensure_ascii=False)))
+                ref = self._action_ref(row["ref"], str(row.get("name") or row.get("text") or "observed element"))
+                displayed.append({**fields, "ref": ref})
+            # Gateway metrics and IDs change on every request, even on an
+            # unchanged page. They are neither DOM content nor action refs.
+            public = {key: value for key, value in data.items()
+                      if key not in {"snapshotVersion", "snapshotId", "documentId", "registryId", "tabBinding", "elements"}}
+            envelope = {key: value for key, value in payload.items()
+                        if key not in {"request_id", "session_id", "metrics"}}
+            text = json.dumps({**envelope, "data": {**public, "elements": displayed}}, ensure_ascii=False, indent=2)
+            metadata = json.dumps({**envelope, "data": public}, ensure_ascii=False)
+            comparison.insert(0, (None, metadata))
+            rendered = [metadata, *(json.dumps(row, ensure_ascii=False) for row in displayed)]
+            return self._dom_delta(identity, observation, comparison, rendered, text, options)
+
+        self.baseline = None
+
+        def convert(value):
+            if isinstance(value, list):
+                return [convert(item) for item in value]
+            if not isinstance(value, dict):
+                return value
+            value = dict(value)
+            if isinstance(value.get("ref"), str):
+                value["ref"] = self._action_ref(
+                    value["ref"], str(value.get("name") or value.get("text") or "observed element")
+                )
+            return {key: convert(item) for key, item in value.items()}
+
+        return "full", None, json.dumps(convert(payload), ensure_ascii=False)
+
+    def _observe(self, deadline, handle=None, options=None):
         expected = self.generation if handle in self.tab_handles else None
         result, payload = self._call("snapshot", {}, deadline, expected=expected, handle=handle)
         self.invalidate()
         self.ref_handle = handle or self.handle
         observation = uuid.uuid4().hex
         if self.mode == "managed":
-            def replace(match):
-                ref = f"r_{observation}_{len(self.refs)}"
-                self.refs[ref] = (match.group(1), "observed element")
-                return f"[ref={ref}]"
-            # Playwright's target field also accepts selectors. Only wrap its AX refs.
-            text = re.sub(r"\[ref=((?:f[0-9]+)?e[0-9]+)\]", replace, result.content)
+            mode, base, text = self._managed_dom(result, handle, observation, options or {})
         else:
-            # Gateway emits a JSON outcome containing its snapshot data.
-            def convert(value):
-                if isinstance(value, list):
-                    return [convert(item) for item in value]
-                if not isinstance(value, dict):
-                    return value
-                value = dict(value)
-                if isinstance(value.get("ref"), str):
-                    ref = f"r_{observation}_{len(self.refs)}"
-                    self.refs[ref] = (value["ref"], str(value.get("name") or value.get("text") or "observed element"))
-                    value["ref"] = ref
-                return {key: convert(item) for key, item in value.items()}
-            if not isinstance(payload, dict):
-                raise ValueError("InvalidSnapshot: user backend did not return structured snapshot JSON")
-            text = json.dumps(convert(payload), ensure_ascii=False)
+            mode, base, text = self._user_dom(result, payload, observation, options or {})
         return {"state": {"mode": self.mode, "binding": "managed-tab" if handle in self.tab_handles else "current-page-only",
-                          "dom": {"mode": "full", "observationId": observation,
-                                  "baseId": None, "scope": "backend snapshot",
+                          "dom": {"mode": mode, "observationId": observation,
+                                  "baseId": base, "scope": "backend snapshot",
                                   "complete": False, "text": text}}}
 
     def _tabs(self, action, deadline, *, handle=None, **args):
@@ -290,6 +482,7 @@ class BrowserBackend:
             self.tab_handles.clear()
             self.tab_pages.clear()
             self.invalidate()
+            self.baseline = None
         self.tab_inventory = inventory
         return tabs
 
@@ -371,6 +564,7 @@ class BrowserBackend:
         return paths
 
     def _managed_action(self, method, handle, args, deadline):
+        document = None
         if method == "browser.scroll":
             deltas = {key: args.get(key, 0) for key in ("deltaX", "deltaY")}
             if any(type(value) not in (int, float) or not math.isfinite(value) for value in deltas.values()):
@@ -394,6 +588,7 @@ class BrowserBackend:
             operation, params = "press_key", {"key": "+".join([*modifiers, key])}
         elif method == "browser.hover":
             ref, description = self._element_ref(handle, args.get("target"))
+            document = self.ref_document
             operation, params = "hover", {"target": ref, "element": description}
         elif method == "browser.selectOption":
             values = args.get("values")
@@ -402,6 +597,7 @@ class BrowserBackend:
             if not isinstance(values, list) or not values or not all(isinstance(value, str) for value in values):
                 raise ValueError("InvalidSelectOption: supply a string or a nonempty array of strings")
             ref, description = self._element_ref(handle, args.get("target"))
+            document = self.ref_document
             operation, params = "select_option", {"target": ref, "element": description, "values": values}
         elif method == "browser.waitForText":
             text, state = args.get("text"), args.get("state")
@@ -418,11 +614,13 @@ class BrowserBackend:
             target = args.get("selector")
             if target is not None:
                 ref, description = self._element_ref(handle, target)
+                click_document = self.ref_document
             if self.stage_upload is not None:
                 paths = self.stage_upload(paths)
             if target is not None:
                 self.invalidate()
-                self._call("click", {"target": ref, "element": description}, deadline, expected=self.generation, handle=handle)
+                self._call("click", {"target": ref, "element": description}, deadline,
+                           expected=self.generation, handle=handle, document=click_document)
             operation, params = "file_upload", {"paths": paths}
         else:
             expression = args.get("expression")
@@ -431,7 +629,7 @@ class BrowserBackend:
             operation, params = "evaluate", {"function": expression}
 
         self.invalidate()
-        result, _ = self._call(operation, params, deadline, expected=self.generation, handle=handle)
+        result, _ = self._call(operation, params, deadline, expected=self.generation, handle=handle, document=document)
         if operation == "evaluate":
             value = _result_text(result.content)
             try:
@@ -525,7 +723,7 @@ class BrowserBackend:
         }:
             return self._managed_action(method, handle, args, deadline)
         if method == "browser.getState":
-            return self._observe(deadline, handle)
+            return self._observe(deadline, handle, args)
         if self.mode == "user" and method == "browser.readText":
             if args:
                 raise ValueError("InvalidArguments: readText takes no arguments")
@@ -533,10 +731,15 @@ class BrowserBackend:
         if method in {"browser.getScreenshot", "browser.getStateAndScreenshot"}:
             if self.mode != "managed":
                 raise ValueError("UnsupportedCapability: user screenshots are not exposed by Gateway")
-            state = self._observe(deadline, handle) if method.endswith("AndScreenshot") else {"state": {}}
+            state = self._observe(deadline, handle, args) if method.endswith("AndScreenshot") else {"state": {}}
             expected = self.generation if index is not None else None
-            result, _ = self._call("take_screenshot", {"type": "png"}, deadline, expected=expected, handle=handle)
-            canonical = result.image_content[0]
+            try:
+                result, _ = self._call("take_screenshot", {"type": "png"}, deadline, expected=expected, handle=handle)
+                canonical = result.image_content[0]
+            except Exception:
+                self.invalidate()
+                self.baseline = None
+                raise
             state["state"]["pixels"] = {"width": canonical["width"], "height": canonical["height"]}
             state["image"] = {"type": "image", "data": canonical["data"], "mimeType": canonical["media_type"]}
             return state
@@ -562,6 +765,7 @@ class BrowserBackend:
             if self.mode == "managed" and method == "browser.click":
                 options = _click_options(options)
             raw_ref, description = self._element_ref(handle, args.get("target"))
+            document = self.ref_document
             self.invalidate()
             if self.mode == "managed":
                 params = {"target": raw_ref, "element": description}
@@ -578,7 +782,8 @@ class BrowserBackend:
                     operation = "fill"
             else:
                 operation = "click"
-            result, _ = self._call(operation, params, deadline, expected=self.generation, handle=handle)
+            result, _ = self._call(operation, params, deadline, expected=self.generation, handle=handle,
+                                   document=document)
             if self.mode == "managed":
                 return self._managed_result(handle, result.content, may_navigate=operation == "click")
             return None

@@ -184,6 +184,9 @@ This is the managed API inventory; the connection is checked on dispatch. Both
 from `(await tab.getState({emit: false})).dom.text`. For title and URL inspect
 the matching row from `await browser.listTabs()`.
 
+Compatible hosts compare Playwright snapshot lines within the same document.
+Hosts without document identity return full snapshots.
+
 Starting with an existing `tab`, assign the result of opening the next page:
 `tab = await browser.newTab(url)`. Use that returned handle for the new page.
 Opening or closing a tab expires previously listed managed IDs and handles.
@@ -289,6 +292,8 @@ a snapshot and `tab.fill(ref, text)` for an editable field. Use
 stays bound to the original tab when focus changes. On `tab_mismatch`, ask the
 user to return to the original tab if available. Do not retry on another tab
 or replay input automatically.
+With a compatible Chrome extension, a diff shows one element per line.
+Only the full snapshot is a JSON document. Older extensions return full snapshots.
 When asked to open a URL, use `await browser.openAndRead(url);` directly on the user browser.
 It opens a new active tab and returns its Gateway extraction in one call. Use the returned
 URL, title and body directly. This result does not assign `tab`. If the user also requested an authorized interaction, run only `tab = await browser.getTab('current');` in the next cell. Check the URL and title in that snapshot. If they match the intended page, use the target's fresh ref in the following cell; otherwise stop and ask. The compatibility method `tab.goto(url)` also opens
@@ -330,14 +335,21 @@ or `await tab.fill(ref, text)`. Verify the result with `await tab.getState()`.
 
 For a field, fill directly. Clicking first invalidates the ref even in the same cell.
 On StaleObservation, in a new cell run only `await tab.getState()` on the intended page.
-Read that result, then copy the target's entire ref into the next cell.
+Every DOM snapshot expires all earlier element refs, even on `DOM: unchanged`.
+In `DOM: diff`, use only the latest ref after checking the current control and
+its context. Deleted lines are history. If the latest ref or target is unclear,
+use `await tab.getState({{disableDiffing: true}})` to locate it.
+If the tool shows a head/tail preview and the target is missing, use
+an awaited async function to read `await tab.getState({{emit: false}})` and
+print only the matching controls and refs.
+In managed mode filter `state.dom.text` by line. In user mode filter
+`JSON.parse(state.dom.text).data.elements` by name or role. Use the confirmed ref
+in the next cell.
 Refreshing the snapshot cannot update a ref literal already written in the cell.
 Keep temporary names in local scope. Inspect partial effects before resuming a failed cell.
 
 Keep using tab across cells. Reassign an existing name only to change the binding.
-Each new snapshot replaces earlier refs, including one produced by getTab on the
-same page. After click, fill or goto, observe again and pick the next ref from
-the new snapshot.
+After click, fill or goto, observe again before the next ref action.
 Click and fill take only observed opaque r_ refs as targets. Click/fill return undefined.
 App APIs and dedicated submit are unavailable.
 Do not use click to bypass a required submit authorization.
