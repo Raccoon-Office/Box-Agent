@@ -52,6 +52,7 @@ SessionFactory = Callable[[AsyncExitStack], Awaitable[Any]]
 
 _MAX_TABS_TO_CLOSE = 32
 _TAB_CLEANUP_TIMEOUT = 15.0
+_PROBE_TIMEOUT = 5
 _WARM_UP_TIMEOUT = 60.0  # first call may launch Chromium
 
 
@@ -211,10 +212,12 @@ class PlaywrightSessionPool:
         time_fn: Callable[[], float] = time.monotonic,
         default_mode: str = "headless",
         mode_factory: Callable[[AsyncExitStack, str], Awaitable[Any]] | None = None,
+        session_alive: Callable[[Any], bool] | None = None,
     ):
         if max_clients < 1:
             raise ValueError("max_clients must be >= 1")
         self._factory = session_factory
+        self._session_alive = session_alive
         self._default_mode = default_mode
         self._mode_factory = mode_factory
         self._modes: dict[str, str] = {}
@@ -375,11 +378,17 @@ class PlaywrightSessionPool:
     def _resolve_key() -> str:
         return current_browser_session_key() or DEFAULT_SESSION_KEY
 
-    def _live(self, key: str) -> _PooledClient | None:
+    def _current(self, key: str) -> _PooledClient | None:
         client = self._clients.get(key)
+        if self._closed or client is None or client.closing or client.generation != self._generation:
+            return None
+        return client
+
+    def _live(self, key: str) -> _PooledClient | None:
+        client = self._current(key)
         if (
-            client is None or client.closing or client.generation != self._generation
-            or (client.runner is not None and client.runner.done())
+            client is None or (client.runner is not None and client.runner.done())
+            or (client.session is not None and self._session_alive and not self._session_alive(client.session))
         ):
             return None
         return client
@@ -487,6 +496,8 @@ class PlaywrightSessionPool:
         if client.calls == 0:
             # No tool call happened → upstream never created a backend/browser
             # for this client. Calling browser_tabs now would *launch* one.
+            return
+        if self._session_alive and not self._session_alive(client.session):
             return
         await close_all_tabs(client.session)
 
@@ -653,7 +664,24 @@ class PlaywrightSessionPool:
 
     @asynccontextmanager
     async def _lease(self, key: str) -> AsyncIterator[Any]:
-        """Yield the session for the current browser session key, counting it in-use."""
+        """Replace an expired transport once, strictly before handing out a session."""
+        owner = self._session_lock(key)
+        for attempt in range(2):
+            dispatched = False
+            try:
+                async with self._lease_once(key) as session:
+                    dispatched = True
+                    yield session
+                return
+            except BrowserSessionExpiredError as error:
+                if (dispatched or attempt or self._session_locks.get(key) is not owner
+                        or not isinstance(error.__cause__, Exception)
+                        or not _session_terminated(error.__cause__)):
+                    raise
+
+    @asynccontextmanager
+    async def _lease_once(self, key: str) -> AsyncIterator[Any]:
+        """Keep the reserved client in use through the probe, warmup and real call."""
         if self._closed:
             raise RuntimeError("PlaywrightSessionPool is closed")
         key = key or self._resolve_key()
@@ -664,6 +692,23 @@ class PlaywrightSessionPool:
         try:
             if client.calls == 0:
                 client = await self._warm_up(key, client)
+            elif ping := getattr(client.session, "send_ping", None):
+                # A server-side expiry can leave the HTTP transport locally open.
+                # Only a confirmed disconnect warrants dropping the page state.
+                try:
+                    await asyncio.wait_for(ping(), timeout=_PROBE_TIMEOUT)
+                except TimeoutError as error:
+                    if self._live(key) is client:
+                        raise RuntimeError(
+                            f"Browser connection check timed out after {_PROBE_TIMEOUT}s. "
+                            "The browser action was not dispatched."
+                        ) from error
+            # A reply can race with either revocation or child exit. Only the
+            # latter allows this still-authorized lease to recover before yield.
+            if self._current(key) is not client:
+                raise BrowserSessionExpiredError()
+            if self._live(key) is not client:
+                raise ClosedResourceError()
             client.calls += 1
             yield client.session
         except Exception as error:
