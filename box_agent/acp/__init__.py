@@ -7377,19 +7377,18 @@ class _PermissionNegotiator:
             async with self._prompt_lock:
                 return await self._negotiate_once(permission_request.copy())
 
-        target = None
-        if permission_request.get("scope") == "filesystem":
-            target = await asyncio.to_thread(GrantStore.filesystem_target, permission_request)
+        # Register identical waiters before any filesystem I/O. Otherwise a
+        # cancellation can retire their shared RPC while a peer resolves its path.
         key = (
             str(permission_request.get("scope", "")),
             str(permission_request.get("requested_scope", "")),
-            str(target or permission_request.get("path") or ""),
+            str(permission_request.get("path") or ""),
         )
         async with self._inflight_lock:
             task = self._inflight.get(key)
             if task is None:
                 task = asyncio.create_task(
-                    self._negotiate_serialized(permission_request.copy(), target)
+                    self._negotiate_serialized(permission_request.copy())
                 )
                 self._inflight[key] = task
                 task.add_done_callback(
@@ -7421,7 +7420,10 @@ class _PermissionNegotiator:
         if self._inflight.get(key) is task:
             self._inflight.pop(key, None)
 
-    async def _negotiate_serialized(self, permission_request: dict, target: Path | None) -> bool:
+    async def _negotiate_serialized(self, permission_request: dict) -> bool:
+        target = None
+        if permission_request.get("scope") == "filesystem":
+            target = await asyncio.to_thread(GrantStore.filesystem_target, permission_request)
         async with self._prompt_lock:
             return await self._negotiate_once(permission_request, target)
 
