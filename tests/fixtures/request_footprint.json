@@ -5,10 +5,10 @@
   "acp_general_chat": {
    "system_bytes": 25795,
    "system_sha256": "1c66e2b230caa54c",
-   "tools_bytes": 27072,
+   "tools_bytes": 27501,
    "tool_count": 15,
    "messages_bytes": 218,
-   "request_bytes": 53321,
+   "request_bytes": 53750,
    "tools": {
     "bash": {
      "bytes": 3602,
@@ -35,10 +35,10 @@
      "sha256": "6b346e933f416d07"
     },
     "edit_file": {
-     "bytes": 703,
-     "description_bytes": 231,
-     "parameters_bytes": 390,
-     "sha256": "852f2b180756a01d"
+     "bytes": 976,
+     "description_bytes": 228,
+     "parameters_bytes": 666,
+     "sha256": "f2660ba732f835ba"
     },
     "execute_code": {
      "bytes": 2106,
@@ -59,10 +59,10 @@
      "sha256": "83c6cc071a0aaaf4"
     },
     "read_file": {
-     "bytes": 2497,
+     "bytes": 2653,
      "description_bytes": 1651,
-     "parameters_bytes": 764,
-     "sha256": "474f9e0bb9966b6a"
+     "parameters_bytes": 920,
+     "sha256": "0acf574020d819d4"
     },
     "request_user_decision": {
      "bytes": 3335,
@@ -105,10 +105,10 @@
   "acp_code_agent_chat": {
    "system_bytes": 30232,
    "system_sha256": "2f8e6adb43eaa255",
-   "tools_bytes": 28997,
+   "tools_bytes": 29426,
    "tool_count": 17,
    "messages_bytes": 218,
-   "request_bytes": 59746,
+   "request_bytes": 60175,
    "tools": {
     "bash": {
      "bytes": 3602,
@@ -135,10 +135,10 @@
      "sha256": "6b346e933f416d07"
     },
     "edit_file": {
-     "bytes": 703,
-     "description_bytes": 231,
-     "parameters_bytes": 390,
-     "sha256": "852f2b180756a01d"
+     "bytes": 976,
+     "description_bytes": 228,
+     "parameters_bytes": 666,
+     "sha256": "f2660ba732f835ba"
     },
     "execute_code": {
      "bytes": 2106,
@@ -171,10 +171,10 @@
      "sha256": "83c6cc071a0aaaf4"
     },
     "read_file": {
-     "bytes": 2497,
+     "bytes": 2653,
      "description_bytes": 1651,
-     "parameters_bytes": 764,
-     "sha256": "474f9e0bb9966b6a"
+     "parameters_bytes": 920,
+     "sha256": "0acf574020d819d4"
     },
     "request_user_decision": {
      "bytes": 3335,
@@ -217,10 +217,10 @@
   "acp_data_analysis_chat": {
    "system_bytes": 33549,
    "system_sha256": "192b914659edc868",
-   "tools_bytes": 27072,
+   "tools_bytes": 27501,
    "tool_count": 15,
    "messages_bytes": 218,
-   "request_bytes": 61625,
+   "request_bytes": 62054,
    "tools": {
     "bash": {
      "bytes": 3602,
@@ -247,10 +247,10 @@
      "sha256": "6b346e933f416d07"
     },
     "edit_file": {
-     "bytes": 703,
-     "description_bytes": 231,
-     "parameters_bytes": 390,
-     "sha256": "852f2b180756a01d"
+     "bytes": 976,
+     "description_bytes": 228,
+     "parameters_bytes": 666,
+     "sha256": "f2660ba732f835ba"
     },
     "execute_code": {
      "bytes": 2106,
@@ -271,10 +271,10 @@
      "sha256": "83c6cc071a0aaaf4"
     },
     "read_file": {
-     "bytes": 2497,
+     "bytes": 2653,
      "description_bytes": 1651,
-     "parameters_bytes": 764,
-     "sha256": "474f9e0bb9966b6a"
+     "parameters_bytes": 920,
+     "sha256": "0acf574020d819d4"
     },
     "request_user_decision": {
      "bytes": 3335,
@@ -317,10 +317,10 @@
   "acp_general_csv": {
    "system_bytes": 25795,
    "system_sha256": "1c66e2b230caa54c",
-   "tools_bytes": 27072,
+   "tools_bytes": 27501,
    "tool_count": 15,
    "messages_bytes": 7953,
-   "request_bytes": 61056,
+   "request_bytes": 61485,
    "tools": {
     "bash": {
      "bytes": 3602,
@@ -347,10 +347,10 @@
      "sha256": "6b346e933f416d07"
     },
     "edit_file": {
-     "bytes": 703,
-     "description_bytes": 231,
-     "parameters_bytes": 390,
-     "sha256": "852f2b180756a01d"
+     "bytes": 976,
+     "description_bytes": 228,
+     "parameters_bytes": 666,
+     "sha256": "f2660ba732f835ba"
     },
     "execute_code": {
      "bytes": 2106,
@@ -371,10 +371,10 @@
      "sha256": "83c6cc071a0aaaf4"
     },
     "read_file": {
-     "bytes": 2497,
+     "bytes": 2653,
      "description_bytes": 1651,
-     "parameters_bytes": 764,
-     "sha256": "474f9e0bb9966b6a"
+     "parameters_bytes": 920,
+     "sha256": "0acf574020d819d4"
     },
     "request_user_decision": {
      "bytes": 3335,
