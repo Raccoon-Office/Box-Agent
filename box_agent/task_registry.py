@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -122,15 +124,25 @@ def finish_task(
     return path
 
 
-def _content_sha256(path: Path, fallback: str) -> str:
-    try:
-        digest = hashlib.sha256()
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1 << 20), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
-    except OSError:
-        return fallback
+def _content_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _file_stamp(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@lru_cache(maxsize=256)
+def _presentation_sha256(path: Path, stamp: tuple[int, ...]) -> str:
+    """Cache only stable reads. Always compare the digest with the current delivery."""
+    digest = _content_sha256(path)
+    if _file_stamp(path.stat()) != stamp:
+        raise OSError("Presentation changed while hashing")
+    return digest
 
 
 def changed_presentation_files(workspace_dir: str | Path, context: TaskContext) -> list[str]:
@@ -171,11 +183,18 @@ def changed_presentation_files(workspace_dir: str | Path, context: TaskContext) 
             continue
         target = root / path
         try:
-            if target.resolve(strict=True) != target or not target.is_file():
+            if target.resolve(strict=True) != target:
                 continue
+            info = target.stat()
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            if info.st_ino:
+                actual = _presentation_sha256(target, _file_stamp(info))
+            else:
+                actual = _content_sha256(target)
         except (OSError, RuntimeError, ValueError):
             continue
-        if _content_sha256(target, expected) != expected:
+        if actual != expected:
             changed.append(path.as_posix())
     return changed
 
@@ -202,7 +221,10 @@ def register_artifact_revision(
     rel_path = artifact.rel_path or artifact.filename
     artifact_key = f"{context.task_id}\0{rel_path}"
     artifact_id = f"artifact_{hashlib.sha256(artifact_key.encode()).hexdigest()[:24]}"
-    content_sha256 = _content_sha256(Path(artifact.abs_path), artifact.sha256)
+    try:
+        content_sha256 = _content_sha256(Path(artifact.abs_path))
+    except OSError:
+        content_sha256 = artifact.sha256
     revision_key = f"{artifact_id}\0{content_sha256}\0{artifact.size}"
     revision_id = f"revision_{hashlib.sha256(revision_key.encode()).hexdigest()[:24]}"
     revision = {

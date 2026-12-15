@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 from box_agent.acp import _artifact_envelope
@@ -150,3 +151,83 @@ def test_presentation_notice_skips_unsafe_missing_and_unrelated_files(tmp_path):
     (root / "other").mkdir()
     (root / "other/page.html").write_text("120")
     assert not changed_presentation_files(root, ctx)
+
+
+def test_presentation_checks_only_reread_changed_files(tmp_path, monkeypatch):
+    from box_agent.task_registry import changed_presentation_files
+
+    ctx = TaskContext("s", "deck", "first")
+    deck, html = tmp_path / "report.pptx", tmp_path / "index.html"
+    for path in (deck, html):
+        path.write_bytes(b"100")
+        register_artifact_revision(tmp_path, ctx, _artifact(path, rel_path=path.name))
+
+    reads = []
+    original_open = Path.open
+
+    def track_open(path, mode="r", *args, **kwargs):
+        if mode == "rb" and path in (deck, html):
+            reads.append(path)
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", track_open)
+    assert changed_presentation_files(tmp_path, ctx) == []
+    next_turn = TaskContext("s", "deck", "next")
+    assert changed_presentation_files(tmp_path, next_turn) == []
+    assert reads == [deck, html]
+
+    # Office can replace a file with another of the same size and modification time.
+    previous = deck.stat()
+    replacement = tmp_path / "new.pptx"
+    replacement.write_bytes(b"120")
+    os.utime(replacement, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+    replacement.replace(deck)
+    assert changed_presentation_files(tmp_path, next_turn) == [deck.name]
+    assert changed_presentation_files(tmp_path, TaskContext("s", "deck", "later")) == [deck.name]
+    assert reads == [deck, html, deck]
+
+    # A new delivery changes the baseline even when the file stays the same.
+    register_artifact_revision(tmp_path, next_turn, _artifact(deck, rel_path=deck.name))
+    assert changed_presentation_files(tmp_path, next_turn) == []
+
+
+def test_presentation_read_failure_is_retried_on_next_turn(tmp_path, monkeypatch):
+    from box_agent.task_registry import changed_presentation_files
+
+    ctx = TaskContext("s", "deck", "first")
+    deck = tmp_path / "report.pptx"
+    deck.write_bytes(b"original")
+    register_artifact_revision(tmp_path, ctx, _artifact(deck, rel_path=deck.name))
+    deck.write_bytes(b"edited")
+    original_open = Path.open
+
+    def locked(path, *args, **kwargs):
+        if path == deck:
+            raise PermissionError
+        return original_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", locked)
+        assert changed_presentation_files(tmp_path, ctx) == []
+    assert changed_presentation_files(tmp_path, ctx) == [deck.name]
+
+
+def test_presentation_saved_during_hashing_is_checked_again(tmp_path, monkeypatch):
+    from box_agent import task_registry
+
+    ctx = TaskContext("s", "deck", "first")
+    deck = tmp_path / "report.pptx"
+    deck.write_bytes(b"original")
+    register_artifact_revision(tmp_path, ctx, _artifact(deck, rel_path=deck.name))
+    deck.write_bytes(b"editing")
+    original_hash = task_registry._content_sha256
+
+    def save_during_read(path):
+        digest = original_hash(path)
+        path.write_bytes(b"finished")
+        return digest
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_registry, "_content_sha256", save_during_read)
+        assert task_registry.changed_presentation_files(tmp_path, ctx) == []
+    assert task_registry.changed_presentation_files(tmp_path, ctx) == [deck.name]
