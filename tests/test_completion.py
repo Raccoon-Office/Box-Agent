@@ -71,7 +71,8 @@ async def test_uncommitted_write_requirement_survives_pause_and_does_not_leak_to
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("existing_target", [False, True])
-async def test_discarded_write_can_be_abandoned_without_deleting_target(tmp_path, existing_target):
+@pytest.mark.parametrize("damaged", [False, True])
+async def test_uncommitted_write_can_be_abandoned_without_deleting_target(tmp_path, existing_target, damaged):
     from box_agent.tools.base import ToolInvocationContext
     from box_agent.tools.file_tools import WriteTool
 
@@ -82,12 +83,17 @@ async def test_discarded_write_can_be_abandoned_without_deleting_target(tmp_path
     checks = await CompletionChecks.create({tool.name: tool}, CompletionContext((), lambda: False))
     context = ToolInvocationContext(completion_gate=checks.gates[tool.name])
     await tool.invoke({"path": "build.js", "content": "first", "final": False}, context=context)
-    conflict = await tool.invoke(
+    if damaged:
+        next(tmp_path.glob(".build.js.box-agent-*.part")).write_text("truncated")
+    rejected = await tool.invoke(
         {"path": "build.js", "content": "replacement", "chunk_index": 0, "final": False},
         context=context,
     )
-    assert not conflict.success
-    assert (await checks.check())[0].code == "WRITE_FILE_UNCOMMITTED"
+    assert not rejected.success
+    assert rejected.raw_output["transaction_state"] == ("discarded" if damaged else "active")
+    issue, = await checks.check()
+    assert issue.code == "WRITE_FILE_UNCOMMITTED"
+    assert f"continue with chunk_index={0 if damaged else 1}" in issue.message
 
     cancelled = await tool.invoke(
         {"path": "build.js", "content": "", "cancel": True}, context=context,

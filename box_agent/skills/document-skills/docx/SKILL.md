@@ -107,7 +107,7 @@ For requested tables, images, complex layout, or detailed formatting, use **docx
 ### Temporary files and recovery
 
 - Put disposable generation inputs, scripts, PDFs, and unshared previews under `$BOX_AGENT_SCRATCH_DIR`; the session manages their cleanup. Keep the requested Word output and retained review evidence in the workspace.
-- An unfinished `write_file` transaction has not changed its target. After a chunk conflict, follow the returned restart index directly. To abandon that path, call `write_file` with the same path, `content=''`, and `cancel=true`. Deleting the target does not restart or cancel the transaction.
+- An unfinished `write_file` transaction has not changed its target. After a chunk conflict, keep accepted chunks and send only the remaining content at the returned next_chunk_index. Cancel first if previous chunks need replacement. To abandon that path, call `write_file` with the same path, `content=''`, and `cancel=true`. Deleting the target does not restart or cancel the transaction.
 - Rerender previews to a fresh scratch subdirectory or a new prefix. Avoid wildcard deletion as a prerequisite for rendering. Declare temporary outputs when creating them, rather than trying to claim them with `temporary_files` during deletion.
 
 ## Editing an existing Word document

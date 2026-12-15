@@ -92,6 +92,7 @@ class DefaultToolEngine:
         self._tool_result_store = tool_result_store
         self._context: ToolRunContext | None = None
         self._active_calls: AsyncIterator | None = None
+        self._batch_token: object | None = None
 
     def prepare_tools(
         self,
@@ -412,6 +413,7 @@ class DefaultToolEngine:
     def _invocation_context(self, call: ToolCallRecord) -> ToolInvocationContext:
         return ToolInvocationContext(
             parent_tool_call_id=call.call_id, skill_reader=self._context.skill_reader,
+            batch_token=self._batch_token,
             child_budgets=self._child_budgets, budget_charge=call.budget_charge,
             chat_references=self._references,
             completion_gate=self._context.completion_gates.get(call.name),
@@ -717,11 +719,13 @@ class DefaultToolEngine:
             raise RuntimeError("A tool step is already running")
         async with aclosing(self._execute_calls(prepared, calls, control)) as records:
             self._active_calls = records
+            self._batch_token = object()
             try:
                 async for record in records:
                     yield record
             finally:
                 self._active_calls = None
+                self._batch_token = None
 
     @staticmethod
     def _parallel_hosted_image_tool(calls: list[ToolCallRecord]) -> GenerateImageTool | None:

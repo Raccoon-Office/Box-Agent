@@ -1590,6 +1590,7 @@ class Agent:
                 session_turn_open = False
 
         events = run_agent_loop(**run_arguments)
+        writes_cleaned = False
         try:
             if session_turn is not None:
                 def start_turn():
@@ -1639,6 +1640,7 @@ class Agent:
                     cleanup = getattr(write_tool, "cleanup_pending_writes", None)
                     if callable(cleanup):
                         discarded = cleanup()
+                        writes_cleaned = True
                         if discarded:
                             _log.info(
                                 "write_file discarded incomplete transactions: %s",
@@ -1660,7 +1662,11 @@ class Agent:
                 if callable(close):
                     await close()
             finally:
-                for name in ("staged_file_write", "publish_artifact"):
+                # A closed or interrupted stream may never yield DoneEvent.
+                pending_tools = ["staged_file_write", "publish_artifact"]
+                if not writes_cleaned:
+                    pending_tools.append("write_file")
+                for name in pending_tools:
                     cleanup = getattr(self.tools.get(name), "cleanup_pending_writes", None)
                     if callable(cleanup):
                         try:

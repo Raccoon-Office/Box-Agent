@@ -185,37 +185,61 @@ async def test_write_file_accepts_empty_final_chunk_with_or_without_transaction(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("existing_target", [False, True])
-async def test_write_file_conflict_discards_pending_write_and_can_restart(
-    tmp_path, existing_target,
+@pytest.mark.parametrize("final", [False, True])
+async def test_write_file_conflict_keeps_accepted_chunks_until_commit(
+    tmp_path, existing_target, final,
 ):
     tool = WriteTool(workspace_dir=str(tmp_path))
     target = tmp_path / "a.txt"
     if existing_target:
         target.write_text("original")
-    await tool.execute(path="a.txt", content="first", chunk_index=0, final=False)
+    for index, text in enumerate(("first-", "第二块-")):
+        accepted = await tool.execute(path="a.txt", content=text, chunk_index=index, final=False)
+        assert accepted.success
 
-    conflict = await tool.execute(
-        path="a.txt", content="changed", chunk_index=0, final=False
-    )
+    for index in (0, 1):
+        conflict = await tool.execute(
+            path="a.txt", content="changed", chunk_index=index, final=final
+        )
+        assert not conflict.success
+        assert conflict.error.startswith("WRITE_FILE_CHUNK_CONFLICT")
+        assert "chunk_index=2" in conflict.error
+        assert "cancel=true" in conflict.error
+        assert "Do not delete the target" in conflict.error
+        assert conflict.raw_output["transaction_state"] == "active"
+        assert conflict.raw_output["next_chunk_index"] == 2
+        assert conflict.raw_output["chunk_index"] == index
+        assert conflict.raw_output["restart_required"] is False
+        assert conflict.raw_output["action"] == "continue"
+        assert conflict.raw_output["target_written"] is False
+        assert conflict.raw_output["size_bytes"] == len("first-第二块-".encode())
+        if existing_target:
+            assert target.read_text() == "original"
+        else:
+            assert not target.exists()
 
-    assert conflict.success is False
-    assert conflict.raw_output["transaction_state"] == "discarded"
-    assert conflict.raw_output["next_chunk_index"] == 0
-    assert conflict.raw_output["restart_required"] is True
-    assert conflict.raw_output["action"] == "restart"
-    assert conflict.raw_output["target_written"] is False
-    assert "restart from chunk_index=0" in conflict.error
-    assert "Do not delete the target" in conflict.error
-    assert "cancel=true" in conflict.error
-    if existing_target:
-        assert target.read_text() == "original"
-    else:
-        assert not target.exists()
+    retry = await tool.execute(path="a.txt", content="first-", chunk_index=0, final=False)
+    assert retry.success and retry.raw_output["duplicate"]
+    committed = await tool.execute(path="a.txt", content="last", chunk_index=2, final=True)
+    assert committed.success and committed.raw_output["transaction_state"] == "committed"
+    assert target.read_text(encoding="utf-8") == "first-第二块-last"
     assert not list(tmp_path.glob(".a.txt.box-agent-*.part"))
 
+
+@pytest.mark.asyncio
+async def test_write_file_conflict_allows_explicit_cancel_then_restart(tmp_path):
+    tool = WriteTool(workspace_dir=str(tmp_path))
+    target = tmp_path / "a.txt"
+    target.write_text("original")
+    await tool.execute(path="a.txt", content="first", chunk_index=0, final=False)
+    conflict = await tool.execute(path="a.txt", content="changed", chunk_index=0, final=False)
+    assert not conflict.success
+    cancelled = await tool.execute(path="a.txt", content="", cancel=True)
+    assert cancelled.success
+    assert target.read_text() == "original"
+    assert not list(tmp_path.glob(".a.txt.box-agent-*.part"))
     restarted = await tool.execute(path="a.txt", content="changed")
-    assert restarted.success is True
-    assert (tmp_path / "a.txt").read_text() == "changed"
+    assert restarted.success and target.read_text() == "changed"
 
 
 @pytest.mark.asyncio

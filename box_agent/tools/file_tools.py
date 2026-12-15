@@ -696,6 +696,7 @@ class _PendingTextWrite:
     next_index: int = 0
     size_bytes: int = 0
     chunk_hashes: dict[int, str] = field(default_factory=dict)
+    conflict_batch: object | None = None
 
 
 @dataclass(slots=True)
@@ -708,8 +709,8 @@ class _CommittedTextWrite:
     result: ToolResult
 
 
-_active_completion_gate: ContextVar[_WriteCompletionCheck | None] = ContextVar(
-    "write_file_completion_gate", default=None
+_active_write_context: ContextVar[ToolInvocationContext | None] = ContextVar(
+    "write_file_context", default=None
 )
 
 
@@ -776,11 +777,11 @@ class WriteTool(FileChangeReceiptMixin, Tool):
             if context is not None and isinstance(context.completion_gate, _WriteCompletionCheck)
             else None
         )
-        token = _active_completion_gate.set(gate)
+        token = _active_write_context.set(context)
         try:
             result = await super()._invoke_validated(arguments, context=context)
         finally:
-            _active_completion_gate.reset(token)
+            _active_write_context.reset(token)
         if gate is not None:
             gate.observe(result)
         return result
@@ -1003,7 +1004,6 @@ class WriteTool(FileChangeReceiptMixin, Tool):
         *,
         reason: str,
         final: bool = True,
-        restart: bool = False,
     ) -> ToolResult:
         """Discard a terminally invalid write and expose the transaction outcome."""
         raw_output = {
@@ -1018,10 +1018,6 @@ class WriteTool(FileChangeReceiptMixin, Tool):
             "chunks": state.next_index,
             "final": final,
         }
-        if restart:
-            raw_output.update(
-                next_chunk_index=0, action="restart", restart_required=True
-            )
         cleanup_error = self._discard(state)
         if cleanup_error is not None:
             raw_output["cleanup_error"] = cleanup_error
@@ -1063,6 +1059,22 @@ class WriteTool(FileChangeReceiptMixin, Tool):
                 reason="transaction_size_mismatch",
                 final=final,
             )
+        context = _active_write_context.get()
+        batch = context.batch_token if context is not None else None
+        if batch is not None and state.conflict_batch is batch and chunk_index >= state.next_index:
+            # The model planned this tail before it could see the rejected prefix.
+            return self._active_result(
+                state,
+                ToolResult(
+                    success=False,
+                    error=(
+                        "WRITE_FILE_PRIOR_CHUNK_CONFLICT: skipped this call after a conflict "
+                        f"in the same batch. Continue with chunk_index={state.next_index} "
+                        "only if the remaining content matches the accepted prefix."
+                    ),
+                    raw_output={"action": "continue", "restart_required": False, "target_written": False},
+                ),
+            )
         digest = hashlib.sha256(data).hexdigest()
         if chunk_index < state.next_index:
             if state.chunk_hashes.get(chunk_index) == digest:
@@ -1085,17 +1097,27 @@ class WriteTool(FileChangeReceiptMixin, Tool):
                         "final": False,
                     },
                 )
-            return self._discarded_result(
+            state.conflict_batch = batch
+            return self._active_result(
                 state,
-                (
-                    "WRITE_FILE_CHUNK_CONFLICT: chunk_index="
-                    f"{chunk_index} was already accepted with different content. "
-                    "The pending transaction was discarded; restart from "
-                    "chunk_index=0. restart_required=true."
+                ToolResult(
+                    success=False,
+                    error=(
+                        f"WRITE_FILE_CHUNK_CONFLICT: chunk_index={chunk_index} already "
+                        "has different content. Accepted chunks are unchanged. "
+                        f"Continue with only the remaining content at chunk_index={state.next_index}. "
+                        "To replace earlier chunks, first call write_file on the same path "
+                        "with content='' and cancel=true, then restart at chunk_index=0. "
+                        "Do not delete the target."
+                    ),
+                    raw_output={
+                        "reason": "chunk_conflict",
+                        "chunk_index": chunk_index,
+                        "action": "continue",
+                        "restart_required": False,
+                        "target_written": False,
+                    },
                 ),
-                reason="chunk_conflict",
-                final=final,
-                restart=True,
             )
         if chunk_index > state.next_index:
             return self._active_result(
@@ -1336,8 +1358,9 @@ class WriteTool(FileChangeReceiptMixin, Tool):
                         ),
                     )
                     return self._active_result(state, err) if state is not None else err
-                gate = _active_completion_gate.get()
-                has_gate_uncommitted = gate is not None and str(target) in gate.uncommitted
+                context = _active_write_context.get()
+                gate = context.completion_gate if context is not None else None
+                has_gate_uncommitted = isinstance(gate, _WriteCompletionCheck) and str(target) in gate.uncommitted
                 if state is None and not has_gate_uncommitted:
                     return ToolResult(
                         success=False,

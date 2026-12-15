@@ -7830,3 +7830,36 @@ async def test_parallel_two_tools_artifacts_no_duplicates(tmp_path):
     artifacts = [e for e in events if isinstance(e, ArtifactEvent)]
     names = sorted(a.filename for a in artifacts)
     assert names == ["a.txt", "b.txt"], f"expected exactly a.txt and b.txt once each, got {names}"
+
+
+@pytest.mark.asyncio
+async def test_conflicting_chunk_blocks_only_same_batch_tail_for_that_file(tmp_path):
+    def write(call_id, index, content, final, path="a.txt"):
+        return ToolCall(id=call_id, type="function", function=FunctionCall(
+            name="write_file", arguments={
+                "path": path, "chunk_index": index, "content": content, "final": final,
+            },
+        ))
+
+    llm = MockLLM([
+        LLMResponse(content="", finish_reason="tool", tool_calls=[write("start", 0, "first-", False)]),
+        LLMResponse(content="", finish_reason="tool", tool_calls=[
+            write("conflict", 0, "different-", False),
+            write("stale", 1, "wrong-tail", True),
+            write("independent", 0, "other", True, "b.txt"),
+        ]),
+        LLMResponse(content="", finish_reason="tool", tool_calls=[write("retry", 1, "last", True)]),
+        LLMResponse(content="done", finish_reason="stop"),
+    ])
+    msgs = _msgs()
+    events = await collect(run_agent_loop(
+        llm=llm, messages=msgs, tools={"write_file": WriteTool(workspace_dir=str(tmp_path))},
+        max_steps=5, workspace_dir=str(tmp_path),
+    ))
+    results = [event for event in events if isinstance(event, ToolCallResult)]
+    assert [result.success for result in results] == [True, False, False, True, True]
+    assert results[2].raw_output["next_chunk_index"] == 1
+    assert any(m.role == "tool" and "WRITE_FILE_CHUNK_CONFLICT" in m.content
+               and "chunk_index=1" in m.content for m in msgs)
+    assert (tmp_path / "a.txt").read_text() == "first-last"
+    assert (tmp_path / "b.txt").read_text() == "other"
