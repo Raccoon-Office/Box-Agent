@@ -135,12 +135,12 @@ including inside the same cell. Use a new snapshot before any subsequent ref act
 
 **Keep the tab, refresh the ref.** Reuse `browser` and `tab` separately in each
 mode. Keep an already initialized alias when resuming an older session.
-With a compatible browser backend, `DOM: diff` lists changed lines and
-`DOM: unchanged` confirms a refresh. A ref for an unchanged control can remain
-usable in the same document after the refresh. Use `await tab.getState({disableDiffing: true})`
-to locate a target absent from an inline diff. Navigation to a new document, including
-reload, expires its earlier refs. Older hosts or Chrome extensions issue new
-refs per snapshot. After a failed cell inspect the effects already applied, then
+Every DOM snapshot expires all earlier element refs, even on `DOM: unchanged`.
+Use only a ref shown for the intended control in the latest snapshot. In
+`DOM: diff`, check the current row and its context. Deleted lines are history.
+If the ref or the target's identity is unclear, locate it with
+`await tab.getState({disableDiffing: true})` or filter a long snapshot as below.
+After a failed cell inspect the effects already applied, then
 continue only the unfinished steps. Keep temporary declarations inside an awaited
 async function.
 

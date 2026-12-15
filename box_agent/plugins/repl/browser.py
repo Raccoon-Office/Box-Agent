@@ -6,7 +6,7 @@ the current-page connector contract.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from difflib import unified_diff
+from difflib import SequenceMatcher
 import json
 import math
 from pathlib import Path
@@ -23,11 +23,10 @@ _PLAYWRIGHT_SNAPSHOT = re.compile(r"(?ms)^### Snapshot\n```yaml\n(.*?)^```(?:\n|
 # Playwright renders slash-delimited names without JSON quotes. Match only
 # the ref field of the ARIA key, not a ref-like string in its name or value.
 _PLAYWRIGHT_NODE_REF = re.compile(
-    r'''(?m)^((?P<indent> *)- (?P<quoted>')?(?P<role>[a-z][\w-]*)(?P<name> "(?:\\.|[^"\\\n])*"| /(?:[^\n]*?/)?)?'''
+    r'''(?m)^( *- (?P<quoted>')?[a-z][\w-]*(?: "(?:\\.|[^"\\\n])*"| /(?:[^\n]*?/)?)?'''
     r'''(?: \[(?!ref=)[^\]\n]+\])* )\[ref=(?P<native>(?:f[0-9]+)?e[0-9]+)\]'''
     r'''(?=(?: \[cursor=pointer\])?(?: \[box=[^\]\n]+\])?(?(quoted)')(?:$|:(?: |$)))'''
 )
-_PLAYWRIGHT_LINK_URL = re.compile(r"[^:\n]*:\n(?P<indent> *)- /url: (?P<url>[^\n]+)")
 _EMITTED_OBSERVATION = re.compile(r"(?m)^DOM: (?:full|diff|unchanged), observation=([0-9a-f]{32}),")
 _DOCUMENT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _COMMON_TAB_METHODS = ("getState", "goto", "click", "fill")
@@ -47,35 +46,33 @@ _CLICK_BUTTONS = ("left", "right", "middle")
 _CLICK_MODIFIERS = ("Alt", "Control", "ControlOrMeta", "Meta", "Shift")
 
 
-_ManagedPurpose = tuple[str, str, str, str]
+# Private comparison keys contain the backend node identity and visible
+# content only. An action ref belongs exclusively to one observation.
+_DomRow = tuple[str | int | None, str]
 
 
 @dataclass
 class _DomBaseline:
     identity: dict[str, str]
     observation_id: str
-    text: str
-    aliases: dict[_ManagedPurpose | tuple[int, str, str, str, str, str], str]
-    # Empty when the latest observation has aliases but no model-visible baseline.
+    rows: list[_DomRow]
     history: tuple[str, ...]
 
 
-def _managed_purpose(match: re.Match[str]) -> _ManagedPurpose | None:
-    role, name = match["role"], match["name"] or ""
-    # Text and password inputs can share a native ref and ARIA name. The
-    # snapshot omits the input type, so never cache these aliases for reuse.
-    if role in {"textbox", "searchbox", "combobox", "spinbutton"}:
-        return None
-    if not name and role in {"button", "menuitem", "option"}:
-        return None
-    url = ""
-    if role == "link":
-        # Only trust the link's own immediate URL child, never a nested or sibling URL.
-        child = _PLAYWRIGHT_LINK_URL.match(match.string, match.end())
-        if not child or child["indent"] != match["indent"] + "  ":
-            return None
-        url = child["url"]
-    return match["native"], role, name, url
+def _render_dom_delta(previous: list[_DomRow], current: list[_DomRow], rendered: list[str]) -> str:
+    # Compare stable rows but render additions and context with current refs.
+    # Deleted lines have no live target, so never print a ref on them.
+    lines = []
+    for group in SequenceMatcher(None, previous, current).get_grouped_opcodes(n=1):
+        _, a, _, b, _ = group[0]
+        _, _, end_a, _, end_b = group[-1]
+        lines.append(f"@@ -{a + 1},{end_a - a} +{b + 1},{end_b - b} @@")
+        for tag, i, j, k, end in group:
+            if tag in {"delete", "replace"}:
+                lines.extend("-" + text for _, text in previous[i:j])
+            prefix = " " if tag == "equal" else "+"
+            lines.extend(prefix + line for line in rendered[k:end])
+    return "\n".join(lines)
 
 
 def _managed_snapshot_identity(result: ToolResult) -> tuple[dict[str, str] | None, bool]:
@@ -303,28 +300,26 @@ class BrowserBackend:
             data["session_id"] = payload["session_id"]
         return data
 
-    def _dom_delta(self, identity, observation, text, aliases, options):
+    def _action_ref(self, native: str, description: str = "observed element") -> str:
+        ref = f"r_{uuid.uuid4().hex}"
+        self.refs[ref] = (native, description)
+        return ref
+
+    def _dom_delta(self, identity, observation, rows, rendered, text, options):
         previous = self.baseline
         emit = options.get("emit") is not False
-        full_text = text
         mode, base = "full", None
         if (previous is not None and previous.history and previous.identity == identity
                 and emit and not options.get("disableDiffing")):
-            # Include unnumbered text and ordering changes in the line delta.
-            if text == previous.text:
+            if rows == previous.rows:
                 mode, base, text = "unchanged", previous.observation_id, ""
             else:
-                delta = "\n".join(unified_diff(previous.text.splitlines(), text.splitlines(), n=1, lineterm=""))
+                delta = _render_dom_delta(previous.rows, rows, rendered)
                 if delta and len(delta) < len(text):
                     mode, base, text = "diff", previous.observation_id, delta
         history = (*previous.history, observation) if base is not None else (observation,)
-        self.baseline = _DomBaseline(identity, observation, full_text if emit else "", aliases, history if emit else ())
+        self.baseline = _DomBaseline(identity, observation, rows, history) if emit else None
         return mode, base, text
-
-    def _snapshot_aliases(self, identity):
-        if self.baseline and self.baseline.identity == identity:
-            return self.baseline.aliases
-        return {}
 
     def _managed_dom(self, result, handle, observation, options):
         content = result.content
@@ -341,34 +336,31 @@ class BrowserBackend:
             self.baseline = None
 
             def replace_legacy(match):
-                ref = f"r_{observation}_{len(self.refs)}"
-                self.refs[ref] = (match[1], "observed element")
-                return f"[ref={ref}]"
+                return f"[ref={self._action_ref(match[1])}]"
 
             # Older hosts provide only Playwright's text and snapshot-local refs.
             text = re.sub(r"\[ref=((?:f[0-9]+)?e[0-9]+)\]", replace_legacy, content)
             return "full", None, text
 
-        # Framed pages still carry a document guard for actions, but their
-        # native refs must never serve as stable aliases across snapshots.
+        # Only interpret ARIA keys inside the snapshot. Preserve unnumbered
+        # text, ordering and the surrounding MCP output in the comparison.
+        rendered = content.split("\n")
+        rows: list[_DomRow] = [(None, line) for line in rendered]
+        start = content.count("\n", 0, snapshot.start(1))
+        for index in range(start, start + snapshot[1].count("\n")):
+            line = rendered[index]
+            match = _PLAYWRIGHT_NODE_REF.match(line)
+            if match:
+                native = match["native"]
+                tail = line[match.end():]
+                rows[index] = (native, match[1].rstrip() + tail)
+                rendered[index] = f"{match[1]}[ref={self._action_ref(native)}]{tail}"
+        text = "\n".join(rendered)
         if not stable_refs:
+            # Framed pages retain their document guard but cannot anchor a diff.
             self.baseline = None
-        previous_aliases = self._snapshot_aliases(identity)
-        aliases = {}
-
-        def replace(match):
-            purpose = _managed_purpose(match)
-            ref = f"r_{observation}_{len(self.refs)}"
-            if purpose is not None:
-                ref = aliases.setdefault(purpose, previous_aliases.get(purpose, ref))
-            self.refs[ref] = (match["native"], "observed element")
-            return f"{match[1]}[ref={ref}]"
-
-        rendered = _PLAYWRIGHT_NODE_REF.sub(replace, snapshot[1])
-        text = content[:snapshot.start(1)] + rendered + content[snapshot.end(1):]
-        if not stable_refs:
             return "full", None, text
-        return self._dom_delta(identity, observation, text, aliases, options)
+        return self._dom_delta(identity, observation, rows, rendered, text, options)
 
     def _user_dom(self, result, payload, observation, options):
         if not isinstance(payload, dict):
@@ -388,8 +380,7 @@ class BrowserBackend:
                 self.baseline = None
                 raise ValueError("InvalidSnapshot: invalid connector document identity")
             identity = {"tabBinding": tab, "documentId": document, "registryId": registry}
-            previous_aliases = self._snapshot_aliases(identity)
-            aliases = {}
+            comparison = []
             seen_keys = set()
             displayed = []
             for index, row in enumerate(rows, start=1):
@@ -400,24 +391,23 @@ class BrowserBackend:
                     self.baseline = None
                     raise ValueError("InvalidSnapshot: invalid connector element identity")
                 seen_keys.add(key)
-                # A virtualized list can reuse the same node for a different
-                # action. Position and transient state are not part of its purpose.
-                purpose = (key, str(row.get("tag")), str(row.get("role")), str(row.get("name")),
-                           str(row.get("type")), str(row.get("href")))
-                ref = previous_aliases.get(purpose) or f"r_{observation}_{index - 1}"
-                aliases[purpose] = ref
-                self.refs[ref] = (row["ref"], str(row.get("name") or row.get("text") or "observed element"))
-                public_row = {**row, "ref": ref}
-                public_row.pop("nodeKey")
-                displayed.append(public_row)
+                # Keep a whole element on one diff line so its name and fresh
+                # ref travel together even when only a single property changed.
+                fields = {k: v for k, v in row.items() if k not in {"nodeKey", "ref"}}
+                comparison.append((key, json.dumps(fields, ensure_ascii=False)))
+                ref = self._action_ref(row["ref"], str(row.get("name") or row.get("text") or "observed element"))
+                displayed.append({**fields, "ref": ref})
             # Gateway metrics and IDs change on every request, even on an
             # unchanged page. They are neither DOM content nor action refs.
             public = {key: value for key, value in data.items()
-                      if key not in {"snapshotVersion", "snapshotId", "documentId", "registryId", "tabBinding"}}
+                      if key not in {"snapshotVersion", "snapshotId", "documentId", "registryId", "tabBinding", "elements"}}
             envelope = {key: value for key, value in payload.items()
                         if key not in {"request_id", "session_id", "metrics"}}
             text = json.dumps({**envelope, "data": {**public, "elements": displayed}}, ensure_ascii=False, indent=2)
-            return self._dom_delta(identity, observation, text, aliases, options)
+            metadata = json.dumps({**envelope, "data": public}, ensure_ascii=False)
+            comparison.insert(0, (None, metadata))
+            rendered = [metadata, *(json.dumps(row, ensure_ascii=False) for row in displayed)]
+            return self._dom_delta(identity, observation, comparison, rendered, text, options)
 
         self.baseline = None
 
@@ -428,9 +418,9 @@ class BrowserBackend:
                 return value
             value = dict(value)
             if isinstance(value.get("ref"), str):
-                ref = f"r_{observation}_{len(self.refs)}"
-                self.refs[ref] = (value["ref"], str(value.get("name") or value.get("text") or "observed element"))
-                value["ref"] = ref
+                value["ref"] = self._action_ref(
+                    value["ref"], str(value.get("name") or value.get("text") or "observed element")
+                )
             return {key: convert(item) for key, item in value.items()}
 
         return "full", None, json.dumps(convert(payload), ensure_ascii=False)

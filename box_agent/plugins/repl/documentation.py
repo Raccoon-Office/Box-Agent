@@ -184,12 +184,8 @@ This is the managed API inventory; the connection is checked on dispatch. Both
 from `(await tab.getState({emit: false})).dom.text`. For title and URL inspect
 the matching row from `await browser.listTabs()`.
 
-On a compatible host, consecutive reads of the same document can show `DOM: diff`
-with changed lines or `DOM: unchanged`. Refs still present in the latest full
-observation remain usable after the refresh, even when omitted from the diff.
-Use `await tab.getState({disableDiffing: true})` to locate controls in the full
-snapshot. A new document, including a reload at the same URL, expires old refs.
-Hosts that cannot verify document identity return full snapshots and new refs.
+Compatible hosts compare Playwright snapshot lines within the same document.
+Hosts without document identity return full snapshots.
 
 Starting with an existing `tab`, assign the result of opening the next page:
 `tab = await browser.newTab(url)`. Use that returned handle for the new page.
@@ -296,11 +292,8 @@ a snapshot and `tab.fill(ref, text)` for an editable field. Use
 stays bound to the original tab when focus changes. On `tab_mismatch`, ask the
 user to return to the original tab if available. Do not retry on another tab
 or replay input automatically.
-With a compatible Chrome extension, successive snapshots of the same document
-may show `DOM: diff` or `DOM: unchanged`. A ref for a still-observed control
-remains usable after refresh. Use `await tab.getState({disableDiffing: true})`
-to locate a control missing from diff output. A reload or new document requires
-a fresh snapshot and refs. Older extensions return full snapshots.
+With a compatible Chrome extension, a diff shows one element per line.
+Only the full snapshot is a JSON document. Older extensions return full snapshots.
 When asked to open a URL, use `await browser.openAndRead(url);` directly on the user browser.
 It opens a new active tab and returns its Gateway extraction in one call. Use the returned
 URL, title and body directly. This result does not assign `tab`. If the user also requested an authorized interaction, run only `tab = await browser.getTab('current');` in the next cell. Check the URL and title in that snapshot. If they match the intended page, use the target's fresh ref in the following cell; otherwise stop and ask. The compatibility method `tab.goto(url)` also opens
@@ -342,8 +335,10 @@ or `await tab.fill(ref, text)`. Verify the result with `await tab.getState()`.
 
 For a field, fill directly. Clicking first invalidates the ref even in the same cell.
 On StaleObservation, in a new cell run only `await tab.getState()` on the intended page.
-Read that result before choosing the target for the next cell. If an inline diff
-omits the target, use `await tab.getState({{disableDiffing: true}})` to locate it.
+Every DOM snapshot expires all earlier element refs, even on `DOM: unchanged`.
+In `DOM: diff`, use only the latest ref after checking the current control and
+its context. Deleted lines are history. If the latest ref or target is unclear,
+use `await tab.getState({{disableDiffing: true}})` to locate it.
 If the tool shows a head/tail preview and the target is missing, use
 an awaited async function to read `await tab.getState({{emit: false}})` and
 print only the matching controls and refs.
@@ -355,10 +350,6 @@ Keep temporary names in local scope. Inspect partial effects before resuming a f
 
 Keep using tab across cells. Reassign an existing name only to change the binding.
 After click, fill or goto, observe again before the next ref action.
-Use the new snapshot to locate the target. Backends without stable
-document identity issue new refs on each snapshot. In managed mode, use the
-latest ref for input fields and links even when their displayed names stay the
-same. A hidden input type or missing link destination prevents safe ref reuse.
 Click and fill take only observed opaque r_ refs as targets. Click/fill return undefined.
 App APIs and dedicated submit are unavailable.
 Do not use click to bypass a required submit authorization.

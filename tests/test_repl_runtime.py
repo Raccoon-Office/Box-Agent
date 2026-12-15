@@ -444,11 +444,17 @@ async def test_managed_diff_uses_current_refs_and_requires_visible_base(runtime)
     changed = await js(runtime, "await t.getState();")
     assert changed.success and "DOM: diff" in changed.content and 'Choice' in changed.content
     assert "Unchanged content 28" not in changed.content
-    assert save in backend.refs and expand in backend.refs
+    assert save not in backend.refs and expand not in backend.refs
+    assert list(backend.refs)[2] in changed.content
     runtime.agent.messages.append(Message(role="tool", content=changed.content))
     unchanged = await js(runtime, "await t.getState();")
     assert unchanged.success and "DOM: unchanged" in unchanged.content
-    assert (await js(runtime, f"await t.click('{save}');")).success
+    assert not (await js(runtime, f"await t.click('{save}');")).success
+    assert len(click.calls) == 1
+    located = await js(runtime, "await t.getState({disableDiffing: true});")
+    fresh = next(iter(backend.refs))
+    assert located.success and fresh in located.content
+    assert (await js(runtime, f"await t.click('{fresh}');")).success
     assert [call[0]["target"] for call in click.calls] == ["e2", "e1"]
 
     # A retained delta cannot stand in for its missing full observation.
@@ -515,15 +521,16 @@ async def test_managed_repurposed_or_ambiguous_node_rejects_old_ref_before_dispa
     snapshot.content, _ = page(after)
     refreshed = await js(runtime, "await t.getState();")
     assert refreshed.success
-    _, fresh, same_button, same_link = backend.refs
-    assert (same_button, same_link) == (button, link)
+    assert button not in backend.refs and link not in backend.refs
 
     def command(ref):
         return f"await t.fill('{ref}', 'sample')" if operation == "type" else f"await t.click('{ref}')"
 
     rejected = await js(runtime, command(old))
     assert not rejected.success and "StaleObservation" in rejected.error and not action.calls
-    assert fresh != old and fresh in refreshed.content
+    full = await js(runtime, "await t.getState({disableDiffing: true});")
+    fresh = list(backend.refs)[1]
+    assert fresh != old and fresh in full.content
     assert (await js(runtime, command(fresh))).success
     assert [args["target"] for args, _ in action.calls] == ["e3"]
 
@@ -689,8 +696,89 @@ def store_browser_result(runtime, result, storage, call_id, mode):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode,case", [
+    ("managed", "record"), ("user", "record"), ("managed", "submit"), ("managed", "base"),
+])
+async def test_refresh_rejects_old_ref_even_when_control_looks_identical(runtime, mode, case):
+    # Only managed exposes the row label. Neither the button type nor the
+    # document's base URL is part of Playwright's ARIA snapshot.
+    def page(record):
+        if mode == "user":
+            return user_snapshot([(1, "Details")], sequence=record), None
+        controls = {
+            "record": [f'- row "Record {record}":', '  - button "Details" [ref=e7]'],
+            "submit": ['- button "Continue" [ref=e7]'],
+            "base": ['- link "Details" [ref=e7]:', '  - /url: item'],
+        }
+        return managed_snapshot(controls[case] + [f"- paragraph: Row {i}" for i in range(30)])
+
+    snapshot = dom_snapshot_tool(mode, *page(1))
+    click = RecordingTool(f"{mode}_browser_click", json.dumps({
+        "ok": True, "source": "browser_connector", "data": {"tabBinding": _USER_TAB},
+    }))
+    click.parameters = {"type": "object", "properties": {"expected_tab": {"type": "string"}}}
+    runtime.agent.tools = {tool.name: tool for tool in (snapshot, click)}
+    runtime.turn_text = "点击当前页面中的按钮"
+    first = await js(runtime, f"const b = await cua.getBrowser('{mode}'); const t = await b.getTab('current');", mode)
+    assert first.success
+    backend = runtime.realms[mode].service.browser
+    old = next(iter(backend.refs))
+    if mode == "user":
+        record_user_observation(runtime, first)
+    else:
+        runtime.agent.messages.append(Message(role="tool", content=first.content))
+    snapshot.content, snapshot.raw_output = page(2)
+    updated = await js(runtime, "await t.getState()", mode)
+    expected = "diff" if (mode, case) == ("managed", "record") else "unchanged"
+    assert updated.success and f"DOM: {expected}" in updated.content
+    rejected = await js(runtime, f"await t.click('{old}')", mode)
+    assert not rejected.success and "StaleObservation" in rejected.error and not click.calls
+
+    full = await js(runtime, "await t.getState({disableDiffing: true})", mode)
+    fresh = next(iter(backend.refs))
+    assert full.success and fresh != old and fresh in full.content
+    assert (await js(runtime, f"await t.click('{fresh}')", mode)).success
+    assert len(click.calls) == 1
+    if mode == "user":
+        assert click.calls[0][0] == {"ref": "snap-2:e1", "expected_tab": _USER_TAB}
+    else:
+        assert click.calls[0][0]["target"] == "e7"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["managed", "user"])
-async def test_persisted_browser_full_preview_cannot_anchor_a_diff_or_expire_live_refs(runtime, mode):
+async def test_dom_delta_ignores_ref_rotation_and_exposes_only_current_action_refs(runtime, mode):
+    labels = [f"Item {i}" for i in range(100)]
+    snapshot = dom_snapshot_tool(mode, *dom_snapshot_reply(mode, labels, 1))
+    runtime.agent.tools = {snapshot.name: snapshot}
+    runtime.turn_text = "读取当前页面"
+    result = await js(runtime, f"const b = await cua.getBrowser('{mode}'); const t = await b.getTab('current');", mode)
+    assert result.success
+    backend = runtime.realms[mode].service.browser
+    full_size = len(result.content)
+    for sequence, expected in [(2, "unchanged"), (3, "diff")]:
+        original = set(backend.refs)
+        if mode == "user":
+            record_user_observation(runtime, result)
+        else:
+            runtime.agent.messages.append(Message(role="tool", content=result.content))
+        if sequence == 3:
+            labels[50] = "Renamed"
+        snapshot.content, snapshot.raw_output = dom_snapshot_reply(mode, labels, sequence)
+        result = await js(runtime, "await t.getState()", mode)
+        assert result.success and f"DOM: {expected}" in result.content
+        assert len(result.content) < full_size // 4
+        assert "Item 99" not in result.content and original.isdisjoint(backend.refs)
+        assert all(ref not in result.content for ref in original)
+    added = next(line for line in result.content.splitlines() if line.startswith("+") and "Renamed" in line)
+    removed = next(line for line in result.content.splitlines() if line.startswith("-") and "Item 50" in line)
+    assert list(backend.refs)[50] in added and "ref" not in removed
+    assert "nodeKey" not in result.content and "[ref=e51]" not in result.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["managed", "user"])
+async def test_persisted_browser_full_preview_requires_full_refresh_and_fresh_refs(runtime, mode):
     from box_agent.tool_result_storage import ToolResultStorage, is_persisted_output
 
     labels = [f"Row {index} " + "x" * 250 for index in range(96)]
@@ -717,7 +805,8 @@ async def test_persisted_browser_full_preview_cannot_anchor_a_diff_or_expire_liv
     snapshot.content, snapshot.raw_output = dom_snapshot_reply(mode, labels, 2)
     second = await js(runtime, "await t.getState();", mode)
     assert second.success and "DOM: full" in second.content and "base=null" in second.content
-    assert "Middle control" in second.content and ref in backend.refs
+    assert "Middle control" in second.content and ref not in backend.refs
+    second_ref = list(backend.refs)[48]
     store_browser_result(runtime, second, storage, "second", mode)
 
     snapshot.content, snapshot.raw_output = dom_snapshot_reply(mode, labels, 3)
@@ -726,9 +815,10 @@ async def test_persisted_browser_full_preview_cannot_anchor_a_diff_or_expire_liv
     else:
         find_ref = "JSON.parse(s.dom.text).data.elements.find(row => row.name === 'Middle control').ref"
     selected = await js(runtime, f"const s = await t.getState({{emit: false}}); nodeRepl.write({find_ref});", mode)
-    assert selected.success and selected.content == ref
+    assert selected.success and selected.content == list(backend.refs)[48]
+    assert selected.content not in {ref, second_ref}
     store_browser_result(runtime, selected, storage, "target-only", mode)
-    action = await js(runtime, f"await t.click({json.dumps(ref)});", mode)
+    action = await js(runtime, f"await t.click({json.dumps(selected.content)});", mode)
     assert action.success, action.error
     if mode == "managed":
         assert click.calls[0][0]["target"] == "e49"
@@ -771,7 +861,7 @@ async def test_aggregate_browser_delta_preview_cannot_anchor_later_observations(
     snapshot.content, snapshot.raw_output = dom_snapshot_reply(mode, labels, 3)
     rebased = await js(runtime, "await t.getState();", mode)
     assert rebased.success and "DOM: full" in rebased.content and "base=null" in rebased.content
-    assert "Middle changed" in rebased.content and ref in runtime.realms[mode].service.browser.refs
+    assert "Middle changed" in rebased.content and ref not in runtime.realms[mode].service.browser.refs
 
 
 @pytest.mark.asyncio
@@ -826,15 +916,18 @@ async def test_user_diff_uses_latest_connector_ref_and_keeps_tab_scope(runtime):
     assert delta.success and "DOM: diff" in delta.content and "New option" in delta.content
     assert "Unchanged field 20" not in delta.content
     record_user_observation(runtime, delta)
-    assert (await js(runtime, f"await t.click('{ref}');", "user")).success
-    assert click.calls == [({"ref": "snap-2:e2", "expected_tab": _USER_TAB}, None)]
     assert not (await js(runtime, f"await t.click('{ref}');", "user")).success
+    assert not click.calls
+    fresh = list(backend.refs)[1]
+    assert fresh in delta.content and (await js(runtime, f"await t.click('{fresh}');", "user")).success
+    assert click.calls == [({"ref": "snap-2:e2", "expected_tab": _USER_TAB}, None)]
+    assert not (await js(runtime, f"await t.click('{fresh}');", "user")).success
     assert len(click.calls) == 1
 
     snapshot.content = user_snapshot(rows, sequence=3)
     unchanged = await js(runtime, "await t.getState();", "user")
     assert unchanged.success and "DOM: unchanged" in unchanged.content
-    assert backend.refs[ref][0] == "snap-3:e2"
+    assert ref not in backend.refs and fresh not in backend.refs
     record_user_observation(runtime, unchanged)
     snapshot.content = user_snapshot(rows, sequence=4, document=2)
     reload = await js(runtime, "await t.getState();", "user")
@@ -871,7 +964,7 @@ async def test_user_repurposed_node_rejects_previous_ref_after_refresh(runtime, 
     payload["data"]["elements"][1]["disabled"] = False
     snapshot.content = json.dumps(payload)
     assert (await js(runtime, "await t.getState();", "user")).success
-    assert old not in backend.refs and unchanged in backend.refs
+    assert old not in backend.refs and unchanged not in backend.refs
     rejected = await js(runtime, f"await t.click('{old}');", "user")
     assert not rejected.success and "StaleObservation" in rejected.error and not click.calls
     fresh = next(iter(backend.refs))
