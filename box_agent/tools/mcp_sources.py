@@ -25,6 +25,7 @@ McpOwner = Literal["system", "connector", "user", "standard-plugin"]
 _PLUGIN_RESERVED_NAMES = {
     "playwright", "browser-gateway", "box-agent-web-extract", HOSTED_SEARCH_SERVER_NAME, "computer-use",
 }
+_CLOUD_KEY = "x-raccoon-standard-cloud"
 _PACKAGE_KEY = "x-raccoon-standard-package"
 _ACTIVATION_KEY = "x-raccoon-standard-plugin"
 _UUID4 = r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}"
@@ -49,6 +50,7 @@ class ResolvedMcpServer:
     fingerprint: str
     managed_default: bool = False
     standard_package: dict | None = None
+    standard_cloud: dict | None = None
 
     @property
     def binds_standard_apps(self) -> bool:
@@ -178,8 +180,26 @@ def projected_stdio_cwd(definition: ResolvedMcpServer) -> str:
     return str(cwd)
 
 
+def _cloud_projection(name: str, config: dict, metadata: object) -> tuple[dict, dict]:
+    """Parse only the inert wire. No executable or package grant until connection setup."""
+    from box_agent.plugins.standard_package import projected_standard_package
+
+    activation = config.get(_ACTIVATION_KEY)
+    marker = config.get(_CLOUD_KEY)
+    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}", name)
+            or config.keys() != {"type", "command", _ACTIVATION_KEY, _CLOUD_KEY}
+            or config["type"] != "stdio" or config["command"] != "/dev/null"
+            or not isinstance(activation, str) or not re.fullmatch("raccoon-plugin-" + _UUID4, activation)
+            or not isinstance(marker, dict) or marker.keys() != {"version", "installationId", "digest"}
+            or type(marker["version"]) is not int or marker["version"] != 1
+            or not isinstance(marker["installationId"], str) or not re.fullmatch(_UUID4, marker["installationId"])
+            or not isinstance(marker["digest"], str) or not re.fullmatch("[0-9a-f]{64}", marker["digest"])):
+        raise ValueError("Invalid cloud plugin declaration")
+    return projected_standard_package(metadata), {**marker, "activation": activation.removeprefix("raccoon-plugin-")}
+
+
 def _unsupported_cloud_paths(config: dict) -> bool:
-    """The cloud projection has no executable files or persistent plugin data root."""
+    """Legacy cloud projections cannot supply executable files or a data root."""
     activation = config.get(_ACTIVATION_KEY)
     if not isinstance(activation, str) or not re.fullmatch("raccoon-plugin-" + _UUID4, activation):
         return False
@@ -347,6 +367,20 @@ def resolve_mcp_sources(
             servers, managed_defaults = _read_servers(source)
         for name, config in servers.items():
             metadata = config.pop(_PACKAGE_KEY, None)
+            package = cloud = None
+            if _CLOUD_KEY in config:
+                from .standard_plugin_cloud import cloud_layout
+
+                try:
+                    system = next((s.path for s in sources if s.owner == "system"), None)
+                    if (source.owner != "user" or system is None or source.owner in (source_server_overrides or {})
+                            or name.casefold() in protected_names or any(n.casefold() == name.casefold() for n in resolved)):
+                        raise ValueError("Invalid cloud plugin source")
+                    cloud_layout(source.path, system)
+                    package, cloud = _cloud_projection(name, config, metadata)
+                except ValueError:
+                    conflicts.append("standard-plugin: invalid cloud projection")
+                    continue
             # Preserve user/system opt-outs even when a protected definition wins the name.
             if source.owner in {"user", "system"} and config.get("disabled") is True:
                 explicit_disables.add(name)
@@ -360,7 +394,7 @@ def resolve_mcp_sources(
                     conflicts.append(f"standard-plugin:{name} uses a protected server name")
                     continue
                 protected.add(name.casefold())
-            if source.owner == "user" and _unsupported_cloud_paths(config):
+            if source.owner == "user" and cloud is None and _unsupported_cloud_paths(config):
                 conflicts.append("standard-plugin: unsupported cloud paths")
                 continue
             if source.owner == "user" and name in reserved_names:
@@ -371,8 +405,7 @@ def resolve_mcp_sources(
                     f"{source.owner}:{name} conflicts with {resolved[name].owner}:{name}"
                 )
                 continue
-            package = None
-            if metadata is not None and (source.owner == "standard-plugin" or (
+            if cloud is None and metadata is not None and (source.owner == "standard-plugin" or (
                     source.owner == "user" and source.owner not in (source_server_overrides or {})
                     and name.casefold() not in protected_names)):
                 package = _projected_package(source, name, config, metadata, cloud_plans)
@@ -398,6 +431,7 @@ def resolve_mcp_sources(
                 fingerprint=_fingerprint(source, config_id, {**config, _PACKAGE_KEY: package} if package else config,
                                          credential_version),
                 standard_package=package,
+                standard_cloud=cloud,
                 managed_default=name in managed_defaults,
             )
     return ResolvedMcpSources(sources, resolved, tuple(conflicts), frozenset(explicit_disables))
