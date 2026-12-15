@@ -23,10 +23,11 @@ _PLAYWRIGHT_SNAPSHOT = re.compile(r"(?ms)^### Snapshot\n```yaml\n(.*?)^```(?:\n|
 # Playwright renders slash-delimited names without JSON quotes. Match only
 # the ref field of the ARIA key, not a ref-like string in its name or value.
 _PLAYWRIGHT_NODE_REF = re.compile(
-    r'''(?m)^( *- (?P<quoted>')?[a-z][\w-]*(?: "(?:\\.|[^"\\\n])*"| /(?:[^\n]*?/)?)?'''
+    r'''(?m)^((?P<indent> *)- (?P<quoted>')?(?P<role>[a-z][\w-]*)(?P<name> "(?:\\.|[^"\\\n])*"| /(?:[^\n]*?/)?)?'''
     r'''(?: \[(?!ref=)[^\]\n]+\])* )\[ref=(?P<native>(?:f[0-9]+)?e[0-9]+)\]'''
     r'''(?=(?: \[cursor=pointer\])?(?: \[box=[^\]\n]+\])?(?(quoted)')(?:$|:(?: |$)))'''
 )
+_PLAYWRIGHT_LINK_URL = re.compile(r"[^:\n]*:\n(?P<indent> *)- /url: (?P<url>[^\n]+)")
 _EMITTED_OBSERVATION = re.compile(r"(?m)^DOM: (?:full|diff|unchanged), observation=([0-9a-f]{32}),")
 _DOCUMENT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _COMMON_TAB_METHODS = ("getState", "goto", "click", "fill")
@@ -46,14 +47,35 @@ _CLICK_BUTTONS = ("left", "right", "middle")
 _CLICK_MODIFIERS = ("Alt", "Control", "ControlOrMeta", "Meta", "Shift")
 
 
+_ManagedPurpose = tuple[str, str, str, str]
+
+
 @dataclass
 class _DomBaseline:
     identity: dict[str, str]
     observation_id: str
     text: str
-    aliases: dict[str | tuple[int, str, str, str, str, str], str]
+    aliases: dict[_ManagedPurpose | tuple[int, str, str, str, str, str], str]
     # Empty when the latest observation has aliases but no model-visible baseline.
     history: tuple[str, ...]
+
+
+def _managed_purpose(match: re.Match[str]) -> _ManagedPurpose | None:
+    role, name = match["role"], match["name"] or ""
+    # Text and password inputs can share a native ref and ARIA name. The
+    # snapshot omits the input type, so never cache these aliases for reuse.
+    if role in {"textbox", "searchbox", "combobox", "spinbutton"}:
+        return None
+    if not name and role in {"button", "menuitem", "option"}:
+        return None
+    url = ""
+    if role == "link":
+        # Only trust the link's own immediate URL child, never a nested or sibling URL.
+        child = _PLAYWRIGHT_LINK_URL.match(match.string, match.end())
+        if not child or child["indent"] != match["indent"] + "  ":
+            return None
+        url = child["url"]
+    return match["native"], role, name, url
 
 
 def _managed_snapshot_identity(result: ToolResult) -> tuple[dict[str, str] | None, bool]:
@@ -335,9 +357,11 @@ class BrowserBackend:
         aliases = {}
 
         def replace(match):
-            native = match["native"]
-            ref = aliases.setdefault(native, previous_aliases.get(native) or f"r_{observation}_{len(aliases)}")
-            self.refs[ref] = (native, "observed element")
+            purpose = _managed_purpose(match)
+            ref = f"r_{observation}_{len(self.refs)}"
+            if purpose is not None:
+                ref = aliases.setdefault(purpose, previous_aliases.get(purpose, ref))
+            self.refs[ref] = (match["native"], "observed element")
             return f"{match[1]}[ref={ref}]"
 
         rendered = _PLAYWRIGHT_NODE_REF.sub(replace, snapshot[1])

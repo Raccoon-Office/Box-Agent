@@ -484,6 +484,51 @@ async def test_managed_new_page_large_delta_and_legacy_host_return_full(runtime)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("before,after,operation", [
+    ('button "Archive" [ref=e3]', 'button "Delete" [ref=e3]', "click"),
+    ('button "Archive" [ref=e3]', 'menuitem "Archive" [ref=e3]', "click"),
+    ('button [ref=e3]', 'button [ref=e3]', "click"),
+    ('link "View" [ref=e3] [cursor=pointer]:\n    - /url: "#first"',
+     'link "View" [ref=e3] [cursor=pointer]:\n    - /url: "#second"', "click"),
+    ('link "View" [ref=e3]', 'link "View" [ref=e3]', "click"),
+    # Playwright renders text and password inputs with the same accessible name identically.
+    ('textbox "Field" [ref=e3]', 'textbox "Field" [ref=e3]', "type"),
+], ids=["name", "role", "unnamed-button", "url", "missing-url", "hidden-input-type"])
+async def test_managed_repurposed_or_ambiguous_node_rejects_old_ref_before_dispatch(
+    runtime, before, after, operation,
+):
+    def page(node):
+        return managed_snapshot([
+            '- generic [ref=e1]:', f'  - {node}', '  - button "Keep" [ref=e5]',
+            '  - link "Keep" [ref=e6]:', '    - /url: "#same"',
+        ])
+
+    content, receipt = page(before)
+    snapshot = RecordingTool("managed_browser_snapshot", content, raw_output=receipt)
+    action = RecordingTool(f"managed_browser_{operation}")
+    runtime.agent.tools = {tool.name: tool for tool in (snapshot, action)}
+    first = await js(runtime, "const b = await cua.getBrowser('managed'); const t = await b.getTab('current');")
+    assert first.success
+    backend = runtime.realms["managed"].service.browser
+    _, old, button, link = backend.refs
+    runtime.agent.messages.append(Message(role="tool", content=first.content))
+    snapshot.content, _ = page(after)
+    refreshed = await js(runtime, "await t.getState();")
+    assert refreshed.success
+    _, fresh, same_button, same_link = backend.refs
+    assert (same_button, same_link) == (button, link)
+
+    def command(ref):
+        return f"await t.fill('{ref}', 'sample')" if operation == "type" else f"await t.click('{ref}')"
+
+    rejected = await js(runtime, command(old))
+    assert not rejected.success and "StaleObservation" in rejected.error and not action.calls
+    assert fresh != old and fresh in refreshed.content
+    assert (await js(runtime, command(fresh))).success
+    assert [args["target"] for args, _ in action.calls] == ["e3"]
+
+
+@pytest.mark.asyncio
 async def test_managed_slash_names_expose_only_real_node_refs(runtime):
     content, receipt = managed_snapshot([
         '- link /docs/ [ref=e2] [cursor=pointer]',

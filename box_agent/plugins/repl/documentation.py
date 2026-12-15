@@ -356,7 +356,9 @@ Keep temporary names in local scope. Inspect partial effects before resuming a f
 Keep using tab across cells. Reassign an existing name only to change the binding.
 After click, fill or goto, observe again before the next ref action.
 Use the new snapshot to locate the target. Backends without stable
-document identity issue new refs on each snapshot.
+document identity issue new refs on each snapshot. In managed mode, use the
+latest ref for input fields and links even when their displayed names stay the
+same. A hidden input type or missing link destination prevents safe ref reuse.
 Click and fill take only observed opaque r_ refs as targets. Click/fill return undefined.
 App APIs and dedicated submit are unavailable.
 Do not use click to bypass a required submit authorization.
