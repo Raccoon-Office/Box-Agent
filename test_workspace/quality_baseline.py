@@ -389,6 +389,14 @@ def check_rule(rule: dict, attempt: Path, calls: list[dict]) -> bool | None:
     if kind == "reply_matches":
         reply = attempt / "assistant.txt"
         return reply.is_file() and bool(re.search(rule["pattern"], reply.read_text(encoding="utf-8"), re.IGNORECASE))
+    if kind == "reply_or_question_matches":
+        # A turn that pauses on request_user_input shows the user the tool's
+        # question, not a final reply; either surface may state the finding.
+        reply = attempt / "assistant.txt"
+        texts = [reply.read_text(encoding="utf-8")] if reply.is_file() else []
+        texts += [str(call.get("arguments", {}).get("question", "")) for call in calls
+                  if call.get("tool_name") == "request_user_input" and call.get("success") is True]
+        return any(re.search(rule["pattern"], text, re.IGNORECASE) for text in texts)
     if kind == "tool_evidence_matching":
         return any(call.get("tool_name") == rule["name"]
                    and re.search(rule["argument_pattern"], str(call.get("arguments", {}).get(rule["argument"], "")), re.IGNORECASE)

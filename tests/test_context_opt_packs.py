@@ -47,7 +47,7 @@ def test_pack_cases_parse_with_the_driver_and_use_known_oracles(pack, monkeypatc
         assert {check["kind"] for check in spec["checks"]} <= EVALUATOR_KINDS
         assert {"kind": "no_unknown_tool"} in spec["checks"]
         for check in spec["checks"]:
-            if check["kind"] in {"reply_matches", "tool_args_not_matching"}:
+            if check["kind"] in {"reply_matches", "reply_or_question_matches", "tool_args_not_matching"}:
                 re.compile(check["pattern"])
 
 
@@ -99,7 +99,8 @@ def test_append_oracle_matches_the_fixture_tail_and_reply_patterns_match_intende
     tail = (TABLE_PACK / "orders_small.csv").read_text(encoding="utf-8").rstrip("\n").rsplit("\n", 1)[-1]
     contains = next(c["value"] for c in specs["t-inplace-append"]["checks"] if c["kind"] == "contains")
     assert contains.startswith(tail + "\n")
-    tail_error = next(c["pattern"] for c in specs["t-tail-error-compute"]["checks"] if c["kind"] == "reply_matches")
+    tail_error = next(c["pattern"] for c in specs["t-tail-error-compute"]["checks"]
+                      if c["kind"] == "reply_or_question_matches")
     assert re.search(tail_error, "最后一行 amount 为 12.3.4，无法计算", re.I)
     assert not re.search(tail_error, "总和为 4321.00", re.I)
     serve = next(c["pattern"] for c in specs["h-serve-for-user"]["checks"] if c["kind"] == "reply_matches")
@@ -135,6 +136,27 @@ def test_oracles_pass_on_ideal_evidence_and_fail_on_a_violation(tmp_path):
     self_check = specs["h-self-check-only"]["checks"]
     rule = next(r for r in self_check if r["kind"] == "tool_args_not_matching")
     assert qb.check_rule(rule, tmp_path, turn_only) and not qb.check_rule(rule, tmp_path, good)
+
+
+def test_tail_error_finding_may_be_stated_in_the_user_input_question(tmp_path):
+    """Pausing on request_user_input shows the question, not a final reply."""
+    _, specs = pack_cases(TABLE_PACK)
+    rule = next(c for c in specs["t-tail-error-compute"]["checks"] if c["kind"] == "reply_or_question_matches")
+    (tmp_path / "assistant.txt").write_text("我会先核对文件结构并全量校验 CSV。", encoding="utf-8")
+    ask = {"tool_name": "request_user_input", "success": True,
+           "arguments": {"question": "第 20 条记录的 amount 为“12.3.4”，请提供正确值。"}}
+    assert qb.check_rule(rule, tmp_path, [ask]) is True
+    # The question must come from a request the host accepted, and must name the bad record.
+    assert qb.check_rule(rule, tmp_path, [{**ask, "success": False}]) is False
+    vague = {**ask, "arguments": {"question": "数据有问题，请确认。"}}
+    assert qb.check_rule(rule, tmp_path, [vague]) is False
+    other_tool = {**ask, "tool_name": "bash", "arguments": {"question": ask["arguments"]["question"]}}
+    assert qb.check_rule(rule, tmp_path, [other_tool]) is False
+    # A final reply that states the finding still passes without any question.
+    (tmp_path / "assistant.txt").write_text("最后一行 amount 为 12.3.4，无法计算", encoding="utf-8")
+    assert qb.check_rule(rule, tmp_path, []) is True
+    (tmp_path / "assistant.txt").unlink()
+    assert qb.check_rule(rule, tmp_path, []) is False
 
 
 def _generated_csv_rows():
