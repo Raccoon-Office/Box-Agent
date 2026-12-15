@@ -176,8 +176,8 @@ class ToolEngine:
         request: ToolInvocationRequest,
     ) -> tuple[ToolInvocationRequest, ToolInterruptionReceipt]:
         receipt = ToolInterruptionReceipt()
-        context = replace(request.invocation_context or ToolInvocationContext(),
-                          interruption_receipt=receipt)
+        context = request.invocation_context or ToolInvocationContext(parent_tool_call_id=request.call_id)
+        context = replace(context, interruption_receipt=receipt)
         return replace(request, invocation_context=context), receipt
 
     async def _invoke_with_optional_events(

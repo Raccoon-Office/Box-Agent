@@ -1052,7 +1052,8 @@ async def test_parallel_passthrough_failure_consumes_failed_sibling() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("parallel", [False, True])
-async def test_scheduler_preserves_supplied_parent_without_consuming_its_queue(parallel):
+@pytest.mark.parametrize("explicit_parent", [False, True])
+async def test_scheduler_routes_progress_to_supplied_parent_or_own_call(parallel, explicit_parent):
     from box_agent.tools.base import ToolInvocationContext
 
     class ContextTool(EventEmittingTool, _TestTool):
@@ -1068,12 +1069,13 @@ async def test_scheduler_preserves_supplied_parent_without_consuming_its_queue(p
         call_id="child-call", tool_name="context_tool", arguments={},
         invocation_context=ToolInvocationContext(
             event_queue=parent_queue, parent_tool_call_id="parent-call",
-        ),
+        ) if explicit_parent else None,
     )
     engine = _engine({"context_tool": ContextTool()})
     records = [record async for record in (
         engine.invoke_parallel([request]) if parallel else engine.invoke_serial(request)
     )]
-    assert [record.event for record in records if isinstance(record, ToolEngineProgress)] == ["parent-call"]
+    expected = "parent-call" if explicit_parent else "child-call"
+    assert [record.event for record in records if isinstance(record, ToolEngineProgress)] == [expected]
     assert parent_queue.qsize() == 1
     assert parent_queue.get_nowait() == "sibling"
