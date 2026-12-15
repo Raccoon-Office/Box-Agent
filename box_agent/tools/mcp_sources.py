@@ -69,6 +69,8 @@ class ResolvedMcpSources:
     servers: dict[str, ResolvedMcpServer]
     conflicts: tuple[str, ...]
     explicit_disables: frozenset[str] = frozenset()
+    # A rejected declaration is absent from discovery, but is not a withdrawal.
+    invalid_cloud_projections: frozenset[str] = frozenset()
 
 
 def configured_mcp_sources(primary_path: str, *, strict_projection: bool = False) -> tuple[McpConfigSource, ...]:
@@ -341,6 +343,7 @@ def resolve_mcp_sources(
     resolved: dict[str, ResolvedMcpServer] = {}
     conflicts: list[str] = []
     explicit_disables: set[str] = set()
+    invalid_cloud_projections: set[str] = set()
     cloud_plans: dict[Path, dict] = {}
     protected_names = {n.casefold() for n in (*reserved_names, *_PLUGIN_RESERVED_NAMES)}
     for source in sources:
@@ -369,6 +372,8 @@ def resolve_mcp_sources(
             metadata = config.pop(_PACKAGE_KEY, None)
             package = cloud = None
             if _CLOUD_KEY in config:
+                if source.owner == "standard-plugin" and strict_projection:
+                    raise ValueError("standard-plugin: invalid cloud projection")
                 from .standard_plugin_cloud import cloud_layout
 
                 try:
@@ -377,8 +382,13 @@ def resolve_mcp_sources(
                             or name.casefold() in protected_names or any(n.casefold() == name.casefold() for n in resolved)):
                         raise ValueError("Invalid cloud plugin source")
                     cloud_layout(source.path, system)
+                except ValueError:
+                    conflicts.append("standard-plugin: invalid cloud projection")
+                    continue
+                try:
                     package, cloud = _cloud_projection(name, config, metadata)
                 except ValueError:
+                    invalid_cloud_projections.add(name)
                     conflicts.append("standard-plugin: invalid cloud projection")
                     continue
             # Preserve user/system opt-outs even when a protected definition wins the name.
@@ -434,4 +444,6 @@ def resolve_mcp_sources(
                 standard_cloud=cloud,
                 managed_default=name in managed_defaults,
             )
-    return ResolvedMcpSources(sources, resolved, tuple(conflicts), frozenset(explicit_disables))
+    return ResolvedMcpSources(
+        sources, resolved, tuple(conflicts), frozenset(explicit_disables), frozenset(invalid_cloud_projections),
+    )

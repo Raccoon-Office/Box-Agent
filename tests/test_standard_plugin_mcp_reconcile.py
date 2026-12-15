@@ -38,7 +38,9 @@ async def profile(tmp_path, monkeypatch):
         await mcp_loader.cleanup_mcp_connections()
 
 
-@pytest.mark.parametrize("failure", ["truncated", "empty", "invalid-stdio", "wrong-key", "denied", "stat-denied"])
+@pytest.mark.parametrize("failure", [
+    "truncated", "empty", "invalid-stdio", "wrong-key", "denied", "stat-denied", "cloud-marker",
+])
 async def test_unreadable_projection_is_not_a_withdrawal(profile, monkeypatch, failure):
     primary, projected = profile
     write_servers(projected, {"echo": SERVER})
@@ -56,6 +58,8 @@ async def test_unreadable_projection_is_not_a_withdrawal(profile, monkeypatch, f
         monkeypatch.setattr(Path, method, deny_access)
     elif failure == "invalid-stdio":
         write_servers(projected, {"echo": {"command": []}})
+    elif failure == "cloud-marker":
+        write_servers(projected, {"echo": {**SERVER, "x-raccoon-standard-cloud": None}, "peer": SERVER})
     elif failure == "wrong-key":
         projected.write_text('{"mcpServer": {}}', encoding="utf-8")
     else:
@@ -65,6 +69,7 @@ async def test_unreadable_projection_is_not_a_withdrawal(profile, monkeypatch, f
         result = await mcp_loader.reconcile_mcp_sources(source)
         assert not result["success"] and result["error"], result
         assert mcp_loader.get_mcp_tools_for_server("echo") == [tool]
+        assert not mcp_loader.get_mcp_tools_for_server("peer")
         assert (await tool.execute(text="still live")).success
     for retry_if in (None, lambda _: True):
         result = await mcp_loader.reconnect_mcp_server("echo", retry_if=retry_if)
@@ -84,6 +89,22 @@ async def test_bad_projection_does_not_block_startup_or_other_sources(profile):
     assert mcp_loader.get_mcp_tools_for_server("first") == [first]
     second, = mcp_loader.get_mcp_tools_for_server("second")
     assert (await second.execute(text="hello")).success
+
+
+async def test_cloud_marker_is_skipped_at_startup_and_in_user_sources(profile):
+    primary, projected = profile
+    invalid = {**SERVER, "x-raccoon-standard-cloud": None}
+    write_servers(projected, {"invalid-local": invalid, "local": SERVER})
+    await asyncio.wait_for(mcp_loader.load_mcp_tools_async(str(primary)), 10)
+    assert not mcp_loader.get_mcp_tools_for_server("invalid-local")
+    local, = mcp_loader.get_mcp_tools_for_server("local")
+    write_servers(projected, {"local": SERVER})
+    write_servers(primary, {"invalid-user": invalid, "user": SERVER})
+    result = await mcp_loader.reconcile_mcp_sources()
+    assert result["success"], result
+    assert mcp_loader.get_mcp_tools_for_server("local") == [local]
+    assert not mcp_loader.get_mcp_tools_for_server("invalid-user")
+    assert mcp_loader.get_mcp_tools_for_server("user")
 
 
 async def test_live_projection_warns_about_conflicts_off_loop(profile, monkeypatch):
@@ -138,6 +159,7 @@ def pause_first_projection_read(projected, monkeypatch):
 
 @pytest.mark.parametrize(("enable", "withdraw"), [
     ("targeted", "targeted"), ("targeted", "standard-plugin"), ("targeted", None), (None, "targeted"),
+    ("direct", "targeted"), ("direct", "standard-plugin"), ("direct", None), ("direct", "disconnect"),
 ])
 async def test_empty_withdrawal_supersedes_first_enable(profile, monkeypatch, enable, withdraw):
     primary, projected = profile
@@ -150,6 +172,10 @@ async def test_empty_withdrawal_supersedes_first_enable(profile, monkeypatch, en
     dispatched, release = pause_first_projection_read(projected, monkeypatch)
 
     def reconcile(scope):
+        if scope == "direct":
+            return mcp_loader.reconnect_mcp_server("echo")
+        if scope == "disconnect":
+            return mcp_loader.disconnect_mcp_server("echo")
         if scope == "targeted":
             return mcp_loader.reconcile_mcp_sources("standard-plugin", server_names=frozenset({"echo"}))
         return mcp_loader.reconcile_mcp_sources(scope)
@@ -165,16 +191,64 @@ async def test_empty_withdrawal_supersedes_first_enable(profile, monkeypatch, en
         stale = await asyncio.wait_for(pending, 3)
     assert not started.exists(), stale
     assert not mcp_loader.get_mcp_tools_for_server("echo")
-    assert not stale["success"] and stale["busy"]
+    assert not stale["success"]
+    assert stale["superseded" if withdraw == "disconnect" else "busy"]
 
 
-async def test_failed_read_and_peer_update_do_not_supersede_first_enable(profile, monkeypatch):
+async def test_disconnect_during_projected_cwd_check_prevents_stdio_launch(profile, monkeypatch):
+    primary, projected = profile
+    write_servers(primary, {"peer": SERVER})
+    write_servers(projected, {})
+    await asyncio.wait_for(mcp_loader.load_mcp_tools_async(str(primary)), 10)
+    peer, = mcp_loader.get_mcp_tools_for_server("peer")
+    root, data = primary.parent / "root", primary.parent / "data"
+    root.mkdir()
+    data.mkdir()
+    write_servers(projected, {"echo": {**SERVER, "cwd": str(root),
+                                       "env": {"PLUGIN_ROOT": str(root), "PLUGIN_DATA": str(data)}}})
+    checking, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    validate = mcp_loader.projected_stdio_cwd
+    stdio_client = mcp_loader.stdio_client
+    launches = []
+
+    def slow_check(definition):
+        cwd = validate(definition)
+        loop.call_soon_threadsafe(checking.set)
+        if not release.wait(8):
+            raise TimeoutError("Working directory check blocked the event loop")
+        return cwd
+
+    def launch(params):
+        launches.append(params.cwd)
+        return stdio_client(params)
+
+    monkeypatch.setattr(mcp_loader, "projected_stdio_cwd", slow_check)
+    monkeypatch.setattr(mcp_loader, "stdio_client", launch)
+    pending = asyncio.create_task(mcp_loader.reconnect_mcp_server("echo"))
+    try:
+        await asyncio.wait_for(checking.wait(), 2)
+        assert (await asyncio.wait_for(peer.execute(text="independent"), 2)).success
+        result = await asyncio.wait_for(mcp_loader.disconnect_mcp_server("echo"), 2)
+        assert result["success"] and not pending.done(), result
+    finally:
+        release.set()
+        stale = await asyncio.wait_for(pending, 3)
+    assert not launches, launches
+    assert stale.get("superseded") and not mcp_loader.get_mcp_tools_for_server("echo")
+    assert (await asyncio.wait_for(mcp_loader.reconnect_mcp_server("echo"), 3))["success"]
+    assert launches == [str(root)]
+
+
+@pytest.mark.parametrize("direct", [False, True])
+async def test_failed_read_and_peer_update_do_not_supersede_first_enable(profile, monkeypatch, direct):
     primary, projected = profile
     write_servers(projected, {})
     await asyncio.wait_for(mcp_loader.load_mcp_tools_async(str(primary)), 10)
     write_servers(projected, {"echo": SERVER})
     dispatched, release = pause_first_projection_read(projected, monkeypatch)
-    pending = asyncio.create_task(mcp_loader.reconcile_mcp_sources("standard-plugin"))
+    request = mcp_loader.reconnect_mcp_server("echo") if direct else mcp_loader.reconcile_mcp_sources("standard-plugin")
+    pending = asyncio.create_task(request)
     try:
         await asyncio.wait_for(dispatched.wait(), 2)
         projected.write_text("{", encoding="utf-8")
@@ -189,6 +263,29 @@ async def test_failed_read_and_peer_update_do_not_supersede_first_enable(profile
         release.set()
         result = await asyncio.wait_for(pending, 3)
     assert result["success"] and mcp_loader.get_mcp_tools_for_server("echo")
+
+
+@pytest.mark.parametrize("owner", ["user", "system", "connector"])
+async def test_plugin_withdrawal_does_not_supersede_other_source_reconnect(profile, monkeypatch, owner):
+    primary, projected = profile
+    write_servers(projected, {})
+    await asyncio.wait_for(mcp_loader.load_mcp_tools_async(str(primary)), 10)
+    source = primary.with_name(f"{owner}.json")
+    monkeypatch.setenv(f"BOX_AGENT_{owner.upper()}_MCP_CONFIG_PATH", str(source))
+    config = {**SERVER, "_connectorId": "example"} if owner == "connector" else SERVER
+    write_servers(source, {"echo": config})
+    dispatched, release = pause_first_projection_read(projected, monkeypatch)
+    pending = asyncio.create_task(mcp_loader.reconnect_mcp_server("echo"))
+    try:
+        await asyncio.wait_for(dispatched.wait(), 2)
+        result = await asyncio.wait_for(mcp_loader.reconcile_mcp_sources(
+            "standard-plugin", server_names=frozenset({"echo"}),
+        ), 2)
+        assert result["success"] and not pending.done(), result
+    finally:
+        release.set()
+        result = await asyncio.wait_for(pending, 3)
+    assert result["success"] and mcp_loader.get_mcp_tools_for_server("echo"), result
 
 
 async def test_recovery_cannot_adopt_a_plugin_after_its_withdrawal(profile, monkeypatch):
@@ -309,6 +406,41 @@ async def test_slow_projection_read_does_not_block_peer_or_revert_a_newer_switch
     assert mcp_loader.get_mcp_tools_for_server("echo") == [replacement]
 
 
+async def test_restore_cannot_skip_a_switch_committed_during_its_read(profile, monkeypatch):
+    primary, projected = profile
+    write_servers(projected, {"echo": SERVER})
+    await asyncio.wait_for(mcp_loader.load_mcp_tools_async(str(primary)), 10)
+    original, = mcp_loader.get_mcp_tools_for_server("echo")
+
+    def reconcile():
+        return mcp_loader.reconcile_mcp_sources("standard-plugin", server_names=frozenset({"echo"}))
+
+    write_servers(projected, {"echo": {**SERVER, "env": {"VERSION": "B"}}})
+    read_b, release_b = pause_first_projection_read(projected, monkeypatch)
+    switch = asyncio.create_task(reconcile())
+    try:
+        await asyncio.wait_for(read_b.wait(), 2)
+        write_servers(projected, {"echo": SERVER})
+        read_a, release_a = pause_first_projection_read(projected, monkeypatch)
+        restore = asyncio.create_task(reconcile())
+        try:
+            await asyncio.wait_for(read_a.wait(), 2)
+            release_b.set()
+            assert (await asyncio.wait_for(switch, 3))["success"]
+            replacement, = mcp_loader.get_mcp_tools_for_server("echo")
+            assert replacement.standard_binding != original.standard_binding
+        finally:
+            release_a.set()
+            result = await asyncio.wait_for(restore, 3)
+    finally:
+        release_b.set()
+    assert not result["success"] and result["busy"] and not result["results"], result
+    assert mcp_loader.get_mcp_tools_for_server("echo") == [replacement]
+    assert (await asyncio.wait_for(reconcile(), 3))["success"]
+    restored, = mcp_loader.get_mcp_tools_for_server("echo")
+    assert restored.standard_binding == original.standard_binding
+
+
 async def test_targeted_switch_does_not_wait_on_global_source_lock(profile, monkeypatch):
     primary, projected = profile
     write_servers(projected, {"echo": SERVER})
@@ -388,6 +520,8 @@ async def test_plugin_switch_leaves_accepted_request_and_peer_live(profile, oper
     call = asyncio.create_task(request)
     try:
         await asyncio.wait_for(wait_for_dispatch(root, call), 5)
+        unchanged = await switch("slow")
+        assert unchanged["success"] and not unchanged["results"], unchanged
         write_servers(projected, {"slow": SERVER} if change == "modify" else {})
         busy = await switch("slow")
         direct = mcp_loader.disconnect_mcp_server if change == "remove" else mcp_loader.reconnect_mcp_server

@@ -24,7 +24,7 @@ from box_agent.plugins.hooks import HookProviderPort, HookSpec
 from box_agent.schema import StreamEvent, ToolCall, FunctionCall
 from box_agent.tools import mcp_loader
 from box_agent.tools.base import Tool
-from box_agent.tools.completion_checks import CompletionIssue
+from box_agent.tools.completion_checks import CompletionContext, CompletionIssue
 from box_agent.tools.mcp_apps import set_mcp_apps_host_capability
 from box_agent.tools.mcp_sources import ResolvedMcpServer
 from box_agent.tools.skill_tool import GetSkillTool
@@ -114,6 +114,10 @@ async def environment(tmp_path, monkeypatch, *, interface_version=1, exit_after_
     backend.standard_definition = standard_definition
     monkeypatch.setattr(mcp_loader, "_mcp_connections", [backend])
     monkeypatch.setattr(mcp_loader, "_mcp_connection_epochs", {})
+    if standard_definition is not None:
+        # Plugin launches check both the registered definition and epoch before opening stdio.
+        monkeypatch.setattr(mcp_loader, "_mcp_server_definitions", {backend.name: standard_definition})
+        backend._app_epoch = mcp_loader._begin_mcp_connection(backend.name)
     catalog = mcp_loader.get_mcp_tool_catalog()
     catalog.clear()
     try:
@@ -1547,6 +1551,40 @@ async def test_reused_tool_id_cannot_replace_an_earlier_app_result(
         with pytest.raises(RequestError, match="MCP_APP_SNAPSHOT_UNAVAILABLE"):
             await host.ext_method("mcp/apps/snapshot", request(session_id))
         assert [i["name"] for i in calls(record)] == ["list_flights"]
+
+
+@pytest.mark.asyncio
+async def test_followup_gate_requires_only_unambiguous_cards_since_reset(tmp_path, monkeypatch):
+    async with environment(tmp_path, monkeypatch) as (host, _, _, _, session_id, _):
+        agent = host._sessions[session_id].agent
+        log = agent.session_log
+        tool = agent.tools["mcp_app_followup"]
+        saved = next(iter(log.events_of_type(SNAPSHOT_EVENT)))["data"]
+        call_id = saved["toolCallId"]
+        call = next(e["data"] for e in log.events_of_type("tool/call") if e["data"]["callId"] == call_id)
+        gate = await tool.create_completion_gate(CompletionContext((), lambda: False, log))
+        stop = {"action": "stop", "tool_call_id": call_id, "disposition": "display_only", "reason": "List returned"}
+
+        # The original call predates the gate, but still makes this new card ambiguous.
+        log.append("tool/call", call)
+        log.append(SNAPSHOT_EVENT, saved, ignorable=True)
+        for params in ({"action": "start", "tool_call_id": call_id}, stop):
+            result = await tool.invoke(params)
+            assert not result.success and result.error == "MCP_APP_SNAPSHOT_UNAVAILABLE"
+        assert json.loads((await tool.invoke({"action": "list"})).content)["cards"] == []
+        assert await gate.check() is None
+
+        log.append("surface/reset", {})
+        log.append("tool/call", call)
+        log.append(SNAPSHOT_EVENT, saved, ignorable=True)
+        latest = {"content": [{"type": "text", "text": "Updated flights"}]}
+        log.append(SNAPSHOT_EVENT, {**saved, "result": latest}, ignorable=True)
+        issue = await gate.check()
+        assert issue.code == "MCP_APP_FOLLOWUP_NOT_STARTED" and issue.message.count(call_id) == 1
+        cards = json.loads((await tool.invoke({"action": "list"})).content)["cards"]
+        assert len(cards) == 1 and "Updated flights" in cards[0]["result_preview"]
+        assert (await tool.invoke(stop)).success
+        assert await gate.check() is None
 
 
 @pytest.mark.asyncio
