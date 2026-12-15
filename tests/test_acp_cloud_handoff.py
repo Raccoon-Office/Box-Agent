@@ -63,7 +63,7 @@ async def send(adapter, session_id, marker=True, text="Switch to cloud"):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("key", ["ui_language", "uiLanguage"])
-@pytest.mark.parametrize("language", ["zh", "ZH", "en", "ja", "fr", ""])
+@pytest.mark.parametrize("language", ["zh", "ZH", "zh-TW", "en", "ja", "fr", ""])
 async def test_handoff_persists_instruction_in_chinese_or_english(
     handoff_session, key, language,
 ):
@@ -77,7 +77,7 @@ async def test_handoff_persists_instruction_in_chinese_or_english(
         m.content for m in reversed(adapter._sessions[session_id].agent.messages)
         if m.role == "user" and m.input_facts
     )
-    if language.lower() == "zh":
+    if language.lower() in {"zh", "zh-tw"}:
         assert user_text.startswith("请基于当前本地对话")
         assert "目标、已有结论、约束、进度和后续工作" in user_text
     else:

@@ -533,14 +533,15 @@ async def test_file_only_prompt_replays_without_sending_or_rewriting_empty_text(
 
 
 @pytest.mark.asyncio
-async def test_original_and_order_survive_restart_while_model_gets_projection(tmp_path):
+@pytest.mark.parametrize("language,display", [("en", "English"), ("zh-TW", "Traditional Chinese")])
+async def test_original_and_order_survive_restart_while_model_gets_projection(tmp_path, language, display):
     path = tmp_path / "中文.txt"
     path.write_text("CEDAR-719")
     llm = CaptureLLM()
     host = adapter(tmp_path, llm)
     response = await host.new_session(str(tmp_path), session_id="input-original")
     blocks = [{"type": "text", "text": "first"}, link(path), {"type": "text", "text": "last"}]
-    await host.prompt(response.session_id, blocks, turn_id="t1", ui_language="en")
+    await host.prompt(response.session_id, blocks, turn_id="t1", ui_language=language)
     state = host._sessions[response.session_id]
     messages = state.agent.session_log.replay().messages
     user = next(message for message in messages if message.input_facts)
@@ -548,6 +549,8 @@ async def test_original_and_order_survive_restart_while_model_gets_projection(tm
     assert user.input_facts["blocks"] == blocks
     assert "Host UI language" not in user.content
     request = next(message for message in llm.requests[-1] if message.input_facts)
+    assert request.content[0]["text"].startswith(f"[Host UI language: {display}.")
+    assert "unless the user explicitly requests another language" in request.content[0]["text"]
     assert str(request.content).index("first") < str(request.content).index("中文.txt") < str(request.content).index("last")
     assert any(event["type"] == "input/adopted" for event in state.agent.session_log.events)
     await host.aclose()
@@ -563,8 +566,12 @@ async def test_original_and_order_survive_restart_while_model_gets_projection(tm
     await replay.load_session(str(tmp_path), response.session_id)
     assert [item.model_dump() for item in updates] == first
     assert len(llm.requests) == calls
-    await replay.prompt(response.session_id, [{"type": "text", "text": "continue"}])
+    await replay.prompt(response.session_id, [{"type": "text", "text": "請用英文回答"}], ui_language="ja")
     assert len(llm.requests) == calls + 1
+    old, current = [m for m in llm.requests[-1] if m.input_facts]
+    assert old.content[0]["text"].startswith(f"[Host UI language: {display}.")
+    assert "[Host UI language: Japanese." in str(current.content)
+    assert "請用英文回答" in str(current.content)
     await replay.aclose()
 
 

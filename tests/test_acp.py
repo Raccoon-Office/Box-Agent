@@ -2283,6 +2283,31 @@ async def test_input_policy_checks_structured_user_request_without_matching_host
         await host.aclose()
 
 
+@pytest.mark.parametrize("translation,expected", [
+    ({"zh-TW": "繁體回覆"}, "繁體回覆"),
+    ({"zh-tw": "繁體回覆"}, "繁體回覆"),
+    ({}, "中文回复"),
+    ({"zh-TW": " "}, "中文回复"),
+    ({"zh-TW": "x" * 4097}, "中文回复"),
+])
+async def test_input_policy_uses_optional_traditional_chinese_reply(tmp_path, policy_agent, translation, expected):
+    host, llm = policy_agent
+    try:
+        replies = {"zh": "中文回复", "en": "Local reply", "ja": "日本語の回答", **translation}
+        await host.initialize(1, input_policy={"keywords": ["blocked phrase"], "reply": replies})
+        assert host._input_policy.reply_for("blocked phrase", "zh-TW") == expected
+        session = await host.new_session(str(tmp_path))
+        for language, reply in [
+            ("zh-TW", expected), ("zh", "中文回复"), ("en", "Local reply"), ("ja", "日本語の回答"),
+        ]:
+            await host.prompt(session.session_id, [text_block("blocked phrase")], ui_language=language)
+            state = host._sessions[session.session_id]
+            assert state.agent.session_log.replay().messages[-1].content == reply
+        assert llm.calls == 0
+    finally:
+        await host.aclose()
+
+
 @pytest.mark.parametrize("policy", [None, {}, {"keywords": []}])
 async def test_missing_or_invalid_input_policy_preserves_default_conversation(tmp_path, policy, policy_agent):
     from box_agent.memory import MemoryManager
@@ -9328,7 +9353,8 @@ async def test_acp_emits_todo_snapshot_raw_output(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_acp_emits_plan_snapshot_raw_output(tmp_path):
+@pytest.mark.parametrize("language,title", [("zh", "正在制定执行方案"), ("zh-TW", "正在制定執行計畫")])
+async def test_acp_emits_plan_snapshot_raw_output(tmp_path, language, title):
     config = Config(
         llm=LLMConfig(api_key="test-key"),
         agent=AgentConfig(tool_interface_version=1, max_steps=3, workspace_dir=str(tmp_path)),
@@ -9339,7 +9365,8 @@ async def test_acp_emits_plan_snapshot_raw_output(tmp_path):
 
     session = await agent.new_session(**acp_params(SimpleNamespace(cwd=None, field_meta={"session_mode": "general"})))
     response = await agent.prompt(
-        **acp_params(SimpleNamespace(sessionId=session.sessionId, prompt=[{"text": "开发一个 React 个人介绍网站，先做规划"}]))
+        **acp_params(SimpleNamespace(sessionId=session.sessionId, field_meta={"ui_language": language},
+                                    prompt=[{"text": "开发一个 React 个人介绍网站，先做规划"}]))
     )
 
     assert response.stopReason == "end_turn"
@@ -9358,6 +9385,7 @@ async def test_acp_emits_plan_snapshot_raw_output(tmp_path):
         index < plan_update_indexes[0]
         and getattr(update.update, "sessionUpdate", None) == "tool_call"
         and update.update.toolCallId == first_plan_tool_id
+        and update.update.title == title
         for index, update in enumerate(conn.updates)
     )
     plan_outputs = [
