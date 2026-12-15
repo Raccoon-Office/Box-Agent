@@ -11,6 +11,8 @@ metadata:
 
 Preserve the user's requested source. Use connected capabilities directly. For a missing or unready connector, search the directory before offering a substitute.
 
+For “从知识库读取”, use the built-in library or supplied files. If nothing is found, ask for the file or library location instead of searching connectors. “查乐享知识库” explicitly requests an external source.
+
 ## Workflow
 
 1. Load `search_connectors` and `suggest_connectors` with `tool_search` using `tool_names`. Invoke them through `call_tool` with the returned `tool_ref` and schema-valid `arguments_json`; reuse valid definitions. Search with `queries`: one to three capability terms or platform names, preserving sources explicitly requested by the user.
@@ -33,4 +35,5 @@ Preserve the user's requested source. Use connected capabilities directly. For a
 - Do not replace the card with a text list.
 - If no relevant candidates are found, continue with another source only if it meets the user's requirements. If a required source is unavailable, explain which part needs access.
 - After a skip, timeout, or cancellation, do not repeat the same candidates in the automatic continuation. If the user later asks to show the card again, search afresh and use the new `search_id`; use ready capabilities directly.
+- On the first skip or timeout with no selection, briefly say you'll suggest fewer connectors in this chat and how to resume. Continue the task without asking for confirmation.
 - `search_connectors` is the only source of candidates. Never invent IDs or use web search to find connectors.

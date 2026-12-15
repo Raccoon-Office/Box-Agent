@@ -94,10 +94,16 @@ async def test_recommendation_tools_are_discovered_then_routed_and_end_turn(tmp_
     assert len(model.requests) == 4
     # Check the model actually receives the new routing policy, not just a changed constant.
     assert RECOMMENDATION_PROMPT in model.first_system_prompt
+    assert "@[整个知识库]" in model.first_system_prompt
+    assert "Never substitute a connector" in model.first_system_prompt
+    assert "suggest fewer connectors in this chat" in model.first_system_prompt
+    assert "pause or resume suggestions" in model.first_system_prompt
     assert "Discover search_connectors and suggest_connectors" in model.first_system_prompt
     assert "tool_search(connector=<id>)" in model.first_system_prompt
     guidance = next(m.content for m in agent.messages if m.role == "tool" and m.tool_call_id == "step-1")
     assert "Preserve the user's requested source" in guidance
+    assert "从知识库读取" in guidance and "查乐享知识库" in guidance
+    assert "first skip or timeout with no selection" in guidance
     assert all(request == model.requests[0] for request in model.requests)
     definitions = {schema["name"]: schema for schema in model.requests[0]}
     assert "search_connectors" not in definitions and "suggest_connectors" not in definitions
@@ -537,6 +543,7 @@ CATALOG_FIXTURE = Path(__file__).parent / "fixtures" / "connector_discovery_cata
 
 
 @pytest.mark.parametrize("query,expected", [
+    ("查乐享知识库", {"lexiang"}),
     ("整理腾讯会议的会议纪要", {"tmeet"}),
     ("查找会议录制", {"tmeet"}),
     ("meeting minutes", {"tmeet"}),
